@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Saier 云绘">
+  <defs>
+    <path id="stroke" pathLength="120" d="M96 34C79 21 42 24 39 43C35 64 88 62 89 83C90 106 51 110 30 94" />
+  </defs>
+  <rect x="2" y="2" width="124" height="124" rx="32" fill="#fff" />
+  <g fill="none" stroke-width="23" stroke-dasharray="20.2 120">
+    <use href="#stroke" stroke="#2563eb" />
+    <use href="#stroke" stroke="#06b6d4" stroke-dashoffset="-20" />
+    <use href="#stroke" stroke="#22c55e" stroke-dashoffset="-40" />
+    <use href="#stroke" stroke="#facc15" stroke-dashoffset="-60" />
+    <use href="#stroke" stroke="#ff6b4a" stroke-dashoffset="-80" />
+    <use href="#stroke" stroke="#ec4899" stroke-dashoffset="-100" />
+  </g>
+</svg>

@@ -77,6 +77,7 @@ interface SiteMessages {
     brushLibraryEmpty: string
     brushLibrarySync: string
     brushLibrarySynced: string
+    disconnectFiles: string
     brushLibrarySyncing: string
     checkingQuota: string
     close: string
@@ -481,6 +482,7 @@ const messages: Record<SiteLocale, SiteMessages> = {
       brushLibraryEmpty: 'No synced custom brushes',
       brushLibrarySync: 'Sync brushes',
       brushLibrarySynced: 'Last synced',
+      disconnectFiles: 'Disconnect file account',
       brushLibrarySyncing: 'Syncing brushes...',
       checkingQuota: 'Checking storage...',
       close: 'Close',
@@ -961,6 +963,7 @@ const messages: Record<SiteLocale, SiteMessages> = {
       brushLibraryEmpty: '暂无已同步的自定义笔刷',
       brushLibrarySync: '同步笔刷',
       brushLibrarySynced: '上次同步',
+      disconnectFiles: '断开文件账号',
       brushLibrarySyncing: '正在同步笔刷...',
       checkingQuota: '正在检查云空间...',
       close: '关闭',

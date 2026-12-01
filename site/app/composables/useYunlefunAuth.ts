@@ -1,6 +1,7 @@
 import type { SsoAdoptionAuth, SsoFailureReason } from '@yunlefun/sso'
 import { computed, readonly } from 'vue'
 import { navigateTo, useRuntimeConfig, useState } from '#imports'
+import { clearFileAccount, reconcileFileAccount } from '../utils/fileAccountState'
 import {
   createIdentitySynchronizationCoordinator,
   createLoginStatePublicationGate,
@@ -308,6 +309,7 @@ export function useYunlefunAuth() {
   }
 
   async function resyncFromHost(): Promise<void> {
+    clearFileAccount()
     await identitySynchronization.supersede(async (context) => {
       const auth = await ensureAuth(cloudbaseEnv.value)
       if (auth?.signOut)
@@ -320,6 +322,7 @@ export function useYunlefunAuth() {
   }
 
   async function signOut(): Promise<void> {
+    clearFileAccount()
     await identitySynchronization.supersede(async () => {
       const auth = await ensureAuth(cloudbaseEnv.value)
       if (auth?.signOut)
@@ -335,6 +338,8 @@ export function useYunlefunAuth() {
 
   function syncLoginState(state: CloudbaseLoginState | null): void {
     const next = normalizeAccount(state?.user ?? cachedAuth?.currentUser)
+    if (next)
+      reconcileFileAccount(next.uid)
     account.value = next
     status.value = next ? 'signed-in' : 'signed-out'
   }

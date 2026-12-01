@@ -12,6 +12,7 @@ const labels = {
   brushLibraryEmpty: 'No synced custom brushes',
   brushLibrarySync: 'Sync brushes',
   brushLibrarySynced: 'Last synced',
+  disconnectFiles: 'Disconnect file account',
   brushLibrarySyncing: 'Syncing brushes...',
   checkingQuota: 'Checking storage...',
   close: 'Close',

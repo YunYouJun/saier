@@ -9,6 +9,7 @@ interface SiteCloudSyncDialogLabels {
   brushLibraryEmpty: string
   brushLibrarySync: string
   brushLibrarySynced: string
+  disconnectFiles: string
   brushLibrarySyncing: string
   checkingQuota: string
   close: string
@@ -43,6 +44,7 @@ interface SiteCloudSyncDialogLabels {
 const props = defineProps<{
   errorMessage: string
   files: readonly YunlefunCloudFile[]
+  fileAccount?: string
   isAuthenticated: boolean
   isMember: boolean
   labels: SiteCloudSyncDialogLabels
@@ -59,6 +61,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   close: []
+  disconnect: []
   loadFile: [file: YunlefunCloudFile]
   login: []
   refresh: []
@@ -240,6 +243,12 @@ function formatBytes(bytes: number): string {
         </button>
       </header>
 
+      <div v-if="fileAccount" class="site-cloud-sync__toolbar">
+        <span>{{ fileAccount }}</span>
+        <button type="button" class="site-cloud-sync__link" @click="emit('disconnect')">
+          {{ labels.disconnectFiles }}
+        </button>
+      </div>
       <div class="site-cloud-sync__toolbar">
         <button
           type="button"

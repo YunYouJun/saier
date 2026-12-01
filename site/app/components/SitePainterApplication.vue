@@ -249,6 +249,9 @@ const {
   status: yunlefunStatus,
   syncSilently: syncYunlefunSilently,
 } = useYunlefunAuth()
+const fileAccount = useFileAccount()
+const { isAuthenticated: fileAuthenticated } = fileAccount
+
 const {
   downloadProject: downloadCloudProject,
   failureMessage: cloudFileFailureMessage,
@@ -547,7 +550,7 @@ watch(painter, (current) => {
   syncBrushLibraryForCurrentAccount(current)
 }, { immediate: true })
 
-watch(isYunlefunAuthenticated, () => {
+watch(() => fileAccount.account.value?.uid, () => {
   syncBrushLibraryForCurrentAccount()
 })
 
@@ -706,7 +709,7 @@ async function loginWithYunlefun(): Promise<void> {
 }
 
 async function loginWithYunlefunForCloudSync(): Promise<void> {
-  const ok = await signInWithYunlefunPreservingDraft()
+  const ok = await fileAccount.signIn('interactive', { beforeRedirect: saveCurrentDraftBeforeLogin })
   if (ok) {
     await refreshCloudFiles()
     await syncBrushLibraryForCurrentAccount()
@@ -720,13 +723,12 @@ async function loginWithYunlefunForCloudRoom(): Promise<void> {
 }
 
 async function signInWithYunlefunPreservingDraft(): Promise<boolean> {
-  return signInWithYunlefun('interactive', {
-    beforeRedirect: async () => {
-      const current = painter.value
-      if (current)
-        await saveProjectDraftBeforeNavigation(current)
-    },
-  })
+  return signInWithYunlefun('interactive', { beforeRedirect: saveCurrentDraftBeforeLogin })
+}
+
+async function saveCurrentDraftBeforeLogin(): Promise<void> {
+  if (painter.value)
+    await saveProjectDraftBeforeNavigation(painter.value)
 }
 
 async function detectCloudRoomLink(): Promise<void> {
@@ -972,7 +974,7 @@ function openCloudSyncDialog(): void {
     return
 
   cloudSyncDialogOpen.value = true
-  if (isYunlefunAuthenticated.value)
+  if (fileAuthenticated.value)
     void refreshCloudFiles()
 }
 
@@ -983,7 +985,7 @@ function closeCloudSyncDialog(): void {
 async function syncBrushLibraryForCurrentAccount(current = painter.value): Promise<void> {
   if (!current)
     return
-  if (isYunlefunAuthenticated.value) {
+  if (fileAuthenticated.value) {
     const result = await syncBrushLibraryFromCloud(current)
     if (result.ok)
       await refreshCloudFiles()
@@ -997,7 +999,7 @@ async function syncBrushLibraryNow(): Promise<void> {
   const current = painter.value
   if (!current)
     return
-  if (!isYunlefunAuthenticated.value) {
+  if (!fileAuthenticated.value) {
     await loginWithYunlefunForCloudSync()
     return
   }
@@ -2794,7 +2796,9 @@ installSiteCloudRoomE2eBridge()
     :brush-library-status="brushLibraryStatus"
     :error-message="cloudFileErrorMessage"
     :files="cloudFiles"
-    :is-authenticated="isYunlefunAuthenticated"
+    :is-authenticated="fileAuthenticated"
+    :file-account="fileAccount.enabled ? fileAccount.account.value?.uid : undefined"
+    @disconnect="fileAccount.clear()"
     :is-member="isYunlefunMember"
     :labels="text.cloudFiles"
     :max-bytes="cloudFileMaxBytes"

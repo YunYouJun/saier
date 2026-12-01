@@ -1,18 +1,18 @@
 import type { SaierProjectFile } from '@saier/core'
 import type {
   YunlefunCloudbaseApp,
-  YunlefunCloudbaseUploadProgress,
 } from './useYunlefunAuth'
 import { SAIER_PROJECT_FORMAT } from '@saier/core'
-import { computed, readonly } from 'vue'
+import { computed, readonly, watch } from 'vue'
 import { useRuntimeConfig, useState } from '#imports'
 import { isSaierProjectStorageFile, normalizeSaierCloudStorageFileKind } from '../utils/cloudFileKind'
+import { uploadReservedFile } from '../utils/storageUpload'
 import {
   isYunlefunQuotaExceededMessage,
   isYunlefunStorageUnavailableMessage,
   normalizeYunlefunCloudErrorMessage,
 } from '../utils/yunlefunCloudErrors'
-import { useYunlefunAuth } from './useYunlefunAuth'
+import { useFileAccount } from './useFileAccount'
 
 export const SAIER_CLOUD_FILE_MAX_BYTES = 200 * 1024 * 1024
 
@@ -111,6 +111,7 @@ interface UploadProjectOptions {
 }
 
 interface ReserveStorageUploadResult {
+  upload?: unknown
   deduped?: boolean
   file: StorageFileSummary
   quota: YunlefunCloudStorageQuota
@@ -168,9 +169,11 @@ export function useYunlefunCloudFiles() {
   const {
     account,
     getCloudbaseApp,
+    enabled: useFileApi,
+    call: callFileApi,
     isAuthenticated,
     signIn,
-  } = useYunlefunAuth()
+  } = useFileAccount()
 
   const files = useState<YunlefunCloudFile[]>('yunlefun:cloud-files:files', () => [])
   const quota = useState<YunlefunCloudStorageQuota | null>('yunlefun:cloud-files:quota', () => null)
@@ -178,6 +181,11 @@ export function useYunlefunCloudFiles() {
   const lastFailure = useState<YunlefunCloudFileFailure | null>('yunlefun:cloud-files:last-failure', () => null)
   const lastError = useState<string>('yunlefun:cloud-files:last-error', () => '')
   const uploadProgress = useState<number>('yunlefun:cloud-files:upload-progress', () => 0)
+
+  watch(() => account.value?.uid, () => {
+    files.value = []
+    quota.value = null
+  }, { flush: 'sync' })
 
   const maxBytes = computed(() => {
     const configured = config.public.saierCloudFileMaxBytes
@@ -279,15 +287,9 @@ export function useYunlefunCloudFiles() {
     lastFailure.value = null
     lastError.value = ''
 
-    let cleanupApp: YunlefunCloudbaseApp | undefined
-    let uploadedFileID: string | undefined
+    let cleanupUpload: (() => Promise<void>) | undefined
 
     try {
-      const app = await ensureCloudbaseApp()
-      cleanupApp = app
-      if (!app.uploadFile)
-        throw createFailureError('storage_unavailable')
-
       const fileName = `${safeFileName(options.name)}.saier.project.json`
       const reserved = parseReserveStorageUploadResult(await callUserStorageApi('reserveStorageUpload', {
         appId: SAIER_APP_ID,
@@ -301,21 +303,18 @@ export function useYunlefunCloudFiles() {
       quota.value = reserved.quota
 
       const file = new File([blob], fileName, { type: 'application/json' })
-      const upload = await app.uploadFile({
-        cloudPath: reserved.file.storageKey,
-        filePath: file,
-        onUploadProgress(progress: YunlefunCloudbaseUploadProgress) {
-          if (progress.total && progress.total > 0)
-            uploadProgress.value = Math.max(0, Math.min(1, progress.loaded / progress.total))
-        },
+      const upload = await uploadReservedFile({
+        upload: reserved.upload,
+        storageKey: reserved.file.storageKey,
+        file,
+        onProgress: progress => uploadProgress.value = progress,
+        legacy: useFileApi ? undefined : ensureCloudbaseApp,
       })
-      if (!upload.fileID)
-        throw createFailureError('storage_unavailable')
-      uploadedFileID = upload.fileID
+      cleanupUpload = upload.cleanup
 
       status.value = 'finalizing'
       const finalized = parseFinalizeStorageUploadResult(await callUserStorageApi('finalizeStorageUpload', {
-        fileId: upload.fileID,
+        ...(upload.fileId && { fileId: upload.fileId }),
         reservationId: reserved.file.reservationId,
         storageKey: reserved.file.storageKey,
       }))
@@ -334,8 +333,7 @@ export function useYunlefunCloudFiles() {
       return { file: cloudFile, ok: true, quota: finalized.quota }
     }
     catch (error) {
-      if (uploadedFileID)
-        await cleanupUploadedFile(cleanupApp, uploadedFileID)
+      await cleanupUpload?.()
       const reason = mapStorageError(error, 'storage_unavailable')
       setFailure(reason, error)
       return failureResult(reason, error)
@@ -484,6 +482,8 @@ export function useYunlefunCloudFiles() {
   }
 
   async function callUserStorageApi(action: string, data: Record<string, unknown>): Promise<unknown> {
+    if (useFileApi)
+      return callFileApi(action, data)
     const app = await ensureCloudbaseApp()
     if (!app.callFunction)
       throw createFailureError('database_unavailable')
@@ -528,7 +528,7 @@ function parseReserveStorageUploadResult(value: unknown): ReserveStorageUploadRe
   const record = asRecord(value)
   const quota = parseQuotaSnapshot(record?.quota)
   const file = parseStorageFileSummary(record?.file)
-  return quota && file ? { deduped: booleanValue(record?.deduped), file, quota } : undefined
+  return quota && file ? { deduped: booleanValue(record?.deduped), file, quota, upload: record?.upload } : undefined
 }
 
 function parseFinalizeStorageUploadResult(value: unknown): FinalizeStorageUploadResult | undefined {
@@ -737,19 +737,6 @@ async function readDownloadedStorageText(result: DownloadStorageFileResult, maxB
   if (new Blob([text]).size > maxBytes)
     throw createFailureError('too_large')
   return text
-}
-
-async function cleanupUploadedFile(app: YunlefunCloudbaseApp | undefined, fileID: string): Promise<void> {
-  if (!app?.deleteFile)
-    return
-
-  try {
-    await app.deleteFile({ fileList: [fileID] })
-  }
-  catch (error) {
-    if (import.meta.dev)
-      console.warn('Failed to clean up uploaded cloud file after failed finalize.', error)
-  }
 }
 
 function parseProject(text: string): SaierProjectFile | undefined {

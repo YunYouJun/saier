@@ -2,10 +2,9 @@ import type { BrushPreset } from '@saier/core'
 import type { Painter } from 'saier'
 import type {
   YunlefunCloudbaseApp,
-  YunlefunCloudbaseUploadProgress,
 } from './useYunlefunAuth'
 import type { YunlefunCloudStorageQuota } from './useYunlefunCloudFiles'
-import { computed, readonly } from 'vue'
+import { computed, readonly, watch } from 'vue'
 import { useState } from '#imports'
 import {
   createBrushLibraryFile,
@@ -16,12 +15,13 @@ import {
   sameBrushPresetList,
   serializeBrushLibraryFile,
 } from '../utils/brushLibrary'
+import { uploadReservedFile } from '../utils/storageUpload'
 import {
   isYunlefunQuotaExceededMessage,
   isYunlefunStorageUnavailableMessage,
   normalizeYunlefunCloudErrorMessage,
 } from '../utils/yunlefunCloudErrors'
-import { useYunlefunAuth } from './useYunlefunAuth'
+import { useFileAccount } from './useFileAccount'
 
 const USER_STORAGE_API_FUNCTION_NAME = 'user-storage-api'
 const SAIER_APP_ID = 'saier'
@@ -91,6 +91,7 @@ interface ListStorageFilesResult {
 }
 
 interface ReserveStorageUploadResult {
+  upload?: unknown
   file: BrushLibraryFileSummary
   quota: YunlefunCloudStorageQuota
 }
@@ -111,9 +112,11 @@ export function useYunlefunBrushLibrary() {
   const {
     account,
     getCloudbaseApp,
+    enabled: useFileApi,
+    call: callFileApi,
     isAuthenticated,
     signIn,
-  } = useYunlefunAuth()
+  } = useFileAccount()
 
   const status = useState<YunlefunBrushLibraryStatus>('yunlefun:brush-library:status', () => 'idle')
   const brushCount = useState<number>('yunlefun:brush-library:count', () => 0)
@@ -129,6 +132,25 @@ export function useYunlefunBrushLibrary() {
   let initialized = false
   let lastKnownPresets: BrushPreset[] = []
   let saveTimer: ReturnType<typeof setTimeout> | undefined
+
+  watch(() => account.value?.uid, (next, prior) => {
+    if (!prior || next === prior || !currentPainter)
+      return
+    clearTimeout(saveTimer)
+    saveTimer = undefined
+    const previous = syncablePresets(currentPainter)
+    if (initialized)
+      writeLocalLibrary(createBrushLibraryFile(previous), prior)
+    applyingRemote = true
+    try {
+      const presets = readLocalLibrary(next)?.presets ?? []
+      applyPresets(currentPainter, presets)
+      lastKnownPresets = presets
+      brushCount.value = presets.length
+      lastSyncedAt.value = null
+    }
+    finally { applyingRemote = false }
+  }, { flush: 'sync' })
 
   function bindPainter(painter: Painter | undefined): void {
     removeBrushListener?.()
@@ -369,15 +391,9 @@ export function useYunlefunBrushLibrary() {
     lastFailure.value = null
     lastError.value = ''
 
-    let cleanupApp: YunlefunCloudbaseApp | undefined
-    let uploadedFileID: string | undefined
+    let cleanupUpload: (() => Promise<void>) | undefined
 
     try {
-      const app = await ensureCloudbaseApp()
-      cleanupApp = app
-      if (!app.uploadFile)
-        throw createFailureError('storage_unavailable')
-
       const reserved = parseReserveStorageUploadResult(await callUserStorageApi('reserveStorageUpload', {
         appId: SAIER_APP_ID,
         contentType: 'application/json',
@@ -390,21 +406,18 @@ export function useYunlefunBrushLibrary() {
         throw createFailureError('database_unavailable')
 
       const file = new File([blob], SAIER_BRUSH_LIBRARY_FILE_NAME, { type: 'application/json' })
-      const upload = await app.uploadFile({
-        cloudPath: reserved.file.storageKey,
-        filePath: file,
-        onUploadProgress(progress: YunlefunCloudbaseUploadProgress) {
-          if (progress.total && progress.total > 0)
-            uploadProgress.value = Math.max(0, Math.min(1, progress.loaded / progress.total))
-        },
+      const upload = await uploadReservedFile({
+        upload: reserved.upload,
+        storageKey: reserved.file.storageKey,
+        file,
+        onProgress: progress => uploadProgress.value = progress,
+        legacy: useFileApi ? undefined : ensureCloudbaseApp,
       })
-      if (!upload.fileID)
-        throw createFailureError('storage_unavailable')
-      uploadedFileID = upload.fileID
+      cleanupUpload = upload.cleanup
 
       status.value = 'finalizing'
       const finalized = parseFinalizeStorageUploadResult(await callUserStorageApi('finalizeStorageUpload', {
-        fileId: upload.fileID,
+        ...(upload.fileId && { fileId: upload.fileId }),
         reservationId: reserved.file.reservationId,
         storageKey: reserved.file.storageKey,
       }))
@@ -416,8 +429,7 @@ export function useYunlefunBrushLibrary() {
       return { ok: true, quota: finalized.quota }
     }
     catch (error) {
-      if (uploadedFileID)
-        await cleanupUploadedFile(cleanupApp, uploadedFileID)
+      await cleanupUpload?.()
       const reason = mapBrushLibraryError(error, 'storage_unavailable')
       setFailure(reason, error)
       return failureResult(reason, error)
@@ -432,6 +444,8 @@ export function useYunlefunBrushLibrary() {
   }
 
   async function callUserStorageApi(action: string, data: Record<string, unknown>): Promise<unknown> {
+    if (useFileApi)
+      return callFileApi(action, data)
     const app = await ensureCloudbaseApp()
     if (!app.callFunction)
       throw createFailureError('database_unavailable')
@@ -525,7 +539,7 @@ function parseReserveStorageUploadResult(value: unknown): ReserveStorageUploadRe
   const record = asRecord(value)
   const quota = parseQuotaSnapshot(record?.quota)
   const file = parseBrushLibraryFileSummary(record?.file)
-  return quota && file ? { file, quota } : undefined
+  return quota && file ? { file, quota, upload: record?.upload } : undefined
 }
 
 function parseFinalizeStorageUploadResult(value: unknown): FinalizeStorageUploadResult | undefined {
@@ -668,19 +682,6 @@ async function readDownloadedStorageText(result: DownloadStorageFileResult, maxB
   if (blob.size > maxBytes)
     throw createFailureError('too_large')
   return blob.text()
-}
-
-async function cleanupUploadedFile(app: YunlefunCloudbaseApp | undefined, fileID: string): Promise<void> {
-  if (!app?.deleteFile)
-    return
-
-  try {
-    await app.deleteFile({ fileList: [fileID] })
-  }
-  catch (error) {
-    if (import.meta.dev)
-      console.warn('Failed to clean up uploaded brush library after failed finalize.', error)
-  }
 }
 
 function failureResult(reason: YunlefunBrushLibraryFailure, error?: unknown): YunlefunBrushLibraryResult {

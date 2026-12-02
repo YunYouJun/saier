@@ -54,6 +54,30 @@ describe('file OAuth across the full-page redirect', () => {
     await expect(client().call('getStorageQuota', {})).rejects.toThrow('not_authenticated')
   })
 
+  it.each(['getStorageQuota', 'listStorageFiles'])('disconnects when the grant loses access to %s', async (action) => {
+    const { client, location, token, account } = tab()
+    const resumed = client()
+    await resumed.begin()
+    const state = new URL(location.assign.mock.lastCall![0]).searchParams.get('state')!
+    location.search = `?${new URLSearchParams({ state, iss: issuer, code: 'once' })}`
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(token('first'))
+      .mockResolvedValueOnce(Response.json({ userId: 'original' }))
+      .mockResolvedValueOnce(Response.json({ error: 'file forbidden' }, { status: 403 }))
+      .mockResolvedValueOnce(Response.json({ error: 'temporarily unavailable' }, { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ error: 'grant forbidden' }, { status: 403 }))
+    vi.stubGlobal('fetch', fetcher)
+    await resumed.complete()
+
+    await expect(resumed.call('downloadStorageFile', {})).rejects.toThrow('file forbidden')
+    await expect(resumed.call(action, {})).rejects.toThrow('temporarily unavailable')
+    expect(account).toHaveBeenLastCalledWith('original')
+    await expect(resumed.call(action, {})).rejects.toThrow('not_authenticated')
+    expect(account).toHaveBeenLastCalledWith(undefined)
+    await expect(client().call(action, {})).rejects.toThrow('not_authenticated')
+    expect(fetcher).toHaveBeenCalledTimes(5)
+  })
+
   it('returns an absolute same-origin destination after path normalization', async () => {
     const { client, location, token } = tab()
     location.pathname = '/path/..//section'

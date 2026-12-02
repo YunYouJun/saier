@@ -88,8 +88,11 @@ export function createFileOAuth(endpoint: string, issuer: string, storage: Stora
   async function request(action: string, data: Record<string, unknown>, access: string): Promise<unknown> {
     const response = await fetch(api, { method: 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store', headers: { 'content-type': 'application/json', 'authorization': `Bearer ${access}` }, body: JSON.stringify({ ...data, action }) })
     if (!response.ok) {
+      const accountRead = action === 'getStorageQuota' || action === 'listStorageFiles'
+      if (response.status === 401 || (response.status === 403 && accountRead))
+        throw new Error('not_authenticated')
       const body = await response.json().catch(() => ({}))
-      throw new Error(response.status === 401 ? 'not_authenticated' : typeof body.error === 'string' ? body.error : 'storage_unavailable')
+      throw new Error(typeof body.error === 'string' ? body.error : 'storage_unavailable')
     }
     return response.json()
   }

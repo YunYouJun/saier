@@ -92,6 +92,14 @@ fn sqlite_zstd_incremental_save_and_reload_preserves_history_and_timelapse() {
         Some(vec![9, 8, 7, 6, 5])
     );
 
+    assert_eq!(db.load_preview_png().unwrap(), None);
+    db.save_preview_png(256, 192, &[0x89, 0x50, 0x4E, 0x47])
+        .unwrap();
+    assert_eq!(
+        db.load_preview_png().unwrap(),
+        Some((256, 192, vec![0x89, 0x50, 0x4E, 0x47]))
+    );
+
     let mut reloaded = db.load_store().unwrap();
     assert_eq!(
         reloaded.snapshot("main").unwrap().to_outline(),

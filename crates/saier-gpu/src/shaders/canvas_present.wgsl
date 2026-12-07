@@ -10,7 +10,7 @@ struct PresentUniforms {
     rotation_rad: f32,
     flip_h: u32,
     show_grid: u32,
-    _pad0: u32,
+    surface_is_srgb: u32,
     _pad1: u32,
 };
 
@@ -19,6 +19,7 @@ struct PresentUniforms {
 @group(0) @binding(2) var committed_tex: texture_2d<f32>;
 @group(0) @binding(3) var overlay_tex: texture_2d<f32>;
 @group(0) @binding(4) var proposal_tex: texture_2d<f32>;
+@group(0) @binding(5) var live_stroke_tex: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -37,6 +38,32 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
 
 fn over_straight(dst: vec3<f32>, src: vec4<f32>) -> vec3<f32> {
     return src.rgb * src.a + dst * (1.0 - src.a);
+}
+
+fn linear_to_srgb_channel(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    return select(
+        1.055 * pow(x, 1.0 / 2.4) - 0.055,
+        12.92 * x,
+        x <= 0.0031308
+    );
+}
+
+fn over_live_premul(dst: vec3<f32>, live: vec4<f32>, surface_is_srgb: u32) -> vec3<f32> {
+    let a = clamp(live.a, 0.0, 1.0);
+    if (a <= 0.0) {
+        return dst;
+    }
+    if (surface_is_srgb != 0u) {
+        return live.rgb + dst * (1.0 - a);
+    }
+    let lin = clamp(live.rgb / a, vec3<f32>(0.0), vec3<f32>(1.0));
+    let srgb = vec3<f32>(
+        linear_to_srgb_channel(lin.r),
+        linear_to_srgb_channel(lin.g),
+        linear_to_srgb_channel(lin.b)
+    );
+    return over_straight(dst, vec4<f32>(srgb, a));
 }
 
 @fragment
@@ -82,6 +109,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     let committed = textureSample(committed_tex, tex_sampler, sample_uv);
+    let live_stroke = textureSample(live_stroke_tex, tex_sampler, sample_uv);
     let overlay = textureSample(overlay_tex, tex_sampler, sample_uv);
     let proposal = textureSample(proposal_tex, tex_sampler, sample_uv);
 
@@ -90,6 +118,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             color = over_straight(color, proposal);
         } else {
             color = over_straight(color, committed);
+            color = over_live_premul(color, live_stroke, u.surface_is_srgb);
             color = over_straight(color, overlay);
         }
         if (abs(in.uv.x - u.split_x) * u.viewport_size.x < 1.5) {
@@ -97,6 +126,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     } else {
         color = over_straight(color, committed);
+        color = over_live_premul(color, live_stroke, u.surface_is_srgb);
         color = over_straight(color, overlay);
         if (u.show_proposal != 0u && u.proposal_opacity > 0.0) {
             let prop_scaled = vec4<f32>(proposal.rgb, proposal.a * clamp(u.proposal_opacity, 0.0, 1.0));

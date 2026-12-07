@@ -1074,7 +1074,7 @@ pub fn install_ffmpeg_on_demand(target_dir: Option<&Path>) -> Result<PathBuf, St
         if verify_ffmpeg_executable(&dest) {
             return Ok(dest);
         }
-        return Err("installed ffmpeg.exe failed verification".to_owned());
+        Err("installed ffmpeg.exe failed verification".to_owned())
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]

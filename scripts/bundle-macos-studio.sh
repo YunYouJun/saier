@@ -70,21 +70,21 @@ for pc_dir in /opt/homebrew/lib/pkgconfig /usr/local/lib/pkgconfig; do
   fi
 done
 
+if [[ -n "$VERSION_OVERRIDE" ]]; then
+  VERSION="$VERSION_OVERRIDE"
+else
+  VERSION="$(sed -nE 's/^version = "([^"]+)"/\1/p' "$REPO_ROOT/Cargo.toml" | head -n 1)"
+  VERSION="${VERSION:-0.1.0}"
+fi
+
 if [[ "$DO_BUILD" -eq 1 ]]; then
-  cargo build -p saier-studio --features desktop ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"}
+  SAIER_STUDIO_VERSION="$VERSION" cargo build -p saier-studio --features desktop ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"}
 fi
 
 BIN_PATH="$REPO_ROOT/target/$PROFILE/saier-studio"
 if [[ ! -x "$BIN_PATH" ]]; then
   echo "Error: built binary not found at $BIN_PATH" >&2
   exit 1
-fi
-
-if [[ -n "$VERSION_OVERRIDE" ]]; then
-  VERSION="$VERSION_OVERRIDE"
-else
-  VERSION="$(sed -nE 's/^version = "([^"]+)"/\1/p' "$REPO_ROOT/Cargo.toml" | head -n 1)"
-  VERSION="${VERSION:-0.1.0}"
 fi
 
 APP_DIR="$REPO_ROOT/target/bundle/Saier.app"

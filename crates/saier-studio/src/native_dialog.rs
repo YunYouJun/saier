@@ -1,5 +1,7 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use crate::updater::is_safe_http_url;
 
 /// Opens a native OS file-open dialog and returns the selected path, or `None` if cancelled/unavailable.
 #[must_use]
@@ -286,5 +288,100 @@ pub fn pick_folder(title: &str) -> Option<PathBuf> {
     {
         let _ = title;
         None
+    }
+}
+
+/// Opens a validated `http://` or `https://` URL in the default OS browser.
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    if !is_safe_http_url(url) {
+        return Err(format!("refused unsafe URL '{url}'"));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn()
+            .map_err(|e| format!("failed to open URL in browser: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("/usr/bin/open")
+            .arg(url)
+            .spawn()
+            .map_err(|e| format!("failed to open URL in browser: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .map_err(|e| format!("failed to open URL in browser: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        Err("opening external URLs is not supported on this platform".to_owned())
+    }
+}
+
+/// Reveals a file or opens a directory in the OS file manager.
+pub fn reveal_path_in_file_manager(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        if path.is_file() {
+            Command::new("explorer.exe")
+                .arg(format!("/select,{}", path.display()))
+                .spawn()
+                .map_err(|e| format!("failed to open Explorer for {}: {e}", path.display()))?;
+        } else {
+            Command::new("explorer.exe")
+                .arg(path)
+                .spawn()
+                .map_err(|e| format!("failed to open Explorer for {}: {e}", path.display()))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if path.is_file() {
+            Command::new("/usr/bin/open")
+                .arg("-R")
+                .arg(path)
+                .spawn()
+                .map_err(|e| format!("failed to reveal {} in Finder: {e}", path.display()))?;
+        } else {
+            Command::new("/usr/bin/open")
+                .arg(path)
+                .spawn()
+                .map_err(|e| format!("failed to open {} in Finder: {e}", path.display()))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let target = if path.is_file() {
+            path.parent().unwrap_or(path)
+        } else {
+            path
+        };
+        Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("failed to open {}: {e}", target.display()))?;
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = path;
+        Err("opening file manager is not supported on this platform".to_owned())
     }
 }

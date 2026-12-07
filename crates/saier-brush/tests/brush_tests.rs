@@ -383,3 +383,109 @@ fn liquify_push_and_bloat_deform_pixels_deterministically() {
     // Red pigment should have been pushed rightwards into x=39
     assert!(edited.get_pixel(39, 28)[0] > 0);
 }
+
+#[test]
+fn time_window_stabilizer_matches_smoothing_across_60hz_and_250hz() {
+    let run_rate = |dt_ms: f64, count: usize| -> f32 {
+        let mut stab = Stabilizer::from_sai2_level(3);
+        let mut max_abs_y = 0.0_f32;
+        for i in 0..count {
+            let t = (i as f64) * dt_ms;
+            // Fixed-frequency 25Hz hand tremor independent of polling rate.
+            let y = ((t * 0.16).sin() * 8.0) as f32;
+            let out = stab.push(StrokePoint {
+                x: (t * 0.25) as f32,
+                y,
+                pressure: 0.8,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: t,
+            });
+            if t >= 30.0 {
+                max_abs_y = max_abs_y.max(out.y.abs());
+            }
+        }
+        max_abs_y
+    };
+
+    let amp_60hz = run_rate(16.0, 20);
+    let amp_250hz = run_rate(4.0, 80);
+    assert!(amp_60hz < 6.0, "60Hz tremor damped: {amp_60hz}");
+    assert!(amp_250hz < 6.0, "250Hz tremor damped: {amp_250hz}");
+}
+
+#[test]
+fn dab_generator_preserves_collinear_lines_and_curves_corners() {
+    let preset = BrushPreset::default_pen(4.0);
+    let color = [0.0, 0.0, 0.0, 1.0];
+    let pt = |x: f32, y: f32, time_ms: f64| StrokePoint {
+        x,
+        y,
+        pressure: 1.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        time_ms,
+    };
+
+    // Collinear points stay strictly on y = 10.0.
+    let mut straight_gen = DabGenerator::new();
+    straight_gen.begin_stroke();
+    let mut straight_dabs = Vec::new();
+    straight_dabs.extend(straight_gen.add_point(&preset, color, pt(0.0, 10.0, 0.0)));
+    straight_dabs.extend(straight_gen.add_point(&preset, color, pt(20.0, 10.0, 4.0)));
+    straight_dabs.extend(straight_gen.add_point(&preset, color, pt(50.0, 10.0, 8.0)));
+    assert!(straight_dabs.len() > 5);
+    for dab in &straight_dabs {
+        assert!((dab.y - 10.0).abs() < 1e-4, "collinear drift: {}", dab.y);
+    }
+
+    // Sharp 90-degree turn produces curved intermediate dabs rather than a straight chord.
+    let mut curve_gen = DabGenerator::new();
+    curve_gen.begin_stroke();
+    curve_gen.add_point(&preset, color, pt(0.0, 0.0, 0.0));
+    curve_gen.add_point(&preset, color, pt(30.0, 0.0, 4.0));
+    let curved = curve_gen.add_point(&preset, color, pt(30.0, 30.0, 8.0));
+    assert!(curved.len() > 5);
+    assert!(
+        curved.iter().any(|d| d.x > 30.2),
+        "expected tangent-guided curve bulge past x=30"
+    );
+    let last = curved.last().unwrap();
+    assert!((last.x - 30.0).abs() < 1.5 && last.y > 28.0);
+}
+
+#[test]
+fn global_pressure_curve_presets_are_monotone_and_lut_matches_eval() {
+    use saier_brush::{GlobalPressureCurve, PressureCurvePreset};
+
+    let linear = GlobalPressureCurve::from_preset(PressureCurvePreset::Linear);
+    let soft = GlobalPressureCurve::from_preset(PressureCurvePreset::Soft);
+    let firm = GlobalPressureCurve::from_preset(PressureCurvePreset::Firm);
+    let fine = GlobalPressureCurve::from_preset(PressureCurvePreset::FineInk);
+
+    for p in [0.0_f32, 0.25, 0.5, 0.75, 1.0] {
+        assert!(
+            (linear.evaluate(p) - p).abs() < 1e-4,
+            "Linear drift at {p}: {}",
+            linear.evaluate(p)
+        );
+    }
+    assert!(soft.evaluate(0.5) > linear.evaluate(0.5) + 0.1);
+    assert!(firm.evaluate(0.5) < linear.evaluate(0.5) - 0.1);
+
+    for curve in [&linear, &soft, &firm, &fine] {
+        let lut = curve.build_lut();
+        let mut prev = 0.0_f32;
+        for step in 0..=100 {
+            let x = step as f32 / 100.0;
+            let eval_v = curve.evaluate(x);
+            let lut_v = GlobalPressureCurve::evaluate_lut(&lut, x);
+            assert!(
+                eval_v + 1e-5 >= prev,
+                "curve decreased at {x}: {prev} -> {eval_v}"
+            );
+            assert!((eval_v - lut_v).abs() < 0.01);
+            prev = eval_v;
+        }
+    }
+}

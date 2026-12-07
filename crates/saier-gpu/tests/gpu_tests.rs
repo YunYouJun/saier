@@ -1,5 +1,5 @@
 use saier_brush::{rasterize_dab_into_tile, BrushDab};
-use saier_gpu::{FrameTelemetry, GpuConfig, GpuEngine, GpuError, TileAtlasManager};
+use saier_gpu::{FrameTelemetry, GpuConfig, GpuEngine, GpuError, GpuLiveDab, TileAtlasManager};
 use saier_scene::{TileBuffer, TileCoord, TileId, TILE_SIZE};
 
 #[test]
@@ -122,4 +122,47 @@ fn tile_atlas_lru_respects_budget_and_telemetry_percentiles() {
     assert!((summary.avg_frame_ms - 8.0).abs() < 1e-6);
     assert!((summary.fps - 125.0).abs() < 1e-6);
     assert!(summary.p95_frame_ms >= 8.0);
+}
+
+#[test]
+fn present_renderer_live_stroke_pipeline_builds_and_tracks_state() {
+    let dab = BrushDab {
+        x: 120.0,
+        y: 160.0,
+        radius: 28.0,
+        opacity: 0.8,
+        hardness: 0.5,
+        color: [0.25, 0.5, 0.75, 1.0],
+        ..BrushDab::default()
+    };
+    let packed = GpuLiveDab::from_brush_dab(&dab);
+    assert!((packed.x - 120.0).abs() < 1e-6);
+    assert!((packed.y - 160.0).abs() < 1e-6);
+    assert!((packed.radius - 28.0).abs() < 1e-6);
+    assert!((packed.opacity - 0.8).abs() < 1e-6);
+    assert!((packed.hardness - 0.5).abs() < 1e-6);
+    assert!((packed.r - 0.25).abs() < 1e-6);
+    assert!((packed.g - 0.5).abs() < 1e-6);
+    assert!((packed.b - 0.75).abs() < 1e-6);
+
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => e,
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+
+    for fmt in [
+        wgpu::TextureFormat::Bgra8Unorm,
+        wgpu::TextureFormat::Bgra8UnormSrgb,
+    ] {
+        let mut renderer = engine.create_present_renderer(fmt, 512, 512);
+        assert_eq!(renderer.canvas_size(), (512, 512));
+        assert!(!renderer.live_stroke_has_content());
+        assert!(renderer.exercise_live_stroke_for_test(&engine.device, &engine.queue, &[packed]));
+        assert!(!renderer.live_stroke_has_content());
+
+        renderer.resize_canvas(&engine.device, &engine.queue, 1024, 768);
+        assert_eq!(renderer.canvas_size(), (1024, 768));
+        assert!(renderer.exercise_live_stroke_for_test(&engine.device, &engine.queue, &[packed]));
+    }
 }

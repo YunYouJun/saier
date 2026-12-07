@@ -9,18 +9,20 @@ use egui::{
 };
 
 use saier_3d::{BuiltinModelKind, PosePreset, ShadingMode};
-use saier_brush::{BrushTextureKind, LiquifyMode};
+use saier_brush::{BrushTextureKind, GlobalPressureCurve, LiquifyMode, PressureCurvePreset};
 use saier_scene::{
     build_curve_lut, linear_to_srgb_u8, AdjustmentSpec, BlendMode, NodeId, SelectionOp,
     SemanticRole,
 };
 use saier_studio::controller::{
-    ActivePopover, ActiveTool, Reference3DTab, ReplaySource, SampleSourceMode, StudioAction,
-    StudioController, StudioViewModel, TransformMode, VideoEncoderBackend, NAV_SIZE, THUMB_SIZE,
+    ActivePopover, ActiveTool, LiveStrokeOverlayData, Reference3DTab, ReplaySource,
+    SampleSourceMode, StudioAction, StudioController, StudioViewModel, TransformMode,
+    VideoEncoderBackend, NAV_SIZE, THUMB_SIZE,
 };
 use saier_studio::i18n::{self, Locale};
-use saier_studio::keymap::KeymapPreset;
+use saier_studio::keymap::{KeyCommand, KeyCommandCategory, KeymapPreset};
 use saier_studio::native_dialog::{pick_folder, pick_open_file, pick_save_file};
+use saier_studio::prefs::{DockSide, PenButtonAction, SplitViewMode, StudioPanelId};
 use saier_studio::rulers::{RulerMode, SymmetryMode};
 use saier_studio::theme::ThemeSpec;
 
@@ -30,7 +32,7 @@ use crate::ui_icons::{
     BRUSH_ICON_PRESETS,
 };
 
-const BRAND_SIX_COLORS: [Color32; 6] = [
+pub(crate) const BRAND_SIX_COLORS: [Color32; 6] = [
     Color32::from_rgb(0x25, 0x63, 0xeb),
     Color32::from_rgb(0x06, 0xb6, 0xd4),
     Color32::from_rgb(0x22, 0xc5, 0x5e),
@@ -94,12 +96,26 @@ pub struct UiRuntimeState {
     pub filter_outline_width: f32,
     pub ref_img_tex: Option<TextureHandle>,
     pub ref_img_rev: u64,
+    pub split_preview_tex: Option<TextureHandle>,
+    pub split_preview_rev: u64,
+    pub pressure_curve_drag_idx: Option<usize>,
     pub curve_channel: usize,
     pub curve_rgb: Vec<[f32; 2]>,
     pub curve_r: Vec<[f32; 2]>,
     pub curve_g: Vec<[f32; 2]>,
     pub curve_b: Vec<[f32; 2]>,
     pub curve_drag_idx: Option<usize>,
+    pub last_canvas_rect: Rect,
+    pub hw_brush_ring_active: bool,
+    pub capturing_shortcut: Option<KeyCommand>,
+    pub shortcut_search: String,
+    pub shortcut_category: Option<KeyCommandCategory>,
+    pub shortcut_show_gestures_only: bool,
+    pub recent_artwork_thumbs: HashMap<String, TextureHandle>,
+    pub recent_thumbs_rev: u64,
+    pub welcome_search: String,
+    pub left_dock_width: Option<f32>,
+    pub right_dock_width: Option<f32>,
 }
 
 impl Default for UiRuntimeState {
@@ -135,12 +151,26 @@ impl Default for UiRuntimeState {
             filter_outline_width: 2.0,
             ref_img_tex: None,
             ref_img_rev: 0,
+            split_preview_tex: None,
+            split_preview_rev: 0,
+            pressure_curve_drag_idx: None,
             curve_channel: 0,
             curve_rgb: vec![[0.0, 0.0], [1.0, 1.0]],
             curve_r: vec![[0.0, 0.0], [1.0, 1.0]],
             curve_g: vec![[0.0, 0.0], [1.0, 1.0]],
             curve_b: vec![[0.0, 0.0], [1.0, 1.0]],
             curve_drag_idx: None,
+            last_canvas_rect: Rect::NOTHING,
+            hw_brush_ring_active: false,
+            capturing_shortcut: None,
+            shortcut_search: String::new(),
+            shortcut_category: None,
+            shortcut_show_gestures_only: false,
+            recent_artwork_thumbs: HashMap::new(),
+            recent_thumbs_rev: 0,
+            welcome_search: String::new(),
+            left_dock_width: None,
+            right_dock_width: None,
         }
     }
 }
@@ -292,25 +322,74 @@ pub fn sync_ui_textures(ctx: &egui::Context, state: &mut UiRuntimeState, ctrl: &
             state.ref_img_tex = None;
         }
     }
+
+    let (sp_w, sp_h, sp_rgba, sp_rev) = ctrl.split_preview_pixels();
+    if sp_rev != state.split_preview_rev {
+        state.split_preview_rev = sp_rev;
+        let expected = (sp_w as usize) * (sp_h as usize) * 4;
+        if sp_w > 0 && sp_h > 0 && sp_rgba.len() == expected {
+            let img = ColorImage::from_rgba_unmultiplied([sp_w as usize, sp_h as usize], sp_rgba);
+            match &mut state.split_preview_tex {
+                Some(tex) => tex.set(img, TextureOptions::LINEAR),
+                None => {
+                    state.split_preview_tex =
+                        Some(ctx.load_texture("saier_split_preview", img, TextureOptions::LINEAR));
+                }
+            }
+        }
+    }
+
+    let recent_rev = ctrl.recent_thumbnails_revision();
+    if recent_rev != state.recent_thumbs_rev {
+        state.recent_thumbs_rev = recent_rev;
+        let thumbs = ctrl.recent_thumbnails();
+        state
+            .recent_artwork_thumbs
+            .retain(|key, _| thumbs.contains_key(key));
+        for (key, (tw, th, rgba)) in thumbs {
+            let expected = (*tw as usize) * (*th as usize) * 4;
+            if *tw == 0 || *th == 0 || rgba.len() != expected {
+                continue;
+            }
+            let img = ColorImage::from_rgba_unmultiplied([*tw as usize, *th as usize], rgba);
+            match state.recent_artwork_thumbs.get_mut(key) {
+                Some(tex) => tex.set(img, TextureOptions::LINEAR),
+                None => {
+                    let tex = ctx.load_texture(
+                        format!("saier_recent_thumb_{key}"),
+                        img,
+                        TextureOptions::LINEAR,
+                    );
+                    state.recent_artwork_thumbs.insert(key.clone(), tex);
+                }
+            }
+        }
+    }
 }
 
-struct ThemePalette {
-    panel_bg: Color32,
-    toolbar_bg: Color32,
-    control_bg: Color32,
-    control_hover: Color32,
-    border: Color32,
-    text_primary: Color32,
-    text_muted: Color32,
-    accent: Color32,
-    accent_fill: Color32,
-    panel_radius: u8,
-    control_radius: u8,
-    shadow: Shadow,
+pub(crate) struct ThemePalette {
+    pub(crate) panel_bg: Color32,
+    pub(crate) toolbar_bg: Color32,
+    pub(crate) control_bg: Color32,
+    pub(crate) control_hover: Color32,
+    pub(crate) border: Color32,
+    pub(crate) text_primary: Color32,
+    pub(crate) text_muted: Color32,
+    pub(crate) accent: Color32,
+    pub(crate) accent_fill: Color32,
+    pub(crate) panel_radius: u8,
+    pub(crate) control_radius: u8,
+    pub(crate) shadow: Shadow,
 }
 
 fn c32(c: [u8; 4]) -> Color32 {
     Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
+}
+
+/// Returns the egui accent color for a [`ThemeSpec`].
+#[must_use]
+pub fn theme_accent_color(spec: &ThemeSpec) -> Color32 {
+    c32(spec.accent)
 }
 
 impl ThemePalette {
@@ -345,6 +424,8 @@ pub fn install_system_fonts(ctx: &egui::Context) {
         #[cfg(target_os = "macos")]
         "/System/Library/Fonts/SFNS.ttf",
         #[cfg(target_os = "windows")]
+        r"C:\Windows\Fonts\SegUIVar.ttf",
+        #[cfg(target_os = "windows")]
         r"C:\Windows\Fonts\segoeui.ttf",
         #[cfg(target_os = "windows")]
         r"C:\Windows\Fonts\msyh.ttc",
@@ -372,6 +453,8 @@ pub fn install_system_fonts(ctx: &egui::Context) {
         #[cfg(target_os = "macos")]
         "/System/Library/Fonts/SFNSMono.ttf",
         #[cfg(target_os = "windows")]
+        r"C:\Windows\Fonts\CascadiaMono.ttf",
+        #[cfg(target_os = "windows")]
         r"C:\Windows\Fonts\consola.ttf",
         #[cfg(all(unix, not(target_os = "macos")))]
         "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
@@ -393,9 +476,9 @@ pub fn install_system_fonts(ctx: &egui::Context) {
 
     let cjk_candidates: &[&str] = &[
         #[cfg(target_os = "macos")]
-        "/System/Library/Fonts/Hiragino Sans GB.ttc",
-        #[cfg(target_os = "macos")]
         "/System/Library/Fonts/PingFang.ttc",
+        #[cfg(target_os = "macos")]
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
         #[cfg(target_os = "macos")]
         "/System/Library/Fonts/STHeiti Light.ttc",
         #[cfg(target_os = "macos")]
@@ -433,6 +516,34 @@ pub fn install_system_fonts(ctx: &egui::Context) {
         }
     }
 
+    let symbol_candidates: &[&str] = &[
+        #[cfg(target_os = "windows")]
+        r"C:\Windows\Fonts\seguisym.ttf",
+        #[cfg(target_os = "macos")]
+        "/System/Library/Fonts/Apple Symbols.ttf",
+        #[cfg(all(unix, not(target_os = "macos")))]
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ];
+    for path in symbol_candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts.font_data.insert(
+                "system_symbols".to_owned(),
+                Arc::new(FontData::from_owned(bytes)),
+            );
+            fonts
+                .families
+                .entry(FontFamily::Proportional)
+                .or_default()
+                .push("system_symbols".to_owned());
+            fonts
+                .families
+                .entry(FontFamily::Monospace)
+                .or_default()
+                .push("system_symbols".to_owned());
+            break;
+        }
+    }
+
     ctx.set_fonts(fonts);
 }
 
@@ -450,28 +561,30 @@ pub fn apply_theme(ctx: &egui::Context, spec: &ThemeSpec) {
     visuals.faint_bg_color = p.control_bg;
     visuals.extreme_bg_color = p.control_bg;
     visuals.window_corner_radius = CornerRadius::same(p.panel_radius);
-    visuals.menu_corner_radius = CornerRadius::same(8);
+    visuals.menu_corner_radius = CornerRadius::same(9);
     visuals.window_stroke = Stroke::new(1.0, p.border);
     visuals.window_shadow = p.shadow;
+    visuals.slider_trailing_fill = true;
+    visuals.handle_shape = egui::style::HandleShape::Circle;
 
     visuals.selection.bg_fill = p.accent_fill;
     visuals.selection.stroke = Stroke::new(1.0, p.accent);
 
     visuals.widgets.noninteractive.bg_fill = p.control_bg;
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text_primary);
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::NONE;
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(p.control_radius);
 
     visuals.widgets.inactive.bg_fill = p.control_bg;
-    visuals.widgets.inactive.weak_bg_fill = p.control_bg;
+    visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, p.text_primary);
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border);
+    visuals.widgets.inactive.bg_stroke = Stroke::NONE;
     visuals.widgets.inactive.corner_radius = CornerRadius::same(p.control_radius);
 
     visuals.widgets.hovered.bg_fill = p.control_hover;
     visuals.widgets.hovered.weak_bg_fill = p.control_hover;
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, p.text_primary);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, p.accent);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, p.border);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(p.control_radius);
 
     visuals.widgets.active.bg_fill = p.accent_fill;
@@ -480,24 +593,168 @@ pub fn apply_theme(ctx: &egui::Context, spec: &ThemeSpec) {
     visuals.widgets.active.bg_stroke = Stroke::new(1.0, p.accent);
     visuals.widgets.active.corner_radius = CornerRadius::same(p.control_radius);
 
+    visuals.widgets.open.bg_fill = p.control_hover;
+    visuals.widgets.open.weak_bg_fill = p.control_hover;
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0, p.text_primary);
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0, p.accent);
+    visuals.widgets.open.corner_radius = CornerRadius::same(p.control_radius);
+
+    ctx.set_theme(if spec.is_dark {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    });
     ctx.set_visuals(visuals);
+    ctx.all_styles_mut(|style| {
+        style.spacing.button_padding = Vec2::new(8.0, 4.0);
+        style.spacing.item_spacing = Vec2::new(6.0, 5.0);
+        style.spacing.interact_size.y = 22.0;
+        style.spacing.scroll = egui::style::ScrollStyle::floating();
+        style.animation_time = 0.09;
+    });
 }
 
-fn bar_frame(p: &ThemePalette, is_top: bool) -> Frame {
+fn bar_frame(p: &ThemePalette, is_top: bool, ppp: f32) -> Frame {
+    let hairline = (1.0 / ppp.max(1.0)).clamp(0.5, 1.0);
     Frame::new()
-        .fill(p.toolbar_bg)
-        .stroke(Stroke::new(1.0, p.border))
+        .fill(Color32::from_rgb(
+            p.toolbar_bg.r(),
+            p.toolbar_bg.g(),
+            p.toolbar_bg.b(),
+        ))
+        .stroke(Stroke::new(hairline, p.border))
         .inner_margin(Margin::symmetric(10, if is_top { 5 } else { 3 }))
 }
 
-fn dock_frame(p: &ThemePalette, pad: i8) -> Frame {
+fn dock_frame(p: &ThemePalette, pad: i8, ppp: f32) -> Frame {
+    let hairline = (1.0 / ppp.max(1.0)).clamp(0.5, 1.0);
     Frame::new()
-        .fill(p.panel_bg)
-        .stroke(Stroke::new(1.0, p.border))
+        .fill(Color32::from_rgb(
+            p.panel_bg.r(),
+            p.panel_bg.g(),
+            p.panel_bg.b(),
+        ))
+        .stroke(Stroke::new(hairline, p.border))
         .inner_margin(Margin::same(pad))
 }
 
-fn floating_pill_frame(p: &ThemePalette, margin_xy: (i8, i8), radius: u8) -> Frame {
+fn chevron_toggle_button(
+    ui: &mut Ui,
+    collapsed: bool,
+    color: Color32,
+    hover_bg: Color32,
+    hover_text: &str,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(18.0, 18.0), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        if resp.hovered() {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(4), hover_bg);
+        }
+        let c = rect.center();
+        let pts = if collapsed {
+            vec![
+                Pos2::new(c.x - 2.0, c.y - 4.0),
+                Pos2::new(c.x + 3.0, c.y),
+                Pos2::new(c.x - 2.0, c.y + 4.0),
+            ]
+        } else {
+            vec![
+                Pos2::new(c.x - 4.0, c.y - 2.0),
+                Pos2::new(c.x + 4.0, c.y - 2.0),
+                Pos2::new(c.x, c.y + 3.0),
+            ]
+        };
+        ui.painter()
+            .add(Shape::convex_polygon(pts, color, Stroke::NONE));
+    }
+    resp.on_hover_text(hover_text)
+}
+
+fn dock_swap_button(
+    ui: &mut Ui,
+    color: Color32,
+    hover_bg: Color32,
+    hover_text: &str,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(20.0, 18.0), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        if resp.hovered() {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(4), hover_bg);
+        }
+        let c = rect.center();
+        let stroke = Stroke::new(1.25, color);
+        let y_top = c.y - 2.5;
+        ui.painter().line_segment(
+            [Pos2::new(c.x - 4.5, y_top), Pos2::new(c.x + 4.5, y_top)],
+            stroke,
+        );
+        ui.painter().line_segment(
+            [
+                Pos2::new(c.x + 2.0, y_top - 2.2),
+                Pos2::new(c.x + 4.5, y_top),
+            ],
+            stroke,
+        );
+        ui.painter().line_segment(
+            [
+                Pos2::new(c.x + 2.0, y_top + 2.2),
+                Pos2::new(c.x + 4.5, y_top),
+            ],
+            stroke,
+        );
+        let y_bot = c.y + 2.5;
+        ui.painter().line_segment(
+            [Pos2::new(c.x - 4.5, y_bot), Pos2::new(c.x + 4.5, y_bot)],
+            stroke,
+        );
+        ui.painter().line_segment(
+            [
+                Pos2::new(c.x - 2.0, y_bot - 2.2),
+                Pos2::new(c.x - 4.5, y_bot),
+            ],
+            stroke,
+        );
+        ui.painter().line_segment(
+            [
+                Pos2::new(c.x - 2.0, y_bot + 2.2),
+                Pos2::new(c.x - 4.5, y_bot),
+            ],
+            stroke,
+        );
+    }
+    resp.on_hover_text(hover_text)
+}
+
+fn paint_horizontal_scroll_right_fade(
+    ui: &Ui,
+    inner_rect: Rect,
+    content_w: f32,
+    offset_x: f32,
+    bg: Color32,
+) {
+    if content_w - inner_rect.width() - offset_x <= 1.0 || inner_rect.width() <= 4.0 {
+        return;
+    }
+    let fade_w = 32.0_f32.min(inner_rect.width() * 0.45);
+    let x0 = (inner_rect.right() - fade_w).max(inner_rect.left());
+    let x1 = inner_rect.right();
+    let y0 = inner_rect.top();
+    let y1 = inner_rect.bottom();
+    let clear = Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 0);
+    let solid = Color32::from_rgb(bg.r(), bg.g(), bg.b());
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(Pos2::new(x0, y0), clear);
+    mesh.colored_vertex(Pos2::new(x1, y0), solid);
+    mesh.colored_vertex(Pos2::new(x1, y1), solid);
+    mesh.colored_vertex(Pos2::new(x0, y1), clear);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    ui.painter().add(Shape::mesh(mesh));
+}
+
+pub(crate) fn floating_pill_frame(p: &ThemePalette, margin_xy: (i8, i8), radius: u8) -> Frame {
     Frame::new()
         .fill(p.panel_bg)
         .stroke(Stroke::new(1.0, p.border))
@@ -521,14 +778,20 @@ pub fn render_ui(
     let mut actions = Vec::new();
     let loc = vm.locale;
 
+    if vm.active_popover != ActivePopover::Shortcuts {
+        state.capturing_shortcut = None;
+    }
+
     if vm.immersive_mode {
         let canvas_rect = ui.available_rect_before_wrap();
+        state.last_canvas_rect = canvas_rect;
         draw_selection_overlay(&ctx, &p, vm, canvas_rect);
         draw_transform_overlay(&ctx, &p, vm, canvas_rect, &mut actions);
         draw_predicted_stroke_overlay(&ctx, vm, canvas_rect);
-        draw_brush_cursor(&ctx, vm, canvas_rect);
+        draw_brush_cursor(&ctx, vm, canvas_rect, state.hw_brush_ring_active);
         draw_stabilizer_guide(&ctx, &p, vm, canvas_rect);
         draw_eyedropper_loupe(&ctx, &p, vm);
+        draw_canvas_hud_badge(&ctx, &p, vm, canvas_rect);
 
         Area::new(Id::unique("immersive_exit_pill"))
             .order(Order::Foreground)
@@ -549,18 +812,28 @@ pub fn render_ui(
         return actions;
     }
 
-    // 1. Top Toolbar
+    let ppp = ctx.pixels_per_point();
+
+    // 0. Top Application Menu Bar (File / Edit / Image / Layer / Select / Filter / View / Window / Help)
+    egui::Panel::top("saier_menu_bar")
+        .exact_size(26.0)
+        .frame(bar_frame(&p, false, ppp))
+        .show(ui, |ui| {
+            crate::ui_menu::render_menu_bar(ui, &p, vm, state, &mut actions);
+        });
+
+    // 1. Top Quick Painting Toolbar
     egui::Panel::top("saier_top_bar")
-        .exact_size(40.0)
-        .frame(bar_frame(&p, true))
+        .exact_size(34.0)
+        .frame(bar_frame(&p, true, ppp))
         .show(ui, |ui| {
             render_top_toolbar(ui, &p, vm, state, &mut actions);
         });
 
     // 1b. Document Tabs Strip
     egui::Panel::top("saier_doc_tabs")
-        .exact_size(24.0)
-        .frame(bar_frame(&p, false))
+        .exact_size(28.0)
+        .frame(bar_frame(&p, false, ppp))
         .show(ui, |ui| {
             render_document_tabs_bar(ui, &p, vm, &mut actions);
         });
@@ -568,68 +841,73 @@ pub fn render_ui(
     // 2. Bottom Compact Status Bar
     egui::Panel::bottom("saier_status_bar")
         .exact_size(24.0)
-        .frame(bar_frame(&p, false))
+        .frame(bar_frame(&p, false, ppp))
         .show(ui, |ui| {
             render_bottom_status_bar(ui, &p, vm);
         });
 
-    // 3. Far-Left CSP/SAI2 Vertical Tool Strip
-    egui::Panel::left("saier_tool_strip")
+    // 3. Far-Side Vertical Tool Strip (Left or Right depending on WorkspaceLayout)
+    let strip_panel = if vm.workspace_layout.tool_strip_side == DockSide::Left {
+        egui::Panel::left("saier_tool_strip")
+    } else {
+        egui::Panel::right("saier_tool_strip")
+    };
+    strip_panel
         .exact_size(44.0)
-        .frame(dock_frame(&p, 6))
+        .frame(dock_frame(&p, 6, ppp))
         .show(ui, |ui| {
             render_left_tool_strip(ui, &p, vm, state, &mut actions);
         });
 
-    // 4. Left Dock: SAI2 Color Wheel + Brush & Tool Properties
+    // 4. Left Dock
     if vm.show_left_dock {
-        egui::Panel::left("saier_left_studio")
-            .default_size(248.0)
+        let left_resp = egui::Panel::left("saier_left_studio")
+            .default_size(state.left_dock_width.unwrap_or(252.0).clamp(224.0, 340.0))
             .min_size(224.0)
-            .max_size(320.0)
+            .max_size(340.0)
             .resizable(true)
-            .frame(dock_frame(&p, 8))
+            .frame(dock_frame(&p, 8, ppp))
             .show(ui, |ui| {
-                ScrollArea::vertical()
-                    .id_salt("left_dock_scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let inner_w = ui.available_width();
-                        render_color_popover(
-                            ui,
-                            &mut state.color_wheel,
-                            vm,
-                            (inner_w - 16.0).clamp(136.0, 210.0),
-                            p.text_primary,
-                            p.text_muted,
-                            p.control_bg,
-                            p.border,
-                            p.accent,
-                            &mut actions,
-                        );
-                        ui.add_space(4.0);
-                        ui.separator();
-                        ui.add_space(2.0);
-                        render_brush_properties_section(ui, &p, vm, state, &mut actions);
-                    });
+                render_dock_column(ui, &p, vm, state, DockSide::Left, &mut actions);
             });
+        state.left_dock_width = Some(left_resp.response.rect.width().clamp(224.0, 340.0));
     }
 
-    // 5. Right Dock: Live Navigator + SAI2/CSP Layer Manager
+    // 5. Right Dock
     if vm.show_right_dock {
-        egui::Panel::right("saier_right_studio")
-            .default_size(276.0)
+        let right_resp = egui::Panel::right("saier_right_studio")
+            .default_size(state.right_dock_width.unwrap_or(276.0).clamp(248.0, 360.0))
             .min_size(248.0)
             .max_size(360.0)
             .resizable(true)
-            .frame(dock_frame(&p, 8))
+            .frame(dock_frame(&p, 8, ppp))
             .show(ui, |ui| {
-                render_right_studio_panel(ui, &p, vm, state, &mut actions);
+                render_dock_column(ui, &p, vm, state, DockSide::Right, &mut actions);
+            });
+        state.right_dock_width = Some(right_resp.response.rect.width().clamp(248.0, 360.0));
+    }
+
+    // 5b. Side-by-Side Split Preview / Mirror / Reference Pane
+    if vm.workspace_layout.split_view != SplitViewMode::Off {
+        let split_panel = if vm.workspace_layout.tool_strip_side == DockSide::Right {
+            egui::Panel::left("saier_split_pane")
+        } else {
+            egui::Panel::right("saier_split_pane")
+        };
+        split_panel
+            .default_size(280.0)
+            .min_size(200.0)
+            .max_size(520.0)
+            .resizable(true)
+            .frame(dock_frame(&p, 8, ppp))
+            .show(ui, |ui| {
+                render_split_preview_pane(ui, &p, vm, state, &mut actions);
             });
     }
 
     // Exact central canvas rect after all docked panels reserve their bounds.
     let canvas_rect = ui.available_rect_before_wrap();
+    state.last_canvas_rect = canvas_rect;
 
     // 6. Clipped Live Canvas Overlays
     draw_perspective_overlay(&ctx, &p, vm, canvas_rect);
@@ -639,9 +917,10 @@ pub fn render_ui(
     draw_gradient_preview_overlay(&ctx, &p, vm, canvas_rect);
     draw_transform_overlay(&ctx, &p, vm, canvas_rect, &mut actions);
     draw_predicted_stroke_overlay(&ctx, vm, canvas_rect);
-    draw_brush_cursor(&ctx, vm, canvas_rect);
+    draw_brush_cursor(&ctx, vm, canvas_rect, state.hw_brush_ring_active);
     draw_stabilizer_guide(&ctx, &p, vm, canvas_rect);
     draw_eyedropper_loupe(&ctx, &p, vm);
+    draw_canvas_hud_badge(&ctx, &p, vm, canvas_rect);
 
     // 7. Stacked Bottom Contextual Bars & Popover Menus
     let mut bottom_offset = -34.0_f32;
@@ -666,13 +945,36 @@ pub fn render_ui(
         ActivePopover::Reference3D => {
             render_reference_3d_popover(&ctx, &p, vm, state, &mut actions);
         }
-        _ => {}
+        ActivePopover::Shortcuts => {
+            crate::ui_menu::render_shortcuts_modal(&ctx, &p, vm, state, &mut actions);
+        }
+        ActivePopover::About => {
+            crate::ui_menu::render_about_modal(&ctx, &p, vm, state, &mut actions);
+        }
+        ActivePopover::Welcome => {
+            crate::ui_welcome::render_welcome_modal(&ctx, &p, vm, state, &mut actions);
+        }
+        ActivePopover::Onboarding => {
+            crate::ui_welcome::render_onboarding_modal(&ctx, &p, vm, state, &mut actions);
+        }
+        ActivePopover::None
+        | ActivePopover::Brush
+        | ActivePopover::Color
+        | ActivePopover::Layers => {}
     }
 
-    if vm.autosave_available {
+    if vm.autosave_available
+        && !matches!(
+            vm.active_popover,
+            ActivePopover::Welcome | ActivePopover::Onboarding
+        )
+    {
         render_autosave_banner(&ctx, &p, vm, &mut actions);
     }
-    if vm.ref_image.visible {
+    if vm.pending_crash_summary.is_some() {
+        render_crash_recovery_banner(&ctx, &p, vm, &mut actions);
+    }
+    if vm.ref_image.visible && vm.workspace_layout.split_view != SplitViewMode::ReferencePane {
         render_reference_image_window(&ctx, &p, vm, state, &mut actions);
     }
     if vm.animation.enabled {
@@ -706,7 +1008,7 @@ fn render_top_toolbar(
             Vec2::new(left_w, 28.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
-                ScrollArea::horizontal()
+                let scroll_out = ScrollArea::horizontal()
                     .id_salt("top_bar_scroll")
                     .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
                     .show(ui, |ui| {
@@ -792,8 +1094,14 @@ fn render_top_toolbar(
                                 p.accent_fill,
                                 p.accent,
                                 loc.pick(
-                                    "自由变换选区/当前图层 (Cmd/Ctrl+T)",
-                                    "Free Transform (Cmd/Ctrl+T)",
+                                    &format!(
+                                        "自由变换选区/当前图层 ({})",
+                                        vm.shortcut_for(KeyCommand::FreeTransform)
+                                    ),
+                                    &format!(
+                                        "Free Transform ({})",
+                                        vm.shortcut_for(KeyCommand::FreeTransform)
+                                    ),
                                 ),
                             )
                             .clicked()
@@ -818,6 +1126,26 @@ fn render_top_toolbar(
                                 actions.push(StudioAction::ToggleReferenceWindow);
                             }
 
+                            let split_on = vm.workspace_layout.split_view != SplitViewMode::Off;
+                            if ui
+                                .selectable_label(
+                                    split_on,
+                                    RichText::new(loc.pick("分屏", "Split")).size(11.0),
+                                )
+                                .on_hover_text(loc.pick(
+                                    "并排分屏对比 / 全图镜像实时预览（可在「窗口」菜单切换模式）",
+                                    "Side-by-Side Split Preview / Mirror View (modes in Window menu)",
+                                ))
+                                .clicked()
+                            {
+                                let next = if split_on {
+                                    SplitViewMode::Off
+                                } else {
+                                    SplitViewMode::CanvasMirror
+                                };
+                                actions.push(StudioAction::SetSplitViewMode(next));
+                            }
+
                             if ui
                                 .selectable_label(
                                     vm.animation.enabled,
@@ -840,7 +1168,10 @@ fn render_top_toolbar(
                                 p.control_hover,
                                 p.accent_fill,
                                 p.accent,
-                                loc.pick("撤销 (Cmd/Ctrl+Z)", "Undo (Cmd/Ctrl+Z)"),
+                                loc.pick(
+                                    &format!("撤销 ({})", vm.shortcut_for(KeyCommand::Undo)),
+                                    &format!("Undo ({})", vm.shortcut_for(KeyCommand::Undo)),
+                                ),
                             )
                             .clicked()
                             {
@@ -855,7 +1186,10 @@ fn render_top_toolbar(
                                 p.control_hover,
                                 p.accent_fill,
                                 p.accent,
-                                loc.pick("重做 (Cmd/Ctrl+Shift+Z)", "Redo (Cmd/Ctrl+Shift+Z)"),
+                                loc.pick(
+                                    &format!("重做 ({})", vm.shortcut_for(KeyCommand::Redo)),
+                                    &format!("Redo ({})", vm.shortcut_for(KeyCommand::Redo)),
+                                ),
                             )
                             .clicked()
                             {
@@ -911,8 +1245,14 @@ fn render_top_toolbar(
                                         .size(11.0),
                                 )
                                 .on_hover_text(loc.pick(
-                                    "重置视图居中与角度 (Cmd/Ctrl+0)",
-                                    "Reset View & Center (Cmd/Ctrl+0)",
+                                    &format!(
+                                        "重置视图居中与角度 ({})",
+                                        vm.shortcut_for(KeyCommand::ResetView)
+                                    ),
+                                    &format!(
+                                        "Reset View & Center ({})",
+                                        vm.shortcut_for(KeyCommand::ResetView)
+                                    ),
                                 ))
                                 .clicked()
                             {
@@ -1073,6 +1413,13 @@ fn render_top_toolbar(
                             }
                         });
                     });
+                paint_horizontal_scroll_right_fade(
+                    ui,
+                    scroll_out.inner_rect,
+                    scroll_out.content_size.x,
+                    scroll_out.state.clamped_offset().x,
+                    p.toolbar_bg,
+                );
             },
         );
 
@@ -1918,14 +2265,7 @@ fn render_brush_properties_section(
         });
     });
     let mut lvl = vm.stabilizer_level as f32;
-    if ui
-        .add(
-            egui::Slider::new(&mut lvl, 0.0..=22.0)
-                .step_by(1.0)
-                .show_value(false),
-        )
-        .changed()
-    {
+    if modern_slider(ui, p, &mut lvl, 0.0..=22.0, Some(1.0)) {
         actions.push(StudioAction::SetStabilizerLevel(lvl.round() as u8));
     }
 
@@ -2163,29 +2503,44 @@ fn render_brush_properties_section(
         );
     }
 
-    ui.add_space(4.0);
+    ui.add_space(6.0);
     ui.separator();
+    ui.add_space(4.0);
     ui.label(
         RichText::new(loc.pick("笔刷纸纹 / 材质", "Paper & Brush Texture"))
             .size(11.0)
             .color(p.text_muted),
     );
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-        for &tex in &BrushTextureKind::ALL {
-            let active = vm.brush_texture == tex;
-            if ui
-                .selectable_label(
-                    active,
-                    RichText::new(i18n::texture_label(loc, tex)).size(10.5),
+    ui.add_space(4.0);
+    let tex_cell_w = ((ui.available_width() - 6.0) * 0.5).max(84.0);
+    egui::Grid::new("brush_texture_grid")
+        .num_columns(2)
+        .spacing(Vec2::new(6.0, 5.0))
+        .show(ui, |ui| {
+            for (idx, &tex) in BrushTextureKind::ALL.iter().enumerate() {
+                let active = vm.brush_texture == tex;
+                let btn = egui::Button::new(
+                    RichText::new(i18n::texture_label(loc, tex))
+                        .size(10.5)
+                        .color(if active { p.accent } else { p.text_primary }),
                 )
-                .clicked()
-            {
-                actions.push(StudioAction::SetBrushTexture(tex));
+                .fill(if active { p.accent_fill } else { p.control_bg })
+                .stroke(Stroke::new(1.0, if active { p.accent } else { p.border }))
+                .corner_radius(CornerRadius::same(5))
+                .min_size(Vec2::new(tex_cell_w, 22.0));
+                if ui.add(btn).clicked() {
+                    actions.push(StudioAction::SetBrushTexture(tex));
+                }
+                if idx % 2 == 1 {
+                    ui.end_row();
+                }
             }
-        }
-    });
+            if BrushTextureKind::ALL.len() % 2 == 1 {
+                ui.end_row();
+            }
+        });
     if vm.brush_texture != BrushTextureKind::None {
+        ui.add_space(4.0);
         let mut ts = vm.brush_texture_strength;
         slider_row(
             ui,
@@ -2197,6 +2552,9 @@ fn render_brush_properties_section(
             |v| actions.push(StudioAction::SetBrushTextureStrength(v)),
         );
     }
+
+    ui.add_space(8.0);
+    render_global_pressure_section(ui, p, vm, state, actions);
 
     ui.add_space(4.0);
     egui::CollapsingHeader::new(
@@ -2406,7 +2764,18 @@ fn render_brush_properties_section(
     }
 }
 
-fn render_right_studio_panel(
+pub(crate) fn pen_button_action_label(loc: Locale, action: PenButtonAction) -> &'static str {
+    match action {
+        PenButtonAction::Eyedropper => loc.pick("吸管取色", "Eyedropper"),
+        PenButtonAction::PanCanvas => loc.pick("平移画布", "Pan Canvas"),
+        PenButtonAction::ToggleEraser => loc.pick("临时橡皮", "Temp Eraser"),
+        PenButtonAction::BrushResize => loc.pick("调节笔径", "Brush Size"),
+        PenButtonAction::Undo => loc.pick("撤销", "Undo"),
+        PenButtonAction::None => loc.pick("禁用", "Disabled"),
+    }
+}
+
+fn render_global_pressure_section(
     ui: &mut Ui,
     p: &ThemePalette,
     vm: &StudioViewModel,
@@ -2414,14 +2783,493 @@ fn render_right_studio_panel(
     actions: &mut Vec<StudioAction>,
 ) {
     let loc = vm.locale;
+    egui::CollapsingHeader::new(
+        RichText::new(loc.pick("数位板压感曲线与笔键", "Stylus Pressure & Buttons"))
+            .size(11.0)
+            .color(p.text_muted),
+    )
+    .default_open(false)
+    .show(ui, |ui| {
+        let curve = &vm.global_pressure_curve;
+        let inner_w = ui.available_width().max(120.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(loc.pick("全局压感曲线", "Global Curve"))
+                    .size(10.5)
+                    .color(p.text_muted),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{:.0}% → {:.0}%",
+                        vm.live_raw_pressure * 100.0,
+                        vm.live_mapped_pressure * 100.0
+                    ))
+                    .monospace()
+                    .size(10.0)
+                    .color(p.accent),
+                );
+            });
+        });
+
+        let (rect, resp) =
+            ui.allocate_exact_size(Vec2::new(inner_w, 112.0), egui::Sense::click_and_drag());
+        let bg = if vm.dark_theme {
+            Color32::from_rgb(0x16, 0x18, 0x1d)
+        } else {
+            Color32::from_rgb(0xf4, 0xf5, 0xf8)
+        };
+        ui.painter().rect_filled(rect, CornerRadius::same(7), bg);
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(7),
+            Stroke::new(1.0, p.border),
+            egui::StrokeKind::Inside,
+        );
+
+        let plot = rect.shrink(8.0);
+        let to_screen = |pt: [f32; 2]| -> Pos2 {
+            Pos2::new(
+                plot.min.x + pt[0].clamp(0.0, 1.0) * plot.width(),
+                plot.max.y - pt[1].clamp(0.0, 1.0) * plot.height(),
+            )
+        };
+        let grid_col = p.border.linear_multiply(0.45);
+        for i in 1..4 {
+            let frac = i as f32 / 4.0;
+            let gx = plot.min.x + frac * plot.width();
+            let gy = plot.min.y + frac * plot.height();
+            ui.painter().line_segment(
+                [Pos2::new(gx, plot.min.y), Pos2::new(gx, plot.max.y)],
+                Stroke::new(0.75, grid_col),
+            );
+            ui.painter().line_segment(
+                [Pos2::new(plot.min.x, gy), Pos2::new(plot.max.x, gy)],
+                Stroke::new(0.75, grid_col),
+            );
+        }
+        ui.painter().line_segment(
+            [to_screen([0.0, 0.0]), to_screen([1.0, 1.0])],
+            Stroke::new(1.0, p.text_muted.linear_multiply(0.45)),
+        );
+
+        let lut = curve.build_lut();
+        let mut polyline = Vec::with_capacity(49);
+        for step in 0..=48 {
+            let x = step as f32 / 48.0;
+            let y = GlobalPressureCurve::evaluate_lut(&lut, x);
+            polyline.push(to_screen([x, y]));
+        }
+        ui.painter()
+            .add(egui::Shape::line(polyline, Stroke::new(2.0, p.accent)));
+
+        let live_pos = to_screen([vm.live_raw_pressure, vm.live_mapped_pressure]);
+        ui.painter()
+            .circle_filled(live_pos, 4.0, p.accent.linear_multiply(0.85));
+
+        for (idx, pt) in curve.points.iter().enumerate() {
+            let sp = to_screen(*pt);
+            let active = state.pressure_curve_drag_idx == Some(idx);
+            ui.painter().circle_filled(
+                sp,
+                if active { 5.5 } else { 4.2 },
+                if active { p.accent } else { Color32::WHITE },
+            );
+            ui.painter().circle_stroke(
+                sp,
+                if active { 5.5 } else { 4.2 },
+                Stroke::new(1.5, p.accent),
+            );
+        }
+
+        if resp.drag_started() || resp.clicked() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                state.pressure_curve_drag_idx = curve
+                    .points
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| {
+                        to_screen(**a)
+                            .distance_sq(pos)
+                            .total_cmp(&to_screen(**b).distance_sq(pos))
+                    })
+                    .map(|(i, _)| i);
+            }
+        }
+        if resp.dragged() {
+            if let (Some(idx), Some(pos)) =
+                (state.pressure_curve_drag_idx, resp.interact_pointer_pos())
+            {
+                let nx = ((pos.x - plot.min.x) / plot.width().max(1.0)).clamp(0.0, 1.0);
+                let ny = ((plot.max.y - pos.y) / plot.height().max(1.0)).clamp(0.0, 1.0);
+                let mut next = curve.clone();
+                if idx == 0 {
+                    next.points[0][1] = ny.clamp(0.0, 0.5);
+                } else if idx == 3 {
+                    next.points[3][1] = ny.clamp(0.5, 1.0);
+                } else if idx == 1 || idx == 2 {
+                    next.points[idx][0] = nx;
+                    next.points[idx][1] = ny;
+                }
+                actions.push(StudioAction::SetGlobalPressureCurve(next.sanitized()));
+            }
+        }
+        if resp.drag_stopped() {
+            state.pressure_curve_drag_idx = None;
+        }
+
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+            for (preset, label) in [
+                (PressureCurvePreset::Linear, loc.pick("线性", "Linear")),
+                (PressureCurvePreset::Soft, loc.pick("轻手", "Soft")),
+                (PressureCurvePreset::Firm, loc.pick("重手", "Firm")),
+                (PressureCurvePreset::FineInk, loc.pick("勾线 S", "Fine S")),
+            ] {
+                let target = GlobalPressureCurve::from_preset(preset);
+                let is_cur = vm.global_pressure_curve == target;
+                if ui
+                    .selectable_label(is_cur, RichText::new(label).size(10.0))
+                    .clicked()
+                {
+                    actions.push(StudioAction::ApplyPressureCurvePreset(preset));
+                }
+            }
+        });
+
+        ui.add_space(4.0);
+        for (btn_idx, label, current) in [
+            (1u8, loc.pick("笔侧键 1", "Pen Btn 1"), vm.pen_button_1),
+            (2u8, loc.pick("笔侧键 2", "Pen Btn 2"), vm.pen_button_2),
+        ] {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(label).size(10.5).color(p.text_muted));
+                let combo_w = (ui.available_width() - 4.0).max(88.0);
+                egui::ComboBox::from_id_salt(format!("pen_btn_combo_{btn_idx}"))
+                    .width(combo_w)
+                    .selected_text(RichText::new(pen_button_action_label(loc, current)).size(10.5))
+                    .show_ui(ui, |ui| {
+                        for &opt in &PenButtonAction::ALL {
+                            if ui
+                                .selectable_label(current == opt, pen_button_action_label(loc, opt))
+                                .clicked()
+                            {
+                                actions.push(StudioAction::SetPenButtonAction {
+                                    button: btn_idx,
+                                    action: opt,
+                                });
+                            }
+                        }
+                    });
+            });
+        }
+    });
+}
+
+fn panel_title(loc: Locale, panel: StudioPanelId) -> &'static str {
+    match panel {
+        StudioPanelId::ColorWheel => loc.pick("色彩轮", "Color Wheel"),
+        StudioPanelId::BrushProps => loc.pick("笔刷与工具", "Brush & Tool"),
+        StudioPanelId::Navigator => loc.pick("导航器", "Navigator"),
+        StudioPanelId::Layers => loc.pick("图层管理", "Layers"),
+    }
+}
+
+fn render_dock_section_card(
+    ui: &mut Ui,
+    p: &ThemePalette,
+    vm: &StudioViewModel,
+    panel: StudioPanelId,
+    actions: &mut Vec<StudioAction>,
+    body: impl FnOnce(&mut Ui, &mut Vec<StudioAction>),
+) {
+    let loc = vm.locale;
+    let collapsed = vm.workspace_layout.is_collapsed(panel);
+    let current_side = vm.workspace_layout.panel_side(panel);
+    ui.horizontal(|ui| {
+        if chevron_toggle_button(
+            ui,
+            collapsed,
+            p.text_muted,
+            p.control_hover,
+            loc.pick("折叠 / 展开面板", "Collapse / Expand"),
+        )
+        .clicked()
+        {
+            actions.push(StudioAction::TogglePanelCollapsed(panel));
+        }
+        ui.label(
+            RichText::new(panel_title(loc, panel))
+                .strong()
+                .size(11.5)
+                .color(p.text_primary),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let swap_tip = match current_side {
+                DockSide::Left => loc.pick("移至右侧停靠栏", "Move to Right Dock"),
+                DockSide::Right => loc.pick("移至左侧停靠栏", "Move to Left Dock"),
+            };
+            if dock_swap_button(ui, p.text_muted, p.control_hover, swap_tip).clicked() {
+                actions.push(StudioAction::TogglePanelSide(panel));
+            }
+        });
+    });
+    if !collapsed {
+        ui.add_space(2.0);
+        body(ui, actions);
+    }
+    ui.add_space(4.0);
+    ui.separator();
+    ui.add_space(2.0);
+}
+
+fn render_dock_column(
+    ui: &mut Ui,
+    p: &ThemePalette,
+    vm: &StudioViewModel,
+    state: &mut UiRuntimeState,
+    side: DockSide,
+    actions: &mut Vec<StudioAction>,
+) {
+    let loc = vm.locale;
+    let panels = vm.workspace_layout.panels_for_side(side);
+    let scroll_id = match side {
+        DockSide::Left => "left_dock_scroll",
+        DockSide::Right => "right_dock_scroll",
+    };
+    ScrollArea::vertical()
+        .id_salt(scroll_id)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if panels.is_empty() {
+                ui.add_space(12.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new(
+                            loc.pick("所有面板已移至另一侧", "All panels moved to opposite dock"),
+                        )
+                        .size(11.0)
+                        .color(p.text_muted),
+                    );
+                    ui.add_space(6.0);
+                    if ui
+                        .small_button(loc.pick("恢复 SAI2 经典布局", "Reset to SAI2 Classic"))
+                        .clicked()
+                    {
+                        actions.push(StudioAction::SetWorkspacePreset(
+                            saier_studio::prefs::WorkspacePreset::Sai2Classic,
+                        ));
+                    }
+                });
+                return;
+            }
+            for panel in panels {
+                render_dock_section_card(ui, p, vm, panel, actions, |ui, actions| match panel {
+                    StudioPanelId::ColorWheel => {
+                        let inner_w = ui.available_width();
+                        render_color_popover(
+                            ui,
+                            &mut state.color_wheel,
+                            vm,
+                            (inner_w - 16.0).clamp(136.0, 210.0),
+                            p.text_primary,
+                            p.text_muted,
+                            p.control_bg,
+                            p.border,
+                            p.accent,
+                            actions,
+                        );
+                    }
+                    StudioPanelId::BrushProps => {
+                        render_brush_properties_section(ui, p, vm, state, actions);
+                    }
+                    StudioPanelId::Navigator => {
+                        render_navigator_section(ui, p, vm, state, actions);
+                    }
+                    StudioPanelId::Layers => {
+                        render_layers_section(ui, p, vm, state, actions);
+                    }
+                });
+            }
+        });
+}
+
+fn render_split_preview_pane(
+    ui: &mut Ui,
+    p: &ThemePalette,
+    vm: &StudioViewModel,
+    state: &UiRuntimeState,
+    actions: &mut Vec<StudioAction>,
+) {
+    let loc = vm.locale;
+    let mode = vm.workspace_layout.split_view;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        for (m, label) in [
+            (SplitViewMode::CanvasPreview, loc.pick("全图", "Full")),
+            (SplitViewMode::CanvasMirror, loc.pick("镜像", "Mirror")),
+            (SplitViewMode::ReferencePane, loc.pick("参考图", "Ref")),
+        ] {
+            if ui
+                .selectable_label(mode == m, RichText::new(label).size(10.5))
+                .clicked()
+            {
+                actions.push(StudioAction::SetSplitViewMode(m));
+            }
+        }
+        if matches!(
+            mode,
+            SplitViewMode::CanvasPreview | SplitViewMode::CanvasMirror
+        ) && ui
+            .selectable_label(
+                vm.workspace_layout.split_grayscale,
+                RichText::new(loc.pick("灰度", "Gray")).size(10.5),
+            )
+            .on_hover_text(loc.pick("检查素描关系与明暗对比", "Check grayscale values"))
+            .clicked()
+        {
+            actions.push(StudioAction::ToggleSplitGrayscale);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .small_button("✕")
+                .on_hover_text(loc.pick("关闭分屏视图", "Close Split View"))
+                .clicked()
+            {
+                actions.push(StudioAction::SetSplitViewMode(SplitViewMode::Off));
+            }
+        });
+    });
+    ui.separator();
+
+    match mode {
+        SplitViewMode::Off => {}
+        SplitViewMode::ReferencePane => {
+            ScrollArea::vertical()
+                .id_salt("split_ref_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    render_reference_image_contents(ui, p, vm, state, actions, true);
+                });
+        }
+        SplitViewMode::CanvasPreview | SplitViewMode::CanvasMirror => {
+            let mirror = mode == SplitViewMode::CanvasMirror;
+            let tex = state
+                .split_preview_tex
+                .as_ref()
+                .or(state.navigator_tex.as_ref());
+            let cw = (vm.canvas_width.max(1)) as f32;
+            let ch = (vm.canvas_height.max(1)) as f32;
+            let avail = ui.available_size();
+            let scale = (avail.x / cw).min((avail.y - 24.0).max(80.0) / ch);
+            let draw_w = (cw * scale).max(60.0);
+            let draw_h = (ch * scale).max(60.0);
+            ui.vertical_centered(|ui| {
+                let (rect, resp) = ui
+                    .allocate_exact_size(Vec2::new(draw_w, draw_h), egui::Sense::click_and_drag());
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::same(6),
+                    Color32::from_rgb(0x16, 0x18, 0x1c),
+                );
+                if let Some(t) = tex {
+                    let uv = if mirror {
+                        Rect::from_min_max(Pos2::new(1.0, 0.0), Pos2::new(0.0, 1.0))
+                    } else {
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))
+                    };
+                    ui.painter().image(t.id(), rect, uv, Color32::WHITE);
+                }
+                ui.painter().rect_stroke(
+                    rect,
+                    CornerRadius::same(6),
+                    Stroke::new(1.0, p.border),
+                    egui::StrokeKind::Inside,
+                );
+                // Show subtle active viewport framing box relative to the document.
+                let cr = state.last_canvas_rect;
+                if cr.is_positive() && vm.zoom > 0.01 {
+                    let u0 =
+                        ((cr.min.x - vm.canvas_bounds_screen[0]) / (cw * vm.zoom)).clamp(0.0, 1.0);
+                    let v0 =
+                        ((cr.min.y - vm.canvas_bounds_screen[1]) / (ch * vm.zoom)).clamp(0.0, 1.0);
+                    let u1 =
+                        ((cr.max.x - vm.canvas_bounds_screen[0]) / (cw * vm.zoom)).clamp(0.0, 1.0);
+                    let v1 =
+                        ((cr.max.y - vm.canvas_bounds_screen[1]) / (ch * vm.zoom)).clamp(0.0, 1.0);
+                    let (ru0, ru1) = if mirror {
+                        (1.0 - u1, 1.0 - u0)
+                    } else {
+                        (u0, u1)
+                    };
+                    let view_box = Rect::from_min_max(
+                        Pos2::new(
+                            rect.min.x + ru0 * rect.width(),
+                            rect.min.y + v0 * rect.height(),
+                        ),
+                        Pos2::new(
+                            rect.min.x + ru1 * rect.width(),
+                            rect.min.y + v1 * rect.height(),
+                        ),
+                    );
+                    if view_box.width() > 2.0 && view_box.height() > 2.0 {
+                        ui.painter().rect_stroke(
+                            view_box,
+                            CornerRadius::same(2),
+                            Stroke::new(1.2, p.accent),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                }
+                if (resp.clicked() || resp.dragged()) && rect.width() > 1.0 && rect.height() > 1.0 {
+                    if let Some(pos) = resp.interact_pointer_pos() {
+                        let mut u = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
+                        if mirror {
+                            u = 1.0 - u;
+                        }
+                        let v = ((pos.y - rect.min.y) / rect.height()).clamp(0.0, 1.0);
+                        actions.push(StudioAction::PanToDocPoint(u * cw, v * ch));
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    RichText::new(if mirror {
+                        loc.pick(
+                            "镜像总览 · 点击或拖拽定位画布",
+                            "Mirrored Overview · Click/Drag to Pan",
+                        )
+                    } else {
+                        loc.pick(
+                            "全图总览 · 点击或拖拽定位画布",
+                            "Full Overview · Click/Drag to Pan",
+                        )
+                    })
+                    .size(10.0)
+                    .color(p.text_muted),
+                );
+            });
+        }
+    }
+}
+
+fn render_navigator_section(
+    ui: &mut Ui,
+    p: &ThemePalette,
+    vm: &StudioViewModel,
+    state: &UiRuntimeState,
+    actions: &mut Vec<StudioAction>,
+) {
+    let loc = vm.locale;
     let inner_w = ui.available_width();
 
-    // 1. Live Interactive Navigator Section
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new(loc.pick("导航器", "Navigator"))
-                .strong()
-                .size(12.5),
+            RichText::new(loc.pick("视图预览", "Preview"))
+                .size(11.0)
+                .color(p.text_muted),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let deg = vm.rotation_rad.to_degrees().round();
@@ -2481,7 +3329,6 @@ fn render_right_studio_panel(
     });
 
     ui.add_space(4.0);
-    // Two compact rows for Navigator controls so nothing overflows even at min dock width
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         if ui
@@ -2541,20 +3388,48 @@ fn render_right_studio_panel(
             }
         });
     });
+}
 
-    ui.add_space(4.0);
-    ui.separator();
-    ui.add_space(2.0);
+fn render_layers_section(
+    ui: &mut Ui,
+    p: &ThemePalette,
+    vm: &StudioViewModel,
+    state: &mut UiRuntimeState,
+    actions: &mut Vec<StudioAction>,
+) {
+    let loc = vm.locale;
+    let inner_w = ui.available_width();
 
-    // 2. SAI2 / CSP Layer Manager Section
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(loc.pick("图层", "Layers"))
-                .strong()
-                .size(12.5),
-        );
+        ui.spacing_mut().item_spacing.x = 4.0;
+        if ui
+            .button(RichText::new(loc.pick("+ 栅格", "+ Raster")).size(10.5))
+            .on_hover_text(loc.pick("新建栅格图层", "New Raster Layer"))
+            .clicked()
+        {
+            actions.push(StudioAction::AddRasterLayer);
+        }
+        if ui
+            .button(RichText::new(loc.pick("+ 矢量", "+ Vec")).size(10.5))
+            .on_hover_text(loc.pick("新建矢量图层", "New Vector Layer"))
+            .clicked()
+        {
+            actions.push(StudioAction::AddVectorLayer);
+        }
+        if ui
+            .button(RichText::new(loc.pick("+ 调色", "+ Adj")).size(10.5))
+            .on_hover_text(loc.pick("新建色相/饱和度调整图层", "New Adjustment Layer"))
+            .clicked()
+        {
+            actions.push(StudioAction::AddAdjustmentLayer(
+                AdjustmentSpec::HueSaturation {
+                    hue: 0.0,
+                    saturation: 0.0,
+                    lightness: 0.0,
+                },
+            ));
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
             if icon_pill_button(
                 ui,
                 Vec2::splat(24.0),
@@ -2569,33 +3444,6 @@ fn render_right_studio_panel(
             .clicked()
             {
                 actions.push(StudioAction::AddGroupLayer);
-            }
-            if ui
-                .button(RichText::new(loc.pick("+ 调色", "+ Adj")).size(10.5))
-                .on_hover_text(loc.pick("新建色相/饱和度调整图层", "New Adjustment Layer"))
-                .clicked()
-            {
-                actions.push(StudioAction::AddAdjustmentLayer(
-                    AdjustmentSpec::HueSaturation {
-                        hue: 0.0,
-                        saturation: 0.0,
-                        lightness: 0.0,
-                    },
-                ));
-            }
-            if ui
-                .button(RichText::new(loc.pick("+ 矢量", "+ Vec")).size(10.5))
-                .on_hover_text(loc.pick("新建矢量图层", "New Vector Layer"))
-                .clicked()
-            {
-                actions.push(StudioAction::AddVectorLayer);
-            }
-            if ui
-                .button(RichText::new(loc.pick("+ 栅格", "+ Raster")).size(10.5))
-                .on_hover_text(loc.pick("新建栅格图层", "New Raster Layer"))
-                .clicked()
-            {
-                actions.push(StudioAction::AddRasterLayer);
             }
         });
     });
@@ -2850,9 +3698,9 @@ fn render_right_studio_panel(
 
     ui.add_space(4.0);
 
-    // Reserve height for bottom layer actions bar so it never clips off-screen
+    // Reserve bounded height for layer rows so ScrollArea fits safely inside either dock
     let bottom_actions_h = if vm.active_layer.is_some() { 36.0 } else { 4.0 };
-    let list_max_h = (ui.available_height() - bottom_actions_h).max(88.0);
+    let list_max_h = (ui.available_height() - bottom_actions_h).clamp(160.0, 420.0);
 
     ScrollArea::vertical()
         .id_salt("layers_list_scroll")
@@ -2883,11 +3731,17 @@ fn render_right_studio_panel(
                             let text_w = (row_w - 30.0 - 24.0 - 24.0 - group_w).max(52.0);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0;
-                                if layer.is_group {
-                                    let chev = if layer.collapsed { "▸" } else { "▾" };
-                                    if ui.small_button(chev).clicked() {
-                                        actions.push(StudioAction::ToggleGroupCollapsed(layer.id));
-                                    }
+                                if layer.is_group
+                                    && chevron_toggle_button(
+                                        ui,
+                                        layer.collapsed,
+                                        p.text_muted,
+                                        p.control_hover,
+                                        loc.pick("折叠 / 展开图层组", "Collapse / Expand Group"),
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(StudioAction::ToggleGroupCollapsed(layer.id));
                                 }
                                 let (t_rect, t_resp) =
                                     ui.allocate_exact_size(Vec2::splat(30.0), egui::Sense::click());
@@ -3174,6 +4028,82 @@ fn render_right_studio_panel(
     }
 }
 
+fn modern_slider(
+    ui: &mut Ui,
+    p: &ThemePalette,
+    val: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: Option<f32>,
+) -> bool {
+    let min = *range.start();
+    let max = *range.end();
+    let span = (max - min).max(1e-6);
+    let width = ui.available_width().max(64.0);
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(width, 18.0), egui::Sense::click_and_drag());
+
+    let pad = 7.0_f32;
+    let track_left = rect.left() + pad;
+    let track_right = (rect.right() - pad).max(track_left + 1.0);
+    let track_w = track_right - track_left;
+
+    let mut changed = false;
+    if (resp.clicked() || resp.dragged()) && resp.interact_pointer_pos().is_some() {
+        if let Some(pointer) = resp.interact_pointer_pos() {
+            let t = ((pointer.x - track_left) / track_w).clamp(0.0, 1.0);
+            let mut next = min + t * span;
+            if let Some(s) = step {
+                if s > 0.0 {
+                    next = (next / s).round() * s;
+                }
+            }
+            next = next.clamp(min, max);
+            if (next - *val).abs() > 1e-6 {
+                *val = next;
+                changed = true;
+            }
+        }
+    }
+
+    if ui.is_rect_visible(rect) {
+        let t = ((*val - min) / span).clamp(0.0, 1.0);
+        let cy = rect.center().y;
+        let thumb_x = track_left + t * track_w;
+        let track_rect = Rect::from_min_max(
+            Pos2::new(track_left, cy - 2.0),
+            Pos2::new(track_right, cy + 2.0),
+        );
+        let fill_rect = Rect::from_min_max(
+            Pos2::new(track_left, cy - 2.0),
+            Pos2::new(thumb_x.max(track_left + 2.0), cy + 2.0),
+        );
+        let painter = ui.painter();
+        painter.rect_filled(track_rect, CornerRadius::same(2), p.control_bg);
+        if t > 0.005 {
+            painter.rect_filled(fill_rect, CornerRadius::same(2), p.accent);
+        }
+        let hover_t = ui
+            .ctx()
+            .animate_bool(resp.id, resp.hovered() || resp.dragged());
+        let r = 5.2 + 1.3 * hover_t;
+        painter.circle_filled(
+            Pos2::new(thumb_x, cy),
+            r + 1.0,
+            Color32::from_black_alpha(64),
+        );
+        painter.circle_filled(Pos2::new(thumb_x, cy), r, Color32::WHITE);
+        if hover_t > 0.05 {
+            painter.circle_stroke(
+                Pos2::new(thumb_x, cy),
+                r,
+                Stroke::new(1.2, p.accent.gamma_multiply(hover_t)),
+            );
+        }
+    }
+
+    changed
+}
+
 fn slider_row(
     ui: &mut Ui,
     p: &ThemePalette,
@@ -3194,10 +4124,7 @@ fn slider_row(
             );
         });
     });
-    if ui
-        .add(egui::Slider::new(val, range).show_value(false))
-        .changed()
-    {
+    if modern_slider(ui, p, val, range, None) {
         on_change(*val);
     }
 }
@@ -3274,36 +4201,116 @@ fn draw_vector_overlay(
     }
 }
 
-fn draw_predicted_stroke_overlay(ctx: &egui::Context, vm: &StudioViewModel, canvas_rect: Rect) {
-    if vm.predicted_stroke_screen.len() < 2
-        || vm.tool == ActiveTool::Eraser
-        || vm.transparent_erase_mode
-    {
-        return;
+fn build_predicted_stroke_shape(
+    predicted_stroke_screen: &[[f32; 2]],
+    brush_color: [f32; 4],
+    brush_opacity: f32,
+    brush_radius: f32,
+    zoom: f32,
+    is_erase: bool,
+) -> Option<Shape> {
+    if predicted_stroke_screen.len() < 2 || is_erase {
+        return None;
     }
+    let alpha = ((brush_opacity * brush_color[3]).clamp(0.1, 1.0) * 140.0).round() as u8;
+    let col = Color32::from_rgba_unmultiplied(
+        linear_to_srgb_u8(brush_color[0]),
+        linear_to_srgb_u8(brush_color[1]),
+        linear_to_srgb_u8(brush_color[2]),
+        alpha,
+    );
+    let width = (brush_radius * zoom * 1.4).max(1.5);
+    let pts: Vec<Pos2> = predicted_stroke_screen
+        .iter()
+        .map(|&[x, y]| Pos2::new(x, y))
+        .collect();
+    Some(Shape::line(pts, Stroke::new(width, col)))
+}
+
+fn build_stabilizer_guide_shapes(
+    guide: Option<([f32; 2], [f32; 2])>,
+    accent: Color32,
+) -> [Option<Shape>; 3] {
+    let Some(([ix, iy], [rx, ry])) = guide else {
+        return [None, None, None];
+    };
+    let ink = Pos2::new(ix, iy);
+    let raw = Pos2::new(rx, ry);
+    [
+        Some(Shape::line_segment(
+            [ink, raw],
+            Stroke::new(1.4, Color32::from_rgba_unmultiplied(96, 165, 250, 210)),
+        )),
+        Some(Shape::circle_filled(ink, 3.0, accent)),
+        Some(Shape::circle_stroke(
+            raw,
+            2.5,
+            Stroke::new(1.0, Color32::from_white_alpha(190)),
+        )),
+    ]
+}
+
+/// Builds clipped egui overlay shapes for the fast drawing path without invoking `render_ui`.
+#[must_use]
+pub fn build_live_stroke_overlay_shapes(
+    overlay: &LiveStrokeOverlayData,
+    canvas_rect: Rect,
+    accent: Color32,
+) -> Vec<egui::epaint::ClippedShape> {
+    let mut shapes = Vec::with_capacity(4);
+    if let Some(shape) = build_predicted_stroke_shape(
+        &overlay.predicted_stroke_screen,
+        overlay.brush_color,
+        overlay.brush_opacity,
+        overlay.brush_radius,
+        overlay.zoom,
+        overlay.is_erase,
+    ) {
+        shapes.push(egui::epaint::ClippedShape {
+            clip_rect: canvas_rect,
+            shape,
+            transform_after_tessellation: Default::default(),
+        });
+    }
+    for shape in build_stabilizer_guide_shapes(overlay.stabilizer_guide_screen, accent)
+        .into_iter()
+        .flatten()
+    {
+        shapes.push(egui::epaint::ClippedShape {
+            clip_rect: canvas_rect,
+            shape,
+            transform_after_tessellation: Default::default(),
+        });
+    }
+    shapes
+}
+
+fn draw_predicted_stroke_overlay(ctx: &egui::Context, vm: &StudioViewModel, canvas_rect: Rect) {
+    let Some(shape) = build_predicted_stroke_shape(
+        &vm.predicted_stroke_screen,
+        vm.color,
+        vm.brush_opacity,
+        vm.brush_radius,
+        vm.zoom,
+        vm.tool == ActiveTool::Eraser || vm.transparent_erase_mode,
+    ) else {
+        return;
+    };
     let painter = ctx
         .layer_painter(LayerId::new(
             Order::Foreground,
             Id::unique("saier_predicted_stroke"),
         ))
         .with_clip_rect(canvas_rect);
-    let alpha = ((vm.brush_opacity * vm.color[3]).clamp(0.1, 1.0) * 140.0).round() as u8;
-    let col = Color32::from_rgba_unmultiplied(
-        linear_to_srgb_u8(vm.color[0]),
-        linear_to_srgb_u8(vm.color[1]),
-        linear_to_srgb_u8(vm.color[2]),
-        alpha,
-    );
-    let width = (vm.brush_radius * vm.zoom * 1.4).max(1.5);
-    let pts: Vec<Pos2> = vm
-        .predicted_stroke_screen
-        .iter()
-        .map(|&[x, y]| Pos2::new(x, y))
-        .collect();
-    painter.add(Shape::line(pts, Stroke::new(width, col)));
+    painter.add(shape);
 }
 
-fn draw_brush_cursor(ctx: &egui::Context, vm: &StudioViewModel, canvas_rect: Rect) {
+fn draw_brush_cursor(
+    ctx: &egui::Context,
+    vm: &StudioViewModel,
+    canvas_rect: Rect,
+    hw_brush_ring_active: bool,
+) {
     if ctx.egui_wants_pointer_input() || ctx.is_pointer_over_egui() || vm.eyedropper_loupe.is_some()
     {
         return;
@@ -3340,13 +4347,25 @@ fn draw_brush_cursor(ctx: &egui::Context, vm: &StudioViewModel, canvas_rect: Rec
             r,
             Stroke::new(1.5, Color32::from_rgba_unmultiplied(96, 165, 250, 240)),
         );
+        let label = format!("{radius_doc:.0} px");
+        let label_center = Pos2::new(anchor.x, anchor.y - r - 18.0);
+        let pill_rect = Rect::from_center_size(label_center, Vec2::new(62.0, 20.0));
+        painter.rect_filled(
+            pill_rect,
+            CornerRadius::same(6),
+            Color32::from_rgba_unmultiplied(18, 20, 26, 215),
+        );
         painter.text(
-            Pos2::new(anchor.x, anchor.y - r - 10.0),
-            Align2::CENTER_BOTTOM,
-            format!("{radius_doc:.0} px"),
+            label_center,
+            Align2::CENTER_CENTER,
+            label,
             egui::FontId::monospace(11.5),
             Color32::from_rgba_unmultiplied(245, 248, 255, 245),
         );
+        return;
+    }
+
+    if hw_brush_ring_active || !vm.show_brush_cursor_ring {
         return;
     }
 
@@ -3402,6 +4421,24 @@ fn draw_brush_cursor(ctx: &egui::Context, vm: &StudioViewModel, canvas_rect: Rec
             (radius - 2.2).max(1.5),
             Stroke::new(0.9, Color32::from_rgba_unmultiplied(255, 255, 255, 190)),
         );
+    } else if vm.tool == ActiveTool::SelectionPen {
+        draw_contour(
+            radius + 0.8,
+            Stroke::new(1.5, Color32::from_rgba_unmultiplied(15, 18, 24, 180)),
+        );
+        draw_contour(
+            radius,
+            Stroke::new(1.3, Color32::from_rgba_unmultiplied(56, 189, 248, 235)),
+        );
+    } else if vm.tool == ActiveTool::SelectionEraser {
+        draw_contour(
+            radius + 0.8,
+            Stroke::new(1.5, Color32::from_rgba_unmultiplied(15, 18, 24, 180)),
+        );
+        draw_contour(
+            radius,
+            Stroke::new(1.3, Color32::from_rgba_unmultiplied(251, 146, 60, 235)),
+        );
     } else {
         draw_contour(
             radius + 0.75,
@@ -3421,26 +4458,24 @@ fn draw_stabilizer_guide(
     vm: &StudioViewModel,
     canvas_rect: Rect,
 ) {
-    let Some(([ix, iy], [rx, ry])) = vm.stabilizer_guide_screen else {
+    if vm.stabilizer_guide_screen.is_none() {
         return;
-    };
+    }
     let painter = ctx
         .layer_painter(LayerId::new(
             Order::Foreground,
             Id::unique("saier_stabilizer_guide"),
         ))
         .with_clip_rect(canvas_rect);
-    let ink = Pos2::new(ix, iy);
-    let raw = Pos2::new(rx, ry);
-    painter.line_segment(
-        [ink, raw],
-        Stroke::new(1.4, Color32::from_rgba_unmultiplied(96, 165, 250, 210)),
-    );
-    painter.circle_filled(ink, 3.0, p.accent);
-    painter.circle_stroke(raw, 2.5, Stroke::new(1.0, Color32::from_white_alpha(190)));
+    for shape in build_stabilizer_guide_shapes(vm.stabilizer_guide_screen, p.accent)
+        .into_iter()
+        .flatten()
+    {
+        painter.add(shape);
+    }
 }
 
-fn draw_eyedropper_loupe(ctx: &egui::Context, p: &ThemePalette, vm: &StudioViewModel) {
+fn draw_eyedropper_loupe(ctx: &egui::Context, _p: &ThemePalette, vm: &StudioViewModel) {
     let Some(([lx, ly], sampled)) = vm.eyedropper_loupe else {
         return;
     };
@@ -3454,15 +4489,43 @@ fn draw_eyedropper_loupe(ctx: &egui::Context, p: &ThemePalette, vm: &StudioViewM
             screen.min.x + 36.0,
             (screen.max.x - 36.0).max(screen.min.x + 36.0),
         ),
-        (ly - 42.0).max(screen.min.y + 36.0),
+        (ly - 46.0).max(screen.min.y + 36.0),
     );
     let sample_col = Color32::from_rgb(
         (sampled[0] * 255.0).round() as u8,
         (sampled[1] * 255.0).round() as u8,
         (sampled[2] * 255.0).round() as u8,
     );
+    let prev = vm.eyedropper_compare_color.unwrap_or(vm.color);
+    let prev_col = Color32::from_rgb(
+        (prev[0] * 255.0).round() as u8,
+        (prev[1] * 255.0).round() as u8,
+        (prev[2] * 255.0).round() as u8,
+    );
     let r = 24.0;
-    painter.circle_filled(center, r, sample_col);
+    let mut top_half = Vec::with_capacity(22);
+    let mut bot_half = Vec::with_capacity(22);
+    for i in 0..=20 {
+        let t_top = std::f32::consts::PI + (i as f32 / 20.0) * std::f32::consts::PI;
+        top_half.push(Pos2::new(
+            center.x + t_top.cos() * r,
+            center.y + t_top.sin() * r,
+        ));
+        let t_bot = (i as f32 / 20.0) * std::f32::consts::PI;
+        bot_half.push(Pos2::new(
+            center.x + t_bot.cos() * r,
+            center.y + t_bot.sin() * r,
+        ));
+    }
+    painter.add(Shape::convex_polygon(top_half, sample_col, Stroke::NONE));
+    painter.add(Shape::convex_polygon(bot_half, prev_col, Stroke::NONE));
+    painter.line_segment(
+        [
+            Pos2::new(center.x - r, center.y),
+            Pos2::new(center.x + r, center.y),
+        ],
+        Stroke::new(1.0, Color32::from_white_alpha(200)),
+    );
     painter.circle_stroke(center, r + 2.5, Stroke::new(3.0, Color32::WHITE));
     painter.circle_stroke(
         center,
@@ -3470,18 +4533,71 @@ fn draw_eyedropper_loupe(ctx: &egui::Context, p: &ThemePalette, vm: &StudioViewM
         Stroke::new(1.2, Color32::from_black_alpha(150)),
     );
     painter.circle_stroke(Pos2::new(lx, ly), 6.0, Stroke::new(1.5, Color32::WHITE));
+    painter.circle_stroke(
+        Pos2::new(lx, ly),
+        7.2,
+        Stroke::new(1.0, Color32::from_black_alpha(160)),
+    );
     let hex = format!(
         "#{:02X}{:02X}{:02X}",
         sample_col.r(),
         sample_col.g(),
         sample_col.b()
     );
+    let text_center = Pos2::new(center.x, center.y + r + 18.0);
+    let pill = Rect::from_center_size(text_center, Vec2::new(66.0, 19.0));
+    painter.rect_filled(
+        pill,
+        CornerRadius::same(6),
+        Color32::from_rgba_unmultiplied(18, 20, 26, 220),
+    );
     painter.text(
-        Pos2::new(center.x, center.y + r + 14.0),
-        Align2::CENTER_TOP,
+        text_center,
+        Align2::CENTER_CENTER,
         hex,
         egui::FontId::monospace(11.0),
-        p.text_primary,
+        Color32::from_rgb(245, 248, 255),
+    );
+}
+
+fn draw_canvas_hud_badge(
+    ctx: &egui::Context,
+    _p: &ThemePalette,
+    vm: &StudioViewModel,
+    canvas_rect: Rect,
+) {
+    let Some(text) = &vm.canvas_hud_badge else {
+        return;
+    };
+    if !canvas_rect.is_positive() {
+        return;
+    }
+    let painter = ctx
+        .layer_painter(LayerId::new(
+            Order::Foreground,
+            Id::unique("saier_canvas_hud_badge"),
+        ))
+        .with_clip_rect(canvas_rect);
+    let center = Pos2::new(canvas_rect.center().x, canvas_rect.min.y + 24.0);
+    let pill_w = ((text.chars().count() as f32) * 8.0 + 24.0).max(76.0);
+    let pill = Rect::from_center_size(center, Vec2::new(pill_w, 26.0));
+    painter.rect_filled(
+        pill,
+        CornerRadius::same(13),
+        Color32::from_rgba_unmultiplied(18, 20, 26, 220),
+    );
+    painter.rect_stroke(
+        pill,
+        CornerRadius::same(13),
+        Stroke::new(1.0, Color32::from_white_alpha(38)),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        center,
+        Align2::CENTER_CENTER,
+        text,
+        egui::FontId::monospace(12.0),
+        Color32::from_rgb(245, 248, 255),
     );
 }
 
@@ -3847,7 +4963,7 @@ fn render_actions_popover(
     Area::new(Id::unique("saier_actions_popover"))
         .order(Order::Foreground)
         .constrain_to(screen)
-        .anchor(Align2::LEFT_TOP, Vec2::new(64.0, 46.0))
+        .anchor(Align2::LEFT_TOP, Vec2::new(64.0, 66.0))
         .show(ctx, |ui| {
             floating_pill_frame(p, (14, 12), 12).show(ui, |ui| {
                 ui.set_width(pop_w);
@@ -4523,7 +5639,7 @@ fn render_plugins_keys_popover(
     Area::new(Id::unique("saier_plugins_keys_popover"))
         .order(Order::Foreground)
         .constrain_to(screen)
-        .anchor(Align2::RIGHT_TOP, Vec2::new(-16.0, 48.0))
+        .anchor(Align2::RIGHT_TOP, Vec2::new(-16.0, 68.0))
         .show(ctx, |ui| {
             floating_pill_frame(p, (14, 12), 12).show(ui, |ui| {
                 ui.set_width(pop_w);
@@ -4626,35 +5742,26 @@ fn render_plugins_keys_popover(
                             }
                         });
                         ui.add_space(4.0);
-                        Frame::new()
-                            .fill(p.control_bg)
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(Margin::same(6))
-                            .show(ui, |ui| {
-                                egui::Grid::new("saier_keymap_preview")
-                                    .num_columns(2)
-                                    .spacing([10.0, 3.0])
-                                    .show(ui, |ui| {
-                                        for (chord, desc) in vm.keymap_bindings.iter().take(14) {
-                                            ui.label(
-                                                RichText::new(chord)
-                                                    .monospace()
-                                                    .strong()
-                                                    .size(10.5)
-                                                    .color(p.accent),
-                                            );
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(desc)
-                                                        .size(10.5)
-                                                        .color(p.text_muted),
-                                                )
-                                                .truncate(),
-                                            );
-                                            ui.end_row();
-                                        }
-                                    });
-                            });
+                        ui.horizontal(|ui| {
+                            if ui
+                                .button(
+                                    RichText::new(loc.pick(
+                                        "打开完整快捷键管理与手势速查...",
+                                        "Open Full Shortcuts & Gestures...",
+                                    ))
+                                    .size(11.0),
+                                )
+                                .clicked()
+                            {
+                                actions.push(StudioAction::TogglePopover(ActivePopover::Shortcuts));
+                            }
+                            ui.label(
+                                RichText::new(vm.shortcut_for(KeyCommand::OpenShortcuts))
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(p.text_muted),
+                            );
+                        });
 
                         ui.add_space(6.0);
                         ui.separator();
@@ -4830,7 +5937,7 @@ fn render_reference_3d_popover(
     Area::new(Id::unique("saier_reference_3d_popover"))
         .order(Order::Foreground)
         .constrain_to(screen)
-        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 46.0))
+        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 66.0))
         .show(ctx, |ui| {
             floating_pill_frame(p, (14, 12), 12).show(ui, |ui| {
                 ui.set_width(pop_w);
@@ -5235,42 +6342,49 @@ fn render_reference_3d_popover(
                                     .show(ui, |ui| {
                                         pose_changed |= pose_slider_row(
                                             ui,
+                                            p,
                                             loc.pick("头身比", "Head Ratio"),
                                             &mut pose.head_ratio,
                                             5.0..=8.5,
                                         );
                                         pose_changed |= pose_slider_row(
                                             ui,
+                                            p,
                                             loc.pick("头部左右", "Head Yaw"),
                                             &mut pose.head_yaw_deg,
                                             -70.0..=70.0,
                                         );
                                         pose_changed |= pose_slider_row(
                                             ui,
+                                            p,
                                             loc.pick("躯干扭转", "Torso Twist"),
                                             &mut pose.torso_twist_deg,
                                             -45.0..=45.0,
                                         );
                                         pose_changed |= pose_slider_row(
                                             ui,
+                                            p,
                                             loc.pick("左臂抬起", "L Arm Raise"),
                                             &mut pose.left_arm_raise_deg,
                                             -50.0..=155.0,
                                         );
                                         pose_changed |= pose_slider_row(
                                             ui,
+                                            p,
                                             loc.pick("右臂抬起", "R Arm Raise"),
                                             &mut pose.right_arm_raise_deg,
                                             -50.0..=155.0,
                                         );
                                         pose_changed |= pose_slider_row(
                                             ui,
+                                            p,
                                             loc.pick("左腿跨步", "L Leg Stride"),
                                             &mut pose.left_leg_stride_deg,
                                             -55.0..=95.0,
                                         );
                                         pose_changed |= pose_slider_row(
                                             ui,
+                                            p,
                                             loc.pick("右腿跨步", "R Leg Stride"),
                                             &mut pose.right_leg_stride_deg,
                                             -55.0..=95.0,
@@ -5319,14 +6433,13 @@ fn render_reference_3d_popover(
 
 fn pose_slider_row(
     ui: &mut Ui,
+    p: &ThemePalette,
     label: &str,
     val: &mut f32,
     range: std::ops::RangeInclusive<f32>,
 ) -> bool {
     ui.label(RichText::new(label).size(10.5));
-    let changed = ui
-        .add(egui::Slider::new(val, range).show_value(false))
-        .changed();
+    let changed = modern_slider(ui, p, val, range, None);
     ui.end_row();
     changed
 }
@@ -5338,70 +6451,121 @@ fn render_document_tabs_bar(
     actions: &mut Vec<StudioAction>,
 ) {
     let loc = vm.locale;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        for tab in &vm.tabs {
-            let label = if tab.dirty {
-                format!("{} ●", tab.title)
-            } else {
-                tab.title.clone()
-            };
-            let bg = if tab.active {
-                p.accent_fill
-            } else {
-                p.control_bg
-            };
-            let stroke = if tab.active { p.accent } else { p.border };
-            egui::Frame::new()
-                .fill(bg)
-                .stroke(Stroke::new(1.0, stroke))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(egui::Margin::symmetric(8, 2))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        if ui
-                            .add(
-                                egui::Label::new(
-                                    RichText::new(label).size(11.0).color(if tab.active {
-                                        p.accent
-                                    } else {
-                                        p.text_primary
-                                    }),
-                                )
-                                .sense(egui::Sense::click()),
-                            )
-                            .clicked()
-                        {
-                            actions.push(StudioAction::SwitchDocumentTab(tab.index));
-                        }
-                        if vm.tabs.len() > 1
-                            && ui
-                                .add(
-                                    egui::Label::new(
-                                        RichText::new("×").size(11.0).color(p.text_muted),
+    let scroll_out = ScrollArea::horizontal()
+        .id_salt("saier_doc_tabs_scroll")
+        .auto_shrink([false, true])
+        .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
+        .show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().interact_size.y = 18.0;
+                let home_active = vm.active_popover == ActivePopover::Welcome;
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(loc.pick("⌂ 最近画稿", "⌂ Recent"))
+                                .size(11.0)
+                                .color(if home_active {
+                                    p.accent
+                                } else {
+                                    p.text_primary
+                                }),
+                        )
+                        .fill(if home_active {
+                            p.accent_fill
+                        } else {
+                            p.control_bg
+                        })
+                        .stroke(Stroke::new(
+                            1.0,
+                            if home_active { p.accent } else { p.border },
+                        ))
+                        .corner_radius(CornerRadius::same(5))
+                        .min_size(Vec2::new(66.0, 20.0)),
+                    )
+                    .on_hover_text(
+                        loc.pick("打开欢迎页与最近画稿画廊", "Open Welcome & Recent Artworks"),
+                    )
+                    .clicked()
+                {
+                    actions.push(StudioAction::OpenWelcomeHub);
+                }
+                for tab in &vm.tabs {
+                    let label = if tab.dirty {
+                        format!("{} ●", tab.title)
+                    } else {
+                        tab.title.clone()
+                    };
+                    let bg = if tab.active {
+                        p.accent_fill
+                    } else {
+                        p.control_bg
+                    };
+                    let stroke = if tab.active { p.accent } else { p.border };
+                    egui::Frame::new()
+                        .fill(bg)
+                        .stroke(Stroke::new(1.0, stroke))
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(egui::Margin::symmetric(8, 2))
+                        .show(ui, |ui| {
+                            ui.horizontal_centered(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.spacing_mut().interact_size.y = 15.0;
+                                if ui
+                                    .add(
+                                        egui::Label::new(RichText::new(label).size(11.5).color(
+                                            if tab.active { p.accent } else { p.text_primary },
+                                        ))
+                                        .extend()
+                                        .selectable(false)
+                                        .sense(egui::Sense::click()),
                                     )
-                                    .sense(egui::Sense::click()),
-                                )
-                                .on_hover_text(loc.pick("关闭标签页", "Close Tab"))
-                                .clicked()
-                        {
-                            actions.push(StudioAction::CloseDocumentTab(tab.index));
-                        }
+                                    .clicked()
+                                {
+                                    actions.push(StudioAction::SwitchDocumentTab(tab.index));
+                                }
+                                if vm.tabs.len() > 1
+                                    && ui
+                                        .add(
+                                            egui::Label::new(
+                                                RichText::new("×").size(11.5).color(p.text_muted),
+                                            )
+                                            .selectable(false)
+                                            .sense(egui::Sense::click()),
+                                        )
+                                        .on_hover_text(loc.pick("关闭标签页", "Close Tab"))
+                                        .clicked()
+                                {
+                                    actions.push(StudioAction::CloseDocumentTab(tab.index));
+                                }
+                            });
+                        });
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("+").size(12.0).color(p.text_primary))
+                            .fill(p.control_bg)
+                            .stroke(Stroke::new(1.0, p.border))
+                            .corner_radius(CornerRadius::same(5))
+                            .min_size(Vec2::new(22.0, 20.0)),
+                    )
+                    .on_hover_text(loc.pick("新建文档标签页", "New Document Tab"))
+                    .clicked()
+                {
+                    actions.push(StudioAction::NewDocumentTab {
+                        width: vm.canvas_width,
+                        height: vm.canvas_height,
                     });
-                });
-        }
-        if ui
-            .small_button("+")
-            .on_hover_text(loc.pick("新建文档标签页", "New Document Tab"))
-            .clicked()
-        {
-            actions.push(StudioAction::NewDocumentTab {
-                width: vm.canvas_width,
-                height: vm.canvas_height,
+                }
             });
-        }
-    });
+        });
+    paint_horizontal_scroll_right_fade(
+        ui,
+        scroll_out.inner_rect,
+        scroll_out.content_size.x,
+        scroll_out.state.clamped_offset().x,
+        p.toolbar_bg,
+    );
 }
 
 fn render_tone_curves_section(
@@ -5571,6 +6735,97 @@ fn render_tone_curves_section(
     });
 }
 
+fn render_reference_image_contents(
+    ui: &mut Ui,
+    p: &ThemePalette,
+    vm: &StudioViewModel,
+    state: &UiRuntimeState,
+    actions: &mut Vec<StudioAction>,
+    docked: bool,
+) {
+    let loc = vm.locale;
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .small_button(loc.pick("打开图片...", "Load..."))
+            .clicked()
+        {
+            if let Some(path) = pick_open_file(
+                loc.pick("选择参考图像", "Open Reference Image"),
+                &["png", "jpg", "jpeg", "webp", "bmp"],
+            ) {
+                actions.push(StudioAction::LoadReferenceImage(path));
+            }
+        }
+        if ui
+            .selectable_label(vm.ref_image.flip_h, loc.pick("水平翻", "Flip H"))
+            .clicked()
+        {
+            actions.push(StudioAction::ToggleReferenceFlipH);
+        }
+        if ui
+            .selectable_label(vm.ref_image.grayscale, loc.pick("灰度", "Gray"))
+            .clicked()
+        {
+            actions.push(StudioAction::ToggleReferenceGrayscale);
+        }
+        if vm.ref_image.loaded && ui.small_button(loc.pick("清空", "Clear")).clicked() {
+            actions.push(StudioAction::ClearReferenceImage);
+        }
+        if !docked && ui.small_button("✕").clicked() {
+            actions.push(StudioAction::ToggleReferenceWindow);
+        }
+    });
+
+    if let Some(tex) = &state.ref_img_tex {
+        let mut z = vm.ref_image.zoom;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(loc.pick("缩放", "Zoom")).size(10.5));
+            if ui
+                .add(egui::Slider::new(&mut z, 0.25..=3.0).show_value(false))
+                .changed()
+            {
+                actions.push(StudioAction::SetReferenceZoom(z));
+            }
+            ui.label(
+                RichText::new(loc.pick("点击吸色", "Click to Pick"))
+                    .size(10.0)
+                    .color(p.text_muted),
+            );
+        });
+        let max_w = ui.available_width().clamp(140.0, 340.0);
+        let aspect = if vm.ref_image.width > 0 {
+            vm.ref_image.height as f32 / vm.ref_image.width as f32
+        } else {
+            1.0
+        };
+        let draw_w = (max_w * z).clamp(80.0, 460.0);
+        let draw_h = (draw_w * aspect).clamp(60.0, 420.0);
+        let resp = ui.add(
+            egui::Image::new(tex)
+                .fit_to_exact_size(Vec2::new(draw_w, draw_h))
+                .sense(egui::Sense::click()),
+        );
+        if resp.clicked() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let u = ((pos.x - resp.rect.min.x) / resp.rect.width()).clamp(0.0, 0.9999);
+                let v = ((pos.y - resp.rect.min.y) / resp.rect.height()).clamp(0.0, 0.9999);
+                let px = (u * vm.ref_image.width as f32) as u32;
+                let py = (v * vm.ref_image.height as f32) as u32;
+                actions.push(StudioAction::PickReferenceColor { x: px, y: py });
+            }
+        }
+    } else {
+        ui.label(
+            RichText::new(loc.pick(
+                "尚未载入参考图 · 点击「打开图片...」加载 PNG/JPG/WebP",
+                "No reference loaded · Click Load for PNG/JPG/WebP",
+            ))
+            .size(11.0)
+            .color(p.text_muted),
+        );
+    }
+}
+
 fn render_reference_image_window(
     ctx: &egui::Context,
     p: &ThemePalette,
@@ -5583,86 +6838,7 @@ fn render_reference_image_window(
         .default_width(260.0)
         .resizable(true)
         .show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .small_button(loc.pick("打开图片...", "Load..."))
-                    .clicked()
-                {
-                    if let Some(path) = pick_open_file(
-                        loc.pick("选择参考图像", "Open Reference Image"),
-                        &["png", "jpg", "jpeg", "webp", "bmp"],
-                    ) {
-                        actions.push(StudioAction::LoadReferenceImage(path));
-                    }
-                }
-                if ui
-                    .selectable_label(vm.ref_image.flip_h, loc.pick("水平翻", "Flip H"))
-                    .clicked()
-                {
-                    actions.push(StudioAction::ToggleReferenceFlipH);
-                }
-                if ui
-                    .selectable_label(vm.ref_image.grayscale, loc.pick("灰度", "Gray"))
-                    .clicked()
-                {
-                    actions.push(StudioAction::ToggleReferenceGrayscale);
-                }
-                if vm.ref_image.loaded && ui.small_button(loc.pick("清空", "Clear")).clicked() {
-                    actions.push(StudioAction::ClearReferenceImage);
-                }
-                if ui.small_button("✕").clicked() {
-                    actions.push(StudioAction::ToggleReferenceWindow);
-                }
-            });
-
-            if let Some(tex) = &state.ref_img_tex {
-                let mut z = vm.ref_image.zoom;
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(loc.pick("缩放", "Zoom")).size(10.5));
-                    if ui
-                        .add(egui::Slider::new(&mut z, 0.25..=3.0).show_value(false))
-                        .changed()
-                    {
-                        actions.push(StudioAction::SetReferenceZoom(z));
-                    }
-                    ui.label(
-                        RichText::new(loc.pick("点击吸色", "Click to Pick"))
-                            .size(10.0)
-                            .color(p.text_muted),
-                    );
-                });
-                let max_w = ui.available_width().clamp(140.0, 340.0);
-                let aspect = if vm.ref_image.width > 0 {
-                    vm.ref_image.height as f32 / vm.ref_image.width as f32
-                } else {
-                    1.0
-                };
-                let draw_w = (max_w * z).clamp(80.0, 460.0);
-                let draw_h = (draw_w * aspect).clamp(60.0, 420.0);
-                let resp = ui.add(
-                    egui::Image::new(tex)
-                        .fit_to_exact_size(Vec2::new(draw_w, draw_h))
-                        .sense(egui::Sense::click()),
-                );
-                if resp.clicked() {
-                    if let Some(pos) = resp.interact_pointer_pos() {
-                        let u = ((pos.x - resp.rect.min.x) / resp.rect.width()).clamp(0.0, 0.9999);
-                        let v = ((pos.y - resp.rect.min.y) / resp.rect.height()).clamp(0.0, 0.9999);
-                        let px = (u * vm.ref_image.width as f32) as u32;
-                        let py = (v * vm.ref_image.height as f32) as u32;
-                        actions.push(StudioAction::PickReferenceColor { x: px, y: py });
-                    }
-                }
-            } else {
-                ui.label(
-                    RichText::new(loc.pick(
-                        "尚未载入参考图 · 点击「打开图片...」加载 PNG/JPG/WebP",
-                        "No reference loaded · Click Load for PNG/JPG/WebP",
-                    ))
-                    .size(11.0)
-                    .color(p.text_muted),
-                );
-            }
+            render_reference_image_contents(ui, p, vm, state, actions, false);
         });
 }
 
@@ -5754,7 +6930,7 @@ fn render_autosave_banner(
     Area::new(Id::unique("saier_autosave_banner"))
         .order(Order::Foreground)
         .constrain_to(screen)
-        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 48.0))
+        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 68.0))
         .show(ctx, |ui| {
             floating_pill_frame(p, (12, 8), 10).show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -5774,6 +6950,58 @@ fn render_autosave_banner(
                     }
                     if ui.button(loc.pick("丢弃", "Discard")).clicked() {
                         actions.push(StudioAction::DiscardAutosave);
+                    }
+                });
+            });
+        });
+}
+
+fn render_crash_recovery_banner(
+    ctx: &egui::Context,
+    p: &ThemePalette,
+    vm: &StudioViewModel,
+    actions: &mut Vec<StudioAction>,
+) {
+    let loc = vm.locale;
+    let screen = ctx.content_rect();
+    let top_y = if vm.autosave_available { 114.0 } else { 68.0 };
+    Area::new(Id::unique("saier_crash_recovery_banner"))
+        .order(Order::Foreground)
+        .constrain_to(screen)
+        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, top_y))
+        .show(ctx, |ui| {
+            floating_pill_frame(p, (12, 8), 10).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let msg = ui.label(
+                        RichText::new(loc.pick(
+                            "检测到上次异常退出，已保存崩溃日志",
+                            "Previous crash detected; crash log saved",
+                        ))
+                        .size(11.5)
+                        .color(p.text_primary),
+                    );
+                    if let Some(summary) = &vm.pending_crash_summary {
+                        msg.on_hover_text(summary);
+                    }
+                    if ui
+                        .button(
+                            RichText::new(loc.pick("导出调试包", "Export Diagnostics")).strong(),
+                        )
+                        .clicked()
+                    {
+                        actions.push(StudioAction::ExportDiagnostics);
+                    }
+                    if ui
+                        .button(loc.pick("去 GitHub 上报", "Report on GitHub"))
+                        .clicked()
+                    {
+                        actions.push(StudioAction::OpenGitHubIssue);
+                    }
+                    if ui.button(loc.pick("打开日志目录", "Open Logs")).clicked() {
+                        actions.push(StudioAction::OpenCrashLogsDir);
+                    }
+                    if ui.button(loc.pick("忽略", "Dismiss")).clicked() {
+                        actions.push(StudioAction::DismissCrashNotice);
                     }
                 });
             });

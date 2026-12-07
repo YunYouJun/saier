@@ -94,17 +94,17 @@ impl BrushPreset {
             name: "Ink Pen".to_owned(),
             icon: None,
             base_radius: radius.max(0.5),
-            spacing: 0.15,
+            spacing: 0.10,
             hardness: 0.9,
             opacity: 1.0,
             pressure_size: PressureCurve {
                 gamma: 1.0,
-                min: 0.15,
+                min: 0.05,
                 max: 1.0,
             },
             pressure_opacity: PressureCurve {
                 gamma: 1.0,
-                min: 0.8,
+                min: 0.65,
                 max: 1.0,
             },
             texture_kind: BrushTextureKind::None,
@@ -278,6 +278,7 @@ impl Default for BrushDab {
 /// Generates evenly spaced [`BrushDab`] stamps along a stream of [`StrokePoint`]s.
 #[derive(Clone, Debug)]
 pub struct DabGenerator {
+    prev_prev_point: Option<StrokePoint>,
     last_point: Option<StrokePoint>,
     carry_dist: f32,
     last_angle: f32,
@@ -287,6 +288,7 @@ pub struct DabGenerator {
 impl Default for DabGenerator {
     fn default() -> Self {
         Self {
+            prev_prev_point: None,
             last_point: None,
             carry_dist: 0.0,
             last_angle: 0.0,
@@ -308,13 +310,15 @@ impl DabGenerator {
 
     /// Resets stroke interpolation and deterministic PRNG with an explicit seed.
     pub fn begin_stroke_with_seed(&mut self, seed: u64) {
+        self.prev_prev_point = None;
         self.last_point = None;
         self.carry_dist = 0.0;
         self.last_angle = 0.0;
         self.rng = SplitMix64::new(seed);
     }
 
-    /// Emits spaced dabs from the previous point to `point`.
+    /// Emits spaced dabs from the previous point to `point` using zero-latency
+    /// tangent-guided quadratic Bézier subdivision when curving.
     pub fn add_point(
         &mut self,
         preset: &BrushPreset,
@@ -331,6 +335,7 @@ impl DabGenerator {
                 self.last_angle,
                 &mut self.rng,
             ));
+            self.prev_prev_point = None;
             self.last_point = Some(point);
             self.carry_dist = 0.0;
             return dabs;
@@ -343,6 +348,71 @@ impl DabGenerator {
             return dabs;
         }
 
+        if let Some(p0) = self.prev_prev_point {
+            if seg_len > 1.5 {
+                let tx_raw = 0.5 * (point.x - p0.x);
+                let ty_raw = 0.5 * (point.y - p0.y);
+                let t_len = tx_raw.hypot(ty_raw);
+                let max_t = 0.65 * seg_len;
+                let (tx, ty) = if t_len > max_t && t_len > 1e-4 {
+                    let s = max_t / t_len;
+                    (tx_raw * s, ty_raw * s)
+                } else {
+                    (tx_raw, ty_raw)
+                };
+                let ctrl_x = prev.x + 0.35 * tx;
+                let ctrl_y = prev.y + 0.35 * ty;
+                let sub_steps = ((seg_len / 3.0).ceil() as usize).clamp(1, 8);
+                let eval_quad = |u: f32| -> StrokePoint {
+                    let inv = 1.0 - u;
+                    let a = inv * inv;
+                    let b = 2.0 * inv * u;
+                    let c = u * u;
+                    StrokePoint {
+                        x: a * prev.x + b * ctrl_x + c * point.x,
+                        y: a * prev.y + b * ctrl_y + c * point.y,
+                        pressure: prev.pressure + (point.pressure - prev.pressure) * u,
+                        tilt_x: prev.tilt_x + (point.tilt_x - prev.tilt_x) * u,
+                        tilt_y: prev.tilt_y + (point.tilt_y - prev.tilt_y) * u,
+                        time_ms: prev.time_ms + (point.time_ms - prev.time_ms) * f64::from(u),
+                    }
+                };
+                let mut sub_prev = prev;
+                for s_idx in 1..=sub_steps {
+                    let sub_next = if s_idx == sub_steps {
+                        point
+                    } else {
+                        eval_quad((s_idx as f32) / (sub_steps as f32))
+                    };
+                    self.emit_segment_dabs(preset, color, sub_prev, sub_next, &mut dabs);
+                    sub_prev = sub_next;
+                }
+                self.prev_prev_point = Some(prev);
+                self.last_point = Some(point);
+                return dabs;
+            }
+        }
+
+        self.emit_segment_dabs(preset, color, prev, point, &mut dabs);
+        self.prev_prev_point = Some(prev);
+        self.last_point = Some(point);
+        dabs
+    }
+
+    fn emit_segment_dabs(
+        &mut self,
+        preset: &BrushPreset,
+        color: [f32; 4],
+        prev: StrokePoint,
+        point: StrokePoint,
+        out: &mut Vec<BrushDab>,
+    ) {
+        let dx = point.x - prev.x;
+        let dy = point.y - prev.y;
+        let seg_len = dx.hypot(dy);
+        if seg_len <= 1e-4 {
+            return;
+        }
         let stroke_angle = dy.atan2(dx);
         self.last_angle = stroke_angle;
 
@@ -362,17 +432,16 @@ impl DabGenerator {
                 tilt_y: prev.tilt_y + (point.tilt_y - prev.tilt_y) * t,
                 time_ms: prev.time_ms + (point.time_ms - prev.time_ms) * f64::from(t),
             };
-            dabs.push(make_dab(preset, color, interp, stroke_angle, &mut self.rng));
+            out.push(make_dab(preset, color, interp, stroke_angle, &mut self.rng));
             dist += step;
         }
 
         self.carry_dist = seg_len - (dist - step);
-        self.last_point = Some(point);
-        dabs
     }
 
     /// Ends the active stroke.
     pub fn end_stroke(&mut self) {
+        self.prev_prev_point = None;
         self.last_point = None;
         self.carry_dist = 0.0;
         self.last_angle = 0.0;
@@ -555,6 +624,92 @@ pub fn rasterize_dab_into_tile_with_tip(
 
     let tile_stride = TILE_SIZE as usize;
     let tile_pixels = tile.as_pixels_mut();
+
+    if !has_rotation
+        && (dab.roundness - 1.0).abs() < 1e-4
+        && !has_wet_edge
+        && !has_texture
+        && selection.is_none()
+        && custom_tip.is_none()
+        && !dab.binary_mode
+    {
+        let solid_fill = eff_opacity >= 1.0 - 1e-6 && !erase && !lock_alpha;
+        let solid_px = [
+            f32_to_u16(col_r),
+            f32_to_u16(col_g),
+            f32_to_u16(col_b),
+            65535_u16,
+        ];
+        for doc_y in y0..=y1 {
+            let ly = (doc_y - oy) as usize;
+            let row = &mut tile_pixels[ly * tile_stride..(ly + 1) * tile_stride];
+            let ry = ((doc_y as f32 + 0.5) - dab.y) * inv_r;
+            let ry2 = ry * ry;
+            if ry2 >= outer_sq {
+                continue;
+            }
+            for doc_x in x0..=x1 {
+                let lx = (doc_x - ox) as usize;
+                let rx = ((doc_x as f32 + 0.5) - dab.x) * inv_r;
+                let d2 = rx * rx + ry2;
+                if d2 >= outer_sq {
+                    continue;
+                }
+                if solid_fill && d2 <= inner_norm_sq {
+                    row[lx] = solid_px;
+                    continue;
+                }
+                let falloff = if d2 <= inner_norm_sq {
+                    1.0
+                } else {
+                    let t = ((d2.sqrt() - inner_norm) * inv_edge).clamp(0.0, 1.0);
+                    1.0 - t * t * (3.0 - 2.0 * t)
+                };
+                let alpha = (eff_opacity * falloff).clamp(0.0, 1.0);
+                if alpha <= 0.0 {
+                    continue;
+                }
+                let dst = row[lx];
+                if erase {
+                    if (dst[0] | dst[1] | dst[2] | dst[3]) == 0 {
+                        continue;
+                    }
+                    let keep = 1.0 - alpha;
+                    row[lx] = [
+                        f32_to_u16(u16_to_f32(dst[0]) * keep),
+                        f32_to_u16(u16_to_f32(dst[1]) * keep),
+                        f32_to_u16(u16_to_f32(dst[2]) * keep),
+                        f32_to_u16(u16_to_f32(dst[3]) * keep),
+                    ];
+                } else {
+                    let dst_a = u16_to_f32(dst[3]);
+                    let inv_src_a = 1.0 - alpha;
+                    let src_r = col_r * alpha;
+                    let src_g = col_g * alpha;
+                    let src_b = col_b * alpha;
+                    if lock_alpha {
+                        if dst_a <= 0.0 {
+                            continue;
+                        }
+                        row[lx] = [
+                            f32_to_u16(src_r * dst_a + u16_to_f32(dst[0]) * inv_src_a),
+                            f32_to_u16(src_g * dst_a + u16_to_f32(dst[1]) * inv_src_a),
+                            f32_to_u16(src_b * dst_a + u16_to_f32(dst[2]) * inv_src_a),
+                            dst[3],
+                        ];
+                    } else {
+                        row[lx] = [
+                            f32_to_u16(src_r + u16_to_f32(dst[0]) * inv_src_a),
+                            f32_to_u16(src_g + u16_to_f32(dst[1]) * inv_src_a),
+                            f32_to_u16(src_b + u16_to_f32(dst[2]) * inv_src_a),
+                            f32_to_u16(alpha + dst_a * inv_src_a),
+                        ];
+                    }
+                }
+            }
+        }
+        return;
+    }
 
     for doc_y in y0..=y1 {
         let ly = (doc_y - oy) as usize;

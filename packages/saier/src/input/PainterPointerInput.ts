@@ -62,6 +62,9 @@ export class PainterPointerInput {
   private currentRouterEvent: PointerEvent | null = null
   private previousTouchAction = ''
   private listening = false
+  private usedRawUpdate = false
+  private lastRawTimeStamp = -Infinity
+  private lastStrokePoint: { x: number, y: number } | null = null
 
   constructor(options: {
     painter: Painter
@@ -95,6 +98,7 @@ export class PainterPointerInput {
     this.previousTouchAction = this.canvas.style.touchAction
     this.canvas.style.touchAction = 'none'
     this.canvas.addEventListener('pointerdown', this.handlePointerDown)
+    this.canvas.addEventListener('pointerrawupdate' as keyof HTMLElementEventMap, this.handlePointerRawUpdate as EventListener)
     this.canvas.addEventListener('pointermove', this.handlePointerMove)
     this.canvas.addEventListener('pointerup', this.handlePointerUp)
     this.canvas.addEventListener('pointercancel', this.handlePointerCancel)
@@ -108,6 +112,7 @@ export class PainterPointerInput {
     this.cancelActiveStroke()
     this.canvas.style.touchAction = this.previousTouchAction
     this.canvas.removeEventListener('pointerdown', this.handlePointerDown)
+    this.canvas.removeEventListener('pointerrawupdate' as keyof HTMLElementEventMap, this.handlePointerRawUpdate as EventListener)
     this.canvas.removeEventListener('pointermove', this.handlePointerMove)
     this.canvas.removeEventListener('pointerup', this.handlePointerUp)
     this.canvas.removeEventListener('pointercancel', this.handlePointerCancel)
@@ -130,6 +135,29 @@ export class PainterPointerInput {
       return
     this.capturePointer(event)
     this.routePointerEvent(event, 'pointerDown')
+  }
+
+  private readonly handlePointerRawUpdate = (event: PointerEvent): void => {
+    if (
+      this.activePointerId !== event.pointerId
+      || !this.activeStrokeTarget
+      || this.touchGestureRouter.isGestureActive
+    ) {
+      return
+    }
+
+    const sampled = this.sample(event)
+    let dispatched = false
+    for (const point of sampled.points) {
+      if (isStaleOrDuplicateSample(point, this.lastRawTimeStamp, this.lastStrokePoint))
+        continue
+      this.activeStrokeTarget.moveDocumentStroke(point, event.pointerId)
+      this.lastRawTimeStamp = point.time
+      this.lastStrokePoint = { x: point.x, y: point.y }
+      dispatched = true
+    }
+    if (dispatched)
+      this.usedRawUpdate = true
   }
 
   private readonly handlePointerMove = (event: PointerEvent): void => {
@@ -163,6 +191,10 @@ export class PainterPointerInput {
   }
 
   private beginStroke(event: PointerEvent): void {
+    this.usedRawUpdate = false
+    this.lastRawTimeStamp = -Infinity
+    this.lastStrokePoint = null
+
     const sampled = this.sample(event)
     const target = this.getStrokeTarget()
     if (!target || sampled.points.length === 0) {
@@ -179,8 +211,11 @@ export class PainterPointerInput {
 
     this.activePointerId = event.pointerId
     this.activeStrokeTarget = target
-    for (const point of rest)
+    this.lastStrokePoint = { x: first!.x, y: first!.y }
+    for (const point of rest) {
       target.moveDocumentStroke(point, event.pointerId)
+      this.lastStrokePoint = { x: point.x, y: point.y }
+    }
     this.emitSnapshot(event, sampled, true)
   }
 
@@ -188,8 +223,12 @@ export class PainterPointerInput {
     const sampled = this.sample(event)
     const canDraw = this.activePointerId === event.pointerId && this.activeStrokeTarget !== null
     if (canDraw) {
-      for (const point of sampled.points)
+      for (const point of sampled.points) {
+        if (this.usedRawUpdate && isStaleOrDuplicateSample(point, this.lastRawTimeStamp, this.lastStrokePoint))
+          continue
         this.activeStrokeTarget!.moveDocumentStroke(point, event.pointerId)
+        this.lastStrokePoint = { x: point.x, y: point.y }
+      }
     }
 
     this.emitSnapshot(event, sampled, canDraw)
@@ -201,10 +240,18 @@ export class PainterPointerInput {
       ? this.activeStrokeTarget
       : null
 
+    const tailPoint = sampled.points.at(-1)
+    const finalPoint = tailPoint && !isSamePosition(tailPoint, this.lastStrokePoint, 1e-3)
+      ? tailPoint
+      : undefined
+
     if (target)
-      target.endDocumentStroke(event.pointerId)
+      target.endDocumentStroke(event.pointerId, finalPoint)
     this.activePointerId = null
     this.activeStrokeTarget = null
+    this.usedRawUpdate = false
+    this.lastRawTimeStamp = -Infinity
+    this.lastStrokePoint = null
     this.emitSnapshot(event, sampled, false)
   }
 
@@ -218,6 +265,9 @@ export class PainterPointerInput {
     this.activeStrokeTarget?.cancelStroke()
     this.activePointerId = null
     this.activeStrokeTarget = null
+    this.usedRawUpdate = false
+    this.lastRawTimeStamp = -Infinity
+    this.lastStrokePoint = null
   }
 
   private sample(event: PointerEvent): SampledPointerEvent {
@@ -325,10 +375,36 @@ export class PainterPointerInput {
 }
 
 function getCoalescedEvents(event: PointerEvent): PointerEvent[] {
-  if (event.type !== 'pointermove' || typeof event.getCoalescedEvents !== 'function')
+  if (
+    (event.type !== 'pointermove' && event.type !== 'pointerrawupdate')
+    || typeof event.getCoalescedEvents !== 'function'
+  ) {
     return []
+  }
 
   return event.getCoalescedEvents()
+}
+
+function isSamePosition(
+  a: { x: number, y: number },
+  b: { x: number, y: number } | null,
+  tolerance = 1e-4,
+): boolean {
+  if (!b)
+    return false
+  return Math.hypot(a.x - b.x, a.y - b.y) <= tolerance
+}
+
+function isStaleOrDuplicateSample(
+  point: BrushInputPoint,
+  lastTime: number,
+  lastPos: { x: number, y: number } | null,
+): boolean {
+  if (point.time < lastTime)
+    return true
+  if (point.time === lastTime)
+    return isSamePosition(point, lastPos)
+  return false
 }
 
 function toPointerEventLike(event: PointerEvent, coalesced: PointerEvent[]): PointerEventLike {

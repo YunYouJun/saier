@@ -5,6 +5,7 @@ import type {
   BrushInputPoint,
 } from '../types'
 import { clamp01 } from '../input'
+import { CatmullRomSpline } from './spline'
 
 export interface CalligraphyEngineOptions {
   /** Moving-average window. shodo used 4 points. */
@@ -53,6 +54,8 @@ export class CalligraphyEngine implements BrushEngine {
 
   private ctx: BrushContext | null = null
   private readonly buffer: BrushInputPoint[] = []
+  private readonly spline = new CatmullRomSpline<BrushInputPoint>()
+  private lastVelocityPoint: BrushInputPoint | null = null
   private lastPoint: BufferedPoint | null = null
   private lastRadius = 0
   private residual = 0
@@ -65,6 +68,8 @@ export class CalligraphyEngine implements BrushEngine {
   beginStroke(ctx: BrushContext): void {
     this.ctx = ctx
     this.buffer.length = 0
+    this.spline.reset()
+    this.lastVelocityPoint = null
     this.lastPoint = null
     this.lastRadius = 0
     this.residual = 0
@@ -80,49 +85,20 @@ export class CalligraphyEngine implements BrushEngine {
       this.buffer.shift()
 
     const current = this.resolveBufferedPoint()
+    this.lastVelocityPoint = point
+
     if (!this.lastPoint) {
       const radius = this.radiusFor(current.resolvedPressure)
       this.lastPoint = current
       this.lastRadius = radius
+      this.spline.push({ ...current, pressure: current.resolvedPressure })
       return [this.makeDab(current.x, current.y, radius, current.resolvedPressure)]
     }
 
-    const previous = this.lastPoint
-    const distance = Math.hypot(current.x - previous.x, current.y - previous.y)
-    if (distance === 0) {
-      this.lastPoint = current
-      return []
-    }
-
-    this.lastDirection = {
-      x: (current.x - previous.x) / distance,
-      y: (current.y - previous.y) / distance,
-    }
-
-    const radius = this.radiusFor(current.resolvedPressure)
     const dabs: BrushDab[] = []
-    let traveled = 0
+    for (const sub of this.spline.push({ ...current, pressure: current.resolvedPressure }))
+      this.emitSegment({ ...sub, resolvedPressure: sub.pressure }, dabs)
 
-    while (true) {
-      const spacing = Math.max(1, this.options.spacingRatio * Math.max(1, this.lastRadius))
-      if (this.residual + (distance - traveled) < spacing)
-        break
-
-      const advance = spacing - this.residual
-      traveled += advance
-      const t = traveled / distance
-      const x = lerp(previous.x, current.x, t)
-      const y = lerp(previous.y, current.y, t)
-      const dabRadius = lerp(this.lastRadius, radius, t)
-      const pressure = lerp(previous.resolvedPressure, current.resolvedPressure, t)
-      dabs.push(this.makeDab(x, y, dabRadius, pressure))
-      this.lastRadius = dabRadius
-      this.residual = 0
-    }
-
-    this.residual += distance - traveled
-    this.lastPoint = current
-    this.lastRadius = radius
     return dabs
   }
 
@@ -131,6 +107,9 @@ export class CalligraphyEngine implements BrushEngine {
       return []
 
     const dabs: BrushDab[] = []
+    for (const sub of this.spline.finish())
+      this.emitSegment({ ...sub, resolvedPressure: sub.pressure }, dabs)
+
     const steps = Math.max(1, this.options.taperOutSteps)
     const spacing = Math.max(1, this.options.spacingRatio * Math.max(1, this.lastRadius))
 
@@ -153,9 +132,49 @@ export class CalligraphyEngine implements BrushEngine {
     return dabs
   }
 
+  private emitSegment(current: BufferedPoint, dabs: BrushDab[]): void {
+    const previous = this.lastPoint!
+    const distance = Math.hypot(current.x - previous.x, current.y - previous.y)
+    if (distance === 0) {
+      this.lastPoint = current
+      return
+    }
+
+    this.lastDirection = {
+      x: (current.x - previous.x) / distance,
+      y: (current.y - previous.y) / distance,
+    }
+
+    const radius = this.radiusFor(current.resolvedPressure)
+    let traveled = 0
+
+    while (true) {
+      const spacing = Math.max(1, this.options.spacingRatio * Math.max(1, this.lastRadius))
+      if (this.residual + (distance - traveled) < spacing)
+        break
+
+      const advance = spacing - this.residual
+      traveled += advance
+      const t = traveled / distance
+      const x = lerp(previous.x, current.x, t)
+      const y = lerp(previous.y, current.y, t)
+      const dabRadius = lerp(this.lastRadius, radius, t)
+      const pressure = lerp(previous.resolvedPressure, current.resolvedPressure, t)
+      dabs.push(this.makeDab(x, y, dabRadius, pressure))
+      this.lastRadius = dabRadius
+      this.residual = 0
+    }
+
+    this.residual += distance - traveled
+    this.lastPoint = current
+    this.lastRadius = radius
+  }
+
   private reset(): void {
     this.ctx = null
     this.buffer.length = 0
+    this.spline.reset()
+    this.lastVelocityPoint = null
     this.lastPoint = null
     this.lastRadius = 0
     this.residual = 0
@@ -191,11 +210,12 @@ export class CalligraphyEngine implements BrushEngine {
     if (point.hasPressure !== false)
       return clamp01(point.pressure)
 
-    if (!this.lastPoint)
+    const previous = this.lastVelocityPoint ?? this.lastPoint
+    if (!previous)
       return 1
 
-    const dt = Math.max(1, point.time - this.lastPoint.time)
-    const velocity = Math.hypot(point.x - this.lastPoint.x, point.y - this.lastPoint.y) / dt
+    const dt = Math.max(1, point.time - previous.time)
+    const velocity = Math.hypot(point.x - previous.x, point.y - previous.y) / dt
     return 1 - clamp01(velocity / this.options.pressureVelocity)
   }
 

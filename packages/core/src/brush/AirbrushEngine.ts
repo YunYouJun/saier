@@ -6,6 +6,7 @@ import type {
   BrushInputPoint,
 } from '../types'
 import { clamp01, createPressureCurve } from '../input'
+import { CatmullRomSpline } from './spline'
 
 export interface AirbrushEngineOptions {
   /** Dabs per second while the pointer dwells. */
@@ -58,6 +59,8 @@ export class AirbrushEngine implements BrushEngine {
   private readonly options: ResolvedAirbrushEngineOptions
 
   private ctx: BrushContext | null = null
+  private readonly spline = new CatmullRomSpline<BrushInputPoint>()
+  private lastInputPoint: BrushInputPoint | null = null
   private lastPoint: BrushInputPoint | null = null
   private lastPressure = 1
   private residual = 0
@@ -76,6 +79,8 @@ export class AirbrushEngine implements BrushEngine {
 
   beginStroke(ctx: BrushContext): void {
     this.ctx = ctx
+    this.spline.reset()
+    this.lastInputPoint = null
     this.lastPoint = null
     this.lastPressure = 1
     this.residual = 0
@@ -90,16 +95,42 @@ export class AirbrushEngine implements BrushEngine {
     const pressure = this.resolvePressure(point)
 
     if (!this.lastPoint) {
+      this.lastInputPoint = point
       this.lastPoint = point
       this.lastPressure = pressure
       this.lastEmitTime = point.time
+      this.spline.push({ ...point, pressure })
       dabs.push(this.makeDab(point.x, point.y, pressure))
       return dabs
     }
 
-    const previous = this.lastPoint
+    this.lastInputPoint = point
     dabs.push(...this.emitTimedDabs(point.time))
 
+    for (const sub of this.spline.push({ ...point, pressure }))
+      this.emitSegment(sub, sub.pressure, dabs)
+
+    return dabs
+  }
+
+  tick(now: number): BrushDab[] {
+    if (!this.ctx || !this.lastInputPoint)
+      return []
+    return this.emitTimedDabs(now)
+  }
+
+  endStroke(): BrushDab[] {
+    const dabs: BrushDab[] = []
+    if (this.ctx && this.lastPoint) {
+      for (const sub of this.spline.finish())
+        this.emitSegment(sub, sub.pressure, dabs)
+    }
+    this.reset()
+    return dabs
+  }
+
+  private emitSegment(point: BrushInputPoint, pressure: number, dabs: BrushDab[]): void {
+    const previous = this.lastPoint!
     const dx = point.x - previous.x
     const dy = point.y - previous.y
     const distance = Math.hypot(dx, dy)
@@ -125,22 +156,10 @@ export class AirbrushEngine implements BrushEngine {
 
     this.lastPoint = point
     this.lastPressure = pressure
-    return dabs
-  }
-
-  tick(now: number): BrushDab[] {
-    if (!this.ctx || !this.lastPoint)
-      return []
-    return this.emitTimedDabs(now)
-  }
-
-  endStroke(): BrushDab[] {
-    this.reset()
-    return []
   }
 
   private emitTimedDabs(now: number): BrushDab[] {
-    const point = this.lastPoint
+    const point = this.lastInputPoint
     if (!point)
       return []
 
@@ -159,6 +178,8 @@ export class AirbrushEngine implements BrushEngine {
 
   private reset(): void {
     this.ctx = null
+    this.spline.reset()
+    this.lastInputPoint = null
     this.lastPoint = null
     this.lastPressure = 1
     this.residual = 0

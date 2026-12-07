@@ -295,6 +295,9 @@ fn run_self_check() {
             session.paint_dab(&snap, store.pool(), &dab);
         }
     }
+    for dab in dab_gen.finish_stroke(&preset, [0.9, 0.2, 0.3, 1.0]) {
+        session.paint_dab(&snap, store.pool(), &dab);
+    }
     session
         .commit(&mut store, "main", AuthorKind::Human, "pen", 8)
         .expect("commit human stroke");

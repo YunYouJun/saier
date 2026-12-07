@@ -9,6 +9,7 @@ import type {
 import type { DeterministicBrushRng } from './prng'
 import { clamp01, createPressureCurve } from '../input'
 import { applyColorJitter, createBrushRng } from './prng'
+import { CatmullRomSpline } from './spline'
 
 /** Maps normalized pressure `0..1` to a `0..1` dynamics factor. */
 export type { PressureCurve }
@@ -102,6 +103,8 @@ export interface SimpleBrushEngineOptions {
   taperOut?: number
   /** Minimum size multiplier at tapered endpoints. */
   taperMinFactor?: number
+  /** Smooth sparse pointer samples along a centripetal Catmull-Rom spline. Default `true`. */
+  curveSmoothing?: boolean
 }
 
 interface ResolvedSimpleBrushEngineOptions {
@@ -140,6 +143,7 @@ interface ResolvedSimpleBrushEngineOptions {
   taperIn: number
   taperOut: number
   taperMinFactor: number
+  curveSmoothing: boolean
 }
 
 const DEFAULTS = {
@@ -175,6 +179,7 @@ const DEFAULTS = {
   taperIn: 0,
   taperOut: 0,
   taperMinFactor: 0.15,
+  curveSmoothing: true,
 }
 
 function lerp(a: number, b: number, t: number): number {
@@ -199,6 +204,8 @@ export class SimpleBrushEngine implements BrushEngine {
 
   private ctx: BrushContext | null = null
   private rng: DeterministicBrushRng = createBrushRng(DEFAULTS.seed)
+  private readonly spline = new CatmullRomSpline<BrushInputPoint>()
+  private lastRawPoint: BrushInputPoint | null = null
   /** last input position consumed by `addPoint` */
   private lastPoint: BrushInputPoint | null = null
   /** pressure of the most recently placed dab (drives next spacing) */
@@ -222,6 +229,8 @@ export class SimpleBrushEngine implements BrushEngine {
   beginStroke(ctx: BrushContext): void {
     this.ctx = ctx
     this.rng = createBrushRng(this.options.seed)
+    this.spline.reset()
+    this.lastRawPoint = null
     this.lastPoint = null
     this.lastPressure = 0
     this.residual = 0
@@ -234,30 +243,68 @@ export class SimpleBrushEngine implements BrushEngine {
       throw new Error('SimpleBrushEngine.addPoint called before beginStroke')
 
     const dabs: BrushDab[] = []
+    const resolvedPressure = this.resolvePressure(point, this.lastRawPoint)
+    this.lastRawPoint = point
 
     // First point of the stroke: stamp it so the start endpoint is covered.
     if (!this.lastPoint) {
-      const pressure = this.resolvePressure(point, null)
-      const dab = this.makeDab(point.x, point.y, pressure, 0, this.lastAngle)
+      if (this.options.curveSmoothing)
+        this.spline.push({ ...point, pressure: resolvedPressure, hasPressure: true })
+      const dab = this.makeDab(point.x, point.y, resolvedPressure, 0, this.lastAngle)
       dabs.push(dab)
       this.lastPoint = point
-      this.lastPressure = pressure
+      this.lastPressure = resolvedPressure
       this.residual = 0
       return dabs
     }
 
-    const ax = this.lastPoint.x
-    const ay = this.lastPoint.y
+    if (!this.options.curveSmoothing) {
+      this.emitSegment(point, resolvedPressure, dabs)
+      return dabs
+    }
+
+    for (const sub of this.spline.push({ ...point, pressure: resolvedPressure, hasPressure: true }))
+      this.emitSegment(sub, sub.pressure, dabs)
+
+    return dabs
+  }
+
+  endStroke(): BrushDab[] {
+    if (!this.lastPoint)
+      return []
+
+    const dabs: BrushDab[] = []
+    if (this.options.curveSmoothing) {
+      for (const sub of this.spline.finish())
+        this.emitSegment(sub, sub.pressure, dabs)
+    }
+
+    const dab = this.makeDab(
+      this.lastPoint.x,
+      this.lastPoint.y,
+      this.lastPressure,
+      this.strokeDistance,
+      this.lastAngle,
+      this.options.taperOut > 0,
+    )
+    dabs.push(dab)
+    this.reset()
+    return dabs
+  }
+
+  private emitSegment(point: BrushInputPoint, bp: number, dabs: BrushDab[]): void {
+    const prev = this.lastPoint!
+    const ax = prev.x
+    const ay = prev.y
     const ap = this.lastPressure
     const dx = point.x - ax
     const dy = point.y - ay
     const segLen = Math.hypot(dx, dy)
-    const bp = this.resolvePressure(point, this.lastPoint)
 
     if (segLen === 0) {
       this.lastPoint = point
       this.lastPressure = bp
-      return dabs
+      return
     }
 
     const strokeAngle = Math.atan2(dy, dx)
@@ -287,26 +334,12 @@ export class SimpleBrushEngine implements BrushEngine {
     this.strokeDistance += segLen
     this.lastPoint = point
     this.lastPressure = bp
-    return dabs
-  }
-
-  endStroke(): BrushDab[] {
-    if (!this.lastPoint)
-      return []
-    const dab = this.makeDab(
-      this.lastPoint.x,
-      this.lastPoint.y,
-      this.lastPressure,
-      this.strokeDistance,
-      this.lastAngle,
-      this.options.taperOut > 0,
-    )
-    this.reset()
-    return [dab]
   }
 
   private reset(): void {
     this.ctx = null
+    this.spline.reset()
+    this.lastRawPoint = null
     this.lastPoint = null
     this.lastPressure = 0
     this.residual = 0

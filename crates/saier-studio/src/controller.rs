@@ -3403,18 +3403,22 @@ impl StudioController {
         {
             return Vec::new();
         }
-        let Some(last_pt) = self.predictor.last_point() else {
-            return Vec::new();
-        };
-        let max_pred = (self.brush_radius * 1.5).clamp(4.0, 14.0);
-        let future = self.predictor.predict_ahead(1, 6.0, max_pred);
-        if future.is_empty() {
-            return Vec::new();
+        let tail_doc = self.dab_gen.pending_tail_points();
+        let mut pts = Vec::with_capacity(tail_doc.len() + 2);
+        for [dx, dy] in tail_doc {
+            pts.push(self.doc_to_screen(dx, dy));
         }
-        let mut pts = Vec::with_capacity(future.len() + 1);
-        pts.push(self.doc_to_screen(last_pt.x, last_pt.y));
-        for p in future {
-            pts.push(self.doc_to_screen(p.x, p.y));
+        if let Some(last_pt) = self.predictor.last_point() {
+            let max_pred = (self.brush_radius * 1.5).clamp(4.0, 14.0);
+            let future = self.predictor.predict_ahead(1, 6.0, max_pred);
+            if !future.is_empty() {
+                if pts.is_empty() {
+                    pts.push(self.doc_to_screen(last_pt.x, last_pt.y));
+                }
+                for p in future {
+                    pts.push(self.doc_to_screen(p.x, p.y));
+                }
+            }
         }
         pts
     }
@@ -7973,8 +7977,13 @@ impl StudioController {
                     }
                 }
             }
+            for dab in self.dab_gen.finish_stroke(&preset, self.color) {
+                for sd in expand_symmetry_dabs(std::slice::from_ref(&dab), &self.symmetry) {
+                    self.selection
+                        .paint_disk(sd.x, sd.y, sd.radius, self.brush_hardness, erase);
+                }
+            }
             self.rebuild_selection_contours();
-            self.dab_gen.end_stroke();
             return;
         }
 
@@ -8123,16 +8132,18 @@ impl StudioController {
             if self.tool != ActiveTool::Liquify {
                 let preset = self.current_preset();
                 let tail = self.stabilizer.flush_tail();
-                if !tail.is_empty() {
-                    let mut dabs = Vec::new();
-                    for pt in tail {
-                        dabs.extend(self.dab_gen.add_point(&preset, self.color, pt));
-                    }
+                let mut dabs = Vec::new();
+                for pt in tail {
+                    dabs.extend(self.dab_gen.add_point(&preset, self.color, pt));
+                }
+                dabs.extend(self.dab_gen.finish_stroke(&preset, self.color));
+                if !dabs.is_empty() {
                     let sym_dabs = expand_symmetry_dabs(&dabs, &self.symmetry);
                     self.apply_smudge_dabs(&sym_dabs);
                 }
+            } else {
+                self.dab_gen.end_stroke();
             }
-            self.dab_gen.end_stroke();
             self.smudge_dirty = false;
             self.smudge_sample_tiles.clear();
             let touched = std::mem::take(&mut self.smudge_touched);
@@ -8193,47 +8204,50 @@ impl StudioController {
             return;
         }
 
-        // Catch up any remaining lag from SAI2 weighted/pull-string stabilizer on pen-up.
+        // Catch up any remaining lag from SAI2 weighted/pull-string stabilizer on pen-up,
+        // then flush the pending 1-point-lag Catmull-Rom tail segment.
         let tail = self.stabilizer.flush_tail();
-        if !tail.is_empty() {
+        {
             let preset = self.current_preset();
-            let snap_opt = self.router.store().snapshot("main").ok();
-            let custom_tip = self.custom_tips.get(&self.active_tip_id).cloned();
+            let dab_color = if self
+                .live_session
+                .as_ref()
+                .is_some_and(LiveStrokeSession::is_mask_mode)
+            {
+                [1.0, 1.0, 1.0, 1.0]
+            } else {
+                self.color
+            };
+            let mut raw_dabs = Vec::new();
             for pt in tail {
                 self.stroke_points_count += 1;
                 self.active_stroke_points.push(pt);
-                let dab_color = if self
-                    .live_session
-                    .as_ref()
-                    .is_some_and(LiveStrokeSession::is_mask_mode)
-                {
-                    [1.0, 1.0, 1.0, 1.0]
-                } else {
-                    self.color
-                };
-                let mut raw_dabs = self.dab_gen.add_point(&preset, dab_color, pt);
-                if self.tool == ActiveTool::BinaryPen {
-                    for d in &mut raw_dabs {
-                        d.binary_mode = true;
-                    }
+                raw_dabs.extend(self.dab_gen.add_point(&preset, dab_color, pt));
+            }
+            raw_dabs.extend(self.dab_gen.finish_stroke(&preset, dab_color));
+            if self.tool == ActiveTool::BinaryPen {
+                for d in &mut raw_dabs {
+                    d.binary_mode = true;
                 }
-                let dabs = expand_symmetry_dabs(&raw_dabs, &self.symmetry);
+            }
+            let dabs = expand_symmetry_dabs(&raw_dabs, &self.symmetry);
+            if !dabs.is_empty() {
                 if self.gpu_live_stroke_active {
                     self.gpu_live_stroke_dabs.extend(dabs);
                 } else {
+                    let snap_opt = self.router.store().snapshot("main").ok();
+                    let custom_tip = self.custom_tips.get(&self.active_tip_id).cloned();
                     {
                         let sel_ref = (!self.selection.is_empty()).then_some(&self.selection);
                         if let (Some(snap), Some(session)) = (&snap_opt, &mut self.live_session) {
-                            for dab in &dabs {
-                                session.paint_dab_masked_with_assets(
-                                    snap,
-                                    self.router.store().pool(),
-                                    dab,
-                                    sel_ref,
-                                    None,
-                                    custom_tip.as_ref(),
-                                );
-                            }
+                            session.paint_dabs_masked_with_assets(
+                                snap,
+                                self.router.store().pool(),
+                                &dabs,
+                                sel_ref,
+                                None,
+                                custom_tip.as_ref(),
+                            );
                         }
                     }
                     for dab in &dabs {
@@ -8368,6 +8382,10 @@ impl StudioController {
                     session.paint_dab_masked(&snap, self.router.store().pool(), &dab, sel_ref);
                     dirty_dabs.push([dab.x, dab.y, dab.radius]);
                 }
+            }
+            for dab in dg.finish_stroke(&preset, self.color) {
+                session.paint_dab_masked(&snap, self.router.store().pool(), &dab, sel_ref);
+                dirty_dabs.push([dab.x, dab.y, dab.radius]);
             }
         }
         for [bx, by, br] in dirty_dabs {
@@ -10442,6 +10460,20 @@ impl StudioController {
                             let buf = scratch.entry(coord).or_default();
                             rasterize_dab_into_tile(buf, coord, &dab, false, false);
                         }
+                    }
+                }
+                for dab in dg.finish_stroke(&preset, stroke.color) {
+                    for coord in touched_tiles_for_dab(&dab) {
+                        let (ox, oy) = coord.pixel_origin();
+                        if ox >= nw as i32
+                            || oy >= nh as i32
+                            || ox + TILE_SIZE as i32 <= 0
+                            || oy + TILE_SIZE as i32 <= 0
+                        {
+                            continue;
+                        }
+                        let buf = scratch.entry(coord).or_default();
+                        rasterize_dab_into_tile(buf, coord, &dab, false, false);
                     }
                 }
             }

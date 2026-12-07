@@ -93,6 +93,7 @@ function createFakePainter(options: { presetId?: BrushPresetId, hasSampler?: boo
   return {
     brush: {
       getStabilizerStrength: vi.fn(() => 1),
+      listPresets: vi.fn(() => []),
       setColorAmount: vi.fn(),
       createCustomPreset: vi.fn((createOptions: { name: string, group?: string }) => ({
         id: 'custom-brush' as BrushPresetId,

@@ -140,7 +140,9 @@ const stabilizerStrength = shallowRef(normalizeStabilizerStrength(
 const activePreset = computed(() => presets.value.find(preset => preset.id === presetId.value))
 const presetsFull = computed(() => {
   void presets.value
-  return props.painter.brush.listPresets()
+  return typeof props.painter.brush.listPresets === 'function'
+    ? props.painter.brush.listPresets()
+    : []
 })
 const showMixingControls = computed(() => activePreset.value?.supportsMixingControls ?? activePreset.value?.engine === 'smudge')
 const canRemoveActivePreset = computed(() => Boolean(activePreset.value?.custom))

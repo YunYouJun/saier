@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { nextTick, shallowRef, watch } from 'vue'
+import { computed, nextTick, shallowRef, watch } from 'vue'
+import { useAppRelease } from '~/composables/useAppRelease'
+import { formatAssetSize } from '~/utils/appReleaseManifest'
 import Logos from './Logos.vue'
 
 export interface SiteClientGuideRow {
@@ -35,10 +37,28 @@ const emit = defineEmits<{
 const closeButton = shallowRef<HTMLButtonElement>()
 let returnFocus: HTMLElement | null = null
 
+const { load: loadReleaseManifest, manifest, versionLabel } = useAppRelease({
+  repo: 'YunYouJun/saier',
+  file: 'studio-latest.json',
+})
+
+const releaseSummaryLine = computed(() => {
+  const m = manifest.value
+  if (!m)
+    return ''
+  const parts = [versionLabel.value]
+  if (m.assets.macosArm64Dmg)
+    parts.push(`macOS ${formatAssetSize(m.assets.macosArm64Dmg.size)}`)
+  if (m.assets.windowsX64Zip)
+    parts.push(`Windows ${formatAssetSize(m.assets.windowsX64Zip.size)}`)
+  return parts.join(' · ')
+})
+
 watch(
   () => props.open,
   async (open) => {
     if (open) {
+      void loadReleaseManifest()
       returnFocus = document.activeElement instanceof HTMLElement
         ? document.activeElement
         : null
@@ -88,6 +108,10 @@ watch(
 
       <p class="site-client-guide__summary">
         {{ labels.summary }}
+      </p>
+
+      <p v-if="releaseSummaryLine" class="site-client-guide__release-meta">
+        {{ releaseSummaryLine }}
       </p>
 
       <div class="site-client-guide__table-wrap">
@@ -234,6 +258,20 @@ watch(
   color: var(--saier-color-text-muted);
   font-size: 13px;
   line-height: 1.6;
+}
+
+.site-client-guide__release-meta {
+  display: inline-flex;
+  align-items: center;
+  justify-self: start;
+  margin: -6px 0 0;
+  padding: 4px 10px;
+  border: 1px solid var(--saier-color-border);
+  border-radius: 999px;
+  background: var(--saier-color-panel-raised);
+  color: var(--saier-color-text-muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
 }
 
 .site-client-guide__table-wrap {

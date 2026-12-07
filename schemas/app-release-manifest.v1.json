@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://saier.yunyoujun.cn/schemas/app-release-manifest.v1.json",
+  "title": "Saier App Release Manifest v1",
+  "description": "Cross-project release manifest contract published on the release-meta branch and consumed by static landing pages (www.yunle.fun/apps/<app>) and desktop auto-updaters.",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "product",
+    "tag",
+    "version",
+    "prerelease",
+    "publishedAt",
+    "homepage",
+    "releaseUrl",
+    "checksumsUrl",
+    "assets"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1,
+      "description": "Manifest contract version."
+    },
+    "product": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Human-readable product display name (e.g. 'Saier Studio')."
+    },
+    "tag": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Git release tag used for asset downloads (e.g. 'studio-v0.1.0')."
+    },
+    "version": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Normalized SemVer version stripped of the tag prefix (e.g. '0.1.0')."
+    },
+    "prerelease": {
+      "type": "boolean",
+      "description": "Whether the release tag represents a pre-release channel (contains a SemVer pre-release suffix)."
+    },
+    "publishedAt": {
+      "type": "string",
+      "format": "date-time",
+      "description": "UTC ISO-8601 publication timestamp."
+    },
+    "homepage": {
+      "type": "string",
+      "format": "uri",
+      "description": "Product landing page URL (e.g. 'https://www.yunle.fun/apps/saier')."
+    },
+    "releaseUrl": {
+      "type": "string",
+      "format": "uri",
+      "description": "Canonical release notes / fallback download page URL."
+    },
+    "checksumsUrl": {
+      "type": "string",
+      "format": "uri",
+      "description": "URL to SHA256SUMS.txt covering all release artifacts."
+    },
+    "assets": {
+      "type": "object",
+      "description": "Platform-keyed downloadable artifacts (camelCase keys such as macosArm64Dmg, macosArm64Zip, windowsX64Zip, linuxX64Cli, windowsX64Cli, blenderExtension).",
+      "additionalProperties": {
+        "$ref": "#/$defs/ReleaseAsset"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "ReleaseAsset": {
+      "type": "object",
+      "required": ["name", "url", "size", "sha256"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "url": {
+          "type": "string",
+          "format": "uri"
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

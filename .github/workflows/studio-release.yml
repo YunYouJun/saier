@@ -226,72 +226,17 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Compute SHA256 checksums
-        working-directory: release-assets
-        run: sha256sum * > SHA256SUMS.txt
-
-      - name: Generate studio-latest.json manifest
+      - name: Generate SHA256 checksums and studio-latest.json manifest
         env:
           TAG: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
         run: |
-          python3 - <<'PY'
-          import datetime
-          import hashlib
-          import json
-          import os
-          from pathlib import Path
-
-          tag = os.environ["TAG"]
-          repo = os.environ["REPO"]
-          version = tag.removeprefix("studio-v").removeprefix("v")
-          prerelease = "-" in version
-          assets_dir = Path("release-assets")
-          base_url = f"https://github.com/{repo}/releases/download/{tag}"
-
-          def asset_info(filename: str):
-              p = assets_dir / filename
-              if not p.is_file():
-                  return None
-              sha256 = hashlib.sha256(p.read_bytes()).hexdigest()
-              return {
-                  "name": filename,
-                  "url": f"{base_url}/{filename}",
-                  "size": p.stat().st_size,
-                  "sha256": sha256,
-              }
-
-          def first_matching(prefix: str, suffix: str):
-              for p in sorted(assets_dir.iterdir()):
-                  if p.is_file() and p.name.startswith(prefix) and p.name.endswith(suffix):
-                      return asset_info(p.name)
-              return None
-
-          manifest = {
-              "schemaVersion": 1,
-              "product": "Saier Studio",
-              "tag": tag,
-              "version": version,
-              "prerelease": prerelease,
-              "publishedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-              "homepage": "https://www.yunle.fun/apps/saier",
-              "releaseUrl": f"https://github.com/{repo}/releases/tag/{tag}",
-              "checksumsUrl": f"{base_url}/SHA256SUMS.txt",
-              "assets": {
-                  "macosArm64Dmg": first_matching("Saier-Studio-macos-", ".dmg"),
-                  "macosArm64Zip": first_matching("Saier-Studio-macos-", ".zip"),
-                  "windowsX64Zip": asset_info("Saier-Studio-windows-x86_64.zip"),
-                  "linuxX64Cli": asset_info("saier-studio-cli-linux-x86_64.tar.gz"),
-                  "windowsX64Cli": asset_info("saier-studio-cli-windows-x86_64.zip"),
-                  "blenderExtension": asset_info("saier-studio-blender-bridge.zip"),
-              },
-          }
-          manifest["assets"] = {k: v for k, v in manifest["assets"].items() if v is not None}
-          (assets_dir / "studio-latest.json").write_text(
-              json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
-              encoding="utf-8",
-          )
-          PY
+          python3 scripts/generate-release-manifest.py \
+            --assets-dir release-assets \
+            --tag "$TAG" \
+            --repo "$REPO" \
+            --product "Saier Studio" \
+            --homepage "https://www.yunle.fun/apps/saier"
 
       - name: Create or update GitHub Release
         env:

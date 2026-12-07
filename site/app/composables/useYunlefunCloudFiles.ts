@@ -1,7 +1,4 @@
 import type { SaierProjectFile } from '@saier/core'
-import type {
-  YunlefunCloudbaseApp,
-} from './useYunlefunAuth'
 import { SAIER_PROJECT_FORMAT } from '@saier/core'
 import { computed, readonly, watch } from 'vue'
 import { useRuntimeConfig, useState } from '#imports'
@@ -12,11 +9,10 @@ import {
   isYunlefunStorageUnavailableMessage,
   normalizeYunlefunCloudErrorMessage,
 } from '../utils/yunlefunCloudErrors'
-import { useFileAccount } from './useFileAccount'
+import { useStorageAccount } from './useStorageAccount'
 
 export const SAIER_CLOUD_FILE_MAX_BYTES = 200 * 1024 * 1024
 
-const USER_STORAGE_API_FUNCTION_NAME = 'user-storage-api'
 const SAIER_APP_ID = 'saier'
 const PROJECT_KIND = 'project'
 
@@ -168,12 +164,10 @@ export function useYunlefunCloudFiles() {
   const config = useRuntimeConfig() as unknown as YunlefunCloudRuntimeConfig
   const {
     account,
-    getCloudbaseApp,
-    enabled: useFileApi,
-    call: callFileApi,
+    call: callStorageGateway,
     isAuthenticated,
     signIn,
-  } = useFileAccount()
+  } = useStorageAccount()
 
   const files = useState<YunlefunCloudFile[]>('yunlefun:cloud-files:files', () => [])
   const quota = useState<YunlefunCloudStorageQuota | null>('yunlefun:cloud-files:quota', () => null)
@@ -218,7 +212,7 @@ export function useYunlefunCloudFiles() {
     lastError.value = ''
 
     try {
-      const snapshot = await callUserStorageApi('getStorageQuota', {})
+      const snapshot = await callStorageApi('getStorageQuota', {})
       const parsed = parseQuotaSnapshot(snapshot)
       if (!parsed)
         throw createFailureError('database_unavailable')
@@ -243,8 +237,8 @@ export function useYunlefunCloudFiles() {
 
     try {
       const [quotaSnapshot, listSnapshot] = await Promise.all([
-        callUserStorageApi('getStorageQuota', {}),
-        callUserStorageApi('listStorageFiles', { appId: SAIER_APP_ID, kind: PROJECT_KIND, limit: 100 }),
+        callStorageApi('getStorageQuota', {}),
+        callStorageApi('listStorageFiles', { appId: SAIER_APP_ID, kind: PROJECT_KIND, limit: 100 }),
       ])
       const parsedQuota = parseQuotaSnapshot(quotaSnapshot)
       const parsedList = parseListStorageFilesResult(listSnapshot)
@@ -287,11 +281,9 @@ export function useYunlefunCloudFiles() {
     lastFailure.value = null
     lastError.value = ''
 
-    let cleanupUpload: (() => Promise<void>) | undefined
-
     try {
       const fileName = `${safeFileName(options.name)}.saier.project.json`
-      const reserved = parseReserveStorageUploadResult(await callUserStorageApi('reserveStorageUpload', {
+      const reserved = parseReserveStorageUploadResult(await callStorageApi('reserveStorageUpload', {
         appId: SAIER_APP_ID,
         contentType: 'application/json',
         fileName,
@@ -303,18 +295,14 @@ export function useYunlefunCloudFiles() {
       quota.value = reserved.quota
 
       const file = new File([blob], fileName, { type: 'application/json' })
-      const upload = await uploadReservedFile({
+      await uploadReservedFile({
         upload: reserved.upload,
-        storageKey: reserved.file.storageKey,
         file,
         onProgress: progress => uploadProgress.value = progress,
-        legacy: useFileApi ? undefined : ensureCloudbaseApp,
       })
-      cleanupUpload = upload.cleanup
 
       status.value = 'finalizing'
-      const finalized = parseFinalizeStorageUploadResult(await callUserStorageApi('finalizeStorageUpload', {
-        ...(upload.fileId && { fileId: upload.fileId }),
+      const finalized = parseFinalizeStorageUploadResult(await callStorageApi('finalizeStorageUpload', {
         reservationId: reserved.file.reservationId,
         storageKey: reserved.file.storageKey,
       }))
@@ -333,7 +321,6 @@ export function useYunlefunCloudFiles() {
       return { file: cloudFile, ok: true, quota: finalized.quota }
     }
     catch (error) {
-      await cleanupUpload?.()
       const reason = mapStorageError(error, 'storage_unavailable')
       setFailure(reason, error)
       return failureResult(reason, error)
@@ -352,7 +339,7 @@ export function useYunlefunCloudFiles() {
       if (!isCurrentAccountFile(file, account.value!.uid))
         throw createFailureError('download_failed')
 
-      const downloaded = parseDownloadStorageFileResult(await callUserStorageApi('downloadStorageFile', {
+      const downloaded = parseDownloadStorageFileResult(await callStorageApi('downloadStorageFile', {
         maxBytes: maxBytes.value,
         reservationId: file.reservationId,
       }))
@@ -388,7 +375,7 @@ export function useYunlefunCloudFiles() {
       if (!isCurrentAccountFile(file, account.value!.uid))
         throw createFailureError('database_unavailable')
 
-      const deleted = parseDeleteStorageFileResult(await callUserStorageApi('deleteStorageFile', {
+      const deleted = parseDeleteStorageFileResult(await callStorageApi('deleteStorageFile', {
         reservationId: file.reservationId,
       }))
       if (!deleted)
@@ -419,7 +406,7 @@ export function useYunlefunCloudFiles() {
         throw createFailureError('rename_failed')
 
       const fileName = `${safeFileName(name)}.saier.project.json`
-      const renamed = parseRenameStorageFileResult(await callUserStorageApi('renameStorageFile', {
+      const renamed = parseRenameStorageFileResult(await callStorageApi('renameStorageFile', {
         appId: SAIER_APP_ID,
         fileName,
         kind: PROJECT_KIND,
@@ -474,27 +461,8 @@ export function useYunlefunCloudFiles() {
     }
   }
 
-  async function ensureCloudbaseApp(): Promise<YunlefunCloudbaseApp> {
-    const app = await getCloudbaseApp()
-    if (!app)
-      throw createFailureError('storage_unavailable')
-    return app
-  }
-
-  async function callUserStorageApi(action: string, data: Record<string, unknown>): Promise<unknown> {
-    if (useFileApi)
-      return callFileApi(action, data)
-    const app = await ensureCloudbaseApp()
-    if (!app.callFunction)
-      throw createFailureError('database_unavailable')
-
-    const response = await app.callFunction({
-      name: USER_STORAGE_API_FUNCTION_NAME,
-      data: { action, ...data },
-    })
-    if (response.result === undefined)
-      throw createFailureError('database_unavailable')
-    return response.result
+  async function callStorageApi(action: string, data: Record<string, unknown>): Promise<unknown> {
+    return callStorageGateway(action, data)
   }
 
   function setFailure(reason: YunlefunCloudFileFailure, error?: unknown): void {

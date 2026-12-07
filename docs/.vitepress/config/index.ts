@@ -31,6 +31,7 @@ const DESIGN: DefaultTheme.NavItemWithLink[] = [
   { text: 'Native Engine (Rust + MCP)', link: '/design/native-engine' },
   { text: '3D Reference & Blender Bridge', link: '/design/3d-reference-and-blender' },
   { text: 'Brush Studio & Marketplace', link: '/design/brush-ecosystem' },
+  { text: 'CloudBase 退出与迁移', link: '/design/cloudbase-migration' },
   { text: 'YunLeFun Test Accounts', link: '/design/test-accounts' },
 ]
 

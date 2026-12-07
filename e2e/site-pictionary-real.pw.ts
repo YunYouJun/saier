@@ -6,11 +6,10 @@ import { signedInYunlefunSitePage } from './fixtures/yunlefun-browser-session'
 import { getYunlefunTestAccountCredentials } from './fixtures/yunlefun-test-accounts'
 
 const SITE_URL = process.env.SAIER_SITE_E2E_URL ?? 'http://127.0.0.1:8090'
-const YUNLEFUN_CLOUDBASE_ENV = process.env.NUXT_PUBLIC_YUNLEFUN_CLOUDBASE_ENV ?? 'yunlefun-8g7ybcxc7345c490'
-const REAL_E2E_ENABLED = process.env.SAIER_E2E_YUNLEFUN_REAL === '1'
+const REAL_E2E_ENABLED = process.env.SAIER_E2E_YUNLEFUN_REAL === '1' && Boolean(process.env.NUXT_PUBLIC_SAIER_ROOMS_API)
 
 test.describe('Pictionary with real YunLeFun test accounts', () => {
-  test.skip(!REAL_E2E_ENABLED, 'Set SAIER_E2E_YUNLEFUN_REAL=1 to run production CloudBase smoke tests.')
+  test.skip(!REAL_E2E_ENABLED, 'Set SAIER_E2E_YUNLEFUN_REAL=1 and NUXT_PUBLIC_SAIER_ROOMS_API to run Pictionary HTTP smoke tests.')
   test.use({ actionTimeout: 15_000 })
   test.setTimeout(240_000)
 
@@ -75,7 +74,6 @@ async function signedInActivityPage(
   credentials: { password: string, username: string },
 ): Promise<Page> {
   return signedInYunlefunSitePage(context, credentials, {
-    cloudbaseEnv: YUNLEFUN_CLOUDBASE_ENV,
     siteUrl: SITE_URL,
   })
 }

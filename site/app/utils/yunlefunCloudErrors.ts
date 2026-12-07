@@ -7,7 +7,7 @@ export function normalizeYunlefunCloudErrorMessage(error: unknown): string {
   if (!raw)
     return ''
 
-  return cleanupCloudbaseErrorMessage(readCloudbasePayloadMessage(raw) ?? raw)
+  return cleanupCloudErrorMessage(readJsonPayloadMessage(raw) ?? raw)
 }
 
 export function isYunlefunQuotaExceededMessage(message: string): boolean {
@@ -18,7 +18,7 @@ export function isYunlefunStorageUnavailableMessage(message: string): boolean {
   return /storage_unavailable|cloud storage|storage security|storage.*authority|Have no access right to the storage|security domain|uploadFile|getTempFileURL|deleteFile|fileid|文件上传|文件下载|存储.*(?:不可用|失败)/i.test(message)
 }
 
-function readCloudbasePayloadMessage(message: string): string | undefined {
+function readJsonPayloadMessage(message: string): string | undefined {
   const trimmed = message.trim()
   if (!trimmed.startsWith('{'))
     return undefined
@@ -36,7 +36,7 @@ function readCloudbasePayloadMessage(message: string): string | undefined {
   }
 }
 
-function cleanupCloudbaseErrorMessage(message: string): string {
+function cleanupCloudErrorMessage(message: string): string {
   return message
     .replace(/^\[FUNCTIONS_EXECUTE_FAIL\]\s*/i, '')
     .replace(/^Error:\s*/i, '')

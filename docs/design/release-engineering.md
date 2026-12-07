@@ -10,10 +10,10 @@ This document standardizes how multi-platform desktop builds, release tags, stat
 
 Separate npm library releases from desktop/native binary releases by tag namespace:
 
-| Track                | Tag pattern                       | Triggered workflow                                               | Purpose                                                       |
-| -------------------- | --------------------------------- | ---------------------------------------------------------------- | ------------------------------------------------------------- |
-| Web / npm packages   | `v*` (e.g. `v0.1.6`)              | [release.yml](../../.github/workflows/release.yml)               | Publishes `@saier/*` & `saier` to npm                         |
-| Native desktop / CLI | `<app>-v*` (e.g. `studio-v0.1.0`) | [studio-release.yml](../../.github/workflows/studio-release.yml) | Builds macOS / Windows / CLI bundles & updates `release-meta` |
+| Track                | Tag pattern                       | Triggered workflow                     | Purpose                                                       |
+| -------------------- | --------------------------------- | -------------------------------------- | ------------------------------------------------------------- |
+| Web / npm packages   | `v*` (e.g. `v0.1.6`)              | `.github/workflows/release.yml`        | Publishes `@saier/*` & `saier` to npm                         |
+| Native desktop / CLI | `<app>-v*` (e.g. `studio-v0.1.0`) | `.github/workflows/studio-release.yml` | Builds macOS / Windows / CLI bundles & updates `release-meta` |
 
 **Pre-release rule**: Always inspect the stripped SemVer version (`version = tag.removeprefix("studio-v")`), **not** the raw tag string, when deciding `prerelease`: `"-" in version` correctly treats `studio-v0.1.0` as stable (`false`) and `studio-v0.2.0-beta.1` as prerelease (`true`).
 
@@ -23,10 +23,10 @@ Separate npm library releases from desktop/native binary releases by tag namespa
 
 Never hardcode `/releases/latest/download/...` on repositories that also publish `v*` npm releases (GitHub switches `latest` to npm tags whenever an npm release occurs).
 
-Instead, `publish-release` runs [`scripts/generate-release-manifest.py`](../../scripts/generate-release-manifest.py) against the collected `release-assets/` directory and writes:
+Instead, `publish-release` runs `scripts/generate-release-manifest.py` against the collected `release-assets/` directory and writes:
 
 1. `SHA256SUMS.txt` (sorted SHA-256 digests)
-2. `studio-latest.json` (conforming to [`schemas/app-release-manifest.v1.json`](../../schemas/app-release-manifest.v1.json))
+2. `studio-latest.json` (conforming to `schemas/app-release-manifest.v1.json`)
 
 Both files are attached to the GitHub Release **and** committed to the orphan `release-meta` branch:
 
@@ -35,7 +35,7 @@ Both files are attached to the GitHub Release **and** committed to the orphan `r
 
 ### Reusing in Static Landing Pages (`www.yunle.fun/apps/<app>`)
 
-Consume the manifest via jsDelivr first (CDN-cached, no GitHub API 60 req/hr limit) with `raw.githubusercontent.com` as automatic fallback, implemented in [`site/app/utils/appReleaseManifest.ts`](../../site/app/utils/appReleaseManifest.ts) and [`site/app/composables/useAppRelease.ts`](../../site/app/composables/useAppRelease.ts):
+Consume the manifest via jsDelivr first (CDN-cached, no GitHub API 60 req/hr limit) with `raw.githubusercontent.com` as automatic fallback, implemented in `site/app/utils/appReleaseManifest.ts` and `site/app/composables/useAppRelease.ts`:
 
 ```ts
 import { useAppRelease } from '~/composables/useAppRelease'
@@ -51,7 +51,7 @@ const { load, manifest, recommendedAsset, versionLabel } = useAppRelease({
 - Fallback Raw URL: `https://raw.githubusercontent.com/YunYouJun/saier/release-meta/studio-latest.json`
 - Fallback UI CTA URL when offline: `https://github.com/YunYouJun/saier/releases`
 
-When migrating binaries to CloudBase / COS / R2 later, only update `--base-url` / `url` inside the manifest generator; landing pages and desktop auto-updaters need zero code changes.
+When migrating binaries to COS / R2 / self-hosted CDN later, only update `--base-url` / `url` inside the manifest generator; landing pages and desktop auto-updaters need zero code changes.
 
 ---
 

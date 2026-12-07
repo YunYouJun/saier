@@ -1,6 +1,6 @@
-import { deriveSsoPkceChallenge } from '@yunlefun/sso/protocol'
+import { derivePkceChallenge } from '@yunlefun/auth/protocol'
 
-interface FileSession {
+interface StorageSession {
   access: string
   refresh: string
   expiresAt: number
@@ -19,7 +19,7 @@ function secureUrl(value: string): URL {
   const url = new URL(value)
   const loopback = ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)
   if (url.username || url.password || url.search || url.hash || (url.protocol !== 'https:' && !(loopback && url.protocol === 'http:')))
-    throw new Error('Invalid file service URL')
+    throw new Error('Invalid storage service URL')
   return url
 }
 
@@ -37,18 +37,18 @@ function read<T>(storage: Storage, key: string): T | undefined {
   catch { storage.removeItem(key) }
 }
 
-/** One browser tab's PKCE flow and rotating file credentials. */
-export function createFileOAuth(endpoint: string, issuer: string, storage: Storage, onAccount: (uid: string | undefined) => void) {
+/** One browser tab's PKCE flow and rotating storage credentials. */
+export function createStorageOAuth(endpoint: string, issuer: string, storage: Storage, onAccount: (uid: string | undefined) => void) {
   const api = secureUrl(endpoint).href
   const authority = secureUrl(issuer).href.replace(/\/$/, '')
-  const resource = 'https://files.yunle.fun'
-  const clientId = 'saier-files-web'
-  const redirectUri = `${location.origin}/auth/files/callback`
-  const base = `saier.files.v1:${authority}:${api}:`
+  const resource = 'https://storage.yunle.fun'
+  const clientId = 'saier-storage-web'
+  const redirectUri = `${location.origin}/auth/storage/callback`
+  const base = `saier.storage.v1:${authority}:${api}:`
   const pendingKey = `${base}pending`
   const sessionKey = `${base}session`
-  let session = read<FileSession>(storage, sessionKey)
-  let refreshing: Promise<FileSession> | undefined
+  let session = read<StorageSession>(storage, sessionKey)
+  let refreshing: Promise<StorageSession> | undefined
   let generation = 0
 
   function clear(): void {
@@ -59,7 +59,7 @@ export function createFileOAuth(endpoint: string, issuer: string, storage: Stora
     storage.removeItem(pendingKey)
     onAccount(undefined)
   }
-  function save(value: FileSession, start: number): FileSession {
+  function save(value: StorageSession, start: number): StorageSession {
     if (generation !== start)
       throw new Error('not_authenticated')
     storage.setItem(sessionKey, JSON.stringify(value))
@@ -96,7 +96,7 @@ export function createFileOAuth(endpoint: string, issuer: string, storage: Stora
     }
     return response.json()
   }
-  async function current(): Promise<FileSession> {
+  async function current(): Promise<StorageSession> {
     if (!session)
       throw new Error('not_authenticated')
     if (session.expiresAt > Date.now() + 30_000)
@@ -127,7 +127,7 @@ export function createFileOAuth(endpoint: string, issuer: string, storage: Stora
       const path = location.pathname + location.search + location.hash
       storage.setItem(pendingKey, JSON.stringify({ state, verifier, expectedUid, started: Date.now(), path } satisfies PendingLogin))
       const url = new URL(`${authority}/oauth2/authorize`)
-      url.search = new URLSearchParams({ client_id: clientId, redirect_uri: redirectUri, resource, response_type: 'code', scope: 'openid offline_access files:read files:write', prompt: 'login consent select_account', code_challenge_method: 'S256', code_challenge: await deriveSsoPkceChallenge(verifier), state, nonce: randomSecret() }).toString()
+      url.search = new URLSearchParams({ client_id: clientId, redirect_uri: redirectUri, resource, response_type: 'code', scope: 'openid offline_access storage:read storage:write', prompt: 'login consent select_account', code_challenge_method: 'S256', code_challenge: await derivePkceChallenge(verifier), state, nonce: randomSecret() }).toString()
       location.assign(url.href)
     },
     async complete(expectedUid?: string): Promise<string> {

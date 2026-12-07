@@ -1,8 +1,5 @@
 import type { BrushPreset } from '@saier/core'
 import type { Painter } from 'saier'
-import type {
-  YunlefunCloudbaseApp,
-} from './useYunlefunAuth'
 import type { YunlefunCloudStorageQuota } from './useYunlefunCloudFiles'
 import { computed, readonly, watch } from 'vue'
 import { useState } from '#imports'
@@ -21,9 +18,8 @@ import {
   isYunlefunStorageUnavailableMessage,
   normalizeYunlefunCloudErrorMessage,
 } from '../utils/yunlefunCloudErrors'
-import { useFileAccount } from './useFileAccount'
+import { useStorageAccount } from './useStorageAccount'
 
-const USER_STORAGE_API_FUNCTION_NAME = 'user-storage-api'
 const SAIER_APP_ID = 'saier'
 const BRUSH_LIBRARY_KIND = 'brush-library'
 const BRUSH_LIBRARY_SLOT_KEY = 'default'
@@ -111,12 +107,10 @@ interface DownloadStorageFileResult {
 export function useYunlefunBrushLibrary() {
   const {
     account,
-    getCloudbaseApp,
-    enabled: useFileApi,
-    call: callFileApi,
+    call: callStorageGateway,
     isAuthenticated,
     signIn,
-  } = useFileAccount()
+  } = useStorageAccount()
 
   const status = useState<YunlefunBrushLibraryStatus>('yunlefun:brush-library:status', () => 'idle')
   const brushCount = useState<number>('yunlefun:brush-library:count', () => 0)
@@ -328,7 +322,7 @@ export function useYunlefunBrushLibrary() {
     quota?: YunlefunCloudStorageQuota
     updatedAt: number
   }> {
-    const listResult = parseListStorageFilesResult(await callUserStorageApi('listStorageFiles', {
+    const listResult = parseListStorageFilesResult(await callStorageApi('listStorageFiles', {
       appId: SAIER_APP_ID,
       kind: BRUSH_LIBRARY_KIND,
       limit: 1,
@@ -351,7 +345,7 @@ export function useYunlefunBrushLibrary() {
       throw createFailureError('download_failed')
 
     status.value = 'downloading'
-    const downloaded = parseDownloadStorageFileResult(await callUserStorageApi('downloadStorageFile', {
+    const downloaded = parseDownloadStorageFileResult(await callStorageApi('downloadStorageFile', {
       maxBytes: SAIER_BRUSH_LIBRARY_MAX_BYTES,
       reservationId: file.reservationId,
     }))
@@ -391,10 +385,8 @@ export function useYunlefunBrushLibrary() {
     lastFailure.value = null
     lastError.value = ''
 
-    let cleanupUpload: (() => Promise<void>) | undefined
-
     try {
-      const reserved = parseReserveStorageUploadResult(await callUserStorageApi('reserveStorageUpload', {
+      const reserved = parseReserveStorageUploadResult(await callStorageApi('reserveStorageUpload', {
         appId: SAIER_APP_ID,
         contentType: 'application/json',
         fileName: SAIER_BRUSH_LIBRARY_FILE_NAME,
@@ -406,18 +398,14 @@ export function useYunlefunBrushLibrary() {
         throw createFailureError('database_unavailable')
 
       const file = new File([blob], SAIER_BRUSH_LIBRARY_FILE_NAME, { type: 'application/json' })
-      const upload = await uploadReservedFile({
+      await uploadReservedFile({
         upload: reserved.upload,
-        storageKey: reserved.file.storageKey,
         file,
         onProgress: progress => uploadProgress.value = progress,
-        legacy: useFileApi ? undefined : ensureCloudbaseApp,
       })
-      cleanupUpload = upload.cleanup
 
       status.value = 'finalizing'
-      const finalized = parseFinalizeStorageUploadResult(await callUserStorageApi('finalizeStorageUpload', {
-        ...(upload.fileId && { fileId: upload.fileId }),
+      const finalized = parseFinalizeStorageUploadResult(await callStorageApi('finalizeStorageUpload', {
         reservationId: reserved.file.reservationId,
         storageKey: reserved.file.storageKey,
       }))
@@ -429,34 +417,14 @@ export function useYunlefunBrushLibrary() {
       return { ok: true, quota: finalized.quota }
     }
     catch (error) {
-      await cleanupUpload?.()
       const reason = mapBrushLibraryError(error, 'storage_unavailable')
       setFailure(reason, error)
       return failureResult(reason, error)
     }
   }
 
-  async function ensureCloudbaseApp(): Promise<YunlefunCloudbaseApp> {
-    const app = await getCloudbaseApp()
-    if (!app)
-      throw createFailureError('storage_unavailable')
-    return app
-  }
-
-  async function callUserStorageApi(action: string, data: Record<string, unknown>): Promise<unknown> {
-    if (useFileApi)
-      return callFileApi(action, data)
-    const app = await ensureCloudbaseApp()
-    if (!app.callFunction)
-      throw createFailureError('database_unavailable')
-
-    const response = await app.callFunction({
-      name: USER_STORAGE_API_FUNCTION_NAME,
-      data: { action, ...data },
-    })
-    if (response.result === undefined)
-      throw createFailureError('database_unavailable')
-    return response.result
+  async function callStorageApi(action: string, data: Record<string, unknown>): Promise<unknown> {
+    return callStorageGateway(action, data)
   }
 
   function setFailure(reason: YunlefunBrushLibraryFailure, error?: unknown): void {

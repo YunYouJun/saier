@@ -26,7 +26,7 @@ test('site cloud room command opens the backend-gated room dialog', async ({ pag
 
   const dialog = page.getByRole('dialog', { name: 'Cloud room' })
   await expect(dialog).toBeVisible()
-  await expect(dialog.getByText('Requires the saier-room-api backend.')).toBeVisible()
+  await expect(dialog.getByText('Requires the cloud rooms HTTP service (NUXT_PUBLIC_SAIER_ROOMS_API).')).toBeVisible()
   await expect(dialog.getByText('Sign in with YunLeFun to use cloud rooms.')).toBeVisible()
 
   const bootThrows = pageErrors.filter(m =>

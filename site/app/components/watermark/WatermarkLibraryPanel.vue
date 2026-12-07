@@ -1,210 +1,379 @@
 <script setup lang="ts">
 import type { LoadedPreset } from '~/features/watermark/preset'
 import type { PresetAssetDescriptor } from '~/features/watermark/preset-contract'
-import PainterFileInput from '@saier/vue/components/PainterFileInput.vue'
+import type { StorageWatermarkAsset } from '~/features/watermark/private-assets'
 import { computed, ref, watch } from 'vue'
-import { useRuntimeConfig } from '#imports'
-import { useYunlefunAuth } from '~/composables/useYunlefunAuth'
+import { useStorageAccount } from '~/composables/useStorageAccount'
 import { WATERMARK_IMAGE_TYPES } from '~/features/watermark/custom-asset'
 import { WATERMARK_ROLE_NAMES } from '~/features/watermark/editing'
 import { usePrivateWatermarks } from '~/features/watermark/usePrivateWatermarks'
 
-const props = defineProps<{ preset?: LoadedPreset, disabled?: boolean }>()
-const emit = defineEmits<{ import: [file: File, role: PresetAssetDescriptor['role'], recolorable: boolean] }>()
-const auth = useYunlefunAuth()
+const props = defineProps<{
+  preset?: LoadedPreset
+  disabled?: boolean
+}>()
+
+const emit = defineEmits<{
+  import: [file: File, role: PresetAssetDescriptor['role'], recolorable: boolean]
+}>()
+
 const config = useRuntimeConfig()
-const cloudEnabled = computed(() => config.public.saierPrivateAssetsEnabled === true || String(config.public.saierPrivateAssetsEnabled) === 'true')
-const owner = computed(() => auth.account.value?.uid)
-const library = usePrivateWatermarks({
-  userId: owner,
-  ensureSession: auth.getRuntimeAccessToken,
-  async invoke(data) {
-    const app = await auth.getCloudbaseApp()
-    if (!app?.callFunction)
-      throw new Error('当前环境不支持私有素材库')
-    return (await app.callFunction({ name: String(config.public.saierAssetsApiFunctionName), data })).result
-  },
-})
-const { items, nextCursor, loaded, busy, error, status, pendingUpload } = library
-const role = ref<PresetAssetDescriptor['role']>('small-seal')
+const storage = useStorageAccount()
+const enabled = computed(() => Boolean(config.public.saierPrivateAssetsEnabled))
+const role = ref<PresetAssetDescriptor['role']>('footer-signature')
 const recolorable = ref(true)
-const selected = ref('')
-const query = ref('')
-const locked = computed(() => props.disabled || busy.value)
-watch(() => props.preset, (preset) => {
-  if (!preset?.assets.some(asset => asset.id === selected.value))
-    selected.value = preset?.assets[0]?.id ?? ''
-}, { immediate: true })
-watch(owner, () => {
-  query.value = ''
+const authError = ref('')
+const signingIn = ref(false)
+
+const library = usePrivateWatermarks({
+  enabled: () => enabled.value,
+  userId: () => storage.account.value?.uid ?? null,
+  transport: () => storage.isAuthenticated.value ? { call: storage.call } : null,
 })
-function useFile(file: File): void {
-  emit('import', file, role.value, recolorable.value)
+
+watch([enabled, () => storage.account.value?.uid], ([isEnabled, uid]) => {
+  if (isEnabled && uid)
+    void library.refresh()
+}, { immediate: true })
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024)
+    return `${bytes} B`
+  if (bytes < 1024 * 1024)
+    return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
-async function choose(assetId: string): Promise<void> {
-  const user = owner.value
-  const file = await library.download(assetId)
-  if (file && owner.value === user && !props.disabled)
-    useFile(file)
-}
-async function uploadSelected(): Promise<void> {
-  const asset = props.preset?.assets.find(asset => asset.id === selected.value)
-  if (!asset || locked.value || pendingUpload.value)
+
+async function onSignIn(): Promise<void> {
+  if (props.disabled || signingIn.value)
     return
-  const user = owner.value
-  const blob = await new Promise<Blob | null>(resolve => asset.image.toBlob(resolve, 'image/png'))
-  if (blob && owner.value === user && !locked.value)
-    await library.upload(new File([blob], `${(asset.name || WATERMARK_ROLE_NAMES[asset.role]).replace(/\.[^.]+$/, '')}.png`, { type: 'image/png' }))
+  signingIn.value = true
+  authError.value = ''
+  try {
+    await storage.signIn('interactive')
+  }
+  catch (reason) {
+    authError.value = reason instanceof Error && reason.message ? reason.message : '连接云乐坊云存储失败'
+  }
+  finally {
+    signingIn.value = false
+  }
 }
+
+async function onUpload(file: File): Promise<void> {
+  if (props.disabled)
+    return
+  await library.upload(file)
+}
+
+async function onUse(item: StorageWatermarkAsset): Promise<void> {
+  if (props.disabled)
+    return
+  const file = await library.download(item)
+  if (file)
+    emit('import', file, role.value, recolorable.value)
+}
+
+async function onRemove(item: StorageWatermarkAsset): Promise<void> {
+  if (props.disabled)
+    return
+  await library.remove(item)
+}
+
+const displayError = computed(() => authError.value || library.error.value)
 </script>
 
 <template>
-  <section class="watermark-library" aria-label="自定义水印与私有素材">
-    <div class="library-title">
-      <span class="i-ph-images" aria-hidden="true" />我的水印
-    </div>
-    <label class="library-field">素材用途
-      <select v-model="role" :disabled="locked" aria-label="自定义水印用途">
-        <option v-for="(name, value) in WATERMARK_ROLE_NAMES" :key="value" :value="value">{{ name }}</option>
-      </select>
-    </label>
-    <label class="recolor"><input v-model="recolorable" type="checkbox" :disabled="locked">允许随画面调整颜色</label>
-    <PainterFileInput label="添加自定义水印" accept="image/png,image/jpeg,image/webp" :disabled="locked" @pick="useFile" />
-    <p class="editor-hint">
-      PNG · JPEG · WebP，单张 25 MB。添加后仅保存在当前工作文件中。
-    </p>
-    <details class="cloud-library">
-      <summary><span class="i-ph-lock-simple" aria-hidden="true" />Drive 私有素材库</summary>
-      <p class="editor-hint">
-        与云乐坊 Drive 共用账号和存储空间。上传图片素材；布局与混合效果保留在 Saier 预设中。
-      </p>
-      <p v-if="!cloudEnabled" class="editor-hint" role="status">
-        云端同步尚未开通，本地素材可继续使用。
-      </p>
-      <button v-else-if="!owner" type="button" :disabled="locked || ['checking', 'signing-in'].includes(auth.status.value)" @click="auth.signIn('interactive')">
-        登录云乐坊
-      </button>
-      <template v-else>
-        <p class="owner">
-          {{ auth.displayName.value }} · 仅自己可见
+  <section v-if="enabled" class="watermark-library-panel" aria-label="云端水印素材库">
+    <header class="library-header">
+      <div>
+        <div class="library-title">
+          云端水印素材库
+        </div>
+        <p class="library-subtitle">
+          由云乐坊云存储（storage.yunle.fun）提供跨设备素材同步
         </p>
-        <div v-if="preset?.assets.length" class="upload-row">
-          <select v-model="selected" :disabled="locked || !!pendingUpload" aria-label="待上传水印素材">
-            <option v-for="(asset, index) in preset.assets" :key="asset.id" :value="asset.id">
-              {{ index + 1 }} · {{ asset.name || WATERMARK_ROLE_NAMES[asset.role] }}
+      </div>
+      <button
+        v-if="storage.isAuthenticated.value"
+        type="button"
+        class="library-link-btn"
+        :disabled="disabled || library.loading.value"
+        @click="storage.clear()"
+      >
+        退出存储账号
+      </button>
+    </header>
+
+    <div v-if="!storage.isAuthenticated.value" class="library-signin">
+      <p class="editor-hint">
+        登录云乐坊云存储后，可上传并管理自己的私人水印素材。
+      </p>
+      <button
+        type="button"
+        class="editor-primary"
+        :disabled="disabled || signingIn"
+        @click="onSignIn"
+      >
+        {{ signingIn ? '正在连接…' : '登录云乐坊云存储' }}
+      </button>
+    </div>
+
+    <template v-else>
+      <div class="library-options">
+        <label class="library-field">
+          <span>素材用途</span>
+          <select v-model="role" :disabled="disabled">
+            <option v-for="(label, key) in WATERMARK_ROLE_NAMES" :key="key" :value="key">
+              {{ label }}
             </option>
           </select>
-          <button type="button" :disabled="locked || !selected || !!pendingUpload" @click="uploadSelected">
-            上传到 Drive
-          </button>
-        </div>
-        <button v-if="pendingUpload" type="button" :disabled="locked" @click="library.retryComplete">
+        </label>
+        <label class="library-checkbox">
+          <input v-model="recolorable" type="checkbox" :disabled="disabled">
+          <span>跟随配色</span>
+        </label>
+      </div>
+
+      <div class="library-upload-row">
+        <PainterFileInput
+          label="上传到云端素材库"
+          :accept="WATERMARK_IMAGE_TYPES.join(',')"
+          :disabled="disabled || library.uploading.value"
+          @pick="onUpload"
+        />
+        <button
+          v-if="library.pendingUpload.value"
+          type="button"
+          class="library-btn"
+          :disabled="disabled || library.uploading.value"
+          @click="library.retryComplete()"
+        >
           重试确认上传
         </button>
-        <div class="search-row">
-          <input v-model="query" type="search" aria-label="搜索私有素材" placeholder="搜索 Drive 素材" maxlength="120" :disabled="locked" @keydown.enter.prevent="library.refresh(query)">
-          <button type="button" :disabled="locked" @click="library.refresh(query)">
-            {{ loaded ? '刷新' : '读取' }}
-          </button>
-        </div>
-        <ul v-if="items.length" aria-label="我的 Drive 素材">
-          <li v-for="item in items" :key="item.assetId">
-            <span class="asset-info"><span :title="item.name">{{ item.name }}</span><small>{{ item.width }} × {{ item.height }}</small></span>
-            <button type="button" :disabled="locked || !WATERMARK_IMAGE_TYPES.includes(item.mimeType)" @click="choose(item.assetId)">
-              选用
-            </button>
-          </li>
-        </ul>
-        <p v-else-if="loaded && !busy" class="editor-hint">
-          {{ nextCursor ? '本页暂无可用素材，可继续加载。' : '暂无匹配素材，可上传当前水印。' }}
-        </p>
-        <button v-if="nextCursor" type="button" :disabled="locked" @click="library.refresh(query, true)">
-          加载更多
+      </div>
+
+      <div class="library-search-row">
+        <input
+          v-model="library.query.value"
+          type="search"
+          placeholder="搜索素材文件名"
+          :disabled="disabled || library.loading.value"
+          @keydown.enter.prevent="library.refresh()"
+        >
+        <button
+          type="button"
+          class="library-btn"
+          :disabled="disabled || library.loading.value"
+          @click="library.refresh()"
+        >
+          {{ library.loading.value ? '加载中…' : '刷新' }}
         </button>
-      </template>
-      <p v-if="busy" role="status">
-        正在连接私有素材库…
+      </div>
+
+      <ul v-if="library.items.value.length" class="library-list">
+        <li v-for="item in library.items.value" :key="item.reservationId" class="library-item">
+          <div class="library-item-meta">
+            <span class="library-item-name" :title="item.fileName">{{ item.fileName }}</span>
+            <span class="library-item-size">{{ formatBytes(item.sizeBytes) }}</span>
+          </div>
+          <div class="library-item-actions">
+            <button
+              type="button"
+              class="library-btn"
+              :disabled="disabled || library.busyId.value === item.reservationId"
+              @click="onUse(item)"
+            >
+              {{ library.busyId.value === item.reservationId ? '处理中…' : '选用' }}
+            </button>
+            <button
+              type="button"
+              class="library-btn library-btn-danger"
+              :disabled="disabled || library.busyId.value === item.reservationId"
+              @click="onRemove(item)"
+            >
+              删除
+            </button>
+          </div>
+        </li>
+      </ul>
+      <p v-else-if="!library.loading.value" class="editor-hint">
+        暂无云端水印素材，可先上传本地 PNG / JPEG / WebP。
       </p>
-      <p v-if="status" role="status">
-        {{ status }}
-      </p>
-      <p v-if="error || auth.errorMessage.value" role="alert">
-        {{ error || auth.errorMessage.value }}
-      </p>
-    </details>
+
+      <button
+        v-if="library.nextSkip.value !== null"
+        type="button"
+        class="library-btn library-load-more"
+        :disabled="disabled || library.loading.value"
+        @click="library.refresh(true)"
+      >
+        加载更多
+      </button>
+    </template>
+
+    <p v-if="library.status.value" role="status" class="library-status">
+      {{ library.status.value }}
+    </p>
+    <p v-if="displayError" role="alert" class="library-error">
+      {{ displayError }}
+    </p>
   </section>
 </template>
 
 <style scoped>
-.watermark-library {
-  display: grid;
-  gap: var(--saier-space-2);
-  min-width: 0;
-  padding-block: var(--saier-space-2);
-  border-block: 1px solid var(--saier-color-border);
-}
-.library-title,
-summary {
+.watermark-library-panel {
   display: flex;
-  align-items: center;
-  gap: var(--saier-space-1);
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.library-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.library-title {
+  font-size: 12px;
   font-weight: 600;
 }
-.library-field {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  align-items: center;
-  gap: var(--saier-space-2);
+
+.library-subtitle {
+  margin: 2px 0 0;
+  font-size: 11px;
+  opacity: 0.65;
 }
-.recolor {
-  display: flex;
-  gap: var(--saier-space-1);
-  align-items: center;
-}
-.cloud-library {
-  display: block;
-  min-width: 0;
-}
-.cloud-library > :not(summary) {
-  margin-top: var(--saier-space-2);
-}
-summary {
+
+.library-link-btn {
+  padding: 2px 6px;
+  font-size: 11px;
+  opacity: 0.8;
+  background: transparent;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 4px;
+  color: inherit;
   cursor: pointer;
-  min-height: var(--saier-control-size);
 }
-.upload-row,
-.search-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: var(--saier-space-1);
-}
-.owner {
-  color: var(--saier-color-text-muted);
-}
-ul {
-  list-style: none;
-  padding: 0;
-  margin: 0;
-}
-li {
+
+.library-signin,
+.library-options,
+.library-upload-row,
+.library-search-row {
   display: flex;
   align-items: center;
-  gap: var(--saier-space-2);
-  padding-block: var(--saier-space-1);
-  border-bottom: 1px solid var(--saier-color-border);
+  gap: 8px;
+  flex-wrap: wrap;
 }
-.asset-info {
+
+.library-field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.library-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.library-search-row input {
   flex: 1;
-  min-width: 0;
-  display: grid;
+  min-width: 120px;
+  padding: 4px 8px;
+  font-size: 12px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(0, 0, 0, 0.25);
+  color: inherit;
 }
-.asset-info > span {
+
+.library-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  max-height: 200px;
+  overflow-y: auto;
+}
+
+.library-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.library-item-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.library-item-name {
+  font-size: 12px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-small {
-  color: var(--saier-color-text-muted);
-  font-variant-numeric: tabular-nums;
+
+.library-item-size {
+  font-size: 11px;
+  opacity: 0.6;
+}
+
+.library-item-actions {
+  display: flex;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.library-btn {
+  padding: 4px 8px;
+  font-size: 12px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.06);
+  color: inherit;
+  cursor: pointer;
+}
+
+.library-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.library-btn-danger {
+  border-color: rgba(248, 113, 113, 0.4);
+  color: #fca5a5;
+}
+
+.library-load-more {
+  align-self: flex-start;
+}
+
+.library-status {
+  margin: 0;
+  font-size: 12px;
+  color: #86efac;
+}
+
+.library-error {
+  margin: 0;
+  font-size: 12px;
+  color: #fca5a5;
 }
 </style>

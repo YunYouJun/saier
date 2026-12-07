@@ -124,6 +124,10 @@ export class PainterPointerInput {
 
   private readonly handlePointerDown = (event: PointerEvent): void => {
     event.preventDefault()
+    if (event.pointerType === 'mouse' && event.button !== 0)
+      return
+    if (this.painter.board.canPan() || this.painter.board.isPanning())
+      return
     this.capturePointer(event)
     this.routePointerEvent(event, 'pointerDown')
   }

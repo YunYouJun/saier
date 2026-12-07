@@ -19,6 +19,18 @@ export class PainterBoard {
    */
   dragMode = false
 
+  canPan(): boolean {
+    return this.dragMode || this.boardDrag.isSpacePressed()
+  }
+
+  isPanning(): boolean {
+    return this.boardDrag.isDragging()
+  }
+
+  isSpacePressed(): boolean {
+    return this.boardDrag.isSpacePressed()
+  }
+
   constructor(painter: Painter) {
     this.painter = painter
     this.container.label = 'boardContainer'

@@ -408,9 +408,11 @@ export class Painter {
     stage.sortChildren()
     stage.on('pointerenter', () => {
       this.isPointerInStage = true
+      this.syncToolInteractionState()
     })
     const onPointerLeave = () => {
       this.isPointerInStage = false
+      this.syncToolInteractionState()
     }
     stage.on('pointerleave', onPointerLeave)
     stage.on('pointerupoutside', onPointerLeave)
@@ -1434,12 +1436,8 @@ export class Painter {
     this.emitter.emit('tool:change', name)
     this.tool = name
 
-    PainterBrush.enabled = false
-    PainterEraser.enabled = false
     this.board.dragMode = false
     this.hideBoundingBox()
-    this.app.stage.cursor = 'default'
-    this.brush.circle.visible = false
 
     switch (name) {
       case 'drag':
@@ -1458,29 +1456,67 @@ export class Painter {
         this.useImage()
         break
       default:
+        this.syncToolInteractionState()
         break
+    }
+  }
+
+  /**
+   * Synchronizes tool enable flags, brush ring visibility, and canvas/stage cursor
+   * across active tool selection, Space-hold pan, and ongoing board drag.
+   */
+  syncToolInteractionState(): void {
+    const panning = this.board.isPanning()
+    const canPan = this.board.canPan()
+    const panOverride = panning || canPan
+
+    PainterBrush.enabled = this.tool === 'brush' && !panOverride
+    PainterEraser.enabled = this.tool === 'eraser' && !panOverride
+
+    let cursor = 'default'
+    if (panning) {
+      cursor = 'grabbing'
+    }
+    else if (canPan) {
+      cursor = 'grab'
+    }
+    else if (this.tool === 'brush' || this.tool === 'eraser') {
+      cursor = 'none'
+    }
+    else if (this.tool === 'selection') {
+      cursor = 'crosshair'
+    }
+
+    this.app.stage.cursor = cursor
+    this.board.container.cursor = cursor
+    this.boundingBoxes.cursor = cursor
+    const canvasEl = this.app.canvas ?? (this.app as unknown as { view?: HTMLCanvasElement }).view
+    if (canvasEl?.style)
+      canvasEl.style.cursor = cursor
+
+    if (this.brush?.circle) {
+      this.brush.circle.visible = (this.tool === 'brush' || this.tool === 'eraser')
+        && this.isPointerInStage
+        && !panOverride
     }
   }
 
   useDrag() {
     this.board.dragMode = true
+    this.syncToolInteractionState()
   }
 
   useBrush() {
-    this.brush.circle.visible = true
-    PainterBrush.enabled = true
-    this.app.stage.cursor = 'none'
+    this.syncToolInteractionState()
   }
 
   useEraser() {
-    this.brush.circle.visible = true
-    PainterEraser.enabled = true
-    this.app.stage.cursor = 'none'
+    this.syncToolInteractionState()
   }
 
   useSelection() {
-    this.app.stage.cursor = 'crosshair'
     this.showBoundingBox()
+    this.syncToolInteractionState()
   }
 
   cancelSelection() {

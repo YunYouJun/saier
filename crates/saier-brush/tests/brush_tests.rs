@@ -43,6 +43,9 @@ fn prng_and_brush_rasterization_are_100_percent_deterministic() {
                 rasterize_dab_into_tile(&mut tile, TileCoord { x: 0, y: 0 }, &dab, false, false);
             }
         }
+        for dab in gen.finish_stroke(&preset, [0.1, 0.2, 0.8, 1.0]) {
+            rasterize_dab_into_tile(&mut tile, TileCoord { x: 0, y: 0 }, &dab, false, false);
+        }
         tile.content_hash()
     };
 
@@ -241,8 +244,10 @@ fn custom_bitmap_tip_and_v2_dynamics_are_deterministic() {
     };
     let mut dabs_a = gen_a.add_point(&preset, [0.1, 0.2, 0.3, 1.0], p0);
     dabs_a.extend(gen_a.add_point(&preset, [0.1, 0.2, 0.3, 1.0], p1));
+    dabs_a.extend(gen_a.finish_stroke(&preset, [0.1, 0.2, 0.3, 1.0]));
     let mut dabs_b = gen_b.add_point(&preset, [0.1, 0.2, 0.3, 1.0], p0);
     dabs_b.extend(gen_b.add_point(&preset, [0.1, 0.2, 0.3, 1.0], p1));
+    dabs_b.extend(gen_b.finish_stroke(&preset, [0.1, 0.2, 0.3, 1.0]));
     assert_eq!(dabs_a, dabs_b);
     assert!(dabs_a.len() > 2);
 
@@ -434,6 +439,7 @@ fn dab_generator_preserves_collinear_lines_and_curves_corners() {
     straight_dabs.extend(straight_gen.add_point(&preset, color, pt(0.0, 10.0, 0.0)));
     straight_dabs.extend(straight_gen.add_point(&preset, color, pt(20.0, 10.0, 4.0)));
     straight_dabs.extend(straight_gen.add_point(&preset, color, pt(50.0, 10.0, 8.0)));
+    straight_dabs.extend(straight_gen.finish_stroke(&preset, color));
     assert!(straight_dabs.len() > 5);
     for dab in &straight_dabs {
         assert!((dab.y - 10.0).abs() < 1e-4, "collinear drift: {}", dab.y);
@@ -444,7 +450,8 @@ fn dab_generator_preserves_collinear_lines_and_curves_corners() {
     curve_gen.begin_stroke();
     curve_gen.add_point(&preset, color, pt(0.0, 0.0, 0.0));
     curve_gen.add_point(&preset, color, pt(30.0, 0.0, 4.0));
-    let curved = curve_gen.add_point(&preset, color, pt(30.0, 30.0, 8.0));
+    let mut curved = curve_gen.add_point(&preset, color, pt(30.0, 30.0, 8.0));
+    curved.extend(curve_gen.finish_stroke(&preset, color));
     assert!(curved.len() > 5);
     assert!(
         curved.iter().any(|d| d.x > 30.2),
@@ -452,6 +459,111 @@ fn dab_generator_preserves_collinear_lines_and_curves_corners() {
     );
     let last = curved.last().unwrap();
     assert!((last.x - 30.0).abs() < 1.5 && last.y > 28.0);
+}
+
+#[test]
+fn dab_generator_smooths_fast_sparse_circle_without_polygonal_corners() {
+    let preset = BrushPreset::default_pen(5.0);
+    let color = [0.0, 0.0, 0.0, 1.0];
+    let center = 200.0_f32;
+    let radius = 100.0_f32;
+    let segments = 8_usize;
+
+    let mut gen = DabGenerator::new();
+    gen.begin_stroke();
+    let mut dabs = Vec::new();
+    for i in 0..=segments {
+        let angle = (std::f32::consts::TAU * (i as f32)) / (segments as f32);
+        dabs.extend(gen.add_point(
+            &preset,
+            color,
+            StrokePoint {
+                x: center + angle.cos() * radius,
+                y: center + angle.sin() * radius,
+                pressure: 0.75,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: (i as f64) * 16.0,
+            },
+        ));
+    }
+    dabs.extend(gen.finish_stroke(&preset, color));
+
+    let margin = (dabs.len() / 7).max(4);
+    let interior = &dabs[margin..dabs.len() - margin];
+    assert!(interior.len() > 20);
+
+    for dab in interior {
+        let r = (dab.x - center).hypot(dab.y - center);
+        assert!(
+            (97.5..=102.5).contains(&r),
+            "expected smooth circle radius in [97.5, 102.5], got {r}"
+        );
+    }
+
+    let mut prev_dir: Option<[f32; 2]> = None;
+    let mut max_turn_deg = 0.0_f32;
+    for pair in interior.windows(2) {
+        let dx = pair[1].x - pair[0].x;
+        let dy = pair[1].y - pair[0].y;
+        let len = dx.hypot(dy);
+        if len <= 0.5 {
+            continue;
+        }
+        let dir = [dx / len, dy / len];
+        if let Some([px, py]) = prev_dir {
+            let dot = (px * dir[0] + py * dir[1]).clamp(-1.0, 1.0);
+            max_turn_deg = max_turn_deg.max(dot.acos().to_degrees());
+        }
+        prev_dir = Some(dir);
+    }
+    assert!(
+        max_turn_deg < 12.0,
+        "expected smooth consecutive turn angle < 12 deg, got {max_turn_deg}"
+    );
+}
+
+#[test]
+fn dab_generator_pending_tail_points_bridges_one_point_lag() {
+    let preset = BrushPreset::default_pen(5.0);
+    let color = [0.0, 0.0, 0.0, 1.0];
+    let mut gen = DabGenerator::new();
+    gen.begin_stroke();
+
+    gen.add_point(
+        &preset,
+        color,
+        StrokePoint {
+            x: 0.0,
+            y: 0.0,
+            pressure: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 0.0,
+        },
+    );
+    assert!(gen.pending_tail_points().is_empty());
+
+    gen.add_point(
+        &preset,
+        color,
+        StrokePoint {
+            x: 60.0,
+            y: 30.0,
+            pressure: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 8.0,
+        },
+    );
+    let tail = gen.pending_tail_points();
+    assert!(tail.len() >= 2);
+    assert_eq!(tail.first().copied(), Some([0.0, 0.0]));
+    assert_eq!(tail.last().copied(), Some([60.0, 30.0]));
+
+    let finished = gen.finish_stroke(&preset, color);
+    assert!(!finished.is_empty());
+    assert!(gen.pending_tail_points().is_empty());
 }
 
 #[test]

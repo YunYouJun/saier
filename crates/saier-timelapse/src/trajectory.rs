@@ -273,6 +273,11 @@ impl TrajectoryRecorder {
                         stamp_dab_rgba(&mut ink, canvas_w, canvas_h, &dab, stroke.erase);
                     }
                 }
+                if take_n == pts.len() {
+                    for dab in dg.finish_stroke(&preset, color) {
+                        stamp_dab_rgba(&mut ink, canvas_w, canvas_h, &dab, stroke.erase);
+                    }
+                }
             }
         }
         composite_over_paper(&ink, paper_rgba)
@@ -369,6 +374,9 @@ impl TrajectoryRecorder {
                         next_emit_unit = current_unit + 1;
                     }
                 }
+            }
+            for dab in dg.finish_stroke(&preset, color) {
+                stamp_dab_rgba(&mut ink, canvas_w, canvas_h, &dab, stroke.erase);
             }
         }
 
@@ -477,6 +485,9 @@ impl TrajectoryRecorder {
                         next_emit_unit = current_unit + 1;
                     }
                 }
+            }
+            for dab in dg.finish_stroke(&preset, color) {
+                stamp_dab_rgba(&mut ink, canvas_w, canvas_h, &dab, stroke.erase);
             }
         }
 

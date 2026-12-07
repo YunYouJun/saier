@@ -161,7 +161,12 @@ pub fn rasterize_vector_strokes_to_tiles(
                 }
             }
         }
-        dg.end_stroke();
+        for dab in dg.finish_stroke(&preset, stroke.color) {
+            for coord in touched_tiles_for_dab(&dab) {
+                let buf = scratch.entry(coord).or_default();
+                rasterize_dab_into_tile(buf, coord, &dab, false, lock_alpha);
+            }
+        }
     }
     scratch
 }

@@ -247,6 +247,47 @@ describe('dom pointer input adapter', () => {
     expect(painter.history.undoStack).toHaveLength(1)
   })
 
+  it('consumes pointerrawupdate samples and deduplicates overlapping pointermove timestamps', async () => {
+    const painter = await createFixture()
+    const moveDocumentStroke = vi.spyOn(painter.brush, 'moveDocumentStroke')
+    painter.useTool('brush')
+    painter.brush.setSize(12)
+
+    dispatchPointer(painter, 'pointerdown', { clientX: 32, clientY: 32, timeStamp: 0 })
+    dispatchPointer(painter, 'pointerrawupdate', { clientX: 36, clientY: 32, timeStamp: 1 })
+    dispatchPointer(painter, 'pointerrawupdate', { clientX: 40, clientY: 32, timeStamp: 2 })
+    dispatchPointer(
+      painter,
+      'pointermove',
+      { clientX: 44, clientY: 32, timeStamp: 3 },
+      [
+        coalescedMove({ clientX: 36, clientY: 32, timeStamp: 1 }),
+        coalescedMove({ clientX: 40, clientY: 32, timeStamp: 2 }),
+        coalescedMove({ clientX: 44, clientY: 32, timeStamp: 3 }),
+      ],
+    )
+    dispatchPointer(painter, 'pointerup', { clientX: 44, clientY: 32, timeStamp: 4 })
+
+    expect(moveDocumentStroke).toHaveBeenCalledTimes(3)
+    expect(moveDocumentStroke.mock.calls.map(([pt]) => pt.x)).toEqual([36, 40, 44])
+  })
+
+  it('flushes a moved pointerup coordinate as the final stroke point', async () => {
+    const painter = await createFixture()
+    const endDocumentStroke = vi.spyOn(painter.brush, 'endDocumentStroke')
+    painter.useTool('brush')
+    painter.brush.setSize(12)
+
+    dispatchPointer(painter, 'pointerdown', { clientX: 20, clientY: 32, timeStamp: 0 })
+    dispatchPointer(painter, 'pointermove', { clientX: 36, clientY: 32, timeStamp: 4 })
+    dispatchPointer(painter, 'pointerup', { clientX: 52, clientY: 32, timeStamp: 8 })
+
+    expect(endDocumentStroke).toHaveBeenCalledWith(
+      1,
+      expect.objectContaining({ x: 52, y: 32 }),
+    )
+  })
+
   it('marks mouse input without pressure as no-pressure in diagnostics', async () => {
     const painter = await createFixture()
     const snapshots: PainterInputSnapshot[] = []

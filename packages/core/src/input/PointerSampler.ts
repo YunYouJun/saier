@@ -83,7 +83,10 @@ export class PointerSampler {
   }
 
   private expand(event: PointerEventLike): PointerEventLike[] {
-    if (event.type === 'pointermove' && event.getCoalescedEvents) {
+    if (
+      (event.type === 'pointermove' || event.type === 'pointerrawupdate')
+      && event.getCoalescedEvents
+    ) {
       const coalesced = event.getCoalescedEvents()
       if (coalesced.length > 0)
         return coalesced

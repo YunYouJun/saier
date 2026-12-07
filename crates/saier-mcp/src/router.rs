@@ -560,7 +560,7 @@ impl McpToolRouter {
             };
             dabs.extend(dab_gen.add_point(&preset, params.color, sp));
         }
-        dab_gen.end_stroke();
+        dabs.extend(dab_gen.finish_stroke(&preset, params.color));
 
         let mut scratch: HashMap<TileCoord, TileBuffer> = HashMap::new();
         for dab in &dabs {
@@ -870,6 +870,12 @@ impl McpToolRouter {
                         let buf = scratch.entry(coord).or_default();
                         rasterize_dab_into_tile(buf, coord, &dab, false, node.lock_alpha);
                     }
+                }
+            }
+            for dab in dab_gen.finish_stroke(&preset, stroke.color) {
+                for coord in touched_tiles_for_dab(&dab) {
+                    let buf = scratch.entry(coord).or_default();
+                    rasterize_dab_into_tile(buf, coord, &dab, false, node.lock_alpha);
                 }
             }
         }

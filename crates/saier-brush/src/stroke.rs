@@ -278,8 +278,9 @@ impl Default for BrushDab {
 /// Generates evenly spaced [`BrushDab`] stamps along a stream of [`StrokePoint`]s.
 #[derive(Clone, Debug)]
 pub struct DabGenerator {
-    prev_prev_point: Option<StrokePoint>,
-    last_point: Option<StrokePoint>,
+    p0: Option<StrokePoint>,
+    p1: Option<StrokePoint>,
+    p2: Option<StrokePoint>,
     carry_dist: f32,
     last_angle: f32,
     rng: SplitMix64,
@@ -288,8 +289,9 @@ pub struct DabGenerator {
 impl Default for DabGenerator {
     fn default() -> Self {
         Self {
-            prev_prev_point: None,
-            last_point: None,
+            p0: None,
+            p1: None,
+            p2: None,
             carry_dist: 0.0,
             last_angle: 0.0,
             rng: SplitMix64::new(default_seed()),
@@ -310,15 +312,16 @@ impl DabGenerator {
 
     /// Resets stroke interpolation and deterministic PRNG with an explicit seed.
     pub fn begin_stroke_with_seed(&mut self, seed: u64) {
-        self.prev_prev_point = None;
-        self.last_point = None;
+        self.p0 = None;
+        self.p1 = None;
+        self.p2 = None;
         self.carry_dist = 0.0;
         self.last_angle = 0.0;
         self.rng = SplitMix64::new(seed);
     }
 
-    /// Emits spaced dabs from the previous point to `point` using zero-latency
-    /// tangent-guided quadratic Bézier subdivision when curving.
+    /// Emits spaced dabs along a C1-continuous centripetal Catmull-Rom spline
+    /// with 1-point lookahead and adaptive flatness subdivision.
     pub fn add_point(
         &mut self,
         preset: &BrushPreset,
@@ -326,7 +329,7 @@ impl DabGenerator {
         point: StrokePoint,
     ) -> Vec<BrushDab> {
         let mut dabs = Vec::new();
-        let Some(prev) = self.last_point else {
+        let Some(p1) = self.p1 else {
             self.rng = SplitMix64::new(preset.seed);
             dabs.push(make_dab(
                 preset,
@@ -335,68 +338,80 @@ impl DabGenerator {
                 self.last_angle,
                 &mut self.rng,
             ));
-            self.prev_prev_point = None;
-            self.last_point = Some(point);
+            self.p0 = None;
+            self.p1 = Some(point);
+            self.p2 = None;
             self.carry_dist = 0.0;
             return dabs;
         };
 
-        let dx = point.x - prev.x;
-        let dy = point.y - prev.y;
-        let seg_len = dx.hypot(dy);
-        if seg_len <= 1e-4 {
+        let Some(p2) = self.p2 else {
+            if (point.x - p1.x).hypot(point.y - p1.y) <= 1e-4 {
+                return dabs;
+            }
+            self.p2 = Some(point);
+            return dabs;
+        };
+
+        if (point.x - p2.x).hypot(point.y - p2.y) <= 1e-4 {
             return dabs;
         }
 
-        if let Some(p0) = self.prev_prev_point {
-            if seg_len > 1.5 {
-                let tx_raw = 0.5 * (point.x - p0.x);
-                let ty_raw = 0.5 * (point.y - p0.y);
-                let t_len = tx_raw.hypot(ty_raw);
-                let max_t = 0.65 * seg_len;
-                let (tx, ty) = if t_len > max_t && t_len > 1e-4 {
-                    let s = max_t / t_len;
-                    (tx_raw * s, ty_raw * s)
-                } else {
-                    (tx_raw, ty_raw)
-                };
-                let ctrl_x = prev.x + 0.35 * tx;
-                let ctrl_y = prev.y + 0.35 * ty;
-                let sub_steps = ((seg_len / 3.0).ceil() as usize).clamp(1, 8);
-                let eval_quad = |u: f32| -> StrokePoint {
-                    let inv = 1.0 - u;
-                    let a = inv * inv;
-                    let b = 2.0 * inv * u;
-                    let c = u * u;
-                    StrokePoint {
-                        x: a * prev.x + b * ctrl_x + c * point.x,
-                        y: a * prev.y + b * ctrl_y + c * point.y,
-                        pressure: prev.pressure + (point.pressure - prev.pressure) * u,
-                        tilt_x: prev.tilt_x + (point.tilt_x - prev.tilt_x) * u,
-                        tilt_y: prev.tilt_y + (point.tilt_y - prev.tilt_y) * u,
-                        time_ms: prev.time_ms + (point.time_ms - prev.time_ms) * f64::from(u),
-                    }
-                };
-                let mut sub_prev = prev;
-                for s_idx in 1..=sub_steps {
-                    let sub_next = if s_idx == sub_steps {
-                        point
-                    } else {
-                        eval_quad((s_idx as f32) / (sub_steps as f32))
-                    };
-                    self.emit_segment_dabs(preset, color, sub_prev, sub_next, &mut dabs);
-                    sub_prev = sub_next;
-                }
-                self.prev_prev_point = Some(prev);
-                self.last_point = Some(point);
-                return dabs;
-            }
-        }
-
-        self.emit_segment_dabs(preset, color, prev, point, &mut dabs);
-        self.prev_prev_point = Some(prev);
-        self.last_point = Some(point);
+        let q0 = self.p0.unwrap_or_else(|| reflect_stroke_point(p1, p2));
+        self.emit_spline_segment(preset, color, q0, p1, p2, point, &mut dabs);
+        self.p0 = Some(p1);
+        self.p1 = Some(p2);
+        self.p2 = Some(point);
         dabs
+    }
+
+    /// Flushes the remaining 1-point-lag tail segment (`p1 -> p2`) at stroke end
+    /// and resets interpolation state.
+    pub fn finish_stroke(&mut self, preset: &BrushPreset, color: [f32; 4]) -> Vec<BrushDab> {
+        let mut dabs = Vec::new();
+        if let (Some(p1), Some(p2)) = (self.p1, self.p2) {
+            let q0 = self.p0.unwrap_or_else(|| reflect_stroke_point(p1, p2));
+            let q3 = reflect_stroke_point(p2, p1);
+            self.emit_spline_segment(preset, color, q0, p1, p2, q3, &mut dabs);
+        }
+        self.end_stroke();
+        dabs
+    }
+
+    /// Read-only preview points `[p1, ...subdivided(p1 -> p2)]` for bridging
+    /// the 1-point lookahead lag in live overlays without mutating generator state.
+    #[must_use]
+    pub fn pending_tail_points(&self) -> Vec<[f32; 2]> {
+        let (Some(p1), Some(p2)) = (self.p1, self.p2) else {
+            return Vec::new();
+        };
+        let q0 = self.p0.unwrap_or_else(|| reflect_stroke_point(p1, p2));
+        let q3 = reflect_stroke_point(p2, p1);
+        let seg = subdivide_catmull_rom_segment(q0, p1, p2, q3);
+        let mut out = Vec::with_capacity(seg.len() + 1);
+        out.push([p1.x, p1.y]);
+        for pt in seg {
+            out.push([pt.x, pt.y]);
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_spline_segment(
+        &mut self,
+        preset: &BrushPreset,
+        color: [f32; 4],
+        q0: StrokePoint,
+        q1: StrokePoint,
+        q2: StrokePoint,
+        q3: StrokePoint,
+        out: &mut Vec<BrushDab>,
+    ) {
+        let mut sub_prev = q1;
+        for sub_next in subdivide_catmull_rom_segment(q0, q1, q2, q3) {
+            self.emit_segment_dabs(preset, color, sub_prev, sub_next, out);
+            sub_prev = sub_next;
+        }
     }
 
     fn emit_segment_dabs(
@@ -441,11 +456,95 @@ impl DabGenerator {
 
     /// Ends the active stroke.
     pub fn end_stroke(&mut self) {
-        self.prev_prev_point = None;
-        self.last_point = None;
+        self.p0 = None;
+        self.p1 = None;
+        self.p2 = None;
         self.carry_dist = 0.0;
         self.last_angle = 0.0;
     }
+}
+
+fn reflect_stroke_point(anchor: StrokePoint, other: StrokePoint) -> StrokePoint {
+    StrokePoint {
+        x: 2.0 * anchor.x - other.x,
+        y: 2.0 * anchor.y - other.y,
+        pressure: 2.0 * anchor.pressure - other.pressure,
+        tilt_x: 2.0 * anchor.tilt_x - other.tilt_x,
+        tilt_y: 2.0 * anchor.tilt_y - other.tilt_y,
+        time_ms: 2.0 * anchor.time_ms - other.time_ms,
+    }
+}
+
+fn subdivide_catmull_rom_segment(
+    q0: StrokePoint,
+    q1: StrokePoint,
+    q2: StrokePoint,
+    q3: StrokePoint,
+) -> Vec<StrokePoint> {
+    const EPSILON: f32 = 1e-4;
+    const TOLERANCE_PX: f32 = 0.25;
+    const MAX_SUBSTEPS: usize = 64;
+
+    let d01 = (q1.x - q0.x).hypot(q1.y - q0.y);
+    let d12 = (q2.x - q1.x).hypot(q2.y - q1.y);
+    let d23 = (q3.x - q2.x).hypot(q3.y - q2.y);
+    if d12 <= EPSILON {
+        return Vec::new();
+    }
+
+    let dt0 = d01.max(EPSILON).sqrt();
+    let dt1 = d12.max(EPSILON).sqrt();
+    let dt2 = d23.max(EPSILON).sqrt();
+
+    let t1x = ((q1.x - q0.x) / dt0 - (q2.x - q0.x) / (dt0 + dt1) + (q2.x - q1.x) / dt1) * dt1;
+    let t1y = ((q1.y - q0.y) / dt0 - (q2.y - q0.y) / (dt0 + dt1) + (q2.y - q1.y) / dt1) * dt1;
+    let t2x = ((q2.x - q1.x) / dt1 - (q3.x - q1.x) / (dt1 + dt2) + (q3.x - q2.x) / dt2) * dt1;
+    let t2y = ((q2.y - q1.y) / dt1 - (q3.y - q1.y) / (dt1 + dt2) + (q3.y - q2.y) / dt2) * dt1;
+
+    let b0x = q1.x;
+    let b0y = q1.y;
+    let b1x = q1.x + t1x / 3.0;
+    let b1y = q1.y + t1y / 3.0;
+    let b2x = q2.x - t2x / 3.0;
+    let b2y = q2.y - t2y / 3.0;
+    let b3x = q2.x;
+    let b3y = q2.y;
+
+    let dd1 = (b0x - 2.0 * b1x + b2x).hypot(b0y - 2.0 * b1y + b2y);
+    let dd2 = (b1x - 2.0 * b2x + b3x).hypot(b1y - 2.0 * b2y + b3y);
+    let max_dd = dd1.max(dd2);
+
+    if max_dd <= 1e-5 {
+        return vec![q2];
+    }
+
+    let n_flat = ((0.75 * max_dd) / TOLERANCE_PX).sqrt().ceil() as usize;
+    let n_len = (d12 / 8.0).ceil() as usize;
+    let sub_steps = n_flat.max(n_len).clamp(2, MAX_SUBSTEPS);
+
+    let mut out = Vec::with_capacity(sub_steps);
+    for i in 1..=sub_steps {
+        if i == sub_steps {
+            out.push(q2);
+            break;
+        }
+        let u = (i as f32) / (sub_steps as f32);
+        let inv = 1.0 - u;
+        let w0 = inv * inv * inv;
+        let w1 = 3.0 * inv * inv * u;
+        let w2 = 3.0 * inv * u * u;
+        let w3 = u * u * u;
+
+        out.push(StrokePoint {
+            x: w0 * b0x + w1 * b1x + w2 * b2x + w3 * b3x,
+            y: w0 * b0y + w1 * b1y + w2 * b2y + w3 * b3y,
+            pressure: q1.pressure + (q2.pressure - q1.pressure) * u,
+            tilt_x: q1.tilt_x + (q2.tilt_x - q1.tilt_x) * u,
+            tilt_y: q1.tilt_y + (q2.tilt_y - q1.tilt_y) * u,
+            time_ms: q1.time_ms + (q2.time_ms - q1.time_ms) * f64::from(u),
+        });
+    }
+    out
 }
 
 fn make_dab(

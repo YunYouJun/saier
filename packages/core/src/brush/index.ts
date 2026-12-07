@@ -95,6 +95,12 @@ export {
 } from './SmudgeEngine'
 
 export {
+  CatmullRomSpline,
+  type StrokeSplinePoint,
+  subdivideCatmullRomSegment,
+} from './spline'
+
+export {
   type BrushTip,
   type BrushTipId,
   BrushTipRegistry,

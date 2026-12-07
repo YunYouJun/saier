@@ -1,0 +1,184 @@
+export type DesktopPlatform = 'macos' | 'windows' | 'linux' | 'unknown'
+
+export interface AppReleaseAsset {
+  name: string
+  url: string
+  size: number
+  sha256: string
+}
+
+export interface AppReleaseManifestV1 {
+  schemaVersion: 1
+  product: string
+  tag: string
+  version: string
+  prerelease: boolean
+  publishedAt: string
+  homepage: string
+  releaseUrl: string
+  checksumsUrl: string
+  assets: Record<string, AppReleaseAsset>
+}
+
+export interface ReleaseManifestLocation {
+  repo: string
+  branch?: string
+  file?: string
+}
+
+export interface AppReleaseFetchOptions extends ReleaseManifestLocation {
+  fetchImpl?: typeof fetch
+  signal?: AbortSignal
+  timeoutMs?: number
+}
+
+const SHA256_RE = /^[0-9a-f]{64}$/
+
+export function buildReleaseManifestUrls(options: ReleaseManifestLocation): string[] {
+  const branch = options.branch ?? 'release-meta'
+  const file = options.file ?? 'studio-latest.json'
+  return [
+    `https://cdn.jsdelivr.net/gh/${options.repo}@${branch}/${file}`,
+    `https://raw.githubusercontent.com/${options.repo}/${branch}/${file}`,
+  ]
+}
+
+export function detectDesktopPlatform(userAgent?: string): DesktopPlatform {
+  const ua = (userAgent ?? (typeof navigator !== 'undefined' ? navigator.userAgent : '')).toLowerCase()
+  if (ua.includes('mac os') || ua.includes('macintosh'))
+    return 'macos'
+  if (ua.includes('windows') || ua.includes('win64') || ua.includes('win32'))
+    return 'windows'
+  if (ua.includes('linux') && !ua.includes('android'))
+    return 'linux'
+  return 'unknown'
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0
+}
+
+function parseReleaseAsset(input: unknown): AppReleaseAsset | null {
+  if (!input || typeof input !== 'object')
+    return null
+  const raw = input as Record<string, unknown>
+  if (
+    !isNonEmptyString(raw.name)
+    || !isNonEmptyString(raw.url)
+    || typeof raw.size !== 'number'
+    || !Number.isFinite(raw.size)
+    || raw.size < 0
+    || typeof raw.sha256 !== 'string'
+    || !SHA256_RE.test(raw.sha256)
+  ) {
+    return null
+  }
+  return {
+    name: raw.name,
+    url: raw.url,
+    size: raw.size,
+    sha256: raw.sha256,
+  }
+}
+
+export function parseAppReleaseManifest(input: unknown): AppReleaseManifestV1 | null {
+  if (!input || typeof input !== 'object')
+    return null
+  const raw = input as Record<string, unknown>
+  if (
+    raw.schemaVersion !== 1
+    || !isNonEmptyString(raw.product)
+    || !isNonEmptyString(raw.tag)
+    || !isNonEmptyString(raw.version)
+    || typeof raw.prerelease !== 'boolean'
+    || !isNonEmptyString(raw.publishedAt)
+    || !isNonEmptyString(raw.homepage)
+    || !isNonEmptyString(raw.releaseUrl)
+    || !isNonEmptyString(raw.checksumsUrl)
+    || !raw.assets
+    || typeof raw.assets !== 'object'
+    || Array.isArray(raw.assets)
+  ) {
+    return null
+  }
+
+  const assets: Record<string, AppReleaseAsset> = {}
+  for (const [key, val] of Object.entries(raw.assets as Record<string, unknown>)) {
+    const parsed = parseReleaseAsset(val)
+    if (parsed)
+      assets[key] = parsed
+  }
+
+  return {
+    schemaVersion: 1,
+    product: raw.product,
+    tag: raw.tag,
+    version: raw.version,
+    prerelease: raw.prerelease,
+    publishedAt: raw.publishedAt,
+    homepage: raw.homepage,
+    releaseUrl: raw.releaseUrl,
+    checksumsUrl: raw.checksumsUrl,
+    assets,
+  }
+}
+
+export function pickRecommendedAsset(
+  manifest: AppReleaseManifestV1,
+  platform: DesktopPlatform,
+): AppReleaseAsset | null {
+  const { assets } = manifest
+  if (platform === 'macos')
+    return assets.macosArm64Dmg ?? assets.macosArm64Zip ?? assets.macosX64Dmg ?? null
+  if (platform === 'windows')
+    return assets.windowsX64Zip ?? assets.windowsArm64Zip ?? null
+  if (platform === 'linux')
+    return assets.linuxX64AppImage ?? assets.linuxX64Cli ?? null
+  return assets.macosArm64Dmg ?? assets.windowsX64Zip ?? null
+}
+
+export function formatAssetSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0)
+    return '0 B'
+  if (bytes >= 1024 * 1024)
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  if (bytes >= 1024)
+    return `${(bytes / 1024).toFixed(1)} KB`
+  return `${Math.round(bytes)} B`
+}
+
+export async function fetchAppReleaseManifest(
+  options: AppReleaseFetchOptions,
+): Promise<AppReleaseManifestV1 | null> {
+  const fetcher = options.fetchImpl ?? (typeof fetch !== 'undefined' ? fetch : null)
+  if (!fetcher)
+    return null
+
+  const urls = buildReleaseManifestUrls(options)
+  const timeoutMs = options.timeoutMs ?? 6000
+
+  for (const url of urls) {
+    const controller = options.signal ? null : new AbortController()
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null
+    try {
+      const response = await fetcher(url, {
+        headers: { accept: 'application/json' },
+        signal: options.signal ?? controller?.signal,
+      })
+      if (!response.ok)
+        continue
+      const data: unknown = await response.json()
+      const parsed = parseAppReleaseManifest(data)
+      if (parsed)
+        return parsed
+    }
+    catch {
+      // Try next fallback URL cleanly.
+    }
+    finally {
+      if (timer)
+        clearTimeout(timer)
+    }
+  }
+  return null
+}

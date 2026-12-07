@@ -10,11 +10,12 @@ Use `saier` for the default painter runtime, `@saier/core` for the headless rast
 
 ## Links
 
-|                   | URL                                   |
-| ----------------- | ------------------------------------- |
-| 🖼️ **App / Demo** | <https://saier.yunle.fun>             |
-| 📖 **Docs**       | <https://docs.saier.yunle.fun>        |
-| 📦 **npm**        | <https://www.npmjs.com/package/saier> |
+|                           | URL                                   |
+| ------------------------- | ------------------------------------- |
+| 🏠 **Landing / Homepage** | <https://www.yunle.fun/apps/saier>    |
+| 🖼️ **App / Demo**         | <https://saier.yunle.fun>             |
+| 📖 **Docs**               | <https://docs.saier.yunle.fun>        |
+| 📦 **npm**                | <https://www.npmjs.com/package/saier> |
 
 > The production Nuxt app (`site/`) is deployed on EdgeOne Pages.
 > Cloudflare Pages hosts the VitePress docs (`docs/`) and the app mirror at <https://saier.pages.dev>.

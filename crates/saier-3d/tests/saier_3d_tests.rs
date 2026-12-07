@@ -176,7 +176,13 @@ fn mannequin_presets_and_all_shading_modes_render_deterministically() {
         let out_a = render_reference_view(&punch, &cfg);
         let out_b = render_reference_view(&punch, &cfg);
         assert_eq!(out_a.rgba, out_b.rgba, "renderer must be deterministic");
-        let non_transparent = out_a.rgba.chunks_exact(4).filter(|px| px[3] > 0).count();
+        let non_transparent = out_a
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[3] > 0)
+            .count();
         assert!(
             non_transparent > 80,
             "mode {shading:?} should produce visible geometry"

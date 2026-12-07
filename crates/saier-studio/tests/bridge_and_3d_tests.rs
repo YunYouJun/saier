@@ -55,7 +55,7 @@ fn blender_bridge_roundtrip_sync_freeze_and_canvas_pull() {
     let w = 64u32;
     let h = 64u32;
     let mut shaded_rgba = vec![200u8; (w * h * 4) as usize];
-    for px in shaded_rgba.chunks_exact_mut(4) {
+    for px in shaded_rgba.as_chunks_mut::<4>().0 {
         px[3] = 255;
     }
     let mut lineart_rgba = vec![255u8; (w * h * 4) as usize];

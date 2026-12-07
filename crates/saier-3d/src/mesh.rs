@@ -487,7 +487,7 @@ fn parse_gltf_mesh(
             None => (0..raw_positions.len()).collect(),
         };
 
-        for tri in raw_idx.chunks_exact(3) {
+        for tri in raw_idx.as_chunks::<3>().0 {
             let i0 = base_vertex + tri[0];
             let i1 = base_vertex + tri[1];
             let i2 = base_vertex + tri[2];

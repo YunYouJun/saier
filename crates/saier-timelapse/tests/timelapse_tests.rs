@@ -161,7 +161,9 @@ fn trajectory_delta_zstd_replay_and_mp4_export() {
     let f50 = traj.render_replay_rgba(256, 128, 0.5, paper);
     let f100 = traj.render_replay_rgba(256, 128, 1.0, paper);
     let inked_count = |buf: &[u8]| -> usize {
-        buf.chunks_exact(4)
+        buf.as_chunks::<4>()
+            .0
+            .iter()
             .filter(|px| px[0] != paper[0] || px[1] != paper[1] || px[2] != paper[2])
             .count()
     };
@@ -196,7 +198,7 @@ fn mov_muxer_produces_valid_quicktime_container() {
     let mut jpegs = Vec::new();
     for step in 0..3u8 {
         let mut rgba = vec![0u8; (w * h * 4) as usize];
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px[0] = 40 + step * 70;
             px[1] = 120;
             px[2] = 220u8.saturating_sub(step * 60);
@@ -290,7 +292,9 @@ fn timelapse_pause_resume_clear_replace_and_replay_decode() {
     let rgba = recorder.render_frame_at_progress(1.0, 256, 256).unwrap();
     assert_eq!(rgba.len(), 256 * 256 * 4);
     assert!(rgba
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .any(|px| px[2] > px[0].saturating_add(40) && px[3] > 200));
 
     // Clear & replace_frames preserve stats & replay availability.
@@ -311,7 +315,7 @@ fn macos_avconvert_exports_real_mp4_without_ffmpeg() {
     let mut jpegs = Vec::new();
     for step in 0..8u8 {
         let mut rgba = vec![0u8; (w * h * 4) as usize];
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px[0] = 30 + step * 25;
             px[1] = 180;
             px[2] = 90;

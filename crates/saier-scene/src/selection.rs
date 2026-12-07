@@ -202,7 +202,7 @@ impl SelectionMask {
             xs.sort_by(|a, b| a.total_cmp(b));
 
             let row_start = (py as usize) * w;
-            for pair in xs.chunks_exact(2) {
+            for pair in xs.as_chunks::<2>().0 {
                 let x_start = (pair[0].floor() as i32).clamp(0, self.width as i32);
                 let x_end = (pair[1].ceil() as i32).clamp(0, self.width as i32);
                 for px in x_start..x_end {
@@ -245,9 +245,7 @@ impl SelectionMask {
 
         let rgba_pixels: Vec<[u8; 4]> = if reference_layers.is_empty() {
             let flat = composite_roi(snapshot, pool, roi);
-            flat.chunks_exact(4)
-                .map(|c| [c[0], c[1], c[2], c[3]])
-                .collect()
+            flat.as_chunks::<4>().0.to_vec()
         } else {
             sample_reference_rgba(snapshot, pool, reference_layers, roi)
         };

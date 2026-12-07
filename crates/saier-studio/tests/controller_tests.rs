@@ -1238,7 +1238,10 @@ fn timelapse_is_isolated_per_document_tab_and_replays_full_canvas() {
     let rgba = ctrl.composite_committed_rgba().unwrap();
     assert_eq!(rgba.len(), 1024 * 1024 * 4);
     assert!(
-        rgba.chunks_exact(4).any(|px| px[0] > 180 && px[2] < 80),
+        rgba.as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[0] > 180 && px[2] < 80),
         "expected red brush stroke visible in full-canvas timelapse replay"
     );
 }

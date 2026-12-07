@@ -269,7 +269,7 @@ pub fn sync_ui_textures(ctx: &egui::Context, state: &mut UiRuntimeState, ctrl: &
                 }
             }
             if vm_ref.grayscale {
-                for px in disp.chunks_exact_mut(4) {
+                for px in disp.as_chunks_mut::<4>().0 {
                     let luma = (0.299 * f32::from(px[0])
                         + 0.587 * f32::from(px[1])
                         + 0.114 * f32::from(px[2]))

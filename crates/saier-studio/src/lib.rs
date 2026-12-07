@@ -77,11 +77,15 @@ pub fn decode_png_rgba_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let rgba = match info.color_type {
         png::ColorType::Rgba => raw.to_vec(),
         png::ColorType::Rgb => raw
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .flat_map(|px| [px[0], px[1], px[2], 255])
             .collect(),
         png::ColorType::GrayscaleAlpha => raw
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .flat_map(|px| [px[0], px[0], px[0], px[1]])
             .collect(),
         png::ColorType::Grayscale => raw.iter().flat_map(|&v| [v, v, v, 255]).collect(),

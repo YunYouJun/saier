@@ -528,7 +528,7 @@ fn composite_over_paper(ink: &[u8], paper_rgba: [u8; 4]) -> Vec<u8> {
     let pr = f32::from(paper_rgba[0]);
     let pg = f32::from(paper_rgba[1]);
     let pb = f32::from(paper_rgba[2]);
-    for px in ink.chunks_exact(4) {
+    for px in ink.as_chunks::<4>().0 {
         let a = f32::from(px[3]) / 255.0;
         let inv = 1.0 - a;
         out.push((f32::from(px[0]) * a + pr * inv).round() as u8);

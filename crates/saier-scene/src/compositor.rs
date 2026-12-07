@@ -129,7 +129,8 @@ fn linear_acc_to_srgb_into(
 ) {
     if let Some(step) = grid_step_px.filter(|&s| s > 0) {
         let width = roi.width;
-        for (idx, (&px, dst)) in linear_acc.iter().zip(out.chunks_exact_mut(4)).enumerate() {
+        let (out_chunks, _) = out.as_chunks_mut::<4>();
+        for (idx, (&px, dst)) in linear_acc.iter().zip(out_chunks.iter_mut()).enumerate() {
             let alpha = px[3].clamp(0.0, 1.0);
             let (mut r, mut g, mut b, mut a) = if alpha > 1e-6 {
                 let inv_a = 1.0 / alpha;
@@ -160,7 +161,8 @@ fn linear_acc_to_srgb_into(
             dst[3] = a;
         }
     } else {
-        for (&px, dst) in linear_acc.iter().zip(out.chunks_exact_mut(4)) {
+        let (out_chunks, _) = out.as_chunks_mut::<4>();
+        for (&px, dst) in linear_acc.iter().zip(out_chunks.iter_mut()) {
             let alpha = px[3].clamp(0.0, 1.0);
             if alpha > 1e-6 {
                 let inv_a = 1.0 / alpha;

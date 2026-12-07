@@ -460,7 +460,7 @@ fn decode_tile_bytes(bytes: &[u8]) -> Result<TileBuffer, StorageError> {
         )));
     }
     let mut pixels = Vec::with_capacity(expected_pixels);
-    for chunk in bytes.chunks_exact(8) {
+    for chunk in bytes.as_chunks::<8>().0 {
         pixels.push([
             u16::from_le_bytes([chunk[0], chunk[1]]),
             u16::from_le_bytes([chunk[2], chunk[3]]),

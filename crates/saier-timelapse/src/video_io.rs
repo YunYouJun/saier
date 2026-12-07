@@ -650,14 +650,14 @@ pub fn decode_png_rgba8(png_bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String>
         png::ColorType::Rgba => raw.to_vec(),
         png::ColorType::Rgb => {
             let mut out = Vec::with_capacity(pixel_count * 4);
-            for rgb in raw.chunks_exact(3) {
+            for rgb in raw.as_chunks::<3>().0 {
                 out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
             }
             out
         }
         png::ColorType::GrayscaleAlpha => {
             let mut out = Vec::with_capacity(pixel_count * 4);
-            for ga in raw.chunks_exact(2) {
+            for ga in raw.as_chunks::<2>().0 {
                 out.extend_from_slice(&[ga[0], ga[0], ga[0], ga[1]]);
             }
             out

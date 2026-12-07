@@ -518,12 +518,12 @@ fn decode_png_file_to_rgba8(path: &Path) -> Result<(u32, u32, Vec<u8>), StorageE
             rgba.extend_from_slice(&data[..count * 4]);
         }
         png::ColorType::Rgb => {
-            for px in data.chunks_exact(3) {
+            for px in data.as_chunks::<3>().0 {
                 rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
             }
         }
         png::ColorType::GrayscaleAlpha => {
-            for px in data.chunks_exact(2) {
+            for px in data.as_chunks::<2>().0 {
                 rgba.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
             }
         }

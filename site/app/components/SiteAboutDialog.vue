@@ -13,6 +13,7 @@ interface SiteAboutDialogLabels {
 
 const props = defineProps<{
   appName: string
+  clientGuideLabel?: string
   labels: SiteAboutDialogLabels
   open: boolean
   version: string
@@ -20,6 +21,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   close: []
+  openClientGuide: []
 }>()
 
 const closeButton = shallowRef<HTMLButtonElement>()
@@ -104,6 +106,15 @@ watch(
             <span class="i-ph-github-logo" aria-hidden="true" />
             {{ labels.sourceCode }}
           </a>
+          <button
+            v-if="clientGuideLabel"
+            type="button"
+            class="site-about__guide-link"
+            @click="emit('openClientGuide')"
+          >
+            <span class="i-ph-desktop" aria-hidden="true" />
+            {{ clientGuideLabel }}
+          </button>
         </div>
         <button type="button" class="site-about__close" @click="emit('close')">
           {{ labels.close }}
@@ -269,6 +280,23 @@ watch(
   gap: 6px;
   color: var(--saier-color-accent-text);
   text-decoration: none;
+}
+
+.site-about__guide-link {
+  display: inline-flex;
+  width: fit-content;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--saier-color-accent-text);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.site-about__guide-link:hover {
+  text-decoration: underline;
 }
 
 .site-about__legal a:hover {

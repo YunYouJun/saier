@@ -10,16 +10,19 @@ function readRepoFile(path: string): string {
 }
 
 describe('brush cloud storage contract', () => {
-  it('keeps brush sync on generic user-storage-api actions', () => {
+  it('keeps brush sync on generic HTTP storage API actions without CloudBase fallback', () => {
     const composable = readRepoFile('site/app/composables/useYunlefunBrushLibrary.ts')
 
-    expect(composable).toContain('USER_STORAGE_API_FUNCTION_NAME = \'user-storage-api\'')
-    expect(composable).toContain('callUserStorageApi(\'listStorageFiles\'')
-    expect(composable).toContain('callUserStorageApi(\'reserveStorageUpload\'')
-    expect(composable).toContain('callUserStorageApi(\'finalizeStorageUpload\'')
+    expect(composable).toContain('useStorageAccount()')
+    expect(composable).toContain('callStorageApi(\'listStorageFiles\'')
+    expect(composable).toContain('callStorageApi(\'reserveStorageUpload\'')
+    expect(composable).toContain('callStorageApi(\'finalizeStorageUpload\'')
     expect(composable).toContain('kind: BRUSH_LIBRARY_KIND')
     expect(composable).toContain('slotKey: BRUSH_LIBRARY_SLOT_KEY')
 
+    expect(composable).not.toContain('user-storage-api')
+    expect(composable).not.toContain('getCloudbaseApp')
+    expect(composable).not.toContain('callFunction')
     expect(composable).not.toContain('account-api')
     expect(composable).not.toContain('callAccountApi')
     expect(composable).not.toContain('getBrushLibraryFile')
@@ -27,33 +30,35 @@ describe('brush cloud storage contract', () => {
     expect(composable).not.toContain('finalizeBrushLibraryUpload')
   })
 
-  it('keeps project sync on the same user-storage-api boundary', () => {
+  it('keeps project sync on the same HTTP storage API boundary without CloudBase fallback', () => {
     const composable = readRepoFile('site/app/composables/useYunlefunCloudFiles.ts')
 
-    expect(composable).toContain('USER_STORAGE_API_FUNCTION_NAME = \'user-storage-api\'')
-    expect(composable).toContain('callUserStorageApi(\'getStorageQuota\'')
-    expect(composable).toContain('callUserStorageApi(\'listStorageFiles\'')
-    expect(composable).toContain('callUserStorageApi(\'reserveStorageUpload\'')
-    expect(composable).toContain('callUserStorageApi(\'finalizeStorageUpload\'')
-    expect(composable).toContain('callUserStorageApi(\'deleteStorageFile\'')
-    expect(composable).toContain('callUserStorageApi(\'renameStorageFile\'')
+    expect(composable).toContain('useStorageAccount()')
+    expect(composable).toContain('callStorageApi(\'getStorageQuota\'')
+    expect(composable).toContain('callStorageApi(\'listStorageFiles\'')
+    expect(composable).toContain('callStorageApi(\'reserveStorageUpload\'')
+    expect(composable).toContain('callStorageApi(\'finalizeStorageUpload\'')
+    expect(composable).toContain('callStorageApi(\'deleteStorageFile\'')
+    expect(composable).toContain('callStorageApi(\'renameStorageFile\'')
     expect(composable).toContain('kind: \'project\'')
 
+    expect(composable).not.toContain('user-storage-api')
+    expect(composable).not.toContain('getCloudbaseApp')
+    expect(composable).not.toContain('callFunction')
     expect(composable).not.toContain('account-api')
     expect(composable).not.toContain('callAccountApi')
   })
 
-  it('documents app/kind policy on user-storage-api instead of brush-specific backend actions', () => {
+  it('documents app/kind policy on storage.yunle.fun instead of brush-specific backend actions', () => {
     const task = readRepoFile('docs/design/tasks/P10-01-brush-cloud-sync.md')
-    const rules = readRepoFile('cloudbase/security-rules/README.md')
-    const combined = `${task}\n${rules}`
+    const migration = readRepoFile('docs/design/cloudbase-migration.md')
+    const combined = `${task}\n${migration}`
 
-    expect(combined).toContain('user-storage-api')
+    expect(combined).toContain('storage.yunle.fun')
     expect(combined).toContain('kind: \'brush-library\'')
     expect(combined).toContain('slotKey: \'default\'')
     expect(combined).toContain('singletonBy')
-    expect(combined).toContain('renameStorageFile')
-    expect(combined).toContain('must not parse `saier.brush-library.v1`')
+    expect(combined).toContain('不解析 `saier.brush-library.v1`')
 
     expect(combined).not.toContain('getBrushLibraryFile')
     expect(combined).not.toContain('reserveBrushLibraryUpload')

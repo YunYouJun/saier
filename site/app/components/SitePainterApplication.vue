@@ -264,8 +264,8 @@ const {
   status: yunlefunStatus,
   syncSilently: syncYunlefunSilently,
 } = useYunlefunAuth()
-const fileAccount = useFileAccount()
-const { isAuthenticated: fileAuthenticated } = fileAccount
+const storageAccount = useStorageAccount()
+const { isAuthenticated: storageAuthenticated } = storageAccount
 
 const {
   downloadProject: downloadCloudProject,
@@ -566,7 +566,7 @@ watch(painter, (current) => {
   syncBrushLibraryForCurrentAccount(current)
 }, { immediate: true })
 
-watch(() => fileAccount.account.value?.uid, () => {
+watch(() => storageAccount.account.value?.uid, () => {
   syncBrushLibraryForCurrentAccount()
 })
 
@@ -732,7 +732,7 @@ async function loginWithYunlefun(): Promise<void> {
 }
 
 async function loginWithYunlefunForCloudSync(): Promise<void> {
-  const ok = await fileAccount.signIn('interactive', { beforeRedirect: saveCurrentDraftBeforeLogin })
+  const ok = await storageAccount.signIn('interactive', { beforeRedirect: saveCurrentDraftBeforeLogin })
   if (ok) {
     await refreshCloudFiles()
     await syncBrushLibraryForCurrentAccount()
@@ -997,7 +997,7 @@ function openCloudSyncDialog(): void {
     return
 
   cloudSyncDialogOpen.value = true
-  if (fileAuthenticated.value)
+  if (storageAuthenticated.value)
     void refreshCloudFiles()
 }
 
@@ -1008,7 +1008,7 @@ function closeCloudSyncDialog(): void {
 async function syncBrushLibraryForCurrentAccount(current = painter.value): Promise<void> {
   if (!current)
     return
-  if (fileAuthenticated.value) {
+  if (storageAuthenticated.value) {
     const result = await syncBrushLibraryFromCloud(current)
     if (result.ok)
       await refreshCloudFiles()
@@ -1022,7 +1022,7 @@ async function syncBrushLibraryNow(): Promise<void> {
   const current = painter.value
   if (!current)
     return
-  if (!fileAuthenticated.value) {
+  if (!storageAuthenticated.value) {
     await loginWithYunlefunForCloudSync()
     return
   }
@@ -3091,9 +3091,9 @@ installSiteCloudRoomE2eBridge()
     :brush-library-status="brushLibraryStatus"
     :error-message="cloudFileErrorMessage"
     :files="cloudFiles"
-    :is-authenticated="fileAuthenticated"
-    :file-account="fileAccount.enabled ? fileAccount.account.value?.uid : undefined"
-    @disconnect="fileAccount.clear()"
+    :is-authenticated="storageAuthenticated"
+    :file-account="storageAccount.account.value?.uid"
+    @disconnect="storageAccount.clear()"
     :is-member="isYunlefunMember"
     :labels="text.cloudFiles"
     :max-bytes="cloudFileMaxBytes"

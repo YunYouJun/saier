@@ -178,9 +178,9 @@ Snapshot 的作用不是截图预览，而是某个 room revision 的完整工�
 
 ## Room API Contract
 
-P13 前端以 CloudBase Event Function `saier-room-api` 为唯一房间后端入口，不直接读写房间集合或跨用户 storage key。线上已有 YunLeFun `room-api` 用于非 Saier shared spaces，Saier 协作必须使用独立函数名，避免互相污染。
+> **迁移状态（Phase C4–C5）**：前端已解除对 CloudBase `saier-room-api` 的 `callFunction` 依赖，统一通过 `site/app/utils/roomsApi.ts` 与 `NUXT_PUBLIC_SAIER_ROOMS_API` 发起 HTTP Bearer JSON 请求；仓库内原 `cloudbase/functions/saier-room-api/`、`cloudbase/run/saier-realtime/` 与安全规则目录已在 Phase C5 移除。以下保留历史契约供自建 HTTP 房间服务对齐参考。
 
-仓库已提供 `cloudbase/functions/saier-room-api` 源码和 handler 单测。2026-07-08 已在 `yunlefun-8g7ybcxc7345c490` 创建 `saier_room_*` 集合、应用 client-deny security rules，并部署 `saier-room-api` Event Function；管理态调用确认函数能加载并拒绝未登录请求。同日已用 `ylf_test_saier_owner` + `ylf_test_saier_viewer` 跑通第一条真实浏览器 smoke：owner 创建房间，viewer 通过 invite link 只读加入并导入初始 snapshot。
+P13 原先以 CloudBase Event Function `saier-room-api` 为房间后端入口，不直接读写房间集合或跨用户 storage key；现由 `NUXT_PUBLIC_SAIER_ROOMS_API` 对应的独立 HTTP Bearer 服务承接同构动作。
 
 ### `createRoomSnapshotUpload`
 
@@ -406,7 +406,7 @@ P13 v1 已接入 `updatePresence` heartbeat：前端周期性上报当前工具�
 - B 无编辑权限时不能提交 stroke / layer command。
 - snapshot + ops 恢复后像素 hash 与房主一致。
 - smudge / water 类笔刷在同一 op 顺序下 replay 一致。
-- 真实 smoke teardown 使用 `pnpm cleanup:yunlefun-test-data -- --confirm` 清理 `Saier smoke ` 房间和 `room-storage/saier/{roomId}/`；用户云文件和 quota 只有在专门测试 P10 云同步时才加 `--include-user-storage --reset-quotas`。
+- 真实 smoke teardown：原依赖 CloudBase `mcporter` 的 `pnpm cleanup:yunlefun-test-data` 脚本已在 Phase C5 下线移除，后续按自建 `NUXT_PUBLIC_SAIER_ROOMS_API` 服务的测试数据清理规则按测试账号 UID 清理房间与对象存储。
 
 ## Authoritative Room Activities（P13-07 / P14）
 

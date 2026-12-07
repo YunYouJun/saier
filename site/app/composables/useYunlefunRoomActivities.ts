@@ -7,15 +7,13 @@ import type {
   ResumeCursor,
   ResumeResponse,
 } from '@saier/collaboration'
-import type { YunlefunCloudbaseApp } from './useYunlefunAuth'
 import type { YunlefunCloudRoomSession } from './useYunlefunCloudRooms'
 import { readonly } from 'vue'
 import { useRuntimeConfig, useState } from '#imports'
+import { callRoomsApi, resolveRoomRemoteFileUrl } from '../utils/roomsApi'
 import { normalizeYunlefunCloudErrorMessage } from '../utils/yunlefunCloudErrors'
 import { usePictionaryPlayTransport } from './usePictionaryPlayTransport'
 import { useYunlefunAuth } from './useYunlefunAuth'
-
-const DEFAULT_ROOM_API_FUNCTION_NAME = 'saier-room-api'
 
 export interface PictionaryActivityCommand<T = Record<string, unknown>> extends ActivityCommand<T> {
   type: PictionaryCommandType
@@ -68,7 +66,6 @@ interface RealtimeTokenResult {
 
 interface RoomActivityRuntimeConfig {
   public: {
-    saierCloudRoomApiFunctionName?: string
     saierFeatures?: {
       aiPictionary?: boolean
       pictionary?: boolean
@@ -78,6 +75,7 @@ interface RoomActivityRuntimeConfig {
       redisDeadlineAcceleration?: boolean
     }
     saierRealtimeUrl?: string
+    saierRoomsApi?: string
   }
 }
 
@@ -90,7 +88,6 @@ export function useYunlefunRoomActivities() {
   const privateProjection = useState<ActivityPrivateProjection | null>('yunlefun:room-activity:private-projection', () => null)
   const lastError = useState<string>('yunlefun:room-activity:error', () => '')
   const busy = useState<boolean>('yunlefun:room-activity:busy', () => false)
-  const roomApiFunctionName = config.public.saierCloudRoomApiFunctionName ?? DEFAULT_ROOM_API_FUNCTION_NAME
   const playNative = config.public.saierFeatures?.pictionaryPlayNative ?? false
   const playTransport = usePictionaryPlayTransport({
     onProjection(projection) {
@@ -187,15 +184,7 @@ export function useYunlefunRoomActivities() {
   }
 
   async function resolveFileUrl(fileId: string): Promise<string> {
-    const app = await auth.getCloudbaseApp()
-    if (!app?.getTempFileURL)
-      throw new Error('storage_unavailable')
-    const response = await app.getTempFileURL({ fileList: [{ fileID: fileId, maxAge: 3600 }] })
-    const item = response.fileList?.[0]
-    const url = item?.tempFileURL ?? item?.download_url ?? item?.downloadUrl ?? item?.downloadUrlEncoded
-    if (!url)
-      throw new Error(item?.message || 'download_failed')
-    return url
+    return resolveRoomRemoteFileUrl(fileId, callRoomApi)
   }
 
   async function resumeActivity(
@@ -265,16 +254,12 @@ export function useYunlefunRoomActivities() {
       await auth.initialize()
     if (!auth.isAuthenticated.value && !await auth.signIn('interactive'))
       throw new Error('not_authenticated')
-    const app = await auth.getCloudbaseApp() as YunlefunCloudbaseApp | undefined
-    if (!app?.callFunction)
-      throw new Error('backend_unavailable')
-    const response = await app.callFunction({
-      data: { action, ...data },
-      name: roomApiFunctionName,
+    return callRoomsApi({
+      action,
+      data,
+      endpoint: config.public.saierRoomsApi,
+      getAccessToken: auth.getRuntimeAccessToken,
     })
-    if (response.result === undefined)
-      throw new Error('backend_unavailable')
-    return response.result
   }
 
   async function ensurePlayTransport(

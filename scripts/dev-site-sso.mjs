@@ -9,9 +9,8 @@ const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const siteRoot = resolve(repositoryRoot, 'site')
 const caddyConfig = resolve(repositoryRoot, 'dev/Caddyfile')
 const appOrigin = 'https://saier.yunle.localhost:3452'
-const developmentCloudbaseEnv = 'yunlefun-dev-0ge03bdod37093d1'
-const developmentSsoOrigin = 'https://www.yunle.localhost:3000'
-const developmentSsoExchangeUrl = `${developmentSsoOrigin}/api/sso-ticket`
+const developmentAuthOrigin = 'https://www.yunle.localhost:3000'
+const developmentAuthIssuer = `${developmentAuthOrigin}/api/auth`
 const children = []
 let stopping = false
 
@@ -86,7 +85,7 @@ const upstreamPort = await selectUpstreamPort()
 const upstream = `127.0.0.1:${upstreamPort}`
 
 console.log(`Saier SSO development origin: ${appOrigin}`)
-console.log(`SSO Provider: ${process.env.NUXT_PUBLIC_YUNLEFUN_SSO_ORIGIN ?? developmentSsoOrigin}`)
+console.log(`OAuth Issuer: ${process.env.NUXT_PUBLIC_YUNLEFUN_AUTH_ISSUER ?? developmentAuthIssuer}`)
 console.log(`Nuxt upstream: http://${upstream}`)
 
 const gateway = start('Caddy HTTPS gateway', 'caddy', [
@@ -113,11 +112,9 @@ const site = start('Nuxt site', 'pnpm', [
   cwd: siteRoot,
   env: {
     ...process.env,
-    NUXT_PUBLIC_YUNLEFUN_CLOUDBASE_ENV: process.env.NUXT_PUBLIC_YUNLEFUN_CLOUDBASE_ENV ?? developmentCloudbaseEnv,
-    NUXT_PUBLIC_YUNLEFUN_SSO_CLIENT_ID: 'saier-web',
-    NUXT_PUBLIC_YUNLEFUN_SSO_EXCHANGE_URL: process.env.NUXT_PUBLIC_YUNLEFUN_SSO_EXCHANGE_URL ?? developmentSsoExchangeUrl,
-    NUXT_PUBLIC_YUNLEFUN_SSO_ORIGIN: process.env.NUXT_PUBLIC_YUNLEFUN_SSO_ORIGIN ?? developmentSsoOrigin,
-    NUXT_PUBLIC_YUNLEFUN_SSO_REDIRECT_URI: `${appOrigin}/`,
+    NUXT_PUBLIC_SAIER_STORAGE_ISSUER: process.env.NUXT_PUBLIC_SAIER_STORAGE_ISSUER ?? developmentAuthIssuer,
+    NUXT_PUBLIC_YUNLEFUN_AUTH_CLIENT_ID: 'saier-web',
+    NUXT_PUBLIC_YUNLEFUN_AUTH_ISSUER: process.env.NUXT_PUBLIC_YUNLEFUN_AUTH_ISSUER ?? developmentAuthIssuer,
   },
 })
 const gatewayExit = waitForExit(gateway, 'Caddy HTTPS gateway')

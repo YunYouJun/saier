@@ -1,10 +1,10 @@
 import { Buffer } from 'node:buffer'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createFileOAuth } from '../site/app/utils/fileOAuth'
+import { createStorageOAuth } from '../site/app/utils/storageOAuth'
 import { uploadReservedFile } from '../site/app/utils/storageUpload'
 
 const issuer = 'https://auth.example/api/auth'
-const endpoint = 'https://files.example/v1/storage'
+const endpoint = 'https://storage.example/v1/storage'
 
 afterEach(() => vi.unstubAllGlobals())
 
@@ -14,19 +14,21 @@ function tab() {
   const location = { origin: 'https://saier.example', pathname: '/paint', search: '?draft=1', hash: '', assign: vi.fn() }
   vi.stubGlobal('location', location)
   const account = vi.fn()
-  const client = () => createFileOAuth(endpoint, issuer, storage, account)
+  const client = () => createStorageOAuth(endpoint, issuer, storage, account)
   const token = (value: string, ttl = 300) => Response.json({ access_token: value, refresh_token: `refresh.${value}`, expires_in: ttl })
   return { storage, location, account, client, token }
 }
 
-describe('file OAuth across the full-page redirect', () => {
+describe('storage OAuth across the full-page redirect', () => {
   it('binds PKCE, preserves the old UID, rotates once for concurrent calls, and forgets a disconnected grant', async () => {
     const { client, location, account, token } = tab()
     await client().begin('Old-00.Mixed')
     const request = new URL(location.assign.mock.calls[0]![0])
     expect(request.searchParams.get('code_challenge_method')).toBe('S256')
-    expect(request.searchParams.get('resource')).toBe('https://files.yunle.fun')
-    expect(request.searchParams.get('redirect_uri')).toBe('https://saier.example/auth/files/callback')
+    expect(request.searchParams.get('client_id')).toBe('saier-storage-web')
+    expect(request.searchParams.get('resource')).toBe('https://storage.yunle.fun')
+    expect(request.searchParams.get('scope')).toContain('storage:read storage:write')
+    expect(request.searchParams.get('redirect_uri')).toBe('https://saier.example/auth/storage/callback')
     const state = request.searchParams.get('state')!
     location.search = `?${new URLSearchParams({ state, code: 'once', iss: issuer })}`
     const fetcher = vi.fn(async (url: string, options: RequestInit) => {
@@ -63,13 +65,13 @@ describe('file OAuth across the full-page redirect', () => {
     const fetcher = vi.fn()
       .mockResolvedValueOnce(token('first'))
       .mockResolvedValueOnce(Response.json({ userId: 'original' }))
-      .mockResolvedValueOnce(Response.json({ error: 'file forbidden' }, { status: 403 }))
+      .mockResolvedValueOnce(Response.json({ error: 'storage forbidden' }, { status: 403 }))
       .mockResolvedValueOnce(Response.json({ error: 'temporarily unavailable' }, { status: 503 }))
       .mockResolvedValueOnce(Response.json({ error: 'grant forbidden' }, { status: 403 }))
     vi.stubGlobal('fetch', fetcher)
     await resumed.complete()
 
-    await expect(resumed.call('downloadStorageFile', {})).rejects.toThrow('file forbidden')
+    await expect(resumed.call('downloadStorageFile', {})).rejects.toThrow('storage forbidden')
     await expect(resumed.call(action, {})).rejects.toThrow('temporarily unavailable')
     expect(account).toHaveBeenLastCalledWith('original')
     await expect(resumed.call(action, {})).rejects.toThrow('not_authenticated')
@@ -121,14 +123,10 @@ it('performs the signed PUT with all required headers and never falls back after
     }
   }
   vi.stubGlobal('XMLHttpRequest', Upload)
-  const options = { upload: { url: 'https://private.example/object', method: 'PUT', headers: { 'Content-Type': 'application/json', 'x-cos-forbid-overwrite': 'true' } }, storageKey: 'object', file: new File(['{}'], 'project.json'), onProgress: progress }
-  await expect(uploadReservedFile(options)).resolves.toEqual({})
+  const options = { upload: { url: 'https://private.example/object', method: 'PUT', headers: { 'Content-Type': 'application/json', 'x-cos-forbid-overwrite': 'true' } }, file: new File(['{}'], 'project.json'), onProgress: progress }
+  await expect(uploadReservedFile(options)).resolves.toBeUndefined()
   expect(setRequestHeader.mock.calls).toEqual(Object.entries(options.upload.headers))
   expect(progress).toHaveBeenCalledWith(0.5)
   result = 403
   await expect(uploadReservedFile(options)).rejects.toThrow('storage_unavailable')
-  const uploadFile = vi.fn().mockResolvedValue({ fileID: 'cloud://existing' })
-  const legacyUpload = await uploadReservedFile({ ...options, legacy: async () => ({ uploadFile, auth: vi.fn() }) })
-  expect(legacyUpload.fileId).toBe('cloud://existing')
-  expect(uploadFile).toHaveBeenCalledOnce()
 })

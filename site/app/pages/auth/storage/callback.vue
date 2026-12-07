@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
-import { useFileAccount } from '~/composables/useFileAccount'
+import { useStorageAccount } from '~/composables/useStorageAccount'
 
-const auth = useFileAccount()
+const auth = useStorageAccount()
 const failed = ref(false)
 
 onMounted(async () => {
@@ -20,7 +20,7 @@ onMounted(async () => {
 <template>
   <main>
     <p role="status">
-      {{ failed ? '文件登录未完成，请返回画板重新连接账号。' : '正在连接云文件…' }}
+      {{ failed ? '云存储登录未完成，请返回画板重新连接账号。' : '正在连接云存储…' }}
     </p>
     <a v-if="failed" href="/">返回画板</a>
   </main>

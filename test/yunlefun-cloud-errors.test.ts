@@ -5,7 +5,7 @@ import {
   normalizeYunlefunCloudErrorMessage,
 } from '../site/app/utils/yunlefunCloudErrors'
 
-function cloudbaseFunctionError(message: string): Error {
+function wrappedCloudError(message: string): Error {
   return new Error(JSON.stringify({
     code: 'OPERATION_FAIL',
     msg: `[FUNCTIONS_EXECUTE_FAIL] Error: ${message}
@@ -17,7 +17,7 @@ function cloudbaseFunctionError(message: string): Error {
 describe('yunlefun cloud error helpers', () => {
   it('keeps transient quota sync conflicts out of quota-exceeded errors', () => {
     const message = normalizeYunlefunCloudErrorMessage(
-      cloudbaseFunctionError('同步云空间配额并发冲突，请重试'),
+      wrappedCloudError('同步云空间配额并发冲突，请重试'),
     )
 
     expect(message).toBe('同步云空间配额并发冲突，请重试')
@@ -27,7 +27,7 @@ describe('yunlefun cloud error helpers', () => {
 
   it('keeps missing storage API actions as backend errors, not storage errors', () => {
     const message = normalizeYunlefunCloudErrorMessage(
-      cloudbaseFunctionError('未知 action: listStorageFiles'),
+      wrappedCloudError('未知 action: listStorageFiles'),
     )
 
     expect(message).toBe('未知 action: listStorageFiles')

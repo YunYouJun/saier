@@ -1,136 +1,228 @@
-import type { Asset } from '@yunlefun/assets'
-import type { Ref } from 'vue'
-import { onScopeDispose, ref, shallowRef, watch } from 'vue'
+import type { PendingWatermarkUpload, PrivateAssetTransport, StorageWatermarkAsset } from './private-assets'
+import { getCurrentScope, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import { createPrivateAssetClient } from './private-assets'
 
-export interface PrivateWatermarkSession {
-  userId: Readonly<Ref<string | undefined>>
-  ensureSession: () => Promise<unknown>
-  invoke: (data: Record<string, unknown>) => Promise<unknown>
+export interface UsePrivateWatermarksOptions {
+  enabled: () => boolean
+  userId: () => string | null
+  transport: () => PrivateAssetTransport | null
 }
 
-/** No persistent cloud cache: lists, transfer capabilities and retries belong to one session. */
-export function usePrivateWatermarks(session: PrivateWatermarkSession) {
-  const items = shallowRef<Asset[]>([])
-  const nextCursor = ref<string | null>(null)
-  const loaded = ref(false)
-  const busy = ref(false)
+function formatError(reason: unknown, fallback: string): string {
+  return reason instanceof Error && reason.message ? reason.message : fallback
+}
+
+export function usePrivateWatermarks(options: UsePrivateWatermarksOptions) {
+  const items = shallowRef<StorageWatermarkAsset[]>([])
+  const nextSkip = ref<number | null>(null)
+  const query = ref('')
+  const loading = ref(false)
+  const uploading = ref(false)
+  const busyId = ref<string | null>(null)
+  const pendingUpload = shallowRef<PendingWatermarkUpload | null>(null)
   const error = ref('')
   const status = ref('')
-  const pendingUpload = ref('')
-  let active: AbortController | undefined
-  let revision = 0
-  let search = ''
 
-  function reset(): void {
-    revision++
-    active?.abort()
-    active = undefined
+  let epoch = 0
+
+  function resetState(): void {
+    epoch += 1
     items.value = []
-    nextCursor.value = null
-    loaded.value = false
-    pendingUpload.value = ''
-    busy.value = false
+    nextSkip.value = null
+    pendingUpload.value = null
+    busyId.value = null
+    loading.value = false
+    uploading.value = false
     error.value = ''
     status.value = ''
-    search = ''
   }
-  watch(session.userId, reset, { flush: 'sync' })
-  onScopeDispose(reset)
 
-  async function run<T>(operation: (client: ReturnType<typeof createPrivateAssetClient>, assertCurrent: () => void) => Promise<T>): Promise<T | undefined> {
-    if (busy.value)
+  watch(options.userId, () => {
+    resetState()
+  }, { flush: 'sync' })
+
+  if (getCurrentScope()) {
+    onScopeDispose(() => {
+      epoch += 1
+    })
+  }
+
+  function getClient() {
+    if (!options.enabled())
+      return null
+    const uid = options.userId()
+    const transport = options.transport()
+    if (!uid || !transport)
+      return null
+    return { uid, client: createPrivateAssetClient(transport) }
+  }
+
+  function isCurrent(expectedEpoch: number, expectedUid: string): boolean {
+    return expectedEpoch === epoch && options.userId() === expectedUid
+  }
+
+  function upsertItem(asset: StorageWatermarkAsset): void {
+    items.value = [asset, ...items.value.filter(entry => entry.reservationId !== asset.reservationId)]
+  }
+
+  async function refresh(append = false): Promise<void> {
+    const context = getClient()
+    if (!context)
       return
-    const owner = session.userId.value
-    if (!owner) {
-      error.value = '请先登录云乐坊账号'
+    if (append && nextSkip.value === null)
       return
-    }
-    const version = revision
-    const controller = new AbortController()
-    active = controller
-    busy.value = true
+    const expectedEpoch = epoch
+    loading.value = true
     error.value = ''
-    status.value = ''
-    function assertCurrent(): void {
-      controller.signal.throwIfAborted()
-      if (version !== revision || session.userId.value !== owner)
-        throw new Error('账号已切换，请重新操作')
-    }
-    const client = createPrivateAssetClient({
-      async assertSession() {
-        assertCurrent()
-        await session.ensureSession()
-        assertCurrent()
-      },
-      async invoke(data) {
-        assertCurrent()
-        try {
-          return await session.invoke({ ...data, expectedUserId: owner })
-        }
-        catch {
-          // SDK errors may contain request headers. Never put them in the UI.
-          throw new Error('Drive 私有素材服务暂时不可用，请稍后重试')
-        }
-      },
-    }, controller.signal)
     try {
-      const result = await operation(client, assertCurrent)
-      assertCurrent()
-      return result
+      const skip = append ? nextSkip.value ?? undefined : undefined
+      const result = await context.client.list(skip, query.value)
+      if (!isCurrent(expectedEpoch, context.uid))
+        return
+      items.value = append ? [...items.value, ...result.items] : result.items
+      nextSkip.value = result.nextSkip
     }
     catch (reason) {
-      if (!controller.signal.aborted && version === revision)
-        error.value = reason instanceof Error ? reason.message : 'Drive 素材操作失败'
+      if (isCurrent(expectedEpoch, context.uid))
+        error.value = formatError(reason, '读取云端水印素材失败')
     }
     finally {
-      if (active === controller) {
-        active = undefined
-        busy.value = false
-      }
+      if (isCurrent(expectedEpoch, context.uid))
+        loading.value = false
     }
   }
 
-  async function refresh(query = '', more = false): Promise<void> {
-    if (more && !nextCursor.value)
-      return
-    await run(async (client, check) => {
-      const page = await client.list(more ? nextCursor.value! : undefined, more ? search : query.trim())
-      check()
-      const previous = more ? items.value : []
-      items.value = [...new Map([...previous, ...page.items].map(item => [item.assetId, item])).values()]
-      nextCursor.value = page.nextCursor
-      search = more ? search : query.trim()
-      loaded.value = true
-    })
-  }
-  function uploaded(asset: Asset): void {
-    pendingUpload.value = ''
-    status.value = asset.status === 'ready' ? '已存入当前账号的 Drive 私有素材库' : '已上传，Drive 正在处理，稍后刷新即可选用'
-    if (asset.status === 'ready')
-      items.value = [asset, ...items.value.filter(item => item.assetId !== asset.assetId)]
-  }
-  async function upload(file: File): Promise<void> {
-    await run(async (client, check) => {
-      const asset = await client.upload(file, (id) => {
-        check()
-        pendingUpload.value = id
+  async function upload(file: File): Promise<StorageWatermarkAsset | null> {
+    const context = getClient()
+    if (!context) {
+      error.value = '请先登录云乐坊云存储账号'
+      return null
+    }
+    const expectedEpoch = epoch
+    uploading.value = true
+    error.value = ''
+    status.value = ''
+    try {
+      const uploaded = await context.client.upload(file, (pending) => {
+        if (isCurrent(expectedEpoch, context.uid))
+          pendingUpload.value = pending
       })
-      check()
-      uploaded(asset)
-    })
+      if (!isCurrent(expectedEpoch, context.uid))
+        return null
+      pendingUpload.value = null
+      upsertItem(uploaded)
+      status.value = `已保存「${uploaded.fileName}」到云端水印素材库`
+      return uploaded
+    }
+    catch (reason) {
+      if (isCurrent(expectedEpoch, context.uid))
+        error.value = formatError(reason, '上传水印素材失败')
+      return null
+    }
+    finally {
+      if (isCurrent(expectedEpoch, context.uid))
+        uploading.value = false
+    }
   }
-  async function retryComplete(): Promise<void> {
-    if (!pendingUpload.value)
-      return
-    await run(async (client, check) => {
-      const asset = await client.complete(pendingUpload.value)
-      check()
-      uploaded(asset)
-    })
+
+  async function retryComplete(): Promise<StorageWatermarkAsset | null> {
+    const pending = pendingUpload.value
+    const context = getClient()
+    if (!pending || !context)
+      return null
+    const expectedEpoch = epoch
+    uploading.value = true
+    error.value = ''
+    status.value = ''
+    try {
+      const completed = await context.client.complete(pending)
+      if (!isCurrent(expectedEpoch, context.uid))
+        return null
+      pendingUpload.value = null
+      upsertItem(completed)
+      status.value = `已完成「${completed.fileName}」上传`
+      return completed
+    }
+    catch (reason) {
+      if (isCurrent(expectedEpoch, context.uid))
+        error.value = formatError(reason, '确认上传失败')
+      return null
+    }
+    finally {
+      if (isCurrent(expectedEpoch, context.uid))
+        uploading.value = false
+    }
   }
-  async function download(assetId: string): Promise<File | undefined> {
-    return run(client => client.download(assetId))
+
+  async function download(item: StorageWatermarkAsset): Promise<File | null> {
+    const context = getClient()
+    if (!context) {
+      error.value = '请先登录云乐坊云存储账号'
+      return null
+    }
+    const expectedEpoch = epoch
+    busyId.value = item.reservationId
+    error.value = ''
+    try {
+      const file = await context.client.download(item)
+      if (!isCurrent(expectedEpoch, context.uid))
+        return null
+      return file
+    }
+    catch (reason) {
+      if (isCurrent(expectedEpoch, context.uid))
+        error.value = formatError(reason, '下载水印素材失败')
+      return null
+    }
+    finally {
+      if (isCurrent(expectedEpoch, context.uid))
+        busyId.value = null
+    }
   }
-  return { items, nextCursor, loaded, busy, error, status, pendingUpload, refresh, upload, retryComplete, download }
+
+  async function remove(item: StorageWatermarkAsset): Promise<boolean> {
+    const context = getClient()
+    if (!context) {
+      error.value = '请先登录云乐坊云存储账号'
+      return false
+    }
+    const expectedEpoch = epoch
+    busyId.value = item.reservationId
+    error.value = ''
+    status.value = ''
+    try {
+      await context.client.remove(item.reservationId)
+      if (!isCurrent(expectedEpoch, context.uid))
+        return false
+      items.value = items.value.filter(entry => entry.reservationId !== item.reservationId)
+      status.value = `已删除「${item.fileName}」`
+      return true
+    }
+    catch (reason) {
+      if (isCurrent(expectedEpoch, context.uid))
+        error.value = formatError(reason, '删除水印素材失败')
+      return false
+    }
+    finally {
+      if (isCurrent(expectedEpoch, context.uid))
+        busyId.value = null
+    }
+  }
+
+  return {
+    items,
+    nextSkip,
+    query,
+    loading,
+    uploading,
+    busyId,
+    pendingUpload,
+    error,
+    status,
+    refresh,
+    upload,
+    retryComplete,
+    download,
+    remove,
+  }
 }

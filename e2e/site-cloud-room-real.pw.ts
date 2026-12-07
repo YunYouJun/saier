@@ -5,8 +5,7 @@ import { signedInYunlefunSitePage } from './fixtures/yunlefun-browser-session'
 import { getYunlefunTestAccountCredentials } from './fixtures/yunlefun-test-accounts'
 
 const SITE_URL = process.env.SAIER_SITE_E2E_URL ?? 'http://127.0.0.1:8090'
-const REAL_E2E_ENABLED = process.env.SAIER_E2E_YUNLEFUN_REAL === '1'
-const YUNLEFUN_CLOUDBASE_ENV = process.env.NUXT_PUBLIC_YUNLEFUN_CLOUDBASE_ENV ?? 'yunlefun-8g7ybcxc7345c490'
+const REAL_E2E_ENABLED = process.env.SAIER_E2E_YUNLEFUN_REAL === '1' && Boolean(process.env.NUXT_PUBLIC_SAIER_ROOMS_API)
 
 interface SiteCloudRoomE2eLayerState {
   id: string
@@ -28,7 +27,7 @@ interface SiteCloudRoomE2eState {
 type SiteCloudRoomE2eMethod = 'addLayer' | 'drawDab' | 'state' | 'syncNow' | 'tryReadOnlyAddLayer'
 
 test.describe('site cloud room with real YunLeFun test accounts', () => {
-  test.skip(!REAL_E2E_ENABLED, 'Set SAIER_E2E_YUNLEFUN_REAL=1 to run production CloudBase smoke tests.')
+  test.skip(!REAL_E2E_ENABLED, 'Set SAIER_E2E_YUNLEFUN_REAL=1 and NUXT_PUBLIC_SAIER_ROOMS_API to run cloud room HTTP smoke tests.')
   test.setTimeout(150_000)
 
   test('syncs room snapshot, strokes, layer commands, read-only guards, and snapshot replay', async ({ browser }) => {
@@ -119,7 +118,6 @@ test.describe('site cloud room with real YunLeFun test accounts', () => {
 
 async function signedInSitePage(context: BrowserContext, credentials: { password: string, username: string }): Promise<Page> {
   return signedInYunlefunSitePage(context, credentials, {
-    cloudbaseEnv: YUNLEFUN_CLOUDBASE_ENV,
     siteUrl: SITE_URL,
   })
 }

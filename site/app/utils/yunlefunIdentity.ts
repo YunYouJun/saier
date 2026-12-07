@@ -1,50 +1,23 @@
-import type {
-  SsoAdoptionAuth,
-  SsoAuthorizationResult,
-  SsoFailureReason,
-} from '@yunlefun/sso'
-
+import type { VerifiedUserInfo } from '@yunlefun/auth/client'
+import type { BrowserAuthClient, BrowserAuthClientOptions } from '@yunlefun/auth/session'
 import {
-  adoptSsoCode,
-  consumeSsoRedirect,
-  startSsoRedirect,
-} from '@yunlefun/sso'
-import { requestHostSsoAuthorization } from '@yunlefun/sso/browser'
+  isSilentAuthError,
+  YLF_AUTH_ISSUER,
+  YLF_PLATFORM_API_RESOURCE,
+} from '@yunlefun/auth/protocol'
+import { createBrowserAuthClient } from '@yunlefun/auth/session'
 
-const SAIER_SSO_SCOPE = Object.freeze(['identity:bootstrap'] as const)
-const SAIER_SSO_RETURN_PATH_KEY = 'saier:sso:v3:return-path'
-
-export interface YunlefunIdentityConfig {
-  clientId: string
-  exchangeUrl: string
-  redirectUri: string
-  ssoOrigin: string
+export interface SaierAuthAccount {
+  uid: string
+  displayName: string
+  email?: string
+  avatarUrl?: string
 }
 
-export type YunlefunIdentityResult
-  = | {
-    source: 'host' | 'redirect'
-    status: 'adopted'
-    returnPath?: string
-  }
-  | {
-    status: 'redirecting'
-  }
-  | {
-    status: 'unavailable'
-  }
-  | {
-    status: 'superseded'
-  }
-  | {
-    reason: SsoFailureReason
-    status: 'rejected'
-  }
-
-export interface YunlefunIdentitySyncOptions {
-  beforeRedirect?: () => Promise<void> | void
-  isCurrent?: () => boolean
-  mode: 'interactive' | 'silent'
+export interface SaierAuthConfig {
+  clientId?: string
+  issuer?: string
+  resource?: string
 }
 
 export interface IdentitySynchronizationContext {
@@ -65,24 +38,29 @@ export interface LoginStatePublicationGate {
   run: <T>(mutation: () => Promise<T>) => Promise<T>
 }
 
-interface YunlefunIdentityDependencies {
-  adoptCode: typeof adoptSsoCode
-  consumeRedirect: typeof consumeSsoRedirect
-  requestHostAuthorization: typeof requestHostSsoAuthorization
-  startRedirect: typeof startSsoRedirect
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]'])
+
+export function isLoopbackHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase()
+  return LOOPBACK_HOSTS.has(lower) || lower.endsWith('.localhost')
 }
 
-const defaultDependencies: YunlefunIdentityDependencies = {
-  adoptCode: adoptSsoCode,
-  consumeRedirect: consumeSsoRedirect,
-  requestHostAuthorization: requestHostSsoAuthorization,
-  startRedirect: startSsoRedirect,
+function normalize(value: string | undefined): string {
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+function firstNonEmpty(values: Array<string | null | undefined>): string | undefined {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim())
+      return value.trim()
+  }
+  return undefined
 }
 
 /**
  * Serializes session mutations and invalidates older work as soon as the host
  * announces an account change. A superseding task never overlaps an earlier
- * authorization-code adoption.
+ * authorization-code exchange or refresh.
  */
 export function createIdentitySynchronizationCoordinator(): IdentitySynchronizationCoordinator {
   let generation = 0
@@ -112,7 +90,7 @@ export function createIdentitySynchronizationCoordinator(): IdentitySynchronizat
 }
 
 /**
- * Prevents auth SDK callbacks from exposing an intermediate account while a
+ * Prevents auth callbacks from exposing an intermediate account while a
  * serialized session mutation is still being validated.
  */
 export function createLoginStatePublicationGate(): LoginStatePublicationGate {
@@ -138,146 +116,63 @@ export function createLoginStatePublicationGate(): LoginStatePublicationGate {
 }
 
 /**
- * Synchronizes Saier's own CloudBase session from either a trusted Apps host or
- * the standard top-level SSO redirect. No YunLeFun session or token crosses
- * the host seam; both paths exchange a one-time code bound to PKCE and nonce.
+ * Creates the OAuth 2.1 + PKCE browser auth client for Saier against `auth.yunle.fun`.
  */
-export async function synchronizeYunlefunIdentity(
-  auth: SsoAdoptionAuth,
-  config: YunlefunIdentityConfig,
-  options: YunlefunIdentitySyncOptions,
-  dependencies: YunlefunIdentityDependencies = defaultDependencies,
-): Promise<YunlefunIdentityResult> {
-  const redirectAuthorization = dependencies.consumeRedirect()
-  if (redirectAuthorization) {
-    if (!redirectAuthorization.ok) {
-      clearReturnPath()
-      return {
-        reason: redirectAuthorization.reason,
-        status: 'rejected',
-      }
-    }
-
-    if (!isCurrent(options)) {
-      clearReturnPath()
-      return { status: 'superseded' }
-    }
-    const adopted = await adoptAuthorization(auth, redirectAuthorization, config, dependencies)
-    if (!isCurrent(options)) {
-      clearReturnPath()
-      return { status: 'superseded' }
-    }
-    if (!adopted) {
-      clearReturnPath()
-      return { reason: 'invalid_request', status: 'rejected' }
-    }
-    return {
-      source: 'redirect',
-      status: 'adopted',
-      ...readAndClearReturnPath(),
-    }
-  }
-
-  const hostAuthorization = await dependencies.requestHostAuthorization({
-    clientId: config.clientId,
-    redirectUri: config.redirectUri,
-    scope: SAIER_SSO_SCOPE,
-    ssoOrigin: config.ssoOrigin,
-  })
-  if (hostAuthorization) {
-    if (!isCurrent(options))
-      return { status: 'superseded' }
-    const adopted = await adoptAuthorization(auth, hostAuthorization, config, dependencies)
-    if (!isCurrent(options))
-      return { status: 'superseded' }
-    return adopted
-      ? { source: 'host', status: 'adopted' }
-      : { reason: 'invalid_request', status: 'rejected' }
-  }
-
-  if (options.mode === 'silent')
-    return { status: 'unavailable' }
-
-  if (!isCurrent(options))
-    return { status: 'superseded' }
-  await options.beforeRedirect?.()
-  if (!isCurrent(options))
-    return { status: 'superseded' }
-  storeReturnPath()
-  try {
-    await dependencies.startRedirect({
-      clientId: config.clientId,
-      redirectUri: config.redirectUri,
-      scope: SAIER_SSO_SCOPE,
-      ssoOrigin: config.ssoOrigin,
-    })
-  }
-  catch (error) {
-    clearReturnPath()
-    throw error
-  }
-  return { status: 'redirecting' }
-}
-
-function isCurrent(options: YunlefunIdentitySyncOptions): boolean {
-  return options.isCurrent?.() !== false
-}
-
-async function adoptAuthorization(
-  auth: SsoAdoptionAuth,
-  authorization: SsoAuthorizationResult,
-  config: YunlefunIdentityConfig,
-  dependencies: YunlefunIdentityDependencies,
-): Promise<boolean> {
-  return dependencies.adoptCode(auth, authorization, {
-    exchangeUrl: config.exchangeUrl,
+export function createSaierAuthClient(
+  config: SaierAuthConfig = {},
+  overrides: Partial<BrowserAuthClientOptions> = {},
+): BrowserAuthClient {
+  const hasWindow = typeof window !== 'undefined'
+  return createBrowserAuthClient({
+    clientId: normalize(config.clientId) || 'saier-web',
+    issuer: normalize(config.issuer) || YLF_AUTH_ISSUER,
+    resource: normalize(config.resource) || YLF_PLATFORM_API_RESOURCE,
+    scope: ['openid', 'profile', 'email', 'offline_access'],
+    redirectUri: () => `${window.location.origin}/auth/callback`,
+    postLogoutRedirectUri: () => `${window.location.origin}/`,
+    storage: hasWindow ? window.localStorage : undefined,
+    storageKey: 'saier:auth:v1:session',
+    transactionStorage: hasWindow ? window.sessionStorage : undefined,
+    transactionStorageKey: 'saier:auth:v1:transaction',
+    autoLogin: 'hint',
+    blockedReturnPaths: ['/auth/callback', '/auth/storage/callback'],
+    stripPlaceholderEmail: true,
+    allowLocalhostHttp: hasWindow && isLoopbackHost(window.location.hostname),
+    ...overrides,
   })
 }
 
-function storeReturnPath(): void {
-  if (typeof window === 'undefined')
-    return
-  const returnPath = `${window.location.pathname}${window.location.search}${window.location.hash}`
-  try {
-    window.sessionStorage.setItem(SAIER_SSO_RETURN_PATH_KEY, returnPath)
-  }
-  catch {
-    // startSsoRedirect reports unavailable transaction storage separately.
+export function normalizeVerifiedAccount(info: VerifiedUserInfo | null): SaierAuthAccount | null {
+  if (!info?.userId)
+    return null
+
+  return {
+    uid: info.userId,
+    displayName: firstNonEmpty([
+      info.nickname,
+      info.name,
+      info.preferredUsername,
+      info.email,
+      info.userId.slice(0, 8),
+    ])!,
+    email: firstNonEmpty([info.email]),
+    avatarUrl: firstNonEmpty([info.picture]),
   }
 }
 
-function readAndClearReturnPath(): { returnPath?: string } {
-  if (typeof window === 'undefined')
-    return {}
-  let returnPath = ''
-  try {
-    returnPath = window.sessionStorage.getItem(SAIER_SSO_RETURN_PATH_KEY) ?? ''
-    window.sessionStorage.removeItem(SAIER_SSO_RETURN_PATH_KEY)
-  }
-  catch {
-    return {}
-  }
-  return isSameOriginPath(returnPath) ? { returnPath } : {}
-}
+export function formatAuthFailureMessage(
+  error: string | null | undefined,
+  description?: string,
+): string {
+  if (!error || isSilentAuthError(error))
+    return ''
 
-function clearReturnPath(): void {
-  if (typeof window === 'undefined')
-    return
-  try {
-    window.sessionStorage.removeItem(SAIER_SSO_RETURN_PATH_KEY)
-  }
-  catch {
-    // Nothing sensitive remains outside this origin.
-  }
-}
+  if (error === 'access_denied')
+    return '已取消登录授权'
+  if (error === 'invalid_grant')
+    return '授权码已失效，请重新发起登录'
+  if (error === 'missing_transaction' || error === 'state_mismatch')
+    return '登录状态已过期，请重新尝试'
 
-function isSameOriginPath(value: string): boolean {
-  if (!value.startsWith('/') || value.startsWith('//'))
-    return false
-  try {
-    return new URL(value, window.location.origin).origin === window.location.origin
-  }
-  catch {
-    return false
-  }
+  return firstNonEmpty([description, error]) ?? ''
 }

@@ -1,16 +1,13 @@
 import type { ActiveActivity, CollaborationMode } from '@saier/collaboration'
 import type { SaierProjectFile } from '@saier/core'
-import type {
-  YunlefunCloudbaseApp,
-  YunlefunCloudbaseUploadProgress,
-} from './useYunlefunAuth'
 import { SAIER_PROJECT_FORMAT } from '@saier/core'
 import { computed, readonly } from 'vue'
 import { useRuntimeConfig, useState } from '#imports'
+import { callRoomsApi } from '../utils/roomsApi'
+import { uploadReservedFile } from '../utils/storageUpload'
 import { normalizeYunlefunCloudErrorMessage } from '../utils/yunlefunCloudErrors'
 import { useYunlefunAuth } from './useYunlefunAuth'
 
-const DEFAULT_ROOM_API_FUNCTION_NAME = 'saier-room-api'
 const SAIER_APP_ID = 'saier'
 const DEFAULT_ROOM_SNAPSHOT_MAX_BYTES = 200 * 1024 * 1024
 const DEFAULT_ROOM_FUNCTION_SNAPSHOT_MAX_BYTES = 4 * 1024 * 1024
@@ -151,9 +148,11 @@ export interface AppendRoomOperationOptions {
 }
 
 interface RoomSnapshotUploadTarget {
+  fileId?: string
   fileName: string
   reservationId: string
   storageKey: string
+  upload?: unknown
 }
 
 interface ReserveRoomSnapshotUploadResult {
@@ -215,7 +214,7 @@ interface SetRoomModeResult {
 
 interface YunlefunCloudRoomRuntimeConfig {
   public: {
-    saierCloudRoomApiFunctionName?: string
+    saierRoomsApi?: string
   }
 }
 
@@ -223,7 +222,7 @@ export function useYunlefunCloudRooms() {
   const config = useRuntimeConfig() as unknown as YunlefunCloudRoomRuntimeConfig
   const {
     account,
-    getCloudbaseApp,
+    getRuntimeAccessToken,
     isAuthenticated,
     signIn,
   } = useYunlefunAuth()
@@ -236,8 +235,6 @@ export function useYunlefunCloudRooms() {
 
   const isBusy = computed(() => status.value !== 'idle' && status.value !== 'error')
   const isReadOnly = computed(() => session.value?.readOnly === true)
-  const roomApiFunctionName = computed(() =>
-    stringValue(config.public.saierCloudRoomApiFunctionName) ?? DEFAULT_ROOM_API_FUNCTION_NAME)
   const shareUrl = computed(() => session.value?.shareUrl ?? '')
 
   async function ensureSignedIn(): Promise<boolean> {
@@ -267,15 +264,7 @@ export function useYunlefunCloudRooms() {
       return failureResult('too_large')
     }
 
-    let cleanupApp: YunlefunCloudbaseApp | undefined
-    let uploadedFileID: string | undefined
-
     try {
-      const app = await ensureCloudbaseApp()
-      cleanupApp = app
-      if (!app.uploadFile)
-        throw createFailureError('backend_unavailable')
-
       const reserved = parseReserveRoomSnapshotUploadResult(await callRoomApi('createRoomSnapshotUpload', {
         appId: SAIER_APP_ID,
         contentType: 'application/json',
@@ -296,20 +285,18 @@ export function useYunlefunCloudRooms() {
       let finalized: FinalizeRoomSnapshotUploadResult | undefined
 
       try {
-        const upload = await app.uploadFile({
-          cloudPath: reserved.upload.storageKey,
-          filePath: file,
-          onUploadProgress(progress: YunlefunCloudbaseUploadProgress) {
-            if (progress.total && progress.total > 0)
-              uploadProgress.value = Math.max(0, Math.min(1, progress.loaded / progress.total))
+        if (!reserved.upload.upload)
+          throw createFailureError('backend_unavailable')
+        await uploadReservedFile({
+          upload: reserved.upload.upload,
+          file,
+          onProgress(fraction) {
+            uploadProgress.value = fraction
           },
         })
-        if (!upload.fileID)
-          throw createFailureError('backend_unavailable')
-        uploadedFileID = upload.fileID
 
         finalized = parseFinalizeRoomSnapshotUploadResult(await callRoomApi('finalizeRoomSnapshotUpload', {
-          fileId: upload.fileID,
+          fileId: reserved.upload.fileId ?? reserved.upload.reservationId,
           reservationId: reserved.upload.reservationId,
           roomId: reserved.room.id,
           sizeBytes: blob.size,
@@ -337,8 +324,6 @@ export function useYunlefunCloudRooms() {
       return { ok: true, session: session.value }
     }
     catch (error) {
-      if (uploadedFileID)
-        await cleanupUploadedFile(cleanupApp, uploadedFileID)
       const reason = mapRoomError(error, 'backend_unavailable')
       setFailure(reason, error)
       return failureResult(reason, error)
@@ -357,15 +342,7 @@ export function useYunlefunCloudRooms() {
     if (blob.size > DEFAULT_ROOM_SNAPSHOT_MAX_BYTES)
       return failureResult('too_large')
 
-    let cleanupApp: YunlefunCloudbaseApp | undefined
-    let uploadedFileID: string | undefined
-
     try {
-      const app = await ensureCloudbaseApp()
-      cleanupApp = app
-      if (!app.uploadFile)
-        throw createFailureError('backend_unavailable')
-
       const reserved = parseReserveRoomSnapshotUploadResult(await callRoomApi('createSnapshotUpload', {
         appId: SAIER_APP_ID,
         contentType: 'application/json',
@@ -383,16 +360,16 @@ export function useYunlefunCloudRooms() {
       let finalized: FinalizeRoomCheckpointSnapshotResult | undefined
 
       try {
-        const upload = await app.uploadFile({
-          cloudPath: reserved.upload.storageKey,
-          filePath: file,
-        })
-        if (!upload.fileID)
+        if (!reserved.upload.upload)
           throw createFailureError('backend_unavailable')
-        uploadedFileID = upload.fileID
+        await uploadReservedFile({
+          upload: reserved.upload.upload,
+          file,
+          onProgress() {},
+        })
 
         finalized = parseFinalizeRoomCheckpointSnapshotResult(await callRoomApi('finalizeSnapshotUpload', {
-          fileId: upload.fileID,
+          fileId: reserved.upload.fileId ?? reserved.upload.reservationId,
           reservationId: reserved.upload.reservationId,
           roomId: room.id,
           sizeBytes: blob.size,
@@ -418,8 +395,6 @@ export function useYunlefunCloudRooms() {
       return { ok: true, session: session.value ?? undefined }
     }
     catch (error) {
-      if (uploadedFileID)
-        await cleanupUploadedFile(cleanupApp, uploadedFileID)
       const reason = mapRoomError(error, 'backend_unavailable')
       setFailure(reason, error)
       return failureResult(reason, error)
@@ -686,25 +661,13 @@ export function useYunlefunCloudRooms() {
     }
   }
 
-  async function ensureCloudbaseApp(): Promise<YunlefunCloudbaseApp> {
-    const app = await getCloudbaseApp()
-    if (!app)
-      throw createFailureError('backend_unavailable')
-    return app
-  }
-
   async function callRoomApi(action: string, data: Record<string, unknown>): Promise<unknown> {
-    const app = await ensureCloudbaseApp()
-    if (!app.callFunction)
-      throw createFailureError('backend_unavailable')
-
-    const response = await app.callFunction({
-      name: roomApiFunctionName.value,
-      data: { action, ...data },
+    return callRoomsApi({
+      action,
+      data,
+      endpoint: config.public.saierRoomsApi,
+      getAccessToken: getRuntimeAccessToken,
     })
-    if (response.result === undefined)
-      throw createFailureError('backend_unavailable')
-    return response.result
   }
 
   function clearFailure(): void {
@@ -958,7 +921,15 @@ function parseRoomSnapshotUploadTarget(value: unknown): RoomSnapshotUploadTarget
   const fileName = stringValue(record?.fileName)
   const reservationId = stringValue(record?.reservationId)
   const storageKey = stringValue(record?.storageKey)
-  return fileName && reservationId && storageKey ? { fileName, reservationId, storageKey } : undefined
+  if (!fileName || !reservationId || !storageKey)
+    return undefined
+  return {
+    fileId: stringValue(record?.fileId),
+    fileName,
+    reservationId,
+    storageKey,
+    upload: record?.upload,
+  }
 }
 
 function parseRoomSnapshotDownload(value: unknown): RoomSnapshotDownload | undefined {
@@ -984,26 +955,16 @@ async function readSnapshotText(snapshot: RoomSnapshotDownload): Promise<string>
   if (!snapshot.downloadUrl)
     throw createFailureError('invalid_snapshot')
 
-  const response = await fetch(snapshot.downloadUrl)
+  const response = await fetch(snapshot.downloadUrl, {
+    credentials: 'omit',
+    redirect: 'error',
+  })
   if (!response.ok)
     throw createFailureError('invalid_snapshot')
   const blob = await response.blob()
   if (blob.size > snapshot.maxBytes)
     throw createFailureError('too_large')
   return blob.text()
-}
-
-async function cleanupUploadedFile(app: YunlefunCloudbaseApp | undefined, fileID: string): Promise<void> {
-  if (!app?.deleteFile)
-    return
-
-  try {
-    await app.deleteFile({ fileList: [fileID] })
-  }
-  catch (error) {
-    if (import.meta.dev)
-      console.warn('Failed to clean up uploaded room snapshot after failed finalize.', error)
-  }
 }
 
 function parseProject(text: string): SaierProjectFile | undefined {
@@ -1076,7 +1037,7 @@ function mapRoomError(error: unknown, fallback: YunlefunCloudRoomFailure): Yunle
       return 'too_large'
     if (/snapshot|project|format|invalid/i.test(message))
       return 'invalid_snapshot'
-    if (/function|saier-room-api|room-api|backend|cloudbase|callFunction|database/i.test(message))
+    if (/rooms?-api|backend_unavailable|backend|service unavailable|database/i.test(message))
       return 'backend_unavailable'
   }
   return fallback

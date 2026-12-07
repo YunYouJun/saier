@@ -2,10 +2,11 @@ use bytemuck::{Pod, Zeroable};
 use thiserror::Error;
 use wgpu::util::DeviceExt;
 
-use saier_brush::BrushDab;
-use saier_scene::{f32_to_u16, u16_to_f32, TileBuffer, TileCoord, TILE_SIZE};
+use saier_brush::{BrushDab, BrushTextureKind};
+use saier_scene::{f32_to_u16, u16_to_f32, TileBuffer, TileCoord, TileId, TILE_SIZE};
 
 use crate::pipeline::{GpuConfig, SwapchainLatencyMode};
+use crate::tile_atlas::TileAtlasManager;
 
 /// Errors produced by [`GpuEngine`] and [`PresentRenderer`].
 #[derive(Debug, Error)]
@@ -121,15 +122,32 @@ impl GpuEngine {
         };
         let present_mode = if caps.present_modes.contains(&desired_mode) {
             desired_mode
-        } else if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
-            wgpu::PresentMode::Mailbox
-        } else if caps.present_modes.contains(&wgpu::PresentMode::Immediate) {
-            wgpu::PresentMode::Immediate
         } else {
-            caps.present_modes
-                .first()
-                .copied()
-                .unwrap_or(wgpu::PresentMode::Fifo)
+            match config.latency_mode {
+                SwapchainLatencyMode::MailboxLowLatency => {
+                    if caps.present_modes.contains(&wgpu::PresentMode::FifoRelaxed) {
+                        wgpu::PresentMode::FifoRelaxed
+                    } else if caps.present_modes.contains(&wgpu::PresentMode::Fifo) {
+                        wgpu::PresentMode::Fifo
+                    } else {
+                        caps.present_modes
+                            .first()
+                            .copied()
+                            .unwrap_or(wgpu::PresentMode::Fifo)
+                    }
+                }
+                SwapchainLatencyMode::FifoVsync => wgpu::PresentMode::Fifo,
+                SwapchainLatencyMode::Immediate => {
+                    if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+                        wgpu::PresentMode::Mailbox
+                    } else {
+                        caps.present_modes
+                            .first()
+                            .copied()
+                            .unwrap_or(wgpu::PresentMode::Fifo)
+                    }
+                }
+            }
         };
 
         let alpha_mode = caps
@@ -388,6 +406,32 @@ impl GpuEngine {
         Ok(TileBuffer::from_raw_pixels(u16_pixels).expect("tile pixel count matches"))
     }
 
+    /// Dispatches round, untextured, non-binary brush dabs via GPU compute when eligible,
+    /// returning `None` cleanly if the CPU rasterizer path is required.
+    #[must_use]
+    pub fn try_dispatch_brush_dabs_on_tile(
+        &self,
+        tile: &TileBuffer,
+        coord: TileCoord,
+        dabs: &[BrushDab],
+        erase: bool,
+        lock_alpha: bool,
+    ) -> Option<TileBuffer> {
+        let eligible = !dabs.is_empty()
+            && dabs.iter().all(|d| {
+                d.texture_kind == BrushTextureKind::None
+                    && d.texture_strength <= 0.001
+                    && !d.binary_mode
+                    && d.roundness >= 0.99
+                    && d.wet_edge <= 0.001
+            });
+        if !eligible {
+            return None;
+        }
+        self.dispatch_brush_dabs_on_tile(tile, coord, dabs, erase, lock_alpha)
+            .ok()
+    }
+
     /// Creates a [`PresentRenderer`] targeting `surface_format` for the interactive viewport.
     #[must_use]
     pub fn create_present_renderer(
@@ -410,30 +454,27 @@ impl GpuEngine {
 pub struct PresentRenderer {
     pipeline: wgpu::RenderPipeline,
     uniform_buf: wgpu::Buffer,
+    bgl: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    tex_format: wgpu::TextureFormat,
     bind_group: wgpu::BindGroup,
     committed_tex: wgpu::Texture,
     overlay_tex: wgpu::Texture,
     proposal_tex: wgpu::Texture,
     canvas_width: u32,
     canvas_height: u32,
+    atlas: TileAtlasManager,
+    dirty_tile_uploads: u64,
 }
 
 impl PresentRenderer {
-    fn new(
+    fn create_layer_textures(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        surface_format: wgpu::TextureFormat,
-        canvas_width: u32,
-        canvas_height: u32,
-    ) -> Self {
-        let w = canvas_width.max(1);
-        let h = canvas_height.max(1);
-
-        let tex_format = if surface_format.is_srgb() {
-            wgpu::TextureFormat::Rgba8UnormSrgb
-        } else {
-            wgpu::TextureFormat::Rgba8Unorm
-        };
+        tex_format: wgpu::TextureFormat,
+        w: u32,
+        h: u32,
+    ) -> (wgpu::Texture, wgpu::Texture, wgpu::Texture) {
         let create_layer_tex = |label: &str| {
             let tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -457,6 +498,67 @@ impl PresentRenderer {
         let committed_tex = create_layer_tex("saier-committed-tex");
         let overlay_tex = create_layer_tex("saier-overlay-tex");
         let proposal_tex = create_layer_tex("saier-proposal-tex");
+        (committed_tex, overlay_tex, proposal_tex)
+    }
+
+    fn create_bind_group(
+        device: &wgpu::Device,
+        bgl: &wgpu::BindGroupLayout,
+        uniform_buf: &wgpu::Buffer,
+        sampler: &wgpu::Sampler,
+        committed_tex: &wgpu::Texture,
+        overlay_tex: &wgpu::Texture,
+        proposal_tex: &wgpu::Texture,
+    ) -> wgpu::BindGroup {
+        let committed_view = committed_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let overlay_view = overlay_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let proposal_view = proposal_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("saier-present-bg"),
+            layout: bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&committed_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&overlay_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&proposal_view),
+                },
+            ],
+        })
+    }
+
+    fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        surface_format: wgpu::TextureFormat,
+        canvas_width: u32,
+        canvas_height: u32,
+    ) -> Self {
+        let w = canvas_width.max(1);
+        let h = canvas_height.max(1);
+
+        let tex_format = if surface_format.is_srgb() {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
+        let (committed_tex, overlay_tex, proposal_tex) =
+            Self::create_layer_textures(device, queue, tex_format, w, h);
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("saier-canvas-sampler"),
@@ -613,13 +715,90 @@ impl PresentRenderer {
         Self {
             pipeline,
             uniform_buf,
+            bgl,
+            sampler,
+            tex_format,
             bind_group,
             committed_tex,
             overlay_tex,
             proposal_tex,
             canvas_width: w,
             canvas_height: h,
+            atlas: TileAtlasManager::new(1024),
+            dirty_tile_uploads: 0,
         }
+    }
+
+    #[must_use]
+    pub const fn canvas_size(&self) -> (u32, u32) {
+        (self.canvas_width, self.canvas_height)
+    }
+
+    /// Records dirty document sub-rects against the GPU [`TileAtlasManager`] for LRU telemetry.
+    pub fn record_dirty_tiles(&mut self, dirty_rects: &[(u32, u32, u32, u32)]) {
+        for &(x, y, width, height) in dirty_rects {
+            if width == 0 || height == 0 {
+                continue;
+            }
+            let min_tx = (x / TILE_SIZE) as i32;
+            let max_tx = ((x + width - 1) / TILE_SIZE) as i32;
+            let min_ty = (y / TILE_SIZE) as i32;
+            let max_ty = ((y + height - 1) / TILE_SIZE) as i32;
+            for ty in min_ty..=max_ty {
+                for tx in min_tx..=max_tx {
+                    self.dirty_tile_uploads = self.dirty_tile_uploads.saturating_add(1);
+                    let _ = self.atlas.touch(
+                        0,
+                        TileCoord { x: tx, y: ty },
+                        TileId(self.dirty_tile_uploads),
+                    );
+                }
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn atlas_resident_tiles(&self) -> usize {
+        self.atlas.resident_count()
+    }
+
+    #[must_use]
+    pub const fn dirty_tile_uploads(&self) -> u64 {
+        self.dirty_tile_uploads
+    }
+
+    /// Recreates internal canvas textures and bind group when the document dimensions change.
+    pub fn resize_canvas(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        canvas_width: u32,
+        canvas_height: u32,
+    ) {
+        let w = canvas_width.max(1);
+        let h = canvas_height.max(1);
+        if self.canvas_width == w && self.canvas_height == h {
+            return;
+        }
+        let (committed_tex, overlay_tex, proposal_tex) =
+            Self::create_layer_textures(device, queue, self.tex_format, w, h);
+        let bind_group = Self::create_bind_group(
+            device,
+            &self.bgl,
+            &self.uniform_buf,
+            &self.sampler,
+            &committed_tex,
+            &overlay_tex,
+            &proposal_tex,
+        );
+        self.committed_tex = committed_tex;
+        self.overlay_tex = overlay_tex;
+        self.proposal_tex = proposal_tex;
+        self.bind_group = bind_group;
+        self.canvas_width = w;
+        self.canvas_height = h;
+        // Flush blank uploads immediately so Metal staging buffers are reclaimed.
+        queue.submit(std::iter::empty());
     }
 
     /// Binds an acquired swapchain [`wgpu::SurfaceTexture`] to this renderer for one frame.
@@ -651,6 +830,28 @@ impl PresentFrame<'_> {
             &self.renderer.committed_tex,
             self.renderer.canvas_width,
             self.renderer.canvas_height,
+            rgba,
+        );
+    }
+
+    pub fn upload_committed_subrect(
+        &self,
+        queue: &wgpu::Queue,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) {
+        write_rgba_subrect(
+            queue,
+            &self.renderer.committed_tex,
+            self.renderer.canvas_width,
+            self.renderer.canvas_height,
+            x,
+            y,
+            width,
+            height,
             rgba,
         );
     }
@@ -725,6 +926,24 @@ fn write_rgba_texture(
     height: u32,
     rgba: &[u8],
 ) {
+    write_rgba_subrect(queue, texture, width, height, 0, 0, width, height, rgba);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_rgba_subrect(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    canvas_width: u32,
+    canvas_height: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) {
+    if width == 0 || height == 0 || x + width > canvas_width || y + height > canvas_height {
+        return;
+    }
     let expected = (width as usize) * (height as usize) * 4;
     if rgba.len() != expected {
         return;
@@ -733,7 +952,7 @@ fn write_rgba_texture(
         wgpu::TexelCopyTextureInfo {
             texture,
             mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
+            origin: wgpu::Origin3d { x, y, z: 0 },
             aspect: wgpu::TextureAspect::All,
         },
         rgba,

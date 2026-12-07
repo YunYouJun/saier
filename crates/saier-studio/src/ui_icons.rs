@@ -1,33 +1,94 @@
-use std::io::Cursor;
+use std::collections::HashMap;
 
-use egui::{Color32, CornerRadius, Painter, Pos2, Rect, Response, Shape, Stroke, Ui, Vec2};
+use egui::{
+    Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Response, Shape, Stroke,
+    TextureHandle, Ui, Vec2,
+};
 
 use saier_studio::controller::ActiveTool;
+use saier_studio::decode_png_rgba_bytes;
 
-const YUNHUI_APP_ICON_PNG: &[u8] = include_bytes!("../assets/app-icon-512.png");
+const YUNHUI_FOREGROUND_ICON_PNG: &[u8] =
+    include_bytes!("../assets/AppIcon.icon/Assets/brush-stroke.png");
 
-fn decode_png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    let mut decoder = png::Decoder::new(Cursor::new(bytes));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
-    let mut reader = decoder.read_info().ok()?;
-    let buf_size = reader.output_buffer_size()?;
-    let mut buf = vec![0u8; buf_size];
-    let info = reader.next_frame(&mut buf).ok()?;
-    let raw = &buf[..info.buffer_size()];
-    let rgba = match info.color_type {
-        png::ColorType::Rgba => raw.to_vec(),
-        png::ColorType::Rgb => raw
-            .chunks_exact(3)
-            .flat_map(|px| [px[0], px[1], px[2], 255])
-            .collect(),
-        png::ColorType::GrayscaleAlpha => raw
-            .chunks_exact(2)
-            .flat_map(|px| [px[0], px[0], px[0], px[1]])
-            .collect(),
-        png::ColorType::Grayscale => raw.iter().flat_map(|&v| [v, v, v, 255]).collect(),
-        _ => return None,
+#[inline]
+fn sample_rgba_bilinear(src: &[u8], src_w: u32, src_h: u32, fx: f32, fy: f32) -> [f32; 4] {
+    let x0 = (fx.floor() as u32).min(src_w - 1);
+    let y0 = (fy.floor() as u32).min(src_h - 1);
+    let x1 = (x0 + 1).min(src_w - 1);
+    let y1 = (y0 + 1).min(src_h - 1);
+    let tx = (fx - x0 as f32).clamp(0.0, 1.0);
+    let ty = (fy - y0 as f32).clamp(0.0, 1.0);
+    let px = |x: u32, y: u32| -> [f32; 4] {
+        let i = ((y * src_w + x) as usize) * 4;
+        [
+            f32::from(src[i]) / 255.0,
+            f32::from(src[i + 1]) / 255.0,
+            f32::from(src[i + 2]) / 255.0,
+            f32::from(src[i + 3]) / 255.0,
+        ]
     };
-    Some((info.width, info.height, rgba))
+    let p00 = px(x0, y0);
+    let p10 = px(x1, y0);
+    let p01 = px(x0, y1);
+    let p11 = px(x1, y1);
+    let mut out = [0.0_f32; 4];
+    for c in 0..4 {
+        let top = p00[c] + (p10[c] - p00[c]) * tx;
+        let bot = p01[c] + (p11[c] - p01[c]) * tx;
+        out[c] = top + (bot - top) * ty;
+    }
+    out
+}
+
+#[inline]
+fn pearlescent_backdrop(nx: f32, ny: f32) -> [f32; 3] {
+    let top_left_glow = (1.0 - ((nx + 0.55).hypot(ny + 0.55) * 0.70)).clamp(0.0, 1.0);
+    let diag_t = ((nx + ny + 2.0) * 0.25).clamp(0.0, 1.0);
+    [
+        (0.985 - 0.065 * diag_t + 0.02 * top_left_glow).clamp(0.0, 1.0),
+        (0.990 - 0.048 * diag_t + 0.018 * top_left_glow).clamp(0.0, 1.0),
+        (1.000 - 0.018 * diag_t + 0.012 * top_left_glow).clamp(0.0, 1.0),
+    ]
+}
+
+fn compose_full_bleed_icon(out_size: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let (src_w, src_h, src) = decode_png_rgba_bytes(YUNHUI_FOREGROUND_ICON_PNG)?;
+    if src_w < 2 || src_h < 2 || out_size < 2 {
+        return None;
+    }
+
+    let denom = (out_size - 1) as f32;
+    let mut out = vec![0u8; (out_size as usize) * (out_size as usize) * 4];
+    for py in 0..out_size {
+        let ny = (py as f32 / denom) * 2.0 - 1.0;
+        for px_i in 0..out_size {
+            let nx = (px_i as f32 / denom) * 2.0 - 1.0;
+            let u = (nx * 0.5 + 0.5) * (src_w - 1) as f32;
+            let v = (ny * 0.5 + 0.5) * (src_h - 1) as f32;
+            let s = sample_rgba_bilinear(&src, src_w, src_h, u, v);
+            let sv = ((ny - 0.018) * 0.5 + 0.5).clamp(0.0, 1.0) * (src_h - 1) as f32;
+            let s_drop = sample_rgba_bilinear(&src, src_w, src_h, u, sv);
+            let bg = pearlescent_backdrop(nx, ny);
+
+            let drop = (s_drop[3] * 0.14).clamp(0.0, 0.14);
+            let bg_r = bg[0] * (1.0 - drop);
+            let bg_g = bg[1] * (1.0 - drop);
+            let bg_b = bg[2] * (1.0 - drop * 0.9);
+
+            let fg_a = s[3].clamp(0.0, 1.0);
+            let r = bg_r * (1.0 - fg_a) + s[0] * fg_a;
+            let g = bg_g * (1.0 - fg_a) + s[1] * fg_a;
+            let b = bg_b * (1.0 - fg_a) + s[2] * fg_a;
+
+            let idx = ((py * out_size + px_i) as usize) * 4;
+            out[idx] = (r * 255.0).clamp(0.0, 255.0).round() as u8;
+            out[idx + 1] = (g * 255.0).clamp(0.0, 255.0).round() as u8;
+            out[idx + 2] = (b * 255.0).clamp(0.0, 255.0).round() as u8;
+            out[idx + 3] = 255;
+        }
+    }
+    Some((out_size, out_size, out))
 }
 
 fn compose_liquid_glass_icon(
@@ -36,7 +97,7 @@ fn compose_liquid_glass_icon(
     translucent_backdrop: bool,
     with_drop_shadow: bool,
 ) -> Option<(u32, u32, Vec<u8>)> {
-    let (src_w, src_h, src) = decode_png_rgba(YUNHUI_APP_ICON_PNG)?;
+    let (src_w, src_h, src) = decode_png_rgba_bytes(YUNHUI_FOREGROUND_ICON_PNG)?;
     if src_w < 2 || src_h < 2 {
         return None;
     }
@@ -47,35 +108,6 @@ fn compose_liquid_glass_icon(
         let nx = (dx.abs() / half_plate).powi(5);
         let ny = (dy.abs() / half_plate).powi(5);
         (nx + ny).powf(0.2) * half_plate
-    };
-
-    let sample_bilinear = |fx: f32, fy: f32| -> [f32; 4] {
-        let x0 = (fx.floor() as u32).min(src_w - 1);
-        let y0 = (fy.floor() as u32).min(src_h - 1);
-        let x1 = (x0 + 1).min(src_w - 1);
-        let y1 = (y0 + 1).min(src_h - 1);
-        let tx = (fx - x0 as f32).clamp(0.0, 1.0);
-        let ty = (fy - y0 as f32).clamp(0.0, 1.0);
-        let px = |x: u32, y: u32| -> [f32; 4] {
-            let i = ((y * src_w + x) as usize) * 4;
-            [
-                f32::from(src[i]) / 255.0,
-                f32::from(src[i + 1]) / 255.0,
-                f32::from(src[i + 2]) / 255.0,
-                f32::from(src[i + 3]) / 255.0,
-            ]
-        };
-        let p00 = px(x0, y0);
-        let p10 = px(x1, y0);
-        let p01 = px(x0, y1);
-        let p11 = px(x1, y1);
-        let mut out = [0.0_f32; 4];
-        for c in 0..4 {
-            let top = p00[c] + (p10[c] - p00[c]) * tx;
-            let bot = p01[c] + (p11[c] - p01[c]) * tx;
-            out[c] = top + (bot - top) * ty;
-        }
-        out
     };
 
     let mut out = vec![0u8; (out_size as usize) * (out_size as usize) * 4];
@@ -102,25 +134,12 @@ fn compose_liquid_glass_icon(
             let (mut rgb, fg_a) = if mask_a > 0.0 {
                 let nx = (dx / half_plate).clamp(-1.0, 1.0);
                 let ny = (dy / half_plate).clamp(-1.0, 1.0);
-                // Slight inset crop inside source square so brush + rainbow stroke breathe in squircle
-                let u = ((nx * 0.47 + 0.5) * (src_w - 1) as f32).clamp(0.0, (src_w - 1) as f32);
-                let v = ((ny * 0.47 + 0.5) * (src_h - 1) as f32).clamp(0.0, (src_h - 1) as f32);
-                let s = sample_bilinear(u, v);
+                let u = ((nx * 0.49 + 0.5) * (src_w - 1) as f32).clamp(0.0, (src_w - 1) as f32);
+                let v = ((ny * 0.49 + 0.5) * (src_h - 1) as f32).clamp(0.0, (src_h - 1) as f32);
+                let s = sample_rgba_bilinear(&src, src_w, src_h, u, v);
+                let subject_mask = s[3].clamp(0.0, 1.0);
 
-                // Separate warm cream backdrop from floating brush + rainbow paint stroke
-                let max_c = s[0].max(s[1]).max(s[2]);
-                let min_c = s[0].min(s[1]).min(s[2]);
-                let chroma = max_c - min_c;
-                let darkness = (1.0 - max_c).max(0.0);
-                let paper_dist = chroma.max(darkness * 1.35);
-                let subject_mask = ((paper_dist - 0.065) / 0.095).clamp(0.0, 1.0);
-
-                // Pearlescent macOS Liquid Glass backdrop gradient
-                let top_left_glow = (1.0 - ((nx + 0.55).hypot(ny + 0.55) * 0.70)).clamp(0.0, 1.0);
-                let diag_t = ((nx + ny + 2.0) * 0.25).clamp(0.0, 1.0);
-                let glass_r = 0.985 - 0.095 * diag_t + 0.03 * top_left_glow;
-                let glass_g = 0.990 - 0.070 * diag_t + 0.025 * top_left_glow;
-                let glass_b = 1.000 - 0.030 * diag_t + 0.02 * top_left_glow;
+                let [glass_r, glass_g, glass_b] = pearlescent_backdrop(nx, ny);
                 let bg_alpha = if translucent_backdrop {
                     (0.86 + 0.07 * (1.0 - ny) * 0.5).clamp(0.84, 0.94)
                 } else {
@@ -205,16 +224,24 @@ pub fn decode_yunhui_icon_rgba() -> Option<(u32, u32, Vec<u8>)> {
     compose_liquid_glass_icon(128, 60.0, false, false)
 }
 
-/// Generates a macOS Tahoe Liquid Glass `256x256` squircle Dock icon (~80.5% plate + transparent padding & shadow).
+/// Returns a Dock/window icon (`512x512` full-bleed square on macOS so Tahoe clips it once;
+/// `256x256` squircle on other platforms).
 #[must_use]
 pub fn decode_yunhui_dock_icon_rgba() -> Option<(u32, u32, Vec<u8>)> {
-    compose_liquid_glass_icon(256, 103.0, true, true)
+    #[cfg(target_os = "macos")]
+    {
+        compose_full_bleed_icon(512)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        compose_liquid_glass_icon(256, 103.0, true, true)
+    }
 }
 
-/// Generates a full `1024x1024` Liquid Glass squircle icon (~80.5% plate) for macOS `.icns` bundle packaging.
+/// Generates a full-bleed `1024x1024` fallback icon for macOS `.icns` packaging without `actool`.
 #[must_use]
 pub fn decode_yunhui_bundle_icon_rgba() -> Option<(u32, u32, Vec<u8>)> {
-    compose_liquid_glass_icon(1024, 412.0, true, true)
+    compose_full_bleed_icon(1024)
 }
 
 /// Exports the `1024x1024` Liquid Glass bundle icon as an 8-bit RGBA PNG at `path`.
@@ -243,18 +270,27 @@ pub fn write_yunhui_bundle_icon_png(
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum IconKind {
     Pen,
+    BinaryPen,
     Pencil,
     Marker,
     Watercolor,
     Airbrush,
     Smudge,
+    Liquify,
     Eraser,
     FloodFill,
     VectorEraser,
+    VectorCurve,
+    VectorEdit,
+    VectorPressure,
+    Gradient,
+    Text,
     Eyedropper,
     SelectRect,
     SelectLasso,
     MagicWand,
+    SelectionPen,
+    SelectionEraser,
     Transform,
     Plugins,
     BrushStudio,
@@ -288,24 +324,226 @@ pub enum IconKind {
     PanelRight,
     Cube3D,
     Perspective,
+    RoundBrush,
+    FlatBrush,
+    Calligraphy,
+    Charcoal,
+    Crayon,
+    Spray,
+    Star,
+    Leaf,
+    Heart,
 }
 
+pub struct BrushIconPreset {
+    pub id: &'static str,
+    pub label_zh: &'static str,
+    pub label_en: &'static str,
+    pub kind: IconKind,
+}
+
+pub const BRUSH_ICON_PRESETS: &[BrushIconPreset] = &[
+    BrushIconPreset {
+        id: "pen",
+        label_zh: "勾线笔",
+        label_en: "Pen",
+        kind: IconKind::Pen,
+    },
+    BrushIconPreset {
+        id: "pencil",
+        label_zh: "铅笔",
+        label_en: "Pencil",
+        kind: IconKind::Pencil,
+    },
+    BrushIconPreset {
+        id: "marker",
+        label_zh: "马克笔",
+        label_en: "Marker",
+        kind: IconKind::Marker,
+    },
+    BrushIconPreset {
+        id: "watercolor",
+        label_zh: "水彩",
+        label_en: "Watercolor",
+        kind: IconKind::Watercolor,
+    },
+    BrushIconPreset {
+        id: "airbrush",
+        label_zh: "喷枪",
+        label_en: "Airbrush",
+        kind: IconKind::Airbrush,
+    },
+    BrushIconPreset {
+        id: "smudge",
+        label_zh: "涂抹",
+        label_en: "Smudge",
+        kind: IconKind::Smudge,
+    },
+    BrushIconPreset {
+        id: "eraser",
+        label_zh: "橡皮",
+        label_en: "Eraser",
+        kind: IconKind::Eraser,
+    },
+    BrushIconPreset {
+        id: "round-brush",
+        label_zh: "圆头画笔",
+        label_en: "Round Brush",
+        kind: IconKind::RoundBrush,
+    },
+    BrushIconPreset {
+        id: "flat-brush",
+        label_zh: "平头油画刷",
+        label_en: "Flat Brush",
+        kind: IconKind::FlatBrush,
+    },
+    BrushIconPreset {
+        id: "calligraphy",
+        label_zh: "书法毛笔",
+        label_en: "Calligraphy",
+        kind: IconKind::Calligraphy,
+    },
+    BrushIconPreset {
+        id: "charcoal",
+        label_zh: "木炭条",
+        label_en: "Charcoal",
+        kind: IconKind::Charcoal,
+    },
+    BrushIconPreset {
+        id: "crayon",
+        label_zh: "蜡笔",
+        label_en: "Crayon",
+        kind: IconKind::Crayon,
+    },
+    BrushIconPreset {
+        id: "spray",
+        label_zh: "飞溅喷点",
+        label_en: "Spray",
+        kind: IconKind::Spray,
+    },
+    BrushIconPreset {
+        id: "star",
+        label_zh: "星光特效",
+        label_en: "Star",
+        kind: IconKind::Star,
+    },
+    BrushIconPreset {
+        id: "leaf",
+        label_zh: "叶脉笔刷",
+        label_en: "Leaf",
+        kind: IconKind::Leaf,
+    },
+    BrushIconPreset {
+        id: "heart",
+        label_zh: "爱心印章",
+        label_en: "Heart",
+        kind: IconKind::Heart,
+    },
+];
+
+#[must_use]
+pub fn icon_kind_from_id(id: &str) -> Option<IconKind> {
+    match id {
+        "pen" => Some(IconKind::Pen),
+        "binary-pen" => Some(IconKind::BinaryPen),
+        "pencil" => Some(IconKind::Pencil),
+        "marker" => Some(IconKind::Marker),
+        "watercolor" => Some(IconKind::Watercolor),
+        "airbrush" => Some(IconKind::Airbrush),
+        "smudge" => Some(IconKind::Smudge),
+        "liquify" => Some(IconKind::Liquify),
+        "eraser" => Some(IconKind::Eraser),
+        "flood-fill" => Some(IconKind::FloodFill),
+        "vector-eraser" => Some(IconKind::VectorEraser),
+        "vector-curve" => Some(IconKind::VectorCurve),
+        "vector-edit" => Some(IconKind::VectorEdit),
+        "vector-pressure" => Some(IconKind::VectorPressure),
+        "gradient" => Some(IconKind::Gradient),
+        "text" => Some(IconKind::Text),
+        "eyedropper" => Some(IconKind::Eyedropper),
+        "select-rect" => Some(IconKind::SelectRect),
+        "select-lasso" => Some(IconKind::SelectLasso),
+        "magic-wand" => Some(IconKind::MagicWand),
+        "selection-pen" => Some(IconKind::SelectionPen),
+        "selection-eraser" => Some(IconKind::SelectionEraser),
+        "round-brush" => Some(IconKind::RoundBrush),
+        "flat-brush" => Some(IconKind::FlatBrush),
+        "calligraphy" => Some(IconKind::Calligraphy),
+        "charcoal" => Some(IconKind::Charcoal),
+        "crayon" => Some(IconKind::Crayon),
+        "spray" => Some(IconKind::Spray),
+        "star" => Some(IconKind::Star),
+        "leaf" => Some(IconKind::Leaf),
+        "heart" => Some(IconKind::Heart),
+        _ => None,
+    }
+}
+
+/// Renders either a built-in vector icon, a `glyph:<text>` badge, or a loaded `custom:<id>` PNG texture.
+pub fn paint_brush_icon(
+    painter: &Painter,
+    rect: Rect,
+    icon_id: &str,
+    custom_textures: &HashMap<String, TextureHandle>,
+    color: Color32,
+    stroke_w: f32,
+) {
+    if icon_id.starts_with("custom:") {
+        if let Some(tex) = custom_textures.get(icon_id) {
+            let icon_rect = rect.shrink(3.0);
+            painter.image(
+                tex.id(),
+                icon_rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            return;
+        }
+    }
+    if let Some(raw_glyph) = icon_id.strip_prefix("glyph:") {
+        let trimmed: String = raw_glyph.trim().chars().take(2).collect();
+        if !trimmed.is_empty() {
+            let font_sz = (rect.height() * 0.56).clamp(10.0, 20.0);
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                trimmed,
+                FontId::proportional(font_sz),
+                color,
+            );
+            return;
+        }
+    }
+    let kind = icon_kind_from_id(icon_id).unwrap_or(IconKind::Pen);
+    paint_icon(painter, rect, kind, color, stroke_w);
+}
+
+#[allow(dead_code)]
 #[must_use]
 pub const fn tool_icon(tool: ActiveTool) -> IconKind {
     match tool {
         ActiveTool::Pen => IconKind::Pen,
+        ActiveTool::BinaryPen => IconKind::BinaryPen,
         ActiveTool::Pencil => IconKind::Pencil,
         ActiveTool::Marker => IconKind::Marker,
         ActiveTool::Watercolor => IconKind::Watercolor,
         ActiveTool::Airbrush => IconKind::Airbrush,
         ActiveTool::Smudge => IconKind::Smudge,
+        ActiveTool::Liquify => IconKind::Liquify,
         ActiveTool::Eraser => IconKind::Eraser,
         ActiveTool::FloodFill => IconKind::FloodFill,
         ActiveTool::VectorIntersectionEraser => IconKind::VectorEraser,
+        ActiveTool::VectorCurve => IconKind::VectorCurve,
+        ActiveTool::VectorEdit => IconKind::VectorEdit,
+        ActiveTool::VectorPressure => IconKind::VectorPressure,
+        ActiveTool::Gradient => IconKind::Gradient,
+        ActiveTool::Text => IconKind::Text,
         ActiveTool::Eyedropper => IconKind::Eyedropper,
         ActiveTool::SelectRect => IconKind::SelectRect,
         ActiveTool::SelectLasso => IconKind::SelectLasso,
         ActiveTool::MagicWand => IconKind::MagicWand,
+        ActiveTool::SelectionPen => IconKind::SelectionPen,
+        ActiveTool::SelectionEraser => IconKind::SelectionEraser,
     }
 }
 
@@ -326,6 +564,24 @@ pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, color: Color32,
             painter.add(Shape::closed_line(vec![tip, left, top, right], stroke));
             painter.line_segment([tip, pt(-0.15, 0.15)], stroke);
             painter.circle_filled(pt(-0.12, 0.12), stroke_w * 0.9, color);
+        }
+        IconKind::BinaryPen => {
+            // Pixel-crisp staircase pen
+            painter.rect_filled(
+                Rect::from_center_size(pt(-0.45, 0.45), Vec2::splat(s * 0.45)),
+                CornerRadius::ZERO,
+                color,
+            );
+            painter.rect_filled(
+                Rect::from_center_size(pt(0.0, 0.0), Vec2::splat(s * 0.45)),
+                CornerRadius::ZERO,
+                color,
+            );
+            painter.rect_filled(
+                Rect::from_center_size(pt(0.45, -0.45), Vec2::splat(s * 0.45)),
+                CornerRadius::ZERO,
+                color,
+            );
         }
         IconKind::Pencil => {
             // Sharp diagonal graphite pencil
@@ -398,6 +654,18 @@ pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, color: Color32,
             ));
             painter.circle_stroke(pt(0.75, -0.55), s * 0.20, stroke);
         }
+        IconKind::Liquify => {
+            painter.circle_stroke(c, s * 0.72, stroke);
+            painter.add(Shape::line(
+                vec![
+                    pt(-0.45, 0.25),
+                    pt(-0.15, -0.35),
+                    pt(0.20, 0.25),
+                    pt(0.50, -0.25),
+                ],
+                stroke,
+            ));
+        }
         IconKind::Eraser => {
             // Tilted beveled eraser block
             painter.add(Shape::closed_line(
@@ -432,6 +700,66 @@ pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, color: Color32,
             painter.line_segment([pt(0.15, -0.80), pt(0.15, 0.15)], stroke);
             painter.line_segment([pt(-0.15, 0.30), pt(0.45, 0.80)], stroke);
             painter.line_segment([pt(0.45, 0.30), pt(-0.15, 0.80)], stroke);
+        }
+        IconKind::VectorCurve => {
+            painter.add(Shape::line(
+                vec![
+                    pt(-0.75, 0.60),
+                    pt(-0.20, -0.60),
+                    pt(0.35, 0.45),
+                    pt(0.78, -0.45),
+                ],
+                stroke,
+            ));
+            painter.circle_filled(pt(-0.75, 0.60), stroke_w * 1.3, color);
+            painter.circle_filled(pt(0.78, -0.45), stroke_w * 1.3, color);
+        }
+        IconKind::VectorEdit => {
+            painter.line_segment([pt(-0.75, 0.55), pt(0.0, -0.45)], stroke);
+            painter.line_segment([pt(0.0, -0.45), pt(0.75, 0.35)], stroke);
+            painter.rect_filled(
+                Rect::from_center_size(pt(0.0, -0.45), Vec2::splat(s * 0.48)),
+                CornerRadius::same(1),
+                color,
+            );
+        }
+        IconKind::VectorPressure => {
+            painter.line_segment(
+                [pt(-0.75, 0.45), pt(0.75, -0.45)],
+                Stroke::new(stroke_w * 0.8, color),
+            );
+            painter.line_segment(
+                [pt(-0.20, 0.12), pt(0.35, -0.21)],
+                Stroke::new(stroke_w * 2.6, color),
+            );
+            painter.circle_stroke(pt(0.08, -0.05), s * 0.30, stroke);
+        }
+        IconKind::Gradient => {
+            painter.rect_stroke(
+                Rect::from_min_max(pt(-0.75, -0.55), pt(0.75, 0.55)),
+                CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.rect_filled(
+                Rect::from_min_max(pt(-0.72, -0.52), pt(0.0, 0.52)),
+                CornerRadius::ZERO,
+                color.gamma_multiply(0.5),
+            );
+        }
+        IconKind::Text => {
+            painter.line_segment([pt(-0.65, -0.65), pt(0.65, -0.65)], stroke);
+            painter.line_segment([pt(0.0, -0.65), pt(0.0, 0.72)], stroke);
+            painter.line_segment([pt(-0.28, 0.72), pt(0.28, 0.72)], stroke);
+        }
+        IconKind::SelectionPen => {
+            painter.circle_stroke(c, s * 0.58, stroke);
+            painter.line_segment([pt(-0.3, 0.0), pt(0.3, 0.0)], stroke);
+            painter.line_segment([pt(0.0, -0.3), pt(0.0, 0.3)], stroke);
+        }
+        IconKind::SelectionEraser => {
+            painter.circle_stroke(c, s * 0.58, stroke);
+            painter.line_segment([pt(-0.3, 0.0), pt(0.3, 0.0)], stroke);
         }
         IconKind::Eyedropper => {
             // Pipette diagonal
@@ -781,6 +1109,129 @@ pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, color: Color32,
             painter.line_segment([vp, pt(0.78, 0.72)], stroke);
             painter.line_segment([vp, pt(0.0, 0.76)], stroke);
             painter.circle_filled(vp, s * 0.14, color);
+        }
+        IconKind::RoundBrush => {
+            // Tapered bristle brush
+            painter.add(Shape::closed_line(
+                vec![
+                    pt(-0.75, 0.80),
+                    pt(-0.68, 0.25),
+                    pt(-0.20, -0.15),
+                    pt(0.08, 0.12),
+                    pt(-0.25, 0.65),
+                ],
+                stroke,
+            ));
+            painter.line_segment([pt(0.0, 0.0), pt(0.75, -0.75)], stroke);
+        }
+        IconKind::FlatBrush => {
+            // Chisel flat oil brush + ferrule
+            painter.add(Shape::closed_line(
+                vec![
+                    pt(-0.68, 0.25),
+                    pt(-0.25, -0.18),
+                    pt(0.18, 0.25),
+                    pt(-0.25, 0.68),
+                ],
+                stroke,
+            ));
+            painter.line_segment([pt(-0.04, 0.04), pt(0.72, -0.72)], stroke);
+            painter.line_segment([pt(-0.55, 0.55), pt(-0.42, 0.68)], stroke);
+        }
+        IconKind::Calligraphy => {
+            // Vertical sumi brush silhouette
+            painter.add(Shape::closed_line(
+                vec![
+                    pt(0.0, 0.88),
+                    pt(-0.34, 0.30),
+                    pt(-0.18, -0.15),
+                    pt(0.18, -0.15),
+                    pt(0.34, 0.30),
+                ],
+                stroke,
+            ));
+            painter.line_segment([pt(0.0, -0.15), pt(0.0, -0.85)], stroke);
+        }
+        IconKind::Charcoal => {
+            // Rough chamfered charcoal stick
+            painter.add(Shape::closed_line(
+                vec![
+                    pt(-0.75, 0.55),
+                    pt(0.35, -0.75),
+                    pt(0.75, -0.45),
+                    pt(-0.35, 0.80),
+                ],
+                stroke,
+            ));
+            painter.line_segment([pt(-0.35, 0.35), pt(0.0, 0.15)], stroke);
+            painter.circle_filled(pt(-0.65, 0.72), 1.3, color);
+        }
+        IconKind::Crayon => {
+            // Wax crayon with paper wrapper bands
+            painter.add(Shape::closed_line(
+                vec![
+                    pt(-0.80, 0.80),
+                    pt(-0.55, 0.25),
+                    pt(0.45, -0.75),
+                    pt(0.75, -0.45),
+                    pt(-0.25, 0.55),
+                ],
+                stroke,
+            ));
+            painter.line_segment([pt(-0.35, 0.05), pt(-0.05, 0.35)], stroke);
+            painter.line_segment([pt(0.15, -0.45), pt(0.45, -0.15)], stroke);
+        }
+        IconKind::Spray => {
+            // Scatter splatter dots
+            for (dx, dy, r) in [
+                (-0.48, -0.35, 2.0),
+                (0.12, -0.58, 1.6),
+                (0.55, -0.22, 1.4),
+                (-0.12, 0.05, 2.2),
+                (0.42, 0.38, 1.8),
+                (-0.52, 0.45, 1.5),
+                (0.0, 0.68, 1.3),
+            ] {
+                painter.circle_filled(pt(dx, dy), r, color);
+            }
+        }
+        IconKind::Star => {
+            let mut pts = Vec::with_capacity(10);
+            for i in 0..10 {
+                let ang = -std::f32::consts::FRAC_PI_2 + (i as f32) * (std::f32::consts::PI / 5.0);
+                let rad = if i % 2 == 0 { 0.82 } else { 0.36 };
+                pts.push(pt(ang.cos() * rad, ang.sin() * rad));
+            }
+            painter.add(Shape::closed_line(pts, stroke));
+        }
+        IconKind::Leaf => {
+            painter.add(Shape::closed_line(
+                vec![
+                    pt(-0.68, 0.68),
+                    pt(-0.62, -0.18),
+                    pt(0.0, -0.68),
+                    pt(0.72, -0.72),
+                    pt(0.68, 0.0),
+                    pt(0.18, 0.62),
+                ],
+                stroke,
+            ));
+            painter.line_segment([pt(-0.78, 0.78), pt(0.42, -0.42)], stroke);
+        }
+        IconKind::Heart => {
+            painter.add(Shape::closed_line(
+                vec![
+                    pt(0.0, 0.78),
+                    pt(-0.76, 0.05),
+                    pt(-0.68, -0.50),
+                    pt(-0.25, -0.68),
+                    pt(0.0, -0.38),
+                    pt(0.25, -0.68),
+                    pt(0.68, -0.50),
+                    pt(0.76, 0.05),
+                ],
+                stroke,
+            ));
         }
     }
 }

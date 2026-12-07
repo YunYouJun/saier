@@ -6,7 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use saier_brush::{BrushDab, BrushPreset, DabGenerator, StrokePoint};
 
+use saier_storage::encode_rgba8_to_jpeg;
+
 use crate::recorder::{downscale_rgba, ExportVideoReport, TimelapseError};
+use crate::video_io::{encode_jpeg_frames_to_video_auto, find_ffmpeg, VideoEncoderBackend};
 
 /// Single delta-quantized stroke point (`0.25 px` spatial resolution).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -275,7 +278,8 @@ impl TrajectoryRecorder {
         composite_over_paper(&ink, paper_rgba)
     }
 
-    /// Streams progressive stroke-by-stroke RGBA frames straight into `ffmpeg` stdin (zero temp files).
+    /// Exports progressive stroke-by-stroke replay video using FFmpeg streaming when available,
+    /// falling back seamlessly to macOS `avconvert` H.264 MP4 or built-in QuickTime Photo-JPEG `.mov`.
     #[allow(clippy::too_many_arguments)]
     pub fn export_trajectory_mp4(
         &self,
@@ -293,11 +297,14 @@ impl TrajectoryRecorder {
                 "no trajectory strokes recorded".to_owned(),
             ));
         }
+        if let Some(parent) = output_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
 
         let out_fps = fps.max(1);
         let max_dim = out_max_dim.max(64);
-        let (_, raw_w, raw_h) = downscale_rgba(&[], 0, 0, max_dim);
-        let _ = (raw_w, raw_h);
         let scale = (max_dim as f32) / (canvas_w.max(canvas_h).max(1) as f32);
         let (out_w, out_h) = if scale < 1.0 {
             (
@@ -312,7 +319,98 @@ impl TrajectoryRecorder {
             .min(total_units.max(out_fps as usize))
             .max(15);
 
-        let mut child = Command::new("ffmpeg")
+        if let Some(ffmpeg_path) = find_ffmpeg(None) {
+            if let Ok(report) = self.export_trajectory_via_ffmpeg(
+                &ffmpeg_path,
+                output_path,
+                canvas_w,
+                canvas_h,
+                out_w,
+                out_h,
+                out_fps,
+                target_frames,
+                total_units,
+                paper_rgba,
+            ) {
+                return Ok(report);
+            }
+        }
+
+        // Zero-dependency path: render scaled frames incrementally & compress to JPEG (~20MB in RAM max)
+        let mut ink = vec![0u8; (canvas_w as usize) * (canvas_h as usize) * 4];
+        let mut current_unit = 0usize;
+        let mut frame_idx = 0usize;
+        let mut next_emit_unit = 1usize;
+        let mut jpeg_frames: Vec<Vec<u8>> = Vec::with_capacity(target_frames + 16);
+
+        for stroke in &self.strokes {
+            let pts = stroke.to_points();
+            let preset = stroke.build_preset();
+            let color = stroke.color_f32();
+            let mut dg = DabGenerator::new();
+            dg.begin_stroke();
+
+            for &pt in &pts {
+                for dab in dg.add_point(&preset, color, pt) {
+                    stamp_dab_rgba(&mut ink, canvas_w, canvas_h, &dab, stroke.erase);
+                }
+                current_unit += 1;
+                if current_unit >= next_emit_unit || current_unit == total_units {
+                    let composited = composite_over_paper(&ink, paper_rgba);
+                    let (scaled, _, _) =
+                        downscale_rgba(&composited, canvas_w, canvas_h, out_w.max(out_h));
+                    let exact = fit_even_rgba(&scaled, out_w, out_h);
+                    let jpg = encode_rgba8_to_jpeg(&exact, out_w, out_h, 88)
+                        .map_err(|e| TimelapseError::Ffmpeg(format!("jpeg encode: {e}")))?;
+                    jpeg_frames.push(jpg);
+                    frame_idx += 1;
+                    next_emit_unit = ((frame_idx + 1) * total_units) / target_frames.max(1);
+                    if next_emit_unit <= current_unit && current_unit < total_units {
+                        next_emit_unit = current_unit + 1;
+                    }
+                }
+            }
+        }
+
+        let final_jpg = {
+            let composited = composite_over_paper(&ink, paper_rgba);
+            let (scaled, _, _) = downscale_rgba(&composited, canvas_w, canvas_h, out_w.max(out_h));
+            let exact = fit_even_rgba(&scaled, out_w, out_h);
+            encode_rgba8_to_jpeg(&exact, out_w, out_h, 90)
+                .map_err(|e| TimelapseError::Ffmpeg(format!("jpeg encode: {e}")))?
+        };
+        let hold_frames = (out_fps / 2).max(4) as usize;
+        for _ in 0..hold_frames {
+            jpeg_frames.push(final_jpg.clone());
+        }
+
+        let outcome =
+            encode_jpeg_frames_to_video_auto(&jpeg_frames, out_w, out_h, out_fps, output_path)
+                .map_err(TimelapseError::Ffmpeg)?;
+        Ok(ExportVideoReport {
+            output_path: outcome.output_path,
+            backend: outcome.backend,
+            frame_count: outcome.frame_count,
+            duration_secs: outcome.duration_secs,
+            file_bytes: outcome.file_bytes,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn export_trajectory_via_ffmpeg(
+        &self,
+        ffmpeg_path: &Path,
+        output_path: &Path,
+        canvas_w: u32,
+        canvas_h: u32,
+        out_w: u32,
+        out_h: u32,
+        out_fps: u32,
+        target_frames: usize,
+        total_units: usize,
+        paper_rgba: [u8; 4],
+    ) -> Result<ExportVideoReport, TimelapseError> {
+        let mut child = Command::new(ffmpeg_path)
             .args([
                 "-y",
                 "-f",
@@ -325,6 +423,8 @@ impl TrajectoryRecorder {
                 &out_fps.to_string(),
                 "-i",
                 "-",
+                "-vf",
+                "scale=trunc(iw/2)*2:trunc(ih/2)*2",
                 "-c:v",
                 "libx264",
                 "-crf",
@@ -349,7 +449,6 @@ impl TrajectoryRecorder {
             .ok_or_else(|| TimelapseError::Ffmpeg("missing ffmpeg stdin".to_owned()))?;
 
         let mut ink = vec![0u8; (canvas_w as usize) * (canvas_h as usize) * 4];
-        // Flatten replay steps sequentially so streaming is O(total_units) instead of O(N^2).
         let mut current_unit = 0usize;
         let mut frame_idx = 0usize;
         let mut next_emit_unit = 1usize;
@@ -381,7 +480,6 @@ impl TrajectoryRecorder {
             }
         }
 
-        // Hold final artwork briefly (~0.5s) at end of video.
         let final_frame = {
             let composited = composite_over_paper(&ink, paper_rgba);
             let (scaled, _, _) = downscale_rgba(&composited, canvas_w, canvas_h, out_w.max(out_h));
@@ -405,6 +503,8 @@ impl TrajectoryRecorder {
 
         let file_bytes = std::fs::metadata(output_path).map_or(0, |m| m.len());
         Ok(ExportVideoReport {
+            output_path: output_path.to_path_buf(),
+            backend: VideoEncoderBackend::Ffmpeg,
             frame_count: frame_idx,
             duration_secs: (frame_idx as f32) / (out_fps as f32),
             file_bytes,

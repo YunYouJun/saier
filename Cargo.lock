@@ -1196,6 +1196,7 @@ dependencies = [
 name = "saier-storage"
 version = "0.1.0"
 dependencies = [
+ "png",
  "rusqlite",
  "saier-brush",
  "saier-command",
@@ -1226,6 +1227,7 @@ dependencies = [
  "sdl3",
  "serde",
  "serde_json",
+ "skrifa",
  "wgpu",
 ]
 
@@ -1237,6 +1239,7 @@ dependencies = [
  "saier-brush",
  "saier-command",
  "saier-scene",
+ "saier-storage",
  "serde",
  "serde_json",
  "thiserror",

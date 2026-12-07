@@ -133,6 +133,69 @@ if otool -L "$MACOS_DIR/saier-studio" | tail -n +2 | awk '{print $1}' | grep -qE
   exit 1
 fi
 
+TMP_DIR="$(mktemp -d)"
+cleanup() {
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
+
+ICON_BUNDLE="$REPO_ROOT/crates/saier-studio/assets/AppIcon.icon"
+
+build_fallback_icns() {
+  "$BIN_PATH" export-icon "$TMP_DIR/icon-1024.png"
+
+  local iconset_dir="$TMP_DIR/AppIcon.iconset"
+  mkdir -p "$iconset_dir"
+
+  resize_icon() {
+    local px="$1"
+    local name="$2"
+    sips -z "$px" "$px" "$TMP_DIR/icon-1024.png" --out "$iconset_dir/$name" >/dev/null
+  }
+
+  resize_icon 16 icon_16x16.png
+  resize_icon 32 icon_16x16@2x.png
+  resize_icon 32 icon_32x32.png
+  resize_icon 64 icon_32x32@2x.png
+  resize_icon 128 icon_128x128.png
+  resize_icon 256 icon_128x128@2x.png
+  resize_icon 256 icon_256x256.png
+  resize_icon 512 icon_256x256@2x.png
+  resize_icon 512 icon_512x512.png
+  cp "$TMP_DIR/icon-1024.png" "$iconset_dir/icon_512x512@2x.png"
+
+  iconutil -c icns "$iconset_dir" -o "$RESOURCES_DIR/AppIcon.icns"
+}
+
+HAS_ASSET_CATALOG=0
+if xcrun --find actool >/dev/null 2>&1 && [[ -d "$ICON_BUNDLE" ]]; then
+  xcrun actool "$ICON_BUNDLE" \
+    --compile "$RESOURCES_DIR" \
+    --output-format human-readable-text \
+    --notices --warnings --errors \
+    --app-icon AppIcon \
+    --include-all-app-icons \
+    --enable-on-demand-resources NO \
+    --development-region en \
+    --target-device mac \
+    --minimum-deployment-target 13.0 \
+    --platform macosx \
+    --output-partial-info-plist "$TMP_DIR/assetcatalog-info.plist"
+  if [[ -f "$RESOURCES_DIR/Assets.car" ]]; then
+    HAS_ASSET_CATALOG=1
+  fi
+  if [[ ! -f "$RESOURCES_DIR/AppIcon.icns" ]]; then
+    build_fallback_icns
+  fi
+else
+  build_fallback_icns
+fi
+
+ICON_NAME_PLIST=""
+if [[ "$HAS_ASSET_CATALOG" -eq 1 ]]; then
+  ICON_NAME_PLIST=$'  <key>CFBundleIconName</key>\n  <string>AppIcon</string>'
+fi
+
 cat > "$CONTENTS_DIR/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -146,6 +209,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
   <string>saier-studio</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
+${ICON_NAME_PLIST}
   <key>CFBundleIdentifier</key>
   <string>fun.yunle.saier</string>
   <key>CFBundleInfoDictionaryVersion</key>
@@ -183,36 +247,6 @@ cat > "$EN_LPROJ_DIR/InfoPlist.strings" <<'EOF'
 "CFBundleDisplayName" = "Saier";
 EOF
 
-TMP_DIR="$(mktemp -d)"
-cleanup() {
-  rm -rf "$TMP_DIR"
-}
-trap cleanup EXIT
-
-"$BIN_PATH" export-icon "$TMP_DIR/icon-1024.png"
-
-ICONSET_DIR="$TMP_DIR/AppIcon.iconset"
-mkdir -p "$ICONSET_DIR"
-
-resize_icon() {
-  local px="$1"
-  local name="$2"
-  sips -z "$px" "$px" "$TMP_DIR/icon-1024.png" --out "$ICONSET_DIR/$name" >/dev/null
-}
-
-resize_icon 16 icon_16x16.png
-resize_icon 32 icon_16x16@2x.png
-resize_icon 32 icon_32x32.png
-resize_icon 64 icon_32x32@2x.png
-resize_icon 128 icon_128x128.png
-resize_icon 256 icon_128x128@2x.png
-resize_icon 256 icon_256x256.png
-resize_icon 512 icon_256x256@2x.png
-resize_icon 512 icon_512x512.png
-cp "$TMP_DIR/icon-1024.png" "$ICONSET_DIR/icon_512x512@2x.png"
-
-iconutil -c icns "$ICONSET_DIR" -o "$RESOURCES_DIR/AppIcon.icns"
-
 plutil -lint "$CONTENTS_DIR/Info.plist"
 plutil -lint "$ZH_LPROJ_DIR/InfoPlist.strings"
 plutil -lint "$EN_LPROJ_DIR/InfoPlist.strings"
@@ -222,6 +256,10 @@ if command -v codesign >/dev/null 2>&1; then
 fi
 
 touch "$APP_DIR"
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+if [[ -x "$LSREGISTER" ]]; then
+  "$LSREGISTER" -f "$APP_DIR" >/dev/null 2>&1 || true
+fi
 echo "Bundled macOS app at: $APP_DIR"
 
 ARCH="$(uname -m)"
@@ -244,7 +282,7 @@ if [[ "$DO_DMG" -eq 1 ]]; then
   cp -R "$APP_DIR" "$DMG_STAGE/Saier.app"
   ln -s /Applications "$DMG_STAGE/Applications"
   rm -f "$DMG_PATH"
-  hdiutil create -volname "Saier" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH" >/dev/null
+  hdiutil create -volname "Saier" -srcfolder "$DMG_STAGE" -ov -format ULFO "$DMG_PATH" >/dev/null
   echo "Packaged macOS dmg at: $DMG_PATH"
 fi
 

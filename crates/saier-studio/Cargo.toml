@@ -9,13 +9,13 @@ description = "Saier Studio native painting desktop application, MCP stdio host,
 
 [features]
 default = []
-desktop = ["dep:sdl3", "dep:egui", "dep:egui-wgpu", "dep:png"]
+desktop = ["dep:sdl3", "dep:egui", "dep:egui-wgpu"]
 
 [dependencies]
 base64.workspace = true
 egui = { workspace = true, optional = true }
 egui-wgpu = { workspace = true, optional = true }
-png = { workspace = true, optional = true }
+png.workspace = true
 pollster.workspace = true
 saier-3d.workspace = true
 saier-brush.workspace = true
@@ -28,4 +28,5 @@ saier-timelapse.workspace = true
 sdl3 = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+skrifa.workspace = true
 wgpu.workspace = true

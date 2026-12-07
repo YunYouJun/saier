@@ -74,6 +74,9 @@ impl DocumentSnapshot {
             lock_alpha: false,
             transform: Affine2D::IDENTITY,
             bounds: Rect::EMPTY,
+            mask_tiles: None,
+            mask_enabled: true,
+            watercolor_fringe: 0.0,
             semantic: SemanticMeta::default(),
             content: NodeContent::Group,
         });
@@ -95,22 +98,28 @@ impl DocumentSnapshot {
         self.nodes.get(&id)
     }
 
-    /// Collects every [`TileId`] referenced by any node in this snapshot.
+    /// Collects every [`TileId`] referenced by any node (including layer masks) in this snapshot.
     pub fn collect_live_tile_ids(&self, out: &mut HashSet<TileId>) {
         for node in self.nodes.values() {
             if let Some(tiles) = node.tiles() {
                 out.extend(tiles.values().copied());
             }
+            if let Some(mask_tiles) = &node.mask_tiles {
+                out.extend(mask_tiles.values().copied());
+            }
         }
     }
 
-    /// Clones `Arc<TileBuffer>` handles for all tiles referenced by this snapshot.
+    /// Clones `Arc<TileBuffer>` handles for all tiles (including layer masks) referenced by this snapshot.
     #[must_use]
     pub fn collect_tile_arcs<T: TileSource>(&self, pool: &T) -> HashMap<TileId, Arc<TileBuffer>> {
         let mut out = HashMap::new();
         for node in self.nodes.values() {
-            if let Some(tiles) = node.tiles() {
-                for &tid in tiles.values() {
+            for tile_map in [node.tiles(), node.mask_tiles.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                for &tid in tile_map.values() {
                     if let std::collections::hash_map::Entry::Vacant(entry) = out.entry(tid) {
                         if let Some(arc) = pool.get_tile(tid) {
                             entry.insert(Arc::clone(arc));

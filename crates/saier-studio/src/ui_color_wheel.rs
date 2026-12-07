@@ -3,6 +3,7 @@ use egui::{
 };
 
 use saier_studio::controller::{StudioAction, StudioViewModel};
+use saier_studio::scratchpad::ScratchpadState;
 
 use crate::ui_icons::{paint_checker_circle, IconKind};
 
@@ -26,13 +27,16 @@ const ILLUSTRATION_SWATCHES: [[f32; 4]; 12] = [
     [0.376, 0.431, 0.545, 1.0],
 ];
 
-/// Cached Procreate Classic HSV ring + inner SV disc texture & drag state.
+/// Cached Procreate Classic HSV ring + inner SV disc texture & drag state + Scratchpad.
 #[derive(Default)]
 pub struct ColorWheelCache {
     texture: Option<egui::TextureHandle>,
     last_hue_q: i32,
     dragging_ring: bool,
     dragging_disc: bool,
+    scratchpad: ScratchpadState,
+    scratchpad_tex: Option<egui::TextureHandle>,
+    scratchpad_rev: u64,
 }
 
 #[must_use]
@@ -343,6 +347,69 @@ pub fn render_color_popover(
 
     ui.add_space(4.0);
 
+    // Compact HSV + RGB numerical sliders (SAI2 precision sliders)
+    let mut h_deg = h * 360.0;
+    let mut s_pct = s * 100.0;
+    let mut v_pct = v * 100.0;
+    let mut hsv_changed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().slider_width = 48.0;
+        hsv_changed |= ui
+            .add(
+                egui::DragValue::new(&mut h_deg)
+                    .range(0.0..=359.0)
+                    .prefix("H "),
+            )
+            .changed();
+        hsv_changed |= ui
+            .add(
+                egui::DragValue::new(&mut s_pct)
+                    .range(0.0..=100.0)
+                    .prefix("S "),
+            )
+            .changed();
+        hsv_changed |= ui
+            .add(
+                egui::DragValue::new(&mut v_pct)
+                    .range(0.0..=100.0)
+                    .prefix("V "),
+            )
+            .changed();
+    });
+    if hsv_changed {
+        let rgb = hsv_to_rgb(
+            (h_deg / 360.0).rem_euclid(1.0),
+            (s_pct / 100.0).clamp(0.0, 1.0),
+            (v_pct / 100.0).clamp(0.0, 1.0),
+        );
+        actions.push(StudioAction::SetColor([rgb[0], rgb[1], rgb[2], 1.0]));
+    }
+    let mut r_u8 = (vm.color[0] * 255.0).round() as u8;
+    let mut g_u8 = (vm.color[1] * 255.0).round() as u8;
+    let mut b_u8 = (vm.color[2] * 255.0).round() as u8;
+    let mut rgb_changed = false;
+    ui.horizontal(|ui| {
+        rgb_changed |= ui
+            .add(egui::DragValue::new(&mut r_u8).range(0..=255).prefix("R "))
+            .changed();
+        rgb_changed |= ui
+            .add(egui::DragValue::new(&mut g_u8).range(0..=255).prefix("G "))
+            .changed();
+        rgb_changed |= ui
+            .add(egui::DragValue::new(&mut b_u8).range(0..=255).prefix("B "))
+            .changed();
+    });
+    if rgb_changed {
+        actions.push(StudioAction::SetColor([
+            f32::from(r_u8) / 255.0,
+            f32::from(g_u8) / 255.0,
+            f32::from(b_u8) / 255.0,
+            1.0,
+        ]));
+    }
+
+    ui.add_space(4.0);
+
     // Curated Swatch Grid (6 x 2), dynamically fitted to dock width
     let _ = IconKind::TransparentChecker;
     let swatch_outer_w = (ui.available_width() - 12.0).max(120.0);
@@ -411,5 +478,117 @@ pub fn render_color_popover(
                 }
             }
         });
+    }
+
+    // User Saved Swatches (+ add / right-click remove)
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(loc.pick("自定义色板", "Custom Swatches"))
+                .size(10.5)
+                .color(text_muted),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .small_button("+")
+                .on_hover_text(loc.pick("保存当前前景色", "Save Foreground Color"))
+                .clicked()
+            {
+                actions.push(StudioAction::AddUserSwatch(vm.color));
+            }
+        });
+    });
+    if !vm.user_swatches.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+            for (idx, sw) in vm.user_swatches.iter().enumerate() {
+                let c = Color32::from_rgb(
+                    (sw[0] * 255.0).round() as u8,
+                    (sw[1] * 255.0).round() as u8,
+                    (sw[2] * 255.0).round() as u8,
+                );
+                let (r, resp) = ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::click());
+                ui.painter().circle_filled(r.center(), 7.5, c);
+                ui.painter()
+                    .circle_stroke(r.center(), 7.5, Stroke::new(0.8, border));
+                if resp.clicked() {
+                    actions.push(StudioAction::SetColor(*sw));
+                }
+                if resp.secondary_clicked() {
+                    actions.push(StudioAction::RemoveUserSwatch(idx));
+                }
+            }
+        });
+    }
+
+    // Interactive SAI2 Color Mixing Scratchpad
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(loc.pick("混色草稿纸", "Scratchpad"))
+                .size(10.5)
+                .color(text_muted),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button(loc.pick("清空", "Clear")).clicked() {
+                cache.scratchpad.clear();
+            }
+        });
+    });
+    if cache.scratchpad_tex.is_none() || cache.scratchpad_rev != cache.scratchpad.revision() {
+        cache.scratchpad_rev = cache.scratchpad.revision();
+        let img = ColorImage::from_rgba_unmultiplied(
+            [
+                cache.scratchpad.width() as usize,
+                cache.scratchpad.height() as usize,
+            ],
+            cache.scratchpad.rgba(),
+        );
+        if let Some(tex) = &mut cache.scratchpad_tex {
+            tex.set(img, TextureOptions::LINEAR);
+        } else {
+            cache.scratchpad_tex = Some(ui.ctx().load_texture(
+                "saier_scratchpad",
+                img,
+                TextureOptions::LINEAR,
+            ));
+        }
+    }
+    let pad_w = (ui.available_width() - 4.0).clamp(120.0, 220.0);
+    let pad_h = (pad_w * (cache.scratchpad.height() as f32 / cache.scratchpad.width() as f32))
+        .clamp(64.0, 128.0);
+    let (pad_rect, pad_resp) =
+        ui.allocate_exact_size(Vec2::new(pad_w, pad_h), egui::Sense::click_and_drag());
+    if let Some(tex) = &cache.scratchpad_tex {
+        ui.painter().image(
+            tex.id(),
+            pad_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    }
+    ui.painter().rect_stroke(
+        pad_rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    if let Some(pos) = pad_resp.interact_pointer_pos() {
+        let sx = ((pos.x - pad_rect.min.x) / pad_rect.width().max(1.0))
+            * cache.scratchpad.width() as f32;
+        let sy = ((pos.y - pad_rect.min.y) / pad_rect.height().max(1.0))
+            * cache.scratchpad.height() as f32;
+        let modifiers = ui.input(|i| i.modifiers);
+        if pad_resp.secondary_clicked() || (pad_resp.clicked() && modifiers.alt) {
+            if let Some(col) = cache.scratchpad.sample_color(sx, sy) {
+                actions.push(StudioAction::SetColor(col));
+            }
+        } else if pad_resp.dragged() || pad_resp.clicked() {
+            if modifiers.shift {
+                cache.scratchpad.smudge_dab(sx, sy, 10.0, 0.55);
+            } else {
+                cache.scratchpad.paint_dab(sx, sy, 7.0, vm.color);
+            }
+        }
     }
 }

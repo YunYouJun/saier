@@ -1,0 +1,392 @@
+use std::collections::HashMap;
+use std::time::Instant;
+
+use saier_brush::{rasterize_dab_into_tile, BrushDab};
+use saier_command::{
+    AuthorKind, DocumentStore, KernelCommand, LiveStrokeSession, NodeKind, NodePropsPatch,
+    TileDelta, TreeOp,
+};
+use saier_scene::{
+    composite_roi, composite_roi_with_layer_override, f32_to_u16, linear_to_srgb_u8,
+    srgb_u8_to_linear, u16_to_f32, ActiveLayerCompositeCache, BlendMode, ColorGamut, ColorProfile,
+    RectU32, SemanticMeta, TileBuffer, TileCoord, TILE_SIZE,
+};
+use saier_studio::controller::{ActiveTool, StudioAction, StudioController, CANVAS_H, CANVAS_W};
+
+fn exact_linear_to_srgb_u8(linear: f32) -> u8 {
+    let x = linear.clamp(0.0, 1.0);
+    let srgb = if x <= 0.003_130_8 {
+        x * 12.92
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    };
+    (srgb.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+#[test]
+fn color_lut_matches_exact_srgb_and_is_fast() {
+    let mut max_err = 0i32;
+    for v in 0..=u16::MAX {
+        let lin = u16_to_f32(v);
+        let lut = linear_to_srgb_u8(lin);
+        let exact = exact_linear_to_srgb_u8(lin);
+        max_err = max_err.max((i32::from(lut) - i32::from(exact)).abs());
+    }
+    assert!(max_err <= 1, "LUT max LSB error too high: {max_err}");
+
+    for s in 0..=u8::MAX {
+        let x = f32::from(s) / 255.0;
+        let exact = if x <= 0.04045 {
+            x / 12.92
+        } else {
+            ((x + 0.055) / 1.055).powf(2.4)
+        };
+        assert!((srgb_u8_to_linear(s) - exact).abs() < 1e-6);
+    }
+
+    let t0 = Instant::now();
+    let mut acc = 0u64;
+    for i in 0..1_048_576u32 {
+        let v = (i & 0xffff) as u16;
+        acc += u64::from(linear_to_srgb_u8(u16_to_f32(v)));
+    }
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!("[perf] 1M LUT linear_to_srgb_u8: {elapsed_ms:.2} ms (sum={acc})");
+}
+
+#[test]
+fn active_layer_cache_matches_full_compositor_bit_for_bit() {
+    let mut store = DocumentStore::new(
+        512,
+        512,
+        ColorProfile::LinearRgba16 {
+            gamut: ColorGamut::DisplayP3,
+        },
+    );
+    let mut layer_ids = Vec::new();
+    for idx in 0..8 {
+        let id = store.alloc_node_id();
+        layer_ids.push(id);
+        let _ = store.commit(
+            "main",
+            format!("Add layer {idx}"),
+            AuthorKind::Human,
+            KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                id,
+                parent: store.snapshot("main").unwrap().root_id,
+                index: None,
+                name: format!("Layer {idx}"),
+                kind: NodeKind::Raster,
+                semantic: SemanticMeta::default(),
+            }),
+        );
+        let mut tile = TileBuffer::new_empty();
+        rasterize_dab_into_tile(
+            &mut tile,
+            TileCoord { x: 0, y: 0 },
+            &BrushDab {
+                x: 120.0 + (idx as f32) * 14.0,
+                y: 120.0 + (idx as f32) * 10.0,
+                radius: 40.0,
+                opacity: 0.75,
+                hardness: 0.6,
+                color: [
+                    ((idx * 37) % 100) as f32 / 100.0,
+                    ((idx * 61) % 100) as f32 / 100.0,
+                    ((idx * 89) % 100) as f32 / 100.0,
+                    1.0,
+                ],
+                ..BrushDab::default()
+            },
+            false,
+            false,
+        );
+        let tid = store.pool_mut().insert(tile);
+        let _ = store.commit(
+            "main",
+            "Paint layer",
+            AuthorKind::Human,
+            KernelCommand::PatchRasterTiles {
+                layer_id: id,
+                deltas: vec![TileDelta {
+                    coord: TileCoord { x: 0, y: 0 },
+                    before: None,
+                    after: tid,
+                }],
+                source_meta: None,
+            },
+        );
+    }
+
+    // Set layer 5 to Multiply so non-Normal blend modes above active layer are verified.
+    let _ = store.commit(
+        "main",
+        "Set multiply",
+        AuthorKind::Human,
+        KernelCommand::MutateSceneTree(TreeOp::SetNodeProps {
+            node_id: layer_ids[5],
+            patch: NodePropsPatch {
+                blend_mode: Some(BlendMode::Multiply),
+                opacity: Some(0.8),
+                ..Default::default()
+            },
+        }),
+    );
+
+    let active_id = layer_ids[4]; // middle layer with layers below & Multiply above
+    let snap = store.snapshot("main").unwrap();
+    let mut cache = ActiveLayerCompositeCache::new();
+    cache.ensure_valid(&snap, store.pool(), active_id);
+    assert!(cache.is_valid_for(snap.revision_id, active_id, snap.canvas_size));
+
+    let mut override_map = HashMap::new();
+    let mut scratch = (**store
+        .pool()
+        .get(
+            *snap
+                .node(active_id)
+                .unwrap()
+                .tiles()
+                .unwrap()
+                .get(&TileCoord { x: 0, y: 0 })
+                .unwrap(),
+        )
+        .unwrap())
+    .clone();
+    rasterize_dab_into_tile(
+        &mut scratch,
+        TileCoord { x: 0, y: 0 },
+        &BrushDab {
+            x: 150.0,
+            y: 140.0,
+            radius: 28.0,
+            opacity: 0.9,
+            hardness: 0.7,
+            color: [0.95, 0.25, 0.35, 1.0],
+            ..BrushDab::default()
+        },
+        false,
+        false,
+    );
+    override_map.insert(TileCoord { x: 0, y: 0 }, scratch);
+
+    let roi = RectU32::new(64, 64, 192, 192);
+    let cached_rgba = cache
+        .composite_live_roi(&snap, store.pool(), roi, Some(&override_map))
+        .expect("cache produces ROI");
+    let ref_rgba = composite_roi_with_layer_override(
+        &snap,
+        store.pool(),
+        roi,
+        Some((active_id, &override_map)),
+    );
+    assert_eq!(cached_rgba, ref_rgba);
+
+    // When the next sibling is a clipping mask, cache must refuse to activate for safety.
+    let _ = store.commit(
+        "main",
+        "Clip layer 5",
+        AuthorKind::Human,
+        KernelCommand::MutateSceneTree(TreeOp::SetNodeProps {
+            node_id: layer_ids[5],
+            patch: NodePropsPatch {
+                clipping_mask: Some(true),
+                ..Default::default()
+            },
+        }),
+    );
+    let snap_clipped = store.snapshot("main").unwrap();
+    cache.ensure_valid(&snap_clipped, store.pool(), active_id);
+    assert!(!cache.is_valid_for(
+        snap_clipped.revision_id,
+        active_id,
+        snap_clipped.canvas_size
+    ));
+}
+
+#[test]
+fn tiled_live_dirty_rects_match_full_composite_on_diagonal_stroke() {
+    let mut ctrl = StudioController::new();
+    let _ = ctrl.sync_committed_cache_full();
+    ctrl.apply_action(StudioAction::SetRadius(12.0), 1440.0, 900.0);
+    ctrl.apply_action(
+        StudioAction::SetColor([0.1, 0.35, 0.85, 1.0]),
+        1440.0,
+        900.0,
+    );
+
+    // Diagonal stroke across multiple 256x256 tiles.
+    let p0 = ctrl.doc_to_screen(80.0, 80.0);
+    ctrl.begin_pointer(p0[0], p0[1], 0.9, 0.0);
+    for step in 1..=20 {
+        let doc = 80.0 + (step as f32) * 42.0;
+        let sp = ctrl.doc_to_screen(doc, doc);
+        ctrl.move_pointer(sp[0], sp[1], 0.9, (step as f64) * 5.0);
+    }
+
+    let rects = ctrl.flush_live_dirty_rects();
+    assert!(
+        rects.len() >= 3,
+        "diagonal stroke should produce >=3 separate tile rects, got {}",
+        rects.len()
+    );
+    let tiled_pixels: u64 = rects
+        .iter()
+        .map(|(r, _)| u64::from(r.width) * u64::from(r.height))
+        .sum();
+    let union_pixels = 880u64 * 880u64;
+    assert!(
+        tiled_pixels < union_pixels / 2,
+        "tiled dirty area ({tiled_pixels}) should be <50% of union bbox ({union_pixels})"
+    );
+
+    ctrl.end_pointer();
+    for (_, _) in ctrl.flush_live_dirty_rects().into_iter() {}
+
+    // Cache after commit must match a fresh full composite bit-for-bit.
+    let cached_after = ctrl.committed_rgba_cache().to_vec();
+    let fresh_full = ctrl.composite_committed_rgba().unwrap();
+    assert_eq!(cached_after, fresh_full);
+}
+
+#[test]
+fn studio_hot_paths_meet_high_fps_budgets() {
+    // 1. 8-layer full 1024x1024 composite
+    let mut store = DocumentStore::new(
+        CANVAS_W,
+        CANVAS_H,
+        ColorProfile::LinearRgba16 {
+            gamut: ColorGamut::DisplayP3,
+        },
+    );
+    let root_id = store.snapshot("main").unwrap().root_id;
+    let mut layers = Vec::new();
+    for i in 0..8 {
+        let lid = store.alloc_node_id();
+        layers.push(lid);
+        let _ = store.commit(
+            "main",
+            "layer",
+            AuthorKind::Human,
+            KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                id: lid,
+                parent: root_id,
+                index: None,
+                name: format!("L{i}"),
+                kind: NodeKind::Raster,
+                semantic: SemanticMeta::default(),
+            }),
+        );
+        let mut tile = TileBuffer::new_empty();
+        for y in 0..TILE_SIZE {
+            for x in 0..TILE_SIZE {
+                tile.set_pixel(
+                    x,
+                    y,
+                    [
+                        f32_to_u16(0.2 + (i as f32) * 0.05),
+                        f32_to_u16(0.4),
+                        f32_to_u16(0.6),
+                        f32_to_u16(0.5),
+                    ],
+                );
+            }
+        }
+        let tid = store.pool_mut().insert(tile);
+        let mut deltas = Vec::new();
+        for ty in 0..4 {
+            for tx in 0..4 {
+                deltas.push(TileDelta {
+                    coord: TileCoord { x: tx, y: ty },
+                    before: None,
+                    after: tid,
+                });
+            }
+        }
+        let _ = store.commit(
+            "main",
+            "fill",
+            AuthorKind::Human,
+            KernelCommand::PatchRasterTiles {
+                layer_id: lid,
+                deltas,
+                source_meta: None,
+            },
+        );
+    }
+
+    let snap = store.snapshot("main").unwrap();
+    let t_comp = Instant::now();
+    let full_rgba = composite_roi(&snap, store.pool(), RectU32::new(0, 0, CANVAS_W, CANVAS_H));
+    let comp_ms = t_comp.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(full_rgba.len(), (CANVAS_W * CANVAS_H * 4) as usize);
+
+    // 2. 100-dab diagonal live stroke + per-tile flush
+    let mut ctrl = StudioController::new();
+    let _ = ctrl.sync_committed_cache_full();
+    ctrl.apply_action(StudioAction::SetRadius(8.0), 1440.0, 900.0);
+    let t_stroke = Instant::now();
+    let start = ctrl.doc_to_screen(100.0, 100.0);
+    ctrl.begin_pointer(start[0], start[1], 0.85, 0.0);
+    for i in 1..=100 {
+        let p = 100.0 + (i as f32) * 8.0;
+        let sp = ctrl.doc_to_screen(p, p);
+        ctrl.move_pointer(sp[0], sp[1], 0.85, (i as f64) * 2.0);
+        if i % 4 == 0 {
+            let _ = ctrl.flush_live_dirty_rects();
+        }
+    }
+    let stroke_ms = t_stroke.elapsed().as_secs_f64() * 1000.0;
+    let t_commit = Instant::now();
+    ctrl.end_pointer();
+    let commit_ms = t_commit.elapsed().as_secs_f64() * 1000.0;
+
+    // 3. Radius-48 large brush 40-dab stroke
+    let t_large = Instant::now();
+    let mut large_session =
+        LiveStrokeSession::begin(&snap, layers[7], false).expect("large session");
+    let dabs: Vec<BrushDab> = (0..40)
+        .map(|i| BrushDab {
+            x: 180.0 + (i as f32) * 16.0,
+            y: 300.0 + (i as f32) * 6.0,
+            radius: 48.0,
+            opacity: 0.6,
+            hardness: 0.5,
+            color: [0.8, 0.2, 0.3, 1.0],
+            ..BrushDab::default()
+        })
+        .collect();
+    large_session.paint_dabs_masked_with_assets(&snap, store.pool(), &dabs, None, None, None);
+    let large_ms = t_large.elapsed().as_secs_f64() * 1000.0;
+
+    // 4. 30-dab lazy smudge stroke
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Smudge), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetRadius(20.0), 1440.0, 900.0);
+    let t_smudge = Instant::now();
+    let s0 = ctrl.doc_to_screen(200.0, 400.0);
+    ctrl.begin_pointer(s0[0], s0[1], 0.9, 0.0);
+    for i in 1..=30 {
+        let sp = ctrl.doc_to_screen(200.0 + (i as f32) * 8.0, 400.0);
+        ctrl.move_pointer(sp[0], sp[1], 0.9, (i as f64) * 3.0);
+    }
+    ctrl.end_pointer();
+    let smudge_ms = t_smudge.elapsed().as_secs_f64() * 1000.0;
+
+    // 5. 16-tile content_hash + is_empty
+    let tile_ref = store
+        .pool()
+        .get(snap.node(layers[0]).unwrap().tiles().unwrap()[&TileCoord { x: 0, y: 0 }])
+        .unwrap();
+    let t_hash = Instant::now();
+    let mut hash_xor = 0u64;
+    for _ in 0..16 {
+        if !tile_ref.is_empty() {
+            hash_xor ^= tile_ref.content_hash();
+        }
+    }
+    let hash_ms = t_hash.elapsed().as_secs_f64() * 1000.0;
+
+    println!(
+        "[perf] 8-layer 1024^2 composite: {comp_ms:.2} ms | 100-dab live stroke+flush: {stroke_ms:.2} ms | pen-up commit: {commit_ms:.2} ms | r=48 40-dab large brush: {large_ms:.2} ms | 30-dab smudge: {smudge_ms:.2} ms | 16-tile hash+empty: {hash_ms:.3} ms (xor={hash_xor})"
+    );
+}

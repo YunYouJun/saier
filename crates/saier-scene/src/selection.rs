@@ -1,12 +1,12 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
 use crate::compositor::composite_roi;
 use crate::flood_fill::sample_reference_rgba;
 use crate::snapshot::DocumentSnapshot;
-use crate::tile::TileSource;
-use crate::types::{NodeId, RectU32};
+use crate::tile::{u16_to_f32, TileSource};
+use crate::types::{NodeId, RectU32, TileCoord, TileId, TILE_SIZE};
 
 /// Boolean combination mode when updating an existing selection.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,7 +221,7 @@ impl SelectionMask {
     ///
     /// Samples `reference_layers` when non-empty (great for lineart + color separation),
     /// or the full flattened document composite when empty. Returns matched pixel count.
-    pub fn apply_magic_wand<T: TileSource>(
+    pub fn apply_magic_wand<T: TileSource + Sync>(
         &mut self,
         snapshot: &DocumentSnapshot,
         pool: &T,
@@ -358,5 +358,211 @@ impl SelectionMask {
             y += step;
         }
         segs
+    }
+
+    /// Expands the selection mask outward by `radius_px` pixels using circular dilation.
+    pub fn expand(&mut self, radius_px: u32) {
+        if radius_px == 0 || self.is_empty() || self.width == 0 || self.height == 0 {
+            return;
+        }
+        let w = self.width as i32;
+        let h = self.height as i32;
+        let r = radius_px as i32;
+        let r2 = r * r;
+        let src = self.mask.clone();
+        for y in 0..h {
+            let y0 = (y - r).max(0);
+            let y1 = (y + r).min(h - 1);
+            for x in 0..w {
+                let idx = (y as usize) * (w as usize) + (x as usize);
+                if src[idx] == 255 {
+                    continue;
+                }
+                let x0 = (x - r).max(0);
+                let x1 = (x + r).min(w - 1);
+                let mut best = src[idx];
+                'outer: for sy in y0..=y1 {
+                    let dy = sy - y;
+                    let dy2 = dy * dy;
+                    let row = (sy as usize) * (w as usize);
+                    for sx in x0..=x1 {
+                        let dx = sx - x;
+                        if dx * dx + dy2 <= r2 {
+                            let v = src[row + (sx as usize)];
+                            if v > best {
+                                best = v;
+                                if best == 255 {
+                                    break 'outer;
+                                }
+                            }
+                        }
+                    }
+                }
+                self.mask[idx] = best;
+            }
+        }
+        self.recompute_bounds();
+    }
+
+    /// Contracts the selection mask inward by `radius_px` pixels using circular erosion.
+    pub fn contract(&mut self, radius_px: u32) {
+        if radius_px == 0 || self.is_empty() || self.width == 0 || self.height == 0 {
+            return;
+        }
+        let w = self.width as i32;
+        let h = self.height as i32;
+        let r = radius_px as i32;
+        let r2 = r * r;
+        let src = self.mask.clone();
+        for y in 0..h {
+            let y0 = (y - r).max(0);
+            let y1 = (y + r).min(h - 1);
+            for x in 0..w {
+                let idx = (y as usize) * (w as usize) + (x as usize);
+                if src[idx] == 0 {
+                    continue;
+                }
+                let x0 = (x - r).max(0);
+                let x1 = (x + r).min(w - 1);
+                let mut best = src[idx];
+                'outer: for sy in y0..=y1 {
+                    let dy = sy - y;
+                    let dy2 = dy * dy;
+                    let row = (sy as usize) * (w as usize);
+                    for sx in x0..=x1 {
+                        let dx = sx - x;
+                        if dx * dx + dy2 <= r2 {
+                            let v = src[row + (sx as usize)];
+                            if v < best {
+                                best = v;
+                                if best == 0 {
+                                    break 'outer;
+                                }
+                            }
+                        }
+                    }
+                }
+                self.mask[idx] = best;
+            }
+        }
+        self.recompute_bounds();
+    }
+
+    /// Feathers the selection edge smoothly using a separable box-blur pass of `radius_px`.
+    pub fn feather(&mut self, radius_px: u32) {
+        if radius_px == 0 || self.is_empty() || self.width == 0 || self.height == 0 {
+            return;
+        }
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let r = radius_px as isize;
+        let mut horiz = vec![0u8; w * h];
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                let mut sum = 0u32;
+                let mut cnt = 0u32;
+                let x0 = (x as isize - r).max(0) as usize;
+                let x1 = (x as isize + r).min(w as isize - 1) as usize;
+                for sx in x0..=x1 {
+                    sum += u32::from(self.mask[row + sx]);
+                    cnt += 1;
+                }
+                horiz[row + x] = (sum / cnt.max(1)) as u8;
+            }
+        }
+        for y in 0..h {
+            let y0 = (y as isize - r).max(0) as usize;
+            let y1 = (y as isize + r).min(h as isize - 1) as usize;
+            for x in 0..w {
+                let mut sum = 0u32;
+                let mut cnt = 0u32;
+                for sy in y0..=y1 {
+                    sum += u32::from(horiz[sy * w + x]);
+                    cnt += 1;
+                }
+                self.mask[y * w + x] = (sum / cnt.max(1)) as u8;
+            }
+        }
+        self.recompute_bounds();
+    }
+
+    /// Paints or erases a circular brush disk directly into the selection mask (`SelectionPen` / `SelectionEraser`).
+    pub fn paint_disk(&mut self, cx: f32, cy: f32, radius: f32, hardness: f32, erase: bool) {
+        if self.width == 0 || self.height == 0 || radius <= 0.0 {
+            return;
+        }
+        let r = radius.max(0.5);
+        let pad = r.ceil() as i32 + 1;
+        let x0 = (cx.floor() as i32 - pad).clamp(0, self.width as i32 - 1);
+        let y0 = (cy.floor() as i32 - pad).clamp(0, self.height as i32 - 1);
+        let x1 = (cx.ceil() as i32 + pad).clamp(0, self.width as i32 - 1);
+        let y1 = (cy.ceil() as i32 + pad).clamp(0, self.height as i32 - 1);
+        let inner = hardness.clamp(0.0, 0.99);
+        let inv_edge = 1.0 / (1.0 - inner).max(0.01);
+        let w = self.width as usize;
+
+        for py in y0..=y1 {
+            let dy = (py as f32 + 0.5) - cy;
+            let row = (py as usize) * w;
+            for px in x0..=x1 {
+                let dx = (px as f32 + 0.5) - cx;
+                let norm = dx.hypot(dy) / r;
+                if norm > 1.0 {
+                    continue;
+                }
+                let cov = if norm <= inner {
+                    1.0
+                } else {
+                    let t = ((norm - inner) * inv_edge).clamp(0.0, 1.0);
+                    1.0 - t * t * (3.0 - 2.0 * t)
+                };
+                let val = (cov * 255.0).round() as u8;
+                let idx = row + (px as usize);
+                if erase {
+                    self.mask[idx] = self.mask[idx].saturating_sub(val);
+                } else {
+                    self.mask[idx] = self.mask[idx].max(val);
+                }
+            }
+        }
+        self.recompute_bounds();
+    }
+
+    /// Creates a selection mask from the alpha channel of `tiles` (SAI2 "Create Selection from Layer").
+    #[must_use]
+    pub fn from_layer_alpha<T: TileSource>(
+        tiles: &BTreeMap<TileCoord, TileId>,
+        pool: &T,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        let mut sel = Self::new_empty(width, height);
+        let w = width as usize;
+        for (&coord, &tid) in tiles {
+            let Some(tile) = pool.get_tile(tid) else {
+                continue;
+            };
+            let (ox, oy) = coord.pixel_origin();
+            for ly in 0..TILE_SIZE {
+                let dy = oy + ly as i32;
+                if dy < 0 || dy >= height as i32 {
+                    continue;
+                }
+                let row = (dy as usize) * w;
+                for lx in 0..TILE_SIZE {
+                    let dx = ox + lx as i32;
+                    if dx < 0 || dx >= width as i32 {
+                        continue;
+                    }
+                    let a = u16_to_f32(tile.get_pixel(lx, ly)[3]);
+                    if a > 1e-4 {
+                        sel.mask[row + (dx as usize)] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        }
+        sel.recompute_bounds();
+        sel
     }
 }

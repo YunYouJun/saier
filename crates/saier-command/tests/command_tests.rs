@@ -5,7 +5,10 @@ use saier_command::{
     AuthorKind, CommandError, DocumentStore, KernelCommand, LiveStrokeSession, MergeStrategy,
     NodeKind, TreeOp,
 };
-use saier_scene::{ColorGamut, ColorProfile, NodeId, SemanticMeta, SemanticRole, TileCoord};
+use saier_scene::{
+    AdjustmentSpec, ColorGamut, ColorProfile, NodeContent, NodeId, SemanticMeta, SemanticRole,
+    TileCoord,
+};
 
 fn setup_store_with_layer() -> (DocumentStore, NodeId) {
     let mut store = DocumentStore::new(
@@ -341,4 +344,110 @@ fn mvcc_three_way_merge_disjoint_succeeds_and_conflict_forks_cleanly() {
 
     // Main undo still works after GC!
     store.undo("main").unwrap();
+}
+
+#[test]
+fn layer_mask_and_adjustment_commands_undo_redo_cleanly() {
+    let (mut store, layer_id) = setup_store_with_layer();
+    // Create an adjustment node under root
+    let adj_id = store.alloc_node_id();
+    store
+        .commit(
+            "main",
+            "Create Adjustment",
+            AuthorKind::Human,
+            KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                id: adj_id,
+                parent: NodeId(0),
+                index: None,
+                name: "HSL".to_owned(),
+                kind: NodeKind::Adjustment(AdjustmentSpec::HueSaturation {
+                    hue: 0.0,
+                    saturation: 0.0,
+                    lightness: 0.0,
+                }),
+                semantic: SemanticMeta::default(),
+            }),
+        )
+        .unwrap();
+
+    store
+        .commit(
+            "main",
+            "Update Adjustment",
+            AuthorKind::Human,
+            KernelCommand::MutateSceneTree(TreeOp::SetAdjustmentSpec {
+                node_id: adj_id,
+                spec: AdjustmentSpec::HueSaturation {
+                    hue: 45.0,
+                    saturation: 0.2,
+                    lightness: 0.0,
+                },
+            }),
+        )
+        .unwrap();
+
+    let snap_adj = store.snapshot("main").unwrap();
+    assert!(matches!(
+        snap_adj.node(adj_id).unwrap().content,
+        NodeContent::Adjustment(AdjustmentSpec::HueSaturation { hue, .. }) if (hue - 45.0).abs() < 1e-4
+    ));
+    store.undo("main").unwrap();
+    let snap_undo_adj = store.snapshot("main").unwrap();
+    assert!(matches!(
+        snap_undo_adj.node(adj_id).unwrap().content,
+        NodeContent::Adjustment(AdjustmentSpec::HueSaturation { hue, .. }) if hue.abs() < 1e-4
+    ));
+
+    // Attach mask and paint onto mask via LiveStrokeSession::begin_mask
+    store
+        .commit(
+            "main",
+            "Enable mask",
+            AuthorKind::Human,
+            KernelCommand::MutateSceneTree(TreeOp::SetLayerMask {
+                node_id: layer_id,
+                enabled: true,
+                clear_mask: false,
+                init_fill_tiles: Some(Vec::new()),
+            }),
+        )
+        .unwrap();
+
+    let snap_m = store.snapshot("main").unwrap();
+    let mut sess = LiveStrokeSession::begin_mask(&snap_m, layer_id, false).unwrap();
+    assert!(sess.is_mask_mode());
+    sess.paint_dab(&snap_m, store.pool(), &dot(40.0, 40.0, 8.0, [1.0; 4]));
+    sess.commit(&mut store, "main", AuthorKind::Human, "mask", 1)
+        .unwrap();
+
+    let after_mask = store.snapshot("main").unwrap();
+    assert!(!after_mask
+        .node(layer_id)
+        .unwrap()
+        .mask_tiles
+        .as_ref()
+        .unwrap()
+        .is_empty());
+
+    store.undo("main").unwrap();
+    assert!(store
+        .snapshot("main")
+        .unwrap()
+        .node(layer_id)
+        .unwrap()
+        .mask_tiles
+        .as_ref()
+        .unwrap()
+        .is_empty());
+    store.redo("main").unwrap();
+    assert!(!store
+        .snapshot("main")
+        .unwrap()
+        .node(layer_id)
+        .unwrap()
+        .mask_tiles
+        .as_ref()
+        .unwrap()
+        .is_empty());
 }

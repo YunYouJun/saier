@@ -1,69 +1,424 @@
-use crate::node::SceneNode;
+use std::collections::HashMap;
+
+use crate::node::{AdjustmentSpec, NodeContent, SceneNode};
 use crate::snapshot::DocumentSnapshot;
-use crate::tile::{linear_to_srgb_u8, u16_to_f32, TileBuffer, TileSource};
-use crate::types::{BlendMode, NodeId, RectU32, TileCoord, TILE_SIZE};
+use crate::tile::{
+    linear_to_srgb_u8, srgb_u8_to_linear, u16_to_f32, TileBuffer, TilePool, TileSource,
+};
+use crate::types::{Affine2D, BlendMode, NodeId, RectU32, RevisionId, TileCoord, TILE_SIZE};
+
+type LayerTileOverride<'a> = (NodeId, &'a HashMap<TileCoord, TileBuffer>);
 
 /// Composites a region of interest from `snapshot` into straight sRGB RGBA8 bytes.
 #[must_use]
-pub fn composite_roi<T: TileSource>(
+pub fn composite_roi<T: TileSource + Sync>(
     snapshot: &DocumentSnapshot,
     pool: &T,
     roi: RectU32,
 ) -> Vec<u8> {
-    composite_roi_with_grid(snapshot, pool, roi, None)
+    composite_roi_inner(snapshot, pool, roi, None, None, None)
+}
+
+/// Composites a region of interest from `snapshot` with an in-memory tile override for one layer
+/// (used for zero-clone live stroke & eraser compositing).
+#[must_use]
+pub fn composite_roi_with_layer_override<T: TileSource + Sync>(
+    snapshot: &DocumentSnapshot,
+    pool: &T,
+    roi: RectU32,
+    layer_override: Option<(NodeId, &HashMap<TileCoord, TileBuffer>)>,
+) -> Vec<u8> {
+    composite_roi_inner(snapshot, pool, roi, None, layer_override, None)
+}
+
+/// Composites a region of interest with optional overrides for both layer pixels and mask tiles.
+#[must_use]
+pub fn composite_roi_with_overrides<T: TileSource + Sync>(
+    snapshot: &DocumentSnapshot,
+    pool: &T,
+    roi: RectU32,
+    layer_override: Option<(NodeId, &HashMap<TileCoord, TileBuffer>)>,
+    mask_override: Option<(NodeId, &HashMap<TileCoord, TileBuffer>)>,
+) -> Vec<u8> {
+    composite_roi_inner(snapshot, pool, roi, None, layer_override, mask_override)
 }
 
 /// Composites a region of interest into straight sRGB RGBA8 bytes, optionally
 /// drawing a 1px coordinate grid every `grid_step_px` document pixels for AI spatial alignment.
 #[must_use]
-pub fn composite_roi_with_grid<T: TileSource>(
+pub fn composite_roi_with_grid<T: TileSource + Sync>(
     snapshot: &DocumentSnapshot,
     pool: &T,
     roi: RectU32,
     grid_step_px: Option<u32>,
+) -> Vec<u8> {
+    composite_roi_inner(snapshot, pool, roi, grid_step_px, None, None)
+}
+
+fn composite_roi_inner<T: TileSource + Sync>(
+    snapshot: &DocumentSnapshot,
+    pool: &T,
+    roi: RectU32,
+    grid_step_px: Option<u32>,
+    layer_override: Option<LayerTileOverride<'_>>,
+    mask_override: Option<LayerTileOverride<'_>>,
 ) -> Vec<u8> {
     let pixel_count = (roi.width as usize) * (roi.height as usize);
     if pixel_count == 0 {
         return Vec::new();
     }
 
+    let mut out = vec![0u8; pixel_count * 4];
+    if pixel_count >= 65_536 && roi.height >= 64 {
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(8)
+            .min((roi.height / 32) as usize);
+        if threads > 1 {
+            let band_rows = (roi.height as usize).div_ceil(threads);
+            let row_bytes = (roi.width as usize) * 4;
+            let chunk_bytes = band_rows * row_bytes;
+            std::thread::scope(|s| {
+                for (band_idx, dst_band) in out.chunks_mut(chunk_bytes).enumerate() {
+                    let y_off = (band_idx * band_rows) as u32;
+                    let band_h = (dst_band.len() / row_bytes) as u32;
+                    if band_h == 0 {
+                        continue;
+                    }
+                    let sub_roi = RectU32::new(roi.x, roi.y + y_off, roi.width, band_h);
+                    s.spawn(move || {
+                        let mut acc =
+                            vec![[0.0_f32; 4]; (sub_roi.width as usize) * (band_h as usize)];
+                        composite_children(
+                            snapshot,
+                            pool,
+                            snapshot.root_id,
+                            sub_roi,
+                            &mut acc,
+                            layer_override,
+                            mask_override,
+                        );
+                        linear_acc_to_srgb_into(&acc, sub_roi, grid_step_px, dst_band);
+                    });
+                }
+            });
+            return out;
+        }
+    }
+
     let mut linear_acc = vec![[0.0_f32; 4]; pixel_count];
-    composite_children(snapshot, pool, snapshot.root_id, roi, &mut linear_acc);
+    composite_children(
+        snapshot,
+        pool,
+        snapshot.root_id,
+        roi,
+        &mut linear_acc,
+        layer_override,
+        mask_override,
+    );
+    linear_acc_to_srgb_into(&linear_acc, roi, grid_step_px, &mut out);
+    out
+}
 
-    let mut out = Vec::with_capacity(pixel_count * 4);
-    for (idx, px) in linear_acc.into_iter().enumerate() {
-        let alpha = px[3].clamp(0.0, 1.0);
-        let (mut r, mut g, mut b, mut a) = if alpha > 1e-6 {
-            (
-                linear_to_srgb_u8(px[0] / alpha),
-                linear_to_srgb_u8(px[1] / alpha),
-                linear_to_srgb_u8(px[2] / alpha),
-                (alpha * 255.0).round() as u8,
-            )
-        } else {
-            (0, 0, 0, 0)
-        };
+#[inline]
+fn linear_acc_to_srgb_into(
+    linear_acc: &[[f32; 4]],
+    roi: RectU32,
+    grid_step_px: Option<u32>,
+    out: &mut [u8],
+) {
+    if let Some(step) = grid_step_px.filter(|&s| s > 0) {
+        let width = roi.width;
+        for (idx, (&px, dst)) in linear_acc.iter().zip(out.chunks_exact_mut(4)).enumerate() {
+            let alpha = px[3].clamp(0.0, 1.0);
+            let (mut r, mut g, mut b, mut a) = if alpha > 1e-6 {
+                let inv_a = 1.0 / alpha;
+                (
+                    linear_to_srgb_u8(px[0] * inv_a),
+                    linear_to_srgb_u8(px[1] * inv_a),
+                    linear_to_srgb_u8(px[2] * inv_a),
+                    (alpha * 255.0 + 0.5) as u8,
+                )
+            } else {
+                (0, 0, 0, 0)
+            };
 
-        if let Some(step) = grid_step_px.filter(|&s| s > 0) {
-            let local_x = (idx as u32) % roi.width;
-            let local_y = (idx as u32) / roi.width;
+            let local_x = (idx as u32) % width;
+            let local_y = (idx as u32) / width;
             let doc_x = roi.x + local_x;
             let doc_y = roi.y + local_y;
             if doc_x.is_multiple_of(step) || doc_y.is_multiple_of(step) {
-                // Subtle cyan-gray overlay line so underlying strokes remain readable.
                 r = ((u16::from(r) * 3 + 96) / 4) as u8;
                 g = ((u16::from(g) * 3 + 192) / 4) as u8;
                 b = ((u16::from(b) * 3 + 224) / 4) as u8;
                 a = a.max(128);
             }
+
+            dst[0] = r;
+            dst[1] = g;
+            dst[2] = b;
+            dst[3] = a;
+        }
+    } else {
+        for (&px, dst) in linear_acc.iter().zip(out.chunks_exact_mut(4)) {
+            let alpha = px[3].clamp(0.0, 1.0);
+            if alpha > 1e-6 {
+                let inv_a = 1.0 / alpha;
+                dst[0] = linear_to_srgb_u8(px[0] * inv_a);
+                dst[1] = linear_to_srgb_u8(px[1] * inv_a);
+                dst[2] = linear_to_srgb_u8(px[2] * inv_a);
+                dst[3] = (alpha * 255.0 + 0.5) as u8;
+            } else {
+                dst[0] = 0;
+                dst[1] = 0;
+                dst[2] = 0;
+                dst[3] = 0;
+            }
+        }
+    }
+}
+
+/// Partition cache splitting the document stack around `active_layer` (`below_linear + active + above`).
+///
+/// Rebuilt once per committed revision or active-layer change so live strokes composite in O(1)
+/// relative to lower layers.
+#[derive(Clone, Debug)]
+pub struct ActiveLayerCompositeCache {
+    revision_id: RevisionId,
+    active_layer: NodeId,
+    width: u32,
+    height: u32,
+    below_linear: Vec<[f32; 4]>,
+    below_has_content: bool,
+    above_ids: Vec<NodeId>,
+    active_opacity: f32,
+    active_blend_mode: BlendMode,
+    valid: bool,
+}
+
+impl Default for ActiveLayerCompositeCache {
+    fn default() -> Self {
+        Self {
+            revision_id: RevisionId(0),
+            active_layer: NodeId(0),
+            width: 0,
+            height: 0,
+            below_linear: Vec::new(),
+            below_has_content: false,
+            above_ids: Vec::new(),
+            active_opacity: 1.0,
+            active_blend_mode: BlendMode::Normal,
+            valid: false,
+        }
+    }
+}
+
+impl ActiveLayerCompositeCache {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn invalidate(&mut self) {
+        self.valid = false;
+    }
+
+    #[must_use]
+    pub const fn is_valid_for(
+        &self,
+        revision_id: RevisionId,
+        active_layer: NodeId,
+        canvas_size: (u32, u32),
+    ) -> bool {
+        self.valid
+            && self.revision_id.0 == revision_id.0
+            && self.active_layer.0 == active_layer.0
+            && self.width == canvas_size.0
+            && self.height == canvas_size.1
+    }
+
+    /// Rebuilds the below-layer linear accumulation buffer when `(revision_id, active_layer)` changes.
+    pub fn ensure_valid(
+        &mut self,
+        snapshot: &DocumentSnapshot,
+        pool: &TilePool,
+        active_layer: NodeId,
+    ) {
+        if self.is_valid_for(snapshot.revision_id, active_layer, snapshot.canvas_size) {
+            return;
+        }
+        self.valid = false;
+        let (w, h) = snapshot.canvas_size;
+        let pixel_count = (w as usize) * (h as usize);
+        if pixel_count == 0 {
+            return;
         }
 
-        out.push(r);
-        out.push(g);
-        out.push(b);
-        out.push(a);
+        let Some(root) = snapshot.node(snapshot.root_id) else {
+            return;
+        };
+        let Some(active_idx) = root.children.iter().position(|&id| id == active_layer) else {
+            return;
+        };
+        let Some(active_node) = snapshot.node(active_layer) else {
+            return;
+        };
+        if !active_node.visible
+            || active_node.opacity <= 0.0
+            || active_node.clipping_mask
+            || active_node.tiles().is_none()
+            || active_node.mask_tiles.is_some()
+            || active_node.watercolor_fringe > 0.001
+            || !active_node.transform.is_identity()
+        {
+            return;
+        }
+        let next_is_clipping = root.children[(active_idx + 1)..]
+            .iter()
+            .filter_map(|id| snapshot.node(*id))
+            .next()
+            .is_some_and(|n| n.clipping_mask);
+        if next_is_clipping {
+            return;
+        }
+
+        let below_ids = &root.children[..active_idx];
+        let has_visible_below = below_ids
+            .iter()
+            .filter_map(|id| snapshot.node(*id))
+            .any(|n| n.visible && n.opacity > 0.0);
+
+        if self.below_linear.len() != pixel_count {
+            self.below_linear.resize(pixel_count, [0.0; 4]);
+        } else {
+            self.below_linear.fill([0.0; 4]);
+        }
+
+        if has_visible_below {
+            let row_len = w as usize;
+            let threads = std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .min(8)
+                .min((h / 32).max(1) as usize);
+            if threads > 1 && h >= 64 {
+                let band_rows = (h as usize).div_ceil(threads);
+                let chunk_len = band_rows * row_len;
+                std::thread::scope(|s| {
+                    for (band_idx, band) in self.below_linear.chunks_mut(chunk_len).enumerate() {
+                        let y_off = (band_idx * band_rows) as u32;
+                        let band_h = (band.len() / row_len) as u32;
+                        if band_h == 0 {
+                            continue;
+                        }
+                        let sub_roi = RectU32::new(0, y_off, w, band_h);
+                        s.spawn(move || {
+                            composite_child_slice(
+                                snapshot, pool, below_ids, sub_roi, band, None, None,
+                            );
+                        });
+                    }
+                });
+            } else {
+                composite_child_slice(
+                    snapshot,
+                    pool,
+                    below_ids,
+                    RectU32::new(0, 0, w, h),
+                    &mut self.below_linear,
+                    None,
+                    None,
+                );
+            }
+        }
+
+        self.above_ids.clear();
+        for &cid in &root.children[(active_idx + 1)..] {
+            if let Some(n) = snapshot.node(cid) {
+                if n.visible && n.opacity > 0.0 {
+                    self.above_ids.push(cid);
+                }
+            }
+        }
+
+        self.revision_id = snapshot.revision_id;
+        self.active_layer = active_layer;
+        self.width = w;
+        self.height = h;
+        self.below_has_content = has_visible_below;
+        self.active_opacity = active_node.opacity.clamp(0.0, 1.0);
+        self.active_blend_mode = active_node.blend_mode;
+        self.valid = true;
     }
-    out
+
+    /// Composites `roi` using the cached `below_linear`, `active_layer` (with `override_tiles`),
+    /// and any visible layers above `active_layer`. Returns `None` if the cache is invalid.
+    #[must_use]
+    pub fn composite_live_roi(
+        &self,
+        snapshot: &DocumentSnapshot,
+        pool: &TilePool,
+        roi: RectU32,
+        override_tiles: Option<&HashMap<TileCoord, TileBuffer>>,
+    ) -> Option<Vec<u8>> {
+        if !self.valid
+            || self.revision_id.0 != snapshot.revision_id.0
+            || self.width != snapshot.canvas_size.0
+            || self.height != snapshot.canvas_size.1
+        {
+            return None;
+        }
+        let pixel_count = (roi.width as usize) * (roi.height as usize);
+        if pixel_count == 0 {
+            return Some(Vec::new());
+        }
+        if roi.x + roi.width > self.width || roi.y + roi.height > self.height {
+            return None;
+        }
+
+        let mut acc = vec![[0.0_f32; 4]; pixel_count];
+        if self.below_has_content {
+            let roi_w = roi.width as usize;
+            let full_w = self.width as usize;
+            for row in 0..roi.height as usize {
+                let src_start = ((roi.y as usize) + row) * full_w + (roi.x as usize);
+                let dst_start = row * roi_w;
+                acc[dst_start..dst_start + roi_w]
+                    .copy_from_slice(&self.below_linear[src_start..src_start + roi_w]);
+            }
+        }
+
+        let active_node = snapshot.node(self.active_layer)?;
+        let active_tiles = active_node.tiles()?;
+        if self.active_blend_mode == BlendMode::Normal {
+            blend_tiles_normal_onto_roi(
+                active_tiles,
+                override_tiles,
+                pool,
+                roi,
+                self.active_opacity,
+                &mut acc,
+            );
+        } else {
+            let mut layer_buf = vec![[0.0_f32; 4]; pixel_count];
+            sample_tiles_into_roi(
+                active_tiles,
+                override_tiles,
+                pool,
+                roi,
+                self.active_opacity,
+                &mut layer_buf,
+            );
+            blend_buffer_onto(&mut acc, &layer_buf, self.active_blend_mode, None);
+        }
+
+        if !self.above_ids.is_empty() {
+            composite_child_slice(snapshot, pool, &self.above_ids, roi, &mut acc, None, None);
+        }
+
+        let mut out = vec![0u8; pixel_count * 4];
+        linear_acc_to_srgb_into(&acc, roi, None, &mut out);
+        Some(out)
+    }
 }
 
 fn composite_children<T: TileSource>(
@@ -72,25 +427,135 @@ fn composite_children<T: TileSource>(
     parent_id: NodeId,
     roi: RectU32,
     acc: &mut [[f32; 4]],
+    layer_override: Option<LayerTileOverride<'_>>,
+    mask_override: Option<LayerTileOverride<'_>>,
 ) {
     let Some(parent) = snapshot.node(parent_id) else {
         return;
     };
+    composite_child_slice(
+        snapshot,
+        pool,
+        &parent.children,
+        roi,
+        acc,
+        layer_override,
+        mask_override,
+    );
+}
 
+fn composite_child_slice<T: TileSource>(
+    snapshot: &DocumentSnapshot,
+    pool: &T,
+    child_ids: &[NodeId],
+    roi: RectU32,
+    acc: &mut [[f32; 4]],
+    layer_override: Option<LayerTileOverride<'_>>,
+    mask_override: Option<LayerTileOverride<'_>>,
+) {
     let mut clip_base_alpha: Option<Vec<f32>> = None;
 
-    for &child_id in &parent.children {
+    for (idx, &child_id) in child_ids.iter().enumerate() {
         let Some(child) = snapshot.node(child_id) else {
             continue;
         };
+        let next_is_clipping = child_ids[(idx + 1)..]
+            .iter()
+            .filter_map(|id| snapshot.node(*id))
+            .next()
+            .is_some_and(|n| n.clipping_mask);
+
+        if let NodeContent::Adjustment(spec) = &child.content {
+            if child.visible && child.opacity > 0.0 {
+                let mask_buf = sample_node_mask(child, pool, roi, mask_override);
+                let clip_alpha = if child.clipping_mask {
+                    clip_base_alpha.as_deref()
+                } else {
+                    None
+                };
+                apply_adjustment_to_buffer(
+                    acc,
+                    spec,
+                    child.opacity.clamp(0.0, 1.0),
+                    mask_buf.as_deref(),
+                    clip_alpha,
+                );
+            }
+            if !child.clipping_mask {
+                clip_base_alpha = if next_is_clipping {
+                    Some(vec![0.0; acc.len()])
+                } else {
+                    None
+                };
+            }
+            continue;
+        }
+
+        let has_active_mask = child.mask_enabled
+            && (child.mask_tiles.is_some()
+                || mask_override.is_some_and(|(mid, _)| mid == child.id));
+
+        if !child.clipping_mask
+            && !next_is_clipping
+            && matches!(child.content, crate::node::NodeContent::Group)
+            && child.blend_mode == BlendMode::PassThrough
+            && (child.opacity - 1.0).abs() <= 1e-4
+            && child.transform.is_identity()
+            && !has_active_mask
+            && child.watercolor_fringe <= 0.001
+        {
+            if child.visible && child.opacity > 0.0 {
+                composite_children(
+                    snapshot,
+                    pool,
+                    child.id,
+                    roi,
+                    acc,
+                    layer_override,
+                    mask_override,
+                );
+            }
+            clip_base_alpha = None;
+            continue;
+        }
 
         if !child.clipping_mask {
             if !child.visible || child.opacity <= 0.0 {
-                clip_base_alpha = Some(vec![0.0; acc.len()]);
+                clip_base_alpha = if next_is_clipping {
+                    Some(vec![0.0; acc.len()])
+                } else {
+                    None
+                };
                 continue;
             }
-            let layer_buf = render_node_linear(snapshot, pool, child, roi);
-            clip_base_alpha = Some(layer_buf.iter().map(|p| p[3]).collect());
+            if !next_is_clipping
+                && matches!(child.blend_mode, BlendMode::Normal | BlendMode::PassThrough)
+                && child.transform.is_identity()
+                && !has_active_mask
+                && child.watercolor_fringe <= 0.001
+            {
+                if let Some(tiles) = child.tiles() {
+                    let override_tiles =
+                        layer_override.and_then(|(oid, map)| (oid == child.id).then_some(map));
+                    blend_tiles_normal_onto_roi(
+                        tiles,
+                        override_tiles,
+                        pool,
+                        roi,
+                        child.opacity.clamp(0.0, 1.0),
+                        acc,
+                    );
+                    clip_base_alpha = None;
+                    continue;
+                }
+            }
+            let layer_buf =
+                render_node_linear(snapshot, pool, child, roi, layer_override, mask_override);
+            clip_base_alpha = if next_is_clipping {
+                Some(layer_buf.iter().map(|p| p[3]).collect())
+            } else {
+                None
+            };
             blend_buffer_onto(acc, &layer_buf, child.blend_mode, None);
         } else {
             if !child.visible || child.opacity <= 0.0 {
@@ -98,57 +563,38 @@ fn composite_children<T: TileSource>(
             }
             let mask_alpha = match &clip_base_alpha {
                 Some(alpha) => alpha.as_slice(),
-                // Without a preceding non-clipping sibling, treat clipping as opaque no-op or invisible?
-                // Mainstream tools fall back to normal visibility when there is no base layer below.
                 None => {
-                    let layer_buf = render_node_linear(snapshot, pool, child, roi);
+                    let layer_buf = render_node_linear(
+                        snapshot,
+                        pool,
+                        child,
+                        roi,
+                        layer_override,
+                        mask_override,
+                    );
                     blend_buffer_onto(acc, &layer_buf, child.blend_mode, None);
                     continue;
                 }
             };
-            let layer_buf = render_node_linear(snapshot, pool, child, roi);
+            let layer_buf =
+                render_node_linear(snapshot, pool, child, roi, layer_override, mask_override);
             blend_buffer_onto(acc, &layer_buf, child.blend_mode, Some(mask_alpha));
         }
     }
 }
 
-fn render_node_linear<T: TileSource>(
-    snapshot: &DocumentSnapshot,
-    pool: &T,
-    node: &SceneNode,
-    roi: RectU32,
-) -> Vec<[f32; 4]> {
-    let pixel_count = (roi.width as usize) * (roi.height as usize);
-    let mut buf = vec![[0.0_f32; 4]; pixel_count];
-    let opacity = node.opacity.clamp(0.0, 1.0);
-    if !node.visible || opacity <= 0.0 {
-        return buf;
-    }
-
-    if let Some(tiles) = node.tiles() {
-        sample_tiles_into_roi(tiles, pool, roi, opacity, &mut buf);
-    } else if !node.children.is_empty() {
-        composite_children(snapshot, pool, node.id, roi, &mut buf);
-        if (opacity - 1.0).abs() > f32::EPSILON {
-            for px in &mut buf {
-                px[0] *= opacity;
-                px[1] *= opacity;
-                px[2] *= opacity;
-                px[3] *= opacity;
-            }
-        }
-    }
-    buf
-}
-
-fn sample_tiles_into_roi<T: TileSource>(
+fn blend_tiles_normal_onto_roi<T: TileSource>(
     tiles: &std::collections::BTreeMap<TileCoord, crate::types::TileId>,
+    override_tiles: Option<&HashMap<TileCoord, TileBuffer>>,
     pool: &T,
     roi: RectU32,
     opacity: f32,
-    out: &mut [[f32; 4]],
+    acc: &mut [[f32; 4]],
 ) {
-    if tiles.is_empty() {
+    if (tiles.is_empty() && override_tiles.is_none_or(HashMap::is_empty))
+        || roi.width == 0
+        || roi.height == 0
+    {
         return;
     }
 
@@ -160,6 +606,625 @@ fn sample_tiles_into_roi<T: TileSource>(
     for ty in min_ty..=max_ty {
         for tx in min_tx..=max_tx {
             let coord = TileCoord { x: tx, y: ty };
+            let tile = if let Some(ov) = override_tiles.and_then(|m| m.get(&coord)) {
+                ov
+            } else {
+                let Some(tile_id) = tiles.get(&coord) else {
+                    continue;
+                };
+                let Some(t) = pool.get_tile(*tile_id) else {
+                    continue;
+                };
+                t.as_ref()
+            };
+
+            let (ox, oy) = coord.pixel_origin();
+            let tile_x0 = ox.max(roi.x as i32);
+            let tile_y0 = oy.max(roi.y as i32);
+            let tile_x1 = (ox + TILE_SIZE as i32).min((roi.x + roi.width) as i32);
+            let tile_y1 = (oy + TILE_SIZE as i32).min((roi.y + roi.height) as i32);
+            let span_w = (tile_x1 - tile_x0) as usize;
+            let lx0 = (tile_x0 - ox) as usize;
+            let roi_x0 = (tile_x0 - roi.x as i32) as usize;
+            let roi_w = roi.width as usize;
+            let src_pixels = tile.as_pixels();
+
+            for doc_y in tile_y0..tile_y1 {
+                let ly = (doc_y - oy) as usize;
+                let roi_y = (doc_y - roi.y as i32) as usize;
+                let src_row_start = ly * (TILE_SIZE as usize) + lx0;
+                let dst_row_start = roi_y * roi_w + roi_x0;
+                let src_row = &src_pixels[src_row_start..src_row_start + span_w];
+                let dst_row = &mut acc[dst_row_start..dst_row_start + span_w];
+
+                for (d, &px) in dst_row.iter_mut().zip(src_row.iter()) {
+                    if px[3] == 0 {
+                        continue;
+                    }
+                    let sa = u16_to_f32(px[3]) * opacity;
+                    let inv_sa = 1.0 - sa;
+                    d[0] = u16_to_f32(px[0]) * opacity + d[0] * inv_sa;
+                    d[1] = u16_to_f32(px[1]) * opacity + d[1] * inv_sa;
+                    d[2] = u16_to_f32(px[2]) * opacity + d[2] * inv_sa;
+                    d[3] = sa + d[3] * inv_sa;
+                }
+            }
+        }
+    }
+}
+
+fn render_node_linear<T: TileSource>(
+    snapshot: &DocumentSnapshot,
+    pool: &T,
+    node: &SceneNode,
+    roi: RectU32,
+    layer_override: Option<LayerTileOverride<'_>>,
+    mask_override: Option<LayerTileOverride<'_>>,
+) -> Vec<[f32; 4]> {
+    let pixel_count = (roi.width as usize) * (roi.height as usize);
+    let mut buf = vec![[0.0_f32; 4]; pixel_count];
+    let opacity = node.opacity.clamp(0.0, 1.0);
+    if !node.visible || opacity <= 0.0 {
+        return buf;
+    }
+
+    if let Some(tiles) = node.tiles() {
+        let override_tiles = layer_override.and_then(|(oid, map)| (oid == node.id).then_some(map));
+        if node.transform.is_identity() {
+            sample_tiles_into_roi(tiles, override_tiles, pool, roi, opacity, &mut buf);
+        } else {
+            sample_tiles_transformed_into_roi(
+                tiles,
+                override_tiles,
+                pool,
+                roi,
+                opacity,
+                node.transform,
+                &mut buf,
+            );
+        }
+    } else if !node.children.is_empty() {
+        composite_children(
+            snapshot,
+            pool,
+            node.id,
+            roi,
+            &mut buf,
+            layer_override,
+            mask_override,
+        );
+        if (opacity - 1.0).abs() > f32::EPSILON {
+            for px in &mut buf {
+                px[0] *= opacity;
+                px[1] *= opacity;
+                px[2] *= opacity;
+                px[3] *= opacity;
+            }
+        }
+    }
+
+    if node.watercolor_fringe > 0.001 {
+        apply_watercolor_fringe(
+            &mut buf,
+            roi.width as usize,
+            roi.height as usize,
+            node.watercolor_fringe.clamp(0.0, 1.0),
+        );
+    }
+
+    if node.mask_enabled {
+        if let Some(mask_alpha) = sample_node_mask(node, pool, roi, mask_override) {
+            for (px, &ma) in buf.iter_mut().zip(mask_alpha.iter()) {
+                let m = ma.clamp(0.0, 1.0);
+                px[0] *= m;
+                px[1] *= m;
+                px[2] *= m;
+                px[3] *= m;
+            }
+        }
+    }
+
+    buf
+}
+
+fn sample_node_mask<T: TileSource>(
+    node: &SceneNode,
+    pool: &T,
+    roi: RectU32,
+    mask_override: Option<LayerTileOverride<'_>>,
+) -> Option<Vec<f32>> {
+    let override_tiles = mask_override.and_then(|(mid, map)| (mid == node.id).then_some(map));
+    if !node.mask_enabled {
+        return None;
+    }
+    let base_tiles = node.mask_tiles.as_deref();
+    if base_tiles.is_none() && override_tiles.is_none() {
+        return None;
+    }
+
+    let pixel_count = (roi.width as usize) * (roi.height as usize);
+    let mut mask = vec![0.0_f32; pixel_count];
+    if pixel_count == 0 {
+        return Some(mask);
+    }
+
+    let min_tx = (roi.x as i32).div_euclid(TILE_SIZE as i32);
+    let max_tx = ((roi.x + roi.width - 1) as i32).div_euclid(TILE_SIZE as i32);
+    let min_ty = (roi.y as i32).div_euclid(TILE_SIZE as i32);
+    let max_ty = ((roi.y + roi.height - 1) as i32).div_euclid(TILE_SIZE as i32);
+
+    for ty in min_ty..=max_ty {
+        for tx in min_tx..=max_tx {
+            let coord = TileCoord { x: tx, y: ty };
+            let tile = if let Some(ov) = override_tiles.and_then(|m| m.get(&coord)) {
+                ov
+            } else if let Some(tid) = base_tiles.and_then(|m| m.get(&coord)) {
+                let Some(t) = pool.get_tile(*tid) else {
+                    continue;
+                };
+                t.as_ref()
+            } else {
+                continue;
+            };
+
+            let (ox, oy) = coord.pixel_origin();
+            let tile_x0 = ox.max(roi.x as i32);
+            let tile_y0 = oy.max(roi.y as i32);
+            let tile_x1 = (ox + TILE_SIZE as i32).min((roi.x + roi.width) as i32);
+            let tile_y1 = (oy + TILE_SIZE as i32).min((roi.y + roi.height) as i32);
+            let span_w = (tile_x1 - tile_x0) as usize;
+            let lx0 = (tile_x0 - ox) as usize;
+            let roi_x0 = (tile_x0 - roi.x as i32) as usize;
+            let roi_w = roi.width as usize;
+            let src_pixels = tile.as_pixels();
+
+            for doc_y in tile_y0..tile_y1 {
+                let ly = (doc_y - oy) as usize;
+                let roi_y = (doc_y - roi.y as i32) as usize;
+                let src_row_start = ly * (TILE_SIZE as usize) + lx0;
+                let dst_row_start = roi_y * roi_w + roi_x0;
+                for i in 0..span_w {
+                    let px = src_pixels[src_row_start + i];
+                    mask[dst_row_start + i] = u16_to_f32(px[3]);
+                }
+            }
+        }
+    }
+
+    Some(mask)
+}
+
+fn sample_tiles_transformed_into_roi<T: TileSource>(
+    tiles: &std::collections::BTreeMap<TileCoord, crate::types::TileId>,
+    override_tiles: Option<&HashMap<TileCoord, TileBuffer>>,
+    pool: &T,
+    roi: RectU32,
+    opacity: f32,
+    transform: Affine2D,
+    out: &mut [[f32; 4]],
+) {
+    let Some(inv) = transform.inverse() else {
+        return;
+    };
+    let sample_at = |sx: i32, sy: i32| -> [f32; 4] {
+        let coord = TileCoord {
+            x: sx.div_euclid(TILE_SIZE as i32),
+            y: sy.div_euclid(TILE_SIZE as i32),
+        };
+        let tile = if let Some(ov) = override_tiles.and_then(|m| m.get(&coord)) {
+            ov
+        } else if let Some(tid) = tiles.get(&coord) {
+            let Some(t) = pool.get_tile(*tid) else {
+                return [0.0; 4];
+            };
+            t.as_ref()
+        } else {
+            return [0.0; 4];
+        };
+        let lx = sx.rem_euclid(TILE_SIZE as i32) as usize;
+        let ly = sy.rem_euclid(TILE_SIZE as i32) as usize;
+        let px = tile.as_pixels()[ly * (TILE_SIZE as usize) + lx];
+        [
+            u16_to_f32(px[0]),
+            u16_to_f32(px[1]),
+            u16_to_f32(px[2]),
+            u16_to_f32(px[3]),
+        ]
+    };
+
+    let w = roi.width as usize;
+    for ry in 0..roi.height {
+        let dy = (roi.y + ry) as f32 + 0.5;
+        for rx in 0..roi.width {
+            let dx = (roi.x + rx) as f32 + 0.5;
+            let (sx, sy) = inv.transform_point(dx, dy);
+            let fx = sx - 0.5;
+            let fy = sy - 0.5;
+            let x0 = fx.floor() as i32;
+            let y0 = fy.floor() as i32;
+            let tx = (fx - x0 as f32).clamp(0.0, 1.0);
+            let ty = (fy - y0 as f32).clamp(0.0, 1.0);
+            let p00 = sample_at(x0, y0);
+            let p10 = sample_at(x0 + 1, y0);
+            let p01 = sample_at(x0, y0 + 1);
+            let p11 = sample_at(x0 + 1, y0 + 1);
+            let idx = (ry as usize) * w + (rx as usize);
+            for ch in 0..4 {
+                let top = p00[ch] + (p10[ch] - p00[ch]) * tx;
+                let bot = p01[ch] + (p11[ch] - p01[ch]) * tx;
+                out[idx][ch] = (top + (bot - top) * ty) * opacity;
+            }
+        }
+    }
+}
+
+fn apply_watercolor_fringe(buf: &mut [[f32; 4]], width: usize, height: usize, fringe: f32) {
+    if width < 2 || height < 2 || fringe <= 0.001 {
+        return;
+    }
+    let alphas: Vec<f32> = buf.iter().map(|p| p[3]).collect();
+    let strength = fringe * 0.65;
+    for y in 0..height {
+        let y_up = y.saturating_sub(1);
+        let y_dn = (y + 1).min(height - 1);
+        for x in 0..width {
+            let idx = y * width + x;
+            let a = alphas[idx];
+            if a <= 1e-4 {
+                continue;
+            }
+            let x_lt = x.saturating_sub(1);
+            let x_rt = (x + 1).min(width - 1);
+            let neighbor_min = alphas[y * width + x_lt]
+                .min(alphas[y * width + x_rt])
+                .min(alphas[y_up * width + x])
+                .min(alphas[y_dn * width + x]);
+            let edge = (a - neighbor_min).clamp(0.0, 1.0);
+            if edge > 1e-4 {
+                let darken = (1.0 - edge * strength).clamp(0.25, 1.0);
+                buf[idx][0] *= darken;
+                buf[idx][1] *= darken;
+                buf[idx][2] *= darken;
+            }
+        }
+    }
+}
+
+fn linear_to_srgb_f32(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn srgb_to_linear_f32(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.040_45 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn rgb_to_hsl_f32(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) * 0.5;
+    let d = max - min;
+    if d <= 1e-6 {
+        return (0.0, 0.0, l);
+    }
+    let s = if l > 0.5 {
+        d / (2.0 - max - min).max(1e-6)
+    } else {
+        d / (max + min).max(1e-6)
+    };
+    let h = if (max - r).abs() <= 1e-6 {
+        let mut t = (g - b) / d;
+        if g < b {
+            t += 6.0;
+        }
+        t / 6.0
+    } else if (max - g).abs() <= 1e-6 {
+        ((b - r) / d + 2.0) / 6.0
+    } else {
+        ((r - g) / d + 4.0) / 6.0
+    };
+    (h.rem_euclid(1.0), s.clamp(0.0, 1.0), l.clamp(0.0, 1.0))
+}
+
+fn hsl_to_rgb_f32(h: f32, s: f32, l: f32) -> [f32; 3] {
+    if s <= 1e-6 {
+        return [l, l, l];
+    }
+    let hue_to_rgb = |p: f32, q: f32, t: f32| -> f32 {
+        let t = t.rem_euclid(1.0);
+        if t < 1.0 / 6.0 {
+            p + (q - p) * 6.0 * t
+        } else if t < 0.5 {
+            q
+        } else if t < 2.0 / 3.0 {
+            p + (q - p) * (2.0 / 3.0 - t) * 6.0
+        } else {
+            p
+        }
+    };
+    let q = if l < 0.5 {
+        l * (1.0 + s)
+    } else {
+        l + s - l * s
+    };
+    let p = 2.0 * l - q;
+    [
+        hue_to_rgb(p, q, h + 1.0 / 3.0).clamp(0.0, 1.0),
+        hue_to_rgb(p, q, h).clamp(0.0, 1.0),
+        hue_to_rgb(p, q, h - 1.0 / 3.0).clamp(0.0, 1.0),
+    ]
+}
+
+fn apply_adjustment_to_buffer(
+    acc: &mut [[f32; 4]],
+    spec: &AdjustmentSpec,
+    opacity: f32,
+    mask_buf: Option<&[f32]>,
+    clip_alpha: Option<&[f32]>,
+) {
+    if opacity <= 0.0 {
+        return;
+    }
+    for (idx, px) in acc.iter_mut().enumerate() {
+        let da = px[3].clamp(0.0, 1.0);
+        if da <= 1e-6 {
+            continue;
+        }
+        let mask_m = mask_buf.map_or(1.0, |m| m[idx].clamp(0.0, 1.0));
+        let clip_m = clip_alpha.map_or(1.0, |c| c[idx].clamp(0.0, 1.0));
+        let w = (opacity * mask_m * clip_m).clamp(0.0, 1.0);
+        if w <= 1e-6 {
+            continue;
+        }
+
+        let inv_da = 1.0 / da;
+        let sr = linear_to_srgb_f32(px[0] * inv_da);
+        let sg = linear_to_srgb_f32(px[1] * inv_da);
+        let sb = linear_to_srgb_f32(px[2] * inv_da);
+
+        let [ar, ag, ab] = match spec {
+            AdjustmentSpec::HueSaturation {
+                hue,
+                saturation,
+                lightness,
+            } => {
+                let (mut h, mut s, mut l) = rgb_to_hsl_f32(sr, sg, sb);
+                h = (h + hue / 360.0).rem_euclid(1.0);
+                s = (s + saturation).clamp(0.0, 1.0);
+                l = (l + lightness).clamp(0.0, 1.0);
+                hsl_to_rgb_f32(h, s, l)
+            }
+            AdjustmentSpec::Levels {
+                black,
+                gamma,
+                white,
+            } => {
+                let span = (white - black).max(1e-4);
+                let inv_gamma = 1.0 / gamma.max(0.05);
+                let map_c = |c: f32| ((c - black) / span).clamp(0.0, 1.0).powf(inv_gamma);
+                [map_c(sr), map_c(sg), map_c(sb)]
+            }
+            AdjustmentSpec::BrightnessContrast {
+                brightness,
+                contrast,
+            } => {
+                let factor = (1.0 + contrast).clamp(0.0, 4.0);
+                let map_c = |c: f32| ((c + brightness - 0.5) * factor + 0.5).clamp(0.0, 1.0);
+                [map_c(sr), map_c(sg), map_c(sb)]
+            }
+            AdjustmentSpec::ColorBalance {
+                shadows,
+                midtones,
+                highlights,
+            } => {
+                let lum = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb;
+                let ws = (1.0 - lum * 2.0).clamp(0.0, 1.0);
+                let wh = ((lum - 0.5) * 2.0).clamp(0.0, 1.0);
+                let wm = (1.0 - ws - wh).clamp(0.0, 1.0);
+                [
+                    (sr + shadows[0] * ws + midtones[0] * wm + highlights[0] * wh).clamp(0.0, 1.0),
+                    (sg + shadows[1] * ws + midtones[1] * wm + highlights[1] * wh).clamp(0.0, 1.0),
+                    (sb + shadows[2] * ws + midtones[2] * wm + highlights[2] * wh).clamp(0.0, 1.0),
+                ]
+            }
+            AdjustmentSpec::GradientMap { stops } => {
+                let lum = (0.2126 * sr + 0.7152 * sg + 0.0722 * sb).clamp(0.0, 1.0);
+                if stops.is_empty() {
+                    [lum, lum, lum]
+                } else if stops.len() == 1 {
+                    let c = stops[0].1;
+                    [c[0], c[1], c[2]]
+                } else {
+                    let mut chosen = [stops[0].1[0], stops[0].1[1], stops[0].1[2]];
+                    if lum >= stops[stops.len() - 1].0 {
+                        let c = stops[stops.len() - 1].1;
+                        chosen = [c[0], c[1], c[2]];
+                    } else {
+                        for pair in stops.windows(2) {
+                            let (p0, c0) = pair[0];
+                            let (p1, c1) = pair[1];
+                            if lum >= p0 && lum <= p1 {
+                                let t = ((lum - p0) / (p1 - p0).max(1e-5)).clamp(0.0, 1.0);
+                                chosen = [
+                                    c0[0] + (c1[0] - c0[0]) * t,
+                                    c0[1] + (c1[1] - c0[1]) * t,
+                                    c0[2] + (c1[2] - c0[2]) * t,
+                                ];
+                                break;
+                            }
+                        }
+                    }
+                    chosen
+                }
+            }
+            AdjustmentSpec::Curves { rgb, r, g, b } => {
+                let lut_rgb = build_curve_lut(rgb);
+                let lut_r = build_curve_lut(r);
+                let lut_g = build_curve_lut(g);
+                let lut_b = build_curve_lut(b);
+                [
+                    sample_curve_lut(&lut_r, sample_curve_lut(&lut_rgb, sr)),
+                    sample_curve_lut(&lut_g, sample_curve_lut(&lut_rgb, sg)),
+                    sample_curve_lut(&lut_b, sample_curve_lut(&lut_rgb, sb)),
+                ]
+            }
+        };
+
+        let lr = srgb_to_linear_f32(ar) * da;
+        let lg = srgb_to_linear_f32(ag) * da;
+        let lb = srgb_to_linear_f32(ab) * da;
+        px[0] += (lr - px[0]) * w;
+        px[1] += (lg - px[1]) * w;
+        px[2] += (lb - px[2]) * w;
+    }
+    let _ = srgb_u8_to_linear(0);
+}
+
+/// Evaluates normalized `[x, y]` control points into a 256-entry tone curve lookup table
+/// using monotone cubic Hermite interpolation (Fritsch-Carlson).
+#[must_use]
+pub fn build_curve_lut(points: &[[f32; 2]]) -> [f32; 256] {
+    let mut lut = [0.0_f32; 256];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        *slot = i as f32 / 255.0;
+    }
+    if points.is_empty() {
+        return lut;
+    }
+
+    let mut pts: Vec<[f32; 2]> = points
+        .iter()
+        .map(|p| [p[0].clamp(0.0, 1.0), p[1].clamp(0.0, 1.0)])
+        .collect();
+    pts.sort_by(|a, b| a[0].total_cmp(&b[0]));
+
+    // Deduplicate very close X coordinates while keeping latest value.
+    let mut clean: Vec<[f32; 2]> = Vec::with_capacity(pts.len());
+    for pt in pts {
+        if let Some(last) = clean.last_mut() {
+            if (pt[0] - last[0]).abs() < 1e-4 {
+                last[1] = pt[1];
+                continue;
+            }
+        }
+        clean.push(pt);
+    }
+    if clean.len() == 1 {
+        lut.fill(clean[0][1]);
+        return lut;
+    }
+
+    let n = clean.len();
+    let mut dx = Vec::with_capacity(n - 1);
+    let mut secant = Vec::with_capacity(n - 1);
+    for i in 0..(n - 1) {
+        let h = (clean[i + 1][0] - clean[i][0]).max(1e-5);
+        dx.push(h);
+        secant.push((clean[i + 1][1] - clean[i][1]) / h);
+    }
+
+    let mut m = vec![0.0_f32; n];
+    m[0] = secant[0];
+    m[n - 1] = secant[n - 2];
+    for i in 1..(n - 1) {
+        if secant[i - 1] * secant[i] <= 0.0 {
+            m[i] = 0.0;
+        } else {
+            m[i] = 0.5 * (secant[i - 1] + secant[i]);
+        }
+    }
+    for i in 0..(n - 1) {
+        if secant[i].abs() <= 1e-6 {
+            m[i] = 0.0;
+            m[i + 1] = 0.0;
+        } else {
+            let alpha = m[i] / secant[i];
+            let beta = m[i + 1] / secant[i];
+            let sq = alpha * alpha + beta * beta;
+            if sq > 9.0 {
+                let tau = 3.0 / sq.sqrt();
+                m[i] = tau * alpha * secant[i];
+                m[i + 1] = tau * beta * secant[i];
+            }
+        }
+    }
+
+    for (i, slot) in lut.iter_mut().enumerate() {
+        let x = i as f32 / 255.0;
+        if x <= clean[0][0] {
+            *slot = clean[0][1];
+            continue;
+        }
+        if x >= clean[n - 1][0] {
+            *slot = clean[n - 1][1];
+            continue;
+        }
+        let seg = clean
+            .windows(2)
+            .position(|w| x >= w[0][0] && x <= w[1][0])
+            .unwrap_or(n - 2);
+        let h = dx[seg];
+        let t = ((x - clean[seg][0]) / h).clamp(0.0, 1.0);
+        let t2 = t * t;
+        let t3 = t2 * t;
+        let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+        let h10 = t3 - 2.0 * t2 + t;
+        let h01 = -2.0 * t3 + 3.0 * t2;
+        let h11 = t3 - t2;
+        let y =
+            h00 * clean[seg][1] + h10 * h * m[seg] + h01 * clean[seg + 1][1] + h11 * h * m[seg + 1];
+        *slot = y.clamp(0.0, 1.0);
+    }
+    lut
+}
+
+/// Samples a precomputed 256-entry tone curve LUT linearly at `x` in `[0.0, 1.0]`.
+#[inline]
+#[must_use]
+pub fn sample_curve_lut(lut: &[f32; 256], x: f32) -> f32 {
+    let scaled = x.clamp(0.0, 1.0) * 255.0;
+    let i0 = (scaled.floor() as usize).min(255);
+    let i1 = (i0 + 1).min(255);
+    let frac = scaled - i0 as f32;
+    (lut[i0] + (lut[i1] - lut[i0]) * frac).clamp(0.0, 1.0)
+}
+
+fn sample_tiles_into_roi<T: TileSource>(
+    tiles: &std::collections::BTreeMap<TileCoord, crate::types::TileId>,
+    override_tiles: Option<&HashMap<TileCoord, TileBuffer>>,
+    pool: &T,
+    roi: RectU32,
+    opacity: f32,
+    out: &mut [[f32; 4]],
+) {
+    if (tiles.is_empty() && override_tiles.is_none_or(HashMap::is_empty))
+        || roi.width == 0
+        || roi.height == 0
+    {
+        return;
+    }
+
+    let min_tx = (roi.x as i32).div_euclid(TILE_SIZE as i32);
+    let max_tx = ((roi.x + roi.width - 1) as i32).div_euclid(TILE_SIZE as i32);
+    let min_ty = (roi.y as i32).div_euclid(TILE_SIZE as i32);
+    let max_ty = ((roi.y + roi.height - 1) as i32).div_euclid(TILE_SIZE as i32);
+
+    for ty in min_ty..=max_ty {
+        for tx in min_tx..=max_tx {
+            let coord = TileCoord { x: tx, y: ty };
+            if let Some(tile) = override_tiles.and_then(|m| m.get(&coord)) {
+                blit_tile_to_roi(tile, coord, roi, opacity, out);
+                continue;
+            }
             let Some(tile_id) = tiles.get(&coord) else {
                 continue;
             };
@@ -183,19 +1248,25 @@ fn blit_tile_to_roi(
     let tile_y0 = oy.max(roi.y as i32);
     let tile_x1 = (ox + TILE_SIZE as i32).min((roi.x + roi.width) as i32);
     let tile_y1 = (oy + TILE_SIZE as i32).min((roi.y + roi.height) as i32);
+    let span_w = (tile_x1 - tile_x0) as usize;
+    let lx0 = (tile_x0 - ox) as usize;
+    let roi_x0 = (tile_x0 - roi.x as i32) as usize;
+    let roi_w = roi.width as usize;
+    let src_pixels = tile.as_pixels();
 
     for doc_y in tile_y0..tile_y1 {
-        let ly = (doc_y - oy) as u32;
+        let ly = (doc_y - oy) as usize;
         let roi_y = (doc_y - roi.y as i32) as usize;
-        for doc_x in tile_x0..tile_x1 {
-            let lx = (doc_x - ox) as u32;
-            let roi_x = (doc_x - roi.x as i32) as usize;
-            let px = tile.get_pixel(lx, ly);
+        let src_row_start = ly * (TILE_SIZE as usize) + lx0;
+        let dst_row_start = roi_y * roi_w + roi_x0;
+        let src_row = &src_pixels[src_row_start..src_row_start + span_w];
+        let dst_row = &mut out[dst_row_start..dst_row_start + span_w];
+
+        for (dst, &px) in dst_row.iter_mut().zip(src_row.iter()) {
             if px[3] == 0 {
                 continue;
             }
-            let idx = roi_y * (roi.width as usize) + roi_x;
-            out[idx] = [
+            *dst = [
                 u16_to_f32(px[0]) * opacity,
                 u16_to_f32(px[1]) * opacity,
                 u16_to_f32(px[2]) * opacity,
@@ -234,7 +1305,7 @@ pub fn blend_premul_pixel(dst: [f32; 4], src: [f32; 4], mode: BlendMode) -> [f32
     let da = dst[3].clamp(0.0, 1.0);
 
     match mode {
-        BlendMode::Normal => {
+        BlendMode::Normal | BlendMode::PassThrough => {
             let inv_sa = 1.0 - sa;
             [
                 src[0] + dst[0] * inv_sa,
@@ -253,6 +1324,40 @@ pub fn blend_premul_pixel(dst: [f32; 4], src: [f32; 4], mode: BlendMode) -> [f32
             (dst[2] + src[2]).min(1.0),
             (da + sa * (1.0 - da)).min(1.0),
         ],
+        BlendMode::Hue | BlendMode::Saturation | BlendMode::Color | BlendMode::Luminosity => {
+            let sr = (src[0] / sa).clamp(0.0, 1.0);
+            let sg = (src[1] / sa).clamp(0.0, 1.0);
+            let sb = (src[2] / sa).clamp(0.0, 1.0);
+
+            let (dr, dg, db) = if da > 1e-6 {
+                (
+                    (dst[0] / da).clamp(0.0, 1.0),
+                    (dst[1] / da).clamp(0.0, 1.0),
+                    (dst[2] / da).clamp(0.0, 1.0),
+                )
+            } else {
+                (sr, sg, sb)
+            };
+
+            let b_rgb = [dr, dg, db];
+            let s_rgb = [sr, sg, sb];
+            let [br, bg, bb] = match mode {
+                BlendMode::Hue => set_lum(set_sat(s_rgb, sat(b_rgb)), lum(b_rgb)),
+                BlendMode::Saturation => set_lum(set_sat(b_rgb, sat(s_rgb)), lum(b_rgb)),
+                BlendMode::Color => set_lum(s_rgb, lum(b_rgb)),
+                BlendMode::Luminosity => set_lum(b_rgb, lum(s_rgb)),
+                _ => s_rgb,
+            };
+
+            let inv_sa = 1.0 - sa;
+            let inv_da = 1.0 - da;
+            [
+                (src[0] * inv_da + dst[0] * inv_sa + sa * da * br).clamp(0.0, 1.0),
+                (src[1] * inv_da + dst[1] * inv_sa + sa * da * bg).clamp(0.0, 1.0),
+                (src[2] * inv_da + dst[2] * inv_sa + sa * da * bb).clamp(0.0, 1.0),
+                (sa + da * inv_sa).clamp(0.0, 1.0),
+            ]
+        }
         BlendMode::Multiply
         | BlendMode::Screen
         | BlendMode::Overlay
@@ -345,4 +1450,62 @@ pub fn blend_premul_pixel(dst: [f32; 4], src: [f32; 4], mode: BlendMode) -> [f32
             ]
         }
     }
+}
+
+#[inline]
+fn lum(c: [f32; 3]) -> f32 {
+    0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+}
+
+#[inline]
+fn clip_color(c: [f32; 3]) -> [f32; 3] {
+    let l = lum(c);
+    let n = c[0].min(c[1]).min(c[2]);
+    let x = c[0].max(c[1]).max(c[2]);
+    let mut out = c;
+    if n < 0.0 && (l - n).abs() > 1e-6 {
+        let denom = l - n;
+        for ch in &mut out {
+            *ch = l + ((*ch - l) * l) / denom;
+        }
+    }
+    if x > 1.0 && (x - l).abs() > 1e-6 {
+        let denom = x - l;
+        for ch in &mut out {
+            *ch = l + ((*ch - l) * (1.0 - l)) / denom;
+        }
+    }
+    [
+        out[0].clamp(0.0, 1.0),
+        out[1].clamp(0.0, 1.0),
+        out[2].clamp(0.0, 1.0),
+    ]
+}
+
+#[inline]
+fn set_lum(c: [f32; 3], l: f32) -> [f32; 3] {
+    let d = l - lum(c);
+    clip_color([c[0] + d, c[1] + d, c[2] + d])
+}
+
+#[inline]
+fn sat(c: [f32; 3]) -> f32 {
+    c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])
+}
+
+#[inline]
+fn set_sat(c: [f32; 3], s: f32) -> [f32; 3] {
+    let mut idx = [0usize, 1, 2];
+    idx.sort_by(|&a, &b| c[a].total_cmp(&c[b]));
+    let [min_i, mid_i, max_i] = idx;
+    let mut out = [0.0_f32; 3];
+    if c[max_i] > c[min_i] {
+        out[mid_i] = ((c[mid_i] - c[min_i]) * s) / (c[max_i] - c[min_i]);
+        out[max_i] = s;
+    } else {
+        out[mid_i] = 0.0;
+        out[max_i] = 0.0;
+    }
+    out[min_i] = 0.0;
+    out
 }

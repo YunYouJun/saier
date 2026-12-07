@@ -1,11 +1,11 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use saier_scene::{
-    composite_roi, composite_roi_with_grid, compute_tile_bounds, f32_to_u16, Affine2D, BlendMode,
-    ColorGamut, ColorProfile, DocumentSnapshot, NodeContent, NodeId, Rect, RectU32, RevisionId,
-    SceneNode, SelectionMask, SelectionOp, SemanticMeta, SemanticRole, TileBuffer, TileCoord,
-    TilePool, TILE_SIZE,
+    composite_roi, composite_roi_with_grid, composite_roi_with_layer_override, compute_tile_bounds,
+    f32_to_u16, Affine2D, BlendMode, ColorGamut, ColorProfile, DocumentSnapshot, NodeContent,
+    NodeId, Rect, RectU32, RevisionId, SceneNode, SelectionMask, SelectionOp, SemanticMeta,
+    SemanticRole, TileBuffer, TileCoord, TilePool, TILE_SIZE,
 };
 
 #[test]
@@ -66,6 +66,9 @@ fn snapshot_clone_shares_arc_and_outline_strips_tiles() {
             lock_alpha: false,
             transform: Affine2D::IDENTITY,
             bounds,
+            mask_tiles: None,
+            mask_enabled: true,
+            watercolor_fringe: 0.0,
             semantic: SemanticMeta {
                 role: SemanticRole::LineArt,
                 tags: vec!["ink".to_owned()],
@@ -147,6 +150,9 @@ fn compositor_respects_clipping_mask_multiply_and_point_query() {
             lock_alpha: false,
             transform: Affine2D::IDENTITY,
             bounds: compute_tile_bounds(&base_tiles),
+            mask_tiles: None,
+            mask_enabled: true,
+            watercolor_fringe: 0.0,
             semantic: SemanticMeta {
                 role: SemanticRole::BaseColor,
                 ..Default::default()
@@ -171,6 +177,9 @@ fn compositor_respects_clipping_mask_multiply_and_point_query() {
             lock_alpha: false,
             transform: Affine2D::IDENTITY,
             bounds: compute_tile_bounds(&clip_tiles),
+            mask_tiles: None,
+            mask_enabled: true,
+            watercolor_fringe: 0.0,
             semantic: SemanticMeta {
                 role: SemanticRole::Shadow,
                 ..Default::default()
@@ -254,6 +263,9 @@ fn sai2_blend_modes_shade_shine_linear_burn_darken_lighten() {
                 lock_alpha: false,
                 transform: Affine2D::IDENTITY,
                 bounds: compute_tile_bounds(&base_tiles),
+                mask_tiles: None,
+                mask_enabled: true,
+                watercolor_fringe: 0.0,
                 semantic: SemanticMeta::default(),
                 content: NodeContent::Raster {
                     tiles: Arc::new(base_tiles),
@@ -274,6 +286,9 @@ fn sai2_blend_modes_shade_shine_linear_burn_darken_lighten() {
                 lock_alpha: false,
                 transform: Affine2D::IDENTITY,
                 bounds: compute_tile_bounds(&top_tiles),
+                mask_tiles: None,
+                mask_enabled: true,
+                watercolor_fringe: 0.0,
                 semantic: SemanticMeta::default(),
                 content: NodeContent::Raster {
                     tiles: Arc::new(top_tiles),
@@ -375,6 +390,9 @@ fn selection_mask_rect_lasso_invert_and_magic_wand() {
             lock_alpha: false,
             transform: Affine2D::IDENTITY,
             bounds: compute_tile_bounds(&tiles),
+            mask_tiles: None,
+            mask_enabled: true,
+            watercolor_fringe: 0.0,
             semantic: SemanticMeta::default(),
             content: NodeContent::Raster {
                 tiles: Arc::new(tiles),
@@ -395,4 +413,415 @@ fn selection_mask_rect_lasso_invert_and_magic_wand() {
     assert_eq!(hit, 19 * 19);
     assert!(wand.is_selected(20, 20));
     assert!(!wand.is_selected(5, 5));
+}
+
+#[test]
+fn composite_roi_with_layer_override_matches_committed_snapshot() {
+    let mut pool = TilePool::new();
+    let mut base_tile = TileBuffer::new_empty();
+    for y in 0..32 {
+        for x in 0..32 {
+            base_tile.blend_pixel_over(x, y, [0.9, 0.9, 0.9, 1.0], false);
+        }
+    }
+    let base_tid = pool.insert(base_tile).unwrap();
+    let mut base_tiles = BTreeMap::new();
+    base_tiles.insert(TileCoord { x: 0, y: 0 }, base_tid);
+
+    let mut top_tile = TileBuffer::new_empty();
+    for y in 8..24 {
+        for x in 8..24 {
+            top_tile.blend_pixel_over(x, y, [1.0, 0.0, 0.0, 1.0], false);
+        }
+    }
+    let top_tid = pool.insert(top_tile.clone()).unwrap();
+    let mut top_tiles = BTreeMap::new();
+    top_tiles.insert(TileCoord { x: 0, y: 0 }, top_tid);
+
+    let mut snap = DocumentSnapshot::new_empty(64, 64, ColorProfile::default());
+    let mut nodes = (*snap.nodes).clone();
+    let mut root = (*nodes[&NodeId(0)]).clone();
+    root.children = vec![NodeId(1), NodeId(2)];
+    nodes.insert(NodeId(0), Arc::new(root));
+    nodes.insert(
+        NodeId(1),
+        Arc::new(SceneNode {
+            id: NodeId(1),
+            name: "Base".to_owned(),
+            parent: Some(NodeId(0)),
+            children: Vec::new(),
+            visible: true,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            clipping_mask: false,
+            lock_alpha: false,
+            transform: Affine2D::IDENTITY,
+            bounds: compute_tile_bounds(&base_tiles),
+            mask_tiles: None,
+            mask_enabled: true,
+            watercolor_fringe: 0.0,
+            semantic: SemanticMeta::default(),
+            content: NodeContent::Raster {
+                tiles: Arc::new(base_tiles),
+            },
+        }),
+    );
+    nodes.insert(
+        NodeId(2),
+        Arc::new(SceneNode {
+            id: NodeId(2),
+            name: "Top".to_owned(),
+            parent: Some(NodeId(0)),
+            children: Vec::new(),
+            visible: true,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            clipping_mask: false,
+            lock_alpha: false,
+            transform: Affine2D::IDENTITY,
+            bounds: compute_tile_bounds(&top_tiles),
+            mask_tiles: None,
+            mask_enabled: true,
+            watercolor_fringe: 0.0,
+            semantic: SemanticMeta::default(),
+            content: NodeContent::Raster {
+                tiles: Arc::new(top_tiles),
+            },
+        }),
+    );
+    snap.nodes = Arc::new(nodes);
+
+    // Override NodeId(2)'s tile (0,0) by erasing pixel (16, 16)
+    let mut erased_tile = top_tile;
+    erased_tile.erase_pixel(16, 16, 1.0);
+    let mut overrides = HashMap::new();
+    overrides.insert(TileCoord { x: 0, y: 0 }, erased_tile);
+
+    let roi = RectU32::new(8, 8, 16, 16);
+    let live_rgba =
+        composite_roi_with_layer_override(&snap, &pool, roi, Some((NodeId(2), &overrides)));
+
+    // Pixel (16, 16) -> local (8, 8) in ROI should reveal gray base layer, while (10, 10) stays red!
+    let revealed_idx = (8 * 16 + 8) * 4;
+    let red_idx = (2 * 16 + 2) * 4;
+    assert!(live_rgba[revealed_idx] > 200);
+    assert!(live_rgba[revealed_idx + 1] > 200);
+    assert!(live_rgba[red_idx] > 230);
+    assert!(live_rgba[red_idx + 1] < 20);
+}
+
+#[test]
+fn selection_expand_contract_feather_paint_disk_and_from_layer_alpha() {
+    use saier_scene::{SelectionMask, SelectionOp};
+
+    let mut sel = SelectionMask::new_empty(64, 64);
+    sel.apply_rect(RectU32::new(20, 20, 10, 10), SelectionOp::Replace);
+    assert_eq!(sel.selected_pixel_count(), 100);
+
+    sel.expand(2);
+    assert!(sel.selected_pixel_count() > 160);
+    assert!(sel.is_selected(18, 25));
+
+    sel.contract(2);
+    assert!(sel.selected_pixel_count() <= 130);
+
+    sel.feather(2);
+    let edge_alpha = sel.alpha_at(19, 25);
+    assert!(edge_alpha > 0.0 && edge_alpha < 1.0);
+
+    sel.clear();
+    sel.paint_disk(32.0, 32.0, 6.0, 1.0, false);
+    assert!(sel.is_selected(32, 32));
+    sel.paint_disk(32.0, 32.0, 3.0, 1.0, true);
+    assert!(!sel.is_selected(32, 32));
+    assert!(sel.is_selected(37, 32));
+
+    let mut pool = TilePool::new();
+    let mut tile = TileBuffer::new_empty();
+    tile.set_pixel(10, 10, [f32_to_u16(1.0); 4]);
+    let tid = pool.insert(tile).unwrap();
+    let mut map = BTreeMap::new();
+    map.insert(TileCoord { x: 0, y: 0 }, tid);
+    let from_alpha = SelectionMask::from_layer_alpha(&map, &pool, 64, 64);
+    assert!(from_alpha.is_selected(10, 10));
+    assert!(!from_alpha.is_selected(11, 10));
+}
+
+#[test]
+fn hsl_blends_passthrough_adjustment_mask_fringe_and_transform() {
+    use saier_scene::AdjustmentSpec;
+
+    let mut pool = TilePool::new();
+    let mut base_tile = TileBuffer::new_empty();
+    for y in 4..20 {
+        for x in 4..20 {
+            base_tile.blend_pixel_over(x, y, [0.8, 0.25, 0.25, 1.0], false);
+        }
+    }
+    let base_tid = pool.insert(base_tile).unwrap();
+    let mut base_tiles = BTreeMap::new();
+    base_tiles.insert(TileCoord { x: 0, y: 0 }, base_tid);
+
+    let mut mask_tile = TileBuffer::new_empty();
+    for y in 4..12 {
+        for x in 4..20 {
+            mask_tile.set_pixel(x, y, [f32_to_u16(1.0); 4]);
+        }
+    }
+    let mask_tid = pool.insert(mask_tile).unwrap();
+    let mut mask_tiles = BTreeMap::new();
+    mask_tiles.insert(TileCoord { x: 0, y: 0 }, mask_tid);
+
+    let mut snap = DocumentSnapshot::new_empty(64, 64, ColorProfile::default());
+    let mut nodes = (*snap.nodes).clone();
+    {
+        let root = Arc::make_mut(nodes.get_mut(&NodeId(0)).unwrap());
+        root.children = vec![NodeId(1), NodeId(2), NodeId(3)];
+    }
+
+    // Node 1: Raster layer with watercolor_fringe and mask
+    nodes.insert(
+        NodeId(1),
+        Arc::new(SceneNode {
+            id: NodeId(1),
+            name: "Base".to_owned(),
+            parent: Some(NodeId(0)),
+            children: Vec::new(),
+            visible: true,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            clipping_mask: false,
+            lock_alpha: false,
+            transform: Affine2D::IDENTITY,
+            bounds: compute_tile_bounds(&base_tiles),
+            mask_tiles: Some(Arc::new(mask_tiles)),
+            mask_enabled: true,
+            watercolor_fringe: 0.85,
+            semantic: SemanticMeta::default(),
+            content: NodeContent::Raster {
+                tiles: Arc::new(base_tiles.clone()),
+            },
+        }),
+    );
+
+    // Node 2: PassThrough Group containing BrightnessContrast adjustment layer (Node 4)
+    nodes.insert(
+        NodeId(2),
+        Arc::new(SceneNode {
+            id: NodeId(2),
+            name: "AdjGroup".to_owned(),
+            parent: Some(NodeId(0)),
+            children: vec![NodeId(4)],
+            visible: true,
+            opacity: 1.0,
+            blend_mode: BlendMode::PassThrough,
+            clipping_mask: false,
+            lock_alpha: false,
+            transform: Affine2D::IDENTITY,
+            bounds: Rect::EMPTY,
+            mask_tiles: None,
+            mask_enabled: true,
+            watercolor_fringe: 0.0,
+            semantic: SemanticMeta::default(),
+            content: NodeContent::Group,
+        }),
+    );
+    nodes.insert(
+        NodeId(4),
+        Arc::new(SceneNode {
+            id: NodeId(4),
+            name: "Bright".to_owned(),
+            parent: Some(NodeId(2)),
+            children: Vec::new(),
+            visible: true,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            clipping_mask: false,
+            lock_alpha: false,
+            transform: Affine2D::IDENTITY,
+            bounds: Rect::EMPTY,
+            mask_tiles: None,
+            mask_enabled: true,
+            watercolor_fringe: 0.0,
+            semantic: SemanticMeta::default(),
+            content: NodeContent::Adjustment(AdjustmentSpec::BrightnessContrast {
+                brightness: 0.18,
+                contrast: 0.1,
+            }),
+        }),
+    );
+
+    // Node 3: Transformed + Luminosity top layer (shifted +20 in X)
+    let mut top_tile = TileBuffer::new_empty();
+    for y in 6..10 {
+        for x in 6..10 {
+            top_tile.blend_pixel_over(x, y, [0.1, 0.2, 0.9, 1.0], false);
+        }
+    }
+    let top_tid = pool.insert(top_tile).unwrap();
+    let mut top_tiles = BTreeMap::new();
+    top_tiles.insert(TileCoord { x: 0, y: 0 }, top_tid);
+    nodes.insert(
+        NodeId(3),
+        Arc::new(SceneNode {
+            id: NodeId(3),
+            name: "Transformed".to_owned(),
+            parent: Some(NodeId(0)),
+            children: Vec::new(),
+            visible: true,
+            opacity: 1.0,
+            blend_mode: BlendMode::Color,
+            clipping_mask: false,
+            lock_alpha: false,
+            transform: Affine2D([1.0, 0.0, 0.0, 1.0, 20.0, 0.0]),
+            bounds: compute_tile_bounds(&top_tiles),
+            mask_tiles: None,
+            mask_enabled: true,
+            watercolor_fringe: 0.0,
+            semantic: SemanticMeta::default(),
+            content: NodeContent::Raster {
+                tiles: Arc::new(top_tiles),
+            },
+        }),
+    );
+    snap.nodes = Arc::new(nodes);
+
+    let out = composite_roi(&snap, &pool, RectU32::new(0, 0, 48, 32));
+    let px_at = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 48 + x) * 4;
+        [out[i], out[i + 1], out[i + 2], out[i + 3]]
+    };
+
+    // Mask hides (10, 16) while keeping (10, 8) visible!
+    assert_eq!(px_at(10, 16)[3], 0);
+    assert_eq!(px_at(10, 8)[3], 255);
+
+    // Watercolor fringe darkens edge pixel (4, 8) compared to interior pixel (10, 8)
+    assert!(px_at(4, 8)[0] < px_at(10, 8)[0]);
+
+    // Transformed Node 3 sits at x=26..30 (original x=6..10 shifted +20)
+    assert!(px_at(27, 7)[2] > 180);
+
+    // Disabling mask reveals (10, 16)
+    let mut nodes2 = (*snap.nodes).clone();
+    let mut n1 = (*nodes2[&NodeId(1)]).clone();
+    n1.mask_enabled = false;
+    nodes2.insert(NodeId(1), Arc::new(n1));
+    snap.nodes = Arc::new(nodes2);
+    let out2 = composite_roi(&snap, &pool, RectU32::new(0, 0, 48, 32));
+    assert_eq!(out2[(16 * 48 + 10) * 4 + 3], 255);
+}
+
+#[test]
+fn tone_curves_lut_and_adjustment_layer_modify_midtones() {
+    use saier_scene::{build_curve_lut, sample_curve_lut};
+
+    let identity = build_curve_lut(&[[0.0, 0.0], [1.0, 1.0]]);
+    assert!((sample_curve_lut(&identity, 0.5) - 0.5).abs() < 0.01);
+
+    // Brighten midtones
+    let lifted = build_curve_lut(&[[0.0, 0.0], [0.5, 0.8], [1.0, 1.0]]);
+    assert!(sample_curve_lut(&lifted, 0.5) > 0.75);
+
+    let mut pool = TilePool::new();
+    let mut buf = TileBuffer::new_empty();
+    let mid_lin = saier_scene::srgb_u8_to_linear(128);
+    let p = [
+        f32_to_u16(mid_lin),
+        f32_to_u16(mid_lin),
+        f32_to_u16(mid_lin),
+        f32_to_u16(1.0),
+    ];
+    buf.set_pixel(4, 4, p);
+    let tid = pool.insert(buf).unwrap();
+    let mut layer_tiles = BTreeMap::new();
+    layer_tiles.insert(TileCoord { x: 0, y: 0 }, tid);
+
+    let mut snap = DocumentSnapshot::new_empty(
+        16,
+        16,
+        ColorProfile::LinearRgba16 {
+            gamut: ColorGamut::DisplayP3,
+        },
+    );
+    let mut nodes = (*snap.nodes).clone();
+    nodes.insert(
+        NodeId(0),
+        Arc::new(SceneNode {
+            id: NodeId(0),
+            name: "Root".to_owned(),
+            parent: None,
+            children: vec![NodeId(1), NodeId(2)],
+            visible: true,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            clipping_mask: false,
+            lock_alpha: false,
+            transform: Affine2D::IDENTITY,
+            bounds: Rect::EMPTY,
+            mask_tiles: None,
+            mask_enabled: true,
+            watercolor_fringe: 0.0,
+            semantic: SemanticMeta::default(),
+            content: NodeContent::Group,
+        }),
+    );
+    nodes.insert(
+        NodeId(1),
+        Arc::new(SceneNode {
+            id: NodeId(1),
+            name: "Layer".to_owned(),
+            parent: Some(NodeId(0)),
+            children: Vec::new(),
+            visible: true,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            clipping_mask: false,
+            lock_alpha: false,
+            transform: Affine2D::IDENTITY,
+            bounds: Rect::EMPTY,
+            mask_tiles: None,
+            mask_enabled: true,
+            watercolor_fringe: 0.0,
+            semantic: SemanticMeta::default(),
+            content: NodeContent::Raster {
+                tiles: Arc::new(layer_tiles),
+            },
+        }),
+    );
+    nodes.insert(
+        NodeId(2),
+        Arc::new(SceneNode {
+            id: NodeId(2),
+            name: "Curves".to_owned(),
+            parent: Some(NodeId(0)),
+            children: Vec::new(),
+            visible: true,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            clipping_mask: false,
+            lock_alpha: false,
+            transform: Affine2D::IDENTITY,
+            bounds: Rect::EMPTY,
+            mask_tiles: None,
+            mask_enabled: true,
+            watercolor_fringe: 0.0,
+            semantic: SemanticMeta::default(),
+            content: NodeContent::Adjustment(saier_scene::AdjustmentSpec::Curves {
+                rgb: vec![[0.0, 0.0], [0.5, 0.8], [1.0, 1.0]],
+                r: vec![[0.0, 0.0], [1.0, 1.0]],
+                g: vec![[0.0, 0.0], [1.0, 1.0]],
+                b: vec![[0.0, 0.0], [1.0, 1.0]],
+            }),
+        }),
+    );
+    snap.nodes = Arc::new(nodes);
+
+    let out = composite_roi(&snap, &pool, RectU32::new(0, 0, 16, 16));
+    let px = &out[(4 * 16 + 4) * 4..(4 * 16 + 4) * 4 + 4];
+    assert!(
+        px[0] > 180,
+        "expected curves to brighten midtones, got {}",
+        px[0]
+    );
 }

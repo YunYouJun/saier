@@ -1,6 +1,7 @@
 //! Deterministic document-space brush dynamics, stabilizer, Catmull-Rom fitting, and dab rasterization.
 
 pub mod input;
+pub mod liquify;
 pub mod package;
 pub mod predictor;
 pub mod ring_buffer;
@@ -8,10 +9,12 @@ pub mod rng;
 pub mod smudge;
 pub mod stroke;
 pub mod texture;
+pub mod vector_edit;
 pub mod vector_eraser;
 pub mod vector_fit;
 
 pub use input::{PressureCurve, Stabilizer, StabilizerMode, StrokePoint};
+pub use liquify::{apply_liquify_dab, LiquifyMode, LiquifyParams};
 pub use package::{
     export_single_preset_package, parse_brush_package_json, BrushBitmapAssetV1, BrushPackageError,
     BrushPackagePresetV1, BrushPackageV1, DecodedBrushPackage, SAIER_BRUSH_PACKAGE_FORMAT,
@@ -19,12 +22,19 @@ pub use package::{
 pub use predictor::StrokePredictor;
 pub use ring_buffer::{RingConsumer, RingProducer, SpscRingBuffer};
 pub use rng::SplitMix64;
-pub use smudge::{apply_smudge_dab, sample_tile_disk_color, SmudgeConfig, SmudgeState};
+pub use smudge::{
+    apply_smudge_dab, apply_smudge_dab_masked, apply_smudge_dab_with_source,
+    sample_tile_disk_color, touched_tile_range_for_disk, SmudgeConfig, SmudgeState,
+};
 pub use stroke::{
     rasterize_dab_into_tile, rasterize_dab_into_tile_with_options,
-    rasterize_dab_into_tile_with_tip, touched_tiles_for_dab, BrushAuthor, BrushDab, BrushPreset,
-    DabGenerator,
+    rasterize_dab_into_tile_with_tip, touched_tile_range_for_dab, touched_tiles_for_dab,
+    BrushAuthor, BrushDab, BrushPreset, DabGenerator,
 };
 pub use texture::{sample_brush_texture, BrushTextureKind, CustomBrushTexture, CustomBrushTip};
+pub use vector_edit::{
+    evaluate_vector_stroke_samples, find_nearest_control_point, find_nearest_stroke_segment,
+    rasterize_vector_strokes_to_tiles, simplify_polyline_rdp,
+};
 pub use vector_eraser::{erase_vector_strokes_at, VectorEraseMode};
 pub use vector_fit::{sample_catmull_rom, PressureEnvelope};

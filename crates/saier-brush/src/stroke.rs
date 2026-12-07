@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use saier_scene::{SelectionMask, TileBuffer, TileCoord, TILE_SIZE};
+use saier_scene::{f32_to_u16, u16_to_f32, SelectionMask, TileBuffer, TileCoord, TILE_SIZE};
 
 use crate::input::{PressureCurve, StrokePoint};
 use crate::rng::SplitMix64;
@@ -37,6 +37,8 @@ pub struct BrushAuthor {
 pub struct BrushPreset {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     pub base_radius: f32,
     pub spacing: f32,
     pub hardness: f32,
@@ -90,6 +92,7 @@ impl BrushPreset {
         Self {
             id: "pen".to_owned(),
             name: "Ink Pen".to_owned(),
+            icon: None,
             base_radius: radius.max(0.5),
             spacing: 0.15,
             hardness: 0.9,
@@ -247,6 +250,8 @@ pub struct BrushDab {
     pub wet_edge: f32,
     #[serde(default)]
     pub dilution: f32,
+    #[serde(default)]
+    pub binary_mode: bool,
 }
 
 impl Default for BrushDab {
@@ -265,6 +270,7 @@ impl Default for BrushDab {
             rotation: 0.0,
             wet_edge: 0.0,
             dilution: 0.0,
+            binary_mode: false,
         }
     }
 }
@@ -427,12 +433,14 @@ fn make_dab(
         rotation,
         wet_edge: preset.wet_edge.clamp(0.0, 1.0),
         dilution: preset.dilution.clamp(0.0, 1.0),
+        binary_mode: false,
     }
 }
 
-/// Returns every [`TileCoord`] whose bounding box overlaps `dab`.
+/// Returns the inclusive tile coordinate bounds `(min_tx, max_tx, min_ty, max_ty)` overlapping `dab`.
+#[inline]
 #[must_use]
-pub fn touched_tiles_for_dab(dab: &BrushDab) -> Vec<TileCoord> {
+pub fn touched_tile_range_for_dab(dab: &BrushDab) -> (i32, i32, i32, i32) {
     let pad = dab.radius.ceil() as i32 + 1;
     let min_px = dab.x.floor() as i32 - pad;
     let max_px = dab.x.ceil() as i32 + pad;
@@ -443,8 +451,15 @@ pub fn touched_tiles_for_dab(dab: &BrushDab) -> Vec<TileCoord> {
     let max_tx = max_px.div_euclid(TILE_SIZE as i32);
     let min_ty = min_py.div_euclid(TILE_SIZE as i32);
     let max_ty = max_py.div_euclid(TILE_SIZE as i32);
+    (min_tx, max_tx, min_ty, max_ty)
+}
 
-    let mut coords = Vec::new();
+/// Returns every [`TileCoord`] whose bounding box overlaps `dab`.
+#[must_use]
+pub fn touched_tiles_for_dab(dab: &BrushDab) -> Vec<TileCoord> {
+    let (min_tx, max_tx, min_ty, max_ty) = touched_tile_range_for_dab(dab);
+    let cap = ((max_tx - min_tx + 1).max(0) as usize) * ((max_ty - min_ty + 1).max(0) as usize);
+    let mut coords = Vec::with_capacity(cap);
     for ty in min_ty..=max_ty {
         for tx in min_tx..=max_tx {
             coords.push(TileCoord { x: tx, y: ty });
@@ -517,39 +532,59 @@ pub fn rasterize_dab_into_tile_with_tip(
     }
 
     let r = dab.radius.max(0.5);
-    let roundness = dab.roundness.clamp(0.05, 1.0);
-    let (sin_r, cos_r) = (-dab.rotation).sin_cos();
-    let hardness = dab.hardness.clamp(0.0, 0.99);
-    let inner_norm = hardness;
-    let edge_norm = (1.0 + 0.5 / r) - inner_norm;
+    let inv_r = 1.0 / r;
+    let inv_roundness = 1.0 / dab.roundness.clamp(0.05, 1.0);
+    let has_rotation = dab.rotation.abs() > 1e-4;
+    let (sin_r, cos_r) = if has_rotation {
+        (-dab.rotation).sin_cos()
+    } else {
+        (0.0, 1.0)
+    };
+    let inner_norm = dab.hardness.clamp(0.0, 0.99);
+    let inner_norm_sq = inner_norm * inner_norm;
+    let outer = 1.0 + 0.5 * inv_r;
+    let outer_sq = outer * outer;
+    let inv_edge = 1.0 / (outer - inner_norm).max(0.01);
     let wet_edge = dab.wet_edge.clamp(0.0, 1.0);
+    let has_wet_edge = wet_edge > 0.0;
+    let has_texture = custom_texture.is_some()
+        || (dab.texture_kind != BrushTextureKind::None && dab.texture_strength > 1e-4);
+    let col_r = dab.color[0].clamp(0.0, 1.0);
+    let col_g = dab.color[1].clamp(0.0, 1.0);
+    let col_b = dab.color[2].clamp(0.0, 1.0);
+
+    let tile_stride = TILE_SIZE as usize;
+    let tile_pixels = tile.as_pixels_mut();
 
     for doc_y in y0..=y1 {
-        let ly = (doc_y - oy) as u32;
+        let ly = (doc_y - oy) as usize;
+        let row = &mut tile_pixels[ly * tile_stride..(ly + 1) * tile_stride];
         let dy = (doc_y as f32 + 0.5) - dab.y;
         for doc_x in x0..=x1 {
-            let lx = (doc_x - ox) as u32;
+            let lx = (doc_x - ox) as usize;
             let dx = (doc_x as f32 + 0.5) - dab.x;
 
-            let (rx, ry) = if dab.rotation.abs() > 1e-4 {
-                ((dx * cos_r - dy * sin_r) / r, (dx * sin_r + dy * cos_r) / r)
+            let (rx, ry) = if has_rotation {
+                (
+                    (dx * cos_r - dy * sin_r) * inv_r,
+                    (dx * sin_r + dy * cos_r) * inv_r,
+                )
             } else {
-                (dx / r, dy / r)
+                (dx * inv_r, dy * inv_r)
             };
-            let ny = ry / roundness;
+            let ny = ry * inv_roundness;
 
             let mut falloff = if let Some(tip) = custom_tip {
                 tip.sample_normalized(rx, ny)
             } else {
-                let norm_dist = rx.hypot(ny);
-                let outer = 1.0 + 0.5 / r;
-                if norm_dist >= outer {
+                let d2 = rx * rx + ny * ny;
+                if d2 >= outer_sq {
                     continue;
                 }
-                if norm_dist <= inner_norm {
+                if d2 <= inner_norm_sq {
                     1.0
                 } else {
-                    let t = ((norm_dist - inner_norm) / edge_norm.max(0.01)).clamp(0.0, 1.0);
+                    let t = ((d2.sqrt() - inner_norm) * inv_edge).clamp(0.0, 1.0);
                     1.0 - t * t * (3.0 - 2.0 * t)
                 }
             };
@@ -558,39 +593,82 @@ pub fn rasterize_dab_into_tile_with_tip(
                 continue;
             }
 
-            if wet_edge > 0.0 {
+            if has_wet_edge {
                 let center_wash = falloff * (1.0 - wet_edge * 0.5);
                 let edge_deposit = falloff * (1.0 - falloff) * wet_edge * 1.3;
                 falloff = (center_wash + edge_deposit).clamp(0.0, 1.0);
             }
 
-            let sel_alpha = selection.map_or(1.0, |m| m.alpha_at(doc_x, doc_y));
+            let sel_alpha = match selection {
+                Some(m) => m.alpha_at(doc_x, doc_y),
+                None => 1.0,
+            };
             if sel_alpha <= 0.0 {
                 continue;
             }
 
-            let tex_mul = sample_brush_texture(
-                dab.texture_kind,
-                doc_x,
-                doc_y,
-                dab.texture_scale,
-                dab.texture_strength,
-                custom_texture,
-            );
-            let alpha = (eff_opacity * falloff * sel_alpha * tex_mul).clamp(0.0, 1.0);
+            let tex_mul = if has_texture {
+                sample_brush_texture(
+                    dab.texture_kind,
+                    doc_x,
+                    doc_y,
+                    dab.texture_scale,
+                    dab.texture_strength,
+                    custom_texture,
+                )
+            } else {
+                1.0
+            };
+            let raw_alpha = (eff_opacity * falloff * sel_alpha * tex_mul).clamp(0.0, 1.0);
+            let alpha = if dab.binary_mode {
+                if raw_alpha >= 0.5 {
+                    1.0
+                } else {
+                    0.0
+                }
+            } else {
+                raw_alpha
+            };
             if alpha <= 0.0 {
                 continue;
             }
 
+            let dst = row[lx];
             if erase {
-                tile.erase_pixel(lx, ly, alpha);
+                if (dst[0] | dst[1] | dst[2] | dst[3]) == 0 {
+                    continue;
+                }
+                let keep = 1.0 - alpha;
+                row[lx] = [
+                    f32_to_u16(u16_to_f32(dst[0]) * keep),
+                    f32_to_u16(u16_to_f32(dst[1]) * keep),
+                    f32_to_u16(u16_to_f32(dst[2]) * keep),
+                    f32_to_u16(u16_to_f32(dst[3]) * keep),
+                ];
             } else {
-                tile.blend_pixel_over(
-                    lx,
-                    ly,
-                    [dab.color[0], dab.color[1], dab.color[2], alpha],
-                    lock_alpha,
-                );
+                let dst_a = u16_to_f32(dst[3]);
+                let inv_src_a = 1.0 - alpha;
+                let src_r = col_r * alpha;
+                let src_g = col_g * alpha;
+                let src_b = col_b * alpha;
+                if lock_alpha {
+                    if dst_a <= 0.0 {
+                        continue;
+                    }
+                    row[lx] = [
+                        f32_to_u16(src_r * dst_a + u16_to_f32(dst[0]) * inv_src_a),
+                        f32_to_u16(src_g * dst_a + u16_to_f32(dst[1]) * inv_src_a),
+                        f32_to_u16(src_b * dst_a + u16_to_f32(dst[2]) * inv_src_a),
+                        dst[3],
+                    ];
+                } else {
+                    row[lx] = [
+                        f32_to_u16(src_r + u16_to_f32(dst[0]) * inv_src_a),
+                        f32_to_u16(src_g + u16_to_f32(dst[1]) * inv_src_a),
+                        f32_to_u16(src_b + u16_to_f32(dst[2]) * inv_src_a),
+                        f32_to_u16(alpha + dst_a * inv_src_a),
+                    ];
+                }
             }
         }
     }

@@ -1,9 +1,47 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
 use crate::types::{TileId, TILE_SIZE};
+
+const INV_U16_MAX: f32 = 1.0 / 65535.0;
+
+static LINEAR_TO_SRGB_LUT: OnceLock<Box<[u8; 65536]>> = OnceLock::new();
+static SRGB_TO_LINEAR_LUT: OnceLock<[f32; 256]> = OnceLock::new();
+
+#[inline]
+fn init_linear_to_srgb_lut() -> &'static [u8; 65536] {
+    LINEAR_TO_SRGB_LUT.get_or_init(|| {
+        let mut lut = vec![0u8; 65536].into_boxed_slice();
+        for (i, dst) in lut.iter_mut().enumerate() {
+            let x = (i as f32) * INV_U16_MAX;
+            let srgb = if x <= 0.003_130_8 {
+                x * 12.92
+            } else {
+                1.055 * x.powf(1.0 / 2.4) - 0.055
+            };
+            *dst = (srgb.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+        lut.try_into().expect("LUT length matches 65536")
+    })
+}
+
+#[inline]
+fn init_srgb_to_linear_lut() -> &'static [f32; 256] {
+    SRGB_TO_LINEAR_LUT.get_or_init(|| {
+        let mut lut = [0.0_f32; 256];
+        for (i, dst) in lut.iter_mut().enumerate() {
+            let x = (i as f32) / 255.0;
+            *dst = if x <= 0.04045 {
+                x / 12.92
+            } else {
+                ((x + 0.055) / 1.055).powf(2.4)
+            };
+        }
+        lut
+    })
+}
 
 /// Residency state of a tile across memory tiers.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -15,38 +53,44 @@ pub enum TileResidency {
 }
 
 /// Converts normalized linear `[0.0, 1.0]` float to 16-bit unsigned integer.
+#[inline]
 #[must_use]
 pub fn f32_to_u16(value: f32) -> u16 {
-    (value.clamp(0.0, 1.0) * 65535.0).round() as u16
+    if value <= 0.0 {
+        0
+    } else if value >= 1.0 {
+        65535
+    } else {
+        (value * 65535.0 + 0.5) as u16
+    }
 }
 
 /// Converts 16-bit unsigned integer back to normalized linear `[0.0, 1.0]`.
+#[inline]
 #[must_use]
 pub fn u16_to_f32(value: u16) -> f32 {
-    f32::from(value) / 65535.0
+    f32::from(value) * INV_U16_MAX
 }
 
-/// Encodes a linear component in `[0.0, 1.0]` as an sRGB byte.
+/// Encodes a linear component in `[0.0, 1.0]` as an sRGB byte via an exact 16-bit LUT.
+#[inline]
 #[must_use]
 pub fn linear_to_srgb_u8(linear: f32) -> u8 {
-    let x = linear.clamp(0.0, 1.0);
-    let srgb = if x <= 0.003_130_8 {
-        x * 12.92
-    } else {
-        1.055 * x.powf(1.0 / 2.4) - 0.055
-    };
-    (srgb.clamp(0.0, 1.0) * 255.0).round() as u8
+    if linear <= 0.0 {
+        return 0;
+    }
+    if linear >= 1.0 {
+        return 255;
+    }
+    let idx = (linear * 65535.0 + 0.5) as usize;
+    init_linear_to_srgb_lut()[idx.min(65535)]
 }
 
-/// Decodes an sRGB byte to a normalized linear component in `[0.0, 1.0]`.
+/// Decodes an sRGB byte to a normalized linear component in `[0.0, 1.0]` via LUT.
+#[inline]
 #[must_use]
 pub fn srgb_u8_to_linear(srgb: u8) -> f32 {
-    let x = f32::from(srgb) / 255.0;
-    if x <= 0.04045 {
-        x / 12.92
-    } else {
-        ((x + 0.055) / 1.055).powf(2.4)
-    }
+    init_srgb_to_linear_lut()[usize::from(srgb)]
 }
 
 /// Premultiplied linear 16-bit RGBA pixel buffer for a single `256x256` tile.
@@ -73,9 +117,17 @@ impl TileBuffer {
     }
 
     /// Exposes the underlying premultiplied linear RGBA16 pixel slice.
+    #[inline]
     #[must_use]
     pub fn as_pixels(&self) -> &[[u16; 4]] {
         &self.pixels
+    }
+
+    /// Exposes the mutable underlying premultiplied linear RGBA16 pixel slice.
+    #[inline]
+    #[must_use]
+    pub fn as_pixels_mut(&mut self) -> &mut [[u16; 4]] {
+        &mut self.pixels
     }
 
     #[inline]
@@ -85,12 +137,14 @@ impl TileBuffer {
     }
 
     /// Reads premultiplied linear RGBA16 pixel at local tile coordinates `(lx, ly)`.
+    #[inline]
     #[must_use]
     pub fn get_pixel(&self, lx: u32, ly: u32) -> [u16; 4] {
         self.pixels[Self::index(lx, ly)]
     }
 
     /// Writes premultiplied linear RGBA16 pixel at local tile coordinates `(lx, ly)`.
+    #[inline]
     pub fn set_pixel(&mut self, lx: u32, ly: u32, rgba: [u16; 4]) {
         let idx = Self::index(lx, ly);
         self.pixels[idx] = rgba;
@@ -99,6 +153,7 @@ impl TileBuffer {
     /// Porter-Duff `over` (or `atop` when `lock_alpha` is `true`) in premultiplied linear space.
     ///
     /// `straight_rgba` uses linear RGB channels and alpha in `[0.0, 1.0]`.
+    #[inline]
     pub fn blend_pixel_over(
         &mut self,
         lx: u32,
@@ -151,11 +206,12 @@ impl TileBuffer {
     }
 
     /// Erases pixel alpha proportionally in premultiplied linear space.
+    #[inline]
     pub fn erase_pixel(&mut self, lx: u32, ly: u32, erase_alpha: f32) {
         let keep = 1.0 - erase_alpha.clamp(0.0, 1.0);
         let idx = Self::index(lx, ly);
         let p = self.pixels[idx];
-        if p == [0, 0, 0, 0] {
+        if (p[0] | p[1] | p[2] | p[3]) == 0 {
             return;
         }
         self.pixels[idx] = [
@@ -169,21 +225,23 @@ impl TileBuffer {
     /// Returns `true` if every pixel in the tile is zero (fully transparent).
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.pixels.iter().all(|px| *px == [0, 0, 0, 0])
+        self.pixels
+            .iter()
+            .all(|px| (px[0] | px[1] | px[2] | px[3]) == 0)
     }
 
-    /// Deterministic 64-bit FNV-1a hash of the tile pixel buffer.
+    /// Deterministic 64-bit word-packed FNV-1a/SplitMix hash of the tile pixel buffer.
     #[must_use]
     pub fn content_hash(&self) -> u64 {
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         for px in &self.pixels {
-            for ch in px {
-                let bytes = ch.to_le_bytes();
-                for b in bytes {
-                    hash ^= u64::from(b);
-                    hash = hash.wrapping_mul(0x0100_0000_01b3);
-                }
-            }
+            let word = u64::from(px[0])
+                | (u64::from(px[1]) << 16)
+                | (u64::from(px[2]) << 32)
+                | (u64::from(px[3]) << 48);
+            hash ^= word;
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+            hash ^= hash >> 33;
         }
         hash
     }

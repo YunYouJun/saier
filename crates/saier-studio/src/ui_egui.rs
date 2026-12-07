@@ -9,18 +9,26 @@ use egui::{
 };
 
 use saier_3d::{BuiltinModelKind, PosePreset, ShadingMode};
-use saier_brush::BrushTextureKind;
-use saier_scene::{BlendMode, NodeId, SelectionOp, SemanticRole};
+use saier_brush::{BrushTextureKind, LiquifyMode};
+use saier_scene::{
+    build_curve_lut, linear_to_srgb_u8, AdjustmentSpec, BlendMode, NodeId, SelectionOp,
+    SemanticRole,
+};
 use saier_studio::controller::{
-    ActivePopover, ActiveTool, Reference3DTab, StudioAction, StudioController, StudioViewModel,
-    CANVAS_H, CANVAS_W, NAV_SIZE, THUMB_SIZE,
+    ActivePopover, ActiveTool, Reference3DTab, ReplaySource, SampleSourceMode, StudioAction,
+    StudioController, StudioViewModel, TransformMode, VideoEncoderBackend, NAV_SIZE, THUMB_SIZE,
 };
 use saier_studio::i18n::{self, Locale};
 use saier_studio::keymap::KeymapPreset;
+use saier_studio::native_dialog::{pick_folder, pick_open_file, pick_save_file};
+use saier_studio::rulers::{RulerMode, SymmetryMode};
 use saier_studio::theme::ThemeSpec;
 
 use crate::ui_color_wheel::{render_color_popover, ColorWheelCache};
-use crate::ui_icons::{decode_yunhui_icon_rgba, icon_pill_button, paint_icon, tool_icon, IconKind};
+use crate::ui_icons::{
+    decode_yunhui_icon_rgba, icon_pill_button, paint_brush_icon, paint_icon, IconKind,
+    BRUSH_ICON_PRESETS,
+};
 
 const BRAND_SIX_COLORS: [Color32; 6] = [
     Color32::from_rgb(0x25, 0x63, 0xeb),
@@ -31,8 +39,9 @@ const BRAND_SIX_COLORS: [Color32; 6] = [
     Color32::from_rgb(0xec, 0x48, 0x99),
 ];
 
-const USER_BLEND_MODES: [BlendMode; 13] = [
+const USER_BLEND_MODES: [BlendMode; 18] = [
     BlendMode::Normal,
+    BlendMode::PassThrough,
     BlendMode::Multiply,
     BlendMode::Screen,
     BlendMode::Overlay,
@@ -45,12 +54,15 @@ const USER_BLEND_MODES: [BlendMode; 13] = [
     BlendMode::ColorDodge,
     BlendMode::SoftLight,
     BlendMode::HardLight,
+    BlendMode::Hue,
+    BlendMode::Saturation,
+    BlendMode::Color,
+    BlendMode::Luminosity,
 ];
 
 const QUICK_STABILIZER_LEVELS: [u8; 9] = [0, 3, 5, 8, 12, 15, 17, 20, 22];
 
 /// Persistent desktop UI state across frames (cached textures & brand icon).
-#[derive(Default)]
 pub struct UiRuntimeState {
     pub color_wheel: ColorWheelCache,
     pub brand_logo: Option<TextureHandle>,
@@ -60,8 +72,77 @@ pub struct UiRuntimeState {
     pub navigator_rev: u64,
     pub ref3d_preview_tex: Option<TextureHandle>,
     pub ref3d_preview_rev: u64,
+    pub custom_brush_icon_textures: HashMap<String, TextureHandle>,
+    pub brush_icons_rev: u64,
+    pub brush_icon_picker_open: bool,
+    pub custom_icon_glyph_input: String,
+    pub custom_icon_path_input: String,
+    pub rename_preset_buf: String,
+    pub rename_preset_target: Option<String>,
+    pub renaming_layer: Option<(NodeId, String)>,
     pub external_model_path: String,
     pub applied_theme: Option<ThemeSpec>,
+    pub doc_edit_w: u32,
+    pub doc_edit_h: u32,
+    pub resize_anchor_center: bool,
+    pub filter_hue_deg: f32,
+    pub filter_sat_delta: f32,
+    pub filter_light_delta: f32,
+    pub filter_brightness: f32,
+    pub filter_contrast: f32,
+    pub filter_blur_radius: f32,
+    pub filter_outline_width: f32,
+    pub ref_img_tex: Option<TextureHandle>,
+    pub ref_img_rev: u64,
+    pub curve_channel: usize,
+    pub curve_rgb: Vec<[f32; 2]>,
+    pub curve_r: Vec<[f32; 2]>,
+    pub curve_g: Vec<[f32; 2]>,
+    pub curve_b: Vec<[f32; 2]>,
+    pub curve_drag_idx: Option<usize>,
+}
+
+impl Default for UiRuntimeState {
+    fn default() -> Self {
+        Self {
+            color_wheel: ColorWheelCache::default(),
+            brand_logo: None,
+            layer_thumbs: HashMap::new(),
+            thumbs_rev: 0,
+            navigator_tex: None,
+            navigator_rev: 0,
+            ref3d_preview_tex: None,
+            ref3d_preview_rev: 0,
+            custom_brush_icon_textures: HashMap::new(),
+            brush_icons_rev: 0,
+            brush_icon_picker_open: false,
+            custom_icon_glyph_input: String::new(),
+            custom_icon_path_input: String::new(),
+            rename_preset_buf: String::new(),
+            rename_preset_target: None,
+            renaming_layer: None,
+            external_model_path: String::new(),
+            applied_theme: None,
+            doc_edit_w: 1024,
+            doc_edit_h: 1024,
+            resize_anchor_center: true,
+            filter_hue_deg: 0.0,
+            filter_sat_delta: 0.0,
+            filter_light_delta: 0.0,
+            filter_brightness: 0.0,
+            filter_contrast: 0.0,
+            filter_blur_radius: 3.0,
+            filter_outline_width: 2.0,
+            ref_img_tex: None,
+            ref_img_rev: 0,
+            curve_channel: 0,
+            curve_rgb: vec![[0.0, 0.0], [1.0, 1.0]],
+            curve_r: vec![[0.0, 0.0], [1.0, 1.0]],
+            curve_g: vec![[0.0, 0.0], [1.0, 1.0]],
+            curve_b: vec![[0.0, 0.0], [1.0, 1.0]],
+            curve_drag_idx: None,
+        }
+    }
 }
 
 /// Syncs official YunHui brand logo, layer thumbnails, and Navigator texture when revisions advance.
@@ -77,8 +158,7 @@ pub fn sync_ui_textures(ctx: &egui::Context, state: &mut UiRuntimeState, ctrl: &
     let rev = ctrl.thumbnails_revision();
     if rev != state.thumbs_rev {
         state.thumbs_rev = rev;
-        let vm = ctrl.view_model();
-        let active_ids: Vec<NodeId> = vm.layers.iter().map(|l| l.id).collect();
+        let active_ids = ctrl.layer_ids();
         state.layer_thumbs.retain(|id, _| active_ids.contains(id));
 
         for id in active_ids {
@@ -139,6 +219,79 @@ pub fn sync_ui_textures(ctx: &egui::Context, state: &mut UiRuntimeState, ctrl: &
             }
         }
     }
+
+    let icons_rev = ctrl.brush_icons_revision();
+    if icons_rev != state.brush_icons_rev {
+        state.brush_icons_rev = icons_rev;
+        let icons = ctrl.custom_brush_icons();
+        state
+            .custom_brush_icon_textures
+            .retain(|id, _| icons.contains_key(id));
+        for (id, asset) in icons {
+            let expected = (asset.width as usize) * (asset.height as usize) * 4;
+            if asset.rgba.len() != expected || asset.width == 0 || asset.height == 0 {
+                continue;
+            }
+            let img = ColorImage::from_rgba_unmultiplied(
+                [asset.width as usize, asset.height as usize],
+                &asset.rgba,
+            );
+            match state.custom_brush_icon_textures.get_mut(id) {
+                Some(tex) => tex.set(img, TextureOptions::LINEAR),
+                None => {
+                    let tex = ctx.load_texture(
+                        format!("saier_brush_icon_{id}"),
+                        img,
+                        TextureOptions::LINEAR,
+                    );
+                    state.custom_brush_icon_textures.insert(id.clone(), tex);
+                }
+            }
+        }
+    }
+
+    let (rw, rh, r_rgba, r_rev) = ctrl.reference_image_pixels();
+    if r_rev != state.ref_img_rev {
+        state.ref_img_rev = r_rev;
+        let expected = (rw as usize) * (rh as usize) * 4;
+        if rw > 0 && rh > 0 && r_rgba.len() == expected {
+            let vm_ref = ctrl.view_model_for_frame(false).ref_image;
+            let mut disp = r_rgba.to_vec();
+            if vm_ref.flip_h {
+                for y in 0..rh as usize {
+                    let row = &mut disp[y * rw as usize * 4..(y + 1) * rw as usize * 4];
+                    for x in 0..(rw as usize / 2) {
+                        let opp = rw as usize - 1 - x;
+                        for c in 0..4 {
+                            row.swap(x * 4 + c, opp * 4 + c);
+                        }
+                    }
+                }
+            }
+            if vm_ref.grayscale {
+                for px in disp.chunks_exact_mut(4) {
+                    let luma = (0.299 * f32::from(px[0])
+                        + 0.587 * f32::from(px[1])
+                        + 0.114 * f32::from(px[2]))
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                    px[0] = luma;
+                    px[1] = luma;
+                    px[2] = luma;
+                }
+            }
+            let img = ColorImage::from_rgba_unmultiplied([rw as usize, rh as usize], &disp);
+            match &mut state.ref_img_tex {
+                Some(tex) => tex.set(img, TextureOptions::LINEAR),
+                None => {
+                    state.ref_img_tex =
+                        Some(ctx.load_texture("saier_ref_image", img, TextureOptions::LINEAR));
+                }
+            }
+        } else {
+            state.ref_img_tex = None;
+        }
+    }
 }
 
 struct ThemePalette {
@@ -184,39 +337,81 @@ impl ThemePalette {
     }
 }
 
-/// Loads macOS system Latin + CJK + monospace fonts so Chinese & English UI and tabular numbers render cleanly.
+/// Loads OS system Latin + CJK + monospace fonts so Chinese & English UI and tabular numbers render cleanly on macOS, Windows, and Linux.
 pub fn install_system_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
-    if let Ok(bytes) = std::fs::read("/System/Library/Fonts/SFNS.ttf") {
-        fonts.font_data.insert(
-            "system_sans".to_owned(),
-            Arc::new(FontData::from_owned(bytes)),
-        );
-        fonts
-            .families
-            .entry(FontFamily::Proportional)
-            .or_default()
-            .insert(0, "system_sans".to_owned());
+    let sans_candidates: &[&str] = &[
+        #[cfg(target_os = "macos")]
+        "/System/Library/Fonts/SFNS.ttf",
+        #[cfg(target_os = "windows")]
+        r"C:\Windows\Fonts\segoeui.ttf",
+        #[cfg(target_os = "windows")]
+        r"C:\Windows\Fonts\msyh.ttc",
+        #[cfg(all(unix, not(target_os = "macos")))]
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        #[cfg(all(unix, not(target_os = "macos")))]
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    ];
+    for path in sans_candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts.font_data.insert(
+                "system_sans".to_owned(),
+                Arc::new(FontData::from_owned(bytes)),
+            );
+            fonts
+                .families
+                .entry(FontFamily::Proportional)
+                .or_default()
+                .insert(0, "system_sans".to_owned());
+            break;
+        }
     }
 
-    if let Ok(bytes) = std::fs::read("/System/Library/Fonts/SFNSMono.ttf") {
-        fonts.font_data.insert(
-            "system_mono".to_owned(),
-            Arc::new(FontData::from_owned(bytes)),
-        );
-        fonts
-            .families
-            .entry(FontFamily::Monospace)
-            .or_default()
-            .insert(0, "system_mono".to_owned());
+    let mono_candidates: &[&str] = &[
+        #[cfg(target_os = "macos")]
+        "/System/Library/Fonts/SFNSMono.ttf",
+        #[cfg(target_os = "windows")]
+        r"C:\Windows\Fonts\consola.ttf",
+        #[cfg(all(unix, not(target_os = "macos")))]
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    ];
+    for path in mono_candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts.font_data.insert(
+                "system_mono".to_owned(),
+                Arc::new(FontData::from_owned(bytes)),
+            );
+            fonts
+                .families
+                .entry(FontFamily::Monospace)
+                .or_default()
+                .insert(0, "system_mono".to_owned());
+            break;
+        }
     }
 
-    let cjk_candidates = [
+    let cjk_candidates: &[&str] = &[
+        #[cfg(target_os = "macos")]
         "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        #[cfg(target_os = "macos")]
         "/System/Library/Fonts/PingFang.ttc",
+        #[cfg(target_os = "macos")]
         "/System/Library/Fonts/STHeiti Light.ttc",
+        #[cfg(target_os = "macos")]
         "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        #[cfg(target_os = "windows")]
+        r"C:\Windows\Fonts\msyh.ttc",
+        #[cfg(target_os = "windows")]
+        r"C:\Windows\Fonts\msyhbd.ttc",
+        #[cfg(target_os = "windows")]
+        r"C:\Windows\Fonts\simsun.ttc",
+        #[cfg(all(unix, not(target_os = "macos")))]
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        #[cfg(all(unix, not(target_os = "macos")))]
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        #[cfg(all(unix, not(target_os = "macos")))]
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
     ];
     for path in cjk_candidates {
         if let Ok(bytes) = std::fs::read(path) {
@@ -330,6 +525,7 @@ pub fn render_ui(
         let canvas_rect = ui.available_rect_before_wrap();
         draw_selection_overlay(&ctx, &p, vm, canvas_rect);
         draw_transform_overlay(&ctx, &p, vm, canvas_rect, &mut actions);
+        draw_predicted_stroke_overlay(&ctx, vm, canvas_rect);
         draw_brush_cursor(&ctx, vm, canvas_rect);
         draw_stabilizer_guide(&ctx, &p, vm, canvas_rect);
         draw_eyedropper_loupe(&ctx, &p, vm);
@@ -361,6 +557,14 @@ pub fn render_ui(
             render_top_toolbar(ui, &p, vm, state, &mut actions);
         });
 
+    // 1b. Document Tabs Strip
+    egui::Panel::top("saier_doc_tabs")
+        .exact_size(24.0)
+        .frame(bar_frame(&p, false))
+        .show(ui, |ui| {
+            render_document_tabs_bar(ui, &p, vm, &mut actions);
+        });
+
     // 2. Bottom Compact Status Bar
     egui::Panel::bottom("saier_status_bar")
         .exact_size(24.0)
@@ -374,7 +578,7 @@ pub fn render_ui(
         .exact_size(44.0)
         .frame(dock_frame(&p, 6))
         .show(ui, |ui| {
-            render_left_tool_strip(ui, &p, vm, &mut actions);
+            render_left_tool_strip(ui, &p, vm, state, &mut actions);
         });
 
     // 4. Left Dock: SAI2 Color Wheel + Brush & Tool Properties
@@ -406,7 +610,7 @@ pub fn render_ui(
                         ui.add_space(4.0);
                         ui.separator();
                         ui.add_space(2.0);
-                        render_brush_properties_section(ui, &p, vm, &mut actions);
+                        render_brush_properties_section(ui, &p, vm, state, &mut actions);
                     });
             });
     }
@@ -429,8 +633,12 @@ pub fn render_ui(
 
     // 6. Clipped Live Canvas Overlays
     draw_perspective_overlay(&ctx, &p, vm, canvas_rect);
+    draw_ruler_and_symmetry_overlay(&ctx, &p, vm, canvas_rect);
     draw_selection_overlay(&ctx, &p, vm, canvas_rect);
+    draw_vector_overlay(&ctx, &p, vm, canvas_rect);
+    draw_gradient_preview_overlay(&ctx, &p, vm, canvas_rect);
     draw_transform_overlay(&ctx, &p, vm, canvas_rect, &mut actions);
+    draw_predicted_stroke_overlay(&ctx, vm, canvas_rect);
     draw_brush_cursor(&ctx, vm, canvas_rect);
     draw_stabilizer_guide(&ctx, &p, vm, canvas_rect);
     draw_eyedropper_loupe(&ctx, &p, vm);
@@ -450,7 +658,7 @@ pub fn render_ui(
 
     match vm.active_popover {
         ActivePopover::Actions => {
-            render_actions_popover(&ctx, &p, vm, &mut actions);
+            render_actions_popover(&ctx, &p, vm, state, &mut actions);
         }
         ActivePopover::PluginsAndKeys => {
             render_plugins_keys_popover(&ctx, &p, vm, &mut actions);
@@ -459,6 +667,19 @@ pub fn render_ui(
             render_reference_3d_popover(&ctx, &p, vm, state, &mut actions);
         }
         _ => {}
+    }
+
+    if vm.autosave_available {
+        render_autosave_banner(&ctx, &p, vm, &mut actions);
+    }
+    if vm.ref_image.visible {
+        render_reference_image_window(&ctx, &p, vm, state, &mut actions);
+    }
+    if vm.animation.enabled {
+        render_animation_timeline_bar(&ctx, &p, vm, bottom_offset, &mut actions);
+    }
+    if vm.quit_confirm_open {
+        render_quit_confirm_modal(&ctx, &p, vm, &mut actions);
     }
 
     actions
@@ -498,12 +719,19 @@ fn render_top_toolbar(
                             }
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 1.5;
-                                let label_resp = ui.label(
-                                    RichText::new(loc.app_name())
-                                        .strong()
-                                        .size(13.0)
-                                        .color(p.text_primary),
-                                );
+                                let title = if vm.has_unsaved_changes {
+                                    format!("{} ●", loc.app_name())
+                                } else {
+                                    loc.app_name().to_owned()
+                                };
+                                let label_resp =
+                                    ui.label(RichText::new(title).strong().size(13.0).color(
+                                        if vm.has_unsaved_changes {
+                                            p.accent
+                                        } else {
+                                            p.text_primary
+                                        },
+                                    ));
                                 let stripe_w = label_resp.rect.width().max(26.0);
                                 let (rect, _) = ui.allocate_exact_size(
                                     Vec2::new(stripe_w, 2.0),
@@ -575,6 +803,32 @@ fn render_top_toolbar(
                                 } else {
                                     actions.push(StudioAction::BeginFreeTransform);
                                 }
+                            }
+
+                            if ui
+                                .selectable_label(
+                                    vm.ref_image.visible,
+                                    RichText::new(loc.pick("参考图", "Ref")).size(11.0),
+                                )
+                                .on_hover_text(
+                                    loc.pick("浮窗参考图与取色", "Floating Reference Window"),
+                                )
+                                .clicked()
+                            {
+                                actions.push(StudioAction::ToggleReferenceWindow);
+                            }
+
+                            if ui
+                                .selectable_label(
+                                    vm.animation.enabled,
+                                    RichText::new(loc.pick("动画", "Anim")).size(11.0),
+                                )
+                                .on_hover_text(
+                                    loc.pick("逐帧动画时间轴与洋葱皮", "Frame Animation Timeline"),
+                                )
+                                .clicked()
+                            {
+                                actions.push(StudioAction::ToggleAnimationTimeline);
                             }
 
                             if icon_pill_button(
@@ -769,29 +1023,49 @@ fn render_top_toolbar(
 
                             ui.separator();
 
-                            // Recording & Replay pill
-                            ui.label(
+                            // Recording & Replay pill (click count to pause/resume timelapse capture)
+                            let rec_dot = if vm.timelapse_recording {
                                 RichText::new(format!("● {}", vm.timelapse_frames))
                                     .monospace()
                                     .size(11.0)
-                                    .color(Color32::from_rgb(0xff, 0x6b, 0x4a)),
-                            )
-                            .on_hover_text(format!(
-                                "{} {:.1} KB · {} {} ({:.2} KB zstd)",
-                                loc.pick("延时", "Timelapse"),
-                                (vm.timelapse_bytes as f64) / 1024.0,
-                                loc.pick("轨迹", "Trajectory"),
-                                vm.trajectory_strokes,
-                                (vm.trajectory_compressed_bytes as f64) / 1024.0
-                            ));
+                                    .color(Color32::from_rgb(0xff, 0x6b, 0x4a))
+                            } else {
+                                RichText::new(format!("⏸ {}", vm.timelapse_frames))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(p.text_muted)
+                            };
+                            if ui
+                                .selectable_label(false, rec_dot)
+                                .on_hover_text(format!(
+                                    "{} · {} {:.1} KB · {} {} ({:.2} KB zstd)\n{}",
+                                    if vm.timelapse_recording {
+                                        loc.pick("录制中", "Recording")
+                                    } else {
+                                        loc.pick("已暂停录制", "Paused")
+                                    },
+                                    loc.pick("延时", "Timelapse"),
+                                    (vm.timelapse_bytes as f64) / 1024.0,
+                                    loc.pick("轨迹", "Trajectory"),
+                                    vm.trajectory_strokes,
+                                    (vm.trajectory_compressed_bytes as f64) / 1024.0,
+                                    loc.pick(
+                                        "点击切换暂停/继续录制",
+                                        "Click to pause/resume timelapse recording"
+                                    ),
+                                ))
+                                .clicked()
+                            {
+                                actions.push(StudioAction::ToggleTimelapseRecording);
+                            }
                             if ui
                                 .selectable_label(
                                     vm.replay_mode,
                                     RichText::new(loc.pick("回放", "Replay")).size(11.0),
                                 )
                                 .on_hover_text(loc.pick(
-                                    "在画布上逐笔预览绘制轨迹",
-                                    "Preview stroke-by-stroke replay on canvas",
+                                    "在画布上预览完整延时摄影 / 逐笔轨迹回放",
+                                    "Preview full timelapse or stroke-by-stroke replay on canvas",
                                 ))
                                 .clicked()
                             {
@@ -1020,7 +1294,9 @@ fn render_bottom_status_bar(ui: &mut Ui, p: &ThemePalette, vm: &StudioViewModel)
                 };
                 ui.label(
                     RichText::new(format!(
-                        "{CANVAS_W}×{CANVAS_H} · {coord_txt} · {} ({}) · {} {}",
+                        "{}×{} · {coord_txt} · {} ({}) · {} {}",
+                        vm.canvas_width,
+                        vm.canvas_height,
                         i18n::tool_label(loc, vm.tool),
                         vm.tool_shortcut(vm.tool),
                         loc.pick("抖动", "Stab"),
@@ -1052,6 +1328,7 @@ fn render_left_tool_strip(
     ui: &mut Ui,
     p: &ThemePalette,
     vm: &StudioViewModel,
+    state: &UiRuntimeState,
     actions: &mut Vec<StudioAction>,
 ) {
     let loc = vm.locale;
@@ -1093,10 +1370,11 @@ fn render_left_tool_strip(
                         ui.painter()
                             .rect_filled(rect, CornerRadius::same(7), p.control_hover);
                     }
-                    paint_icon(
+                    paint_brush_icon(
                         ui.painter(),
                         rect,
-                        tool_icon(tool),
+                        vm.tool_icon_id(tool),
+                        &state.custom_brush_icon_textures,
                         if active { p.accent } else { p.text_primary },
                         1.55,
                     );
@@ -1167,12 +1445,56 @@ fn render_brush_properties_section(
     ui: &mut Ui,
     p: &ThemePalette,
     vm: &StudioViewModel,
+    state: &mut UiRuntimeState,
     actions: &mut Vec<StudioAction>,
 ) {
     let loc = vm.locale;
     let inner_w = ui.available_width();
 
     ui.horizontal(|ui| {
+        let (icon_rect, icon_resp) =
+            ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::click());
+        ui.painter().rect_filled(
+            icon_rect,
+            CornerRadius::same(6),
+            if state.brush_icon_picker_open {
+                p.accent_fill
+            } else {
+                p.control_bg
+            },
+        );
+        ui.painter().rect_stroke(
+            icon_rect,
+            CornerRadius::same(6),
+            Stroke::new(
+                1.0,
+                if state.brush_icon_picker_open || icon_resp.hovered() {
+                    p.accent
+                } else {
+                    p.border
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        paint_brush_icon(
+            ui.painter(),
+            icon_rect,
+            &vm.active_brush_icon,
+            &state.custom_brush_icon_textures,
+            if state.brush_icon_picker_open {
+                p.accent
+            } else {
+                p.text_primary
+            },
+            1.45,
+        );
+        if icon_resp
+            .on_hover_text(loc.pick("自定义 / 切换笔刷图标", "Customize / Switch Brush Icon"))
+            .clicked()
+        {
+            state.brush_icon_picker_open = !state.brush_icon_picker_open;
+        }
+
         ui.label(
             RichText::new(loc.pick("笔刷与工具", "Brush & Tool"))
                 .strong()
@@ -1190,6 +1512,149 @@ fn render_brush_properties_section(
             );
         });
     });
+
+    if state.brush_icon_picker_open {
+        ui.add_space(4.0);
+        Frame::new()
+            .fill(p.control_bg)
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(loc.pick("笔刷图标库", "Brush Icon Picker"))
+                            .strong()
+                            .size(10.5)
+                            .color(p.accent),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .button(RichText::new(loc.pick("还原", "Reset")).size(10.0))
+                            .clicked()
+                        {
+                            actions.push(StudioAction::ResetActiveBrushIcon);
+                        }
+                    });
+                });
+                ui.add_space(3.0);
+                egui::Grid::new("brush_icon_grid")
+                    .num_columns(8)
+                    .spacing([3.0, 3.0])
+                    .show(ui, |ui| {
+                        for (idx, preset) in BRUSH_ICON_PRESETS.iter().enumerate() {
+                            let selected = vm.active_brush_icon == preset.id;
+                            let (r, resp) =
+                                ui.allocate_exact_size(Vec2::splat(22.0), egui::Sense::click());
+                            ui.painter().rect_filled(
+                                r,
+                                CornerRadius::same(5),
+                                if selected {
+                                    p.accent_fill
+                                } else if resp.hovered() {
+                                    p.control_hover
+                                } else {
+                                    p.panel_bg
+                                },
+                            );
+                            if selected {
+                                ui.painter().rect_stroke(
+                                    r,
+                                    CornerRadius::same(5),
+                                    Stroke::new(1.0, p.accent),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            paint_icon(
+                                ui.painter(),
+                                r,
+                                preset.kind,
+                                if selected { p.accent } else { p.text_primary },
+                                1.35,
+                            );
+                            let tip = loc.pick(preset.label_zh, preset.label_en);
+                            if resp.on_hover_text(tip).clicked() {
+                                actions
+                                    .push(StudioAction::SetActiveBrushIcon(preset.id.to_owned()));
+                            }
+                            if idx % 8 == 7 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+
+                if !vm.custom_icon_ids.is_empty() {
+                    ui.add_space(3.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::splat(3.0);
+                        for cid in &vm.custom_icon_ids {
+                            let selected = vm.active_brush_icon == *cid;
+                            let (r, resp) =
+                                ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::click());
+                            ui.painter().rect_filled(
+                                r,
+                                CornerRadius::same(5),
+                                if selected { p.accent_fill } else { p.panel_bg },
+                            );
+                            if selected {
+                                ui.painter().rect_stroke(
+                                    r,
+                                    CornerRadius::same(5),
+                                    Stroke::new(1.0, p.accent),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            paint_brush_icon(
+                                ui.painter(),
+                                r,
+                                cid,
+                                &state.custom_brush_icon_textures,
+                                p.text_primary,
+                                1.4,
+                            );
+                            if resp.on_hover_text(cid).clicked() {
+                                actions.push(StudioAction::SetActiveBrushIcon(cid.clone()));
+                            }
+                        }
+                    });
+                }
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(loc.pick("字标", "Glyph")).size(10.0));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.custom_icon_glyph_input)
+                            .desired_width(48.0)
+                            .hint_text("G / 笔"),
+                    );
+                    if ui
+                        .button(RichText::new(loc.pick("应用", "Apply")).size(10.0))
+                        .clicked()
+                    {
+                        let g = state.custom_icon_glyph_input.trim();
+                        if !g.is_empty() {
+                            actions.push(StudioAction::SetActiveBrushIcon(format!("glyph:{g}")));
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("PNG").size(10.0));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.custom_icon_path_input)
+                            .desired_width((inner_w - 92.0).max(68.0))
+                            .hint_text("/path/icon.png"),
+                    );
+                    if ui
+                        .button(RichText::new(loc.pick("载入", "Load")).size(10.0))
+                        .clicked()
+                    {
+                        actions.push(StudioAction::LoadCustomBrushIconFromPath(
+                            state.custom_icon_path_input.clone(),
+                        ));
+                    }
+                });
+            });
+    }
     ui.add_space(4.0);
 
     let preset_btn_w = ((inner_w - 10.0) / 3.0).floor().max(54.0);
@@ -1208,17 +1673,47 @@ fn render_brush_properties_section(
             .into_iter()
             .enumerate()
             {
-                let active = vm.tool == tool;
-                if ui
-                    .add_sized(
-                        [preset_btn_w, 25.0],
-                        egui::Button::selectable(
-                            active,
-                            RichText::new(i18n::tool_label(loc, tool)).size(10.5),
-                        ),
-                    )
-                    .clicked()
-                {
+                let active = vm.tool == tool && vm.active_custom_preset_id.is_none();
+                let (rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(preset_btn_w, 26.0), egui::Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::same(6),
+                    if active {
+                        p.accent_fill
+                    } else if resp.hovered() {
+                        p.control_hover
+                    } else {
+                        p.control_bg
+                    },
+                );
+                ui.painter().rect_stroke(
+                    rect,
+                    CornerRadius::same(6),
+                    Stroke::new(1.0, if active { p.accent } else { p.border }),
+                    egui::StrokeKind::Inside,
+                );
+                let icon_rect = Rect::from_min_size(
+                    Pos2::new(rect.min.x + 4.0, rect.min.y + 4.0),
+                    Vec2::splat(18.0),
+                );
+                let fg = if active { p.accent } else { p.text_primary };
+                paint_brush_icon(
+                    ui.painter(),
+                    icon_rect,
+                    vm.tool_icon_id(tool),
+                    &state.custom_brush_icon_textures,
+                    fg,
+                    1.3,
+                );
+                ui.painter().text(
+                    Pos2::new(icon_rect.max.x + 3.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    i18n::tool_label(loc, tool),
+                    egui::FontId::proportional(10.5),
+                    fg,
+                );
+                if resp.clicked() {
                     actions.push(StudioAction::SelectTool(tool));
                 }
                 if i % 3 == 2 {
@@ -1226,6 +1721,99 @@ fn render_brush_properties_section(
                 }
             }
         });
+
+    if !vm.custom_presets.is_empty() {
+        ui.add_space(5.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(loc.pick("自定义笔刷预设", "Custom Brushes"))
+                    .size(10.5)
+                    .color(p.text_muted),
+            );
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+            for preset in &vm.custom_presets {
+                let active = vm.active_custom_preset_id.as_deref() == Some(preset.id.as_str());
+                let row_w = (inner_w - 8.0).clamp(88.0, 180.0);
+                let (rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(row_w, 24.0), egui::Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::same(6),
+                    if active {
+                        p.accent_fill
+                    } else if resp.hovered() {
+                        p.control_hover
+                    } else {
+                        p.control_bg
+                    },
+                );
+                ui.painter().rect_stroke(
+                    rect,
+                    CornerRadius::same(6),
+                    Stroke::new(1.0, if active { p.accent } else { p.border }),
+                    egui::StrokeKind::Inside,
+                );
+                let icon_rect = Rect::from_min_size(
+                    Pos2::new(rect.min.x + 3.0, rect.min.y + 3.0),
+                    Vec2::splat(18.0),
+                );
+                let fg = if active { p.accent } else { p.text_primary };
+                paint_brush_icon(
+                    ui.painter(),
+                    icon_rect,
+                    &preset.icon,
+                    &state.custom_brush_icon_textures,
+                    fg,
+                    1.3,
+                );
+                ui.painter().text(
+                    Pos2::new(icon_rect.max.x + 4.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    format!("{} · {:.0}px", preset.name, preset.radius),
+                    egui::FontId::proportional(10.0),
+                    fg,
+                );
+                if resp.clicked() {
+                    actions.push(StudioAction::SelectCustomBrushPreset(preset.id.clone()));
+                    state.rename_preset_buf = preset.name.clone();
+                    state.rename_preset_target = Some(preset.id.clone());
+                }
+                if ui
+                    .button(RichText::new("×").size(10.5).color(p.text_muted))
+                    .on_hover_text(loc.pick("删除自定义笔刷", "Delete custom brush"))
+                    .clicked()
+                {
+                    actions.push(StudioAction::DeleteCustomBrushPreset(preset.id.clone()));
+                }
+            }
+        });
+        if let Some(active_id) = &vm.active_custom_preset_id {
+            if state.rename_preset_target.as_deref() != Some(active_id.as_str()) {
+                if let Some(found) = vm.custom_presets.iter().find(|p| p.id == *active_id) {
+                    state.rename_preset_buf = found.name.clone();
+                    state.rename_preset_target = Some(active_id.clone());
+                }
+            }
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.rename_preset_buf)
+                        .desired_width((inner_w - 64.0).max(80.0))
+                        .hint_text(loc.pick("重命名预设", "Rename preset")),
+                );
+                if ui
+                    .button(RichText::new(loc.pick("改名", "Rename")).size(10.0))
+                    .clicked()
+                {
+                    actions.push(StudioAction::RenameCustomBrushPreset {
+                        id: active_id.clone(),
+                        name: state.rename_preset_buf.clone(),
+                    });
+                }
+            });
+        }
+    }
 
     ui.add_space(6.0);
 
@@ -1281,7 +1869,7 @@ fn render_brush_properties_section(
         loc.pick("笔径", "Size"),
         &format!("{radius:.0} px"),
         &mut radius,
-        1.0..=64.0,
+        1.0..=120.0,
         |v| actions.push(StudioAction::SetRadius(v)),
     );
 
@@ -1341,6 +1929,43 @@ fn render_brush_properties_section(
         actions.push(StudioAction::SetStabilizerLevel(lvl.round() as u8));
     }
 
+    if vm.tool == ActiveTool::Liquify {
+        ui.add_space(4.0);
+        ui.separator();
+        ui.label(
+            RichText::new(loc.pick("液化变形模式", "Liquify Mode"))
+                .size(11.0)
+                .color(p.accent),
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+            for (mode, zh, en) in [
+                (LiquifyMode::Push, "推涂", "Push"),
+                (LiquifyMode::Bloat, "膨胀", "Bloat"),
+                (LiquifyMode::Pinch, "捏缩", "Pinch"),
+                (LiquifyMode::TwirlCw, "顺旋", "Twirl CW"),
+                (LiquifyMode::TwirlCcw, "逆旋", "Twirl CCW"),
+            ] {
+                if ui
+                    .selectable_label(vm.liquify_mode == mode, loc.pick(zh, en))
+                    .clicked()
+                {
+                    actions.push(StudioAction::SetLiquifyMode(mode));
+                }
+            }
+        });
+        let mut strength = vm.liquify_strength;
+        slider_row(
+            ui,
+            p,
+            loc.pick("液化力度", "Strength"),
+            &format!("{:.0}%", strength * 100.0),
+            &mut strength,
+            0.05..=1.0,
+            |v| actions.push(StudioAction::SetLiquifyStrength(v)),
+        );
+    }
+
     if matches!(vm.tool, ActiveTool::Watercolor | ActiveTool::Smudge) {
         ui.add_space(4.0);
         ui.separator();
@@ -1368,6 +1993,173 @@ fn render_brush_properties_section(
             &mut persist,
             0.0..=0.98,
             |v| actions.push(StudioAction::SetWatercolorPersistence(v)),
+        );
+        if vm.tool == ActiveTool::Watercolor {
+            let mut wet = vm.watercolor_wet_edge;
+            slider_row(
+                ui,
+                p,
+                loc.pick("水彩湿边", "Wet Edge"),
+                &format!("{:.0}%", wet * 100.0),
+                &mut wet,
+                0.0..=1.0,
+                |v| actions.push(StudioAction::SetWatercolorWetEdge(v)),
+            );
+        }
+        let mut sample_all = vm.smudge_sample_all_layers;
+        if ui
+            .checkbox(
+                &mut sample_all,
+                RichText::new(loc.pick("混合下层颜色", "Sample All Visible Layers")).size(10.5),
+            )
+            .changed()
+        {
+            actions.push(StudioAction::SetSmudgeSampleAllLayers(sample_all));
+        }
+    }
+
+    if vm.tool == ActiveTool::FloodFill {
+        ui.add_space(4.0);
+        ui.separator();
+        ui.label(
+            RichText::new(loc.pick("油漆桶参数", "Bucket Fill"))
+                .size(11.0)
+                .color(p.accent),
+        );
+        let mut tol = vm.fill_tolerance;
+        slider_row(
+            ui,
+            p,
+            loc.pick("色差容差", "Tolerance"),
+            &format!("{:.0}%", tol * 100.0),
+            &mut tol,
+            0.02..=0.80,
+            |v| actions.push(StudioAction::SetFillTolerance(v)),
+        );
+        let mut gap = vm.fill_close_gap_px as f32;
+        slider_row(
+            ui,
+            p,
+            loc.pick("缺口封闭", "Close Gap"),
+            &format!("{gap:.0} px"),
+            &mut gap,
+            0.0..=12.0,
+            |v| actions.push(StudioAction::SetFillCloseGap(v.round() as u32)),
+        );
+        let mut exp = vm.fill_expand_px as f32;
+        slider_row(
+            ui,
+            p,
+            loc.pick("区域扩张", "Expand"),
+            &format!("{exp:+.0} px"),
+            &mut exp,
+            -2.0..=6.0,
+            |v| actions.push(StudioAction::SetFillExpand(v.round() as i32)),
+        );
+        ui.horizontal_wrapped(|ui| {
+            for (mode, label) in [
+                (SampleSourceMode::LineArt, loc.pick("线稿层", "LineArt")),
+                (
+                    SampleSourceMode::AllVisible,
+                    loc.pick("全可见层", "Visible"),
+                ),
+                (SampleSourceMode::ActiveLayer, loc.pick("当前层", "Active")),
+            ] {
+                if ui
+                    .selectable_label(vm.fill_sample_mode == mode, RichText::new(label).size(10.0))
+                    .clicked()
+                {
+                    actions.push(StudioAction::SetFillSampleMode(mode));
+                }
+            }
+        });
+    } else if vm.tool == ActiveTool::MagicWand {
+        ui.add_space(4.0);
+        ui.separator();
+        ui.label(
+            RichText::new(loc.pick("魔棒参数", "Magic Wand"))
+                .size(11.0)
+                .color(p.accent),
+        );
+        let mut tol = vm.wand_tolerance;
+        slider_row(
+            ui,
+            p,
+            loc.pick("色差容差", "Tolerance"),
+            &format!("{:.0}%", tol * 100.0),
+            &mut tol,
+            0.02..=0.80,
+            |v| actions.push(StudioAction::SetWandTolerance(v)),
+        );
+        ui.horizontal_wrapped(|ui| {
+            for (mode, label) in [
+                (SampleSourceMode::LineArt, loc.pick("线稿层", "LineArt")),
+                (
+                    SampleSourceMode::AllVisible,
+                    loc.pick("全可见层", "Visible"),
+                ),
+                (SampleSourceMode::ActiveLayer, loc.pick("当前层", "Active")),
+            ] {
+                if ui
+                    .selectable_label(vm.wand_sample_mode == mode, RichText::new(label).size(10.0))
+                    .clicked()
+                {
+                    actions.push(StudioAction::SetWandSampleMode(mode));
+                }
+            }
+        });
+    } else if vm.tool == ActiveTool::Gradient {
+        ui.add_space(4.0);
+        ui.separator();
+        ui.label(
+            RichText::new(loc.pick("渐变参数", "Gradient Options"))
+                .size(11.0)
+                .color(p.accent),
+        );
+        let mut radial = vm.gradient_radial;
+        if ui
+            .checkbox(
+                &mut radial,
+                RichText::new(loc.pick("径向渐变", "Radial")).size(10.5),
+            )
+            .changed()
+        {
+            actions.push(StudioAction::SetGradientRadial(radial));
+        }
+        let mut to_trans = vm.gradient_to_transparent;
+        if ui
+            .checkbox(
+                &mut to_trans,
+                RichText::new(loc.pick("前景到透明", "FG to Transparent")).size(10.5),
+            )
+            .changed()
+        {
+            actions.push(StudioAction::SetGradientToTransparent(to_trans));
+        }
+    } else if vm.tool == ActiveTool::Text {
+        ui.add_space(4.0);
+        ui.separator();
+        ui.label(
+            RichText::new(loc.pick("文字工具 (点击画布放置)", "Text Tool (Click Canvas)"))
+                .size(11.0)
+                .color(p.accent),
+        );
+        let mut txt = vm.text_tool_content.clone();
+        if ui
+            .add(egui::TextEdit::singleline(&mut txt).desired_width((inner_w - 8.0).max(80.0)))
+            .changed()
+        {
+            actions.push(StudioAction::SetTextToolContent(txt));
+        }
+        let mut sz = vm.text_tool_size;
+        slider_row(
+            ui,
+            p,
+            loc.pick("字号", "Font Size"),
+            &format!("{sz:.0} px"),
+            &mut sz,
+            12.0..=160.0,
+            |v| actions.push(StudioAction::SetTextToolSize(v)),
         );
     }
 
@@ -1480,6 +2272,39 @@ fn render_brush_properties_section(
             |v| actions.push(StudioAction::SetBrushAngleJitter(v)),
         );
 
+        let mut p_gamma = vm.pressure_gamma;
+        slider_row(
+            ui,
+            p,
+            loc.pick("压感曲线 Gamma", "Pressure Gamma"),
+            &format!("{p_gamma:.2}"),
+            &mut p_gamma,
+            0.3..=2.5,
+            |v| actions.push(StudioAction::SetPressureGamma(v)),
+        );
+        ui.horizontal(|ui| {
+            let mut ps = vm.pressure_affects_size;
+            if ui
+                .checkbox(
+                    &mut ps,
+                    RichText::new(loc.pick("压感笔径", "P->Size")).size(10.0),
+                )
+                .changed()
+            {
+                actions.push(StudioAction::SetPressureAffectsSize(ps));
+            }
+            let mut po = vm.pressure_affects_opacity;
+            if ui
+                .checkbox(
+                    &mut po,
+                    RichText::new(loc.pick("压感浓度", "P->Alpha")).size(10.0),
+                )
+                .changed()
+            {
+                actions.push(StudioAction::SetPressureAffectsOpacity(po));
+            }
+        });
+
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
@@ -1506,22 +2331,6 @@ fn render_brush_properties_section(
                 actions.push(StudioAction::ImportBrushPackage);
             }
         });
-
-        if !vm.custom_presets.is_empty() {
-            ui.add_space(3.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                for (id, name) in &vm.custom_presets {
-                    let active = vm.active_custom_preset_id.as_deref() == Some(id.as_str());
-                    if ui
-                        .selectable_label(active, RichText::new(name).size(10.5))
-                        .clicked()
-                    {
-                        actions.push(StudioAction::SelectCustomBrushPreset(id.clone()));
-                    }
-                }
-            });
-        }
     });
 
     if vm.tool.is_selection_tool() || vm.has_selection || vm.free_transform_active {
@@ -1574,6 +2383,26 @@ fn render_brush_properties_section(
                 actions.push(StudioAction::BeginFreeTransform);
             }
         });
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+            if ui.small_button(loc.pick("扩边 2px", "+2px")).clicked() {
+                actions.push(StudioAction::ExpandSelection(2));
+            }
+            if ui.small_button(loc.pick("收缩 2px", "-2px")).clicked() {
+                actions.push(StudioAction::ContractSelection(2));
+            }
+            if ui.small_button(loc.pick("羽化 3px", "Feather")).clicked() {
+                actions.push(StudioAction::FeatherSelection(3));
+            }
+            if let Some(active) = &vm.active_layer {
+                if ui
+                    .small_button(loc.pick("提取图层选区", "From Layer α"))
+                    .clicked()
+                {
+                    actions.push(StudioAction::SelectLayerOpacity(active.id));
+                }
+            }
+        });
     }
 }
 
@@ -1581,7 +2410,7 @@ fn render_right_studio_panel(
     ui: &mut Ui,
     p: &ThemePalette,
     vm: &StudioViewModel,
-    state: &UiRuntimeState,
+    state: &mut UiRuntimeState,
     actions: &mut Vec<StudioAction>,
 ) {
     let loc = vm.locale;
@@ -1600,7 +2429,7 @@ fn render_right_studio_panel(
                 (true, true) => format!("{} · {deg:+.0}°", loc.pick("镜像", "Flip")),
                 (true, false) => loc.pick("已水平镜像", "Flipped H").to_owned(),
                 (false, true) => format!("{} {deg:+.0}°", loc.pick("旋转", "Rot")),
-                (false, false) => format!("{CANVAS_W}×{CANVAS_H}"),
+                (false, false) => format!("{}×{}", vm.canvas_width, vm.canvas_height),
             };
             ui.label(
                 RichText::new(flag)
@@ -1640,8 +2469,8 @@ fn render_right_studio_panel(
                         let u = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
                         let v = ((pos.y - rect.min.y) / rect.height()).clamp(0.0, 1.0);
                         actions.push(StudioAction::PanToDocPoint(
-                            u * (CANVAS_W as f32),
-                            v * (CANVAS_H as f32),
+                            u * (vm.canvas_width as f32),
+                            v * (vm.canvas_height as f32),
                         ));
                     }
                 }
@@ -1742,6 +2571,19 @@ fn render_right_studio_panel(
                 actions.push(StudioAction::AddGroupLayer);
             }
             if ui
+                .button(RichText::new(loc.pick("+ 调色", "+ Adj")).size(10.5))
+                .on_hover_text(loc.pick("新建色相/饱和度调整图层", "New Adjustment Layer"))
+                .clicked()
+            {
+                actions.push(StudioAction::AddAdjustmentLayer(
+                    AdjustmentSpec::HueSaturation {
+                        hue: 0.0,
+                        saturation: 0.0,
+                        lightness: 0.0,
+                    },
+                ));
+            }
+            if ui
                 .button(RichText::new(loc.pick("+ 矢量", "+ Vec")).size(10.5))
                 .on_hover_text(loc.pick("新建矢量图层", "New Vector Layer"))
                 .clicked()
@@ -1840,6 +2682,170 @@ fn render_right_studio_panel(
                 actions.push(StudioAction::SetLayerRole(active.id, next_role));
             }
         });
+        // SAI2 Watercolor Edge + Layer Mask + Folder Nesting Controls
+        if !active.is_adjustment {
+            let mut fringe = active.watercolor_fringe;
+            slider_row(
+                ui,
+                p,
+                loc.pick("水彩边缘", "Watercolor Edge"),
+                &format!("{:.0}%", fringe * 100.0),
+                &mut fringe,
+                0.0..=1.0,
+                |v| {
+                    actions.push(StudioAction::SetLayerWatercolorFringe {
+                        id: active.id,
+                        fringe: v,
+                    })
+                },
+            );
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+            if !active.has_mask {
+                if ui.small_button(loc.pick("+ 蒙版", "+ Mask")).clicked() {
+                    actions.push(StudioAction::AddLayerMask(active.id));
+                }
+            } else {
+                if ui
+                    .selectable_label(active.editing_mask, loc.pick("画蒙版", "Edit Mask"))
+                    .clicked()
+                {
+                    actions.push(StudioAction::ToggleEditLayerMask(active.id));
+                }
+                if ui
+                    .selectable_label(active.mask_enabled, loc.pick("启用蒙版", "Mask On"))
+                    .clicked()
+                {
+                    actions.push(StudioAction::ToggleLayerMaskEnabled(active.id));
+                }
+                if ui.small_button(loc.pick("删蒙版", "Del Mask")).clicked() {
+                    actions.push(StudioAction::DeleteLayerMask(active.id));
+                }
+            }
+            if active.depth > 0 && ui.small_button(loc.pick("移出组", "Unnest")).clicked() {
+                actions.push(StudioAction::MoveLayerOutOfGroup(active.id));
+            }
+            if let Some(target_group) = vm
+                .layers
+                .iter()
+                .find(|l| l.is_group && l.id != active.id && active.parent_id != Some(l.id))
+            {
+                if ui
+                    .small_button(loc.pick("入组", "Nest"))
+                    .on_hover_text(&target_group.name)
+                    .clicked()
+                {
+                    actions.push(StudioAction::MoveLayerIntoGroup {
+                        layer_id: active.id,
+                        group_id: target_group.id,
+                    });
+                }
+            }
+        });
+        if let Some(spec) = &active.adjustment_spec {
+            match spec.clone() {
+                AdjustmentSpec::HueSaturation {
+                    mut hue,
+                    mut saturation,
+                    mut lightness,
+                } => {
+                    let mut changed = false;
+                    changed |= ui
+                        .add(egui::Slider::new(&mut hue, -180.0..=180.0).text("H"))
+                        .changed();
+                    changed |= ui
+                        .add(egui::Slider::new(&mut saturation, -1.0..=1.0).text("S"))
+                        .changed();
+                    changed |= ui
+                        .add(egui::Slider::new(&mut lightness, -1.0..=1.0).text("L"))
+                        .changed();
+                    if changed {
+                        actions.push(StudioAction::UpdateAdjustmentLayer {
+                            id: active.id,
+                            spec: AdjustmentSpec::HueSaturation {
+                                hue,
+                                saturation,
+                                lightness,
+                            },
+                        });
+                    }
+                }
+                AdjustmentSpec::BrightnessContrast {
+                    mut brightness,
+                    mut contrast,
+                } => {
+                    let mut changed = false;
+                    changed |= ui
+                        .add(egui::Slider::new(&mut brightness, -0.5..=0.5).text("B"))
+                        .changed();
+                    changed |= ui
+                        .add(egui::Slider::new(&mut contrast, -0.5..=1.0).text("C"))
+                        .changed();
+                    if changed {
+                        actions.push(StudioAction::UpdateAdjustmentLayer {
+                            id: active.id,
+                            spec: AdjustmentSpec::BrightnessContrast {
+                                brightness,
+                                contrast,
+                            },
+                        });
+                    }
+                }
+                AdjustmentSpec::Levels {
+                    mut black,
+                    mut gamma,
+                    mut white,
+                } => {
+                    let mut changed = false;
+                    changed |= ui
+                        .add(egui::Slider::new(&mut black, 0.0..=0.45).text("Blk"))
+                        .changed();
+                    changed |= ui
+                        .add(egui::Slider::new(&mut gamma, 0.2..=3.0).text("Gam"))
+                        .changed();
+                    changed |= ui
+                        .add(egui::Slider::new(&mut white, 0.55..=1.0).text("Wht"))
+                        .changed();
+                    if changed {
+                        actions.push(StudioAction::UpdateAdjustmentLayer {
+                            id: active.id,
+                            spec: AdjustmentSpec::Levels {
+                                black,
+                                gamma,
+                                white,
+                            },
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        if vm.active_layer_is_vector {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(5.0, 3.0);
+                if ui
+                    .small_button(loc.pick("前景色统一改线色", "Recolor Strokes"))
+                    .clicked()
+                {
+                    actions.push(StudioAction::RecolorActiveVectorLayer(vm.color));
+                }
+                if ui
+                    .small_button(loc.pick("栅格化图层", "Rasterize"))
+                    .clicked()
+                {
+                    actions.push(StudioAction::RasterizeVectorLayer(active.id));
+                }
+                if !vm.vector_curve_preview_screen.is_empty()
+                    && vm.tool == ActiveTool::VectorCurve
+                    && ui
+                        .small_button(loc.pick("确认曲线 (Enter)", "Commit Curve"))
+                        .clicked()
+                {
+                    actions.push(StudioAction::CommitActiveVectorCurve);
+                }
+            });
+        }
     }
 
     ui.add_space(4.0);
@@ -1859,140 +2865,215 @@ fn render_right_studio_panel(
                 } else {
                     p.control_bg
                 };
-                Frame::new()
-                    .fill(row_fill)
-                    .stroke(Stroke::new(
-                        1.0,
-                        if layer.is_active { p.accent } else { p.border },
-                    ))
-                    .corner_radius(CornerRadius::same(7))
-                    .inner_margin(Margin::symmetric(6, 5))
-                    .show(ui, |ui| {
-                        let row_w = ui.available_width();
-                        let text_w = (row_w - 30.0 - 24.0 - 24.0).max(60.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let (t_rect, t_resp) =
-                                ui.allocate_exact_size(Vec2::splat(30.0), egui::Sense::click());
-                            ui.painter().rect_filled(
-                                t_rect,
-                                CornerRadius::same(5),
-                                Color32::from_rgb(235, 237, 242),
-                            );
-                            if let Some(tex) = state.layer_thumbs.get(&layer.id) {
-                                ui.painter().image(
-                                    tex.id(),
-                                    t_rect.shrink(1.0),
-                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                    Color32::WHITE,
-                                );
-                            } else if layer.is_group {
-                                paint_icon(
-                                    ui.painter(),
-                                    t_rect,
-                                    IconKind::Folder,
-                                    p.text_muted,
-                                    1.4,
-                                );
-                            }
-                            ui.painter().rect_stroke(
-                                t_rect,
-                                CornerRadius::same(5),
-                                Stroke::new(1.0, p.border),
-                                egui::StrokeKind::Inside,
-                            );
-                            if t_resp.clicked() {
-                                actions.push(StudioAction::SelectLayer(layer.id));
-                            }
-
-                            ui.allocate_ui(Vec2::new(text_w, 30.0), |ui| {
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 1.0;
-                                    ui.horizontal(|ui| {
-                                        if layer.clipping_mask {
-                                            ui.label(RichText::new("↳").color(p.accent).size(11.0));
-                                        }
-                                        if ui
-                                            .add(
-                                                egui::Label::new(
-                                                    RichText::new(&layer.name)
-                                                        .size(11.5)
-                                                        .color(p.text_primary),
-                                                )
-                                                .truncate()
-                                                .sense(egui::Sense::click()),
-                                            )
-                                            .on_hover_text(&layer.name)
-                                            .clicked()
-                                        {
-                                            actions.push(StudioAction::SelectLayer(layer.id));
-                                        }
-                                    });
-                                    let role_tag = i18n::role_label(loc, layer.role);
-                                    let lock_tag = if layer.lock_alpha {
-                                        loc.pick(" · 锁透", " · Lockα")
-                                    } else {
-                                        ""
-                                    };
-                                    let subtitle = if role_tag.is_empty() {
-                                        format!(
-                                            "{} · {} · {:.0}%{}",
-                                            layer.kind_label,
-                                            i18n::blend_label(loc, layer.blend_mode),
-                                            layer.opacity * 100.0,
-                                            lock_tag
-                                        )
-                                    } else {
-                                        format!(
-                                            "{} · {} · {}{}",
-                                            role_tag,
-                                            i18n::blend_label(loc, layer.blend_mode),
-                                            layer.kind_label,
-                                            lock_tag
-                                        )
-                                    };
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(subtitle).size(9.5).color(p.text_muted),
-                                        )
-                                        .truncate(),
-                                    );
-                                });
-                            });
-
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if icon_pill_button(
-                                        ui,
-                                        Vec2::splat(22.0),
-                                        if layer.visible {
-                                            IconKind::Eye
-                                        } else {
-                                            IconKind::EyeOff
-                                        },
-                                        false,
-                                        if layer.visible {
-                                            p.text_primary
-                                        } else {
-                                            p.text_muted
-                                        },
-                                        p.control_hover,
-                                        p.accent_fill,
-                                        p.accent,
-                                        loc.pick("显示 / 隐藏图层", "Toggle Visibility"),
-                                    )
-                                    .clicked()
-                                    {
-                                        actions.push(StudioAction::SetLayerVisible(
-                                            layer.id,
-                                            !layer.visible,
-                                        ));
+                ui.horizontal(|ui| {
+                    if layer.depth > 0 {
+                        ui.add_space((layer.depth as f32) * 14.0);
+                    }
+                    Frame::new()
+                        .fill(row_fill)
+                        .stroke(Stroke::new(
+                            1.0,
+                            if layer.is_active { p.accent } else { p.border },
+                        ))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::symmetric(6, 5))
+                        .show(ui, |ui| {
+                            let row_w = ui.available_width();
+                            let group_w = if layer.is_group { 18.0 } else { 0.0 };
+                            let text_w = (row_w - 30.0 - 24.0 - 24.0 - group_w).max(52.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                if layer.is_group {
+                                    let chev = if layer.collapsed { "▸" } else { "▾" };
+                                    if ui.small_button(chev).clicked() {
+                                        actions.push(StudioAction::ToggleGroupCollapsed(layer.id));
                                     }
-                                },
-                            );
+                                }
+                                let (t_rect, t_resp) =
+                                    ui.allocate_exact_size(Vec2::splat(30.0), egui::Sense::click());
+                                ui.painter().rect_filled(
+                                    t_rect,
+                                    CornerRadius::same(5),
+                                    Color32::from_rgb(235, 237, 242),
+                                );
+                                if let Some(tex) = state.layer_thumbs.get(&layer.id) {
+                                    ui.painter().image(
+                                        tex.id(),
+                                        t_rect.shrink(1.0),
+                                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                        Color32::WHITE,
+                                    );
+                                } else if layer.is_group {
+                                    paint_icon(
+                                        ui.painter(),
+                                        t_rect,
+                                        IconKind::Folder,
+                                        p.text_muted,
+                                        1.4,
+                                    );
+                                }
+                                ui.painter().rect_stroke(
+                                    t_rect,
+                                    CornerRadius::same(5),
+                                    Stroke::new(1.0, p.border),
+                                    egui::StrokeKind::Inside,
+                                );
+                                if t_resp.clicked() {
+                                    actions.push(StudioAction::SelectLayer(layer.id));
+                                }
+
+                                ui.allocate_ui(Vec2::new(text_w, 30.0), |ui| {
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 1.0;
+                                        ui.horizontal(|ui| {
+                                            if layer.clipping_mask {
+                                                ui.label(
+                                                    RichText::new("↳").color(p.accent).size(11.0),
+                                                );
+                                            }
+                                            if layer.has_mask {
+                                                let badge = if layer.editing_mask {
+                                                    "[✎M]"
+                                                } else if layer.mask_enabled {
+                                                    "[M]"
+                                                } else {
+                                                    "[M✕]"
+                                                };
+                                                ui.label(
+                                                    RichText::new(badge).color(p.accent).size(9.5),
+                                                );
+                                            }
+                                            let is_renaming = state
+                                                .renaming_layer
+                                                .as_ref()
+                                                .is_some_and(|(rid, _)| *rid == layer.id);
+                                            if is_renaming {
+                                                if let Some((_, ref mut buf)) = state.renaming_layer
+                                                {
+                                                    let resp = ui.add(
+                                                        egui::TextEdit::singleline(buf)
+                                                            .desired_width(
+                                                                (text_w - 20.0).max(60.0),
+                                                            ),
+                                                    );
+                                                    let enter = ui
+                                                        .input(|i| i.key_pressed(egui::Key::Enter));
+                                                    let esc = ui.input(|i| {
+                                                        i.key_pressed(egui::Key::Escape)
+                                                    });
+                                                    if esc {
+                                                        state.renaming_layer = None;
+                                                    } else if enter || resp.lost_focus() {
+                                                        let name = buf.trim().to_owned();
+                                                        if !name.is_empty() {
+                                                            actions.push(
+                                                                StudioAction::RenameLayer {
+                                                                    id: layer.id,
+                                                                    name,
+                                                                },
+                                                            );
+                                                        }
+                                                        state.renaming_layer = None;
+                                                    } else {
+                                                        resp.request_focus();
+                                                    }
+                                                }
+                                            } else {
+                                                let name_resp = ui
+                                                    .add(
+                                                        egui::Label::new(
+                                                            RichText::new(&layer.name)
+                                                                .size(11.5)
+                                                                .color(p.text_primary),
+                                                        )
+                                                        .truncate()
+                                                        .sense(egui::Sense::click()),
+                                                    )
+                                                    .on_hover_text(format!(
+                                                        "{} ({})",
+                                                        layer.name,
+                                                        loc.pick(
+                                                            "双击重命名",
+                                                            "Double-click to rename"
+                                                        )
+                                                    ));
+                                                if name_resp.double_clicked() {
+                                                    state.renaming_layer =
+                                                        Some((layer.id, layer.name.clone()));
+                                                } else if name_resp.clicked() {
+                                                    actions
+                                                        .push(StudioAction::SelectLayer(layer.id));
+                                                }
+                                            }
+                                        });
+                                        let role_tag = i18n::role_label(loc, layer.role);
+                                        let lock_tag = if layer.lock_alpha {
+                                            loc.pick(" · 锁透", " · Lockα")
+                                        } else {
+                                            ""
+                                        };
+                                        let subtitle = if role_tag.is_empty() {
+                                            format!(
+                                                "{} · {} · {:.0}%{}",
+                                                layer.kind_label,
+                                                i18n::blend_label(loc, layer.blend_mode),
+                                                layer.opacity * 100.0,
+                                                lock_tag
+                                            )
+                                        } else {
+                                            format!(
+                                                "{} · {} · {}{}",
+                                                role_tag,
+                                                i18n::blend_label(loc, layer.blend_mode),
+                                                layer.kind_label,
+                                                lock_tag
+                                            )
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(subtitle)
+                                                    .size(9.5)
+                                                    .color(p.text_muted),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                                });
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if icon_pill_button(
+                                            ui,
+                                            Vec2::splat(22.0),
+                                            if layer.visible {
+                                                IconKind::Eye
+                                            } else {
+                                                IconKind::EyeOff
+                                            },
+                                            false,
+                                            if layer.visible {
+                                                p.text_primary
+                                            } else {
+                                                p.text_muted
+                                            },
+                                            p.control_hover,
+                                            p.accent_fill,
+                                            p.accent,
+                                            loc.pick("显示 / 隐藏图层", "Toggle Visibility"),
+                                        )
+                                        .clicked()
+                                        {
+                                            actions.push(StudioAction::SetLayerVisible(
+                                                layer.id,
+                                                !layer.visible,
+                                            ));
+                                        }
+                                    },
+                                );
+                            });
                         });
-                    });
+                });
             }
         });
 
@@ -2029,6 +3110,20 @@ fn render_right_studio_panel(
             .clicked()
             {
                 actions.push(StudioAction::MoveLayerDown(active.id));
+            }
+            if ui
+                .small_button("⧉")
+                .on_hover_text(loc.pick("复制当前图层 (⌘J)", "Duplicate Layer (⌘J)"))
+                .clicked()
+            {
+                actions.push(StudioAction::DuplicateLayer(active.id));
+            }
+            if ui
+                .small_button("✎")
+                .on_hover_text(loc.pick("重命名图层", "Rename Layer"))
+                .clicked()
+            {
+                state.renaming_layer = Some((active.id, active.name.clone()));
             }
             if icon_pill_button(
                 ui,
@@ -2107,11 +3202,154 @@ fn slider_row(
     }
 }
 
+fn draw_gradient_preview_overlay(
+    ctx: &egui::Context,
+    p: &ThemePalette,
+    vm: &StudioViewModel,
+    canvas_rect: Rect,
+) {
+    let Some(([x0, y0], [x1, y1])) = vm.gradient_preview_screen else {
+        return;
+    };
+    let painter = ctx
+        .layer_painter(LayerId::new(
+            Order::Foreground,
+            Id::unique("saier_gradient_preview"),
+        ))
+        .with_clip_rect(canvas_rect);
+    let a = Pos2::new(x0, y0);
+    let b = Pos2::new(x1, y1);
+    painter.line_segment([a, b], Stroke::new(2.0, p.accent));
+    painter.circle_filled(a, 4.0, p.accent);
+    painter.circle_stroke(b, 4.0, Stroke::new(1.5, Color32::WHITE));
+}
+
+fn draw_vector_overlay(
+    ctx: &egui::Context,
+    p: &ThemePalette,
+    vm: &StudioViewModel,
+    canvas_rect: Rect,
+) {
+    if vm.vector_curve_preview_screen.is_empty() && vm.vector_control_points_screen.is_empty() {
+        return;
+    }
+    let painter = ctx
+        .layer_painter(LayerId::new(
+            Order::Foreground,
+            Id::unique("saier_vector_overlay"),
+        ))
+        .with_clip_rect(canvas_rect);
+
+    if vm.vector_curve_preview_screen.len() >= 2 {
+        let pts: Vec<Pos2> = vm
+            .vector_curve_preview_screen
+            .iter()
+            .map(|&[x, y]| Pos2::new(x, y))
+            .collect();
+        painter.add(Shape::line(
+            pts,
+            Stroke::new(1.8, Color32::from_rgba_unmultiplied(56, 189, 248, 225)),
+        ));
+    }
+
+    for &([x, y], pressure, selected) in &vm.vector_control_points_screen {
+        let c = Pos2::new(x, y);
+        let r = if selected { 5.0 } else { 3.5 };
+        let fill = if selected {
+            p.accent
+        } else {
+            Color32::from_rgba_unmultiplied(56, 189, 248, 230)
+        };
+        painter.circle_filled(c, r, fill);
+        painter.circle_stroke(c, r, Stroke::new(1.0, Color32::WHITE));
+        if vm.tool == ActiveTool::VectorPressure && selected {
+            painter.text(
+                Pos2::new(c.x + 8.0, c.y - 8.0),
+                Align2::LEFT_BOTTOM,
+                format!("{:.0}%", pressure * 100.0),
+                egui::FontId::monospace(10.0),
+                Color32::WHITE,
+            );
+        }
+    }
+}
+
+fn draw_predicted_stroke_overlay(ctx: &egui::Context, vm: &StudioViewModel, canvas_rect: Rect) {
+    if vm.predicted_stroke_screen.len() < 2
+        || vm.tool == ActiveTool::Eraser
+        || vm.transparent_erase_mode
+    {
+        return;
+    }
+    let painter = ctx
+        .layer_painter(LayerId::new(
+            Order::Foreground,
+            Id::unique("saier_predicted_stroke"),
+        ))
+        .with_clip_rect(canvas_rect);
+    let alpha = ((vm.brush_opacity * vm.color[3]).clamp(0.1, 1.0) * 140.0).round() as u8;
+    let col = Color32::from_rgba_unmultiplied(
+        linear_to_srgb_u8(vm.color[0]),
+        linear_to_srgb_u8(vm.color[1]),
+        linear_to_srgb_u8(vm.color[2]),
+        alpha,
+    );
+    let width = (vm.brush_radius * vm.zoom * 1.4).max(1.5);
+    let pts: Vec<Pos2> = vm
+        .predicted_stroke_screen
+        .iter()
+        .map(|&[x, y]| Pos2::new(x, y))
+        .collect();
+    painter.add(Shape::line(pts, Stroke::new(width, col)));
+}
+
 fn draw_brush_cursor(ctx: &egui::Context, vm: &StudioViewModel, canvas_rect: Rect) {
     if ctx.egui_wants_pointer_input() || ctx.is_pointer_over_egui() || vm.eyedropper_loupe.is_some()
     {
         return;
     }
+    let painter = ctx
+        .layer_painter(LayerId::new(
+            Order::Foreground,
+            Id::unique("saier_brush_cursor"),
+        ))
+        .with_clip_rect(canvas_rect);
+
+    if let Some(([x0, y0], [x1, y1])) = vm.straight_line_preview_screen {
+        let p0 = Pos2::new(x0, y0);
+        let p1 = Pos2::new(x1, y1);
+        painter.add(Shape::dashed_line(
+            &[p0, p1],
+            Stroke::new(1.3, Color32::from_rgba_unmultiplied(96, 165, 250, 210)),
+            6.0,
+            4.0,
+        ));
+        painter.circle_filled(p0, 3.0, Color32::from_rgba_unmultiplied(96, 165, 250, 220));
+    }
+
+    if let Some(([ax, ay], radius_doc)) = vm.brush_resize_preview {
+        let anchor = Pos2::new(ax, ay);
+        let r = (radius_doc * vm.zoom).max(3.0);
+        painter.circle_stroke(
+            anchor,
+            r + 1.0,
+            Stroke::new(2.0, Color32::from_rgba_unmultiplied(15, 18, 24, 180)),
+        );
+        painter.circle_stroke(
+            anchor,
+            r,
+            Stroke::new(1.5, Color32::from_rgba_unmultiplied(96, 165, 250, 240)),
+        );
+        painter.text(
+            Pos2::new(anchor.x, anchor.y - r - 10.0),
+            Align2::CENTER_BOTTOM,
+            format!("{radius_doc:.0} px"),
+            egui::FontId::monospace(11.5),
+            Color32::from_rgba_unmultiplied(245, 248, 255, 245),
+        );
+        return;
+    }
+
     let Some([cx, cy]) = vm.cursor_screen_pos else {
         return;
     };
@@ -2120,33 +3358,56 @@ fn draw_brush_cursor(ctx: &egui::Context, vm: &StudioViewModel, canvas_rect: Rec
         return;
     }
 
-    let painter = ctx
-        .layer_painter(LayerId::new(
-            Order::Foreground,
-            Id::unique("saier_brush_cursor"),
-        ))
-        .with_clip_rect(canvas_rect);
     let radius = (vm.brush_radius * vm.zoom).max(3.0);
+    let roundness = vm.brush_roundness.clamp(0.05, 1.0);
+    let draw_contour = |r_px: f32, stroke: Stroke| {
+        if roundness >= 0.99 {
+            painter.circle_stroke(pos, r_px, stroke);
+        } else {
+            let rot = vm.brush_rotation + vm.rotation_rad;
+            let (sin_r, cos_r) = rot.sin_cos();
+            let flip = if vm.flip_h { -1.0 } else { 1.0 };
+            let mut pts = Vec::with_capacity(40);
+            for i in 0..40 {
+                let t = (i as f32 / 40.0) * std::f32::consts::TAU;
+                let lx = t.cos() * r_px;
+                let ly = t.sin() * r_px * roundness;
+                let rx = (lx * cos_r - ly * sin_r) * flip;
+                let ry = lx * sin_r + ly * cos_r;
+                pts.push(Pos2::new(pos.x + rx, pos.y + ry));
+            }
+            painter.add(Shape::closed_line(pts, stroke));
+        }
+    };
 
     if vm.transparent_erase_mode {
-        painter.circle_stroke(
-            pos,
+        draw_contour(
             radius + 1.0,
-            Stroke::new(1.6, Color32::from_rgba_unmultiplied(245, 158, 11, 210)),
+            Stroke::new(1.6, Color32::from_rgba_unmultiplied(245, 158, 11, 215)),
         );
-        painter.circle_stroke(
-            pos,
+        draw_contour(
             (radius - 1.2).max(1.5),
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 210)),
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 215)),
+        );
+    } else if vm.tool == ActiveTool::Eraser {
+        draw_contour(
+            radius + 0.9,
+            Stroke::new(1.6, Color32::from_rgba_unmultiplied(15, 18, 24, 185)),
+        );
+        draw_contour(
+            radius,
+            Stroke::new(1.4, Color32::from_rgba_unmultiplied(251, 113, 133, 235)),
+        );
+        draw_contour(
+            (radius - 2.2).max(1.5),
+            Stroke::new(0.9, Color32::from_rgba_unmultiplied(255, 255, 255, 190)),
         );
     } else {
-        painter.circle_stroke(
-            pos,
+        draw_contour(
             radius + 0.75,
             Stroke::new(1.5, Color32::from_rgba_unmultiplied(15, 18, 24, 180)),
         );
-        painter.circle_stroke(
-            pos,
+        draw_contour(
             radius,
             Stroke::new(1.2, Color32::from_rgba_unmultiplied(255, 255, 255, 230)),
         );
@@ -2240,16 +3501,44 @@ fn render_replay_bar(
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.label(
-                        RichText::new(format!(
-                            "{} · {} {}",
-                            loc.pick("轨迹回放", "Replay"),
-                            vm.trajectory_strokes,
-                            loc.pick("笔", "strokes")
-                        ))
+                        RichText::new(match vm.replay_source {
+                            ReplaySource::TimelapseFrames => format!(
+                                "{} · {} {}",
+                                loc.pick("延时回放", "Timelapse"),
+                                vm.timelapse_frames,
+                                loc.pick("帧", "frames")
+                            ),
+                            ReplaySource::StrokeTrajectory => format!(
+                                "{} · {} {}",
+                                loc.pick("轨迹回放", "Trajectory"),
+                                vm.trajectory_strokes,
+                                loc.pick("笔", "strokes")
+                            ),
+                        })
                         .strong()
                         .size(11.5)
                         .color(p.accent),
                     );
+                    if ui
+                        .selectable_label(
+                            vm.replay_source == ReplaySource::TimelapseFrames,
+                            RichText::new(loc.pick("完整画布", "Canvas")).size(10.5),
+                        )
+                        .clicked()
+                    {
+                        actions.push(StudioAction::SetReplaySource(ReplaySource::TimelapseFrames));
+                    }
+                    if ui
+                        .selectable_label(
+                            vm.replay_source == ReplaySource::StrokeTrajectory,
+                            RichText::new(loc.pick("逐笔轨迹", "Strokes")).size(10.5),
+                        )
+                        .clicked()
+                    {
+                        actions.push(StudioAction::SetReplaySource(
+                            ReplaySource::StrokeTrajectory,
+                        ));
+                    }
                     let play_label = if vm.replay_playing {
                         loc.pick("暂停", "Pause")
                     } else {
@@ -2409,7 +3698,32 @@ fn draw_transform_overlay(
         return;
     }
     let loc = vm.locale;
-    if let Some(corners) = vm.transform_corners_screen {
+    if !vm.transform_mesh_points_screen.is_empty() && vm.transform_mesh_points_screen.len() == 16 {
+        let painter = ctx
+            .layer_painter(LayerId::new(
+                Order::Foreground,
+                Id::unique("saier_mesh_warp_overlay"),
+            ))
+            .with_clip_rect(canvas_rect);
+        let pts = &vm.transform_mesh_points_screen;
+        for row in 0..4usize {
+            let line: Vec<Pos2> = (0..4usize)
+                .map(|col| Pos2::new(pts[row * 4 + col][0], pts[row * 4 + col][1]))
+                .collect();
+            painter.add(Shape::line(line, Stroke::new(1.4, p.accent)));
+        }
+        for col in 0..4usize {
+            let line: Vec<Pos2> = (0..4usize)
+                .map(|row| Pos2::new(pts[row * 4 + col][0], pts[row * 4 + col][1]))
+                .collect();
+            painter.add(Shape::line(line, Stroke::new(1.4, p.accent)));
+        }
+        for &[mx, my] in pts {
+            let pos = Pos2::new(mx, my);
+            painter.circle_filled(pos, 4.5, Color32::WHITE);
+            painter.circle_stroke(pos, 4.5, Stroke::new(1.5, p.accent));
+        }
+    } else if let Some(corners) = vm.transform_corners_screen {
         let painter = ctx
             .layer_painter(LayerId::new(
                 Order::Foreground,
@@ -2420,11 +3734,13 @@ fn draw_transform_overlay(
         painter.add(Shape::closed_line(pts.clone(), Stroke::new(1.8, p.accent)));
 
         let top_mid = Pos2::new((pts[0].x + pts[1].x) * 0.5, (pts[0].y + pts[1].y) * 0.5);
-        if let Some([rx, ry]) = vm.transform_rotate_knob_screen {
-            let knob = Pos2::new(rx, ry);
-            painter.line_segment([top_mid, knob], Stroke::new(1.5, p.accent));
-            painter.circle_filled(knob, 5.5, Color32::WHITE);
-            painter.circle_stroke(knob, 5.5, Stroke::new(1.8, p.accent));
+        if vm.transform_mode == TransformMode::ScaleRotate {
+            if let Some([rx, ry]) = vm.transform_rotate_knob_screen {
+                let knob = Pos2::new(rx, ry);
+                painter.line_segment([top_mid, knob], Stroke::new(1.5, p.accent));
+                painter.circle_filled(knob, 5.5, Color32::WHITE);
+                painter.circle_stroke(knob, 5.5, Stroke::new(1.8, p.accent));
+            }
         }
         for pt in pts {
             let r = Rect::from_center_size(pt, Vec2::splat(9.0));
@@ -2459,6 +3775,29 @@ fn draw_transform_overlay(
                         );
                     }
                     ui.separator();
+                    let is_scale = vm.transform_mode == TransformMode::ScaleRotate;
+                    let is_persp = vm.transform_mode == TransformMode::PerspectiveDeform;
+                    let is_mesh = vm.transform_mode == TransformMode::MeshWarp;
+                    if ui
+                        .selectable_label(is_scale, loc.pick("缩放旋转", "Scale/Rot"))
+                        .clicked()
+                    {
+                        actions.push(StudioAction::SetTransformMode(TransformMode::ScaleRotate));
+                    }
+                    if ui
+                        .selectable_label(is_persp, loc.pick("透视变形", "Perspective"))
+                        .clicked()
+                    {
+                        actions.push(StudioAction::SetTransformMode(
+                            TransformMode::PerspectiveDeform,
+                        ));
+                    }
+                    if ui
+                        .selectable_label(is_mesh, loc.pick("网格变形", "Mesh Warp"))
+                        .clicked()
+                    {
+                        actions.push(StudioAction::SetTransformMode(TransformMode::MeshWarp));
+                    }
                     if ui.button("-15°").clicked() {
                         actions.push(StudioAction::TransformRotateBy(-15.0_f32.to_radians()));
                     }
@@ -2470,6 +3809,12 @@ fn draw_transform_overlay(
                     }
                     if ui.button(loc.pick("放大", "Grow")).clicked() {
                         actions.push(StudioAction::TransformScaleBy(1.1));
+                    }
+                    if ui.button(loc.pick("水平翻", "Flip H")).clicked() {
+                        actions.push(StudioAction::FlipTransformHorizontal);
+                    }
+                    if ui.button(loc.pick("垂直翻", "Flip V")).clicked() {
+                        actions.push(StudioAction::FlipTransformVertical);
                     }
                     let apply_btn = egui::Button::new(
                         RichText::new(loc.pick("确认 (Enter)", "Apply (Enter)"))
@@ -2492,11 +3837,12 @@ fn render_actions_popover(
     ctx: &egui::Context,
     p: &ThemePalette,
     vm: &StudioViewModel,
+    state: &mut UiRuntimeState,
     actions: &mut Vec<StudioAction>,
 ) {
     let loc = vm.locale;
     let screen = ctx.content_rect();
-    let pop_w = (screen.width() - 32.0).clamp(240.0, 290.0);
+    let pop_w = (screen.width() - 32.0).clamp(280.0, 340.0);
 
     Area::new(Id::unique("saier_actions_popover"))
         .order(Order::Foreground)
@@ -2507,7 +3853,7 @@ fn render_actions_popover(
                 ui.set_width(pop_w);
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(loc.pick("工程文件与导出", "Project & Export"))
+                        RichText::new(loc.pick("画布与工程文件", "Canvas & Files"))
                             .strong()
                             .size(13.0),
                     );
@@ -2520,29 +3866,200 @@ fn render_actions_popover(
                 ui.separator();
 
                 ui.label(
-                    RichText::new(loc.pick("原生工程 (.saier)", "Native Project (.saier)"))
+                    RichText::new(format!(
+                        "{}: {}×{}",
+                        loc.pick("画布文档", "Canvas Document"),
+                        vm.canvas_width,
+                        vm.canvas_height
+                    ))
+                    .size(11.0)
+                    .color(p.accent),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                    for (label, w, h) in [
+                        ("1024²", 1024u32, 1024u32),
+                        ("1080p", 1920, 1080),
+                        ("2048²", 2048, 2048),
+                        ("4K", 3840, 2160),
+                    ] {
+                        if ui.small_button(label).clicked() {
+                            state.doc_edit_w = w;
+                            state.doc_edit_h = h;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("W:").size(10.5));
+                    ui.add(
+                        egui::DragValue::new(&mut state.doc_edit_w)
+                            .range(64..=8192)
+                            .speed(8.0),
+                    );
+                    ui.label(RichText::new("H:").size(10.5));
+                    ui.add(
+                        egui::DragValue::new(&mut state.doc_edit_h)
+                            .range(64..=8192)
+                            .speed(8.0),
+                    );
+                    ui.checkbox(&mut state.resize_anchor_center, loc.pick("居中", "Center"));
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                    if ui.small_button(loc.pick("新建画布", "New")).clicked() {
+                        actions.push(StudioAction::NewCanvas {
+                            width: state.doc_edit_w,
+                            height: state.doc_edit_h,
+                        });
+                        actions.push(StudioAction::ClosePopovers);
+                    }
+                    if ui.small_button(loc.pick("改画布尺寸", "Resize")).clicked() {
+                        actions.push(StudioAction::ResizeCanvas {
+                            width: state.doc_edit_w,
+                            height: state.doc_edit_h,
+                            anchor_center: state.resize_anchor_center,
+                        });
+                    }
+                    if ui.small_button(loc.pick("缩放分辨率", "Rescale")).clicked() {
+                        actions.push(StudioAction::RescaleImage {
+                            width: state.doc_edit_w,
+                            height: state.doc_edit_h,
+                        });
+                    }
+                    if ui
+                        .add_enabled(
+                            vm.has_selection,
+                            egui::Button::new(loc.pick("按选区裁剪", "Crop")).small(),
+                        )
+                        .clicked()
+                    {
+                        actions.push(StudioAction::CropToSelection);
+                    }
+                    if ui.small_button(loc.pick("全图水平翻", "Flip H")).clicked() {
+                        actions.push(StudioAction::FlipCanvasDocumentHorizontal);
+                    }
+                    if ui.small_button(loc.pick("全图垂直翻", "Flip V")).clicked() {
+                        actions.push(StudioAction::FlipCanvasDocumentVertical);
+                    }
+                    if ui.small_button(loc.pick("全图旋 90°", "Rot 90°")).clicked() {
+                        actions.push(StudioAction::RotateCanvasDocument90Cw);
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.label(
+                    RichText::new(loc.pick("工程文件 (.saier) 与图片", "Projects & Images"))
                         .size(11.0)
                         .color(p.accent),
                 );
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
-                    if ui
-                        .button(loc.pick("保存工程 (⌘S)", "Save Project (⌘S)"))
-                        .on_hover_text("saier-studio-project.saier")
-                        .clicked()
-                    {
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                    if ui.button(loc.pick("保存 (⌘S)", "Save (⌘S)")).clicked() {
                         actions.push(StudioAction::SaveProject);
                         actions.push(StudioAction::ClosePopovers);
                     }
+                    if ui.button(loc.pick("另存为...", "Save As...")).clicked() {
+                        if let Some(path) = pick_save_file(
+                            loc.pick("另存为云绘工程", "Save Saier Project"),
+                            "artwork.saier",
+                            &["saier"],
+                        ) {
+                            actions.push(StudioAction::SaveProjectAs(path));
+                        }
+                        actions.push(StudioAction::ClosePopovers);
+                    }
+                    if ui.button(loc.pick("打开工程...", "Open...")).clicked() {
+                        if let Some(path) = pick_open_file(
+                            loc.pick("打开云绘工程", "Open Saier Project"),
+                            &["saier"],
+                        ) {
+                            actions.push(StudioAction::LoadProjectFrom(path));
+                        }
+                        actions.push(StudioAction::ClosePopovers);
+                    }
                     if ui
-                        .button(loc.pick("打开工程 (⌘O)", "Open Project (⌘O)"))
-                        .on_hover_text("saier-studio-project.saier")
+                        .button(loc.pick("导出 PNG...", "Export PNG..."))
                         .clicked()
                     {
-                        actions.push(StudioAction::LoadProject);
+                        if let Some(path) = pick_save_file(
+                            loc.pick("导出 PNG 图像", "Export PNG Image"),
+                            "artwork.png",
+                            &["png"],
+                        ) {
+                            actions.push(StudioAction::ExportPngTo(path));
+                        }
+                        actions.push(StudioAction::ClosePopovers);
+                    }
+                    if ui
+                        .button(loc.pick("导出 JPEG...", "Export JPEG..."))
+                        .clicked()
+                    {
+                        if let Some(path) = pick_save_file(
+                            loc.pick("导出 JPEG 图像", "Export JPEG Image"),
+                            "artwork.jpg",
+                            &["jpg", "jpeg"],
+                        ) {
+                            actions.push(StudioAction::ExportJpegTo(path));
+                        }
+                        actions.push(StudioAction::ClosePopovers);
+                    }
+                    if ui
+                        .button(loc.pick("导入图片图层...", "Import Image..."))
+                        .clicked()
+                    {
+                        if let Some(path) = pick_open_file(
+                            loc.pick("导入图片为新图层", "Import Image as Layer"),
+                            &["png", "jpg", "jpeg", "webp", "bmp"],
+                        ) {
+                            actions.push(StudioAction::ImportImageAsLayer(path));
+                        }
                         actions.push(StudioAction::ClosePopovers);
                     }
                 });
+
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                    if ui
+                        .small_button(loc.pick("复制 (⌘C)", "Copy (⌘C)"))
+                        .clicked()
+                    {
+                        actions.push(StudioAction::CopySelection);
+                    }
+                    if ui.small_button(loc.pick("剪切 (⌘X)", "Cut (⌘X)")).clicked() {
+                        actions.push(StudioAction::CutSelection);
+                    }
+                    if ui
+                        .add_enabled(
+                            vm.has_clipboard,
+                            egui::Button::new(loc.pick("粘贴 (⌘V)", "Paste (⌘V)")).small(),
+                        )
+                        .clicked()
+                    {
+                        actions.push(StudioAction::PasteClipboard);
+                    }
+                });
+                if !vm.recent_files.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(loc.pick("最近打开", "Recent Files"))
+                            .size(10.5)
+                            .color(p.text_muted),
+                    );
+                    for recent in vm.recent_files.iter().take(5) {
+                        let name = std::path::Path::new(recent)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(recent.as_str());
+                        if ui.small_button(name).on_hover_text(recent).clicked() {
+                            actions.push(StudioAction::LoadProjectFrom(std::path::PathBuf::from(
+                                recent,
+                            )));
+                            actions.push(StudioAction::ClosePopovers);
+                        }
+                    }
+                }
 
                 ui.add_space(6.0);
                 ui.separator();
@@ -2552,32 +4069,56 @@ fn render_actions_popover(
                         .color(p.accent),
                 );
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
                     if ui
-                        .button(loc.pick("导出标准 PSD", "Export .psd"))
-                        .on_hover_text("saier-studio-export.psd")
+                        .button(loc.pick("导出 PSD...", "Export .psd..."))
                         .clicked()
                     {
-                        actions.push(StudioAction::ExportPsd);
+                        if let Some(path) = pick_save_file(
+                            loc.pick("导出 Adobe PSD", "Export Adobe PSD"),
+                            "artwork.psd",
+                            &["psd"],
+                        ) {
+                            actions.push(StudioAction::ExportPsdTo(path));
+                        }
                         actions.push(StudioAction::ClosePopovers);
                     }
                     if ui
-                        .button(loc.pick("导入 PSD", "Import .psd"))
-                        .on_hover_text("saier-studio-export.psd")
+                        .button(loc.pick("导入 PSD...", "Import .psd..."))
                         .clicked()
                     {
-                        actions.push(StudioAction::ImportPsd);
+                        if let Some(path) =
+                            pick_open_file(loc.pick("导入 Adobe PSD", "Import Adobe PSD"), &["psd"])
+                        {
+                            actions.push(StudioAction::ImportPsdFrom(path));
+                        }
                         actions.push(StudioAction::ClosePopovers);
                     }
                 });
 
                 ui.add_space(6.0);
                 ui.separator();
-                ui.label(
-                    RichText::new(loc.pick("延时摄影与轨迹视频", "Timelapse & Replay Export"))
-                        .size(11.0)
-                        .color(p.accent),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(loc.pick("延时摄影与轨迹视频", "Timelapse & Replay Export"))
+                            .size(11.0)
+                            .color(p.accent),
+                    );
+                    let rec_label = if vm.timelapse_recording {
+                        loc.pick("● 录制中 (暂停)", "● Rec (Pause)")
+                    } else {
+                        loc.pick("⏸ 已暂停 (恢复)", "⏸ Paused (Resume)")
+                    };
+                    if ui.small_button(rec_label).clicked() {
+                        actions.push(StudioAction::ToggleTimelapseRecording);
+                    }
+                    if ui
+                        .small_button(loc.pick("清空帧", "Clear"))
+                        .clicked()
+                    {
+                        actions.push(StudioAction::ClearTimelapseRecording);
+                    }
+                });
                 ui.label(
                     RichText::new(format!(
                         "{}: {} ({:.1} KB) · {}: {} ({:.2} KB)",
@@ -2592,36 +4133,380 @@ fn render_actions_popover(
                     .size(10.0)
                     .color(p.text_muted),
                 );
+                let zh = matches!(loc, Locale::ZhCn);
+                let backend_color = match vm.video_backend {
+                    VideoEncoderBackend::Ffmpeg | VideoEncoderBackend::MacOsAvConvert => {
+                        Color32::from_rgb(0x22, 0xc5, 0x5e)
+                    }
+                    VideoEncoderBackend::BuiltinMov => Color32::from_rgb(0xf5, 0x9e, 0x0b),
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{}: {}",
+                            loc.pick("编码器", "Encoder"),
+                            vm.video_backend.label(zh)
+                        ))
+                        .size(10.0)
+                        .color(backend_color),
+                    );
+                    if vm.video_backend != VideoEncoderBackend::Ffmpeg {
+                        let busy = vm.background_job_label.is_some();
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new(loc.pick("按需安装 FFmpeg", "Install FFmpeg")).small(),
+                            )
+                            .on_hover_text(loc.pick(
+                                "按需下载独立 FFmpeg 至应用数据目录以获得最高压缩比 H.264 MP4；不安装也可直接导出",
+                                "Download standalone FFmpeg into app data dir for high-compression H.264 MP4 (built-in export works without it)",
+                            ))
+                            .clicked()
+                        {
+                            actions.push(StudioAction::InstallFfmpegOnDemand);
+                        }
+                    }
+                });
+                if let Some(job) = &vm.background_job_label {
+                    ui.label(RichText::new(job).size(10.0).color(p.accent));
+                }
                 ui.add_space(4.0);
+                let default_vid_ext = match vm.video_backend {
+                    VideoEncoderBackend::BuiltinMov => "mov",
+                    _ => "mp4",
+                };
+                let vid_exts = &["mp4", "mov"];
+                let job_busy = vm.background_job_label.is_some();
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
                     if ui
-                        .button(loc.pick("导出 30s MP4", "30s Timelapse MP4"))
-                        .on_hover_text("saier-timelapse-30s.mp4")
+                        .add_enabled(
+                            !job_busy,
+                            egui::Button::new(loc.pick("15s 延时视频...", "15s Timelapse...")),
+                        )
                         .clicked()
                     {
-                        actions.push(StudioAction::ExportTimelapseMp430s);
+                        let def = format!("saier-timelapse-15s.{default_vid_ext}");
+                        if let Some(path) = pick_save_file(
+                            loc.pick("导出 15s 延时摄影视频", "Export 15s Timelapse Video"),
+                            &def,
+                            vid_exts,
+                        ) {
+                            actions.push(StudioAction::ExportTimelapseMp4To {
+                                path,
+                                target_secs: Some(15),
+                            });
+                        }
                         actions.push(StudioAction::ClosePopovers);
                     }
                     if ui
-                        .button(loc.pick("导出轨迹 MP4", "Trajectory MP4"))
-                        .on_hover_text("saier-trajectory-replay.mp4")
+                        .add_enabled(
+                            !job_busy,
+                            egui::Button::new(loc.pick("30s 延时视频...", "30s Timelapse...")),
+                        )
                         .clicked()
                     {
-                        actions.push(StudioAction::ExportTrajectoryMp4);
+                        let def = format!("saier-timelapse-30s.{default_vid_ext}");
+                        if let Some(path) = pick_save_file(
+                            loc.pick("导出 30s 延时摄影视频", "Export 30s Timelapse Video"),
+                            &def,
+                            vid_exts,
+                        ) {
+                            actions.push(StudioAction::ExportTimelapseMp4To {
+                                path,
+                                target_secs: Some(30),
+                            });
+                        }
                         actions.push(StudioAction::ClosePopovers);
                     }
                     if ui
-                        .button(loc.pick("PNG 帧序列", "PNG Sequence"))
-                        .on_hover_text("saier-timelapse-export/")
+                        .add_enabled(
+                            !job_busy,
+                            egui::Button::new(loc.pick("完整延时视频...", "Full Timelapse...")),
+                        )
                         .clicked()
                     {
-                        actions.push(StudioAction::ExportTimelapse);
+                        let def = format!("saier-timelapse-full.{default_vid_ext}");
+                        if let Some(path) = pick_save_file(
+                            loc.pick("导出完整延时摄影视频", "Export Full Timelapse Video"),
+                            &def,
+                            vid_exts,
+                        ) {
+                            actions.push(StudioAction::ExportTimelapseMp4To {
+                                path,
+                                target_secs: None,
+                            });
+                        }
+                        actions.push(StudioAction::ClosePopovers);
+                    }
+                    if ui
+                        .add_enabled(
+                            !job_busy,
+                            egui::Button::new(loc.pick("逐笔轨迹视频...", "Trajectory Video...")),
+                        )
+                        .clicked()
+                    {
+                        let def = format!("saier-trajectory-replay.{default_vid_ext}");
+                        if let Some(path) = pick_save_file(
+                            loc.pick("导出逐笔轨迹回放视频", "Export Stroke Trajectory Video"),
+                            &def,
+                            vid_exts,
+                        ) {
+                            actions.push(StudioAction::ExportTrajectoryMp4To(path));
+                        }
+                        actions.push(StudioAction::ClosePopovers);
+                    }
+                    if ui
+                        .add_enabled(
+                            !job_busy,
+                            egui::Button::new(loc.pick("PNG 帧序列...", "PNG Sequence...")),
+                        )
+                        .clicked()
+                    {
+                        if let Some(dir) = pick_folder(loc.pick(
+                            "选择延时 PNG 帧序列导出目录",
+                            "Choose Timelapse PNG Export Folder",
+                        )) {
+                            actions.push(StudioAction::ExportTimelapsePngDir(dir));
+                        }
                         actions.push(StudioAction::ClosePopovers);
                     }
                 });
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.label(
+                    RichText::new(loc.pick("尺规与对称绘图", "Rulers & Symmetry"))
+                        .size(11.0)
+                        .color(p.accent),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                    for (mode, lbl) in [
+                        (RulerMode::None, loc.pick("无尺规", "No Ruler")),
+                        (RulerMode::Straight, loc.pick("直线尺", "Straight")),
+                        (RulerMode::Ellipse, loc.pick("椭圆尺", "Ellipse")),
+                        (
+                            RulerMode::PerspectiveSnap,
+                            loc.pick("透视吸附", "Persp Snap"),
+                        ),
+                    ] {
+                        if ui.selectable_label(vm.ruler_mode == mode, lbl).clicked() {
+                            actions.push(StudioAction::SetRulerMode(mode));
+                        }
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                    for (mode, lbl) in [
+                        (SymmetryMode::None, loc.pick("无对称", "No Sym")),
+                        (SymmetryMode::Vertical, loc.pick("垂直镜像", "Vert")),
+                        (SymmetryMode::Horizontal, loc.pick("水平镜像", "Horiz")),
+                        (SymmetryMode::Quad, loc.pick("四象限", "Quad")),
+                        (SymmetryMode::Radial, loc.pick("万花筒", "Radial")),
+                    ] {
+                        if ui.selectable_label(vm.symmetry_mode == mode, lbl).clicked() {
+                            actions.push(StudioAction::SetSymmetryMode(mode));
+                        }
+                    }
+                    if vm.symmetry_mode == SymmetryMode::Radial {
+                        let mut cnt = vm.symmetry_radial_count;
+                        if ui
+                            .add(egui::DragValue::new(&mut cnt).range(2..=16).suffix("x"))
+                            .changed()
+                        {
+                            actions.push(StudioAction::SetSymmetryRadialCount(cnt));
+                        }
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.label(
+                    RichText::new(loc.pick("图像滤镜 (当前栅格图层)", "Filters (Active Raster)"))
+                        .size(11.0)
+                        .color(p.accent),
+                );
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Slider::new(&mut state.filter_hue_deg, -180.0..=180.0)
+                            .text(loc.pick("色相", "H")),
+                    );
+                    if ui.small_button(loc.pick("应用HSL", "Apply HSL")).clicked() {
+                        actions.push(StudioAction::ApplyHueSaturation {
+                            hue_deg: state.filter_hue_deg,
+                            sat_delta: state.filter_sat_delta,
+                            light_delta: state.filter_light_delta,
+                        });
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Slider::new(&mut state.filter_sat_delta, -1.0..=1.0)
+                            .text(loc.pick("饱和", "S")),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut state.filter_light_delta, -1.0..=1.0)
+                            .text(loc.pick("明度", "L")),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Slider::new(&mut state.filter_blur_radius, 0.5..=24.0)
+                            .text(loc.pick("模糊", "Blur")),
+                    );
+                    if ui.small_button(loc.pick("模糊", "Blur")).clicked() {
+                        actions.push(StudioAction::ApplyGaussianBlur(state.filter_blur_radius));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::Slider::new(&mut state.filter_brightness, -0.5..=0.5)
+                            .text(loc.pick("亮度", "Bright")),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut state.filter_contrast, -0.5..=1.0)
+                            .text(loc.pick("对比", "Cont")),
+                    );
+                    if ui.small_button(loc.pick("明暗", "B/C")).clicked() {
+                        actions.push(StudioAction::ApplyBrightnessContrast {
+                            brightness: state.filter_brightness,
+                            contrast: state.filter_contrast,
+                        });
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                    if ui.small_button(loc.pick("描边", "Outline")).clicked() {
+                        actions.push(StudioAction::ApplyOutlineStroke {
+                            width_px: state.filter_outline_width,
+                            color: vm.color,
+                        });
+                    }
+                    if ui.small_button(loc.pick("反相", "Invert")).clicked() {
+                        actions.push(StudioAction::ApplyInvertColors);
+                    }
+                    if ui.small_button(loc.pick("自动色阶", "Levels")).clicked() {
+                        actions.push(StudioAction::ApplyLevels {
+                            black: 0.05,
+                            gamma: 1.0,
+                            white: 0.95,
+                        });
+                    }
+                });
+
+                render_tone_curves_section(ui, p, vm, state, actions);
             });
         });
+}
+
+fn draw_ruler_and_symmetry_overlay(
+    ctx: &egui::Context,
+    p: &ThemePalette,
+    vm: &StudioViewModel,
+    canvas_rect: Rect,
+) {
+    if vm.ruler_mode == RulerMode::None && vm.symmetry_mode == SymmetryMode::None {
+        return;
+    }
+    let painter = ctx
+        .layer_painter(LayerId::new(
+            Order::Foreground,
+            Id::unique("saier_ruler_symmetry_overlay"),
+        ))
+        .with_clip_rect(canvas_rect);
+    let guide_color = Color32::from_rgba_unmultiplied(0x06, 0xb6, 0xd4, 150);
+    let sym_color = Color32::from_rgba_unmultiplied(0xec, 0x48, 0x99, 145);
+
+    match vm.ruler_mode {
+        RulerMode::None => {}
+        RulerMode::Straight => {
+            let [ox, oy] = vm.ruler_origin_screen;
+            let ang = vm.ruler_angle_rad + vm.rotation_rad;
+            let (s, c) = ang.sin_cos();
+            let span = canvas_rect.width().hypot(canvas_rect.height());
+            painter.line_segment(
+                [
+                    Pos2::new(ox - c * span, oy - s * span),
+                    Pos2::new(ox + c * span, oy + s * span),
+                ],
+                Stroke::new(1.4, guide_color),
+            );
+        }
+        RulerMode::Ellipse => {
+            let [ox, oy] = vm.ruler_origin_screen;
+            let [rx, ry] = vm.ruler_radii;
+            let (rs, rc) = vm.ruler_angle_rad.sin_cos();
+            let mut pts = Vec::with_capacity(65);
+            for i in 0..=64 {
+                let t = (i as f32 / 64.0) * std::f32::consts::TAU;
+                let ex = rx * t.cos();
+                let ey = ry * t.sin();
+                pts.push(Pos2::new(ox + ex * rc - ey * rs, oy + ex * rs + ey * rc));
+            }
+            painter.add(Shape::line(pts, Stroke::new(1.4, guide_color)));
+        }
+        RulerMode::PerspectiveSnap => {
+            let ([ax, ay], [bx, by]) = vm.ruler_vps_screen;
+            let va = Pos2::new(ax, ay);
+            let vb = Pos2::new(bx, by);
+            painter.line_segment([va, vb], Stroke::new(1.2, guide_color));
+            painter.circle_filled(va, 5.0, p.accent);
+            painter.circle_filled(vb, 5.0, p.accent);
+        }
+    }
+
+    let [sx, sy] = vm.symmetry_axis_screen;
+    match vm.symmetry_mode {
+        SymmetryMode::None => {}
+        SymmetryMode::Vertical => {
+            painter.line_segment(
+                [
+                    Pos2::new(sx, canvas_rect.min.y),
+                    Pos2::new(sx, canvas_rect.max.y),
+                ],
+                Stroke::new(1.3, sym_color),
+            );
+        }
+        SymmetryMode::Horizontal => {
+            painter.line_segment(
+                [
+                    Pos2::new(canvas_rect.min.x, sy),
+                    Pos2::new(canvas_rect.max.x, sy),
+                ],
+                Stroke::new(1.3, sym_color),
+            );
+        }
+        SymmetryMode::Quad => {
+            painter.line_segment(
+                [
+                    Pos2::new(sx, canvas_rect.min.y),
+                    Pos2::new(sx, canvas_rect.max.y),
+                ],
+                Stroke::new(1.3, sym_color),
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(canvas_rect.min.x, sy),
+                    Pos2::new(canvas_rect.max.x, sy),
+                ],
+                Stroke::new(1.3, sym_color),
+            );
+        }
+        SymmetryMode::Radial => {
+            let cnt = vm.symmetry_radial_count.max(2);
+            let span = canvas_rect.width().max(canvas_rect.height());
+            for k in 0..cnt {
+                let ang = std::f32::consts::TAU * (f32::from(k) / f32::from(cnt));
+                let (s, c) = ang.sin_cos();
+                painter.line_segment(
+                    [Pos2::new(sx, sy), Pos2::new(sx + c * span, sy + s * span)],
+                    Stroke::new(1.1, sym_color),
+                );
+            }
+        }
+    }
 }
 
 fn render_plugins_keys_popover(
@@ -3444,4 +5329,498 @@ fn pose_slider_row(
         .changed();
     ui.end_row();
     changed
+}
+
+fn render_document_tabs_bar(
+    ui: &mut Ui,
+    p: &ThemePalette,
+    vm: &StudioViewModel,
+    actions: &mut Vec<StudioAction>,
+) {
+    let loc = vm.locale;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for tab in &vm.tabs {
+            let label = if tab.dirty {
+                format!("{} ●", tab.title)
+            } else {
+                tab.title.clone()
+            };
+            let bg = if tab.active {
+                p.accent_fill
+            } else {
+                p.control_bg
+            };
+            let stroke = if tab.active { p.accent } else { p.border };
+            egui::Frame::new()
+                .fill(bg)
+                .stroke(Stroke::new(1.0, stroke))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(8, 2))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(label).size(11.0).color(if tab.active {
+                                        p.accent
+                                    } else {
+                                        p.text_primary
+                                    }),
+                                )
+                                .sense(egui::Sense::click()),
+                            )
+                            .clicked()
+                        {
+                            actions.push(StudioAction::SwitchDocumentTab(tab.index));
+                        }
+                        if vm.tabs.len() > 1
+                            && ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new("×").size(11.0).color(p.text_muted),
+                                    )
+                                    .sense(egui::Sense::click()),
+                                )
+                                .on_hover_text(loc.pick("关闭标签页", "Close Tab"))
+                                .clicked()
+                        {
+                            actions.push(StudioAction::CloseDocumentTab(tab.index));
+                        }
+                    });
+                });
+        }
+        if ui
+            .small_button("+")
+            .on_hover_text(loc.pick("新建文档标签页", "New Document Tab"))
+            .clicked()
+        {
+            actions.push(StudioAction::NewDocumentTab {
+                width: vm.canvas_width,
+                height: vm.canvas_height,
+            });
+        }
+    });
+}
+
+fn render_tone_curves_section(
+    ui: &mut Ui,
+    p: &ThemePalette,
+    vm: &StudioViewModel,
+    state: &mut UiRuntimeState,
+    actions: &mut Vec<StudioAction>,
+) {
+    let loc = vm.locale;
+    ui.add_space(6.0);
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(loc.pick("色调曲线 (Curves)", "Tone Curves"))
+                .size(11.0)
+                .color(p.accent),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button(loc.pick("重置", "Reset")).clicked() {
+                state.curve_rgb = vec![[0.0, 0.0], [1.0, 1.0]];
+                state.curve_r = vec![[0.0, 0.0], [1.0, 1.0]];
+                state.curve_g = vec![[0.0, 0.0], [1.0, 1.0]];
+                state.curve_b = vec![[0.0, 0.0], [1.0, 1.0]];
+                state.curve_drag_idx = None;
+            }
+        });
+    });
+
+    ui.horizontal(|ui| {
+        for (idx, lbl) in [(0usize, "RGB"), (1, "R"), (2, "G"), (3, "B")] {
+            if ui
+                .selectable_label(state.curve_channel == idx, lbl)
+                .clicked()
+            {
+                state.curve_channel = idx;
+                state.curve_drag_idx = None;
+            }
+        }
+    });
+
+    let active_pts: &mut Vec<[f32; 2]> = match state.curve_channel {
+        1 => &mut state.curve_r,
+        2 => &mut state.curve_g,
+        3 => &mut state.curve_b,
+        _ => &mut state.curve_rgb,
+    };
+
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(180.0, 110.0), egui::Sense::click_and_drag());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(4), p.control_bg);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0, p.border),
+        egui::StrokeKind::Inside,
+    );
+
+    for k in 1..4 {
+        let f = k as f32 * 0.25;
+        let gx = rect.min.x + rect.width() * f;
+        let gy = rect.min.y + rect.height() * f;
+        ui.painter().line_segment(
+            [Pos2::new(gx, rect.min.y), Pos2::new(gx, rect.max.y)],
+            Stroke::new(0.6, p.border),
+        );
+        ui.painter().line_segment(
+            [Pos2::new(rect.min.x, gy), Pos2::new(rect.max.x, gy)],
+            Stroke::new(0.6, p.border),
+        );
+    }
+
+    if resp.drag_started() || resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let nx = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
+            let ny = (1.0 - (pos.y - rect.min.y) / rect.height()).clamp(0.0, 1.0);
+            let nearest = active_pts.iter().enumerate().min_by(|(_, a), (_, b)| {
+                let da = (a[0] - nx).hypot(a[1] - ny);
+                let db = (b[0] - nx).hypot(b[1] - ny);
+                da.total_cmp(&db)
+            });
+            if let Some((i, p_near)) = nearest {
+                if (p_near[0] - nx).hypot(p_near[1] - ny) < 0.08 {
+                    state.curve_drag_idx = Some(i);
+                } else {
+                    active_pts.push([nx, ny]);
+                    active_pts.sort_by(|a, b| a[0].total_cmp(&b[0]));
+                    state.curve_drag_idx = active_pts
+                        .iter()
+                        .position(|p| (p[0] - nx).abs() < 1e-4 && (p[1] - ny).abs() < 1e-4);
+                }
+            }
+        }
+    }
+    if resp.dragged() {
+        if let (Some(idx), Some(pos)) = (state.curve_drag_idx, resp.interact_pointer_pos()) {
+            let pts_len = active_pts.len();
+            if let Some(pt) = active_pts.get_mut(idx) {
+                pt[0] = if idx == 0 {
+                    0.0
+                } else if idx + 1 == pts_len {
+                    1.0
+                } else {
+                    ((pos.x - rect.min.x) / rect.width()).clamp(0.02, 0.98)
+                };
+                pt[1] = (1.0 - (pos.y - rect.min.y) / rect.height()).clamp(0.0, 1.0);
+            }
+        }
+    }
+    if resp.drag_stopped() {
+        state.curve_drag_idx = None;
+    }
+
+    let lut = build_curve_lut(active_pts);
+    let curve_col = match state.curve_channel {
+        1 => Color32::from_rgb(0xef, 0x44, 0x44),
+        2 => Color32::from_rgb(0x22, 0xc5, 0x5e),
+        3 => Color32::from_rgb(0x3b, 0x82, 0xf6),
+        _ => p.accent,
+    };
+    let line_pts: Vec<Pos2> = (0..64)
+        .map(|i| {
+            let x = i as f32 / 63.0;
+            let li = ((x * 255.0).round() as usize).min(255);
+            Pos2::new(
+                rect.min.x + x * rect.width(),
+                rect.max.y - lut[li] * rect.height(),
+            )
+        })
+        .collect();
+    ui.painter()
+        .add(Shape::line(line_pts, Stroke::new(1.8, curve_col)));
+    for pt in active_pts.iter() {
+        let sc = Pos2::new(
+            rect.min.x + pt[0] * rect.width(),
+            rect.max.y - pt[1] * rect.height(),
+        );
+        ui.painter().circle_filled(sc, 3.8, Color32::WHITE);
+        ui.painter()
+            .circle_stroke(sc, 3.8, Stroke::new(1.4, curve_col));
+    }
+
+    ui.horizontal(|ui| {
+        if ui
+            .small_button(loc.pick("应用曲线", "Apply Curves"))
+            .clicked()
+        {
+            actions.push(StudioAction::ApplyToneCurves {
+                rgb: state.curve_rgb.clone(),
+                r: state.curve_r.clone(),
+                g: state.curve_g.clone(),
+                b: state.curve_b.clone(),
+            });
+        }
+        if ui
+            .small_button(loc.pick("添加曲线调整层", "+ Curves Layer"))
+            .clicked()
+        {
+            actions.push(StudioAction::AddAdjustmentLayer(AdjustmentSpec::Curves {
+                rgb: state.curve_rgb.clone(),
+                r: state.curve_r.clone(),
+                g: state.curve_g.clone(),
+                b: state.curve_b.clone(),
+            }));
+        }
+    });
+}
+
+fn render_reference_image_window(
+    ctx: &egui::Context,
+    p: &ThemePalette,
+    vm: &StudioViewModel,
+    state: &UiRuntimeState,
+    actions: &mut Vec<StudioAction>,
+) {
+    let loc = vm.locale;
+    egui::Window::new(loc.pick("参考图浮窗", "Reference Image"))
+        .default_width(260.0)
+        .resizable(true)
+        .show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .small_button(loc.pick("打开图片...", "Load..."))
+                    .clicked()
+                {
+                    if let Some(path) = pick_open_file(
+                        loc.pick("选择参考图像", "Open Reference Image"),
+                        &["png", "jpg", "jpeg", "webp", "bmp"],
+                    ) {
+                        actions.push(StudioAction::LoadReferenceImage(path));
+                    }
+                }
+                if ui
+                    .selectable_label(vm.ref_image.flip_h, loc.pick("水平翻", "Flip H"))
+                    .clicked()
+                {
+                    actions.push(StudioAction::ToggleReferenceFlipH);
+                }
+                if ui
+                    .selectable_label(vm.ref_image.grayscale, loc.pick("灰度", "Gray"))
+                    .clicked()
+                {
+                    actions.push(StudioAction::ToggleReferenceGrayscale);
+                }
+                if vm.ref_image.loaded && ui.small_button(loc.pick("清空", "Clear")).clicked() {
+                    actions.push(StudioAction::ClearReferenceImage);
+                }
+                if ui.small_button("✕").clicked() {
+                    actions.push(StudioAction::ToggleReferenceWindow);
+                }
+            });
+
+            if let Some(tex) = &state.ref_img_tex {
+                let mut z = vm.ref_image.zoom;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(loc.pick("缩放", "Zoom")).size(10.5));
+                    if ui
+                        .add(egui::Slider::new(&mut z, 0.25..=3.0).show_value(false))
+                        .changed()
+                    {
+                        actions.push(StudioAction::SetReferenceZoom(z));
+                    }
+                    ui.label(
+                        RichText::new(loc.pick("点击吸色", "Click to Pick"))
+                            .size(10.0)
+                            .color(p.text_muted),
+                    );
+                });
+                let max_w = ui.available_width().clamp(140.0, 340.0);
+                let aspect = if vm.ref_image.width > 0 {
+                    vm.ref_image.height as f32 / vm.ref_image.width as f32
+                } else {
+                    1.0
+                };
+                let draw_w = (max_w * z).clamp(80.0, 460.0);
+                let draw_h = (draw_w * aspect).clamp(60.0, 420.0);
+                let resp = ui.add(
+                    egui::Image::new(tex)
+                        .fit_to_exact_size(Vec2::new(draw_w, draw_h))
+                        .sense(egui::Sense::click()),
+                );
+                if resp.clicked() {
+                    if let Some(pos) = resp.interact_pointer_pos() {
+                        let u = ((pos.x - resp.rect.min.x) / resp.rect.width()).clamp(0.0, 0.9999);
+                        let v = ((pos.y - resp.rect.min.y) / resp.rect.height()).clamp(0.0, 0.9999);
+                        let px = (u * vm.ref_image.width as f32) as u32;
+                        let py = (v * vm.ref_image.height as f32) as u32;
+                        actions.push(StudioAction::PickReferenceColor { x: px, y: py });
+                    }
+                }
+            } else {
+                ui.label(
+                    RichText::new(loc.pick(
+                        "尚未载入参考图 · 点击「打开图片...」加载 PNG/JPG/WebP",
+                        "No reference loaded · Click Load for PNG/JPG/WebP",
+                    ))
+                    .size(11.0)
+                    .color(p.text_muted),
+                );
+            }
+        });
+}
+
+fn render_animation_timeline_bar(
+    ctx: &egui::Context,
+    p: &ThemePalette,
+    vm: &StudioViewModel,
+    offset_y: f32,
+    actions: &mut Vec<StudioAction>,
+) {
+    let loc = vm.locale;
+    Area::new(Id::unique("saier_animation_timeline"))
+        .order(Order::Foreground)
+        .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, offset_y - 4.0))
+        .show(ctx, |ui| {
+            floating_pill_frame(p, (12, 8), 12).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(
+                        RichText::new(loc.pick("逐帧动画", "Animation"))
+                            .strong()
+                            .size(11.5)
+                            .color(p.accent),
+                    );
+                    let play_txt = if vm.animation.playing {
+                        loc.pick("暂停", "Pause")
+                    } else {
+                        loc.pick("播放", "Play")
+                    };
+                    if ui.small_button(play_txt).clicked() {
+                        actions.push(StudioAction::ToggleAnimationPlayback);
+                    }
+                    let mut fps = vm.animation.fps;
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut fps)
+                                .range(1.0..=60.0)
+                                .speed(0.5)
+                                .suffix(" fps"),
+                        )
+                        .changed()
+                    {
+                        actions.push(StudioAction::SetAnimationFps(fps));
+                    }
+                    if ui
+                        .selectable_label(
+                            vm.animation.onion_skin_enabled,
+                            loc.pick("洋葱皮", "Onion Skin"),
+                        )
+                        .clicked()
+                    {
+                        actions.push(StudioAction::ToggleOnionSkin);
+                    }
+                    if ui.small_button(loc.pick("+ 帧", "+ Frame")).clicked() {
+                        actions.push(StudioAction::AddAnimationFrame);
+                    }
+                    if ui.small_button(loc.pick("复制帧", "Dup")).clicked() {
+                        actions.push(StudioAction::DuplicateAnimationFrame);
+                    }
+                    if vm.animation.frame_count > 1 && ui.small_button("🗑").clicked() {
+                        actions.push(StudioAction::DeleteAnimationFrame);
+                    }
+                    ui.separator();
+                    for idx in 0..vm.animation.frame_count {
+                        let active = idx == vm.animation.current_frame;
+                        if ui
+                            .selectable_label(active, format!("F{}", idx + 1))
+                            .clicked()
+                        {
+                            actions.push(StudioAction::SelectAnimationFrame(idx));
+                        }
+                    }
+                    if ui.small_button("✕").clicked() {
+                        actions.push(StudioAction::ToggleAnimationTimeline);
+                    }
+                });
+            });
+        });
+}
+
+fn render_autosave_banner(
+    ctx: &egui::Context,
+    p: &ThemePalette,
+    vm: &StudioViewModel,
+    actions: &mut Vec<StudioAction>,
+) {
+    let loc = vm.locale;
+    let screen = ctx.content_rect();
+    Area::new(Id::unique("saier_autosave_banner"))
+        .order(Order::Foreground)
+        .constrain_to(screen)
+        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 48.0))
+        .show(ctx, |ui| {
+            floating_pill_frame(p, (12, 8), 10).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(loc.pick(
+                            "检测到上次未保存的自动恢复快照",
+                            "Unsaved autosave recovery found",
+                        ))
+                        .size(11.5)
+                        .color(p.text_primary),
+                    );
+                    if ui
+                        .button(RichText::new(loc.pick("恢复工程", "Restore")).strong())
+                        .clicked()
+                    {
+                        actions.push(StudioAction::RestoreAutosave);
+                    }
+                    if ui.button(loc.pick("丢弃", "Discard")).clicked() {
+                        actions.push(StudioAction::DiscardAutosave);
+                    }
+                });
+            });
+        });
+}
+
+fn render_quit_confirm_modal(
+    ctx: &egui::Context,
+    p: &ThemePalette,
+    vm: &StudioViewModel,
+    actions: &mut Vec<StudioAction>,
+) {
+    let loc = vm.locale;
+    egui::Window::new(loc.pick("退出前保存更改？", "Save changes before quitting?"))
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.set_min_width(300.0);
+            ui.label(
+                RichText::new(loc.pick(
+                    "当前画布包含尚未保存的编辑记录，确定要直接退出吗？",
+                    "You have unsaved changes. Save before closing Saier Studio?",
+                ))
+                .size(12.0)
+                .color(p.text_primary),
+            );
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .button(RichText::new(loc.pick("保存并退出", "Save & Quit")).strong())
+                    .clicked()
+                {
+                    actions.push(StudioAction::SaveAndQuit);
+                }
+                if ui
+                    .button(
+                        RichText::new(loc.pick("不保存退出", "Discard & Quit"))
+                            .color(Color32::from_rgb(0xef, 0x44, 0x44)),
+                    )
+                    .clicked()
+                {
+                    actions.push(StudioAction::ConfirmQuitDiscard);
+                }
+                if ui.button(loc.pick("取消", "Cancel")).clicked() {
+                    actions.push(StudioAction::CancelQuit);
+                }
+            });
+        });
 }

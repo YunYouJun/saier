@@ -440,6 +440,7 @@ impl McpToolRouter {
                     clipping_mask,
                     lock_alpha,
                     transform: None,
+                    watercolor_fringe: None,
                 };
                 if patch != NodePropsPatch::default() {
                     cmds.push(KernelCommand::MutateSceneTree(TreeOp::SetNodeProps {

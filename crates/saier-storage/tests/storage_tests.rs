@@ -3,8 +3,14 @@ use saier_command::{
     AuthorKind, CommitId, DocumentStore, KernelCommand, LiveStrokeSession, NodeKind,
     NodePropsPatch, TreeOp,
 };
-use saier_scene::{BlendMode, ColorGamut, ColorProfile, NodeId, SemanticMeta, SemanticRole};
-use saier_storage::{decode_psd_bytes, encode_psd_bytes, SaierProjectDb};
+use saier_scene::{
+    f32_to_u16, BlendMode, ColorGamut, ColorProfile, NodeContent, NodeId, SemanticMeta,
+    SemanticRole, TileBuffer, TileCoord,
+};
+use saier_storage::{
+    decode_image_file_to_rgba8, decode_psd_bytes, encode_psd_bytes, encode_rgba8_to_jpeg,
+    export_rgba8_to_jpeg_path, SaierProjectDb,
+};
 
 fn paint_dot(store: &mut DocumentStore, layer_id: NodeId, x: f32, y: f32, color: [f32; 4]) {
     let snap = store.snapshot("main").unwrap();
@@ -193,4 +199,137 @@ fn psd_export_and_import_round_trips_cjk_layers_and_blend_modes() {
     assert!((l1.opacity - 0.8).abs() < 0.02);
     assert!(l1.clipping_mask);
     assert!(!l1.tiles().unwrap().is_empty());
+
+    // Verify PackBits RLE produces a meaningfully smaller PSD than raw 4*W*H*(L+1).
+    let raw_baseline = 128 * 128 * 4 * 3;
+    assert!(bytes.len() < raw_baseline / 2);
+}
+
+#[test]
+fn psd_nested_groups_and_layer_masks_roundtrip() {
+    let mut store = DocumentStore::new(
+        128,
+        128,
+        ColorProfile::LinearRgba16 {
+            gamut: ColorGamut::DisplayP3,
+        },
+    );
+    let gid = store.alloc_node_id();
+    let cid = store.alloc_node_id();
+    let mut mask_buf = TileBuffer::new_empty();
+    for y in 0..32 {
+        for x in 0..32 {
+            let v = f32_to_u16(0.5);
+            mask_buf.set_pixel(x, y, [v, v, v, v]);
+        }
+    }
+    let mask_tid = store.pool_mut().insert(mask_buf).unwrap();
+
+    store
+        .commit(
+            "main",
+            "Create group + masked layer",
+            AuthorKind::Human,
+            KernelCommand::Transaction {
+                label: "Group+Mask".to_owned(),
+                author: AuthorKind::Human,
+                commands: vec![
+                    KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                        id: gid,
+                        parent: NodeId(0),
+                        index: None,
+                        name: "角色文件夹".to_owned(),
+                        kind: NodeKind::Group,
+                        semantic: SemanticMeta::default(),
+                    }),
+                    KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                        id: cid,
+                        parent: gid,
+                        index: None,
+                        name: "上色".to_owned(),
+                        kind: NodeKind::Raster,
+                        semantic: SemanticMeta::default(),
+                    }),
+                    KernelCommand::MutateSceneTree(TreeOp::SetLayerMask {
+                        node_id: cid,
+                        enabled: true,
+                        clear_mask: false,
+                        init_fill_tiles: Some(vec![(TileCoord { x: 0, y: 0 }, mask_tid)]),
+                    }),
+                ],
+            },
+        )
+        .unwrap();
+    paint_dot(&mut store, cid, 48.0, 48.0, [0.8, 0.2, 0.3, 1.0]);
+
+    let snap = store.snapshot("main").unwrap();
+    let psd = encode_psd_bytes(&snap, store.pool()).unwrap();
+    let restored = decode_psd_bytes(&psd).unwrap();
+    let r_snap = restored.snapshot("main").unwrap();
+    let root_children = &r_snap.node(r_snap.root_id).unwrap().children;
+    assert_eq!(root_children.len(), 1);
+    let grp = r_snap.node(root_children[0]).unwrap();
+    assert!(matches!(grp.content, NodeContent::Group));
+    assert_eq!(grp.name, "角色文件夹");
+    assert_eq!(grp.children.len(), 1);
+    let leaf = r_snap.node(grp.children[0]).unwrap();
+    assert_eq!(leaf.name, "上色");
+    assert!(leaf.mask_tiles.is_some());
+    assert!(leaf.mask_enabled);
+}
+
+#[test]
+fn jpeg_export_and_decode_roundtrip() {
+    let w = 32u32;
+    let h = 24u32;
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            rgba[i] = ((x * 8) & 0xFF) as u8;
+            rgba[i + 1] = ((y * 10) & 0xFF) as u8;
+            rgba[i + 2] = 180;
+            rgba[i + 3] = 255;
+        }
+    }
+    let jpg_bytes = encode_rgba8_to_jpeg(&rgba, w, h, 90).unwrap();
+    assert_eq!(&jpg_bytes[0..2], &[0xFF, 0xD8]); // SOI
+    assert_eq!(&jpg_bytes[2..4], &[0xFF, 0xE0]); // APP0 JFIF
+    assert!(jpg_bytes.windows(2).any(|m| m == [0xFF, 0xC0])); // SOF0 Baseline DCT
+    assert_eq!(&jpg_bytes[jpg_bytes.len() - 2..], &[0xFF, 0xD9]); // EOI
+
+    let tmp_dir = std::env::temp_dir().join(format!("saier_img_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // Native PNG decode roundtrip (zero external dependencies on any OS)
+    let tmp_png = tmp_dir.join("native.png");
+    {
+        let file = std::fs::File::create(&tmp_png).unwrap();
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().unwrap();
+        writer.write_image_data(&rgba).unwrap();
+    }
+    let (pw, ph, p_rgba) = decode_image_file_to_rgba8(&tmp_png).unwrap();
+    assert_eq!((pw, ph), (w, h));
+    assert_eq!(p_rgba, rgba);
+
+    // JPEG file write + optional external decoder check (always available on macOS/Windows)
+    let tmp_jpg = tmp_dir.join("out.jpg");
+    export_rgba8_to_jpeg_path(&rgba, w, h, 90, &tmp_jpg).unwrap();
+    assert!(tmp_jpg.exists());
+    match decode_image_file_to_rgba8(&tmp_jpg) {
+        Ok((dw, dh, decoded)) => {
+            assert_eq!((dw, dh), (w, h));
+            assert_eq!(decoded.len(), (w * h * 4) as usize);
+        }
+        Err(err) => {
+            if cfg!(any(target_os = "macos", target_os = "windows")) {
+                panic!("expected built-in OS image transcoder on macOS/Windows, got: {err}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

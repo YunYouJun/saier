@@ -6,7 +6,10 @@ use saier_command::{
     AuthorKind, DocumentStore, KernelCommand, LiveStrokeSession, NodeKind, TreeOp,
 };
 use saier_scene::{ColorProfile, NodeId, SemanticMeta};
-use saier_timelapse::{TimelapseConfig, TimelapseRecorder, TrajectoryRecorder};
+use saier_storage::encode_rgba8_to_jpeg;
+use saier_timelapse::{
+    encode_jpeg_frames_to_mov, TimelapseConfig, TimelapseRecorder, TrajectoryRecorder,
+};
 
 #[test]
 fn timelapse_records_main_commits_and_ignores_rejected_proposals() {
@@ -184,4 +187,149 @@ fn trajectory_delta_zstd_replay_and_mp4_export() {
         assert!(mp4_path.exists());
         let _ = std::fs::remove_file(&mp4_path);
     }
+}
+
+#[test]
+fn mov_muxer_produces_valid_quicktime_container() {
+    let w = 64u32;
+    let h = 48u32;
+    let mut jpegs = Vec::new();
+    for step in 0..3u8 {
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for px in rgba.chunks_exact_mut(4) {
+            px[0] = 40 + step * 70;
+            px[1] = 120;
+            px[2] = 220u8.saturating_sub(step * 60);
+            px[3] = 255;
+        }
+        jpegs.push(encode_rgba8_to_jpeg(&rgba, w, h, 88).unwrap());
+    }
+    let mov = encode_jpeg_frames_to_mov(&jpegs, w, h, 15).unwrap();
+    assert!(mov.len() > 200);
+    assert_eq!(&mov[4..8], b"ftyp");
+    assert_eq!(&mov[8..12], b"qt  ");
+    assert!(mov.windows(4).any(|w| w == b"mdat"));
+    assert!(mov.windows(4).any(|w| w == b"moov"));
+    assert!(mov.windows(4).any(|w| w == b"jpeg"));
+    assert!(mov.windows(4).any(|w| w == b"stco"));
+}
+
+#[test]
+fn timelapse_pause_resume_clear_replace_and_replay_decode() {
+    let mut store = DocumentStore::new(128, 128, ColorProfile::default());
+    let recorder = Arc::new(TimelapseRecorder::start(TimelapseConfig {
+        target_max_dim: 128,
+        record_branch: "main".to_owned(),
+        queue_capacity: 16,
+    }));
+    store.add_observer(recorder.clone());
+
+    let layer_id = store.alloc_node_id();
+    store
+        .commit(
+            "main",
+            "Create Layer",
+            AuthorKind::Human,
+            KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                id: layer_id,
+                parent: NodeId(0),
+                index: None,
+                name: "Base".to_owned(),
+                kind: NodeKind::Raster,
+                semantic: SemanticMeta::default(),
+            }),
+        )
+        .unwrap();
+    assert_eq!(recorder.flush_and_collect().len(), 1);
+
+    // Pause recording -> commit should NOT be captured.
+    recorder.set_enabled(false);
+    assert!(!recorder.is_enabled());
+    let snap = store.snapshot("main").unwrap();
+    let mut s1 = LiveStrokeSession::begin(&snap, layer_id, false).unwrap();
+    s1.paint_dab(
+        &snap,
+        store.pool(),
+        &BrushDab {
+            x: 40.0,
+            y: 40.0,
+            radius: 10.0,
+            opacity: 1.0,
+            hardness: 0.9,
+            color: [0.9, 0.2, 0.2, 1.0],
+            ..BrushDab::default()
+        },
+    );
+    s1.commit(&mut store, "main", AuthorKind::Human, "pen", 1)
+        .unwrap();
+    assert_eq!(recorder.flush_and_collect().len(), 1);
+
+    // Resume recording -> next stroke enters timelapse.
+    recorder.set_enabled(true);
+    let snap2 = store.snapshot("main").unwrap();
+    let mut s2 = LiveStrokeSession::begin(&snap2, layer_id, false).unwrap();
+    s2.paint_dab(
+        &snap2,
+        store.pool(),
+        &BrushDab {
+            x: 80.0,
+            y: 80.0,
+            radius: 14.0,
+            opacity: 1.0,
+            hardness: 0.9,
+            color: [0.1, 0.3, 0.9, 1.0],
+            ..BrushDab::default()
+        },
+    );
+    s2.commit(&mut store, "main", AuthorKind::Human, "pen", 2)
+        .unwrap();
+    let captured = recorder.flush_and_collect();
+    assert_eq!(captured.len(), 2);
+
+    // Full-fidelity replay frame decode scales cleanly to requested canvas size.
+    let rgba = recorder.render_frame_at_progress(1.0, 256, 256).unwrap();
+    assert_eq!(rgba.len(), 256 * 256 * 4);
+    assert!(rgba
+        .chunks_exact(4)
+        .any(|px| px[2] > px[0].saturating_add(40) && px[3] > 200));
+
+    // Clear & replace_frames preserve stats & replay availability.
+    recorder.clear();
+    assert_eq!(recorder.frame_count(), 0);
+    assert!(recorder.render_frame_at_progress(0.5, 128, 128).is_none());
+
+    recorder.replace_frames(captured);
+    assert_eq!(recorder.frame_count(), 2);
+    assert!(recorder.render_frame_at_progress(1.0, 128, 128).is_some());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_avconvert_exports_real_mp4_without_ffmpeg() {
+    let w = 64u32;
+    let h = 48u32;
+    let mut jpegs = Vec::new();
+    for step in 0..8u8 {
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for px in rgba.chunks_exact_mut(4) {
+            px[0] = 30 + step * 25;
+            px[1] = 180;
+            px[2] = 90;
+            px[3] = 255;
+        }
+        jpegs.push(encode_rgba8_to_jpeg(&rgba, w, h, 88).unwrap());
+    }
+    let mov = encode_jpeg_frames_to_mov(&jpegs, w, h, 8).unwrap();
+    let tmp_dir = std::env::temp_dir().join(format!("saier-avc-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let mov_path = tmp_dir.join("in.mov");
+    let mp4_path = tmp_dir.join("out.mp4");
+    std::fs::write(&mov_path, &mov).unwrap();
+
+    let bytes = saier_timelapse::transcode_mov_to_mp4_macos(&mov_path, &mp4_path).unwrap();
+    let mp4 = std::fs::read(&mp4_path).unwrap();
+    assert!(bytes > 500 && mp4.len() as u64 == bytes);
+    assert_eq!(&mp4[4..8], b"ftyp");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

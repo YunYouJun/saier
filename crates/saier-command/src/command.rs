@@ -59,6 +59,8 @@ pub struct NodePropsPatch {
     pub clipping_mask: Option<bool>,
     pub lock_alpha: Option<bool>,
     pub transform: Option<Affine2D>,
+    #[serde(default)]
+    pub watercolor_fringe: Option<f32>,
 }
 
 /// Structural or property mutation on the scene tree.
@@ -88,6 +90,16 @@ pub enum TreeOp {
         node_id: NodeId,
         semantic: SemanticMeta,
     },
+    SetLayerMask {
+        node_id: NodeId,
+        enabled: bool,
+        clear_mask: bool,
+        init_fill_tiles: Option<Vec<(TileCoord, TileId)>>,
+    },
+    SetAdjustmentSpec {
+        node_id: NodeId,
+        spec: AdjustmentSpec,
+    },
 }
 
 /// Deterministic, serializable kernel state-transition command.
@@ -98,12 +110,20 @@ pub enum KernelCommand {
         deltas: Vec<TileDelta>,
         source_meta: Option<StrokeMeta>,
     },
+    PatchLayerMaskTiles {
+        layer_id: NodeId,
+        deltas: Vec<TileDelta>,
+    },
     MutateVectorStrokes {
         layer_id: NodeId,
         ops: Vec<VectorOp>,
         tile_deltas: Vec<TileDelta>,
     },
     MutateSceneTree(TreeOp),
+    SetCanvasSize {
+        width: u32,
+        height: u32,
+    },
     Transaction {
         label: String,
         author: AuthorKind,

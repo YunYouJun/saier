@@ -123,6 +123,43 @@ pub struct Affine2D(pub [f32; 6]);
 
 impl Affine2D {
     pub const IDENTITY: Self = Self([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+
+    /// Returns `true` when this matrix is indistinguishable from identity within `1e-6`.
+    #[must_use]
+    pub fn is_identity(self) -> bool {
+        let [a, b, c, d, tx, ty] = self.0;
+        (a - 1.0).abs() <= 1e-6
+            && b.abs() <= 1e-6
+            && c.abs() <= 1e-6
+            && (d - 1.0).abs() <= 1e-6
+            && tx.abs() <= 1e-6
+            && ty.abs() <= 1e-6
+    }
+
+    /// Transforms a 2D point `(x, y)` using column-major matrix `[a, b, c, d, tx, ty]`.
+    #[must_use]
+    pub fn transform_point(self, x: f32, y: f32) -> (f32, f32) {
+        let [a, b, c, d, tx, ty] = self.0;
+        (a * x + c * y + tx, b * x + d * y + ty)
+    }
+
+    /// Computes the matrix inverse if invertible (`|det| >= 1e-8`).
+    #[must_use]
+    pub fn inverse(self) -> Option<Self> {
+        let [a, b, c, d, tx, ty] = self.0;
+        let det = a * d - b * c;
+        if det.abs() < 1e-8 {
+            return None;
+        }
+        let inv_det = 1.0 / det;
+        let ia = d * inv_det;
+        let ib = -b * inv_det;
+        let ic = -c * inv_det;
+        let id = a * inv_det;
+        let itx = -(ia * tx + ic * ty);
+        let ity = -(ib * tx + id * ty);
+        Some(Self([ia, ib, ic, id, itx, ity]))
+    }
 }
 
 impl Default for Affine2D {
@@ -172,6 +209,11 @@ pub enum BlendMode {
     SoftLight,
     HardLight,
     ShadeShine,
+    PassThrough,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
 }
 
 /// High-level artistic role of a layer for AI spatial and semantic reasoning.

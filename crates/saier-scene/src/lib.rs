@@ -8,7 +8,11 @@ pub mod snapshot;
 pub mod tile;
 pub mod types;
 
-pub use compositor::{blend_premul_pixel, composite_roi, composite_roi_with_grid};
+pub use compositor::{
+    blend_premul_pixel, build_curve_lut, composite_roi, composite_roi_with_grid,
+    composite_roi_with_layer_override, composite_roi_with_overrides, sample_curve_lut,
+    ActiveLayerCompositeCache,
+};
 pub use flood_fill::{smart_flood_fill, FloodFillOutput, FloodFillParams};
 pub use node::{
     compute_tile_bounds, AdjustmentSpec, NodeContent, SceneNode, VectorPoint, VectorStroke,

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -8,36 +8,55 @@ use saier_3d::{
     ShadingMode,
 };
 use saier_brush::{
-    apply_smudge_dab, erase_vector_strokes_at, export_single_preset_package,
-    parse_brush_package_json, rasterize_dab_into_tile, sample_brush_texture, touched_tiles_for_dab,
-    BrushDab, BrushPreset, BrushTextureKind, CustomBrushTip, DabGenerator, SmudgeConfig,
+    apply_liquify_dab, apply_smudge_dab_with_source, erase_vector_strokes_at,
+    export_single_preset_package, find_nearest_control_point, find_nearest_stroke_segment,
+    parse_brush_package_json, rasterize_dab_into_tile, rasterize_vector_strokes_to_tiles,
+    simplify_polyline_rdp, touched_tile_range_for_disk, touched_tiles_for_dab, BrushPreset,
+    BrushTextureKind, CustomBrushTip, DabGenerator, LiquifyMode, LiquifyParams, SmudgeConfig,
     SmudgeState, Stabilizer, StrokePoint, StrokePredictor, VectorEraseMode,
 };
 use saier_command::{
-    AuthorKind, DocumentStore, KernelCommand, LiveStrokeSession, NodeKind, NodePropsPatch,
-    TileDelta, TreeOp, VectorOp,
+    AuthorKind, CommitId, DocumentStore, KernelCommand, LiveStrokeSession, NodeKind,
+    NodePropsPatch, TileDelta, TreeOp, VectorOp,
 };
-use saier_gpu::{FrameTelemetry, PresentUniforms};
+use saier_gpu::{FrameTelemetry, GpuEngine, PresentUniforms};
 use saier_mcp::McpToolRouter;
 use saier_scene::{
-    blend_premul_pixel, composite_roi, f32_to_u16, linear_to_srgb_u8, smart_flood_fill,
-    srgb_u8_to_linear, u16_to_f32, BlendMode, ColorGamut, ColorProfile, DocumentSnapshot,
-    FloodFillParams, NodeContent, NodeId, RectU32, SelectionMask, SelectionOp, SemanticMeta,
-    SemanticRole, TileBuffer, TileCoord, TileId, TileSource, TILE_SIZE,
+    blend_premul_pixel, composite_roi, composite_roi_with_layer_override,
+    composite_roi_with_overrides, f32_to_u16, linear_to_srgb_u8, smart_flood_fill,
+    srgb_u8_to_linear, u16_to_f32, ActiveLayerCompositeCache, AdjustmentSpec, BlendMode,
+    ColorGamut, ColorProfile, DocumentSnapshot, FloodFillParams, NodeContent, NodeId, RectU32,
+    SelectionMask, SelectionOp, SemanticMeta, SemanticRole, TileBuffer, TileCoord, TileId,
+    TileSource, VectorPoint, VectorStroke, TILE_SIZE,
 };
-use saier_storage::{export_psd_to_path, import_psd_from_path, SaierProjectDb};
-use saier_timelapse::{TimelapseConfig, TimelapseRecorder, TrajectoryRecorder};
+use saier_storage::{
+    decode_image_file_to_rgba8, export_psd_to_path, export_rgba8_to_jpeg_path,
+    import_psd_from_path, SaierProjectDb, StoredTimelapseFrame,
+};
+pub use saier_timelapse::VideoEncoderBackend;
+use saier_timelapse::{
+    detect_video_backend, install_ffmpeg_on_demand, TimelapseConfig, TimelapseFrame,
+    TimelapseRecorder, TrajectoryRecorder,
+};
 
 use crate::bridge::{
     configured_bridge_port, BridgeDecodedSync, BridgeExportSnapshot, BridgeServer,
 };
-
+use crate::filters::{
+    apply_brightness_contrast, apply_gaussian_blur, apply_hue_saturation, apply_invert_colors,
+    apply_levels, apply_outline_stroke, apply_tone_curves,
+};
 use crate::i18n::{
     key_command_label, keymap_preset_label, plugin_action_description, plugin_action_label,
     plugin_description, plugin_name, texture_label, theme_display_name, tool_label, Locale,
 };
 use crate::keymap::{KeyCommand, KeymapPreset, KeymapRegistry};
 use crate::plugin::{register_builtin_plugins, PluginHost, PluginManifest, PluginRegistry};
+use crate::prefs::{autosave_project_path, StudioPreferences};
+use crate::rulers::{
+    expand_symmetry_dabs, expand_symmetry_point, snap_stroke_point, RulerMode, RulerState,
+    SymmetryMode, SymmetryState,
+};
 use crate::theme::{ThemeRegistry, ThemeSpec};
 
 pub const CANVAS_W: u32 = 1024;
@@ -48,62 +67,105 @@ pub const DEFAULT_PROJECT_PATH: &str = "saier-studio-project.saier";
 pub const DEFAULT_PSD_PATH: &str = "saier-studio-export.psd";
 pub const DEFAULT_BRUSH_PACKAGE_PATH: &str = "saier-custom-brush.saierbrush";
 
+/// Reference source mode used by Flood Fill and Magic Wand tools.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SampleSourceMode {
+    #[default]
+    LineArt,
+    AllVisible,
+    ActiveLayer,
+}
+
 /// Interactive drawing and editing tools exposed by the Studio UI.
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum ActiveTool {
     Pen,
+    BinaryPen,
     Pencil,
     Marker,
     Watercolor,
     Airbrush,
     Smudge,
+    Liquify,
     Eraser,
     FloodFill,
     VectorIntersectionEraser,
+    VectorCurve,
+    VectorEdit,
+    VectorPressure,
+    Gradient,
+    Text,
     Eyedropper,
     SelectRect,
     SelectLasso,
     MagicWand,
+    SelectionPen,
+    SelectionEraser,
 }
 
 impl ActiveTool {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 22] = [
         Self::Pen,
+        Self::BinaryPen,
         Self::Pencil,
         Self::Marker,
         Self::Watercolor,
         Self::Airbrush,
         Self::Smudge,
+        Self::Liquify,
         Self::Eraser,
         Self::FloodFill,
         Self::VectorIntersectionEraser,
+        Self::VectorCurve,
+        Self::VectorEdit,
+        Self::VectorPressure,
+        Self::Gradient,
+        Self::Text,
         Self::Eyedropper,
         Self::SelectRect,
         Self::SelectLasso,
         Self::MagicWand,
+        Self::SelectionPen,
+        Self::SelectionEraser,
     ];
 
     #[must_use]
     pub const fn is_selection_tool(self) -> bool {
-        matches!(self, Self::SelectRect | Self::SelectLasso | Self::MagicWand)
+        matches!(
+            self,
+            Self::SelectRect
+                | Self::SelectLasso
+                | Self::MagicWand
+                | Self::SelectionPen
+                | Self::SelectionEraser
+        )
     }
 
     #[must_use]
     pub const fn label_zh(self) -> &'static str {
         match self {
             Self::Pen => "勾线笔",
+            Self::BinaryPen => "二值笔",
             Self::Pencil => "铅笔",
             Self::Marker => "马克笔",
             Self::Watercolor => "水彩笔",
             Self::Airbrush => "喷枪",
             Self::Smudge => "涂抹",
+            Self::Liquify => "液化",
             Self::Eraser => "橡皮",
             Self::FloodFill => "油漆桶",
             Self::VectorIntersectionEraser => "矢擦",
+            Self::VectorCurve => "矢量曲线",
+            Self::VectorEdit => "锚点编辑",
+            Self::VectorPressure => "矢量笔压",
+            Self::Gradient => "渐变",
+            Self::Text => "文字",
             Self::Eyedropper => "吸管",
             Self::SelectRect => "矩形选区",
             Self::SelectLasso => "套索",
             Self::MagicWand => "魔棒",
+            Self::SelectionPen => "选区笔",
+            Self::SelectionEraser => "选区擦",
         }
     }
 
@@ -111,18 +173,27 @@ impl ActiveTool {
     pub const fn shortcut(self) -> &'static str {
         match self {
             Self::Pen => "B",
+            Self::BinaryPen => "D",
             Self::Pencil => "N",
             Self::Marker => "M",
             Self::Watercolor => "W",
             Self::Airbrush => "A",
             Self::Smudge => "S",
+            Self::Liquify => "⇧L",
             Self::Eraser => "E",
             Self::FloodFill => "G",
             Self::VectorIntersectionEraser => "V",
+            Self::VectorCurve => "O",
+            Self::VectorEdit => "K",
+            Self::VectorPressure => "P",
+            Self::Gradient => "J",
+            Self::Text => "T",
             Self::Eyedropper => "I",
             Self::SelectRect => "U",
             Self::SelectLasso => "Q",
             Self::MagicWand => "F",
+            Self::SelectionPen => "Y",
+            Self::SelectionEraser => "Z",
         }
     }
 
@@ -130,18 +201,55 @@ impl ActiveTool {
     pub const fn key_command(self) -> KeyCommand {
         match self {
             Self::Pen => KeyCommand::ToolPen,
+            Self::BinaryPen => KeyCommand::ToolBinaryPen,
             Self::Pencil => KeyCommand::ToolPencil,
             Self::Marker => KeyCommand::ToolMarker,
             Self::Watercolor => KeyCommand::ToolWatercolor,
             Self::Airbrush => KeyCommand::ToolAirbrush,
             Self::Smudge => KeyCommand::ToolSmudge,
+            Self::Liquify => KeyCommand::ToolLiquify,
             Self::Eraser => KeyCommand::ToolEraser,
             Self::FloodFill => KeyCommand::ToolFloodFill,
             Self::VectorIntersectionEraser => KeyCommand::ToolVectorEraser,
+            Self::VectorCurve => KeyCommand::ToolVectorCurve,
+            Self::VectorEdit => KeyCommand::ToolVectorEdit,
+            Self::VectorPressure => KeyCommand::ToolVectorPressure,
+            Self::Gradient => KeyCommand::ToolGradient,
+            Self::Text => KeyCommand::ToolText,
             Self::Eyedropper => KeyCommand::ToolEyedropper,
             Self::SelectRect => KeyCommand::ToolSelectRect,
             Self::SelectLasso => KeyCommand::ToolSelectLasso,
             Self::MagicWand => KeyCommand::ToolMagicWand,
+            Self::SelectionPen => KeyCommand::ToolSelectionPen,
+            Self::SelectionEraser => KeyCommand::ToolSelectionEraser,
+        }
+    }
+
+    #[must_use]
+    pub const fn default_icon_id(self) -> &'static str {
+        match self {
+            Self::Pen => "pen",
+            Self::BinaryPen => "binary-pen",
+            Self::Pencil => "pencil",
+            Self::Marker => "marker",
+            Self::Watercolor => "watercolor",
+            Self::Airbrush => "airbrush",
+            Self::Smudge => "smudge",
+            Self::Liquify => "liquify",
+            Self::Eraser => "eraser",
+            Self::FloodFill => "flood-fill",
+            Self::VectorIntersectionEraser => "vector-eraser",
+            Self::VectorCurve => "vector-curve",
+            Self::VectorEdit => "vector-edit",
+            Self::VectorPressure => "vector-pressure",
+            Self::Gradient => "gradient",
+            Self::Text => "text",
+            Self::Eyedropper => "eyedropper",
+            Self::SelectRect => "select-rect",
+            Self::SelectLasso => "select-lasso",
+            Self::MagicWand => "magic-wand",
+            Self::SelectionPen => "selection-pen",
+            Self::SelectionEraser => "selection-eraser",
         }
     }
 }
@@ -218,9 +326,18 @@ pub struct Reference3DViewModel {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayerItemView {
     pub id: NodeId,
+    pub parent_id: Option<NodeId>,
+    pub depth: usize,
     pub name: String,
     pub kind_label: &'static str,
     pub is_group: bool,
+    pub is_adjustment: bool,
+    pub collapsed: bool,
+    pub has_mask: bool,
+    pub mask_enabled: bool,
+    pub editing_mask: bool,
+    pub watercolor_fringe: f32,
+    pub adjustment_spec: Option<AdjustmentSpec>,
     pub role: SemanticRole,
     pub visible: bool,
     pub opacity: f32,
@@ -231,12 +348,34 @@ pub struct LayerItemView {
     pub tile_count: usize,
 }
 
+/// Pure UI projection of a saved custom brush preset.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CustomBrushPresetView {
+    pub id: String,
+    pub name: String,
+    pub icon: String,
+    pub radius: f32,
+    pub opacity: f32,
+}
+
+/// Decoded RGBA8 custom brush icon bitmap stored in controller state.
+#[derive(Clone, Debug)]
+pub struct CustomBrushIconAsset {
+    pub id: String,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
 /// Pure read-only UI ViewModel consumed by any thin frontend skin (`egui`, `GPUI`, etc.).
 #[derive(Clone, Debug)]
 pub struct StudioViewModel {
     pub locale: Locale,
     pub fps: f64,
     pub p95_frame_ms: f64,
+    pub canvas_width: u32,
+    pub canvas_height: u32,
+    pub current_project_path: Option<String>,
     pub tool: ActiveTool,
     pub brush_radius: f32,
     pub brush_opacity: f32,
@@ -249,18 +388,41 @@ pub struct StudioViewModel {
     pub brush_scatter: f32,
     pub brush_size_jitter: f32,
     pub brush_angle_jitter: f32,
-    pub custom_presets: Vec<(String, String)>,
+    pub custom_presets: Vec<CustomBrushPresetView>,
     pub active_custom_preset_id: Option<String>,
+    pub tool_icons: Vec<(ActiveTool, String)>,
+    pub active_brush_icon: String,
+    pub custom_icon_ids: Vec<String>,
     pub stabilizer_strength: f32,
     pub stabilizer_level: u8,
     pub stabilizer_label: String,
     pub stabilizer_guide_screen: Option<([f32; 2], [f32; 2])>,
+    pub predicted_stroke_screen: Vec<[f32; 2]>,
+    pub brush_resize_preview: Option<([f32; 2], f32)>,
+    pub straight_line_preview_screen: Option<([f32; 2], [f32; 2])>,
     pub watercolor_dilution: f32,
     pub watercolor_persistence: f32,
+    pub watercolor_wet_edge: f32,
+    pub smudge_sample_all_layers: bool,
+    pub pressure_gamma: f32,
+    pub pressure_affects_size: bool,
+    pub pressure_affects_opacity: bool,
+    pub fill_tolerance: f32,
+    pub fill_close_gap_px: u32,
+    pub fill_expand_px: i32,
+    pub fill_sample_mode: SampleSourceMode,
+    pub wand_tolerance: f32,
+    pub wand_sample_mode: SampleSourceMode,
+    pub gradient_radial: bool,
+    pub gradient_to_transparent: bool,
+    pub gradient_preview_screen: Option<([f32; 2], [f32; 2])>,
+    pub text_tool_content: String,
+    pub text_tool_size: f32,
     pub color: [f32; 4],
     pub secondary_color: [f32; 4],
     pub transparent_erase_mode: bool,
     pub recent_colors: Vec<[f32; 4]>,
+    pub user_swatches: Vec<[f32; 4]>,
     pub zoom: f32,
     pub rotation_rad: f32,
     pub flip_h: bool,
@@ -273,11 +435,15 @@ pub struct StudioViewModel {
     pub active_popover: ActivePopover,
     pub timelapse_frames: usize,
     pub timelapse_bytes: usize,
+    pub timelapse_recording: bool,
     pub trajectory_strokes: usize,
     pub trajectory_compressed_bytes: usize,
     pub replay_mode: bool,
     pub replay_progress: f32,
     pub replay_playing: bool,
+    pub replay_source: ReplaySource,
+    pub video_backend: VideoEncoderBackend,
+    pub background_job_label: Option<String>,
     pub active_proposal_id: Option<String>,
     pub proposal_opacity: f32,
     pub proposal_split_mode: bool,
@@ -299,6 +465,18 @@ pub struct StudioViewModel {
     pub transform_corners_screen: Option<[[f32; 2]; 4]>,
     pub transform_rotate_knob_screen: Option<[f32; 2]>,
     pub transform_summary: Option<String>,
+    pub transform_mode: TransformMode,
+    pub ruler_mode: RulerMode,
+    pub ruler_origin_screen: [f32; 2],
+    pub ruler_angle_rad: f32,
+    pub ruler_radii: [f32; 2],
+    pub ruler_vps_screen: ([f32; 2], [f32; 2]),
+    pub symmetry_mode: SymmetryMode,
+    pub symmetry_axis_screen: [f32; 2],
+    pub symmetry_radial_count: u8,
+    pub active_layer_is_vector: bool,
+    pub vector_control_points_screen: Vec<([f32; 2], f32, bool)>,
+    pub vector_curve_preview_screen: Vec<[f32; 2]>,
     pub active_theme: ThemeSpec,
     pub available_themes: Vec<(String, String, bool)>,
     pub keymap_preset: KeymapPreset,
@@ -308,6 +486,52 @@ pub struct StudioViewModel {
     pub perspective_overlay: PerspectiveOverlayViewModel,
     pub blender_bridge: BlenderBridgeViewModel,
     pub ref3d: Reference3DViewModel,
+    pub has_unsaved_changes: bool,
+    pub quit_confirm_open: bool,
+    pub autosave_available: bool,
+    pub recent_files: Vec<String>,
+    pub has_clipboard: bool,
+    pub tabs: Vec<DocumentTabView>,
+    pub active_tab_index: usize,
+    pub liquify_mode: LiquifyMode,
+    pub liquify_strength: f32,
+    pub transform_mesh_points_screen: Vec<[f32; 2]>,
+    pub ref_image: ReferenceImageViewModel,
+    pub animation: AnimationViewModel,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ReferenceImageViewModel {
+    pub visible: bool,
+    pub loaded: bool,
+    pub path: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub zoom: f32,
+    pub flip_h: bool,
+    pub grayscale: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnimationViewModel {
+    pub enabled: bool,
+    pub playing: bool,
+    pub fps: f32,
+    pub current_frame: usize,
+    pub frame_count: usize,
+    pub frame_ids: Vec<NodeId>,
+    pub frame_names: Vec<String>,
+    pub onion_skin_enabled: bool,
+    pub onion_skin_opacity: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocumentTabView {
+    pub id: u64,
+    pub index: usize,
+    pub title: String,
+    pub dirty: bool,
+    pub active: bool,
 }
 
 impl StudioViewModel {
@@ -317,6 +541,14 @@ impl StudioViewModel {
             .iter()
             .find(|(t, _)| *t == tool)
             .map_or(tool.shortcut(), |(_, s)| s.as_str())
+    }
+
+    #[must_use]
+    pub fn tool_icon_id(&self, tool: ActiveTool) -> &str {
+        self.tool_icons
+            .iter()
+            .find(|(t, _)| *t == tool)
+            .map_or(tool.default_icon_id(), |(_, id)| id.as_str())
     }
 }
 
@@ -337,12 +569,39 @@ pub enum StudioAction {
     SetBrushAngleJitter(f32),
     SaveCustomBrushPreset,
     SelectCustomBrushPreset(String),
+    DeleteCustomBrushPreset(String),
+    RenameCustomBrushPreset {
+        id: String,
+        name: String,
+    },
+    SetActiveBrushIcon(String),
+    ResetActiveBrushIcon,
+    LoadCustomBrushIconFromPath(String),
     ExportBrushPackage,
     ImportBrushPackage,
     SetStabilizer(f32),
     SetStabilizerLevel(u8),
     SetWatercolorDilution(f32),
     SetWatercolorPersistence(f32),
+    SetWatercolorWetEdge(f32),
+    SetSmudgeSampleAllLayers(bool),
+    SetPressureGamma(f32),
+    SetPressureAffectsSize(bool),
+    SetPressureAffectsOpacity(bool),
+    SetFillTolerance(f32),
+    SetFillCloseGap(u32),
+    SetFillExpand(i32),
+    SetFillSampleMode(SampleSourceMode),
+    SetWandTolerance(f32),
+    SetWandSampleMode(SampleSourceMode),
+    ExpandSelection(u32),
+    ContractSelection(u32),
+    FeatherSelection(u32),
+    SelectLayerOpacity(NodeId),
+    SetGradientRadial(bool),
+    SetGradientToTransparent(bool),
+    SetTextToolContent(String),
+    SetTextToolSize(f32),
     SetColor([f32; 4]),
     SetSecondaryColor([f32; 4]),
     SwapColors,
@@ -369,13 +628,53 @@ pub enum StudioAction {
     ClosePopovers,
     PanToDocPoint(f32, f32),
     SaveProject,
+    SaveProjectAs(PathBuf),
     LoadProject,
+    LoadProjectFrom(PathBuf),
     ExportPsd,
+    ExportPsdTo(PathBuf),
     ImportPsd,
+    ImportPsdFrom(PathBuf),
+    ExportPngTo(PathBuf),
+    ExportJpegTo(PathBuf),
+    ImportImageAsLayer(PathBuf),
+    NewDocumentTab {
+        width: u32,
+        height: u32,
+    },
+    SwitchDocumentTab(usize),
+    CloseDocumentTab(usize),
+    NewCanvas {
+        width: u32,
+        height: u32,
+    },
+    ResizeCanvas {
+        width: u32,
+        height: u32,
+        anchor_center: bool,
+    },
+    RescaleImage {
+        width: u32,
+        height: u32,
+    },
+    CropToSelection,
+    FlipCanvasDocumentHorizontal,
+    FlipCanvasDocumentVertical,
+    RotateCanvasDocument90Cw,
     ExportTimelapse,
     ExportTimelapseMp430s,
     ExportTrajectoryMp4,
+    ExportTimelapsePngDir(PathBuf),
+    ExportTimelapseMp4To {
+        path: PathBuf,
+        target_secs: Option<u32>,
+    },
+    ExportTrajectoryMp4To(PathBuf),
+    InstallFfmpegOnDemand,
+    ToggleTimelapseRecording,
+    ClearTimelapseRecording,
     ToggleReplayMode,
+    SetReplaySource(ReplaySource),
     ToggleReplayPlaying,
     SetReplayProgress(f32),
     SetSelectionOp(SelectionOp),
@@ -391,6 +690,47 @@ pub enum StudioAction {
     },
     TransformRotateBy(f32),
     TransformScaleBy(f32),
+    SetTransformMode(TransformMode),
+    SetTransformCorner {
+        index: usize,
+        pos: [f32; 2],
+    },
+    FlipTransformHorizontal,
+    FlipTransformVertical,
+    ApplyHueSaturation {
+        hue_deg: f32,
+        sat_delta: f32,
+        light_delta: f32,
+    },
+    ApplyBrightnessContrast {
+        brightness: f32,
+        contrast: f32,
+    },
+    ApplyLevels {
+        black: f32,
+        gamma: f32,
+        white: f32,
+    },
+    ApplyGaussianBlur(f32),
+    ApplyOutlineStroke {
+        width_px: f32,
+        color: [f32; 4],
+    },
+    ApplyInvertColors,
+    SetRulerMode(RulerMode),
+    SetRulerOrigin([f32; 2]),
+    SetRulerAngleDeg(f32),
+    SetRulerRadii {
+        rx: f32,
+        ry: f32,
+    },
+    SetRulerVanishingPoints {
+        vp_a: [f32; 2],
+        vp_b: [f32; 2],
+    },
+    SetSymmetryMode(SymmetryMode),
+    SetSymmetryAxis([f32; 2]),
+    SetSymmetryRadialCount(u8),
     SetKeymapPreset(KeymapPreset),
     ExecuteKeyCommand(KeyCommand),
     RunPluginAction {
@@ -408,6 +748,31 @@ pub enum StudioAction {
     AddRasterLayer,
     AddVectorLayer,
     AddGroupLayer,
+    AddAdjustmentLayer(AdjustmentSpec),
+    UpdateAdjustmentLayer {
+        id: NodeId,
+        spec: AdjustmentSpec,
+    },
+    MoveLayerIntoGroup {
+        layer_id: NodeId,
+        group_id: NodeId,
+    },
+    MoveLayerOutOfGroup(NodeId),
+    ToggleGroupCollapsed(NodeId),
+    AddLayerMask(NodeId),
+    DeleteLayerMask(NodeId),
+    ToggleLayerMaskEnabled(NodeId),
+    ToggleEditLayerMask(NodeId),
+    SetLayerWatercolorFringe {
+        id: NodeId,
+        fringe: f32,
+    },
+    AddUserSwatch([f32; 4]),
+    RemoveUserSwatch(usize),
+    CommitActiveVectorCurve,
+    CancelActiveVectorCurve,
+    RasterizeVectorLayer(NodeId),
+    RecolorActiveVectorLayer([f32; 4]),
     DeleteLayer(NodeId),
     MoveLayerUp(NodeId),
     MoveLayerDown(NodeId),
@@ -446,6 +811,135 @@ pub enum StudioAction {
     SyncRef3DToCanvas,
     BakeRef3DLineArtLayer,
     ResetRef3DCamera,
+    RequestQuit,
+    ConfirmQuitDiscard,
+    SaveAndQuit,
+    CancelQuit,
+    RestoreAutosave,
+    DiscardAutosave,
+    DropFile(PathBuf),
+    CopySelection,
+    CutSelection,
+    PasteClipboard,
+    DuplicateLayer(NodeId),
+    RenameLayer {
+        id: NodeId,
+        name: String,
+    },
+    SetLiquifyMode(LiquifyMode),
+    SetLiquifyStrength(f32),
+    SetTransformMeshPoint {
+        index: usize,
+        pos: [f32; 2],
+    },
+    ApplyToneCurves {
+        rgb: Vec<[f32; 2]>,
+        r: Vec<[f32; 2]>,
+        g: Vec<[f32; 2]>,
+        b: Vec<[f32; 2]>,
+    },
+    ToggleReferenceWindow,
+    LoadReferenceImage(PathBuf),
+    ClearReferenceImage,
+    ToggleReferenceFlipH,
+    ToggleReferenceGrayscale,
+    SetReferenceZoom(f32),
+    PickReferenceColor {
+        x: u32,
+        y: u32,
+    },
+    ToggleAnimationTimeline,
+    AddAnimationFrame,
+    DuplicateAnimationFrame,
+    DeleteAnimationFrame,
+    SelectAnimationFrame(usize),
+    ToggleAnimationPlayback,
+    SetAnimationFps(f32),
+    ToggleOnionSkin,
+    SetOnionSkinOpacity(f32),
+}
+
+#[derive(Clone, Debug)]
+struct ClipboardBuffer {
+    width: u32,
+    height: u32,
+    origin_x: u32,
+    origin_y: u32,
+    pixels: Vec<[u16; 4]>,
+}
+
+struct DocumentTabSnapshot {
+    id: u64,
+    title: String,
+    canvas_w: u32,
+    canvas_h: u32,
+    current_project_path: Option<PathBuf>,
+    store: DocumentStore,
+    active_layer: NodeId,
+    zoom: f32,
+    pan: [f32; 2],
+    rotation_rad: f32,
+    flip_h: bool,
+    selection: SelectionMask,
+    timelapse: Arc<TimelapseRecorder>,
+    trajectory: TrajectoryRecorder,
+    last_saved_commit_id: Option<CommitId>,
+    last_autosave_commit_id: Option<CommitId>,
+}
+
+impl DocumentTabSnapshot {
+    fn placeholder(id: u64, title: String, timelapse_enabled: bool) -> Self {
+        let mut store = DocumentStore::new(
+            1,
+            1,
+            ColorProfile::LinearRgba16 {
+                gamut: ColorGamut::DisplayP3,
+            },
+        );
+        let timelapse = make_fresh_timelapse(timelapse_enabled);
+        store.add_observer(timelapse.clone());
+        Self {
+            id,
+            title,
+            canvas_w: 1,
+            canvas_h: 1,
+            current_project_path: None,
+            store,
+            active_layer: NodeId(1),
+            zoom: 1.0,
+            pan: [0.0, 0.0],
+            rotation_rad: 0.0,
+            flip_h: false,
+            selection: SelectionMask::new_empty(1, 1),
+            timelapse,
+            trajectory: TrajectoryRecorder::new(),
+            last_saved_commit_id: None,
+            last_autosave_commit_id: None,
+        }
+    }
+}
+
+/// Active canvas playback source in replay preview mode.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum ReplaySource {
+    #[default]
+    TimelapseFrames,
+    StrokeTrajectory,
+}
+
+struct BgJobResult {
+    message: String,
+    refresh_backend: bool,
+}
+
+fn make_fresh_timelapse(enabled: bool) -> Arc<TimelapseRecorder> {
+    let tl = Arc::new(TimelapseRecorder::start(TimelapseConfig {
+        target_max_dim: 1024,
+        record_branch: "main".to_owned(),
+        queue_capacity: 64,
+    }));
+    tl.set_enabled(enabled);
+    tl
 }
 
 #[derive(Clone, Debug)]
@@ -459,6 +953,7 @@ enum TransformDragKind {
     Move,
     Corner(usize),
     Rotate,
+    MeshPoint(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -470,16 +965,48 @@ struct TransformDragState {
     start_sx: f32,
     start_sy: f32,
     start_rot: f32,
+    start_corners: [[f32; 2]; 4],
+    start_mesh_points: [[f32; 2]; 16],
     start_pointer_angle: f32,
     start_pointer_dist: f32,
 }
 
 #[derive(Clone, Debug)]
+enum VectorEditDragState {
+    MoveAnchor {
+        stroke_id: u64,
+        pt_idx: usize,
+        orig_stroke: VectorStroke,
+    },
+    AdjustPressure {
+        stroke_id: u64,
+        pt_idx: usize,
+        start_sy: f32,
+        start_pressure: f32,
+        orig_stroke: VectorStroke,
+    },
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum TransformMode {
+    #[default]
+    ScaleRotate,
+    PerspectiveDeform,
+    MeshWarp,
+}
+
+#[derive(Clone, Debug)]
 struct FreeTransformSession {
     layer_id: NodeId,
+    canvas_size: (u32, u32),
     orig_bounds: RectU32,
     source_rgba: Vec<u16>,
     base_tiles_without_lifted: HashMap<TileCoord, TileBuffer>,
+    mode: TransformMode,
+    corners: [[f32; 2]; 4],
+    inv_homography: Option<[f32; 9]>,
+    mesh_points: [[f32; 2]; 16],
+    mesh_inv_homographies: [Option<[f32; 9]>; 9],
     tx: f32,
     ty: f32,
     scale_x: f32,
@@ -509,7 +1036,92 @@ impl FreeTransformSession {
         [center[0] + sx * c - sy * s, center[1] + sx * s + sy * c]
     }
 
+    fn sync_corners_from_affine(&mut self) {
+        let hw = self.orig_bounds.width as f32 * 0.5;
+        let hh = self.orig_bounds.height as f32 * 0.5;
+        self.corners = [
+            self.local_to_doc(-hw, -hh),
+            self.local_to_doc(hw, -hh),
+            self.local_to_doc(hw, hh),
+            self.local_to_doc(-hw, hh),
+        ];
+        self.recompute_homography();
+    }
+
+    fn recompute_homography(&mut self) {
+        self.inv_homography = solve_quad_to_src_homography(
+            &self.corners,
+            self.orig_bounds.width as f32,
+            self.orig_bounds.height as f32,
+        );
+    }
+
+    fn init_mesh_from_corners(&mut self) {
+        self.mesh_points = mesh_points_from_corners(&self.corners);
+        self.recompute_mesh_homographies();
+    }
+
+    fn recompute_mesh_homographies(&mut self) {
+        let cell_w = (self.orig_bounds.width as f32 / 3.0).max(1.0);
+        let cell_h = (self.orig_bounds.height as f32 / 3.0).max(1.0);
+        for cy in 0..3usize {
+            for cx in 0..3usize {
+                let p00 = self.mesh_points[cy * 4 + cx];
+                let p10 = self.mesh_points[cy * 4 + cx + 1];
+                let p11 = self.mesh_points[(cy + 1) * 4 + cx + 1];
+                let p01 = self.mesh_points[(cy + 1) * 4 + cx];
+                let quad = [p00, p10, p11, p01];
+                self.mesh_inv_homographies[cy * 3 + cx] =
+                    solve_quad_to_src_homography(&quad, cell_w, cell_h);
+            }
+        }
+    }
+
     fn doc_to_source_uv(&self, dx: f32, dy: f32) -> [f32; 2] {
+        if self.mode == TransformMode::MeshWarp {
+            let cell_w = (self.orig_bounds.width as f32 / 3.0).max(1.0);
+            let cell_h = (self.orig_bounds.height as f32 / 3.0).max(1.0);
+            for cy in 0..3usize {
+                for cx in 0..3usize {
+                    let p00 = self.mesh_points[cy * 4 + cx];
+                    let p10 = self.mesh_points[cy * 4 + cx + 1];
+                    let p11 = self.mesh_points[(cy + 1) * 4 + cx + 1];
+                    let p01 = self.mesh_points[(cy + 1) * 4 + cx];
+                    let min_x = p00[0].min(p10[0]).min(p11[0]).min(p01[0]) - 1.0;
+                    let max_x = p00[0].max(p10[0]).max(p11[0]).max(p01[0]) + 1.0;
+                    let min_y = p00[1].min(p10[1]).min(p11[1]).min(p01[1]) - 1.0;
+                    let max_y = p00[1].max(p10[1]).max(p11[1]).max(p01[1]) + 1.0;
+                    if dx < min_x || dx > max_x || dy < min_y || dy > max_y {
+                        continue;
+                    }
+                    if let Some(h) = self.mesh_inv_homographies[cy * 3 + cx] {
+                        let denom = h[6] * dx + h[7] * dy + h[8];
+                        if denom.abs() > 1e-6 {
+                            let ul = (h[0] * dx + h[1] * dy + h[2]) / denom;
+                            let vl = (h[3] * dx + h[4] * dy + h[5]) / denom;
+                            if (-0.25..=cell_w + 0.25).contains(&ul)
+                                && (-0.25..=cell_h + 0.25).contains(&vl)
+                            {
+                                return [cx as f32 * cell_w + ul, cy as f32 * cell_h + vl];
+                            }
+                        }
+                    }
+                }
+            }
+            return [-100.0, -100.0];
+        }
+        if self.mode == TransformMode::PerspectiveDeform {
+            if let Some(h) = self.inv_homography {
+                let denom = h[6] * dx + h[7] * dy + h[8];
+                if denom.abs() > 1e-6 {
+                    return [
+                        (h[0] * dx + h[1] * dy + h[2]) / denom,
+                        (h[3] * dx + h[4] * dy + h[5]) / denom,
+                    ];
+                }
+            }
+            return [-100.0, -100.0];
+        }
         let center = self.current_center();
         let vx = dx - center[0];
         let vy = dy - center[1];
@@ -533,6 +1145,9 @@ impl FreeTransformSession {
     }
 
     fn corners_doc(&self) -> [[f32; 2]; 4] {
+        if self.mode == TransformMode::PerspectiveDeform {
+            return self.corners;
+        }
         let hw = self.orig_bounds.width as f32 * 0.5;
         let hh = self.orig_bounds.height as f32 * 0.5;
         [
@@ -544,6 +1159,11 @@ impl FreeTransformSession {
     }
 
     fn rotate_knob_doc(&self) -> [f32; 2] {
+        if self.mode == TransformMode::PerspectiveDeform {
+            let mid_x = (self.corners[0][0] + self.corners[1][0]) * 0.5;
+            let mid_y = (self.corners[0][1] + self.corners[1][1]) * 0.5;
+            return [mid_x, mid_y - 26.0];
+        }
         let hh = self.orig_bounds.height as f32 * 0.5;
         self.local_to_doc(
             0.0,
@@ -591,28 +1211,116 @@ impl FreeTransformSession {
     }
 
     fn transformed_bounds_doc(&self) -> (i32, i32, i32, i32) {
-        let corners = self.corners_doc();
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
         let mut max_y = f32::NEG_INFINITY;
-        for c in corners {
-            min_x = min_x.min(c[0]);
-            min_y = min_y.min(c[1]);
-            max_x = max_x.max(c[0]);
-            max_y = max_y.max(c[1]);
+        if self.mode == TransformMode::MeshWarp {
+            for c in self.mesh_points {
+                min_x = min_x.min(c[0]);
+                min_y = min_y.min(c[1]);
+                max_x = max_x.max(c[0]);
+                max_y = max_y.max(c[1]);
+            }
+        } else {
+            for c in self.corners_doc() {
+                min_x = min_x.min(c[0]);
+                min_y = min_y.min(c[1]);
+                max_x = max_x.max(c[0]);
+                max_y = max_y.max(c[1]);
+            }
         }
         (
-            (min_x.floor() as i32 - 2).clamp(0, CANVAS_W as i32 - 1),
-            (min_y.floor() as i32 - 2).clamp(0, CANVAS_H as i32 - 1),
-            (max_x.ceil() as i32 + 2).clamp(0, CANVAS_W as i32 - 1),
-            (max_y.ceil() as i32 + 2).clamp(0, CANVAS_H as i32 - 1),
+            (min_x.floor() as i32 - 2).clamp(0, self.canvas_size.0 as i32 - 1),
+            (min_y.floor() as i32 - 2).clamp(0, self.canvas_size.1 as i32 - 1),
+            (max_x.ceil() as i32 + 2).clamp(0, self.canvas_size.0 as i32 - 1),
+            (max_y.ceil() as i32 + 2).clamp(0, self.canvas_size.1 as i32 - 1),
         )
     }
 }
 
+fn mesh_points_from_corners(corners: &[[f32; 2]; 4]) -> [[f32; 2]; 16] {
+    let mut pts = [[0.0_f32; 2]; 16];
+    let [tl, tr, br, bl] = *corners;
+    for row in 0..4usize {
+        let v = row as f32 / 3.0;
+        let lx = tl[0] + (bl[0] - tl[0]) * v;
+        let ly = tl[1] + (bl[1] - tl[1]) * v;
+        let rx = tr[0] + (br[0] - tr[0]) * v;
+        let ry = tr[1] + (br[1] - tr[1]) * v;
+        for col in 0..4usize {
+            let u = col as f32 / 3.0;
+            pts[row * 4 + col] = [lx + (rx - lx) * u, ly + (ry - ly) * u];
+        }
+    }
+    pts
+}
+
+/// Solves a projective 3x3 homography mapping document `(dx, dy)` to source `[0..w, 0..h]`
+/// given the 4 transformed corners `[TL, TR, BR, BL]` in document space.
+fn solve_quad_to_src_homography(quad: &[[f32; 2]; 4], w: f32, h: f32) -> Option<[f32; 9]> {
+    let w = w.max(1.0);
+    let h = h.max(1.0);
+    let src = [
+        [0.0_f64, 0.0],
+        [w as f64, 0.0],
+        [w as f64, h as f64],
+        [0.0, h as f64],
+    ];
+    let mut a = [[0.0_f64; 9]; 8];
+    for i in 0..4 {
+        let x = quad[i][0] as f64;
+        let y = quad[i][1] as f64;
+        let u = src[i][0];
+        let v = src[i][1];
+        a[i * 2] = [x, y, 1.0, 0.0, 0.0, 0.0, -u * x, -u * y, u];
+        a[i * 2 + 1] = [0.0, 0.0, 0.0, x, y, 1.0, -v * x, -v * y, v];
+    }
+    for col in 0..8 {
+        let mut pivot_row = col;
+        let mut max_val = a[col][col].abs();
+        for (r, row) in a.iter().enumerate().skip(col + 1) {
+            if row[col].abs() > max_val {
+                max_val = row[col].abs();
+                pivot_row = r;
+            }
+        }
+        if max_val < 1e-10 {
+            return None;
+        }
+        a.swap(col, pivot_row);
+        let pivot = a[col][col];
+        for v in &mut a[col][col..] {
+            *v /= pivot;
+        }
+        let pivot_vals = a[col];
+        for (r, row) in a.iter_mut().enumerate() {
+            if r == col {
+                continue;
+            }
+            let factor = row[col];
+            if factor.abs() > 1e-14 {
+                for (dst, &src) in row[col..].iter_mut().zip(&pivot_vals[col..]) {
+                    *dst -= factor * src;
+                }
+            }
+        }
+    }
+    Some([
+        a[0][8] as f32,
+        a[1][8] as f32,
+        a[2][8] as f32,
+        a[3][8] as f32,
+        a[4][8] as f32,
+        a[5][8] as f32,
+        a[6][8] as f32,
+        a[7][8] as f32,
+        1.0,
+    ])
+}
+
 struct OverrideTileSource<'a> {
-    base: &'a dyn TileSource,
+    base: &'a (dyn TileSource + Sync),
     overrides: HashMap<TileId, Arc<TileBuffer>>,
 }
 
@@ -625,15 +1333,223 @@ impl TileSource for OverrideTileSource<'_> {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct ReferenceImageState {
+    visible: bool,
+    path: Option<String>,
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+    revision: u64,
+    zoom: f32,
+    flip_h: bool,
+    grayscale: bool,
+}
+
+#[derive(Clone, Debug)]
+struct AnimationState {
+    enabled: bool,
+    playing: bool,
+    fps: f32,
+    accumulator_sec: f32,
+    current_frame: usize,
+    onion_skin_enabled: bool,
+    onion_skin_opacity: f32,
+}
+
+impl Default for AnimationState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            playing: false,
+            fps: 12.0,
+            accumulator_sec: 0.0,
+            current_frame: 0,
+            onion_skin_enabled: true,
+            onion_skin_opacity: 0.35,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ToolBrushProfile {
+    radius: f32,
+    opacity: f32,
+    hardness: f32,
+    texture: BrushTextureKind,
+    texture_strength: f32,
+    roundness: f32,
+    rotation: f32,
+    angle_follow: bool,
+    scatter: f32,
+    size_jitter: f32,
+    angle_jitter: f32,
+    stabilizer_level: u8,
+    tip_id: String,
+    watercolor_dilution: f32,
+    watercolor_persistence: f32,
+}
+
+impl ToolBrushProfile {
+    fn default_for(tool: ActiveTool) -> Self {
+        match tool {
+            ActiveTool::Pencil => Self {
+                radius: 4.0,
+                opacity: 0.72,
+                hardness: 0.62,
+                texture: BrushTextureKind::PaperGrain,
+                texture_strength: 0.45,
+                roundness: 1.0,
+                rotation: 0.0,
+                angle_follow: false,
+                scatter: 0.0,
+                size_jitter: 0.0,
+                angle_jitter: 0.0,
+                stabilizer_level: 4,
+                tip_id: "pencil-grain".to_owned(),
+                watercolor_dilution: 0.35,
+                watercolor_persistence: 0.78,
+            },
+            ActiveTool::Marker => Self {
+                radius: 14.0,
+                opacity: 0.85,
+                hardness: 0.78,
+                texture: BrushTextureKind::None,
+                texture_strength: 0.0,
+                roundness: 0.45,
+                rotation: -0.45,
+                angle_follow: false,
+                scatter: 0.0,
+                size_jitter: 0.0,
+                angle_jitter: 0.0,
+                stabilizer_level: 3,
+                tip_id: "marker-chisel".to_owned(),
+                watercolor_dilution: 0.35,
+                watercolor_persistence: 0.78,
+            },
+            ActiveTool::Watercolor => Self {
+                radius: 18.0,
+                opacity: 0.78,
+                hardness: 0.45,
+                texture: BrushTextureKind::WatercolorColdPress,
+                texture_strength: 0.35,
+                roundness: 1.0,
+                rotation: 0.0,
+                angle_follow: false,
+                scatter: 0.0,
+                size_jitter: 0.0,
+                angle_jitter: 0.0,
+                stabilizer_level: 4,
+                tip_id: "round-soft".to_owned(),
+                watercolor_dilution: 0.35,
+                watercolor_persistence: 0.78,
+            },
+            ActiveTool::Airbrush => Self {
+                radius: 28.0,
+                opacity: 0.35,
+                hardness: 0.15,
+                texture: BrushTextureKind::None,
+                texture_strength: 0.0,
+                roundness: 1.0,
+                rotation: 0.0,
+                angle_follow: false,
+                scatter: 0.0,
+                size_jitter: 0.0,
+                angle_jitter: 0.0,
+                stabilizer_level: 2,
+                tip_id: "airbrush-soft".to_owned(),
+                watercolor_dilution: 0.35,
+                watercolor_persistence: 0.78,
+            },
+            ActiveTool::Smudge => Self {
+                radius: 16.0,
+                opacity: 0.75,
+                hardness: 0.4,
+                texture: BrushTextureKind::None,
+                texture_strength: 0.0,
+                roundness: 1.0,
+                rotation: 0.0,
+                angle_follow: false,
+                scatter: 0.0,
+                size_jitter: 0.0,
+                angle_jitter: 0.0,
+                stabilizer_level: 2,
+                tip_id: "round-soft".to_owned(),
+                watercolor_dilution: 0.35,
+                watercolor_persistence: 0.78,
+            },
+            ActiveTool::Liquify => Self {
+                radius: 32.0,
+                opacity: 1.0,
+                hardness: 0.6,
+                texture: BrushTextureKind::None,
+                texture_strength: 0.0,
+                roundness: 1.0,
+                rotation: 0.0,
+                angle_follow: false,
+                scatter: 0.0,
+                size_jitter: 0.0,
+                angle_jitter: 0.0,
+                stabilizer_level: 1,
+                tip_id: "liquify".to_owned(),
+                watercolor_dilution: 0.35,
+                watercolor_persistence: 0.78,
+            },
+            ActiveTool::Eraser => Self {
+                radius: 20.0,
+                opacity: 1.0,
+                hardness: 0.85,
+                texture: BrushTextureKind::None,
+                texture_strength: 0.0,
+                roundness: 1.0,
+                rotation: 0.0,
+                angle_follow: false,
+                scatter: 0.0,
+                size_jitter: 0.0,
+                angle_jitter: 0.0,
+                stabilizer_level: 2,
+                tip_id: "round-hard".to_owned(),
+                watercolor_dilution: 0.35,
+                watercolor_persistence: 0.78,
+            },
+            _ => Self {
+                radius: 6.0,
+                opacity: 1.0,
+                hardness: 0.9,
+                texture: BrushTextureKind::None,
+                texture_strength: 0.45,
+                roundness: 1.0,
+                rotation: 0.0,
+                angle_follow: false,
+                scatter: 0.0,
+                size_jitter: 0.0,
+                angle_jitter: 0.0,
+                stabilizer_level: 5,
+                tip_id: "round-hard".to_owned(),
+                watercolor_dilution: 0.35,
+                watercolor_persistence: 0.78,
+            },
+        }
+    }
+}
+
 /// Framework-agnostic headless controller driving `Saier Studio`.
 pub struct StudioController {
+    canvas_w: u32,
+    canvas_h: u32,
+    current_project_path: Option<PathBuf>,
     router: McpToolRouter,
     timelapse: Arc<TimelapseRecorder>,
+    timelapse_enabled: bool,
     trajectory: TrajectoryRecorder,
     active_stroke_points: Vec<StrokePoint>,
     replay_mode: bool,
     replay_progress: f32,
     replay_playing: bool,
+    replay_source: ReplaySource,
+    video_backend: VideoEncoderBackend,
+    bg_job_label: Option<String>,
+    bg_job_rx: Option<std::sync::mpsc::Receiver<BgJobResult>>,
     active_layer: NodeId,
     tool: ActiveTool,
     brush_radius: f32,
@@ -651,14 +1567,37 @@ pub struct StudioController {
     custom_presets: Vec<BrushPreset>,
     custom_tips: HashMap<String, CustomBrushTip>,
     active_custom_preset_id: Option<String>,
+    tool_profiles: HashMap<ActiveTool, ToolBrushProfile>,
+    tool_icons: HashMap<ActiveTool, String>,
+    custom_brush_icons: HashMap<String, CustomBrushIconAsset>,
+    brush_icons_revision: u64,
     stabilizer_strength: f32,
     stabilizer_level: u8,
     watercolor_dilution: f32,
     watercolor_persistence: f32,
+    watercolor_wet_edge: f32,
+    smudge_sample_all_layers: bool,
+    pressure_gamma: f32,
+    pressure_affects_size: bool,
+    pressure_affects_opacity: bool,
+    fill_tolerance: f32,
+    fill_close_gap_px: u32,
+    fill_expand_px: i32,
+    fill_sample_mode: SampleSourceMode,
+    wand_tolerance: f32,
+    wand_sample_mode: SampleSourceMode,
+    gradient_radial: bool,
+    gradient_to_transparent: bool,
+    active_gradient_drag: Option<([f32; 2], [f32; 2])>,
+    text_tool_content: String,
+    text_tool_size: f32,
     color: [f32; 4],
     secondary_color: [f32; 4],
     transparent_erase_mode: bool,
     recent_colors: Vec<[f32; 4]>,
+    user_swatches: Vec<[f32; 4]>,
+    collapsed_groups: HashSet<NodeId>,
+    editing_mask_layer: Option<NodeId>,
     pan: [f32; 2],
     zoom: f32,
     rotation_rad: f32,
@@ -671,10 +1610,17 @@ pub struct StudioController {
     active_popover: ActivePopover,
     cursor_screen_pos: Option<[f32; 2]>,
     eyedropper_loupe: Option<([f32; 2], [f32; 4])>,
+    brush_resize_preview: Option<([f32; 2], f32)>,
+    shift_held: bool,
+    alt_held: bool,
     pen_pressure: f32,
+    pen_tilt_x: f32,
+    pen_tilt_y: f32,
     drawing_active: bool,
     live_session: Option<LiveStrokeSession>,
     smudge_tiles: HashMap<TileCoord, TileBuffer>,
+    smudge_sample_tiles: HashMap<TileCoord, TileBuffer>,
+    smudge_touched: HashSet<TileCoord>,
     smudge_state: SmudgeState,
     smudge_dirty: bool,
     stabilizer: Stabilizer,
@@ -683,9 +1629,16 @@ pub struct StudioController {
     stroke_points_count: usize,
     last_doc_pos: Option<[f32; 2]>,
     last_stroke_end_doc: Option<[f32; 2]>,
+    stroke_start_doc: Option<[f32; 2]>,
+    ruler: RulerState,
+    symmetry: SymmetryState,
+    committed_rgba_cache: Vec<u8>,
+    active_layer_cache: ActiveLayerCompositeCache,
+    live_dirty_tiles: HashMap<TileCoord, RectU32>,
     overlay_rgba: Vec<u8>,
     pub overlay_dirty: bool,
     pub committed_dirty: bool,
+    pub thumbnails_dirty: bool,
     pub proposal_dirty: bool,
     layer_thumbnails: HashMap<NodeId, Vec<u8>>,
     thumbnails_revision: u64,
@@ -700,6 +1653,10 @@ pub struct StudioController {
     selection_contours_doc: Vec<([f32; 2], [f32; 2])>,
     active_selection_drag: Option<SelectionDragState>,
     free_transform: Option<FreeTransformSession>,
+    active_vector_freehand: Option<Vec<VectorPoint>>,
+    active_vector_curve: Vec<VectorPoint>,
+    active_vector_edit_drag: Option<VectorEditDragState>,
+    selected_vector_anchor: Option<(u64, usize)>,
     themes: ThemeRegistry,
     keymap: KeymapRegistry,
     plugins: PluginRegistry,
@@ -724,6 +1681,22 @@ pub struct StudioController {
     ref3d_live_canvas_sync: bool,
     ref3d_preview_rgba: Vec<u8>,
     ref3d_preview_rev: u64,
+    last_saved_commit_id: Option<CommitId>,
+    quit_confirm_open: bool,
+    quit_approved: bool,
+    autosave_available_path: Option<PathBuf>,
+    last_autosave_commit_id: Option<CommitId>,
+    prefs_loaded: bool,
+    recent_files: Vec<String>,
+    clipboard: Option<ClipboardBuffer>,
+    tabs: Vec<DocumentTabSnapshot>,
+    active_tab_index: usize,
+    next_tab_id: u64,
+    gpu_engine: Option<Arc<GpuEngine>>,
+    liquify_mode: LiquifyMode,
+    liquify_strength: f32,
+    ref_image: ReferenceImageState,
+    animation: AnimationState,
 }
 
 impl Default for StudioController {
@@ -835,13 +1808,21 @@ impl StudioController {
         let default_scene = build_builtin_scene(BuiltinModelKind::Mannequin, &default_pose);
 
         let mut ctrl = Self {
+            canvas_w: CANVAS_W,
+            canvas_h: CANVAS_H,
+            current_project_path: None,
             router: McpToolRouter::new(store),
             timelapse,
+            timelapse_enabled: true,
             trajectory: TrajectoryRecorder::new(),
             active_stroke_points: Vec::with_capacity(256),
             replay_mode: false,
             replay_progress: 1.0,
             replay_playing: false,
+            replay_source: ReplaySource::TimelapseFrames,
+            video_backend: detect_video_backend().0,
+            bg_job_label: None,
+            bg_job_rx: None,
             active_layer: line_layer,
             tool: ActiveTool::Pen,
             brush_radius: 6.0,
@@ -859,10 +1840,33 @@ impl StudioController {
             custom_presets: Vec::new(),
             custom_tips: HashMap::new(),
             active_custom_preset_id: None,
+            tool_profiles: ActiveTool::ALL
+                .iter()
+                .map(|&t| (t, ToolBrushProfile::default_for(t)))
+                .collect(),
+            tool_icons: HashMap::new(),
+            custom_brush_icons: HashMap::new(),
+            brush_icons_revision: 0,
             stabilizer_strength: 5.0 / 15.0,
             stabilizer_level: 5,
             watercolor_dilution: 0.35,
             watercolor_persistence: 0.78,
+            watercolor_wet_edge: 0.18,
+            smudge_sample_all_layers: false,
+            pressure_gamma: 1.0,
+            pressure_affects_size: true,
+            pressure_affects_opacity: true,
+            fill_tolerance: 0.12,
+            fill_close_gap_px: 3,
+            fill_expand_px: 1,
+            fill_sample_mode: SampleSourceMode::LineArt,
+            wand_tolerance: 0.14,
+            wand_sample_mode: SampleSourceMode::LineArt,
+            gradient_radial: false,
+            gradient_to_transparent: false,
+            active_gradient_drag: None,
+            text_tool_content: "Saier".to_owned(),
+            text_tool_size: 42.0,
             color: [0.10, 0.12, 0.18, 1.0],
             secondary_color: [0.98, 0.98, 0.98, 1.0],
             transparent_erase_mode: false,
@@ -874,6 +1878,14 @@ impl StudioController {
                 [1.0, 0.42, 0.29, 1.0],
                 [0.925, 0.282, 0.60, 1.0],
             ],
+            user_swatches: vec![
+                [0.10, 0.12, 0.18, 1.0],
+                [0.95, 0.25, 0.30, 1.0],
+                [0.18, 0.55, 0.92, 1.0],
+                [0.20, 0.78, 0.52, 1.0],
+            ],
+            collapsed_groups: HashSet::new(),
+            editing_mask_layer: None,
             pan: [240.0, 70.0],
             zoom: 0.72,
             rotation_rad: 0.0,
@@ -886,10 +1898,17 @@ impl StudioController {
             active_popover: ActivePopover::None,
             cursor_screen_pos: None,
             eyedropper_loupe: None,
+            brush_resize_preview: None,
+            shift_held: false,
+            alt_held: false,
             pen_pressure: 1.0,
+            pen_tilt_x: 0.0,
+            pen_tilt_y: 0.0,
             drawing_active: false,
             live_session: None,
             smudge_tiles: HashMap::new(),
+            smudge_sample_tiles: HashMap::new(),
+            smudge_touched: HashSet::new(),
             smudge_state: SmudgeState::new(),
             smudge_dirty: false,
             stabilizer: Stabilizer::from_sai2_level(5),
@@ -898,9 +1917,16 @@ impl StudioController {
             stroke_points_count: 0,
             last_doc_pos: None,
             last_stroke_end_doc: None,
+            stroke_start_doc: None,
+            ruler: RulerState::default(),
+            symmetry: SymmetryState::default(),
+            committed_rgba_cache: Vec::new(),
+            active_layer_cache: ActiveLayerCompositeCache::new(),
+            live_dirty_tiles: HashMap::new(),
             overlay_rgba: vec![0u8; (CANVAS_W * CANVAS_H * 4) as usize],
             overlay_dirty: false,
             committed_dirty: true,
+            thumbnails_dirty: false,
             proposal_dirty: false,
             layer_thumbnails: HashMap::new(),
             thumbnails_revision: 0,
@@ -915,6 +1941,10 @@ impl StudioController {
             selection_contours_doc: Vec::new(),
             active_selection_drag: None,
             free_transform: None,
+            active_vector_freehand: None,
+            active_vector_curve: Vec::new(),
+            active_vector_edit_drag: None,
+            selected_vector_anchor: None,
             themes: {
                 let mut reg = ThemeRegistry::new();
                 reg.load_from_dir("themes");
@@ -947,15 +1977,68 @@ impl StudioController {
             ref3d_live_canvas_sync: false,
             ref3d_preview_rgba: vec![0u8; 256 * 256 * 4],
             ref3d_preview_rev: 0,
+            last_saved_commit_id: None,
+            quit_confirm_open: false,
+            quit_approved: false,
+            autosave_available_path: None,
+            last_autosave_commit_id: None,
+            prefs_loaded: false,
+            recent_files: Vec::new(),
+            clipboard: None,
+            tabs: vec![DocumentTabSnapshot::placeholder(
+                1,
+                locale.pick("未命名 1", "Untitled 1").to_owned(),
+                true,
+            )],
+            active_tab_index: 0,
+            next_tab_id: 2,
+            gpu_engine: None,
+            liquify_mode: LiquifyMode::Push,
+            liquify_strength: 0.55,
+            ref_image: ReferenceImageState {
+                zoom: 1.0,
+                ..ReferenceImageState::default()
+            },
+            animation: AnimationState::default(),
         };
         register_builtin_plugins(&mut ctrl.plugins, &mut ctrl.themes);
         ctrl.dark_theme = ctrl.themes.active().is_dark;
         ctrl.center_canvas(1440.0, 900.0);
+        let _ = ctrl.sync_committed_cache_full();
+        ctrl.committed_dirty = true;
         ctrl.refresh_layer_thumbnails();
         ctrl.refresh_navigator_thumbnail();
         ctrl.refresh_bridge_export_cache();
         ctrl.render_ref3d_preview();
+        ctrl.last_saved_commit_id = ctrl.router.store().head_commit_id("main").ok();
+        ctrl.last_autosave_commit_id = ctrl.last_saved_commit_id;
         ctrl
+    }
+
+    /// Current document canvas dimensions in pixels `(width, height)`.
+    #[must_use]
+    pub const fn canvas_size(&self) -> (u32, u32) {
+        (self.canvas_w, self.canvas_h)
+    }
+
+    fn sync_canvas_dimensions_from_store(&mut self) {
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return;
+        };
+        let (nw, nh) = (snap.canvas_size.0.max(1), snap.canvas_size.1.max(1));
+        if nw != self.canvas_w || nh != self.canvas_h {
+            self.canvas_w = nw;
+            self.canvas_h = nh;
+            self.overlay_rgba = vec![0u8; (nw as usize) * (nh as usize) * 4];
+            self.committed_rgba_cache.clear();
+            self.selection = SelectionMask::new_empty(nw, nh);
+            self.rebuild_selection_contours();
+            self.free_transform = None;
+            self.active_layer_cache.invalidate();
+            self.live_dirty_tiles.clear();
+            self.overlay_dirty = true;
+            self.committed_dirty = true;
+        }
     }
 
     /// Fits and centers the document cleanly inside the visible central workspace between PC docks.
@@ -979,23 +2062,400 @@ impl StudioController {
 
         let avail_w = (viewport_w - left_inset - right_inset - 40.0).max(200.0);
         let avail_h = (viewport_h - top_inset - bottom_inset - 40.0).max(200.0);
-        let fit = (avail_w / (CANVAS_W as f32))
-            .min(avail_h / (CANVAS_H as f32))
-            .clamp(0.18, 1.5);
+        let fit = (avail_w / (self.canvas_w as f32))
+            .min(avail_h / (self.canvas_h as f32))
+            .clamp(0.08, 1.5);
         let center_x = left_inset + (viewport_w - left_inset - right_inset) * 0.5;
         let center_y = top_inset + (viewport_h - top_inset - bottom_inset) * 0.5;
 
         self.zoom = fit;
-        self.pan[0] = center_x - (CANVAS_W as f32) * fit * 0.5;
-        self.pan[1] = center_y - (CANVAS_H as f32) * fit * 0.5;
+        self.pan[0] = center_x - (self.canvas_w as f32) * fit * 0.5;
+        self.pan[1] = center_y - (self.canvas_h as f32) * fit * 0.5;
     }
 
     pub fn set_cursor_pos(&mut self, pos: Option<[f32; 2]>) {
         self.cursor_screen_pos = pos;
     }
 
+    pub fn set_brush_resize_preview(&mut self, preview: Option<([f32; 2], f32)>) {
+        self.brush_resize_preview = preview;
+    }
+
+    pub fn set_shift_held(&mut self, held: bool) {
+        self.shift_held = held;
+    }
+
+    pub fn set_alt_held(&mut self, held: bool) {
+        self.alt_held = held;
+    }
+
+    #[must_use]
+    pub fn has_live_dirty(&self) -> bool {
+        !self.live_dirty_tiles.is_empty()
+    }
+
+    #[must_use]
+    pub fn committed_rgba_cache(&self) -> &[u8] {
+        &self.committed_rgba_cache
+    }
+
+    #[must_use]
+    pub const fn brush_icons_revision(&self) -> u64 {
+        self.brush_icons_revision
+    }
+
+    #[must_use]
+    pub fn custom_brush_icons(&self) -> &HashMap<String, CustomBrushIconAsset> {
+        &self.custom_brush_icons
+    }
+
+    #[must_use]
+    pub fn active_brush_icon_id(&self) -> String {
+        if let Some(id) = &self.active_custom_preset_id {
+            if let Some(preset) = self.custom_presets.iter().find(|p| p.id == *id) {
+                if let Some(icon) = &preset.icon {
+                    return icon.clone();
+                }
+            }
+        }
+        self.tool_icons
+            .get(&self.tool)
+            .cloned()
+            .unwrap_or_else(|| self.tool.default_icon_id().to_owned())
+    }
+
+    fn save_active_tool_profile(&mut self) {
+        self.tool_profiles.insert(
+            self.tool,
+            ToolBrushProfile {
+                radius: self.brush_radius,
+                opacity: self.brush_opacity,
+                hardness: self.brush_hardness,
+                texture: self.brush_texture,
+                texture_strength: self.brush_texture_strength,
+                roundness: self.brush_roundness,
+                rotation: self.brush_rotation,
+                angle_follow: self.brush_angle_follow,
+                scatter: self.brush_scatter,
+                size_jitter: self.brush_size_jitter,
+                angle_jitter: self.brush_angle_jitter,
+                stabilizer_level: self.stabilizer_level,
+                tip_id: self.active_tip_id.clone(),
+                watercolor_dilution: self.watercolor_dilution,
+                watercolor_persistence: self.watercolor_persistence,
+            },
+        );
+    }
+
+    fn load_tool_profile(&mut self, tool: ActiveTool) {
+        if let Some(prof) = self.tool_profiles.get(&tool).cloned() {
+            self.brush_radius = prof.radius;
+            self.brush_opacity = prof.opacity;
+            self.brush_hardness = prof.hardness;
+            self.brush_texture = prof.texture;
+            self.brush_texture_strength = prof.texture_strength;
+            self.brush_roundness = prof.roundness;
+            self.brush_rotation = prof.rotation;
+            self.brush_angle_follow = prof.angle_follow;
+            self.brush_scatter = prof.scatter;
+            self.brush_size_jitter = prof.size_jitter;
+            self.brush_angle_jitter = prof.angle_jitter;
+            self.stabilizer_level = prof.stabilizer_level;
+            self.stabilizer_strength = f32::from(prof.stabilizer_level.min(15)) / 15.0;
+            self.active_tip_id = prof.tip_id;
+            self.watercolor_dilution = prof.watercolor_dilution;
+            self.watercolor_persistence = prof.watercolor_persistence;
+        }
+    }
+
+    fn active_layer_is_visible(&self) -> bool {
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return true;
+        };
+        snap.node(self.active_layer).is_some_and(|n| n.visible)
+    }
+
+    fn accumulate_live_dirty(&mut self, rect: RectU32) {
+        if rect.width == 0 || rect.height == 0 {
+            return;
+        }
+        let x0 = rect.x.min(self.canvas_w);
+        let y0 = rect.y.min(self.canvas_h);
+        let x1 = rect.x.saturating_add(rect.width).min(self.canvas_w);
+        let y1 = rect.y.saturating_add(rect.height).min(self.canvas_h);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let min_tx = (x0 / TILE_SIZE) as i32;
+        let max_tx = ((x1 - 1) / TILE_SIZE) as i32;
+        let min_ty = (y0 / TILE_SIZE) as i32;
+        let max_ty = ((y1 - 1) / TILE_SIZE) as i32;
+
+        for ty in min_ty..=max_ty {
+            let tile_y0 = (ty as u32) * TILE_SIZE;
+            let tile_y1 = tile_y0 + TILE_SIZE;
+            let cy0 = y0.max(tile_y0);
+            let cy1 = y1.min(tile_y1);
+            for tx in min_tx..=max_tx {
+                let tile_x0 = (tx as u32) * TILE_SIZE;
+                let tile_x1 = tile_x0 + TILE_SIZE;
+                let cx0 = x0.max(tile_x0);
+                let cx1 = x1.min(tile_x1);
+                if cx1 <= cx0 || cy1 <= cy0 {
+                    continue;
+                }
+                let clipped = RectU32::new(cx0, cy0, cx1 - cx0, cy1 - cy0);
+                let coord = TileCoord { x: tx, y: ty };
+                self.live_dirty_tiles
+                    .entry(coord)
+                    .and_modify(|prev| {
+                        let ux0 = prev.x.min(clipped.x);
+                        let uy0 = prev.y.min(clipped.y);
+                        let ux1 = (prev.x + prev.width).max(clipped.x + clipped.width);
+                        let uy1 = (prev.y + prev.height).max(clipped.y + clipped.height);
+                        *prev = RectU32::new(ux0, uy0, ux1 - ux0, uy1 - uy0);
+                    })
+                    .or_insert(clipped);
+            }
+        }
+    }
+
+    fn accumulate_dab_dirty(&mut self, x: f32, y: f32, radius: f32) {
+        let pad = radius.ceil() as i32 + 2;
+        let x0 = (x.floor() as i32 - pad).clamp(0, self.canvas_w as i32);
+        let y0 = (y.floor() as i32 - pad).clamp(0, self.canvas_h as i32);
+        let x1 = (x.ceil() as i32 + pad + 1).clamp(0, self.canvas_w as i32);
+        let y1 = (y.ceil() as i32 + pad + 1).clamp(0, self.canvas_h as i32);
+        if x1 > x0 && y1 > y0 {
+            self.accumulate_live_dirty(RectU32::new(
+                x0 as u32,
+                y0 as u32,
+                (x1 - x0) as u32,
+                (y1 - y0) as u32,
+            ));
+        }
+    }
+
+    /// Re-composites the full document into the CPU RGBA cache and clears dirty flags.
+    pub fn sync_committed_cache_full(&mut self) -> Option<&[u8]> {
+        let rgba = self.composite_committed_rgba()?;
+        self.committed_rgba_cache = rgba;
+        self.live_dirty_tiles.clear();
+        self.committed_dirty = false;
+        self.active_layer_cache.invalidate();
+        Some(&self.committed_rgba_cache)
+    }
+
+    fn ensure_committed_cache_size(&mut self) {
+        let cache_len = (self.canvas_w as usize) * (self.canvas_h as usize) * 4;
+        if self.committed_rgba_cache.len() != cache_len {
+            if let Some(full) = self.composite_committed_rgba() {
+                self.committed_rgba_cache = full;
+            } else {
+                self.committed_rgba_cache.resize(cache_len, 0);
+            }
+        }
+    }
+
+    fn patch_committed_cache_rect(&mut self, rect: RectU32, roi_rgba: &[u8]) {
+        let row_bytes = (rect.width as usize) * 4;
+        for row in 0..rect.height {
+            let src_start = (row as usize) * row_bytes;
+            let dst_start = (((rect.y + row) * self.canvas_w + rect.x) as usize) * 4;
+            self.committed_rgba_cache[dst_start..dst_start + row_bytes]
+                .copy_from_slice(&roi_rgba[src_start..src_start + row_bytes]);
+        }
+    }
+
+    /// Composites only the accumulated per-tile live dirty rects (using the active-layer partition
+    /// cache when eligible) and patches the CPU RGBA cache, returning tight sub-rects for GPU upload.
+    pub fn flush_live_dirty_rects(&mut self) -> Vec<(RectU32, Vec<u8>)> {
+        if self.live_dirty_tiles.is_empty() {
+            return Vec::new();
+        }
+        let mut items: Vec<(TileCoord, RectU32)> = self.live_dirty_tiles.drain().collect();
+        items.sort_by_key(|(coord, _)| *coord);
+
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return Vec::new();
+        };
+        if self.free_transform.is_none() && !self.replay_mode {
+            self.active_layer_cache.ensure_valid(
+                &snap,
+                self.router.store().pool(),
+                self.active_layer,
+            );
+        } else {
+            self.active_layer_cache.invalidate();
+        }
+        self.ensure_committed_cache_size();
+
+        let mut out = Vec::with_capacity(items.len());
+        for (_, rect) in items {
+            if rect.width == 0 || rect.height == 0 {
+                continue;
+            }
+            let roi_rgba = if let Some(session) = &self.live_session {
+                if session.is_mask_mode() {
+                    composite_roi_with_overrides(
+                        &snap,
+                        self.router.store().pool(),
+                        rect,
+                        None,
+                        Some((session.layer_id, session.scratch_tiles())),
+                    )
+                } else if session.layer_id == self.active_layer {
+                    self.active_layer_cache
+                        .composite_live_roi(
+                            &snap,
+                            self.router.store().pool(),
+                            rect,
+                            Some(session.scratch_tiles()),
+                        )
+                        .unwrap_or_else(|| {
+                            composite_roi_with_layer_override(
+                                &snap,
+                                self.router.store().pool(),
+                                rect,
+                                Some((session.layer_id, session.scratch_tiles())),
+                            )
+                        })
+                } else {
+                    composite_roi_with_layer_override(
+                        &snap,
+                        self.router.store().pool(),
+                        rect,
+                        Some((session.layer_id, session.scratch_tiles())),
+                    )
+                }
+            } else if self.smudge_dirty {
+                self.active_layer_cache
+                    .composite_live_roi(
+                        &snap,
+                        self.router.store().pool(),
+                        rect,
+                        Some(&self.smudge_tiles),
+                    )
+                    .unwrap_or_else(|| {
+                        composite_roi_with_layer_override(
+                            &snap,
+                            self.router.store().pool(),
+                            rect,
+                            Some((self.active_layer, &self.smudge_tiles)),
+                        )
+                    })
+            } else {
+                self.active_layer_cache
+                    .composite_live_roi(&snap, self.router.store().pool(), rect, None)
+                    .unwrap_or_else(|| composite_roi(&snap, self.router.store().pool(), rect))
+            };
+
+            let expected = (rect.width as usize) * (rect.height as usize) * 4;
+            if roi_rgba.len() != expected {
+                continue;
+            }
+            self.patch_committed_cache_rect(rect, &roi_rgba);
+            out.push((rect, roi_rgba));
+        }
+        out
+    }
+
+    /// Composites the union of accumulated live dirty rects into a single `(rect, roi_rgba)` slice.
+    pub fn flush_live_dirty_rect(&mut self) -> Option<(RectU32, Vec<u8>)> {
+        if self.live_dirty_tiles.is_empty() {
+            return None;
+        }
+        let mut union_rect: Option<RectU32> = None;
+        for (_, r) in self.live_dirty_tiles.drain() {
+            if r.width == 0 || r.height == 0 {
+                continue;
+            }
+            union_rect = Some(match union_rect {
+                Some(prev) => {
+                    let ux0 = prev.x.min(r.x);
+                    let uy0 = prev.y.min(r.y);
+                    let ux1 = (prev.x + prev.width).max(r.x + r.width);
+                    let uy1 = (prev.y + prev.height).max(r.y + r.height);
+                    RectU32::new(ux0, uy0, ux1 - ux0, uy1 - uy0)
+                }
+                None => r,
+            });
+        }
+        let rect = union_rect?;
+        let snap = self.router.store().snapshot("main").ok()?;
+        if self.free_transform.is_none() && !self.replay_mode {
+            self.active_layer_cache.ensure_valid(
+                &snap,
+                self.router.store().pool(),
+                self.active_layer,
+            );
+        } else {
+            self.active_layer_cache.invalidate();
+        }
+        let roi_rgba = if let Some(session) = &self.live_session {
+            if session.is_mask_mode() {
+                composite_roi_with_overrides(
+                    &snap,
+                    self.router.store().pool(),
+                    rect,
+                    None,
+                    Some((session.layer_id, session.scratch_tiles())),
+                )
+            } else {
+                self.active_layer_cache
+                    .composite_live_roi(
+                        &snap,
+                        self.router.store().pool(),
+                        rect,
+                        Some(session.scratch_tiles()),
+                    )
+                    .unwrap_or_else(|| {
+                        composite_roi_with_layer_override(
+                            &snap,
+                            self.router.store().pool(),
+                            rect,
+                            Some((session.layer_id, session.scratch_tiles())),
+                        )
+                    })
+            }
+        } else if self.smudge_dirty {
+            self.active_layer_cache
+                .composite_live_roi(
+                    &snap,
+                    self.router.store().pool(),
+                    rect,
+                    Some(&self.smudge_tiles),
+                )
+                .unwrap_or_else(|| {
+                    composite_roi_with_layer_override(
+                        &snap,
+                        self.router.store().pool(),
+                        rect,
+                        Some((self.active_layer, &self.smudge_tiles)),
+                    )
+                })
+        } else {
+            self.active_layer_cache
+                .composite_live_roi(&snap, self.router.store().pool(), rect, None)
+                .unwrap_or_else(|| composite_roi(&snap, self.router.store().pool(), rect))
+        };
+
+        let expected = (rect.width as usize) * (rect.height as usize) * 4;
+        if roi_rgba.len() != expected {
+            return None;
+        }
+        self.ensure_committed_cache_size();
+        self.patch_committed_cache_rect(rect, &roi_rgba);
+        Some((rect, roi_rgba))
+    }
+
     pub fn set_pen_pressure(&mut self, pressure: f32) {
         self.pen_pressure = pressure.clamp(0.05, 1.0);
+    }
+
+    pub fn set_pen_tilt(&mut self, x_deg: f32, y_deg: f32) {
+        self.pen_tilt_x = (x_deg / 90.0).clamp(-1.0, 1.0);
+        self.pen_tilt_y = (y_deg / 90.0).clamp(-1.0, 1.0);
     }
 
     #[must_use]
@@ -1015,9 +2475,9 @@ impl StudioController {
 
     pub fn zoom_at(&mut self, screen_x: f32, screen_y: f32, factor: f32) {
         let [doc_x, doc_y] = self.screen_to_doc(screen_x, screen_y);
-        let new_zoom = (self.zoom * factor).clamp(0.15, 8.0);
-        let cx = (CANVAS_W as f32) * 0.5;
-        let cy = (CANVAS_H as f32) * 0.5;
+        let new_zoom = (self.zoom * factor).clamp(0.10, 32.0);
+        let cx = (self.canvas_w as f32) * 0.5;
+        let cy = (self.canvas_h as f32) * 0.5;
         let mut fx = doc_x - cx;
         let fy = doc_y - cy;
         if self.flip_h {
@@ -1039,18 +2499,33 @@ impl StudioController {
     #[must_use]
     pub fn sample_color_at_screen(&self, sx: f32, sy: f32) -> Option<[f32; 4]> {
         let [dx, dy] = self.screen_to_doc(sx, sy);
-        if dx < 0.0 || dy < 0.0 || dx >= CANVAS_W as f32 || dy >= CANVAS_H as f32 {
+        if dx < 0.0 || dy < 0.0 || dx >= self.canvas_w as f32 || dy >= self.canvas_h as f32 {
             return None;
         }
-        let snap = self.router.store().snapshot("main").ok()?;
-        let rgba = composite_roi(
-            &snap,
-            self.router.store().pool(),
-            RectU32::new(dx as u32, dy as u32, 1, 1),
-        );
-        if rgba.len() < 4 {
-            return None;
-        }
+        let cache_len = (self.canvas_w as usize) * (self.canvas_h as usize) * 4;
+        let rgba: [u8; 4] = if !self.committed_dirty
+            && self.live_dirty_tiles.is_empty()
+            && self.committed_rgba_cache.len() == cache_len
+        {
+            let idx = ((dy as u32 * self.canvas_w + dx as u32) as usize) * 4;
+            [
+                self.committed_rgba_cache[idx],
+                self.committed_rgba_cache[idx + 1],
+                self.committed_rgba_cache[idx + 2],
+                self.committed_rgba_cache[idx + 3],
+            ]
+        } else {
+            let snap = self.router.store().snapshot("main").ok()?;
+            let out = composite_roi(
+                &snap,
+                self.router.store().pool(),
+                RectU32::new(dx as u32, dy as u32, 1, 1),
+            );
+            if out.len() < 4 {
+                return None;
+            }
+            [out[0], out[1], out[2], out[3]]
+        };
         let a = f32::from(rgba[3]) / 255.0;
         if a <= 1e-4 {
             return Some([1.0, 1.0, 1.0, 1.0]);
@@ -1063,6 +2538,65 @@ impl StudioController {
         ])
     }
 
+    fn build_layer_thumbnail_rgba(
+        tiles: &std::collections::BTreeMap<TileCoord, TileId>,
+        pool: &saier_scene::TilePool,
+        canvas_w: u32,
+        canvas_h: u32,
+    ) -> Vec<u8> {
+        let px_count = (THUMB_SIZE as usize) * (THUMB_SIZE as usize);
+        let mut rgba = vec![0u8; px_count * 4];
+        if !tiles.is_empty() && canvas_w > 0 && canvas_h > 0 {
+            for ty_i in 0..THUMB_SIZE {
+                let doc_y = ((ty_i * canvas_h + canvas_h / (2 * THUMB_SIZE)) / THUMB_SIZE)
+                    .min(canvas_h - 1) as i32;
+                for tx_i in 0..THUMB_SIZE {
+                    let doc_x = ((tx_i * canvas_w + canvas_w / (2 * THUMB_SIZE)) / THUMB_SIZE)
+                        .min(canvas_w - 1) as i32;
+                    let coord = TileCoord::from_pixel(doc_x, doc_y);
+                    let Some(tid) = tiles.get(&coord) else {
+                        continue;
+                    };
+                    let Some(tile) = pool.get(*tid) else {
+                        continue;
+                    };
+                    let (ox, oy) = coord.pixel_origin();
+                    let raw = tile.get_pixel((doc_x - ox) as u32, (doc_y - oy) as u32);
+                    let a = u16_to_f32(raw[3]).clamp(0.0, 1.0);
+                    if a > 1e-4 {
+                        let idx = ((ty_i * THUMB_SIZE + tx_i) as usize) * 4;
+                        rgba[idx] = linear_to_srgb_u8(u16_to_f32(raw[0]) / a);
+                        rgba[idx + 1] = linear_to_srgb_u8(u16_to_f32(raw[1]) / a);
+                        rgba[idx + 2] = linear_to_srgb_u8(u16_to_f32(raw[2]) / a);
+                        rgba[idx + 3] = (a * 255.0).round() as u8;
+                    }
+                }
+            }
+        }
+        rgba
+    }
+
+    /// Rebuilds the `48x48` sRGB thumbnail for the active layer only (fast post-stroke update).
+    pub fn refresh_active_layer_thumbnail(&mut self) {
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return;
+        };
+        let Some(node) = snap.node(self.active_layer) else {
+            return;
+        };
+        let Some(tiles) = node.tiles() else {
+            return;
+        };
+        let rgba = Self::build_layer_thumbnail_rgba(
+            tiles,
+            self.router.store().pool(),
+            self.canvas_w,
+            self.canvas_h,
+        );
+        self.layer_thumbnails.insert(self.active_layer, rgba);
+        self.thumbnails_revision = self.thumbnails_revision.wrapping_add(1);
+    }
+
     /// Rebuilds compact `48x48` sRGB layer thumbnails for the Layers popover.
     pub fn refresh_layer_thumbnails(&mut self) {
         let Ok(snap) = self.router.store().snapshot("main") else {
@@ -1070,7 +2604,6 @@ impl StudioController {
         };
         let pool = self.router.store().pool();
         let mut next = HashMap::new();
-        let px_count = (THUMB_SIZE as usize) * (THUMB_SIZE as usize);
 
         for (&nid, node) in snap.nodes.iter() {
             if nid == snap.root_id {
@@ -1079,35 +2612,10 @@ impl StudioController {
             let Some(tiles) = node.tiles() else {
                 continue;
             };
-            let mut rgba = vec![0u8; px_count * 4];
-            if !tiles.is_empty() {
-                for ty_i in 0..THUMB_SIZE {
-                    let doc_y = ((ty_i * CANVAS_H + CANVAS_H / (2 * THUMB_SIZE)) / THUMB_SIZE)
-                        .min(CANVAS_H - 1) as i32;
-                    for tx_i in 0..THUMB_SIZE {
-                        let doc_x = ((tx_i * CANVAS_W + CANVAS_W / (2 * THUMB_SIZE)) / THUMB_SIZE)
-                            .min(CANVAS_W - 1) as i32;
-                        let coord = TileCoord::from_pixel(doc_x, doc_y);
-                        let Some(tid) = tiles.get(&coord) else {
-                            continue;
-                        };
-                        let Some(tile) = pool.get(*tid) else {
-                            continue;
-                        };
-                        let (ox, oy) = coord.pixel_origin();
-                        let raw = tile.get_pixel((doc_x - ox) as u32, (doc_y - oy) as u32);
-                        let a = u16_to_f32(raw[3]).clamp(0.0, 1.0);
-                        if a > 1e-4 {
-                            let idx = ((ty_i * THUMB_SIZE + tx_i) as usize) * 4;
-                            rgba[idx] = linear_to_srgb_u8(u16_to_f32(raw[0]) / a);
-                            rgba[idx + 1] = linear_to_srgb_u8(u16_to_f32(raw[1]) / a);
-                            rgba[idx + 2] = linear_to_srgb_u8(u16_to_f32(raw[2]) / a);
-                            rgba[idx + 3] = (a * 255.0).round() as u8;
-                        }
-                    }
-                }
-            }
-            next.insert(nid, rgba);
+            next.insert(
+                nid,
+                Self::build_layer_thumbnail_rgba(tiles, pool, self.canvas_w, self.canvas_h),
+            );
         }
 
         self.layer_thumbnails = next;
@@ -1124,17 +2632,28 @@ impl StudioController {
         self.thumbnails_revision
     }
 
-    /// Rebuilds the `128x128` flattened Navigator preview thumbnail from the active canvas.
+    /// Rebuilds the `256x256` flattened Navigator preview thumbnail from the active canvas cache.
     pub fn refresh_navigator_thumbnail(&mut self) {
-        let Some(full) = self.composite_committed_rgba() else {
-            return;
-        };
+        let expected_len = (self.canvas_w as usize) * (self.canvas_h as usize) * 4;
+        let fallback;
+        let full: &[u8] =
+            if self.committed_rgba_cache.len() == expected_len && !self.committed_dirty {
+                &self.committed_rgba_cache
+            } else {
+                let Some(rendered) = self.composite_committed_rgba() else {
+                    return;
+                };
+                fallback = rendered;
+                &fallback
+            };
         let mut nav = vec![0u8; (NAV_SIZE as usize) * (NAV_SIZE as usize) * 4];
         for ny in 0..NAV_SIZE {
-            let sy = ((ny * CANVAS_H + CANVAS_H / (2 * NAV_SIZE)) / NAV_SIZE).min(CANVAS_H - 1);
+            let sy = ((ny * self.canvas_h + self.canvas_h / (2 * NAV_SIZE)) / NAV_SIZE)
+                .min(self.canvas_h - 1);
             for nx in 0..NAV_SIZE {
-                let sx = ((nx * CANVAS_W + CANVAS_W / (2 * NAV_SIZE)) / NAV_SIZE).min(CANVAS_W - 1);
-                let src_idx = ((sy * CANVAS_W + sx) as usize) * 4;
+                let sx = ((nx * self.canvas_w + self.canvas_w / (2 * NAV_SIZE)) / NAV_SIZE)
+                    .min(self.canvas_w - 1);
+                let src_idx = ((sy * self.canvas_w + sx) as usize) * 4;
                 let dst_idx = ((ny * NAV_SIZE + nx) as usize) * 4;
                 nav[dst_idx..dst_idx + 4].copy_from_slice(&full[src_idx..src_idx + 4]);
             }
@@ -1158,28 +2677,69 @@ impl StudioController {
         &self.overlay_rgba
     }
 
-    /// Advances trajectory replay animation while playing.
+    /// Returns `true` when an async video export or FFmpeg install job is running in the background.
+    #[must_use]
+    pub const fn has_pending_background_job(&self) -> bool {
+        self.bg_job_rx.is_some()
+    }
+
+    /// Flushes the background timelapse worker thread and returns the number of recorded frames.
+    pub fn flush_timelapse_count(&self) -> usize {
+        self.timelapse.flush_and_collect().len()
+    }
+
+    /// Polls any in-flight background export or FFmpeg install job; returns `true` if a job finished.
+    pub fn poll_background_jobs(&mut self) -> bool {
+        let Some(rx) = self.bg_job_rx.as_ref() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(res) => {
+                self.bg_job_rx = None;
+                self.bg_job_label = None;
+                self.status_message = res.message;
+                if res.refresh_backend {
+                    self.video_backend = detect_video_backend().0;
+                }
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.bg_job_rx = None;
+                self.bg_job_label = None;
+                true
+            }
+        }
+    }
+
+    /// Advances timelapse / trajectory replay animation while playing.
     pub fn tick_replay(&mut self, dt_secs: f32) {
         if self.replay_mode && self.replay_playing {
             self.replay_progress = (self.replay_progress + dt_secs.max(0.0) * 0.18).min(1.0);
             if self.replay_progress >= 1.0 {
                 self.replay_playing = false;
-                self.status_message = self
-                    .locale
-                    .pick("轨迹回放完成", "Trajectory replay finished")
-                    .to_owned();
+                self.status_message = self.locale.pick("回放完成", "Replay finished").to_owned();
             }
             self.committed_dirty = true;
         }
     }
 
-    /// Renders committed pixels for `"main"` (or active trajectory replay frame) if dirty.
+    /// Renders committed pixels for `"main"` (or active timelapse / trajectory replay frame) if dirty.
     #[must_use]
     pub fn composite_committed_rgba(&self) -> Option<Vec<u8>> {
         if self.replay_mode {
+            if self.replay_source == ReplaySource::TimelapseFrames {
+                if let Some(frame_rgba) = self.timelapse.render_frame_at_progress(
+                    self.replay_progress,
+                    self.canvas_w,
+                    self.canvas_h,
+                ) {
+                    return Some(frame_rgba);
+                }
+            }
             return Some(self.trajectory.render_replay_rgba(
-                CANVAS_W,
-                CANVAS_H,
+                self.canvas_w,
+                self.canvas_h,
                 self.replay_progress,
                 [251, 250, 247, 255],
             ));
@@ -1215,14 +2775,31 @@ impl StudioController {
             return Some(composite_roi(
                 &masked_snap,
                 &source,
-                RectU32::new(0, 0, CANVAS_W, CANVAS_H),
+                RectU32::new(0, 0, self.canvas_w, self.canvas_h),
             ));
+        }
+        if let Some(session) = &self.live_session {
+            if session.is_mask_mode() {
+                return Some(composite_roi_with_overrides(
+                    &snap,
+                    self.router.store().pool(),
+                    RectU32::new(0, 0, self.canvas_w, self.canvas_h),
+                    None,
+                    Some((session.layer_id, session.scratch_tiles())),
+                ));
+            }
         }
         Some(composite_roi(
             &snap,
             self.router.store().pool(),
-            RectU32::new(0, 0, CANVAS_W, CANVAS_H),
+            RectU32::new(0, 0, self.canvas_w, self.canvas_h),
         ))
+        .map(|mut rgba| {
+            if self.animation.enabled && self.animation.onion_skin_enabled {
+                self.blend_onion_skin_overlay(&snap, &mut rgba);
+            }
+            rgba
+        })
     }
 
     #[must_use]
@@ -1267,10 +2844,10 @@ impl StudioController {
         let target_sx = left_inset + (viewport_w - left_inset - right_inset) * 0.5;
         let target_sy = top_inset + (viewport_h - top_inset - bottom_inset) * 0.5;
 
-        let cx = (CANVAS_W as f32) * 0.5;
-        let cy = (CANVAS_H as f32) * 0.5;
-        let mut fx = doc_x.clamp(0.0, CANVAS_W as f32) - cx;
-        let fy = doc_y.clamp(0.0, CANVAS_H as f32) - cy;
+        let cx = (self.canvas_w as f32) * 0.5;
+        let cy = (self.canvas_h as f32) * 0.5;
+        let mut fx = doc_x.clamp(0.0, self.canvas_w as f32) - cx;
+        let fy = doc_y.clamp(0.0, self.canvas_h as f32) - cy;
         if self.flip_h {
             fx = -fx;
         }
@@ -1293,11 +2870,28 @@ impl StudioController {
         let pid = self.active_proposal_id.as_ref()?;
         let branch = format!("proposal/{pid}");
         let snap = self.router.store().snapshot(&branch).ok()?;
+        if let Some(session) = &self.live_session {
+            if session.is_mask_mode() {
+                return Some(composite_roi_with_overrides(
+                    &snap,
+                    self.router.store().pool(),
+                    RectU32::new(0, 0, self.canvas_w, self.canvas_h),
+                    None,
+                    Some((session.layer_id, session.scratch_tiles())),
+                ));
+            }
+        }
         Some(composite_roi(
             &snap,
             self.router.store().pool(),
-            RectU32::new(0, 0, CANVAS_W, CANVAS_H),
+            RectU32::new(0, 0, self.canvas_w, self.canvas_h),
         ))
+        .map(|mut rgba| {
+            if self.animation.enabled && self.animation.onion_skin_enabled {
+                self.blend_onion_skin_overlay(&snap, &mut rgba);
+            }
+            rgba
+        })
     }
 
     /// Builds GPU present uniforms for the current viewport state.
@@ -1305,7 +2899,7 @@ impl StudioController {
     pub fn present_uniforms(&self, viewport_w: f32, viewport_h: f32) -> PresentUniforms {
         PresentUniforms {
             viewport_size: [viewport_w.max(1.0), viewport_h.max(1.0)],
-            canvas_size: [CANVAS_W as f32, CANVAS_H as f32],
+            canvas_size: [self.canvas_w as f32, self.canvas_h as f32],
             pan: self.pan,
             zoom: self.zoom,
             proposal_opacity: self.proposal_opacity,
@@ -1324,9 +2918,27 @@ impl StudioController {
         }
     }
 
+    /// Returns the ordered layer IDs in `"main"` without allocating a full `StudioViewModel`.
+    #[must_use]
+    pub fn layer_ids(&self) -> Vec<NodeId> {
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        collect_layer_ids_recursive(&snap, snap.root_id, &mut out);
+        out
+    }
+
     /// Projects the internal engine state into a UI-agnostic [`StudioViewModel`].
     #[must_use]
     pub fn view_model(&self) -> StudioViewModel {
+        self.view_model_for_frame(true)
+    }
+
+    /// Projects engine state into [`StudioViewModel`], optionally skipping heavy settings lists
+    /// (`available_themes`, `keymap_bindings`, `plugins`) when settings popovers are closed.
+    #[must_use]
+    pub fn view_model_for_frame(&self, include_settings_lists: bool) -> StudioViewModel {
         let tel = self.telemetry.summary();
         let tl = self.timelapse.stats_nonblocking();
         let traj = self.trajectory.stats();
@@ -1344,44 +2956,13 @@ impl StudioController {
         let mut layers = Vec::new();
         let mut active_layer_view = None;
         if let Ok(snap) = self.router.store().snapshot("main") {
-            if let Some(root) = snap.node(snap.root_id) {
-                for &cid in root.children.iter().rev() {
-                    if let Some(node) = snap.node(cid) {
-                        let (kind_label, is_group, tile_count) = match &node.content {
-                            NodeContent::Group => (self.locale.pick("组", "Group"), true, 0),
-                            NodeContent::Raster { tiles } => {
-                                (self.locale.pick("栅格", "Raster"), false, tiles.len())
-                            }
-                            NodeContent::Vector { cached_tiles, .. } => (
-                                self.locale.pick("矢量", "Vector"),
-                                false,
-                                cached_tiles.len(),
-                            ),
-                            NodeContent::Adjustment(_) => {
-                                (self.locale.pick("调色", "Adj"), false, 0)
-                            }
-                        };
-                        let item = LayerItemView {
-                            id: cid,
-                            name: node.name.clone(),
-                            kind_label,
-                            is_group,
-                            role: node.semantic.role,
-                            visible: node.visible,
-                            opacity: node.opacity,
-                            blend_mode: node.blend_mode,
-                            clipping_mask: node.clipping_mask,
-                            lock_alpha: node.lock_alpha,
-                            is_active: cid == self.active_layer,
-                            tile_count,
-                        };
-                        if item.is_active {
-                            active_layer_view = Some(item.clone());
-                        }
-                        layers.push(item);
-                    }
-                }
-            }
+            self.append_layer_tree_items(
+                &snap,
+                snap.root_id,
+                0,
+                &mut layers,
+                &mut active_layer_view,
+            );
         }
 
         let selection_segments_screen = self
@@ -1455,24 +3036,30 @@ impl StudioController {
         };
 
         let active_theme = self.themes.active().clone();
-        let available_themes = self
-            .themes
-            .list()
-            .iter()
-            .map(|t| {
-                (
-                    t.id.clone(),
-                    theme_display_name(self.locale, &t.id, &t.name),
-                    t.is_dark,
-                )
-            })
-            .collect();
-        let keymap_bindings = self
-            .keymap
-            .bindings_with_commands()
-            .into_iter()
-            .map(|(k, cmd)| (k, key_command_label(self.locale, cmd).to_owned()))
-            .collect();
+        let available_themes = if include_settings_lists {
+            self.themes
+                .list()
+                .iter()
+                .map(|t| {
+                    (
+                        t.id.clone(),
+                        theme_display_name(self.locale, &t.id, &t.name),
+                        t.is_dark,
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let keymap_bindings = if include_settings_lists {
+            self.keymap
+                .bindings_with_commands()
+                .into_iter()
+                .map(|(k, cmd)| (k, key_command_label(self.locale, cmd).to_owned()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let tool_shortcuts = ActiveTool::ALL
             .iter()
             .map(|&tool| {
@@ -1483,22 +3070,25 @@ impl StudioController {
                 (tool, s)
             })
             .collect();
-        let plugins = self
-            .plugins
-            .list_manifests()
-            .into_iter()
-            .map(|(mut m, enabled)| {
-                let pid = m.id.clone();
-                m.name = plugin_name(self.locale, &pid, &m.name);
-                m.description = plugin_description(self.locale, &pid, &m.description);
-                for act in &mut m.actions {
-                    act.label = plugin_action_label(self.locale, &pid, &act.id, &act.label);
-                    act.description =
-                        plugin_action_description(self.locale, &pid, &act.id, &act.description);
-                }
-                (m, enabled)
-            })
-            .collect();
+        let plugins = if include_settings_lists {
+            self.plugins
+                .list_manifests()
+                .into_iter()
+                .map(|(mut m, enabled)| {
+                    let pid = m.id.clone();
+                    m.name = plugin_name(self.locale, &pid, &m.name);
+                    m.description = plugin_description(self.locale, &pid, &m.description);
+                    for act in &mut m.actions {
+                        act.label = plugin_action_label(self.locale, &pid, &act.id, &act.label);
+                        act.description =
+                            plugin_action_description(self.locale, &pid, &act.id, &act.description);
+                    }
+                    (m, enabled)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let perspective_overlay = if let Some(guide) = &self.perspective_guide {
             PerspectiveOverlayViewModel {
@@ -1602,10 +3192,152 @@ impl StudioController {
             has_canvas_layer: self.bridge_slot_layers.contains_key("builtin:3d"),
         };
 
+        let tool_icons = ActiveTool::ALL
+            .iter()
+            .map(|&tool| {
+                let icon = self
+                    .tool_icons
+                    .get(&tool)
+                    .cloned()
+                    .unwrap_or_else(|| tool.default_icon_id().to_owned());
+                (tool, icon)
+            })
+            .collect();
+        let active_brush_icon = self.active_brush_icon_id();
+        let mut custom_icon_ids: Vec<String> = self.custom_brush_icons.keys().cloned().collect();
+        custom_icon_ids.sort();
+        let straight_line_preview_screen = if self.shift_held && !self.drawing_active {
+            match (self.last_stroke_end_doc, self.cursor_screen_pos) {
+                (Some([dx0, dy0]), Some([sx1, sy1])) => {
+                    let [dx1, dy1] = self.screen_to_doc(sx1, sy1);
+                    if (0.0..self.canvas_w as f32).contains(&dx1)
+                        && (0.0..self.canvas_h as f32).contains(&dy1)
+                    {
+                        Some((self.doc_to_screen(dx0, dy0), [sx1, sy1]))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let predicted_stroke_screen = if self.drawing_active
+            && self.stabilizer_level <= 15
+            && matches!(
+                self.tool,
+                ActiveTool::Pen
+                    | ActiveTool::Pencil
+                    | ActiveTool::Marker
+                    | ActiveTool::Airbrush
+                    | ActiveTool::Eraser
+            ) {
+            let max_pred = (self.brush_radius * 2.5).clamp(8.0, 28.0);
+            let future = self.predictor.predict_ahead(2, 8.0, max_pred);
+            if future.is_empty() {
+                Vec::new()
+            } else {
+                let mut pts = Vec::with_capacity(future.len() + 1);
+                if let Some([lx, ly]) = self.last_doc_pos {
+                    pts.push(self.doc_to_screen(lx, ly));
+                }
+                for p in future {
+                    pts.push(self.doc_to_screen(p.x, p.y));
+                }
+                pts
+            }
+        } else {
+            Vec::new()
+        };
+
+        let (active_layer_is_vector, vector_control_points_screen, vector_curve_preview_screen) = {
+            let mut is_vec = false;
+            let mut pts_screen = Vec::new();
+            let mut curve_screen = Vec::new();
+            if let Ok(snap) = self.router.store().snapshot("main") {
+                if let Some(node) = snap.node(self.active_layer) {
+                    if let NodeContent::Vector { strokes, .. } = &node.content {
+                        is_vec = true;
+                        let show_anchors = matches!(
+                            self.tool,
+                            ActiveTool::VectorEdit
+                                | ActiveTool::VectorPressure
+                                | ActiveTool::VectorCurve
+                                | ActiveTool::VectorIntersectionEraser
+                        );
+                        if show_anchors {
+                            for stroke in strokes.iter() {
+                                let override_stroke = match &self.active_vector_edit_drag {
+                                    Some(VectorEditDragState::MoveAnchor {
+                                        stroke_id,
+                                        orig_stroke,
+                                        ..
+                                    }) if *stroke_id == stroke.id => Some(orig_stroke),
+                                    Some(VectorEditDragState::AdjustPressure {
+                                        stroke_id,
+                                        orig_stroke,
+                                        ..
+                                    }) if *stroke_id == stroke.id => Some(orig_stroke),
+                                    _ => None,
+                                };
+                                let st = override_stroke.unwrap_or(stroke);
+                                for (idx, pt) in st.points.iter().enumerate() {
+                                    let selected =
+                                        self.selected_vector_anchor == Some((st.id, idx));
+                                    pts_screen.push((
+                                        self.doc_to_screen(pt.x, pt.y),
+                                        pt.pressure,
+                                        selected,
+                                    ));
+                                }
+                                if override_stroke.is_some() {
+                                    let sampled =
+                                        saier_brush::evaluate_vector_stroke_samples(&st.points, 6);
+                                    for sp in sampled {
+                                        curve_screen.push(self.doc_to_screen(sp.x, sp.y));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !self.active_vector_curve.is_empty() {
+                for pt in &self.active_vector_curve {
+                    pts_screen.push((self.doc_to_screen(pt.x, pt.y), pt.pressure, true));
+                }
+                let sampled =
+                    saier_brush::evaluate_vector_stroke_samples(&self.active_vector_curve, 8);
+                for sp in sampled {
+                    curve_screen.push(self.doc_to_screen(sp.x, sp.y));
+                }
+            } else if let Some(free_pts) = &self.active_vector_freehand {
+                for pt in free_pts {
+                    curve_screen.push(self.doc_to_screen(pt.x, pt.y));
+                }
+            }
+            (is_vec, pts_screen, curve_screen)
+        };
+
+        let gradient_preview_screen = self.active_gradient_drag.map(|(a, b)| {
+            (
+                self.doc_to_screen(a[0], a[1]),
+                self.doc_to_screen(b[0], b[1]),
+            )
+        });
+
         StudioViewModel {
             locale: self.locale,
             fps: tel.fps,
             p95_frame_ms: tel.p95_frame_ms,
+            canvas_width: self.canvas_w,
+            canvas_height: self.canvas_h,
+            current_project_path: self
+                .current_project_path
+                .as_ref()
+                .map(|p| p.display().to_string()),
             tool: self.tool,
             brush_radius: self.brush_radius,
             brush_opacity: self.brush_opacity,
@@ -1621,19 +3353,51 @@ impl StudioController {
             custom_presets: self
                 .custom_presets
                 .iter()
-                .map(|p| (p.id.clone(), p.name.clone()))
+                .map(|p| CustomBrushPresetView {
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                    icon: p
+                        .icon
+                        .clone()
+                        .unwrap_or_else(|| self.tool.default_icon_id().to_owned()),
+                    radius: p.base_radius,
+                    opacity: p.opacity,
+                })
                 .collect(),
             active_custom_preset_id: self.active_custom_preset_id.clone(),
+            tool_icons,
+            active_brush_icon,
+            custom_icon_ids,
             stabilizer_strength: self.stabilizer_strength,
             stabilizer_level: self.stabilizer_level,
             stabilizer_label: Stabilizer::sai2_label(self.stabilizer_level),
             stabilizer_guide_screen,
+            predicted_stroke_screen,
+            brush_resize_preview: self.brush_resize_preview,
+            straight_line_preview_screen,
             watercolor_dilution: self.watercolor_dilution,
             watercolor_persistence: self.watercolor_persistence,
+            watercolor_wet_edge: self.watercolor_wet_edge,
+            smudge_sample_all_layers: self.smudge_sample_all_layers,
+            pressure_gamma: self.pressure_gamma,
+            pressure_affects_size: self.pressure_affects_size,
+            pressure_affects_opacity: self.pressure_affects_opacity,
+            fill_tolerance: self.fill_tolerance,
+            fill_close_gap_px: self.fill_close_gap_px,
+            fill_expand_px: self.fill_expand_px,
+            fill_sample_mode: self.fill_sample_mode,
+            wand_tolerance: self.wand_tolerance,
+            wand_sample_mode: self.wand_sample_mode,
+            gradient_radial: self.gradient_radial,
+            gradient_to_transparent: self.gradient_to_transparent,
+            gradient_preview_screen,
+            text_tool_content: self.text_tool_content.clone(),
+            text_tool_size: self.text_tool_size,
             color: self.color,
             secondary_color: self.secondary_color,
             transparent_erase_mode: self.transparent_erase_mode,
             recent_colors: self.recent_colors.clone(),
+            user_swatches: self.user_swatches.clone(),
             zoom: self.zoom,
             rotation_rad: self.rotation_rad,
             flip_h: self.flip_h,
@@ -1646,11 +3410,15 @@ impl StudioController {
             active_popover: self.active_popover,
             timelapse_frames: tl.recorded_frames,
             timelapse_bytes: tl.compressed_bytes,
+            timelapse_recording: self.timelapse_enabled,
             trajectory_strokes: traj.stroke_count,
             trajectory_compressed_bytes: traj.compressed_bytes,
             replay_mode: self.replay_mode,
             replay_progress: self.replay_progress,
             replay_playing: self.replay_playing,
+            replay_source: self.replay_source,
+            video_backend: self.video_backend,
+            background_job_label: self.bg_job_label.clone(),
             active_proposal_id: self.active_proposal_id.clone(),
             proposal_opacity: self.proposal_opacity,
             proposal_split_mode: self.proposal_split_mode,
@@ -1666,8 +3434,8 @@ impl StudioController {
             canvas_bounds_screen: [
                 self.pan[0],
                 self.pan[1],
-                (CANVAS_W as f32) * self.zoom,
-                (CANVAS_H as f32) * self.zoom,
+                (self.canvas_w as f32) * self.zoom,
+                (self.canvas_h as f32) * self.zoom,
             ],
             selection_op: self.selection_op,
             has_selection: !self.selection.is_empty(),
@@ -1679,6 +3447,33 @@ impl StudioController {
             transform_corners_screen,
             transform_rotate_knob_screen,
             transform_summary,
+            transform_mode: self
+                .free_transform
+                .as_ref()
+                .map_or(TransformMode::ScaleRotate, |ft| ft.mode),
+            ruler_mode: self.ruler.mode,
+            ruler_origin_screen: self.doc_to_screen(self.ruler.origin[0], self.ruler.origin[1]),
+            ruler_angle_rad: self.ruler.angle_rad,
+            ruler_radii: [
+                self.ruler.radius_x * self.zoom,
+                self.ruler.radius_y * self.zoom,
+            ],
+            ruler_vps_screen: (
+                self.doc_to_screen(
+                    self.ruler.vanishing_point_a[0],
+                    self.ruler.vanishing_point_a[1],
+                ),
+                self.doc_to_screen(
+                    self.ruler.vanishing_point_b[0],
+                    self.ruler.vanishing_point_b[1],
+                ),
+            ),
+            symmetry_mode: self.symmetry.mode,
+            symmetry_axis_screen: self.doc_to_screen(self.symmetry.axis_x, self.symmetry.axis_y),
+            symmetry_radial_count: self.symmetry.radial_count,
+            active_layer_is_vector,
+            vector_control_points_screen,
+            vector_curve_preview_screen,
             active_theme,
             available_themes,
             keymap_preset: self.keymap.preset(),
@@ -1688,6 +3483,56 @@ impl StudioController {
             perspective_overlay,
             blender_bridge,
             ref3d,
+            has_unsaved_changes: self.has_unsaved_changes(),
+            quit_confirm_open: self.quit_confirm_open,
+            autosave_available: self.autosave_available_path.is_some(),
+            recent_files: self.recent_files.clone(),
+            has_clipboard: self.clipboard.is_some(),
+            tabs: self
+                .tabs
+                .iter()
+                .enumerate()
+                .map(|(index, tab)| {
+                    let active = index == self.active_tab_index;
+                    let dirty = if active {
+                        self.has_unsaved_changes()
+                    } else {
+                        tab.store.head_commit_id("main").ok() != tab.last_saved_commit_id
+                    };
+                    DocumentTabView {
+                        id: tab.id,
+                        index,
+                        title: tab.title.clone(),
+                        dirty,
+                        active,
+                    }
+                })
+                .collect(),
+            active_tab_index: self.active_tab_index,
+            liquify_mode: self.liquify_mode,
+            liquify_strength: self.liquify_strength,
+            transform_mesh_points_screen: self
+                .free_transform
+                .as_ref()
+                .filter(|ft| ft.mode == TransformMode::MeshWarp)
+                .map(|ft| {
+                    ft.mesh_points
+                        .iter()
+                        .map(|&[dx, dy]| self.doc_to_screen(dx, dy))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            ref_image: ReferenceImageViewModel {
+                visible: self.ref_image.visible,
+                loaded: !self.ref_image.rgba.is_empty(),
+                path: self.ref_image.path.clone(),
+                width: self.ref_image.width,
+                height: self.ref_image.height,
+                zoom: self.ref_image.zoom,
+                flip_h: self.ref_image.flip_h,
+                grayscale: self.ref_image.grayscale,
+            },
+            animation: self.build_animation_view_model(),
         }
     }
 
@@ -1706,10 +3551,11 @@ impl StudioController {
         let loc = self.locale;
         match action {
             StudioAction::SelectTool(t) => {
-                self.tool = t;
-                if t == ActiveTool::Pencil && self.brush_texture == BrushTextureKind::None {
-                    self.brush_texture = BrushTextureKind::PaperGrain;
-                    self.brush_texture_strength = 0.45;
+                if t != self.tool {
+                    self.save_active_tool_profile();
+                    self.tool = t;
+                    self.load_tool_profile(t);
+                    self.active_custom_preset_id = None;
                 }
                 let sc = self
                     .keymap
@@ -1721,14 +3567,24 @@ impl StudioController {
                     tool_label(loc, t),
                 );
             }
-            StudioAction::SetRadius(r) => self.brush_radius = r.clamp(1.0, 120.0),
-            StudioAction::SetOpacity(o) => self.brush_opacity = o.clamp(0.05, 1.0),
-            StudioAction::SetHardness(h) => self.brush_hardness = h.clamp(0.0, 1.0),
+            StudioAction::SetRadius(r) => {
+                self.brush_radius = r.clamp(1.0, 120.0);
+                self.save_active_tool_profile();
+            }
+            StudioAction::SetOpacity(o) => {
+                self.brush_opacity = o.clamp(0.05, 1.0);
+                self.save_active_tool_profile();
+            }
+            StudioAction::SetHardness(h) => {
+                self.brush_hardness = h.clamp(0.0, 1.0);
+                self.save_active_tool_profile();
+            }
             StudioAction::SetBrushTexture(kind) => {
                 self.brush_texture = kind;
                 if kind != BrushTextureKind::None && self.brush_texture_strength <= 0.05 {
                     self.brush_texture_strength = 0.48;
                 }
+                self.save_active_tool_profile();
                 self.status_message = format!(
                     "{}: {}",
                     loc.pick("笔刷纸纹", "Brush Texture"),
@@ -1737,30 +3593,38 @@ impl StudioController {
             }
             StudioAction::SetBrushTextureStrength(s) => {
                 self.brush_texture_strength = s.clamp(0.0, 1.0);
+                self.save_active_tool_profile();
             }
             StudioAction::SetBrushRoundness(r) => {
                 self.brush_roundness = r.clamp(0.05, 1.0);
+                self.save_active_tool_profile();
             }
             StudioAction::SetBrushRotation(rad) => {
                 self.brush_rotation = rad;
+                self.save_active_tool_profile();
             }
             StudioAction::SetBrushAngleFollow(enabled) => {
                 self.brush_angle_follow = enabled;
+                self.save_active_tool_profile();
             }
             StudioAction::SetBrushScatter(s) => {
                 self.brush_scatter = s.clamp(0.0, 4.0);
+                self.save_active_tool_profile();
             }
             StudioAction::SetBrushSizeJitter(j) => {
                 self.brush_size_jitter = j.clamp(0.0, 1.0);
+                self.save_active_tool_profile();
             }
             StudioAction::SetBrushAngleJitter(j) => {
                 self.brush_angle_jitter = j.clamp(0.0, 1.0);
+                self.save_active_tool_profile();
             }
             StudioAction::SaveCustomBrushPreset => {
                 let idx = self.custom_presets.len() + 1;
                 let mut preset = self.current_preset();
                 preset.id = format!("custom-{idx}");
                 preset.name = format!("{} #{idx}", loc.pick("自定义笔刷", "Custom Brush"));
+                preset.icon = Some(self.active_brush_icon_id());
                 self.active_custom_preset_id = Some(preset.id.clone());
                 self.custom_presets.push(preset.clone());
                 self.status_message = format!(
@@ -1784,11 +3648,119 @@ impl StudioController {
                     self.brush_size_jitter = preset.size_jitter.clamp(0.0, 1.0);
                     self.brush_angle_jitter = preset.angle_jitter.clamp(0.0, 1.0);
                     self.active_tip_id = preset.tip_id.clone();
+                    self.save_active_tool_profile();
                     self.status_message = format!(
                         "{}: {}",
                         loc.pick("已切换自定义笔刷", "Selected custom brush"),
                         preset.name
                     );
+                }
+            }
+            StudioAction::DeleteCustomBrushPreset(id) => {
+                let before_len = self.custom_presets.len();
+                self.custom_presets.retain(|p| p.id != id);
+                if self.active_custom_preset_id.as_deref() == Some(id.as_str()) {
+                    self.active_custom_preset_id = None;
+                }
+                if self.custom_presets.len() < before_len {
+                    self.status_message = loc
+                        .pick("已删除自定义笔刷", "Deleted custom brush")
+                        .to_owned();
+                }
+            }
+            StudioAction::RenameCustomBrushPreset { id, name } => {
+                let trimmed = name.trim();
+                if !trimmed.is_empty() {
+                    if let Some(preset) = self.custom_presets.iter_mut().find(|p| p.id == id) {
+                        preset.name = trimmed.to_owned();
+                        self.status_message = format!(
+                            "{}: {}",
+                            loc.pick("已重命名笔刷", "Renamed brush"),
+                            preset.name
+                        );
+                    }
+                }
+            }
+            StudioAction::SetActiveBrushIcon(icon_id) => {
+                let trimmed = icon_id.trim().to_owned();
+                if !trimmed.is_empty() {
+                    if let Some(active_id) = self.active_custom_preset_id.clone() {
+                        if let Some(preset) =
+                            self.custom_presets.iter_mut().find(|p| p.id == active_id)
+                        {
+                            preset.icon = Some(trimmed.clone());
+                        }
+                    } else {
+                        self.tool_icons.insert(self.tool, trimmed.clone());
+                    }
+                    self.status_message = format!(
+                        "{}: {}",
+                        loc.pick("已更新笔刷图标", "Updated brush icon"),
+                        trimmed
+                    );
+                }
+            }
+            StudioAction::ResetActiveBrushIcon => {
+                if let Some(active_id) = self.active_custom_preset_id.clone() {
+                    if let Some(preset) = self.custom_presets.iter_mut().find(|p| p.id == active_id)
+                    {
+                        preset.icon = None;
+                    }
+                } else {
+                    self.tool_icons.remove(&self.tool);
+                }
+                self.status_message = loc
+                    .pick("已恢复默认笔刷图标", "Restored default brush icon")
+                    .to_owned();
+            }
+            StudioAction::LoadCustomBrushIconFromPath(path_str) => {
+                let trimmed = path_str.trim();
+                if !trimmed.is_empty() {
+                    let path = PathBuf::from(trimmed);
+                    match crate::decode_custom_icon_png(&path, 64) {
+                        Ok((w, h, rgba)) => {
+                            let stem = path
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("icon")
+                                .chars()
+                                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                                .collect::<String>();
+                            let asset_id = format!(
+                                "custom:{stem}-{}",
+                                self.brush_icons_revision.wrapping_add(1)
+                            );
+                            self.custom_brush_icons.insert(
+                                asset_id.clone(),
+                                CustomBrushIconAsset {
+                                    id: asset_id.clone(),
+                                    width: w,
+                                    height: h,
+                                    rgba,
+                                },
+                            );
+                            self.brush_icons_revision = self.brush_icons_revision.wrapping_add(1);
+                            if let Some(active_id) = self.active_custom_preset_id.clone() {
+                                if let Some(preset) =
+                                    self.custom_presets.iter_mut().find(|p| p.id == active_id)
+                                {
+                                    preset.icon = Some(asset_id.clone());
+                                }
+                            } else {
+                                self.tool_icons.insert(self.tool, asset_id.clone());
+                            }
+                            self.status_message = format!(
+                                "{}: {asset_id}",
+                                loc.pick("已载入自定义 PNG 图标", "Loaded custom PNG brush icon")
+                            );
+                        }
+                        Err(e) => {
+                            self.status_message = format!(
+                                "{}: {e}",
+                                loc.pick("载入 PNG 图标失败", "Failed to load icon PNG")
+                            );
+                        }
+                    }
                 }
             }
             StudioAction::ExportBrushPackage => {
@@ -1841,6 +3813,7 @@ impl StudioController {
                             self.active_custom_preset_id = Some(first.id.clone());
                             self.custom_presets.retain(|p| p.id != first.id);
                             self.custom_presets.push(first.clone());
+                            self.save_active_tool_profile();
                             self.status_message = format!(
                                 "{}: {}",
                                 loc.pick("已导入笔刷包", "Imported brush package"),
@@ -1860,11 +3833,13 @@ impl StudioController {
                 let s = s.clamp(0.0, 1.0);
                 self.stabilizer_strength = s;
                 self.stabilizer_level = (s * 15.0).round() as u8;
+                self.save_active_tool_profile();
             }
             StudioAction::SetStabilizerLevel(lvl) => {
                 let clamped = lvl.min(22);
                 self.stabilizer_level = clamped;
                 self.stabilizer_strength = f32::from(clamped.min(15)) / 15.0;
+                self.save_active_tool_profile();
                 let lbl = Stabilizer::sai2_label(clamped);
                 self.status_message = if clamped > 15 {
                     format!(
@@ -1877,9 +3852,86 @@ impl StudioController {
             }
             StudioAction::SetWatercolorDilution(d) => {
                 self.watercolor_dilution = d.clamp(0.0, 1.0);
+                self.save_active_tool_profile();
             }
             StudioAction::SetWatercolorPersistence(p) => {
                 self.watercolor_persistence = p.clamp(0.0, 0.99);
+                self.save_active_tool_profile();
+            }
+            StudioAction::SetWatercolorWetEdge(w) => {
+                self.watercolor_wet_edge = w.clamp(0.0, 1.0);
+            }
+            StudioAction::SetSmudgeSampleAllLayers(on) => {
+                self.smudge_sample_all_layers = on;
+            }
+            StudioAction::SetPressureGamma(g) => {
+                self.pressure_gamma = g.clamp(0.2, 3.0);
+            }
+            StudioAction::SetPressureAffectsSize(on) => {
+                self.pressure_affects_size = on;
+            }
+            StudioAction::SetPressureAffectsOpacity(on) => {
+                self.pressure_affects_opacity = on;
+            }
+            StudioAction::SetFillTolerance(t) => {
+                self.fill_tolerance = t.clamp(0.01, 0.95);
+            }
+            StudioAction::SetFillCloseGap(px) => {
+                self.fill_close_gap_px = px.min(16);
+            }
+            StudioAction::SetFillExpand(px) => {
+                self.fill_expand_px = px.clamp(-4, 8);
+            }
+            StudioAction::SetFillSampleMode(mode) => {
+                self.fill_sample_mode = mode;
+            }
+            StudioAction::SetWandTolerance(t) => {
+                self.wand_tolerance = t.clamp(0.01, 0.95);
+            }
+            StudioAction::SetWandSampleMode(mode) => {
+                self.wand_sample_mode = mode;
+            }
+            StudioAction::ExpandSelection(px) => {
+                self.selection.expand(px);
+                self.rebuild_selection_contours();
+            }
+            StudioAction::ContractSelection(px) => {
+                self.selection.contract(px);
+                self.rebuild_selection_contours();
+            }
+            StudioAction::FeatherSelection(px) => {
+                self.selection.feather(px);
+                self.rebuild_selection_contours();
+            }
+            StudioAction::SelectLayerOpacity(id) => {
+                if let Ok(snap) = self.router.store().snapshot("main") {
+                    if let Some(node) = snap.node(id) {
+                        if let Some(tiles) = node.tiles() {
+                            self.selection = SelectionMask::from_layer_alpha(
+                                tiles,
+                                self.router.store().pool(),
+                                self.canvas_w,
+                                self.canvas_h,
+                            );
+                            self.rebuild_selection_contours();
+                            self.status_message = loc
+                                .pick("已按图层不透明度创建选区", "Selected layer opacity")
+                                .to_owned();
+                        }
+                    }
+                }
+            }
+            StudioAction::SetGradientRadial(on) => {
+                self.gradient_radial = on;
+            }
+            StudioAction::SetGradientToTransparent(on) => {
+                self.gradient_to_transparent = on;
+            }
+            StudioAction::SetTextToolContent(txt) => {
+                self.text_tool_content = txt;
+            }
+            StudioAction::SetTextToolSize(sz) => {
+                self.text_tool_size = sz.clamp(8.0, 240.0);
             }
             StudioAction::SetColor(c) => {
                 self.color = c;
@@ -1929,6 +3981,7 @@ impl StudioController {
             }
             StudioAction::Undo => {
                 if self.router.store_mut().undo("main").is_ok() {
+                    self.sync_canvas_dimensions_from_store();
                     self.committed_dirty = true;
                     self.refresh_layer_thumbnails();
                     self.status_message = loc.pick("已撤销一步", "Undid last action").to_owned();
@@ -1936,6 +3989,7 @@ impl StudioController {
             }
             StudioAction::Redo => {
                 if self.router.store_mut().redo("main").is_ok() {
+                    self.sync_canvas_dimensions_from_store();
                     self.committed_dirty = true;
                     self.refresh_layer_thumbnails();
                     self.status_message = loc.pick("已重做一步", "Redid action").to_owned();
@@ -2002,6 +4056,7 @@ impl StudioController {
                 self.dark_theme = active.is_dark;
                 let tname = theme_display_name(loc, &active.id, &active.name);
                 self.status_message = format!("{}: {tname}", loc.pick("已切换主题", "Theme"));
+                self.save_user_preferences_if_loaded();
             }
             StudioAction::SelectTheme(id) => {
                 if self.themes.select(&id) {
@@ -2010,18 +4065,21 @@ impl StudioController {
                     let tname = theme_display_name(loc, &active.id, &active.name);
                     self.status_message =
                         format!("{}: {tname}", loc.pick("已应用主题皮肤", "Applied skin"));
+                    self.save_user_preferences_if_loaded();
                 }
             }
             StudioAction::SetLocale(next) => {
                 self.locale = next;
                 self.status_message =
                     format!("{}: {}", next.pick("界面语言", "Language"), next.label());
+                self.save_user_preferences_if_loaded();
             }
             StudioAction::ToggleLocale => {
                 let next = self.locale.toggle();
                 self.locale = next;
                 self.status_message =
                     format!("{}: {}", next.pick("界面语言", "Language"), next.label());
+                self.save_user_preferences_if_loaded();
             }
             StudioAction::ToggleImmersive => {
                 self.immersive_mode = !self.immersive_mode;
@@ -2038,9 +4096,11 @@ impl StudioController {
             }
             StudioAction::ToggleLeftDock => {
                 self.show_left_dock = !self.show_left_dock;
+                self.save_user_preferences_if_loaded();
             }
             StudioAction::ToggleRightDock | StudioAction::ToggleLayersPanel => {
                 self.show_right_dock = !self.show_right_dock;
+                self.save_user_preferences_if_loaded();
             }
             StudioAction::TogglePopover(pop) => {
                 self.active_popover = if self.active_popover == pop {
@@ -2053,93 +4113,81 @@ impl StudioController {
                 self.active_popover = ActivePopover::None;
             }
             StudioAction::SaveProject => {
-                if let Ok(mut db) = SaierProjectDb::open(DEFAULT_PROJECT_PATH) {
-                    if let Ok(stats) = db.save_store(self.router.store()) {
-                        let traj_bytes = self
-                            .trajectory
-                            .encode_zstd()
-                            .ok()
-                            .map(|blob| {
-                                let len = blob.len();
-                                let _ = db.save_trajectory_blob(&blob);
-                                len
-                            })
-                            .unwrap_or(0);
-                        self.status_message = format!(
-                            "{} {DEFAULT_PROJECT_PATH} (+{} {}, {} {} B)",
-                            loc.pick("已保存", "Saved"),
-                            stats.written_tiles,
-                            loc.pick("瓦片", "tiles"),
-                            loc.pick("轨迹", "trajectory"),
-                            traj_bytes
-                        );
-                    }
-                }
+                let target = self
+                    .current_project_path
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(DEFAULT_PROJECT_PATH));
+                self.save_project_to_path(&target);
+            }
+            StudioAction::SaveProjectAs(path) => {
+                self.save_project_to_path(&path);
             }
             StudioAction::LoadProject => {
-                if let Ok(db) = SaierProjectDb::open(DEFAULT_PROJECT_PATH) {
-                    if let Ok(loaded) = db.load_store() {
-                        *self.router.store_mut() = loaded;
-                        if let Ok(Some(blob)) = db.load_trajectory_blob() {
-                            if let Ok(strokes) = TrajectoryRecorder::decode_zstd(&blob) {
-                                self.trajectory.replace_strokes(strokes);
-                            }
-                        }
-                        self.committed_dirty = true;
-                        self.refresh_layer_thumbnails();
-                        self.status_message =
-                            format!("{} {DEFAULT_PROJECT_PATH}", loc.pick("已载入", "Loaded"));
-                    }
-                }
+                self.load_project_from_path(Path::new(DEFAULT_PROJECT_PATH));
+            }
+            StudioAction::LoadProjectFrom(path) => {
+                self.load_project_from_path(&path);
             }
             StudioAction::ExportPsd => {
-                if let Ok(snap) = self.router.store().snapshot("main") {
-                    match export_psd_to_path(&snap, self.router.store().pool(), DEFAULT_PSD_PATH) {
-                        Ok(st) => {
-                            self.status_message = format!(
-                                "{}: {DEFAULT_PSD_PATH} ({} {}, {:.1} KB)",
-                                loc.pick("已导出 PSD", "Exported PSD"),
-                                st.layer_count,
-                                loc.pick("图层", "layers"),
-                                (st.bytes_written as f64) / 1024.0
-                            );
-                        }
-                        Err(e) => {
-                            self.status_message =
-                                format!("{}: {e}", loc.pick("导出 PSD 失败", "PSD export failed"));
-                        }
-                    }
-                }
+                self.export_psd_to_path_action(Path::new(DEFAULT_PSD_PATH));
             }
-            StudioAction::ImportPsd => match import_psd_from_path(DEFAULT_PSD_PATH) {
-                Ok(loaded) => {
-                    let top_id = loaded
-                        .snapshot("main")
-                        .ok()
-                        .and_then(|s| s.node(s.root_id).and_then(|r| r.children.last().copied()))
-                        .unwrap_or(NodeId(1));
-                    *self.router.store_mut() = loaded;
-                    self.active_layer = top_id;
-                    self.selection.clear();
-                    self.rebuild_selection_contours();
-                    self.free_transform = None;
-                    self.committed_dirty = true;
-                    self.refresh_layer_thumbnails();
-                    self.status_message = format!(
-                        "{}: {DEFAULT_PSD_PATH}",
-                        loc.pick("已导入 PSD", "Imported PSD")
-                    );
-                }
-                Err(e) => {
-                    self.status_message =
-                        format!("{}: {e}", loc.pick("导入 PSD 失败", "PSD import failed"));
-                }
-            },
+            StudioAction::ExportPsdTo(path) => {
+                self.export_psd_to_path_action(&path);
+            }
+            StudioAction::ImportPsd => {
+                self.import_psd_from_path_action(Path::new(DEFAULT_PSD_PATH));
+            }
+            StudioAction::ImportPsdFrom(path) => {
+                self.import_psd_from_path_action(&path);
+            }
+            StudioAction::ExportPngTo(path) => {
+                self.export_png_to_path(&path);
+            }
+            StudioAction::ExportJpegTo(path) => {
+                self.export_jpeg_to_path(&path);
+            }
+            StudioAction::ImportImageAsLayer(path) => {
+                self.import_image_as_layer(&path);
+            }
+            StudioAction::NewDocumentTab { width, height } => {
+                self.new_document_tab(width, height, viewport_w, viewport_h);
+            }
+            StudioAction::SwitchDocumentTab(idx) => {
+                self.switch_document_tab(idx);
+            }
+            StudioAction::CloseDocumentTab(idx) => {
+                self.close_document_tab(idx);
+            }
+            StudioAction::NewCanvas { width, height } => {
+                self.reset_to_new_canvas(width, height, viewport_w, viewport_h);
+            }
+            StudioAction::ResizeCanvas {
+                width,
+                height,
+                anchor_center,
+            } => {
+                self.resize_canvas_document(width, height, anchor_center);
+            }
+            StudioAction::RescaleImage { width, height } => {
+                self.rescale_image_document(width, height);
+            }
+            StudioAction::CropToSelection => {
+                self.crop_canvas_to_selection();
+            }
+            StudioAction::FlipCanvasDocumentHorizontal => {
+                self.flip_canvas_document(true);
+            }
+            StudioAction::FlipCanvasDocumentVertical => {
+                self.flip_canvas_document(false);
+            }
+            StudioAction::RotateCanvasDocument90Cw => {
+                self.rotate_canvas_document_90_cw();
+            }
             StudioAction::SetSelectionOp(op) => {
                 self.selection_op = op;
             }
             StudioAction::SelectAll => {
-                self.selection = SelectionMask::select_all(CANVAS_W, CANVAS_H);
+                self.selection = SelectionMask::select_all(self.canvas_w, self.canvas_h);
                 self.rebuild_selection_contours();
                 self.status_message = loc.pick("已全选画布", "Selected entire canvas").to_owned();
             }
@@ -2166,6 +4214,7 @@ impl StudioController {
             StudioAction::TransformRotateBy(delta_rad) => {
                 if let Some(ft) = &mut self.free_transform {
                     ft.rotation_rad += delta_rad;
+                    ft.sync_corners_from_affine();
                     self.sync_free_transform_overlay();
                 }
             }
@@ -2173,8 +4222,171 @@ impl StudioController {
                 if let Some(ft) = &mut self.free_transform {
                     ft.scale_x = (ft.scale_x * factor).clamp(0.1, 8.0);
                     ft.scale_y = (ft.scale_y * factor).clamp(0.1, 8.0);
+                    ft.sync_corners_from_affine();
                     self.sync_free_transform_overlay();
                 }
+            }
+            StudioAction::SetTransformMode(mode) => {
+                if let Some(ft) = &mut self.free_transform {
+                    if ft.mode != mode {
+                        if mode == TransformMode::PerspectiveDeform {
+                            ft.sync_corners_from_affine();
+                        } else if mode == TransformMode::MeshWarp {
+                            ft.sync_corners_from_affine();
+                            ft.init_mesh_from_corners();
+                        }
+                        ft.mode = mode;
+                        self.sync_free_transform_overlay();
+                    }
+                }
+            }
+            StudioAction::SetTransformCorner { index, pos } => {
+                if let Some(ft) = &mut self.free_transform {
+                    if index < 4 {
+                        ft.mode = TransformMode::PerspectiveDeform;
+                        ft.corners[index] = pos;
+                        ft.recompute_homography();
+                        self.sync_free_transform_overlay();
+                    }
+                }
+            }
+            StudioAction::FlipTransformHorizontal => {
+                if let Some(ft) = &mut self.free_transform {
+                    if ft.mode == TransformMode::PerspectiveDeform {
+                        ft.corners.swap(0, 1);
+                        ft.corners.swap(3, 2);
+                        ft.recompute_homography();
+                    } else {
+                        ft.scale_x = -ft.scale_x;
+                        ft.sync_corners_from_affine();
+                    }
+                    self.sync_free_transform_overlay();
+                }
+            }
+            StudioAction::FlipTransformVertical => {
+                if let Some(ft) = &mut self.free_transform {
+                    if ft.mode == TransformMode::PerspectiveDeform {
+                        ft.corners.swap(0, 3);
+                        ft.corners.swap(1, 2);
+                        ft.recompute_homography();
+                    } else {
+                        ft.scale_y = -ft.scale_y;
+                        ft.sync_corners_from_affine();
+                    }
+                    self.sync_free_transform_overlay();
+                }
+            }
+            StudioAction::ApplyHueSaturation {
+                hue_deg,
+                sat_delta,
+                light_delta,
+            } => {
+                let cw = self.canvas_w;
+                let ch = self.canvas_h;
+                let sel = (!self.selection.is_empty()).then(|| self.selection.clone());
+                self.apply_raster_filter(
+                    loc.pick("色相/饱和度", "Hue / Saturation"),
+                    |tiles, pool| {
+                        apply_hue_saturation(
+                            tiles,
+                            pool,
+                            (cw, ch),
+                            sel.as_ref(),
+                            hue_deg,
+                            sat_delta,
+                            light_delta,
+                        )
+                    },
+                );
+            }
+            StudioAction::ApplyBrightnessContrast {
+                brightness,
+                contrast,
+            } => {
+                let cw = self.canvas_w;
+                let ch = self.canvas_h;
+                let sel = (!self.selection.is_empty()).then(|| self.selection.clone());
+                self.apply_raster_filter(
+                    loc.pick("亮度/对比度", "Brightness / Contrast"),
+                    |tiles, pool| {
+                        apply_brightness_contrast(
+                            tiles,
+                            pool,
+                            (cw, ch),
+                            sel.as_ref(),
+                            brightness,
+                            contrast,
+                        )
+                    },
+                );
+            }
+            StudioAction::ApplyLevels {
+                black,
+                gamma,
+                white,
+            } => {
+                let cw = self.canvas_w;
+                let ch = self.canvas_h;
+                let sel = (!self.selection.is_empty()).then(|| self.selection.clone());
+                self.apply_raster_filter(loc.pick("色阶", "Levels"), |tiles, pool| {
+                    apply_levels(tiles, pool, (cw, ch), sel.as_ref(), black, gamma, white)
+                });
+            }
+            StudioAction::ApplyGaussianBlur(radius_px) => {
+                let cw = self.canvas_w;
+                let ch = self.canvas_h;
+                let sel = (!self.selection.is_empty()).then(|| self.selection.clone());
+                self.apply_raster_filter(
+                    loc.pick("高斯模糊", "Gaussian Blur"),
+                    |tiles, pool| {
+                        apply_gaussian_blur(tiles, pool, (cw, ch), sel.as_ref(), radius_px)
+                    },
+                );
+            }
+            StudioAction::ApplyOutlineStroke { width_px, color } => {
+                let cw = self.canvas_w;
+                let ch = self.canvas_h;
+                let sel = (!self.selection.is_empty()).then(|| self.selection.clone());
+                self.apply_raster_filter(loc.pick("图层描边", "Outline"), |tiles, pool| {
+                    apply_outline_stroke(tiles, pool, (cw, ch), sel.as_ref(), width_px, color)
+                });
+            }
+            StudioAction::ApplyInvertColors => {
+                let cw = self.canvas_w;
+                let ch = self.canvas_h;
+                let sel = (!self.selection.is_empty()).then(|| self.selection.clone());
+                self.apply_raster_filter(loc.pick("反相", "Invert Colors"), |tiles, pool| {
+                    apply_invert_colors(tiles, pool, (cw, ch), sel.as_ref())
+                });
+            }
+            StudioAction::SetRulerMode(mode) => {
+                self.ruler.mode = mode;
+            }
+            StudioAction::SetRulerOrigin(origin) => {
+                self.ruler.origin = origin;
+            }
+            StudioAction::SetRulerAngleDeg(deg) => {
+                self.ruler.angle_rad = deg.to_radians();
+            }
+            StudioAction::SetRulerRadii { rx, ry } => {
+                self.ruler.radius_x = rx.clamp(16.0, 4096.0);
+                self.ruler.radius_y = ry.clamp(16.0, 4096.0);
+            }
+            StudioAction::SetRulerVanishingPoints { vp_a, vp_b } => {
+                self.ruler.vanishing_point_a = vp_a;
+                self.ruler.vanishing_point_b = vp_b;
+            }
+            StudioAction::SetSymmetryMode(mode) => {
+                self.symmetry.mode = mode;
+                self.symmetry.axis_x = self.canvas_w as f32 * 0.5;
+                self.symmetry.axis_y = self.canvas_h as f32 * 0.5;
+            }
+            StudioAction::SetSymmetryAxis(axis) => {
+                self.symmetry.axis_x = axis[0];
+                self.symmetry.axis_y = axis[1];
+            }
+            StudioAction::SetSymmetryRadialCount(cnt) => {
+                self.symmetry.radial_count = cnt.clamp(2, 16);
             }
             StudioAction::SetKeymapPreset(preset) => {
                 self.keymap = KeymapRegistry::from_preset(preset);
@@ -2183,6 +4395,7 @@ impl StudioController {
                     loc.pick("已切换快捷键方案", "Keymap preset"),
                     keymap_preset_label(loc, preset)
                 );
+                self.save_user_preferences_if_loaded();
             }
             StudioAction::ExecuteKeyCommand(cmd) => {
                 self.execute_key_command(cmd, viewport_w, viewport_h);
@@ -2205,13 +4418,27 @@ impl StudioController {
                 let req_tool = host.requested_tool_id();
                 let committed = host.did_commit_tiles();
                 if let Some(tool_id) = req_tool {
-                    self.tool = match tool_id {
+                    let next_tool = match tool_id {
                         "watercolor" => ActiveTool::Watercolor,
                         "pencil" => ActiveTool::Pencil,
                         "marker" => ActiveTool::Marker,
                         "airbrush" => ActiveTool::Airbrush,
                         _ => ActiveTool::Pen,
                     };
+                    if next_tool != self.tool {
+                        let tex = self.brush_texture;
+                        let tex_s = self.brush_texture_strength;
+                        let dil = self.watercolor_dilution;
+                        let per = self.watercolor_persistence;
+                        self.save_active_tool_profile();
+                        self.tool = next_tool;
+                        self.load_tool_profile(next_tool);
+                        self.brush_texture = tex;
+                        self.brush_texture_strength = tex_s;
+                        self.watercolor_dilution = dil;
+                        self.watercolor_persistence = per;
+                    }
+                    self.save_active_tool_profile();
                 }
                 if committed {
                     self.committed_dirty = true;
@@ -2251,9 +4478,12 @@ impl StudioController {
                 let out_path = PathBuf::from("saier-timelapse-30s.mp4");
                 match self.timelapse.export_mp4_smart(&out_path, Some(30), 30) {
                     Ok(rep) => {
+                        let zh = matches!(loc, Locale::ZhCn);
                         self.status_message = format!(
-                            "{} saier-timelapse-30s.mp4 ({} {}, {:.1} KB)",
-                            loc.pick("已导出 30s 延时视频", "Exported 30s MP4"),
+                            "{} {} [{}] ({} {}, {:.1} KB)",
+                            loc.pick("已导出 30s 延时视频", "Exported 30s timelapse"),
+                            rep.output_path.display(),
+                            rep.backend.label(zh),
                             rep.frame_count,
                             loc.pick("帧", "frames"),
                             (rep.file_bytes as f64) / 1024.0
@@ -2262,7 +4492,7 @@ impl StudioController {
                     Err(err) => {
                         self.status_message = format!(
                             "{}: {err}",
-                            loc.pick("导出延时 MP4 失败", "Timelapse MP4 export failed")
+                            loc.pick("导出延时视频失败", "Timelapse export failed")
                         );
                     }
                 }
@@ -2271,17 +4501,20 @@ impl StudioController {
                 let out_path = PathBuf::from("saier-trajectory-replay.mp4");
                 match self.trajectory.export_trajectory_mp4(
                     &out_path,
-                    CANVAS_W,
-                    CANVAS_H,
+                    self.canvas_w,
+                    self.canvas_h,
                     1024,
                     15,
                     30,
                     [251, 250, 247, 255],
                 ) {
                     Ok(rep) => {
+                        let zh = matches!(loc, Locale::ZhCn);
                         self.status_message = format!(
-                            "{} saier-trajectory-replay.mp4 ({} {}, {:.1} KB)",
-                            loc.pick("已导出逐笔轨迹视频", "Exported trajectory MP4"),
+                            "{} {} [{}] ({} {}, {:.1} KB)",
+                            loc.pick("已导出逐笔轨迹视频", "Exported trajectory video"),
+                            rep.output_path.display(),
+                            rep.backend.label(zh),
                             rep.frame_count,
                             loc.pick("帧", "frames"),
                             (rep.file_bytes as f64) / 1024.0
@@ -2290,20 +4523,78 @@ impl StudioController {
                     Err(err) => {
                         self.status_message = format!(
                             "{}: {err}",
-                            loc.pick("导出轨迹 MP4 失败", "Trajectory MP4 export failed")
+                            loc.pick("导出轨迹视频失败", "Trajectory export failed")
                         );
                     }
+                }
+            }
+            StudioAction::ExportTimelapsePngDir(out_dir) => {
+                self.start_export_timelapse_png_dir(out_dir);
+            }
+            StudioAction::ExportTimelapseMp4To { path, target_secs } => {
+                self.start_export_timelapse_mp4(path, target_secs);
+            }
+            StudioAction::ExportTrajectoryMp4To(path) => {
+                self.start_export_trajectory_mp4(path);
+            }
+            StudioAction::InstallFfmpegOnDemand => {
+                self.start_install_ffmpeg_on_demand();
+            }
+            StudioAction::ToggleTimelapseRecording => {
+                self.timelapse_enabled = !self.timelapse_enabled;
+                self.timelapse.set_enabled(self.timelapse_enabled);
+                self.status_message = if self.timelapse_enabled {
+                    loc.pick("已恢复延时摄影自动录制", "Timelapse recording resumed")
+                } else {
+                    loc.pick("已暂停延时摄影录制", "Timelapse recording paused")
+                }
+                .to_owned();
+            }
+            StudioAction::ClearTimelapseRecording => {
+                self.timelapse.clear();
+                self.status_message = loc
+                    .pick(
+                        "已清空当前文档延时摄影帧缓存",
+                        "Cleared timelapse recording",
+                    )
+                    .to_owned();
+                if self.replay_mode && self.replay_source == ReplaySource::TimelapseFrames {
+                    self.committed_dirty = true;
                 }
             }
             StudioAction::ToggleReplayMode => {
                 self.replay_mode = !self.replay_mode;
                 if self.replay_mode {
                     self.replay_progress = 0.0;
-                    self.replay_playing = self.trajectory.stats().stroke_count > 0;
+                    let has_tl = self.timelapse.frame_count() >= 2;
+                    let has_traj = self.trajectory.stats().stroke_count > 0;
+                    self.replay_source = if has_tl {
+                        ReplaySource::TimelapseFrames
+                    } else {
+                        ReplaySource::StrokeTrajectory
+                    };
+                    self.replay_playing = has_tl || has_traj;
                     self.active_popover = ActivePopover::None;
-                    self.status_message = loc
-                        .pick("已进入逐笔轨迹回放预览", "Trajectory replay preview active")
-                        .to_owned();
+                    self.status_message = match (has_tl, has_traj) {
+                        (true, _) => loc
+                            .pick(
+                                "已进入完整画布延时回放预览",
+                                "Full-canvas timelapse replay preview active",
+                            )
+                            .to_owned(),
+                        (false, true) => loc
+                            .pick(
+                                "已进入逐笔轨迹回放预览",
+                                "Stroke trajectory replay preview active",
+                            )
+                            .to_owned(),
+                        (false, false) => loc
+                            .pick(
+                                "当前暂无可回放帧，请先在画布作画",
+                                "No recorded frames yet — draw on canvas first",
+                            )
+                            .to_owned(),
+                    };
                 } else {
                     self.replay_playing = false;
                     self.status_message = loc
@@ -2314,6 +4605,12 @@ impl StudioController {
                         .to_owned();
                 }
                 self.committed_dirty = true;
+            }
+            StudioAction::SetReplaySource(src) => {
+                self.replay_source = src;
+                if self.replay_mode {
+                    self.committed_dirty = true;
+                }
             }
             StudioAction::ToggleReplayPlaying => {
                 if self.replay_mode {
@@ -2424,6 +4721,21 @@ impl StudioController {
                 self.refresh_layer_thumbnails();
                 self.status_message = format!("{} {name}", loc.pick("新建", "Created"));
             }
+            StudioAction::CommitActiveVectorCurve => {
+                self.commit_active_vector_curve();
+            }
+            StudioAction::CancelActiveVectorCurve => {
+                self.active_vector_curve.clear();
+                self.status_message = loc
+                    .pick("已取消当前矢量曲线", "Canceled vector curve")
+                    .to_owned();
+            }
+            StudioAction::RasterizeVectorLayer(id) => {
+                self.rasterize_vector_layer(id);
+            }
+            StudioAction::RecolorActiveVectorLayer(col) => {
+                self.recolor_active_vector_layer(col);
+            }
             StudioAction::AddGroupLayer => {
                 let id = self.router.store_mut().alloc_node_id();
                 let name = format!("{} {}", loc.pick("图层组", "Group"), id.0);
@@ -2443,6 +4755,107 @@ impl StudioController {
                 self.active_layer = id;
                 self.refresh_layer_thumbnails();
                 self.status_message = format!("{} {name}", loc.pick("新建", "Created"));
+            }
+            StudioAction::AddAdjustmentLayer(spec) => {
+                let id = self.router.store_mut().alloc_node_id();
+                let name = format!("{} {}", loc.pick("调整图层", "Adjustment"), id.0);
+                let _ = self.router.store_mut().commit(
+                    "main",
+                    loc.pick("新建调整图层", "New Adjustment Layer"),
+                    AuthorKind::Human,
+                    KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                        id,
+                        parent: NodeId(0),
+                        index: None,
+                        name: name.clone(),
+                        kind: NodeKind::Adjustment(spec),
+                        semantic: SemanticMeta::default(),
+                    }),
+                );
+                self.active_layer = id;
+                self.committed_dirty = true;
+                self.refresh_layer_thumbnails();
+                self.status_message = format!("{} {name}", loc.pick("新建", "Created"));
+            }
+            StudioAction::UpdateAdjustmentLayer { id, spec } => {
+                if self
+                    .router
+                    .store_mut()
+                    .commit(
+                        "main",
+                        loc.pick("调整图层参数", "Update Adjustment Layer"),
+                        AuthorKind::Human,
+                        KernelCommand::MutateSceneTree(TreeOp::SetAdjustmentSpec {
+                            node_id: id,
+                            spec,
+                        }),
+                    )
+                    .is_ok()
+                {
+                    self.committed_dirty = true;
+                }
+            }
+            StudioAction::MoveLayerIntoGroup { layer_id, group_id } => {
+                self.move_layer_into_group(layer_id, group_id);
+            }
+            StudioAction::MoveLayerOutOfGroup(id) => {
+                self.move_layer_out_of_group(id);
+            }
+            StudioAction::ToggleGroupCollapsed(id) => {
+                if !self.collapsed_groups.remove(&id) {
+                    self.collapsed_groups.insert(id);
+                }
+            }
+            StudioAction::AddLayerMask(id) => self.add_layer_mask(id),
+            StudioAction::DeleteLayerMask(id) => self.delete_layer_mask(id),
+            StudioAction::ToggleLayerMaskEnabled(id) => self.toggle_layer_mask_enabled(id),
+            StudioAction::ToggleEditLayerMask(id) => {
+                let has_mask = self
+                    .router
+                    .store()
+                    .snapshot("main")
+                    .ok()
+                    .and_then(|s| s.node(id).map(|n| n.mask_tiles.is_some()))
+                    .unwrap_or(false);
+                if has_mask {
+                    if self.editing_mask_layer == Some(id) {
+                        self.editing_mask_layer = None;
+                    } else {
+                        self.editing_mask_layer = Some(id);
+                        self.active_layer = id;
+                    }
+                }
+            }
+            StudioAction::SetLayerWatercolorFringe { id, fringe } => {
+                self.commit_layer_patch(
+                    id,
+                    NodePropsPatch {
+                        watercolor_fringe: Some(fringe.clamp(0.0, 1.0)),
+                        ..Default::default()
+                    },
+                );
+            }
+            StudioAction::AddUserSwatch(c) => {
+                let c = [
+                    c[0].clamp(0.0, 1.0),
+                    c[1].clamp(0.0, 1.0),
+                    c[2].clamp(0.0, 1.0),
+                    1.0,
+                ];
+                if !self.user_swatches.iter().any(|s| {
+                    (s[0] - c[0]).abs() < 0.01
+                        && (s[1] - c[1]).abs() < 0.01
+                        && (s[2] - c[2]).abs() < 0.01
+                }) {
+                    self.user_swatches.push(c);
+                    self.save_user_preferences_if_loaded();
+                }
+            }
+            StudioAction::RemoveUserSwatch(idx) => {
+                if idx < self.user_swatches.len() {
+                    self.user_swatches.remove(idx);
+                    self.save_user_preferences_if_loaded();
+                }
             }
             StudioAction::DeleteLayer(id) => self.delete_layer(id),
             StudioAction::MoveLayerUp(id) => self.move_layer(id, true),
@@ -2536,8 +4949,11 @@ impl StudioController {
                 self.perspective_enabled = !self.perspective_enabled;
                 if self.perspective_enabled && self.perspective_guide.is_none() {
                     let out = render_reference_view(&self.ref3d_scene_cache, &self.ref3d_config);
-                    self.perspective_guide =
-                        Some(compute_perspective_guide(&out.camera, CANVAS_W, CANVAS_H));
+                    self.perspective_guide = Some(compute_perspective_guide(
+                        &out.camera,
+                        self.canvas_w,
+                        self.canvas_h,
+                    ));
                     self.perspective_source_label = "3D Studio".to_owned();
                 }
                 self.status_message = if self.perspective_enabled {
@@ -2703,6 +5119,136 @@ impl StudioController {
                     self.sync_ref3d_to_canvas(None, false);
                 }
             }
+            StudioAction::RequestQuit => {
+                if self.has_unsaved_changes() {
+                    self.quit_confirm_open = true;
+                } else {
+                    self.quit_approved = true;
+                }
+            }
+            StudioAction::ConfirmQuitDiscard => {
+                self.quit_confirm_open = false;
+                self.quit_approved = true;
+                let _ = std::fs::remove_file(autosave_project_path());
+                self.autosave_available_path = None;
+            }
+            StudioAction::SaveAndQuit => {
+                let target = self
+                    .current_project_path
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(DEFAULT_PROJECT_PATH));
+                self.save_project_to_path(&target);
+                if !self.has_unsaved_changes() {
+                    self.quit_confirm_open = false;
+                    self.quit_approved = true;
+                }
+            }
+            StudioAction::CancelQuit => {
+                self.quit_confirm_open = false;
+            }
+            StudioAction::RestoreAutosave => {
+                self.restore_autosave_session();
+            }
+            StudioAction::DiscardAutosave => {
+                if let Some(p) = self.autosave_available_path.take() {
+                    let _ = std::fs::remove_file(p);
+                }
+                let _ = std::fs::remove_file(autosave_project_path());
+                self.status_message = loc
+                    .pick("已丢弃自动恢复文件", "Discarded autosave recovery")
+                    .to_owned();
+            }
+            StudioAction::DropFile(path) => {
+                self.handle_drop_file(&path);
+            }
+            StudioAction::CopySelection => self.copy_selection(),
+            StudioAction::CutSelection => self.cut_selection(),
+            StudioAction::PasteClipboard => self.paste_clipboard(),
+            StudioAction::DuplicateLayer(id) => self.duplicate_layer(id),
+            StudioAction::RenameLayer { id, name } => self.rename_layer(id, name),
+            StudioAction::SetLiquifyMode(mode) => {
+                self.liquify_mode = mode;
+            }
+            StudioAction::SetLiquifyStrength(s) => {
+                self.liquify_strength = s.clamp(0.05, 1.0);
+            }
+            StudioAction::SetTransformMeshPoint { index, pos } => {
+                if let Some(ft) = &mut self.free_transform {
+                    if index < 16 {
+                        ft.mode = TransformMode::MeshWarp;
+                        ft.mesh_points[index] = pos;
+                        ft.recompute_mesh_homographies();
+                        self.sync_free_transform_overlay();
+                    }
+                }
+            }
+            StudioAction::ApplyToneCurves { rgb, r, g, b } => {
+                let cw = self.canvas_w;
+                let ch = self.canvas_h;
+                let sel = (!self.selection.is_empty()).then(|| self.selection.clone());
+                self.apply_raster_filter(loc.pick("色调曲线", "Tone Curves"), |tiles, pool| {
+                    apply_tone_curves(tiles, pool, (cw, ch), sel.as_ref(), &rgb, &r, &g, &b)
+                });
+            }
+            StudioAction::ToggleReferenceWindow => {
+                self.ref_image.visible = !self.ref_image.visible;
+            }
+            StudioAction::LoadReferenceImage(path) => {
+                self.load_reference_image(&path);
+            }
+            StudioAction::ClearReferenceImage => {
+                self.ref_image.path = None;
+                self.ref_image.width = 0;
+                self.ref_image.height = 0;
+                self.ref_image.rgba.clear();
+                self.ref_image.revision = self.ref_image.revision.wrapping_add(1);
+            }
+            StudioAction::ToggleReferenceFlipH => {
+                self.ref_image.flip_h = !self.ref_image.flip_h;
+                self.ref_image.revision = self.ref_image.revision.wrapping_add(1);
+            }
+            StudioAction::ToggleReferenceGrayscale => {
+                self.ref_image.grayscale = !self.ref_image.grayscale;
+                self.ref_image.revision = self.ref_image.revision.wrapping_add(1);
+            }
+            StudioAction::SetReferenceZoom(z) => {
+                self.ref_image.zoom = z.clamp(0.2, 4.0);
+            }
+            StudioAction::PickReferenceColor { x, y } => {
+                self.pick_reference_color(x, y);
+            }
+            StudioAction::ToggleAnimationTimeline => {
+                self.animation.enabled = !self.animation.enabled;
+                if self.animation.enabled {
+                    let cur = self.animation.current_frame;
+                    self.select_animation_frame(cur);
+                } else {
+                    self.animation.playing = false;
+                }
+                self.committed_dirty = true;
+            }
+            StudioAction::AddAnimationFrame => self.add_animation_frame(false),
+            StudioAction::DuplicateAnimationFrame => self.add_animation_frame(true),
+            StudioAction::DeleteAnimationFrame => self.delete_animation_frame(),
+            StudioAction::SelectAnimationFrame(idx) => self.select_animation_frame(idx),
+            StudioAction::ToggleAnimationPlayback => {
+                if self.animation.enabled {
+                    self.animation.playing = !self.animation.playing;
+                }
+            }
+            StudioAction::SetAnimationFps(fps) => {
+                self.animation.fps = fps.clamp(1.0, 60.0);
+            }
+            StudioAction::ToggleOnionSkin => {
+                self.animation.onion_skin_enabled = !self.animation.onion_skin_enabled;
+                self.committed_dirty = true;
+            }
+            StudioAction::SetOnionSkinOpacity(op) => {
+                self.animation.onion_skin_opacity = op.clamp(0.05, 1.0);
+                if self.animation.enabled && self.animation.onion_skin_enabled {
+                    self.committed_dirty = true;
+                }
+            }
         }
     }
 
@@ -2710,17 +5256,26 @@ impl StudioController {
         let Ok(snap) = self.router.store().snapshot("main") else {
             return;
         };
-        let Some(root) = snap.node(snap.root_id) else {
+        let Some(target) = snap.node(id) else {
             return;
         };
-        if root.children.len() <= 1 || !root.children.contains(&id) {
+        let parent_id = target.parent.unwrap_or(snap.root_id);
+        let Some(parent) = snap.node(parent_id) else {
+            return;
+        };
+        if parent_id == snap.root_id && parent.children.len() <= 1 {
             self.status_message = self
                 .locale
                 .pick("至少保留一个图层", "At least one layer is required")
                 .to_owned();
             return;
         }
-        let next_active = root.children.iter().copied().rfind(|&c| c != id);
+        let next_active = parent
+            .children
+            .iter()
+            .copied()
+            .rfind(|&c| c != id)
+            .or_else(|| (parent_id != snap.root_id).then_some(parent_id));
         if self
             .router
             .store_mut()
@@ -2732,6 +5287,9 @@ impl StudioController {
             )
             .is_ok()
         {
+            if self.editing_mask_layer == Some(id) {
+                self.editing_mask_layer = None;
+            }
             if self.active_layer == id {
                 if let Some(next_id) = next_active {
                     self.active_layer = next_id;
@@ -2747,14 +5305,18 @@ impl StudioController {
         let Ok(snap) = self.router.store().snapshot("main") else {
             return;
         };
-        let Some(root) = snap.node(snap.root_id) else {
+        let Some(node) = snap.node(id) else {
             return;
         };
-        let Some(pos) = root.children.iter().position(|&c| c == id) else {
+        let parent_id = node.parent.unwrap_or(snap.root_id);
+        let Some(parent) = snap.node(parent_id) else {
+            return;
+        };
+        let Some(pos) = parent.children.iter().position(|&c| c == id) else {
             return;
         };
         let target_idx = if up {
-            if pos + 1 >= root.children.len() {
+            if pos + 1 >= parent.children.len() {
                 return;
             }
             pos + 1
@@ -2773,7 +5335,7 @@ impl StudioController {
                 AuthorKind::Human,
                 KernelCommand::MutateSceneTree(TreeOp::ReorderNode {
                     node_id: id,
-                    new_parent: snap.root_id,
+                    new_parent: parent_id,
                     new_index: target_idx,
                 }),
             )
@@ -2787,6 +5349,277 @@ impl StudioController {
                     .pick("图层已下移", "Moved layer down")
                     .to_owned()
             };
+        }
+    }
+
+    fn move_layer_into_group(&mut self, layer_id: NodeId, group_id: NodeId) {
+        if layer_id == group_id {
+            return;
+        }
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return;
+        };
+        let Some(group) = snap.node(group_id) else {
+            return;
+        };
+        if !matches!(group.content, NodeContent::Group) {
+            return;
+        }
+        if is_node_ancestor(&snap, layer_id, group_id) {
+            self.status_message = self
+                .locale
+                .pick(
+                    "不能将组移入自身子孙目录",
+                    "Cannot move a group into its descendant",
+                )
+                .to_owned();
+            return;
+        }
+        let target_idx = group.children.len();
+        if self
+            .router
+            .store_mut()
+            .commit(
+                "main",
+                self.locale.pick("移入图层组", "Move Into Group"),
+                AuthorKind::Human,
+                KernelCommand::MutateSceneTree(TreeOp::ReorderNode {
+                    node_id: layer_id,
+                    new_parent: group_id,
+                    new_index: target_idx,
+                }),
+            )
+            .is_ok()
+        {
+            self.collapsed_groups.remove(&group_id);
+            self.committed_dirty = true;
+            self.refresh_layer_thumbnails();
+        }
+    }
+
+    fn move_layer_out_of_group(&mut self, layer_id: NodeId) {
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return;
+        };
+        let Some(node) = snap.node(layer_id) else {
+            return;
+        };
+        let Some(parent_id) = node.parent else {
+            return;
+        };
+        if parent_id == snap.root_id {
+            return;
+        }
+        let Some(parent) = snap.node(parent_id) else {
+            return;
+        };
+        let grandparent_id = parent.parent.unwrap_or(snap.root_id);
+        let Some(grandparent) = snap.node(grandparent_id) else {
+            return;
+        };
+        let parent_pos = grandparent
+            .children
+            .iter()
+            .position(|&c| c == parent_id)
+            .unwrap_or(grandparent.children.len().saturating_sub(1));
+        if self
+            .router
+            .store_mut()
+            .commit(
+                "main",
+                self.locale.pick("移出图层组", "Move Out of Group"),
+                AuthorKind::Human,
+                KernelCommand::MutateSceneTree(TreeOp::ReorderNode {
+                    node_id: layer_id,
+                    new_parent: grandparent_id,
+                    new_index: parent_pos + 1,
+                }),
+            )
+            .is_ok()
+        {
+            self.committed_dirty = true;
+            self.refresh_layer_thumbnails();
+        }
+    }
+
+    fn add_layer_mask(&mut self, id: NodeId) {
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return;
+        };
+        if id == snap.root_id || snap.node(id).is_none() {
+            return;
+        }
+        let white_tile = TileBuffer::from_raw_pixels(vec![
+            [u16::MAX, u16::MAX, u16::MAX, u16::MAX];
+            (TILE_SIZE * TILE_SIZE) as usize
+        ])
+        .expect("mask white tile");
+        let Some(white_tid) = self.router.store_mut().pool_mut().insert(white_tile) else {
+            return;
+        };
+        let cols = self.canvas_w.div_ceil(TILE_SIZE) as i32;
+        let rows = self.canvas_h.div_ceil(TILE_SIZE) as i32;
+        let mut init_fill_tiles = Vec::with_capacity((cols * rows) as usize);
+        for ty in 0..rows {
+            for tx in 0..cols {
+                init_fill_tiles.push((TileCoord { x: tx, y: ty }, white_tid));
+            }
+        }
+        if self
+            .router
+            .store_mut()
+            .commit(
+                "main",
+                self.locale.pick("添加图层蒙版", "Add Layer Mask"),
+                AuthorKind::Human,
+                KernelCommand::MutateSceneTree(TreeOp::SetLayerMask {
+                    node_id: id,
+                    enabled: true,
+                    clear_mask: false,
+                    init_fill_tiles: Some(init_fill_tiles),
+                }),
+            )
+            .is_ok()
+        {
+            self.editing_mask_layer = Some(id);
+            self.active_layer = id;
+            self.committed_dirty = true;
+            self.status_message = self
+                .locale
+                .pick(
+                    "已添加图层蒙版 (黑隐白显 · 可直接涂抹)",
+                    "Added Layer Mask (Black hides / White reveals)",
+                )
+                .to_owned();
+        }
+    }
+
+    fn delete_layer_mask(&mut self, id: NodeId) {
+        if self
+            .router
+            .store_mut()
+            .commit(
+                "main",
+                self.locale.pick("删除图层蒙版", "Delete Layer Mask"),
+                AuthorKind::Human,
+                KernelCommand::MutateSceneTree(TreeOp::SetLayerMask {
+                    node_id: id,
+                    enabled: false,
+                    clear_mask: true,
+                    init_fill_tiles: None,
+                }),
+            )
+            .is_ok()
+        {
+            if self.editing_mask_layer == Some(id) {
+                self.editing_mask_layer = None;
+            }
+            self.committed_dirty = true;
+        }
+    }
+
+    fn toggle_layer_mask_enabled(&mut self, id: NodeId) {
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return;
+        };
+        let Some(node) = snap.node(id) else {
+            return;
+        };
+        if node.mask_tiles.is_none() {
+            return;
+        }
+        let next_enabled = !node.mask_enabled;
+        if self
+            .router
+            .store_mut()
+            .commit(
+                "main",
+                self.locale.pick("切换蒙版启用", "Toggle Layer Mask"),
+                AuthorKind::Human,
+                KernelCommand::MutateSceneTree(TreeOp::SetLayerMask {
+                    node_id: id,
+                    enabled: next_enabled,
+                    clear_mask: false,
+                    init_fill_tiles: None,
+                }),
+            )
+            .is_ok()
+        {
+            self.committed_dirty = true;
+        }
+    }
+
+    fn append_layer_tree_items(
+        &self,
+        snap: &DocumentSnapshot,
+        parent_id: NodeId,
+        depth: usize,
+        out: &mut Vec<LayerItemView>,
+        active_out: &mut Option<LayerItemView>,
+    ) {
+        let Some(parent) = snap.node(parent_id) else {
+            return;
+        };
+        for &cid in parent.children.iter().rev() {
+            let Some(node) = snap.node(cid) else {
+                continue;
+            };
+            let (kind_label, is_group, is_adjustment, adjustment_spec, tile_count) =
+                match &node.content {
+                    NodeContent::Group => (self.locale.pick("组", "Group"), true, false, None, 0),
+                    NodeContent::Raster { tiles } => (
+                        self.locale.pick("栅格", "Raster"),
+                        false,
+                        false,
+                        None,
+                        tiles.len(),
+                    ),
+                    NodeContent::Vector { cached_tiles, .. } => (
+                        self.locale.pick("矢量", "Vector"),
+                        false,
+                        false,
+                        None,
+                        cached_tiles.len(),
+                    ),
+                    NodeContent::Adjustment(spec) => (
+                        self.locale.pick("调色", "Adj"),
+                        false,
+                        true,
+                        Some(spec.clone()),
+                        0,
+                    ),
+                };
+            let collapsed = is_group && self.collapsed_groups.contains(&cid);
+            let item = LayerItemView {
+                id: cid,
+                parent_id: node.parent,
+                depth,
+                name: node.name.clone(),
+                kind_label,
+                is_group,
+                is_adjustment,
+                collapsed,
+                has_mask: node.mask_tiles.is_some(),
+                mask_enabled: node.mask_enabled,
+                editing_mask: self.editing_mask_layer == Some(cid),
+                watercolor_fringe: node.watercolor_fringe,
+                adjustment_spec,
+                role: node.semantic.role,
+                visible: node.visible,
+                opacity: node.opacity,
+                blend_mode: node.blend_mode,
+                clipping_mask: node.clipping_mask,
+                lock_alpha: node.lock_alpha,
+                is_active: cid == self.active_layer,
+                tile_count,
+            };
+            if item.is_active {
+                *active_out = Some(item.clone());
+            }
+            out.push(item);
+            if is_group && !collapsed {
+                self.append_layer_tree_items(snap, cid, depth + 1, out, active_out);
+            }
         }
     }
 
@@ -2894,10 +5727,14 @@ impl StudioController {
         let Ok(snap) = self.router.store().snapshot("main") else {
             return;
         };
-        let Some(root) = snap.node(snap.root_id) else {
+        let Some(upper_node) = snap.node(upper_id) else {
             return;
         };
-        let Some(pos) = root.children.iter().position(|&c| c == upper_id) else {
+        let parent_id = upper_node.parent.unwrap_or(snap.root_id);
+        let Some(parent) = snap.node(parent_id) else {
+            return;
+        };
+        let Some(pos) = parent.children.iter().position(|&c| c == upper_id) else {
             return;
         };
         if pos == 0 {
@@ -2907,7 +5744,7 @@ impl StudioController {
                 .to_owned();
             return;
         }
-        let below_id = root.children[pos - 1];
+        let below_id = parent.children[pos - 1];
         let (Some(upper), Some(below)) = (snap.node(upper_id), snap.node(below_id)) else {
             return;
         };
@@ -3090,6 +5927,8 @@ impl StudioController {
                 start_sx: ft.scale_x,
                 start_sy: ft.scale_y,
                 start_rot: ft.rotation_rad,
+                start_corners: ft.corners,
+                start_mesh_points: ft.mesh_points,
                 start_pointer_angle: ptr_vec[1].atan2(ptr_vec[0]),
                 start_pointer_dist: ptr_vec[0].hypot(ptr_vec[1]).max(4.0),
             });
@@ -3097,9 +5936,10 @@ impl StudioController {
             return;
         }
 
-        if dx < 0.0 || dy < 0.0 || dx >= CANVAS_W as f32 || dy >= CANVAS_H as f32 {
+        if dx < 0.0 || dy < 0.0 || dx >= self.canvas_w as f32 || dy >= self.canvas_h as f32 {
             return;
         }
+        self.stroke_start_doc = Some([dx, dy]);
 
         match self.tool {
             ActiveTool::SelectRect => {
@@ -3117,18 +5957,13 @@ impl StudioController {
             }
             ActiveTool::MagicWand => {
                 if let Ok(snap) = self.router.store().snapshot("main") {
-                    let mut ref_layers = Vec::new();
-                    for node in snap.nodes.values() {
-                        if node.semantic.role == SemanticRole::LineArt {
-                            ref_layers.push(node.id);
-                        }
-                    }
+                    let ref_layers = self.resolve_reference_layers(&snap, self.wand_sample_mode);
                     let count = self.selection.apply_magic_wand(
                         &snap,
                         self.router.store().pool(),
                         (dx as u32, dy as u32),
                         &ref_layers,
-                        0.14,
+                        self.wand_tolerance,
                         self.selection_op,
                     );
                     self.rebuild_selection_contours();
@@ -3137,6 +5972,23 @@ impl StudioController {
                         self.locale.pick("魔棒选区命中", "Magic wand selected")
                     );
                 }
+            }
+            ActiveTool::SelectionPen | ActiveTool::SelectionEraser => {
+                self.drawing_active = true;
+                self.stabilizer = Stabilizer::from_sai2_level(self.stabilizer_level);
+                self.dab_gen.begin_stroke();
+                self.last_doc_pos = Some([dx, dy]);
+                self.move_pointer(sx, sy, pressure, timestamp_ms);
+            }
+            ActiveTool::Gradient => {
+                if !self.active_layer_is_visible() {
+                    return;
+                }
+                self.active_gradient_drag = Some(([dx, dy], [dx, dy]));
+                self.drawing_active = true;
+            }
+            ActiveTool::Text => {
+                self.stamp_text_at(dx, dy);
             }
             ActiveTool::Eyedropper => {
                 if let Some(sampled) = self.sample_color_at_screen(sx, sy) {
@@ -3155,21 +6007,23 @@ impl StudioController {
                 }
             }
             ActiveTool::FloodFill => {
+                if !self.active_layer_is_visible() {
+                    self.status_message = self
+                        .locale
+                        .pick("当前图层已隐藏，无法填充", "Active layer is hidden")
+                        .to_owned();
+                    return;
+                }
                 if let Ok(snap) = self.router.store().snapshot("main") {
-                    let mut ref_layers = Vec::new();
-                    for node in snap.nodes.values() {
-                        if node.semantic.role == SemanticRole::LineArt {
-                            ref_layers.push(node.id);
-                        }
-                    }
+                    let ref_layers = self.resolve_reference_layers(&snap, self.fill_sample_mode);
                     let ff = FloodFillParams {
                         reference_layers: ref_layers,
                         target_layer: self.active_layer,
                         seed_points: vec![(dx as u32, dy as u32)],
                         color: self.color,
-                        tolerance: 0.12,
-                        close_gap_px: 3,
-                        expand_px: 1,
+                        tolerance: self.fill_tolerance,
+                        close_gap_px: self.fill_close_gap_px,
+                        expand_px: self.fill_expand_px.max(0) as u32,
                         roi: None,
                     };
                     if let Some(output) = smart_flood_fill(&snap, self.router.store().pool(), &ff) {
@@ -3239,46 +6093,15 @@ impl StudioController {
                                 VectorEraseMode::UpToIntersection,
                                 &mut next_id,
                             );
-                            let mut ops: Vec<VectorOp> = strokes
+                            let ops: Vec<VectorOp> = strokes
                                 .iter()
                                 .map(|s| VectorOp::RemoveStroke { stroke_id: s.id })
+                                .chain(updated.iter().cloned().map(VectorOp::AddStroke))
                                 .collect();
-                            for s in &updated {
-                                ops.push(VectorOp::AddStroke(s.clone()));
-                            }
-                            let mut scratch: HashMap<TileCoord, TileBuffer> = HashMap::new();
-                            for stroke in &updated {
-                                let preset = BrushPreset::from_id(
-                                    &stroke.brush_preset_id,
-                                    (stroke.width * 0.5).max(0.5),
-                                );
-                                let mut dg = DabGenerator::new();
-                                dg.begin_stroke();
-                                for (i, pt) in stroke.points.iter().enumerate() {
-                                    let sp = StrokePoint {
-                                        x: pt.x,
-                                        y: pt.y,
-                                        pressure: pt.pressure,
-                                        tilt_x: pt.tilt_x,
-                                        tilt_y: pt.tilt_y,
-                                        time_ms: (i as f64) * 4.0,
-                                    };
-                                    for dab in dg.add_point(&preset, stroke.color, sp) {
-                                        for coord in touched_tiles_for_dab(&dab) {
-                                            let buf = scratch.entry(coord).or_default();
-                                            rasterize_dab_into_tile(
-                                                buf,
-                                                coord,
-                                                &dab,
-                                                false,
-                                                node.lock_alpha,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
+                            let mut scratch =
+                                rasterize_vector_strokes_to_tiles(&updated, node.lock_alpha);
                             let mut deltas = Vec::new();
-                            for (coord, buf) in scratch {
+                            for (coord, buf) in scratch.drain() {
                                 let before = cached_tiles.get(&coord).copied();
                                 let after = self.router.store_mut().pool_mut().insert(buf);
                                 if before != after {
@@ -3321,43 +6144,223 @@ impl StudioController {
                     }
                 }
             }
-            ActiveTool::Smudge | ActiveTool::Watercolor => {
+            ActiveTool::Smudge | ActiveTool::Watercolor | ActiveTool::Liquify => {
+                if !self.active_layer_is_visible() {
+                    self.status_message = self
+                        .locale
+                        .pick("当前图层已隐藏，无法绘制", "Active layer is hidden")
+                        .to_owned();
+                    return;
+                }
                 if let Ok(snap) = self.router.store().snapshot("main") {
                     if let Some(node) = snap.node(self.active_layer) {
-                        if let Some(tiles) = node.tiles() {
+                        if node.tiles().is_some() {
                             self.smudge_tiles.clear();
-                            for (&coord, &tid) in tiles.iter() {
-                                if let Some(buf) = self.router.store().pool().get(tid) {
-                                    self.smudge_tiles.insert(coord, (**buf).clone());
-                                }
-                            }
+                            self.smudge_sample_tiles.clear();
+                            self.smudge_touched.clear();
                             self.smudge_state = SmudgeState::new();
                             self.smudge_dirty = true;
                             self.drawing_active = true;
+                            self.stabilizer = Stabilizer::from_sai2_level(self.stabilizer_level);
+                            self.dab_gen.begin_stroke();
                             self.last_doc_pos = Some([dx, dy]);
-                            self.clear_overlay();
-                            let cfg = self.active_smudge_config();
-                            apply_smudge_dab(
-                                &mut self.smudge_tiles,
-                                &mut self.smudge_state,
-                                &cfg,
-                                dx,
-                                dy,
-                                self.brush_radius,
-                                node.lock_alpha,
-                            );
-                            self.sync_smudge_overlay_region(dx, dy, self.brush_radius);
+                            if self.tool != ActiveTool::Liquify {
+                                self.move_pointer(sx, sy, pressure, timestamp_ms);
+                            }
                         }
                     }
                 }
             }
+            ActiveTool::VectorCurve => {
+                if !self.active_layer_is_visible() {
+                    return;
+                }
+                let is_vector = self
+                    .router
+                    .store()
+                    .snapshot("main")
+                    .ok()
+                    .and_then(|s| {
+                        s.node(self.active_layer)
+                            .map(|n| matches!(n.content, NodeContent::Vector { .. }))
+                    })
+                    .unwrap_or(false);
+                if !is_vector {
+                    self.status_message = self
+                        .locale
+                        .pick(
+                            "请先选中矢量图层再绘制曲线",
+                            "Select a Vector layer to draw curves",
+                        )
+                        .to_owned();
+                    return;
+                }
+                // Double-click near the last point commits the curve
+                if self.active_vector_curve.len() >= 2 {
+                    if let Some(last) = self.active_vector_curve.last() {
+                        if (last.x - dx).hypot(last.y - dy) <= 6.0 / self.zoom.max(0.1) {
+                            self.commit_active_vector_curve();
+                            return;
+                        }
+                    }
+                }
+                self.active_vector_curve.push(VectorPoint {
+                    x: dx,
+                    y: dy,
+                    pressure: pressure.clamp(0.1, 1.5),
+                    tilt_x: self.pen_tilt_x,
+                    tilt_y: self.pen_tilt_y,
+                });
+                self.status_message = format!(
+                    "{} ({} {}) · {}",
+                    self.locale.pick("曲线控制点", "Curve points"),
+                    self.active_vector_curve.len(),
+                    self.locale.pick("点", "pts"),
+                    self.locale.pick(
+                        "Enter 或双击末点确认 / Esc 取消",
+                        "Enter/double-click to commit"
+                    )
+                );
+            }
+            ActiveTool::VectorEdit | ActiveTool::VectorPressure => {
+                let Ok(snap) = self.router.store().snapshot("main") else {
+                    return;
+                };
+                let Some(node) = snap.node(self.active_layer) else {
+                    return;
+                };
+                let NodeContent::Vector { strokes, .. } = &node.content else {
+                    self.status_message = self
+                        .locale
+                        .pick("请先选中矢量图层", "Select a Vector layer first")
+                        .to_owned();
+                    return;
+                };
+                let pick_radius = 16.0 / self.zoom.max(0.1);
+                if self.tool == ActiveTool::VectorEdit {
+                    if self.alt_held {
+                        if let Some((sid, pt_idx)) =
+                            find_nearest_control_point(strokes, [dx, dy], pick_radius)
+                        {
+                            if let Some(st) = strokes.iter().find(|s| s.id == sid) {
+                                if st.points.len() > 2 {
+                                    let mut pts = (*st.points).clone();
+                                    pts.remove(pt_idx);
+                                    let mut updated = st.clone();
+                                    updated.points = Arc::new(pts);
+                                    self.commit_vector_stroke_replace(updated, "删除矢量锚点");
+                                    return;
+                                }
+                            }
+                        }
+                    } else if self.shift_held {
+                        if let Some((sid, after_idx, t, proj)) =
+                            find_nearest_stroke_segment(strokes, [dx, dy], pick_radius)
+                        {
+                            if let Some(st) = strokes.iter().find(|s| s.id == sid) {
+                                let p_a = st.points[after_idx];
+                                let p_b = st.points[after_idx + 1];
+                                let mut pts = (*st.points).clone();
+                                pts.insert(
+                                    after_idx + 1,
+                                    VectorPoint {
+                                        x: proj[0],
+                                        y: proj[1],
+                                        pressure: p_a.pressure + (p_b.pressure - p_a.pressure) * t,
+                                        tilt_x: p_a.tilt_x + (p_b.tilt_x - p_a.tilt_x) * t,
+                                        tilt_y: p_a.tilt_y + (p_b.tilt_y - p_a.tilt_y) * t,
+                                    },
+                                );
+                                let mut updated = st.clone();
+                                updated.points = Arc::new(pts);
+                                self.selected_vector_anchor = Some((sid, after_idx + 1));
+                                self.commit_vector_stroke_replace(updated, "插入矢量锚点");
+                                return;
+                            }
+                        }
+                    }
+                    if let Some((sid, pt_idx)) =
+                        find_nearest_control_point(strokes, [dx, dy], pick_radius)
+                    {
+                        if let Some(st) = strokes.iter().find(|s| s.id == sid) {
+                            self.selected_vector_anchor = Some((sid, pt_idx));
+                            self.active_vector_edit_drag = Some(VectorEditDragState::MoveAnchor {
+                                stroke_id: sid,
+                                pt_idx,
+                                orig_stroke: st.clone(),
+                            });
+                            self.drawing_active = true;
+                        }
+                    }
+                } else if let Some((sid, pt_idx)) =
+                    find_nearest_control_point(strokes, [dx, dy], pick_radius)
+                {
+                    if let Some(st) = strokes.iter().find(|s| s.id == sid) {
+                        self.selected_vector_anchor = Some((sid, pt_idx));
+                        let start_pressure = st.points[pt_idx].pressure;
+                        self.active_vector_edit_drag = Some(VectorEditDragState::AdjustPressure {
+                            stroke_id: sid,
+                            pt_idx,
+                            start_sy: sy,
+                            start_pressure,
+                            orig_stroke: st.clone(),
+                        });
+                        self.drawing_active = true;
+                    }
+                }
+            }
             ActiveTool::Pen
+            | ActiveTool::BinaryPen
             | ActiveTool::Pencil
             | ActiveTool::Marker
             | ActiveTool::Airbrush
             | ActiveTool::Eraser => {
+                if !self.active_layer_is_visible() {
+                    self.status_message = self
+                        .locale
+                        .pick("当前图层已隐藏，无法绘制", "Active layer is hidden")
+                        .to_owned();
+                    return;
+                }
                 let erase = self.is_erase_active();
                 if let Ok(snap) = self.router.store().snapshot("main") {
+                    let editing_this_mask = self.editing_mask_layer == Some(self.active_layer)
+                        && snap
+                            .node(self.active_layer)
+                            .is_some_and(|n| n.mask_tiles.is_some());
+                    if editing_this_mask {
+                        let lum = 0.2126 * self.color[0]
+                            + 0.7152 * self.color[1]
+                            + 0.0722 * self.color[2];
+                        let mask_erase = erase || lum < 0.5;
+                        if let Ok(session) =
+                            LiveStrokeSession::begin_mask(&snap, self.active_layer, mask_erase)
+                        {
+                            self.live_session = Some(session);
+                            self.drawing_active = true;
+                            self.stabilizer = Stabilizer::from_sai2_level(self.stabilizer_level);
+                            self.predictor.reset();
+                            self.dab_gen.begin_stroke();
+                            self.stroke_points_count = 0;
+                            self.active_stroke_points.clear();
+                            self.last_doc_pos = Some([dx, dy]);
+                            self.move_pointer(sx, sy, pressure, timestamp_ms);
+                            return;
+                        }
+                    }
+                    if !erase
+                        && snap
+                            .node(self.active_layer)
+                            .is_some_and(|n| matches!(n.content, NodeContent::Vector { .. }))
+                    {
+                        self.stabilizer = Stabilizer::from_sai2_level(self.stabilizer_level);
+                        self.predictor.reset();
+                        self.active_vector_freehand = Some(Vec::with_capacity(64));
+                        self.drawing_active = true;
+                        self.last_doc_pos = Some([dx, dy]);
+                        self.move_pointer(sx, sy, pressure, timestamp_ms);
+                        return;
+                    }
                     if let Ok(session) = LiveStrokeSession::begin(&snap, self.active_layer, erase) {
                         self.live_session = Some(session);
                         self.drawing_active = true;
@@ -3367,13 +6370,12 @@ impl StudioController {
                         self.stroke_points_count = 0;
                         self.active_stroke_points.clear();
                         self.last_doc_pos = Some([dx, dy]);
-                        self.clear_overlay();
                         self.move_pointer(sx, sy, pressure, timestamp_ms);
                     } else {
                         self.status_message = self
                             .locale
                             .pick(
-                                "当前图层不是栅格图层，请切换或新建栅格图层",
+                                "当前图层不支持栅格擦除，请使用「矢擦」或切换栅格图层",
                                 "Active layer is not a Raster layer",
                             )
                             .to_owned();
@@ -3392,8 +6394,27 @@ impl StudioController {
             if let Some(drag) = &ft.drag {
                 match drag.kind {
                     TransformDragKind::Move => {
-                        ft.tx = drag.start_tx + (dx - drag.start_doc[0]);
-                        ft.ty = drag.start_ty + (dy - drag.start_doc[1]);
+                        let ddx = dx - drag.start_doc[0];
+                        let ddy = dy - drag.start_doc[1];
+                        ft.tx = drag.start_tx + ddx;
+                        ft.ty = drag.start_ty + ddy;
+                        if ft.mode == TransformMode::MeshWarp {
+                            for (dst_p, src_p) in
+                                ft.mesh_points.iter_mut().zip(drag.start_mesh_points.iter())
+                            {
+                                *dst_p = [src_p[0] + ddx, src_p[1] + ddy];
+                            }
+                            ft.recompute_mesh_homographies();
+                        } else if ft.mode == TransformMode::PerspectiveDeform {
+                            for (dst_c, src_c) in
+                                ft.corners.iter_mut().zip(drag.start_corners.iter())
+                            {
+                                *dst_c = [src_c[0] + ddx, src_c[1] + ddy];
+                            }
+                            ft.recompute_homography();
+                        } else {
+                            ft.sync_corners_from_affine();
+                        }
                     }
                     TransformDragKind::Rotate => {
                         let center = [
@@ -3402,26 +6423,140 @@ impl StudioController {
                         ];
                         let ang = (dy - center[1]).atan2(dx - center[0]);
                         ft.rotation_rad = drag.start_rot + (ang - drag.start_pointer_angle);
+                        ft.sync_corners_from_affine();
                     }
-                    TransformDragKind::Corner(_) => {
-                        let center = [
-                            ft.orig_center()[0] + drag.start_tx,
-                            ft.orig_center()[1] + drag.start_ty,
-                        ];
-                        let cur_dist = (dx - center[0]).hypot(dy - center[1]).max(4.0);
-                        let ratio = (cur_dist / drag.start_pointer_dist).clamp(0.1, 8.0);
-                        ft.scale_x = (drag.start_sx * ratio).clamp(0.1, 8.0);
-                        ft.scale_y = (drag.start_sy * ratio).clamp(0.1, 8.0);
+                    TransformDragKind::Corner(idx) => {
+                        if ft.mode == TransformMode::PerspectiveDeform {
+                            if idx < 4 {
+                                ft.corners[idx] = [dx, dy];
+                                ft.recompute_homography();
+                            }
+                        } else {
+                            let center = [
+                                ft.orig_center()[0] + drag.start_tx,
+                                ft.orig_center()[1] + drag.start_ty,
+                            ];
+                            let cur_dist = (dx - center[0]).hypot(dy - center[1]).max(4.0);
+                            let ratio = (cur_dist / drag.start_pointer_dist).clamp(0.1, 8.0);
+                            ft.scale_x = (drag.start_sx * ratio).clamp(0.1, 8.0);
+                            ft.scale_y = (drag.start_sy * ratio).clamp(0.1, 8.0);
+                            ft.sync_corners_from_affine();
+                        }
+                    }
+                    TransformDragKind::MeshPoint(idx) => {
+                        if idx < 16 {
+                            ft.mesh_points[idx] = [dx, dy];
+                            ft.recompute_mesh_homographies();
+                        }
                     }
                 }
             }
             self.sync_free_transform_overlay();
             return;
         }
+        if let Some(drag) = &mut self.active_vector_edit_drag {
+            match drag {
+                VectorEditDragState::MoveAnchor {
+                    pt_idx,
+                    orig_stroke,
+                    ..
+                } => {
+                    let mut pts = (*orig_stroke.points).clone();
+                    if let Some(pt) = pts.get_mut(*pt_idx) {
+                        pt.x = dx;
+                        pt.y = dy;
+                        orig_stroke.points = Arc::new(pts);
+                    }
+                }
+                VectorEditDragState::AdjustPressure {
+                    pt_idx,
+                    start_sy,
+                    start_pressure,
+                    orig_stroke,
+                    ..
+                } => {
+                    let next_p = (*start_pressure + (*start_sy - sy) * 0.012).clamp(0.05, 2.5);
+                    let mut pts = (*orig_stroke.points).clone();
+                    if let Some(pt) = pts.get_mut(*pt_idx) {
+                        pt.pressure = next_p;
+                        orig_stroke.points = Arc::new(pts);
+                    }
+                }
+            }
+            return;
+        }
+        if self.active_vector_freehand.is_some() {
+            if self.tool == ActiveTool::Liquify && self.smudge_dirty {
+                let prev = self.last_doc_pos.unwrap_or([dx, dy]);
+                self.last_doc_pos = Some([dx, dy]);
+                self.apply_liquify_step([dx, dy], [dx - prev[0], dy - prev[1]]);
+                return;
+            }
+            let [sdx, sdy] = snap_stroke_point([dx, dy], self.stroke_start_doc, &self.ruler);
+            let sp = self.stabilizer.push(StrokePoint {
+                x: sdx,
+                y: sdy,
+                pressure,
+                tilt_x: self.pen_tilt_x,
+                tilt_y: self.pen_tilt_y,
+                time_ms: timestamp_ms,
+            });
+            self.last_doc_pos = Some([sp.x, sp.y]);
+            if let Some(pts) = &mut self.active_vector_freehand {
+                if pts
+                    .last()
+                    .is_none_or(|p| (p.x - sp.x).hypot(p.y - sp.y) >= 1.0)
+                {
+                    pts.push(VectorPoint {
+                        x: sp.x,
+                        y: sp.y,
+                        pressure: sp.pressure,
+                        tilt_x: sp.tilt_x,
+                        tilt_y: sp.tilt_y,
+                    });
+                }
+            }
+            return;
+        }
+        if let Some((_, current)) = &mut self.active_gradient_drag {
+            *current = [dx, dy];
+            return;
+        }
+        if matches!(
+            self.tool,
+            ActiveTool::SelectionPen | ActiveTool::SelectionEraser
+        ) {
+            let erase = self.tool == ActiveTool::SelectionEraser;
+            if self.tool == ActiveTool::Liquify && self.smudge_dirty {
+                let prev = self.last_doc_pos.unwrap_or([dx, dy]);
+                self.last_doc_pos = Some([dx, dy]);
+                self.apply_liquify_step([dx, dy], [dx - prev[0], dy - prev[1]]);
+                return;
+            }
+            let [sdx, sdy] = snap_stroke_point([dx, dy], self.stroke_start_doc, &self.ruler);
+            let sp = self.stabilizer.push(StrokePoint {
+                x: sdx,
+                y: sdy,
+                pressure,
+                tilt_x: self.pen_tilt_x,
+                tilt_y: self.pen_tilt_y,
+                time_ms: timestamp_ms,
+            });
+            let preset = self.current_preset();
+            let dabs = self.dab_gen.add_point(&preset, self.color, sp);
+            let sym_dabs = expand_symmetry_dabs(&dabs, &self.symmetry);
+            for dab in sym_dabs {
+                self.selection
+                    .paint_disk(dab.x, dab.y, dab.radius, self.brush_hardness, erase);
+            }
+            self.rebuild_selection_contours();
+            self.last_doc_pos = Some([sdx, sdy]);
+            return;
+        }
         if let Some(drag) = &mut self.active_selection_drag {
             let clamped = [
-                dx.clamp(0.0, CANVAS_W as f32),
-                dy.clamp(0.0, CANVAS_H as f32),
+                dx.clamp(0.0, self.canvas_w as f32),
+                dy.clamp(0.0, self.canvas_h as f32),
             ];
             match drag {
                 SelectionDragState::Rect { current, .. } => *current = clamped,
@@ -3444,36 +6579,37 @@ impl StudioController {
             }
             return;
         }
-        self.last_doc_pos = Some([dx, dy]);
+        if self.tool == ActiveTool::Liquify && self.smudge_dirty {
+            let prev = self.last_doc_pos.unwrap_or([dx, dy]);
+            self.last_doc_pos = Some([dx, dy]);
+            self.apply_liquify_step([dx, dy], [dx - prev[0], dy - prev[1]]);
+            return;
+        }
+        let [sdx, sdy] = snap_stroke_point([dx, dy], self.stroke_start_doc, &self.ruler);
+        self.last_doc_pos = Some([sdx, sdy]);
 
         if matches!(self.tool, ActiveTool::Smudge | ActiveTool::Watercolor) && self.smudge_dirty {
-            let lock_alpha = self
-                .router
-                .store()
-                .snapshot("main")
-                .ok()
-                .and_then(|s| s.node(self.active_layer).map(|n| n.lock_alpha))
-                .unwrap_or(false);
-            let cfg = self.active_smudge_config();
-            apply_smudge_dab(
-                &mut self.smudge_tiles,
-                &mut self.smudge_state,
-                &cfg,
-                dx,
-                dy,
-                self.brush_radius,
-                lock_alpha,
-            );
-            self.sync_smudge_overlay_region(dx, dy, self.brush_radius);
+            let sp = self.stabilizer.push(StrokePoint {
+                x: sdx,
+                y: sdy,
+                pressure,
+                tilt_x: self.pen_tilt_x,
+                tilt_y: self.pen_tilt_y,
+                time_ms: timestamp_ms,
+            });
+            let preset = self.current_preset();
+            let dabs = self.dab_gen.add_point(&preset, self.color, sp);
+            let sym_dabs = expand_symmetry_dabs(&dabs, &self.symmetry);
+            self.apply_smudge_dabs(&sym_dabs);
             return;
         }
 
         let sp = self.stabilizer.push(StrokePoint {
-            x: dx,
-            y: dy,
+            x: sdx,
+            y: sdy,
             pressure,
-            tilt_x: 0.0,
-            tilt_y: 0.0,
+            tilt_x: self.pen_tilt_x,
+            tilt_y: self.pen_tilt_y,
             time_ms: timestamp_ms,
         });
         self.predictor.push(sp);
@@ -3481,18 +6617,54 @@ impl StudioController {
         self.active_stroke_points.push(sp);
 
         let preset = self.current_preset();
-        let erase = self.is_erase_active();
-        let dabs = self.dab_gen.add_point(&preset, self.color, sp);
+        let dab_color = if self
+            .live_session
+            .as_ref()
+            .is_some_and(LiveStrokeSession::is_mask_mode)
+        {
+            [1.0, 1.0, 1.0, 1.0]
+        } else {
+            self.color
+        };
+        let mut raw_dabs = self.dab_gen.add_point(&preset, dab_color, sp);
+        if self.tool == ActiveTool::BinaryPen {
+            for d in &mut raw_dabs {
+                d.binary_mode = true;
+            }
+        }
+        let dabs = expand_symmetry_dabs(&raw_dabs, &self.symmetry);
         let custom_tip = self.custom_tips.get(&self.active_tip_id);
+        let can_gpu = self.can_use_gpu_brush(
+            custom_tip,
+            (!self.selection.is_empty()).then_some(&self.selection),
+            &dabs,
+        );
         {
             let sel_ref = (!self.selection.is_empty()).then_some(&self.selection);
+            let gpu_opt = if can_gpu {
+                self.gpu_engine.clone()
+            } else {
+                None
+            };
             if let Ok(snap) = self.router.store().snapshot("main") {
                 if let Some(session) = &mut self.live_session {
-                    for dab in &dabs {
-                        session.paint_dab_masked_with_assets(
+                    if let Some(gpu) = gpu_opt {
+                        session.paint_dabs_with_tile_accelerator(
                             &snap,
                             self.router.store().pool(),
-                            dab,
+                            &dabs,
+                            |coord, tile, tile_dabs, erase, lock_alpha| {
+                                gpu.dispatch_brush_dabs_on_tile(
+                                    tile, coord, tile_dabs, erase, lock_alpha,
+                                )
+                                .ok()
+                            },
+                        );
+                    } else {
+                        session.paint_dabs_masked_with_assets(
+                            &snap,
+                            self.router.store().pool(),
+                            &dabs,
                             sel_ref,
                             None,
                             custom_tip,
@@ -3502,7 +6674,7 @@ impl StudioController {
             }
         }
         for dab in &dabs {
-            self.stamp_overlay_dab(dab, erase);
+            self.accumulate_dab_dirty(dab.x, dab.y, dab.radius);
         }
     }
 
@@ -3511,19 +6683,136 @@ impl StudioController {
             return;
         }
         self.drawing_active = false;
+        self.stroke_start_doc = None;
 
         if let Some(ft) = &mut self.free_transform {
             ft.drag = None;
             return;
         }
 
+        if let Some((start, end)) = self.active_gradient_drag.take() {
+            self.commit_gradient(start, end);
+            return;
+        }
+
+        if matches!(
+            self.tool,
+            ActiveTool::SelectionPen | ActiveTool::SelectionEraser
+        ) {
+            let erase = self.tool == ActiveTool::SelectionEraser;
+            let preset = self.current_preset();
+            for sp in self.stabilizer.flush_tail() {
+                for dab in self.dab_gen.add_point(&preset, self.color, sp) {
+                    for sd in expand_symmetry_dabs(std::slice::from_ref(&dab), &self.symmetry) {
+                        self.selection.paint_disk(
+                            sd.x,
+                            sd.y,
+                            sd.radius,
+                            self.brush_hardness,
+                            erase,
+                        );
+                    }
+                }
+            }
+            self.rebuild_selection_contours();
+            self.dab_gen.end_stroke();
+            return;
+        }
+
+        if let Some(drag) = self.active_vector_edit_drag.take() {
+            match drag {
+                VectorEditDragState::MoveAnchor { orig_stroke, .. } => {
+                    self.commit_vector_stroke_replace(orig_stroke, "移动矢量锚点");
+                }
+                VectorEditDragState::AdjustPressure { orig_stroke, .. } => {
+                    self.commit_vector_stroke_replace(orig_stroke, "调整矢量笔压");
+                }
+            }
+            return;
+        }
+
+        if let Some(mut raw_pts) = self.active_vector_freehand.take() {
+            for sp in self.stabilizer.flush_tail() {
+                raw_pts.push(VectorPoint {
+                    x: sp.x,
+                    y: sp.y,
+                    pressure: sp.pressure,
+                    tilt_x: sp.tilt_x,
+                    tilt_y: sp.tilt_y,
+                });
+            }
+            if !raw_pts.is_empty() {
+                if raw_pts.len() == 1 {
+                    let p0 = raw_pts[0];
+                    raw_pts.push(VectorPoint {
+                        x: p0.x + 0.25,
+                        y: p0.y,
+                        ..p0
+                    });
+                }
+                let simplified = simplify_polyline_rdp(&raw_pts, 1.5);
+                if self.symmetry.mode == SymmetryMode::None {
+                    let sid = self.router.store_mut().alloc_stroke_id();
+                    let stroke = VectorStroke {
+                        id: sid,
+                        brush_preset_id: self.current_preset().id,
+                        color: self.color,
+                        width: self.brush_radius * 2.0,
+                        points: Arc::new(simplified),
+                    };
+                    self.commit_vector_stroke_add(stroke, "矢量手绘笔迹");
+                } else {
+                    let count = expand_symmetry_point([0.0, 0.0], &self.symmetry)
+                        .len()
+                        .max(1);
+                    let mut strokes_pts = vec![Vec::with_capacity(simplified.len()); count];
+                    for p in &simplified {
+                        for (mp, target) in expand_symmetry_point([p.x, p.y], &self.symmetry)
+                            .into_iter()
+                            .zip(strokes_pts.iter_mut())
+                        {
+                            target.push(VectorPoint {
+                                x: mp[0],
+                                y: mp[1],
+                                ..*p
+                            });
+                        }
+                    }
+                    for pts in strokes_pts {
+                        let sid = self.router.store_mut().alloc_stroke_id();
+                        let stroke = VectorStroke {
+                            id: sid,
+                            brush_preset_id: self.current_preset().id,
+                            color: self.color,
+                            width: self.brush_radius * 2.0,
+                            points: Arc::new(pts),
+                        };
+                        self.commit_vector_stroke_add(stroke, "矢量对称手绘");
+                    }
+                }
+            }
+            return;
+        }
+
         if let Some(drag) = self.active_selection_drag.take() {
             match drag {
                 SelectionDragState::Rect { start, current } => {
-                    let x0 = start[0].min(current[0]).floor().clamp(0.0, CANVAS_W as f32) as u32;
-                    let y0 = start[1].min(current[1]).floor().clamp(0.0, CANVAS_H as f32) as u32;
-                    let x1 = start[0].max(current[0]).ceil().clamp(0.0, CANVAS_W as f32) as u32;
-                    let y1 = start[1].max(current[1]).ceil().clamp(0.0, CANVAS_H as f32) as u32;
+                    let x0 = start[0]
+                        .min(current[0])
+                        .floor()
+                        .clamp(0.0, self.canvas_w as f32) as u32;
+                    let y0 = start[1]
+                        .min(current[1])
+                        .floor()
+                        .clamp(0.0, self.canvas_h as f32) as u32;
+                    let x1 = start[0]
+                        .max(current[0])
+                        .ceil()
+                        .clamp(0.0, self.canvas_w as f32) as u32;
+                    let y1 = start[1]
+                        .max(current[1])
+                        .ceil()
+                        .clamp(0.0, self.canvas_h as f32) as u32;
                     if x1 > x0 && y1 > y0 {
                         self.selection
                             .apply_rect(RectU32::new(x0, y0, x1 - x0, y1 - y0), self.selection_op);
@@ -3562,8 +6851,28 @@ impl StudioController {
             self.last_stroke_end_doc = Some(doc);
         }
 
-        if matches!(self.tool, ActiveTool::Smudge | ActiveTool::Watercolor) && self.smudge_dirty {
+        if matches!(
+            self.tool,
+            ActiveTool::Smudge | ActiveTool::Watercolor | ActiveTool::Liquify
+        ) && self.smudge_dirty
+        {
+            if self.tool != ActiveTool::Liquify {
+                let preset = self.current_preset();
+                let tail = self.stabilizer.flush_tail();
+                if !tail.is_empty() {
+                    let mut dabs = Vec::new();
+                    for pt in tail {
+                        dabs.extend(self.dab_gen.add_point(&preset, self.color, pt));
+                    }
+                    let sym_dabs = expand_symmetry_dabs(&dabs, &self.symmetry);
+                    self.apply_smudge_dabs(&sym_dabs);
+                }
+            }
+            self.dab_gen.end_stroke();
             self.smudge_dirty = false;
+            self.smudge_sample_tiles.clear();
+            let touched = std::mem::take(&mut self.smudge_touched);
+            let mut smudge_tiles = std::mem::take(&mut self.smudge_tiles);
             if let Ok(snap) = self.router.store().snapshot("main") {
                 let existing = snap
                     .node(self.active_layer)
@@ -3571,9 +6880,12 @@ impl StudioController {
                     .cloned()
                     .unwrap_or_default();
                 let mut deltas = Vec::new();
-                for (coord, mut buf) in std::mem::take(&mut self.smudge_tiles) {
+                for coord in touched {
+                    let Some(mut buf) = smudge_tiles.remove(&coord) else {
+                        continue;
+                    };
                     let before = existing.get(&coord).copied();
-                    if !self.selection.is_empty() {
+                    if !self.selection.is_empty() && self.tool != ActiveTool::Liquify {
                         Self::mask_tile_with_selection(
                             coord,
                             &mut buf,
@@ -3592,10 +6904,10 @@ impl StudioController {
                     }
                 }
                 if !deltas.is_empty() {
-                    let label = if self.tool == ActiveTool::Watercolor {
-                        "水彩混色笔迹"
-                    } else {
-                        "涂抹笔迹"
+                    let label = match self.tool {
+                        ActiveTool::Watercolor => "水彩混色笔迹",
+                        ActiveTool::Liquify => "液化变形",
+                        _ => "涂抹笔迹",
                     };
                     let _ = self.router.store_mut().commit(
                         "main",
@@ -3607,10 +6919,13 @@ impl StudioController {
                             source_meta: None,
                         },
                     );
-                    self.committed_dirty = true;
+                    if self.selection.is_empty() {
+                        self.thumbnails_dirty = true;
+                    } else {
+                        self.committed_dirty = true;
+                    }
                 }
             }
-            self.clear_overlay();
             return;
         }
 
@@ -3618,13 +6933,27 @@ impl StudioController {
         let tail = self.stabilizer.flush_tail();
         if !tail.is_empty() {
             let preset = self.current_preset();
-            let erase = self.is_erase_active();
             let snap_opt = self.router.store().snapshot("main").ok();
             let custom_tip = self.custom_tips.get(&self.active_tip_id).cloned();
             for pt in tail {
                 self.stroke_points_count += 1;
                 self.active_stroke_points.push(pt);
-                let dabs = self.dab_gen.add_point(&preset, self.color, pt);
+                let dab_color = if self
+                    .live_session
+                    .as_ref()
+                    .is_some_and(LiveStrokeSession::is_mask_mode)
+                {
+                    [1.0, 1.0, 1.0, 1.0]
+                } else {
+                    self.color
+                };
+                let mut raw_dabs = self.dab_gen.add_point(&preset, dab_color, pt);
+                if self.tool == ActiveTool::BinaryPen {
+                    for d in &mut raw_dabs {
+                        d.binary_mode = true;
+                    }
+                }
+                let dabs = expand_symmetry_dabs(&raw_dabs, &self.symmetry);
                 {
                     let sel_ref = (!self.selection.is_empty()).then_some(&self.selection);
                     if let (Some(snap), Some(session)) = (&snap_opt, &mut self.live_session) {
@@ -3641,12 +6970,13 @@ impl StudioController {
                     }
                 }
                 for dab in &dabs {
-                    self.stamp_overlay_dab(dab, erase);
+                    self.accumulate_dab_dirty(dab.x, dab.y, dab.radius);
                 }
             }
         }
 
         if let Some(session) = self.live_session.take() {
+            let was_mask = session.is_mask_mode();
             let preset = self.current_preset();
             let preset_id = preset.id.clone();
             let pts = self.stroke_points_count;
@@ -3657,6 +6987,9 @@ impl StudioController {
                 preset_id.clone(),
                 pts,
             );
+            if was_mask {
+                self.committed_dirty = true;
+            }
             let recorded_pts = std::mem::take(&mut self.active_stroke_points);
             self.trajectory.record_stroke(
                 self.active_layer.0,
@@ -3668,11 +7001,10 @@ impl StudioController {
                 self.is_erase_active(),
                 &recorded_pts,
             );
-            self.committed_dirty = true;
+            self.thumbnails_dirty = true;
         } else {
             self.active_stroke_points.clear();
         }
-        self.clear_overlay();
         self.dab_gen.end_stroke();
         self.predictor.reset();
     }
@@ -3680,7 +7012,14 @@ impl StudioController {
     /// Commits a straight line stroke from the previous stroke end point to `(sx, sy)` (`Shift`+Click).
     pub fn draw_straight_line_to(&mut self, sx: f32, sy: f32, pressure: f32, timestamp_ms: f64) {
         let [dx, dy] = self.screen_to_doc(sx, sy);
-        if dx < 0.0 || dy < 0.0 || dx >= CANVAS_W as f32 || dy >= CANVAS_H as f32 {
+        if dx < 0.0 || dy < 0.0 || dx >= self.canvas_w as f32 || dy >= self.canvas_h as f32 {
+            return;
+        }
+        if !self.active_layer_is_visible() {
+            self.status_message = self
+                .locale
+                .pick("当前图层已隐藏，无法绘制", "Active layer is hidden")
+                .to_owned();
             return;
         }
         let Some([x0, y0]) = self.last_stroke_end_doc else {
@@ -3713,21 +7052,28 @@ impl StudioController {
         let dist = (dx - x0).hypot(dy - y0);
         let steps = (dist / 2.0).ceil().clamp(2.0, 512.0) as usize;
         let mut line_pts = Vec::with_capacity(steps + 1);
-        let sel_ref = (!self.selection.is_empty()).then_some(&self.selection);
-        for i in 0..=steps {
-            let t = (i as f32) / (steps as f32);
-            let sp = StrokePoint {
-                x: x0 + (dx - x0) * t,
-                y: y0 + (dy - y0) * t,
-                pressure,
-                tilt_x: 0.0,
-                tilt_y: 0.0,
-                time_ms: timestamp_ms + f64::from(i as u32) * 2.0,
-            };
-            line_pts.push(sp);
-            for dab in dg.add_point(&preset, self.color, sp) {
-                session.paint_dab_masked(&snap, self.router.store().pool(), &dab, sel_ref);
+        let mut dirty_dabs: Vec<[f32; 3]> = Vec::new();
+        {
+            let sel_ref = (!self.selection.is_empty()).then_some(&self.selection);
+            for i in 0..=steps {
+                let t = (i as f32) / (steps as f32);
+                let sp = StrokePoint {
+                    x: x0 + (dx - x0) * t,
+                    y: y0 + (dy - y0) * t,
+                    pressure,
+                    tilt_x: 0.0,
+                    tilt_y: 0.0,
+                    time_ms: timestamp_ms + f64::from(i as u32) * 2.0,
+                };
+                line_pts.push(sp);
+                for dab in dg.add_point(&preset, self.color, sp) {
+                    session.paint_dab_masked(&snap, self.router.store().pool(), &dab, sel_ref);
+                    dirty_dabs.push([dab.x, dab.y, dab.radius]);
+                }
             }
+        }
+        for [bx, by, br] in dirty_dabs {
+            self.accumulate_dab_dirty(bx, by, br);
         }
         let _ = session.commit(
             self.router.store_mut(),
@@ -3747,14 +7093,14 @@ impl StudioController {
             &line_pts,
         );
         self.last_stroke_end_doc = Some([dx, dy]);
-        self.committed_dirty = true;
+        self.thumbnails_dirty = true;
     }
 
     #[must_use]
     pub fn screen_to_doc(&self, sx: f32, sy: f32) -> [f32; 2] {
         let zoom = self.zoom.max(0.05);
-        let cx = (CANVAS_W as f32) * 0.5;
-        let cy = (CANVAS_H as f32) * 0.5;
+        let cx = (self.canvas_w as f32) * 0.5;
+        let cy = (self.canvas_h as f32) * 0.5;
         let center_sx = self.pan[0] + cx * zoom;
         let center_sy = self.pan[1] + cy * zoom;
         let dx = (sx - center_sx) / zoom;
@@ -3771,8 +7117,8 @@ impl StudioController {
     #[must_use]
     pub fn doc_to_screen(&self, dx: f32, dy: f32) -> [f32; 2] {
         let zoom = self.zoom.max(0.05);
-        let cx = (CANVAS_W as f32) * 0.5;
-        let cy = (CANVAS_H as f32) * 0.5;
+        let cx = (self.canvas_w as f32) * 0.5;
+        let cy = (self.canvas_h as f32) * 0.5;
         let mut fx = dx - cx;
         let fy = dy - cy;
         if self.flip_h {
@@ -3789,6 +7135,31 @@ impl StudioController {
 
     const fn is_erase_active(&self) -> bool {
         self.tool as u8 == ActiveTool::Eraser as u8 || self.transparent_erase_mode
+    }
+
+    fn ensure_smudge_tiles_for_disk_in(
+        smudge_tiles: &mut HashMap<TileCoord, TileBuffer>,
+        smudge_touched: &mut HashSet<TileCoord>,
+        base_tiles: &BTreeMap<TileCoord, TileId>,
+        pool: &saier_scene::TilePool,
+        dx: f32,
+        dy: f32,
+        radius: f32,
+    ) {
+        let (min_tx, max_tx, min_ty, max_ty) = touched_tile_range_for_disk(dx, dy, radius);
+        for ty in min_ty..=max_ty {
+            for tx in min_tx..=max_tx {
+                let coord = TileCoord { x: tx, y: ty };
+                smudge_touched.insert(coord);
+                smudge_tiles.entry(coord).or_insert_with(|| {
+                    base_tiles
+                        .get(&coord)
+                        .and_then(|tid| pool.get(*tid))
+                        .map(|arc_buf| (**arc_buf).clone())
+                        .unwrap_or_default()
+                });
+            }
+        }
     }
 
     fn active_smudge_config(&self) -> SmudgeConfig {
@@ -3821,13 +7192,34 @@ impl StudioController {
             _ => BrushPreset::default_pen(self.brush_radius),
         };
         preset.opacity = self.brush_opacity;
-        preset.hardness = self.brush_hardness;
-        preset.texture_kind = self.brush_texture;
-        preset.texture_strength = if self.brush_texture == BrushTextureKind::None {
+        preset.hardness = if self.tool == ActiveTool::BinaryPen {
+            1.0
+        } else {
+            self.brush_hardness
+        };
+        preset.texture_kind = if self.tool == ActiveTool::BinaryPen {
+            BrushTextureKind::None
+        } else {
+            self.brush_texture
+        };
+        preset.texture_strength = if preset.texture_kind == BrushTextureKind::None {
             0.0
         } else {
             self.brush_texture_strength
         };
+        preset.pressure_size.gamma = self.pressure_gamma;
+        preset.pressure_opacity.gamma = self.pressure_gamma;
+        if !self.pressure_affects_size {
+            preset.pressure_size.min = 1.0;
+            preset.pressure_size.max = 1.0;
+        }
+        if !self.pressure_affects_opacity {
+            preset.pressure_opacity.min = 1.0;
+            preset.pressure_opacity.max = 1.0;
+        }
+        if self.tool == ActiveTool::Watercolor {
+            preset.wet_edge = self.watercolor_wet_edge;
+        }
         preset.tip_id = self.active_tip_id.clone();
         preset.roundness = self.brush_roundness;
         preset.rotation = self.brush_rotation;
@@ -3835,135 +7227,12 @@ impl StudioController {
         preset.scatter = self.brush_scatter;
         preset.size_jitter = self.brush_size_jitter;
         preset.angle_jitter = self.brush_angle_jitter;
+        preset.icon = Some(self.active_brush_icon_id());
         preset
     }
 
     fn clear_overlay(&mut self) {
         self.overlay_rgba.fill(0);
-        self.overlay_dirty = true;
-    }
-
-    fn sync_smudge_overlay_region(&mut self, cx: f32, cy: f32, radius: f32) {
-        let pad = radius.ceil() as i32 + 2;
-        let x0 = (cx.floor() as i32 - pad).max(0);
-        let x1 = (cx.ceil() as i32 + pad).min(CANVAS_W as i32 - 1);
-        let y0 = (cy.floor() as i32 - pad).max(0);
-        let y1 = (cy.ceil() as i32 + pad).min(CANVAS_H as i32 - 1);
-        if x0 > x1 || y0 > y1 {
-            return;
-        }
-        for py in y0..=y1 {
-            for px in x0..=x1 {
-                let coord = TileCoord::from_pixel(px, py);
-                let Some(tile) = self.smudge_tiles.get(&coord) else {
-                    continue;
-                };
-                let (ox, oy) = coord.pixel_origin();
-                let lx = (px - ox) as u32;
-                let ly = (py - oy) as u32;
-                let raw = tile.get_pixel(lx, ly);
-                let a = u16_to_f32(raw[3]).clamp(0.0, 1.0);
-                let idx = ((py as u32 * CANVAS_W + px as u32) as usize) * 4;
-                if a > 1e-4 {
-                    self.overlay_rgba[idx] = linear_to_srgb_u8(u16_to_f32(raw[0]) / a);
-                    self.overlay_rgba[idx + 1] = linear_to_srgb_u8(u16_to_f32(raw[1]) / a);
-                    self.overlay_rgba[idx + 2] = linear_to_srgb_u8(u16_to_f32(raw[2]) / a);
-                    self.overlay_rgba[idx + 3] = (a * 255.0).round() as u8;
-                }
-            }
-        }
-        self.overlay_dirty = true;
-    }
-
-    fn stamp_overlay_dab(&mut self, dab: &BrushDab, erase: bool) {
-        let pad = dab.radius.ceil() as i32 + 1;
-        let x0 = (dab.x.floor() as i32 - pad).max(0);
-        let x1 = (dab.x.ceil() as i32 + pad).min(CANVAS_W as i32 - 1);
-        let y0 = (dab.y.floor() as i32 - pad).max(0);
-        let y1 = (dab.y.ceil() as i32 + pad).min(CANVAS_H as i32 - 1);
-        if x0 > x1 || y0 > y1 {
-            return;
-        }
-        let r = dab.radius.max(0.5);
-        let roundness = dab.roundness.clamp(0.05, 1.0);
-        let (sin_r, cos_r) = (-dab.rotation).sin_cos();
-        let inner_norm = dab.hardness.clamp(0.0, 0.99);
-        let edge_norm = (1.0 + 0.5 / r) - inner_norm;
-        let custom_tip = self.custom_tips.get(&self.active_tip_id);
-        let sr = (dab.color[0].clamp(0.0, 1.0) * 255.0).round();
-        let sg = (dab.color[1].clamp(0.0, 1.0) * 255.0).round();
-        let sb = (dab.color[2].clamp(0.0, 1.0) * 255.0).round();
-
-        for py in y0..=y1 {
-            let dy = (py as f32 + 0.5) - dab.y;
-            for px in x0..=x1 {
-                let dx = (px as f32 + 0.5) - dab.x;
-                let (rx, ry) = if dab.rotation.abs() > 1e-4 {
-                    ((dx * cos_r - dy * sin_r) / r, (dx * sin_r + dy * cos_r) / r)
-                } else {
-                    (dx / r, dy / r)
-                };
-                let ny = ry / roundness;
-                let falloff = if let Some(tip) = custom_tip {
-                    tip.sample_normalized(rx, ny)
-                } else {
-                    let norm_dist = rx.hypot(ny);
-                    if norm_dist >= 1.0 + 0.5 / r {
-                        continue;
-                    }
-                    if norm_dist <= inner_norm {
-                        1.0
-                    } else {
-                        let t = ((norm_dist - inner_norm) / edge_norm.max(0.01)).clamp(0.0, 1.0);
-                        1.0 - t * t * (3.0 - 2.0 * t)
-                    }
-                };
-                if falloff <= 0.0 {
-                    continue;
-                }
-                let sel_alpha = if self.selection.is_empty() {
-                    1.0
-                } else {
-                    self.selection.alpha_at(px, py)
-                };
-                let tex_mul = sample_brush_texture(
-                    dab.texture_kind,
-                    px,
-                    py,
-                    dab.texture_scale,
-                    dab.texture_strength,
-                    None,
-                );
-                let sa = (dab.opacity * falloff * sel_alpha * tex_mul).clamp(0.0, 1.0);
-                if sa <= 0.0 {
-                    continue;
-                }
-                let idx = ((py as u32 * CANVAS_W + px as u32) as usize) * 4;
-                if erase {
-                    let keep = 1.0 - sa;
-                    self.overlay_rgba[idx + 3] =
-                        (f32::from(self.overlay_rgba[idx + 3]) * keep).round() as u8;
-                } else {
-                    let da = f32::from(self.overlay_rgba[idx + 3]) / 255.0;
-                    let out_a = sa + da * (1.0 - sa);
-                    if out_a > 1e-4 {
-                        self.overlay_rgba[idx] =
-                            ((sr * sa + f32::from(self.overlay_rgba[idx]) * da * (1.0 - sa))
-                                / out_a)
-                                .clamp(0.0, 255.0) as u8;
-                        self.overlay_rgba[idx + 1] =
-                            ((sg * sa + f32::from(self.overlay_rgba[idx + 1]) * da * (1.0 - sa))
-                                / out_a)
-                                .clamp(0.0, 255.0) as u8;
-                        self.overlay_rgba[idx + 2] =
-                            ((sb * sa + f32::from(self.overlay_rgba[idx + 2]) * da * (1.0 - sa))
-                                / out_a)
-                                .clamp(0.0, 255.0) as u8;
-                        self.overlay_rgba[idx + 3] = (out_a * 255.0).round() as u8;
-                    }
-                }
-            }
-        }
         self.overlay_dirty = true;
     }
 
@@ -4053,22 +7322,37 @@ impl StudioController {
     fn execute_key_command(&mut self, cmd: KeyCommand, viewport_w: f32, viewport_h: f32) {
         let action = match cmd {
             KeyCommand::ToolPen => StudioAction::SelectTool(ActiveTool::Pen),
+            KeyCommand::ToolBinaryPen => StudioAction::SelectTool(ActiveTool::BinaryPen),
             KeyCommand::ToolPencil => StudioAction::SelectTool(ActiveTool::Pencil),
             KeyCommand::ToolMarker => StudioAction::SelectTool(ActiveTool::Marker),
             KeyCommand::ToolWatercolor => StudioAction::SelectTool(ActiveTool::Watercolor),
             KeyCommand::ToolAirbrush => StudioAction::SelectTool(ActiveTool::Airbrush),
             KeyCommand::ToolSmudge => StudioAction::SelectTool(ActiveTool::Smudge),
+            KeyCommand::ToolLiquify => StudioAction::SelectTool(ActiveTool::Liquify),
             KeyCommand::ToolEraser => StudioAction::SelectTool(ActiveTool::Eraser),
             KeyCommand::ToolFloodFill => StudioAction::SelectTool(ActiveTool::FloodFill),
             KeyCommand::ToolVectorEraser => {
                 StudioAction::SelectTool(ActiveTool::VectorIntersectionEraser)
             }
+            KeyCommand::ToolVectorCurve => StudioAction::SelectTool(ActiveTool::VectorCurve),
+            KeyCommand::ToolVectorEdit => StudioAction::SelectTool(ActiveTool::VectorEdit),
+            KeyCommand::ToolVectorPressure => StudioAction::SelectTool(ActiveTool::VectorPressure),
+            KeyCommand::ToolGradient => StudioAction::SelectTool(ActiveTool::Gradient),
+            KeyCommand::ToolText => StudioAction::SelectTool(ActiveTool::Text),
             KeyCommand::ToolEyedropper => StudioAction::SelectTool(ActiveTool::Eyedropper),
             KeyCommand::ToolSelectRect => StudioAction::SelectTool(ActiveTool::SelectRect),
             KeyCommand::ToolSelectLasso => StudioAction::SelectTool(ActiveTool::SelectLasso),
             KeyCommand::ToolMagicWand => StudioAction::SelectTool(ActiveTool::MagicWand),
+            KeyCommand::ToolSelectionPen => StudioAction::SelectTool(ActiveTool::SelectionPen),
+            KeyCommand::ToolSelectionEraser => {
+                StudioAction::SelectTool(ActiveTool::SelectionEraser)
+            }
             KeyCommand::Undo => StudioAction::Undo,
             KeyCommand::Redo => StudioAction::Redo,
+            KeyCommand::Copy => StudioAction::CopySelection,
+            KeyCommand::Cut => StudioAction::CutSelection,
+            KeyCommand::Paste => StudioAction::PasteClipboard,
+            KeyCommand::DuplicateLayer => StudioAction::DuplicateLayer(self.active_layer),
             KeyCommand::ClearActiveLayer => StudioAction::ClearLayer(self.active_layer),
             KeyCommand::SaveProject => StudioAction::SaveProject,
             KeyCommand::LoadProject => StudioAction::LoadProject,
@@ -4079,9 +7363,31 @@ impl StudioController {
             KeyCommand::SwapColors => StudioAction::SwapColors,
             KeyCommand::ToggleTransparentColor => StudioAction::ToggleTransparentColor,
             KeyCommand::BrushSizeDown => {
-                StudioAction::SetRadius((self.brush_radius - 2.0).max(1.0))
+                let r = self.brush_radius;
+                let step = if r <= 10.0 {
+                    1.0
+                } else if r <= 30.0 {
+                    2.0
+                } else if r <= 80.0 {
+                    5.0
+                } else {
+                    10.0
+                };
+                StudioAction::SetRadius((r - step).max(1.0))
             }
-            KeyCommand::BrushSizeUp => StudioAction::SetRadius((self.brush_radius + 2.0).min(64.0)),
+            KeyCommand::BrushSizeUp => {
+                let r = self.brush_radius;
+                let step = if r < 10.0 {
+                    1.0
+                } else if r < 30.0 {
+                    2.0
+                } else if r < 80.0 {
+                    5.0
+                } else {
+                    10.0
+                };
+                StudioAction::SetRadius((r + step).min(120.0))
+            }
             KeyCommand::ToggleImmersive => StudioAction::ToggleImmersive,
             KeyCommand::ToggleLeftDock => StudioAction::ToggleLeftDock,
             KeyCommand::ToggleRightDock => StudioAction::ToggleRightDock,
@@ -4090,14 +7396,18 @@ impl StudioController {
             KeyCommand::InvertSelection => StudioAction::InvertSelection,
             KeyCommand::FreeTransform => StudioAction::BeginFreeTransform,
             KeyCommand::ConfirmModal => {
-                if self.free_transform.is_some() {
+                if !self.active_vector_curve.is_empty() {
+                    StudioAction::CommitActiveVectorCurve
+                } else if self.free_transform.is_some() {
                     StudioAction::CommitFreeTransform
                 } else {
                     StudioAction::ProposalAccept
                 }
             }
             KeyCommand::CancelModal => {
-                if self.free_transform.is_some() {
+                if !self.active_vector_curve.is_empty() {
+                    StudioAction::CancelActiveVectorCurve
+                } else if self.free_transform.is_some() {
                     StudioAction::CancelFreeTransform
                 } else if self.active_proposal_id.is_some() {
                     StudioAction::ProposalReject
@@ -4145,7 +7455,7 @@ impl StudioController {
         let search_bounds = self
             .selection
             .bounds()
-            .unwrap_or_else(|| RectU32::new(0, 0, CANVAS_W, CANVAS_H));
+            .unwrap_or_else(|| RectU32::new(0, 0, self.canvas_w, self.canvas_h));
 
         let mut base_tiles: HashMap<TileCoord, TileBuffer> = HashMap::new();
         for (&coord, &tid) in tiles.iter() {
@@ -4162,8 +7472,8 @@ impl StudioController {
 
         let sx0 = search_bounds.x;
         let sy0 = search_bounds.y;
-        let sx1 = (search_bounds.x + search_bounds.width).min(CANVAS_W);
-        let sy1 = (search_bounds.y + search_bounds.height).min(CANVAS_H);
+        let sx1 = (search_bounds.x + search_bounds.width).min(self.canvas_w);
+        let sy1 = (search_bounds.y + search_bounds.height).min(self.canvas_h);
 
         for (&coord, buf) in &base_tiles {
             let (ox, oy) = coord.pixel_origin();
@@ -4228,18 +7538,40 @@ impl StudioController {
             }
         }
 
-        self.free_transform = Some(FreeTransformSession {
+        let hw = orig_bounds.width as f32 * 0.5;
+        let hh = orig_bounds.height as f32 * 0.5;
+        let cx = orig_bounds.x as f32 + hw;
+        let cy = orig_bounds.y as f32 + hh;
+        let init_corners = [
+            [cx - hw, cy - hh],
+            [cx + hw, cy - hh],
+            [cx + hw, cy + hh],
+            [cx - hw, cy + hh],
+        ];
+        let mut ft_session = FreeTransformSession {
             layer_id: self.active_layer,
+            canvas_size: (self.canvas_w, self.canvas_h),
             orig_bounds,
             source_rgba,
             base_tiles_without_lifted: base_tiles,
+            mode: TransformMode::ScaleRotate,
+            corners: init_corners,
+            inv_homography: solve_quad_to_src_homography(
+                &init_corners,
+                orig_bounds.width as f32,
+                orig_bounds.height as f32,
+            ),
+            mesh_points: mesh_points_from_corners(&init_corners),
+            mesh_inv_homographies: [None; 9],
             tx: 0.0,
             ty: 0.0,
             scale_x: 1.0,
             scale_y: 1.0,
             rotation_rad: 0.0,
             drag: None,
-        });
+        };
+        ft_session.recompute_mesh_homographies();
+        self.free_transform = Some(ft_session);
         self.committed_dirty = true;
         self.sync_free_transform_overlay();
         self.status_message = self
@@ -4257,6 +7589,15 @@ impl StudioController {
         sx: f32,
         sy: f32,
     ) -> TransformDragKind {
+        if ft.mode == TransformMode::MeshWarp {
+            for (i, mp) in ft.mesh_points.iter().enumerate() {
+                let ps = ctrl.doc_to_screen(mp[0], mp[1]);
+                if (sx - ps[0]).hypot(sy - ps[1]) <= 12.0 {
+                    return TransformDragKind::MeshPoint(i);
+                }
+            }
+            return TransformDragKind::Move;
+        }
         let knob_doc = ft.rotate_knob_doc();
         let knob_scr = ctrl.doc_to_screen(knob_doc[0], knob_doc[1]);
         if (sx - knob_scr[0]).hypot(sy - knob_scr[1]) <= 14.0 {
@@ -4280,7 +7621,7 @@ impl StudioController {
         };
         let (x0, y0, x1, y1) = ft.transformed_bounds_doc();
         for py in y0..=y1 {
-            let row = (py as usize) * (CANVAS_W as usize);
+            let row = (py as usize) * (self.canvas_w as usize);
             for px in x0..=x1 {
                 let [u, v] = ft.doc_to_source_uv(px as f32 + 0.5, py as f32 + 0.5);
                 let lin = ft.sample_bilinear_linear(u, v);
@@ -4407,7 +7748,7 @@ impl StudioController {
         self.stop_bridge();
         match BridgeServer::start(
             port,
-            (CANVAS_W, CANVAS_H),
+            (self.canvas_w, self.canvas_h),
             Arc::clone(&self.bridge_export_cache),
         ) {
             Ok(srv) => {
@@ -4495,7 +7836,11 @@ impl StudioController {
 
         if sync.auto_perspective_guide {
             if let Some(cam) = sync.camera {
-                self.perspective_guide = Some(compute_perspective_guide(&cam, CANVAS_W, CANVAS_H));
+                self.perspective_guide = Some(compute_perspective_guide(
+                    &cam,
+                    self.canvas_w,
+                    self.canvas_h,
+                ));
                 self.perspective_source_label = format!("Blender · {}", sync.scene_name);
                 self.perspective_enabled = true;
             }
@@ -4513,17 +7858,38 @@ impl StudioController {
         );
     }
 
+    /// Refreshes the shared PNG-export cache only when an active Blender client has touched the bridge.
+    pub fn refresh_bridge_export_cache_if_needed(&self) {
+        if self
+            .bridge_server
+            .as_ref()
+            .is_some_and(BridgeServer::has_active_client)
+        {
+            self.refresh_bridge_export_cache();
+        }
+    }
+
     /// Refreshes the shared PNG-export cache served by `GET /v1/canvas` for Blender pull.
     pub fn refresh_bridge_export_cache(&self) {
-        let Some(composite) = self.composite_committed_rgba() else {
+        if self.bridge_server.is_none() {
             return;
+        }
+        let expected_len = (self.canvas_w as usize) * (self.canvas_h as usize) * 4;
+        let composite = if self.committed_rgba_cache.len() == expected_len && !self.committed_dirty
+        {
+            self.committed_rgba_cache.clone()
+        } else {
+            let Some(c) = self.composite_committed_rgba() else {
+                return;
+            };
+            c
         };
         let active_rgba = self
             .render_single_layer_rgba(self.active_layer)
-            .unwrap_or_else(|| vec![0u8; (CANVAS_W as usize) * (CANVAS_H as usize) * 4]);
+            .unwrap_or_else(|| vec![0u8; expected_len]);
         if let Ok(mut guard) = self.bridge_export_cache.lock() {
-            guard.width = CANVAS_W;
-            guard.height = CANVAS_H;
+            guard.width = self.canvas_w;
+            guard.height = self.canvas_h;
             guard.composite_rgba = composite;
             guard.active_layer_rgba = active_rgba;
         }
@@ -4557,7 +7923,7 @@ impl StudioController {
         Some(composite_roi(
             &isolated,
             self.router.store().pool(),
-            RectU32::new(0, 0, CANVAS_W, CANVAS_H),
+            RectU32::new(0, 0, self.canvas_w, self.canvas_h),
         ))
     }
 
@@ -4643,17 +8009,18 @@ impl StudioController {
             .and_then(|s| s.node(layer_id).and_then(|n| n.tiles().cloned()))
             .unwrap_or_default();
 
-        // Aspect-preserving centered fit inside CANVAS_W x CANVAS_H
-        let scale = ((CANVAS_W as f32) / (src_w as f32)).min((CANVAS_H as f32) / (src_h as f32));
+        // Aspect-preserving centered fit inside canvas_w x canvas_h
+        let scale =
+            ((self.canvas_w as f32) / (src_w as f32)).min((self.canvas_h as f32) / (src_h as f32));
         let dst_w = ((src_w as f32) * scale).round().max(1.0) as i32;
         let dst_h = ((src_h as f32) * scale).round().max(1.0) as i32;
-        let off_x = ((CANVAS_W as i32) - dst_w) / 2;
-        let off_y = ((CANVAS_H as i32) - dst_h) / 2;
+        let off_x = ((self.canvas_w as i32) - dst_w) / 2;
+        let off_y = ((self.canvas_h as i32) - dst_h) / 2;
 
         let mut next_tiles: HashMap<TileCoord, TileBuffer> = HashMap::new();
         for py in 0..dst_h {
             let doc_y = off_y + py;
-            if doc_y < 0 || doc_y >= CANVAS_H as i32 {
+            if doc_y < 0 || doc_y >= self.canvas_h as i32 {
                 continue;
             }
             let sy = (((py as f32) + 0.5) / (dst_h as f32) * (src_h as f32) - 0.5)
@@ -4664,7 +8031,7 @@ impl StudioController {
 
             for px in 0..dst_w {
                 let doc_x = off_x + px;
-                if doc_x < 0 || doc_x >= CANVAS_W as i32 {
+                if doc_x < 0 || doc_x >= self.canvas_w as i32 {
                     continue;
                 }
                 let sx = (((px as f32) + 0.5) / (dst_w as f32) * (src_w as f32) - 0.5)
@@ -4906,8 +8273,8 @@ impl StudioController {
     fn sync_ref3d_to_canvas(&mut self, shading_override: Option<ShadingMode>, bake_lineart: bool) {
         let shading = shading_override.unwrap_or(self.ref3d_config.shading);
         let cfg = Render3DConfig {
-            width: CANVAS_W,
-            height: CANVAS_H,
+            width: self.canvas_w,
+            height: self.canvas_h,
             shading,
             show_ground_grid: if bake_lineart {
                 false
@@ -4978,4 +8345,2857 @@ impl StudioController {
         self.refresh_bridge_export_cache();
         self.committed_dirty = true;
     }
+
+    fn persist_timelapse_and_trajectory(&self, db: &mut SaierProjectDb) -> (usize, usize) {
+        let frames = self.timelapse.flush_and_collect();
+        let stored: Vec<StoredTimelapseFrame> = frames
+            .iter()
+            .map(|f| StoredTimelapseFrame {
+                seq: f.seq as i64,
+                commit_id: f.commit_id,
+                author: f.author_label.clone(),
+                width: f.width,
+                height: f.height,
+                png_bytes: f.png_bytes.clone(),
+            })
+            .collect();
+        let _ = db.replace_timelapse_frames(&stored);
+        let traj_bytes = self
+            .trajectory
+            .encode_zstd()
+            .ok()
+            .map(|blob| {
+                let len = blob.len();
+                let _ = db.save_trajectory_blob(&blob);
+                len
+            })
+            .unwrap_or(0);
+        (stored.len(), traj_bytes)
+    }
+
+    fn restore_timelapse_and_trajectory(&mut self, db: &SaierProjectDb) {
+        if let Ok(stored) = db.load_timelapse_frames() {
+            let frames: Vec<TimelapseFrame> = stored
+                .into_iter()
+                .map(|f| TimelapseFrame {
+                    seq: f.seq.max(0) as u64,
+                    commit_id: f.commit_id,
+                    author_label: f.author,
+                    width: f.width,
+                    height: f.height,
+                    png_bytes: f.png_bytes,
+                })
+                .collect();
+            self.timelapse.replace_frames(frames);
+        } else {
+            self.timelapse.clear();
+        }
+        if let Ok(Some(blob)) = db.load_trajectory_blob() {
+            if let Ok(strokes) = TrajectoryRecorder::decode_zstd(&blob) {
+                self.trajectory.replace_strokes(strokes);
+                return;
+            }
+        }
+        self.trajectory.replace_strokes(Vec::new());
+    }
+
+    fn spawn_background_job<F>(&mut self, label: String, work: F)
+    where
+        F: FnOnce() -> BgJobResult + Send + 'static,
+    {
+        if self.bg_job_rx.is_some() {
+            self.status_message = self
+                .locale
+                .pick(
+                    "已有后台导出或安装任务正在运行，请稍候…",
+                    "A background export or install job is already running…",
+                )
+                .to_owned();
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.bg_job_label = Some(label.clone());
+        self.status_message = label;
+        self.bg_job_rx = Some(rx);
+        let _ = std::thread::Builder::new()
+            .name("saier-bg-job".to_owned())
+            .spawn(move || {
+                let result = work();
+                let _ = tx.send(result);
+            });
+    }
+
+    fn start_export_timelapse_png_dir(&mut self, out_dir: PathBuf) {
+        let loc = self.locale;
+        let tl = self.timelapse.clone();
+        let label = format!(
+            "{} {}…",
+            loc.pick("正在导出 PNG 帧序列至", "Exporting PNG sequence to"),
+            out_dir.display()
+        );
+        self.spawn_background_job(label, move || match tl.export_png_sequence(&out_dir) {
+            Ok(n) => BgJobResult {
+                message: format!(
+                    "{} {n} {} {}",
+                    loc.pick("已导出", "Exported"),
+                    loc.pick("帧延时摄影至", "timelapse PNG frames to"),
+                    out_dir.display()
+                ),
+                refresh_backend: false,
+            },
+            Err(err) => BgJobResult {
+                message: format!(
+                    "{}: {err}",
+                    loc.pick("导出 PNG 帧序列失败", "PNG sequence export failed")
+                ),
+                refresh_backend: false,
+            },
+        });
+    }
+
+    fn start_export_timelapse_mp4(&mut self, out_path: PathBuf, target_secs: Option<u32>) {
+        let loc = self.locale;
+        let zh = matches!(loc, Locale::ZhCn);
+        let tl = self.timelapse.clone();
+        let dur_label = match target_secs {
+            Some(s) => format!("{s}s"),
+            None => loc.pick("完整", "Full").to_owned(),
+        };
+        let label = format!(
+            "{} ({dur_label})…",
+            loc.pick("正在后台渲染延时视频", "Rendering timelapse video")
+        );
+        self.spawn_background_job(label, move || {
+            match tl.export_mp4_smart(&out_path, target_secs, 30) {
+                Ok(rep) => BgJobResult {
+                    message: format!(
+                        "{} ({dur_label}) -> {} [{}] ({} {}, {:.1} KB)",
+                        loc.pick("已导出延时视频", "Exported timelapse"),
+                        rep.output_path.display(),
+                        rep.backend.label(zh),
+                        rep.frame_count,
+                        loc.pick("帧", "frames"),
+                        (rep.file_bytes as f64) / 1024.0
+                    ),
+                    refresh_backend: true,
+                },
+                Err(err) => BgJobResult {
+                    message: format!(
+                        "{}: {err}",
+                        loc.pick("导出延时视频失败", "Timelapse export failed")
+                    ),
+                    refresh_backend: false,
+                },
+            }
+        });
+    }
+
+    fn start_export_trajectory_mp4(&mut self, out_path: PathBuf) {
+        let loc = self.locale;
+        let zh = matches!(loc, Locale::ZhCn);
+        let traj = self.trajectory.clone();
+        let cw = self.canvas_w;
+        let ch = self.canvas_h;
+        let label = loc
+            .pick(
+                "正在后台渲染逐笔轨迹视频…",
+                "Rendering stroke trajectory video…",
+            )
+            .to_owned();
+        self.spawn_background_job(label, move || {
+            match traj.export_trajectory_mp4(&out_path, cw, ch, 1024, 15, 30, [251, 250, 247, 255])
+            {
+                Ok(rep) => BgJobResult {
+                    message: format!(
+                        "{} -> {} [{}] ({} {}, {:.1} KB)",
+                        loc.pick("已导出逐笔轨迹视频", "Exported trajectory video"),
+                        rep.output_path.display(),
+                        rep.backend.label(zh),
+                        rep.frame_count,
+                        loc.pick("帧", "frames"),
+                        (rep.file_bytes as f64) / 1024.0
+                    ),
+                    refresh_backend: true,
+                },
+                Err(err) => BgJobResult {
+                    message: format!(
+                        "{}: {err}",
+                        loc.pick("导出轨迹视频失败", "Trajectory export failed")
+                    ),
+                    refresh_backend: false,
+                },
+            }
+        });
+    }
+
+    fn start_install_ffmpeg_on_demand(&mut self) {
+        let loc = self.locale;
+        let label = loc
+            .pick(
+                "正在按需下载安装独立 FFmpeg 组件，请稍候…",
+                "Installing standalone FFmpeg on demand…",
+            )
+            .to_owned();
+        self.spawn_background_job(label, move || match install_ffmpeg_on_demand(None) {
+            Ok(bin_path) => BgJobResult {
+                message: format!(
+                    "{}: {}",
+                    loc.pick(
+                        "FFmpeg 按需安装就绪 (支持 H.264 MP4)",
+                        "FFmpeg ready for H.264 MP4"
+                    ),
+                    bin_path.display()
+                ),
+                refresh_backend: true,
+            },
+            Err(err) => BgJobResult {
+                message: format!(
+                    "{}: {err}",
+                    loc.pick(
+                        "按需安装 FFmpeg 失败（仍可使用内置视频导出）",
+                        "On-demand FFmpeg install failed (built-in export still works)"
+                    )
+                ),
+                refresh_backend: true,
+            },
+        });
+    }
+
+    fn save_project_to_path(&mut self, path: &Path) {
+        let loc = self.locale;
+        match SaierProjectDb::open(path) {
+            Ok(mut db) => match db.save_store(self.router.store()) {
+                Ok(stats) => {
+                    let (tl_frames, traj_bytes) = self.persist_timelapse_and_trajectory(&mut db);
+                    self.current_project_path = Some(path.to_path_buf());
+                    if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+                        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                            if !stem.is_empty() {
+                                tab.title = stem.to_owned();
+                            }
+                        }
+                    }
+                    self.last_saved_commit_id = self.router.store().head_commit_id("main").ok();
+                    self.last_autosave_commit_id = self.last_saved_commit_id;
+                    let autosave_path = autosave_project_path();
+                    if path != autosave_path {
+                        let _ = std::fs::remove_file(autosave_path);
+                        self.autosave_available_path = None;
+                    }
+                    self.record_recent_file(path);
+                    self.status_message = format!(
+                        "{} {} (+{} {}, {} {}, {} {} B)",
+                        loc.pick("已保存", "Saved"),
+                        path.display(),
+                        stats.written_tiles,
+                        loc.pick("瓦片", "tiles"),
+                        loc.pick("延时", "timelapse"),
+                        tl_frames,
+                        loc.pick("轨迹", "trajectory"),
+                        traj_bytes
+                    );
+                }
+                Err(e) => {
+                    self.status_message =
+                        format!("{}: {e}", loc.pick("保存工程失败", "Save project failed"));
+                }
+            },
+            Err(e) => {
+                self.status_message = format!(
+                    "{}: {e}",
+                    loc.pick("打开工程文件失败", "Open project failed")
+                );
+            }
+        }
+    }
+
+    fn load_project_from_path(&mut self, path: &Path) {
+        let loc = self.locale;
+        let Ok(db) = SaierProjectDb::open(path) else {
+            self.status_message = format!(
+                "{}: {}",
+                loc.pick("无法打开工程", "Cannot open project"),
+                path.display()
+            );
+            return;
+        };
+        match db.load_store() {
+            Ok(loaded) => {
+                let top_id = loaded
+                    .snapshot("main")
+                    .ok()
+                    .and_then(|s| s.node(s.root_id).and_then(|r| r.children.last().copied()))
+                    .unwrap_or(NodeId(1));
+                *self.router.store_mut() = loaded;
+                self.router.store_mut().add_observer(self.timelapse.clone());
+                self.active_layer = top_id;
+                self.restore_timelapse_and_trajectory(&db);
+                self.current_project_path = Some(path.to_path_buf());
+                if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        if !stem.is_empty() {
+                            tab.title = stem.to_owned();
+                        }
+                    }
+                }
+                self.last_saved_commit_id = self.router.store().head_commit_id("main").ok();
+                self.last_autosave_commit_id = self.last_saved_commit_id;
+                self.record_recent_file(path);
+                self.sync_canvas_dimensions_from_store();
+                self.committed_dirty = true;
+                self.refresh_layer_thumbnails();
+                self.refresh_navigator_thumbnail();
+                self.status_message =
+                    format!("{} {}", loc.pick("已载入", "Loaded"), path.display());
+            }
+            Err(e) => {
+                self.status_message =
+                    format!("{}: {e}", loc.pick("读取工程失败", "Load project failed"));
+            }
+        }
+    }
+
+    fn export_psd_to_path_action(&mut self, path: &Path) {
+        let loc = self.locale;
+        if let Ok(snap) = self.router.store().snapshot("main") {
+            match export_psd_to_path(&snap, self.router.store().pool(), path) {
+                Ok(st) => {
+                    self.status_message = format!(
+                        "{}: {} ({} {}, {:.1} KB)",
+                        loc.pick("已导出 PSD", "Exported PSD"),
+                        path.display(),
+                        st.layer_count,
+                        loc.pick("图层", "layers"),
+                        (st.bytes_written as f64) / 1024.0
+                    );
+                }
+                Err(e) => {
+                    self.status_message =
+                        format!("{}: {e}", loc.pick("导出 PSD 失败", "PSD export failed"));
+                }
+            }
+        }
+    }
+
+    fn import_psd_from_path_action(&mut self, path: &Path) {
+        let loc = self.locale;
+        match import_psd_from_path(path) {
+            Ok(loaded) => {
+                let top_id = loaded
+                    .snapshot("main")
+                    .ok()
+                    .and_then(|s| s.node(s.root_id).and_then(|r| r.children.last().copied()))
+                    .unwrap_or(NodeId(1));
+                *self.router.store_mut() = loaded;
+                self.timelapse.clear();
+                self.trajectory = TrajectoryRecorder::new();
+                self.router.store_mut().add_observer(self.timelapse.clone());
+                self.active_layer = top_id;
+                self.current_project_path = None;
+                self.sync_canvas_dimensions_from_store();
+                self.selection.clear();
+                self.rebuild_selection_contours();
+                self.free_transform = None;
+                self.committed_dirty = true;
+                self.refresh_layer_thumbnails();
+                self.refresh_navigator_thumbnail();
+                self.status_message = format!(
+                    "{}: {}",
+                    loc.pick("已导入 PSD", "Imported PSD"),
+                    path.display()
+                );
+            }
+            Err(e) => {
+                self.status_message =
+                    format!("{}: {e}", loc.pick("导入 PSD 失败", "PSD import failed"));
+            }
+        }
+    }
+
+    fn export_png_to_path(&mut self, path: &Path) {
+        let loc = self.locale;
+        let Some(rgba) = self.composite_committed_rgba() else {
+            return;
+        };
+        let write_res = (|| -> Result<(), String> {
+            let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+            let w = std::io::BufWriter::new(file);
+            let mut encoder = png::Encoder::new(w, self.canvas_w, self.canvas_h);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+            writer.write_image_data(&rgba).map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        match write_res {
+            Ok(()) => {
+                self.status_message = format!(
+                    "{}: {} ({}×{})",
+                    loc.pick("已导出 PNG", "Exported PNG"),
+                    path.display(),
+                    self.canvas_w,
+                    self.canvas_h
+                );
+            }
+            Err(e) => {
+                self.status_message =
+                    format!("{}: {e}", loc.pick("导出 PNG 失败", "PNG export failed"));
+            }
+        }
+    }
+
+    fn export_jpeg_to_path(&mut self, path: &Path) {
+        let loc = self.locale;
+        let Some(rgba) = self.composite_committed_rgba() else {
+            return;
+        };
+        match export_rgba8_to_jpeg_path(&rgba, self.canvas_w, self.canvas_h, 92, path) {
+            Ok(()) => {
+                self.status_message = format!(
+                    "{}: {} ({}×{})",
+                    loc.pick("已导出 JPEG", "Exported JPEG"),
+                    path.display(),
+                    self.canvas_w,
+                    self.canvas_h
+                );
+            }
+            Err(e) => {
+                self.status_message =
+                    format!("{}: {e}", loc.pick("导出 JPEG 失败", "JPEG export failed"));
+            }
+        }
+    }
+
+    fn import_image_as_layer(&mut self, path: &Path) {
+        let loc = self.locale;
+        let (src_w, src_h, rgba) = match decode_image_file_to_rgba8(path) {
+            Ok(decoded) => decoded,
+            Err(e) => {
+                self.status_message = format!(
+                    "{}: {e}",
+                    loc.pick("读取或解码图片失败", "Failed to decode image")
+                );
+                return;
+            }
+        };
+        if src_w == 0 || src_h == 0 {
+            return;
+        }
+        let layer_name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Image")
+            .to_owned();
+        let lid = self.router.store_mut().alloc_node_id();
+        let copy_w = src_w.min(self.canvas_w);
+        let copy_h = src_h.min(self.canvas_h);
+        let mut tiles: HashMap<TileCoord, TileBuffer> = HashMap::new();
+        for py in 0..copy_h {
+            for px in 0..copy_w {
+                let i = ((py * src_w + px) as usize) * 4;
+                let a = f32::from(rgba[i + 3]) / 255.0;
+                if a <= 1e-4 {
+                    continue;
+                }
+                let lr = srgb_u8_to_linear(rgba[i]) * a;
+                let lg = srgb_u8_to_linear(rgba[i + 1]) * a;
+                let lb = srgb_u8_to_linear(rgba[i + 2]) * a;
+                let coord = TileCoord::from_pixel(px as i32, py as i32);
+                let (ox, oy) = coord.pixel_origin();
+                let buf = tiles.entry(coord).or_default();
+                buf.set_pixel(
+                    (px as i32 - ox) as u32,
+                    (py as i32 - oy) as u32,
+                    [
+                        f32_to_u16(lr),
+                        f32_to_u16(lg),
+                        f32_to_u16(lb),
+                        f32_to_u16(a),
+                    ],
+                );
+            }
+        }
+        let mut deltas = Vec::new();
+        for (coord, buf) in tiles {
+            if let Some(after) = self.router.store_mut().pool_mut().insert(buf) {
+                deltas.push(TileDelta {
+                    coord,
+                    before: None,
+                    after: Some(after),
+                });
+            }
+        }
+        let mut cmds = vec![KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+            id: lid,
+            parent: NodeId(0),
+            index: None,
+            name: layer_name.clone(),
+            kind: NodeKind::Raster,
+            semantic: SemanticMeta::default(),
+        })];
+        if !deltas.is_empty() {
+            cmds.push(KernelCommand::PatchRasterTiles {
+                layer_id: lid,
+                deltas,
+                source_meta: None,
+            });
+        }
+        let _ = self.router.store_mut().commit(
+            "main",
+            loc.pick("导入图片图层", "Import Image Layer"),
+            AuthorKind::Human,
+            KernelCommand::Transaction {
+                label: loc.pick("导入图片图层", "Import Image Layer").to_owned(),
+                author: AuthorKind::Human,
+                commands: cmds,
+            },
+        );
+        self.active_layer = lid;
+        self.committed_dirty = true;
+        self.refresh_layer_thumbnails();
+        self.refresh_navigator_thumbnail();
+        self.status_message = format!(
+            "{} 「{}」({src_w}×{src_h})",
+            loc.pick("已导入图层", "Imported layer"),
+            layer_name
+        );
+    }
+
+    fn reset_to_new_canvas(&mut self, width: u32, height: u32, viewport_w: f32, viewport_h: f32) {
+        let w = width.clamp(16, 16384);
+        let h = height.clamp(16, 16384);
+        let loc = self.locale;
+        let mut store = DocumentStore::new(
+            w,
+            h,
+            ColorProfile::LinearRgba16 {
+                gamut: ColorGamut::DisplayP3,
+            },
+        );
+        self.timelapse = make_fresh_timelapse(self.timelapse_enabled);
+        store.add_observer(self.timelapse.clone());
+
+        let paper_layer = store.alloc_node_id();
+        let base_layer = store.alloc_node_id();
+        let line_layer = store.alloc_node_id();
+
+        let mut paper_buf = TileBuffer::new_empty();
+        for y in 0..TILE_SIZE {
+            for x in 0..TILE_SIZE {
+                paper_buf.blend_pixel_over(x, y, [0.985, 0.98, 0.968, 1.0], false);
+            }
+        }
+        let paper_tid = store.pool_mut().insert(paper_buf);
+        let mut paper_deltas = Vec::new();
+        if let Some(tid) = paper_tid {
+            let tiles_x = w.div_ceil(TILE_SIZE) as i32;
+            let tiles_y = h.div_ceil(TILE_SIZE) as i32;
+            for ty in 0..tiles_y {
+                for tx in 0..tiles_x {
+                    paper_deltas.push(TileDelta {
+                        coord: TileCoord { x: tx, y: ty },
+                        before: None,
+                        after: Some(tid),
+                    });
+                }
+            }
+        }
+
+        let _ = store.commit(
+            "main",
+            "Initialize new canvas",
+            AuthorKind::Human,
+            KernelCommand::Transaction {
+                label: "Initialize new canvas".to_owned(),
+                author: AuthorKind::Human,
+                commands: vec![
+                    KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                        id: paper_layer,
+                        parent: NodeId(0),
+                        index: None,
+                        name: loc.pick("纸张底色", "Paper").to_owned(),
+                        kind: NodeKind::Raster,
+                        semantic: SemanticMeta {
+                            role: SemanticRole::Background,
+                            ..Default::default()
+                        },
+                    }),
+                    KernelCommand::PatchRasterTiles {
+                        layer_id: paper_layer,
+                        deltas: paper_deltas,
+                        source_meta: None,
+                    },
+                    KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                        id: base_layer,
+                        parent: NodeId(0),
+                        index: None,
+                        name: loc.pick("底色", "Base Color").to_owned(),
+                        kind: NodeKind::Raster,
+                        semantic: SemanticMeta {
+                            role: SemanticRole::BaseColor,
+                            ..Default::default()
+                        },
+                    }),
+                    KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                        id: line_layer,
+                        parent: NodeId(0),
+                        index: None,
+                        name: loc.pick("线稿", "Line Art").to_owned(),
+                        kind: NodeKind::Raster,
+                        semantic: SemanticMeta {
+                            role: SemanticRole::LineArt,
+                            ..Default::default()
+                        },
+                    }),
+                ],
+            },
+        );
+
+        *self.router.store_mut() = store;
+        self.active_layer = line_layer;
+        self.current_project_path = None;
+        self.last_saved_commit_id = self.router.store().head_commit_id("main").ok();
+        self.last_autosave_commit_id = self.last_saved_commit_id;
+        self.trajectory = TrajectoryRecorder::new();
+        self.active_proposal_id = None;
+        self.bridge_slot_layers.clear();
+        self.sync_canvas_dimensions_from_store();
+        self.rotation_rad = 0.0;
+        self.flip_h = false;
+        self.center_canvas(viewport_w, viewport_h);
+        self.committed_dirty = true;
+        self.refresh_layer_thumbnails();
+        self.refresh_navigator_thumbnail();
+        self.status_message = format!("{} {w}×{h}", loc.pick("新建画布", "New canvas"));
+    }
+
+    fn transform_document_geometry(
+        &mut self,
+        new_w: u32,
+        new_h: u32,
+        label: &str,
+        map_raster: impl Fn(
+            &BTreeMap<TileCoord, TileId>,
+            &saier_scene::TilePool,
+            u32,
+            u32,
+        ) -> HashMap<TileCoord, TileBuffer>,
+        map_vector_pt: impl Fn(VectorPoint) -> VectorPoint,
+        scale_width: f32,
+    ) {
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return;
+        };
+        let old_w = self.canvas_w;
+        let old_h = self.canvas_h;
+        let nw = new_w.clamp(16, 16384);
+        let nh = new_h.clamp(16, 16384);
+
+        let mut layer_raster_updates = Vec::new();
+        let mut layer_vector_updates = Vec::new();
+
+        {
+            let pool = self.router.store().pool();
+            for (&nid, node) in snap.nodes.iter() {
+                if nid == snap.root_id {
+                    continue;
+                }
+                match &node.content {
+                    NodeContent::Raster { tiles } => {
+                        let next = map_raster(tiles, pool, old_w, old_h);
+                        layer_raster_updates.push((nid, (**tiles).clone(), next));
+                    }
+                    NodeContent::Vector {
+                        strokes,
+                        cached_tiles,
+                    } => {
+                        let old_s = (**strokes).clone();
+                        let new_s: Vec<VectorStroke> = old_s
+                            .iter()
+                            .map(|st| {
+                                let pts: Vec<VectorPoint> =
+                                    st.points.iter().copied().map(&map_vector_pt).collect();
+                                VectorStroke {
+                                    id: st.id,
+                                    brush_preset_id: st.brush_preset_id.clone(),
+                                    color: st.color,
+                                    width: (st.width * scale_width).max(0.5),
+                                    points: Arc::new(pts),
+                                }
+                            })
+                            .collect();
+                        layer_vector_updates.push((nid, old_s, new_s, (**cached_tiles).clone()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut cmds = vec![KernelCommand::SetCanvasSize {
+            width: nw,
+            height: nh,
+        }];
+
+        for (nid, old_tiles, mut next_tiles) in layer_raster_updates {
+            let mut coords: Vec<TileCoord> = next_tiles.keys().copied().collect();
+            for &c in old_tiles.keys() {
+                if !coords.contains(&c) {
+                    coords.push(c);
+                }
+            }
+            coords.sort();
+            let mut deltas = Vec::new();
+            for coord in coords {
+                let before = old_tiles.get(&coord).copied();
+                let after = next_tiles
+                    .remove(&coord)
+                    .and_then(|buf| self.router.store_mut().pool_mut().insert(buf));
+                if before != after {
+                    deltas.push(TileDelta {
+                        coord,
+                        before,
+                        after,
+                    });
+                }
+            }
+            if !deltas.is_empty() {
+                cmds.push(KernelCommand::PatchRasterTiles {
+                    layer_id: nid,
+                    deltas,
+                    source_meta: None,
+                });
+            }
+        }
+
+        for (nid, old_strokes, new_strokes, old_cached) in layer_vector_updates {
+            let mut scratch: HashMap<TileCoord, TileBuffer> = HashMap::new();
+            for stroke in &new_strokes {
+                let preset =
+                    BrushPreset::from_id(&stroke.brush_preset_id, (stroke.width * 0.5).max(0.5));
+                let mut dg = DabGenerator::new();
+                dg.begin_stroke();
+                for (i, pt) in stroke.points.iter().enumerate() {
+                    let sp = StrokePoint {
+                        x: pt.x,
+                        y: pt.y,
+                        pressure: pt.pressure,
+                        tilt_x: pt.tilt_x,
+                        tilt_y: pt.tilt_y,
+                        time_ms: (i as f64) * 4.0,
+                    };
+                    for dab in dg.add_point(&preset, stroke.color, sp) {
+                        for coord in touched_tiles_for_dab(&dab) {
+                            if let Some((ox, oy)) = Some(coord.pixel_origin()) {
+                                if ox >= nw as i32
+                                    || oy >= nh as i32
+                                    || ox + TILE_SIZE as i32 <= 0
+                                    || oy + TILE_SIZE as i32 <= 0
+                                {
+                                    continue;
+                                }
+                            }
+                            let buf = scratch.entry(coord).or_default();
+                            rasterize_dab_into_tile(buf, coord, &dab, false, false);
+                        }
+                    }
+                }
+            }
+            let mut ops: Vec<VectorOp> = old_strokes
+                .iter()
+                .map(|s| VectorOp::RemoveStroke { stroke_id: s.id })
+                .collect();
+            for s in new_strokes {
+                ops.push(VectorOp::AddStroke(s));
+            }
+            let mut coords: Vec<TileCoord> = scratch.keys().copied().collect();
+            for &c in old_cached.keys() {
+                if !coords.contains(&c) {
+                    coords.push(c);
+                }
+            }
+            coords.sort();
+            let mut deltas = Vec::new();
+            for coord in coords {
+                let before = old_cached.get(&coord).copied();
+                let after = scratch
+                    .remove(&coord)
+                    .and_then(|buf| self.router.store_mut().pool_mut().insert(buf));
+                if before != after {
+                    deltas.push(TileDelta {
+                        coord,
+                        before,
+                        after,
+                    });
+                }
+            }
+            cmds.push(KernelCommand::MutateVectorStrokes {
+                layer_id: nid,
+                ops,
+                tile_deltas: deltas,
+            });
+        }
+
+        if self
+            .router
+            .store_mut()
+            .commit(
+                "main",
+                label,
+                AuthorKind::Human,
+                KernelCommand::Transaction {
+                    label: label.to_owned(),
+                    author: AuthorKind::Human,
+                    commands: cmds,
+                },
+            )
+            .is_ok()
+        {
+            self.sync_canvas_dimensions_from_store();
+            self.committed_dirty = true;
+            self.refresh_layer_thumbnails();
+            self.refresh_navigator_thumbnail();
+        }
+    }
+
+    fn shift_and_clip_tiles(
+        tiles: &BTreeMap<TileCoord, TileId>,
+        pool: &saier_scene::TilePool,
+        old_size: (u32, u32),
+        new_size: (u32, u32),
+        offset: (i32, i32),
+    ) -> HashMap<TileCoord, TileBuffer> {
+        let (old_w, old_h) = old_size;
+        let (new_w, new_h) = new_size;
+        let (dx, dy) = offset;
+        let mut out: HashMap<TileCoord, TileBuffer> = HashMap::new();
+        for (&coord, &tid) in tiles {
+            let Some(src) = pool.get(tid) else {
+                continue;
+            };
+            let (ox, oy) = coord.pixel_origin();
+            for ly in 0..TILE_SIZE {
+                let sy = oy + ly as i32;
+                if sy < 0 || sy >= old_h as i32 {
+                    continue;
+                }
+                let ny = sy + dy;
+                if ny < 0 || ny >= new_h as i32 {
+                    continue;
+                }
+                for lx in 0..TILE_SIZE {
+                    let sx = ox + lx as i32;
+                    if sx < 0 || sx >= old_w as i32 {
+                        continue;
+                    }
+                    let nx = sx + dx;
+                    if nx < 0 || nx >= new_w as i32 {
+                        continue;
+                    }
+                    let px = src.get_pixel(lx, ly);
+                    if px[3] == 0 {
+                        continue;
+                    }
+                    let dcoord = TileCoord::from_pixel(nx, ny);
+                    let (dox, doy) = dcoord.pixel_origin();
+                    let dst = out.entry(dcoord).or_default();
+                    dst.set_pixel((nx - dox) as u32, (ny - doy) as u32, px);
+                }
+            }
+        }
+        out
+    }
+
+    fn resize_canvas_document(&mut self, width: u32, height: u32, anchor_center: bool) {
+        let nw = width.clamp(16, 16384);
+        let nh = height.clamp(16, 16384);
+        let dx = if anchor_center {
+            (nw as i32 - self.canvas_w as i32) / 2
+        } else {
+            0
+        };
+        let dy = if anchor_center {
+            (nh as i32 - self.canvas_h as i32) / 2
+        } else {
+            0
+        };
+        let label = self.locale.pick("调整画布大小", "Resize Canvas").to_owned();
+        self.transform_document_geometry(
+            nw,
+            nh,
+            &label,
+            |tiles, pool, ow, oh| {
+                Self::shift_and_clip_tiles(tiles, pool, (ow, oh), (nw, nh), (dx, dy))
+            },
+            |mut pt| {
+                pt.x += dx as f32;
+                pt.y += dy as f32;
+                pt
+            },
+            1.0,
+        );
+        self.status_message = format!("{label}: {nw}×{nh}");
+    }
+
+    fn crop_canvas_to_selection(&mut self) {
+        let Some(bounds) = self.selection.bounds() else {
+            self.status_message = self
+                .locale
+                .pick(
+                    "请先创建选区再裁剪画布",
+                    "Create a selection before cropping",
+                )
+                .to_owned();
+            return;
+        };
+        let nw = bounds.width.clamp(16, 16384);
+        let nh = bounds.height.clamp(16, 16384);
+        let dx = -(bounds.x as i32);
+        let dy = -(bounds.y as i32);
+        let label = self.locale.pick("裁剪画布", "Crop Canvas").to_owned();
+        self.transform_document_geometry(
+            nw,
+            nh,
+            &label,
+            |tiles, pool, ow, oh| {
+                Self::shift_and_clip_tiles(tiles, pool, (ow, oh), (nw, nh), (dx, dy))
+            },
+            |mut pt| {
+                pt.x += dx as f32;
+                pt.y += dy as f32;
+                pt
+            },
+            1.0,
+        );
+        self.selection.clear();
+        self.rebuild_selection_contours();
+        self.status_message = format!("{label}: {nw}×{nh}");
+    }
+
+    fn rescale_image_document(&mut self, width: u32, height: u32) {
+        let nw = width.clamp(16, 16384);
+        let nh = height.clamp(16, 16384);
+        let sx = (nw as f32) / (self.canvas_w.max(1) as f32);
+        let sy = (nh as f32) / (self.canvas_h.max(1) as f32);
+        let label = self
+            .locale
+            .pick("缩放图像分辨率", "Rescale Image")
+            .to_owned();
+        self.transform_document_geometry(
+            nw,
+            nh,
+            &label,
+            |tiles, pool, ow, oh| {
+                let mut out: HashMap<TileCoord, TileBuffer> = HashMap::new();
+                if tiles.is_empty() || ow == 0 || oh == 0 {
+                    return out;
+                }
+                let sample_src = |px: i32, py: i32| -> [f32; 4] {
+                    if px < 0 || py < 0 || px >= ow as i32 || py >= oh as i32 {
+                        return [0.0; 4];
+                    }
+                    let c = TileCoord::from_pixel(px, py);
+                    let Some(tid) = tiles.get(&c) else {
+                        return [0.0; 4];
+                    };
+                    let Some(buf) = pool.get(*tid) else {
+                        return [0.0; 4];
+                    };
+                    let (ox, oy) = c.pixel_origin();
+                    let raw = buf.get_pixel((px - ox) as u32, (py - oy) as u32);
+                    [
+                        u16_to_f32(raw[0]),
+                        u16_to_f32(raw[1]),
+                        u16_to_f32(raw[2]),
+                        u16_to_f32(raw[3]),
+                    ]
+                };
+                for ny in 0..nh {
+                    let src_y = ((ny as f32 + 0.5) / (nh as f32) * (oh as f32) - 0.5)
+                        .clamp(0.0, (oh - 1) as f32);
+                    let y0 = src_y.floor() as i32;
+                    let y1 = (y0 + 1).min(oh as i32 - 1);
+                    let ty = src_y - y0 as f32;
+                    for nx in 0..nw {
+                        let src_x = ((nx as f32 + 0.5) / (nw as f32) * (ow as f32) - 0.5)
+                            .clamp(0.0, (ow - 1) as f32);
+                        let x0 = src_x.floor() as i32;
+                        let x1 = (x0 + 1).min(ow as i32 - 1);
+                        let tx = src_x - x0 as f32;
+                        let p00 = sample_src(x0, y0);
+                        let p10 = sample_src(x1, y0);
+                        let p01 = sample_src(x0, y1);
+                        let p11 = sample_src(x1, y1);
+                        let a_top = p00[3] + (p10[3] - p00[3]) * tx;
+                        let a_bot = p01[3] + (p11[3] - p01[3]) * tx;
+                        let a = (a_top + (a_bot - a_top) * ty).clamp(0.0, 1.0);
+                        if a <= 1e-5 {
+                            continue;
+                        }
+                        let mut px = [0u16; 4];
+                        for ch in 0..4 {
+                            let top = p00[ch] + (p10[ch] - p00[ch]) * tx;
+                            let bot = p01[ch] + (p11[ch] - p01[ch]) * tx;
+                            px[ch] = f32_to_u16((top + (bot - top) * ty).clamp(0.0, 1.0));
+                        }
+                        let coord = TileCoord::from_pixel(nx as i32, ny as i32);
+                        let (ox, oy) = coord.pixel_origin();
+                        let buf = out.entry(coord).or_default();
+                        buf.set_pixel((nx as i32 - ox) as u32, (ny as i32 - oy) as u32, px);
+                    }
+                }
+                out
+            },
+            |mut pt| {
+                pt.x *= sx;
+                pt.y *= sy;
+                pt
+            },
+            (sx + sy) * 0.5,
+        );
+        self.status_message = format!("{label}: {nw}×{nh}");
+    }
+
+    fn flip_canvas_document(&mut self, horizontal: bool) {
+        let w = self.canvas_w;
+        let h = self.canvas_h;
+        let label = if horizontal {
+            self.locale
+                .pick("水平翻转画布图像", "Flip Document Horizontally")
+        } else {
+            self.locale
+                .pick("垂直翻转画布图像", "Flip Document Vertically")
+        }
+        .to_owned();
+        self.transform_document_geometry(
+            w,
+            h,
+            &label,
+            |tiles, pool, ow, oh| {
+                let mut out: HashMap<TileCoord, TileBuffer> = HashMap::new();
+                for (&coord, &tid) in tiles {
+                    let Some(src) = pool.get(tid) else {
+                        continue;
+                    };
+                    let (ox, oy) = coord.pixel_origin();
+                    for ly in 0..TILE_SIZE {
+                        let sy = oy + ly as i32;
+                        if sy < 0 || sy >= oh as i32 {
+                            continue;
+                        }
+                        let ny = if horizontal { sy } else { (oh as i32 - 1) - sy };
+                        for lx in 0..TILE_SIZE {
+                            let sx = ox + lx as i32;
+                            if sx < 0 || sx >= ow as i32 {
+                                continue;
+                            }
+                            let px = src.get_pixel(lx, ly);
+                            if px[3] == 0 {
+                                continue;
+                            }
+                            let nx = if horizontal { (ow as i32 - 1) - sx } else { sx };
+                            let dcoord = TileCoord::from_pixel(nx, ny);
+                            let (dox, doy) = dcoord.pixel_origin();
+                            out.entry(dcoord).or_default().set_pixel(
+                                (nx - dox) as u32,
+                                (ny - doy) as u32,
+                                px,
+                            );
+                        }
+                    }
+                }
+                out
+            },
+            |mut pt| {
+                if horizontal {
+                    pt.x = (w as f32) - pt.x;
+                } else {
+                    pt.y = (h as f32) - pt.y;
+                }
+                pt
+            },
+            1.0,
+        );
+        self.status_message = label;
+    }
+
+    fn rotate_canvas_document_90_cw(&mut self) {
+        let ow = self.canvas_w;
+        let oh = self.canvas_h;
+        let nw = oh;
+        let nh = ow;
+        let label = self
+            .locale
+            .pick("顺时针旋转画布 90°", "Rotate Document 90° CW")
+            .to_owned();
+        self.transform_document_geometry(
+            nw,
+            nh,
+            &label,
+            |tiles, pool, old_w, old_h| {
+                let mut out: HashMap<TileCoord, TileBuffer> = HashMap::new();
+                for (&coord, &tid) in tiles {
+                    let Some(src) = pool.get(tid) else {
+                        continue;
+                    };
+                    let (ox, oy) = coord.pixel_origin();
+                    for ly in 0..TILE_SIZE {
+                        let sy = oy + ly as i32;
+                        if sy < 0 || sy >= old_h as i32 {
+                            continue;
+                        }
+                        let nx = (old_h as i32 - 1) - sy;
+                        for lx in 0..TILE_SIZE {
+                            let sx = ox + lx as i32;
+                            if sx < 0 || sx >= old_w as i32 {
+                                continue;
+                            }
+                            let px = src.get_pixel(lx, ly);
+                            if px[3] == 0 {
+                                continue;
+                            }
+                            let ny = sx;
+                            let dcoord = TileCoord::from_pixel(nx, ny);
+                            let (dox, doy) = dcoord.pixel_origin();
+                            out.entry(dcoord).or_default().set_pixel(
+                                (nx - dox) as u32,
+                                (ny - doy) as u32,
+                                px,
+                            );
+                        }
+                    }
+                }
+                out
+            },
+            |mut pt| {
+                let old_x = pt.x;
+                pt.x = (oh as f32) - pt.y;
+                pt.y = old_x;
+                pt
+            },
+            1.0,
+        );
+        self.status_message = format!("{label} ({nw}×{nh})");
+    }
+
+    fn commit_active_vector_curve(&mut self) {
+        if self.active_vector_curve.len() < 2 {
+            self.active_vector_curve.clear();
+            return;
+        }
+        let pts = std::mem::take(&mut self.active_vector_curve);
+        let sid = self.router.store_mut().alloc_stroke_id();
+        let stroke = VectorStroke {
+            id: sid,
+            brush_preset_id: self.current_preset().id,
+            color: self.color,
+            width: self.brush_radius * 2.0,
+            points: Arc::new(pts),
+        };
+        self.commit_vector_stroke_add(stroke, "绘制矢量曲线");
+    }
+
+    fn commit_vector_stroke_add(&mut self, stroke: VectorStroke, label: &str) {
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return;
+        };
+        let Some(node) = snap.node(self.active_layer) else {
+            return;
+        };
+        let NodeContent::Vector {
+            strokes,
+            cached_tiles,
+        } = &node.content
+        else {
+            return;
+        };
+        let mut updated = (**strokes).clone();
+        updated.push(stroke.clone());
+        let mut scratch = rasterize_vector_strokes_to_tiles(&updated, node.lock_alpha);
+        let mut deltas = Vec::new();
+        for (coord, buf) in scratch.drain() {
+            let before = cached_tiles.get(&coord).copied();
+            let after = self.router.store_mut().pool_mut().insert(buf);
+            if before != after {
+                deltas.push(TileDelta {
+                    coord,
+                    before,
+                    after,
+                });
+            }
+        }
+        for &coord in cached_tiles.keys() {
+            if !deltas.iter().any(|d| d.coord == coord) {
+                deltas.push(TileDelta {
+                    coord,
+                    before: cached_tiles.get(&coord).copied(),
+                    after: None,
+                });
+            }
+        }
+        if self
+            .router
+            .store_mut()
+            .commit(
+                "main",
+                label,
+                AuthorKind::Human,
+                KernelCommand::MutateVectorStrokes {
+                    layer_id: self.active_layer,
+                    ops: vec![VectorOp::AddStroke(stroke)],
+                    tile_deltas: deltas,
+                },
+            )
+            .is_ok()
+        {
+            self.committed_dirty = true;
+            self.refresh_layer_thumbnails();
+        }
+    }
+
+    fn commit_vector_stroke_replace(&mut self, replacement: VectorStroke, label: &str) {
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return;
+        };
+        let Some(node) = snap.node(self.active_layer) else {
+            return;
+        };
+        let NodeContent::Vector {
+            strokes,
+            cached_tiles,
+        } = &node.content
+        else {
+            return;
+        };
+        let mut updated = (**strokes).clone();
+        if let Some(slot) = updated.iter_mut().find(|s| s.id == replacement.id) {
+            *slot = replacement.clone();
+        } else {
+            return;
+        }
+        let mut scratch = rasterize_vector_strokes_to_tiles(&updated, node.lock_alpha);
+        let mut deltas = Vec::new();
+        for (coord, buf) in scratch.drain() {
+            let before = cached_tiles.get(&coord).copied();
+            let after = self.router.store_mut().pool_mut().insert(buf);
+            if before != after {
+                deltas.push(TileDelta {
+                    coord,
+                    before,
+                    after,
+                });
+            }
+        }
+        for &coord in cached_tiles.keys() {
+            if !deltas.iter().any(|d| d.coord == coord) {
+                deltas.push(TileDelta {
+                    coord,
+                    before: cached_tiles.get(&coord).copied(),
+                    after: None,
+                });
+            }
+        }
+        if self
+            .router
+            .store_mut()
+            .commit(
+                "main",
+                label,
+                AuthorKind::Human,
+                KernelCommand::MutateVectorStrokes {
+                    layer_id: self.active_layer,
+                    ops: vec![VectorOp::ReplaceStroke(replacement)],
+                    tile_deltas: deltas,
+                },
+            )
+            .is_ok()
+        {
+            self.committed_dirty = true;
+            self.refresh_layer_thumbnails();
+        }
+    }
+
+    fn recolor_active_vector_layer(&mut self, color: [f32; 4]) {
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return;
+        };
+        let Some(node) = snap.node(self.active_layer) else {
+            return;
+        };
+        let NodeContent::Vector {
+            strokes,
+            cached_tiles,
+        } = &node.content
+        else {
+            return;
+        };
+        if strokes.is_empty() {
+            return;
+        }
+        let updated: Vec<VectorStroke> = strokes
+            .iter()
+            .map(|s| {
+                let mut cloned = s.clone();
+                cloned.color = color;
+                cloned
+            })
+            .collect();
+        let ops: Vec<VectorOp> = updated
+            .iter()
+            .cloned()
+            .map(VectorOp::ReplaceStroke)
+            .collect();
+        let mut scratch = rasterize_vector_strokes_to_tiles(&updated, node.lock_alpha);
+        let mut deltas = Vec::new();
+        for (coord, buf) in scratch.drain() {
+            let before = cached_tiles.get(&coord).copied();
+            let after = self.router.store_mut().pool_mut().insert(buf);
+            if before != after {
+                deltas.push(TileDelta {
+                    coord,
+                    before,
+                    after,
+                });
+            }
+        }
+        if self
+            .router
+            .store_mut()
+            .commit(
+                "main",
+                self.locale.pick("矢量图层统一改色", "Recolor Vector Layer"),
+                AuthorKind::Human,
+                KernelCommand::MutateVectorStrokes {
+                    layer_id: self.active_layer,
+                    ops,
+                    tile_deltas: deltas,
+                },
+            )
+            .is_ok()
+        {
+            self.committed_dirty = true;
+            self.refresh_layer_thumbnails();
+            self.status_message = self
+                .locale
+                .pick("已更新矢量图层线色", "Updated vector layer stroke color")
+                .to_owned();
+        }
+    }
+
+    fn rasterize_vector_layer(&mut self, id: NodeId) {
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return;
+        };
+        let Some(node) = snap.node(id) else {
+            return;
+        };
+        let NodeContent::Vector { cached_tiles, .. } = &node.content else {
+            return;
+        };
+        let parent_id = node.parent.unwrap_or(snap.root_id);
+        let insert_idx = snap
+            .node(parent_id)
+            .and_then(|p| p.children.iter().position(|&c| c == id));
+        let new_id = self.router.store_mut().alloc_node_id();
+        let deltas: Vec<TileDelta> = cached_tiles
+            .iter()
+            .map(|(&coord, &tid)| TileDelta {
+                coord,
+                before: None,
+                after: Some(tid),
+            })
+            .collect();
+        let mut cmds = vec![
+            KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                id: new_id,
+                parent: parent_id,
+                index: insert_idx,
+                name: format!("{} ({})", node.name, self.locale.pick("栅格", "Raster")),
+                kind: NodeKind::Raster,
+                semantic: node.semantic.clone(),
+            }),
+            KernelCommand::MutateSceneTree(TreeOp::SetNodeProps {
+                node_id: new_id,
+                patch: NodePropsPatch {
+                    visible: Some(node.visible),
+                    opacity: Some(node.opacity),
+                    blend_mode: Some(node.blend_mode),
+                    clipping_mask: Some(node.clipping_mask),
+                    lock_alpha: Some(node.lock_alpha),
+                    transform: Some(node.transform),
+                    ..Default::default()
+                },
+            }),
+        ];
+        if !deltas.is_empty() {
+            cmds.push(KernelCommand::PatchRasterTiles {
+                layer_id: new_id,
+                deltas,
+                source_meta: None,
+            });
+        }
+        cmds.push(KernelCommand::MutateSceneTree(TreeOp::DeleteNode {
+            node_id: id,
+        }));
+        if self
+            .router
+            .store_mut()
+            .commit(
+                "main",
+                self.locale.pick("矢量图层栅格化", "Rasterize Vector Layer"),
+                AuthorKind::Human,
+                KernelCommand::Transaction {
+                    label: self
+                        .locale
+                        .pick("矢量图层栅格化", "Rasterize Vector Layer")
+                        .to_owned(),
+                    author: AuthorKind::Human,
+                    commands: cmds,
+                },
+            )
+            .is_ok()
+        {
+            if self.active_layer == id {
+                self.active_layer = new_id;
+            }
+            self.active_vector_curve.clear();
+            self.active_vector_edit_drag = None;
+            self.selected_vector_anchor = None;
+            self.committed_dirty = true;
+            self.refresh_layer_thumbnails();
+            self.status_message = self
+                .locale
+                .pick("已将矢量图层转为栅格图层", "Rasterized vector layer")
+                .to_owned();
+        }
+    }
+
+    fn resolve_reference_layers(
+        &self,
+        snap: &DocumentSnapshot,
+        mode: SampleSourceMode,
+    ) -> Vec<NodeId> {
+        match mode {
+            SampleSourceMode::LineArt => snap
+                .nodes
+                .values()
+                .filter(|n| n.semantic.role == SemanticRole::LineArt)
+                .map(|n| n.id)
+                .collect(),
+            SampleSourceMode::AllVisible => Vec::new(),
+            SampleSourceMode::ActiveLayer => vec![self.active_layer],
+        }
+    }
+
+    fn apply_smudge_dabs(&mut self, dabs: &[saier_brush::BrushDab]) {
+        if dabs.is_empty() {
+            return;
+        }
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return;
+        };
+        let Some(node) = snap.node(self.active_layer) else {
+            return;
+        };
+        let Some(tiles) = node.tiles() else {
+            return;
+        };
+        let lock_alpha = node.lock_alpha;
+        let cfg = self.active_smudge_config();
+        let sample_all = self.smudge_sample_all_layers;
+
+        for dab in dabs {
+            Self::ensure_smudge_tiles_for_disk_in(
+                &mut self.smudge_tiles,
+                &mut self.smudge_touched,
+                tiles,
+                self.router.store().pool(),
+                dab.x,
+                dab.y,
+                dab.radius,
+            );
+            if sample_all {
+                let (min_tx, max_tx, min_ty, max_ty) =
+                    touched_tile_range_for_disk(dab.x, dab.y, dab.radius);
+                for ty in min_ty..=max_ty {
+                    for tx in min_tx..=max_tx {
+                        let coord = TileCoord { x: tx, y: ty };
+                        if self.smudge_sample_tiles.contains_key(&coord) {
+                            continue;
+                        }
+                        let (ox, oy) = coord.pixel_origin();
+                        let rx0 = ox.max(0) as u32;
+                        let ry0 = oy.max(0) as u32;
+                        let rx1 = (ox + TILE_SIZE as i32).min(self.canvas_w as i32) as u32;
+                        let ry1 = (oy + TILE_SIZE as i32).min(self.canvas_h as i32) as u32;
+                        let mut buf = TileBuffer::new_empty();
+                        if rx1 > rx0 && ry1 > ry0 {
+                            let roi = RectU32::new(rx0, ry0, rx1 - rx0, ry1 - ry0);
+                            let flat = composite_roi(&snap, self.router.store().pool(), roi);
+                            for py in 0..roi.height {
+                                let ly = (roi.y + py) as i32 - oy;
+                                for px in 0..roi.width {
+                                    let lx = (roi.x + px) as i32 - ox;
+                                    let i = ((py * roi.width + px) as usize) * 4;
+                                    let a = f32::from(flat[i + 3]) / 255.0;
+                                    if a > 1e-4 {
+                                        buf.set_pixel(
+                                            lx as u32,
+                                            ly as u32,
+                                            [
+                                                f32_to_u16(srgb_u8_to_linear(flat[i]) * a),
+                                                f32_to_u16(srgb_u8_to_linear(flat[i + 1]) * a),
+                                                f32_to_u16(srgb_u8_to_linear(flat[i + 2]) * a),
+                                                f32_to_u16(a),
+                                            ],
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        self.smudge_sample_tiles.insert(coord, buf);
+                    }
+                }
+            }
+            let src_opt = sample_all.then_some(&self.smudge_sample_tiles);
+            let sel_ref = (!self.selection.is_empty()).then_some(&self.selection);
+            apply_smudge_dab_with_source(
+                &mut self.smudge_tiles,
+                src_opt,
+                &mut self.smudge_state,
+                &cfg,
+                dab.x,
+                dab.y,
+                dab.radius,
+                lock_alpha,
+                sel_ref,
+            );
+            self.accumulate_dab_dirty(dab.x, dab.y, dab.radius);
+        }
+        if let Some(last) = dabs.last() {
+            self.last_doc_pos = Some([last.x, last.y]);
+        }
+    }
+
+    fn commit_gradient(&mut self, start: [f32; 2], end: [f32; 2]) {
+        let len = (end[0] - start[0]).hypot(end[1] - start[1]);
+        if len < 2.0 {
+            return;
+        }
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return;
+        };
+        let Some(node) = snap.node(self.active_layer) else {
+            return;
+        };
+        let Some(existing) = node.tiles() else {
+            return;
+        };
+        let lock_alpha = node.lock_alpha;
+        let has_sel = !self.selection.is_empty();
+        let c0 = self.color;
+        let c1 = if self.gradient_to_transparent {
+            [c0[0], c0[1], c0[2], 0.0]
+        } else {
+            self.secondary_color
+        };
+        let dx = end[0] - start[0];
+        let dy = end[1] - start[1];
+        let len2 = (dx * dx + dy * dy).max(1e-4);
+
+        let (x0, y0, x1, y1) = if let Some(b) = self.selection.bounds() {
+            (
+                b.x,
+                b.y,
+                (b.x + b.width).min(self.canvas_w),
+                (b.y + b.height).min(self.canvas_h),
+            )
+        } else {
+            (0, 0, self.canvas_w, self.canvas_h)
+        };
+
+        let mut working: HashMap<TileCoord, TileBuffer> = HashMap::new();
+        let pool = self.router.store().pool();
+        for py in y0..y1 {
+            let fy = py as f32 + 0.5;
+            for px in x0..x1 {
+                let sel_a = if has_sel {
+                    self.selection.alpha_at(px as i32, py as i32)
+                } else {
+                    1.0
+                };
+                if sel_a <= 0.0 {
+                    continue;
+                }
+                let fx = px as f32 + 0.5;
+                let t = if self.gradient_radial {
+                    ((fx - start[0]).hypot(fy - start[1]) / len).clamp(0.0, 1.0)
+                } else {
+                    (((fx - start[0]) * dx + (fy - start[1]) * dy) / len2).clamp(0.0, 1.0)
+                };
+                let r = c0[0] + (c1[0] - c0[0]) * t;
+                let g = c0[1] + (c1[1] - c0[1]) * t;
+                let b = c0[2] + (c1[2] - c0[2]) * t;
+                let a =
+                    ((c0[3] + (c1[3] - c0[3]) * t) * sel_a * self.brush_opacity).clamp(0.0, 1.0);
+                if a <= 1e-4 {
+                    continue;
+                }
+                let coord = TileCoord::from_pixel(px as i32, py as i32);
+                let buf = working.entry(coord).or_insert_with(|| {
+                    existing
+                        .get(&coord)
+                        .and_then(|tid| pool.get(*tid))
+                        .map(|arc| (**arc).clone())
+                        .unwrap_or_default()
+                });
+                let (ox, oy) = coord.pixel_origin();
+                buf.blend_pixel_over(
+                    (px as i32 - ox) as u32,
+                    (py as i32 - oy) as u32,
+                    [r, g, b, a],
+                    lock_alpha,
+                );
+            }
+        }
+
+        let mut deltas = Vec::new();
+        for (coord, buf) in working {
+            let before = existing.get(&coord).copied();
+            let after = self.router.store_mut().pool_mut().insert(buf);
+            if before != after {
+                deltas.push(TileDelta {
+                    coord,
+                    before,
+                    after,
+                });
+            }
+        }
+        if !deltas.is_empty() {
+            let _ = self.router.store_mut().commit(
+                "main",
+                self.locale.pick("渐变填充", "Gradient Fill"),
+                AuthorKind::Human,
+                KernelCommand::PatchRasterTiles {
+                    layer_id: self.active_layer,
+                    deltas,
+                    source_meta: None,
+                },
+            );
+            self.committed_dirty = true;
+            self.refresh_layer_thumbnails();
+            self.status_message = self
+                .locale
+                .pick("渐变填充完成", "Gradient fill complete")
+                .to_owned();
+        }
+    }
+
+    fn apply_raster_filter<F>(&mut self, label: &str, f: F)
+    where
+        F: FnOnce(&BTreeMap<TileCoord, TileId>, &mut saier_scene::TilePool) -> Vec<TileDelta>,
+    {
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return;
+        };
+        let Some(node) = snap.node(self.active_layer) else {
+            return;
+        };
+        let NodeContent::Raster { tiles } = &node.content else {
+            self.status_message = self
+                .locale
+                .pick(
+                    "滤镜仅支持栅格图层",
+                    "Filters require an active Raster layer",
+                )
+                .to_owned();
+            return;
+        };
+        let deltas = f(tiles, self.router.store_mut().pool_mut());
+        if !deltas.is_empty() {
+            let _ = self.router.store_mut().commit(
+                "main",
+                label,
+                AuthorKind::Human,
+                KernelCommand::PatchRasterTiles {
+                    layer_id: self.active_layer,
+                    deltas,
+                    source_meta: None,
+                },
+            );
+            self.committed_dirty = true;
+            self.refresh_layer_thumbnails();
+            self.status_message = format!(
+                "{}: {label}",
+                self.locale.pick("已应用滤镜", "Applied filter")
+            );
+        }
+    }
+
+    fn stamp_text_at(&mut self, dx: f32, dy: f32) {
+        let tiles = crate::text_render::rasterize_text_to_tiles(
+            &self.text_tool_content,
+            dx,
+            dy,
+            self.text_tool_size,
+            self.color,
+            self.canvas_w,
+            self.canvas_h,
+        );
+        if tiles.is_empty() {
+            return;
+        }
+        let lid = self.router.store_mut().alloc_node_id();
+        let label = format!(
+            "{}: {}",
+            self.locale.pick("文字", "Text"),
+            self.text_tool_content.chars().take(12).collect::<String>()
+        );
+        let mut deltas = Vec::new();
+        for (coord, buf) in tiles {
+            if let Some(after) = self.router.store_mut().pool_mut().insert(buf) {
+                deltas.push(TileDelta {
+                    coord,
+                    before: None,
+                    after: Some(after),
+                });
+            }
+        }
+        let cmds = vec![
+            KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                id: lid,
+                parent: NodeId(0),
+                index: None,
+                name: label.clone(),
+                kind: NodeKind::Raster,
+                semantic: SemanticMeta::default(),
+            }),
+            KernelCommand::PatchRasterTiles {
+                layer_id: lid,
+                deltas,
+                source_meta: None,
+            },
+        ];
+        if self
+            .router
+            .store_mut()
+            .commit(
+                "main",
+                label.clone(),
+                AuthorKind::Human,
+                KernelCommand::Transaction {
+                    label,
+                    author: AuthorKind::Human,
+                    commands: cmds,
+                },
+            )
+            .is_ok()
+        {
+            self.active_layer = lid;
+            self.committed_dirty = true;
+            self.refresh_layer_thumbnails();
+            self.status_message = self
+                .locale
+                .pick("已创建文字图层", "Created text layer")
+                .to_owned();
+        }
+    }
+
+    /// Initializes desktop session preferences and checks for crash/autosave recovery.
+    pub fn init_desktop_session(&mut self) {
+        let prefs = StudioPreferences::load();
+        self.prefs_loaded = true;
+        if let Some(loc) = prefs.locale {
+            self.locale = loc;
+        }
+        if let Some(theme_id) = &prefs.theme_id {
+            if self.themes.select(theme_id) {
+                self.dark_theme = self.themes.active().is_dark;
+            }
+        }
+        if let Some(preset) = prefs.keymap_preset {
+            self.keymap = KeymapRegistry::from_preset(preset);
+        }
+        if !prefs.user_swatches.is_empty() {
+            self.user_swatches = prefs.user_swatches;
+        }
+        if !prefs.recent_files.is_empty() {
+            self.recent_files = prefs.recent_files;
+        }
+        self.show_left_dock = prefs.show_left_dock;
+        self.show_right_dock = prefs.show_right_dock;
+
+        let autosave_path = autosave_project_path();
+        if autosave_path.exists() {
+            self.autosave_available_path = Some(autosave_path);
+        }
+    }
+
+    /// Persists user preferences (locale, theme, keymap, swatches, recent files, dock visibility).
+    pub fn save_user_preferences(&self) {
+        let prefs = StudioPreferences {
+            locale: Some(self.locale),
+            theme_id: Some(self.themes.active().id.clone()),
+            keymap_preset: Some(self.keymap.preset()),
+            user_swatches: self.user_swatches.clone(),
+            recent_files: self.recent_files.clone(),
+            show_left_dock: self.show_left_dock,
+            show_right_dock: self.show_right_dock,
+        };
+        prefs.save();
+    }
+
+    fn save_user_preferences_if_loaded(&self) {
+        if self.prefs_loaded {
+            self.save_user_preferences();
+        }
+    }
+
+    /// Returns `true` if the active document has commits beyond the last saved state.
+    #[must_use]
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.router.store().head_commit_id("main").ok() != self.last_saved_commit_id
+    }
+
+    /// Returns `true` once a quit request has been approved by the user (or no unsaved edits).
+    #[must_use]
+    pub const fn should_quit(&self) -> bool {
+        self.quit_approved
+    }
+
+    /// Writes a background recovery snapshot if uncommitted edits occurred since last autosave.
+    pub fn autosave_if_dirty(&mut self) {
+        if self.drawing_active {
+            return;
+        }
+        let head = self.router.store().head_commit_id("main").ok();
+        if head == self.last_saved_commit_id || head == self.last_autosave_commit_id {
+            return;
+        }
+        let path = autosave_project_path();
+        if let Ok(mut db) = SaierProjectDb::open(&path) {
+            if db.save_store(self.router.store()).is_ok() {
+                let _ = self.persist_timelapse_and_trajectory(&mut db);
+                self.last_autosave_commit_id = head;
+            }
+        }
+    }
+
+    fn restore_autosave_session(&mut self) {
+        let loc = self.locale;
+        let path = self
+            .autosave_available_path
+            .take()
+            .unwrap_or_else(autosave_project_path);
+        let Ok(db) = SaierProjectDb::open(&path) else {
+            self.status_message = loc
+                .pick("无法读取自动恢复文件", "Failed to read autosave recovery")
+                .to_owned();
+            return;
+        };
+        if let Ok(loaded) = db.load_store() {
+            let top_id = loaded
+                .snapshot("main")
+                .ok()
+                .and_then(|s| s.node(s.root_id).and_then(|r| r.children.last().copied()))
+                .unwrap_or(NodeId(1));
+            *self.router.store_mut() = loaded;
+            self.router.store_mut().add_observer(self.timelapse.clone());
+            self.active_layer = top_id;
+            self.restore_timelapse_and_trajectory(&db);
+            self.current_project_path = None;
+            // Mark restored document as unsaved so quit/save prompts remind the user to save it.
+            self.last_saved_commit_id = None;
+            self.last_autosave_commit_id = self.router.store().head_commit_id("main").ok();
+            self.sync_canvas_dimensions_from_store();
+            self.committed_dirty = true;
+            self.refresh_layer_thumbnails();
+            self.refresh_navigator_thumbnail();
+            self.status_message = loc
+                .pick("已恢复上次自动保存的工程", "Restored autosaved session")
+                .to_owned();
+        }
+    }
+
+    fn record_recent_file(&mut self, path: &Path) {
+        if path == autosave_project_path() {
+            return;
+        }
+        let s = path.display().to_string();
+        self.recent_files.retain(|item| item != &s);
+        self.recent_files.insert(0, s);
+        self.recent_files.truncate(10);
+        self.save_user_preferences_if_loaded();
+    }
+
+    fn handle_drop_file(&mut self, path: &Path) {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        match ext.as_str() {
+            "saier" | "sqlite" | "db" => self.load_project_from_path(path),
+            "psd" => self.import_psd_from_path_action(path),
+            "png" | "jpg" | "jpeg" | "webp" | "bmp" => self.import_image_as_layer(path),
+            _ => {
+                self.status_message = format!(
+                    "{}: .{}",
+                    self.locale
+                        .pick("不支持拖放文件类型", "Unsupported dropped file"),
+                    ext
+                );
+            }
+        }
+    }
+
+    fn selection_or_layer_bounds(&self, tiles: &BTreeMap<TileCoord, TileId>) -> Option<RectU32> {
+        if let Some(b) = self.selection.bounds() {
+            return Some(b);
+        }
+        let mut min_x = u32::MAX;
+        let mut min_y = u32::MAX;
+        let mut max_x = 0u32;
+        let mut max_y = 0u32;
+        let mut any = false;
+        let pool = self.router.store().pool();
+        for (coord, tid) in tiles {
+            let Some(buf) = pool.get(*tid) else {
+                continue;
+            };
+            if buf.is_empty() {
+                continue;
+            }
+            for ly in 0..TILE_SIZE {
+                let py = coord.y * TILE_SIZE as i32 + ly as i32;
+                if py < 0 || py >= self.canvas_h as i32 {
+                    continue;
+                }
+                for lx in 0..TILE_SIZE {
+                    let px = coord.x * TILE_SIZE as i32 + lx as i32;
+                    if px < 0 || px >= self.canvas_w as i32 {
+                        continue;
+                    }
+                    let px_u = buf.get_pixel(lx, ly);
+                    if px_u[3] > 0 {
+                        any = true;
+                        min_x = min_x.min(px as u32);
+                        min_y = min_y.min(py as u32);
+                        max_x = max_x.max(px as u32);
+                        max_y = max_y.max(py as u32);
+                    }
+                }
+            }
+        }
+        any.then(|| RectU32 {
+            x: min_x,
+            y: min_y,
+            width: max_x - min_x + 1,
+            height: max_y - min_y + 1,
+        })
+    }
+
+    fn copy_selection(&mut self) {
+        let loc = self.locale;
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return;
+        };
+        let Some(node) = snap.node(self.active_layer) else {
+            return;
+        };
+        let Some(tiles) = node.tiles() else {
+            self.status_message = loc
+                .pick("当前图层不支持复制像素", "Copy requires a raster layer")
+                .to_owned();
+            return;
+        };
+        let Some(bounds) = self.selection_or_layer_bounds(tiles) else {
+            self.status_message = loc.pick("当前选区或图层为空", "Nothing to copy").to_owned();
+            return;
+        };
+        let pool = self.router.store().pool();
+        let has_sel = !self.selection.is_empty();
+        let mut pixels = vec![[0u16; 4]; (bounds.width * bounds.height) as usize];
+        let mut non_empty = false;
+        for row in 0..bounds.height {
+            let py = bounds.y + row;
+            let ty = (py / TILE_SIZE) as i32;
+            let ly = py % TILE_SIZE;
+            for col in 0..bounds.width {
+                let px = bounds.x + col;
+                let tx = (px / TILE_SIZE) as i32;
+                let lx = px % TILE_SIZE;
+                let sel_a = if has_sel {
+                    self.selection.alpha_at(px as i32, py as i32)
+                } else {
+                    1.0
+                };
+                if sel_a <= 0.0 {
+                    continue;
+                }
+                let Some(buf) = tiles
+                    .get(&TileCoord { x: tx, y: ty })
+                    .and_then(|id| pool.get(*id))
+                else {
+                    continue;
+                };
+                let mut src = buf.get_pixel(lx, ly);
+                if src[3] == 0 {
+                    continue;
+                }
+                if has_sel && sel_a < 1.0 {
+                    for ch in &mut src {
+                        *ch = f32_to_u16(u16_to_f32(*ch) * sel_a);
+                    }
+                }
+                pixels[(row * bounds.width + col) as usize] = src;
+                non_empty = true;
+            }
+        }
+        if !non_empty {
+            self.status_message = loc
+                .pick("选区内没有像素", "No pixels inside selection")
+                .to_owned();
+            return;
+        }
+        self.clipboard = Some(ClipboardBuffer {
+            width: bounds.width,
+            height: bounds.height,
+            origin_x: bounds.x,
+            origin_y: bounds.y,
+            pixels,
+        });
+        self.status_message = format!(
+            "{} ({}×{})",
+            loc.pick("已复制像素", "Copied pixels"),
+            bounds.width,
+            bounds.height
+        );
+    }
+
+    fn cut_selection(&mut self) {
+        self.copy_selection();
+        let Some(clip) = self.clipboard.clone() else {
+            return;
+        };
+        let loc = self.locale;
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return;
+        };
+        let Some(node) = snap.node(self.active_layer) else {
+            return;
+        };
+        let Some(tiles) = node.tiles() else {
+            return;
+        };
+        let has_sel = !self.selection.is_empty();
+        let tx0 = (clip.origin_x / TILE_SIZE) as i32;
+        let ty0 = (clip.origin_y / TILE_SIZE) as i32;
+        let tx1 = ((clip.origin_x + clip.width.saturating_sub(1)) / TILE_SIZE) as i32;
+        let ty1 = ((clip.origin_y + clip.height.saturating_sub(1)) / TILE_SIZE) as i32;
+
+        let mut new_tile_bufs: Vec<(TileCoord, Option<TileId>, TileBuffer)> = Vec::new();
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                let coord = TileCoord { x: tx, y: ty };
+                let Some(&before_tid) = tiles.get(&coord) else {
+                    continue;
+                };
+                let Some(orig_buf) = self.router.store().pool().get(before_tid) else {
+                    continue;
+                };
+                let mut edited = (**orig_buf).clone();
+                let mut touched = false;
+                for ly in 0..TILE_SIZE {
+                    let py = ty * TILE_SIZE as i32 + ly as i32;
+                    if py < clip.origin_y as i32 || py >= (clip.origin_y + clip.height) as i32 {
+                        continue;
+                    }
+                    for lx in 0..TILE_SIZE {
+                        let px = tx * TILE_SIZE as i32 + lx as i32;
+                        if px < clip.origin_x as i32 || px >= (clip.origin_x + clip.width) as i32 {
+                            continue;
+                        }
+                        let sel_a = if has_sel {
+                            self.selection.alpha_at(px, py)
+                        } else {
+                            1.0
+                        };
+                        if sel_a > 0.0 {
+                            edited.erase_pixel(lx, ly, sel_a);
+                            touched = true;
+                        }
+                    }
+                }
+                if touched {
+                    new_tile_bufs.push((coord, Some(before_tid), edited));
+                }
+            }
+        }
+        if new_tile_bufs.is_empty() {
+            return;
+        }
+        let mut deltas = Vec::with_capacity(new_tile_bufs.len());
+        for (coord, before, buf) in new_tile_bufs {
+            let after = if buf.is_empty() {
+                None
+            } else {
+                self.router.store_mut().pool_mut().insert(buf)
+            };
+            deltas.push(TileDelta {
+                coord,
+                before,
+                after,
+            });
+        }
+        if self
+            .router
+            .store_mut()
+            .commit(
+                "main",
+                loc.pick("剪切", "Cut"),
+                AuthorKind::Human,
+                KernelCommand::PatchRasterTiles {
+                    layer_id: self.active_layer,
+                    deltas,
+                    source_meta: None,
+                },
+            )
+            .is_ok()
+        {
+            self.committed_dirty = true;
+            self.refresh_layer_thumbnails();
+            self.refresh_navigator_thumbnail();
+            self.status_message = loc.pick("已剪切到剪贴板", "Cut to clipboard").to_owned();
+        }
+    }
+
+    fn paste_clipboard(&mut self) {
+        let loc = self.locale;
+        let Some(clip) = self.clipboard.clone() else {
+            self.status_message = loc.pick("剪贴板为空", "Clipboard is empty").to_owned();
+            return;
+        };
+        let mut tile_map: HashMap<TileCoord, TileBuffer> = HashMap::new();
+        for row in 0..clip.height {
+            let py = clip.origin_y + row;
+            if py >= self.canvas_h {
+                continue;
+            }
+            let ty = (py / TILE_SIZE) as i32;
+            let ly = py % TILE_SIZE;
+            for col in 0..clip.width {
+                let px = clip.origin_x + col;
+                if px >= self.canvas_w {
+                    continue;
+                }
+                let rgba = clip.pixels[(row * clip.width + col) as usize];
+                if rgba[3] == 0 {
+                    continue;
+                }
+                let tx = (px / TILE_SIZE) as i32;
+                let lx = px % TILE_SIZE;
+                let buf = tile_map
+                    .entry(TileCoord { x: tx, y: ty })
+                    .or_insert_with(TileBuffer::new_empty);
+                buf.set_pixel(lx, ly, rgba);
+            }
+        }
+        let lid = self.router.store_mut().alloc_node_id();
+        let mut deltas = Vec::new();
+        for (coord, buf) in tile_map {
+            if buf.is_empty() {
+                continue;
+            }
+            if let Some(after) = self.router.store_mut().pool_mut().insert(buf) {
+                deltas.push(TileDelta {
+                    coord,
+                    before: None,
+                    after: Some(after),
+                });
+            }
+        }
+        let label = loc.pick("粘贴图层", "Pasted Layer").to_owned();
+        let mut cmds = vec![KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+            id: lid,
+            parent: NodeId(0),
+            index: None,
+            name: label.clone(),
+            kind: NodeKind::Raster,
+            semantic: SemanticMeta::default(),
+        })];
+        if !deltas.is_empty() {
+            cmds.push(KernelCommand::PatchRasterTiles {
+                layer_id: lid,
+                deltas,
+                source_meta: None,
+            });
+        }
+        if self
+            .router
+            .store_mut()
+            .commit(
+                "main",
+                label,
+                AuthorKind::Human,
+                KernelCommand::Transaction {
+                    label: loc.pick("粘贴", "Paste").to_owned(),
+                    author: AuthorKind::Human,
+                    commands: cmds,
+                },
+            )
+            .is_ok()
+        {
+            self.active_layer = lid;
+            self.committed_dirty = true;
+            self.refresh_layer_thumbnails();
+            self.refresh_navigator_thumbnail();
+            self.status_message = loc.pick("已粘贴为新图层", "Pasted as new layer").to_owned();
+        }
+    }
+
+    fn duplicate_layer(&mut self, id: NodeId) {
+        let loc = self.locale;
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return;
+        };
+        let Some(node) = snap.node(id) else {
+            return;
+        };
+        let parent_id = node.parent.unwrap_or(snap.root_id);
+        let insert_idx = snap
+            .node(parent_id)
+            .and_then(|p| p.children.iter().position(|&c| c == id))
+            .map(|i| i + 1);
+        let new_id = self.router.store_mut().alloc_node_id();
+        let new_name = format!("{} {}", node.name, loc.pick("副本", "Copy"));
+        let kind = match &node.content {
+            NodeContent::Group => NodeKind::Group,
+            NodeContent::Raster { .. } => NodeKind::Raster,
+            NodeContent::Vector { .. } => NodeKind::Vector,
+            NodeContent::Adjustment(spec) => NodeKind::Adjustment(spec.clone()),
+        };
+        let mut cmds = vec![
+            KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                id: new_id,
+                parent: parent_id,
+                index: insert_idx,
+                name: new_name.clone(),
+                kind,
+                semantic: node.semantic.clone(),
+            }),
+            KernelCommand::MutateSceneTree(TreeOp::SetNodeProps {
+                node_id: new_id,
+                patch: NodePropsPatch {
+                    visible: Some(node.visible),
+                    opacity: Some(node.opacity),
+                    blend_mode: Some(node.blend_mode),
+                    clipping_mask: Some(node.clipping_mask),
+                    lock_alpha: Some(node.lock_alpha),
+                    transform: Some(node.transform),
+                    watercolor_fringe: Some(node.watercolor_fringe),
+                    ..Default::default()
+                },
+            }),
+        ];
+        if let NodeContent::Raster { tiles } = &node.content {
+            let deltas: Vec<TileDelta> = tiles
+                .iter()
+                .map(|(&coord, &tid)| TileDelta {
+                    coord,
+                    before: None,
+                    after: Some(tid),
+                })
+                .collect();
+            if !deltas.is_empty() {
+                cmds.push(KernelCommand::PatchRasterTiles {
+                    layer_id: new_id,
+                    deltas,
+                    source_meta: None,
+                });
+            }
+        } else if let NodeContent::Vector { strokes, .. } = &node.content {
+            let ops: Vec<VectorOp> = strokes
+                .iter()
+                .map(|st| {
+                    let mut cloned = st.clone();
+                    cloned.id = self.router.store_mut().alloc_stroke_id();
+                    VectorOp::AddStroke(cloned)
+                })
+                .collect();
+            if !ops.is_empty() {
+                cmds.push(KernelCommand::MutateVectorStrokes {
+                    layer_id: new_id,
+                    ops,
+                    tile_deltas: Vec::new(),
+                });
+            }
+        }
+        if let Some(mask_tiles) = &node.mask_tiles {
+            let init_fill: Vec<(TileCoord, TileId)> = mask_tiles
+                .iter()
+                .map(|(&coord, &tid)| (coord, tid))
+                .collect();
+            cmds.push(KernelCommand::MutateSceneTree(TreeOp::SetLayerMask {
+                node_id: new_id,
+                enabled: node.mask_enabled,
+                clear_mask: false,
+                init_fill_tiles: Some(init_fill),
+            }));
+        }
+        if self
+            .router
+            .store_mut()
+            .commit(
+                "main",
+                loc.pick("复制图层", "Duplicate Layer"),
+                AuthorKind::Human,
+                KernelCommand::Transaction {
+                    label: new_name,
+                    author: AuthorKind::Human,
+                    commands: cmds,
+                },
+            )
+            .is_ok()
+        {
+            self.active_layer = new_id;
+            self.committed_dirty = true;
+            self.refresh_layer_thumbnails();
+            self.refresh_navigator_thumbnail();
+            self.status_message = loc.pick("已复制图层", "Layer duplicated").to_owned();
+        }
+    }
+
+    fn rename_layer(&mut self, id: NodeId, name: String) {
+        let trimmed = name.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self
+            .router
+            .store_mut()
+            .commit(
+                "main",
+                self.locale.pick("重命名图层", "Rename Layer"),
+                AuthorKind::Human,
+                KernelCommand::MutateSceneTree(TreeOp::SetNodeProps {
+                    node_id: id,
+                    patch: NodePropsPatch {
+                        name: Some(trimmed.clone()),
+                        ..Default::default()
+                    },
+                }),
+            )
+            .is_ok()
+        {
+            self.status_message = format!(
+                "{}: {trimmed}",
+                self.locale.pick("图层已重命名", "Renamed layer")
+            );
+        }
+    }
+
+    /// Attaches the desktop `wgpu` engine so large round brush strokes can use compute acceleration.
+    pub fn set_gpu_engine(&mut self, gpu: Arc<GpuEngine>) {
+        self.gpu_engine = Some(gpu);
+    }
+
+    fn can_use_gpu_brush(
+        &self,
+        custom_tip: Option<&CustomBrushTip>,
+        selection: Option<&SelectionMask>,
+        dabs: &[saier_brush::BrushDab],
+    ) -> bool {
+        if self.gpu_engine.is_none()
+            || custom_tip.is_some()
+            || selection.is_some()
+            || self.brush_texture != BrushTextureKind::None
+            || !matches!(
+                self.tool,
+                ActiveTool::Pen | ActiveTool::Airbrush | ActiveTool::Eraser
+            )
+            || (self.brush_roundness - 1.0).abs() >= 0.02
+            || self.brush_scatter > 0.001
+            || self.brush_size_jitter > 0.001
+            || self.brush_angle_jitter > 0.001
+            || self
+                .live_session
+                .as_ref()
+                .is_some_and(LiveStrokeSession::is_mask_mode)
+        {
+            return false;
+        }
+        dabs.iter().any(|d| d.radius >= 24.0)
+    }
+
+    fn swap_active_with_tab(&mut self, idx: usize) {
+        let Some(tab) = self.tabs.get_mut(idx) else {
+            return;
+        };
+        std::mem::swap(&mut self.canvas_w, &mut tab.canvas_w);
+        std::mem::swap(&mut self.canvas_h, &mut tab.canvas_h);
+        std::mem::swap(
+            &mut self.current_project_path,
+            &mut tab.current_project_path,
+        );
+        std::mem::swap(self.router.store_mut(), &mut tab.store);
+        std::mem::swap(&mut self.active_layer, &mut tab.active_layer);
+        std::mem::swap(&mut self.zoom, &mut tab.zoom);
+        std::mem::swap(&mut self.pan, &mut tab.pan);
+        std::mem::swap(&mut self.rotation_rad, &mut tab.rotation_rad);
+        std::mem::swap(&mut self.flip_h, &mut tab.flip_h);
+        std::mem::swap(&mut self.selection, &mut tab.selection);
+        std::mem::swap(&mut self.timelapse, &mut tab.timelapse);
+        std::mem::swap(&mut self.trajectory, &mut tab.trajectory);
+        std::mem::swap(
+            &mut self.last_saved_commit_id,
+            &mut tab.last_saved_commit_id,
+        );
+        std::mem::swap(
+            &mut self.last_autosave_commit_id,
+            &mut tab.last_autosave_commit_id,
+        );
+    }
+
+    fn refresh_after_tab_switch(&mut self) {
+        let len = (self.canvas_w as usize) * (self.canvas_h as usize) * 4;
+        if self.overlay_rgba.len() != len {
+            self.overlay_rgba = vec![0u8; len];
+        } else {
+            self.overlay_rgba.fill(0);
+        }
+        self.committed_rgba_cache.clear();
+        self.free_transform = None;
+        self.live_session = None;
+        self.active_vector_freehand = None;
+        self.active_vector_curve.clear();
+        self.active_proposal_id = None;
+        self.active_layer_cache.invalidate();
+        self.live_dirty_tiles.clear();
+        self.rebuild_selection_contours();
+        self.overlay_dirty = true;
+        self.committed_dirty = true;
+        self.refresh_layer_thumbnails();
+        self.refresh_navigator_thumbnail();
+    }
+
+    fn new_document_tab(&mut self, width: u32, height: u32, viewport_w: f32, viewport_h: f32) {
+        self.swap_active_with_tab(self.active_tab_index);
+        let tab_num = self.next_tab_id;
+        self.next_tab_id += 1;
+        let title = format!("{} {}", self.locale.pick("未命名", "Untitled"), tab_num);
+        self.tabs.push(DocumentTabSnapshot::placeholder(
+            tab_num,
+            title,
+            self.timelapse_enabled,
+        ));
+        self.active_tab_index = self.tabs.len() - 1;
+        self.reset_to_new_canvas(width, height, viewport_w, viewport_h);
+        self.status_message = format!(
+            "{} ({}×{})",
+            self.locale.pick("已新建文档标签页", "New document tab"),
+            self.canvas_w,
+            self.canvas_h
+        );
+    }
+
+    fn switch_document_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() || idx == self.active_tab_index {
+            return;
+        }
+        self.swap_active_with_tab(self.active_tab_index);
+        self.swap_active_with_tab(idx);
+        self.active_tab_index = idx;
+        self.refresh_after_tab_switch();
+        if let Some(tab) = self.tabs.get(idx) {
+            self.status_message = format!(
+                "{}: {}",
+                self.locale.pick("切换文档", "Switched document"),
+                tab.title
+            );
+        }
+    }
+
+    fn close_document_tab(&mut self, idx: usize) {
+        if self.tabs.len() <= 1 || idx >= self.tabs.len() {
+            return;
+        }
+        if idx == self.active_tab_index {
+            let next_idx = if idx + 1 < self.tabs.len() {
+                idx + 1
+            } else {
+                idx - 1
+            };
+            self.swap_active_with_tab(next_idx);
+            self.tabs.remove(idx);
+            self.active_tab_index = if next_idx > idx {
+                next_idx - 1
+            } else {
+                next_idx
+            };
+            self.refresh_after_tab_switch();
+        } else {
+            self.tabs.remove(idx);
+            if idx < self.active_tab_index {
+                self.active_tab_index -= 1;
+            }
+        }
+    }
+
+    /// Returns `(width, height, rgba_bytes, revision)` for the floating reference image window.
+    #[must_use]
+    pub fn reference_image_pixels(&self) -> (u32, u32, &[u8], u64) {
+        (
+            self.ref_image.width,
+            self.ref_image.height,
+            &self.ref_image.rgba,
+            self.ref_image.revision,
+        )
+    }
+
+    /// Advances frame animation playback when enabled and playing. Returns `true` if frame changed.
+    pub fn tick_animation(&mut self, dt_secs: f32) -> bool {
+        if !self.animation.enabled || !self.animation.playing {
+            return false;
+        }
+        let frame_count = self.collect_animation_frame_ids().len();
+        if frame_count <= 1 {
+            return false;
+        }
+        let interval = 1.0 / self.animation.fps.max(1.0);
+        self.animation.accumulator_sec += dt_secs.max(0.0);
+        if self.animation.accumulator_sec < interval {
+            return false;
+        }
+        self.animation.accumulator_sec %= interval;
+        let next = (self.animation.current_frame + 1) % frame_count;
+        self.select_animation_frame(next);
+        true
+    }
+
+    fn apply_liquify_step(&mut self, center: [f32; 2], delta: [f32; 2]) {
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return;
+        };
+        let Some(node) = snap.node(self.active_layer) else {
+            return;
+        };
+        let lock_alpha = node.lock_alpha;
+        let Some(base_tiles) = node.tiles() else {
+            return;
+        };
+        let radius = self.brush_radius.max(4.0);
+        let pad_r = radius * 1.85 + 8.0;
+        let (min_tx, max_tx, min_ty, max_ty) =
+            touched_tile_range_for_disk(center[0], center[1], pad_r);
+        let pool = self.router.store().pool();
+        for ty in min_ty..=max_ty {
+            for tx in min_tx..=max_tx {
+                let coord = TileCoord { x: tx, y: ty };
+                self.smudge_tiles.entry(coord).or_insert_with(|| {
+                    base_tiles
+                        .get(&coord)
+                        .and_then(|id| pool.get(*id))
+                        .map(|arc| (**arc).clone())
+                        .unwrap_or_default()
+                });
+            }
+        }
+        let sel_ref = (!self.selection.is_empty()).then_some(&self.selection);
+        let touched = apply_liquify_dab(
+            &mut self.smudge_tiles,
+            center,
+            delta,
+            LiquifyParams {
+                mode: self.liquify_mode,
+                radius,
+                strength: self.liquify_strength,
+            },
+            sel_ref,
+            lock_alpha,
+            (self.canvas_w, self.canvas_h),
+        );
+        for coord in touched {
+            self.smudge_touched.insert(coord);
+        }
+        self.accumulate_dab_dirty(center[0], center[1], radius + 3.0);
+    }
+
+    fn load_reference_image(&mut self, path: &Path) {
+        let loc = self.locale;
+        match decode_image_file_to_rgba8(path) {
+            Ok((w, h, rgba)) => {
+                self.ref_image.width = w;
+                self.ref_image.height = h;
+                self.ref_image.rgba = rgba;
+                self.ref_image.path = Some(path.display().to_string());
+                self.ref_image.visible = true;
+                self.ref_image.revision = self.ref_image.revision.wrapping_add(1);
+                self.status_message = format!(
+                    "{}: {} ({}×{})",
+                    loc.pick("已载入参考图", "Loaded reference image"),
+                    path.display(),
+                    w,
+                    h
+                );
+            }
+            Err(e) => {
+                self.status_message = format!(
+                    "{}: {e}",
+                    loc.pick("读取参考图失败", "Reference load failed")
+                );
+            }
+        }
+    }
+
+    fn pick_reference_color(&mut self, x: u32, y: u32) {
+        if self.ref_image.rgba.is_empty() || x >= self.ref_image.width || y >= self.ref_image.height
+        {
+            return;
+        }
+        let sx = if self.ref_image.flip_h {
+            self.ref_image.width - 1 - x
+        } else {
+            x
+        };
+        let i = ((y * self.ref_image.width + sx) as usize) * 4;
+        let mut r = srgb_u8_to_linear(self.ref_image.rgba[i]);
+        let mut g = srgb_u8_to_linear(self.ref_image.rgba[i + 1]);
+        let mut b = srgb_u8_to_linear(self.ref_image.rgba[i + 2]);
+        if self.ref_image.grayscale {
+            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            r = lum;
+            g = lum;
+            b = lum;
+        }
+        let c = [r, g, b, 1.0];
+        self.color = c;
+        self.transparent_erase_mode = false;
+        self.push_recent_color(c);
+    }
+
+    fn collect_animation_frame_ids(&self) -> Vec<NodeId> {
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return Vec::new();
+        };
+        let Some(root) = snap.node(snap.root_id) else {
+            return Vec::new();
+        };
+        root.children
+            .iter()
+            .copied()
+            .filter(|&cid| {
+                snap.node(cid)
+                    .is_some_and(|n| n.semantic.role != SemanticRole::Background)
+            })
+            .collect()
+    }
+
+    fn build_animation_view_model(&self) -> AnimationViewModel {
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return AnimationViewModel {
+                enabled: self.animation.enabled,
+                playing: false,
+                fps: self.animation.fps,
+                current_frame: 0,
+                frame_count: 0,
+                frame_ids: Vec::new(),
+                frame_names: Vec::new(),
+                onion_skin_enabled: self.animation.onion_skin_enabled,
+                onion_skin_opacity: self.animation.onion_skin_opacity,
+            };
+        };
+        let frame_ids = self.collect_animation_frame_ids();
+        let frame_names = frame_ids
+            .iter()
+            .filter_map(|id| snap.node(*id).map(|n| n.name.clone()))
+            .collect();
+        let count = frame_ids.len();
+        AnimationViewModel {
+            enabled: self.animation.enabled,
+            playing: self.animation.playing,
+            fps: self.animation.fps,
+            current_frame: self.animation.current_frame.min(count.saturating_sub(1)),
+            frame_count: count,
+            frame_ids,
+            frame_names,
+            onion_skin_enabled: self.animation.onion_skin_enabled,
+            onion_skin_opacity: self.animation.onion_skin_opacity,
+        }
+    }
+
+    fn select_animation_frame(&mut self, idx: usize) {
+        let frame_ids = self.collect_animation_frame_ids();
+        if frame_ids.is_empty() {
+            self.animation.current_frame = 0;
+            return;
+        }
+        let clamped = idx.min(frame_ids.len() - 1);
+        self.animation.current_frame = clamped;
+        let active_fid = frame_ids[clamped];
+        let cmds: Vec<KernelCommand> = frame_ids
+            .iter()
+            .map(|&fid| {
+                KernelCommand::MutateSceneTree(TreeOp::SetNodeProps {
+                    node_id: fid,
+                    patch: NodePropsPatch {
+                        visible: Some(fid == active_fid),
+                        ..Default::default()
+                    },
+                })
+            })
+            .collect();
+        let _ = self.router.store_mut().commit(
+            "main",
+            "切换动画帧",
+            AuthorKind::Human,
+            KernelCommand::Transaction {
+                label: "Switch Frame".to_owned(),
+                author: AuthorKind::Human,
+                commands: cmds,
+            },
+        );
+        self.active_layer = active_fid;
+        self.committed_dirty = true;
+    }
+
+    fn add_animation_frame(&mut self, duplicate_current: bool) {
+        self.animation.enabled = true;
+        let frame_ids = self.collect_animation_frame_ids();
+        if duplicate_current {
+            if let Some(&fid) = frame_ids.get(self.animation.current_frame) {
+                self.duplicate_layer(fid);
+            } else {
+                self.add_layer_by_kind(NodeKind::Raster, "Frame");
+            }
+        } else {
+            let n = frame_ids.len() + 1;
+            let name = format!("{} {n}", self.locale.pick("帧", "Frame"));
+            self.add_layer_by_kind(NodeKind::Raster, &name);
+        }
+        let next_frames = self.collect_animation_frame_ids();
+        if let Some(pos) = next_frames.iter().position(|&id| id == self.active_layer) {
+            self.select_animation_frame(pos);
+        }
+    }
+
+    fn delete_animation_frame(&mut self) {
+        let frame_ids = self.collect_animation_frame_ids();
+        if frame_ids.len() <= 1 {
+            return;
+        }
+        let cur = self.animation.current_frame.min(frame_ids.len() - 1);
+        let target = frame_ids[cur];
+        self.delete_layer(target);
+        let next_idx = cur.min(frame_ids.len() - 2);
+        self.select_animation_frame(next_idx);
+    }
+
+    fn add_layer_by_kind(&mut self, kind: NodeKind, name: &str) {
+        let nid = self.router.store_mut().alloc_node_id();
+        if self
+            .router
+            .store_mut()
+            .commit(
+                "main",
+                name,
+                AuthorKind::Human,
+                KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                    id: nid,
+                    parent: NodeId(0),
+                    index: None,
+                    name: name.to_owned(),
+                    kind,
+                    semantic: SemanticMeta::default(),
+                }),
+            )
+            .is_ok()
+        {
+            self.active_layer = nid;
+            self.committed_dirty = true;
+            self.refresh_layer_thumbnails();
+        }
+    }
+
+    fn blend_onion_skin_overlay(&self, snap: &DocumentSnapshot, rgba: &mut [u8]) {
+        let frame_ids = self.collect_animation_frame_ids();
+        if frame_ids.len() <= 1 {
+            return;
+        }
+        let cur = self.animation.current_frame.min(frame_ids.len() - 1);
+        let tint_alpha = (self.animation.onion_skin_opacity * 0.45).clamp(0.02, 0.45);
+        let pool = self.router.store().pool();
+
+        let neighbors = [
+            (cur.checked_sub(1).map(|i| frame_ids[i]), [235u8, 72, 72]),
+            (frame_ids.get(cur + 1).copied(), [64u8, 145, 245]),
+        ];
+
+        for (fid_opt, tint) in neighbors {
+            let Some(fid) = fid_opt else {
+                continue;
+            };
+            let Some(node) = snap.node(fid) else {
+                continue;
+            };
+            let Some(tiles) = node.tiles() else {
+                continue;
+            };
+            for (&coord, &tid) in tiles.iter() {
+                let Some(tile) = pool.get(tid) else {
+                    continue;
+                };
+                if tile.is_empty() {
+                    continue;
+                }
+                let (ox, oy) = coord.pixel_origin();
+                let x0 = ox.max(0);
+                let y0 = oy.max(0);
+                let x1 = (ox + TILE_SIZE as i32).min(self.canvas_w as i32);
+                let y1 = (oy + TILE_SIZE as i32).min(self.canvas_h as i32);
+                for py in y0..y1 {
+                    let ly = (py - oy) as u32;
+                    let row = (py as usize) * (self.canvas_w as usize);
+                    for px in x0..x1 {
+                        let lx = (px - ox) as u32;
+                        let a = u16_to_f32(tile.get_pixel(lx, ly)[3]);
+                        if a <= 0.05 {
+                            continue;
+                        }
+                        let w = (a * tint_alpha).clamp(0.0, 0.45);
+                        let i = (row + (px as usize)) * 4;
+                        rgba[i] = ((f32::from(rgba[i]) * (1.0 - w)) + f32::from(tint[0]) * w)
+                            .round() as u8;
+                        rgba[i + 1] = ((f32::from(rgba[i + 1]) * (1.0 - w))
+                            + f32::from(tint[1]) * w)
+                            .round() as u8;
+                        rgba[i + 2] = ((f32::from(rgba[i + 2]) * (1.0 - w))
+                            + f32::from(tint[2]) * w)
+                            .round() as u8;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_layer_ids_recursive(snap: &DocumentSnapshot, parent_id: NodeId, out: &mut Vec<NodeId>) {
+    let Some(parent) = snap.node(parent_id) else {
+        return;
+    };
+    for &cid in parent.children.iter().rev() {
+        out.push(cid);
+        collect_layer_ids_recursive(snap, cid, out);
+    }
+}
+
+fn is_node_ancestor(snap: &DocumentSnapshot, candidate_ancestor: NodeId, target: NodeId) -> bool {
+    let mut cur = snap.node(target).and_then(|n| n.parent);
+    while let Some(pid) = cur {
+        if pid == candidate_ancestor {
+            return true;
+        }
+        cur = snap.node(pid).and_then(|n| n.parent);
+    }
+    false
 }

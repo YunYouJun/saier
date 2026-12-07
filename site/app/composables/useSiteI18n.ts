@@ -72,6 +72,25 @@ interface SiteMessages {
     title: string
     version: string
   }
+  webPreviewBanner: {
+    badge: string
+    compareAction: string
+    dismiss: string
+    message: string
+    title: string
+  }
+  clientGuide: {
+    close: string
+    continueWeb: string
+    downloadCta: string
+    eyebrow: string
+    nativeColumn: string
+    releasesLink: string
+    rows: Array<{ feature: string, native: string, web: string }>
+    summary: string
+    title: string
+    webColumn: string
+  }
   activities: {
     close: string
     loadFailed: string
@@ -453,6 +472,46 @@ const messages: Record<SiteLocale, SiteMessages> = {
       sourceCode: 'View source code',
       title: 'About Saier',
       version: 'Version',
+    },
+    webPreviewBanner: {
+      badge: 'Web Preview · Get Native App',
+      compareAction: 'Compare & Download Client',
+      dismiss: 'Dismiss preview notice',
+      message: 'Web edition is still in active preview iteration (not yet publicly launched). Download the Native Desktop Client (Rust + wgpu) for the best FPS, tablet latency, and full studio toolkit.',
+      title: 'Web Preview Stage',
+    },
+    clientGuide: {
+      close: 'Close',
+      continueWeb: 'Continue Web Preview',
+      downloadCta: 'Download Client (macOS / Windows)',
+      eyebrow: 'Iterative Web Preview vs. Native Saier Studio',
+      nativeColumn: 'Saier Studio Native (Recommended)',
+      releasesLink: 'GitHub Releases',
+      rows: [
+        {
+          feature: 'Rendering & FPS',
+          native: 'Rust + wgpu Metal/Vulkan GPU tile compute, 120+ FPS low latency',
+          web: 'Browser PixiJS / WebGL (sandboxed memory & JS main-thread caps)',
+        },
+        {
+          feature: 'Pen & Stabilizer',
+          native: 'Direct SDL3 hardware tablet pressure/tilt, zero browser throttling',
+          web: 'Web PointerEvents (depends on browser pointer cadence)',
+        },
+        {
+          feature: 'Pro Painting Tools',
+          native: 'Liquify, 4×4 Mesh Warp, Tone Curves, Reference Window, Cel Animation + Onion Skin, 3D Reference, Timelapse MP4/MOV',
+          web: 'Core raster/vector layers, cloud rooms & quick browser sketching',
+        },
+        {
+          feature: 'Files & Autosave',
+          native: 'SQLite .saier 60s autosave, PSD groups/masks, multi-tab workspace, offline JPEG/PNG/MP4',
+          web: 'Browser IndexedDB local draft + JSON/PNG export',
+        },
+      ],
+      summary: 'The Web edition is currently an early iterating preview for quick trials. Download the macOS or Windows native desktop client via yunle.fun/apps/saier for serious illustration workflows and maximum responsiveness.',
+      title: 'Web Preview vs. Native Desktop Client',
+      webColumn: 'Web Preview (Iterating)',
     },
     notices: {
       close: 'Dismiss',
@@ -1049,6 +1108,46 @@ const messages: Record<SiteLocale, SiteMessages> = {
       sourceCode: '查看源代码',
       title: '关于 Saier',
       version: '版本',
+    },
+    webPreviewBanner: {
+      badge: 'Web 迭代预览 · 推荐客户端',
+      compareAction: '了解客户端区别 / 下载',
+      dismiss: '收起预览提示',
+      message: 'Web 版当前仍在持续迭代预览阶段（暂未正式公开）。追求最佳性能、低延迟压感与完整 SAI2/PSD 工作流，推荐下载原生桌面客户端。',
+      title: 'Web 预览版提示',
+    },
+    clientGuide: {
+      close: '关闭',
+      continueWeb: '继续体验 Web 预览版',
+      downloadCta: '前往下载客户端 (macOS / Windows)',
+      eyebrow: 'Web 迭代预览版 vs. Saier Studio 原生客户端',
+      nativeColumn: 'Saier Studio 原生客户端（推荐 · 性能最佳）',
+      releasesLink: 'GitHub Releases 备选下载',
+      rows: [
+        {
+          feature: '渲染与流畅度',
+          native: 'Rust + wgpu 原生 Metal/Vulkan GPU 渲染，高刷低延迟，无浏览器内存限制',
+          web: '浏览器 PixiJS / WebGL 预览引擎，受限于浏览器沙盒与 JS 主线程',
+        },
+        {
+          feature: '数位板压感',
+          native: 'SDL3 原生硬件压感与倾斜角直采，不掉帧不节流',
+          web: '依赖浏览器 PointerEvent 上报频率',
+        },
+        {
+          feature: '专业绘画功能',
+          native: '液化、4×4 网格变形、色调曲线、参考图浮窗、逐帧动画洋葱皮、3D 人偶、绘画过程录制与视频导出',
+          web: '基础图层/笔刷、在线试画与协作房间预览体验',
+        },
+        {
+          feature: '工程与安全性',
+          native: '离线 .saier SQLite 工程与 60 秒自动恢复、多文档标签页、PSD 组与蒙版全兼容',
+          web: '浏览器本地草稿（实验预览阶段）与基础 PNG 导出',
+        },
+      ],
+      summary: '当前 Web 版定位为轻量尝鲜预览，仍在密集迭代尚未正式公开；正式创作推荐前往 yunle.fun/apps/saier 下载 macOS / Windows 原生客户端以获得最佳性能体验。',
+      title: 'Web 版与原生客户端区别及下载指引',
+      webColumn: 'Web 迭代预览版（未正式公开）',
     },
     notices: {
       close: '关闭',

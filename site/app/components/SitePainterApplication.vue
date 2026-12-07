@@ -159,6 +159,8 @@ const platformAdapter = useSitePlatformAdapter()
 
 const exportPreview = shallowRef<string>()
 const aboutDialogOpen = shallowRef(false)
+const clientGuideDialogOpen = shallowRef(false)
+const webPreviewBannerDismissed = shallowRef(false)
 const cloudRoomDialogOpen = shallowRef(false)
 const cloudSyncDialogOpen = shallowRef(false)
 const lastFilterCommand = shallowRef<SitePainterFilterCommand>()
@@ -435,6 +437,7 @@ const {
 const shortcutsDisabled = computed(() =>
   watermarkDocuments.busy.value
   || aboutDialogOpen.value
+  || clientGuideDialogOpen.value
   || Boolean(imageImportRequest.value)
   || imageFileBusy.value
   || imageExportOpen.value
@@ -1041,6 +1044,15 @@ function openAboutDialog(): void {
 
 function closeAboutDialog(): void {
   aboutDialogOpen.value = false
+}
+
+function openClientGuideDialog(): void {
+  aboutDialogOpen.value = false
+  clientGuideDialogOpen.value = true
+}
+
+function closeClientGuideDialog(): void {
+  clientGuideDialogOpen.value = false
 }
 
 function resetKeyboardShortcuts(): void {
@@ -2682,6 +2694,14 @@ installSiteCloudRoomE2eBridge()
     @set-panel-visible="setPanelVisible"
   >
     <template #account>
+      <button
+        type="button"
+        class="site-preview-pill"
+        @click="openClientGuideDialog"
+      >
+        <span class="i-ph-desktop" aria-hidden="true" />
+        <span>{{ text.webPreviewBanner.badge }}</span>
+      </button>
       <SiteAccountButton
         :display-name="yunlefunDisplayName"
         :error-message="yunlefunErrorMessage"
@@ -2797,6 +2817,33 @@ installSiteCloudRoomE2eBridge()
         @switch="switchWorkspaceTab"
         @close="closeWorkspaceTab"
       />
+      <div
+        v-if="!webPreviewBannerDismissed"
+        class="site-preview-banner"
+        role="region"
+        :aria-label="text.webPreviewBanner.title"
+      >
+        <span class="site-preview-banner__dot" aria-hidden="true" />
+        <span class="site-preview-banner__message">
+          {{ text.webPreviewBanner.message }}
+        </span>
+        <button
+          type="button"
+          class="site-preview-banner__cta"
+          @click="openClientGuideDialog"
+        >
+          {{ text.webPreviewBanner.compareAction }}
+        </button>
+        <button
+          type="button"
+          class="site-preview-banner__dismiss"
+          :aria-label="text.webPreviewBanner.dismiss"
+          :title="text.webPreviewBanner.dismiss"
+          @click="webPreviewBannerDismissed = true"
+        >
+          <span class="i-ph-x" aria-hidden="true" />
+        </button>
+      </div>
     </template>
 
     <template #canvas>
@@ -3001,10 +3048,20 @@ installSiteCloudRoomE2eBridge()
 
   <SiteAboutDialog
     :app-name="text.appName"
+    :client-guide-label="text.webPreviewBanner.compareAction"
     :labels="text.about"
     :open="aboutDialogOpen"
     :version="siteVersion"
     @close="closeAboutDialog"
+    @open-client-guide="openClientGuideDialog"
+  />
+
+  <SiteClientGuideDialog
+    download-href="https://www.yunle.fun/apps/saier"
+    :labels="text.clientGuide"
+    :open="clientGuideDialogOpen"
+    releases-href="https://github.com/YunYouJun/saier/releases"
+    @close="closeClientGuideDialog"
   />
 
   <SiteCloudRoomDialog
@@ -3092,6 +3149,86 @@ installSiteCloudRoomE2eBridge()
   height: 100%;
   min-width: 0;
   min-height: 0;
+}
+
+.site-preview-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border: 1px solid var(--saier-color-border-strong);
+  border-radius: 999px;
+  background: var(--saier-color-panel-raised);
+  color: var(--saier-color-accent);
+  font-size: 11px;
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.site-preview-pill:hover {
+  background: var(--saier-color-surface-hover);
+}
+
+.site-preview-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-top: 1px solid var(--saier-color-border);
+  background: var(--saier-color-panel-raised);
+  color: var(--saier-color-text-muted);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.site-preview-banner__dot {
+  width: 7px;
+  height: 7px;
+  flex-shrink: 0;
+  border-radius: 999px;
+  background: var(--saier-color-accent);
+}
+
+.site-preview-banner__message {
+  flex: 1 1 280px;
+  min-width: 0;
+}
+
+.site-preview-banner__cta {
+  padding: 3px 9px;
+  border: 1px solid var(--saier-color-accent);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--saier-color-accent);
+  font-size: 11px;
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.site-preview-banner__cta:hover {
+  background: var(--saier-color-accent);
+  color: #fff;
+}
+
+.site-preview-banner__dismiss {
+  display: inline-grid;
+  width: 22px;
+  height: 22px;
+  place-items: center;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--saier-color-text-muted);
+  cursor: pointer;
+}
+
+.site-preview-banner__dismiss:hover {
+  border-color: var(--saier-color-border);
+  background: var(--saier-color-surface-hover);
+  color: var(--saier-color-text);
 }
 
 .site-painter-toolbar-stack {

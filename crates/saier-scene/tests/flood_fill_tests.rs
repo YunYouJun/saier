@@ -45,6 +45,9 @@ fn reference_layer_smart_flood_fill_closes_gaps_without_leaking() {
             lock_alpha: false,
             transform: Affine2D::IDENTITY,
             bounds: Rect::EMPTY,
+            mask_tiles: None,
+            mask_enabled: true,
+            watercolor_fringe: 0.0,
             semantic: SemanticMeta {
                 role: SemanticRole::BaseColor,
                 ..Default::default()
@@ -68,6 +71,9 @@ fn reference_layer_smart_flood_fill_closes_gaps_without_leaking() {
             lock_alpha: false,
             transform: Affine2D::IDENTITY,
             bounds: compute_tile_bounds(&line_tiles),
+            mask_tiles: None,
+            mask_enabled: true,
+            watercolor_fringe: 0.0,
             semantic: SemanticMeta {
                 role: SemanticRole::LineArt,
                 ..Default::default()

@@ -70,8 +70,18 @@ struct PersistedNode {
     lock_alpha: bool,
     transform: Affine2D,
     bounds: Rect,
+    #[serde(default)]
+    mask_tiles: Option<Vec<(TileCoord, TileId)>>,
+    #[serde(default = "default_mask_enabled")]
+    mask_enabled: bool,
+    #[serde(default)]
+    watercolor_fringe: f32,
     semantic: SemanticMeta,
     content: PersistedContent,
+}
+
+const fn default_mask_enabled() -> bool {
+    true
 }
 
 #[derive(Serialize, Deserialize)]
@@ -356,6 +366,32 @@ impl SaierProjectDb {
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// Replaces all stored timelapse frames inside a single SQLite transaction.
+    pub fn replace_timelapse_frames(
+        &mut self,
+        frames: &[StoredTimelapseFrame],
+    ) -> Result<(), StorageError> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM timelapse_frames", [])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO timelapse_frames (commit_id, author, width, height, png_bytes)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for f in frames {
+                stmt.execute(params![
+                    f.commit_id.0 as i64,
+                    &f.author,
+                    f.width as i64,
+                    f.height as i64,
+                    &f.png_bytes
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Reads all stored timelapse frames in chronological order.
     pub fn load_timelapse_frames(&self) -> Result<Vec<StoredTimelapseFrame>, StorageError> {
         let mut stmt = self.conn.prepare(
@@ -452,6 +488,12 @@ fn to_persisted_snapshot(snap: &DocumentSnapshot) -> PersistedSnapshot {
             lock_alpha: node.lock_alpha,
             transform: node.transform,
             bounds: node.bounds,
+            mask_tiles: node
+                .mask_tiles
+                .as_ref()
+                .map(|m| m.iter().map(|(&k, &v)| (k, v)).collect()),
+            mask_enabled: node.mask_enabled,
+            watercolor_fringe: node.watercolor_fringe,
             semantic: node.semantic.clone(),
             content: match &node.content {
                 NodeContent::Group => PersistedContent::Group,
@@ -510,6 +552,9 @@ fn from_persisted_snapshot(dto: PersistedSnapshot) -> DocumentSnapshot {
                 lock_alpha: pn.lock_alpha,
                 transform: pn.transform,
                 bounds: pn.bounds,
+                mask_tiles: pn.mask_tiles.map(|v| Arc::new(v.into_iter().collect())),
+                mask_enabled: pn.mask_enabled,
+                watercolor_fringe: pn.watercolor_fringe,
                 semantic: pn.semantic,
                 content,
             }),

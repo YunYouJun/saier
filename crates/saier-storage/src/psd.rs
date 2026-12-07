@@ -20,24 +20,27 @@ pub struct PsdExportStats {
 }
 
 /// Exports `snapshot` to a standard Adobe PSD v1 (8-bit RGB+Alpha, layered + composite) file.
-pub fn export_psd_to_path<T: TileSource>(
+pub fn export_psd_to_path<T: TileSource + Sync>(
     snapshot: &DocumentSnapshot,
     pool: &T,
     path: impl AsRef<Path>,
 ) -> Result<PsdExportStats, StorageError> {
     let bytes = encode_psd_bytes(snapshot, pool)?;
     std::fs::write(path, &bytes).map_err(StorageError::Compression)?;
-    let layers = collect_leaf_layers(snapshot);
+    let layer_count = collect_psd_items(snapshot)
+        .into_iter()
+        .filter(|it| !matches!(it, PsdExportItem::GroupDivider))
+        .count();
     Ok(PsdExportStats {
         width: snapshot.canvas_size.0,
         height: snapshot.canvas_size.1,
-        layer_count: layers.len(),
+        layer_count,
         bytes_written: bytes.len(),
     })
 }
 
 /// Encodes `snapshot` into an Adobe PSD v1 byte stream.
-pub fn encode_psd_bytes<T: TileSource>(
+pub fn encode_psd_bytes<T: TileSource + Sync>(
     snapshot: &DocumentSnapshot,
     pool: &T,
 ) -> Result<Vec<u8>, StorageError> {
@@ -48,16 +51,12 @@ pub fn encode_psd_bytes<T: TileSource>(
         ));
     }
 
-    let layers = collect_leaf_layers(snapshot);
-    let layer_count = i16::try_from(layers.len())
+    let items = collect_psd_items(snapshot);
+    let layer_count = i16::try_from(items.len())
         .map_err(|_| StorageError::InvalidFormat("too many layers for PSD v1".to_owned()))?;
 
     let pixel_count = (width as usize) * (height as usize);
-    let raw_chan_len = 2usize + pixel_count;
-    let raw_chan_len_u32 = u32::try_from(raw_chan_len)
-        .map_err(|_| StorageError::InvalidFormat("canvas too large for PSD v1".to_owned()))?;
-
-    let mut out = Vec::with_capacity(pixel_count * 4 * (layers.len() + 1) + 4096);
+    let mut out = Vec::with_capacity(pixel_count * (items.len() + 1) + 4096);
 
     // 1. File Header (26 bytes)
     out.extend_from_slice(b"8BPS");
@@ -79,44 +78,139 @@ pub fn encode_psd_bytes<T: TileSource>(
     let mut layer_info = Vec::new();
     push_i16(&mut layer_info, layer_count);
 
-    let mut layer_planes: Vec<[Vec<u8>; 4]> = Vec::with_capacity(layers.len());
+    let mut layer_channel_blobs: Vec<Vec<Vec<u8>>> = Vec::with_capacity(items.len());
 
-    for node in &layers {
-        let planes = extract_layer_argb_planes(node, pool, width, height);
-        layer_planes.push(planes);
+    for item in &items {
+        let (node_opt, lsct_type, name, blend_mode, opacity, clipping, flags, has_pixels) =
+            match item {
+                PsdExportItem::GroupDivider => (
+                    None,
+                    Some(3u32),
+                    "</Layer group>",
+                    BlendMode::Normal,
+                    1.0_f32,
+                    false,
+                    0u8,
+                    false,
+                ),
+                PsdExportItem::GroupHeader(node) => {
+                    let mut fl = 0u8;
+                    if node.lock_alpha {
+                        fl |= 0x01;
+                    }
+                    if !node.visible {
+                        fl |= 0x02;
+                    }
+                    (
+                        Some(*node),
+                        Some(1u32),
+                        node.name.as_str(),
+                        node.blend_mode,
+                        node.opacity,
+                        node.clipping_mask,
+                        fl,
+                        false,
+                    )
+                }
+                PsdExportItem::Leaf(node) => {
+                    let mut fl = 0u8;
+                    if node.lock_alpha {
+                        fl |= 0x01;
+                    }
+                    if !node.visible {
+                        fl |= 0x02;
+                    }
+                    (
+                        Some(*node),
+                        None,
+                        node.name.as_str(),
+                        node.blend_mode,
+                        node.opacity,
+                        node.clipping_mask,
+                        fl,
+                        true,
+                    )
+                }
+            };
 
-        push_i32(&mut layer_info, 0); // top
-        push_i32(&mut layer_info, 0); // left
-        push_i32(&mut layer_info, height as i32); // bottom
-        push_i32(&mut layer_info, width as i32); // right
-        push_u16(&mut layer_info, 4); // channels: A, R, G, B
+        let (top, left, bottom, right) = if has_pixels {
+            (0i32, 0i32, height as i32, width as i32)
+        } else {
+            (0i32, 0i32, 0i32, 0i32)
+        };
+        let mask_plane = node_opt.and_then(|n| {
+            n.mask_tiles
+                .as_ref()
+                .map(|_| (extract_mask_plane(n, pool, width, height), n.mask_enabled))
+        });
 
-        for ch_id in [-1i16, 0i16, 1i16, 2i16] {
-            push_i16(&mut layer_info, ch_id);
-            push_u32(&mut layer_info, raw_chan_len_u32);
+        let mut ch_blobs: Vec<Vec<u8>> = Vec::with_capacity(5);
+        let mut ch_ids: Vec<i16> = vec![-1, 0, 1, 2];
+        if has_pixels {
+            let node = node_opt.expect("leaf always has node");
+            let planes = extract_layer_argb_planes(node, pool, width, height);
+            for plane in &planes {
+                let rle = encode_packbits_plane(plane, width, height);
+                let mut blob = Vec::with_capacity(2 + rle.len());
+                push_u16(&mut blob, 1);
+                blob.extend_from_slice(&rle);
+                ch_blobs.push(blob);
+            }
+        } else {
+            for _ in 0..4 {
+                ch_blobs.push(vec![0, 0]);
+            }
         }
+
+        if let Some((ref m_plane, _)) = mask_plane {
+            let rle = encode_packbits_plane(m_plane, width, height);
+            let mut blob = Vec::with_capacity(2 + rle.len());
+            push_u16(&mut blob, 1);
+            blob.extend_from_slice(&rle);
+            ch_ids.push(-2);
+            ch_blobs.push(blob);
+        }
+
+        push_i32(&mut layer_info, top);
+        push_i32(&mut layer_info, left);
+        push_i32(&mut layer_info, bottom);
+        push_i32(&mut layer_info, right);
+        push_u16(&mut layer_info, ch_ids.len() as u16);
+
+        for (idx, ch_id) in ch_ids.iter().enumerate() {
+            let chan_len = u32::try_from(ch_blobs[idx].len()).map_err(|_| {
+                StorageError::InvalidFormat("canvas too large for PSD v1".to_owned())
+            })?;
+            push_i16(&mut layer_info, *ch_id);
+            push_u32(&mut layer_info, chan_len);
+        }
+        layer_channel_blobs.push(ch_blobs);
 
         layer_info.extend_from_slice(b"8BIM");
-        layer_info.extend_from_slice(&blend_mode_to_psd(node.blend_mode));
-        layer_info.push((node.opacity.clamp(0.0, 1.0) * 255.0).round() as u8);
-        layer_info.push(u8::from(node.clipping_mask));
-        let mut flags = 0u8;
-        if node.lock_alpha {
-            flags |= 0x01;
-        }
-        if !node.visible {
-            flags |= 0x02; // PSD convention: bit 1 set means hidden
-        }
+        layer_info.extend_from_slice(&blend_mode_to_psd(blend_mode));
+        layer_info.push((opacity.clamp(0.0, 1.0) * 255.0).round() as u8);
+        layer_info.push(u8::from(clipping));
         layer_info.push(flags);
         layer_info.push(0); // filler
 
         // Extra Data
         let mut extra = Vec::new();
-        push_u32(&mut extra, 0); // layer mask data length
+        if let Some((_, mask_enabled)) = mask_plane {
+            push_u32(&mut extra, 20);
+            push_i32(&mut extra, 0); // top
+            push_i32(&mut extra, 0); // left
+            push_i32(&mut extra, height as i32); // bottom
+            push_i32(&mut extra, width as i32); // right
+            extra.push(0); // default_color
+            extra.push(if mask_enabled { 0x00 } else { 0x02 }); // flags (bit 1 = disabled)
+            extra.extend_from_slice(&[0u8; 2]);
+        } else {
+            push_u32(&mut extra, 0); // layer mask data length
+        }
         push_u32(&mut extra, 0); // layer blending ranges length
 
         // Pascal string padded to 4-byte multiple
-        let raw_name = node.name.as_bytes();
+        let raw_name = name.as_bytes();
         let pascal_len = raw_name.len().min(255);
         extra.push(pascal_len as u8);
         extra.extend_from_slice(&raw_name[..pascal_len]);
@@ -125,7 +219,7 @@ pub fn encode_psd_bytes<T: TileSource>(
         extra.extend(std::iter::repeat_n(0u8, pad));
 
         // Additional Layer Info: Unicode layer name ('luni') so CJK names survive intact
-        let utf16: Vec<u16> = node.name.encode_utf16().collect();
+        let utf16: Vec<u16> = name.encode_utf16().collect();
         let mut luni = Vec::with_capacity(4 + utf16.len() * 2 + 2);
         push_u32(&mut luni, utf16.len() as u32);
         for cu in &utf16 {
@@ -139,15 +233,21 @@ pub fn encode_psd_bytes<T: TileSource>(
         push_u32(&mut extra, luni.len() as u32);
         extra.extend_from_slice(&luni);
 
+        if let Some(div_type) = lsct_type {
+            extra.extend_from_slice(b"8BIM");
+            extra.extend_from_slice(b"lsct");
+            push_u32(&mut extra, 4);
+            push_u32(&mut extra, div_type);
+        }
+
         push_u32(&mut layer_info, extra.len() as u32);
         layer_info.extend_from_slice(&extra);
     }
 
-    // Channel image data (compression 0 = raw) for each layer in exact record order.
-    for planes in &layer_planes {
-        for plane in planes {
-            push_u16(&mut layer_info, 0); // raw uncompressed
-            layer_info.extend_from_slice(plane);
+    // Channel image data for each layer in exact record order.
+    for blobs in &layer_channel_blobs {
+        for blob in blobs {
+            layer_info.extend_from_slice(blob);
         }
     }
 
@@ -163,14 +263,28 @@ pub fn encode_psd_bytes<T: TileSource>(
     push_u32(&mut out, layer_mask_section.len() as u32);
     out.extend_from_slice(&layer_mask_section);
 
-    // 5. Merged Composite Image Data (planar R, G, B, A)
+    // 5. Merged Composite Image Data (PackBits RLE planar R, G, B, A)
     let flat = composite_roi(snapshot, pool, RectU32::new(0, 0, width, height));
-    push_u16(&mut out, 0); // raw uncompressed
+    push_u16(&mut out, 1); // PackBits RLE
+    let rows = height as usize;
+    let w = width as usize;
+    let mut comp_counts = Vec::with_capacity(rows * 4 * 2);
+    let mut comp_data = Vec::new();
+    let mut row_buf = Vec::with_capacity(w);
     for ch in 0..4usize {
-        for px in flat.chunks_exact(4) {
-            out.push(px[ch]);
+        for y in 0..rows {
+            row_buf.clear();
+            let row_start = y * w;
+            for x in 0..w {
+                row_buf.push(flat[(row_start + x) * 4 + ch]);
+            }
+            let encoded = encode_packbits_row(&row_buf);
+            push_u16(&mut comp_counts, encoded.len() as u16);
+            comp_data.extend_from_slice(&encoded);
         }
     }
+    out.extend_from_slice(&comp_counts);
+    out.extend_from_slice(&comp_data);
 
     Ok(out)
 }
@@ -260,7 +374,24 @@ pub fn decode_psd_bytes(bytes: &[u8]) -> Result<DocumentStore, StorageError> {
                 let extra_end = r.pos + extra_len;
 
                 let mask_len = r.read_u32()? as usize;
-                r.skip(mask_len)?;
+                let mut mask_rect = None;
+                let mut mask_enabled = true;
+                if mask_len >= 20 {
+                    let m_top = r.read_i32()?;
+                    let m_left = r.read_i32()?;
+                    let m_bottom = r.read_i32()?;
+                    let m_right = r.read_i32()?;
+                    let _default_color = r.read_u8()?;
+                    let m_flags = r.read_u8()?;
+                    let _m_pad = r.read_bytes(2)?;
+                    mask_rect = Some((m_top, m_left, m_bottom, m_right));
+                    mask_enabled = (m_flags & 0x02) == 0;
+                    if mask_len > 20 {
+                        r.skip(mask_len - 20)?;
+                    }
+                } else {
+                    r.skip(mask_len)?;
+                }
                 let ranges_len = r.read_u32()? as usize;
                 r.skip(ranges_len)?;
 
@@ -271,6 +402,7 @@ pub fn decode_psd_bytes(bytes: &[u8]) -> Result<DocumentStore, StorageError> {
                 let pad = (4 - (unpadded % 4)) % 4;
                 r.skip(pad)?;
 
+                let mut lsct_type = None;
                 while r.pos + 12 <= extra_end {
                     let tag_sig = r.read_bytes(4)?;
                     let tag_key = r.read_bytes(4)?;
@@ -297,6 +429,15 @@ pub fn decode_psd_bytes(bytes: &[u8]) -> Result<DocumentStore, StorageError> {
                         if blk_padded > consumed {
                             r.skip(blk_padded - consumed)?;
                         }
+                    } else if (tag_sig == b"8BIM" || tag_sig == b"8B64")
+                        && (tag_key == b"lsct" || tag_key == b"lsdk")
+                        && blk_len >= 4
+                        && r.pos + blk_len <= extra_end
+                    {
+                        lsct_type = Some(r.read_u32()?);
+                        if blk_padded > 4 {
+                            r.skip(blk_padded - 4)?;
+                        }
                     } else if r.pos + blk_padded <= extra_end {
                         r.skip(blk_padded)?;
                     } else {
@@ -317,16 +458,23 @@ pub fn decode_psd_bytes(bytes: &[u8]) -> Result<DocumentStore, StorageError> {
                     clipping,
                     lock_alpha: (flags & 0x01) != 0,
                     visible: (flags & 0x02) == 0,
+                    lsct_type,
+                    mask_rect,
+                    mask_enabled,
                 });
             }
 
             for spec in specs {
                 let lw = (spec.right - spec.left).max(0) as u32;
                 let lh = (spec.bottom - spec.top).max(0) as u32;
+                let (mw, mh) = spec.mask_rect.map_or((0, 0), |(mt, ml, mb, mr)| {
+                    ((mr - ml).max(0) as u32, (mb - mt).max(0) as u32)
+                });
                 let mut ch_a: Option<Vec<u8>> = None;
                 let mut ch_r: Option<Vec<u8>> = None;
                 let mut ch_g: Option<Vec<u8>> = None;
                 let mut ch_b: Option<Vec<u8>> = None;
+                let mut ch_mask: Option<Vec<u8>> = None;
 
                 for (ch_id, data_len) in &spec.ch_info {
                     let ch_end = r.pos + *data_len;
@@ -335,11 +483,13 @@ pub fn decode_psd_bytes(bytes: &[u8]) -> Result<DocumentStore, StorageError> {
                             "truncated PSD layer channel".to_owned(),
                         ));
                     }
-                    if *data_len >= 2 && lw > 0 && lh > 0 {
+                    let (cw, ch) = if *ch_id == -2 { (mw, mh) } else { (lw, lh) };
+                    if *data_len >= 2 && cw > 0 && ch > 0 {
                         let comp = r.read_u16()?;
                         let payload = r.read_bytes(data_len - 2)?;
-                        let decoded = decode_channel(comp, payload, lw, lh)?;
+                        let decoded = decode_channel(comp, payload, cw, ch)?;
                         match ch_id {
+                            -2 => ch_mask = Some(decoded),
                             -1 => ch_a = Some(decoded),
                             0 => ch_r = Some(decoded),
                             1 => ch_g = Some(decoded),
@@ -351,7 +501,7 @@ pub fn decode_psd_bytes(bytes: &[u8]) -> Result<DocumentStore, StorageError> {
                     }
                 }
 
-                imported_layers.push((spec, lw, lh, ch_a, ch_r, ch_g, ch_b));
+                imported_layers.push((spec, lw, lh, ch_a, ch_r, ch_g, ch_b, ch_mask));
             }
         }
     }
@@ -426,62 +576,58 @@ pub fn decode_psd_bytes(bytes: &[u8]) -> Result<DocumentStore, StorageError> {
         return Ok(store);
     }
 
-    let mut tx_cmds = Vec::new();
-    for (spec, lw, lh, ch_a, ch_r, ch_g, ch_b) in imported_layers {
-        let nid = store.alloc_node_id();
-        let tiles = planes_to_tile_map(
-            width,
-            height,
-            spec.left,
-            spec.top,
-            lw,
-            lh,
-            ch_a.as_deref(),
-            ch_r.as_deref(),
-            ch_g.as_deref(),
-            ch_b.as_deref(),
-        );
-        let mut deltas = Vec::new();
-        for (coord, buf) in tiles {
-            if let Some(tid) = store.pool_mut().insert(buf) {
-                deltas.push(TileDelta {
-                    coord,
-                    before: None,
-                    after: Some(tid),
-                });
+    let mut stack: Vec<Vec<PsdImportedNode>> = vec![Vec::new()];
+    for (spec, lw, lh, ch_a, ch_r, ch_g, ch_b, ch_mask) in imported_layers {
+        match spec.lsct_type {
+            Some(3) => {
+                stack.push(Vec::new());
+            }
+            Some(1 | 2) => {
+                if stack.len() > 1 {
+                    let children = stack.pop().unwrap_or_default();
+                    let grp = PsdImportedNode::Group {
+                        spec,
+                        ch_mask,
+                        children,
+                    };
+                    if let Some(parent_vec) = stack.last_mut() {
+                        parent_vec.push(grp);
+                    }
+                }
+            }
+            _ => {
+                if let Some(parent_vec) = stack.last_mut() {
+                    parent_vec.push(PsdImportedNode::Leaf {
+                        spec,
+                        lw,
+                        lh,
+                        ch_a,
+                        ch_r,
+                        ch_g,
+                        ch_b,
+                        ch_mask,
+                    });
+                }
             }
         }
-        tx_cmds.push(KernelCommand::MutateSceneTree(TreeOp::CreateNode {
-            id: nid,
-            parent: NodeId(0),
-            index: None,
-            name: if spec.name.is_empty() {
-                "PSD 图层".to_owned()
-            } else {
-                spec.name
-            },
-            kind: NodeKind::Raster,
-            semantic: SemanticMeta::default(),
-        }));
-        tx_cmds.push(KernelCommand::MutateSceneTree(TreeOp::SetNodeProps {
-            node_id: nid,
-            patch: saier_command::NodePropsPatch {
-                visible: Some(spec.visible),
-                opacity: Some(spec.opacity),
-                blend_mode: Some(spec.blend_mode),
-                clipping_mask: Some(spec.clipping),
-                lock_alpha: Some(spec.lock_alpha),
-                ..Default::default()
-            },
-        }));
-        if !deltas.is_empty() {
-            tx_cmds.push(KernelCommand::PatchRasterTiles {
-                layer_id: nid,
-                deltas,
-                source_meta: None,
-            });
+    }
+    while stack.len() > 1 {
+        let orphan_children = stack.pop().unwrap_or_default();
+        if let Some(parent_vec) = stack.last_mut() {
+            parent_vec.extend(orphan_children);
         }
     }
+    let root_nodes = stack.pop().unwrap_or_default();
+
+    let mut tx_cmds = Vec::new();
+    emit_psd_imported_nodes(
+        &root_nodes,
+        NodeId(0),
+        width,
+        height,
+        &mut store,
+        &mut tx_cmds,
+    );
 
     if !tx_cmds.is_empty() {
         let _ = store.commit(
@@ -499,6 +645,30 @@ pub fn decode_psd_bytes(bytes: &[u8]) -> Result<DocumentStore, StorageError> {
     Ok(store)
 }
 
+enum PsdExportItem<'a> {
+    GroupDivider,
+    GroupHeader(&'a SceneNode),
+    Leaf(&'a SceneNode),
+}
+
+enum PsdImportedNode {
+    Group {
+        spec: ParsedLayerSpec,
+        ch_mask: Option<Vec<u8>>,
+        children: Vec<PsdImportedNode>,
+    },
+    Leaf {
+        spec: ParsedLayerSpec,
+        lw: u32,
+        lh: u32,
+        ch_a: Option<Vec<u8>>,
+        ch_r: Option<Vec<u8>>,
+        ch_g: Option<Vec<u8>>,
+        ch_b: Option<Vec<u8>>,
+        ch_mask: Option<Vec<u8>>,
+    },
+}
+
 struct ParsedLayerSpec {
     name: String,
     top: i32,
@@ -511,28 +681,257 @@ struct ParsedLayerSpec {
     clipping: bool,
     lock_alpha: bool,
     visible: bool,
+    lsct_type: Option<u32>,
+    mask_rect: Option<(i32, i32, i32, i32)>,
+    mask_enabled: bool,
 }
 
-fn collect_leaf_layers(snapshot: &DocumentSnapshot) -> Vec<&SceneNode> {
-    fn walk<'a>(snapshot: &'a DocumentSnapshot, id: NodeId, out: &mut Vec<&'a SceneNode>) {
+fn emit_psd_imported_nodes(
+    nodes: &[PsdImportedNode],
+    parent: NodeId,
+    width: u32,
+    height: u32,
+    store: &mut DocumentStore,
+    tx_cmds: &mut Vec<KernelCommand>,
+) {
+    for node in nodes {
+        match node {
+            PsdImportedNode::Group {
+                spec,
+                ch_mask,
+                children,
+            } => {
+                let gid = store.alloc_node_id();
+                tx_cmds.push(KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                    id: gid,
+                    parent,
+                    index: None,
+                    name: if spec.name.is_empty() {
+                        "图层组".to_owned()
+                    } else {
+                        spec.name.clone()
+                    },
+                    kind: NodeKind::Group,
+                    semantic: SemanticMeta::default(),
+                }));
+                tx_cmds.push(KernelCommand::MutateSceneTree(TreeOp::SetNodeProps {
+                    node_id: gid,
+                    patch: saier_command::NodePropsPatch {
+                        visible: Some(spec.visible),
+                        opacity: Some(spec.opacity),
+                        blend_mode: Some(spec.blend_mode),
+                        clipping_mask: Some(spec.clipping),
+                        lock_alpha: Some(spec.lock_alpha),
+                        ..Default::default()
+                    },
+                }));
+                if let (Some(mask_bytes), Some((mt, ml, mb, mr))) =
+                    (ch_mask.as_deref(), spec.mask_rect)
+                {
+                    let mw = (mr - ml).max(0) as u32;
+                    let mh = (mb - mt).max(0) as u32;
+                    let m_tiles = mask_plane_to_tile_map(width, height, ml, mt, mw, mh, mask_bytes);
+                    let mut init_fill = Vec::new();
+                    for (coord, buf) in m_tiles {
+                        if let Some(tid) = store.pool_mut().insert(buf) {
+                            init_fill.push((coord, tid));
+                        }
+                    }
+                    tx_cmds.push(KernelCommand::MutateSceneTree(TreeOp::SetLayerMask {
+                        node_id: gid,
+                        enabled: spec.mask_enabled,
+                        clear_mask: false,
+                        init_fill_tiles: Some(init_fill),
+                    }));
+                }
+                emit_psd_imported_nodes(children, gid, width, height, store, tx_cmds);
+            }
+            PsdImportedNode::Leaf {
+                spec,
+                lw,
+                lh,
+                ch_a,
+                ch_r,
+                ch_g,
+                ch_b,
+                ch_mask,
+            } => {
+                let nid = store.alloc_node_id();
+                let tiles = planes_to_tile_map(
+                    width,
+                    height,
+                    spec.left,
+                    spec.top,
+                    *lw,
+                    *lh,
+                    ch_a.as_deref(),
+                    ch_r.as_deref(),
+                    ch_g.as_deref(),
+                    ch_b.as_deref(),
+                );
+                let mut deltas = Vec::new();
+                for (coord, buf) in tiles {
+                    if let Some(tid) = store.pool_mut().insert(buf) {
+                        deltas.push(TileDelta {
+                            coord,
+                            before: None,
+                            after: Some(tid),
+                        });
+                    }
+                }
+                tx_cmds.push(KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                    id: nid,
+                    parent,
+                    index: None,
+                    name: if spec.name.is_empty() {
+                        "PSD 图层".to_owned()
+                    } else {
+                        spec.name.clone()
+                    },
+                    kind: NodeKind::Raster,
+                    semantic: SemanticMeta::default(),
+                }));
+                tx_cmds.push(KernelCommand::MutateSceneTree(TreeOp::SetNodeProps {
+                    node_id: nid,
+                    patch: saier_command::NodePropsPatch {
+                        visible: Some(spec.visible),
+                        opacity: Some(spec.opacity),
+                        blend_mode: Some(spec.blend_mode),
+                        clipping_mask: Some(spec.clipping),
+                        lock_alpha: Some(spec.lock_alpha),
+                        ..Default::default()
+                    },
+                }));
+                if !deltas.is_empty() {
+                    tx_cmds.push(KernelCommand::PatchRasterTiles {
+                        layer_id: nid,
+                        deltas,
+                        source_meta: None,
+                    });
+                }
+                if let (Some(mask_bytes), Some((mt, ml, mb, mr))) =
+                    (ch_mask.as_deref(), spec.mask_rect)
+                {
+                    let mw = (mr - ml).max(0) as u32;
+                    let mh = (mb - mt).max(0) as u32;
+                    let m_tiles = mask_plane_to_tile_map(width, height, ml, mt, mw, mh, mask_bytes);
+                    let mut init_fill = Vec::new();
+                    for (coord, buf) in m_tiles {
+                        if let Some(tid) = store.pool_mut().insert(buf) {
+                            init_fill.push((coord, tid));
+                        }
+                    }
+                    tx_cmds.push(KernelCommand::MutateSceneTree(TreeOp::SetLayerMask {
+                        node_id: nid,
+                        enabled: spec.mask_enabled,
+                        clear_mask: false,
+                        init_fill_tiles: Some(init_fill),
+                    }));
+                }
+            }
+        }
+    }
+}
+
+fn collect_psd_items(snapshot: &DocumentSnapshot) -> Vec<PsdExportItem<'_>> {
+    fn walk<'a>(snapshot: &'a DocumentSnapshot, id: NodeId, out: &mut Vec<PsdExportItem<'a>>) {
         let Some(node) = snapshot.node(id) else {
             return;
         };
-        if id != snapshot.root_id
-            && matches!(
-                node.content,
-                NodeContent::Raster { .. } | NodeContent::Vector { .. }
-            )
-        {
-            out.push(node);
+        if id == snapshot.root_id {
+            for &cid in &node.children {
+                walk(snapshot, cid, out);
+            }
+            return;
         }
-        for &cid in &node.children {
-            walk(snapshot, cid, out);
+        match node.content {
+            NodeContent::Group => {
+                out.push(PsdExportItem::GroupDivider);
+                for &cid in &node.children {
+                    walk(snapshot, cid, out);
+                }
+                out.push(PsdExportItem::GroupHeader(node));
+            }
+            NodeContent::Raster { .. } | NodeContent::Vector { .. } => {
+                out.push(PsdExportItem::Leaf(node));
+            }
+            NodeContent::Adjustment(_) => {}
         }
     }
     let mut out = Vec::new();
     walk(snapshot, snapshot.root_id, &mut out);
     out
+}
+
+fn extract_mask_plane<T: TileSource>(
+    node: &SceneNode,
+    pool: &T,
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
+    let mut plane = vec![0u8; (width as usize) * (height as usize)];
+    let Some(mask_tiles) = &node.mask_tiles else {
+        return plane;
+    };
+    for (&coord, &tid) in mask_tiles.iter() {
+        let Some(tile) = pool.get_tile(tid) else {
+            continue;
+        };
+        let (ox, oy) = coord.pixel_origin();
+        let x0 = ox.max(0);
+        let y0 = oy.max(0);
+        let x1 = (ox + TILE_SIZE as i32).min(width as i32);
+        let y1 = (oy + TILE_SIZE as i32).min(height as i32);
+        for doc_y in y0..y1 {
+            let ly = (doc_y - oy) as u32;
+            let row = (doc_y as usize) * (width as usize);
+            for doc_x in x0..x1 {
+                let lx = (doc_x - ox) as u32;
+                let a = u16_to_f32(tile.get_pixel(lx, ly)[3]).clamp(0.0, 1.0);
+                plane[row + (doc_x as usize)] = (a * 255.0).round() as u8;
+            }
+        }
+    }
+    plane
+}
+
+fn mask_plane_to_tile_map(
+    canvas_w: u32,
+    canvas_h: u32,
+    left: i32,
+    top: i32,
+    mw: u32,
+    mh: u32,
+    mask_bytes: &[u8],
+) -> HashMap<TileCoord, TileBuffer> {
+    let mut map: HashMap<TileCoord, TileBuffer> = HashMap::new();
+    if mw == 0 || mh == 0 {
+        return map;
+    }
+    let x0 = left.max(0);
+    let y0 = top.max(0);
+    let x1 = left.saturating_add(mw as i32).min(canvas_w as i32);
+    let y1 = top.saturating_add(mh as i32).min(canvas_h as i32);
+    for doc_y in y0..y1 {
+        let sy = (doc_y - top) as usize;
+        let row = sy * (mw as usize);
+        for doc_x in x0..x1 {
+            let sx = (doc_x - left) as usize;
+            let a_u8 = mask_bytes.get(row + sx).copied().unwrap_or(0);
+            if a_u8 == 0 {
+                continue;
+            }
+            let a = f32::from(a_u8) / 255.0;
+            let au16 = f32_to_u16(a);
+            let coord = TileCoord::from_pixel(doc_x, doc_y);
+            let (ox, oy) = coord.pixel_origin();
+            let lx = (doc_x - ox) as u32;
+            let ly = (doc_y - oy) as u32;
+            let buf = map.entry(coord).or_default();
+            buf.set_pixel(lx, ly, [au16, au16, au16, au16]);
+        }
+    }
+    map
 }
 
 fn extract_layer_argb_planes<T: TileSource>(
@@ -740,6 +1139,58 @@ fn decode_composite_channels(
     }
 }
 
+fn encode_packbits_plane(plane: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let w = width as usize;
+    let rows = height as usize;
+    let mut counts = Vec::with_capacity(rows * 2);
+    let mut data = Vec::with_capacity(plane.len() / 2);
+    for y in 0..rows {
+        let row = &plane[y * w..(y + 1) * w];
+        let encoded = encode_packbits_row(row);
+        push_u16(&mut counts, encoded.len() as u16);
+        data.extend_from_slice(&encoded);
+    }
+    let mut out = Vec::with_capacity(counts.len() + data.len());
+    out.extend_from_slice(&counts);
+    out.extend_from_slice(&data);
+    out
+}
+
+fn encode_packbits_row(row: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(row.len());
+    let mut i = 0usize;
+    let n = row.len();
+    while i < n {
+        // Check for a run of identical bytes (min length 3, or 2 at end/before run).
+        let mut run = 1usize;
+        while i + run < n && run < 128 && row[i + run] == row[i] {
+            run += 1;
+        }
+        if run >= 3 || (run == 2 && i + run == n) {
+            out.push((-(run as isize - 1)) as i8 as u8);
+            out.push(row[i]);
+            i += run;
+            continue;
+        }
+        let lit_start = i;
+        let mut lit_len = 0usize;
+        while i + lit_len < n && lit_len < 128 {
+            let pos = i + lit_len;
+            if pos + 2 < n && row[pos] == row[pos + 1] && row[pos] == row[pos + 2] {
+                break;
+            }
+            lit_len += 1;
+        }
+        if lit_len == 0 {
+            lit_len = 1;
+        }
+        out.push((lit_len - 1) as u8);
+        out.extend_from_slice(&row[lit_start..lit_start + lit_len]);
+        i += lit_len;
+    }
+    out
+}
+
 fn decode_packbits_row(src: &[u8], row_width: usize, dst: &mut Vec<u8>) {
     let start_len = dst.len();
     let mut i = 0usize;
@@ -779,6 +1230,11 @@ const fn blend_mode_to_psd(mode: BlendMode) -> [u8; 4] {
         BlendMode::SoftLight => *b"sLit",
         BlendMode::HardLight => *b"hLit",
         BlendMode::ShadeShine => *b"vLit",
+        BlendMode::PassThrough => *b"pass",
+        BlendMode::Hue => *b"hue ",
+        BlendMode::Saturation => *b"sat ",
+        BlendMode::Color => *b"colr",
+        BlendMode::Luminosity => *b"lum ",
     }
 }
 
@@ -796,6 +1252,11 @@ const fn psd_to_blend_mode(key: [u8; 4]) -> BlendMode {
         b"sLit" => BlendMode::SoftLight,
         b"hLit" => BlendMode::HardLight,
         b"vLit" => BlendMode::ShadeShine,
+        b"pass" => BlendMode::PassThrough,
+        b"hue " => BlendMode::Hue,
+        b"sat " => BlendMode::Saturation,
+        b"colr" => BlendMode::Color,
+        b"lum " => BlendMode::Luminosity,
         _ => BlendMode::Normal,
     }
 }

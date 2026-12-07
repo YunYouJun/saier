@@ -91,6 +91,7 @@ interface BrushEngineRegistryEntry {
 export interface BrushPreset {
   id: BrushPresetId
   name: string
+  icon?: string
   group?: string
   source?: BrushPresetSource
   custom?: boolean
@@ -172,6 +173,7 @@ export interface BrushPreset {
 export interface BrushPresetSummary {
   id: BrushPresetId
   name: string
+  icon?: string
   group?: string
   source?: BrushPresetSource
   custom?: boolean
@@ -603,6 +605,7 @@ export function toBrushPresetSummary(
   return {
     id: preset.id,
     name: preset.name,
+    ...(preset.icon ? { icon: preset.icon } : {}),
     group: preset.group,
     source: preset.source,
     custom: preset.custom,

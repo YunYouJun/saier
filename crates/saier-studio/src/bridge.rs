@@ -198,6 +198,7 @@ pub struct BridgeServer {
     addr: SocketAddr,
     shutdown: Arc<AtomicBool>,
     sync_count: Arc<AtomicU64>,
+    client_active: Arc<AtomicBool>,
     last_scene: Arc<Mutex<Option<String>>>,
     rx: Mutex<mpsc::Receiver<BridgeDecodedSync>>,
     join_handle: Option<JoinHandle<()>>,
@@ -220,11 +221,13 @@ impl BridgeServer {
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let sync_count = Arc::new(AtomicU64::new(0));
+        let client_active = Arc::new(AtomicBool::new(false));
         let last_scene = Arc::new(Mutex::new(None));
         let (tx, rx) = mpsc::channel();
 
         let thread_shutdown = Arc::clone(&shutdown);
         let thread_sync_count = Arc::clone(&sync_count);
+        let thread_client_active = Arc::clone(&client_active);
         let thread_last_scene = Arc::clone(&last_scene);
 
         let handle = thread::Builder::new()
@@ -243,6 +246,7 @@ impl BridgeServer {
                                 &export_cache,
                                 &tx,
                                 &thread_sync_count,
+                                &thread_client_active,
                                 &thread_last_scene,
                             );
                         }
@@ -261,6 +265,7 @@ impl BridgeServer {
             addr,
             shutdown,
             sync_count,
+            client_active,
             last_scene,
             rx: Mutex::new(rx),
             join_handle: Some(handle),
@@ -280,6 +285,11 @@ impl BridgeServer {
     #[must_use]
     pub fn sync_count(&self) -> u64 {
         self.sync_count.load(Ordering::Relaxed)
+    }
+
+    #[must_use]
+    pub fn has_active_client(&self) -> bool {
+        self.client_active.load(Ordering::Relaxed)
     }
 
     #[must_use]
@@ -313,6 +323,7 @@ impl Drop for BridgeServer {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_connection(
     mut stream: TcpStream,
     port: u16,
@@ -320,6 +331,7 @@ fn handle_connection(
     export_cache: &Arc<Mutex<BridgeExportSnapshot>>,
     tx: &mpsc::Sender<BridgeDecodedSync>,
     sync_count: &Arc<AtomicU64>,
+    client_active: &Arc<AtomicBool>,
     last_scene: &Arc<Mutex<Option<String>>>,
 ) {
     let req = match read_http_request(&mut stream) {
@@ -338,6 +350,7 @@ fn handle_connection(
 
     match (req.method.as_str(), path) {
         ("GET", "/v1/health") => {
+            client_active.store(true, Ordering::Relaxed);
             let scene = last_scene.lock().ok().and_then(|g| g.clone());
             let body = serde_json::json!({
                 "ok": true,
@@ -352,6 +365,7 @@ fn handle_connection(
             let _ = write_http_response(&mut stream, "200 OK", "application/json", body.as_bytes());
         }
         ("POST", "/v1/sync") => {
+            client_active.store(true, Ordering::Relaxed);
             let parsed: BridgeSyncRequest = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,
                 Err(err) => {
@@ -477,6 +491,7 @@ fn handle_connection(
             let _ = write_http_response(&mut stream, "200 OK", "application/json", resp.as_bytes());
         }
         ("GET", "/v1/canvas") => {
+            client_active.store(true, Ordering::Relaxed);
             let active_only = query_param(query, "mode") == Some("active_layer");
             let as_json = query_param(query, "format") == Some("json");
             let snapshot = export_cache

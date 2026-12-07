@@ -468,5 +468,6 @@ fn non_default_props_patch(node: &SceneNode) -> NodePropsPatch {
         clipping_mask: node.clipping_mask.then_some(true),
         lock_alpha: node.lock_alpha.then_some(true),
         transform: (node.transform != saier_scene::Affine2D::IDENTITY).then_some(node.transform),
+        watercolor_fringe: (node.watercolor_fringe > 0.001).then_some(node.watercolor_fringe),
     }
 }

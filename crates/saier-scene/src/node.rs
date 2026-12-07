@@ -25,6 +25,10 @@ pub struct VectorStroke {
     pub points: Arc<Vec<VectorPoint>>,
 }
 
+fn default_curve_points() -> Vec<[f32; 2]> {
+    vec![[0.0, 0.0], [1.0, 1.0]]
+}
+
 /// Non-destructive color or tonal adjustment specification.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AdjustmentSpec {
@@ -40,6 +44,25 @@ pub enum AdjustmentSpec {
         black: f32,
         gamma: f32,
         white: f32,
+    },
+    BrightnessContrast {
+        brightness: f32,
+        contrast: f32,
+    },
+    ColorBalance {
+        shadows: [f32; 3],
+        midtones: [f32; 3],
+        highlights: [f32; 3],
+    },
+    Curves {
+        #[serde(default = "default_curve_points")]
+        rgb: Vec<[f32; 2]>,
+        #[serde(default = "default_curve_points")]
+        r: Vec<[f32; 2]>,
+        #[serde(default = "default_curve_points")]
+        g: Vec<[f32; 2]>,
+        #[serde(default = "default_curve_points")]
+        b: Vec<[f32; 2]>,
     },
 }
 
@@ -71,6 +94,9 @@ pub struct SceneNode {
     pub lock_alpha: bool,
     pub transform: Affine2D,
     pub bounds: Rect,
+    pub mask_tiles: Option<Arc<BTreeMap<TileCoord, TileId>>>,
+    pub mask_enabled: bool,
+    pub watercolor_fringe: f32,
     pub semantic: SemanticMeta,
     pub content: NodeContent,
 }

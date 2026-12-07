@@ -44,6 +44,7 @@
     "blender:package": "bash scripts/package-blender-addon.sh",
     "studio:mcp": "cargo run -p saier-studio -- mcp-stdio",
     "studio:desktop": "PKG_CONFIG_PATH=/opt/homebrew/lib/pkgconfig cargo run -p saier-studio --features desktop -- desktop",
+    "studio:desktop:release": "PKG_CONFIG_PATH=/opt/homebrew/lib/pkgconfig cargo run --release -p saier-studio --features desktop -- desktop",
     "studio:macos:bundle": "bash scripts/bundle-macos-studio.sh",
     "studio:macos:app": "bash scripts/bundle-macos-studio.sh --open",
     "studio:macos:release": "bash scripts/bundle-macos-studio.sh --release --zip --dmg",

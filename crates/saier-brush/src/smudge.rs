@@ -2,9 +2,9 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use saier_scene::{u16_to_f32, TileBuffer, TileCoord, TILE_SIZE};
+use saier_scene::{u16_to_f32, SelectionMask, TileBuffer, TileCoord, TILE_SIZE};
 
-use crate::stroke::{rasterize_dab_into_tile, BrushDab};
+use crate::stroke::{rasterize_dab_into_tile_with_options, BrushDab};
 
 /// Configuration for sequential CPU color-bucket smudge / watercolor mixing.
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -47,6 +47,18 @@ impl SmudgeState {
     }
 }
 
+/// Returns the inclusive tile coordinate bounds `(min_tx, max_tx, min_ty, max_ty)` covering a disk.
+#[inline]
+#[must_use]
+pub fn touched_tile_range_for_disk(cx: f32, cy: f32, radius: f32) -> (i32, i32, i32, i32) {
+    let pad = radius.ceil() as i32 + 1;
+    let min_tx = (cx.floor() as i32 - pad).div_euclid(TILE_SIZE as i32);
+    let max_tx = (cx.ceil() as i32 + pad).div_euclid(TILE_SIZE as i32);
+    let min_ty = (cy.floor() as i32 - pad).div_euclid(TILE_SIZE as i32);
+    let max_ty = (cy.ceil() as i32 + pad).div_euclid(TILE_SIZE as i32);
+    (min_tx, max_tx, min_ty, max_ty)
+}
+
 /// Samples the straight-alpha average linear RGBA color inside a circular disk from `tiles`.
 #[must_use]
 pub fn sample_tile_disk_color(
@@ -62,32 +74,62 @@ pub fn sample_tile_disk_color(
     let min_y = (cy - r).floor() as i32;
     let max_y = (cy + r).ceil() as i32;
 
+    let min_tx = min_x.div_euclid(TILE_SIZE as i32);
+    let max_tx = max_x.div_euclid(TILE_SIZE as i32);
+    let min_ty = min_y.div_euclid(TILE_SIZE as i32);
+    let max_ty = max_y.div_euclid(TILE_SIZE as i32);
+
     let mut sum_r = 0.0_f32;
     let mut sum_g = 0.0_f32;
     let mut sum_b = 0.0_f32;
     let mut sum_a = 0.0_f32;
     let mut count = 0u32;
+    let tile_stride = TILE_SIZE as usize;
 
-    for doc_y in min_y..=max_y {
-        let dy = (doc_y as f32 + 0.5) - cy;
-        for doc_x in min_x..=max_x {
-            let dx = (doc_x as f32 + 0.5) - cx;
-            if dx * dx + dy * dy > r2 {
-                continue;
+    for ty in min_ty..=max_ty {
+        let oy = ty * TILE_SIZE as i32;
+        let y0 = min_y.max(oy);
+        let y1 = max_y.min(oy + TILE_SIZE as i32 - 1);
+        for tx in min_tx..=max_tx {
+            let ox = tx * TILE_SIZE as i32;
+            let x0 = min_x.max(ox);
+            let x1 = max_x.min(ox + TILE_SIZE as i32 - 1);
+            let coord = TileCoord { x: tx, y: ty };
+
+            if let Some(tile) = tiles.get(&coord) {
+                let pixels = tile.as_pixels();
+                for doc_y in y0..=y1 {
+                    let dy = (doc_y as f32 + 0.5) - cy;
+                    let dy2 = dy * dy;
+                    let ly = (doc_y - oy) as usize;
+                    let row = &pixels[ly * tile_stride..(ly + 1) * tile_stride];
+                    for doc_x in x0..=x1 {
+                        let dx = (doc_x as f32 + 0.5) - cx;
+                        if dx * dx + dy2 > r2 {
+                            continue;
+                        }
+                        count += 1;
+                        let px = row[(doc_x - ox) as usize];
+                        if px[3] != 0 {
+                            sum_r += u16_to_f32(px[0]);
+                            sum_g += u16_to_f32(px[1]);
+                            sum_b += u16_to_f32(px[2]);
+                            sum_a += u16_to_f32(px[3]);
+                        }
+                    }
+                }
+            } else {
+                for doc_y in y0..=y1 {
+                    let dy = (doc_y as f32 + 0.5) - cy;
+                    let dy2 = dy * dy;
+                    for doc_x in x0..=x1 {
+                        let dx = (doc_x as f32 + 0.5) - cx;
+                        if dx * dx + dy2 <= r2 {
+                            count += 1;
+                        }
+                    }
+                }
             }
-            count += 1;
-            let coord = TileCoord::from_pixel(doc_x, doc_y);
-            let Some(tile) = tiles.get(&coord) else {
-                continue;
-            };
-            let (ox, oy) = coord.pixel_origin();
-            let lx = (doc_x - ox) as u32;
-            let ly = (doc_y - oy) as u32;
-            let px = tile.get_pixel(lx, ly);
-            sum_r += u16_to_f32(px[0]);
-            sum_g += u16_to_f32(px[1]);
-            sum_b += u16_to_f32(px[2]);
-            sum_a += u16_to_f32(px[3]);
         }
     }
 
@@ -97,10 +139,11 @@ pub fn sample_tile_disk_color(
 
     // Unpremultiply weighted color and compute area-averaged alpha.
     let avg_a = (sum_a / (count as f32)).clamp(0.0, 1.0);
+    let inv_a = 1.0 / sum_a;
     [
-        (sum_r / sum_a).clamp(0.0, 1.0),
-        (sum_g / sum_a).clamp(0.0, 1.0),
-        (sum_b / sum_a).clamp(0.0, 1.0),
+        (sum_r * inv_a).clamp(0.0, 1.0),
+        (sum_g * inv_a).clamp(0.0, 1.0),
+        (sum_b * inv_a).clamp(0.0, 1.0),
         avg_a,
     ]
 }
@@ -116,7 +159,46 @@ pub fn apply_smudge_dab(
     radius: f32,
     lock_alpha: bool,
 ) {
-    let sampled = sample_tile_disk_color(tiles, x, y, (radius * 0.75).max(1.0));
+    apply_smudge_dab_masked(tiles, state, config, x, y, radius, lock_alpha, None);
+}
+
+/// Executes a single sequential smudge dab clipped by an optional [`SelectionMask`].
+#[allow(clippy::too_many_arguments)]
+pub fn apply_smudge_dab_masked(
+    tiles: &mut HashMap<TileCoord, TileBuffer>,
+    state: &mut SmudgeState,
+    config: &SmudgeConfig,
+    x: f32,
+    y: f32,
+    radius: f32,
+    lock_alpha: bool,
+    selection: Option<&SelectionMask>,
+) {
+    apply_smudge_dab_with_source(
+        tiles, None, state, config, x, y, radius, lock_alpha, selection,
+    );
+}
+
+/// Executes a single sequential smudge dab, optionally sampling pigment from `sample_source`
+/// (e.g. merged lower layers) while stamping only into `tiles`.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_smudge_dab_with_source(
+    tiles: &mut HashMap<TileCoord, TileBuffer>,
+    sample_source: Option<&HashMap<TileCoord, TileBuffer>>,
+    state: &mut SmudgeState,
+    config: &SmudgeConfig,
+    x: f32,
+    y: f32,
+    radius: f32,
+    lock_alpha: bool,
+    selection: Option<&SelectionMask>,
+) {
+    let sampled = sample_tile_disk_color(
+        sample_source.unwrap_or(tiles),
+        x,
+        y,
+        (radius * 0.75).max(1.0),
+    );
     let p = config.persistence.clamp(0.0, 0.99);
 
     if !state.initialized {
@@ -203,7 +285,9 @@ pub fn apply_smudge_dab(
         for tx in min_tx..=max_tx {
             let coord = TileCoord { x: tx, y: ty };
             let buf = tiles.entry(coord).or_default();
-            rasterize_dab_into_tile(buf, coord, &dab, false, lock_alpha);
+            rasterize_dab_into_tile_with_options(
+                buf, coord, &dab, false, lock_alpha, selection, None,
+            );
         }
     }
 }

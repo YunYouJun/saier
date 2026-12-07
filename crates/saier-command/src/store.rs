@@ -370,8 +370,10 @@ impl DocumentStore {
         command: &KernelCommand,
     ) -> Result<(), CommandError> {
         let mut nodes = (*snapshot.nodes).clone();
-        self.apply_command_to_map(&mut nodes, snapshot.root_id, command)?;
+        let mut canvas_size = snapshot.canvas_size;
+        self.apply_command_to_map(&mut nodes, snapshot.root_id, &mut canvas_size, command)?;
         snapshot.nodes = Arc::new(nodes);
+        snapshot.canvas_size = canvas_size;
         Ok(())
     }
 
@@ -379,6 +381,7 @@ impl DocumentStore {
         &mut self,
         nodes: &mut BTreeMap<NodeId, Arc<SceneNode>>,
         root_id: NodeId,
+        canvas_size: &mut (u32, u32),
         command: &KernelCommand,
     ) -> Result<(), CommandError> {
         match command {
@@ -411,6 +414,29 @@ impl DocumentStore {
                 }
                 updated.bounds = compute_tile_bounds(&tile_map);
                 *tiles_arc = Arc::new(tile_map);
+                nodes.insert(*layer_id, Arc::new(updated));
+            }
+            KernelCommand::PatchLayerMaskTiles { layer_id, deltas } => {
+                let existing = nodes
+                    .get(layer_id)
+                    .ok_or(CommandError::NodeNotFound(*layer_id))?;
+                let mut updated = (**existing).clone();
+                let mut mask_map = updated
+                    .mask_tiles
+                    .as_ref()
+                    .map(|m| (**m).clone())
+                    .unwrap_or_default();
+                for delta in deltas {
+                    match delta.after {
+                        Some(tile_id) => {
+                            mask_map.insert(delta.coord, tile_id);
+                        }
+                        None => {
+                            mask_map.remove(&delta.coord);
+                        }
+                    }
+                }
+                updated.mask_tiles = Some(Arc::new(mask_map));
                 nodes.insert(*layer_id, Arc::new(updated));
             }
             KernelCommand::MutateVectorStrokes {
@@ -477,9 +503,12 @@ impl DocumentStore {
             KernelCommand::MutateSceneTree(tree_op) => {
                 self.apply_tree_op(nodes, root_id, tree_op)?;
             }
+            KernelCommand::SetCanvasSize { width, height } => {
+                *canvas_size = ((*width).max(1), (*height).max(1));
+            }
             KernelCommand::Transaction { commands, .. } => {
                 for cmd in commands {
-                    self.apply_command_to_map(nodes, root_id, cmd)?;
+                    self.apply_command_to_map(nodes, root_id, canvas_size, cmd)?;
                 }
             }
         }
@@ -546,6 +575,9 @@ impl DocumentStore {
                     lock_alpha: false,
                     transform: saier_scene::Affine2D::IDENTITY,
                     bounds: Rect::EMPTY,
+                    mask_tiles: None,
+                    mask_enabled: true,
+                    watercolor_fringe: 0.0,
                     semantic: semantic.clone(),
                     content,
                 };
@@ -623,6 +655,42 @@ impl DocumentStore {
                 updated.semantic = semantic.clone();
                 nodes.insert(*node_id, Arc::new(updated));
             }
+            TreeOp::SetLayerMask {
+                node_id,
+                enabled,
+                clear_mask,
+                init_fill_tiles,
+            } => {
+                let existing = nodes
+                    .get(node_id)
+                    .ok_or(CommandError::NodeNotFound(*node_id))?;
+                let mut updated = (**existing).clone();
+                updated.mask_enabled = *enabled;
+                if *clear_mask {
+                    updated.mask_tiles = None;
+                } else if let Some(fill_tiles) = init_fill_tiles {
+                    updated.mask_tiles = Some(Arc::new(fill_tiles.iter().copied().collect()));
+                }
+                nodes.insert(*node_id, Arc::new(updated));
+            }
+            TreeOp::SetAdjustmentSpec { node_id, spec } => {
+                let existing = nodes
+                    .get(node_id)
+                    .ok_or(CommandError::NodeNotFound(*node_id))?;
+                let mut updated = (**existing).clone();
+                match &mut updated.content {
+                    NodeContent::Adjustment(existing_spec) => {
+                        *existing_spec = spec.clone();
+                    }
+                    _ => {
+                        return Err(CommandError::InvalidNodeKind {
+                            id: *node_id,
+                            expected: "Adjustment",
+                        });
+                    }
+                }
+                nodes.insert(*node_id, Arc::new(updated));
+            }
         }
         Ok(())
     }
@@ -658,6 +726,9 @@ fn apply_props_patch(node: &mut SceneNode, patch: &NodePropsPatch) {
     if let Some(transform) = patch.transform {
         node.transform = transform;
     }
+    if let Some(watercolor_fringe) = patch.watercolor_fringe {
+        node.watercolor_fringe = watercolor_fringe.clamp(0.0, 1.0);
+    }
 }
 
 fn compute_vector_bounds(strokes: &[VectorStroke], tiles: &BTreeMap<TileCoord, TileId>) -> Rect {
@@ -686,6 +757,9 @@ pub(crate) fn diff_node_props(before: &SceneNode, after: &SceneNode) -> Option<N
         clipping_mask: (before.clipping_mask != after.clipping_mask).then_some(after.clipping_mask),
         lock_alpha: (before.lock_alpha != after.lock_alpha).then_some(after.lock_alpha),
         transform: (before.transform != after.transform).then_some(after.transform),
+        watercolor_fringe: ((before.watercolor_fringe - after.watercolor_fringe).abs()
+            > f32::EPSILON)
+            .then_some(after.watercolor_fringe),
     };
     if patch == NodePropsPatch::default() {
         None

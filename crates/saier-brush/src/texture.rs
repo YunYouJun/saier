@@ -99,8 +99,10 @@ impl CustomBrushTip {
     }
 
     /// Bilinearly samples tip alpha in normalized tip coordinates `rx, ry in [-1.0..=1.0]`.
+    #[inline]
     #[must_use]
     pub fn sample_normalized(&self, rx: f32, ry: f32) -> f32 {
+        const INV_255: f32 = 1.0 / 255.0;
         if !(-1.0..=1.0).contains(&rx) || !(-1.0..=1.0).contains(&ry) {
             return 0.0;
         }
@@ -118,10 +120,10 @@ impl CustomBrushTip {
         let fx = (u - x0 as f32).clamp(0.0, 1.0);
         let fy = (v - y0 as f32).clamp(0.0, 1.0);
 
-        let a00 = f32::from(self.alpha[y0 * w + x0]) / 255.0;
-        let a10 = f32::from(self.alpha[y0 * w + x1]) / 255.0;
-        let a01 = f32::from(self.alpha[y1 * w + x0]) / 255.0;
-        let a11 = f32::from(self.alpha[y1 * w + x1]) / 255.0;
+        let a00 = f32::from(self.alpha[y0 * w + x0]) * INV_255;
+        let a10 = f32::from(self.alpha[y0 * w + x1]) * INV_255;
+        let a01 = f32::from(self.alpha[y1 * w + x0]) * INV_255;
+        let a11 = f32::from(self.alpha[y1 * w + x1]) * INV_255;
         let top = a00 + (a10 - a00) * fx;
         let bot = a01 + (a11 - a01) * fx;
         (top + (bot - top) * fy).clamp(0.0, 1.0)
@@ -154,6 +156,7 @@ impl CustomBrushTexture {
     }
 
     /// Samples the tiled texture deterministically at integer document pixel `(doc_x, doc_y)`.
+    #[inline]
     #[must_use]
     pub fn sample_tiled(&self, doc_x: i32, doc_y: i32, scale: f32) -> f32 {
         let s = scale.clamp(0.1, 16.0);
@@ -162,11 +165,12 @@ impl CustomBrushTexture {
         let tx = sx.rem_euclid(self.width as i32) as usize;
         let ty = sy.rem_euclid(self.height as i32) as usize;
         let idx = ty * (self.width as usize) + tx;
-        f32::from(self.alpha[idx]) / 255.0
+        f32::from(self.alpha[idx]) * (1.0 / 255.0)
     }
 }
 
 /// Deterministic document-space brush/paper texture multiplier in `[0.0..=1.0]`.
+#[inline]
 #[must_use]
 pub fn sample_brush_texture(
     kind: BrushTextureKind,
@@ -227,6 +231,7 @@ pub fn sample_brush_texture(
     (1.0 - strength * (1.0 - raw_grain)).clamp(0.0, 1.0)
 }
 
+#[inline]
 fn hash_grid(ix: i32, iy: i32, seed: u32) -> f32 {
     let mut h = (ix as u32).wrapping_mul(0x27d4_eb2d)
         ^ (iy as u32).wrapping_mul(0x1656_67b1)
@@ -239,6 +244,7 @@ fn hash_grid(ix: i32, iy: i32, seed: u32) -> f32 {
     (h & 0x00ff_ffff) as f32 / 16_777_215.0
 }
 
+#[inline]
 fn value_noise(x: f32, y: f32, seed: u32) -> f32 {
     let x0 = x.floor() as i32;
     let y0 = y.floor() as i32;

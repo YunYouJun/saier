@@ -209,6 +209,7 @@ fn custom_bitmap_tip_and_v2_dynamics_are_deterministic() {
     let mut preset = BrushPreset::default_pen(10.0);
     preset.id = "custom-bristle".to_owned();
     preset.name = "Custom Bristle".to_owned();
+    preset.icon = Some("flat-brush".to_owned());
     preset.tip_id = "tip-1".to_owned();
     preset.roundness = 0.55;
     preset.angle_follow = true;
@@ -281,4 +282,104 @@ fn custom_bitmap_tip_and_v2_dynamics_are_deterministic() {
     assert_eq!(decoded.tips[0], tip);
     assert!((decoded.presets[0].roundness - 0.55).abs() < 1e-4);
     assert!(decoded.presets[0].angle_follow);
+    assert_eq!(decoded.presets[0].icon.as_deref(), Some("flat-brush"));
+}
+
+#[test]
+fn vector_rdp_simplification_and_stroke_rasterization_work_deterministically() {
+    use saier_brush::{
+        find_nearest_control_point, find_nearest_stroke_segment, rasterize_vector_strokes_to_tiles,
+        simplify_polyline_rdp,
+    };
+    use saier_scene::{VectorPoint, VectorStroke};
+    use std::sync::Arc;
+
+    let pts = vec![
+        VectorPoint {
+            x: 10.0,
+            y: 10.0,
+            pressure: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+        },
+        VectorPoint {
+            x: 30.0,
+            y: 10.1,
+            pressure: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+        },
+        VectorPoint {
+            x: 50.0,
+            y: 10.0,
+            pressure: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+        },
+        VectorPoint {
+            x: 70.0,
+            y: 50.0,
+            pressure: 0.6,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+        },
+    ];
+    let simp = simplify_polyline_rdp(&pts, 1.0);
+    assert_eq!(simp.len(), 3);
+    assert_eq!(simp[0].x, 10.0);
+    assert_eq!(simp[1].x, 50.0);
+    assert_eq!(simp[2].x, 70.0);
+
+    let stroke = VectorStroke {
+        id: 1,
+        brush_preset_id: "pen".to_owned(),
+        color: [0.0, 0.0, 0.0, 1.0],
+        width: 8.0,
+        points: Arc::new(simp),
+    };
+    assert_eq!(
+        find_nearest_control_point(std::slice::from_ref(&stroke), [50.5, 10.2], 5.0),
+        Some((1, 1))
+    );
+    assert!(
+        find_nearest_stroke_segment(std::slice::from_ref(&stroke), [30.0, 10.0], 4.0).is_some()
+    );
+
+    let tiles = rasterize_vector_strokes_to_tiles(&[stroke], false);
+    assert!(!tiles.is_empty());
+}
+
+#[test]
+fn liquify_push_and_bloat_deform_pixels_deterministically() {
+    use saier_brush::{apply_liquify_dab, LiquifyMode, LiquifyParams};
+    use saier_scene::{f32_to_u16, TileBuffer, TileCoord};
+    use std::collections::HashMap;
+
+    let mut tiles: HashMap<TileCoord, TileBuffer> = HashMap::new();
+    let mut buf = TileBuffer::new_empty();
+    let px_red = [f32_to_u16(0.9), 0, 0, f32_to_u16(1.0)];
+    for y in 20..36 {
+        for x in 20..36 {
+            buf.set_pixel(x, y, px_red);
+        }
+    }
+    tiles.insert(TileCoord { x: 0, y: 0 }, buf);
+
+    let touched = apply_liquify_dab(
+        &mut tiles,
+        [36.0, 28.0],
+        [10.0, 0.0],
+        LiquifyParams {
+            mode: LiquifyMode::Push,
+            radius: 14.0,
+            strength: 0.9,
+        },
+        None,
+        false,
+        (256, 256),
+    );
+    assert!(!touched.is_empty());
+    let edited = tiles.get(&TileCoord { x: 0, y: 0 }).unwrap();
+    // Red pigment should have been pushed rightwards into x=39
+    assert!(edited.get_pixel(39, 28)[0] > 0);
 }

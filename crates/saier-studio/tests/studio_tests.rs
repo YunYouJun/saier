@@ -393,3 +393,91 @@ fn macos_bundle_detection_and_launch_mode_resolution() {
         );
     }
 }
+
+#[test]
+fn per_tool_profiles_and_brush_icon_customization_work_end_to_end() {
+    let mut ctrl = StudioController::new();
+
+    // 1. Per-tool brush settings memory (Pen vs Eraser vs Airbrush)
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetRadius(7.0), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetOpacity(0.95), 1440.0, 900.0);
+
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Eraser), 1440.0, 900.0);
+    assert!((ctrl.view_model().brush_radius - 20.0).abs() < 1e-4);
+    ctrl.apply_action(StudioAction::SetRadius(42.0), 1440.0, 900.0);
+
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1440.0, 900.0);
+    assert!((ctrl.view_model().brush_radius - 7.0).abs() < 1e-4);
+    assert!((ctrl.view_model().brush_opacity - 0.95).abs() < 1e-4);
+
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Eraser), 1440.0, 900.0);
+    assert!((ctrl.view_model().brush_radius - 42.0).abs() < 1e-4);
+
+    // 2. Switch tool icon to built-in vector icon and glyph badge, then reset
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1440.0, 900.0);
+    ctrl.apply_action(
+        StudioAction::SetActiveBrushIcon("calligraphy".to_owned()),
+        1440.0,
+        900.0,
+    );
+    assert_eq!(ctrl.view_model().active_brush_icon, "calligraphy");
+    assert_eq!(
+        ctrl.view_model().tool_icon_id(ActiveTool::Pen),
+        "calligraphy"
+    );
+
+    ctrl.apply_action(StudioAction::SaveCustomBrushPreset, 1440.0, 900.0);
+    let vm = ctrl.view_model();
+    assert_eq!(vm.custom_presets.len(), 1);
+    assert_eq!(vm.custom_presets[0].icon, "calligraphy");
+    let custom_id = vm.custom_presets[0].id.clone();
+
+    // Update custom preset icon independently from tool icon & rename/delete
+    ctrl.apply_action(
+        StudioAction::SetActiveBrushIcon("glyph:墨".to_owned()),
+        1440.0,
+        900.0,
+    );
+    assert_eq!(ctrl.view_model().custom_presets[0].icon, "glyph:墨");
+
+    ctrl.apply_action(
+        StudioAction::RenameCustomBrushPreset {
+            id: custom_id.clone(),
+            name: "水墨勾线".to_owned(),
+        },
+        1440.0,
+        900.0,
+    );
+    assert_eq!(ctrl.view_model().custom_presets[0].name, "水墨勾线");
+
+    // 3. Load a real PNG as custom brush icon
+    let mut png_path = std::env::temp_dir();
+    png_path.push("saier-test-brush-icon.png");
+    let icon_rgba = vec![255u8; 4 * 4 * 4];
+    let png_bytes = saier_mcp::encode_rgba_to_png(&icon_rgba, 4, 4).expect("encode test png");
+    std::fs::write(&png_path, png_bytes).expect("write test png");
+
+    ctrl.apply_action(
+        StudioAction::LoadCustomBrushIconFromPath(png_path.to_string_lossy().into_owned()),
+        1440.0,
+        900.0,
+    );
+    let _ = std::fs::remove_file(&png_path);
+    assert!(ctrl.view_model().active_brush_icon.starts_with("custom:"));
+    assert_eq!(ctrl.view_model().custom_icon_ids.len(), 1);
+    assert!(ctrl.brush_icons_revision() > 0);
+
+    ctrl.apply_action(StudioAction::ResetActiveBrushIcon, 1440.0, 900.0);
+    assert_eq!(ctrl.view_model().active_brush_icon, "calligraphy");
+
+    ctrl.apply_action(
+        StudioAction::DeleteCustomBrushPreset(custom_id),
+        1440.0,
+        900.0,
+    );
+    assert!(ctrl.view_model().custom_presets.is_empty());
+
+    ctrl.apply_action(StudioAction::ResetActiveBrushIcon, 1440.0, 900.0);
+    assert_eq!(ctrl.view_model().active_brush_icon, "pen");
+}

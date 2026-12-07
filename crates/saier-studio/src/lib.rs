@@ -11,10 +11,16 @@ pub const APP_IDENTIFIER: &str = "fun.yunle.saier";
 
 pub mod bridge;
 pub mod controller;
+pub mod filters;
 pub mod frame_pacing;
 pub mod i18n;
 pub mod keymap;
+pub mod native_dialog;
 pub mod plugin;
+pub mod prefs;
+pub mod rulers;
+pub mod scratchpad;
+pub mod text_render;
 pub mod theme;
 
 /// Returns `true` when `exe_path` resides inside a macOS `.app/Contents/MacOS/<bin>` bundle.
@@ -56,4 +62,87 @@ pub fn resolve_launch_mode(
     } else {
         "self-check".to_owned()
     }
+}
+
+/// Decodes raw PNG bytes into straight RGBA8 `(width, height, pixels)`.
+#[must_use]
+pub fn decode_png_rgba_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+    let mut reader = decoder.read_info().ok()?;
+    let buf_size = reader.output_buffer_size()?;
+    let mut buf = vec![0u8; buf_size];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let raw = &buf[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => raw.to_vec(),
+        png::ColorType::Rgb => raw
+            .chunks_exact(3)
+            .flat_map(|px| [px[0], px[1], px[2], 255])
+            .collect(),
+        png::ColorType::GrayscaleAlpha => raw
+            .chunks_exact(2)
+            .flat_map(|px| [px[0], px[0], px[0], px[1]])
+            .collect(),
+        png::ColorType::Grayscale => raw.iter().flat_map(|&v| [v, v, v, 255]).collect(),
+        _ => return None,
+    };
+    Some((info.width, info.height, rgba))
+}
+
+/// Loads a PNG icon from `path` and resizes it with bilinear center-crop to `target_size x target_size`.
+pub fn decode_custom_icon_png(
+    path: &std::path::Path,
+    target_size: u32,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let (src_w, src_h, src) =
+        decode_png_rgba_bytes(&bytes).ok_or_else(|| "invalid PNG image".to_owned())?;
+    if src_w == 0 || src_h == 0 {
+        return Err("empty PNG image".to_owned());
+    }
+    let out_size = target_size.clamp(16, 128);
+    if src_w == out_size && src_h == out_size {
+        return Ok((out_size, out_size, src));
+    }
+
+    let side = src_w.min(src_h) as f32;
+    let crop_x0 = ((src_w as f32) - side) * 0.5;
+    let crop_y0 = ((src_h as f32) - side) * 0.5;
+    let mut out = vec![0u8; (out_size as usize) * (out_size as usize) * 4];
+    for dy in 0..out_size {
+        let v = (dy as f32 + 0.5) / (out_size as f32);
+        let fy = (crop_y0 + v * side - 0.5).clamp(0.0, (src_h - 1) as f32);
+        let y0 = fy.floor() as u32;
+        let y1 = (y0 + 1).min(src_h - 1);
+        let ty = fy - y0 as f32;
+        for dx in 0..out_size {
+            let u = (dx as f32 + 0.5) / (out_size as f32);
+            let fx = (crop_x0 + u * side - 0.5).clamp(0.0, (src_w - 1) as f32);
+            let x0 = fx.floor() as u32;
+            let x1 = (x0 + 1).min(src_w - 1);
+            let tx = fx - x0 as f32;
+
+            let px = |x: u32, y: u32| -> [f32; 4] {
+                let i = ((y * src_w + x) as usize) * 4;
+                [
+                    f32::from(src[i]),
+                    f32::from(src[i + 1]),
+                    f32::from(src[i + 2]),
+                    f32::from(src[i + 3]),
+                ]
+            };
+            let p00 = px(x0, y0);
+            let p10 = px(x1, y0);
+            let p01 = px(x0, y1);
+            let p11 = px(x1, y1);
+            let dst_idx = ((dy * out_size + dx) as usize) * 4;
+            for c in 0..4 {
+                let top = p00[c] + (p10[c] - p00[c]) * tx;
+                let bot = p01[c] + (p11[c] - p01[c]) * tx;
+                out[dst_idx + c] = (top + (bot - top) * ty).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    Ok((out_size, out_size, out))
 }

@@ -71,6 +71,22 @@ fn wgsl_compute_brush_matches_cpu_rasterizer_parity() {
     let gpu_erased = engine
         .dispatch_brush_dabs_on_tile(&gpu_tile, coord, &[erase_dab], true, false)
         .expect("WGSL compute erase dispatch");
+    assert!(engine
+        .try_dispatch_brush_dabs_on_tile(&TileBuffer::new_empty(), coord, &[erase_dab], true, false)
+        .is_some());
+    let binary_dab = BrushDab {
+        binary_mode: true,
+        ..erase_dab
+    };
+    assert!(engine
+        .try_dispatch_brush_dabs_on_tile(
+            &TileBuffer::new_empty(),
+            coord,
+            &[binary_dab],
+            false,
+            false
+        )
+        .is_none());
 
     let mut max_erase_diff = 0i32;
     for y in 0..TILE_SIZE {

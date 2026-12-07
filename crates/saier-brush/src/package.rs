@@ -76,6 +76,8 @@ pub struct BrushPackagePresetV1 {
     pub id: String,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
     #[serde(default = "default_engine")]
     pub engine: String,
@@ -251,6 +253,7 @@ pub fn parse_brush_package_json(json: &str) -> Result<DecodedBrushPackage, Brush
         .map(|p| BrushPreset {
             id: p.id.clone(),
             name: p.name.clone(),
+            icon: p.icon.clone(),
             base_radius: (p.size * 0.5).max(0.5),
             spacing: p.spacing.clamp(0.01, 4.0),
             hardness: p.hardness.clamp(0.0, 1.0),
@@ -329,6 +332,7 @@ pub fn export_single_preset_package(
         presets: vec![BrushPackagePresetV1 {
             id: preset.id.clone(),
             name: preset.name.clone(),
+            icon: preset.icon.clone(),
             group: Some("Custom".to_owned()),
             engine: if preset.smudge > 0.05 {
                 "smudge".to_owned()

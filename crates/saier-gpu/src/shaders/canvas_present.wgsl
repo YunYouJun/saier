@@ -54,7 +54,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         ux = -ux;
     }
     let doc_px = vec2<f32>(ux, uy) + canvas_center_doc;
-    let canvas_uv = doc_px / max(u.canvas_size, vec2<f32>(1.0));
+    let canvas_size = max(u.canvas_size, vec2<f32>(1.0));
+    let canvas_uv = doc_px / canvas_size;
 
     if (canvas_uv.x < 0.0 || canvas_uv.y < 0.0 || canvas_uv.x > 1.0 || canvas_uv.y > 1.0) {
         let backdrop = select(
@@ -73,9 +74,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let is_light = ((check_x + check_y) & 1u) == 0u;
     var color = select(vec3<f32>(0.84, 0.85, 0.88), vec3<f32>(0.91, 0.92, 0.94), is_light);
 
-    let committed = textureSample(committed_tex, tex_sampler, canvas_uv);
-    let overlay = textureSample(overlay_tex, tex_sampler, canvas_uv);
-    let proposal = textureSample(proposal_tex, tex_sampler, canvas_uv);
+    var sample_uv = canvas_uv;
+    if (zoom >= 2.5) {
+        let f = fract(doc_px);
+        let aa = clamp((f - 0.5) * zoom + 0.5, vec2<f32>(0.0), vec2<f32>(1.0));
+        sample_uv = (floor(doc_px) + aa) / canvas_size;
+    }
+
+    let committed = textureSample(committed_tex, tex_sampler, sample_uv);
+    let overlay = textureSample(overlay_tex, tex_sampler, sample_uv);
+    let proposal = textureSample(proposal_tex, tex_sampler, sample_uv);
 
     if (u.show_proposal != 0u && u.split_x >= 0.0) {
         if (in.uv.x >= u.split_x) {
@@ -103,6 +111,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (grid_line < 0.75) {
             let grid_col = select(vec3<f32>(0.35, 0.45, 0.65), vec3<f32>(0.38, 0.65, 0.98), u.dark_theme != 0u);
             color = mix(color, grid_col, 0.22);
+        }
+    }
+
+    if (zoom >= 10.0) {
+        let pf = fract(doc_px);
+        let px_dist = min(min(pf.x, 1.0 - pf.x), min(pf.y, 1.0 - pf.y)) * zoom;
+        if (px_dist < 0.55) {
+            let pixel_grid_col = select(vec3<f32>(0.45, 0.48, 0.55), vec3<f32>(0.55, 0.60, 0.70), u.dark_theme != 0u);
+            color = mix(color, pixel_grid_col, 0.12);
         }
     }
 

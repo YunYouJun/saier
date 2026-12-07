@@ -148,5 +148,5 @@ saier-gpu ───────────┴───────────�
 
 ### M4 — 人机协同 UX、专业绘画工具、持久化与原生录制 ✅ 已完成
 
-- **范围**：桌面端 AI 提案半透明/分屏对比与一键 Accept / Fork / Reject 栏、参考图层封闭填色（`smart_flood_fill`）、CSP 风格矢量线稿交点擦除（`erase_vector_strokes_at`）、CPU 顺序混色涂抹（`apply_smudge_dab`）、SQLite WAL + `zstd` 内容寻址增量 `.saier` 工程持久化（`saier-storage`）、Commit 驱动 Procreate 风格后台原生绘制录制（`saier-timelapse` 接入 `CommitObserver`），以及中英文 UI 多语言支持与 macOS `.app` 本地化打包（`LSHasLocalizedDisplayName`、`云绘` / `Saier` 双语显示名与 Retina Liquid Glass `AppIcon.icns`）。
+- **范围**：桌面端 AI 提案半透明/分屏对比与一键 Accept / Fork / Reject 栏、参考图层封闭填色（`smart_flood_fill`）、CSP 风格矢量线稿交点擦除（`erase_vector_strokes_at`）、CPU 顺序混色涂抹（`apply_smudge_dab`）、SQLite WAL + `zstd` 内容寻址增量 `.saier` 工程持久化（`saier-storage`）、Commit 驱动 Procreate 风格后台原生绘制录制（`saier-timelapse` 接入 `CommitObserver`），以及中英文 UI 多语言支持与 macOS `.app` 本地化打包（`LSHasLocalizedDisplayName`、`云绘` / `Saier` 双语显示名与原生 Liquid Glass `AppIcon.icon` -> `Assets.car` + `AppIcon.icns`）。
 - **后续演进**：M4 已覆盖核心引擎与原型桌面验证，后续可按需接入系统硬件视频编码（VideoToolbox / MediaFoundation）与正式 UI（`GPUI`）。

@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::Pos2;
@@ -15,7 +17,7 @@ use saier_studio::frame_pacing::{
     DesktopFramePacer, SurfaceAcquireStatus, SurfaceFailureDirective,
 };
 use saier_studio::i18n::Locale;
-use saier_studio::keymap::{KeyChord, KeyCodeName};
+use saier_studio::keymap::{KeyChord, KeyCodeName, KeyCommand};
 use saier_studio::APP_IDENTIFIER;
 
 struct DesktopInputState {
@@ -27,7 +29,13 @@ struct DesktopInputState {
     panning: bool,
     rotating: bool,
     eyedropper_active: bool,
+    resizing_brush: bool,
+    scrub_zooming: bool,
+    gesture_anchor: [f32; 2],
+    gesture_start_value: f32,
     last_pan_pos: [f32; 2],
+    pen_tilt_x: f32,
+    pen_tilt_y: f32,
     running: bool,
     raw_egui_events: Vec<egui::Event>,
 }
@@ -43,7 +51,13 @@ impl Default for DesktopInputState {
             panning: false,
             rotating: false,
             eyedropper_active: false,
+            resizing_brush: false,
+            scrub_zooming: false,
+            gesture_anchor: [0.0, 0.0],
+            gesture_start_value: 6.0,
             last_pan_pos: [0.0, 0.0],
+            pen_tilt_x: 0.0,
+            pen_tilt_y: 0.0,
             running: true,
             raw_egui_events: Vec::new(),
         }
@@ -77,7 +91,13 @@ fn handle_sdl_event(
         | Event::Window {
             win_event: WindowEvent::CloseRequested,
             ..
-        } => input.running = false,
+        } => {
+            ctrl.apply_action(StudioAction::RequestQuit, vw, vh);
+            if ctrl.should_quit() {
+                input.running = false;
+            }
+            pacer.request_redraw();
+        }
         Event::Window {
             win_event: WindowEvent::Minimized,
             ..
@@ -118,6 +138,11 @@ fn handle_sdl_event(
             input.panning = false;
             input.rotating = false;
             input.eyedropper_active = false;
+            input.resizing_brush = false;
+            input.scrub_zooming = false;
+            ctrl.set_shift_held(false);
+            ctrl.set_alt_held(false);
+            ctrl.set_brush_resize_preview(None);
             ctrl.set_eyedropper_loupe(None);
             ctrl.end_pointer();
             input
@@ -154,6 +179,8 @@ fn handle_sdl_event(
                 || matches!(kc, Keycode::LCtrl | Keycode::RCtrl);
             input.gui_held = keymod.intersects(Mod::LGUIMOD | Mod::RGUIMOD)
                 || matches!(kc, Keycode::LGui | Keycode::RGui);
+            ctrl.set_shift_held(input.shift_held);
+            ctrl.set_alt_held(input.alt_held);
 
             let modifiers = current_egui_modifiers(
                 input.alt_held,
@@ -176,7 +203,7 @@ fn handle_sdl_event(
             let shift = keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD);
             let alt = keymod.intersects(Mod::LALTMOD | Mod::RALTMOD);
 
-            if !repeat && !egui_ctx.egui_wants_keyboard_input() {
+            if !egui_ctx.egui_wants_keyboard_input() {
                 if let Some(code) = sdl_keycode_to_name(kc) {
                     let chord = KeyChord {
                         code,
@@ -185,7 +212,16 @@ fn handle_sdl_event(
                         alt,
                     };
                     if let Some(cmd) = ctrl.keymap().resolve(chord) {
-                        ctrl.apply_action(StudioAction::ExecuteKeyCommand(cmd), vw, vh);
+                        let allow_repeat = matches!(
+                            cmd,
+                            KeyCommand::BrushSizeDown
+                                | KeyCommand::BrushSizeUp
+                                | KeyCommand::Undo
+                                | KeyCommand::Redo
+                        );
+                        if !repeat || allow_repeat {
+                            ctrl.apply_action(StudioAction::ExecuteKeyCommand(cmd), vw, vh);
+                        }
                     }
                 }
             }
@@ -211,6 +247,8 @@ fn handle_sdl_event(
                 && !matches!(kc, Keycode::LCtrl | Keycode::RCtrl);
             input.gui_held = keymod.intersects(Mod::LGUIMOD | Mod::RGUIMOD)
                 && !matches!(kc, Keycode::LGui | Keycode::RGui);
+            ctrl.set_shift_held(input.shift_held);
+            ctrl.set_alt_held(input.alt_held);
 
             let modifiers = current_egui_modifiers(
                 input.alt_held,
@@ -240,6 +278,22 @@ fn handle_sdl_event(
         } => {
             ctrl.set_pen_pressure(value);
         }
+        Event::PenAxis {
+            axis: PenAxis::XTilt,
+            value,
+            ..
+        } => {
+            input.pen_tilt_x = value;
+            ctrl.set_pen_tilt(input.pen_tilt_x, input.pen_tilt_y);
+        }
+        Event::PenAxis {
+            axis: PenAxis::YTilt,
+            value,
+            ..
+        } => {
+            input.pen_tilt_y = value;
+            ctrl.set_pen_tilt(input.pen_tilt_x, input.pen_tilt_y);
+        }
         Event::PenDown {
             timestamp, x, y, ..
         } => {
@@ -266,7 +320,17 @@ fn handle_sdl_event(
             input
                 .raw_egui_events
                 .push(egui::Event::PointerMoved(Pos2::new(x, y)));
-            if input.eyedropper_active {
+            if input.resizing_brush {
+                let new_radius = (input.gesture_start_value + (x - input.gesture_anchor[0]) * 0.35)
+                    .clamp(1.0, 120.0);
+                ctrl.apply_action(StudioAction::SetRadius(new_radius), vw, vh);
+                ctrl.set_brush_resize_preview(Some((input.gesture_anchor, new_radius)));
+            } else if input.scrub_zooming {
+                let dx = x - input.last_pan_pos[0];
+                input.last_pan_pos = [x, y];
+                let factor = (1.0 + dx * 0.008).clamp(0.85, 1.18);
+                ctrl.zoom_at(input.gesture_anchor[0], input.gesture_anchor[1], factor);
+            } else if input.eyedropper_active {
                 ctrl.apply_action(StudioAction::PickColorAtScreen(x, y), vw, vh);
             } else if input.rotating {
                 let dx = x - input.last_pan_pos[0];
@@ -309,6 +373,22 @@ fn handle_sdl_event(
             if !egui_ctx.egui_wants_pointer_input() && !egui_ctx.is_pointer_over_egui() {
                 if ctrl.active_popover() != ActivePopover::None {
                     ctrl.apply_action(StudioAction::ClosePopovers, vw, vh);
+                } else if (input.ctrl_held || input.gui_held)
+                    && input.alt_held
+                    && mouse_btn == MouseButton::Left
+                {
+                    let start_radius = ctrl.view_model().brush_radius;
+                    input.resizing_brush = true;
+                    input.gesture_anchor = [x, y];
+                    input.gesture_start_value = start_radius;
+                    ctrl.set_brush_resize_preview(Some(([x, y], start_radius)));
+                } else if (input.ctrl_held || input.gui_held)
+                    && input.space_held
+                    && mouse_btn == MouseButton::Left
+                {
+                    input.scrub_zooming = true;
+                    input.gesture_anchor = [x, y];
+                    input.last_pan_pos = [x, y];
                 } else if input.alt_held && input.space_held {
                     input.rotating = true;
                     input.last_pan_pos = [x, y];
@@ -353,6 +433,13 @@ fn handle_sdl_event(
                     modifiers,
                 });
             }
+            if input.resizing_brush && mouse_btn == MouseButton::Left {
+                input.resizing_brush = false;
+                ctrl.set_brush_resize_preview(None);
+            }
+            if input.scrub_zooming && mouse_btn == MouseButton::Left {
+                input.scrub_zooming = false;
+            }
             if input.eyedropper_active
                 && matches!(mouse_btn, MouseButton::Left | MouseButton::Right)
             {
@@ -389,10 +476,16 @@ fn handle_sdl_event(
                         input.gui_held,
                     ),
                 });
+            } else if input.shift_held && (x.abs() > 0.0 || y.abs() > 0.0) {
+                ctrl.pan_by(-(x + y) * 24.0, 0.0);
             } else if y.abs() > 0.0 {
-                let factor = if y > 0.0 { 1.1 } else { 0.9 };
+                let factor = 1.12_f32.powf(y.clamp(-4.0, 4.0));
                 ctrl.zoom_at(mouse_x, mouse_y, factor);
             }
+        }
+        Event::DropFile { filename, .. } => {
+            ctrl.apply_action(StudioAction::DropFile(PathBuf::from(filename)), vw, vh);
+            pacer.request_redraw();
         }
         _ => {}
     }
@@ -454,12 +547,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let gpu_cfg = GpuConfig {
-        latency_mode: SwapchainLatencyMode::FifoVsync,
+        latency_mode: SwapchainLatencyMode::MailboxLowLatency,
         ..GpuConfig::default()
     };
     let (gpu, mut surface_config) =
         GpuEngine::new_for_surface(&instance, &surface, init_w, init_h, gpu_cfg)?;
-    let present = gpu.create_present_renderer(surface_config.format, CANVAS_W, CANVAS_H);
+    let gpu = Arc::new(gpu);
+    let mut present = gpu.create_present_renderer(surface_config.format, CANVAS_W, CANVAS_H);
 
     let egui_ctx = egui::Context::default();
     install_system_fonts(&egui_ctx);
@@ -471,6 +565,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let mut ctrl = StudioController::new_with_locale(init_locale);
+    ctrl.set_gpu_engine(gpu.clone());
+    ctrl.init_desktop_session();
     ctrl.start_bridge_default();
     let mut last_locale = ctrl.locale();
     ctrl.center_canvas(init_pts_w as f32, init_pts_h as f32);
@@ -485,17 +581,30 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut input = DesktopInputState::default();
     let mut pacer = DesktopFramePacer::new();
     let mut last_replay_playing = false;
+    let mut last_anim_playing = false;
     let mut prev_frame_was_continuous = false;
     let start_instant = Instant::now();
     let mut prev_frame_instant = start_instant;
+    let mut last_thumb_refresh = start_instant;
+    let mut last_autosave = start_instant;
+    let mut bridge_poll_counter = 0u32;
 
-    while input.running {
+    while input.running && !ctrl.should_quit() {
+        let thumb_ready = ctrl.thumbnails_dirty
+            && !ctrl.is_drawing()
+            && last_thumb_refresh.elapsed() >= Duration::from_millis(120);
         let continuously_active = ctrl.is_drawing()
             || input.panning
             || input.rotating
             || input.eyedropper_active
+            || input.resizing_brush
+            || input.scrub_zooming
             || last_replay_playing
+            || last_anim_playing
+            || ctrl.has_pending_background_job()
             || ctrl.committed_dirty
+            || ctrl.has_live_dirty()
+            || thumb_ready
             || ctrl.overlay_dirty
             || ctrl.proposal_dirty;
 
@@ -515,20 +624,36 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             had_events = true;
             handle_sdl_event(event, &window, &egui_ctx, &mut ctrl, &mut pacer, &mut input);
         }
-        if ctrl.poll_bridge() {
+        bridge_poll_counter = bridge_poll_counter.wrapping_add(1);
+        if (!ctrl.is_drawing() || bridge_poll_counter.is_multiple_of(16))
+            && (ctrl.poll_bridge() || ctrl.poll_background_jobs())
+        {
             had_events = true;
             pacer.request_redraw();
         }
-        if !input.running {
+        if !ctrl.is_drawing() && last_autosave.elapsed() >= Duration::from_secs(60) {
+            ctrl.autosave_if_dirty();
+            last_autosave = Instant::now();
+        }
+        if !input.running || ctrl.should_quit() {
             break;
         }
 
+        let thumb_ready = ctrl.thumbnails_dirty
+            && !ctrl.is_drawing()
+            && last_thumb_refresh.elapsed() >= Duration::from_millis(120);
         let continuously_active = ctrl.is_drawing()
             || input.panning
             || input.rotating
             || input.eyedropper_active
+            || input.resizing_brush
+            || input.scrub_zooming
             || last_replay_playing
+            || last_anim_playing
+            || ctrl.has_pending_background_job()
             || ctrl.committed_dirty
+            || ctrl.has_live_dirty()
+            || thumb_ready
             || ctrl.overlay_dirty
             || ctrl.proposal_dirty;
 
@@ -570,6 +695,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             surface.configure(&gpu.device, &surface_config);
         }
 
+        let (cw, ch) = ctrl.canvas_size();
+        if present.canvas_size() != (cw, ch) {
+            present.resize_canvas(&gpu.device, &gpu.queue, cw, ch);
+            ctrl.committed_dirty = true;
+            ctrl.overlay_dirty = true;
+        }
+
         // CRITICAL: Acquire the swapchain frame BEFORE any gpu.queue.write_* calls so
         // Occluded/Timeout/Lost skips never accumulate unsubmitted Metal staging buffers.
         let (surface_texture, suboptimal) = match surface.get_current_texture() {
@@ -609,19 +741,52 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         if prev_frame_was_continuous && !waited_for_idle && dt_ms < 250.0 {
             ctrl.telemetry.record_frame_ms(dt_ms);
         }
-        ctrl.tick_replay(((dt_ms / 1000.0) as f32).min(0.1));
+        let dt_secs = ((dt_ms / 1000.0) as f32).min(0.1);
+        ctrl.tick_replay(dt_secs);
+        if ctrl.tick_animation(dt_secs) {
+            pacer.request_redraw();
+        }
 
-        let committed_flushed = ctrl.committed_dirty;
+        let mut dirty_rects_uploaded: Vec<(u32, u32, u32, u32)> = Vec::new();
+        let committed_flushed = ctrl.committed_dirty || ctrl.has_live_dirty();
         if ctrl.committed_dirty {
-            if let Some(rgba) = ctrl.composite_committed_rgba() {
-                frame.upload_committed(&gpu.queue, &rgba);
+            if let Some(rgba) = ctrl.sync_committed_cache_full() {
+                frame.upload_committed(&gpu.queue, rgba);
+                dirty_rects_uploaded.push((0, 0, cw, ch));
             }
             ctrl.refresh_layer_thumbnails();
             ctrl.refresh_navigator_thumbnail();
-            ctrl.refresh_bridge_export_cache();
+            ctrl.refresh_bridge_export_cache_if_needed();
             sync_ui_textures(&egui_ctx, &mut ui_state, &ctrl);
-            ctrl.committed_dirty = false;
-        } else if ctrl.ref3d_preview_revision() != ui_state.ref3d_preview_rev {
+            ctrl.thumbnails_dirty = false;
+            last_thumb_refresh = Instant::now();
+        } else if ctrl.has_live_dirty() {
+            for (rect, roi_rgba) in ctrl.flush_live_dirty_rects() {
+                frame.upload_committed_subrect(
+                    &gpu.queue,
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                    &roi_rgba,
+                );
+                dirty_rects_uploaded.push((rect.x, rect.y, rect.width, rect.height));
+            }
+        }
+        if ctrl.thumbnails_dirty
+            && !ctrl.is_drawing()
+            && last_thumb_refresh.elapsed() >= Duration::from_millis(120)
+        {
+            ctrl.refresh_active_layer_thumbnail();
+            ctrl.refresh_navigator_thumbnail();
+            ctrl.refresh_bridge_export_cache_if_needed();
+            sync_ui_textures(&egui_ctx, &mut ui_state, &ctrl);
+            ctrl.thumbnails_dirty = false;
+            last_thumb_refresh = Instant::now();
+        } else if ctrl.ref3d_preview_revision() != ui_state.ref3d_preview_rev
+            || ctrl.brush_icons_revision() != ui_state.brush_icons_rev
+            || ctrl.reference_image_pixels().3 != ui_state.ref_img_rev
+        {
             sync_ui_textures(&egui_ctx, &mut ui_state, &ctrl);
         }
         if ctrl.overlay_dirty {
@@ -635,7 +800,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             ctrl.proposal_dirty = false;
         }
 
-        let vm = ctrl.view_model();
+        let include_settings_lists = matches!(
+            ctrl.active_popover(),
+            ActivePopover::PluginsAndKeys | ActivePopover::Actions
+        );
+        let vm = ctrl.view_model_for_frame(include_settings_lists);
         if vm.locale != last_locale {
             last_locale = vm.locale;
             let _ = window.set_title(vm.locale.app_name());
@@ -659,6 +828,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         let had_pending_actions = !pending_actions.is_empty();
         for act in pending_actions {
             ctrl.apply_action(act, vw, vh);
+        }
+        if ctrl.should_quit() {
+            input.running = false;
         }
 
         frame.update_uniforms(&gpu.queue, &ctrl.present_uniforms(vw, vh));
@@ -722,10 +894,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         full_output.textures_delta.clear();
 
         frame.present(&gpu.queue);
+        if !dirty_rects_uploaded.is_empty() {
+            present.record_dirty_tiles(&dirty_rects_uploaded);
+        }
         pacer.on_surface_acquired(suboptimal);
         let _ = gpu.device.poll(wgpu::PollType::Poll);
 
-        if had_pending_actions || ctrl.committed_dirty || ctrl.overlay_dirty || ctrl.proposal_dirty
+        if had_pending_actions
+            || ctrl.committed_dirty
+            || ctrl.has_live_dirty()
+            || ctrl.overlay_dirty
+            || ctrl.proposal_dirty
         {
             pacer.request_redraw();
         }
@@ -734,12 +913,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             .get(&egui::ViewportId::ROOT)
             .map_or(Duration::MAX, |v| v.repaint_delay);
         last_replay_playing = vm.replay_mode && vm.replay_playing;
+        last_anim_playing = vm.animation.enabled && vm.animation.playing;
         prev_frame_was_continuous = continuously_active || egui_repaint_delay.is_zero();
         pacer.on_frame_presented(
             Instant::now(),
             egui_repaint_delay,
             vm.has_selection,
-            committed_flushed,
+            committed_flushed || ctrl.thumbnails_dirty,
         );
     }
 

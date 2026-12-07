@@ -1,13 +1,16 @@
 use std::collections::HashMap;
 use std::io::Cursor;
-use std::path::Path;
-use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::video_io::{
+    decode_png_rgba8, encode_png_frames_to_video, resize_rgba_bilinear, VideoEncoderBackend,
+};
 
 use saier_command::{AuthorKind, CommitId, CommitObserver};
 use saier_scene::{
@@ -54,9 +57,11 @@ pub struct TimelapseStats {
     pub compressed_bytes: usize,
 }
 
-/// Metadata summary returned by MP4 video exporters.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// Metadata summary returned by video exporters.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ExportVideoReport {
+    pub output_path: PathBuf,
+    pub backend: VideoEncoderBackend,
     pub frame_count: usize,
     pub duration_secs: f32,
     pub file_bytes: u64,
@@ -94,6 +99,7 @@ pub struct TimelapseRecorder {
     config: TimelapseConfig,
     tx: mpsc::SyncSender<WorkerMsg>,
     frames: Arc<Mutex<Vec<TimelapseFrame>>>,
+    enabled: Arc<AtomicBool>,
     recorded_frames: Arc<AtomicUsize>,
     dropped_frames: Arc<AtomicUsize>,
     compressed_bytes: Arc<AtomicUsize>,
@@ -107,6 +113,7 @@ impl TimelapseRecorder {
         let cap = config.queue_capacity.max(2);
         let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(cap);
         let frames = Arc::new(Mutex::new(Vec::new()));
+        let enabled = Arc::new(AtomicBool::new(true));
         let recorded_frames = Arc::new(AtomicUsize::new(0));
         let dropped_frames = Arc::new(AtomicUsize::new(0));
         let compressed_bytes = Arc::new(AtomicUsize::new(0));
@@ -175,10 +182,85 @@ impl TimelapseRecorder {
             config,
             tx,
             frames,
+            enabled,
             recorded_frames,
             dropped_frames,
             compressed_bytes,
             worker: Some(worker),
+        }
+    }
+
+    /// Enables or pauses commit-driven timelapse frame capture.
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Returns whether commit-driven timelapse frame capture is currently enabled.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    /// Clears all recorded timelapse frames and byte counters after flushing the worker queue.
+    pub fn clear(&self) {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if self.tx.send(WorkerMsg::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+        }
+        if let Ok(mut guard) = self.frames.lock() {
+            guard.clear();
+        }
+        self.recorded_frames.store(0, Ordering::Relaxed);
+        self.dropped_frames.store(0, Ordering::Relaxed);
+        self.compressed_bytes.store(0, Ordering::Relaxed);
+    }
+
+    /// Replaces recorded frames (used when restoring a saved `.saier` project or autosave).
+    pub fn replace_frames(&self, frames: Vec<TimelapseFrame>) {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if self.tx.send(WorkerMsg::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+        }
+        let total_bytes: usize = frames.iter().map(|f| f.png_bytes.len()).sum();
+        let count = frames.len();
+        if let Ok(mut guard) = self.frames.lock() {
+            *guard = frames;
+        }
+        self.recorded_frames.store(count, Ordering::Relaxed);
+        self.dropped_frames.store(0, Ordering::Relaxed);
+        self.compressed_bytes.store(total_bytes, Ordering::Relaxed);
+    }
+
+    /// Lock-free frame count suitable for UI polling.
+    #[must_use]
+    pub fn frame_count(&self) -> usize {
+        self.recorded_frames.load(Ordering::Relaxed)
+    }
+
+    /// Decodes the recorded frame nearest `progress_01` (`0.0..=1.0`) to RGBA8 sized `(target_w, target_h)` for in-app replay.
+    #[must_use]
+    pub fn render_frame_at_progress(
+        &self,
+        progress_01: f32,
+        target_w: u32,
+        target_h: u32,
+    ) -> Option<Vec<u8>> {
+        if target_w == 0 || target_h == 0 {
+            return None;
+        }
+        let png_bytes = {
+            let guard = self.frames.lock().ok()?;
+            if guard.is_empty() {
+                return None;
+            }
+            let idx = ((guard.len() - 1) as f32 * progress_01.clamp(0.0, 1.0)).round() as usize;
+            guard[idx.min(guard.len() - 1)].png_bytes.clone()
+        };
+        let (rgba, w, h) = decode_png_rgba8(&png_bytes).ok()?;
+        if w == target_w && h == target_h {
+            Some(rgba)
+        } else {
+            Some(resize_rgba_bilinear(&rgba, w, h, target_w, target_h))
         }
     }
 
@@ -234,8 +316,9 @@ impl TimelapseRecorder {
         self.export_mp4_smart(output_path, None, fps).map(|_| ())
     }
 
-    /// Smart Procreate-style MP4 exporter: when `target_seconds` is `Some(30)`, automatically
-    /// samples/paces the timeline into a smooth ~30s H.264 MP4 with minimal file size.
+    /// Smart Procreate-style video exporter: when `target_seconds` is `Some(30)`, automatically
+    /// samples/paces the timeline into a smooth ~30s video using the best available backend
+    /// (`FFmpeg` H.264 MP4 -> `macOS avconvert` H.264 MP4 -> pure-Rust Photo-JPEG MOV).
     pub fn export_mp4_smart(
         &self,
         output_path: &Path,
@@ -270,66 +353,20 @@ impl TimelapseRecorder {
                 out_fps as f32
             }
         } else {
-            out_fps as f32
+            (out_fps as f32).clamp(4.0, 12.0)
         };
 
-        let temp_dir = std::env::temp_dir().join(format!(
-            "saier-timelapse-mp4-{}-{}",
-            std::process::id(),
-            frames[0].commit_id.0
-        ));
-        std::fs::create_dir_all(&temp_dir)?;
-        for (idx, frame) in selected.iter().enumerate() {
-            let filename = format!("frame_{:06}.png", idx + 1);
-            std::fs::write(temp_dir.join(filename), &frame.png_bytes)?;
-        }
+        let png_slices: Vec<&[u8]> = selected.iter().map(|f| f.png_bytes.as_slice()).collect();
+        let outcome = encode_png_frames_to_video(&png_slices, output_path, in_fps, out_fps)
+            .map_err(TimelapseError::Ffmpeg)?;
 
-        let input_pattern = temp_dir.join("frame_%06d.png");
-        let in_fps_str = format!("{in_fps:.2}");
-        let out_fps_str = out_fps.to_string();
-        let status = Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-framerate",
-                &in_fps_str,
-                "-i",
-                &input_pattern.to_string_lossy(),
-                "-vf",
-                "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-                "-r",
-                &out_fps_str,
-                "-c:v",
-                "libx264",
-                "-crf",
-                "23",
-                "-preset",
-                "medium",
-                "-pix_fmt",
-                "yuv420p",
-                "-movflags",
-                "+faststart",
-                &output_path.to_string_lossy(),
-            ])
-            .status();
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
-
-        match status {
-            Ok(s) if s.success() => {
-                let file_bytes = std::fs::metadata(output_path).map_or(0, |m| m.len());
-                Ok(ExportVideoReport {
-                    frame_count: selected.len(),
-                    duration_secs: (selected.len() as f32) / in_fps.max(1.0),
-                    file_bytes,
-                })
-            }
-            Ok(s) => Err(TimelapseError::Ffmpeg(format!(
-                "ffmpeg exited with status {s}"
-            ))),
-            Err(e) => Err(TimelapseError::Ffmpeg(format!(
-                "failed to launch ffmpeg: {e}"
-            ))),
-        }
+        Ok(ExportVideoReport {
+            output_path: outcome.output_path,
+            backend: outcome.backend,
+            frame_count: outcome.frame_count,
+            duration_secs: outcome.duration_secs,
+            file_bytes: outcome.file_bytes,
+        })
     }
 }
 
@@ -351,7 +388,7 @@ impl CommitObserver for TimelapseRecorder {
         snapshot: &DocumentSnapshot,
         pool: &TilePool,
     ) {
-        if branch != self.config.record_branch {
+        if !self.enabled.load(Ordering::Relaxed) || branch != self.config.record_branch {
             return;
         }
         let author_label = match author {

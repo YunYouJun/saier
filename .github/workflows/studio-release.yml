@@ -38,7 +38,7 @@ jobs:
           if-no-files-found: error
 
   macos-studio:
-    runs-on: macos-15
+    runs-on: macos-14
     timeout-minutes: 30
     steps:
       - name: Checkout
@@ -230,6 +230,69 @@ jobs:
         working-directory: release-assets
         run: sha256sum * > SHA256SUMS.txt
 
+      - name: Generate studio-latest.json manifest
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          repo = os.environ["REPO"]
+          version = tag.removeprefix("studio-v").removeprefix("v")
+          prerelease = "-" in version
+          assets_dir = Path("release-assets")
+          base_url = f"https://github.com/{repo}/releases/download/{tag}"
+
+          def asset_info(filename: str):
+              p = assets_dir / filename
+              if not p.is_file():
+                  return None
+              sha256 = hashlib.sha256(p.read_bytes()).hexdigest()
+              return {
+                  "name": filename,
+                  "url": f"{base_url}/{filename}",
+                  "size": p.stat().st_size,
+                  "sha256": sha256,
+              }
+
+          def first_matching(prefix: str, suffix: str):
+              for p in sorted(assets_dir.iterdir()):
+                  if p.is_file() and p.name.startswith(prefix) and p.name.endswith(suffix):
+                      return asset_info(p.name)
+              return None
+
+          manifest = {
+              "schemaVersion": 1,
+              "product": "Saier Studio",
+              "tag": tag,
+              "version": version,
+              "prerelease": prerelease,
+              "publishedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "homepage": "https://www.yunle.fun/apps/saier",
+              "releaseUrl": f"https://github.com/{repo}/releases/tag/{tag}",
+              "checksumsUrl": f"{base_url}/SHA256SUMS.txt",
+              "assets": {
+                  "macosArm64Dmg": first_matching("Saier-Studio-macos-", ".dmg"),
+                  "macosArm64Zip": first_matching("Saier-Studio-macos-", ".zip"),
+                  "windowsX64Zip": asset_info("Saier-Studio-windows-x86_64.zip"),
+                  "linuxX64Cli": asset_info("saier-studio-cli-linux-x86_64.tar.gz"),
+                  "windowsX64Cli": asset_info("saier-studio-cli-windows-x86_64.zip"),
+                  "blenderExtension": asset_info("saier-studio-blender-bridge.zip"),
+              },
+          }
+          manifest["assets"] = {k: v for k, v in manifest["assets"].items() if v is not None}
+          (assets_dir / "studio-latest.json").write_text(
+              json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+              encoding="utf-8",
+          )
+          PY
+
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -243,13 +306,16 @@ jobs:
             '- **Windows (`x86_64`)**: `Saier-Studio-windows-x86_64.zip` (`saier-studio.exe` + `SDL3.dll`, keep both in the same folder)' \
             '- **Headless CLI / MCP Server**: `saier-studio-cli-*`' \
             '- **Blender 5.2 Bridge Extension**: `saier-studio-blender-bridge.zip`' \
+            '- **Release Manifest**: `studio-latest.json`' \
             '' \
             '### First-Launch Notes (Unsigned MVP Build)' \
             '' \
             '- **macOS Gatekeeper**: If macOS blocks opening `Saier.app`, right-click -> **Open** (or go to **System Settings -> Privacy & Security -> Open Anyway**), or run `xattr -cr /Applications/Saier.app`.' \
             '- **Windows SmartScreen**: Extract the entire `.zip` archive (keeping `saier-studio.exe` and `SDL3.dll` in the same folder), then click **More info -> Run anyway** if SmartScreen prompts.')"
+          VERSION="${TAG#studio-v}"
+          VERSION="${VERSION#v}"
           PRERELEASE_FLAG=()
-          if [[ "$TAG" == *-* ]]; then
+          if [[ "$VERSION" == *-* ]]; then
             PRERELEASE_FLAG+=(--prerelease)
           fi
           if ! gh release view "$TAG" >/dev/null 2>&1; then
@@ -258,3 +324,29 @@ jobs:
             gh release edit "$TAG" --notes "$NOTES"
           fi
           gh release upload "$TAG" release-assets/* --clobber
+
+      - name: Publish studio-latest.json to release-meta branch
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          WORK=$(mktemp -d)
+          git clone --depth 1 --branch release-meta "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" "$WORK" 2>/dev/null || {
+            git init "$WORK"
+            git -C "$WORK" remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+            git -C "$WORK" checkout --orphan release-meta
+          }
+          VERSION="${TAG#studio-v}"
+          VERSION="${VERSION#v}"
+          if [[ "$VERSION" == *-* ]]; then
+            cp release-assets/studio-latest.json "$WORK/studio-prerelease.json"
+          else
+            cp release-assets/studio-latest.json "$WORK/studio-latest.json"
+            cp release-assets/SHA256SUMS.txt "$WORK/SHA256SUMS.txt"
+          fi
+          git -C "$WORK" config user.name "github-actions[bot]"
+          git -C "$WORK" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$WORK" add -A
+          if ! git -C "$WORK" diff --cached --quiet; then
+            git -C "$WORK" commit -m "chore(release-meta): update studio manifest for $TAG"
+            git -C "$WORK" push origin release-meta
+          fi

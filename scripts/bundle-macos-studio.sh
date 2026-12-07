@@ -169,7 +169,7 @@ build_fallback_icns() {
 
 HAS_ASSET_CATALOG=0
 if xcrun --find actool >/dev/null 2>&1 && [[ -d "$ICON_BUNDLE" ]]; then
-  xcrun actool "$ICON_BUNDLE" \
+  if xcrun actool "$ICON_BUNDLE" \
     --compile "$RESOURCES_DIR" \
     --output-format human-readable-text \
     --notices --warnings --errors \
@@ -180,9 +180,12 @@ if xcrun --find actool >/dev/null 2>&1 && [[ -d "$ICON_BUNDLE" ]]; then
     --target-device mac \
     --minimum-deployment-target 13.0 \
     --platform macosx \
-    --output-partial-info-plist "$TMP_DIR/assetcatalog-info.plist"
-  if [[ -f "$RESOURCES_DIR/Assets.car" ]]; then
-    HAS_ASSET_CATALOG=1
+    --output-partial-info-plist "$TMP_DIR/assetcatalog-info.plist"; then
+    if [[ -f "$RESOURCES_DIR/Assets.car" ]]; then
+      HAS_ASSET_CATALOG=1
+    fi
+  else
+    echo "actool could not compile .icon bundle on this Xcode version; falling back to AppIcon.icns"
   fi
   if [[ ! -f "$RESOURCES_DIR/AppIcon.icns" ]]; then
     build_fallback_icns

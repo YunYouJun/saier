@@ -1,0 +1,130 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://saier.yunyoujun.cn/schemas/brush-preset.v2.json",
+  "title": "Saier Brush Preset v2",
+  "description": "Single source of truth for brush presets shared across TypeScript (@saier/core) and Rust (crates/saier-brush).",
+  "type": "object",
+  "required": ["id", "name", "engine", "tipId", "size", "opacity", "spacing", "hardness"],
+  "properties": {
+    "id": { "type": "string", "minLength": 1 },
+    "name": { "type": "string", "minLength": 1 },
+    "group": { "type": "string" },
+    "source": {
+      "type": "string",
+      "enum": ["builtin", "custom", "external", "mypaint", "marketplace", "remix"]
+    },
+    "custom": { "type": "boolean" },
+    "tags": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "description": { "type": "string" },
+    "author": { "$ref": "#/$defs/BrushAuthor" },
+    "license": {
+      "type": "string",
+      "enum": ["CC0-1.0", "CC-BY-4.0", "CC-BY-SA-4.0", "CC-BY-NC-4.0", "MPL-2.0", "custom"]
+    },
+    "version": { "type": "string" },
+    "remixedFrom": { "$ref": "#/$defs/BrushRemixSource" },
+    "capabilities": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "engine": { "type": "string", "minLength": 1 },
+    "tipId": { "type": "string", "minLength": 1 },
+    "size": { "type": "number", "exclusiveMinimum": 0 },
+    "opacity": { "type": "number", "minimum": 0, "maximum": 1 },
+    "spacing": { "type": "number", "minimum": 0.01, "maximum": 4 },
+    "hardness": { "type": "number", "minimum": 0, "maximum": 1 },
+    "roundness": { "type": "number", "minimum": 0.05, "maximum": 1 },
+    "rotation": { "type": "number" },
+    "angleFollow": { "type": "boolean" },
+    "scatter": { "type": "number", "minimum": 0, "maximum": 4 },
+    "scatterAlong": { "type": "number", "minimum": 0, "maximum": 2 },
+    "sizeJitter": { "type": "number", "minimum": 0, "maximum": 1 },
+    "opacityJitter": { "type": "number", "minimum": 0, "maximum": 1 },
+    "angleJitter": { "type": "number", "minimum": 0, "maximum": 1 },
+    "hueJitter": { "type": "number", "minimum": 0, "maximum": 1 },
+    "saturationJitter": { "type": "number", "minimum": 0, "maximum": 1 },
+    "lightnessJitter": { "type": "number", "minimum": 0, "maximum": 1 },
+    "seed": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+    "smudge": { "type": "number", "minimum": 0, "maximum": 1 },
+    "colorAmount": { "type": "number", "minimum": 0, "maximum": 1 },
+    "dilution": { "type": "number", "minimum": 0, "maximum": 1 },
+    "persistence": { "type": "number", "minimum": 0, "maximum": 1 },
+    "wetEdge": { "type": "number", "minimum": 0, "maximum": 1 },
+    "density": { "type": "number", "minimum": 0, "maximum": 1 },
+    "paperTextureId": { "type": "string" },
+    "paperTextureStrength": { "type": "number", "minimum": 0, "maximum": 1 },
+    "paperTextureScale": { "type": "number", "minimum": 0.1, "maximum": 16 },
+    "flow": { "type": "number", "exclusiveMinimum": 0 },
+    "minSizeRatio": { "type": "number", "minimum": 0, "maximum": 1 },
+    "maxSizeRatio": { "type": "number", "minimum": 0, "maximum": 4 },
+    "minOpacity": { "type": "number", "minimum": 0, "maximum": 1 },
+    "maxOpacity": { "type": "number", "minimum": 0, "maximum": 1 },
+    "sizeCurve": { "$ref": "#/$defs/PressureCurve" },
+    "opacityCurve": { "$ref": "#/$defs/PressureCurve" },
+    "pressureCurve": { "$ref": "#/$defs/PressureCurve" },
+    "pressureFallback": {
+      "type": "string",
+      "enum": ["fixed", "none", "velocity"]
+    },
+    "taperIn": { "type": "number", "minimum": 0 },
+    "taperOut": { "type": "number", "minimum": 0 },
+    "taperMinFactor": { "type": "number", "minimum": 0, "maximum": 1 },
+    "blendMode": {
+      "type": "string",
+      "enum": ["source-over", "max-alpha"]
+    }
+  },
+  "$defs": {
+    "BrushAuthor": {
+      "type": "object",
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "handle": { "type": "string" },
+        "url": { "type": "string" }
+      }
+    },
+    "BrushRemixSource": {
+      "type": "object",
+      "required": ["presetId", "name"],
+      "properties": {
+        "presetId": { "type": "string" },
+        "name": { "type": "string" },
+        "author": { "type": "string" },
+        "packageHash": { "type": "string" }
+      }
+    },
+    "PressureCurve": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": ["linear", "soft", "firm", "cubic", "s-curve"]
+        },
+        {
+          "type": "object",
+          "required": ["gamma"],
+          "properties": {
+            "kind": { "type": "string" },
+            "gamma": { "type": "number" },
+            "min": { "type": "number" },
+            "max": { "type": "number" }
+          }
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["x", "y"],
+            "properties": {
+              "x": { "type": "number", "minimum": 0, "maximum": 1 },
+              "y": { "type": "number", "minimum": 0, "maximum": 1 }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

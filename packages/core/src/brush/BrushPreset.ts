@@ -18,10 +18,41 @@ export type BuiltinBrushPresetId
     | 'smudge'
     | 'blender'
     | 'watercolor'
+    | 'flat-oil'
+    | 'charcoal'
+    | 'foliage-scatter'
 
 export type BrushPresetId = BuiltinBrushPresetId | (string & {})
 
-export type BrushPresetSource = 'builtin' | 'custom' | 'external' | 'mypaint'
+export type BrushPresetSource = 'builtin' | 'custom' | 'external' | 'mypaint' | 'marketplace' | 'remix'
+
+export type BrushLicense = 'CC0-1.0' | 'CC-BY-4.0' | 'CC-BY-SA-4.0' | 'CC-BY-NC-4.0' | 'MPL-2.0' | 'custom'
+
+export interface BrushAuthor {
+  name: string
+  handle?: string
+  url?: string
+}
+
+export interface BrushRemixSource {
+  presetId: string
+  name: string
+  author?: string
+  packageHash?: string
+}
+
+export type BrushCapability
+  = | 'bitmap-tip'
+    | 'custom-paper'
+    | 'dynamics-jitter'
+    | 'angle-follow'
+    | 'scatter'
+    | 'color-jitter'
+    | 'smudge'
+    | 'wet-edge'
+    | 'pressure-curves'
+    | 'airbrush-flow'
+    | 'calligraphy-velocity'
 
 export type BuiltinBrushPresetEngine = 'simple' | 'airbrush' | 'calligraphy' | 'smudge'
 
@@ -64,6 +95,12 @@ export interface BrushPreset {
   source?: BrushPresetSource
   custom?: boolean
   tags?: string[]
+  description?: string
+  author?: BrushAuthor
+  license?: BrushLicense
+  version?: string
+  remixedFrom?: BrushRemixSource
+  capabilities?: BrushCapability[]
   engine: BrushPresetEngine
   tipId: string
   /** Default brush diameter in document pixels. */
@@ -72,6 +109,28 @@ export interface BrushPreset {
   opacity: number
   spacing: number
   hardness: number
+  /** Ellipse roundness `0.05..1` (`1` = circle). */
+  roundness?: number
+  /** Rotate tip along stroke tangent direction. */
+  angleFollow?: boolean
+  /** Perpendicular scatter multiplier relative to dab radius. */
+  scatter?: number
+  /** Tangential scatter multiplier relative to dab radius. */
+  scatterAlong?: number
+  /** Deterministic per-dab size jitter `0..1`. */
+  sizeJitter?: number
+  /** Deterministic per-dab opacity jitter `0..1`. */
+  opacityJitter?: number
+  /** Deterministic per-dab angle jitter `0..1`. */
+  angleJitter?: number
+  /** Deterministic per-dab hue jitter `0..1`. */
+  hueJitter?: number
+  /** Deterministic per-dab saturation jitter `0..1`. */
+  saturationJitter?: number
+  /** Deterministic per-dab lightness jitter `0..1`. */
+  lightnessJitter?: number
+  /** Deterministic PRNG seed for jitter & scatter. */
+  seed?: number
   /** Canvas pickup amount for future smudge / color-mixing engines, `0..1`. */
   smudge?: number
   /** Brush's own color contribution when mixing sampled color, `0..1`. */
@@ -88,6 +147,8 @@ export interface BrushPreset {
   paperTextureId?: string
   /** Paper texture coverage modulation strength, `0..1`; `0` disables paper. */
   paperTextureStrength?: number
+  /** Paper texture tiling scale, `0.1..16`; omitted means `1`. */
+  paperTextureScale?: number
   /** Dabs per second; used by airbrush. */
   flow?: number
   minSizeRatio?: number
@@ -123,6 +184,11 @@ export interface BrushPresetSummary {
   opacity?: number
   /** Default hardness `0..1`, useful for compact UI previews. */
   hardness?: number
+  author?: BrushAuthor
+  license?: BrushLicense
+  description?: string
+  remixedFrom?: BrushRemixSource
+  capabilities?: BrushCapability[]
   engineAvailable?: boolean
   engineLabel?: string
   requiresSurfaceSampler?: boolean
@@ -136,6 +202,19 @@ export interface BrushEngineFromPresetOptions {
   hardness?: number
   flow?: number
   baseSize?: number
+  tipId?: string
+  roundness?: number
+  rotation?: number
+  angleFollow?: boolean
+  scatter?: number
+  scatterAlong?: number
+  sizeJitter?: number
+  opacityJitter?: number
+  angleJitter?: number
+  hueJitter?: number
+  saturationJitter?: number
+  lightnessJitter?: number
+  seed?: number
   pressureFallback?: PressureFallbackMode
   smudge?: number
   colorAmount?: number
@@ -145,6 +224,7 @@ export interface BrushEngineFromPresetOptions {
   density?: number
   paperTextureId?: string
   paperTextureStrength?: number
+  paperTextureScale?: number
 }
 
 export const DEFAULT_BRUSH_PRESET_ID: BuiltinBrushPresetId = 'pen'
@@ -306,6 +386,79 @@ export const DEFAULT_BRUSH_PRESETS: readonly BrushPreset[] = [
     paperTextureId: 'cold-press',
     paperTextureStrength: 0.45,
   },
+  {
+    id: 'flat-oil',
+    name: 'Flat Oil',
+    group: 'Painting',
+    source: 'builtin',
+    engine: 'simple',
+    tipId: 'flat-bristle',
+    size: 28,
+    opacity: 0.92,
+    spacing: 0.14,
+    hardness: 0.24,
+    roundness: 0.68,
+    angleFollow: true,
+    angleJitter: 0.04,
+    sizeJitter: 0.06,
+    minSizeRatio: 0.55,
+    maxSizeRatio: 1,
+    minOpacity: 0.72,
+    maxOpacity: 1,
+    paperTextureId: 'canvas-weave',
+    paperTextureStrength: 0.28,
+    paperTextureScale: 1,
+    tags: ['painting', 'oil', 'bristle'],
+  },
+  {
+    id: 'charcoal',
+    name: 'Charcoal',
+    group: 'Sketching',
+    source: 'builtin',
+    engine: 'simple',
+    tipId: 'charcoal-rough',
+    size: 22,
+    opacity: 0.78,
+    spacing: 0.2,
+    hardness: 0.35,
+    roundness: 0.82,
+    angleFollow: true,
+    angleJitter: 0.18,
+    opacityJitter: 0.12,
+    minSizeRatio: 0.45,
+    maxSizeRatio: 1,
+    minOpacity: 0.2,
+    maxOpacity: 0.85,
+    paperTextureId: 'rough',
+    paperTextureStrength: 0.58,
+    paperTextureScale: 1.2,
+    tags: ['sketch', 'charcoal', 'texture'],
+  },
+  {
+    id: 'foliage-scatter',
+    name: 'Foliage Scatter',
+    group: 'Texture',
+    source: 'builtin',
+    engine: 'simple',
+    tipId: 'speckle-scatter',
+    size: 32,
+    opacity: 0.86,
+    spacing: 0.48,
+    hardness: 0.2,
+    scatter: 0.85,
+    sizeJitter: 0.38,
+    opacityJitter: 0.22,
+    angleJitter: 0.8,
+    hueJitter: 0.08,
+    saturationJitter: 0.12,
+    lightnessJitter: 0.14,
+    seed: 2026,
+    minSizeRatio: 0.45,
+    maxSizeRatio: 1,
+    minOpacity: 0.5,
+    maxOpacity: 1,
+    tags: ['fx', 'scatter', 'foliage'],
+  },
 ]
 
 export class BrushPresetRegistry {
@@ -417,6 +570,31 @@ export function createDefaultBrushEngineRegistry(): BrushEngineRegistry {
   ])
 }
 
+export function inferBrushCapabilities(preset: BrushPreset): BrushCapability[] {
+  const caps = new Set<BrushCapability>(preset.capabilities ?? [])
+  if (preset.engine === 'smudge')
+    caps.add('smudge')
+  if (preset.engine === 'airbrush')
+    caps.add('airbrush-flow')
+  if (preset.engine === 'calligraphy')
+    caps.add('calligraphy-velocity')
+  if ((preset.wetEdge ?? 0) > 0)
+    caps.add('wet-edge')
+  if (preset.angleFollow)
+    caps.add('angle-follow')
+  if ((preset.scatter ?? 0) > 0 || (preset.scatterAlong ?? 0) > 0)
+    caps.add('scatter')
+  if ((preset.sizeJitter ?? 0) > 0 || (preset.opacityJitter ?? 0) > 0 || (preset.angleJitter ?? 0) > 0)
+    caps.add('dynamics-jitter')
+  if ((preset.hueJitter ?? 0) > 0 || (preset.saturationJitter ?? 0) > 0 || (preset.lightnessJitter ?? 0) > 0)
+    caps.add('color-jitter')
+  if (preset.sizeCurve || preset.opacityCurve || preset.pressureCurve)
+    caps.add('pressure-curves')
+  if (preset.paperTextureId && (preset.paperTextureStrength ?? 0) > 0)
+    caps.add('custom-paper')
+  return [...caps]
+}
+
 export function toBrushPresetSummary(
   preset: BrushPreset,
   engineRegistry = createDefaultBrushEngineRegistry(),
@@ -434,6 +612,11 @@ export function toBrushPresetSummary(
     size: preset.size,
     opacity: preset.opacity,
     hardness: preset.hardness,
+    ...(preset.author ? { author: { ...preset.author } } : {}),
+    ...(preset.license ? { license: preset.license } : {}),
+    ...(preset.description ? { description: preset.description } : {}),
+    ...(preset.remixedFrom ? { remixedFrom: { ...preset.remixedFrom } } : {}),
+    capabilities: inferBrushCapabilities(preset),
     engineAvailable: Boolean(descriptor),
     engineLabel: descriptor?.label,
     requiresSurfaceSampler: descriptor?.requiresSurfaceSampler ?? false,
@@ -467,14 +650,26 @@ function resolveSimpleOptions(
     minOpacity: (preset.minOpacity ?? 1) * opacity,
     maxOpacity: (preset.maxOpacity ?? 1) * opacity,
     hardness: options.hardness ?? preset.hardness,
-    tipId: preset.tipId,
+    tipId: options.tipId ?? preset.tipId,
+    roundness: options.roundness ?? preset.roundness,
     blendMode: preset.blendMode,
-    rotation: preset.rotation,
+    rotation: options.rotation ?? preset.rotation,
+    angleFollow: options.angleFollow ?? preset.angleFollow,
+    scatter: options.scatter ?? preset.scatter,
+    scatterAlong: options.scatterAlong ?? preset.scatterAlong,
+    sizeJitter: options.sizeJitter ?? preset.sizeJitter,
+    opacityJitter: options.opacityJitter ?? preset.opacityJitter,
+    angleJitter: options.angleJitter ?? preset.angleJitter,
+    hueJitter: options.hueJitter ?? preset.hueJitter,
+    saturationJitter: options.saturationJitter ?? preset.saturationJitter,
+    lightnessJitter: options.lightnessJitter ?? preset.lightnessJitter,
+    seed: options.seed ?? preset.seed,
     density: options.density ?? preset.density,
     dilution: options.dilution ?? preset.dilution,
     wetEdge: options.wetEdge ?? preset.wetEdge,
     paperTextureId: options.paperTextureId ?? preset.paperTextureId,
     paperTextureStrength: options.paperTextureStrength ?? preset.paperTextureStrength,
+    paperTextureScale: options.paperTextureScale ?? preset.paperTextureScale,
     pressureCurve: preset.pressureCurve,
     sizeCurve: preset.sizeCurve,
     opacityCurve: preset.opacityCurve,
@@ -499,8 +694,19 @@ function resolveSmudgeOptions(
     minOpacity: (preset.minOpacity ?? 1) * opacity,
     maxOpacity: (preset.maxOpacity ?? 1) * opacity,
     hardness: options.hardness ?? preset.hardness,
-    tipId: preset.tipId,
-    rotation: preset.rotation,
+    tipId: options.tipId ?? preset.tipId,
+    roundness: options.roundness ?? preset.roundness,
+    rotation: options.rotation ?? preset.rotation,
+    angleFollow: options.angleFollow ?? preset.angleFollow,
+    scatter: options.scatter ?? preset.scatter,
+    scatterAlong: options.scatterAlong ?? preset.scatterAlong,
+    sizeJitter: options.sizeJitter ?? preset.sizeJitter,
+    opacityJitter: options.opacityJitter ?? preset.opacityJitter,
+    angleJitter: options.angleJitter ?? preset.angleJitter,
+    hueJitter: options.hueJitter ?? preset.hueJitter,
+    saturationJitter: options.saturationJitter ?? preset.saturationJitter,
+    lightnessJitter: options.lightnessJitter ?? preset.lightnessJitter,
+    seed: options.seed ?? preset.seed,
     pressureCurve: preset.pressureCurve,
     sizeCurve: preset.sizeCurve,
     opacityCurve: preset.opacityCurve,
@@ -516,6 +722,7 @@ function resolveSmudgeOptions(
     wetEdge: options.wetEdge ?? preset.wetEdge,
     paperTextureId: options.paperTextureId ?? preset.paperTextureId,
     paperTextureStrength: options.paperTextureStrength ?? preset.paperTextureStrength,
+    paperTextureScale: options.paperTextureScale ?? preset.paperTextureScale,
     ...preset.simple,
   }
 }
@@ -563,6 +770,9 @@ export function clonePreset(preset: BrushPreset): BrushPreset {
   return {
     ...preset,
     tags: preset.tags ? [...preset.tags] : undefined,
+    author: preset.author ? { ...preset.author } : undefined,
+    remixedFrom: preset.remixedFrom ? { ...preset.remixedFrom } : undefined,
+    capabilities: preset.capabilities ? [...preset.capabilities] : undefined,
     sizeCurve: clonePressureCurveConfig(preset.sizeCurve),
     opacityCurve: clonePressureCurveConfig(preset.opacityCurve),
     pressureCurve: clonePressureCurveConfig(preset.pressureCurve),

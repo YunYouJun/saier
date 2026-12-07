@@ -11,18 +11,22 @@ export {
 } from './BrushEngineAdapter'
 
 export {
+  type BrushAuthor,
+  type BrushCapability,
   type BrushEngineDescriptor,
   type BrushEngineFactory,
   type BrushEngineFactoryContext,
   type BrushEngineFromPresetOptions,
   type BrushEngineRegistration,
   BrushEngineRegistry,
+  type BrushLicense,
   type BrushPreset,
   type BrushPresetEngine,
   type BrushPresetId,
   BrushPresetRegistry,
   type BrushPresetSource,
   type BrushPresetSummary,
+  type BrushRemixSource,
   type BuiltinBrushPresetEngine,
   type BuiltinBrushPresetId,
   clonePreset,
@@ -31,6 +35,7 @@ export {
   createDefaultBrushPresetRegistry,
   DEFAULT_BRUSH_PRESET_ID,
   DEFAULT_BRUSH_PRESETS,
+  inferBrushCapabilities,
   isSyncableBrushPreset,
   toBrushPresetSummary,
 } from './BrushPreset'
@@ -48,11 +53,32 @@ export {
 export {
   BUILTIN_PAPER_TEXTURES,
   type BuiltinPaperTextureId,
+  clearCustomPaperTextures,
   getBuiltinPaperTexture,
+  getPaperTexture,
+  listPaperTextures,
   type PaperTexture,
   type PaperTextureId,
+  PaperTextureRegistry,
+  registerCustomPaperTexture,
   samplePaper,
+  unregisterCustomPaperTexture,
 } from './paper'
+
+export {
+  type BrushPreviewOptions,
+  type BrushPreviewResult,
+  CANONICAL_PREVIEW_STROKE_ID,
+  renderBrushPreview,
+  unpremultiplyRgba,
+} from './preview'
+
+export {
+  applyColorJitter,
+  type ColorJitterOptions,
+  createBrushRng,
+  type DeterministicBrushRng,
+} from './prng'
 
 export {
   type PressureCurve,
@@ -76,8 +102,13 @@ export {
   type BrushTipShape,
   BUILTIN_BRUSH_TIPS,
   type BuiltinBrushTipId,
+  clearCustomBrushTips,
   createDefaultBrushTipRegistry,
   DEFAULT_BRUSH_TIP_ID,
+  getBrushTip,
   getBuiltinBrushTip,
+  listBrushTips,
+  registerCustomBrushTip,
   sampleBrushTipAlpha,
+  unregisterCustomBrushTip,
 } from './tips'

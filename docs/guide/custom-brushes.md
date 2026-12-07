@@ -118,4 +118,39 @@ const preset = parseMyPaintBrushPreset(mybText, {
 painter.brush.registerPreset(preset, { select: true })
 ```
 
+## Portable `.saierbrush` Packages & `.abr` Tips
+
+Saier v2 introduces the self-contained `saier.brush-package.v1` format (`.saierbrush` / `.saierbrushes.json`), which bundles custom grayscale bitmap tips, tileable paper grains, author/license attribution, and remix lineage.
+
+```ts
+import {
+  createBrushPackage,
+  extractAbrBrushTips,
+  installBrushPackage,
+  parseBrushPackage,
+  serializeBrushPackage,
+} from '@saier/core'
+
+// Export custom presets (including any custom bitmap tips/textures)
+const pkg = createBrushPackage([preset], {
+  name: 'Ink Studio Pack',
+  license: 'CC-BY-4.0',
+  author: { name: 'Saier Artist' },
+})
+const json = serializeBrushPackage(pkg)
+
+// Import & install into registries
+const parsed = parseBrushPackage(json)
+installBrushPackage(parsed, { controller: painter.controller, selectFirst: true })
+
+// Extract grayscale sampled tips from Photoshop .abr (v6/v10)
+const abrResult = extractAbrBrushTips(await abrFile.arrayBuffer())
+```
+
+## Brush Studio, Canonical Previews & Open-Source Sharing
+
+- **Brush Studio (`BrushStudioDialog`)**: Edit tip shapes (including custom uploaded images), roundness, angle follow, scatter, jitter, paper grain, and color mixing with a live `@saier/core` trial pad.
+- **Canonical Previews (`renderBrushPreview`)**: Every brush card renders an honest S-curve pressure stroke on an offscreen `TiledSurface` (with real two-tone blending for smudge brushes).
+- **Open-Source Marketplace & Share Cards**: Browse curated `CC0-1.0` / `CC-BY-4.0` brushes, try them live in browser, remix with automatic `remixedFrom` attribution, or export a PNG Share Card containing a QR code and embedded `saier-brush-package` metadata chunk.
+
 Treat `.myb` import as a compatibility bridge for preset setup, not as a promise that Saier renders exactly like MyPaint.

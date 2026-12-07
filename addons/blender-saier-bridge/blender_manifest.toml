@@ -1,0 +1,22 @@
+schema_version = "1.0.0"
+
+id = "saier_studio_bridge"
+version = "0.1.0"
+name = "Saier Studio Bridge"
+tagline = "Real-time bidirectional bridge to Saier Studio (云绘)"
+maintainer = "YunYouJun <me@yunyoujun.cn>"
+type = "add-on"
+
+# Built for Blender 5.2 LTS (compatible back to 4.5 LTS and forward to 5.3+)
+blender_version_min = "4.5.0"
+
+license = [
+  "SPDX:MPL-2.0",
+]
+
+website = "https://github.com/YunYouJun/saier"
+tags = ["Paint", "3D View", "Import-Export", "Pipeline"]
+
+[permissions]
+network = "Communicate with local Saier Studio loopback bridge at 127.0.0.1"
+files = "Write temporary pass PNGs and store pulled canvas images"

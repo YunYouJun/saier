@@ -35,6 +35,8 @@ export const SITE_PAINTER_COMMANDS = [
   { id: 'tool:selection', category: 'tools' },
   { id: 'brush:size-down', category: 'brush' },
   { id: 'brush:size-up', category: 'brush' },
+  { id: 'brush:open-studio', category: 'brush' },
+  { id: 'brush:open-marketplace', category: 'brush' },
   { id: 'selection:cancel', category: 'selection' },
   { id: 'layer:add', category: 'layers' },
   { id: 'layer:add-group', category: 'layers' },

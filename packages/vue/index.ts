@@ -1,3 +1,5 @@
+export { default as BrushMarketplaceDialog } from './components/BrushMarketplaceDialog.vue'
+export { default as BrushStudioDialog } from './components/BrushStudioDialog.vue'
 export { default as PainterDisclosure } from './components/PainterDisclosure.vue'
 export { default as PainterFileInput } from './components/PainterFileInput.vue'
 export { default as PainterIconButton } from './components/PainterIconButton.vue'
@@ -9,3 +11,4 @@ export { default as PainterToolSwitcher } from './components/PainterToolSwitcher
 export { default as PainterTransformBar } from './components/PainterTransformBar.vue'
 export { usePainter } from './composables/usePainter'
 export type { UsePainterOptions, UsePainterReturn } from './composables/usePainter'
+export type { BrushMarketplaceLabels, BrushStudioLabels } from './types/brush'

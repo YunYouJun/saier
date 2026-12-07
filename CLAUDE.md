@@ -24,6 +24,7 @@ The architecture rewrite is planned in **`docs/design/`** (a VitePress section).
 - `docs/design/decisions.md` — key architectural decisions (ADR, D1–D6)
 - `docs/design/testing.md` — testing & determinism strategy
 - `docs/design/ui-guidelines.md` — shared UI / interaction rules; read before changing DOM interfaces, including scroll edge fades
+- `docs/design/native-engine.md` — Rust + wgpu + MCP native engine architecture & M1–M4 roadmap (ADR D17)
 
 **How to execute**:
 
@@ -46,6 +47,11 @@ pnpm lint           # eslint
 pnpm typecheck      # tsc --noEmit
 pnpm test           # vitest
 pnpm docs:build     # build docs
+pnpm rust:check         # cargo fmt + clippy + test --workspace
+pnpm studio:mcp         # run headless native MCP stdio server
+pnpm studio:desktop     # run native SDL3 + wgpu + egui desktop studio
+pnpm studio:macos:bundle # build localized macOS .app bundle (云绘 / Saier)
+pnpm studio:macos:app   # bundle and launch localized macOS .app
 ```
 
 ## Repository Layout
@@ -57,6 +63,8 @@ packages/
   pixi/           # @saier/pixi — Pixi backends (RenderTexture + tile) + viewport
   vue/            # @saier/vue — Vue UI
   shodo/          # @saier/shodo — experimental calligraphy stroke engine (algorithms to harvest)
+crates/           # Rust native engine workspace (saier-{scene,brush,command,gpu,mcp,storage,timelapse,studio})
+schemas/          # Shared TS <-> Rust JSON schemas (MCP tools, presets, project contracts)
 examples/         # vue / react integrations
 site/             # Nuxt landing + interactive demos
 docs/             # VitePress documentation (guide + design/roadmap)
@@ -72,6 +80,7 @@ Target packages introduced by the rewrite (see `docs/design/`): **`core`** (Pixi
 - Target **PixiJS v8** APIs (decision D3). **P0–P5 are implemented and committed** (`9152804`), and **D8 restructure / rename is complete** (`353722a`): packages now live at `packages/{core,pixi,saier,vue,shodo}` with `saier`, `@saier/core`, `@saier/pixi`, and `@saier/vue` as the active package names. The raster paint pipeline, real eraser, bbox/tile undo, headless controller, input feel (sampler / stabilizer / pressure curves), brush family (pen / pencil / marker / airbrush / calligraphy), layer stack, and shared `usePainter()` are in place. The old per-stroke `Graphics` brush/eraser are gone. **Current local state**: `main` is ahead of `origin/main` by 2 commits and has uncommitted example build-gate fixes; do not assume a clean tree until `git status` says so.
 - All brush math in **document space**, independent of zoom / DPR (decision D2).
 - Avoid `Date.now()` / `Math.random()` in brush / stabilizer logic — use injectable seeds (determinism; see `docs/design/testing.md`).
+- Native desktop (`crates/saier-studio` / `crates/saier-gpu`): always acquire a `wgpu::SurfaceTexture` and bind it via `PresentRenderer::begin_frame()` before any `queue.write_*` upload, handle every `wgpu::CurrentSurfaceTexture` variant exhaustively (never call `surface.configure()` on `Occluded` or `Timeout`), and pace occluded/minimized/idle loops through `DesktopFramePacer` + `wait_event_timeout` to avoid unsubmitted Metal staging buffer leaks and idle CPU spin.
 
 ## Code Style
 

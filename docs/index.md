@@ -60,6 +60,7 @@ Saier is under active architectural evolution — from a PixiJS brush demo into 
 **elegant, multi-inspiration web painting runtime** (synthesizing SAI / Procreate / Krita). The full plan lives in the [Design](/design/) section,
 written to be executed phase-by-phase by humans or coding agents.
 
+- ✨ [特色功能与亮点（含宣传视频分镜参考）](/guide/features) — 录屏绘制、自动保存、云同步、AI 协同与双端能力全景
 - 🗺️ [Roadmap (P0–P14)](/design/roadmap) — the ordered execution plan
 - 🖌️ [Custom Brushes](/guide/custom-brushes) — runtime custom presets, external engines, and `.myb` mapping
 - 🧩 [Core Interfaces](/design/interfaces) — the contracts between `core` and the Pixi adapter

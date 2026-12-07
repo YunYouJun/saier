@@ -48,6 +48,26 @@ export interface PainterBrushState {
   paperTextureId?: string
   /** Paper texture coverage modulation strength, `0..1`. */
   paperTextureStrength: number
+  /** Active tip id (`round-hard`, custom bitmap tip id, etc.). */
+  tipId?: string
+  /** Ellipse roundness `0.05..1`. */
+  roundness?: number
+  /** Fixed rotation in radians. */
+  rotation?: number
+  /** Rotate tip along stroke tangent direction. */
+  angleFollow?: boolean
+  /** Perpendicular scatter multiplier relative to radius. */
+  scatter?: number
+  /** Deterministic per-dab size jitter `0..1`. */
+  sizeJitter?: number
+  /** Deterministic per-dab opacity jitter `0..1`. */
+  opacityJitter?: number
+  /** Deterministic per-dab angle jitter `0..1`. */
+  angleJitter?: number
+  /** Deterministic per-dab hue jitter `0..1`. */
+  hueJitter?: number
+  /** Paper texture tiling scale `0.1..16`. */
+  paperTextureScale?: number
   presets: BrushPresetSummary[]
 }
 
@@ -161,8 +181,19 @@ export class PainterController {
     setDensity: (density: number) => this.setBrushDensity(density),
     setPaperTextureId: (paperTextureId: string | undefined) => this.setBrushPaperTextureId(paperTextureId),
     setPaperTextureStrength: (paperTextureStrength: number) => this.setBrushPaperTextureStrength(paperTextureStrength),
+    setTipId: (tipId: string) => this.setBrushTipId(tipId),
+    setRoundness: (roundness: number) => this.setBrushRoundness(roundness),
+    setRotation: (rotation: number) => this.setBrushRotation(rotation),
+    setAngleFollow: (angleFollow: boolean) => this.setBrushAngleFollow(angleFollow),
+    setScatter: (scatter: number) => this.setBrushScatter(scatter),
+    setSizeJitter: (sizeJitter: number) => this.setBrushSizeJitter(sizeJitter),
+    setOpacityJitter: (opacityJitter: number) => this.setBrushOpacityJitter(opacityJitter),
+    setAngleJitter: (angleJitter: number) => this.setBrushAngleJitter(angleJitter),
+    setHueJitter: (hueJitter: number) => this.setBrushHueJitter(hueJitter),
+    setPaperTextureScale: (scale: number) => this.setBrushPaperTextureScale(scale),
     registerPreset: (preset: BrushPreset, options?: RegisterBrushPresetOptions) => this.registerBrushPreset(preset, options),
     createCustomPreset: (options: CreateCustomBrushPresetOptions) => this.createCustomBrushPreset(options),
+    getPreset: (id: BrushPresetId) => this.getBrushPreset(id),
     removePreset: (id: BrushPresetId) => this.removeBrushPreset(id),
     listPresets: () => this.listBrushPresets(),
   }
@@ -374,6 +405,16 @@ export class PainterController {
       density: normalizeDensity(preset.density),
       paperTextureId: normalizePaperTextureId(preset.paperTextureId),
       paperTextureStrength: normalizePaperTextureStrength(preset.paperTextureStrength),
+      tipId: preset.tipId,
+      roundness: normalizeRoundness(preset.roundness),
+      rotation: normalizeRotation(preset.rotation),
+      angleFollow: Boolean(preset.angleFollow),
+      scatter: normalizeScatter(preset.scatter),
+      sizeJitter: clamp01(preset.sizeJitter ?? 0),
+      opacityJitter: clamp01(preset.opacityJitter ?? 0),
+      angleJitter: clamp01(preset.angleJitter ?? 0),
+      hueJitter: clamp01(preset.hueJitter ?? 0),
+      paperTextureScale: normalizePaperTextureScale(preset.paperTextureScale),
     }
 
     if (sameBrushState(this.brushState, next))
@@ -427,6 +468,16 @@ export class PainterController {
       density: this.brushState.density,
       paperTextureId: this.brushState.paperTextureId,
       paperTextureStrength: this.brushState.paperTextureStrength,
+      ...(this.brushState.tipId ? { tipId: this.brushState.tipId } : {}),
+      ...(this.brushState.roundness !== undefined ? { roundness: this.brushState.roundness } : {}),
+      ...(this.brushState.rotation !== undefined ? { rotation: this.brushState.rotation } : {}),
+      ...(this.brushState.angleFollow !== undefined ? { angleFollow: this.brushState.angleFollow } : {}),
+      ...(this.brushState.scatter !== undefined ? { scatter: this.brushState.scatter } : {}),
+      ...(this.brushState.sizeJitter !== undefined ? { sizeJitter: this.brushState.sizeJitter } : {}),
+      ...(this.brushState.opacityJitter !== undefined ? { opacityJitter: this.brushState.opacityJitter } : {}),
+      ...(this.brushState.angleJitter !== undefined ? { angleJitter: this.brushState.angleJitter } : {}),
+      ...(this.brushState.hueJitter !== undefined ? { hueJitter: this.brushState.hueJitter } : {}),
+      ...(this.brushState.paperTextureScale !== undefined ? { paperTextureScale: this.brushState.paperTextureScale } : {}),
       tags: mergeTags(base.tags, 'custom'),
     }
     return this.registerBrushPreset(preset, { select: options.select ?? true })
@@ -453,6 +504,11 @@ export class PainterController {
       this.emitBrushChange()
     }
     return true
+  }
+
+  private getBrushPreset(id: BrushPresetId): BrushPreset | undefined {
+    const preset = this.brushPresets.find(item => item.id === id)
+    return preset ? clonePreset(preset) : undefined
   }
 
   private listBrushPresets(): BrushPreset[] {
@@ -571,6 +627,86 @@ export class PainterController {
     this.emitBrushChange()
   }
 
+  private setBrushTipId(tipId: string): void {
+    const next = tipId.trim() || 'round-hard'
+    if (this.brushState.tipId === next)
+      return
+    this.brushState = { ...this.brushState, tipId: next }
+    this.emitBrushChange()
+  }
+
+  private setBrushRoundness(roundness: number): void {
+    const next = normalizeRoundness(roundness)
+    if (this.brushState.roundness === next)
+      return
+    this.brushState = { ...this.brushState, roundness: next }
+    this.emitBrushChange()
+  }
+
+  private setBrushRotation(rotation: number): void {
+    const next = normalizeRotation(rotation)
+    if (this.brushState.rotation === next)
+      return
+    this.brushState = { ...this.brushState, rotation: next }
+    this.emitBrushChange()
+  }
+
+  private setBrushAngleFollow(angleFollow: boolean): void {
+    const next = Boolean(angleFollow)
+    if (this.brushState.angleFollow === next)
+      return
+    this.brushState = { ...this.brushState, angleFollow: next }
+    this.emitBrushChange()
+  }
+
+  private setBrushScatter(scatter: number): void {
+    const next = normalizeScatter(scatter)
+    if (this.brushState.scatter === next)
+      return
+    this.brushState = { ...this.brushState, scatter: next }
+    this.emitBrushChange()
+  }
+
+  private setBrushSizeJitter(sizeJitter: number): void {
+    const next = clamp01(sizeJitter)
+    if (this.brushState.sizeJitter === next)
+      return
+    this.brushState = { ...this.brushState, sizeJitter: next }
+    this.emitBrushChange()
+  }
+
+  private setBrushOpacityJitter(opacityJitter: number): void {
+    const next = clamp01(opacityJitter)
+    if (this.brushState.opacityJitter === next)
+      return
+    this.brushState = { ...this.brushState, opacityJitter: next }
+    this.emitBrushChange()
+  }
+
+  private setBrushAngleJitter(angleJitter: number): void {
+    const next = clamp01(angleJitter)
+    if (this.brushState.angleJitter === next)
+      return
+    this.brushState = { ...this.brushState, angleJitter: next }
+    this.emitBrushChange()
+  }
+
+  private setBrushHueJitter(hueJitter: number): void {
+    const next = clamp01(hueJitter)
+    if (this.brushState.hueJitter === next)
+      return
+    this.brushState = { ...this.brushState, hueJitter: next }
+    this.emitBrushChange()
+  }
+
+  private setBrushPaperTextureScale(scale: number): void {
+    const next = normalizePaperTextureScale(scale)
+    if (this.brushState.paperTextureScale === next)
+      return
+    this.brushState = { ...this.brushState, paperTextureScale: next }
+    this.emitBrushChange()
+  }
+
   private emitBrushChange(): void {
     this.emitter.emit('brush:change', cloneBrushState(this.brushState))
   }
@@ -621,6 +757,16 @@ function normalizeBrushState(
     density: normalizeDensity(brush.density ?? preset.density),
     paperTextureId: normalizePaperTextureId(brush.paperTextureId ?? preset.paperTextureId),
     paperTextureStrength: normalizePaperTextureStrength(brush.paperTextureStrength ?? preset.paperTextureStrength),
+    tipId: brush.tipId ?? preset.tipId,
+    roundness: normalizeRoundness(brush.roundness ?? preset.roundness),
+    rotation: normalizeRotation(brush.rotation ?? preset.rotation),
+    angleFollow: brush.angleFollow ?? Boolean(preset.angleFollow),
+    scatter: normalizeScatter(brush.scatter ?? preset.scatter),
+    sizeJitter: clamp01(brush.sizeJitter ?? preset.sizeJitter ?? 0),
+    opacityJitter: clamp01(brush.opacityJitter ?? preset.opacityJitter ?? 0),
+    angleJitter: clamp01(brush.angleJitter ?? preset.angleJitter ?? 0),
+    hueJitter: clamp01(brush.hueJitter ?? preset.hueJitter ?? 0),
+    paperTextureScale: normalizePaperTextureScale(brush.paperTextureScale ?? preset.paperTextureScale),
     presets: presets.map(preset => toBrushPresetSummary(preset, engineRegistry)),
   }
 }
@@ -707,9 +853,22 @@ function cloneBrushState(brush: PainterBrushState): PainterBrushState {
     density: brush.density,
     paperTextureId: brush.paperTextureId,
     paperTextureStrength: brush.paperTextureStrength,
+    tipId: brush.tipId,
+    roundness: brush.roundness,
+    rotation: brush.rotation,
+    angleFollow: brush.angleFollow,
+    scatter: brush.scatter,
+    sizeJitter: brush.sizeJitter,
+    opacityJitter: brush.opacityJitter,
+    angleJitter: brush.angleJitter,
+    hueJitter: brush.hueJitter,
+    paperTextureScale: brush.paperTextureScale,
     presets: brush.presets.map(preset => ({
       ...preset,
       tags: preset.tags ? [...preset.tags] : undefined,
+      ...(preset.author ? { author: { ...preset.author } } : {}),
+      ...(preset.remixedFrom ? { remixedFrom: { ...preset.remixedFrom } } : {}),
+      ...(preset.capabilities ? { capabilities: [...preset.capabilities] } : {}),
     })),
   }
 }
@@ -782,6 +941,28 @@ function normalizePaperTextureStrength(paperTextureStrength = 0): number {
   return clamp01(paperTextureStrength)
 }
 
+function normalizeRoundness(roundness = 1): number {
+  if (!Number.isFinite(roundness))
+    return 1
+  return Math.max(0.05, Math.min(1, roundness))
+}
+
+function normalizeRotation(rotation = 0): number {
+  return Number.isFinite(rotation) ? rotation : 0
+}
+
+function normalizeScatter(scatter = 0): number {
+  if (!Number.isFinite(scatter))
+    return 0
+  return Math.max(0, Math.min(4, scatter))
+}
+
+function normalizePaperTextureScale(scale = 1): number {
+  if (!Number.isFinite(scale))
+    return 1
+  return Math.max(0.1, Math.min(16, scale))
+}
+
 function sameBrushState(a: PainterBrushState, b: PainterBrushState): boolean {
   return a.presetId === b.presetId
     && a.size === b.size
@@ -798,6 +979,16 @@ function sameBrushState(a: PainterBrushState, b: PainterBrushState): boolean {
     && a.density === b.density
     && a.paperTextureId === b.paperTextureId
     && a.paperTextureStrength === b.paperTextureStrength
+    && a.tipId === b.tipId
+    && a.roundness === b.roundness
+    && a.rotation === b.rotation
+    && a.angleFollow === b.angleFollow
+    && a.scatter === b.scatter
+    && a.sizeJitter === b.sizeJitter
+    && a.opacityJitter === b.opacityJitter
+    && a.angleJitter === b.angleJitter
+    && a.hueJitter === b.hueJitter
+    && a.paperTextureScale === b.paperTextureScale
 }
 
 function normalizeRGBA(color: RGBA): RGBA {

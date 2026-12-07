@@ -8,6 +8,7 @@ import { appIcon } from '../../../site/app/constants/brand'
 
 const GUIDES: DefaultTheme.NavItemWithLink[] = [
   { text: 'What is 云绘 / Saier?', link: '/guide/what-is' },
+  { text: '特色功能与亮点', link: '/guide/features' },
   { text: 'Getting Started', link: '/guide/getting-started' },
   { text: 'Local SSO Development', link: '/guide/local-sso-development' },
   { text: 'Custom Brushes', link: '/guide/custom-brushes' },
@@ -27,6 +28,9 @@ const DESIGN: DefaultTheme.NavItemWithLink[] = [
   { text: 'Stroke Recording', link: '/design/stroke-recording' },
   { text: 'Watermark Workbench & PSD', link: '/design/watermark-workbench' },
   { text: 'Cloud Rooms', link: '/design/cloud-rooms' },
+  { text: 'Native Engine (Rust + MCP)', link: '/design/native-engine' },
+  { text: '3D Reference & Blender Bridge', link: '/design/3d-reference-and-blender' },
+  { text: 'Brush Studio & Marketplace', link: '/design/brush-ecosystem' },
   { text: 'YunLeFun Test Accounts', link: '/design/test-accounts' },
 ]
 
@@ -113,7 +117,7 @@ export default defineConfig({
     codeTransformers: [
       transformerTwoslash(),
     ],
-    languages: ['js', 'jsx', 'ts', 'tsx'],
+    languages: ['js', 'jsx', 'ts', 'tsx', 'rust', 'toml', 'json'],
     config: (md) => {
       md.use(groupIconMdPlugin)
     },

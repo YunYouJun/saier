@@ -1,0 +1,112 @@
+use serde::{Deserialize, Serialize};
+
+use saier_scene::{
+    AdjustmentSpec, Affine2D, BlendMode, NodeId, Rect, SemanticMeta, TileCoord, TileId,
+    VectorStroke,
+};
+
+/// Monotonic identifier of a commit node in the History DAG.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CommitId(pub u64);
+
+/// Origin of a committed command or macro transaction.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AuthorKind {
+    Human,
+    Agent { agent_id: String },
+}
+
+/// Optional semantic summary attached to a committed raster stroke.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StrokeMeta {
+    pub brush_preset_id: String,
+    pub point_count: usize,
+    pub bounds: Rect,
+}
+
+/// Copy-on-write tile reference delta for O(1) undo/redo pointer swaps.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TileDelta {
+    pub coord: TileCoord,
+    pub before: Option<TileId>,
+    pub after: Option<TileId>,
+}
+
+/// Vector stroke mutation inside a `Vector` node.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum VectorOp {
+    AddStroke(VectorStroke),
+    RemoveStroke { stroke_id: u64 },
+    ReplaceStroke(VectorStroke),
+}
+
+/// Kind of node to create via [`TreeOp::CreateNode`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum NodeKind {
+    Group,
+    Raster,
+    Vector,
+    Adjustment(AdjustmentSpec),
+}
+
+/// Partial property update applied by [`TreeOp::SetNodeProps`].
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+pub struct NodePropsPatch {
+    pub name: Option<String>,
+    pub visible: Option<bool>,
+    pub opacity: Option<f32>,
+    pub blend_mode: Option<BlendMode>,
+    pub clipping_mask: Option<bool>,
+    pub lock_alpha: Option<bool>,
+    pub transform: Option<Affine2D>,
+}
+
+/// Structural or property mutation on the scene tree.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum TreeOp {
+    CreateNode {
+        id: NodeId,
+        parent: NodeId,
+        index: Option<usize>,
+        name: String,
+        kind: NodeKind,
+        semantic: SemanticMeta,
+    },
+    DeleteNode {
+        node_id: NodeId,
+    },
+    ReorderNode {
+        node_id: NodeId,
+        new_parent: NodeId,
+        new_index: usize,
+    },
+    SetNodeProps {
+        node_id: NodeId,
+        patch: NodePropsPatch,
+    },
+    SetSemantic {
+        node_id: NodeId,
+        semantic: SemanticMeta,
+    },
+}
+
+/// Deterministic, serializable kernel state-transition command.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum KernelCommand {
+    PatchRasterTiles {
+        layer_id: NodeId,
+        deltas: Vec<TileDelta>,
+        source_meta: Option<StrokeMeta>,
+    },
+    MutateVectorStrokes {
+        layer_id: NodeId,
+        ops: Vec<VectorOp>,
+        tile_deltas: Vec<TileDelta>,
+    },
+    MutateSceneTree(TreeOp),
+    Transaction {
+        label: String,
+        author: AuthorKind,
+        commands: Vec<KernelCommand>,
+    },
+}

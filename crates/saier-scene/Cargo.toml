@@ -1,0 +1,13 @@
+[package]
+name = "saier-scene"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Immutable hybrid scene graph, CoW 256x256 linear-16 tile pool, and deterministic CPU compositor for Saier."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

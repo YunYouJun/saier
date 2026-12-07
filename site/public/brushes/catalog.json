@@ -1,0 +1,874 @@
+{
+  "format": "saier.brush-marketplace.v1",
+  "version": 1,
+  "updatedAt": 1796600000000,
+  "entries": [
+    {
+      "slug": "g-pen-crisp-ink",
+      "name": "G-Pen Crisp Ink",
+      "nameZh": "G笔 · 锐利漫画勾线",
+      "description": "High-contrast manga inking pen with responsive pressure taper and crisp edges.",
+      "descriptionZh": "高对比日漫 G 笔勾线，灵敏压感粗细变化与自然出锋。",
+      "category": "lineart",
+      "tags": [
+        "manga",
+        "inking",
+        "lineart",
+        "taper"
+      ],
+      "author": {
+        "name": "Saier Community",
+        "handle": "@saier",
+        "url": "https://github.com/YunYouJun/saier"
+      },
+      "license": "CC0-1.0",
+      "downloads": 4820,
+      "likes": 912,
+      "createdAt": 1796600000000,
+      "updatedAt": 1796600000000,
+      "featured": true,
+      "package": {
+        "format": "saier.brush-package.v1",
+        "version": 1,
+        "packageId": "g-pen-crisp-ink",
+        "name": "G-Pen Crisp Ink",
+        "description": "High-contrast manga inking pen with responsive pressure taper and crisp edges.",
+        "author": {
+          "name": "Saier Community",
+          "handle": "@saier",
+          "url": "https://github.com/YunYouJun/saier"
+        },
+        "license": "CC0-1.0",
+        "createdAt": 1796600000000,
+        "updatedAt": 1796600000000,
+        "minEngineVersion": "0.1.6",
+        "presets": [
+          {
+            "id": "oss-g-pen",
+            "name": "G-Pen Crisp Ink",
+            "group": "Inking",
+            "source": "marketplace",
+            "custom": true,
+            "tags": [
+              "manga",
+              "lineart"
+            ],
+            "description": "High-contrast manga inking pen with responsive pressure taper.",
+            "author": {
+              "name": "Saier Community",
+              "handle": "@saier",
+              "url": "https://github.com/YunYouJun/saier"
+            },
+            "license": "CC0-1.0",
+            "engine": "simple",
+            "tipId": "round-hard",
+            "size": 12,
+            "opacity": 1,
+            "spacing": 0.14,
+            "hardness": 0.02,
+            "minSizeRatio": 0.08,
+            "maxSizeRatio": 1,
+            "minOpacity": 0.92,
+            "maxOpacity": 1,
+            "sizeCurve": "ease-in",
+            "taperIn": 8,
+            "taperOut": 12,
+            "taperMinFactor": 0.08,
+            "capabilities": [
+              "pressure-curves"
+            ]
+          }
+        ],
+        "integrity": {
+          "algorithm": "fnv1a-64",
+          "digest": "85ab5a953e678036"
+        }
+      }
+    },
+    {
+      "slug": "graphite-2b-sketch",
+      "name": "2B Graphite Sketch",
+      "nameZh": "2B 石墨速写铅笔",
+      "description": "Organic sketchy 2B graphite pencil with subtle paper tooth and tilt-like grain.",
+      "descriptionZh": "自然纸齿感的 2B 速写铅笔，适合起稿与叠色排线。",
+      "category": "sketch",
+      "tags": [
+        "pencil",
+        "sketch",
+        "graphite"
+      ],
+      "author": {
+        "name": "Saier Community",
+        "handle": "@saier",
+        "url": "https://github.com/YunYouJun/saier"
+      },
+      "license": "CC0-1.0",
+      "downloads": 3910,
+      "likes": 740,
+      "createdAt": 1796600000000,
+      "updatedAt": 1796600000000,
+      "featured": true,
+      "package": {
+        "format": "saier.brush-package.v1",
+        "version": 1,
+        "packageId": "graphite-2b-sketch",
+        "name": "2B Graphite Sketch",
+        "description": "Organic sketchy 2B graphite pencil with subtle paper tooth and tilt-like grain.",
+        "author": {
+          "name": "Saier Community",
+          "handle": "@saier",
+          "url": "https://github.com/YunYouJun/saier"
+        },
+        "license": "CC0-1.0",
+        "createdAt": 1796600000000,
+        "updatedAt": 1796600000000,
+        "minEngineVersion": "0.1.6",
+        "presets": [
+          {
+            "id": "oss-2b-graphite",
+            "name": "2B Graphite Sketch",
+            "group": "Sketching",
+            "source": "marketplace",
+            "custom": true,
+            "tags": [
+              "pencil",
+              "sketch"
+            ],
+            "author": {
+              "name": "Saier Community",
+              "handle": "@saier",
+              "url": "https://github.com/YunYouJun/saier"
+            },
+            "license": "CC0-1.0",
+            "engine": "simple",
+            "tipId": "pencil-grain",
+            "size": 16,
+            "opacity": 0.74,
+            "spacing": 0.24,
+            "hardness": 0.34,
+            "roundness": 0.82,
+            "angleFollow": true,
+            "angleJitter": 0.15,
+            "opacityJitter": 0.12,
+            "minSizeRatio": 0.3,
+            "maxSizeRatio": 1,
+            "minOpacity": 0.16,
+            "maxOpacity": 0.68,
+            "paperTextureId": "rough",
+            "paperTextureStrength": 0.42,
+            "paperTextureScale": 0.9,
+            "capabilities": [
+              "angle-follow",
+              "dynamics-jitter",
+              "custom-paper"
+            ]
+          }
+        ],
+        "integrity": {
+          "algorithm": "fnv1a-64",
+          "digest": "89100aa2648127f2"
+        }
+      }
+    },
+    {
+      "slug": "impasto-flat-oil",
+      "name": "Impasto Flat Oil",
+      "nameZh": "厚涂平头油画刷",
+      "description": "Bristled flat brush following stroke direction on woven canvas grain.",
+      "descriptionZh": "带猪鬃毛刷痕且跟随行笔方向旋转的厚涂油画平刷。",
+      "category": "painting",
+      "tags": [
+        "oil",
+        "impasto",
+        "bristle",
+        "thick-paint"
+      ],
+      "author": {
+        "name": "Saier Community",
+        "handle": "@saier",
+        "url": "https://github.com/YunYouJun/saier"
+      },
+      "license": "CC-BY-4.0",
+      "downloads": 3150,
+      "likes": 645,
+      "createdAt": 1796600000000,
+      "updatedAt": 1796600000000,
+      "featured": true,
+      "package": {
+        "format": "saier.brush-package.v1",
+        "version": 1,
+        "packageId": "impasto-flat-oil",
+        "name": "Impasto Flat Oil",
+        "description": "Bristled flat brush following stroke direction on woven canvas grain.",
+        "author": {
+          "name": "Saier Community",
+          "handle": "@saier",
+          "url": "https://github.com/YunYouJun/saier"
+        },
+        "license": "CC-BY-4.0",
+        "createdAt": 1796600000000,
+        "updatedAt": 1796600000000,
+        "minEngineVersion": "0.1.6",
+        "presets": [
+          {
+            "id": "oss-impasto-oil",
+            "name": "Impasto Flat Oil",
+            "group": "Painting",
+            "source": "marketplace",
+            "custom": true,
+            "tags": [
+              "oil",
+              "painting"
+            ],
+            "author": {
+              "name": "Saier Community",
+              "handle": "@saier",
+              "url": "https://github.com/YunYouJun/saier"
+            },
+            "license": "CC-BY-4.0",
+            "engine": "simple",
+            "tipId": "flat-bristle",
+            "size": 30,
+            "opacity": 0.94,
+            "spacing": 0.12,
+            "hardness": 0.2,
+            "roundness": 0.64,
+            "angleFollow": true,
+            "angleJitter": 0.05,
+            "sizeJitter": 0.05,
+            "minSizeRatio": 0.58,
+            "maxSizeRatio": 1,
+            "minOpacity": 0.72,
+            "maxOpacity": 1,
+            "paperTextureId": "canvas-weave",
+            "paperTextureStrength": 0.34,
+            "paperTextureScale": 1.1,
+            "capabilities": [
+              "angle-follow",
+              "dynamics-jitter",
+              "custom-paper"
+            ]
+          }
+        ],
+        "integrity": {
+          "algorithm": "fnv1a-64",
+          "digest": "276f51e5165abefb"
+        }
+      }
+    },
+    {
+      "slug": "wet-cotton-watercolor",
+      "name": "Wet Cotton Watercolor",
+      "nameZh": "棉浆湿水彩（混色）",
+      "description": "Rich wet-edge watercolor wash with cotton paper bloom and pigment drag.",
+      "descriptionZh": "带有水痕边缘沉积与棉浆纸纹的真实混色湿水彩。",
+      "category": "watercolor",
+      "tags": [
+        "watercolor",
+        "wet-edge",
+        "mixing",
+        "smudge"
+      ],
+      "author": {
+        "name": "Saier Community",
+        "handle": "@saier",
+        "url": "https://github.com/YunYouJun/saier"
+      },
+      "license": "CC0-1.0",
+      "downloads": 3640,
+      "likes": 820,
+      "createdAt": 1796600000000,
+      "updatedAt": 1796600000000,
+      "featured": true,
+      "package": {
+        "format": "saier.brush-package.v1",
+        "version": 1,
+        "packageId": "wet-cotton-watercolor",
+        "name": "Wet Cotton Watercolor",
+        "description": "Rich wet-edge watercolor wash with cotton paper bloom and pigment drag.",
+        "author": {
+          "name": "Saier Community",
+          "handle": "@saier",
+          "url": "https://github.com/YunYouJun/saier"
+        },
+        "license": "CC0-1.0",
+        "createdAt": 1796600000000,
+        "updatedAt": 1796600000000,
+        "minEngineVersion": "0.1.6",
+        "presets": [
+          {
+            "id": "oss-wet-watercolor",
+            "name": "Wet Cotton Watercolor",
+            "group": "Painting",
+            "source": "marketplace",
+            "custom": true,
+            "tags": [
+              "watercolor",
+              "mixing"
+            ],
+            "author": {
+              "name": "Saier Community",
+              "handle": "@saier",
+              "url": "https://github.com/YunYouJun/saier"
+            },
+            "license": "CC0-1.0",
+            "engine": "smudge",
+            "tipId": "round-soft",
+            "size": 38,
+            "opacity": 0.82,
+            "spacing": 0.16,
+            "hardness": 0.78,
+            "smudge": 0.62,
+            "colorAmount": 0.44,
+            "persistence": 0.74,
+            "density": 0.65,
+            "dilution": 0.38,
+            "wetEdge": 0.8,
+            "paperTextureId": "watercolor-cotton",
+            "paperTextureStrength": 0.52,
+            "paperTextureScale": 1,
+            "capabilities": [
+              "smudge",
+              "wet-edge",
+              "custom-paper"
+            ]
+          }
+        ],
+        "integrity": {
+          "algorithm": "fnv1a-64",
+          "digest": "3bdc174d33c6b347"
+        }
+      }
+    },
+    {
+      "slug": "silk-color-blender",
+      "name": "Silk Color Blender",
+      "nameZh": "丝滑柔边混色指擦",
+      "description": "Pure soft smudge blender for smooth skin shading and atmospheric transitions.",
+      "descriptionZh": "零加色纯涂抹混色刷，适合皮肤明暗过渡与空气感晕染。",
+      "category": "painting",
+      "tags": [
+        "smudge",
+        "blender",
+        "shading"
+      ],
+      "author": {
+        "name": "Saier Community",
+        "handle": "@saier",
+        "url": "https://github.com/YunYouJun/saier"
+      },
+      "license": "CC0-1.0",
+      "downloads": 2790,
+      "likes": 510,
+      "createdAt": 1796600000000,
+      "updatedAt": 1796600000000,
+      "package": {
+        "format": "saier.brush-package.v1",
+        "version": 1,
+        "packageId": "silk-color-blender",
+        "name": "Silk Color Blender",
+        "description": "Pure soft smudge blender for smooth skin shading and atmospheric transitions.",
+        "author": {
+          "name": "Saier Community",
+          "handle": "@saier",
+          "url": "https://github.com/YunYouJun/saier"
+        },
+        "license": "CC0-1.0",
+        "createdAt": 1796600000000,
+        "updatedAt": 1796600000000,
+        "minEngineVersion": "0.1.6",
+        "presets": [
+          {
+            "id": "oss-silk-blender",
+            "name": "Silk Color Blender",
+            "group": "Blending",
+            "source": "marketplace",
+            "custom": true,
+            "tags": [
+              "smudge",
+              "blender"
+            ],
+            "author": {
+              "name": "Saier Community",
+              "handle": "@saier",
+              "url": "https://github.com/YunYouJun/saier"
+            },
+            "license": "CC0-1.0",
+            "engine": "smudge",
+            "tipId": "round-soft",
+            "size": 34,
+            "opacity": 0.9,
+            "spacing": 0.16,
+            "hardness": 0.84,
+            "smudge": 0.95,
+            "colorAmount": 0,
+            "persistence": 0.88,
+            "density": 0.72,
+            "dilution": 0.2,
+            "capabilities": [
+              "smudge"
+            ]
+          }
+        ],
+        "integrity": {
+          "algorithm": "fnv1a-64",
+          "digest": "bd45e7a41268ada0"
+        }
+      }
+    },
+    {
+      "slug": "dry-charcoal-stick",
+      "name": "Dry Charcoal Stick",
+      "nameZh": "干炭条肌理笔",
+      "description": "Rough broken-edge charcoal stick ideal for expressive gesture drawing.",
+      "descriptionZh": "粗粝断触感的炭条画笔，适合素描大关系与结构表现。",
+      "category": "sketch",
+      "tags": [
+        "charcoal",
+        "rough",
+        "sketch"
+      ],
+      "author": {
+        "name": "Saier Community",
+        "handle": "@saier",
+        "url": "https://github.com/YunYouJun/saier"
+      },
+      "license": "CC0-1.0",
+      "downloads": 2140,
+      "likes": 412,
+      "createdAt": 1796600000000,
+      "updatedAt": 1796600000000,
+      "package": {
+        "format": "saier.brush-package.v1",
+        "version": 1,
+        "packageId": "dry-charcoal-stick",
+        "name": "Dry Charcoal Stick",
+        "description": "Rough broken-edge charcoal stick ideal for expressive gesture drawing.",
+        "author": {
+          "name": "Saier Community",
+          "handle": "@saier",
+          "url": "https://github.com/YunYouJun/saier"
+        },
+        "license": "CC0-1.0",
+        "createdAt": 1796600000000,
+        "updatedAt": 1796600000000,
+        "minEngineVersion": "0.1.6",
+        "presets": [
+          {
+            "id": "oss-dry-charcoal",
+            "name": "Dry Charcoal Stick",
+            "group": "Sketching",
+            "source": "marketplace",
+            "custom": true,
+            "tags": [
+              "charcoal",
+              "texture"
+            ],
+            "author": {
+              "name": "Saier Community",
+              "handle": "@saier",
+              "url": "https://github.com/YunYouJun/saier"
+            },
+            "license": "CC0-1.0",
+            "engine": "simple",
+            "tipId": "charcoal-rough",
+            "size": 26,
+            "opacity": 0.82,
+            "spacing": 0.18,
+            "hardness": 0.36,
+            "roundness": 0.78,
+            "angleFollow": true,
+            "angleJitter": 0.25,
+            "opacityJitter": 0.16,
+            "paperTextureId": "rough",
+            "paperTextureStrength": 0.64,
+            "paperTextureScale": 1.25,
+            "capabilities": [
+              "angle-follow",
+              "dynamics-jitter",
+              "custom-paper"
+            ]
+          }
+        ],
+        "integrity": {
+          "algorithm": "fnv1a-64",
+          "digest": "38841333d70d4922"
+        }
+      }
+    },
+    {
+      "slug": "botanical-leaf-canopy",
+      "name": "Botanical Leaf Canopy",
+      "nameZh": "植物树叶散布（自定义笔尖）",
+      "description": "Custom grayscale bitmap leaf tip with scatter, angle jitter, and subtle hue variation.",
+      "descriptionZh": "内置矢量级灰度树叶位图笔尖，带自动旋转、散布与微色相抖动。",
+      "category": "fx",
+      "tags": [
+        "foliage",
+        "leaf",
+        "bitmap-tip",
+        "scatter",
+        "color-jitter"
+      ],
+      "author": {
+        "name": "Saier Community",
+        "handle": "@saier",
+        "url": "https://github.com/YunYouJun/saier"
+      },
+      "license": "CC-BY-4.0",
+      "downloads": 3420,
+      "likes": 790,
+      "createdAt": 1796600000000,
+      "updatedAt": 1796600000000,
+      "featured": true,
+      "package": {
+        "format": "saier.brush-package.v1",
+        "version": 1,
+        "packageId": "botanical-leaf-canopy",
+        "name": "Botanical Leaf Canopy",
+        "description": "Custom grayscale bitmap leaf tip with scatter, angle jitter, and subtle hue variation.",
+        "author": {
+          "name": "Saier Community",
+          "handle": "@saier",
+          "url": "https://github.com/YunYouJun/saier"
+        },
+        "license": "CC-BY-4.0",
+        "createdAt": 1796600000000,
+        "updatedAt": 1796600000000,
+        "minEngineVersion": "0.1.6",
+        "presets": [
+          {
+            "id": "oss-leaf-canopy",
+            "name": "Botanical Leaf Canopy",
+            "group": "Texture",
+            "source": "marketplace",
+            "custom": true,
+            "tags": [
+              "foliage",
+              "bitmap-tip"
+            ],
+            "author": {
+              "name": "Saier Community",
+              "handle": "@saier",
+              "url": "https://github.com/YunYouJun/saier"
+            },
+            "license": "CC-BY-4.0",
+            "engine": "simple",
+            "tipId": "oss-tip-leaf",
+            "size": 34,
+            "opacity": 0.92,
+            "spacing": 0.52,
+            "hardness": 0.08,
+            "roundness": 0.88,
+            "angleFollow": true,
+            "scatter": 0.92,
+            "scatterAlong": 0.35,
+            "sizeJitter": 0.42,
+            "opacityJitter": 0.2,
+            "angleJitter": 0.75,
+            "hueJitter": 0.09,
+            "saturationJitter": 0.12,
+            "lightnessJitter": 0.16,
+            "seed": 7711,
+            "minSizeRatio": 0.48,
+            "maxSizeRatio": 1,
+            "minOpacity": 0.65,
+            "maxOpacity": 1,
+            "capabilities": [
+              "angle-follow",
+              "scatter",
+              "dynamics-jitter",
+              "color-jitter"
+            ]
+          }
+        ],
+        "assets": {
+          "tips": [
+            {
+              "id": "oss-tip-leaf",
+              "name": "Botanical Leaf",
+              "kind": "tip",
+              "width": 40,
+              "height": 40,
+              "sha256": "174847f43de0f3fd",
+              "encoding": "raw-gray8-base64",
+              "data": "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"
+            }
+          ]
+        },
+        "integrity": {
+          "algorithm": "fnv1a-64",
+          "digest": "c566efa80b959217"
+        }
+      }
+    },
+    {
+      "slug": "starlight-sparkle-fx",
+      "name": "Starlight Sparkle",
+      "nameZh": "星芒高光点缀",
+      "description": "Custom 4-point star bitmap tip with playful scatter and bright lightness jitter.",
+      "descriptionZh": "四角星芒自定义位图笔尖，适合魔法特效、高光与插画氛围点缀。",
+      "category": "fx",
+      "tags": [
+        "sparkle",
+        "stars",
+        "fx",
+        "bitmap-tip"
+      ],
+      "author": {
+        "name": "Saier Community",
+        "handle": "@saier",
+        "url": "https://github.com/YunYouJun/saier"
+      },
+      "license": "CC0-1.0",
+      "downloads": 2980,
+      "likes": 688,
+      "createdAt": 1796600000000,
+      "updatedAt": 1796600000000,
+      "package": {
+        "format": "saier.brush-package.v1",
+        "version": 1,
+        "packageId": "starlight-sparkle-fx",
+        "name": "Starlight Sparkle",
+        "description": "Custom 4-point star bitmap tip with playful scatter and bright lightness jitter.",
+        "author": {
+          "name": "Saier Community",
+          "handle": "@saier",
+          "url": "https://github.com/YunYouJun/saier"
+        },
+        "license": "CC0-1.0",
+        "createdAt": 1796600000000,
+        "updatedAt": 1796600000000,
+        "minEngineVersion": "0.1.6",
+        "presets": [
+          {
+            "id": "oss-starlight-fx",
+            "name": "Starlight Sparkle",
+            "group": "Texture",
+            "source": "marketplace",
+            "custom": true,
+            "tags": [
+              "sparkle",
+              "fx"
+            ],
+            "author": {
+              "name": "Saier Community",
+              "handle": "@saier",
+              "url": "https://github.com/YunYouJun/saier"
+            },
+            "license": "CC0-1.0",
+            "engine": "simple",
+            "tipId": "oss-tip-sparkle",
+            "size": 30,
+            "opacity": 0.95,
+            "spacing": 0.85,
+            "hardness": 0,
+            "scatter": 1.25,
+            "sizeJitter": 0.58,
+            "opacityJitter": 0.35,
+            "angleJitter": 0.2,
+            "hueJitter": 0.06,
+            "lightnessJitter": 0.18,
+            "seed": 9931,
+            "minSizeRatio": 0.35,
+            "maxSizeRatio": 1,
+            "minOpacity": 0.6,
+            "maxOpacity": 1,
+            "capabilities": [
+              "scatter",
+              "dynamics-jitter",
+              "color-jitter"
+            ]
+          }
+        ],
+        "assets": {
+          "tips": [
+            {
+              "id": "oss-tip-sparkle",
+              "name": "Starlight Four-Point",
+              "kind": "tip",
+              "width": 40,
+              "height": 40,
+              "sha256": "814dfd83f05017fd",
+              "encoding": "raw-gray8-base64",
+              "data": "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"
+            }
+          ]
+        },
+        "integrity": {
+          "algorithm": "fnv1a-64",
+          "digest": "147c93dae7bf12db"
+        }
+      }
+    },
+    {
+      "slug": "comic-screentone-halftone",
+      "name": "Comic Screentone 60L",
+      "nameZh": "黑白网点纸填充刷",
+      "description": "Tileable custom halftone screentone paper grain for manga shadow blocking.",
+      "descriptionZh": "内置自定义可平铺网点纸纹理，涂抹即得均匀漫画网点阴影。",
+      "category": "texture",
+      "tags": [
+        "manga",
+        "screentone",
+        "halftone",
+        "paper"
+      ],
+      "author": {
+        "name": "Saier Community",
+        "handle": "@saier",
+        "url": "https://github.com/YunYouJun/saier"
+      },
+      "license": "CC0-1.0",
+      "downloads": 2560,
+      "likes": 590,
+      "createdAt": 1796600000000,
+      "updatedAt": 1796600000000,
+      "package": {
+        "format": "saier.brush-package.v1",
+        "version": 1,
+        "packageId": "comic-screentone-halftone",
+        "name": "Comic Screentone 60L",
+        "description": "Tileable custom halftone screentone paper grain for manga shadow blocking.",
+        "author": {
+          "name": "Saier Community",
+          "handle": "@saier",
+          "url": "https://github.com/YunYouJun/saier"
+        },
+        "license": "CC0-1.0",
+        "createdAt": 1796600000000,
+        "updatedAt": 1796600000000,
+        "minEngineVersion": "0.1.6",
+        "presets": [
+          {
+            "id": "oss-comic-screentone",
+            "name": "Comic Screentone 60L",
+            "group": "Texture",
+            "source": "marketplace",
+            "custom": true,
+            "tags": [
+              "screentone",
+              "manga"
+            ],
+            "author": {
+              "name": "Saier Community",
+              "handle": "@saier",
+              "url": "https://github.com/YunYouJun/saier"
+            },
+            "license": "CC0-1.0",
+            "engine": "simple",
+            "tipId": "round-hard",
+            "size": 36,
+            "opacity": 0.85,
+            "spacing": 0.15,
+            "hardness": 0.05,
+            "blendMode": "max-alpha",
+            "minSizeRatio": 0.85,
+            "maxSizeRatio": 1,
+            "minOpacity": 0.85,
+            "maxOpacity": 0.85,
+            "paperTextureId": "oss-paper-screentone",
+            "paperTextureStrength": 0.92,
+            "paperTextureScale": 1,
+            "capabilities": [
+              "custom-paper"
+            ]
+          }
+        ],
+        "assets": {
+          "textures": [
+            {
+              "id": "oss-paper-screentone",
+              "name": "Comic Screentone 60L",
+              "kind": "paper",
+              "width": 24,
+              "height": 24,
+              "sha256": "8955f6377afaab05",
+              "encoding": "raw-gray8-base64",
+              "data": "///////Rd9H////////////Rd9H////////////I0cj////////////I0cj/////////////////////////////////////////////////////////////////////////////////////////////////////0cj////////////I0cj////////////Id9H////////////Rd9H////////////R0cj////////////I0cj////////////I///////////////////////////////////////////////////////////////////////////////////////////////////////I0cj////////////I0cj////////////Rd9H////////////Rd9H////////////I0cj////////////I0cj/////////////////////////////////////////////////////////////////////////////////////////////////////0cj////////////I0cj////////////Id9H////////////Rd9H////////////R0cj////////////I0cj////////////I///////////////////////////////////////////////////////////////////////////////////////////////////////I0cj////////////I0cj/////"
+            }
+          ]
+        },
+        "integrity": {
+          "algorithm": "fnv1a-64",
+          "digest": "13ce984ecab43624"
+        }
+      }
+    },
+    {
+      "slug": "sumi-ink-calligraphy",
+      "name": "Sumi Expressive Brush",
+      "nameZh": "兼毫水墨书法笔",
+      "description": "Velocity-sensitive sumi calligraphy brush for expressive ink strokes and bold sweeps.",
+      "descriptionZh": "速度敏感的东方水墨兼毫笔，快拖出锋锐利、慢走墨韵饱满。",
+      "category": "lineart",
+      "tags": [
+        "calligraphy",
+        "sumi",
+        "ink"
+      ],
+      "author": {
+        "name": "Saier Community",
+        "handle": "@saier",
+        "url": "https://github.com/YunYouJun/saier"
+      },
+      "license": "CC0-1.0",
+      "downloads": 2340,
+      "likes": 530,
+      "createdAt": 1796600000000,
+      "updatedAt": 1796600000000,
+      "package": {
+        "format": "saier.brush-package.v1",
+        "version": 1,
+        "packageId": "sumi-ink-calligraphy",
+        "name": "Sumi Expressive Brush",
+        "description": "Velocity-sensitive sumi calligraphy brush for expressive ink strokes and bold sweeps.",
+        "author": {
+          "name": "Saier Community",
+          "handle": "@saier",
+          "url": "https://github.com/YunYouJun/saier"
+        },
+        "license": "CC0-1.0",
+        "createdAt": 1796600000000,
+        "updatedAt": 1796600000000,
+        "minEngineVersion": "0.1.6",
+        "presets": [
+          {
+            "id": "oss-sumi-brush",
+            "name": "Sumi Expressive Brush",
+            "group": "Inking",
+            "source": "marketplace",
+            "custom": true,
+            "tags": [
+              "calligraphy",
+              "sumi"
+            ],
+            "author": {
+              "name": "Saier Community",
+              "handle": "@saier",
+              "url": "https://github.com/YunYouJun/saier"
+            },
+            "license": "CC0-1.0",
+            "engine": "calligraphy",
+            "tipId": "calligraphy-round",
+            "size": 28,
+            "opacity": 1,
+            "spacing": 0.25,
+            "hardness": 0.24,
+            "minSizeRatio": 0.14,
+            "maxSizeRatio": 1,
+            "minOpacity": 0.45,
+            "maxOpacity": 1,
+            "capabilities": [
+              "calligraphy-velocity"
+            ]
+          }
+        ],
+        "integrity": {
+          "algorithm": "fnv1a-64",
+          "digest": "9d21e9bcee667b08"
+        }
+      }
+    }
+  ]
+}

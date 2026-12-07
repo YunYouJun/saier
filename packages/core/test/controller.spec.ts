@@ -59,7 +59,19 @@ describe('painterController', () => {
       opacity: 0.5,
     })
     expect(controller.getState().brush.presets.map(preset => preset.id))
-      .toEqual(['pen', 'pencil', 'marker', 'airbrush', 'calligraphy', 'smudge', 'blender', 'watercolor'])
+      .toEqual([
+        'pen',
+        'pencil',
+        'marker',
+        'airbrush',
+        'calligraphy',
+        'smudge',
+        'blender',
+        'watercolor',
+        'flat-oil',
+        'charcoal',
+        'foliage-scatter',
+      ])
     expect(spy).toHaveBeenCalled()
   })
 

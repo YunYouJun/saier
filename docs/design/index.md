@@ -16,6 +16,7 @@ title: Design Overview
 > - 想知道**笔迹录制 / 回放怎么做** → 看 [Stroke Recording](./stroke-recording)。
 > - 想知道**快速水印工作台与 PSD 互通怎么做** → 看 [Watermark Workbench](./watermark-workbench)。
 > - 想知道**云端房间协作怎么做** → 看 [Cloud Rooms](./cloud-rooms)。
+> - 想知道**原生极致引擎（Rust + wgpu + MCP）怎么搭** → 看 [Native Engine](./native-engine)。
 > - 想知道**YunLeFun 测试账号怎么建、怎么标记、怎么清理** → 看 [YunLeFun Test Accounts](./test-accounts)。
 
 ## 给执行 Agent 的使用约定

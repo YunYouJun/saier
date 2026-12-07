@@ -25,6 +25,16 @@ const NUMBER_FIELDS: BrushPresetNumberField[] = [
   'opacity',
   'spacing',
   'hardness',
+  'roundness',
+  'scatter',
+  'scatterAlong',
+  'sizeJitter',
+  'opacityJitter',
+  'angleJitter',
+  'hueJitter',
+  'saturationJitter',
+  'lightnessJitter',
+  'seed',
   'smudge',
   'colorAmount',
   'dilution',
@@ -32,6 +42,7 @@ const NUMBER_FIELDS: BrushPresetNumberField[] = [
   'wetEdge',
   'density',
   'paperTextureStrength',
+  'paperTextureScale',
   'flow',
   'minSizeRatio',
   'maxSizeRatio',
@@ -48,6 +59,8 @@ const BRUSH_PRESET_SOURCES = new Set<BrushPresetSource>([
   'custom',
   'external',
   'mypaint',
+  'marketplace',
+  'remix',
 ])
 
 export function extractSyncableBrushPresets(presets: readonly BrushPreset[]): BrushPreset[] {
@@ -202,6 +215,34 @@ function parseBrushPreset(value: unknown): BrushPreset | undefined {
     preset.source = source as BrushPresetSource
   if (record.custom === true)
     preset.custom = true
+  if (typeof record.angleFollow === 'boolean')
+    preset.angleFollow = record.angleFollow
+  const description = stringValue(record.description)
+  if (description)
+    preset.description = description
+  const license = stringValue(record.license)
+  if (license)
+    preset.license = license as BrushPreset['license']
+  const author = asRecord(record.author)
+  const authorName = author ? stringValue(author.name) : undefined
+  if (authorName) {
+    preset.author = {
+      name: authorName,
+      ...(stringValue(author?.handle) ? { handle: stringValue(author?.handle) } : {}),
+      ...(stringValue(author?.url) ? { url: stringValue(author?.url) } : {}),
+    }
+  }
+  const remixedFrom = asRecord(record.remixedFrom)
+  const remixId = remixedFrom ? stringValue(remixedFrom.presetId) : undefined
+  const remixName = remixedFrom ? stringValue(remixedFrom.name) : undefined
+  if (remixId && remixName) {
+    preset.remixedFrom = {
+      presetId: remixId,
+      name: remixName,
+      ...(stringValue(remixedFrom?.author) ? { author: stringValue(remixedFrom?.author) } : {}),
+      ...(stringValue(remixedFrom?.packageHash) ? { packageHash: stringValue(remixedFrom?.packageHash) } : {}),
+    }
+  }
   const tags = arrayOfStrings(record.tags)
   if (tags)
     preset.tags = tags

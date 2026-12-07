@@ -53,6 +53,8 @@ interface PainterOptionsBarLabels {
   groupLabels: BrushGroupLabelMap
   removeBrush: string
   removeGroup: string
+  studioTitle: string
+  marketplaceTitle: string
   presetLabels: BrushPresetLabelMap
 }
 
@@ -60,9 +62,13 @@ const props = defineProps<{
   painter: Painter
   labels?: Partial<PainterOptionsBarLabels>
   stabilizerStrength?: number
+  canOpenStudio?: boolean
+  canOpenMarketplace?: boolean
 }>()
 
 const emit = defineEmits<{
+  'openMarketplace': []
+  'openStudio': []
   'unavailablePreset': [payload: UnavailablePresetPayload]
   'update:stabilizerStrength': [strength: number]
 }>()
@@ -97,6 +103,8 @@ const DEFAULT_LABELS: PainterOptionsBarLabels = {
   groupLabels: {},
   removeBrush: 'Remove custom brush',
   removeGroup: 'Remove brush group',
+  studioTitle: 'Brush Studio',
+  marketplaceTitle: 'Brush Marketplace',
   presetLabels: {},
 }
 
@@ -130,6 +138,10 @@ const stabilizerStrength = shallowRef(normalizeStabilizerStrength(
 ))
 
 const activePreset = computed(() => presets.value.find(preset => preset.id === presetId.value))
+const presetsFull = computed(() => {
+  void presets.value
+  return props.painter.brush.listPresets()
+})
 const showMixingControls = computed(() => activePreset.value?.supportsMixingControls ?? activePreset.value?.engine === 'smudge')
 const canRemoveActivePreset = computed(() => Boolean(activePreset.value?.custom))
 const unavailablePresets = computed(() => {
@@ -455,6 +467,7 @@ function normalizeStabilizerStrength(strength: number): number {
     <BrushPresetPicker
       v-model:active-group-label="activeGroupLabel"
       :presets="presets"
+      :presets-full="presetsFull"
       :active-preset-id="presetId"
       :brush-size="size"
       :brush-opacity="opacity"
@@ -473,8 +486,14 @@ function normalizeStabilizerStrength(strength: number): number {
       :remove-title="text.removeBrush"
       :remove-group-title="text.removeGroup"
       :can-remove-active="canRemoveActivePreset"
+      :can-open-studio="props.canOpenStudio"
+      :can-open-marketplace="props.canOpenMarketplace"
+      :studio-title="text.studioTitle"
+      :marketplace-title="text.marketplaceTitle"
       @create-custom="handleCreateCustomPreset"
       @create-group="handleCreateBrushGroup"
+      @open-marketplace="emit('openMarketplace')"
+      @open-studio="emit('openStudio')"
       @remove-active="handleRemoveActivePreset"
       @remove-group="handleRemoveBrushGroup"
       @select="presetId = $event"

@@ -1,0 +1,249 @@
+use std::collections::VecDeque;
+
+use serde::{Deserialize, Serialize};
+
+/// Single document-space pointer or stylus sample.
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StrokePoint {
+    pub x: f32,
+    pub y: f32,
+    pub pressure: f32,
+    pub tilt_x: f32,
+    pub tilt_y: f32,
+    pub time_ms: f64,
+}
+
+/// Parametric pressure response curve mapping raw `[0.0, 1.0]` pressure to `[min, max]`.
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PressureCurve {
+    pub gamma: f32,
+    pub min: f32,
+    pub max: f32,
+}
+
+impl PressureCurve {
+    pub const LINEAR: Self = Self {
+        gamma: 1.0,
+        min: 0.0,
+        max: 1.0,
+    };
+
+    /// Evaluates the mapped dynamic factor for a normalized pressure input.
+    #[must_use]
+    pub fn evaluate(&self, raw: f32) -> f32 {
+        let clamped = raw.clamp(0.0, 1.0);
+        let g = self.gamma.max(0.05);
+        let curved = clamped.powf(g);
+        self.min + (self.max - self.min) * curved
+    }
+}
+
+impl Default for PressureCurve {
+    fn default() -> Self {
+        Self::LINEAR
+    }
+}
+
+/// Operating algorithm of [`Stabilizer`] matching SAI2's dual stabilizer system.
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum StabilizerMode {
+    /// Bypass stabilization (`0`).
+    Off,
+    /// SAI2 `1..=15`: weighted moving average over a sliding sample window.
+    WeightedAverage { window: usize },
+    /// SAI2 `S-1..S-7`: virtual pull-string tether that absorbs jitter inside `radius`.
+    PullString { radius: f32, damping: f32 },
+}
+
+/// SAI2-compatible dual-mode stabilizer (`0..=15` weighted average + `S-1..S-7` pull-string)
+/// with end-of-stroke catch-up tail generation.
+#[derive(Clone, Debug)]
+pub struct Stabilizer {
+    mode: StabilizerMode,
+    history: VecDeque<StrokePoint>,
+    last_raw: Option<StrokePoint>,
+    last_out: Option<StrokePoint>,
+}
+
+impl Stabilizer {
+    /// Creates a stabilizer from normalized strength `0.0..=1.0` (mapped to SAI2 `0..=15`).
+    #[must_use]
+    pub fn new(strength: f32) -> Self {
+        let s = strength.clamp(0.0, 1.0);
+        if s <= 0.0 {
+            Self::from_sai2_level(0)
+        } else {
+            let level = (s * 15.0).round().max(1.0) as u8;
+            Self::from_sai2_level(level)
+        }
+    }
+
+    /// Creates a stabilizer from SAI2's full 23-level scale (`0..=15` + `16..=22` for `S-1..S-7`).
+    #[must_use]
+    pub fn from_sai2_level(level: u8) -> Self {
+        let clamped = level.min(22);
+        let mode = match clamped {
+            0 => StabilizerMode::Off,
+            1..=15 => StabilizerMode::WeightedAverage {
+                window: (clamped as usize + 1).clamp(2, 16),
+            },
+            16..=22 => {
+                let s_idx = f32::from(clamped - 16); // 0..=6 -> S-1..S-7
+                StabilizerMode::PullString {
+                    radius: 6.0 + s_idx * 5.5,
+                    damping: (0.38 - s_idx * 0.032).clamp(0.16, 0.45),
+                }
+            }
+            _ => unreachable!(),
+        };
+        Self {
+            mode,
+            history: VecDeque::with_capacity(16),
+            last_raw: None,
+            last_out: None,
+        }
+    }
+
+    /// Formats a level in `0..=22` as SAI2's label (`"0"`..`"15"` or `"S-1"`..`"S-7"`).
+    #[must_use]
+    pub fn sai2_label(level: u8) -> String {
+        let clamped = level.min(22);
+        if clamped <= 15 {
+            clamped.to_string()
+        } else {
+            format!("S-{}", clamped - 15)
+        }
+    }
+
+    #[must_use]
+    pub const fn mode(&self) -> StabilizerMode {
+        self.mode
+    }
+
+    /// Resets stabilizer history at stroke boundaries.
+    pub fn reset(&mut self) {
+        self.history.clear();
+        self.last_raw = None;
+        self.last_out = None;
+    }
+
+    /// Returns the active pull-string tether `([ink_x, ink_y], [raw_x, raw_y])` for UI preview.
+    #[must_use]
+    pub fn guide_segment(&self) -> Option<([f32; 2], [f32; 2])> {
+        if !matches!(self.mode, StabilizerMode::PullString { .. }) {
+            return None;
+        }
+        let (Some(ink), Some(raw)) = (self.last_out, self.last_raw) else {
+            return None;
+        };
+        if (raw.x - ink.x).hypot(raw.y - ink.y) > 1.0 {
+            Some(([ink.x, ink.y], [raw.x, raw.y]))
+        } else {
+            None
+        }
+    }
+
+    /// Pushes a raw input point and returns the stabilized point.
+    pub fn push(&mut self, point: StrokePoint) -> StrokePoint {
+        self.last_raw = Some(point);
+        let out = match self.mode {
+            StabilizerMode::Off => point,
+            StabilizerMode::WeightedAverage { window } => {
+                self.history.push_back(point);
+                while self.history.len() > window.max(1) {
+                    self.history.pop_front();
+                }
+                let mut w_sum = 0.0_f32;
+                let mut sx = 0.0_f32;
+                let mut sy = 0.0_f32;
+                let mut sp = 0.0_f32;
+                let mut stx = 0.0_f32;
+                let mut sty = 0.0_f32;
+                for (i, pt) in self.history.iter().enumerate() {
+                    let w = (i + 1) as f32;
+                    w_sum += w;
+                    sx += pt.x * w;
+                    sy += pt.y * w;
+                    sp += pt.pressure * w;
+                    stx += pt.tilt_x * w;
+                    sty += pt.tilt_y * w;
+                }
+                StrokePoint {
+                    x: sx / w_sum,
+                    y: sy / w_sum,
+                    pressure: sp / w_sum,
+                    tilt_x: stx / w_sum,
+                    tilt_y: sty / w_sum,
+                    time_ms: point.time_ms,
+                }
+            }
+            StabilizerMode::PullString { radius, damping } => {
+                let Some(ink) = self.last_out else {
+                    self.last_out = Some(point);
+                    return point;
+                };
+                let dx = point.x - ink.x;
+                let dy = point.y - ink.y;
+                let dist = dx.hypot(dy);
+                if dist <= radius {
+                    StrokePoint {
+                        x: ink.x,
+                        y: ink.y,
+                        pressure: ink.pressure + (point.pressure - ink.pressure) * 0.25,
+                        tilt_x: ink.tilt_x,
+                        tilt_y: ink.tilt_y,
+                        time_ms: point.time_ms,
+                    }
+                } else {
+                    let target_x = point.x - (dx / dist) * radius;
+                    let target_y = point.y - (dy / dist) * radius;
+                    let follow = (1.0 - damping).clamp(0.35, 0.90);
+                    StrokePoint {
+                        x: ink.x + (target_x - ink.x) * follow,
+                        y: ink.y + (target_y - ink.y) * follow,
+                        pressure: ink.pressure + (point.pressure - ink.pressure) * follow,
+                        tilt_x: ink.tilt_x + (point.tilt_x - ink.tilt_x) * follow,
+                        tilt_y: ink.tilt_y + (point.tilt_y - ink.tilt_y) * follow,
+                        time_ms: point.time_ms,
+                    }
+                }
+            }
+        };
+        self.last_out = Some(out);
+        out
+    }
+
+    /// Generates smooth catch-up points from the stabilized tip to the final raw sample on pen-up.
+    pub fn flush_tail(&mut self) -> Vec<StrokePoint> {
+        let (Some(ink), Some(raw)) = (self.last_out, self.last_raw) else {
+            return Vec::new();
+        };
+        let dist = (raw.x - ink.x).hypot(raw.y - ink.y);
+        if dist < 0.75 {
+            return Vec::new();
+        }
+        let steps = match self.mode {
+            StabilizerMode::Off => 0,
+            StabilizerMode::WeightedAverage { .. } => 4,
+            StabilizerMode::PullString { .. } => 6,
+        };
+        let mut tail = Vec::with_capacity(steps);
+        for i in 1..=steps {
+            let t = (i as f32) / (steps as f32);
+            let ease = 1.0 - (1.0 - t) * (1.0 - t);
+            let p_taper = (ink.pressure * (1.0 - 0.35 * t)).max(0.05);
+            tail.push(StrokePoint {
+                x: ink.x + (raw.x - ink.x) * ease,
+                y: ink.y + (raw.y - ink.y) * ease,
+                pressure: p_taper,
+                tilt_x: ink.tilt_x + (raw.tilt_x - ink.tilt_x) * ease,
+                tilt_y: ink.tilt_y + (raw.tilt_y - ink.tilt_y) * ease,
+                time_ms: ink.time_ms + (raw.time_ms - ink.time_ms) * f64::from(t),
+            });
+        }
+        if let Some(&last) = tail.last() {
+            self.last_out = Some(last);
+        }
+        tail
+    }
+}

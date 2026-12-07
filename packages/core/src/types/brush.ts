@@ -28,6 +28,8 @@ export interface BrushDab {
   color: RGBA
   /** edge softness `0..1` (0 = hard, 1 = soft); backend-defined default */
   hardness?: number
+  /** ellipse roundness `0.05..1` (1 = circle); omitted means 1 */
+  roundness?: number
   /** dab rotation in radians, for non-round tips */
   rotation?: number
   /** stamp-tip texture id, for textured brushes */
@@ -42,6 +44,8 @@ export interface BrushDab {
   paperTextureId?: string
   /** Paper texture coverage modulation strength `0..1`; omitted means disabled. */
   paperTextureStrength?: number
+  /** Paper texture tiling scale `0.1..16`; omitted means `1`. */
+  paperTextureScale?: number
   /**
    * Per-stroke dab accumulation mode.
    *

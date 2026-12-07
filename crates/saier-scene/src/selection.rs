@@ -1,0 +1,362 @@
+use std::collections::VecDeque;
+
+use serde::{Deserialize, Serialize};
+
+use crate::compositor::composite_roi;
+use crate::flood_fill::sample_reference_rgba;
+use crate::snapshot::DocumentSnapshot;
+use crate::tile::TileSource;
+use crate::types::{NodeId, RectU32};
+
+/// Boolean combination mode when updating an existing selection.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SelectionOp {
+    #[default]
+    Replace,
+    Add,
+    Subtract,
+}
+
+/// Deterministic document-space pixel selection mask (`0` = unselected, `255` = selected).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectionMask {
+    width: u32,
+    height: u32,
+    mask: Vec<u8>,
+    bounds: Option<RectU32>,
+}
+
+impl SelectionMask {
+    /// Creates an empty selection mask matching a document canvas size.
+    #[must_use]
+    pub fn new_empty(width: u32, height: u32) -> Self {
+        let len = (width as usize).saturating_mul(height as usize);
+        Self {
+            width,
+            height,
+            mask: vec![0; len],
+            bounds: None,
+        }
+    }
+
+    /// Creates a full-canvas selection (`Cmd/Ctrl+A`).
+    #[must_use]
+    pub fn select_all(width: u32, height: u32) -> Self {
+        let len = (width as usize).saturating_mul(height as usize);
+        let bounds = (width > 0 && height > 0).then_some(RectU32::new(0, 0, width, height));
+        Self {
+            width,
+            height,
+            mask: vec![255; len],
+            bounds,
+        }
+    }
+
+    #[must_use]
+    pub const fn width(&self) -> u32 {
+        self.width
+    }
+
+    #[must_use]
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.bounds.is_none()
+    }
+
+    #[must_use]
+    pub const fn bounds(&self) -> Option<RectU32> {
+        self.bounds
+    }
+
+    #[must_use]
+    pub fn selected_pixel_count(&self) -> usize {
+        self.mask.iter().filter(|&&v| v >= 128).count()
+    }
+
+    /// Returns normalized selection coverage `[0.0..=1.0]` at document pixel `(x, y)`.
+    #[must_use]
+    pub fn alpha_at(&self, x: i32, y: i32) -> f32 {
+        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+            return 0.0;
+        }
+        let idx = (y as usize) * (self.width as usize) + (x as usize);
+        f32::from(self.mask[idx]) / 255.0
+    }
+
+    #[must_use]
+    pub fn is_selected(&self, x: u32, y: u32) -> bool {
+        if x >= self.width || y >= self.height {
+            return false;
+        }
+        self.mask[(y as usize) * (self.width as usize) + (x as usize)] >= 128
+    }
+
+    /// Clears the selection (`Deselect`).
+    pub fn clear(&mut self) {
+        self.mask.fill(0);
+        self.bounds = None;
+    }
+
+    /// Inverts every pixel in the selection mask (`InvertSelection`).
+    pub fn invert(&mut self) {
+        for px in &mut self.mask {
+            *px = 255 - *px;
+        }
+        self.recompute_bounds();
+    }
+
+    /// Recomputes tight axis-aligned bounding box of non-zero mask pixels.
+    pub fn recompute_bounds(&mut self) {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let mut min_x = usize::MAX;
+        let mut min_y = usize::MAX;
+        let mut max_x = 0usize;
+        let mut max_y = 0usize;
+        let mut any = false;
+
+        for y in 0..h {
+            let row = &self.mask[y * w..(y + 1) * w];
+            for (x, &v) in row.iter().enumerate() {
+                if v > 0 {
+                    any = true;
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+
+        self.bounds = any.then(|| {
+            RectU32::new(
+                min_x as u32,
+                min_y as u32,
+                (max_x - min_x + 1) as u32,
+                (max_y - min_y + 1) as u32,
+            )
+        });
+    }
+
+    /// Applies an axis-aligned rectangular selection in document pixel coordinates.
+    pub fn apply_rect(&mut self, rect: RectU32, op: SelectionOp) {
+        if op == SelectionOp::Replace {
+            self.mask.fill(0);
+        }
+        let x0 = rect.x.min(self.width);
+        let y0 = rect.y.min(self.height);
+        let x1 = rect.x.saturating_add(rect.width).min(self.width);
+        let y1 = rect.y.saturating_add(rect.height).min(self.height);
+
+        let w = self.width as usize;
+        for y in y0..y1 {
+            let row_start = (y as usize) * w;
+            for x in x0..x1 {
+                let idx = row_start + (x as usize);
+                self.mask[idx] = match op {
+                    SelectionOp::Replace | SelectionOp::Add => 255,
+                    SelectionOp::Subtract => 0,
+                };
+            }
+        }
+        self.recompute_bounds();
+    }
+
+    /// Applies a freehand lasso polygon via deterministic even-odd scanline rasterization.
+    pub fn apply_lasso_polygon(&mut self, points: &[[f32; 2]], op: SelectionOp) {
+        if op == SelectionOp::Replace {
+            self.mask.fill(0);
+        }
+        if points.len() < 3 || self.width == 0 || self.height == 0 {
+            self.recompute_bounds();
+            return;
+        }
+
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for p in points {
+            min_y = min_y.min(p[1]);
+            max_y = max_y.max(p[1]);
+        }
+
+        let y0 = (min_y.floor() as i32).clamp(0, self.height as i32 - 1);
+        let y1 = (max_y.ceil() as i32).clamp(0, self.height as i32 - 1);
+        let w = self.width as usize;
+        let mut xs = Vec::with_capacity(16);
+
+        for py in y0..=y1 {
+            let sy = py as f32 + 0.5;
+            xs.clear();
+            for i in 0..points.len() {
+                let a = points[i];
+                let b = points[(i + 1) % points.len()];
+                if (a[1] <= sy && b[1] > sy) || (b[1] <= sy && a[1] > sy) {
+                    let t = (sy - a[1]) / (b[1] - a[1]);
+                    xs.push(a[0] + t * (b[0] - a[0]));
+                }
+            }
+            xs.sort_by(|a, b| a.total_cmp(b));
+
+            let row_start = (py as usize) * w;
+            for pair in xs.chunks_exact(2) {
+                let x_start = (pair[0].floor() as i32).clamp(0, self.width as i32);
+                let x_end = (pair[1].ceil() as i32).clamp(0, self.width as i32);
+                for px in x_start..x_end {
+                    let idx = row_start + (px as usize);
+                    self.mask[idx] = match op {
+                        SelectionOp::Replace | SelectionOp::Add => 255,
+                        SelectionOp::Subtract => 0,
+                    };
+                }
+            }
+        }
+        self.recompute_bounds();
+    }
+
+    /// Runs a deterministic 4-connected magic wand region fill starting from `seed`.
+    ///
+    /// Samples `reference_layers` when non-empty (great for lineart + color separation),
+    /// or the full flattened document composite when empty. Returns matched pixel count.
+    pub fn apply_magic_wand<T: TileSource>(
+        &mut self,
+        snapshot: &DocumentSnapshot,
+        pool: &T,
+        seed: (u32, u32),
+        reference_layers: &[NodeId],
+        tolerance: f32,
+        op: SelectionOp,
+    ) -> usize {
+        if op == SelectionOp::Replace {
+            self.mask.fill(0);
+        }
+        let (sx, sy) = seed;
+        if sx >= self.width || sy >= self.height {
+            self.recompute_bounds();
+            return 0;
+        }
+
+        let roi = RectU32::new(0, 0, self.width, self.height);
+        let w = self.width as usize;
+        let h = self.height as usize;
+
+        let rgba_pixels: Vec<[u8; 4]> = if reference_layers.is_empty() {
+            let flat = composite_roi(snapshot, pool, roi);
+            flat.chunks_exact(4)
+                .map(|c| [c[0], c[1], c[2], c[3]])
+                .collect()
+        } else {
+            sample_reference_rgba(snapshot, pool, reference_layers, roi)
+        };
+
+        if rgba_pixels.len() != w * h {
+            self.recompute_bounds();
+            return 0;
+        }
+
+        let seed_idx = (sy as usize) * w + (sx as usize);
+        let seed_px = rgba_pixels[seed_idx];
+        let tol = (tolerance.clamp(0.0, 1.0) * 255.0).round() as i32;
+
+        let mut visited = vec![false; w * h];
+        let mut queue = VecDeque::new();
+        visited[seed_idx] = true;
+        queue.push_back((sx as usize, sy as usize));
+        let mut matched = 0usize;
+
+        while let Some((x, y)) = queue.pop_front() {
+            let idx = y * w + x;
+            let px = rgba_pixels[idx];
+            let diff = (i32::from(px[0]) - i32::from(seed_px[0]))
+                .abs()
+                .max((i32::from(px[1]) - i32::from(seed_px[1])).abs())
+                .max((i32::from(px[2]) - i32::from(seed_px[2])).abs())
+                .max((i32::from(px[3]) - i32::from(seed_px[3])).abs());
+            if diff > tol {
+                continue;
+            }
+
+            matched += 1;
+            self.mask[idx] = match op {
+                SelectionOp::Replace | SelectionOp::Add => 255,
+                SelectionOp::Subtract => 0,
+            };
+
+            let neighbors = [
+                (x > 0).then(|| (x - 1, y)),
+                (x + 1 < w).then(|| (x + 1, y)),
+                (y > 0).then(|| (x, y - 1)),
+                (y + 1 < h).then(|| (x, y + 1)),
+            ];
+            for (nx, ny) in neighbors.into_iter().flatten() {
+                let nidx = ny * w + nx;
+                if !visited[nidx] {
+                    visited[nidx] = true;
+                    queue.push_back((nx, ny));
+                }
+            }
+        }
+
+        self.recompute_bounds();
+        matched
+    }
+
+    /// Extracts boundary contour edges in document coordinates for marching-ants rendering.
+    ///
+    /// Setting `step > 1` downsamples contour scanning for very fast UI updates on large canvases.
+    #[must_use]
+    pub fn boundary_segments(&self, step: u32) -> Vec<([f32; 2], [f32; 2])> {
+        let Some(bounds) = self.bounds else {
+            return Vec::new();
+        };
+        let step = step.max(1);
+        let x_start = bounds.x - (bounds.x % step);
+        let y_start = bounds.y - (bounds.y % step);
+        let x_end = (bounds.x + bounds.width).min(self.width);
+        let y_end = (bounds.y + bounds.height).min(self.height);
+
+        let mut segs = Vec::new();
+        let w = self.width as usize;
+
+        let sample = |x: u32, y: u32| -> bool {
+            if x >= self.width || y >= self.height {
+                return false;
+            }
+            self.mask[(y as usize) * w + (x as usize)] >= 128
+        };
+
+        let mut y = y_start;
+        while y < y_end {
+            let mut x = x_start;
+            while x < x_end {
+                let sx = (x + step / 2).min(self.width - 1);
+                let sy = (y + step / 2).min(self.height - 1);
+                if sample(sx, sy) {
+                    let x0 = x as f32;
+                    let y0 = y as f32;
+                    let x1 = (x + step).min(self.width) as f32;
+                    let y1 = (y + step).min(self.height) as f32;
+
+                    if y < step || !sample(sx, sy.saturating_sub(step)) {
+                        segs.push(([x0, y0], [x1, y0]));
+                    }
+                    if y + step >= self.height || !sample(sx, (sy + step).min(self.height)) {
+                        segs.push(([x0, y1], [x1, y1]));
+                    }
+                    if x < step || !sample(sx.saturating_sub(step), sy) {
+                        segs.push(([x0, y0], [x0, y1]));
+                    }
+                    if x + step >= self.width || !sample((sx + step).min(self.width), sy) {
+                        segs.push(([x1, y0], [x1, y1]));
+                    }
+                }
+                x += step;
+            }
+            y += step;
+        }
+        segs
+    }
+}

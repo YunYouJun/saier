@@ -1,0 +1,162 @@
+name: Studio Release
+
+permissions:
+  contents: write
+
+on:
+  push:
+    tags:
+      - 'v*'
+      - 'studio-v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Optional version label for dry-run artifacts
+        required: false
+        default: 0.1.0
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  blender-extension:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Package Blender 5.2 LTS extension
+        run: bash scripts/package-blender-addon.sh
+
+      - name: Upload Blender extension artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: blender-extension
+          path: dist/saier-studio-blender-bridge.zip
+          if-no-files-found: error
+
+  macos-studio:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install SDL3 and pkg-config
+        run: brew install sdl3 pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve release version
+        id: ver
+        shell: bash
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            RAW_TAG="${GITHUB_REF_NAME}"
+            CLEAN="${RAW_TAG#studio-v}"
+            CLEAN="${CLEAN#v}"
+            echo "version=$CLEAN" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${{ inputs.release_tag || '0.1.0' }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build and bundle self-contained Saier.app (.zip + .dmg)
+        run: bash scripts/bundle-macos-studio.sh --release --zip --dmg --version "${{ steps.ver.outputs.version }}"
+
+      - name: Verify no Homebrew dylib links remain
+        run: |
+          otool -L target/bundle/Saier.app/Contents/MacOS/saier-studio
+          if otool -L target/bundle/Saier.app/Contents/MacOS/saier-studio | grep -qE '(/opt/homebrew/|/usr/local/)'; then
+            echo "Unbundled Homebrew/local dylib reference detected"
+            exit 1
+          fi
+
+      - name: Upload macOS Studio bundles
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-studio
+          path: |
+            dist/Saier-Studio-macos-*.zip
+            dist/Saier-Studio-macos-*.dmg
+          if-no-files-found: error
+
+  headless-cli:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+            ext: tar.gz
+          - os: windows-latest
+            target: windows-x86_64
+            ext: zip
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build headless saier-studio (MCP + Blender Bridge)
+        run: cargo build --release -p saier-studio
+
+      - name: Package CLI binary
+        shell: bash
+        run: |
+          mkdir -p dist/cli
+          if [[ "${{ matrix.os }}" == "windows-latest" ]]; then
+            cp target/release/saier-studio.exe dist/cli/
+            7z a "dist/saier-studio-cli-${{ matrix.target }}.zip" ./dist/cli/saier-studio.exe
+          else
+            cp target/release/saier-studio dist/cli/
+            tar -czf "dist/saier-studio-cli-${{ matrix.target }}.tar.gz" -C dist/cli saier-studio
+          fi
+
+      - name: Upload headless CLI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: headless-cli-${{ matrix.target }}
+          path: dist/saier-studio-cli-*.${{ matrix.ext }}
+          if-no-files-found: error
+
+  publish-release:
+    needs: [blender-extension, macos-studio, headless-cli]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Compute SHA256 checksums
+        working-directory: release-assets
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "$TAG" --generate-notes
+          fi
+          gh release upload "$TAG" release-assets/* --clobber

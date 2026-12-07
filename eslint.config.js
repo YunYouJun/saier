@@ -6,6 +6,11 @@ export default antfu(
     formatters: true,
     ignores: [
       'apps/mobile/www/**',
+      'addons/**',
+      'crates/**',
+      'target/**',
+      'Cargo.toml',
+      'Cargo.lock',
     ],
   },
   {

@@ -1,0 +1,18 @@
+//! Headless & live JSON-RPC stdio MCP server and AI collaboration primitives for Saier.
+
+pub mod render;
+pub mod router;
+pub mod stdio_server;
+pub mod tools;
+
+pub use render::{decode_png_to_rgba, downscale_rgba, draw_bounds_overlay, encode_rgba_to_png};
+pub use router::{McpError, McpToolRouter};
+pub use stdio_server::serve_stdio;
+pub use tools::{
+    CanvasCaptureViewParams, CaptureViewResult, LayerKindInput, LayerMutateAction,
+    LayerMutateParams, LayerMutateResult, ProposalBeginParams, ProposalBeginResult,
+    ProposalCommitParams, ProposalDiscardParams, ProposalDiscardResult, RasterApplyPatchParams,
+    RasterApplyPatchResult, SceneGetOutlineParams, SceneQueryPointParams, SmartFloodFillParams,
+    SmartFloodFillResult, VectorDrawStrokesParams, VectorDrawStrokesResult,
+    VectorEraseIntersectionParams, VectorEraseIntersectionResult,
+};

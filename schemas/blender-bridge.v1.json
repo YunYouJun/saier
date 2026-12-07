@@ -1,0 +1,116 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://saier.yunyoujun.cn/schemas/blender-bridge.v1.json",
+  "title": "Saier Studio Blender Bridge Protocol v1",
+  "description": "Local loopback HTTP/JSON contract (saier.blender-bridge.v1) for real-time bidirectional sync between Blender 5.2 LTS and Saier Studio.",
+  "type": "object",
+  "$defs": {
+    "PassKind": {
+      "type": "string",
+      "enum": ["shaded", "lineart", "depth", "normal"]
+    },
+    "PassBlendMode": {
+      "type": "string",
+      "enum": ["Normal", "Multiply", "Screen", "Overlay"]
+    },
+    "ProjectionType": {
+      "type": "string",
+      "enum": ["PERSP", "ORTHO", "PANO"]
+    },
+    "CameraPayload": {
+      "type": "object",
+      "required": [
+        "focal_length_mm",
+        "sensor_width_mm",
+        "sensor_height_mm",
+        "location",
+        "rotation_matrix_3x3",
+        "resolution"
+      ],
+      "properties": {
+        "focal_length_mm": { "type": "number", "exclusiveMinimum": 0 },
+        "sensor_width_mm": { "type": "number", "exclusiveMinimum": 0 },
+        "sensor_height_mm": { "type": "number", "exclusiveMinimum": 0 },
+        "location": {
+          "type": "array",
+          "items": { "type": "number" },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "rotation_matrix_3x3": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {
+            "type": "array",
+            "items": { "type": "number" },
+            "minItems": 3,
+            "maxItems": 3
+          }
+        },
+        "resolution": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 1 },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "projection_type": { "$ref": "#/$defs/ProjectionType" }
+      }
+    },
+    "PassPayload": {
+      "type": "object",
+      "required": ["kind", "png_base64"],
+      "properties": {
+        "kind": { "$ref": "#/$defs/PassKind" },
+        "png_base64": { "type": "string", "minLength": 1 },
+        "auto_white_to_alpha": { "type": "boolean", "default": false },
+        "opacity": { "type": "number", "minimum": 0, "maximum": 1, "default": 1.0 },
+        "blend_mode": { "$ref": "#/$defs/PassBlendMode" }
+      }
+    },
+    "HealthResponse": {
+      "type": "object",
+      "required": ["ok", "protocol", "app", "port", "canvas_size", "sync_count"],
+      "properties": {
+        "ok": { "type": "boolean" },
+        "protocol": { "const": "saier.blender-bridge.v1" },
+        "app": { "type": "string" },
+        "port": { "type": "integer", "minimum": 1 },
+        "canvas_size": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 1 },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "sync_count": { "type": "integer", "minimum": 0 },
+        "last_scene": { "type": ["string", "null"] }
+      }
+    },
+    "SyncRequest": {
+      "type": "object",
+      "required": ["scene_name", "passes"],
+      "properties": {
+        "scene_name": { "type": "string" },
+        "blender_version": { "type": "string" },
+        "frame": { "type": "integer" },
+        "camera": { "$ref": "#/$defs/CameraPayload" },
+        "passes": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/PassPayload" }
+        },
+        "auto_perspective_guide": { "type": "boolean", "default": true }
+      }
+    },
+    "SyncResponse": {
+      "type": "object",
+      "required": ["ok", "received_passes", "has_camera"],
+      "properties": {
+        "ok": { "type": "boolean" },
+        "received_passes": { "type": "integer", "minimum": 0 },
+        "has_camera": { "type": "boolean" },
+        "message": { "type": "string" }
+      }
+    }
+  }
+}

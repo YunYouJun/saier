@@ -1,0 +1,15 @@
+[package]
+name = "saier-command"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Dual-track command bus, LiveStrokeSession, History DAG, and MVCC 3-way tile merge for Saier."
+
+[dependencies]
+saier-brush.workspace = true
+saier-scene.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

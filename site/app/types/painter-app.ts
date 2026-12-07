@@ -18,7 +18,7 @@ export type SitePainterCommandCategory
 
 export type SitePainterAppCommand = 'app:keyboard-shortcuts'
 
-export type SitePainterBrushCommand = 'brush:size-down' | 'brush:size-up'
+export type SitePainterBrushCommand = 'brush:size-down' | 'brush:size-up' | 'brush:open-studio' | 'brush:open-marketplace'
 
 export type SitePainterSelectionCommand = 'selection:cancel'
 

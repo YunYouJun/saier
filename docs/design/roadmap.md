@@ -172,6 +172,18 @@ title: Roadmap (P0–P15)
 - **验收**：原图尺寸不被旧画布降采样；水印可撤销、保存后可继续编辑；预设适应不同尺寸；PSD 不支持能力有显式报告，目标软件验证与库内往返测试分别记录。
 - **不做**：完整 Photoshop 复刻、CMYK/HDR/PSB、智能对象往返、第三方字体打包、多选联合变换、多人实时水印协议。PSD 不阻塞图片／文字水印首个可用版本。
 
+## P16 — 笔刷工作室与开源笔刷生态 {#p16}
+
+> 详细架构见 [Brush Studio & Marketplace](./brush-ecosystem) 与 [D18](./decisions#d18)。
+
+- **目标**：补齐 Web 与原生 Rust 之间的笔刷内核断层，提供行业级 **Brush Studio**、自包含 `.saierbrush` 资源包、分享卡片与开源笔刷市场闭环。
+- **范围**：
+  - 统一 `schemas/brush-preset.v2.json` 与 `schemas/brush-package.v1.json`；Web（`@saier/core`）与原生（`crates/saier-brush`）同步支持自定义灰度位图笔尖/纸纹、圆度、跟随切线旋转、散布与确定性抖动。
+  - 确定性标准 S 形真实笔触预览 `renderBrushPreview`，以及 `.abr`（v6/v10 灰度笔尖）与 PNG 分享卡（`tEXt` chunk + QR + `?tryBrush=` 链接）导入导出。
+  - `@saier/vue` 新增 `BrushStudioDialog` 与 `BrushMarketplaceDialog`，支持在线试画、一键安装、Remix 二改溯源与开源目录分享。
+- **验收**：自定义位图笔尖与动力学在 Web / Rust 两端确定性通过测试；`.saierbrush`、`.abr` 与分享卡 PNG 均可无损导入并实时试画；Remix 自动保留原笔刷署名。
+- **不做**：付费分账商城、闭源 DRM 加密格式。
+
 ## 里程碑节奏（建议）
 
 ```

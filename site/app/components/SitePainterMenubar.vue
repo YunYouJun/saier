@@ -29,6 +29,8 @@ interface SitePainterMenubarLabels {
   saveProject: string
   cloudSync: string
   cloudRoom: string
+  brushStudio?: string
+  brushMarketplace?: string
   importBrush: string
   openImage: string
   importImage: string
@@ -223,6 +225,18 @@ function shortcutLabel(command: SitePainterCommand): string {
             <span class="site-menubar__item-main">
               <span class="i-ph-paint-brush" />
               <span>{{ labels.importBrush }}</span>
+            </span>
+          </MenubarItem>
+          <MenubarItem class="site-menubar__item" :disabled="disabled" @select="emit('command', 'brush:open-studio')">
+            <span class="site-menubar__item-main">
+              <span class="i-ph-sliders-horizontal" />
+              <span>{{ labels.brushStudio ?? 'Brush Studio...' }}</span>
+            </span>
+          </MenubarItem>
+          <MenubarItem class="site-menubar__item" :disabled="disabled" @select="emit('command', 'brush:open-marketplace')">
+            <span class="site-menubar__item-main">
+              <span class="i-ph-storefront" />
+              <span>{{ labels.brushMarketplace ?? 'Brush Marketplace...' }}</span>
             </span>
           </MenubarItem>
           <MenubarItem class="site-menubar__item" :disabled="disabled" @select="emit('command', 'file:export-preview')">

@@ -1,0 +1,31 @@
+[package]
+name = "saier-studio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Saier Studio native painting desktop application, MCP stdio host, and self-check binary."
+
+[features]
+default = []
+desktop = ["dep:sdl3", "dep:egui", "dep:egui-wgpu", "dep:png"]
+
+[dependencies]
+base64.workspace = true
+egui = { workspace = true, optional = true }
+egui-wgpu = { workspace = true, optional = true }
+png = { workspace = true, optional = true }
+pollster.workspace = true
+saier-3d.workspace = true
+saier-brush.workspace = true
+saier-command.workspace = true
+saier-gpu.workspace = true
+saier-mcp.workspace = true
+saier-scene.workspace = true
+saier-storage.workspace = true
+saier-timelapse.workspace = true
+sdl3 = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+wgpu.workspace = true

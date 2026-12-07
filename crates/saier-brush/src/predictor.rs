@@ -22,6 +22,12 @@ impl StrokePredictor {
         self.history.clear();
     }
 
+    /// Returns the most recently pushed stabilized sample, if any.
+    #[must_use]
+    pub fn last_point(&self) -> Option<StrokePoint> {
+        self.history.last().copied()
+    }
+
     /// Records the latest stabilized pointer sample.
     pub fn push(&mut self, point: StrokePoint) {
         if self.history.len() == 3 {

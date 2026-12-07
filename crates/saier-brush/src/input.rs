@@ -44,6 +44,77 @@ impl Default for PressureCurve {
     }
 }
 
+/// Built-in presets for global tablet stylus pressure response calibration.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PressureCurvePreset {
+    Linear,
+    Soft,
+    Firm,
+    FineInk,
+}
+
+/// 4-point global stylus pressure response curve (`[[0.0, y0], p1, p2, [1.0, y3]]`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GlobalPressureCurve {
+    pub points: [[f32; 2]; 4],
+}
+
+impl Default for GlobalPressureCurve {
+    fn default() -> Self {
+        Self::from_preset(PressureCurvePreset::Linear)
+    }
+}
+
+impl GlobalPressureCurve {
+    /// Returns one of the built-in pressure response presets.
+    #[must_use]
+    pub const fn from_preset(preset: PressureCurvePreset) -> Self {
+        let points = match preset {
+            PressureCurvePreset::Linear => [[0.0, 0.0], [0.33, 0.33], [0.67, 0.67], [1.0, 1.0]],
+            PressureCurvePreset::Soft => [[0.0, 0.0], [0.25, 0.45], [0.60, 0.85], [1.0, 1.0]],
+            PressureCurvePreset::Firm => [[0.0, 0.0], [0.42, 0.16], [0.75, 0.56], [1.0, 1.0]],
+            PressureCurvePreset::FineInk => [[0.0, 0.0], [0.30, 0.14], [0.70, 0.86], [1.0, 1.0]],
+        };
+        Self { points }
+    }
+
+    /// Returns a clamped copy with valid endpoint X coordinates and strictly ordered interior points.
+    #[must_use]
+    pub fn sanitized(&self) -> Self {
+        let mut pts = self.points;
+        pts[0][0] = 0.0;
+        pts[0][1] = pts[0][1].clamp(0.0, 0.5);
+        pts[3][0] = 1.0;
+        pts[3][1] = pts[3][1].clamp(0.5, 1.0);
+        pts[1][0] = pts[1][0].clamp(0.05, 0.91);
+        pts[2][0] = pts[2][0].clamp((pts[1][0] + 0.04).min(0.95), 0.95);
+        pts[1][1] = pts[1][1].clamp(0.0, 1.0);
+        pts[2][1] = pts[2][1].clamp(0.0, 1.0);
+        Self { points: pts }
+    }
+
+    /// Builds a 256-entry monotone cubic Hermite lookup table for fast hot-path evaluation.
+    #[must_use]
+    pub fn build_lut(&self) -> [f32; 256] {
+        let san = self.sanitized();
+        saier_scene::build_curve_lut(&san.points)
+    }
+
+    /// Evaluates the mapped pressure for a raw input in `[0.0, 1.0]`.
+    #[must_use]
+    pub fn evaluate(&self, raw: f32) -> f32 {
+        let lut = self.build_lut();
+        Self::evaluate_lut(&lut, raw)
+    }
+
+    /// Zero-allocation hot-path lookup using a precomputed [`Self::build_lut`] table.
+    #[inline]
+    #[must_use]
+    pub fn evaluate_lut(lut: &[f32; 256], raw: f32) -> f32 {
+        saier_scene::sample_curve_lut(lut, raw)
+    }
+}
+
 /// Operating algorithm of [`Stabilizer`] matching SAI2's dual stabilizer system.
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum StabilizerMode {
@@ -98,7 +169,7 @@ impl Stabilizer {
         };
         Self {
             mode,
-            history: VecDeque::with_capacity(16),
+            history: VecDeque::with_capacity(64),
             last_raw: None,
             last_out: None,
         }
@@ -150,8 +221,28 @@ impl Stabilizer {
             StabilizerMode::Off => point,
             StabilizerMode::WeightedAverage { window } => {
                 self.history.push_back(point);
-                while self.history.len() > window.max(1) {
+                while self.history.len() > 64 {
                     self.history.pop_front();
+                }
+                let level = window.saturating_sub(1) as f32;
+                let window_ms = f64::from(level) * 5.0 + 10.0;
+                let time_advancing = self
+                    .history
+                    .front()
+                    .is_some_and(|oldest| point.time_ms > oldest.time_ms);
+                if time_advancing {
+                    while self.history.len() > 2
+                        && self
+                            .history
+                            .front()
+                            .is_some_and(|oldest| point.time_ms - oldest.time_ms > window_ms)
+                    {
+                        self.history.pop_front();
+                    }
+                } else {
+                    while self.history.len() > window.max(1) {
+                        self.history.pop_front();
+                    }
                 }
                 let mut w_sum = 0.0_f32;
                 let mut sx = 0.0_f32;
@@ -160,7 +251,12 @@ impl Stabilizer {
                 let mut stx = 0.0_f32;
                 let mut sty = 0.0_f32;
                 for (i, pt) in self.history.iter().enumerate() {
-                    let w = (i + 1) as f32;
+                    let w = if time_advancing {
+                        let age = (point.time_ms - pt.time_ms).max(0.0);
+                        (1.0 - (age / window_ms) as f32).clamp(0.08, 1.0)
+                    } else {
+                        (i + 1) as f32
+                    };
                     w_sum += w;
                     sx += pt.x * w;
                     sy += pt.y * w;

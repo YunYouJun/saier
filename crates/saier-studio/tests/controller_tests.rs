@@ -126,6 +126,8 @@ fn sai2_colors_eyedropper_watercolor_and_layer_ops() {
 #[test]
 fn sai2_pull_string_guide_trajectory_recording_and_replay_scrubber() {
     let mut ctrl = StudioController::new();
+    assert_eq!(ctrl.view_model().stabilizer_level, 3);
+    assert_eq!(ctrl.view_model().stabilizer_label, "3");
     ctrl.apply_action(StudioAction::SetStabilizerLevel(20), 1440.0, 900.0); // S-5
     assert_eq!(ctrl.view_model().stabilizer_label, "S-5");
 
@@ -975,10 +977,14 @@ fn p0_prefs_persistence_and_cjk_text_rasterizer() {
         locale: Some(saier_studio::i18n::Locale::En),
         theme_id: Some("obsidian".to_owned()),
         keymap_preset: None,
+        keymap_overrides: Vec::new(),
         user_swatches: vec![[0.2, 0.4, 0.8, 1.0]],
         recent_files: vec!["/tmp/a.saier".to_owned()],
         show_left_dock: true,
         show_right_dock: false,
+        auto_check_updates: false,
+        skipped_update_version: Some("0.2.0".to_owned()),
+        ..Default::default()
     };
     prefs.save_to_path(&prefs_path).unwrap();
     let loaded = saier_studio::prefs::StudioPreferences::load_from_path(&prefs_path);
@@ -1244,4 +1250,665 @@ fn timelapse_is_isolated_per_document_tab_and_replays_full_canvas() {
             .any(|px| px[0] > 180 && px[2] < 80),
         "expected red brush stroke visible in full-canvas timelapse replay"
     );
+}
+
+#[test]
+fn prefs_backward_compat_and_auto_update_defaults() {
+    let temp_dir = std::env::temp_dir().join(format!("saier_updater_prefs_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&temp_dir);
+    let legacy_path = temp_dir.join("legacy.json");
+    std::fs::write(&legacy_path, r#"{"show_left_dock":false}"#).unwrap();
+
+    let loaded = saier_studio::prefs::StudioPreferences::load_from_path(&legacy_path);
+    assert!(!loaded.show_left_dock);
+    assert!(loaded.show_right_dock);
+    assert!(loaded.auto_check_updates);
+    assert_eq!(loaded.skipped_update_version, None);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn auto_update_toggle_skip_and_offline_behavior() {
+    use saier_studio::updater::{ReleaseAsset, ReleaseManifestV1, UpdateJobEvent, UpdateState};
+    use std::collections::BTreeMap;
+
+    let mut ctrl = StudioController::new();
+    assert!(ctrl.view_model().update.auto_check_updates);
+
+    ctrl.apply_action(StudioAction::SetAutoCheckUpdates(false), 1440.0, 900.0);
+    assert!(!ctrl.view_model().update.auto_check_updates);
+    assert!(!ctrl.should_auto_check_updates());
+
+    let mut assets = BTreeMap::new();
+    let sample_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    assets.insert(
+        "windowsX64Installer".to_owned(),
+        ReleaseAsset {
+            name: "Saier-Studio-windows-x86_64-setup.exe".to_owned(),
+            url: "https://github.com/YunYouJun/saier/releases/download/studio-v9.9.9/Saier-Studio-windows-x86_64-setup.exe".to_owned(),
+            size: 1024,
+            sha256: sample_sha.to_owned(),
+        },
+    );
+    let newer_manifest = ReleaseManifestV1 {
+        schema_version: 1,
+        product: "Saier Studio".to_owned(),
+        tag: "studio-v9.9.9".to_owned(),
+        version: "9.9.9".to_owned(),
+        prerelease: false,
+        published_at: "2026-12-08T00:00:00Z".to_owned(),
+        homepage: "https://www.yunle.fun/apps/saier".to_owned(),
+        release_url: "https://github.com/YunYouJun/saier/releases/tag/studio-v9.9.9".to_owned(),
+        checksums_url:
+            "https://github.com/YunYouJun/saier/releases/download/studio-v9.9.9/SHA256SUMS.txt"
+                .to_owned(),
+        assets,
+    };
+
+    // Newer version surfaces Available + banner
+    ctrl.handle_update_job_event(UpdateJobEvent::CheckFinished {
+        manual: false,
+        result: Ok(newer_manifest.clone()),
+    });
+    let vm = ctrl.view_model();
+    assert!(vm.update.show_banner);
+    assert!(
+        matches!(vm.update.state, UpdateState::Available(ref info) if info.latest_version == "9.9.9")
+    );
+
+    // Dismiss hides banner while retaining Available state
+    ctrl.apply_action(StudioAction::DismissUpdateBanner, 1440.0, 900.0);
+    let vm = ctrl.view_model();
+    assert!(!vm.update.show_banner);
+    assert!(matches!(vm.update.state, UpdateState::Available(_)));
+
+    // Skipping version suppresses subsequent automatic checks
+    ctrl.apply_action(
+        StudioAction::SkipUpdateVersion("9.9.9".to_owned()),
+        1440.0,
+        900.0,
+    );
+    assert_eq!(
+        ctrl.view_model().update.skipped_version.as_deref(),
+        Some("9.9.9")
+    );
+    ctrl.handle_update_job_event(UpdateJobEvent::CheckFinished {
+        manual: false,
+        result: Ok(newer_manifest.clone()),
+    });
+    assert!(matches!(ctrl.view_model().update.state, UpdateState::Idle));
+
+    // Manual check still surfaces skipped version
+    ctrl.handle_update_job_event(UpdateJobEvent::CheckFinished {
+        manual: true,
+        result: Ok(newer_manifest),
+    });
+    assert!(matches!(
+        ctrl.view_model().update.state,
+        UpdateState::Available(_)
+    ));
+
+    // Offline auto-check stays Idle quietly; manual check surfaces Failed
+    ctrl.handle_update_job_event(UpdateJobEvent::CheckFinished {
+        manual: false,
+        result: Err("network unreachable".to_owned()),
+    });
+    assert!(matches!(ctrl.view_model().update.state, UpdateState::Idle));
+
+    ctrl.handle_update_job_event(UpdateJobEvent::CheckFinished {
+        manual: true,
+        result: Err("network unreachable".to_owned()),
+    });
+    assert!(
+        matches!(ctrl.view_model().update.state, UpdateState::Failed(ref e) if e == "network unreachable")
+    );
+}
+
+#[test]
+fn off_canvas_stroke_exit_does_not_poison_straight_line_anchor() {
+    let mut ctrl = StudioController::new();
+    let [in_sx, in_sy] = ctrl.doc_to_screen(400.0, 400.0);
+    let [out_sx, out_sy] = ctrl.doc_to_screen(-180.0, -140.0);
+
+    ctrl.begin_pointer(in_sx, in_sy, 1.0, 10.0);
+    ctrl.move_pointer(out_sx, out_sy, 1.0, 18.0);
+    ctrl.end_pointer();
+
+    // Moving the cursor back inside the canvas with Shift held must NOT show a straight-line
+    // preview anchored to the out-of-bounds (-180, -140) endpoint.
+    let [next_sx, next_sy] = ctrl.doc_to_screen(520.0, 480.0);
+    ctrl.set_cursor_pos(Some([next_sx, next_sy]));
+    ctrl.set_shift_held(true);
+    assert!(ctrl.view_model().straight_line_preview_screen.is_none());
+
+    // Shift+click falls back to a normal dot/stroke at the target rather than drawing a ray from
+    // off-canvas (-180, -140) to (520, 480).
+    let before = ctrl.composite_committed_rgba().unwrap();
+    ctrl.draw_straight_line_to(next_sx, next_sy, 1.0, 30.0);
+    let after = ctrl.composite_committed_rgba().unwrap();
+
+    // Sample midpoint (460, 440) or near top-left (100, 100) along the bogus ray from (-180,-140)->(520,480):
+    // y at x=100 along that line would be ~108; verify it stayed unpainted paper!
+    let idx = (108usize * 1024 + 100usize) * 4;
+    assert_eq!(&before[idx..idx + 4], &after[idx..idx + 4]);
+}
+
+#[test]
+fn non_finite_coords_ignored_and_undo_clear_select_reset_straight_line_anchor() {
+    let mut ctrl = StudioController::new();
+    let [sx0, sy0] = ctrl.doc_to_screen(300.0, 300.0);
+    let [sx1, sy1] = ctrl.doc_to_screen(420.0, 380.0);
+
+    // Non-finite begin/move do not start or crash a stroke.
+    ctrl.begin_pointer(f32::NAN, sy0, 1.0, 0.0);
+    assert!(!ctrl.is_drawing());
+
+    ctrl.begin_pointer(sx0, sy0, 1.0, 10.0);
+    ctrl.move_pointer(f32::INFINITY, sy1, 1.0, 14.0);
+    ctrl.end_pointer();
+
+    ctrl.set_cursor_pos(Some([sx1, sy1]));
+    ctrl.set_shift_held(true);
+    assert!(ctrl.view_model().straight_line_preview_screen.is_some());
+
+    // Undo clears last_stroke_end_doc so Shift preview disappears.
+    ctrl.apply_action(StudioAction::Undo, 1440.0, 900.0);
+    assert!(ctrl.view_model().straight_line_preview_screen.is_none());
+
+    // Draw again, then ClearLayer clears last_stroke_end_doc.
+    ctrl.set_shift_held(false);
+    ctrl.begin_pointer(sx0, sy0, 1.0, 20.0);
+    ctrl.end_pointer();
+    ctrl.set_shift_held(true);
+    assert!(ctrl.view_model().straight_line_preview_screen.is_some());
+    let active_id = ctrl.view_model().active_layer.unwrap().id;
+    ctrl.apply_action(StudioAction::ClearLayer(active_id), 1440.0, 900.0);
+    assert!(ctrl.view_model().straight_line_preview_screen.is_none());
+
+    // Draw again, then SelectLayer clears last_stroke_end_doc.
+    ctrl.set_shift_held(false);
+    ctrl.begin_pointer(sx0, sy0, 1.0, 30.0);
+    ctrl.end_pointer();
+    ctrl.set_shift_held(true);
+    assert!(ctrl.view_model().straight_line_preview_screen.is_some());
+    let base_id = ctrl.view_model().layers[1].id;
+    ctrl.apply_action(StudioAction::SelectLayer(base_id), 1440.0, 900.0);
+    assert!(ctrl.view_model().straight_line_preview_screen.is_none());
+}
+
+#[test]
+fn gpu_live_stroke_queues_dabs_mid_stroke_and_commits_deterministically_on_pen_up() {
+    let mut ctrl = StudioController::new();
+    ctrl.set_gpu_live_stroke_enabled(true);
+    ctrl.apply_action(StudioAction::SetRadius(28.0), 1440.0, 900.0);
+    ctrl.apply_action(
+        StudioAction::SetColor([0.12, 0.28, 0.88, 1.0]),
+        1440.0,
+        900.0,
+    );
+
+    let [sx0, sy0] = ctrl.doc_to_screen(320.0, 320.0);
+    let [sx1, sy1] = ctrl.doc_to_screen(480.0, 360.0);
+    ctrl.begin_pointer(sx0, sy0, 0.8, 10.0);
+    assert!(ctrl.is_gpu_live_stroke_active());
+    assert!(!ctrl.has_live_dirty());
+
+    ctrl.move_pointer(sx1, sy1, 0.9, 26.0);
+    let (clear_first, dabs) = ctrl.take_gpu_live_frame_ops();
+    assert!(clear_first);
+    assert!(!dabs.is_empty());
+
+    let before_commit = ctrl.composite_committed_rgba().unwrap();
+    ctrl.end_pointer();
+    assert!(!ctrl.is_gpu_live_stroke_active());
+    assert!(ctrl.needs_gpu_live_clear());
+    let after_commit = ctrl.composite_committed_rgba().unwrap();
+    assert_ne!(before_commit, after_commit);
+
+    // Non-eligible paths fall back to immediate CPU stroke: eraser & middle layer.
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Eraser), 1440.0, 900.0);
+    ctrl.begin_pointer(sx0, sy0, 1.0, 40.0);
+    assert!(!ctrl.is_gpu_live_stroke_active());
+    ctrl.end_pointer();
+
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1440.0, 900.0);
+    let mid_id = ctrl.view_model().layers[1].id;
+    ctrl.apply_action(StudioAction::SelectLayer(mid_id), 1440.0, 900.0);
+    ctrl.begin_pointer(sx0, sy0, 1.0, 50.0);
+    assert!(!ctrl.is_gpu_live_stroke_active());
+    ctrl.end_pointer();
+}
+
+#[test]
+fn global_pressure_curve_and_pen_buttons_persist_and_map_stylus_pressure() {
+    use saier_brush::{GlobalPressureCurve, PressureCurvePreset};
+    use saier_studio::prefs::{PenButtonAction, StudioPreferences};
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::ApplyPressureCurvePreset(PressureCurvePreset::Soft),
+        1440.0,
+        900.0,
+    );
+    assert!(ctrl.map_stylus_pressure(0.5) > 0.6);
+
+    let custom = GlobalPressureCurve {
+        points: [[0.0, 0.05], [0.35, 0.25], [0.7, 0.8], [1.0, 1.0]],
+    };
+    ctrl.apply_action(
+        StudioAction::SetGlobalPressureCurve(custom.clone()),
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SetPenButtonAction {
+            button: 1,
+            action: PenButtonAction::ToggleEraser,
+        },
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SetPenButtonAction {
+            button: 2,
+            action: PenButtonAction::BrushResize,
+        },
+        1440.0,
+        900.0,
+    );
+    assert_eq!(ctrl.pen_button_action(1), PenButtonAction::ToggleEraser);
+    assert_eq!(ctrl.pen_button_action(2), PenButtonAction::BrushResize);
+
+    let temp_dir = std::env::temp_dir().join(format!("saier_p2_prefs_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&temp_dir);
+    let path = temp_dir.join("prefs.json");
+    let vm = ctrl.view_model();
+    let prefs = StudioPreferences {
+        pressure_curve: vm.global_pressure_curve.clone(),
+        pen_button_1: vm.pen_button_1,
+        pen_button_2: vm.pen_button_2,
+        ..Default::default()
+    };
+    prefs.save_to_path(&path).unwrap();
+    let loaded = StudioPreferences::load_from_path(&path);
+    assert_eq!(loaded.pressure_curve, custom.sanitized());
+    assert_eq!(loaded.pen_button_1, PenButtonAction::ToggleEraser);
+    assert_eq!(loaded.pen_button_2, PenButtonAction::BrushResize);
+}
+
+#[test]
+fn workspace_layout_presets_panel_swapping_and_split_view_persist() {
+    use saier_studio::prefs::{
+        DockSide, SplitViewMode, StudioPanelId, StudioPreferences, WorkspacePreset,
+    };
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::SetWorkspacePreset(WorkspacePreset::LeftHanded),
+        1440.0,
+        900.0,
+    );
+    let vm = ctrl.view_model();
+    assert_eq!(vm.workspace_layout.preset, WorkspacePreset::LeftHanded);
+    assert_eq!(vm.workspace_layout.tool_strip_side, DockSide::Right);
+    assert_eq!(
+        vm.workspace_layout.panel_side(StudioPanelId::ColorWheel),
+        DockSide::Right
+    );
+    assert_eq!(
+        vm.workspace_layout.panel_side(StudioPanelId::Layers),
+        DockSide::Left
+    );
+
+    ctrl.apply_action(
+        StudioAction::SetWorkspacePreset(WorkspacePreset::MinimalFocus),
+        1440.0,
+        900.0,
+    );
+    assert!(!ctrl.view_model().show_left_dock);
+    assert!(!ctrl.view_model().show_right_dock);
+
+    // Moving Layers from Right -> Left automatically reveals the Left dock.
+    ctrl.apply_action(
+        StudioAction::TogglePanelSide(StudioPanelId::Layers),
+        1440.0,
+        900.0,
+    );
+    let vm2 = ctrl.view_model();
+    assert!(vm2.show_left_dock);
+    assert_eq!(
+        vm2.workspace_layout.panel_side(StudioPanelId::Layers),
+        DockSide::Left
+    );
+
+    ctrl.apply_action(
+        StudioAction::TogglePanelCollapsed(StudioPanelId::Navigator),
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SetSplitViewMode(SplitViewMode::CanvasMirror),
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::ToggleSplitGrayscale, 1440.0, 900.0);
+    let vm3 = ctrl.view_model();
+    assert!(vm3.workspace_layout.is_collapsed(StudioPanelId::Navigator));
+    assert_eq!(vm3.workspace_layout.split_view, SplitViewMode::CanvasMirror);
+    assert!(vm3.workspace_layout.split_grayscale);
+    let (sw, sh, rgba, rev) = ctrl.split_preview_pixels();
+    assert!(sw > 0 && sh > 0 && rev > 0);
+    assert_eq!(rgba.len(), (sw as usize) * (sh as usize) * 4);
+
+    let temp_dir = std::env::temp_dir().join(format!("saier_p3_prefs_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&temp_dir);
+    let path = temp_dir.join("prefs.json");
+    let prefs = StudioPreferences {
+        workspace_layout: vm3.workspace_layout,
+        ..Default::default()
+    };
+    prefs.save_to_path(&path).unwrap();
+    let loaded = StudioPreferences::load_from_path(&path);
+    assert_eq!(loaded.workspace_layout, prefs.workspace_layout);
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn prefs_backward_compat_migrates_legacy_recent_files_and_onboarding_defaults() {
+    use saier_studio::prefs::{recent_thumbnail_key, StudioPreferences};
+
+    let temp_dir = std::env::temp_dir().join(format!("saier_recent_compat_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).unwrap();
+
+    let legacy_artwork = temp_dir.join("legacy-sketch.saier");
+    std::fs::write(&legacy_artwork, b"placeholder").unwrap();
+
+    let legacy_json = serde_json::json!({
+        "recent_files": [legacy_artwork.display().to_string()]
+    });
+    let prefs_path = temp_dir.join("preferences.json");
+    std::fs::write(
+        &prefs_path,
+        serde_json::to_string_pretty(&legacy_json).unwrap(),
+    )
+    .unwrap();
+
+    let loaded = StudioPreferences::load_from_path(&prefs_path);
+    assert!(!loaded.onboarding_completed);
+    assert!(loaded.show_welcome_on_startup);
+    assert!(loaded.recent_artworks.is_empty());
+
+    let migrated = loaded.resolved_recent_artworks();
+    assert_eq!(migrated.len(), 1);
+    assert_eq!(migrated[0].title, "legacy-sketch");
+    assert!(!migrated[0].pinned);
+    assert_eq!(
+        migrated[0].thumbnail_key.as_deref(),
+        Some(recent_thumbnail_key(&legacy_artwork.display().to_string()).as_str())
+    );
+    assert!(migrated[0].last_opened_unix_secs > 0);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn startup_onboarding_and_welcome_lifecycle() {
+    use saier_studio::controller::{ActivePopover, StudioAction, StudioController};
+    use saier_studio::prefs::StudioPreferences;
+
+    // 1. First-run launch with no initial file opens Onboarding step 0.
+    let mut first_run = StudioController::new();
+    first_run.apply_loaded_preferences(StudioPreferences::default(), false, true);
+    let vm = first_run.view_model();
+    assert_eq!(vm.active_popover, ActivePopover::Onboarding);
+    assert!(!vm.onboarding_completed);
+    assert_eq!(vm.onboarding_step, 0);
+
+    first_run.apply_action(StudioAction::SetOnboardingStep(2), 1440.0, 900.0);
+    assert_eq!(first_run.view_model().onboarding_step, 2);
+
+    first_run.apply_action(StudioAction::CompleteOnboarding, 1440.0, 900.0);
+    let vm_done = first_run.view_model();
+    assert_eq!(vm_done.active_popover, ActivePopover::None);
+    assert!(vm_done.onboarding_completed);
+
+    // Pressing Esc / ClosePopovers on Onboarding also marks onboarding completed.
+    let mut dismissed = StudioController::new();
+    dismissed.apply_loaded_preferences(StudioPreferences::default(), false, true);
+    assert_eq!(
+        dismissed.view_model().active_popover,
+        ActivePopover::Onboarding
+    );
+    dismissed.apply_action(StudioAction::ClosePopovers, 1440.0, 900.0);
+    assert_eq!(dismissed.view_model().active_popover, ActivePopover::None);
+    assert!(dismissed.view_model().onboarding_completed);
+
+    // 2. Returning launch with welcome enabled opens Welcome Hub.
+    let returning_prefs = StudioPreferences {
+        onboarding_completed: true,
+        show_welcome_on_startup: true,
+        ..Default::default()
+    };
+    let mut returning = StudioController::new();
+    returning.apply_loaded_preferences(returning_prefs, false, true);
+    assert_eq!(
+        returning.view_model().active_popover,
+        ActivePopover::Welcome
+    );
+
+    // 3. Returning launch with show_welcome_on_startup = false keeps canvas clean.
+    let quiet_prefs = StudioPreferences {
+        onboarding_completed: true,
+        show_welcome_on_startup: false,
+        ..Default::default()
+    };
+    let mut quiet = StudioController::new();
+    quiet.apply_loaded_preferences(quiet_prefs, false, true);
+    assert_eq!(quiet.view_model().active_popover, ActivePopover::None);
+
+    // 4. Launching directly into a file suppresses both Onboarding and Welcome.
+    let mut with_file = StudioController::new();
+    with_file.apply_loaded_preferences(StudioPreferences::default(), true, true);
+    assert_eq!(with_file.view_model().active_popover, ActivePopover::None);
+}
+
+#[test]
+fn recent_artworks_save_preview_pin_prune_and_clear() {
+    use saier_storage::SaierProjectDb;
+    use saier_studio::controller::{StudioAction, StudioController};
+    use saier_studio::prefs::StudioPreferences;
+
+    let temp_dir =
+        std::env::temp_dir().join(format!("saier_recent_lifecycle_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).unwrap();
+
+    let path_a = temp_dir.join("alpha.saier");
+    let path_b = temp_dir.join("beta.saier");
+    let path_missing = temp_dir.join("gone.saier");
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_loaded_preferences(
+        StudioPreferences {
+            onboarding_completed: true,
+            show_welcome_on_startup: false,
+            ..Default::default()
+        },
+        false,
+        false,
+    );
+
+    ctrl.begin_pointer(120.0, 120.0, 0.9, 1.0);
+    ctrl.move_pointer(240.0, 220.0, 0.9, 2.0);
+    ctrl.end_pointer();
+    ctrl.apply_action(StudioAction::SaveProjectAs(path_a.clone()), 1440.0, 900.0);
+
+    // Verify embedded preview PNG persisted in `.saier` SQLite DB.
+    let db = SaierProjectDb::open(&path_a).unwrap();
+    let preview = db.load_preview_png().unwrap();
+    assert!(preview.is_some());
+    let (pw, ph, png_bytes) = preview.unwrap();
+    assert!(pw > 0 && ph > 0);
+    assert!(png_bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]));
+    drop(db);
+
+    ctrl.apply_action(
+        StudioAction::NewDocumentTab {
+            width: 512,
+            height: 512,
+        },
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SaveProjectAs(path_b.clone()), 1440.0, 900.0);
+    ctrl.apply_action(
+        StudioAction::SaveProjectAs(path_missing.clone()),
+        1440.0,
+        900.0,
+    );
+    let _ = std::fs::remove_file(&path_missing);
+
+    let vm = ctrl.view_model();
+    assert_eq!(vm.recent_artworks.len(), 3);
+    assert_eq!(vm.recent_files.len(), 3);
+    let alpha_view = vm
+        .recent_artworks
+        .iter()
+        .find(|e| e.title == "alpha")
+        .unwrap();
+    assert_eq!(alpha_view.width, 1024);
+    assert_eq!(alpha_view.height, 1024);
+    assert!(ctrl
+        .recent_thumbnails()
+        .contains_key(&alpha_view.thumbnail_key));
+
+    // Pin alpha -> moves to top and survives ClearRecentArtworks.
+    ctrl.apply_action(
+        StudioAction::TogglePinRecentArtwork(path_a.display().to_string()),
+        1440.0,
+        900.0,
+    );
+    assert_eq!(ctrl.view_model().recent_artworks[0].title, "alpha");
+    assert!(ctrl.view_model().recent_artworks[0].pinned);
+
+    // PruneMissingRecentArtworks removes only path_missing.
+    ctrl.apply_action(StudioAction::PruneMissingRecentArtworks, 1440.0, 900.0);
+    let titles_after_prune: Vec<String> = ctrl
+        .view_model()
+        .recent_artworks
+        .iter()
+        .map(|e| e.title.clone())
+        .collect();
+    assert_eq!(titles_after_prune, vec!["alpha", "beta"]);
+
+    // ClearRecentArtworks removes unpinned beta while keeping pinned alpha.
+    ctrl.apply_action(StudioAction::ClearRecentArtworks, 1440.0, 900.0);
+    let titles_after_clear: Vec<String> = ctrl
+        .view_model()
+        .recent_artworks
+        .iter()
+        .map(|e| e.title.clone())
+        .collect();
+    assert_eq!(titles_after_clear, vec!["alpha"]);
+
+    // RemoveRecentArtwork explicitly removes even pinned entry.
+    ctrl.apply_action(
+        StudioAction::RemoveRecentArtwork(path_a.display().to_string()),
+        1440.0,
+        900.0,
+    );
+    assert!(ctrl.view_model().recent_artworks.is_empty());
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn open_recent_artwork_smart_tab_behavior() {
+    use saier_studio::controller::{ActivePopover, StudioAction, StudioController};
+    use saier_studio::prefs::StudioPreferences;
+
+    let temp_dir = std::env::temp_dir().join(format!("saier_recent_tabs_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).unwrap();
+
+    let path_a = temp_dir.join("art_a.saier");
+    let path_b = temp_dir.join("art_b.saier");
+
+    let mut seed = StudioController::new();
+    seed.apply_action(
+        StudioAction::NewCanvas {
+            width: 800,
+            height: 600,
+        },
+        1440.0,
+        900.0,
+    );
+    seed.apply_action(StudioAction::SaveProjectAs(path_a.clone()), 1440.0, 900.0);
+    seed.apply_action(
+        StudioAction::NewCanvas {
+            width: 640,
+            height: 480,
+        },
+        1440.0,
+        900.0,
+    );
+    seed.apply_action(StudioAction::SaveProjectAs(path_b.clone()), 1440.0, 900.0);
+
+    // 1. Clean unbound tab reuses current tab and closes Welcome.
+    let mut ctrl = StudioController::new();
+    ctrl.apply_loaded_preferences(
+        StudioPreferences {
+            onboarding_completed: true,
+            show_welcome_on_startup: true,
+            ..Default::default()
+        },
+        false,
+        true,
+    );
+    assert_eq!(ctrl.view_model().active_popover, ActivePopover::Welcome);
+    ctrl.apply_action(
+        StudioAction::OpenRecentArtwork(path_a.clone()),
+        1440.0,
+        900.0,
+    );
+    assert_eq!(ctrl.view_model().tabs.len(), 1);
+    assert_eq!(ctrl.canvas_size(), (800, 600));
+    assert_eq!(ctrl.view_model().active_popover, ActivePopover::None);
+
+    // 2. Dirty or already-bound tab opens a second tab for path_b.
+    ctrl.begin_pointer(720.0, 450.0, 0.8, 1.0);
+    ctrl.move_pointer(760.0, 480.0, 0.8, 2.0);
+    ctrl.end_pointer();
+    assert!(ctrl.has_unsaved_changes());
+    ctrl.apply_action(
+        StudioAction::OpenRecentArtwork(path_b.clone()),
+        1440.0,
+        900.0,
+    );
+    assert_eq!(ctrl.view_model().tabs.len(), 2);
+    assert_eq!(ctrl.view_model().active_tab_index, 1);
+    assert_eq!(ctrl.canvas_size(), (640, 480));
+    assert!(ctrl.view_model().tabs[0].dirty);
+
+    // 3. Reopening path_a switches back to tab 0 without creating a third tab.
+    ctrl.apply_action(StudioAction::OpenWelcomeHub, 1440.0, 900.0);
+    assert_eq!(ctrl.view_model().active_popover, ActivePopover::Welcome);
+    ctrl.apply_action(
+        StudioAction::OpenRecentArtwork(path_a.clone()),
+        1440.0,
+        900.0,
+    );
+    assert_eq!(ctrl.view_model().tabs.len(), 2);
+    assert_eq!(ctrl.view_model().active_tab_index, 0);
+    assert_eq!(ctrl.view_model().active_popover, ActivePopover::None);
+
+    // 4. Opening a missing file leaves Welcome open with a clear error message.
+    let missing = temp_dir.join("missing.saier");
+    ctrl.apply_action(StudioAction::OpenWelcomeHub, 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::OpenRecentArtwork(missing), 1440.0, 900.0);
+    assert_eq!(ctrl.view_model().active_popover, ActivePopover::Welcome);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
 }

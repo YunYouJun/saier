@@ -3,8 +3,263 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use saier_brush::GlobalPressureCurve;
+
 use crate::i18n::Locale;
-use crate::keymap::KeymapPreset;
+use crate::keymap::{KeymapOverride, KeymapPreset};
+
+/// Action bound to a tablet stylus barrel side button during canvas interaction.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PenButtonAction {
+    #[default]
+    Eyedropper,
+    PanCanvas,
+    ToggleEraser,
+    BrushResize,
+    Undo,
+    None,
+}
+
+impl PenButtonAction {
+    pub const ALL: [Self; 6] = [
+        Self::Eyedropper,
+        Self::PanCanvas,
+        Self::ToggleEraser,
+        Self::BrushResize,
+        Self::Undo,
+        Self::None,
+    ];
+}
+
+/// Dock side assignment for collapsible studio panels and the main tool strip.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DockSide {
+    #[default]
+    Left,
+    Right,
+}
+
+impl DockSide {
+    #[must_use]
+    pub const fn opposite(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+}
+
+/// Dockable studio panel sections in the desktop workspace.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StudioPanelId {
+    ColorWheel,
+    BrushProps,
+    Navigator,
+    Layers,
+}
+
+/// Built-in studio workspace layout presets.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WorkspacePreset {
+    #[default]
+    Sai2Classic,
+    CspDualLeft,
+    LeftHanded,
+    MinimalFocus,
+}
+
+/// Side-by-side split view mode docked beside the main canvas.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SplitViewMode {
+    #[default]
+    Off,
+    CanvasPreview,
+    CanvasMirror,
+    ReferencePane,
+}
+
+/// Persistent panel dock side, collapse states, and split reference pane configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceLayout {
+    #[serde(default)]
+    pub preset: WorkspacePreset,
+    #[serde(default)]
+    pub tool_strip_side: DockSide,
+    #[serde(default)]
+    pub color_side: DockSide,
+    #[serde(default)]
+    pub brush_side: DockSide,
+    #[serde(default = "default_dock_right")]
+    pub navigator_side: DockSide,
+    #[serde(default = "default_dock_right")]
+    pub layers_side: DockSide,
+    #[serde(default)]
+    pub color_collapsed: bool,
+    #[serde(default)]
+    pub brush_collapsed: bool,
+    #[serde(default)]
+    pub navigator_collapsed: bool,
+    #[serde(default)]
+    pub layers_collapsed: bool,
+    #[serde(default)]
+    pub split_view: SplitViewMode,
+    #[serde(default)]
+    pub split_grayscale: bool,
+}
+
+const fn default_dock_right() -> DockSide {
+    DockSide::Right
+}
+
+impl Default for WorkspaceLayout {
+    fn default() -> Self {
+        Self::from_preset(WorkspacePreset::Sai2Classic).0
+    }
+}
+
+impl WorkspaceLayout {
+    /// Returns the layout configuration and `(show_left_dock, show_right_dock)` visibility for `preset`.
+    #[must_use]
+    pub const fn from_preset(preset: WorkspacePreset) -> (Self, bool, bool) {
+        match preset {
+            WorkspacePreset::Sai2Classic => (
+                Self {
+                    preset,
+                    tool_strip_side: DockSide::Left,
+                    color_side: DockSide::Left,
+                    brush_side: DockSide::Left,
+                    navigator_side: DockSide::Right,
+                    layers_side: DockSide::Right,
+                    color_collapsed: false,
+                    brush_collapsed: false,
+                    navigator_collapsed: false,
+                    layers_collapsed: false,
+                    split_view: SplitViewMode::Off,
+                    split_grayscale: false,
+                },
+                true,
+                true,
+            ),
+            WorkspacePreset::CspDualLeft => (
+                Self {
+                    preset,
+                    tool_strip_side: DockSide::Left,
+                    color_side: DockSide::Left,
+                    brush_side: DockSide::Left,
+                    navigator_side: DockSide::Right,
+                    layers_side: DockSide::Left,
+                    color_collapsed: false,
+                    brush_collapsed: false,
+                    navigator_collapsed: false,
+                    layers_collapsed: false,
+                    split_view: SplitViewMode::Off,
+                    split_grayscale: false,
+                },
+                true,
+                false,
+            ),
+            WorkspacePreset::LeftHanded => (
+                Self {
+                    preset,
+                    tool_strip_side: DockSide::Right,
+                    color_side: DockSide::Right,
+                    brush_side: DockSide::Right,
+                    navigator_side: DockSide::Left,
+                    layers_side: DockSide::Left,
+                    color_collapsed: false,
+                    brush_collapsed: false,
+                    navigator_collapsed: false,
+                    layers_collapsed: false,
+                    split_view: SplitViewMode::Off,
+                    split_grayscale: false,
+                },
+                true,
+                true,
+            ),
+            WorkspacePreset::MinimalFocus => (
+                Self {
+                    preset,
+                    tool_strip_side: DockSide::Left,
+                    color_side: DockSide::Left,
+                    brush_side: DockSide::Left,
+                    navigator_side: DockSide::Right,
+                    layers_side: DockSide::Right,
+                    color_collapsed: false,
+                    brush_collapsed: false,
+                    navigator_collapsed: false,
+                    layers_collapsed: false,
+                    split_view: SplitViewMode::Off,
+                    split_grayscale: false,
+                },
+                false,
+                false,
+            ),
+        }
+    }
+
+    #[must_use]
+    pub const fn panel_side(&self, panel: StudioPanelId) -> DockSide {
+        match panel {
+            StudioPanelId::ColorWheel => self.color_side,
+            StudioPanelId::BrushProps => self.brush_side,
+            StudioPanelId::Navigator => self.navigator_side,
+            StudioPanelId::Layers => self.layers_side,
+        }
+    }
+
+    /// Moves `panel` to the opposite dock and returns its new [`DockSide`].
+    pub fn toggle_panel_side(&mut self, panel: StudioPanelId) -> DockSide {
+        let next = self.panel_side(panel).opposite();
+        match panel {
+            StudioPanelId::ColorWheel => self.color_side = next,
+            StudioPanelId::BrushProps => self.brush_side = next,
+            StudioPanelId::Navigator => self.navigator_side = next,
+            StudioPanelId::Layers => self.layers_side = next,
+        }
+        next
+    }
+
+    #[must_use]
+    pub const fn is_collapsed(&self, panel: StudioPanelId) -> bool {
+        match panel {
+            StudioPanelId::ColorWheel => self.color_collapsed,
+            StudioPanelId::BrushProps => self.brush_collapsed,
+            StudioPanelId::Navigator => self.navigator_collapsed,
+            StudioPanelId::Layers => self.layers_collapsed,
+        }
+    }
+
+    pub fn toggle_collapsed(&mut self, panel: StudioPanelId) {
+        match panel {
+            StudioPanelId::ColorWheel => self.color_collapsed = !self.color_collapsed,
+            StudioPanelId::BrushProps => self.brush_collapsed = !self.brush_collapsed,
+            StudioPanelId::Navigator => self.navigator_collapsed = !self.navigator_collapsed,
+            StudioPanelId::Layers => self.layers_collapsed = !self.layers_collapsed,
+        }
+    }
+
+    #[must_use]
+    pub fn panels_for_side(&self, side: DockSide) -> Vec<StudioPanelId> {
+        let ordered = [
+            StudioPanelId::ColorWheel,
+            StudioPanelId::BrushProps,
+            StudioPanelId::Navigator,
+            StudioPanelId::Layers,
+        ];
+        ordered
+            .into_iter()
+            .filter(|&p| self.panel_side(p) == side)
+            .collect()
+    }
+}
+
+const fn default_pen_button_1() -> PenButtonAction {
+    PenButtonAction::Eyedropper
+}
+
+const fn default_pen_button_2() -> PenButtonAction {
+    PenButtonAction::PanCanvas
+}
 
 /// Returns the user-writable configuration & recovery directory for Saier Studio.
 #[must_use]
@@ -50,12 +305,93 @@ pub fn preferences_file_path() -> PathBuf {
     app_data_dir().join("preferences.json")
 }
 
+/// Directory where cached PNG thumbnails for recent artworks are stored.
+#[must_use]
+pub fn recent_thumbnails_dir() -> PathBuf {
+    app_data_dir().join("recent_thumbs")
+}
+
+/// Directory where downloaded update installers and archives are staged and verified.
+#[must_use]
+pub fn updates_cache_dir() -> PathBuf {
+    app_data_dir().join("updates")
+}
+
+fn normalize_recent_path_key(path: &str) -> String {
+    let normalized = path.trim().replace('\\', "/");
+    #[cfg(target_os = "windows")]
+    {
+        normalized.to_ascii_lowercase()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        normalized
+    }
+}
+
+/// Computes a deterministic, filesystem-safe 64-bit FNV-1a hex thumbnail cache key for `path`.
+#[must_use]
+pub fn recent_thumbnail_key(path: &str) -> String {
+    let normalized = normalize_recent_path_key(path);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in normalized.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Returns `true` when two recent artwork path strings refer to the same normalized path.
+#[must_use]
+pub fn recent_paths_equal(a: &str, b: &str) -> bool {
+    normalize_recent_path_key(a) == normalize_recent_path_key(b)
+}
+
+/// Metadata for one recently opened or saved artwork displayed in the Welcome Hub & Open Recent menu.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentArtworkEntry {
+    pub path: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub last_opened_unix_secs: u64,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub thumbnail_key: Option<String>,
+}
+
+pub(crate) fn fallback_title_from_path(path: &str) -> String {
+    let p = Path::new(path);
+    p.file_stem()
+        .or_else(|| p.file_name())
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(path)
+        .to_owned()
+}
+
 fn prefs_disabled() -> bool {
     std::env::var_os("SAIER_DISABLE_PREFS").is_some()
 }
 
 const fn default_true() -> bool {
     true
+}
+
+/// Persistent desktop window geometry and maximized state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowGeometryPrefs {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub maximized: bool,
 }
 
 /// Persistent desktop user preferences (locale, theme, keymap, custom swatches, recent files).
@@ -68,13 +404,39 @@ pub struct StudioPreferences {
     #[serde(default)]
     pub keymap_preset: Option<KeymapPreset>,
     #[serde(default)]
+    pub keymap_overrides: Vec<KeymapOverride>,
+    #[serde(default)]
     pub user_swatches: Vec<[f32; 4]>,
     #[serde(default)]
     pub recent_files: Vec<String>,
+    #[serde(default)]
+    pub recent_artworks: Vec<RecentArtworkEntry>,
+    #[serde(default)]
+    pub onboarding_completed: bool,
+    #[serde(default = "default_true")]
+    pub show_welcome_on_startup: bool,
     #[serde(default = "default_true")]
     pub show_left_dock: bool,
     #[serde(default = "default_true")]
     pub show_right_dock: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub skipped_update_version: Option<String>,
+    #[serde(default)]
+    pub pressure_curve: GlobalPressureCurve,
+    #[serde(default = "default_pen_button_1")]
+    pub pen_button_1: PenButtonAction,
+    #[serde(default = "default_pen_button_2")]
+    pub pen_button_2: PenButtonAction,
+    #[serde(default)]
+    pub workspace_layout: WorkspaceLayout,
+    #[serde(default)]
+    pub window_geometry: Option<WindowGeometryPrefs>,
+    #[serde(default)]
+    pub left_dock_width: Option<f32>,
+    #[serde(default)]
+    pub right_dock_width: Option<f32>,
 }
 
 impl Default for StudioPreferences {
@@ -83,10 +445,23 @@ impl Default for StudioPreferences {
             locale: None,
             theme_id: None,
             keymap_preset: None,
+            keymap_overrides: Vec::new(),
             user_swatches: Vec::new(),
             recent_files: Vec::new(),
+            recent_artworks: Vec::new(),
+            onboarding_completed: false,
+            show_welcome_on_startup: true,
             show_left_dock: true,
             show_right_dock: true,
+            auto_check_updates: true,
+            skipped_update_version: None,
+            pressure_curve: GlobalPressureCurve::default(),
+            pen_button_1: PenButtonAction::Eyedropper,
+            pen_button_2: PenButtonAction::PanCanvas,
+            workspace_layout: WorkspaceLayout::default(),
+            window_geometry: None,
+            left_dock_width: None,
+            right_dock_width: None,
         }
     }
 }
@@ -108,6 +483,53 @@ impl StudioPreferences {
             return Self::default();
         };
         serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    /// Resolves rich recent artwork entries, migrating legacy `recent_files` when needed.
+    #[must_use]
+    pub fn resolved_recent_artworks(&self) -> Vec<RecentArtworkEntry> {
+        if !self.recent_artworks.is_empty() {
+            return self
+                .recent_artworks
+                .iter()
+                .filter(|entry| !entry.path.trim().is_empty())
+                .map(|entry| {
+                    let mut out = entry.clone();
+                    if out.title.trim().is_empty() {
+                        out.title = fallback_title_from_path(&out.path);
+                    }
+                    if out
+                        .thumbnail_key
+                        .as_deref()
+                        .is_none_or(|k| k.trim().is_empty())
+                    {
+                        out.thumbnail_key = Some(recent_thumbnail_key(&out.path));
+                    }
+                    out
+                })
+                .collect();
+        }
+
+        self.recent_files
+            .iter()
+            .filter(|path| !path.trim().is_empty())
+            .map(|path| {
+                let last_opened_unix_secs = fs::metadata(path)
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_secs());
+                RecentArtworkEntry {
+                    path: path.clone(),
+                    title: fallback_title_from_path(path),
+                    width: 0,
+                    height: 0,
+                    last_opened_unix_secs,
+                    pinned: false,
+                    thumbnail_key: Some(recent_thumbnail_key(path)),
+                }
+            })
+            .collect()
     }
 
     /// Persists preferences to the OS config directory unless `SAIER_DISABLE_PREFS` is set.

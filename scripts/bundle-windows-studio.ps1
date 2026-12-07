@@ -1,0 +1,222 @@
+﻿[CmdletBinding()]
+param(
+    [switch]$Release,
+    [switch]$NoBuild,
+    [switch]$Zip,
+    [switch]$Installer,
+    [switch]$Run,
+    [string]$Version = '',
+    [string]$Sdl3Dir = ''
+)
+
+$ErrorActionPreference = 'Stop'
+
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$RepoRoot = (Resolve-Path (Join-Path $ScriptDir '..')).Path
+Push-Location $RepoRoot
+
+try {
+    $Profile = if ($Release) { 'release' } else { 'debug' }
+
+    if ([string]::IsNullOrWhiteSpace($Version)) {
+        $cargoToml = Get-Content (Join-Path $RepoRoot 'Cargo.toml') -Raw
+        if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $Version = $Matches[1]
+        } else {
+            $Version = '0.1.0'
+        }
+    }
+
+    function Find-Sdl3LibDir {
+        param([string]$Root)
+        if ([string]::IsNullOrWhiteSpace($Root) -or -not (Test-Path $Root)) {
+            return $null
+        }
+        $lib = Get-ChildItem -Path $Root -Recurse -Filter 'SDL3.lib' -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '[/\\]lib[/\\]x64[/\\]SDL3\.lib$' } |
+            Select-Object -First 1
+        if ($lib) {
+            return $lib.Directory.FullName
+        }
+        $direct = Join-Path $Root 'SDL3.lib'
+        if (Test-Path $direct) {
+            return (Resolve-Path $Root).Path
+        }
+        return $null
+    }
+
+    $sdlCacheRoot = Join-Path $RepoRoot 'target\sdl3-vc'
+    $sdlLibDir = Find-Sdl3LibDir -Root $Sdl3Dir
+    if (-not $sdlLibDir) {
+        $sdlLibDir = Find-Sdl3LibDir -Root $env:SDL3_DIR
+    }
+    if (-not $sdlLibDir) {
+        $sdlLibDir = Find-Sdl3LibDir -Root $sdlCacheRoot
+    }
+
+    if (-not $sdlLibDir) {
+        New-Item -ItemType Directory -Force -Path $sdlCacheRoot | Out-Null
+        $zipUrl = $null
+        try {
+            $headers = @{ 'User-Agent' = 'saier-windows-bundler' }
+            $releaseInfo = Invoke-RestMethod -Uri 'https://api.github.com/repos/libsdl-org/SDL/releases/latest' -Headers $headers -TimeoutSec 15
+            $asset = $releaseInfo.assets | Where-Object { $_.name -match '^SDL3-devel-.*-VC\.zip$' } | Select-Object -First 1
+            if ($asset) {
+                $zipUrl = $asset.browser_download_url
+            }
+        } catch {
+            Write-Warning "GitHub API lookup failed ($($_.Exception.Message)); falling back to pinned SDL3 3.4.22 VC archive."
+        }
+        if (-not $zipUrl) {
+            $zipUrl = 'https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-devel-3.4.22-VC.zip'
+        }
+
+        $zipPath = Join-Path $sdlCacheRoot 'sdl3-vc.zip'
+        Write-Host "Downloading SDL3 VC package: $zipUrl"
+        Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath
+        Expand-Archive -Path $zipPath -DestinationPath $sdlCacheRoot -Force
+        Remove-Item -Force $zipPath -ErrorAction SilentlyContinue
+
+        $sdlLibDir = Find-Sdl3LibDir -Root $sdlCacheRoot
+        if (-not $sdlLibDir) {
+            throw "Could not find lib\x64\SDL3.lib inside downloaded SDL3 VC archive at $sdlCacheRoot"
+        }
+    }
+
+    $sdlDll = Join-Path $sdlLibDir 'SDL3.dll'
+    if (-not (Test-Path $sdlDll)) {
+        throw "SDL3.dll missing beside $sdlLibDir"
+    }
+
+    Write-Host "Using SDL3 MSVC libs: $sdlLibDir"
+    $env:LIB = if ([string]::IsNullOrWhiteSpace($env:LIB)) { $sdlLibDir } else { "$sdlLibDir;$env:LIB" }
+    $nativeFlag = "-L native=$sdlLibDir"
+    if ([string]::IsNullOrWhiteSpace($env:RUSTFLAGS)) {
+        $env:RUSTFLAGS = $nativeFlag
+    } elseif ($env:RUSTFLAGS -notlike "*$sdlLibDir*") {
+        $env:RUSTFLAGS = "$($env:RUSTFLAGS) $nativeFlag"
+    }
+
+    if (-not $NoBuild) {
+        $env:SAIER_STUDIO_VERSION = $Version
+        $cargoArgs = @('build', '-p', 'saier-studio', '--features', 'desktop', '--bin', 'saier-studio')
+        if ($Release) {
+            $cargoArgs += '--release'
+        }
+        Write-Host "Building saier-studio ($Profile)..."
+        & cargo @cargoArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo build failed with exit code $LASTEXITCODE"
+        }
+    }
+
+    $targetBinDir = Join-Path $RepoRoot "target\$Profile"
+    $exePath = Join-Path $targetBinDir 'saier-studio.exe'
+    if (-not (Test-Path $exePath)) {
+        throw "Built binary not found at $exePath"
+    }
+
+    # Keep SDL3.dll beside target/<profile>/saier-studio.exe so local `cargo run` / `-Run` works immediately.
+    Copy-Item -Path $sdlDll -Destination (Join-Path $targetBinDir 'SDL3.dll') -Force
+
+    $distDir = Join-Path $RepoRoot 'dist'
+    $stageDir = Join-Path $distDir 'Saier-Studio-windows-x86_64'
+    if ($Zip -or $Installer) {
+        if (Test-Path $stageDir) {
+            Remove-Item -Recurse -Force $stageDir
+        }
+        New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
+        Copy-Item -Path $exePath -Destination (Join-Path $stageDir 'saier-studio.exe') -Force
+        Copy-Item -Path $sdlDll -Destination (Join-Path $stageDir 'SDL3.dll') -Force
+
+        $icoOut = Join-Path $stageDir 'AppIcon.ico'
+        $icoSrc = Get-ChildItem -Path (Join-Path $RepoRoot "target\$Profile\build\saier-studio-*\out\AppIcon.ico") -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+        if (-not $icoSrc) {
+            throw "AppIcon.ico not found under target\$Profile\build\saier-studio-*\out\. Re-run without -NoBuild to generate it."
+        }
+        Copy-Item -Path $icoSrc.FullName -Destination $icoOut -Force
+
+        $readmeContent = @(
+            '云绘 · Saier Studio (Windows x64 Desktop Client)'
+            "Version: $Version"
+            ''
+            'Quick Start / 快速开始:'
+            '1. Double-click saier-studio.exe (keep SDL3.dll in the same folder).'
+            '   双击运行 saier-studio.exe（请保持 SDL3.dll 与主程序在同一目录）。'
+            '2. Switch UI language (简体中文 / English) via the top bar badge or Settings popover.'
+            '   可通过顶部栏语言按钮或设置面板随时切换 简体中文 / English 界面。'
+            '3. Open .saier projects or image files by dragging onto the window or passing as an argument.'
+            '   支持将 .saier 工程或常见图片/3D参考文件拖入窗口，或作为启动参数打开。'
+            ''
+            'Homepage & releases / 官网与下载: https://www.yunle.fun/apps/saier'
+        )
+        [System.IO.File]::WriteAllLines((Join-Path $stageDir 'README.txt'), $readmeContent, [System.Text.UTF8Encoding]::new($false))
+        Write-Host "Staged Windows bundle at: $stageDir"
+    }
+
+    if ($Zip) {
+        $zipOut = Join-Path $distDir 'Saier-Studio-windows-x86_64.zip'
+        if (Test-Path $zipOut) {
+            Remove-Item -Force $zipOut
+        }
+        Compress-Archive -Path "$stageDir\*" -DestinationPath $zipOut
+        if (-not (Test-Path $zipOut)) {
+            throw 'Failed to create Windows zip archive'
+        }
+        Write-Host "Packaged Windows portable zip: $zipOut"
+    }
+
+    if ($Installer) {
+        $makensis = Get-Command 'makensis.exe' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+        if (-not $makensis) {
+            foreach ($cand in @(
+                'C:\Program Files (x86)\NSIS\makensis.exe',
+                'C:\Program Files\NSIS\makensis.exe'
+            )) {
+                if (Test-Path $cand) {
+                    $makensis = $cand
+                    break
+                }
+            }
+        }
+        if (-not $makensis) {
+            throw 'makensis.exe not found. Install NSIS (e.g. winget install NSIS.NSIS) or run in CI with nsis-dev/setup-nsis.'
+        }
+
+        $verCore = ($Version -split '[-+]')[0]
+        $verParts = @($verCore.Split('.') | ForEach-Object { [int]($_) })
+        while ($verParts.Count -lt 4) {
+            $verParts += 0
+        }
+        $viVersion = ($verParts[0..3] -join '.')
+
+        $nsiPath = Join-Path $ScriptDir 'windows-installer.nsi'
+        $installerOut = Join-Path $distDir 'Saier-Studio-windows-x86_64-setup.exe'
+        if (Test-Path $installerOut) {
+            Remove-Item -Force $installerOut
+        }
+
+        & $makensis `
+            '/INPUTCHARSET' 'UTF8' `
+            "/DAPP_VERSION=$Version" `
+            "/DAPP_VI_VERSION=$viVersion" `
+            "/DSTAGE_DIR=$stageDir" `
+            "/DOUT_FILE=$installerOut" `
+            $nsiPath
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $installerOut)) {
+            throw "NSIS installer build failed with exit code $LASTEXITCODE"
+        }
+        Write-Host "Packaged Windows NSIS installer: $installerOut"
+    }
+
+    if ($Run) {
+        Write-Host "Launching $exePath..."
+        & $exePath
+    }
+}
+finally {
+    Pop-Location
+}

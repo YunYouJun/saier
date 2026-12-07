@@ -53,6 +53,14 @@ const { load, manifest, recommendedAsset, versionLabel } = useAppRelease({
 
 When migrating binaries to COS / R2 / self-hosted CDN later, only update `--base-url` / `url` inside the manifest generator; landing pages and desktop auto-updaters need zero code changes.
 
+### Desktop Auto-Updater & Manual Off Switch (`crates/saier-studio/src/updater.rs`)
+
+Saier Studio desktop builds consume `studio-latest.json` natively on startup using zero extra Cargo dependencies:
+
+- **Version propagation**: `scripts/bundle-windows-studio.ps1` and `scripts/bundle-macos-studio.sh` pass `SAIER_STUDIO_VERSION` at compile time (`saier_studio::app_version()`), while `build.rs` embeds it into Windows `VERSIONINFO`.
+- **Silent fetch & SHA-256 verification**: Manifest lookup tries jsDelivr first with `raw.githubusercontent.com` fallback; downloads stream to `<app_data_dir>/updates/<version>/<asset>.part`, verify the manifest's 64-char SHA-256 hex digest with pure-Rust FIPS 180-4 hashing before renaming, and launch the verified `.exe` installer / `.dmg` image on user action.
+- **Manual off switch**: Users can disable automatic startup update checks in **Settings -> Software Updates** (`auto_check_updates: false` persisted in `<app_data_dir>/preferences.json`) or directly from the update banner (**Disable Auto-Check**), or override via `SAIER_DISABLE_AUTO_UPDATE=1`. Manual **Check for Updates** always remains available on demand.
+
 ---
 
 ## 3. Zero-Compromise Desktop Release Profile

@@ -11,17 +11,31 @@ pub const APP_IDENTIFIER: &str = "fun.yunle.saier";
 
 pub mod bridge;
 pub mod controller;
+pub mod cursor;
+pub mod diagnostics;
+pub mod display_metrics;
 pub mod filters;
 pub mod frame_pacing;
 pub mod i18n;
 pub mod keymap;
 pub mod native_dialog;
 pub mod plugin;
+pub mod pointer_filter;
 pub mod prefs;
 pub mod rulers;
 pub mod scratchpad;
 pub mod text_render;
 pub mod theme;
+pub mod updater;
+
+/// Returns the active Saier Studio version string, preferring `SAIER_STUDIO_VERSION` at build time.
+#[must_use]
+pub const fn app_version() -> &'static str {
+    match option_env!("SAIER_STUDIO_VERSION") {
+        Some(v) if !v.is_empty() => v,
+        _ => env!("CARGO_PKG_VERSION"),
+    }
+}
 
 /// Returns `true` when `exe_path` resides inside a macOS `.app/Contents/MacOS/<bin>` bundle.
 #[must_use]
@@ -47,21 +61,58 @@ pub fn is_macos_app_bundle_exe(exe_path: &std::path::Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
 }
 
-/// Resolves the `saier-studio` execution mode from CLI arguments and bundle context.
+const KNOWN_SUBCOMMANDS: [&str; 5] = [
+    "self-check",
+    "mcp-stdio",
+    "bridge-serve",
+    "desktop",
+    "export-icon",
+];
+
+fn is_supported_initial_open_file(arg: &str) -> bool {
+    let p = std::path::Path::new(arg);
+    if p.is_file() {
+        return true;
+    }
+    p.extension().and_then(|s| s.to_str()).is_some_and(|ext| {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "saier" | "png" | "jpg" | "jpeg" | "psd" | "obj"
+        )
+    })
+}
+
+/// Resolves the `saier-studio` execution mode from CLI arguments and bundle/OS context.
 #[must_use]
 pub fn resolve_launch_mode(
     args: &[String],
-    in_macos_bundle: bool,
+    default_to_desktop: bool,
     desktop_enabled: bool,
 ) -> String {
     if let Some(arg) = args.iter().find(|a| !a.starts_with("-psn_")) {
+        if desktop_enabled
+            && !KNOWN_SUBCOMMANDS.contains(&arg.as_str())
+            && is_supported_initial_open_file(arg)
+        {
+            return "desktop".to_owned();
+        }
         return arg.clone();
     }
-    if in_macos_bundle && desktop_enabled {
+    if default_to_desktop && desktop_enabled {
         "desktop".to_owned()
     } else {
         "self-check".to_owned()
     }
+}
+
+/// Extracts an initial project/image file path passed via OS file association or CLI args.
+#[must_use]
+pub fn extract_initial_open_file(args: &[String]) -> Option<std::path::PathBuf> {
+    let arg = args.iter().find(|a| !a.starts_with("-psn_"))?;
+    if KNOWN_SUBCOMMANDS.contains(&arg.as_str()) || !is_supported_initial_open_file(arg) {
+        return None;
+    }
+    Some(std::path::PathBuf::from(arg))
 }
 
 /// Decodes raw PNG bytes into straight RGBA8 `(width, height, pixels)`.

@@ -35,7 +35,7 @@ saier/
 │   ├── saier-mcp/              # M1/M3: 无头 & JSON-RPC stdio MCP Server、PNG/包围盒截图与原生协同原语
 │   ├── saier-storage/          # M4: SQLite WAL + zstd 内容寻址增量 `.saier` 工程持久化
 │   ├── saier-timelapse/        # M4: CommitObserver 驱动的 Procreate 风格后台原生录制
-│   ├── saier-studio/           # M2/M4: 桌面壳层（SDL3 压感笔 + wgpu + egui/GPUI）与自检入口
+│   ├── saier-studio/           # M2/M4: 桌面壳层（SDL3 压感笔 + wgpu + 深度定制现代 egui）与自检入口
 │   └── saier-wasm/             # 远期: 给 Web 版 @saier/core 复用的 WASM 桥
 ├── schemas/                    # TS 与 Rust 共享的 JSON Schema（MCP 工具契约 / BrushPreset / Project）
 ├── packages/                   # 现有 TS SDK：@saier/core, @saier/pixi, saier, @saier/vue, @saier/shodo
@@ -149,4 +149,4 @@ saier-gpu ───────────┴───────────�
 ### M4 — 人机协同 UX、专业绘画工具、持久化与原生录制 ✅ 已完成
 
 - **范围**：桌面端 AI 提案半透明/分屏对比与一键 Accept / Fork / Reject 栏、参考图层封闭填色（`smart_flood_fill`）、CSP 风格矢量线稿交点擦除（`erase_vector_strokes_at`）、CPU 顺序混色涂抹（`apply_smudge_dab`）、SQLite WAL + `zstd` 内容寻址增量 `.saier` 工程持久化（`saier-storage`）、Commit 驱动 Procreate 风格后台原生绘制录制（`saier-timelapse` 接入 `CommitObserver`），以及中英文 UI 多语言支持与 macOS `.app` 本地化打包（`LSHasLocalizedDisplayName`、`云绘` / `Saier` 双语显示名与原生 Liquid Glass `AppIcon.icon` -> `Assets.car` + `AppIcon.icns`）。
-- **后续演进**：M4 已覆盖核心引擎与原型桌面验证，后续可按需接入系统硬件视频编码（VideoToolbox / MediaFoundation）与正式 UI（`GPUI`）。
+- **后续演进**：M4 已覆盖核心引擎与原型桌面验证；桌面壳层确立为 **`SDL3 + wgpu + 深度定制现代 egui`**（配合原生 OS 窗口暗/亮色同步、运笔期间静态 UI 网格缓存、OS 硬件笔刷圆圈光标，以及按需引入 `egui_tiles` / `egui_dock` 自由停靠布局，不再迁移 `GPUI`），后续引擎侧重点推进系统硬件视频编码（VideoToolbox / MediaFoundation）、GPU 常驻瓦片直绘与数位板压感深度增强。

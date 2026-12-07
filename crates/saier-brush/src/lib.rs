@@ -13,7 +13,10 @@ pub mod vector_edit;
 pub mod vector_eraser;
 pub mod vector_fit;
 
-pub use input::{PressureCurve, Stabilizer, StabilizerMode, StrokePoint};
+pub use input::{
+    GlobalPressureCurve, PressureCurve, PressureCurvePreset, Stabilizer, StabilizerMode,
+    StrokePoint,
+};
 pub use liquify::{apply_liquify_dab, LiquifyMode, LiquifyParams};
 pub use package::{
     export_single_preset_package, parse_brush_package_json, BrushBitmapAssetV1, BrushPackageError,

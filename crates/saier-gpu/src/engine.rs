@@ -48,6 +48,43 @@ struct GpuBrushDab {
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
+pub struct GpuLiveDab {
+    pub x: f32,
+    pub y: f32,
+    pub radius: f32,
+    pub opacity: f32,
+    pub hardness: f32,
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+}
+
+impl GpuLiveDab {
+    /// Packs a document-space [`BrushDab`] into a 32-byte GPU instance record.
+    #[must_use]
+    pub const fn from_brush_dab(dab: &BrushDab) -> Self {
+        Self {
+            x: dab.x,
+            y: dab.y,
+            radius: dab.radius,
+            opacity: dab.opacity,
+            hardness: dab.hardness,
+            r: dab.color[0],
+            g: dab.color[1],
+            b: dab.color[2],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+struct LiveDabUniforms {
+    canvas_size: [f32; 2],
+    _pad: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct PresentUniforms {
     pub viewport_size: [f32; 2],
     pub canvas_size: [f32; 2],
@@ -60,7 +97,7 @@ pub struct PresentUniforms {
     pub rotation_rad: f32,
     pub flip_h: u32,
     pub show_grid: u32,
-    pub _pad0: u32,
+    pub surface_is_srgb: u32,
     pub _pad1: u32,
 }
 
@@ -450,21 +487,38 @@ impl GpuEngine {
     }
 }
 
-/// Interactive canvas viewport renderer compositing committed canvas + live Active Overlay + AI Proposal.
+/// Interactive canvas viewport renderer compositing committed canvas + GPU live stroke + Active Overlay + AI Proposal.
 pub struct PresentRenderer {
     pipeline: wgpu::RenderPipeline,
     uniform_buf: wgpu::Buffer,
     bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     tex_format: wgpu::TextureFormat,
+    surface_is_srgb: bool,
     bind_group: wgpu::BindGroup,
     committed_tex: wgpu::Texture,
     overlay_tex: wgpu::Texture,
     proposal_tex: wgpu::Texture,
+    live_stroke_tex: wgpu::Texture,
+    live_stroke_view: wgpu::TextureView,
+    live_dab_pipeline: wgpu::RenderPipeline,
+    live_dab_uniform_buf: wgpu::Buffer,
+    live_dab_bg: wgpu::BindGroup,
+    live_dab_instance_buf: wgpu::Buffer,
+    live_dab_instance_cap: usize,
+    live_stroke_has_content: bool,
     canvas_width: u32,
     canvas_height: u32,
     atlas: TileAtlasManager,
     dirty_tile_uploads: u64,
+}
+
+struct PresentLayerTextures {
+    committed_tex: wgpu::Texture,
+    overlay_tex: wgpu::Texture,
+    proposal_tex: wgpu::Texture,
+    live_stroke_tex: wgpu::Texture,
+    live_stroke_view: wgpu::TextureView,
 }
 
 impl PresentRenderer {
@@ -474,7 +528,7 @@ impl PresentRenderer {
         tex_format: wgpu::TextureFormat,
         w: u32,
         h: u32,
-    ) -> (wgpu::Texture, wgpu::Texture, wgpu::Texture) {
+    ) -> PresentLayerTextures {
         let create_layer_tex = |label: &str| {
             let tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -498,7 +552,59 @@ impl PresentRenderer {
         let committed_tex = create_layer_tex("saier-committed-tex");
         let overlay_tex = create_layer_tex("saier-overlay-tex");
         let proposal_tex = create_layer_tex("saier-proposal-tex");
-        (committed_tex, overlay_tex, proposal_tex)
+        let live_stroke_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("saier-live-stroke-tex"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let live_stroke_view = live_stroke_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        PresentLayerTextures {
+            committed_tex,
+            overlay_tex,
+            proposal_tex,
+            live_stroke_tex,
+            live_stroke_view,
+        }
+    }
+
+    fn clear_live_texture_now(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        live_stroke_view: &wgpu::TextureView,
+    ) {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("saier-live-stroke-init-clear"),
+        });
+        {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("saier-live-stroke-clear-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: live_stroke_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
+        queue.submit(Some(encoder.finish()));
     }
 
     fn create_bind_group(
@@ -506,13 +612,17 @@ impl PresentRenderer {
         bgl: &wgpu::BindGroupLayout,
         uniform_buf: &wgpu::Buffer,
         sampler: &wgpu::Sampler,
-        committed_tex: &wgpu::Texture,
-        overlay_tex: &wgpu::Texture,
-        proposal_tex: &wgpu::Texture,
+        layers: &PresentLayerTextures,
     ) -> wgpu::BindGroup {
-        let committed_view = committed_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let overlay_view = overlay_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let proposal_view = proposal_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let committed_view = layers
+            .committed_tex
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let overlay_view = layers
+            .overlay_tex
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let proposal_view = layers
+            .proposal_tex
+            .create_view(&wgpu::TextureViewDescriptor::default());
 
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("saier-present-bg"),
@@ -538,6 +648,10 @@ impl PresentRenderer {
                     binding: 4,
                     resource: wgpu::BindingResource::TextureView(&proposal_view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&layers.live_stroke_view),
+                },
             ],
         })
     }
@@ -551,14 +665,14 @@ impl PresentRenderer {
     ) -> Self {
         let w = canvas_width.max(1);
         let h = canvas_height.max(1);
+        let surface_is_srgb = surface_format.is_srgb();
 
-        let tex_format = if surface_format.is_srgb() {
+        let tex_format = if surface_is_srgb {
             wgpu::TextureFormat::Rgba8UnormSrgb
         } else {
             wgpu::TextureFormat::Rgba8Unorm
         };
-        let (committed_tex, overlay_tex, proposal_tex) =
-            Self::create_layer_textures(device, queue, tex_format, w, h);
+        let layers = Self::create_layer_textures(device, queue, tex_format, w, h);
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("saier-canvas-sampler"),
@@ -579,7 +693,7 @@ impl PresentRenderer {
             rotation_rad: 0.0,
             flip_h: 0,
             show_grid: 0,
-            _pad0: 0,
+            surface_is_srgb: u32::from(surface_is_srgb),
             _pad1: 0,
         };
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -637,39 +751,20 @@ impl PresentRenderer {
                     },
                     count: None,
                 },
-            ],
-        });
-
-        let committed_view = committed_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let overlay_view = overlay_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let proposal_view = proposal_tex.create_view(&wgpu::TextureViewDescriptor::default());
-
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("saier-present-bg"),
-            layout: &bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&committed_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&overlay_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&proposal_view),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
                 },
             ],
         });
+
+        let bind_group = Self::create_bind_group(device, &bgl, &uniform_buf, &sampler, &layers);
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("saier-canvas-present-wgsl"),
@@ -708,9 +803,97 @@ impl PresentRenderer {
             cache: None,
         });
 
-        // Flush the initial blank layer texture uploads immediately so staging buffers
-        // are reclaimed even if the window starts occluded before its first frame submit.
-        queue.submit(std::iter::empty());
+        let live_dab_uniforms = LiveDabUniforms {
+            canvas_size: [w as f32, h as f32],
+            _pad: [0.0, 0.0],
+        };
+        let live_dab_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("saier-live-dab-uniforms"),
+            contents: bytemuck::bytes_of(&live_dab_uniforms),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let live_dab_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("saier-live-dab-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let live_dab_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("saier-live-dab-bg"),
+            layout: &live_dab_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: live_dab_uniform_buf.as_entire_binding(),
+            }],
+        });
+        let live_dab_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("saier-live-dab-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/live_dab.wgsl").into()),
+        });
+        let live_dab_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("saier-live-dab-pipeline-layout"),
+            bind_group_layouts: &[Some(&live_dab_bgl)],
+            immediate_size: 0,
+        });
+        let live_dab_instance_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<GpuLiveDab>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 16,
+                    shader_location: 1,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+            ],
+        };
+        let live_dab_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("saier-live-dab-pipeline"),
+            layout: Some(&live_dab_layout),
+            vertex: wgpu::VertexState {
+                module: &live_dab_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(live_dab_instance_layout)],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &live_dab_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let live_dab_instance_cap = 1024usize;
+        let live_dab_instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("saier-live-dab-instances"),
+            size: (live_dab_instance_cap * std::mem::size_of::<GpuLiveDab>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        // Clear the GPU live-stroke layer and flush blank layer uploads immediately so
+        // staging buffers are reclaimed even if the window starts occluded before frame 1.
+        Self::clear_live_texture_now(device, queue, &layers.live_stroke_view);
 
         Self {
             pipeline,
@@ -718,10 +901,19 @@ impl PresentRenderer {
             bgl,
             sampler,
             tex_format,
+            surface_is_srgb,
             bind_group,
-            committed_tex,
-            overlay_tex,
-            proposal_tex,
+            committed_tex: layers.committed_tex,
+            overlay_tex: layers.overlay_tex,
+            proposal_tex: layers.proposal_tex,
+            live_stroke_tex: layers.live_stroke_tex,
+            live_stroke_view: layers.live_stroke_view,
+            live_dab_pipeline,
+            live_dab_uniform_buf,
+            live_dab_bg,
+            live_dab_instance_buf,
+            live_dab_instance_cap,
+            live_stroke_has_content: false,
             canvas_width: w,
             canvas_height: h,
             atlas: TileAtlasManager::new(1024),
@@ -767,6 +959,11 @@ impl PresentRenderer {
         self.dirty_tile_uploads
     }
 
+    #[must_use]
+    pub const fn live_stroke_has_content(&self) -> bool {
+        self.live_stroke_has_content
+    }
+
     /// Recreates internal canvas textures and bind group when the document dimensions change.
     pub fn resize_canvas(
         &mut self,
@@ -780,25 +977,86 @@ impl PresentRenderer {
         if self.canvas_width == w && self.canvas_height == h {
             return;
         }
-        let (committed_tex, overlay_tex, proposal_tex) =
-            Self::create_layer_textures(device, queue, self.tex_format, w, h);
-        let bind_group = Self::create_bind_group(
-            device,
-            &self.bgl,
-            &self.uniform_buf,
-            &self.sampler,
-            &committed_tex,
-            &overlay_tex,
-            &proposal_tex,
+        let layers = Self::create_layer_textures(device, queue, self.tex_format, w, h);
+        let bind_group =
+            Self::create_bind_group(device, &self.bgl, &self.uniform_buf, &self.sampler, &layers);
+        let live_dab_uniforms = LiveDabUniforms {
+            canvas_size: [w as f32, h as f32],
+            _pad: [0.0, 0.0],
+        };
+        queue.write_buffer(
+            &self.live_dab_uniform_buf,
+            0,
+            bytemuck::bytes_of(&live_dab_uniforms),
         );
-        self.committed_tex = committed_tex;
-        self.overlay_tex = overlay_tex;
-        self.proposal_tex = proposal_tex;
+        self.committed_tex = layers.committed_tex;
+        self.overlay_tex = layers.overlay_tex;
+        self.proposal_tex = layers.proposal_tex;
+        self.live_stroke_tex = layers.live_stroke_tex;
+        self.live_stroke_view = layers.live_stroke_view;
+        self.live_stroke_has_content = false;
         self.bind_group = bind_group;
         self.canvas_width = w;
         self.canvas_height = h;
-        // Flush blank uploads immediately so Metal staging buffers are reclaimed.
-        queue.submit(std::iter::empty());
+        // Clear the GPU live-stroke layer and flush blank uploads immediately so Metal staging buffers are reclaimed.
+        Self::clear_live_texture_now(device, queue, &self.live_stroke_view);
+    }
+
+    /// Headless smoke helper verifying GPU instanced live-dab stamping and clearing against an offscreen target.
+    pub fn exercise_live_stroke_for_test(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        dabs: &[GpuLiveDab],
+    ) -> bool {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("saier-live-stroke-test"),
+        });
+        if !dabs.is_empty() {
+            if dabs.len() > self.live_dab_instance_cap {
+                let next_cap = dabs.len().next_power_of_two().max(1024);
+                self.live_dab_instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("saier-live-dab-instances"),
+                    size: (next_cap * std::mem::size_of::<GpuLiveDab>()) as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.live_dab_instance_cap = next_cap;
+            }
+            queue.write_buffer(&self.live_dab_instance_buf, 0, bytemuck::cast_slice(dabs));
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("saier-live-dab-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.live_stroke_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.live_dab_pipeline);
+                pass.set_bind_group(0, &self.live_dab_bg, &[]);
+                pass.set_vertex_buffer(0, self.live_dab_instance_buf.slice(..));
+                pass.draw(0..6, 0..dabs.len() as u32);
+            }
+            self.live_stroke_has_content = true;
+        }
+        queue.submit(Some(encoder.finish()));
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        let had_content = self.live_stroke_has_content;
+        Self::clear_live_texture_now(device, queue, &self.live_stroke_view);
+        self.live_stroke_has_content = false;
+        had_content
     }
 
     /// Binds an acquired swapchain [`wgpu::SurfaceTexture`] to this renderer for one frame.
@@ -806,7 +1064,7 @@ impl PresentRenderer {
     /// All `queue.write_*` uploads live on [`PresentFrame`] so callers cannot enqueue Metal/GPU
     /// staging buffers when surface acquisition fails (e.g. `Occluded` or `Timeout`).
     #[must_use]
-    pub fn begin_frame(&self, surface_texture: wgpu::SurfaceTexture) -> PresentFrame<'_> {
+    pub fn begin_frame(&mut self, surface_texture: wgpu::SurfaceTexture) -> PresentFrame<'_> {
         PresentFrame {
             renderer: self,
             surface_texture,
@@ -819,7 +1077,7 @@ impl PresentRenderer {
 /// Enforces at compile time that per-frame GPU uploads (`upload_*`, `update_uniforms`) only
 /// happen after a [`wgpu::SurfaceTexture`] has been successfully acquired.
 pub struct PresentFrame<'a> {
-    renderer: &'a PresentRenderer,
+    renderer: &'a mut PresentRenderer,
     surface_texture: wgpu::SurfaceTexture,
 }
 
@@ -876,8 +1134,92 @@ impl PresentFrame<'_> {
         );
     }
 
+    pub fn clear_live_stroke(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        if !self.renderer.live_stroke_has_content {
+            return;
+        }
+        let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("saier-live-stroke-clear-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.renderer.live_stroke_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        self.renderer.live_stroke_has_content = false;
+    }
+
+    pub fn stamp_live_dabs(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        dabs: &[GpuLiveDab],
+        clear_first: bool,
+    ) {
+        if dabs.is_empty() {
+            if clear_first {
+                self.clear_live_stroke(encoder);
+            }
+            return;
+        }
+        if dabs.len() > self.renderer.live_dab_instance_cap {
+            let next_cap = dabs.len().next_power_of_two().max(1024);
+            self.renderer.live_dab_instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("saier-live-dab-instances"),
+                size: (next_cap * std::mem::size_of::<GpuLiveDab>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.renderer.live_dab_instance_cap = next_cap;
+        }
+        queue.write_buffer(
+            &self.renderer.live_dab_instance_buf,
+            0,
+            bytemuck::cast_slice(dabs),
+        );
+        let load = if clear_first {
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+        } else {
+            wgpu::LoadOp::Load
+        };
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("saier-live-dab-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.renderer.live_stroke_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.renderer.live_dab_pipeline);
+            pass.set_bind_group(0, &self.renderer.live_dab_bg, &[]);
+            pass.set_vertex_buffer(0, self.renderer.live_dab_instance_buf.slice(..));
+            pass.draw(0..6, 0..dabs.len() as u32);
+        }
+        self.renderer.live_stroke_has_content = true;
+    }
+
     pub fn update_uniforms(&self, queue: &wgpu::Queue, uniforms: &PresentUniforms) {
-        queue.write_buffer(&self.renderer.uniform_buf, 0, bytemuck::bytes_of(uniforms));
+        let mut adjusted = *uniforms;
+        adjusted.surface_is_srgb = u32::from(self.renderer.surface_is_srgb);
+        queue.write_buffer(&self.renderer.uniform_buf, 0, bytemuck::bytes_of(&adjusted));
     }
 
     #[must_use]
@@ -888,6 +1230,23 @@ impl PresentFrame<'_> {
     }
 
     pub fn render(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
+        self.render_clipped(encoder, target, None);
+    }
+
+    pub fn render_clipped(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        scissor_rect: Option<[u32; 4]>,
+    ) {
+        let tex_size = self.surface_texture.texture.size();
+        let clamped_scissor = scissor_rect.map(|[x, y, w, h]| {
+            let x0 = x.min(tex_size.width);
+            let y0 = y.min(tex_size.height);
+            let x1 = x.saturating_add(w).min(tex_size.width);
+            let y1 = y.saturating_add(h).min(tex_size.height);
+            [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)]
+        });
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("saier-canvas-present-pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -909,6 +1268,12 @@ impl PresentFrame<'_> {
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        if let Some([sx, sy, sw, sh]) = clamped_scissor {
+            if sw == 0 || sh == 0 {
+                return;
+            }
+            pass.set_scissor_rect(sx, sy, sw, sh);
+        }
         pass.set_pipeline(&self.renderer.pipeline);
         pass.set_bind_group(0, &self.renderer.bind_group, &[]);
         pass.draw(0..3, 0..1);

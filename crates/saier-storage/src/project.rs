@@ -144,6 +144,12 @@ impl SaierProjectDb {
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 zstd_blob BLOB NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS previews (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                width INTEGER NOT NULL,
+                height INTEGER NOT NULL,
+                png_bytes BLOB NOT NULL
+            );
             ",
         )?;
         Ok(Self { conn })
@@ -433,6 +439,36 @@ impl SaierProjectDb {
         if let Some(row) = rows.next()? {
             let blob: Vec<u8> = row.get(0)?;
             Ok(Some(blob))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Saves or replaces the embedded PNG preview thumbnail in the `.saier` container.
+    pub fn save_preview_png(
+        &mut self,
+        width: u32,
+        height: u32,
+        png_bytes: &[u8],
+    ) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO previews (id, width, height, png_bytes) VALUES (1, ?1, ?2, ?3)",
+            params![width as i64, height as i64, png_bytes],
+        )?;
+        Ok(())
+    }
+
+    /// Loads the embedded PNG preview thumbnail `(width, height, png_bytes)` if present.
+    pub fn load_preview_png(&self) -> Result<Option<(u32, u32, Vec<u8>)>, StorageError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT width, height, png_bytes FROM previews WHERE id = 1")?;
+        let mut rows = stmt.query([])?;
+        if let Some(row) = rows.next()? {
+            let w: i64 = row.get(0)?;
+            let h: i64 = row.get(1)?;
+            let bytes: Vec<u8> = row.get(2)?;
+            Ok(Some((w.max(0) as u32, h.max(0) as u32, bytes)))
         } else {
             Ok(None)
         }

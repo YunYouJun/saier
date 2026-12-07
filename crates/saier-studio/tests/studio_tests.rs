@@ -11,8 +11,9 @@ use saier_studio::frame_pacing::{
 };
 use saier_studio::i18n::{blend_label, tool_label, Locale};
 use saier_studio::keymap::{KeyChord, KeyCodeName, KeyCommand, KeymapPreset, KeymapRegistry};
+use saier_studio::prefs::{StudioPreferences, WindowGeometryPrefs};
 use saier_studio::theme::{ThemeRegistry, ThemeSpec};
-use saier_studio::{is_macos_app_bundle_exe, resolve_launch_mode};
+use saier_studio::{extract_initial_open_file, is_macos_app_bundle_exe, resolve_launch_mode};
 
 #[test]
 fn selection_and_free_transform_commit_and_undo_cleanly() {
@@ -392,6 +393,31 @@ fn macos_bundle_detection_and_launch_mode_resolution() {
             explicit
         );
     }
+
+    assert_eq!(
+        resolve_launch_mode(&["C:\\art\\demo.saier".to_owned()], false, true),
+        "desktop"
+    );
+    assert_eq!(
+        resolve_launch_mode(&["/tmp/sketch.PNG".to_owned()], false, true),
+        "desktop"
+    );
+    assert_eq!(
+        resolve_launch_mode(&["unknown-flag".to_owned()], true, true),
+        "unknown-flag"
+    );
+
+    assert_eq!(
+        extract_initial_open_file(&["C:\\art\\demo.saier".to_owned()]),
+        Some(Path::new("C:\\art\\demo.saier").to_path_buf())
+    );
+    assert_eq!(
+        extract_initial_open_file(&["-psn_0_42".to_owned(), "sketch.png".to_owned()]),
+        Some(Path::new("sketch.png").to_path_buf())
+    );
+    assert_eq!(extract_initial_open_file(&["desktop".to_owned()]), None);
+    assert_eq!(extract_initial_open_file(&["self-check".to_owned()]), None);
+    assert_eq!(extract_initial_open_file(&["-psn_0_42".to_owned()]), None);
 }
 
 #[test]
@@ -480,4 +506,90 @@ fn per_tool_profiles_and_brush_icon_customization_work_end_to_end() {
 
     ctrl.apply_action(StudioAction::ResetActiveBrushIcon, 1440.0, 900.0);
     assert_eq!(ctrl.view_model().active_brush_icon, "pen");
+}
+
+#[test]
+fn window_geometry_and_dock_width_preferences_roundtrip_and_backcompat() {
+    // Legacy JSON without window_geometry / dock widths still deserializes cleanly.
+    let legacy_json = r#"{"locale":"ZhCn","show_left_dock":true}"#;
+    let legacy: StudioPreferences =
+        serde_json::from_str(legacy_json).expect("deserialize legacy prefs");
+    assert_eq!(legacy.locale, Some(Locale::ZhCn));
+    assert_eq!(legacy.window_geometry, None);
+    assert_eq!(legacy.left_dock_width, None);
+    assert_eq!(legacy.right_dock_width, None);
+
+    // Full preferences roundtrip to disk via save_to_path / load_from_path.
+    let path = std::env::temp_dir().join(format!(
+        "saier-test-window-prefs-{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let prefs = StudioPreferences {
+        window_geometry: Some(WindowGeometryPrefs {
+            x: -1800,
+            y: 64,
+            width: 1920,
+            height: 1080,
+            maximized: true,
+        }),
+        left_dock_width: Some(284.5),
+        right_dock_width: Some(312.0),
+        ..StudioPreferences::default()
+    };
+    prefs.save_to_path(&path).expect("save prefs");
+    let loaded = StudioPreferences::load_from_path(&path);
+    let _ = std::fs::remove_file(&path);
+
+    assert_eq!(loaded.window_geometry, prefs.window_geometry);
+    assert_eq!(loaded.left_dock_width, Some(284.5));
+    assert_eq!(loaded.right_dock_width, Some(312.0));
+
+    // Controller clamps loaded dock widths and applies updates cleanly.
+    let mut ctrl = StudioController::new();
+    ctrl.apply_loaded_preferences(loaded, false, false);
+    assert_eq!(
+        ctrl.window_geometry_pref(),
+        Some(WindowGeometryPrefs {
+            x: -1800,
+            y: 64,
+            width: 1920,
+            height: 1080,
+            maximized: true,
+        })
+    );
+    assert_eq!(ctrl.left_dock_width_pref(), Some(284.5));
+    assert_eq!(ctrl.right_dock_width_pref(), Some(312.0));
+    assert!(ctrl.update_dock_widths(Some(999.0), Some(100.0)));
+    assert_eq!(ctrl.left_dock_width_pref(), Some(340.0));
+    assert_eq!(ctrl.right_dock_width_pref(), Some(248.0));
+}
+
+#[test]
+fn auto_system_theme_tracks_os_until_user_pins_theme() {
+    let mut ctrl = StudioController::new();
+    ctrl.apply_loaded_preferences(StudioPreferences::default(), false, false);
+
+    // Unpinned: switches smoothly between light and dark OS preference.
+    assert!(ctrl.apply_system_theme_if_auto(true));
+    assert_eq!(ctrl.themes().active().id, "saier_light");
+    assert!(!ctrl.apply_system_theme_if_auto(true));
+
+    assert!(ctrl.apply_system_theme_if_auto(false));
+    assert_eq!(ctrl.themes().active().id, "saier_dark");
+
+    // Once user explicitly toggles/selects a theme, OS changes no longer override it.
+    ctrl.apply_action(StudioAction::ToggleTheme, 1440.0, 900.0);
+    assert_eq!(ctrl.themes().active().id, "saier_light");
+    assert!(!ctrl.apply_system_theme_if_auto(false));
+    assert_eq!(ctrl.themes().active().id, "saier_light");
+
+    ctrl.apply_action(
+        StudioAction::SelectTheme("saier_dark".to_owned()),
+        1440.0,
+        900.0,
+    );
+    assert_eq!(ctrl.themes().active().id, "saier_dark");
+    assert!(!ctrl.apply_system_theme_if_auto(true));
+    assert_eq!(ctrl.themes().active().id, "saier_dark");
 }

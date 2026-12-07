@@ -1268,18 +1268,22 @@ pub fn icon_pill_button(
     tooltip: &str,
 ) -> Response {
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let hover_t = ui.ctx().animate_bool(resp.id, resp.hovered());
     if active {
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(8), active_fill);
+            .rect_filled(rect, CornerRadius::same(7), active_fill);
         ui.painter().rect_stroke(
             rect,
-            CornerRadius::same(8),
-            Stroke::new(1.0, active_border),
+            CornerRadius::same(7),
+            Stroke::new(1.0, active_border.gamma_multiply(0.55)),
             egui::StrokeKind::Inside,
         );
-    } else if resp.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(8), hover_fill);
+    } else if hover_t > 0.01 {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(7),
+            hover_fill.gamma_multiply(hover_t),
+        );
     }
     let icon_color = if active { active_border } else { fg };
     paint_icon(ui.painter(), rect, kind, icon_color, 1.6);

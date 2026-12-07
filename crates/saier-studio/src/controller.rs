@@ -11,15 +11,16 @@ use saier_brush::{
     apply_liquify_dab, apply_smudge_dab_with_source, erase_vector_strokes_at,
     export_single_preset_package, find_nearest_control_point, find_nearest_stroke_segment,
     parse_brush_package_json, rasterize_dab_into_tile, rasterize_vector_strokes_to_tiles,
-    simplify_polyline_rdp, touched_tile_range_for_disk, touched_tiles_for_dab, BrushPreset,
-    BrushTextureKind, CustomBrushTip, DabGenerator, LiquifyMode, LiquifyParams, SmudgeConfig,
-    SmudgeState, Stabilizer, StrokePoint, StrokePredictor, VectorEraseMode,
+    simplify_polyline_rdp, touched_tile_range_for_disk, touched_tiles_for_dab, BrushDab,
+    BrushPreset, BrushTextureKind, CustomBrushTip, DabGenerator, GlobalPressureCurve, LiquifyMode,
+    LiquifyParams, PressureCurvePreset, SmudgeConfig, SmudgeState, Stabilizer, StrokePoint,
+    StrokePredictor, VectorEraseMode,
 };
 use saier_command::{
     AuthorKind, CommitId, DocumentStore, KernelCommand, LiveStrokeSession, NodeKind,
     NodePropsPatch, TileDelta, TreeOp, VectorOp,
 };
-use saier_gpu::{FrameTelemetry, GpuEngine, PresentUniforms};
+use saier_gpu::{FrameTelemetry, GpuEngine, GpuLiveDab, PresentUniforms};
 use saier_mcp::McpToolRouter;
 use saier_scene::{
     blend_premul_pixel, composite_roi, composite_roi_with_layer_override,
@@ -42,6 +43,15 @@ use saier_timelapse::{
 use crate::bridge::{
     configured_bridge_port, BridgeDecodedSync, BridgeExportSnapshot, BridgeServer,
 };
+use crate::cursor::{
+    should_draw_brush_ring, BrushCursorSpec, BrushRingKind, CanvasCursorInput, CanvasNavState,
+    TransformHoverZone,
+};
+use crate::diagnostics::{
+    build_github_issue_url, crashes_dir, current_display_info, detect_unseen_crash_in_dir,
+    export_diagnostic_bundle, mark_crash_seen_in_dir, recent_input_events, CanvasDiagnosticState,
+    DiagnosticSnapshot, PendingCrashReport, INPUT_TRACE_CAPACITY,
+};
 use crate::filters::{
     apply_brightness_contrast, apply_gaussian_blur, apply_hue_saturation, apply_invert_colors,
     apply_levels, apply_outline_stroke, apply_tone_curves,
@@ -50,14 +60,20 @@ use crate::i18n::{
     key_command_label, keymap_preset_label, plugin_action_description, plugin_action_label,
     plugin_description, plugin_name, texture_label, theme_display_name, tool_label, Locale,
 };
-use crate::keymap::{KeyCommand, KeymapPreset, KeymapRegistry};
+use crate::keymap::{KeyChord, KeyCommand, KeymapPreset, KeymapRegistry};
+use crate::native_dialog::{open_external_url, pick_save_file, reveal_path_in_file_manager};
 use crate::plugin::{register_builtin_plugins, PluginHost, PluginManifest, PluginRegistry};
-use crate::prefs::{autosave_project_path, StudioPreferences};
+use crate::prefs::{
+    autosave_project_path, recent_paths_equal, recent_thumbnail_key, recent_thumbnails_dir,
+    updates_cache_dir, DockSide, PenButtonAction, RecentArtworkEntry, SplitViewMode, StudioPanelId,
+    StudioPreferences, WindowGeometryPrefs, WorkspaceLayout, WorkspacePreset,
+};
 use crate::rulers::{
     expand_symmetry_dabs, expand_symmetry_point, snap_stroke_point, RulerMode, RulerState,
     SymmetryMode, SymmetryState,
 };
 use crate::theme::{ThemeRegistry, ThemeSpec};
+use crate::updater::{self, TargetPlatform, UpdateInfo, UpdateJobEvent, UpdateState};
 
 pub const CANVAS_W: u32 = 1024;
 pub const CANVAS_H: u32 = 1024;
@@ -265,6 +281,25 @@ pub enum ActivePopover {
     Actions,
     PluginsAndKeys,
     Reference3D,
+    Shortcuts,
+    About,
+    Welcome,
+    Onboarding,
+}
+
+/// Rich view-model metadata for one recent artwork entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecentArtworkView {
+    pub path: String,
+    pub title: String,
+    pub parent_dir: String,
+    pub format_badge: String,
+    pub width: u32,
+    pub height: u32,
+    pub last_opened_unix_secs: u64,
+    pub pinned: bool,
+    pub exists: bool,
+    pub thumbnail_key: String,
 }
 
 /// Active tab inside the 3D Reference & Blender Bridge popover.
@@ -400,6 +435,8 @@ pub struct StudioViewModel {
     pub predicted_stroke_screen: Vec<[f32; 2]>,
     pub brush_resize_preview: Option<([f32; 2], f32)>,
     pub straight_line_preview_screen: Option<([f32; 2], [f32; 2])>,
+    pub show_brush_cursor_ring: bool,
+    pub canvas_hud_badge: Option<String>,
     pub watercolor_dilution: f32,
     pub watercolor_persistence: f32,
     pub watercolor_wet_edge: f32,
@@ -407,6 +444,11 @@ pub struct StudioViewModel {
     pub pressure_gamma: f32,
     pub pressure_affects_size: bool,
     pub pressure_affects_opacity: bool,
+    pub global_pressure_curve: GlobalPressureCurve,
+    pub live_raw_pressure: f32,
+    pub live_mapped_pressure: f32,
+    pub pen_button_1: PenButtonAction,
+    pub pen_button_2: PenButtonAction,
     pub fill_tolerance: f32,
     pub fill_close_gap_px: u32,
     pub fill_expand_px: i32,
@@ -432,6 +474,7 @@ pub struct StudioViewModel {
     pub show_left_dock: bool,
     pub show_right_dock: bool,
     pub show_layers_panel: bool,
+    pub workspace_layout: WorkspaceLayout,
     pub active_popover: ActivePopover,
     pub timelapse_frames: usize,
     pub timelapse_bytes: usize,
@@ -454,6 +497,7 @@ pub struct StudioViewModel {
     pub cursor_screen_pos: Option<[f32; 2]>,
     pub cursor_doc_pos: Option<[f32; 2]>,
     pub eyedropper_loupe: Option<([f32; 2], [f32; 4])>,
+    pub eyedropper_compare_color: Option<[f32; 4]>,
     pub canvas_bounds_screen: [f32; 4],
     pub selection_op: SelectionOp,
     pub has_selection: bool,
@@ -481,6 +525,7 @@ pub struct StudioViewModel {
     pub available_themes: Vec<(String, String, bool)>,
     pub keymap_preset: KeymapPreset,
     pub keymap_bindings: Vec<(String, String)>,
+    pub keymap_snapshot: KeymapRegistry,
     pub tool_shortcuts: Vec<(ActiveTool, String)>,
     pub plugins: Vec<(PluginManifest, bool)>,
     pub perspective_overlay: PerspectiveOverlayViewModel,
@@ -490,6 +535,10 @@ pub struct StudioViewModel {
     pub quit_confirm_open: bool,
     pub autosave_available: bool,
     pub recent_files: Vec<String>,
+    pub recent_artworks: Vec<RecentArtworkView>,
+    pub onboarding_completed: bool,
+    pub onboarding_step: u8,
+    pub show_welcome_on_startup: bool,
     pub has_clipboard: bool,
     pub tabs: Vec<DocumentTabView>,
     pub active_tab_index: usize,
@@ -498,6 +547,42 @@ pub struct StudioViewModel {
     pub transform_mesh_points_screen: Vec<[f32; 2]>,
     pub ref_image: ReferenceImageViewModel,
     pub animation: AnimationViewModel,
+    pub update: UpdateViewModel,
+    pub pending_crash_summary: Option<String>,
+    pub pending_crash_path: Option<String>,
+}
+
+/// Minimal per-frame overlay data needed while actively painting on the canvas,
+/// avoiding full [`StudioViewModel`] projection and UI tree rebuilds.
+#[derive(Clone, Debug)]
+pub struct LiveStrokeOverlayData {
+    pub predicted_stroke_screen: Vec<[f32; 2]>,
+    pub stabilizer_guide_screen: Option<([f32; 2], [f32; 2])>,
+    pub brush_color: [f32; 4],
+    pub brush_opacity: f32,
+    pub brush_radius: f32,
+    pub zoom: f32,
+    pub is_erase: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateViewModel {
+    pub current_version: String,
+    pub auto_check_updates: bool,
+    pub env_disabled: bool,
+    pub skipped_version: Option<String>,
+    pub state: UpdateState,
+    pub show_banner: bool,
+}
+
+impl UpdateViewModel {
+    #[must_use]
+    pub const fn has_available_or_ready_update(&self) -> bool {
+        matches!(
+            self.state,
+            UpdateState::Available(_) | UpdateState::ReadyToInstall { .. }
+        )
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -549,6 +634,21 @@ impl StudioViewModel {
             .iter()
             .find(|(t, _)| *t == tool)
             .map_or(tool.default_icon_id(), |(_, id)| id.as_str())
+    }
+
+    #[must_use]
+    pub fn shortcut_for(&self, cmd: KeyCommand) -> String {
+        self.keymap_snapshot.shortcut_for(cmd).unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn chord_for(&self, cmd: KeyCommand) -> Option<KeyChord> {
+        self.keymap_snapshot.chord_for(cmd)
+    }
+
+    #[must_use]
+    pub fn is_command_customized(&self, cmd: KeyCommand) -> bool {
+        self.keymap_snapshot.is_customized(cmd)
     }
 }
 
@@ -611,6 +711,7 @@ pub enum StudioAction {
     Redo,
     ResetView,
     ZoomBy(f32),
+    ZoomActualPixels,
     ToggleFlipHorizontal,
     RotateBy(f32),
     SetRotation(f32),
@@ -732,6 +833,13 @@ pub enum StudioAction {
     SetSymmetryAxis([f32; 2]),
     SetSymmetryRadialCount(u8),
     SetKeymapPreset(KeymapPreset),
+    RebindKeyCommand {
+        command: KeyCommand,
+        chord: KeyChord,
+    },
+    UnbindKeyCommand(KeyCommand),
+    ResetKeyCommand(KeyCommand),
+    ResetKeymapToPreset,
     ExecuteKeyCommand(KeyCommand),
     RunPluginAction {
         plugin_id: String,
@@ -857,6 +965,43 @@ pub enum StudioAction {
     SetAnimationFps(f32),
     ToggleOnionSkin,
     SetOnionSkinOpacity(f32),
+    SetAutoCheckUpdates(bool),
+    CheckForUpdates,
+    DownloadUpdate,
+    LaunchDownloadedUpdate,
+    DismissUpdateBanner,
+    SkipUpdateVersion(String),
+    ExportDiagnostics,
+    ExportDiagnosticsTo(PathBuf),
+    OpenGitHubIssue,
+    OpenCrashLogsDir,
+    DismissCrashNotice,
+    SetGlobalPressureCurve(GlobalPressureCurve),
+    ApplyPressureCurvePreset(PressureCurvePreset),
+    SetPenButtonAction {
+        button: u8,
+        action: PenButtonAction,
+    },
+    SetWorkspacePreset(WorkspacePreset),
+    TogglePanelSide(StudioPanelId),
+    TogglePanelCollapsed(StudioPanelId),
+    SetSplitViewMode(SplitViewMode),
+    ToggleSplitGrayscale,
+    SetOnboardingStep(u8),
+    CompleteOnboarding,
+    ReopenOnboarding,
+    SetShowWelcomeOnStartup(bool),
+    OpenWelcomeHub,
+    StartNewArtworkFromWelcome {
+        width: u32,
+        height: u32,
+    },
+    OpenRecentArtwork(PathBuf),
+    TogglePinRecentArtwork(String),
+    RemoveRecentArtwork(String),
+    RevealRecentArtwork(PathBuf),
+    PruneMissingRecentArtworks,
+    ClearRecentArtworks,
 }
 
 #[derive(Clone, Debug)]
@@ -1405,7 +1550,7 @@ impl ToolBrushProfile {
                 scatter: 0.0,
                 size_jitter: 0.0,
                 angle_jitter: 0.0,
-                stabilizer_level: 4,
+                stabilizer_level: 3,
                 tip_id: "pencil-grain".to_owned(),
                 watercolor_dilution: 0.35,
                 watercolor_persistence: 0.78,
@@ -1439,7 +1584,7 @@ impl ToolBrushProfile {
                 scatter: 0.0,
                 size_jitter: 0.0,
                 angle_jitter: 0.0,
-                stabilizer_level: 4,
+                stabilizer_level: 3,
                 tip_id: "round-soft".to_owned(),
                 watercolor_dilution: 0.35,
                 watercolor_persistence: 0.78,
@@ -1524,7 +1669,7 @@ impl ToolBrushProfile {
                 scatter: 0.0,
                 size_jitter: 0.0,
                 angle_jitter: 0.0,
-                stabilizer_level: 5,
+                stabilizer_level: 3,
                 tip_id: "round-hard".to_owned(),
                 watercolor_dilution: 0.35,
                 watercolor_persistence: 0.78,
@@ -1580,6 +1725,10 @@ pub struct StudioController {
     pressure_gamma: f32,
     pressure_affects_size: bool,
     pressure_affects_opacity: bool,
+    global_pressure_curve: GlobalPressureCurve,
+    pressure_curve_lut: [f32; 256],
+    pen_button_1: PenButtonAction,
+    pen_button_2: PenButtonAction,
     fill_tolerance: f32,
     fill_close_gap_px: u32,
     fill_expand_px: i32,
@@ -1607,12 +1756,15 @@ pub struct StudioController {
     immersive_mode: bool,
     show_left_dock: bool,
     show_right_dock: bool,
+    workspace_layout: WorkspaceLayout,
     active_popover: ActivePopover,
     cursor_screen_pos: Option<[f32; 2]>,
     eyedropper_loupe: Option<([f32; 2], [f32; 4])>,
+    eyedropper_compare_color: Option<[f32; 4]>,
     brush_resize_preview: Option<([f32; 2], f32)>,
     shift_held: bool,
     alt_held: bool,
+    nav_state: CanvasNavState,
     pen_pressure: f32,
     pen_tilt_x: f32,
     pen_tilt_y: f32,
@@ -1644,6 +1796,10 @@ pub struct StudioController {
     thumbnails_revision: u64,
     navigator_rgba: Vec<u8>,
     navigator_revision: u64,
+    split_preview_w: u32,
+    split_preview_h: u32,
+    split_preview_rgba: Vec<u8>,
+    split_preview_revision: u64,
     active_proposal_id: Option<String>,
     proposal_opacity: f32,
     proposal_split_mode: bool,
@@ -1687,16 +1843,37 @@ pub struct StudioController {
     autosave_available_path: Option<PathBuf>,
     last_autosave_commit_id: Option<CommitId>,
     prefs_loaded: bool,
+    theme_pinned: bool,
+    window_geometry: Option<WindowGeometryPrefs>,
+    left_dock_width: Option<f32>,
+    right_dock_width: Option<f32>,
+    auto_check_updates: bool,
+    skipped_update_version: Option<String>,
+    update_state: UpdateState,
+    update_banner_dismissed: bool,
+    update_job_rx: Option<std::sync::mpsc::Receiver<UpdateJobEvent>>,
     recent_files: Vec<String>,
+    recent_artworks: Vec<RecentArtworkEntry>,
+    onboarding_completed: bool,
+    onboarding_step: u8,
+    show_welcome_on_startup: bool,
+    recent_thumbnails: HashMap<String, (u32, u32, Vec<u8>)>,
+    recent_thumbs_revision: u64,
     clipboard: Option<ClipboardBuffer>,
     tabs: Vec<DocumentTabSnapshot>,
     active_tab_index: usize,
     next_tab_id: u64,
     gpu_engine: Option<Arc<GpuEngine>>,
+    gpu_live_stroke_enabled: bool,
+    gpu_live_stroke_active: bool,
+    gpu_live_stroke_clear_pending: bool,
+    gpu_live_stroke_dabs: Vec<BrushDab>,
+    gpu_live_pending_dabs: Vec<GpuLiveDab>,
     liquify_mode: LiquifyMode,
     liquify_strength: f32,
     ref_image: ReferenceImageState,
     animation: AnimationState,
+    pending_crash_report: Option<PendingCrashReport>,
 }
 
 impl Default for StudioController {
@@ -1847,8 +2024,8 @@ impl StudioController {
             tool_icons: HashMap::new(),
             custom_brush_icons: HashMap::new(),
             brush_icons_revision: 0,
-            stabilizer_strength: 5.0 / 15.0,
-            stabilizer_level: 5,
+            stabilizer_strength: 3.0 / 15.0,
+            stabilizer_level: 3,
             watercolor_dilution: 0.35,
             watercolor_persistence: 0.78,
             watercolor_wet_edge: 0.18,
@@ -1856,6 +2033,10 @@ impl StudioController {
             pressure_gamma: 1.0,
             pressure_affects_size: true,
             pressure_affects_opacity: true,
+            global_pressure_curve: GlobalPressureCurve::default(),
+            pressure_curve_lut: GlobalPressureCurve::default().build_lut(),
+            pen_button_1: PenButtonAction::Eyedropper,
+            pen_button_2: PenButtonAction::PanCanvas,
             fill_tolerance: 0.12,
             fill_close_gap_px: 3,
             fill_expand_px: 1,
@@ -1895,12 +2076,15 @@ impl StudioController {
             immersive_mode: false,
             show_left_dock: true,
             show_right_dock: true,
+            workspace_layout: WorkspaceLayout::default(),
             active_popover: ActivePopover::None,
             cursor_screen_pos: None,
             eyedropper_loupe: None,
+            eyedropper_compare_color: None,
             brush_resize_preview: None,
             shift_held: false,
             alt_held: false,
+            nav_state: CanvasNavState::default(),
             pen_pressure: 1.0,
             pen_tilt_x: 0.0,
             pen_tilt_y: 0.0,
@@ -1911,7 +2095,7 @@ impl StudioController {
             smudge_touched: HashSet::new(),
             smudge_state: SmudgeState::new(),
             smudge_dirty: false,
-            stabilizer: Stabilizer::from_sai2_level(5),
+            stabilizer: Stabilizer::from_sai2_level(3),
             predictor: StrokePredictor::new(),
             dab_gen: DabGenerator::new(),
             stroke_points_count: 0,
@@ -1932,6 +2116,10 @@ impl StudioController {
             thumbnails_revision: 0,
             navigator_rgba: vec![250u8; (NAV_SIZE * NAV_SIZE * 4) as usize],
             navigator_revision: 0,
+            split_preview_w: 0,
+            split_preview_h: 0,
+            split_preview_rgba: Vec::new(),
+            split_preview_revision: 0,
             active_proposal_id: None,
             proposal_opacity: 0.7,
             proposal_split_mode: false,
@@ -1983,7 +2171,22 @@ impl StudioController {
             autosave_available_path: None,
             last_autosave_commit_id: None,
             prefs_loaded: false,
+            theme_pinned: false,
+            window_geometry: None,
+            left_dock_width: None,
+            right_dock_width: None,
+            auto_check_updates: true,
+            skipped_update_version: None,
+            update_state: UpdateState::Idle,
+            update_banner_dismissed: false,
+            update_job_rx: None,
             recent_files: Vec::new(),
+            recent_artworks: Vec::new(),
+            onboarding_completed: false,
+            onboarding_step: 0,
+            show_welcome_on_startup: true,
+            recent_thumbnails: HashMap::new(),
+            recent_thumbs_revision: 0,
             clipboard: None,
             tabs: vec![DocumentTabSnapshot::placeholder(
                 1,
@@ -1993,6 +2196,11 @@ impl StudioController {
             active_tab_index: 0,
             next_tab_id: 2,
             gpu_engine: None,
+            gpu_live_stroke_enabled: false,
+            gpu_live_stroke_active: false,
+            gpu_live_stroke_clear_pending: false,
+            gpu_live_stroke_dabs: Vec::new(),
+            gpu_live_pending_dabs: Vec::new(),
             liquify_mode: LiquifyMode::Push,
             liquify_strength: 0.55,
             ref_image: ReferenceImageState {
@@ -2000,6 +2208,7 @@ impl StudioController {
                 ..ReferenceImageState::default()
             },
             animation: AnimationState::default(),
+            pending_crash_report: None,
         };
         register_builtin_plugins(&mut ctrl.plugins, &mut ctrl.themes);
         ctrl.dark_theme = ctrl.themes.active().is_dark;
@@ -2036,28 +2245,46 @@ impl StudioController {
             self.free_transform = None;
             self.active_layer_cache.invalidate();
             self.live_dirty_tiles.clear();
+            self.reset_gpu_live_stroke();
             self.overlay_dirty = true;
             self.committed_dirty = true;
         }
     }
 
+    fn workspace_canvas_insets(&self) -> (f32, f32) {
+        if self.immersive_mode {
+            return (0.0, 0.0);
+        }
+        let mut left_inset = if self.workspace_layout.tool_strip_side == DockSide::Left {
+            46.0
+        } else {
+            0.0
+        };
+        let mut right_inset = if self.workspace_layout.tool_strip_side == DockSide::Right {
+            46.0
+        } else {
+            0.0
+        };
+        if self.show_left_dock {
+            left_inset += self.left_dock_width.unwrap_or(252.0).clamp(224.0, 340.0);
+        }
+        if self.show_right_dock {
+            right_inset += self.right_dock_width.unwrap_or(276.0).clamp(248.0, 360.0);
+        }
+        if self.workspace_layout.split_view != SplitViewMode::Off {
+            if self.workspace_layout.tool_strip_side == DockSide::Right {
+                left_inset += 280.0;
+            } else {
+                right_inset += 280.0;
+            }
+        }
+        (left_inset, right_inset)
+    }
+
     /// Fits and centers the document cleanly inside the visible central workspace between PC docks.
     pub fn center_canvas(&mut self, viewport_w: f32, viewport_h: f32) {
-        let left_inset = if self.immersive_mode {
-            0.0
-        } else if self.show_left_dock {
-            294.0
-        } else {
-            46.0
-        };
-        let right_inset = if self.immersive_mode {
-            0.0
-        } else if self.show_right_dock {
-            278.0
-        } else {
-            0.0
-        };
-        let top_inset = if self.immersive_mode { 0.0 } else { 42.0 };
+        let (left_inset, right_inset) = self.workspace_canvas_insets();
+        let top_inset = if self.immersive_mode { 0.0 } else { 88.0 };
         let bottom_inset = if self.immersive_mode { 0.0 } else { 26.0 };
 
         let avail_w = (viewport_w - left_inset - right_inset - 40.0).max(200.0);
@@ -2087,6 +2314,50 @@ impl StudioController {
 
     pub fn set_alt_held(&mut self, held: bool) {
         self.alt_held = held;
+    }
+
+    pub fn set_canvas_nav_state(&mut self, nav: CanvasNavState) {
+        self.nav_state = nav;
+        self.alt_held = nav.alt_held;
+    }
+
+    #[must_use]
+    pub fn active_layer_editable(&self) -> bool {
+        self.active_layer_is_visible()
+    }
+
+    /// Returns the hovered (or currently dragged) Free Transform handle zone at screen `(sx, sy)`.
+    #[must_use]
+    pub fn hover_transform_zone(&self, sx: f32, sy: f32) -> Option<TransformHoverZone> {
+        let ft = self.free_transform.as_ref()?;
+        let kind = match &ft.drag {
+            Some(drag) => drag.kind,
+            None => Self::hit_test_transform_handle(self, ft, sx, sy),
+        };
+        let zone = match kind {
+            TransformDragKind::Move => TransformHoverZone::Move,
+            TransformDragKind::Rotate => TransformHoverZone::Rotate,
+            TransformDragKind::MeshPoint(index) => TransformHoverZone::MeshPoint {
+                index,
+                dragging: ft.drag.is_some(),
+            },
+            TransformDragKind::Corner(index) => {
+                let center_doc = ft.current_center();
+                let center_scr = self.doc_to_screen(center_doc[0], center_doc[1]);
+                let corners = ft.corners_doc();
+                let corner_scr = corners
+                    .get(index)
+                    .map(|c| self.doc_to_screen(c[0], c[1]))
+                    .unwrap_or(center_scr);
+                let effective_angle_rad =
+                    (corner_scr[1] - center_scr[1]).atan2(corner_scr[0] - center_scr[0]);
+                TransformHoverZone::Corner {
+                    index,
+                    effective_angle_rad,
+                }
+            }
+        };
+        Some(zone)
     }
 
     #[must_use]
@@ -2450,7 +2721,7 @@ impl StudioController {
     }
 
     pub fn set_pen_pressure(&mut self, pressure: f32) {
-        self.pen_pressure = pressure.clamp(0.05, 1.0);
+        self.pen_pressure = pressure.clamp(0.0, 1.0);
     }
 
     pub fn set_pen_tilt(&mut self, x_deg: f32, y_deg: f32) {
@@ -2461,6 +2732,35 @@ impl StudioController {
     #[must_use]
     pub const fn pen_pressure(&self) -> f32 {
         self.pen_pressure
+    }
+
+    #[must_use]
+    pub const fn raw_pen_pressure(&self) -> f32 {
+        self.pen_pressure
+    }
+
+    /// Evaluates `raw` through the cached global stylus pressure curve LUT.
+    #[inline]
+    #[must_use]
+    pub fn map_stylus_pressure(&self, raw: f32) -> f32 {
+        GlobalPressureCurve::evaluate_lut(&self.pressure_curve_lut, raw)
+    }
+
+    /// Returns the calibrated stylus pressure ready for brush dynamics.
+    #[inline]
+    #[must_use]
+    pub fn mapped_pen_pressure(&self) -> f32 {
+        self.map_stylus_pressure(self.pen_pressure)
+    }
+
+    /// Returns the configured barrel button action for SDL pen button `button`.
+    #[must_use]
+    pub const fn pen_button_action(&self, button: u8) -> PenButtonAction {
+        match button {
+            0 | 1 => self.pen_button_1,
+            2 => self.pen_button_2,
+            _ => PenButtonAction::None,
+        }
     }
 
     #[must_use]
@@ -2492,6 +2792,9 @@ impl StudioController {
     }
 
     pub fn set_eyedropper_loupe(&mut self, loupe: Option<([f32; 2], [f32; 4])>) {
+        if loupe.is_none() {
+            self.eyedropper_compare_color = None;
+        }
         self.eyedropper_loupe = loupe;
     }
 
@@ -2660,6 +2963,42 @@ impl StudioController {
         }
         self.navigator_rgba = nav;
         self.navigator_revision = self.navigator_revision.wrapping_add(1);
+        if matches!(
+            self.workspace_layout.split_view,
+            SplitViewMode::CanvasPreview | SplitViewMode::CanvasMirror
+        ) {
+            if let Some((sw, sh, buf)) = build_split_preview_rgba(
+                self.canvas_w,
+                self.canvas_h,
+                self.workspace_layout.split_grayscale,
+                full,
+            ) {
+                self.split_preview_w = sw;
+                self.split_preview_h = sh;
+                self.split_preview_rgba = buf;
+                self.split_preview_revision = self.split_preview_revision.wrapping_add(1);
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn split_preview_pixels(&self) -> (u32, u32, &[u8], u64) {
+        (
+            self.split_preview_w,
+            self.split_preview_h,
+            &self.split_preview_rgba,
+            self.split_preview_revision,
+        )
+    }
+
+    #[must_use]
+    pub const fn recent_thumbnails_revision(&self) -> u64 {
+        self.recent_thumbs_revision
+    }
+
+    #[must_use]
+    pub const fn recent_thumbnails(&self) -> &HashMap<String, (u32, u32, Vec<u8>)> {
+        &self.recent_thumbnails
     }
 
     #[must_use]
@@ -2688,28 +3027,198 @@ impl StudioController {
         self.timelapse.flush_and_collect().len()
     }
 
-    /// Polls any in-flight background export or FFmpeg install job; returns `true` if a job finished.
+    /// Polls any in-flight background export, FFmpeg install, or update job; returns `true` if a job finished.
     pub fn poll_background_jobs(&mut self) -> bool {
-        let Some(rx) = self.bg_job_rx.as_ref() else {
+        let mut changed = self.poll_update_job();
+        if let Some(rx) = self.bg_job_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.bg_job_rx = None;
+                    self.bg_job_label = None;
+                    self.status_message = res.message;
+                    if res.refresh_backend {
+                        self.video_backend = detect_video_backend().0;
+                    }
+                    changed = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.bg_job_rx = None;
+                    self.bg_job_label = None;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Returns `true` when an async update check or installer download is running in the background.
+    #[must_use]
+    pub const fn has_pending_update_job(&self) -> bool {
+        self.update_job_rx.is_some()
+    }
+
+    /// Returns `true` when automatic startup update checks are enabled by user preference and environment.
+    #[must_use]
+    pub fn should_auto_check_updates(&self) -> bool {
+        self.auto_check_updates && !updater::is_auto_update_disabled_by_env()
+    }
+
+    /// Starts a background startup update check when enabled by preference and environment.
+    pub fn maybe_start_startup_update_check(&mut self) {
+        if self.should_auto_check_updates() {
+            self.start_update_check(false);
+        }
+    }
+
+    /// Polls any in-flight update check or download job; returns `true` if state updated.
+    pub fn poll_update_job(&mut self) -> bool {
+        let Some(rx) = self.update_job_rx.as_ref() else {
             return false;
         };
         match rx.try_recv() {
-            Ok(res) => {
-                self.bg_job_rx = None;
-                self.bg_job_label = None;
-                self.status_message = res.message;
-                if res.refresh_backend {
-                    self.video_backend = detect_video_backend().0;
-                }
+            Ok(ev) => {
+                self.update_job_rx = None;
+                self.handle_update_job_event(ev);
                 true
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => false,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.bg_job_rx = None;
-                self.bg_job_label = None;
-                true
+                self.update_job_rx = None;
+                false
             }
         }
+    }
+
+    /// Applies an [`UpdateJobEvent`] produced by a background check/download (also used in tests).
+    pub fn handle_update_job_event(&mut self, event: UpdateJobEvent) {
+        let loc = self.locale;
+        match event {
+            UpdateJobEvent::CheckFinished { manual, result } => match result {
+                Ok(manifest) => {
+                    let current = crate::app_version();
+                    if updater::is_newer_version(current, &manifest.version) {
+                        if !manual
+                            && self.skipped_update_version.as_deref()
+                                == Some(manifest.version.as_str())
+                        {
+                            self.update_state = UpdateState::Idle;
+                            return;
+                        }
+                        let info = UpdateInfo {
+                            current_version: current.to_owned(),
+                            latest_version: manifest.version.clone(),
+                            tag: manifest.tag.clone(),
+                            published_at: manifest.published_at.clone(),
+                            release_url: manifest.release_url.clone(),
+                            homepage: manifest.homepage.clone(),
+                            asset: updater::pick_platform_asset(
+                                &manifest,
+                                TargetPlatform::current(),
+                            ),
+                        };
+                        self.update_state = UpdateState::Available(info);
+                        self.update_banner_dismissed = false;
+                        self.status_message = format!(
+                            "{} v{}",
+                            loc.pick("发现新版本", "Update available"),
+                            manifest.version
+                        );
+                    } else if manual {
+                        self.update_state = UpdateState::UpToDate {
+                            checked_version: current.to_owned(),
+                        };
+                        self.status_message = format!(
+                            "{} (v{current})",
+                            loc.pick("当前已是最新版本", "Already up to date")
+                        );
+                    } else {
+                        self.update_state = UpdateState::Idle;
+                    }
+                }
+                Err(err) => {
+                    if manual {
+                        self.status_message =
+                            format!("{}: {err}", loc.pick("检查更新失败", "Update check failed"));
+                        self.update_state = UpdateState::Failed(err);
+                    } else {
+                        self.update_state = UpdateState::Idle;
+                    }
+                }
+            },
+            UpdateJobEvent::DownloadFinished { info, result } => match result {
+                Ok(installer_path) => {
+                    let ver = info.latest_version.clone();
+                    self.update_state = UpdateState::ReadyToInstall {
+                        info,
+                        installer_path,
+                    };
+                    self.update_banner_dismissed = false;
+                    self.status_message = format!(
+                        "{} v{}",
+                        loc.pick("更新已下载并校验完成", "Update downloaded and verified"),
+                        ver
+                    );
+                }
+                Err(err) => {
+                    self.status_message = format!(
+                        "{}: {err}",
+                        loc.pick("下载更新失败", "Update download failed")
+                    );
+                    self.update_state = UpdateState::Failed(err);
+                }
+            },
+        }
+    }
+
+    fn start_update_check(&mut self, manual: bool) {
+        if self.update_job_rx.is_some() {
+            return;
+        }
+        let loc = self.locale;
+        self.update_state = UpdateState::Checking { manual };
+        if manual {
+            self.status_message = loc
+                .pick("正在检查更新…", "Checking for updates…")
+                .to_owned();
+        }
+        let urls = updater::manifest_urls();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.update_job_rx = Some(rx);
+        let _ = std::thread::Builder::new()
+            .name("saier-update-check".to_owned())
+            .spawn(move || {
+                let result = updater::fetch_manifest(&urls);
+                let _ = tx.send(UpdateJobEvent::CheckFinished { manual, result });
+            });
+    }
+
+    fn start_update_download(&mut self) {
+        if self.update_job_rx.is_some() {
+            return;
+        }
+        let UpdateState::Available(info) = self.update_state.clone() else {
+            return;
+        };
+        let Some(asset) = info.asset.clone() else {
+            return;
+        };
+        let loc = self.locale;
+        self.update_state = UpdateState::Downloading(info.clone());
+        self.status_message = format!(
+            "{} v{}…",
+            loc.pick("正在下载更新", "Downloading update"),
+            info.latest_version
+        );
+        let dest_dir = updates_cache_dir().join(&info.latest_version);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.update_job_rx = Some(rx);
+        let _ = std::thread::Builder::new()
+            .name("saier-update-download".to_owned())
+            .spawn(move || {
+                let result = updater::download_and_verify_asset(&asset, &dest_dir);
+                let _ = tx.send(UpdateJobEvent::DownloadFinished { info, result });
+            });
     }
 
     /// Advances timelapse / trajectory replay animation while playing.
@@ -2822,23 +3331,122 @@ impl StudioController {
         self.active_popover
     }
 
+    #[must_use]
+    pub const fn cursor_screen_pos(&self) -> Option<[f32; 2]> {
+        self.cursor_screen_pos
+    }
+
+    #[must_use]
+    pub const fn tool(&self) -> ActiveTool {
+        self.tool
+    }
+
+    #[must_use]
+    pub const fn free_transform_active(&self) -> bool {
+        self.free_transform.is_some()
+    }
+
+    #[must_use]
+    pub const fn is_in_raster_stroke(&self) -> bool {
+        self.drawing_active
+            && self.live_session.is_some()
+            && self.free_transform.is_none()
+            && self.active_selection_drag.is_none()
+            && self.active_gradient_drag.is_none()
+            && self.active_vector_edit_drag.is_none()
+            && self.active_vector_freehand.is_none()
+    }
+
+    #[must_use]
+    pub fn brush_cursor_spec(&self) -> BrushCursorSpec {
+        let radius_px = (self.brush_radius * self.zoom)
+            .max(3.0)
+            .round()
+            .clamp(3.0, f32::from(u16::MAX)) as u16;
+        let roundness_pct = (self.brush_roundness.clamp(0.05, 1.0) * 100.0).round() as u8;
+        let eff_rot = if self.flip_h {
+            -(self.brush_rotation + self.rotation_rad)
+        } else {
+            self.brush_rotation + self.rotation_rad
+        };
+        let rotation_deg = eff_rot.to_degrees().rem_euclid(360.0).round() as i16;
+        let kind = if self.transparent_erase_mode {
+            BrushRingKind::TransparentErase
+        } else if self.tool == ActiveTool::Eraser {
+            BrushRingKind::Eraser
+        } else if self.tool == ActiveTool::SelectionPen {
+            BrushRingKind::SelectionPen
+        } else if self.tool == ActiveTool::SelectionEraser {
+            BrushRingKind::SelectionEraser
+        } else {
+            BrushRingKind::Normal
+        };
+        BrushCursorSpec {
+            radius_px,
+            roundness_pct,
+            rotation_deg,
+            kind,
+        }
+    }
+
+    fn build_predicted_stroke_screen(&self) -> Vec<[f32; 2]> {
+        if !(self.drawing_active
+            && self.stabilizer_level <= 15
+            && matches!(
+                self.tool,
+                ActiveTool::Pen
+                    | ActiveTool::Pencil
+                    | ActiveTool::Marker
+                    | ActiveTool::Airbrush
+                    | ActiveTool::Eraser
+            ))
+        {
+            return Vec::new();
+        }
+        let Some(last_pt) = self.predictor.last_point() else {
+            return Vec::new();
+        };
+        let max_pred = (self.brush_radius * 1.5).clamp(4.0, 14.0);
+        let future = self.predictor.predict_ahead(1, 6.0, max_pred);
+        if future.is_empty() {
+            return Vec::new();
+        }
+        let mut pts = Vec::with_capacity(future.len() + 1);
+        pts.push(self.doc_to_screen(last_pt.x, last_pt.y));
+        for p in future {
+            pts.push(self.doc_to_screen(p.x, p.y));
+        }
+        pts
+    }
+
+    /// Lightweight per-frame live stroke overlay data used on the fast drawing path.
+    #[must_use]
+    pub fn live_stroke_overlay_data(&self) -> LiveStrokeOverlayData {
+        let stabilizer_guide_screen = if self.drawing_active {
+            self.stabilizer.guide_segment().map(|(ink, raw)| {
+                (
+                    self.doc_to_screen(ink[0], ink[1]),
+                    self.doc_to_screen(raw[0], raw[1]),
+                )
+            })
+        } else {
+            None
+        };
+        LiveStrokeOverlayData {
+            predicted_stroke_screen: self.build_predicted_stroke_screen(),
+            stabilizer_guide_screen,
+            brush_color: self.color,
+            brush_opacity: self.brush_opacity,
+            brush_radius: self.brush_radius,
+            zoom: self.zoom,
+            is_erase: self.tool == ActiveTool::Eraser || self.transparent_erase_mode,
+        }
+    }
+
     /// Pans the canvas so document coordinate `(doc_x, doc_y)` sits at the center of the central workspace.
     pub fn pan_to_doc_point(&mut self, doc_x: f32, doc_y: f32, viewport_w: f32, viewport_h: f32) {
-        let left_inset = if self.immersive_mode {
-            0.0
-        } else if self.show_left_dock {
-            294.0
-        } else {
-            46.0
-        };
-        let right_inset = if self.immersive_mode {
-            0.0
-        } else if self.show_right_dock {
-            278.0
-        } else {
-            0.0
-        };
-        let top_inset = if self.immersive_mode { 0.0 } else { 42.0 };
+        let (left_inset, right_inset) = self.workspace_canvas_insets();
+        let top_inset = if self.immersive_mode { 0.0 } else { 88.0 };
         let bottom_inset = if self.immersive_mode { 0.0 } else { 26.0 };
 
         let target_sx = left_inset + (viewport_w - left_inset - right_inset) * 0.5;
@@ -2913,7 +3521,7 @@ impl StudioController {
             rotation_rad: self.rotation_rad,
             flip_h: u32::from(self.flip_h),
             show_grid: u32::from(self.show_grid),
-            _pad0: 0,
+            surface_is_srgb: 0,
             _pad1: 0,
         }
     }
@@ -3036,21 +3644,18 @@ impl StudioController {
         };
 
         let active_theme = self.themes.active().clone();
-        let available_themes = if include_settings_lists {
-            self.themes
-                .list()
-                .iter()
-                .map(|t| {
-                    (
-                        t.id.clone(),
-                        theme_display_name(self.locale, &t.id, &t.name),
-                        t.is_dark,
-                    )
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let available_themes: Vec<(String, String, bool)> = self
+            .themes
+            .list()
+            .iter()
+            .map(|t| {
+                (
+                    t.id.clone(),
+                    theme_display_name(self.locale, &t.id, &t.name),
+                    t.is_dark,
+                )
+            })
+            .collect();
         let keymap_bindings = if include_settings_lists {
             self.keymap
                 .bindings_with_commands()
@@ -3070,25 +3675,22 @@ impl StudioController {
                 (tool, s)
             })
             .collect();
-        let plugins = if include_settings_lists {
-            self.plugins
-                .list_manifests()
-                .into_iter()
-                .map(|(mut m, enabled)| {
-                    let pid = m.id.clone();
-                    m.name = plugin_name(self.locale, &pid, &m.name);
-                    m.description = plugin_description(self.locale, &pid, &m.description);
-                    for act in &mut m.actions {
-                        act.label = plugin_action_label(self.locale, &pid, &act.id, &act.label);
-                        act.description =
-                            plugin_action_description(self.locale, &pid, &act.id, &act.description);
-                    }
-                    (m, enabled)
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let plugins: Vec<(PluginManifest, bool)> = self
+            .plugins
+            .list_manifests()
+            .into_iter()
+            .map(|(mut m, enabled)| {
+                let pid = m.id.clone();
+                m.name = plugin_name(self.locale, &pid, &m.name);
+                m.description = plugin_description(self.locale, &pid, &m.description);
+                for act in &mut m.actions {
+                    act.label = plugin_action_label(self.locale, &pid, &act.id, &act.label);
+                    act.description =
+                        plugin_action_description(self.locale, &pid, &act.id, &act.description);
+                }
+                (m, enabled)
+            })
+            .collect();
 
         let perspective_overlay = if let Some(guide) = &self.perspective_guide {
             PerspectiveOverlayViewModel {
@@ -3206,12 +3808,29 @@ impl StudioController {
         let active_brush_icon = self.active_brush_icon_id();
         let mut custom_icon_ids: Vec<String> = self.custom_brush_icons.keys().cloned().collect();
         custom_icon_ids.sort();
-        let straight_line_preview_screen = if self.shift_held && !self.drawing_active {
+        let straight_line_preview_screen = if self.shift_held
+            && !self.drawing_active
+            && !self.nav_state.space_held
+            && !self.nav_state.alt_held
+            && !self.nav_state.ctrl_or_gui_held
+            && !self.nav_state.panning
+            && !self.nav_state.rotating
+            && !self.nav_state.scrub_zooming
+            && self.free_transform.is_none()
+            && matches!(
+                self.tool,
+                ActiveTool::Pen
+                    | ActiveTool::BinaryPen
+                    | ActiveTool::Pencil
+                    | ActiveTool::Marker
+                    | ActiveTool::Airbrush
+                    | ActiveTool::Eraser
+            ) {
             match (self.last_stroke_end_doc, self.cursor_screen_pos) {
                 (Some([dx0, dy0]), Some([sx1, sy1])) => {
                     let [dx1, dy1] = self.screen_to_doc(sx1, sy1);
-                    if (0.0..self.canvas_w as f32).contains(&dx1)
-                        && (0.0..self.canvas_h as f32).contains(&dy1)
+                    if self.is_doc_point_in_bounds([dx0, dy0])
+                        && self.is_doc_point_in_bounds([dx1, dy1])
                     {
                         Some((self.doc_to_screen(dx0, dy0), [sx1, sy1]))
                     } else {
@@ -3224,33 +3843,32 @@ impl StudioController {
             None
         };
 
-        let predicted_stroke_screen = if self.drawing_active
-            && self.stabilizer_level <= 15
-            && matches!(
-                self.tool,
-                ActiveTool::Pen
-                    | ActiveTool::Pencil
-                    | ActiveTool::Marker
-                    | ActiveTool::Airbrush
-                    | ActiveTool::Eraser
-            ) {
-            let max_pred = (self.brush_radius * 2.5).clamp(8.0, 28.0);
-            let future = self.predictor.predict_ahead(2, 8.0, max_pred);
-            if future.is_empty() {
-                Vec::new()
+        let show_brush_cursor_ring = self.cursor_screen_pos.is_some_and(|[sx, sy]| {
+            should_draw_brush_ring(&CanvasCursorInput {
+                pointer_over_canvas: true,
+                pointer_over_ui: false,
+                nav: self.nav_state,
+                tool: self.tool,
+                active_layer_editable: self.active_layer_editable(),
+                free_transform_active: self.free_transform.is_some(),
+                transform_hover: self.hover_transform_zone(sx, sy),
+            })
+        });
+
+        let canvas_hud_badge = if self.nav_state.rotating {
+            let deg = self.rotation_rad.to_degrees();
+            if self.shift_held {
+                Some(format!("↻ {deg:.0}° · 15°"))
             } else {
-                let mut pts = Vec::with_capacity(future.len() + 1);
-                if let Some([lx, ly]) = self.last_doc_pos {
-                    pts.push(self.doc_to_screen(lx, ly));
-                }
-                for p in future {
-                    pts.push(self.doc_to_screen(p.x, p.y));
-                }
-                pts
+                Some(format!("↻ {deg:.0}°"))
             }
+        } else if self.nav_state.scrub_zooming {
+            Some(format!("{:.0}%", self.zoom * 100.0))
         } else {
-            Vec::new()
+            None
         };
+
+        let predicted_stroke_screen = self.build_predicted_stroke_screen();
 
         let (active_layer_is_vector, vector_control_points_screen, vector_curve_preview_screen) = {
             let mut is_vec = false;
@@ -3375,6 +3993,8 @@ impl StudioController {
             predicted_stroke_screen,
             brush_resize_preview: self.brush_resize_preview,
             straight_line_preview_screen,
+            show_brush_cursor_ring,
+            canvas_hud_badge,
             watercolor_dilution: self.watercolor_dilution,
             watercolor_persistence: self.watercolor_persistence,
             watercolor_wet_edge: self.watercolor_wet_edge,
@@ -3382,6 +4002,11 @@ impl StudioController {
             pressure_gamma: self.pressure_gamma,
             pressure_affects_size: self.pressure_affects_size,
             pressure_affects_opacity: self.pressure_affects_opacity,
+            global_pressure_curve: self.global_pressure_curve.clone(),
+            live_raw_pressure: self.pen_pressure,
+            live_mapped_pressure: self.mapped_pen_pressure(),
+            pen_button_1: self.pen_button_1,
+            pen_button_2: self.pen_button_2,
             fill_tolerance: self.fill_tolerance,
             fill_close_gap_px: self.fill_close_gap_px,
             fill_expand_px: self.fill_expand_px,
@@ -3407,6 +4032,7 @@ impl StudioController {
             show_left_dock: self.show_left_dock,
             show_right_dock: self.show_right_dock,
             show_layers_panel: self.show_right_dock,
+            workspace_layout: self.workspace_layout.clone(),
             active_popover: self.active_popover,
             timelapse_frames: tl.recorded_frames,
             timelapse_bytes: tl.compressed_bytes,
@@ -3431,6 +4057,7 @@ impl StudioController {
                 .cursor_screen_pos
                 .map(|[sx, sy]| self.screen_to_doc(sx, sy)),
             eyedropper_loupe: self.eyedropper_loupe,
+            eyedropper_compare_color: self.eyedropper_compare_color,
             canvas_bounds_screen: [
                 self.pan[0],
                 self.pan[1],
@@ -3478,6 +4105,7 @@ impl StudioController {
             available_themes,
             keymap_preset: self.keymap.preset(),
             keymap_bindings,
+            keymap_snapshot: self.keymap.clone(),
             tool_shortcuts,
             plugins,
             perspective_overlay,
@@ -3487,6 +4115,48 @@ impl StudioController {
             quit_confirm_open: self.quit_confirm_open,
             autosave_available: self.autosave_available_path.is_some(),
             recent_files: self.recent_files.clone(),
+            recent_artworks: self
+                .recent_artworks
+                .iter()
+                .map(|entry| {
+                    let p = Path::new(&entry.path);
+                    let parent_dir = p
+                        .parent()
+                        .map(|d| d.display().to_string())
+                        .unwrap_or_default();
+                    let format_badge = p
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.to_ascii_uppercase())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "SAIER".to_owned());
+                    let title = if entry.title.trim().is_empty() {
+                        crate::prefs::fallback_title_from_path(&entry.path)
+                    } else {
+                        entry.title.clone()
+                    };
+                    let thumbnail_key = entry
+                        .thumbnail_key
+                        .clone()
+                        .filter(|k| !k.trim().is_empty())
+                        .unwrap_or_else(|| recent_thumbnail_key(&entry.path));
+                    RecentArtworkView {
+                        path: entry.path.clone(),
+                        title,
+                        parent_dir,
+                        format_badge,
+                        width: entry.width,
+                        height: entry.height,
+                        last_opened_unix_secs: entry.last_opened_unix_secs,
+                        pinned: entry.pinned,
+                        exists: p.exists(),
+                        thumbnail_key,
+                    }
+                })
+                .collect(),
+            onboarding_completed: self.onboarding_completed,
+            onboarding_step: self.onboarding_step,
+            show_welcome_on_startup: self.show_welcome_on_startup,
             has_clipboard: self.clipboard.is_some(),
             tabs: self
                 .tabs
@@ -3533,7 +4203,107 @@ impl StudioController {
                 grayscale: self.ref_image.grayscale,
             },
             animation: self.build_animation_view_model(),
+            update: UpdateViewModel {
+                current_version: crate::app_version().to_owned(),
+                auto_check_updates: self.auto_check_updates,
+                env_disabled: updater::is_auto_update_disabled_by_env(),
+                skipped_version: self.skipped_update_version.clone(),
+                state: self.update_state.clone(),
+                show_banner: !self.update_banner_dismissed
+                    && matches!(
+                        self.update_state,
+                        UpdateState::Available(_)
+                            | UpdateState::Downloading(_)
+                            | UpdateState::ReadyToInstall { .. }
+                    ),
+            },
+            pending_crash_summary: self
+                .pending_crash_report
+                .as_ref()
+                .map(|r| r.summary.clone()),
+            pending_crash_path: self
+                .pending_crash_report
+                .as_ref()
+                .map(|r| r.path.display().to_string()),
         }
+    }
+
+    /// Captures a diagnostic snapshot of the current session, GPU/display info, and input trace.
+    #[must_use]
+    pub fn build_diagnostic_snapshot(&self) -> DiagnosticSnapshot {
+        let tel = self.telemetry.summary();
+        let timestamp_unix_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        DiagnosticSnapshot {
+            app_version: crate::app_version().to_owned(),
+            os: std::env::consts::OS.to_owned(),
+            arch: std::env::consts::ARCH.to_owned(),
+            locale: self.locale.code().to_owned(),
+            timestamp_unix_secs,
+            display: current_display_info(),
+            canvas: CanvasDiagnosticState {
+                canvas_size: [self.canvas_w, self.canvas_h],
+                zoom: self.zoom,
+                pan: self.pan,
+                rotation_deg: self.rotation_rad.to_degrees(),
+                flip_h: self.flip_h,
+                tool: format!("{:?}", self.tool),
+                brush_radius: self.brush_radius,
+                stabilizer_label: Stabilizer::sai2_label(self.stabilizer_level),
+                layer_count: self.layer_ids().len(),
+                fps: tel.fps as f32,
+                p95_frame_ms: tel.p95_frame_ms as f32,
+                shift_held: self.shift_held,
+                drawing_active: self.drawing_active,
+            },
+            latest_crash_summary: self
+                .pending_crash_report
+                .as_ref()
+                .map(|r| r.summary.clone()),
+            recent_input_events: recent_input_events(INPUT_TRACE_CAPACITY),
+        }
+    }
+
+    fn read_latest_crash_text(&self) -> Option<String> {
+        if let Some(report) = &self.pending_crash_report {
+            if let Ok(text) = std::fs::read_to_string(&report.path) {
+                return Some(text);
+            }
+        }
+        if std::env::var_os("SAIER_DISABLE_PREFS").is_some() {
+            return None;
+        }
+        let dir = crashes_dir();
+        let entries = std::fs::read_dir(dir).ok()?;
+        let newest = entries
+            .flatten()
+            .filter_map(|entry| {
+                let p = entry.path();
+                let name = p.file_name()?.to_str()?;
+                if !(name.starts_with("crash-") && name.ends_with(".log") && p.is_file()) {
+                    return None;
+                }
+                let modified = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                Some((modified, p))
+            })
+            .max_by(|a, b| a.0.cmp(&b.0))?;
+        std::fs::read_to_string(newest.1).ok()
+    }
+
+    fn export_diagnostics_to_path(&mut self, path: &Path) -> Result<(), String> {
+        let snapshot = self.build_diagnostic_snapshot();
+        let crash_text = self.read_latest_crash_text();
+        export_diagnostic_bundle(path, &snapshot, crash_text.as_deref())?;
+        self.status_message = format!(
+            "{}: {}",
+            self.locale.pick("已导出调试信息", "Exported diagnostics"),
+            path.display()
+        );
+        Ok(())
     }
 
     fn push_recent_color(&mut self, c: [f32; 4]) {
@@ -3966,6 +4736,9 @@ impl StudioController {
             }
             StudioAction::PickColorAtScreen(sx, sy) => {
                 if let Some(sampled) = self.sample_color_at_screen(sx, sy) {
+                    if self.eyedropper_loupe.is_none() {
+                        self.eyedropper_compare_color = Some(self.color);
+                    }
                     self.color = sampled;
                     self.transparent_erase_mode = false;
                     self.push_recent_color(sampled);
@@ -3981,7 +4754,9 @@ impl StudioController {
             }
             StudioAction::Undo => {
                 if self.router.store_mut().undo("main").is_ok() {
+                    self.reset_gpu_live_stroke();
                     self.sync_canvas_dimensions_from_store();
+                    self.last_stroke_end_doc = None;
                     self.committed_dirty = true;
                     self.refresh_layer_thumbnails();
                     self.status_message = loc.pick("已撤销一步", "Undid last action").to_owned();
@@ -3989,7 +4764,9 @@ impl StudioController {
             }
             StudioAction::Redo => {
                 if self.router.store_mut().redo("main").is_ok() {
+                    self.reset_gpu_live_stroke();
                     self.sync_canvas_dimensions_from_store();
+                    self.last_stroke_end_doc = None;
                     self.committed_dirty = true;
                     self.refresh_layer_thumbnails();
                     self.status_message = loc.pick("已重做一步", "Redid action").to_owned();
@@ -4005,6 +4782,15 @@ impl StudioController {
             }
             StudioAction::ZoomBy(factor) => {
                 self.zoom_at(viewport_w * 0.5, viewport_h * 0.5, factor);
+            }
+            StudioAction::ZoomActualPixels => {
+                let cx = viewport_w * 0.5;
+                let cy = viewport_h * 0.5;
+                let factor = (1.0 / self.zoom.max(1e-4)).clamp(0.05, 32.0);
+                self.zoom_at(cx, cy, factor);
+                self.status_message = loc
+                    .pick("已缩放到 100% 实际像素", "Zoomed to 100% actual pixels")
+                    .to_owned();
             }
             StudioAction::PanToDocPoint(dx, dy) => {
                 self.pan_to_doc_point(dx, dy, viewport_w, viewport_h);
@@ -4032,7 +4818,16 @@ impl StudioController {
                 );
             }
             StudioAction::SetRotation(rad) => {
-                self.rotation_rad = rad;
+                let mut normalized = rad.rem_euclid(std::f32::consts::TAU);
+                if normalized > std::f32::consts::PI {
+                    normalized -= std::f32::consts::TAU;
+                }
+                self.rotation_rad = normalized;
+                self.status_message = format!(
+                    "{} {:.0}°",
+                    loc.pick("画布旋转", "Canvas rotation"),
+                    self.rotation_rad.to_degrees()
+                );
             }
             StudioAction::ResetRotation => {
                 self.rotation_rad = 0.0;
@@ -4052,6 +4847,7 @@ impl StudioController {
             }
             StudioAction::ToggleTheme => {
                 self.themes.toggle_light_dark();
+                self.theme_pinned = true;
                 let active = self.themes.active();
                 self.dark_theme = active.is_dark;
                 let tname = theme_display_name(loc, &active.id, &active.name);
@@ -4060,6 +4856,7 @@ impl StudioController {
             }
             StudioAction::SelectTheme(id) => {
                 if self.themes.select(&id) {
+                    self.theme_pinned = true;
                     let active = self.themes.active();
                     self.dark_theme = active.is_dark;
                     let tname = theme_display_name(loc, &active.id, &active.name);
@@ -4103,13 +4900,26 @@ impl StudioController {
                 self.save_user_preferences_if_loaded();
             }
             StudioAction::TogglePopover(pop) => {
+                if self.active_popover == ActivePopover::Onboarding
+                    && pop != ActivePopover::Onboarding
+                {
+                    self.onboarding_completed = true;
+                    self.save_user_preferences_if_loaded();
+                }
                 self.active_popover = if self.active_popover == pop {
                     ActivePopover::None
                 } else {
+                    if pop == ActivePopover::Welcome {
+                        self.hydrate_recent_thumbnails();
+                    }
                     pop
                 };
             }
             StudioAction::ClosePopovers => {
+                if self.active_popover == ActivePopover::Onboarding {
+                    self.onboarding_completed = true;
+                    self.save_user_preferences_if_loaded();
+                }
                 self.active_popover = ActivePopover::None;
             }
             StudioAction::SaveProject => {
@@ -4150,9 +4960,11 @@ impl StudioController {
                 self.import_image_as_layer(&path);
             }
             StudioAction::NewDocumentTab { width, height } => {
+                self.last_stroke_end_doc = None;
                 self.new_document_tab(width, height, viewport_w, viewport_h);
             }
             StudioAction::SwitchDocumentTab(idx) => {
+                self.last_stroke_end_doc = None;
                 self.switch_document_tab(idx);
             }
             StudioAction::CloseDocumentTab(idx) => {
@@ -4395,6 +5207,52 @@ impl StudioController {
                     loc.pick("已切换快捷键方案", "Keymap preset"),
                     keymap_preset_label(loc, preset)
                 );
+                self.save_user_preferences_if_loaded();
+            }
+            StudioAction::RebindKeyCommand { command, chord } => {
+                let displaced = self.keymap.rebind(command, chord);
+                let cmd_lbl = key_command_label(loc, command);
+                let key_lbl = chord.display_label();
+                self.status_message = match displaced {
+                    Some(prev) => format!(
+                        "{}: {cmd_lbl} -> {key_lbl} ({} {})",
+                        loc.pick("快捷键已更新", "Shortcut updated"),
+                        loc.pick("已替换原命令", "replaced"),
+                        key_command_label(loc, prev),
+                    ),
+                    None => format!(
+                        "{}: {cmd_lbl} -> {key_lbl}",
+                        loc.pick("快捷键已更新", "Shortcut updated")
+                    ),
+                };
+                self.save_user_preferences_if_loaded();
+            }
+            StudioAction::UnbindKeyCommand(command) => {
+                self.keymap.unbind(command);
+                self.status_message = format!(
+                    "{}: {}",
+                    loc.pick("已清除快捷键", "Cleared shortcut"),
+                    key_command_label(loc, command)
+                );
+                self.save_user_preferences_if_loaded();
+            }
+            StudioAction::ResetKeyCommand(command) => {
+                self.keymap.reset_command(command);
+                self.status_message = format!(
+                    "{}: {}",
+                    loc.pick("已恢复默认快捷键", "Reset shortcut"),
+                    key_command_label(loc, command)
+                );
+                self.save_user_preferences_if_loaded();
+            }
+            StudioAction::ResetKeymapToPreset => {
+                self.keymap.reset_all();
+                self.status_message = loc
+                    .pick(
+                        "已恢复当前方案全部默认快捷键",
+                        "Restored all default shortcuts for current preset",
+                    )
+                    .to_owned();
                 self.save_user_preferences_if_loaded();
             }
             StudioAction::ExecuteKeyCommand(cmd) => {
@@ -4860,9 +5718,15 @@ impl StudioController {
             StudioAction::DeleteLayer(id) => self.delete_layer(id),
             StudioAction::MoveLayerUp(id) => self.move_layer(id, true),
             StudioAction::MoveLayerDown(id) => self.move_layer(id, false),
-            StudioAction::ClearLayer(id) => self.clear_layer(id),
+            StudioAction::ClearLayer(id) => {
+                self.last_stroke_end_doc = None;
+                self.clear_layer(id);
+            }
             StudioAction::MergeLayerDown(id) => self.merge_layer_down(id),
-            StudioAction::SelectLayer(id) => self.active_layer = id,
+            StudioAction::SelectLayer(id) => {
+                self.last_stroke_end_doc = None;
+                self.active_layer = id;
+            }
             StudioAction::SetLayerVisible(id, visible) => {
                 self.commit_layer_patch(
                     id,
@@ -5248,6 +6112,381 @@ impl StudioController {
                 if self.animation.enabled && self.animation.onion_skin_enabled {
                     self.committed_dirty = true;
                 }
+            }
+            StudioAction::SetAutoCheckUpdates(enabled) => {
+                self.auto_check_updates = enabled;
+                self.save_user_preferences_if_loaded();
+                self.status_message = if enabled {
+                    loc.pick("已开启自动检查更新", "Automatic update checks enabled")
+                } else {
+                    loc.pick("已关闭自动检查更新", "Automatic update checks disabled")
+                }
+                .to_owned();
+            }
+            StudioAction::CheckForUpdates => {
+                self.start_update_check(true);
+            }
+            StudioAction::DownloadUpdate => {
+                self.start_update_download();
+            }
+            StudioAction::LaunchDownloadedUpdate => {
+                if let UpdateState::ReadyToInstall {
+                    info: _,
+                    installer_path,
+                } = self.update_state.clone()
+                {
+                    match updater::launch_downloaded_update(&installer_path) {
+                        Ok(()) => {
+                            self.status_message = loc
+                                .pick("已启动更新安装程序", "Launched update installer")
+                                .to_owned();
+                            let is_exe = installer_path
+                                .extension()
+                                .and_then(|s| s.to_str())
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+                            if cfg!(target_os = "windows") && is_exe {
+                                self.apply_action(
+                                    StudioAction::RequestQuit,
+                                    viewport_w,
+                                    viewport_h,
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            self.status_message = format!(
+                                "{}: {err}",
+                                loc.pick("启动安装程序失败", "Failed to launch installer")
+                            );
+                            self.update_state = UpdateState::Failed(err);
+                        }
+                    }
+                }
+            }
+            StudioAction::DismissUpdateBanner => {
+                self.update_banner_dismissed = true;
+            }
+            StudioAction::SkipUpdateVersion(ver) => {
+                self.skipped_update_version = Some(ver.clone());
+                self.update_banner_dismissed = true;
+                self.save_user_preferences_if_loaded();
+                self.status_message =
+                    format!("{} v{ver}", loc.pick("已跳过更新版本", "Skipped update"));
+            }
+            StudioAction::ExportDiagnostics => {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let default_name = format!("saier-studio-diagnostics-{ts}.json");
+                let title = loc.pick("导出调试诊断信息", "Export Diagnostics");
+                if let Some(path) = pick_save_file(title, &default_name, &["json", "txt"]) {
+                    match self.export_diagnostics_to_path(&path) {
+                        Ok(()) => {
+                            let _ = reveal_path_in_file_manager(&path);
+                        }
+                        Err(err) => {
+                            self.status_message = format!(
+                                "{}: {err}",
+                                loc.pick("导出调试信息失败", "Diagnostics export failed")
+                            );
+                        }
+                    }
+                }
+            }
+            StudioAction::ExportDiagnosticsTo(path) => {
+                if let Err(err) = self.export_diagnostics_to_path(&path) {
+                    self.status_message = format!(
+                        "{}: {err}",
+                        loc.pick("导出调试信息失败", "Diagnostics export failed")
+                    );
+                }
+            }
+            StudioAction::OpenGitHubIssue => {
+                let snapshot = self.build_diagnostic_snapshot();
+                let crash_summary = self
+                    .pending_crash_report
+                    .as_ref()
+                    .map(|r| r.summary.as_str());
+                let url = build_github_issue_url(&snapshot, crash_summary);
+                match open_external_url(&url) {
+                    Ok(()) => {
+                        self.status_message = loc
+                            .pick(
+                                "已打开 GitHub 问题反馈页面",
+                                "Opened GitHub issue page in browser",
+                            )
+                            .to_owned();
+                    }
+                    Err(err) => {
+                        self.status_message = format!(
+                            "{}: {err}",
+                            loc.pick("无法打开浏览器", "Failed to open browser")
+                        );
+                    }
+                }
+            }
+            StudioAction::OpenCrashLogsDir => {
+                let dir = crashes_dir();
+                if let Err(err) = std::fs::create_dir_all(&dir) {
+                    self.status_message = format!(
+                        "{}: {err}",
+                        loc.pick("无法创建崩溃日志目录", "Failed to create crash logs dir")
+                    );
+                } else {
+                    match reveal_path_in_file_manager(&dir) {
+                        Ok(()) => {
+                            self.status_message = format!(
+                                "{}: {}",
+                                loc.pick("已打开崩溃日志目录", "Opened crash logs dir"),
+                                dir.display()
+                            );
+                        }
+                        Err(err) => {
+                            self.status_message = format!(
+                                "{}: {err}",
+                                loc.pick("无法打开崩溃日志目录", "Failed to open crash logs dir")
+                            );
+                        }
+                    }
+                }
+            }
+            StudioAction::DismissCrashNotice => {
+                if std::env::var_os("SAIER_DISABLE_PREFS").is_none() {
+                    mark_crash_seen_in_dir(&crashes_dir());
+                }
+                self.pending_crash_report = None;
+            }
+            StudioAction::SetGlobalPressureCurve(curve) => {
+                let sanitized = curve.sanitized();
+                self.pressure_curve_lut = sanitized.build_lut();
+                self.global_pressure_curve = sanitized;
+                self.save_user_preferences_if_loaded();
+            }
+            StudioAction::ApplyPressureCurvePreset(preset) => {
+                let curve = GlobalPressureCurve::from_preset(preset);
+                self.pressure_curve_lut = curve.build_lut();
+                self.global_pressure_curve = curve;
+                self.status_message = format!(
+                    "{}: {}",
+                    loc.pick("压感曲线预设", "Pressure curve"),
+                    match preset {
+                        PressureCurvePreset::Linear => loc.pick("线性", "Linear"),
+                        PressureCurvePreset::Soft => loc.pick("轻手柔和", "Soft"),
+                        PressureCurvePreset::Firm => loc.pick("重手硬朗", "Firm"),
+                        PressureCurvePreset::FineInk => loc.pick("勾线 S 曲线", "Fine Ink"),
+                    }
+                );
+                self.save_user_preferences_if_loaded();
+            }
+            StudioAction::SetPenButtonAction { button, action } => {
+                match button {
+                    0 | 1 => self.pen_button_1 = action,
+                    2 => self.pen_button_2 = action,
+                    _ => {}
+                }
+                self.save_user_preferences_if_loaded();
+            }
+            StudioAction::SetWorkspacePreset(preset) => {
+                let split_view = self.workspace_layout.split_view;
+                let split_grayscale = self.workspace_layout.split_grayscale;
+                let (mut layout, show_left, show_right) = WorkspaceLayout::from_preset(preset);
+                layout.split_view = split_view;
+                layout.split_grayscale = split_grayscale;
+                self.workspace_layout = layout;
+                self.show_left_dock = show_left;
+                self.show_right_dock = show_right;
+                self.center_canvas(viewport_w, viewport_h);
+                self.status_message = format!(
+                    "{}: {}",
+                    loc.pick("工作区布局", "Workspace"),
+                    match preset {
+                        WorkspacePreset::Sai2Classic => loc.pick("SAI2 经典", "SAI2 Classic"),
+                        WorkspacePreset::CspDualLeft => loc.pick("CSP 左双栏", "CSP Dual Left"),
+                        WorkspacePreset::LeftHanded => loc.pick("左手模式", "Left-Handed"),
+                        WorkspacePreset::MinimalFocus => loc.pick("极简专注", "Minimal Focus"),
+                    }
+                );
+                self.save_user_preferences_if_loaded();
+            }
+            StudioAction::TogglePanelSide(panel) => {
+                let new_side = self.workspace_layout.toggle_panel_side(panel);
+                match new_side {
+                    DockSide::Left => self.show_left_dock = true,
+                    DockSide::Right => self.show_right_dock = true,
+                }
+                self.save_user_preferences_if_loaded();
+            }
+            StudioAction::TogglePanelCollapsed(panel) => {
+                self.workspace_layout.toggle_collapsed(panel);
+                self.save_user_preferences_if_loaded();
+            }
+            StudioAction::SetSplitViewMode(mode) => {
+                let prev = self.workspace_layout.split_view;
+                self.workspace_layout.split_view = mode;
+                if matches!(
+                    mode,
+                    SplitViewMode::CanvasPreview | SplitViewMode::CanvasMirror
+                ) && prev != mode
+                {
+                    self.refresh_navigator_thumbnail();
+                }
+                self.center_canvas(viewport_w, viewport_h);
+                self.save_user_preferences_if_loaded();
+            }
+            StudioAction::ToggleSplitGrayscale => {
+                self.workspace_layout.split_grayscale = !self.workspace_layout.split_grayscale;
+                if matches!(
+                    self.workspace_layout.split_view,
+                    SplitViewMode::CanvasPreview | SplitViewMode::CanvasMirror
+                ) {
+                    self.refresh_navigator_thumbnail();
+                }
+                self.save_user_preferences_if_loaded();
+            }
+            StudioAction::SetOnboardingStep(step) => {
+                self.onboarding_step = step.min(2);
+            }
+            StudioAction::CompleteOnboarding => {
+                self.onboarding_completed = true;
+                self.active_popover = ActivePopover::None;
+                self.save_user_preferences_if_loaded();
+                self.status_message = loc
+                    .pick(
+                        "已完成新手引导，祝创作愉快！",
+                        "Setup complete — happy painting!",
+                    )
+                    .to_owned();
+            }
+            StudioAction::ReopenOnboarding => {
+                self.onboarding_step = 0;
+                self.active_popover = ActivePopover::Onboarding;
+            }
+            StudioAction::SetShowWelcomeOnStartup(show) => {
+                self.show_welcome_on_startup = show;
+                self.save_user_preferences_if_loaded();
+            }
+            StudioAction::OpenWelcomeHub => {
+                self.hydrate_recent_thumbnails();
+                self.active_popover = ActivePopover::Welcome;
+            }
+            StudioAction::StartNewArtworkFromWelcome { width, height } => {
+                if self.active_popover == ActivePopover::Onboarding {
+                    self.onboarding_completed = true;
+                }
+                if self.has_unsaved_changes() || self.current_project_path.is_some() {
+                    self.new_document_tab(width, height, viewport_w, viewport_h);
+                } else {
+                    self.reset_to_new_canvas(width, height, viewport_w, viewport_h);
+                }
+                self.active_popover = ActivePopover::None;
+                self.save_user_preferences_if_loaded();
+            }
+            StudioAction::OpenRecentArtwork(path) => {
+                self.open_recent_artwork_path(&path, viewport_w, viewport_h);
+            }
+            StudioAction::TogglePinRecentArtwork(path) => {
+                if let Some(entry) = self
+                    .recent_artworks
+                    .iter_mut()
+                    .find(|e| recent_paths_equal(&e.path, &path))
+                {
+                    entry.pinned = !entry.pinned;
+                }
+                self.sort_and_trim_recent_artworks();
+                self.sync_recent_files_from_artworks();
+                self.save_user_preferences_if_loaded();
+            }
+            StudioAction::RemoveRecentArtwork(path) => {
+                let removed_keys: Vec<String> = self
+                    .recent_artworks
+                    .iter()
+                    .filter(|e| recent_paths_equal(&e.path, &path))
+                    .filter_map(|e| {
+                        e.thumbnail_key
+                            .clone()
+                            .or_else(|| Some(recent_thumbnail_key(&e.path)))
+                    })
+                    .collect();
+                self.recent_artworks
+                    .retain(|e| !recent_paths_equal(&e.path, &path));
+                for key in removed_keys {
+                    self.delete_cached_thumbnail(&key);
+                }
+                self.sync_recent_files_from_artworks();
+                self.save_user_preferences_if_loaded();
+            }
+            StudioAction::RevealRecentArtwork(path) => {
+                let target = if path.exists() {
+                    Some(path.as_path())
+                } else {
+                    path.parent().filter(|p| p.exists())
+                };
+                if let Some(t) = target {
+                    if let Err(err) = reveal_path_in_file_manager(t) {
+                        self.status_message = format!(
+                            "{}: {err}",
+                            loc.pick("无法打开所在目录", "Failed to reveal file")
+                        );
+                    }
+                } else {
+                    self.status_message = loc
+                        .pick("文件与所在目录均不存在", "File and folder no longer exist")
+                        .to_owned();
+                }
+            }
+            StudioAction::PruneMissingRecentArtworks => {
+                let mut removed = 0usize;
+                let mut removed_keys = Vec::new();
+                self.recent_artworks.retain(|entry| {
+                    if Path::new(&entry.path).exists() {
+                        true
+                    } else {
+                        removed += 1;
+                        let key = entry
+                            .thumbnail_key
+                            .clone()
+                            .unwrap_or_else(|| recent_thumbnail_key(&entry.path));
+                        removed_keys.push(key);
+                        false
+                    }
+                });
+                for key in removed_keys {
+                    self.delete_cached_thumbnail(&key);
+                }
+                self.sync_recent_files_from_artworks();
+                self.save_user_preferences_if_loaded();
+                self.status_message = if removed > 0 {
+                    format!(
+                        "{} {removed} {}",
+                        loc.pick("已清理", "Removed"),
+                        loc.pick("条失效记录", "missing entries")
+                    )
+                } else {
+                    loc.pick("所有最近画稿均有效", "All recent artworks exist")
+                        .to_owned()
+                };
+            }
+            StudioAction::ClearRecentArtworks => {
+                let mut removed_keys = Vec::new();
+                self.recent_artworks.retain(|entry| {
+                    if entry.pinned {
+                        true
+                    } else {
+                        let key = entry
+                            .thumbnail_key
+                            .clone()
+                            .unwrap_or_else(|| recent_thumbnail_key(&entry.path));
+                        removed_keys.push(key);
+                        false
+                    }
+                });
+                for key in removed_keys {
+                    self.delete_cached_thumbnail(&key);
+                }
+                self.sync_recent_files_from_artworks();
+                self.save_user_preferences_if_loaded();
+                self.status_message = loc
+                    .pick("已清空未置顶的最近画稿", "Cleared unpinned recent artworks")
+                    .to_owned();
             }
         }
     }
@@ -5910,6 +7149,9 @@ impl StudioController {
     }
 
     pub fn begin_pointer(&mut self, sx: f32, sy: f32, pressure: f32, timestamp_ms: f64) {
+        if !sx.is_finite() || !sy.is_finite() {
+            return;
+        }
         let [dx, dy] = self.screen_to_doc(sx, sy);
 
         let hit_kind = self
@@ -5992,6 +7234,9 @@ impl StudioController {
             }
             ActiveTool::Eyedropper => {
                 if let Some(sampled) = self.sample_color_at_screen(sx, sy) {
+                    if self.eyedropper_loupe.is_none() {
+                        self.eyedropper_compare_color = Some(self.color);
+                    }
                     self.color = sampled;
                     self.transparent_erase_mode = false;
                     self.push_recent_color(sampled);
@@ -6362,6 +7607,12 @@ impl StudioController {
                         return;
                     }
                     if let Ok(session) = LiveStrokeSession::begin(&snap, self.active_layer, erase) {
+                        self.gpu_live_stroke_active = self.can_start_gpu_live_stroke(&snap, erase);
+                        if self.gpu_live_stroke_active {
+                            self.gpu_live_stroke_dabs.clear();
+                            self.gpu_live_pending_dabs.clear();
+                            self.gpu_live_stroke_clear_pending = true;
+                        }
                         self.live_session = Some(session);
                         self.drawing_active = true;
                         self.stabilizer = Stabilizer::from_sai2_level(self.stabilizer_level);
@@ -6386,7 +7637,7 @@ impl StudioController {
     }
 
     pub fn move_pointer(&mut self, sx: f32, sy: f32, pressure: f32, timestamp_ms: f64) {
-        if !self.drawing_active {
+        if !self.drawing_active || !sx.is_finite() || !sy.is_finite() {
             return;
         }
         let [dx, dy] = self.screen_to_doc(sx, sy);
@@ -6633,6 +7884,14 @@ impl StudioController {
             }
         }
         let dabs = expand_symmetry_dabs(&raw_dabs, &self.symmetry);
+        if self.gpu_live_stroke_active {
+            if !dabs.is_empty() {
+                self.gpu_live_pending_dabs
+                    .extend(dabs.iter().map(GpuLiveDab::from_brush_dab));
+                self.gpu_live_stroke_dabs.extend(dabs);
+            }
+            return;
+        }
         let custom_tip = self.custom_tips.get(&self.active_tip_id);
         let can_gpu = self.can_use_gpu_brush(
             custom_tip,
@@ -6844,11 +8103,16 @@ impl StudioController {
 
         if self.tool == ActiveTool::Eyedropper {
             self.eyedropper_loupe = None;
+            self.eyedropper_compare_color = None;
             return;
         }
 
         if let Some(doc) = self.last_doc_pos.take() {
-            self.last_stroke_end_doc = Some(doc);
+            if self.is_doc_point_in_bounds(doc) {
+                self.last_stroke_end_doc = Some(doc);
+            } else {
+                self.last_stroke_end_doc = None;
+            }
         }
 
         if matches!(
@@ -6954,22 +8218,52 @@ impl StudioController {
                     }
                 }
                 let dabs = expand_symmetry_dabs(&raw_dabs, &self.symmetry);
-                {
-                    let sel_ref = (!self.selection.is_empty()).then_some(&self.selection);
-                    if let (Some(snap), Some(session)) = (&snap_opt, &mut self.live_session) {
-                        for dab in &dabs {
-                            session.paint_dab_masked_with_assets(
-                                snap,
-                                self.router.store().pool(),
-                                dab,
-                                sel_ref,
-                                None,
-                                custom_tip.as_ref(),
-                            );
+                if self.gpu_live_stroke_active {
+                    self.gpu_live_stroke_dabs.extend(dabs);
+                } else {
+                    {
+                        let sel_ref = (!self.selection.is_empty()).then_some(&self.selection);
+                        if let (Some(snap), Some(session)) = (&snap_opt, &mut self.live_session) {
+                            for dab in &dabs {
+                                session.paint_dab_masked_with_assets(
+                                    snap,
+                                    self.router.store().pool(),
+                                    dab,
+                                    sel_ref,
+                                    None,
+                                    custom_tip.as_ref(),
+                                );
+                            }
                         }
                     }
+                    for dab in &dabs {
+                        self.accumulate_dab_dirty(dab.x, dab.y, dab.radius);
+                    }
                 }
-                for dab in &dabs {
+            }
+        }
+
+        if self.gpu_live_stroke_active {
+            self.gpu_live_stroke_active = false;
+            self.gpu_live_pending_dabs.clear();
+            self.gpu_live_stroke_clear_pending = true;
+            let all_dabs = std::mem::take(&mut self.gpu_live_stroke_dabs);
+            if !all_dabs.is_empty() {
+                if let (Ok(snap), Some(session)) =
+                    (self.router.store().snapshot("main"), &mut self.live_session)
+                {
+                    let sel_ref = (!self.selection.is_empty()).then_some(&self.selection);
+                    let custom_tip = self.custom_tips.get(&self.active_tip_id);
+                    session.paint_dabs_masked_with_assets(
+                        &snap,
+                        self.router.store().pool(),
+                        &all_dabs,
+                        sel_ref,
+                        None,
+                        custom_tip,
+                    );
+                }
+                for dab in &all_dabs {
                     self.accumulate_dab_dirty(dab.x, dab.y, dab.radius);
                 }
             }
@@ -7022,7 +8316,11 @@ impl StudioController {
                 .to_owned();
             return;
         }
-        let Some([x0, y0]) = self.last_stroke_end_doc else {
+        let Some([x0, y0]) = self
+            .last_stroke_end_doc
+            .filter(|&p| self.is_doc_point_in_bounds(p))
+        else {
+            self.last_stroke_end_doc = None;
             self.begin_pointer(sx, sy, pressure, timestamp_ms);
             self.end_pointer();
             return;
@@ -7094,6 +8392,16 @@ impl StudioController {
         );
         self.last_stroke_end_doc = Some([dx, dy]);
         self.thumbnails_dirty = true;
+    }
+
+    #[must_use]
+    pub fn is_doc_point_in_bounds(&self, doc: [f32; 2]) -> bool {
+        doc[0].is_finite()
+            && doc[1].is_finite()
+            && doc[0] >= 0.0
+            && doc[1] >= 0.0
+            && doc[0] < self.canvas_w as f32
+            && doc[1] < self.canvas_h as f32
     }
 
     #[must_use]
@@ -7352,14 +8660,31 @@ impl StudioController {
             KeyCommand::Copy => StudioAction::CopySelection,
             KeyCommand::Cut => StudioAction::CutSelection,
             KeyCommand::Paste => StudioAction::PasteClipboard,
+            KeyCommand::NewRasterLayer => StudioAction::AddRasterLayer,
             KeyCommand::DuplicateLayer => StudioAction::DuplicateLayer(self.active_layer),
+            KeyCommand::MergeLayerDown => StudioAction::MergeLayerDown(self.active_layer),
             KeyCommand::ClearActiveLayer => StudioAction::ClearLayer(self.active_layer),
+            KeyCommand::NewDocument => StudioAction::NewDocumentTab {
+                width: self.canvas_w,
+                height: self.canvas_h,
+            },
+            KeyCommand::CloseTab => {
+                if self.tabs.len() > 1 {
+                    StudioAction::CloseDocumentTab(self.active_tab_index)
+                } else {
+                    StudioAction::ClosePopovers
+                }
+            }
             KeyCommand::SaveProject => StudioAction::SaveProject,
             KeyCommand::LoadProject => StudioAction::LoadProject,
             KeyCommand::ExportPsd => StudioAction::ExportPsd,
             KeyCommand::ResetView => StudioAction::ResetView,
+            KeyCommand::ZoomIn => StudioAction::ZoomBy(1.25),
+            KeyCommand::ZoomOut => StudioAction::ZoomBy(0.8),
+            KeyCommand::ZoomActualPixels => StudioAction::ZoomActualPixels,
             KeyCommand::ToggleFlipHorizontal => StudioAction::ToggleFlipHorizontal,
             KeyCommand::ResetRotation => StudioAction::ResetRotation,
+            KeyCommand::ToggleGrid => StudioAction::ToggleGrid,
             KeyCommand::SwapColors => StudioAction::SwapColors,
             KeyCommand::ToggleTransparentColor => StudioAction::ToggleTransparentColor,
             KeyCommand::BrushSizeDown => {
@@ -7391,9 +8716,13 @@ impl StudioController {
             KeyCommand::ToggleImmersive => StudioAction::ToggleImmersive,
             KeyCommand::ToggleLeftDock => StudioAction::ToggleLeftDock,
             KeyCommand::ToggleRightDock => StudioAction::ToggleRightDock,
+            KeyCommand::ToggleReferenceWindow => StudioAction::ToggleReferenceWindow,
+            KeyCommand::ToggleAnimationTimeline => StudioAction::ToggleAnimationTimeline,
+            KeyCommand::OpenShortcuts => StudioAction::TogglePopover(ActivePopover::Shortcuts),
             KeyCommand::SelectAll => StudioAction::SelectAll,
             KeyCommand::Deselect => StudioAction::Deselect,
             KeyCommand::InvertSelection => StudioAction::InvertSelection,
+            KeyCommand::InvertColors => StudioAction::ApplyInvertColors,
             KeyCommand::FreeTransform => StudioAction::BeginFreeTransform,
             KeyCommand::ConfirmModal => {
                 if !self.active_vector_curve.is_empty() {
@@ -8582,7 +9911,11 @@ impl StudioController {
                         let _ = std::fs::remove_file(autosave_path);
                         self.autosave_available_path = None;
                     }
-                    self.record_recent_file(path);
+                    let captured = self.capture_current_canvas_thumbnail();
+                    if let Some((tw, th, _, ref png_bytes)) = captured {
+                        let _ = db.save_preview_png(tw, th, png_bytes);
+                    }
+                    self.record_recent_artwork_with_preview(path, captured);
                     self.status_message = format!(
                         "{} {} (+{} {}, {} {}, {} {} B)",
                         loc.pick("已保存", "Saved"),
@@ -8640,11 +9973,12 @@ impl StudioController {
                 }
                 self.last_saved_commit_id = self.router.store().head_commit_id("main").ok();
                 self.last_autosave_commit_id = self.last_saved_commit_id;
-                self.record_recent_file(path);
                 self.sync_canvas_dimensions_from_store();
                 self.committed_dirty = true;
                 self.refresh_layer_thumbnails();
                 self.refresh_navigator_thumbnail();
+                let captured = self.capture_current_canvas_thumbnail();
+                self.record_recent_artwork_with_preview(path, captured);
                 self.status_message =
                     format!("{} {}", loc.pick("已载入", "Loaded"), path.display());
             }
@@ -8692,6 +10026,13 @@ impl StudioController {
                 self.router.store_mut().add_observer(self.timelapse.clone());
                 self.active_layer = top_id;
                 self.current_project_path = None;
+                if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        if !stem.is_empty() {
+                            tab.title = stem.to_owned();
+                        }
+                    }
+                }
                 self.sync_canvas_dimensions_from_store();
                 self.selection.clear();
                 self.rebuild_selection_contours();
@@ -8699,6 +10040,8 @@ impl StudioController {
                 self.committed_dirty = true;
                 self.refresh_layer_thumbnails();
                 self.refresh_navigator_thumbnail();
+                let captured = self.capture_current_canvas_thumbnail();
+                self.record_recent_artwork_with_preview(path, captured);
                 self.status_message = format!(
                     "{}: {}",
                     loc.pick("已导入 PSD", "Imported PSD"),
@@ -8961,6 +10304,7 @@ impl StudioController {
         self.active_proposal_id = None;
         self.bridge_slot_layers.clear();
         self.sync_canvas_dimensions_from_store();
+        self.reset_gpu_live_stroke();
         self.rotation_rad = 0.0;
         self.flip_h = false;
         self.center_canvas(viewport_w, viewport_h);
@@ -10103,8 +11447,34 @@ impl StudioController {
 
     /// Initializes desktop session preferences and checks for crash/autosave recovery.
     pub fn init_desktop_session(&mut self) {
+        self.init_desktop_session_with_options(false);
+    }
+
+    /// Initializes desktop session preferences with startup UI options.
+    pub fn init_desktop_session_with_options(&mut self, has_initial_file: bool) {
         let prefs = StudioPreferences::load();
+        let auto_open = std::env::var_os("SAIER_DISABLE_PREFS").is_none();
+        self.apply_loaded_preferences(prefs, has_initial_file, auto_open);
         self.prefs_loaded = true;
+    }
+
+    /// Applies pre-loaded preferences to this controller (testable without touching user config files).
+    pub fn apply_loaded_preferences(
+        &mut self,
+        prefs: StudioPreferences,
+        has_initial_file: bool,
+        auto_open_startup_ui: bool,
+    ) {
+        self.theme_pinned = prefs.theme_id.is_some();
+        self.window_geometry = prefs.window_geometry.clone();
+        self.left_dock_width = prefs
+            .left_dock_width
+            .filter(|w| w.is_finite())
+            .map(|w| w.clamp(224.0, 340.0));
+        self.right_dock_width = prefs
+            .right_dock_width
+            .filter(|w| w.is_finite())
+            .map(|w| w.clamp(248.0, 360.0));
         if let Some(loc) = prefs.locale {
             self.locale = loc;
         }
@@ -10116,33 +11486,138 @@ impl StudioController {
         if let Some(preset) = prefs.keymap_preset {
             self.keymap = KeymapRegistry::from_preset(preset);
         }
+        if !prefs.keymap_overrides.is_empty() {
+            self.keymap.apply_overrides(&prefs.keymap_overrides);
+        }
         if !prefs.user_swatches.is_empty() {
-            self.user_swatches = prefs.user_swatches;
+            self.user_swatches = prefs.user_swatches.clone();
         }
-        if !prefs.recent_files.is_empty() {
-            self.recent_files = prefs.recent_files;
-        }
+        self.recent_artworks = prefs.resolved_recent_artworks();
+        self.sort_and_trim_recent_artworks();
+        self.sync_recent_files_from_artworks();
+        self.onboarding_completed = prefs.onboarding_completed;
+        self.show_welcome_on_startup = prefs.show_welcome_on_startup;
         self.show_left_dock = prefs.show_left_dock;
         self.show_right_dock = prefs.show_right_dock;
+        self.auto_check_updates = prefs.auto_check_updates;
+        self.skipped_update_version = prefs.skipped_update_version;
+        let sanitized_curve = prefs.pressure_curve.sanitized();
+        self.pressure_curve_lut = sanitized_curve.build_lut();
+        self.global_pressure_curve = sanitized_curve;
+        self.pen_button_1 = prefs.pen_button_1;
+        self.pen_button_2 = prefs.pen_button_2;
+        self.workspace_layout = prefs.workspace_layout;
 
         let autosave_path = autosave_project_path();
         if autosave_path.exists() {
             self.autosave_available_path = Some(autosave_path);
         }
+        if std::env::var_os("SAIER_DISABLE_PREFS").is_none() {
+            self.pending_crash_report = detect_unseen_crash_in_dir(&crashes_dir());
+            if self.prefs_loaded {
+                self.hydrate_recent_thumbnails();
+            }
+        }
+        if auto_open_startup_ui && !has_initial_file {
+            if !self.onboarding_completed {
+                self.onboarding_step = 0;
+                self.active_popover = ActivePopover::Onboarding;
+            } else if self.show_welcome_on_startup {
+                self.active_popover = ActivePopover::Welcome;
+            }
+        }
     }
 
-    /// Persists user preferences (locale, theme, keymap, swatches, recent files, dock visibility).
+    /// Persists user preferences (locale, theme, keymap, swatches, recent artworks, onboarding, dock visibility, updates).
     pub fn save_user_preferences(&self) {
         let prefs = StudioPreferences {
             locale: Some(self.locale),
-            theme_id: Some(self.themes.active().id.clone()),
+            theme_id: self.theme_pinned.then(|| self.themes.active().id.clone()),
             keymap_preset: Some(self.keymap.preset()),
+            keymap_overrides: self.keymap.export_overrides(),
             user_swatches: self.user_swatches.clone(),
             recent_files: self.recent_files.clone(),
+            recent_artworks: self.recent_artworks.clone(),
+            onboarding_completed: self.onboarding_completed,
+            show_welcome_on_startup: self.show_welcome_on_startup,
             show_left_dock: self.show_left_dock,
             show_right_dock: self.show_right_dock,
+            auto_check_updates: self.auto_check_updates,
+            skipped_update_version: self.skipped_update_version.clone(),
+            pressure_curve: self.global_pressure_curve.clone(),
+            pen_button_1: self.pen_button_1,
+            pen_button_2: self.pen_button_2,
+            workspace_layout: self.workspace_layout.clone(),
+            window_geometry: self.window_geometry.clone(),
+            left_dock_width: self.left_dock_width,
+            right_dock_width: self.right_dock_width,
         };
         prefs.save();
+    }
+
+    #[must_use]
+    pub fn window_geometry_pref(&self) -> Option<WindowGeometryPrefs> {
+        self.window_geometry.clone()
+    }
+
+    pub fn set_window_geometry_pref(&mut self, geom: WindowGeometryPrefs) {
+        self.window_geometry = Some(geom);
+    }
+
+    #[must_use]
+    pub const fn left_dock_width_pref(&self) -> Option<f32> {
+        self.left_dock_width
+    }
+
+    #[must_use]
+    pub const fn right_dock_width_pref(&self) -> Option<f32> {
+        self.right_dock_width
+    }
+
+    pub fn update_dock_widths(&mut self, left: Option<f32>, right: Option<f32>) -> bool {
+        let mut changed = false;
+        if let Some(w) = left.filter(|v| v.is_finite()) {
+            let clamped = w.clamp(224.0, 340.0);
+            if self
+                .left_dock_width
+                .is_none_or(|prev| (prev - clamped).abs() >= 1.0)
+            {
+                self.left_dock_width = Some(clamped);
+                changed = true;
+            }
+        }
+        if let Some(w) = right.filter(|v| v.is_finite()) {
+            let clamped = w.clamp(248.0, 360.0);
+            if self
+                .right_dock_width
+                .is_none_or(|prev| (prev - clamped).abs() >= 1.0)
+            {
+                self.right_dock_width = Some(clamped);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Applies the OS light/dark theme automatically when the user has not explicitly pinned a theme.
+    pub fn apply_system_theme_if_auto(&mut self, prefers_light: bool) -> bool {
+        if self.theme_pinned {
+            return false;
+        }
+        let target_id = if prefers_light {
+            "saier_light"
+        } else {
+            "saier_dark"
+        };
+        if self.themes.active().id == target_id {
+            return false;
+        }
+        if self.themes.select(target_id) {
+            self.dark_theme = self.themes.active().is_dark;
+            true
+        } else {
+            false
+        }
     }
 
     fn save_user_preferences_if_loaded(&self) {
@@ -10217,15 +11692,213 @@ impl StudioController {
         }
     }
 
-    fn record_recent_file(&mut self, path: &Path) {
+    fn record_recent_artwork_with_preview(
+        &mut self,
+        path: &Path,
+        preview: Option<(u32, u32, Vec<u8>, Vec<u8>)>,
+    ) {
         if path == autosave_project_path() {
             return;
         }
-        let s = path.display().to_string();
-        self.recent_files.retain(|item| item != &s);
-        self.recent_files.insert(0, s);
-        self.recent_files.truncate(10);
+        let path_str = path.display().to_string();
+        let existing_pinned = self
+            .recent_artworks
+            .iter()
+            .find(|e| recent_paths_equal(&e.path, &path_str))
+            .is_some_and(|e| e.pinned);
+        self.recent_artworks
+            .retain(|e| !recent_paths_equal(&e.path, &path_str));
+
+        let thumb_key = recent_thumbnail_key(&path_str);
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let entry = RecentArtworkEntry {
+            path: path_str.clone(),
+            title: crate::prefs::fallback_title_from_path(&path_str),
+            width: self.canvas_w,
+            height: self.canvas_h,
+            last_opened_unix_secs: now_secs,
+            pinned: existing_pinned,
+            thumbnail_key: Some(thumb_key.clone()),
+        };
+        self.recent_artworks.insert(0, entry);
+        self.sort_and_trim_recent_artworks();
+        self.sync_recent_files_from_artworks();
+
+        if let Some((tw, th, rgba, png_bytes)) = preview {
+            self.recent_thumbnails
+                .insert(thumb_key.clone(), (tw, th, rgba));
+            self.recent_thumbs_revision = self.recent_thumbs_revision.wrapping_add(1);
+            if self.prefs_loaded && std::env::var_os("SAIER_DISABLE_PREFS").is_none() {
+                let dir = recent_thumbnails_dir();
+                if std::fs::create_dir_all(&dir).is_ok() {
+                    let _ = std::fs::write(dir.join(format!("{thumb_key}.png")), png_bytes);
+                }
+            }
+        }
+
         self.save_user_preferences_if_loaded();
+    }
+
+    fn sort_and_trim_recent_artworks(&mut self) {
+        const MAX_RECENT_ARTWORKS: usize = 16;
+        let mut pinned = Vec::new();
+        let mut unpinned = Vec::new();
+        for entry in self.recent_artworks.drain(..) {
+            if entry.pinned {
+                pinned.push(entry);
+            } else {
+                unpinned.push(entry);
+            }
+        }
+        let max_unpinned = MAX_RECENT_ARTWORKS.saturating_sub(pinned.len());
+        unpinned.truncate(max_unpinned);
+        self.recent_artworks = pinned;
+        self.recent_artworks.extend(unpinned);
+    }
+
+    fn sync_recent_files_from_artworks(&mut self) {
+        self.recent_files = self
+            .recent_artworks
+            .iter()
+            .take(10)
+            .map(|e| e.path.clone())
+            .collect();
+    }
+
+    fn delete_cached_thumbnail(&mut self, key: &str) {
+        if self.recent_thumbnails.remove(key).is_some() {
+            self.recent_thumbs_revision = self.recent_thumbs_revision.wrapping_add(1);
+        }
+        if self.prefs_loaded && std::env::var_os("SAIER_DISABLE_PREFS").is_none() {
+            let cache_path = recent_thumbnails_dir().join(format!("{key}.png"));
+            let _ = std::fs::remove_file(cache_path);
+        }
+    }
+
+    fn hydrate_recent_thumbnails(&mut self) {
+        let thumb_dir = recent_thumbnails_dir();
+        let prefs_enabled = self.prefs_loaded && std::env::var_os("SAIER_DISABLE_PREFS").is_none();
+        let mut changed = false;
+
+        for entry in &self.recent_artworks {
+            let key = entry
+                .thumbnail_key
+                .clone()
+                .filter(|k| !k.trim().is_empty())
+                .unwrap_or_else(|| recent_thumbnail_key(&entry.path));
+            if self.recent_thumbnails.contains_key(&key) {
+                continue;
+            }
+            let cached_file = thumb_dir.join(format!("{key}.png"));
+            if let Ok(bytes) = std::fs::read(&cached_file) {
+                if let Some((w, h, rgba)) = crate::decode_png_rgba_bytes(&bytes) {
+                    self.recent_thumbnails.insert(key, (w, h, rgba));
+                    changed = true;
+                    continue;
+                }
+            }
+            let src_path = Path::new(&entry.path);
+            let is_saier = src_path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("saier"));
+            if is_saier && src_path.exists() {
+                if let Ok(db) = SaierProjectDb::open(src_path) {
+                    if let Ok(Some((_, _, png_bytes))) = db.load_preview_png() {
+                        if let Some((w, h, rgba)) = crate::decode_png_rgba_bytes(&png_bytes) {
+                            if prefs_enabled && std::fs::create_dir_all(&thumb_dir).is_ok() {
+                                let _ = std::fs::write(&cached_file, &png_bytes);
+                            }
+                            self.recent_thumbnails.insert(key, (w, h, rgba));
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if changed {
+            self.recent_thumbs_revision = self.recent_thumbs_revision.wrapping_add(1);
+        }
+    }
+
+    fn capture_current_canvas_thumbnail(&mut self) -> Option<(u32, u32, Vec<u8>, Vec<u8>)> {
+        let expected_len = (self.canvas_w as usize) * (self.canvas_h as usize) * 4;
+        let fallback;
+        let full: &[u8] =
+            if self.committed_rgba_cache.len() == expected_len && !self.committed_dirty {
+                &self.committed_rgba_cache
+            } else {
+                fallback = self.composite_committed_rgba()?;
+                &fallback
+            };
+        let (tw, th, rgba) = build_aspect_thumbnail_rgba(self.canvas_w, self.canvas_h, full, 256)?;
+        let png_bytes = encode_rgba_to_png_bytes(tw, th, &rgba)?;
+        Some((tw, th, rgba, png_bytes))
+    }
+
+    fn open_recent_artwork_path(&mut self, path: &Path, viewport_w: f32, viewport_h: f32) {
+        let loc = self.locale;
+        if !path.exists() {
+            self.status_message = format!(
+                "{}: {}",
+                loc.pick("文件不存在或已移动", "File not found or moved"),
+                path.display()
+            );
+            return;
+        }
+        let target_str = path.display().to_string();
+
+        if self
+            .current_project_path
+            .as_ref()
+            .is_some_and(|p| recent_paths_equal(&p.display().to_string(), &target_str))
+        {
+            if self.active_popover == ActivePopover::Onboarding {
+                self.onboarding_completed = true;
+                self.save_user_preferences_if_loaded();
+            }
+            self.active_popover = ActivePopover::None;
+            return;
+        }
+
+        if let Some(tab_idx) = self.tabs.iter().enumerate().find_map(|(idx, tab)| {
+            (idx != self.active_tab_index
+                && tab
+                    .current_project_path
+                    .as_ref()
+                    .is_some_and(|p| recent_paths_equal(&p.display().to_string(), &target_str)))
+            .then_some(idx)
+        }) {
+            self.switch_document_tab(tab_idx);
+            if self.active_popover == ActivePopover::Onboarding {
+                self.onboarding_completed = true;
+                self.save_user_preferences_if_loaded();
+            }
+            self.active_popover = ActivePopover::None;
+            return;
+        }
+
+        if self.has_unsaved_changes() || self.current_project_path.is_some() {
+            self.new_document_tab(self.canvas_w, self.canvas_h, viewport_w, viewport_h);
+        }
+
+        let is_psd = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("psd"));
+        if is_psd {
+            self.import_psd_from_path_action(path);
+        } else {
+            self.load_project_from_path(path);
+        }
+
+        if self.active_popover == ActivePopover::Onboarding {
+            self.onboarding_completed = true;
+            self.save_user_preferences_if_loaded();
+        }
+        self.active_popover = ActivePopover::None;
     }
 
     fn handle_drop_file(&mut self, path: &Path) {
@@ -10700,32 +12373,99 @@ impl StudioController {
         self.gpu_engine = Some(gpu);
     }
 
-    fn can_use_gpu_brush(
-        &self,
-        custom_tip: Option<&CustomBrushTip>,
-        selection: Option<&SelectionMask>,
-        dabs: &[saier_brush::BrushDab],
-    ) -> bool {
-        if self.gpu_engine.is_none()
-            || custom_tip.is_some()
-            || selection.is_some()
-            || self.brush_texture != BrushTextureKind::None
+    /// Enables or disables the zero-readback GPU live-stroke overlay path for desktop sessions.
+    pub fn set_gpu_live_stroke_enabled(&mut self, enabled: bool) {
+        self.gpu_live_stroke_enabled = enabled;
+        if !enabled {
+            self.reset_gpu_live_stroke();
+        }
+    }
+
+    #[must_use]
+    pub const fn is_gpu_live_stroke_active(&self) -> bool {
+        self.gpu_live_stroke_active
+    }
+
+    #[must_use]
+    pub fn has_pending_gpu_live_dabs(&self) -> bool {
+        !self.gpu_live_pending_dabs.is_empty()
+    }
+
+    #[must_use]
+    pub const fn needs_gpu_live_clear(&self) -> bool {
+        self.gpu_live_stroke_clear_pending
+    }
+
+    /// Consumes pending GPU live-stroke clear and dab stamping operations for the current frame.
+    pub fn take_gpu_live_frame_ops(&mut self) -> (bool, Vec<GpuLiveDab>) {
+        let clear = std::mem::take(&mut self.gpu_live_stroke_clear_pending);
+        let dabs = std::mem::take(&mut self.gpu_live_pending_dabs);
+        (clear, dabs)
+    }
+
+    fn reset_gpu_live_stroke(&mut self) {
+        self.gpu_live_stroke_active = false;
+        self.gpu_live_stroke_dabs.clear();
+        self.gpu_live_pending_dabs.clear();
+        self.gpu_live_stroke_clear_pending = true;
+    }
+
+    fn can_start_gpu_live_stroke(&self, snap: &DocumentSnapshot, erase: bool) -> bool {
+        if !self.gpu_live_stroke_enabled
+            || erase
+            || !self.selection.is_empty()
+            || self.editing_mask_layer.is_some()
             || !matches!(
                 self.tool,
-                ActiveTool::Pen | ActiveTool::Airbrush | ActiveTool::Eraser
+                ActiveTool::Pen | ActiveTool::Marker | ActiveTool::Airbrush
             )
-            || (self.brush_roundness - 1.0).abs() >= 0.02
-            || self.brush_scatter > 0.001
-            || self.brush_size_jitter > 0.001
-            || self.brush_angle_jitter > 0.001
-            || self
-                .live_session
-                .as_ref()
-                .is_some_and(LiveStrokeSession::is_mask_mode)
+            || self.brush_texture != BrushTextureKind::None
+            || self.active_tip_id != "round-hard"
+            || self.brush_roundness < 0.99
+            || self.brush_radius < 16.0
         {
             return false;
         }
-        dabs.iter().any(|d| d.radius >= 24.0)
+        let Some(root) = snap.node(snap.root_id) else {
+            return false;
+        };
+        let Some(active_idx) = root.children.iter().position(|&id| id == self.active_layer) else {
+            return false;
+        };
+        let Some(active_node) = snap.node(self.active_layer) else {
+            return false;
+        };
+        if !active_node.visible
+            || active_node.opacity < 0.999
+            || active_node.blend_mode != BlendMode::Normal
+            || active_node.clipping_mask
+            || active_node.lock_alpha
+            || active_node.mask_tiles.is_some()
+            || active_node.watercolor_fringe > 0.001
+            || !active_node.transform.is_identity()
+            || !matches!(active_node.content, NodeContent::Raster { .. })
+        {
+            return false;
+        }
+        // Only use top-of-stack GPU overlay when no visible layer renders above the active layer.
+        !root.children[(active_idx + 1)..]
+            .iter()
+            .filter_map(|id| snap.node(*id))
+            .any(|n| n.visible && n.opacity > 0.0)
+    }
+
+    fn can_use_gpu_brush(
+        &self,
+        _custom_tip: Option<&CustomBrushTip>,
+        _selection: Option<&SelectionMask>,
+        _dabs: &[saier_brush::BrushDab],
+    ) -> bool {
+        // `GpuEngine::dispatch_brush_dabs_on_tile` performs a synchronous `map_async` +
+        // `device.poll(Wait)` round-trip per tile per pointer event, stalling the render thread
+        // on brushes with radius >= 24px. Lock-free multithreaded CPU tile rasterization in
+        // `paint_dabs_masked_with_assets` avoids CPU-GPU sync stalls until persistent GPU
+        // scratch tile residency is wired in.
+        false
     }
 
     fn swap_active_with_tab(&mut self, idx: usize) {
@@ -10772,6 +12512,7 @@ impl StudioController {
         self.active_proposal_id = None;
         self.active_layer_cache.invalidate();
         self.live_dirty_tiles.clear();
+        self.reset_gpu_live_stroke();
         self.rebuild_selection_contours();
         self.overlay_dirty = true;
         self.committed_dirty = true;
@@ -11179,6 +12920,54 @@ impl StudioController {
     }
 }
 
+fn build_split_preview_rgba(
+    canvas_w: u32,
+    canvas_h: u32,
+    gray: bool,
+    full: &[u8],
+) -> Option<(u32, u32, Vec<u8>)> {
+    if canvas_w == 0 || canvas_h == 0 || full.len() < (canvas_w as usize) * (canvas_h as usize) * 4
+    {
+        return None;
+    }
+    let max_dim = canvas_w.max(canvas_h).max(1);
+    let (sw, sh) = if max_dim <= 512 {
+        (canvas_w, canvas_h)
+    } else if canvas_w >= canvas_h {
+        (512, ((canvas_h * 512) / canvas_w).max(1))
+    } else {
+        (((canvas_w * 512) / canvas_h).max(1), 512)
+    };
+    let mut buf = vec![0u8; (sw as usize) * (sh as usize) * 4];
+    for py in 0..sh {
+        let sy = ((py * canvas_h + canvas_h / (2 * sh)) / sh).min(canvas_h - 1);
+        for px in 0..sw {
+            let sx = ((px * canvas_w + canvas_w / (2 * sw)) / sw).min(canvas_w - 1);
+            let src_idx = ((sy * canvas_w + sx) as usize) * 4;
+            let dst_idx = ((py * sw + px) as usize) * 4;
+            let r = full[src_idx];
+            let g = full[src_idx + 1];
+            let b = full[src_idx + 2];
+            let a = full[src_idx + 3];
+            if gray {
+                let lum = (0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b))
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                buf[dst_idx] = lum;
+                buf[dst_idx + 1] = lum;
+                buf[dst_idx + 2] = lum;
+                buf[dst_idx + 3] = a;
+            } else {
+                buf[dst_idx] = r;
+                buf[dst_idx + 1] = g;
+                buf[dst_idx + 2] = b;
+                buf[dst_idx + 3] = a;
+            }
+        }
+    }
+    Some((sw, sh, buf))
+}
+
 fn collect_layer_ids_recursive(snap: &DocumentSnapshot, parent_id: NodeId, out: &mut Vec<NodeId>) {
     let Some(parent) = snap.node(parent_id) else {
         return;
@@ -11198,4 +12987,90 @@ fn is_node_ancestor(snap: &DocumentSnapshot, candidate_ancestor: NodeId, target:
         cur = snap.node(pid).and_then(|n| n.parent);
     }
     false
+}
+
+fn build_aspect_thumbnail_rgba(
+    canvas_w: u32,
+    canvas_h: u32,
+    full: &[u8],
+    max_dim: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if canvas_w == 0 || canvas_h == 0 || max_dim == 0 {
+        return None;
+    }
+    let expected = (canvas_w as usize)
+        .checked_mul(canvas_h as usize)?
+        .checked_mul(4)?;
+    if full.len() != expected {
+        return None;
+    }
+    let (tw, th) = if canvas_w >= canvas_h {
+        (
+            max_dim.min(canvas_w).max(1),
+            ((u64::from(canvas_h) * u64::from(max_dim.min(canvas_w))) / u64::from(canvas_w)).max(1)
+                as u32,
+        )
+    } else {
+        (
+            ((u64::from(canvas_w) * u64::from(max_dim.min(canvas_h))) / u64::from(canvas_h)).max(1)
+                as u32,
+            max_dim.min(canvas_h).max(1),
+        )
+    };
+    let mut buf = vec![0u8; (tw as usize) * (th as usize) * 4];
+    for ty in 0..th {
+        let sy0 = ((u64::from(ty) * u64::from(canvas_h)) / u64::from(th)) as u32;
+        let sy1 = (((u64::from(ty + 1) * u64::from(canvas_h)) / u64::from(th)) as u32)
+            .max(sy0 + 1)
+            .min(canvas_h);
+        for tx in 0..tw {
+            let sx0 = ((u64::from(tx) * u64::from(canvas_w)) / u64::from(tw)) as u32;
+            let sx1 = (((u64::from(tx + 1) * u64::from(canvas_w)) / u64::from(tw)) as u32)
+                .max(sx0 + 1)
+                .min(canvas_w);
+            let mut sum_r = 0f32;
+            let mut sum_g = 0f32;
+            let mut sum_b = 0f32;
+            let mut count = 0u32;
+            let step_y = ((sy1 - sy0) / 4).max(1);
+            let step_x = ((sx1 - sx0) / 4).max(1);
+            let mut sy = sy0;
+            while sy < sy1 {
+                let mut sx = sx0;
+                while sx < sx1 {
+                    let i = ((sy * canvas_w + sx) as usize) * 4;
+                    let a = f32::from(full[i + 3]) / 255.0;
+                    let inv = 1.0 - a;
+                    sum_r += f32::from(full[i]) * a + 250.0 * inv;
+                    sum_g += f32::from(full[i + 1]) * a + 250.0 * inv;
+                    sum_b += f32::from(full[i + 2]) * a + 252.0 * inv;
+                    count += 1;
+                    sx += step_x;
+                }
+                sy += step_y;
+            }
+            let denom = count.max(1) as f32;
+            let dst = ((ty * tw + tx) as usize) * 4;
+            buf[dst] = (sum_r / denom).round().clamp(0.0, 255.0) as u8;
+            buf[dst + 1] = (sum_g / denom).round().clamp(0.0, 255.0) as u8;
+            buf[dst + 2] = (sum_b / denom).round().clamp(0.0, 255.0) as u8;
+            buf[dst + 3] = 255;
+        }
+    }
+    Some((tw, th, buf))
+}
+
+fn encode_rgba_to_png_bytes(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().ok()?;
+        writer.write_image_data(rgba).ok()?;
+    }
+    Some(out)
 }

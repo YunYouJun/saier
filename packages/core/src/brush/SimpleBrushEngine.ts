@@ -6,7 +6,9 @@ import type {
   BrushEngine,
   BrushInputPoint,
 } from '../types'
+import type { DeterministicBrushRng } from './prng'
 import { clamp01, createPressureCurve } from '../input'
+import { applyColorJitter, createBrushRng } from './prng'
 
 /** Maps normalized pressure `0..1` to a `0..1` dynamics factor. */
 export type { PressureCurve }
@@ -38,10 +40,32 @@ export interface SimpleBrushEngineOptions {
   hardness?: number
   /** Stamp-tip texture id. Default `round-hard`. */
   tipId?: string
+  /** Ellipse roundness `0.05..1` (`1` = circle). Default `1`. */
+  roundness?: number
   /** Per-stroke dab accumulation mode. Default `source-over`. */
   blendMode?: BrushDabBlendMode
   /** Dab rotation in radians, used by non-round tips. */
   rotation?: number
+  /** Rotate tip along stroke tangent direction. Default `false`. */
+  angleFollow?: boolean
+  /** Perpendicular scatter radius multiplier relative to dab radius (`0..4`). */
+  scatter?: number
+  /** Tangential scatter multiplier relative to dab radius (`0..2`). */
+  scatterAlong?: number
+  /** Deterministic per-dab size jitter `0..1`. */
+  sizeJitter?: number
+  /** Deterministic per-dab opacity jitter `0..1`. */
+  opacityJitter?: number
+  /** Deterministic per-dab angle jitter `0..1` (`1` = full ±π). */
+  angleJitter?: number
+  /** Deterministic per-dab hue jitter `0..1`. */
+  hueJitter?: number
+  /** Deterministic per-dab saturation jitter `0..1`. */
+  saturationJitter?: number
+  /** Deterministic per-dab lightness jitter `0..1`. */
+  lightnessJitter?: number
+  /** Deterministic PRNG seed reset on `beginStroke`. */
+  seed?: number
   /** Per-dab pigment deposit strength `0..1`. Default `1`. */
   density?: number
   /** Per-dab dilution / wetness `0..1`. Default `0`. */
@@ -52,6 +76,8 @@ export interface SimpleBrushEngineOptions {
   paperTextureId?: string
   /** Paper texture modulation strength `0..1`. Default `0`. */
   paperTextureStrength?: number
+  /** Paper texture tiling scale `0.1..16`. Default `1`. */
+  paperTextureScale?: number
   /** Legacy pressure remap used for both size and opacity when specific curves are omitted. */
   pressureCurve?: PressureCurveConfig
   /** Pressure remap for size. Default `linear`. */
@@ -86,13 +112,25 @@ interface ResolvedSimpleBrushEngineOptions {
   maxOpacity: number
   hardness: number
   tipId: string
+  roundness: number
   blendMode: BrushDabBlendMode
   rotation: number
+  angleFollow: boolean
+  scatter: number
+  scatterAlong: number
+  sizeJitter: number
+  opacityJitter: number
+  angleJitter: number
+  hueJitter: number
+  saturationJitter: number
+  lightnessJitter: number
+  seed: number
   density: number
   dilution: number
   wetEdge: number
   paperTextureId?: string
   paperTextureStrength: number
+  paperTextureScale: number
   sizeCurve: PressureCurve
   opacityCurve: PressureCurve
   pressureFallback: PressureFallbackMode
@@ -112,12 +150,24 @@ const DEFAULTS = {
   maxOpacity: 1,
   hardness: 0,
   tipId: 'round-hard',
+  roundness: 1,
   blendMode: 'source-over' as const,
   rotation: 0,
+  angleFollow: false,
+  scatter: 0,
+  scatterAlong: 0,
+  sizeJitter: 0,
+  opacityJitter: 0,
+  angleJitter: 0,
+  hueJitter: 0,
+  saturationJitter: 0,
+  lightnessJitter: 0,
+  seed: 0x9E3779B9,
   density: 1,
   dilution: 0,
   wetEdge: 0,
   paperTextureStrength: 0,
+  paperTextureScale: 1,
   pressureFallback: 'velocity' as const,
   fallbackPressure: 1,
   velocityPressureMin: 0.05,
@@ -141,20 +191,14 @@ function withoutUndefined<T extends object>(options: T): Partial<T> {
 }
 
 /**
- * The P1 brush: round stamps placed at a fixed **spacing** along the input
- * path, with pressure driving size and opacity.
- *
- * Deliberately minimal — no stabilizer, no coalesced events, no taper (those
- * are P3), no textured tips or multiple brush types (P4). It is **deterministic**
- * (no `Math.random` / `Date.now`): the same input points always yield the same
- * dab sequence, which is the basis for replay and golden-image tests.
- *
- * All geometry is in **document space** (decision D2).
+ * Deterministic document-space stamp brush engine with pressure curves, taper,
+ * angle follow, scatter, size/opacity/angle/color jitter, and roundness.
  */
 export class SimpleBrushEngine implements BrushEngine {
   private readonly options: ResolvedSimpleBrushEngineOptions
 
   private ctx: BrushContext | null = null
+  private rng: DeterministicBrushRng = createBrushRng(DEFAULTS.seed)
   /** last input position consumed by `addPoint` */
   private lastPoint: BrushInputPoint | null = null
   /** pressure of the most recently placed dab (drives next spacing) */
@@ -162,6 +206,7 @@ export class SimpleBrushEngine implements BrushEngine {
   /** distance travelled since the last placed dab, carried across calls */
   private residual = 0
   private strokeDistance = 0
+  private lastAngle = 0
 
   constructor(options: SimpleBrushEngineOptions = {}) {
     const pressureCurve = options.pressureCurve ?? 'linear'
@@ -176,10 +221,12 @@ export class SimpleBrushEngine implements BrushEngine {
 
   beginStroke(ctx: BrushContext): void {
     this.ctx = ctx
+    this.rng = createBrushRng(this.options.seed)
     this.lastPoint = null
     this.lastPressure = 0
     this.residual = 0
     this.strokeDistance = 0
+    this.lastAngle = 0
   }
 
   addPoint(point: BrushInputPoint): BrushDab[] {
@@ -191,7 +238,7 @@ export class SimpleBrushEngine implements BrushEngine {
     // First point of the stroke: stamp it so the start endpoint is covered.
     if (!this.lastPoint) {
       const pressure = this.resolvePressure(point, null)
-      const dab = this.makeDab(point.x, point.y, pressure, 0)
+      const dab = this.makeDab(point.x, point.y, pressure, 0, this.lastAngle)
       dabs.push(dab)
       this.lastPoint = point
       this.lastPressure = pressure
@@ -213,10 +260,11 @@ export class SimpleBrushEngine implements BrushEngine {
       return dabs
     }
 
+    const strokeAngle = Math.atan2(dy, dx)
+    this.lastAngle = strokeAngle
+
     let traveled = 0
     const segmentStartDistance = this.strokeDistance
-    // Spacing derives from the radius at the last placed dab's pressure; for a
-    // constant-pressure stroke this is exact, so dab count == segLen / spacing.
     while (true) {
       const spacing = this.spacingFor(this.lastPressure)
       if (this.residual + (segLen - traveled) < spacing)
@@ -230,7 +278,7 @@ export class SimpleBrushEngine implements BrushEngine {
       const pressure = lerp(ap, bp, t)
       const distance = segmentStartDistance + traveled
 
-      dabs.push(this.makeDab(px, py, pressure, distance))
+      dabs.push(this.makeDab(px, py, pressure, distance, strokeAngle))
       this.lastPressure = pressure
       this.residual = 0
     }
@@ -243,7 +291,6 @@ export class SimpleBrushEngine implements BrushEngine {
   }
 
   endStroke(): BrushDab[] {
-    // Stamp the final position so the end endpoint is covered (no taper in P1).
     if (!this.lastPoint)
       return []
     const dab = this.makeDab(
@@ -251,6 +298,7 @@ export class SimpleBrushEngine implements BrushEngine {
       this.lastPoint.y,
       this.lastPressure,
       this.strokeDistance,
+      this.lastAngle,
       this.options.taperOut > 0,
     )
     this.reset()
@@ -263,6 +311,7 @@ export class SimpleBrushEngine implements BrushEngine {
     this.lastPressure = 0
     this.residual = 0
     this.strokeDistance = 0
+    this.lastAngle = 0
   }
 
   private radiusFor(pressure: number, taperFactor = 1): number {
@@ -286,25 +335,70 @@ export class SimpleBrushEngine implements BrushEngine {
     y: number,
     pressure: number,
     distance: number,
+    strokeAngle: number,
     forceTaperEnd = false,
   ): BrushDab {
     const taper = forceTaperEnd
       ? this.options.taperMinFactor
       : this.taperFactor(distance)
+
+    let radius = this.radiusFor(pressure, taper)
+    let opacity = this.opacityFor(pressure)
+    let rotation = this.options.rotation + (this.options.angleFollow ? strokeAngle : 0)
+
+    if (this.options.sizeJitter > 0) {
+      const jitter = clamp01(this.options.sizeJitter)
+      const factor = Math.max(0.1, 1 - jitter * this.rng.next())
+      radius *= factor
+    }
+
+    if (this.options.opacityJitter > 0) {
+      const jitter = clamp01(this.options.opacityJitter)
+      opacity *= Math.max(0.05, 1 - jitter * this.rng.next())
+    }
+
+    if (this.options.angleJitter > 0)
+      rotation += this.rng.nextSigned() * Math.PI * clamp01(this.options.angleJitter)
+
+    let dabX = x
+    let dabY = y
+    if (this.options.scatter > 0 || this.options.scatterAlong > 0) {
+      const perpAngle = strokeAngle + Math.PI / 2
+      const perpOffset = this.options.scatter > 0
+        ? this.rng.nextSigned() * radius * this.options.scatter
+        : 0
+      const alongOffset = this.options.scatterAlong > 0
+        ? this.rng.nextSigned() * radius * this.options.scatterAlong
+        : 0
+      dabX += Math.cos(perpAngle) * perpOffset + Math.cos(strokeAngle) * alongOffset
+      dabY += Math.sin(perpAngle) * perpOffset + Math.sin(strokeAngle) * alongOffset
+    }
+
+    const color = applyColorJitter(this.ctx!.color, this.rng, {
+      hueJitter: this.options.hueJitter,
+      saturationJitter: this.options.saturationJitter,
+      lightnessJitter: this.options.lightnessJitter,
+    })
+
+    const roundness = clampRange(this.options.roundness, 0.05, 1)
+    const paperTextureScale = clampRange(this.options.paperTextureScale, 0.1, 16)
+
     return {
-      x,
-      y,
-      radius: this.radiusFor(pressure, taper),
-      opacity: this.opacityFor(pressure),
-      color: { ...this.ctx!.color },
+      x: dabX,
+      y: dabY,
+      radius,
+      opacity: clamp01(opacity),
+      color,
       hardness: this.options.hardness,
-      rotation: this.options.rotation,
+      ...(roundness < 0.9999 ? { roundness } : {}),
+      rotation,
       tipId: this.options.tipId,
       density: clamp01(this.options.density),
       dilution: clamp01(this.options.dilution),
       wetEdge: clamp01(this.options.wetEdge),
       paperTextureId: this.options.paperTextureId,
       paperTextureStrength: clamp01(this.options.paperTextureStrength),
+      ...(Math.abs(paperTextureScale - 1) > 1e-4 ? { paperTextureScale } : {}),
       blendMode: this.options.blendMode,
     }
   }
@@ -343,4 +437,12 @@ export class SimpleBrushEngine implements BrushEngine {
     const t = clamp01(distance / this.options.taperIn)
     return lerp(this.options.taperMinFactor, 1, t)
   }
+}
+
+function clampRange(value: number, min: number, max: number): number {
+  if (value < min)
+    return min
+  if (value > max)
+    return max
+  return value
 }

@@ -8,24 +8,26 @@ title: Decisions (ADR)
 
 ## 决策速查
 
-| #   | 决策             | 推荐                                                                                    | 备选 / 触发切换的条件                                                   |
-| --- | ---------------- | --------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
-| D1  | 显示 / 存储后端  | **P1 用每图层 RenderTexture；P2 再上 256×256 tile**                                     | 若一开始就要 20k×20k 画布 / smudge，则直接上 tile（更重）               |
-| D2  | 笔刷运算坐标系   | **一律 document space**，与 zoom / DPR 解耦                                             | 无                                                                      |
-| D3  | Pixi 版本        | **先迁 v8（WebGL renderer 生产稳定）**                                                  | WebGPU 仅作实验开关                                                     |
-| D4  | 撤销粒度         | P1 笔迹区域快照；**P2 tile before / after patch**                                       | 单张全画布快照 = 禁止                                                   |
-| D5  | backend 可替换   | `SurfaceBackend` 接口从 P1 就抽象出来                                                   | 无（这是不返工的关键）                                                  |
-| D6  | 输入采集         | Pixi federated event 够用；**另留 DOM `getCoalescedEvents()` 接入点**给极致采样         | 无                                                                      |
-| D7  | UI 分层          | **面板→Vue/DOM；overlay→pixi；输入+状态→core(headless controller)**                     | UI 状态的事实来源禁止搬进框架响应式                                     |
-| D8  | 品牌 / 包分层    | ✅ **已落地**：中文产品名 = 云绘，英文 / 开源品牌 = `saier`；scope 统一 `@saier/*`      | 旧 npm `pixi-painter` deprecated alias 仍属首次 republish 的发布期工作  |
-| D9  | 蒙版语义         | **图层蒙版按灰度亮度（luminance）显隐；剪贴（clip）按下层 alpha**                       | 纯 alpha 蒙版与主流软件相反、无法表达灰阶柔边                           |
-| D10 | 取色读回路径     | ✅ **已定**：`SurfaceSampler.sampleRegion` 注入笔刷、CPU tile 原生实现、逐 dab 交错采   | 纯协调器交错为备选（业界均逐 dab 串行）                                 |
-| D11 | 混色后端         | ✅ **已定（方案 A）**：**tile 升为默认绘画后端**；CPU tile = 像素真相、GPU 仅显示       | GPU 混色须自研 renderer（见[末尾](#何时才值得彻底脱离-pixi纯原生重写)） |
-| D12 | 平台 shell       | ✅ **已定**：Web / Electron / Capacitor 只接 UI shell + platform adapter，不改 core     | 若 native 功能需要改工程格式，先新增 adapter / capability，不改 painter |
-| D13 | 云端房间协作     | ✅ **已定**：server authoritative op log + snapshot，不做像素级 CRDT                    | 真正离线多人编辑再评估 CRDT / OT，但不作为在线绘画 v1                   |
-| D14 | 房间 API 边界    | ✅ **已定**：Saier 房间独立 API，共用 CloudBase primitive，不共用产品 room API          | 有第二个本地消费者后再抽 internal package                               |
-| D15 | 笔迹录制 / 回放  | ✅ **已定**：snapshot 为主真相，stroke log 为语义 sidecar，录制 canonical replay events | 跨 engine major 漂移时用 patch fallback / checkpoint snapshot 对齐      |
-| D16 | 房间玩法权威链路 | ✅ **已定**：NoSQL 事务是真相，outbox + cursor recovery 保证可恢复，Redis 只加速        | 未知第三方代码需要独立沙箱与公开 SDK，v1 不开放                         |
+| #   | 决策                             | 推荐                                                                                                   | 备选 / 触发切换的条件                                                   |
+| --- | -------------------------------- | ------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------- |
+| D1  | 显示 / 存储后端                  | **P1 用每图层 RenderTexture；P2 再上 256×256 tile**                                                    | 若一开始就要 20k×20k 画布 / smudge，则直接上 tile（更重）               |
+| D2  | 笔刷运算坐标系                   | **一律 document space**，与 zoom / DPR 解耦                                                            | 无                                                                      |
+| D3  | Pixi 版本                        | **先迁 v8（WebGL renderer 生产稳定）**                                                                 | WebGPU 仅作实验开关                                                     |
+| D4  | 撤销粒度                         | P1 笔迹区域快照；**P2 tile before / after patch**                                                      | 单张全画布快照 = 禁止                                                   |
+| D5  | backend 可替换                   | `SurfaceBackend` 接口从 P1 就抽象出来                                                                  | 无（这是不返工的关键）                                                  |
+| D6  | 输入采集                         | Pixi federated event 够用；**另留 DOM `getCoalescedEvents()` 接入点**给极致采样                        | 无                                                                      |
+| D7  | UI 分层                          | **面板→Vue/DOM；overlay→pixi；输入+状态→core(headless controller)**                                    | UI 状态的事实来源禁止搬进框架响应式                                     |
+| D8  | 品牌 / 包分层                    | ✅ **已落地**：中文产品名 = 云绘，英文 / 开源品牌 = `saier`；scope 统一 `@saier/*`                     | 旧 npm `pixi-painter` deprecated alias 仍属首次 republish 的发布期工作  |
+| D9  | 蒙版语义                         | **图层蒙版按灰度亮度（luminance）显隐；剪贴（clip）按下层 alpha**                                      | 纯 alpha 蒙版与主流软件相反、无法表达灰阶柔边                           |
+| D10 | 取色读回路径                     | ✅ **已定**：`SurfaceSampler.sampleRegion` 注入笔刷、CPU tile 原生实现、逐 dab 交错采                  | 纯协调器交错为备选（业界均逐 dab 串行）                                 |
+| D11 | 混色后端                         | ✅ **已定（方案 A）**：**tile 升为默认绘画后端**；CPU tile = 像素真相、GPU 仅显示                      | GPU 混色须自研 renderer（见[末尾](#何时才值得彻底脱离-pixi纯原生重写)） |
+| D12 | 平台 shell                       | ✅ **已定**：Web / Electron / Capacitor 只接 UI shell + platform adapter，不改 core                    | 若 native 功能需要改工程格式，先新增 adapter / capability，不改 painter |
+| D13 | 云端房间协作                     | ✅ **已定**：server authoritative op log + snapshot，不做像素级 CRDT                                   | 真正离线多人编辑再评估 CRDT / OT，但不作为在线绘画 v1                   |
+| D14 | 房间 API 边界                    | ✅ **已定**：Saier 房间独立 API，共用 CloudBase primitive，不共用产品 room API                         | 有第二个本地消费者后再抽 internal package                               |
+| D15 | 笔迹录制 / 回放                  | ✅ **已定**：snapshot 为主真相，stroke log 为语义 sidecar，录制 canonical replay events                | 跨 engine major 漂移时用 patch fallback / checkpoint snapshot 对齐      |
+| D16 | 房间玩法权威链路                 | ✅ **已定**：NoSQL 事务是真相，outbox + cursor recovery 保证可恢复，Redis 只加速                       | 未知第三方代码需要独立沙箱与公开 SDK，v1 不开放                         |
+| D17 | 原生极致引擎与 Polyglot Monorepo | ✅ **已定**：仓内 `crates/` 搭建 Rust + `wgpu` 原生引擎（与 `packages/*` Web 栈并行，共享协议/Schema） | 桌面端独立高频发版时再拆仓                                              |
+| D18 | 跨端笔刷契约、便携包与开源生态   | ✅ **已定**：`schemas/brush-preset.v2.json` + `.saierbrush` 自包含包 + 诚实 S 线预览 + 可插拔开源市场  | 早期不做付费分账商城，优先免费与开源署名生态                            |
 
 ## D1 — RenderTexture 先行，Tile 后置 {#d1}
 
@@ -294,3 +296,49 @@ export function usePainter(painter: Painter) {
 4. 要非常大的画布（20k×20k、几十上百图层）；
 5. 需要确定性像素输出，不想被 Pixi premultiplied alpha / texture format 影响；
 6. 准备长期维护自己的 WebGL / WebGPU renderer。
+
+## D17 — 原生极致引擎（Rust + wgpu）与 Polyglot Monorepo 边界 {#d17}
+
+> ✅ **已定（2026-12-07）**。详见 [Native Engine (Rust + wgpu + MCP)](./native-engine)。
+
+**背景**：在 `saier` 走向专业桌面级绘画体验（120Hz–240Hz 超低延迟跟手、16-bit 线性色彩、8K 多层大画布）以及 AI Agent 原生协同（MCP 协议直连画布内核）时，上文列出的「彻底脱离 Pixi、纯原生重写」6 条触发条件已全部命中。同时，仓库内现有的 `packages/*`（`@saier/core`、`@saier/pixi`、`saier`、`@saier/vue`）、`site/` 与 `apps/*` 仍承担在线即用、云端房间协作和移动端落地。
+
+**决策**：
+
+1. **仓内 Polyglot Monorepo 并行演进**：在现有 pnpm monorepo 下新增 Rust Cargo Workspace（`crates/saier-{scene,brush,command,gpu,mcp,studio}`）与共享协议目录 `schemas/`，**不破坏、不替换**既有 Web / Pixi 包与站点交付。
+2. **核心架构锁定**：采用「不可变混合场景图（`Arc` 元数据树 + 256×256 CoW Linear 16-bit `TilePool`）+ 冷热双轨 Command Bus（瞬态热路径与抬笔原子指令）+ MVCC 影子分支与 3-Way 瓦片合并 + 进程内原生 MCP Server」。
+3. **混合执行与读隔离**：高频印章与合成走 WGSL Compute（M2）；强顺序混色/水彩/封闭填色走 CPU SIMD + `rayon`；AI 后台渲染与截图自检走无头 CPU 合成器读取不可变 `DocumentSnapshot`，避免 `wgpu` 单队列争抢主渲染帧时间。
+4. **工程隔离**：ESLint / `lint-staged` 忽略 `crates/**` 与 `Cargo.*`；CI 使用路径过滤的独立 `.github/workflows/rust.yml`。
+5. **拆仓退出条件**：当桌面端需要独立的安装包发布流水线与发版节奏时，再通过 `git subtree` 拆分。
+
+**非目标**：M1 阶段不引入 `SDL3` / `wgpu` / GUI 窗口绑定，先在纯 Rust 核心完成 CoW 瓦片、MVCC 三方合并与无头 MCP 路由的 100% 确定性验证；不要求现有 `@saier/*` npm 包同步改写为 Rust。
+
+## D18 — 跨端笔刷契约、便携资源包与开源笔刷生态 {#d18}
+
+> ✅ **已定（2026-12-07）**。详见 [Brush Studio & Marketplace](./brush-ecosystem)。
+
+**背景**：此前 Web 端仅支持 3 种程序化笔尖且无自定义位图笔尖，Rust 原生端 `BrushPreset` 与 Web 端未共享 Schema，P10-01 的 256KiB 个人云同步排除了位图笔尖与 Brush Studio，且缺少可跨平台交换的笔刷包格式与公开分享闭环。
+
+**决策**：
+
+1. **Schema 单一事实来源**：在 `schemas/brush-preset.v2.json` 与 `schemas/brush-package.v1.json` 定义跨 TS / Rust 的笔刷与资源包契约（动力学、自定义灰度位图笔尖/纸纹、能力声明、作者与开源协议）。
+2. **诚实确定性预览**：所有预览均由 `@saier/core` 的 `renderBrushPreview` 用同一标准压感 S 形轨迹在离屏 `TiledSurface` 真实光栅化，禁止手绘“照骗”示例图。
+3. **三层低门槛分享**：`.saierbrush` 自包含包（兼容 `.myb` 与 `.abr` 灰度笔尖导入）、带内置 `tEXt` 数据块与二维码的 PNG 分享卡、`?tryBrush=` / `?brush=` Web 即时试画链接。
+4. **开源优先的市场边界**：通过 `BrushMarketplaceProvider` 接口对接静态 Git/PR 开源目录与社区扩展，所有二改自动保留 `remixedFrom` 溯源，市场层不侵入 `@saier/core` 绘制热路径。
+
+**非目标**：首期不做重型商业化支付分账与闭源 DRM 加密笔刷。
+
+## D19 — 原生 3D 辅助参考与 Blender 5.2 LTS 实时桥接协议 {#d19}
+
+> ✅ **已定（2026-12-07）**。详见 [3D Reference Engine & Blender 5.2 LTS Live Bridge](./3d-reference-and-blender)。
+
+**背景**：原画与插画流程高频依赖 3D 场景白模、透视参考与人体素体摆拍；直接依赖外部工具导图再拖入画布会频繁打断手绘节奏，而过早将重型 Assimp / C++ 3D 引擎强耦合进主渲染线程又会拖慢 240Hz 压感跟手并破坏跨平台 CI 确定性。
+
+**决策**：
+
+1. **双支柱并行落地**：优先围绕体验最优的原生桌面端 `Saier Studio` 推进，同时提供 **Blender 5.2 LTS 本地实时桥接（`saier.blender-bridge.v1`）** 与 **内置纯 Rust 3D 参考引擎（`crates/saier-3d`）**。
+2. **零外部依赖回环桥接**：`Saier Studio` 在后台线程以纯标准库 `TcpListener` 监听 `127.0.0.1`（默认端口 `47392`），Blender 端使用符合 Blender 4.5+ / 5.2 LTS Extension 规范的纯 Python 标准库插件（`addons/blender-saier-bridge/`），实现渲染/线稿多通道推送、相机矩阵透视同步与反向画布回传。
+3. **非破坏性参考图层与固化**：外部 Blender 与内置 3D 引擎渲染出的参考画面均落入固定插槽的 `SemanticRole::Reference` 图层进行原地覆盖刷新，不污染撤销历史，且支持一键固化（Freeze）为普通绘画图层或烘焙透明底线稿层。
+4. **共享透视求解器**：`saier-3d::perspective` 统一服务于 Blender Z-up 相机与内置 Y-up 轨道相机，将地平线与 1/2/3 点灭点精确投影至画布文档空间。
+
+**非目标**：首期不在 `saier-3d` 中复刻完整离线光线追踪或节点式材质编辑（这部分由 Blender 联动直接承担），外部骨骼模型导入首期聚焦静态网格与内置 FK 人偶摆拍。

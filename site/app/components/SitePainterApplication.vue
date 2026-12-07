@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { PainterLayerNodeState, SaierProjectFile, SaierStrokeCommit, SaierStrokeLog, StrokePatch, TiledSurface, TilePatch } from '@saier/core'
+import type { BrushMarketplaceEntry, BrushPreset, PainterLayerNodeState, SaierProjectFile, SaierStrokeCommit, SaierStrokeLog, StrokePatch, TiledSurface, TilePatch } from '@saier/core'
 import type { Painter } from 'saier'
 import type { SiteActivityPluginType } from '~/activity-plugins/registry'
 import type { YunlefunCloudFile } from '~/composables/useYunlefunCloudFiles'
@@ -9,6 +9,9 @@ import type { SiteKeyboardShortcutRow, SiteNewCanvasRequest, SitePainterColorSec
 import type { SitePainterShellMode } from '~/types/painter-shell'
 import type { SiteActivityPluginRequest } from '~/utils/activityPluginRoutes'
 import type { SaierProjectDraftFile } from '~/utils/projectDraft'
+import { decodeBrushSharePayload, DEFAULT_BRUSH_PRESETS, installBrushPackage, parseBrushPackage } from '@saier/core'
+import BrushMarketplaceDialog from '@saier/vue/components/BrushMarketplaceDialog.vue'
+import BrushStudioDialog from '@saier/vue/components/BrushStudioDialog.vue'
 import PainterIconButton from '@saier/vue/components/PainterIconButton.vue'
 import { usePainter } from '@saier/vue/composables/usePainter'
 import { computed, onBeforeUnmount, onMounted, reactive, shallowRef, useTemplateRef, watch } from 'vue'
@@ -47,8 +50,14 @@ import { useImageFiles } from '~/features/image-files/useImageFiles'
 import { createSiteActivityLocation } from '~/utils/activityPluginRoutes'
 import {
   isBrushPresetImportError,
-  parseBrushPresetImportText,
+  parseBrushPresetImportBytes,
 } from '~/utils/brushImport'
+import {
+  createMarketplaceEntryFromPreset,
+  createOpenSourceBrushMarketplaceProvider,
+  formatMarketplaceContributionJson,
+} from '~/utils/brushMarketplace'
+import { renderBrushShareCardPng } from '~/utils/brushShareCard'
 import { CloudProjectDocumentRegistry } from '~/utils/cloudProjectDocuments'
 import { createCloudRoomClientOperationId } from '~/utils/cloudRoomOperations'
 import {
@@ -228,6 +237,10 @@ const {
   locale,
 })
 const workspaceMount = useTemplateRef<HTMLDivElement>('workspaceMount')
+const brushStudioOpen = shallowRef(false)
+const brushStudioPreset = shallowRef<BrushPreset>({ ...DEFAULT_BRUSH_PRESETS[0]! })
+const brushMarketplaceOpen = shallowRef(false)
+const brushMarketplaceProvider = createOpenSourceBrushMarketplaceProvider()
 const toolbarStack = useTemplateRef<HTMLDivElement>('toolbarStack')
 const canScrollToolbarRight = useToolbarScrollFade(toolbarStack)
 const strokeReplayCanvas = useTemplateRef<HTMLCanvasElement>('strokeReplayCanvas')
@@ -562,6 +575,7 @@ watch(isCloudRoomReadOnly, (readOnly) => {
 onMounted(() => {
   void syncYunlefunSilently()
   void detectCloudRoomLink()
+  void detectSharedBrushDeepLink()
 })
 
 onBeforeUnmount(() => {
@@ -623,6 +637,12 @@ async function handleMenuCommand(command: SitePainterMenuCommand): Promise<void>
       break
     case 'file:import-brush':
       await importBrushPreset()
+      break
+    case 'brush:open-studio':
+      openBrushStudio()
+      break
+    case 'brush:open-marketplace':
+      openBrushMarketplace()
       break
     case 'file:export-preview':
       await previewExport()
@@ -1083,24 +1103,32 @@ async function openProject(): Promise<void> {
 }
 
 async function importBrushPreset(): Promise<void> {
-  const p = painter.value
-  if (!p)
-    return
-
   const file = await platformAdapter.openFile({
-    accept: '.myb,.json,text/plain',
+    accept: '.saierbrush,.saierbrushes,.json,.myb,.abr,.png,image/png,application/json,text/plain',
   })
   if (!file)
     return
 
+  await importBrushFile(file)
+}
+
+async function importBrushFile(file: { name: string, arrayBuffer: () => Promise<ArrayBuffer> }): Promise<void> {
+  const p = painter.value
+  if (!p)
+    return
+
   let registeredName = ''
   try {
-    const imported = parseBrushPresetImportText(await file.text(), {
+    const bytes = new Uint8Array(await file.arrayBuffer())
+    const imported = parseBrushPresetImportBytes(bytes, {
       existingIds: p.brush.listPresets().map(preset => preset.id),
       fileName: file.name,
     })
-    const registered = p.brush.registerPreset(imported.preset, { select: true })
-    registeredName = registered.name
+    imported.presets.forEach((item, index) => {
+      const registered = p.brush.registerPreset(item, { select: index === 0 })
+      if (index === 0)
+        registeredName = registered.name
+    })
     p.useTool('brush')
   }
   catch (error) {
@@ -1121,6 +1149,206 @@ async function importBrushPreset(): Promise<void> {
   catch (error) {
     console.error('Failed to save imported brush preset.', error)
     showSiteNotice('warning', text.value.notices.brushImportSavedLocally, errorMessage(error))
+  }
+}
+
+function openBrushStudio(preset?: BrushPreset): void {
+  const p = painter.value
+  if (preset) {
+    brushStudioPreset.value = preset
+  }
+  else if (p) {
+    const brushState = p.controller.getState().brush
+    const current = p.brush.listPresets().find(item => item.id === brushState.presetId) ?? DEFAULT_BRUSH_PRESETS[0]!
+    brushStudioPreset.value = {
+      ...current,
+      size: brushState.size,
+      opacity: brushState.opacity,
+      spacing: brushState.spacing,
+      hardness: brushState.hardness,
+      flow: brushState.flow,
+      smudge: brushState.smudge,
+      colorAmount: brushState.colorAmount,
+      dilution: brushState.dilution,
+      persistence: brushState.persistence,
+      wetEdge: brushState.wetEdge,
+      density: brushState.density,
+      paperTextureId: brushState.paperTextureId,
+      paperTextureStrength: brushState.paperTextureStrength,
+      ...(brushState.tipId ? { tipId: brushState.tipId } : {}),
+      ...(brushState.roundness !== undefined ? { roundness: brushState.roundness } : {}),
+      ...(brushState.rotation !== undefined ? { rotation: brushState.rotation } : {}),
+      ...(brushState.angleFollow !== undefined ? { angleFollow: brushState.angleFollow } : {}),
+      ...(brushState.scatter !== undefined ? { scatter: brushState.scatter } : {}),
+      ...(brushState.sizeJitter !== undefined ? { sizeJitter: brushState.sizeJitter } : {}),
+      ...(brushState.opacityJitter !== undefined ? { opacityJitter: brushState.opacityJitter } : {}),
+      ...(brushState.angleJitter !== undefined ? { angleJitter: brushState.angleJitter } : {}),
+      ...(brushState.hueJitter !== undefined ? { hueJitter: brushState.hueJitter } : {}),
+      ...(brushState.paperTextureScale !== undefined ? { paperTextureScale: brushState.paperTextureScale } : {}),
+    }
+  }
+  brushStudioOpen.value = true
+}
+
+function openBrushMarketplace(): void {
+  brushMarketplaceOpen.value = true
+}
+
+async function applyStudioBrushPreset(preset: BrushPreset, asNew: boolean): Promise<void> {
+  const p = painter.value
+  if (!p)
+    return
+
+  const next: BrushPreset = {
+    ...preset,
+    custom: asNew ? true : preset.custom,
+    source: asNew ? 'custom' : (preset.source ?? 'custom'),
+  }
+  if (asNew) {
+    const used = new Set(p.brush.listPresets().map(item => item.id))
+    let id = next.id.startsWith('custom-') ? next.id : `custom-${next.id}`
+    let i = 2
+    while (used.has(id)) {
+      id = `custom-${next.id}-${i}`
+      i += 1
+    }
+    next.id = id
+  }
+  p.brush.registerPreset(next, { select: true })
+  p.useTool('brush')
+  brushStudioOpen.value = false
+  await saveBrushLibraryNow(p)
+}
+
+async function installMarketplaceEntry(entry: BrushMarketplaceEntry): Promise<void> {
+  const p = painter.value
+  if (!p)
+    return
+
+  const parsed = parseBrushPackage(entry.package)
+  const result = installBrushPackage(
+    parsed,
+    {
+      existingPresetIds: p.brush.listPresets().map(item => item.id),
+      markAsMarketplace: true,
+      selectFirst: true,
+      onRegisterPreset: (preset, select) => {
+        p.brush.registerPreset(preset, { select })
+      },
+    },
+  )
+  p.useTool('brush')
+  brushMarketplaceOpen.value = false
+  await saveBrushLibraryNow(p)
+  showSiteNotice('info', text.value.notices.brushImportSucceeded, result.presets[0]?.name ?? entry.name)
+}
+
+function handleRemixMarketplacePreset(preset: BrushPreset): void {
+  brushMarketplaceOpen.value = false
+  openBrushStudio(preset)
+}
+
+function downloadTextAsFile(content: string, fileName: string, mime = 'application/json'): void {
+  if (typeof document === 'undefined')
+    return
+  const blob = new Blob([content], { type: mime })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = fileName
+  link.click()
+  URL.revokeObjectURL(url)
+}
+
+async function handleExportBrushShareCard(preset: BrushPreset): Promise<void> {
+  const pngBytes = await renderBrushShareCardPng(preset, {
+    locale: locale.value,
+    shareUrl: typeof window !== 'undefined' ? window.location.origin : 'https://saier.yunle.fun',
+  })
+  const slug = preset.name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'brush'
+  if (typeof document === 'undefined')
+    return
+  const blob = new Blob([new Uint8Array(pngBytes)], { type: 'image/png' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = `${slug}-card.png`
+  link.click()
+  URL.revokeObjectURL(url)
+}
+
+async function handleCopyBrushShareLink(payload: string): Promise<void> {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined' || !navigator.clipboard)
+    return
+  const url = new URL(window.location.href)
+  url.searchParams.delete('brush')
+  url.searchParams.set('tryBrush', payload)
+  await navigator.clipboard.writeText(url.toString())
+  showSiteNotice('info', text.value.notices.brushShareLinkCopied)
+}
+
+async function handlePublishFromStudio(preset: BrushPreset): Promise<void> {
+  const entry = createMarketplaceEntryFromPreset(preset)
+  await brushMarketplaceProvider.publishEntry?.(entry)
+  showSiteNotice('info', text.value.notices.brushPublishedToMarketplace, entry.name)
+}
+
+async function handleCopyMarketplacePrJson(entry: BrushMarketplaceEntry): Promise<void> {
+  if (typeof navigator === 'undefined' || !navigator.clipboard)
+    return
+  await navigator.clipboard.writeText(formatMarketplaceContributionJson(entry))
+  showSiteNotice('info', text.value.notices.brushMarketplacePrCopied)
+}
+
+async function detectSharedBrushDeepLink(): Promise<void> {
+  if (typeof window === 'undefined')
+    return
+  const params = new URLSearchParams(window.location.search)
+  const tryBrush = params.get('tryBrush')
+  const brushSlug = params.get('brush')
+  if (!tryBrush && !brushSlug)
+    return
+
+  // Wait briefly for painter initialization
+  const waitPainter = () => new Promise<Painter | undefined>((resolve) => {
+    if (painter.value)
+      return resolve(painter.value)
+    const stop = watch(painter, (p) => {
+      if (p) {
+        stop()
+        resolve(p)
+      }
+    })
+    setTimeout(() => {
+      stop()
+      resolve(painter.value)
+    }, 3000)
+  })
+  const p = await waitPainter()
+  if (!p)
+    return
+
+  if (tryBrush) {
+    try {
+      const parsed = decodeBrushSharePayload(tryBrush)
+      const installed = installBrushPackage(parsed, {
+        existingPresetIds: p.brush.listPresets().map(item => item.id),
+        selectFirst: true,
+        onRegisterPreset: (preset, select) => p.brush.registerPreset(preset, { select }),
+      })
+      p.useTool('brush')
+      showSiteNotice('info', text.value.notices.brushImportSucceeded, installed.presets[0]?.name)
+    }
+    catch {
+      showSiteNotice('error', text.value.notices.brushImportFailed, text.value.notices.brushImportInvalidSaierBrush)
+    }
+  }
+  else if (brushSlug) {
+    const entry = await brushMarketplaceProvider.getEntry(brushSlug)
+    if (entry)
+      await installMarketplaceEntry(entry)
+    else
+      openBrushMarketplace()
   }
 }
 
@@ -1666,8 +1894,14 @@ function brushImportFailureMessage(error: unknown): string | undefined {
     case 'empty_file':
     case 'unsupported_format':
       return text.value.notices.brushImportUnsupported
+    case 'invalid_abr':
+      return text.value.notices.brushImportInvalidAbr
     case 'invalid_mypaint':
       return text.value.notices.brushImportInvalidMyPaint
+    case 'invalid_png_card':
+      return text.value.notices.brushImportInvalidPngCard
+    case 'invalid_saierbrush':
+      return text.value.notices.brushImportInvalidSaierBrush
     case 'unsupported_sai':
       return text.value.notices.brushImportUnsupportedSai
   }
@@ -2580,6 +2814,10 @@ installSiteCloudRoomE2eBridge()
           :painter="painter"
           :labels="text.brushOptions"
           :stabilizer-strength="stabilizerStrength"
+          can-open-studio
+          can-open-marketplace
+          @open-studio="openBrushStudio()"
+          @open-marketplace="openBrushMarketplace()"
           @unavailable-preset="showUnavailableBrushPresetNotice"
           @update:stabilizer-strength="setStabilizerStrength"
         />
@@ -2814,6 +3052,37 @@ installSiteCloudRoomE2eBridge()
     @rename-file="renameCloudProject"
     @sync-brush-library="syncBrushLibraryNow"
     @upload-current="uploadCurrentProjectToCloud"
+  />
+
+  <BrushStudioDialog
+    :open="brushStudioOpen"
+    :preset="brushStudioPreset"
+    :labels="text.brushStudio"
+    @close="brushStudioOpen = false"
+    @apply="applyStudioBrushPreset($event, false)"
+    @save-as-new="applyStudioBrushPreset($event, true)"
+    @export-package="(json, fileName) => downloadTextAsFile(json, fileName)"
+    @export-share-card="handleExportBrushShareCard"
+    @copy-share-link="(payload) => handleCopyBrushShareLink(payload)"
+    @publish-to-marketplace="handlePublishFromStudio"
+  />
+
+  <BrushMarketplaceDialog
+    :open="brushMarketplaceOpen"
+    :provider="brushMarketplaceProvider"
+    :user-presets="painter ? painter.brush.listPresets().filter(item => item.custom) : []"
+    :installed-preset-ids="painter ? painter.brush.listPresets().map(item => item.id) : []"
+    :locale="locale"
+    :labels="text.brushMarketplace"
+    @close="brushMarketplaceOpen = false"
+    @install="installMarketplaceEntry"
+    @remix="handleRemixMarketplacePreset"
+    @import-file="importBrushFile"
+    @export-package="(json, fileName) => downloadTextAsFile(json, fileName)"
+    @export-share-card="handleExportBrushShareCard"
+    @copy-share-link="(payload) => handleCopyBrushShareLink(payload)"
+    @copy-pr-json="handleCopyMarketplacePrJson"
+    @published="entry => showSiteNotice('info', text.notices.brushPublishedToMarketplace, entry.name)"
   />
 </template>
 

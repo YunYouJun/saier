@@ -82,6 +82,7 @@ function dabCoverage(x: number, y: number, dab: BrushDab): number {
     tipId: dab.tipId,
     x: rx,
     y: ry,
+    roundness: dab.roundness,
     hardness: dab.hardness,
     edgeSize: 0.5 / radius,
   })
@@ -99,7 +100,7 @@ function effectiveCoverage(x: number, y: number, dab: BrushDab): number {
     : coverage
 
   if (paperStrength > 0 && dab.paperTextureId) {
-    const paper = samplePaper(dab.paperTextureId, x, y)
+    const paper = samplePaper(dab.paperTextureId, x, y, dab.paperTextureScale ?? 1)
     adjusted *= 1 - paperStrength + paper * paperStrength
   }
 

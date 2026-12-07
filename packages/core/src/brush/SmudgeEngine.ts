@@ -25,6 +25,8 @@ export interface SmudgeEngineOptions extends SimpleBrushEngineOptions {
   paperTextureId?: string
   /** Paper texture modulation strength. */
   paperTextureStrength?: number
+  /** Paper texture tiling scale. */
+  paperTextureScale?: number
 }
 
 export interface SmudgeBrushEngine extends BrushEngine {
@@ -40,6 +42,7 @@ interface ResolvedSmudgeEngineOptions {
   wetEdge: number
   paperTextureId?: string
   paperTextureStrength: number
+  paperTextureScale: number
 }
 
 const DEFAULTS: ResolvedSmudgeEngineOptions = {
@@ -50,6 +53,7 @@ const DEFAULTS: ResolvedSmudgeEngineOptions = {
   dilution: 0.15,
   wetEdge: 0,
   paperTextureStrength: 0,
+  paperTextureScale: 1,
 }
 
 /**
@@ -75,6 +79,7 @@ export class SmudgeEngine implements SmudgeBrushEngine {
       wetEdge: clamp01(options.wetEdge ?? DEFAULTS.wetEdge),
       paperTextureId: options.paperTextureId,
       paperTextureStrength: clamp01(options.paperTextureStrength ?? DEFAULTS.paperTextureStrength),
+      paperTextureScale: Math.max(0.1, Math.min(16, options.paperTextureScale ?? DEFAULTS.paperTextureScale)),
     }
   }
 
@@ -107,6 +112,7 @@ export class SmudgeEngine implements SmudgeBrushEngine {
       wetEdge: this.options.wetEdge,
       paperTextureId: this.options.paperTextureId,
       paperTextureStrength: this.options.paperTextureStrength,
+      ...(Math.abs(this.options.paperTextureScale - 1) > 1e-4 ? { paperTextureScale: this.options.paperTextureScale } : {}),
       blendMode: 'source-over',
     }
   }

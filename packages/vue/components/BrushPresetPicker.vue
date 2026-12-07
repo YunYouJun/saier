@@ -1,7 +1,8 @@
 <script lang="ts" setup>
-import type { BrushPresetId, BrushPresetSummary } from '@saier/core'
+import type { BrushPreset, BrushPresetId, BrushPresetSummary } from '@saier/core'
 import type { CSSProperties } from 'vue'
-import { computed, shallowRef, watch } from 'vue'
+import { renderBrushPreview } from '@saier/core'
+import { computed, onBeforeUnmount, onMounted, shallowRef, watch } from 'vue'
 import '../styles/tokens.css'
 
 const props = withDefaults(defineProps<{
@@ -14,6 +15,8 @@ const props = withDefaults(defineProps<{
   brushPresetsLabel?: string
   brushSize?: number
   canCreateCustom?: boolean
+  canOpenMarketplace?: boolean
+  canOpenStudio?: boolean
   canRemoveActive?: boolean
   customBadgeLabel?: string
   customGroups?: string[]
@@ -21,11 +24,14 @@ const props = withDefaults(defineProps<{
   disabledPresetTitles?: Partial<Record<BrushPresetId, string>>
   disabledTitle?: string
   groupLabels?: Partial<Record<string, string>>
+  marketplaceTitle?: string
   presetLabels?: Partial<Record<BrushPresetId, string>>
   presets: BrushPresetSummary[]
+  presetsFull?: BrushPreset[]
   activePresetId: BrushPresetId
   removeGroupTitle?: string
   removeTitle?: string
+  studioTitle?: string
 }>(), {
   addTitle: 'Save current brush',
   addGroupTitle: 'New brush group',
@@ -35,6 +41,8 @@ const props = withDefaults(defineProps<{
   brushPresetsLabel: 'Brush presets',
   brushSize: 10,
   canCreateCustom: true,
+  canOpenMarketplace: false,
+  canOpenStudio: false,
   canRemoveActive: false,
   customBadgeLabel: 'Custom',
   customGroups: () => [],
@@ -42,14 +50,19 @@ const props = withDefaults(defineProps<{
   disabledPresetTitles: () => ({}),
   disabledTitle: '',
   groupLabels: () => ({}),
+  marketplaceTitle: 'Brush Marketplace',
   presetLabels: () => ({}),
+  presetsFull: () => [],
   removeGroupTitle: 'Remove brush group',
   removeTitle: 'Remove brush',
+  studioTitle: 'Brush Studio',
 })
 
 const emit = defineEmits<{
   'createCustom': [groupLabel: string]
   'createGroup': []
+  'openMarketplace': []
+  'openStudio': []
   'removeActive': []
   'removeGroup': [groupLabel: string]
   'select': [id: BrushPresetId]
@@ -81,6 +94,31 @@ const groups = computed<PresetGroup[]>(() => {
 
 const activeGroupId = shallowRef(groupIdForPreset(props.presets.find(preset => preset.id === props.activePresetId)))
 const previewPresetId = shallowRef<BrushPresetId>()
+const groupsEl = shallowRef<HTMLElement>()
+const previewCanvasEl = shallowRef<HTMLCanvasElement>()
+const canScrollGroupsRight = shallowRef(false)
+const previewPixelCache = new Map<string, Uint8ClampedArray>()
+
+function updateGroupsScrollFade(): void {
+  const el = groupsEl.value
+  if (!el) {
+    canScrollGroupsRight.value = false
+    return
+  }
+  canScrollGroupsRight.value = el.scrollWidth - el.clientWidth - el.scrollLeft > 1
+}
+
+let groupsResizeObserver: ResizeObserver | undefined
+onMounted(() => {
+  updateGroupsScrollFade()
+  if (typeof ResizeObserver !== 'undefined' && groupsEl.value) {
+    groupsResizeObserver = new ResizeObserver(updateGroupsScrollFade)
+    groupsResizeObserver.observe(groupsEl.value)
+  }
+})
+onBeforeUnmount(() => {
+  groupsResizeObserver?.disconnect()
+})
 
 watch(() => [props.activePresetId, props.activeGroupLabel, groups.value] as const, () => {
   const requestedGroupId = props.activeGroupLabel ? groupIdForLabel(props.activeGroupLabel) : undefined
@@ -107,6 +145,77 @@ const previewPreset = computed(() => {
     ?? visiblePresets.value[0]
 })
 const previewLabel = computed(() => previewPreset.value ? presetLabel(previewPreset.value) : '')
+const previewFullPreset = computed<BrushPreset | undefined>(() => {
+  const summary = previewPreset.value
+  if (!summary)
+    return undefined
+  const found = props.presetsFull.find(item => item.id === summary.id)
+  if (found) {
+    if (summary.id === props.activePresetId) {
+      return {
+        ...found,
+        size: props.brushSize,
+        opacity: props.brushOpacity,
+        hardness: props.brushHardness,
+      }
+    }
+    return found
+  }
+  return {
+    id: summary.id,
+    name: summary.name,
+    engine: summary.engine,
+    tipId: summary.tipId,
+    size: sizeForPreset(summary),
+    opacity: opacityForPreset(summary),
+    spacing: 0.2,
+    hardness: hardnessForPreset(summary),
+  }
+})
+
+function drawCanonicalPreview(): void {
+  const canvas = previewCanvasEl.value
+  const preset = previewFullPreset.value
+  if (!canvas || !preset || typeof document === 'undefined')
+    return
+
+  const ctx = canvas.getContext('2d')
+  if (!ctx)
+    return
+
+  const w = 132
+  const h = 44
+  if (canvas.width !== w)
+    canvas.width = w
+  if (canvas.height !== h)
+    canvas.height = h
+
+  const cacheKey = `${preset.id}:${preset.engine}:${preset.tipId}:${Math.round(preset.size)}:${Math.round(preset.opacity * 100)}:${Math.round(preset.hardness * 100)}:${Math.round((preset.roundness ?? 1) * 100)}:${preset.paperTextureId ?? ''}:${Math.round((preset.paperTextureStrength ?? 0) * 100)}:${Math.round((preset.scatter ?? 0) * 100)}`
+  let pixels = previewPixelCache.get(cacheKey)
+  if (!pixels) {
+    pixels = renderBrushPreview(preset, {
+      width: w,
+      height: h,
+      color: { r: 0.94, g: 0.96, b: 1, a: 1 },
+      secondaryColor: { r: 0.42, g: 0.72, b: 1, a: 1 },
+      baseSize: Math.max(4, Math.min(18, preset.size * 0.65)),
+    }).pixels
+    if (previewPixelCache.size > 80)
+      previewPixelCache.clear()
+    previewPixelCache.set(cacheKey, pixels)
+  }
+
+  ctx.clearRect(0, 0, w, h)
+  ctx.putImageData(new ImageData(new Uint8ClampedArray(pixels), w, h), 0, 0)
+}
+
+watch([previewCanvasEl, previewFullPreset], () => {
+  drawCanonicalPreview()
+}, { immediate: true, flush: 'post' })
+
+watch(() => [groups.value.length, props.groupLabels], () => {
+  setTimeout(updateGroupsScrollFade, 0)
+})
 const previewMetrics = computed(() => {
   const preset = previewPreset.value
   if (!preset)
@@ -116,29 +225,6 @@ const previewMetrics = computed(() => {
     formatSize(sizeForPreset(preset)),
     formatPercent(opacityForPreset(preset)),
   ]
-})
-const previewDotStyle = computed<CSSProperties>(() => {
-  const preset = previewPreset.value
-  const diameter = diameterForSize(preset ? sizeForPreset(preset) : props.brushSize)
-  const opacity = preset ? opacityForPreset(preset) : props.brushOpacity
-  const hardness = preset ? hardnessForPreset(preset) : props.brushHardness
-
-  return {
-    filter: `blur(${Math.round((1 - clamp(hardness, 0, 1)) * 1.5)}px)`,
-    width: `${diameter}px`,
-    height: `${diameter}px`,
-    opacity: String(clamp(opacity, 0.18, 1)),
-  }
-})
-const previewStrokeStyle = computed<CSSProperties>(() => {
-  const preset = previewPreset.value
-  const diameter = diameterForSize(preset ? sizeForPreset(preset) : props.brushSize)
-  const opacity = preset ? opacityForPreset(preset) : props.brushOpacity
-
-  return {
-    height: `${Math.max(3, Math.round(diameter / 7))}px`,
-    opacity: String(clamp(opacity, 0.24, 1)),
-  }
 })
 
 function presetLabel(preset: BrushPresetSummary): string {
@@ -261,10 +347,6 @@ function hardnessForPreset(preset: BrushPresetSummary): number {
   return preset.hardness ?? props.brushHardness
 }
 
-function diameterForSize(size: number): number {
-  return Math.round(clamp(size * 0.72, 10, 54))
-}
-
 function iconStyle(preset: BrushPresetSummary): CSSProperties {
   const iconSize = Math.round(clamp(sizeForPreset(preset) * 0.45 + 9, 12, 30))
   return {
@@ -306,7 +388,14 @@ function clamp(value: number, min: number, max: number): number {
 <template>
   <div class="brush-preset-picker">
     <div class="brush-preset-header">
-      <div class="brush-preset-groups" role="tablist" :aria-label="props.brushGroupsLabel">
+      <div
+        ref="groupsEl"
+        class="brush-preset-groups"
+        :class="{ 'can-scroll-right': canScrollGroupsRight }"
+        role="tablist"
+        :aria-label="props.brushGroupsLabel"
+        @scroll.passive="updateGroupsScrollFade"
+      >
         <button
           v-for="group in groups"
           :key="group.id"
@@ -323,6 +412,26 @@ function clamp(value: number, min: number, max: number): number {
       </div>
 
       <div class="brush-preset-actions">
+        <button
+          v-if="props.canOpenStudio"
+          type="button"
+          class="brush-preset-action"
+          :title="props.studioTitle"
+          :aria-label="props.studioTitle"
+          @click="emit('openStudio')"
+        >
+          <span class="i-ph-sliders-horizontal" aria-hidden="true" />
+        </button>
+        <button
+          v-if="props.canOpenMarketplace"
+          type="button"
+          class="brush-preset-action"
+          :title="props.marketplaceTitle"
+          :aria-label="props.marketplaceTitle"
+          @click="emit('openMarketplace')"
+        >
+          <span class="i-ph-storefront" aria-hidden="true" />
+        </button>
         <button
           type="button"
           class="brush-preset-action brush-preset-action--primary"
@@ -417,8 +526,7 @@ function clamp(value: number, min: number, max: number): number {
 
       <aside v-if="previewPreset" class="brush-preset-preview" :aria-label="previewLabel">
         <div class="brush-preset-preview__surface" aria-hidden="true">
-          <span class="brush-preset-preview__dot" :style="previewDotStyle" />
-          <span class="brush-preset-preview__stroke" :style="previewStrokeStyle" />
+          <canvas ref="previewCanvasEl" class="brush-preset-preview__canvas" width="132" height="44" />
         </div>
         <div class="brush-preset-preview__text">
           <span class="brush-preset-preview__name">{{ previewLabel }}</span>
@@ -460,9 +568,12 @@ function clamp(value: number, min: number, max: number): number {
   overflow-x: auto;
   overflow-y: hidden;
   border-bottom: 1px solid var(--saier-color-border, rgb(255 255 255 / 12%));
-  mask-image: linear-gradient(90deg, transparent 0, black 9px, black calc(100% - 12px), transparent 100%);
-  padding: 0 10px 0 7px;
+  padding: 0 7px;
   scrollbar-width: none;
+}
+
+.brush-preset-groups.can-scroll-right {
+  mask-image: linear-gradient(to right, #000 calc(100% - 32px), transparent);
 }
 
 .brush-preset-groups::-webkit-scrollbar {
@@ -883,11 +994,18 @@ function clamp(value: number, min: number, max: number): number {
 .brush-preset-preview__surface {
   position: relative;
   display: grid;
-  min-height: 40px;
+  min-height: 44px;
   place-items: center;
   overflow: hidden;
   border-radius: var(--saier-radius-control);
   background: var(--saier-color-brush-preview-background, #1c1d21);
+}
+
+.brush-preset-preview__canvas {
+  display: block;
+  width: 100%;
+  height: 44px;
+  object-fit: contain;
 }
 
 .brush-preset-preview__dot {

@@ -1,0 +1,25 @@
+//! Immutable hybrid scene graph, copy-on-write tile pool, and deterministic CPU compositor.
+
+pub mod compositor;
+pub mod flood_fill;
+pub mod node;
+pub mod selection;
+pub mod snapshot;
+pub mod tile;
+pub mod types;
+
+pub use compositor::{blend_premul_pixel, composite_roi, composite_roi_with_grid};
+pub use flood_fill::{smart_flood_fill, FloodFillOutput, FloodFillParams};
+pub use node::{
+    compute_tile_bounds, AdjustmentSpec, NodeContent, SceneNode, VectorPoint, VectorStroke,
+};
+pub use selection::{SelectionMask, SelectionOp};
+pub use snapshot::{DocumentSnapshot, OutlineNode, PointHit, SceneOutline};
+pub use tile::{
+    f32_to_u16, linear_to_srgb_u8, srgb_u8_to_linear, u16_to_f32, TileBuffer, TileEntry, TilePool,
+    TileResidency, TileSource,
+};
+pub use types::{
+    Affine2D, BlendMode, ColorGamut, ColorProfile, NodeId, Rect, RectU32, RevisionId, SemanticMeta,
+    SemanticRole, TileCoord, TileId, TILE_SIZE,
+};

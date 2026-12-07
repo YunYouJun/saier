@@ -492,6 +492,16 @@ export class PainterBrush {
         density: brush.density,
         paperTextureId: brush.paperTextureId,
         paperTextureStrength: brush.paperTextureStrength,
+        paperTextureScale: brush.paperTextureScale,
+        tipId: brush.tipId,
+        roundness: brush.roundness,
+        rotation: brush.rotation,
+        angleFollow: brush.angleFollow,
+        scatter: brush.scatter,
+        sizeJitter: brush.sizeJitter,
+        opacityJitter: brush.opacityJitter,
+        angleJitter: brush.angleJitter,
+        hueJitter: brush.hueJitter,
       },
     }
   }

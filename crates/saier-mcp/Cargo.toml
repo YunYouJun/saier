@@ -1,0 +1,18 @@
+[package]
+name = "saier-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Headless & live JSON-RPC stdio MCP server and AI collaboration primitives for Saier."
+
+[dependencies]
+base64.workspace = true
+png.workspace = true
+saier-brush.workspace = true
+saier-command.workspace = true
+saier-scene.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

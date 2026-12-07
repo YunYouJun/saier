@@ -1,0 +1,238 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://saier.yunyoujun.cn/schemas/mcp-tools.v1.json",
+  "title": "Saier Native MCP Tools v1",
+  "description": "Shared tool schemas for AI Agent collaboration with the Saier native painting engine.",
+  "type": "object",
+  "$defs": {
+    "BlendMode": {
+      "type": "string",
+      "enum": ["Normal", "Multiply", "Screen", "Overlay", "AddGlow", "Erase"]
+    },
+    "SemanticRole": {
+      "type": "string",
+      "enum": [
+        "Unspecified",
+        "LineArt",
+        "BaseColor",
+        "Shadow",
+        "Highlight",
+        "Background",
+        "AiDraft",
+        "Reference"
+      ]
+    },
+    "MergeStrategy": {
+      "type": "string",
+      "enum": [
+        "FailOnConflict",
+        "PreferProposal",
+        "PreferTarget",
+        "ForkConflictingLayerToAiDraft"
+      ]
+    },
+    "VectorEraseMode": {
+      "type": "string",
+      "enum": ["whole_stroke", "segment", "up_to_intersection"]
+    },
+    "PressureEnvelope": {
+      "type": "object",
+      "oneOf": [
+        {
+          "properties": { "kind": { "const": "Constant" } },
+          "required": ["kind"]
+        },
+        {
+          "properties": {
+            "kind": { "const": "TaperBoth" },
+            "min_end": { "type": "number", "minimum": 0, "maximum": 1 }
+          },
+          "required": ["kind", "min_end"]
+        },
+        {
+          "properties": {
+            "kind": { "const": "TaperIn" },
+            "min_start": { "type": "number", "minimum": 0, "maximum": 1 }
+          },
+          "required": ["kind", "min_start"]
+        },
+        {
+          "properties": {
+            "kind": { "const": "TaperOut" },
+            "min_end": { "type": "number", "minimum": 0, "maximum": 1 }
+          },
+          "required": ["kind", "min_end"]
+        }
+      ]
+    }
+  },
+  "properties": {
+    "scene_get_outline": {
+      "type": "object",
+      "properties": {
+        "branch": { "type": "string", "default": "main" }
+      }
+    },
+    "scene_query_point": {
+      "type": "object",
+      "required": ["x", "y"],
+      "properties": {
+        "branch": { "type": "string", "default": "main" },
+        "x": { "type": "integer", "minimum": 0 },
+        "y": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "canvas_capture_view": {
+      "type": "object",
+      "properties": {
+        "branch": { "type": "string", "default": "main" },
+        "roi": {
+          "type": "object",
+          "required": ["x", "y", "width", "height"],
+          "properties": {
+            "x": { "type": "integer", "minimum": 0 },
+            "y": { "type": "integer", "minimum": 0 },
+            "width": { "type": "integer", "minimum": 1 },
+            "height": { "type": "integer", "minimum": 1 }
+          }
+        },
+        "max_dim": { "type": "integer", "minimum": 16 },
+        "grid_step_px": { "type": "integer", "minimum": 8 },
+        "draw_bounds_overlay": { "type": "boolean", "default": false },
+        "include_png_base64": { "type": "boolean", "default": false }
+      }
+    },
+    "proposal_begin": {
+      "type": "object",
+      "required": ["proposal_id", "title"],
+      "properties": {
+        "proposal_id": { "type": "string", "minLength": 1 },
+        "title": { "type": "string", "minLength": 1 },
+        "from_branch": { "type": "string", "default": "main" }
+      }
+    },
+    "proposal_commit": {
+      "type": "object",
+      "required": ["proposal_id"],
+      "properties": {
+        "proposal_id": { "type": "string", "minLength": 1 },
+        "target_branch": { "type": "string", "default": "main" },
+        "strategy": { "$ref": "#/$defs/MergeStrategy" }
+      }
+    },
+    "proposal_discard": {
+      "type": "object",
+      "required": ["proposal_id"],
+      "properties": {
+        "proposal_id": { "type": "string", "minLength": 1 }
+      }
+    },
+    "layer_mutate": {
+      "type": "object",
+      "required": ["branch", "action"],
+      "properties": {
+        "branch": { "type": "string" },
+        "action": {
+          "type": "string",
+          "enum": ["create", "delete", "reorder", "set_props", "set_semantic"]
+        }
+      }
+    },
+    "vector_draw_strokes": {
+      "type": "object",
+      "required": ["branch", "layer_id", "brush_preset", "color", "keypoints"],
+      "properties": {
+        "branch": { "type": "string" },
+        "layer_id": { "type": "integer", "minimum": 1 },
+        "brush_preset": { "type": "string" },
+        "radius": { "type": "number", "exclusiveMinimum": 0 },
+        "color": {
+          "type": "array",
+          "items": { "type": "number", "minimum": 0, "maximum": 1 },
+          "minItems": 4,
+          "maxItems": 4
+        },
+        "keypoints": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "type": "array",
+            "items": { "type": "number" },
+            "minItems": 2,
+            "maxItems": 2
+          }
+        },
+        "subdivisions_per_segment": { "type": "integer", "minimum": 1, "default": 12 },
+        "envelope": { "$ref": "#/$defs/PressureEnvelope" }
+      }
+    },
+    "smart_flood_fill": {
+      "type": "object",
+      "required": ["branch", "target_layer", "seed_points", "color"],
+      "properties": {
+        "branch": { "type": "string" },
+        "target_layer": { "type": "integer", "minimum": 1 },
+        "reference_layers": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 1 }
+        },
+        "seed_points": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "array",
+            "items": { "type": "integer", "minimum": 0 },
+            "minItems": 2,
+            "maxItems": 2
+          }
+        },
+        "color": {
+          "type": "array",
+          "items": { "type": "number", "minimum": 0, "maximum": 1 },
+          "minItems": 4,
+          "maxItems": 4
+        },
+        "tolerance": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.1 },
+        "close_gap_px": { "type": "integer", "minimum": 0, "default": 0 },
+        "expand_px": { "type": "integer", "minimum": 0, "default": 0 }
+      }
+    },
+    "raster_apply_patch": {
+      "type": "object",
+      "required": ["branch", "layer_id", "roi"],
+      "properties": {
+        "branch": { "type": "string" },
+        "layer_id": { "type": "integer", "minimum": 1 },
+        "roi": {
+          "type": "object",
+          "required": ["x", "y", "width", "height"],
+          "properties": {
+            "x": { "type": "integer", "minimum": 0 },
+            "y": { "type": "integer", "minimum": 0 },
+            "width": { "type": "integer", "minimum": 1 },
+            "height": { "type": "integer", "minimum": 1 }
+          }
+        },
+        "image_path": { "type": "string" },
+        "png_base64": { "type": "string" },
+        "mask_feather_px": { "type": "integer", "minimum": 0, "default": 0 }
+      }
+    },
+    "vector_erase_intersection": {
+      "type": "object",
+      "required": ["branch", "layer_id", "center", "radius"],
+      "properties": {
+        "branch": { "type": "string" },
+        "layer_id": { "type": "integer", "minimum": 1 },
+        "center": {
+          "type": "array",
+          "items": { "type": "number" },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "radius": { "type": "number", "exclusiveMinimum": 0 },
+        "mode": { "$ref": "#/$defs/VectorEraseMode" }
+      }
+    }
+  }
+}

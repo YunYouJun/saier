@@ -34,6 +34,9 @@ describe('brush presets', () => {
       'smudge',
       'blender',
       'watercolor',
+      'flat-oil',
+      'charcoal',
+      'foliage-scatter',
     ])
 
     registry.register({

@@ -9,11 +9,12 @@ export const DEFAULT_DAB_TEXTURE_SIZE = 64
 export interface DabTextureOptions {
   tipId?: string
   hardness?: number
+  roundness?: number
   size?: number
 }
 
-export function dabTextureKey(dab: Pick<BrushDab, 'tipId' | 'hardness'>): string {
-  return `${dab.tipId ?? DEFAULT_BRUSH_TIP_ID}:${roundKey(dab.hardness ?? -1)}`
+export function dabTextureKey(dab: Pick<BrushDab, 'tipId' | 'hardness' | 'roundness'>): string {
+  return `${dab.tipId ?? DEFAULT_BRUSH_TIP_ID}:${roundKey(dab.hardness ?? -1)}:${roundKey(dab.roundness ?? 1)}`
 }
 
 export function createDabTexture(
@@ -31,6 +32,7 @@ export function createDabTexture(
         tipId: options.tipId,
         x: nx,
         y: ny,
+        roundness: options.roundness,
         hardness: options.hardness,
         edgeSize: 1 / size,
       })

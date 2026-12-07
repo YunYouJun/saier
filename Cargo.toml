@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/saier-scene",
+  "crates/saier-brush",
+  "crates/saier-command",
+  "crates/saier-gpu",
+  "crates/saier-mcp",
+  "crates/saier-3d",
+  "crates/saier-storage",
+  "crates/saier-timelapse",
+  "crates/saier-studio",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "MPL-2.0"
+authors = ["YunYouJun <me@yunyoujun.cn>"]
+repository = "https://github.com/YunYouJun/saier"
+
+[workspace.dependencies]
+base64 = "0.23"
+bytemuck = { version = "1.25", features = ["derive"] }
+egui = "0.38"
+egui-wgpu = "0.38"
+png = "0.18"
+pollster = "1.0"
+rusqlite = { version = "0.43", features = ["bundled"] }
+sdl3 = { version = "0.23", features = ["raw-window-handle", "use-pkg-config"] }
+serde = { version = "1.0", features = ["derive", "rc"] }
+serde_json = "1.0"
+thiserror = "2.0"
+wgpu = "30.0"
+zstd = "0.14"
+saier-3d = { path = "crates/saier-3d" }
+saier-scene = { path = "crates/saier-scene" }
+saier-brush = { path = "crates/saier-brush" }
+saier-command = { path = "crates/saier-command" }
+saier-gpu = { path = "crates/saier-gpu" }
+saier-mcp = { path = "crates/saier-mcp" }
+saier-storage = { path = "crates/saier-storage" }
+saier-timelapse = { path = "crates/saier-timelapse" }

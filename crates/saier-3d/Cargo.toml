@@ -1,0 +1,14 @@
+[package]
+name = "saier-3d"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Deterministic pure-Rust 3D reference model, articulated mannequin, perspective solver, and renderer for Saier Studio."
+
+[dependencies]
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

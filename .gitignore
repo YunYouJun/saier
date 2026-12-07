@@ -31,3 +31,6 @@ logs
 .env.local
 .env.*.local
 !.env.example
+
+# Rust / Cargo
+/target

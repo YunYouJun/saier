@@ -1,0 +1,258 @@
+use serde::{Deserialize, Serialize};
+
+/// Built-in procedural paper & brush textures evaluated deterministically in document space.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BrushTextureKind {
+    #[default]
+    None,
+    PaperGrain,
+    WatercolorColdPress,
+    CanvasWeave,
+    CharcoalGrain,
+}
+
+impl BrushTextureKind {
+    pub const ALL: [Self; 5] = [
+        Self::None,
+        Self::PaperGrain,
+        Self::WatercolorColdPress,
+        Self::CanvasWeave,
+        Self::CharcoalGrain,
+    ];
+
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::PaperGrain => "paper_grain",
+            Self::WatercolorColdPress => "watercolor_cold_press",
+            Self::CanvasWeave => "canvas_weave",
+            Self::CharcoalGrain => "charcoal_grain",
+        }
+    }
+
+    #[must_use]
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::None => "无纹理",
+            Self::PaperGrain => "素描纸纹",
+            Self::WatercolorColdPress => "冷压水彩纸",
+            Self::CanvasWeave => "油画布纹",
+            Self::CharcoalGrain => "木炭粗粒",
+        }
+    }
+
+    #[must_use]
+    pub const fn label_en(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::PaperGrain => "Paper Grain",
+            Self::WatercolorColdPress => "Cold Press",
+            Self::CanvasWeave => "Canvas Weave",
+            Self::CharcoalGrain => "Charcoal",
+        }
+    }
+
+    #[must_use]
+    pub fn from_id(id: &str) -> Self {
+        match id {
+            "paper_grain" => Self::PaperGrain,
+            "watercolor_cold_press" => Self::WatercolorColdPress,
+            "canvas_weave" => Self::CanvasWeave,
+            "charcoal_grain" => Self::CharcoalGrain,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Custom user-supplied grayscale bitmap brush tip (`0` = transparent, `255` = opaque).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomBrushTip {
+    pub id: String,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub alpha: Vec<u8>,
+}
+
+impl CustomBrushTip {
+    /// Creates a normalized grayscale tip from `width * height` coverage bytes (max 512x512).
+    #[must_use]
+    pub fn new(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        width: u32,
+        height: u32,
+        alpha: Vec<u8>,
+    ) -> Option<Self> {
+        let expected = (width as usize).saturating_mul(height as usize);
+        if width == 0 || height == 0 || width > 512 || height > 512 || alpha.len() != expected {
+            return None;
+        }
+        Some(Self {
+            id: id.into(),
+            name: name.into(),
+            width,
+            height,
+            alpha,
+        })
+    }
+
+    /// Bilinearly samples tip alpha in normalized tip coordinates `rx, ry in [-1.0..=1.0]`.
+    #[must_use]
+    pub fn sample_normalized(&self, rx: f32, ry: f32) -> f32 {
+        if !(-1.0..=1.0).contains(&rx) || !(-1.0..=1.0).contains(&ry) {
+            return 0.0;
+        }
+        let w = self.width as usize;
+        let h = self.height as usize;
+        if w == 0 || h == 0 || self.alpha.len() < w * h {
+            return 0.0;
+        }
+        let u = ((rx + 1.0) * 0.5) * (w.saturating_sub(1) as f32);
+        let v = ((ry + 1.0) * 0.5) * (h.saturating_sub(1) as f32);
+        let x0 = (u.floor() as isize).clamp(0, (w - 1) as isize) as usize;
+        let y0 = (v.floor() as isize).clamp(0, (h - 1) as isize) as usize;
+        let x1 = (x0 + 1).min(w - 1);
+        let y1 = (y0 + 1).min(h - 1);
+        let fx = (u - x0 as f32).clamp(0.0, 1.0);
+        let fy = (v - y0 as f32).clamp(0.0, 1.0);
+
+        let a00 = f32::from(self.alpha[y0 * w + x0]) / 255.0;
+        let a10 = f32::from(self.alpha[y0 * w + x1]) / 255.0;
+        let a01 = f32::from(self.alpha[y1 * w + x0]) / 255.0;
+        let a11 = f32::from(self.alpha[y1 * w + x1]) / 255.0;
+        let top = a00 + (a10 - a00) * fx;
+        let bot = a01 + (a11 - a01) * fx;
+        (top + (bot - top) * fy).clamp(0.0, 1.0)
+    }
+}
+
+/// Custom user-supplied grayscale tileable brush texture (`0` = valley, `255` = peak ink pickup).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomBrushTexture {
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub alpha: Vec<u8>,
+}
+
+impl CustomBrushTexture {
+    /// Creates a normalized grayscale texture from `width * height` coverage bytes.
+    #[must_use]
+    pub fn new(name: impl Into<String>, width: u32, height: u32, alpha: Vec<u8>) -> Option<Self> {
+        let expected = (width as usize).saturating_mul(height as usize);
+        if width == 0 || height == 0 || alpha.len() != expected {
+            return None;
+        }
+        Some(Self {
+            name: name.into(),
+            width,
+            height,
+            alpha,
+        })
+    }
+
+    /// Samples the tiled texture deterministically at integer document pixel `(doc_x, doc_y)`.
+    #[must_use]
+    pub fn sample_tiled(&self, doc_x: i32, doc_y: i32, scale: f32) -> f32 {
+        let s = scale.clamp(0.1, 16.0);
+        let sx = ((doc_x as f32) / s).floor() as i32;
+        let sy = ((doc_y as f32) / s).floor() as i32;
+        let tx = sx.rem_euclid(self.width as i32) as usize;
+        let ty = sy.rem_euclid(self.height as i32) as usize;
+        let idx = ty * (self.width as usize) + tx;
+        f32::from(self.alpha[idx]) / 255.0
+    }
+}
+
+/// Deterministic document-space brush/paper texture multiplier in `[0.0..=1.0]`.
+#[must_use]
+pub fn sample_brush_texture(
+    kind: BrushTextureKind,
+    doc_x: i32,
+    doc_y: i32,
+    scale: f32,
+    strength: f32,
+    custom: Option<&CustomBrushTexture>,
+) -> f32 {
+    let strength = strength.clamp(0.0, 1.0);
+    if strength <= 1e-4 {
+        return 1.0;
+    }
+
+    let raw_grain = if let Some(tex) = custom {
+        tex.sample_tiled(doc_x, doc_y, scale)
+    } else {
+        match kind {
+            BrushTextureKind::None => return 1.0,
+            BrushTextureKind::PaperGrain => {
+                let s = scale.clamp(0.25, 8.0);
+                let px = (doc_x as f32) / s;
+                let py = (doc_y as f32) / s;
+                let n0 = value_noise(px * 0.38, py * 0.38, 17);
+                let n1 = value_noise(px * 0.92, py * 0.92, 53);
+                (n0 * 0.55 + n1 * 0.45).clamp(0.05, 1.0)
+            }
+            BrushTextureKind::WatercolorColdPress => {
+                let s = scale.clamp(0.25, 8.0);
+                let px = (doc_x as f32) / s;
+                let py = (doc_y as f32) / s;
+                let n0 = value_noise(px * 0.16, py * 0.16, 101);
+                let n1 = value_noise(px * 0.48, py * 0.48, 211);
+                ((n0 * 0.65 + n1 * 0.35 - 0.18) * 1.25).clamp(0.08, 1.0)
+            }
+            BrushTextureKind::CanvasWeave => {
+                let s = scale.clamp(0.25, 8.0);
+                let px = (doc_x as f32) / s;
+                let py = (doc_y as f32) / s;
+                let warp = (px * 0.85).sin() * 0.5 + 0.5;
+                let weft = (py * 0.85).sin() * 0.5 + 0.5;
+                let weave = warp * 0.5 + weft * 0.5;
+                let micro = value_noise(px * 0.6, py * 0.6, 307);
+                (weave * 0.72 + micro * 0.28).clamp(0.08, 1.0)
+            }
+            BrushTextureKind::CharcoalGrain => {
+                let s = scale.clamp(0.25, 8.0);
+                let px = (doc_x as f32) / s;
+                let py = (doc_y as f32) / s;
+                let n0 = value_noise(px * 0.24, py * 0.24, 409);
+                let n1 = hash_grid(px.floor() as i32, py.floor() as i32, 503);
+                let stipple = (n0 * 0.55 + n1 * 0.45 - 0.25) * 1.65;
+                stipple.clamp(0.0, 1.0)
+            }
+        }
+    };
+
+    (1.0 - strength * (1.0 - raw_grain)).clamp(0.0, 1.0)
+}
+
+fn hash_grid(ix: i32, iy: i32, seed: u32) -> f32 {
+    let mut h = (ix as u32).wrapping_mul(0x27d4_eb2d)
+        ^ (iy as u32).wrapping_mul(0x1656_67b1)
+        ^ seed.wrapping_mul(0x9e37_79b9);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x85eb_ca6b);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xc2b2_ae35);
+    h ^= h >> 16;
+    (h & 0x00ff_ffff) as f32 / 16_777_215.0
+}
+
+fn value_noise(x: f32, y: f32, seed: u32) -> f32 {
+    let x0 = x.floor() as i32;
+    let y0 = y.floor() as i32;
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let ux = fx * fx * (3.0 - 2.0 * fx);
+    let uy = fy * fy * (3.0 - 2.0 * fy);
+
+    let v00 = hash_grid(x0, y0, seed);
+    let v10 = hash_grid(x0 + 1, y0, seed);
+    let v01 = hash_grid(x0, y0 + 1, seed);
+    let v11 = hash_grid(x0 + 1, y0 + 1, seed);
+
+    let top = v00 + (v10 - v00) * ux;
+    let bot = v01 + (v11 - v01) * ux;
+    top + (bot - top) * uy
+}

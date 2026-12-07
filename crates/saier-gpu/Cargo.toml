@@ -1,0 +1,17 @@
+[package]
+name = "saier-gpu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "M2 wgpu + WGSL compute brush and tile atlas compositor engine for Saier."
+
+[dependencies]
+bytemuck.workspace = true
+pollster.workspace = true
+saier-brush.workspace = true
+saier-scene.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+wgpu.workspace = true

@@ -26,7 +26,8 @@
     "components",
     "composables",
     "index.ts",
-    "styles"
+    "styles",
+    "types"
   ],
   "scripts": {
     "publish:beta": "pnpm publish --access public --tag beta"

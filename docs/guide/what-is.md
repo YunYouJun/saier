@@ -44,6 +44,7 @@ If you want to understand the architecture or contribute to the rewrite, start w
 
 ## Next Steps
 
+- [特色功能与亮点](/guide/features) — 录屏绘制、自动保存、云同步、AI 协同与宣传视频参考分镜
 - [Getting Started](/guide/getting-started) — install and run
 - [Custom Brushes](/guide/custom-brushes) — runtime presets, external engines, and `.myb` mapping
 - [Design Overview](/design/) — current architecture, target architecture, and why

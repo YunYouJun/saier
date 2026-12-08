@@ -185,15 +185,15 @@ describe('yunlefun OAuth 2.1 identity synchronization', () => {
       const url = String(input)
       if (url.endsWith('/oauth2/token')) {
         return new Response(JSON.stringify({
-          access_token: 'access-token-1',
+          access_token: 'saier-access-token-1',
           expires_in: 300,
-          refresh_token: 'refresh-token-1',
+          refresh_token: 'saier-refresh-token-1',
           token_type: 'Bearer',
         }), { status: 200, headers: { 'content-type': 'application/json' } })
       }
       if (url.endsWith('/oauth2/userinfo')) {
         return new Response(JSON.stringify({
-          email: 'phone-13800138000@placeholder.yunle.fun',
+          email: 'phone-13800138000@phone.auth.invalid',
           nickname: '画师小云',
           picture: 'https://cdn.yunle.fun/avatar.png',
           sub: 'uid_saier_001',
@@ -222,8 +222,8 @@ describe('yunlefun OAuth 2.1 identity synchronization', () => {
       ok: true,
       returnTo: '/watermark-lab',
       session: {
-        accessToken: 'access-token-1',
-        refreshToken: 'refresh-token-1',
+        accessToken: 'saier-access-token-1',
+        refreshToken: 'saier-refresh-token-1',
       },
     })
 

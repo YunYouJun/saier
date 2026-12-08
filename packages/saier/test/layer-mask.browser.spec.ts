@@ -115,10 +115,20 @@ function displayPixel(p: Painter, layerId: string, x: number, y: number): Uint8A
 /** Read a pixel from the live on-screen composite (the rendered app stage). */
 function screenPixel(p: Painter, x: number, y: number): Uint8Array {
   // board pos=(32,32), scale=1, document centred at the stage origin → doc (x,y)
-  // maps to stage (x,y).
-  const { pixels, width } = p.app.renderer.extract.pixels({ target: p.app.stage })
-  const o = (y * width + x) * 4
-  return new Uint8Array([pixels[o]!, pixels[o + 1]!, pixels[o + 2]!, pixels[o + 3]!])
+  // maps to stage (x,y). Hide the opaque white paper backdrop so masked-out
+  // areas composite to transparent alpha, and pin extraction to the stage frame.
+  const prevBgVisible = p.canvas.background.visible
+  p.canvas.background.visible = false
+  try {
+    const { pixels } = p.app.renderer.extract.pixels({
+      target: p.app.stage,
+      frame: new Rectangle(x, y, 1, 1),
+    })
+    return new Uint8Array(pixels)
+  }
+  finally {
+    p.canvas.background.visible = prevBgVisible
+  }
 }
 
 describe.each(['rendertexture', 'tiled'] as const)('layer mask (P6-04, luminance, %s backend)', (backend) => {

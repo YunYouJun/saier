@@ -759,7 +759,7 @@ mod tests {
             assert!((0..32).contains(&hy));
             assert_eq!(rgba.len(), 32 * 32 * 4);
             assert!(
-                rgba.chunks_exact(4).any(|px| px[3] > 200),
+                rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 200),
                 "cursor {cur:?} must have opaque pixels"
             );
         }
@@ -794,7 +794,7 @@ mod tests {
             assert_eq!(hx, (w / 2) as i32);
             assert_eq!(hy, (h / 2) as i32);
             assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
-            assert!(rgba.chunks_exact(4).any(|px| px[3] > 200));
+            assert!(rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 200));
         }
 
         assert!(render_brush_ring_cursor_rgba(BrushCursorSpec {

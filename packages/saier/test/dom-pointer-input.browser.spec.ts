@@ -77,13 +77,25 @@ function readPixel(painter: Painter, x: number, y: number): Uint8Array {
   return new Uint8Array(pixels)
 }
 
+type SyntheticPointerEventInit = PointerEventInit & { timeStamp?: number }
+
+function applyTimeStamp(event: PointerEvent, timeStamp?: number): PointerEvent {
+  if (timeStamp !== undefined) {
+    Object.defineProperty(event, 'timeStamp', {
+      configurable: true,
+      value: timeStamp,
+    })
+  }
+  return event
+}
+
 function dispatchPointer(
   painter: Painter,
   type: string,
-  options: PointerEventInit = {},
+  options: SyntheticPointerEventInit = {},
   coalesced: PointerEvent[] = [],
 ): void {
-  const event = new PointerEvent(type, {
+  const event = applyTimeStamp(new PointerEvent(type, {
     bubbles: true,
     cancelable: true,
     pointerId: 1,
@@ -92,7 +104,7 @@ function dispatchPointer(
     clientY: 32,
     pressure: 1,
     ...options,
-  })
+  }), options.timeStamp)
 
   if (coalesced.length > 0) {
     Object.defineProperty(event, 'getCoalescedEvents', {
@@ -119,8 +131,8 @@ function dispatchWheel(painter: Painter, options: WheelEventInit = {}): WheelEve
   return event
 }
 
-function coalescedMove(options: PointerEventInit): PointerEvent {
-  return new PointerEvent('pointermove', {
+function coalescedMove(options: SyntheticPointerEventInit): PointerEvent {
+  return applyTimeStamp(new PointerEvent('pointermove', {
     bubbles: true,
     cancelable: true,
     pointerId: 1,
@@ -129,7 +141,7 @@ function coalescedMove(options: PointerEventInit): PointerEvent {
     clientY: 32,
     pressure: 1,
     ...options,
-  })
+  }), options.timeStamp)
 }
 
 describe('dom pointer input adapter', () => {

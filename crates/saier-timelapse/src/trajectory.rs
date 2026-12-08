@@ -2692,7 +2692,7 @@ impl ReplayCanvas {
     fn composite_over_paper(&self, paper_rgba: [u8; 4]) -> Vec<u8> {
         let pixel_count = (self.width as usize) * (self.height as usize);
         let mut out = vec![0u8; pixel_count * 4];
-        for px in out.chunks_exact_mut(4) {
+        for px in out.as_chunks_mut::<4>().0 {
             px[0] = paper_rgba[0];
             px[1] = paper_rgba[1];
             px[2] = paper_rgba[2];
@@ -2896,7 +2896,7 @@ fn composite_replay_slice(
                     Some(vec![0.0; pixel_count])
                 } else {
                     let mut mask = Vec::with_capacity(pixel_count);
-                    for px in layer.rgba.chunks_exact(4) {
+                    for px in layer.rgba.as_chunks::<4>().0 {
                         mask.push((f32::from(px[3]) / 255.0) * opacity);
                     }
                     Some(mask)
@@ -2933,7 +2933,7 @@ fn composite_replay_slice(
             None
         };
 
-        for (px_idx, src) in layer.rgba.chunks_exact(4).enumerate() {
+        for (px_idx, src) in layer.rgba.as_chunks::<4>().0.iter().enumerate() {
             if src[3] == 0 {
                 continue;
             }
@@ -2977,7 +2977,7 @@ fn resolve_replay_clip_mask(
                         return None;
                     }
                     let mut mask = Vec::with_capacity(pixel_count);
-                    for px in base.rgba.chunks_exact(4) {
+                    for px in base.rgba.as_chunks::<4>().0 {
                         mask.push((f32::from(px[3]) / 255.0) * base_op);
                     }
                     Some(mask)
@@ -3068,7 +3068,7 @@ fn eval_clip_group(
                         return None;
                     }
                     let mut buf = Vec::with_capacity(pixel_count);
-                    for px in layer.rgba.chunks_exact(4) {
+                    for px in layer.rgba.as_chunks::<4>().0 {
                         buf.push((f32::from(px[3]) / 255.0) * op);
                     }
                     Some(buf)

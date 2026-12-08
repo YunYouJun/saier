@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { useData } from 'vitepress'
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { appIcon } from '../../../../site/app/constants/brand'
 
 type SizeTab = 'desktop' | 'cli'
 type BlenderPreset = 'low' | 'eye' | 'top'
+type CopyState = 'idle' | 'copied' | 'unavailable'
 
 interface JsonToken {
   text: string
@@ -26,159 +27,120 @@ const sizeCardRef = ref<HTMLElement | null>(null)
 const activeMcpStep = ref(1)
 const activeBrushRow = ref(0)
 const cardTilt = ref({ x: 0, y: 0 })
-const sdkCopied = ref(false)
+const sdkCopyState = ref<CopyState>('idle')
 let copyTimer: ReturnType<typeof setTimeout> | null = null
 
 // Blender 5.2 interactive perspective canvas state
 const blenderCanvasRef = ref<HTMLCanvasElement | null>(null)
 const blenderYaw = ref(0.58)
-const blenderPitch = ref(0.36)
+const blenderPitch = ref(0.14)
 const activeBlenderPreset = ref<BlenderPreset>('eye')
 let isDraggingBlender = false
 let lastDragPos = { x: 0, y: 0 }
 let reducedMotion = false
+
+function mcpCallLines(id: number, name: string, argsTokens: JsonToken[]): JsonToken[][] {
+  return [
+    [{ text: '{', kind: 'punct' }],
+    [
+      { text: '  ' },
+      { text: '"jsonrpc"', kind: 'key' },
+      { text: ': ', kind: 'punct' },
+      { text: '"2.0"', kind: 'string' },
+      { text: ',', kind: 'punct' },
+    ],
+    [
+      { text: '  ' },
+      { text: '"id"', kind: 'key' },
+      { text: ': ', kind: 'punct' },
+      { text: String(id), kind: 'literal' },
+      { text: ',', kind: 'punct' },
+    ],
+    [
+      { text: '  ' },
+      { text: '"method"', kind: 'key' },
+      { text: ': ', kind: 'punct' },
+      { text: '"tools/call"', kind: 'string' },
+      { text: ',', kind: 'punct' },
+    ],
+    [
+      { text: '  ' },
+      { text: '"params"', kind: 'key' },
+      { text: ': { ', kind: 'punct' },
+      { text: '"name"', kind: 'key' },
+      { text: ': ', kind: 'punct' },
+      { text: `"${name}"`, kind: 'string' },
+      { text: ', ', kind: 'punct' },
+      { text: '"arguments"', kind: 'key' },
+      { text: ': { ', kind: 'punct' },
+      ...argsTokens,
+      { text: ' } }', kind: 'punct' },
+    ],
+    [{ text: '}', kind: 'punct' }],
+  ]
+}
 
 function makeMcpSteps(): McpStepDef[] {
   return [
     {
       id: 'outline',
       label: 'scene_get_outline',
-      lines: [
-        [{ text: '{', kind: 'punct' }],
-        [
-          { text: '  ' },
-          { text: '"jsonrpc"', kind: 'key' },
-          { text: ': ', kind: 'punct' },
-          { text: '"2.0"', kind: 'string' },
-          { text: ',', kind: 'punct' },
-        ],
-        [
-          { text: '  ' },
-          { text: '"method"', kind: 'key' },
-          { text: ': ', kind: 'punct' },
-          { text: '"tools/call"', kind: 'string' },
-          { text: ',', kind: 'punct' },
-        ],
-        [
-          { text: '  ' },
-          { text: '"params"', kind: 'key' },
-          { text: ': { ', kind: 'punct' },
-          { text: '"name"', kind: 'key' },
-          { text: ': ', kind: 'punct' },
-          { text: '"scene_get_outline"', kind: 'string' },
-          { text: ', ', kind: 'punct' },
-          { text: '"include_bounds"', kind: 'key' },
-          { text: ': ', kind: 'punct' },
-          { text: 'true', kind: 'literal' },
-          { text: ' }', kind: 'punct' },
-        ],
-        [{ text: '}', kind: 'punct' }],
-      ],
+      lines: mcpCallLines(1, 'scene_get_outline', [
+        { text: '"branch"', kind: 'key' },
+        { text: ': ', kind: 'punct' },
+        { text: '"main"', kind: 'string' },
+      ]),
     },
     {
       id: 'begin',
       label: 'proposal_begin',
-      lines: [
-        [{ text: '{', kind: 'punct' }],
-        [
-          { text: '  ' },
-          { text: '"jsonrpc"', kind: 'key' },
-          { text: ': ', kind: 'punct' },
-          { text: '"2.0"', kind: 'string' },
-          { text: ',', kind: 'punct' },
-        ],
-        [
-          { text: '  ' },
-          { text: '"method"', kind: 'key' },
-          { text: ': ', kind: 'punct' },
-          { text: '"tools/call"', kind: 'string' },
-          { text: ',', kind: 'punct' },
-        ],
-        [
-          { text: '  ' },
-          { text: '"params"', kind: 'key' },
-          { text: ': { ', kind: 'punct' },
-          { text: '"name"', kind: 'key' },
-          { text: ': ', kind: 'punct' },
-          { text: '"proposal_begin"', kind: 'string' },
-          { text: ', ', kind: 'punct' },
-          { text: '"branch"', kind: 'key' },
-          { text: ': ', kind: 'punct' },
-          { text: '"proposal/lighting-01"', kind: 'string' },
-          { text: ' }', kind: 'punct' },
-        ],
-        [{ text: '}', kind: 'punct' }],
-      ],
+      lines: mcpCallLines(2, 'proposal_begin', [
+        { text: '"proposal_id"', kind: 'key' },
+        { text: ': ', kind: 'punct' },
+        { text: '"lighting-01"', kind: 'string' },
+        { text: ', ', kind: 'punct' },
+        { text: '"title"', kind: 'key' },
+        { text: ': ', kind: 'punct' },
+        { text: '"Rim lighting pass"', kind: 'string' },
+      ]),
     },
     {
       id: 'draw',
       label: 'raster_draw_strokes',
-      lines: [
-        [{ text: '{', kind: 'punct' }],
-        [
-          { text: '  ' },
-          { text: '"jsonrpc"', kind: 'key' },
-          { text: ': ', kind: 'punct' },
-          { text: '"2.0"', kind: 'string' },
-          { text: ',', kind: 'punct' },
-        ],
-        [
-          { text: '  ' },
-          { text: '"method"', kind: 'key' },
-          { text: ': ', kind: 'punct' },
-          { text: '"tools/call"', kind: 'string' },
-          { text: ',', kind: 'punct' },
-        ],
-        [
-          { text: '  ' },
-          { text: '"params"', kind: 'key' },
-          { text: ': { ', kind: 'punct' },
-          { text: '"name"', kind: 'key' },
-          { text: ': ', kind: 'punct' },
-          { text: '"raster_draw_strokes"', kind: 'string' },
-          { text: ', ', kind: 'punct' },
-          { text: '"blend"', kind: 'key' },
-          { text: ': ', kind: 'punct' },
-          { text: '"multiply"', kind: 'string' },
-          { text: ' }', kind: 'punct' },
-        ],
-        [{ text: '}', kind: 'punct' }],
-      ],
+      lines: mcpCallLines(3, 'raster_draw_strokes', [
+        { text: '"branch"', kind: 'key' },
+        { text: ': ', kind: 'punct' },
+        { text: '"proposal/lighting-01"', kind: 'string' },
+        { text: ', ', kind: 'punct' },
+        { text: '"layer_id"', kind: 'key' },
+        { text: ': ', kind: 'punct' },
+        { text: '1', kind: 'literal' },
+        { text: ', ', kind: 'punct' },
+        { text: '"brush_preset"', kind: 'key' },
+        { text: ': ', kind: 'punct' },
+        { text: '"airbrush"', kind: 'string' },
+        { text: ', ', kind: 'punct' },
+        { text: '"keypoints"', kind: 'key' },
+        { text: ': ', kind: 'punct' },
+        { text: '[[120, 80], [280, 140]]', kind: 'literal' },
+      ]),
     },
     {
       id: 'commit',
       label: 'proposal_commit',
-      lines: [
-        [{ text: '{', kind: 'punct' }],
-        [
-          { text: '  ' },
-          { text: '"jsonrpc"', kind: 'key' },
-          { text: ': ', kind: 'punct' },
-          { text: '"2.0"', kind: 'string' },
-          { text: ',', kind: 'punct' },
-        ],
-        [
-          { text: '  ' },
-          { text: '"method"', kind: 'key' },
-          { text: ': ', kind: 'punct' },
-          { text: '"tools/call"', kind: 'string' },
-          { text: ',', kind: 'punct' },
-        ],
-        [
-          { text: '  ' },
-          { text: '"params"', kind: 'key' },
-          { text: ': { ', kind: 'punct' },
-          { text: '"name"', kind: 'key' },
-          { text: ': ', kind: 'punct' },
-          { text: '"proposal_commit"', kind: 'string' },
-          { text: ', ', kind: 'punct' },
-          { text: '"undo_steps"', kind: 'key' },
-          { text: ': ', kind: 'punct' },
-          { text: '1', kind: 'literal' },
-          { text: ' }', kind: 'punct' },
-        ],
-        [{ text: '}', kind: 'punct' }],
-      ],
+      lines: mcpCallLines(4, 'proposal_commit', [
+        { text: '"proposal_id"', kind: 'key' },
+        { text: ': ', kind: 'punct' },
+        { text: '"lighting-01"', kind: 'string' },
+        { text: ', ', kind: 'punct' },
+        { text: '"target_branch"', kind: 'key' },
+        { text: ': ', kind: 'punct' },
+        { text: '"main"', kind: 'string' },
+        { text: ', ', kind: 'punct' },
+        { text: '"strategy"', kind: 'key' },
+        { text: ': ', kind: 'punct' },
+        { text: '"prefer_proposal"', kind: 'string' },
+      ]),
     },
   ]
 }
@@ -311,7 +273,9 @@ const copy = computed(() => {
           desc: 'A separate browser-native engine crafted for zero-install sketching, cloud rooms, Quick Watermark Workbench, and embedding painting canvases into web apps.',
           chips: ['PixiJS v8', '@saier/core', 'Cloud Rooms', 'Watermark Lab'],
           copyCmd: 'pnpm add saier',
+          copyLabel: 'Copy',
           copiedLabel: 'Copied',
+          copyUnavailableLabel: 'Copy unavailable',
           copyAria: 'Copy npm install command',
           cta: 'Open Web Studio',
           href: 'https://saier.yunle.fun',
@@ -454,7 +418,9 @@ const copy = computed(() => {
         desc: '独立轻量化浏览器绘画运行时：面向零安装在线尝鲜、云端共享房间、快速水印工作台，并可作为开源 npm SDK 嵌入任意前端项目。',
         chips: ['PixiJS v8', '@saier/core', '云端共享房间', '快速水印台'],
         copyCmd: 'pnpm add saier',
+        copyLabel: '复制',
         copiedLabel: '已复制',
+        copyUnavailableLabel: '请手动复制',
         copyAria: '复制 npm 安装命令',
         cta: '打开 Web 工作台',
         href: 'https://saier.yunle.fun',
@@ -495,20 +461,73 @@ const activeSizeRatio = computed(() =>
     : copy.value.bento.size.heroRatio.cli,
 )
 
+const sdkCopyLabel = computed(() => {
+  if (sdkCopyState.value === 'copied')
+    return copy.value.tracks.web.copiedLabel
+  if (sdkCopyState.value === 'unavailable')
+    return copy.value.tracks.web.copyUnavailableLabel
+  return copy.value.tracks.web.copyLabel
+})
+
+function resetCopyStateSoon(): void {
+  if (copyTimer)
+    clearTimeout(copyTimer)
+  copyTimer = setTimeout(() => {
+    sdkCopyState.value = 'idle'
+    copyTimer = null
+  }, 1800)
+}
+
 async function copySdkCommand(): Promise<void> {
+  if (typeof navigator === 'undefined' || typeof navigator.clipboard?.writeText !== 'function') {
+    sdkCopyState.value = 'unavailable'
+    resetCopyStateSoon()
+    return
+  }
   try {
-    await navigator.clipboard?.writeText('pnpm add saier')
-    sdkCopied.value = true
-    if (copyTimer)
-      clearTimeout(copyTimer)
-    copyTimer = setTimeout(() => {
-      sdkCopied.value = false
-      copyTimer = null
-    }, 1800)
+    await navigator.clipboard.writeText('pnpm add saier')
+    sdkCopyState.value = 'copied'
+    resetCopyStateSoon()
   }
   catch {
-    sdkCopied.value = false
+    sdkCopyState.value = 'unavailable'
+    resetCopyStateSoon()
   }
+}
+
+function nextTabIndex(key: string, current: number, count: number): number | null {
+  if (key === 'ArrowRight')
+    return (current + 1) % count
+  if (key === 'ArrowLeft')
+    return (current - 1 + count) % count
+  if (key === 'Home')
+    return 0
+  if (key === 'End')
+    return count - 1
+  return null
+}
+
+function handleSizeTabKeydown(event: KeyboardEvent): void {
+  const tabs: SizeTab[] = ['desktop', 'cli']
+  const current = tabs.indexOf(sizeTab.value)
+  const target = nextTabIndex(event.key, current, tabs.length)
+  if (target === null)
+    return
+  event.preventDefault()
+  const next = tabs[target]!
+  sizeTab.value = next
+  nextTick(() => document.getElementById(`saier-size-tab-${next}`)?.focus())
+}
+
+function handleMcpTabKeydown(event: KeyboardEvent, idx: number): void {
+  const target = nextTabIndex(event.key, idx, MCP_STEPS.length)
+  if (target === null)
+    return
+  event.preventDefault()
+  activeMcpStep.value = target
+  const nextStep = MCP_STEPS[target]
+  if (nextStep)
+    nextTick(() => document.getElementById(`saier-mcp-tab-${nextStep.id}`)?.focus())
 }
 
 function handleMacCardMove(event: PointerEvent): void {
@@ -533,15 +552,15 @@ function setBlenderPreset(preset: BlenderPreset): void {
   activeBlenderPreset.value = preset
   if (preset === 'low') {
     blenderYaw.value = 0.68
-    blenderPitch.value = -0.22
+    blenderPitch.value = -0.16
   }
   else if (preset === 'eye') {
     blenderYaw.value = 0.58
-    blenderPitch.value = 0.34
+    blenderPitch.value = 0.14
   }
   else {
     blenderYaw.value = 0.78
-    blenderPitch.value = 0.92
+    blenderPitch.value = 0.44
   }
   drawBlenderBridge()
 }
@@ -597,7 +616,11 @@ function drawBlenderBridge(): void {
     }
   }
 
-  const horizonY = H * 0.5 + pitch * 76
+  const rightCenterX = splitX + (W - splitX) * 0.5
+  const rightCenterY = H * 0.52
+  const rightScale = 114
+  const fov = 3.6
+  const horizonY = rightCenterY - rightScale * fov * (cp === 0 ? 0 : sp / cp)
 
   // Left half: Authentic Blender 3D Viewport (world grid + RGB axis triad + shaded clay faces + orange outline)
   ctx.save()
@@ -707,9 +730,6 @@ function drawBlenderBridge(): void {
   ctx.rect(splitX, 0, W - splitX, H)
   ctx.clip()
 
-  const vp1x = splitX + 42 + Math.sin(yaw - 0.5) * 48
-  const vp2x = W - 34 + Math.sin(yaw + 0.5) * 48
-
   ctx.strokeStyle = '#2563eb'
   ctx.lineWidth = 1.5
   ctx.setLineDash([5, 4])
@@ -721,19 +741,26 @@ function drawBlenderBridge(): void {
   ctx.strokeStyle = 'rgba(37, 99, 235, 0.34)'
   ctx.lineWidth = 1
   ctx.setLineDash([])
-  const rightCenterX = splitX + (W - splitX) * 0.5
-  const projRight = verts.map(([x, y, z]) => project(x, y, z, rightCenterX, H * 0.52, 114))
+  const projRight = verts.map(([x, y, z]) => project(x, y, z, rightCenterX, rightCenterY, rightScale))
+  const denomX = sy * cp
+  const denomZ = cy * cp
+  const vpXx = Math.abs(denomX) > 0.05 ? rightCenterX + (rightScale * fov * cy) / denomX : null
+  const vpZx = Math.abs(denomZ) > 0.05 ? rightCenterX + (rightScale * fov * -sy) / denomZ : null
 
   for (const idx of [0, 2, 5, 7]) {
     const pt = projRight[idx]!
-    ctx.beginPath()
-    ctx.moveTo(vp1x, horizonY)
-    ctx.lineTo(pt.x, pt.y)
-    ctx.stroke()
-    ctx.beginPath()
-    ctx.moveTo(vp2x, horizonY)
-    ctx.lineTo(pt.x, pt.y)
-    ctx.stroke()
+    if (vpXx !== null) {
+      ctx.beginPath()
+      ctx.moveTo(vpXx, horizonY)
+      ctx.lineTo(pt.x, pt.y)
+      ctx.stroke()
+    }
+    if (vpZx !== null) {
+      ctx.beginPath()
+      ctx.moveTo(vpZx, horizonY)
+      ctx.lineTo(pt.x, pt.y)
+      ctx.stroke()
+    }
   }
 
   // Painted perspective fill hint
@@ -960,49 +987,63 @@ onBeforeUnmount(() => {
               </div>
               <div class="saier-lp__seg-control" role="tablist">
                 <button
+                  id="saier-size-tab-desktop"
                   type="button"
                   role="tab"
+                  aria-controls="saier-size-panel"
+                  :tabindex="sizeTab === 'desktop' ? 0 : -1"
                   class="saier-lp__seg-btn"
                   :class="{ 'is-active': sizeTab === 'desktop' }"
                   :aria-selected="sizeTab === 'desktop'"
                   @click="sizeTab = 'desktop'"
+                  @keydown="handleSizeTabKeydown"
                 >
                   {{ copy.bento.size.desktopTab }}
                 </button>
                 <button
+                  id="saier-size-tab-cli"
                   type="button"
                   role="tab"
+                  aria-controls="saier-size-panel"
+                  :tabindex="sizeTab === 'cli' ? 0 : -1"
                   class="saier-lp__seg-btn"
                   :class="{ 'is-active': sizeTab === 'cli' }"
                   :aria-selected="sizeTab === 'cli'"
                   @click="sizeTab = 'cli'"
+                  @keydown="handleSizeTabKeydown"
                 >
                   {{ copy.bento.size.cliTab }}
                 </button>
               </div>
             </div>
 
-            <div class="saier-lp__hero-metric-row">
-              <span class="saier-lp__hero-metric">{{ activeSizeMetric }}</span>
-              <span class="saier-lp__hero-ratio">{{ activeSizeRatio }}</span>
-            </div>
+            <div
+              id="saier-size-panel"
+              role="tabpanel"
+              :aria-labelledby="`saier-size-tab-${sizeTab}`"
+            >
+              <div class="saier-lp__hero-metric-row">
+                <span class="saier-lp__hero-metric">{{ activeSizeMetric }}</span>
+                <span class="saier-lp__hero-ratio">{{ activeSizeRatio }}</span>
+              </div>
 
-            <p class="saier-lp__card-desc">
-              {{ copy.bento.size.desc }}
-            </p>
+              <p class="saier-lp__card-desc">
+                {{ copy.bento.size.desc }}
+              </p>
 
-            <div class="saier-lp__bars">
-              <div v-for="bar in sizeBars" :key="bar.name" class="saier-lp__bar-row">
-                <div class="saier-lp__bar-meta">
-                  <span :class="{ 'is-highlight': bar.highlight }">{{ bar.name }}</span>
-                  <code :class="{ 'is-highlight': bar.highlight }">{{ bar.size }}</code>
-                </div>
-                <div class="saier-lp__bar-track">
-                  <div
-                    class="saier-lp__bar-fill"
-                    :class="{ 'is-brand': bar.highlight }"
-                    :style="{ width: barsReady ? `${bar.pct}%` : '0%' }"
-                  />
+              <div class="saier-lp__bars">
+                <div v-for="bar in sizeBars" :key="bar.name" class="saier-lp__bar-row">
+                  <div class="saier-lp__bar-meta">
+                    <span :class="{ 'is-highlight': bar.highlight }">{{ bar.name }}</span>
+                    <code :class="{ 'is-highlight': bar.highlight }">{{ bar.size }}</code>
+                  </div>
+                  <div class="saier-lp__bar-track">
+                    <div
+                      class="saier-lp__bar-fill"
+                      :class="{ 'is-brand': bar.highlight }"
+                      :style="{ width: barsReady ? `${bar.pct}%` : '0%' }"
+                    />
+                  </div>
                 </div>
               </div>
             </div>
@@ -1164,19 +1205,29 @@ onBeforeUnmount(() => {
             <div class="saier-lp__mcp-steps" role="tablist">
               <button
                 v-for="(step, idx) in MCP_STEPS"
+                :id="`saier-mcp-tab-${step.id}`"
                 :key="step.id"
                 type="button"
                 role="tab"
+                aria-controls="saier-mcp-panel"
+                :tabindex="activeMcpStep === idx ? 0 : -1"
                 class="saier-lp__mcp-step"
                 :class="{ 'is-active': activeMcpStep === idx }"
                 :aria-selected="activeMcpStep === idx"
                 @click="activeMcpStep = idx"
+                @keydown="handleMcpTabKeydown($event, idx)"
               >
                 <code>{{ idx + 1 }}. {{ step.label }}</code>
               </button>
             </div>
 
-            <pre class="saier-lp__code-box"><code><template v-for="(line, li) in currentMcpStep.lines" :key="li"><span v-for="(tok, ti) in line" :key="ti" :class="tok.kind ? `tok-${tok.kind}` : undefined">{{ tok.text }}</span>{{ '\n' }}</template></code></pre>
+            <pre
+              id="saier-mcp-panel"
+              role="tabpanel"
+              :aria-labelledby="`saier-mcp-tab-${currentMcpStep.id}`"
+              tabindex="0"
+              class="saier-lp__code-box"
+            ><code><template v-for="(line, li) in currentMcpStep.lines" :key="li"><span v-for="(tok, ti) in line" :key="ti" :class="tok.kind ? `tok-${tok.kind}` : undefined">{{ tok.text }}</span>{{ '\n' }}</template></code></pre>
 
             <div class="saier-lp__mvcc-graph">
               <span class="saier-lp__mvcc-node">●──● {{ copy.bento.mcp.mainTag }}</span>
@@ -1294,17 +1345,18 @@ onBeforeUnmount(() => {
               </span>
             </div>
 
-            <button
-              type="button"
-              class="saier-lp__sdk-copy"
-              :aria-label="copy.tracks.web.copyAria"
-              @click="copySdkCommand"
-            >
-              <code>$ {{ copy.tracks.web.copyCmd }}</code>
-              <span class="saier-lp__sdk-copy-state">
-                {{ sdkCopied ? copy.tracks.web.copiedLabel : 'Copy' }}
-              </span>
-            </button>
+            <div class="saier-lp__sdk-copy">
+              <code class="saier-lp__sdk-copy-code">$ {{ copy.tracks.web.copyCmd }}</code>
+              <button
+                type="button"
+                class="saier-lp__sdk-copy-btn"
+                :class="{ 'is-unavailable': sdkCopyState === 'unavailable' }"
+                :aria-label="copy.tracks.web.copyAria"
+                @click="copySdkCommand"
+              >
+                {{ sdkCopyLabel }}
+              </button>
+            </div>
 
             <div class="saier-lp__track-actions">
               <a
@@ -1350,12 +1402,6 @@ onBeforeUnmount(() => {
   --saier-obsidian-bg: #0f1219;
   --saier-obsidian-surface: #161b26;
   color: var(--vp-c-text-1);
-}
-
-:global(.dark) .saier-lp {
-  --saier-band-a: #0b0c10;
-  --saier-band-b: #13151b;
-  --saier-card-surface: #181b23;
 }
 
 .saier-lp__band--a {
@@ -1833,11 +1879,6 @@ onBeforeUnmount(() => {
   background-size: 16px 16px;
 }
 
-:global(.dark) .saier-lp__mac-canvas-area {
-  background-color: #161922;
-  background-image: radial-gradient(rgb(255 255 255 / 12%) 1px, transparent 1px);
-}
-
 .saier-lp__mac-stroke {
   width: 62%;
   height: 100%;
@@ -1854,10 +1895,6 @@ onBeforeUnmount(() => {
   background: rgb(255 255 255 / 90%);
   backdrop-filter: blur(12px);
   box-shadow: 0 10px 22px rgb(15 23 42 / 14%);
-}
-
-:global(.dark) .saier-lp__mac-nspanel {
-  background: rgb(24 27 35 / 90%);
 }
 
 .saier-lp__mac-panel-title {
@@ -2146,17 +2183,29 @@ onBeforeUnmount(() => {
   background: var(--vp-c-bg-alt);
   color: var(--vp-c-text-1);
   font-size: 12.5px;
-  cursor: pointer;
 }
 
-.saier-lp__sdk-copy:hover {
-  border-color: var(--vp-c-brand-1);
+.saier-lp__sdk-copy-code {
+  user-select: all;
 }
 
-.saier-lp__sdk-copy-state {
+.saier-lp__sdk-copy-btn {
+  padding: 4px 10px;
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 7px;
+  background: var(--saier-card-surface);
   color: var(--vp-c-brand-1);
   font-size: 11.5px;
   font-weight: 600;
+  cursor: pointer;
+}
+
+.saier-lp__sdk-copy-btn:hover {
+  border-color: var(--vp-c-brand-1);
+}
+
+.saier-lp__sdk-copy-btn.is-unavailable {
+  color: var(--vp-c-text-2);
 }
 
 .saier-lp__track-actions {
@@ -2249,5 +2298,22 @@ onBeforeUnmount(() => {
   .saier-lp__theater-skeleton {
     min-height: 320px;
   }
+}
+</style>
+
+<style>
+html.dark .saier-lp {
+  --saier-band-a: #0b0c10;
+  --saier-band-b: #13151b;
+  --saier-card-surface: #181b23;
+}
+
+html.dark .saier-lp .saier-lp__mac-canvas-area {
+  background-color: #161922;
+  background-image: radial-gradient(rgb(255 255 255 / 12%) 1px, transparent 1px);
+}
+
+html.dark .saier-lp .saier-lp__mac-nspanel {
+  background: rgb(24 27 35 / 90%);
 }
 </style>

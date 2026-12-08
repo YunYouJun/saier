@@ -48,6 +48,7 @@ interface SitePainterMenubarLabels {
   themeLight: string
   themeDark: string
   help: string
+  downloadClient?: string
   helpManual: string
   issueFeedback: string
   aboutSaier: string
@@ -114,6 +115,7 @@ const emit = defineEmits<{
   toggleEditorPlugin: [id: string, enabled: boolean]
   command: [command: SitePainterMenuCommand]
   openAbout: []
+  openClientGuide: []
   openActivity: [pluginId: string]
   setColorSectionVisible: [sectionId: SitePainterColorSectionId, visible: boolean]
   setActiveLayerVisible: [visible: boolean]
@@ -659,9 +661,19 @@ function shortcutLabel(command: SitePainterCommand): string {
             <span v-if="shortcutLabel('app:keyboard-shortcuts')" class="site-menubar__shortcut">{{ shortcutLabel('app:keyboard-shortcuts') }}</span>
           </MenubarItem>
           <MenubarSeparator class="site-menubar__separator" />
+          <MenubarItem
+            v-if="labels.downloadClient"
+            class="site-menubar__item"
+            @select="emit('openClientGuide')"
+          >
+            <span class="site-menubar__item-main">
+              <span class="i-ph-download-simple" />
+              <span>{{ labels.downloadClient }}</span>
+            </span>
+          </MenubarItem>
           <MenubarItem class="site-menubar__item" as-child>
             <a
-              href="https://saier-docs.pages.dev/guide/getting-started"
+              href="https://docs.saier.yunle.fun/guide/getting-started"
               rel="noopener noreferrer"
               target="_blank"
             >

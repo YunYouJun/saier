@@ -8,6 +8,7 @@ import {
   detectDesktopPlatform,
   fetchAppReleaseManifest,
   formatAssetSize,
+  listReleaseDownloads,
   parseAppReleaseManifest,
   pickRecommendedAsset,
 } from '../site/app/utils/appReleaseManifest'
@@ -146,5 +147,70 @@ describe('app release manifest standard v1', () => {
     expect(fetched).not.toBeNull()
     expect(pickRecommendedAsset(fetched!, 'macos')?.name).toBe('Saier-Studio-macos-arm64.dmg')
     expect(pickRecommendedAsset(fetched!, 'windows')?.name).toBe('Saier-Studio-windows-x86_64.zip')
+
+    const listed = listReleaseDownloads(fetched!)
+    expect(listed.desktop.map(entry => entry.key)).toEqual(['macosArm64', 'windowsX64'])
+    expect(listed.desktop[0]?.format).toBe('DMG')
+    expect(listed.desktop[1]?.format).toBe('ZIP')
+  })
+
+  it('prefers Windows installer over portable zip and organizes CLI/Blender extras', () => {
+    const manifest = parseAppReleaseManifest({
+      schemaVersion: 1,
+      product: 'Saier Studio',
+      tag: 'studio-v0.2.0',
+      version: '0.2.0',
+      prerelease: false,
+      publishedAt: '2026-12-08T10:00:00Z',
+      homepage: 'https://www.yunle.fun/apps/saier',
+      releaseUrl: 'https://github.com/YunYouJun/saier/releases/tag/studio-v0.2.0',
+      checksumsUrl: 'https://github.com/YunYouJun/saier/releases/download/studio-v0.2.0/SHA256SUMS.txt',
+      assets: {
+        macosArm64Dmg: {
+          name: 'Saier-Studio-macos-arm64.dmg',
+          url: 'https://example.com/Saier-Studio-macos-arm64.dmg',
+          size: 10_000_000,
+          sha256: 'a'.repeat(64),
+        },
+        macosArm64Zip: {
+          name: 'Saier-Studio-macos-arm64.zip',
+          url: 'https://example.com/Saier-Studio-macos-arm64.zip',
+          size: 9_800_000,
+          sha256: 'b'.repeat(64),
+        },
+        windowsX64Installer: {
+          name: 'Saier-Studio-windows-x86_64-setup.exe',
+          url: 'https://example.com/Saier-Studio-windows-x86_64-setup.exe',
+          size: 8_900_000,
+          sha256: 'c'.repeat(64),
+        },
+        windowsX64Zip: {
+          name: 'Saier-Studio-windows-x86_64.zip',
+          url: 'https://example.com/Saier-Studio-windows-x86_64.zip',
+          size: 9_100_000,
+          sha256: 'd'.repeat(64),
+        },
+        linuxX64Cli: {
+          name: 'saier-studio-cli-linux-x86_64.tar.gz',
+          url: 'https://example.com/saier-studio-cli-linux-x86_64.tar.gz',
+          size: 4_300_000,
+          sha256: 'e'.repeat(64),
+        },
+        blenderExtension: {
+          name: 'saier-studio-blender-bridge.zip',
+          url: 'https://example.com/saier-studio-blender-bridge.zip',
+          size: 10_240,
+          sha256: 'f'.repeat(64),
+        },
+      },
+    })
+
+    expect(manifest).not.toBeNull()
+    expect(pickRecommendedAsset(manifest!, 'windows')?.name).toBe('Saier-Studio-windows-x86_64-setup.exe')
+    const listed = listReleaseDownloads(manifest!)
+    expect(listed.desktop[0]?.secondaryAsset?.name).toBe('Saier-Studio-macos-arm64.zip')
+    expect(listed.desktop[1]?.asset.name).toBe('Saier-Studio-windows-x86_64-setup.exe')
+    expect(listed.desktop[1]?.secondaryAsset?.name).toBe('Saier-Studio-windows-x86_64.zip')
+    expect(listed.extras.map(entry => entry.key)).toEqual(['linuxX64Cli', 'blenderExtension'])
   })
 })

@@ -13,6 +13,7 @@ afterEach(() => {
 
 function mountMenubar() {
   const about = vi.fn()
+  const openClientGuide = vi.fn()
   const el = document.createElement('div')
   document.body.appendChild(el)
 
@@ -54,6 +55,7 @@ function mountMenubar() {
         shortcuts: {},
         themePreference: 'system',
         onOpenAbout: about,
+        onOpenClientGuide: openClientGuide,
       })
     },
   })
@@ -63,6 +65,7 @@ function mountMenubar() {
     about,
     el,
     labels: text.value.menu,
+    openClientGuide,
     unmount: () => {
       app.unmount()
       el.remove()
@@ -73,8 +76,8 @@ function mountMenubar() {
 }
 
 describe('site painter help menu', () => {
-  it('opens official help links and the about action', async () => {
-    const { about, el, labels } = mountMenubar()
+  it('opens official help links, client download guide, and the about action', async () => {
+    const { about, el, labels, openClientGuide } = mountMenubar()
     const helpTrigger = [...el.querySelectorAll<HTMLButtonElement>('.site-menubar__trigger')]
       .find(trigger => trigger.textContent?.trim() === labels.help)
     if (!helpTrigger)
@@ -86,17 +89,30 @@ describe('site painter help menu', () => {
     }))
     await nextTick()
 
-    const manual = document.body.querySelector<HTMLAnchorElement>('a[href="https://saier-docs.pages.dev/guide/getting-started"]')
+    const downloadItem = [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+      .find(item => item.textContent?.trim() === labels.downloadClient)
+    const manual = document.body.querySelector<HTMLAnchorElement>('a[href="https://docs.saier.yunle.fun/guide/getting-started"]')
     const issue = document.body.querySelector<HTMLAnchorElement>('a[href="https://github.com/YunYouJun/saier/issues/new/choose"]')
     const aboutItem = [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')]
       .find(item => item.textContent?.trim() === labels.aboutSaier)
 
+    expect(downloadItem).toBeTruthy()
     expect(manual?.target).toBe('_blank')
     expect(manual?.rel).toContain('noopener')
     expect(issue?.target).toBe('_blank')
     expect(aboutItem).toBeTruthy()
 
-    aboutItem?.click()
+    downloadItem?.click()
+    expect(openClientGuide).toHaveBeenCalledOnce()
+
+    helpTrigger.dispatchEvent(new PointerEvent('pointerdown', {
+      bubbles: true,
+      button: 0,
+    }))
+    await nextTick()
+    const aboutItemAgain = [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+      .find(item => item.textContent?.trim() === labels.aboutSaier)
+    aboutItemAgain?.click()
     expect(about).toHaveBeenCalledOnce()
   })
 })

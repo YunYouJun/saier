@@ -80,16 +80,54 @@ interface SiteMessages {
     title: string
   }
   clientGuide: {
+    blenderBridgeLabel: string
+    checksumsLink: string
+    cliAndAddonsTitle: string
     close: string
     continueWeb: string
+    copiedSha256: string
+    copySha256: string
+    directDownloadsTitle: string
     downloadCta: string
+    downloadPageLink: string
     eyebrow: string
+    firstLaunchTitle: string
+    homepageLink: string
+    linuxCliLabel: string
+    loadingRelease: string
+    macosGatekeeperTip: string
+    macosLabel: string
+    macosSubtitle: string
+    manifestFallbackHint: string
     nativeColumn: string
+    publishedAtLabel: string
+    recommendedTag: string
     releasesLink: string
     rows: Array<{ feature: string, native: string, web: string }>
     summary: string
     title: string
+    versionPrefix: string
     webColumn: string
+    windowsCliLabel: string
+    windowsLabel: string
+    windowsSmartScreenTip: string
+    windowsSubtitle: string
+  }
+  downloadPage: {
+    allPlatformsTitle: string
+    backToCanvas: string
+    compareTitle: string
+    developerSectionTitle: string
+    docsLink: string
+    eyebrow: string
+    firstLaunchSubtitle: string
+    firstLaunchTitle: string
+    heroSubtitle: string
+    heroTitle: string
+    openWebPreview: string
+    releaseNotesLink: string
+    sha256Label: string
+    title: string
   }
   activities: {
     close: string
@@ -219,6 +257,7 @@ interface SiteMessages {
     themeLight: string
     themeDark: string
     help: string
+    downloadClient: string
     helpManual: string
     issueFeedback: string
     aboutSaier: string
@@ -481,37 +520,85 @@ const messages: Record<SiteLocale, SiteMessages> = {
       title: 'Web Preview Stage',
     },
     clientGuide: {
+      blenderBridgeLabel: 'Blender 5.2 Bridge',
+      checksumsLink: 'SHA256SUMS.txt',
+      cliAndAddonsTitle: 'CLI / MCP Server & Blender Bridge',
       close: 'Close',
       continueWeb: 'Continue Web Preview',
+      copiedSha256: 'SHA-256 copied',
+      copySha256: 'Copy SHA-256',
+      directDownloadsTitle: 'Direct Native Downloads',
       downloadCta: 'Download Client (macOS / Windows)',
+      downloadPageLink: 'All Platforms & Checksums',
       eyebrow: 'Iterative Web Preview vs. Native Saier Studio',
+      firstLaunchTitle: 'First-launch note (Unsigned MVP build)',
+      homepageLink: 'Official Homepage',
+      linuxCliLabel: 'Linux x64 CLI / MCP',
+      loadingRelease: 'Fetching latest release manifest…',
+      macosGatekeeperTip: 'macOS Gatekeeper: Right-click Saier.app → Open (or System Settings → Privacy & Security → Open Anyway), or run: xattr -cr /Applications/Saier.app',
+      macosLabel: 'macOS (Apple Silicon)',
+      macosSubtitle: 'Self-contained Saier.app (Rust + wgpu Metal + bundled SDL3)',
+      manifestFallbackHint: 'Could not load the live release manifest right now. Use the official download page or GitHub Releases below.',
       nativeColumn: 'Saier Studio Native (Recommended)',
+      publishedAtLabel: 'Published',
+      recommendedTag: 'Recommended',
       releasesLink: 'GitHub Releases',
       rows: [
         {
+          feature: 'Footprint & Startup',
+          native: '~9 MB pure-Rust binary (macOS ~9.6 MB / Win ~8.7 MB / CLI ~4 MB), zero Electron/Chromium bloat, instant cold start',
+          web: 'Zero install — opens directly in the browser',
+        },
+        {
+          feature: 'Native MCP AI',
+          native: 'Built-in saier-studio mcp-stdio (21 native tools) for Claude / Cursor / Codex; MVCC shadow-branch split review & single-step undo',
+          web: 'Browser collaboration & cloud rooms (no local stdio MCP server)',
+        },
+        {
           feature: 'Rendering & FPS',
-          native: 'Rust + wgpu Metal/Vulkan GPU tile compute, 120+ FPS low latency',
+          native: 'Rust + wgpu Metal/Vulkan GPU tile compute (macOS native SwiftUI/Metal & Windows x64), 120+ FPS low latency',
           web: 'Browser PixiJS / WebGL (sandboxed memory & JS main-thread caps)',
         },
         {
           feature: 'Pen & Stabilizer',
-          native: 'Direct SDL3 hardware tablet pressure/tilt, zero browser throttling',
+          native: 'Direct hardware tablet pressure/tilt, SAI2 dual stabilizer & zero browser throttling',
           web: 'Web PointerEvents (depends on browser pointer cadence)',
         },
         {
           feature: 'Pro Painting Tools',
-          native: 'Liquify, 4×4 Mesh Warp, Tone Curves, Reference Window, Cel Animation + Onion Skin, 3D Reference, Timelapse MP4/MOV',
+          native: 'Liquify, 4×4 Mesh Warp, Tone Curves, Reference Window, Cel Animation + Onion Skin, Blender 5.2 Live Bridge, Timelapse MP4/MOV',
           web: 'Core raster/vector layers, cloud rooms & quick browser sketching',
         },
         {
           feature: 'Files & Autosave',
-          native: 'SQLite .saier 60s autosave, PSD groups/masks, multi-tab workspace, offline JPEG/PNG/MP4',
+          native: 'SQLite .saier 60s autosave & crash recovery, PSD groups/masks, multi-tab workspace, offline JPEG/PNG/MP4',
           web: 'Browser IndexedDB local draft + JSON/PNG export',
         },
       ],
-      summary: 'The Web edition is currently an early iterating preview for quick trials. Download the macOS or Windows native desktop client via yunle.fun/apps/saier for serious illustration workflows and maximum responsiveness.',
+      summary: 'The Web edition is currently an early iterating preview for quick trials. Download the macOS or Windows native desktop client directly below (or via yunle.fun/apps/saier) for serious illustration workflows.',
       title: 'Web Preview vs. Native Desktop Client',
+      versionPrefix: 'Latest release',
       webColumn: 'Web Preview (Iterating)',
+      windowsCliLabel: 'Windows x64 CLI / MCP',
+      windowsLabel: 'Windows (x86_64)',
+      windowsSmartScreenTip: 'Windows SmartScreen: Extract the full .zip (keep saier-studio.exe and SDL3.dll in the same folder), then click More info → Run anyway.',
+      windowsSubtitle: 'Portable desktop archive (saier-studio.exe + SDL3.dll)',
+    },
+    downloadPage: {
+      allPlatformsTitle: 'Desktop Clients',
+      backToCanvas: 'Back to Web Studio',
+      compareTitle: 'Native Desktop vs. Web Preview',
+      developerSectionTitle: 'Headless CLI / MCP Server & Blender Bridge',
+      docsLink: 'Documentation',
+      eyebrow: 'Saier Studio Native Desktop & CLI',
+      firstLaunchSubtitle: 'Current MVP builds are unsigned; follow these steps on first open.',
+      firstLaunchTitle: 'First-Launch Notes',
+      heroSubtitle: '~9 MB ultra-lightweight pure-Rust desktop client (zero Electron) with built-in 21-tool MCP AI collaboration (saier-studio mcp-stdio), wgpu GPU tile compute, SQLite .saier 60s autosave, timelapse MP4/MOV export & Blender 5.2 bridge.',
+      heroTitle: 'Download 云绘 Saier Studio',
+      openWebPreview: 'Launch Web Preview',
+      releaseNotesLink: 'Release Notes on GitHub',
+      sha256Label: 'SHA-256',
+      title: 'Download Native Client · Saier',
     },
     notices: {
       close: 'Dismiss',
@@ -676,6 +763,7 @@ const messages: Record<SiteLocale, SiteMessages> = {
       themeLight: 'Light',
       themeDark: 'Dark',
       help: 'Help',
+      downloadClient: 'Download Native Client...',
       helpManual: 'Help manual',
       issueFeedback: 'Report an issue',
       aboutSaier: 'About Saier...',
@@ -1117,26 +1205,53 @@ const messages: Record<SiteLocale, SiteMessages> = {
       title: 'Web 预览版提示',
     },
     clientGuide: {
+      blenderBridgeLabel: 'Blender 5.2 实时桥接插件',
+      checksumsLink: 'SHA256SUMS.txt 校验文件',
+      cliAndAddonsTitle: '无头 CLI / MCP Server 与 Blender 扩展',
       close: '关闭',
       continueWeb: '继续体验 Web 预览版',
+      copiedSha256: '已复制 SHA-256',
+      copySha256: '复制 SHA-256',
+      directDownloadsTitle: '原生客户端直链下载',
       downloadCta: '前往下载客户端 (macOS / Windows)',
+      downloadPageLink: '完整下载页与校验信息',
       eyebrow: 'Web 迭代预览版 vs. Saier Studio 原生客户端',
+      firstLaunchTitle: '首次启动提示（未签名 MVP 构建）',
+      homepageLink: '云乐坊应用主页',
+      linuxCliLabel: 'Linux x64 CLI / MCP',
+      loadingRelease: '正在获取最新版本清单…',
+      macosGatekeeperTip: 'macOS Gatekeeper：右键 Saier.app → 打开（或在「系统设置 → 隐私与安全性」点「仍要打开」），或运行：xattr -cr /Applications/Saier.app',
+      macosLabel: 'macOS (Apple Silicon)',
+      macosSubtitle: '自包含 Saier.app（Rust + wgpu Metal + 内置 SDL3）',
+      manifestFallbackHint: '暂未能加载实时版本清单，可通过下方官网主页或 GitHub Releases 下载安装包。',
       nativeColumn: 'Saier Studio 原生客户端（推荐 · 性能最佳）',
+      publishedAtLabel: '发布时间',
+      recommendedTag: '推荐当前系统',
       releasesLink: 'GitHub Releases 备选下载',
       rows: [
         {
+          feature: '体积与启动',
+          native: '约 9 MB 纯 Rust 安装包（macOS ~9.6 MB / Win ~8.7 MB / CLI ~4 MB），零 Electron/Chromium 臃肿，秒级冷启动',
+          web: '免安装 — 浏览器打开即用',
+        },
+        {
+          feature: '原生 MCP AI 协绘',
+          native: '内置 saier-studio mcp-stdio（21 个原生工具）直连 Claude / Cursor / Codex；MVCC 影子分支分屏验收与单步撤回',
+          web: '支持云端共享房间互动（不提供本地 stdio MCP 服务）',
+        },
+        {
           feature: '渲染与流畅度',
-          native: 'Rust + wgpu 原生 Metal/Vulkan GPU 渲染，高刷低延迟，无浏览器内存限制',
+          native: 'Rust + wgpu 原生 Metal/Vulkan GPU 渲染（macOS 原生 SwiftUI/Metal & Windows x64），高刷低延迟',
           web: '浏览器 PixiJS / WebGL 预览引擎，受限于浏览器沙盒与 JS 主线程',
         },
         {
           feature: '数位板压感',
-          native: 'SDL3 原生硬件压感与倾斜角直采，不掉帧不节流',
+          native: '原生硬件压感与倾斜角直采 + SAI2 双模防抖，不掉帧不节流',
           web: '依赖浏览器 PointerEvent 上报频率',
         },
         {
           feature: '专业绘画功能',
-          native: '液化、4×4 网格变形、色调曲线、参考图浮窗、逐帧动画洋葱皮、3D 人偶、绘画过程录制与视频导出',
+          native: '液化、4×4 网格变形、色调曲线、参考图浮窗、逐帧动画洋葱皮、Blender 5.2 实时桥接、纯画布延时视频导出',
           web: '基础图层/笔刷、在线试画与协作房间预览体验',
         },
         {
@@ -1145,9 +1260,30 @@ const messages: Record<SiteLocale, SiteMessages> = {
           web: '浏览器本地草稿（实验预览阶段）与基础 PNG 导出',
         },
       ],
-      summary: '当前 Web 版定位为轻量尝鲜预览，仍在密集迭代尚未正式公开；正式创作推荐前往 yunle.fun/apps/saier 下载 macOS / Windows 原生客户端以获得最佳性能体验。',
+      summary: '当前 Web 版定位为轻量尝鲜预览，仍在密集迭代；正式创作推荐直接下载下方的 macOS / Windows 原生客户端（或访问 yunle.fun/apps/saier）。',
       title: 'Web 版与原生客户端区别及下载指引',
+      versionPrefix: '最新版本',
       webColumn: 'Web 迭代预览版（未正式公开）',
+      windowsCliLabel: 'Windows x64 CLI / MCP',
+      windowsLabel: 'Windows (x86_64)',
+      windowsSmartScreenTip: 'Windows SmartScreen：完整解压 .zip（保持 saier-studio.exe 与 SDL3.dll 在同一目录），若弹出提示点「更多信息 → 仍要运行」。',
+      windowsSubtitle: '便携桌面压缩包（含 saier-studio.exe 与 SDL3.dll）',
+    },
+    downloadPage: {
+      allPlatformsTitle: '桌面客户端下载',
+      backToCanvas: '返回 Web 工作台',
+      compareTitle: '原生桌面端 vs. Web 预览版',
+      developerSectionTitle: '无头 CLI / MCP Server 与 Blender 桥接插件',
+      docsLink: '使用文档',
+      eyebrow: 'Saier Studio 原生桌面客户端 & CLI',
+      firstLaunchSubtitle: '当前测试版尚未启用商业代码签名，首次打开请按以下说明放行。',
+      firstLaunchTitle: '首次启动说明',
+      heroSubtitle: '约 9 MB 极致轻量纯 Rust 桌面客户端（零 Electron），内置 21 工具 MCP AI 协绘（saier-studio mcp-stdio）、wgpu GPU 瓦片计算、SQLite .saier 60 秒自动保存、纯净延时 MP4/MOV 导出与 Blender 5.2 实时桥接。',
+      heroTitle: '下载 云绘 Saier Studio',
+      openWebPreview: '打开 Web 预览版',
+      releaseNotesLink: '查看 GitHub Release 说明',
+      sha256Label: 'SHA-256',
+      title: '客户端下载 · 云绘 Saier',
     },
     notices: {
       close: '关闭',
@@ -1312,6 +1448,7 @@ const messages: Record<SiteLocale, SiteMessages> = {
       themeLight: '亮色',
       themeDark: '暗色',
       help: '帮助',
+      downloadClient: '下载原生客户端...',
       helpManual: '帮助手册',
       issueFeedback: '问题反馈（Issue）',
       aboutSaier: '关于 Saier...',

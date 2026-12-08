@@ -2751,6 +2751,7 @@ installSiteCloudRoomE2eBridge()
         @toggle-editor-plugin="toggleEditorPlugin"
         @command="handleMenuCommand"
         @open-about="openAboutDialog"
+        @open-client-guide="openClientGuideDialog"
         @open-activity="openActivity"
         @set-active-layer-visible="setActiveLayerVisible"
         @set-color-section-visible="setColorSectionVisible"
@@ -3058,6 +3059,7 @@ installSiteCloudRoomE2eBridge()
 
   <SiteClientGuideDialog
     download-href="https://www.yunle.fun/apps/saier"
+    download-page-href="/download"
     :labels="text.clientGuide"
     :open="clientGuideDialogOpen"
     releases-href="https://github.com/YunYouJun/saier/releases"

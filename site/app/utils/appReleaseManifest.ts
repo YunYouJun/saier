@@ -1,10 +1,28 @@
 export type DesktopPlatform = 'macos' | 'windows' | 'linux' | 'unknown'
 
+export const SAIER_RELEASE_REPO = 'YunYouJun/saier'
+export const SAIER_RELEASE_FILE = 'studio-latest.json'
+export const SAIER_RELEASES_URL = 'https://github.com/YunYouJun/saier/releases'
+export const SAIER_HOMEPAGE_URL = 'https://www.yunle.fun/apps/saier'
+
 export interface AppReleaseAsset {
   name: string
   url: string
   size: number
   sha256: string
+}
+
+export interface ReleaseDownloadEntry {
+  key: string
+  platform: DesktopPlatform | 'addon'
+  format: string
+  asset: AppReleaseAsset
+  secondaryAsset?: AppReleaseAsset
+}
+
+export interface ReleaseDownloadsListing {
+  desktop: ReleaseDownloadEntry[]
+  extras: ReleaseDownloadEntry[]
 }
 
 export interface AppReleaseManifestV1 {
@@ -131,10 +149,71 @@ export function pickRecommendedAsset(
   if (platform === 'macos')
     return assets.macosArm64Dmg ?? assets.macosArm64Zip ?? assets.macosX64Dmg ?? null
   if (platform === 'windows')
-    return assets.windowsX64Zip ?? assets.windowsArm64Zip ?? null
+    return assets.windowsX64Installer ?? assets.windowsX64Exe ?? assets.windowsX64Zip ?? assets.windowsArm64Zip ?? null
   if (platform === 'linux')
     return assets.linuxX64AppImage ?? assets.linuxX64Cli ?? null
-  return assets.macosArm64Dmg ?? assets.windowsX64Zip ?? null
+  return assets.macosArm64Dmg ?? assets.windowsX64Installer ?? assets.windowsX64Zip ?? null
+}
+
+export function listReleaseDownloads(manifest: AppReleaseManifestV1): ReleaseDownloadsListing {
+  const { assets } = manifest
+  const desktop: ReleaseDownloadEntry[] = []
+  const extras: ReleaseDownloadEntry[] = []
+
+  const macPrimary = assets.macosArm64Dmg ?? assets.macosArm64Zip ?? assets.macosX64Dmg
+  if (macPrimary) {
+    const macSecondary = assets.macosArm64Dmg && assets.macosArm64Zip ? assets.macosArm64Zip : undefined
+    desktop.push({
+      key: 'macosArm64',
+      platform: 'macos',
+      format: macPrimary.name.endsWith('.dmg') ? 'DMG' : 'ZIP',
+      asset: macPrimary,
+      ...(macSecondary ? { secondaryAsset: macSecondary } : {}),
+    })
+  }
+
+  const winPrimary = assets.windowsX64Installer ?? assets.windowsX64Exe ?? assets.windowsX64Zip ?? assets.windowsArm64Zip
+  if (winPrimary) {
+    const winSecondary = (assets.windowsX64Installer || assets.windowsX64Exe) && assets.windowsX64Zip
+      ? assets.windowsX64Zip
+      : undefined
+    desktop.push({
+      key: 'windowsX64',
+      platform: 'windows',
+      format: winPrimary.name.endsWith('.exe') ? 'EXE' : 'ZIP',
+      asset: winPrimary,
+      ...(winSecondary ? { secondaryAsset: winSecondary } : {}),
+    })
+  }
+
+  if (assets.linuxX64Cli) {
+    extras.push({
+      key: 'linuxX64Cli',
+      platform: 'linux',
+      format: 'TAR.GZ',
+      asset: assets.linuxX64Cli,
+    })
+  }
+
+  if (assets.windowsX64Cli) {
+    extras.push({
+      key: 'windowsX64Cli',
+      platform: 'windows',
+      format: 'ZIP',
+      asset: assets.windowsX64Cli,
+    })
+  }
+
+  if (assets.blenderExtension) {
+    extras.push({
+      key: 'blenderExtension',
+      platform: 'addon',
+      format: 'ZIP',
+      asset: assets.blenderExtension,
+    })
+  }
+
+  return { desktop, extras }
 }
 
 export function formatAssetSize(bytes: number): string {

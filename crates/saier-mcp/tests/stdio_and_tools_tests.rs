@@ -5917,3 +5917,95 @@ fn watercolor_edge_only_vector_erase_and_end_hold_secs_parity() {
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn vector_erase_after_undo_marks_router_dirty() {
+    let tmp = std::env::temp_dir().join(format!(
+        "saier-mcp-erase-undo-dirty-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let proj_path = tmp.join("dirty.saier");
+
+    let mut router = McpToolRouter::new(DocumentStore::new(256, 256, ColorProfile::default()));
+    let vec_layer = router
+        .dispatch(
+            "layer_mutate",
+            serde_json::json!({ "branch": "main", "action": "create", "kind": "vector", "name": "Ink" }),
+        )
+        .unwrap()["node_id"]
+        .as_u64()
+        .unwrap();
+
+    // Draw two intersecting strokes and an extra throwaway stroke we will undo.
+    router
+        .dispatch(
+            "vector_draw_strokes",
+            serde_json::json!({
+                "layer_id": vec_layer,
+                "brush_preset": "pen",
+                "radius": 3.0,
+                "color": [0.0, 0.0, 0.0, 1.0],
+                "keypoints": [[20.0, 60.0], [120.0, 60.0]]
+            }),
+        )
+        .unwrap();
+    router
+        .dispatch(
+            "vector_draw_strokes",
+            serde_json::json!({
+                "layer_id": vec_layer,
+                "brush_preset": "pen",
+                "radius": 3.0,
+                "color": [0.0, 0.0, 0.0, 1.0],
+                "keypoints": [[70.0, 20.0], [70.0, 120.0]]
+            }),
+        )
+        .unwrap();
+    router
+        .dispatch(
+            "vector_draw_strokes",
+            serde_json::json!({
+                "layer_id": vec_layer,
+                "brush_preset": "pen",
+                "radius": 3.0,
+                "color": [0.0, 0.0, 0.0, 1.0],
+                "keypoints": [[150.0, 150.0], [180.0, 180.0]]
+            }),
+        )
+        .unwrap();
+
+    router
+        .dispatch("history_undo", serde_json::json!({ "branch": "main" }))
+        .unwrap();
+    router
+        .dispatch(
+            "project_io",
+            serde_json::json!({ "action": "save", "path": proj_path.to_str().unwrap() }),
+        )
+        .unwrap();
+    assert!(!router.has_unsaved_mutations());
+
+    // Even if `gc_unreachable_tiles` runs later or commit count stays steady, a real erase MUST mark dirty.
+    router.store_mut().gc_unreachable_tiles();
+    router
+        .dispatch(
+            "vector_erase_intersection",
+            serde_json::json!({
+                "layer_id": vec_layer,
+                "center": [105.0, 60.0],
+                "radius": 8.0,
+                "mode": "up_to_intersection"
+            }),
+        )
+        .unwrap();
+    assert!(
+        router.has_unsaved_mutations(),
+        "real vector_erase_intersection after undo must mark router dirty"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

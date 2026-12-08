@@ -1175,7 +1175,7 @@ struct BgJobResult {
 
 fn make_fresh_timelapse(enabled: bool) -> Arc<TimelapseRecorder> {
     let tl = Arc::new(TimelapseRecorder::start(TimelapseConfig {
-        target_max_dim: 1024,
+        target_max_dim: 512,
         record_branch: "main".to_owned(),
         queue_capacity: 64,
     }));
@@ -2025,7 +2025,7 @@ impl StudioController {
             },
         );
         let timelapse = Arc::new(TimelapseRecorder::start(TimelapseConfig {
-            target_max_dim: 1024,
+            target_max_dim: 512,
             record_branch: "main".to_owned(),
             queue_capacity: 64,
         }));
@@ -15000,18 +15000,7 @@ fn build_aspect_thumbnail_rgba(
 }
 
 fn encode_rgba_to_png_bytes(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
-    if width == 0 || height == 0 {
-        return None;
-    }
-    let mut out = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut out, width, height);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header().ok()?;
-        writer.write_image_data(rgba).ok()?;
-    }
-    Some(out)
+    saier_storage::encode_rgba8_to_compact_png(rgba, width, height).ok()
 }
 
 impl Drop for StudioController {

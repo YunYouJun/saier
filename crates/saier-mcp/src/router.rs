@@ -627,7 +627,7 @@ impl McpToolRouter {
         tool_name: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, McpError> {
-        let commits_before = self.store.all_commits().count();
+        let next_commit_before = self.store.counters().next_commit_id;
         let result = match tool_name {
             "scene_get_outline" => {
                 let p: SceneGetOutlineParams = serde_json::from_value(params)?;
@@ -716,9 +716,9 @@ impl McpToolRouter {
             }
             other => Err(McpError::UnknownTool(other.to_owned())),
         }?;
-        let commits_after = self.store.all_commits().count();
+        let next_commit_after = self.store.counters().next_commit_id;
         let is_noop_erase =
-            tool_name == "vector_erase_intersection" && commits_after == commits_before;
+            tool_name == "vector_erase_intersection" && next_commit_after == next_commit_before;
         if !is_noop_erase
             && !matches!(
                 tool_name,
@@ -2252,7 +2252,7 @@ impl McpToolRouter {
                     tl.set_enabled(true);
                 } else {
                     self.attach_timelapse(TimelapseConfig {
-                        target_max_dim: params.timelapse_max_dim.unwrap_or(1024).max(64),
+                        target_max_dim: params.timelapse_max_dim.unwrap_or(512).max(64),
                         record_branch: "main".to_owned(),
                         queue_capacity: 64,
                     });
@@ -2561,7 +2561,9 @@ impl McpToolRouter {
                 );
                 let (scaled, pw, ph) = downscale_rgba(&full, cw, ch, 512);
                 if pw > 0 && ph > 0 {
-                    if let Ok(png_bytes) = encode_rgba_to_png(&scaled, pw, ph) {
+                    if let Ok(png_bytes) =
+                        saier_storage::encode_rgba8_to_compact_png(&scaled, pw, ph)
+                    {
                         let _ = db.save_preview_png(pw, ph, &png_bytes);
                     }
                 }

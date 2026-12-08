@@ -2,6 +2,7 @@
   "name": "saier",
   "type": "module",
   "version": "0.1.6-beta.1",
+  "description": "An elegant online painting runtime powered by PixiJS v8 with a Pixi-agnostic raster engine underneath.",
   "color": "#E8402E",
   "emoji": "🎨",
   "author": {
@@ -9,10 +10,12 @@
     "email": "me@yunyoujun.cn"
   },
   "license": "MPL-2.0",
+  "homepage": "https://saier.yunle.fun",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/YunYouJun/saier.git"
   },
+  "bugs": "https://github.com/YunYouJun/saier/issues",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",

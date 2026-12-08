@@ -8,11 +8,13 @@
     "email": "me@yunyoujun.cn"
   },
   "license": "MPL-2.0",
+  "homepage": "https://saier.yunle.fun",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/YunYouJun/saier.git",
     "directory": "packages/vue"
   },
+  "bugs": "https://github.com/YunYouJun/saier/issues",
   "exports": {
     ".": {
       "types": "./index.ts",

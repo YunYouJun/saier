@@ -45,13 +45,13 @@ const DEVELOPERS_EN: DefaultTheme.NavItemWithLink[] = [
 ]
 
 // Engineering / planning docs — the source of truth executing agents follow.
-const DESIGN: DefaultTheme.NavItemWithLink[] = [
+const DESIGN_EN: DefaultTheme.NavItemWithLink[] = [
   { text: 'Overview', link: '/design/' },
   { text: 'Roadmap (P0–P15)', link: '/design/roadmap' },
   { text: 'Core Interfaces', link: '/design/interfaces' },
   { text: 'Decisions (ADR D1–D19)', link: '/design/decisions' },
   { text: 'UI Design Guidelines', link: '/design/ui-guidelines' },
-  { text: '品牌与色彩', link: '/design/brand' },
+  { text: 'Brand & Color', link: '/design/brand' },
   { text: 'Testing & Determinism', link: '/design/testing' },
   { text: 'Stroke Recording', link: '/design/stroke-recording' },
   { text: 'Watermark Workbench & PSD', link: '/design/watermark-workbench' },
@@ -62,9 +62,17 @@ const DESIGN: DefaultTheme.NavItemWithLink[] = [
   { text: 'Release Engineering', link: '/design/release-engineering' },
   { text: 'Browser Compatibility Matrix', link: '/design/browser-compatibility-matrix' },
   { text: 'Public Beta Checklist', link: '/design/public-beta-checklist' },
-  { text: 'CloudBase 退出与迁移', link: '/design/cloudbase-migration' },
+  { text: 'CloudBase Exit & Migration', link: '/design/cloudbase-migration' },
   { text: 'YunLeFun Test Accounts', link: '/design/test-accounts' },
 ]
+
+const DESIGN_ZH: DefaultTheme.NavItemWithLink[] = DESIGN_EN.map((item) => {
+  if (item.link === '/design/brand')
+    return { ...item, text: '品牌与色彩' }
+  if (item.link === '/design/cloudbase-migration')
+    return { ...item, text: 'CloudBase 退出与迁移' }
+  return item
+})
 
 // Per-phase task cards executing agents pick up one at a time.
 const TASKS_P0: DefaultTheme.NavItemWithLink[] = [
@@ -136,7 +144,7 @@ const TASKS_P6: DefaultTheme.NavItemWithLink[] = [
 ]
 
 const DESIGN_SIDEBAR: DefaultTheme.SidebarItem[] = [
-  { text: 'Design', items: DESIGN },
+  { text: 'Design', items: DESIGN_EN },
   { text: 'Tasks · P0', collapsed: true, items: TASKS_P0 },
   { text: 'Tasks · P1', collapsed: true, items: TASKS_P1 },
   { text: 'Tasks · P2', collapsed: true, items: TASKS_P2 },
@@ -171,7 +179,7 @@ export default defineConfig({
       label: '简体中文',
       lang: 'zh-CN',
       title: '云绘 Saier',
-      description: '云绘（Saier）—— 云乐坊旗下 Web 与原生桌面（Rust + wgpu）绘画工作台',
+      description: '云绘（Saier）—— 约 9 MB 纯 Rust + wgpu 原生桌面绘画旗舰（内置 21 工具 MCP 与 0.25px 轨迹录制），及独立 PixiJS v8 Web 工作台与开源 SDK',
       themeConfig: {
         nav: [
           {
@@ -185,7 +193,7 @@ export default defineConfig({
           {
             text: '架构设计',
             items: [
-              { items: DESIGN },
+              { items: DESIGN_ZH },
               { items: [{ text: '任务卡索引', link: '/design/tasks/' }] },
             ],
           },
@@ -221,8 +229,8 @@ export default defineConfig({
       label: 'English',
       lang: 'en-US',
       link: '/en/',
-      title: 'Saier · 云绘',
-      description: 'Saier — Dual-track Web (PixiJS v8) & Native Desktop (Rust + wgpu) Digital Painting Studio',
+      title: 'Saier',
+      description: 'Saier Studio — ~9 MB pure-Rust + wgpu native painting flagship with 21-tool MCP & 0.25px trajectory recording, plus an independent PixiJS v8 Web engine & npm SDK',
       themeConfig: {
         nav: [
           {
@@ -236,7 +244,7 @@ export default defineConfig({
           {
             text: 'Design',
             items: [
-              { items: DESIGN },
+              { items: DESIGN_EN },
               { items: [{ text: 'Tasks', link: '/design/tasks/' }] },
             ],
           },
@@ -262,7 +270,7 @@ export default defineConfig({
 
   themeConfig: {
     ...vpConfig.themeConfig,
-    logo: { src: appIcon.src, alt: '云绘 Saier' },
+    logo: { src: appIcon.src, alt: 'Saier' },
 
     search: {
       provider: 'local',

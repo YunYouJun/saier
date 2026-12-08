@@ -4,7 +4,7 @@ title: Download Saier Studio
 
 # Download Saier Studio
 
-**云绘 (Saier)** offers both a zero-install [Web Studio Preview](https://saier.yunle.fun) and the high-performance **Saier Studio Native Desktop Client**.
+**Saier Studio** is the flagship pure-Rust (`wgpu`) native desktop painting application (~9 MB), distinct from the [Saier Web Edition](https://saier.yunle.fun) (TypeScript + PixiJS v8).
 
 ## Official Download Channels
 

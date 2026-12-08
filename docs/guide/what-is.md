@@ -2,10 +2,12 @@
 
 **云绘**是云乐坊旗下绘画产品的中文名，英文名与开源项目名仍为 **Saier**。这一命名不改变 `saier` npm 包、`@saier/*` scope、API 或既有工程文件格式。
 
-Saier 采用 **Web + Native 双轨并进** 的开源架构：
+**云绘**是云乐坊旗下绘画产品的中文名，英文名与开源项目名仍为 **Saier**。这一命名不改变 `saier` npm 包、`@saier/*` scope、API 或既有工程文件格式。
 
-1. **Web 在线绘画运行时（`saier` / `@saier/*` + `site/`）**：基于 [PixiJS v8](https://pixijs.com/) 与渲染器解耦的瓦片光栅引擎（`@saier/core`），支持浏览器免安装即开即画、笔迹录制回放、快速水印工作台、OAuth 2.1 云同步（`auth.yunle.fun` + `storage.yunle.fun`）与多人云端房间。
-2. **Saier Studio 原生桌面端（`crates/*` + `apps/macos`）**：面向高帧率数位板手绘与 AI 原生协同的 Rust + `wgpu` 引擎，提供预构建跨平台桌面端（`Saier.app` / `saier-studio.exe`）与源码可构建的 macOS 原生 SwiftUI / Metal 壳（`apps/macos`），支持 60 秒 `.saier` 自动保存、纯净后台延时 MP4 导出、无头 MCP stdio Server 与 Blender 5.2 LTS 实时桥接。
+Saier 采用 **桌面主力旗舰 + 独立 Web 引擎** 清晰分工的双路线架构：
+
+1. **Saier Studio 原生桌面旗舰（`crates/*` + `apps/macos`）**：面向专业插画、低延迟数位板手绘与 AI 原生协同的纯 Rust + `wgpu` 引擎。提供约 **9 MB 级** 预构建跨平台桌面端（`Saier.app` / `saier-studio.exe`）与源码可构建的 macOS 原生 SwiftUI + Metal 壳（`apps/macos`），内置 60 秒 `.saier` 自动保存、`0.25px` 增量轨迹录制与纯画布视频导出、21 工具无头 MCP stdio Server，以及 ~10 KB Blender 5.2 LTS 实时桥接。
+2. **Saier Web 独立引擎与开源 SDK（`saier` / `@saier/*` + `site/`）**：基于 [PixiJS v8](https://pixijs.com/) 与渲染器解耦瓦片引擎（`@saier/core`）的独立浏览器运行时。定位为零安装在线试画、快速水印工作台（`/watermark-lab`）、OAuth 2.1 云同步、多人共享画布房间，以及可嵌入任意前端应用的开源 npm SDK，并非桌面版 Rust 引擎的简单网页复刻。
 
 ## 架构定位
 

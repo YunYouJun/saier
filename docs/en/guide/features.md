@@ -4,7 +4,7 @@ title: Features & Highlights
 
 # Saier Features & Highlights
 
-**云绘 (Saier)** follows a dual-track architecture: a zero-install **Web Painting Studio** and a high-performance **Native Desktop Engine (`Saier Studio`)** built for long drawing sessions and AI-native collaboration.
+**Saier** pairs two purposefully separate engines: the flagship **Native Desktop Studio (`Saier Studio` · Rust + `wgpu`)** for serious illustration sessions, and an independent **Web Engine & SDK (`Saier Web` · TypeScript + PixiJS v8)** for instant browser sketching, cloud rooms, watermark workflows, and web embedding.
 
 ## Dual-Track Matrix
 

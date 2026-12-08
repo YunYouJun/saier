@@ -12,14 +12,41 @@
   --vp-c-brand-1: var(--saier-palette-blue);
   --vp-c-brand-2: #1d4ed8;
   --vp-c-brand-3: #1e40af;
-  --vp-c-brand-soft: #eff6ff;
+  --vp-c-brand-soft: rgb(37 99 235 / 10%);
   --vp-c-bg: #f8fafc;
   --vp-c-bg-alt: #f1f5f9;
   --vp-c-bg-elv: #fff;
+  --vp-c-divider: rgb(15 23 42 / 9%);
+  --vp-c-gutter: rgb(15 23 42 / 8%);
   --vp-c-text-1: #0f172a;
   --vp-c-text-2: #475569;
   --vp-c-text-3: #64748b;
   --saier-docs-on-accent: #fff;
+
+  /* Apple-inspired frosted glass tokens (Light Porcelain Studio) */
+  --saier-glass-bg: rgb(255 255 255 / 72%);
+  --saier-glass-bg-strong: rgb(255 255 255 / 86%);
+  --saier-glass-bg-subtle: rgb(248 250 252 / 64%);
+  --saier-glass-nav-bg: rgb(248 250 252 / 74%);
+  --saier-glass-border: rgb(15 23 42 / 9%);
+  --saier-glass-border-strong: rgb(15 23 42 / 14%);
+  --saier-glass-highlight: inset 0 1px 0 rgb(255 255 255 / 88%);
+  --saier-glass-shadow: 0 12px 32px -18px rgb(15 23 42 / 16%), 0 2px 6px -2px rgb(15 23 42 / 6%);
+  --saier-glass-shadow-elevated: 0 28px 64px -26px rgb(15 23 42 / 22%), 0 6px 18px -6px rgb(15 23 42 / 10%);
+  --saier-glass-blur: 20px;
+  --saier-glass-saturate: 185%;
+  --saier-stage-bg: #dcdfe6;
+  --saier-band-a: #fbfcfe;
+  --saier-band-b: #f2f5fa;
+  --saier-obsidian-bg: rgb(15 18 27 / 92%);
+  --saier-obsidian-surface: rgb(26 32 46 / 74%);
+  /* Specular rim: light catches the top edge of glass, fading before mid-height. */
+  --saier-glass-rim: rgb(255 255 255 / 95%);
+  --saier-obsidian-rim: rgb(255 255 255 / 24%);
+  --saier-obsidian-border: rgb(255 255 255 / 12%);
+  --saier-obsidian-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 12%), 0 24px 48px -28px rgb(15 23 42 / 48%), 0 6px 14px -8px rgb(15 23 42 / 22%);
+  --saier-track-bg: rgb(15 23 42 / 6%);
 
   --vp-c-yellow-1: #854d0e;
   --vp-c-yellow-2: #a16207;
@@ -32,15 +59,40 @@
   --vp-c-red-soft: #ffede6;
 }
 
+html.dark,
 .dark {
   --vp-c-brand-1: #60a5fa;
   --vp-c-brand-2: #93c5fd;
   --vp-c-brand-3: #3b82f6;
-  --vp-c-brand-soft: rgb(96 165 250 / 15%);
-  --vp-c-bg: #1b1b1f;
-  --vp-c-bg-alt: #18181b;
-  --vp-c-bg-elv: #202124;
-  --saier-docs-on-accent: #20242b;
+  --vp-c-brand-soft: rgb(96 165 250 / 16%);
+  --vp-c-bg: #0c0e14;
+  --vp-c-bg-alt: #12151e;
+  --vp-c-bg-elv: #171b26;
+  --vp-c-divider: rgb(255 255 255 / 10%);
+  --vp-c-gutter: rgb(255 255 255 / 8%);
+  --saier-docs-on-accent: #0b1120;
+
+  /* Apple-inspired frosted glass tokens (Dark Graphite / Obsidian Studio) */
+  --saier-glass-bg: rgb(23 27 38 / 64%);
+  --saier-glass-bg-strong: rgb(26 31 44 / 80%);
+  --saier-glass-bg-subtle: rgb(18 21 30 / 56%);
+  --saier-glass-nav-bg: rgb(12 14 20 / 72%);
+  --saier-glass-border: rgb(255 255 255 / 10%);
+  --saier-glass-border-strong: rgb(255 255 255 / 16%);
+  --saier-glass-highlight: inset 0 1px 0 rgb(255 255 255 / 12%);
+  --saier-glass-shadow: 0 16px 38px -20px rgb(0 0 0 / 65%), 0 2px 8px -2px rgb(0 0 0 / 35%);
+  --saier-glass-shadow-elevated: 0 32px 72px -24px rgb(0 0 0 / 78%), 0 8px 22px -6px rgb(0 0 0 / 45%);
+  --saier-stage-bg: #181b22;
+  --saier-band-a: #0b0d13;
+  --saier-band-b: #111520;
+  --saier-obsidian-bg: rgb(16 20 30 / 74%);
+  --saier-obsidian-surface: rgb(28 34 50 / 72%);
+  --saier-glass-rim: rgb(255 255 255 / 20%);
+  --saier-obsidian-rim: rgb(147 197 253 / 34%);
+  --saier-obsidian-border: rgb(96 165 250 / 22%);
+  --saier-obsidian-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 10%), 0 0 56px -24px rgb(59 130 246 / 34%), 0 32px 64px -30px rgb(0 0 0 / 82%);
+  --saier-track-bg: rgb(255 255 255 / 7%);
 
   --vp-c-yellow-1: #fde047;
   --vp-c-yellow-2: var(--saier-palette-sun);
@@ -51,6 +103,24 @@
   --vp-c-red-2: var(--saier-palette-coral);
   --vp-c-red-3: #c2410c;
   --vp-c-red-soft: #39231f;
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  :root {
+    --saier-glass-bg: #fff;
+    --saier-glass-bg-strong: #fff;
+    --saier-glass-bg-subtle: #f8fafc;
+    --saier-glass-nav-bg: #f8fafc;
+  }
+
+  html.dark,
+  .dark {
+    --saier-glass-bg: #171b26;
+    --saier-glass-bg-strong: #1a1f2c;
+    --saier-glass-bg-subtle: #12151e;
+    --saier-glass-nav-bg: #0c0e14;
+    --saier-obsidian-bg: #10141e;
+  }
 }
 
 :root {
@@ -75,10 +145,40 @@
   --vp-c-danger-soft: var(--vp-c-red-soft);
 }
 
+html.dark,
 .dark {
-  --vp-c-text-1: rgb(255 255 255 / 86%);
-  --vp-c-text-2: rgb(255 255 255 / 76%);
-  --vp-c-text-3: rgb(255 255 255 / 54%);
+  --vp-c-text-1: rgb(248 250 252 / 94%);
+  --vp-c-text-2: rgb(203 213 225 / 82%);
+  --vp-c-text-3: rgb(148 163 184 / 68%);
+}
+
+/**
+ * Component: Floating Frosted Chrome (Apple macOS / Liquid Glass inspired)
+ * Keep reading surfaces calm; reserve translucency for nav, popovers, and callouts.
+ * -------------------------------------------------------------------------- */
+
+.VPNavBar:not(.home.top),
+.VPNavBar.has-sidebar .content-body {
+  background-color: var(--saier-glass-nav-bg) !important;
+  -webkit-backdrop-filter: saturate(var(--saier-glass-saturate)) blur(var(--saier-glass-blur));
+  backdrop-filter: saturate(var(--saier-glass-saturate)) blur(var(--saier-glass-blur));
+}
+
+.VPNavBar .VPMenu,
+.VPLocalNav,
+.VPLocalSearchBox .shell {
+  border-color: var(--saier-glass-border-strong);
+  background-color: var(--saier-glass-bg-strong);
+  -webkit-backdrop-filter: saturate(var(--saier-glass-saturate)) blur(var(--saier-glass-blur));
+  backdrop-filter: saturate(var(--saier-glass-saturate)) blur(var(--saier-glass-blur));
+  box-shadow: var(--saier-glass-highlight), var(--saier-glass-shadow);
+}
+
+.vp-doc .custom-block {
+  border: 1px solid var(--saier-glass-border);
+  -webkit-backdrop-filter: saturate(150%) blur(12px);
+  backdrop-filter: saturate(150%) blur(12px);
+  box-shadow: var(--saier-glass-highlight);
 }
 
 /**

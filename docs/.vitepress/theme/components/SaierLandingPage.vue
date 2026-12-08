@@ -38,8 +38,37 @@ const activeBlenderPreset = ref<BlenderPreset>('eye')
 let isDraggingBlender = false
 let lastDragPos = { x: 0, y: 0 }
 let reducedMotion = false
+let blenderResizeObserver: ResizeObserver | null = null
+let blenderDrawFrame = 0
 
-function mcpCallLines(id: number, name: string, argsTokens: JsonToken[]): JsonToken[][] {
+/** Logical drawing width of the Blender bridge canvas (document-space units). */
+const BLENDER_W = 560
+/** Minimum / maximum logical height; the stage grows with its bento row so the viewport never leaves an empty gap. */
+const BLENDER_MIN_H = 244
+const BLENDER_MAX_H = 640
+
+/**
+ * Match the canvas's logical height to its CSS box so the split viewport fills
+ * the stretched bento card without distorting pixels.
+ */
+function resolveBlenderHeight(canvas: HTMLCanvasElement): number {
+  const { clientWidth, clientHeight } = canvas
+  if (clientWidth <= 0 || clientHeight <= 0)
+    return BLENDER_MIN_H
+  const fitted = Math.round((BLENDER_W * clientHeight) / clientWidth)
+  return Math.min(BLENDER_MAX_H, Math.max(BLENDER_MIN_H, fitted))
+}
+
+function scheduleBlenderDraw(): void {
+  if (blenderDrawFrame)
+    return
+  blenderDrawFrame = requestAnimationFrame(() => {
+    blenderDrawFrame = 0
+    drawBlenderBridge()
+  })
+}
+
+function mcpCallLines(id: number, name: string, argsLines: JsonToken[][]): JsonToken[][] {
   return [
     [{ text: '{', kind: 'punct' }],
     [
@@ -47,10 +76,7 @@ function mcpCallLines(id: number, name: string, argsTokens: JsonToken[]): JsonTo
       { text: '"jsonrpc"', kind: 'key' },
       { text: ': ', kind: 'punct' },
       { text: '"2.0"', kind: 'string' },
-      { text: ',', kind: 'punct' },
-    ],
-    [
-      { text: '  ' },
+      { text: ', ', kind: 'punct' },
       { text: '"id"', kind: 'key' },
       { text: ': ', kind: 'punct' },
       { text: String(id), kind: 'literal' },
@@ -66,16 +92,23 @@ function mcpCallLines(id: number, name: string, argsTokens: JsonToken[]): JsonTo
     [
       { text: '  ' },
       { text: '"params"', kind: 'key' },
-      { text: ': { ', kind: 'punct' },
+      { text: ': {', kind: 'punct' },
+    ],
+    [
+      { text: '    ' },
       { text: '"name"', kind: 'key' },
       { text: ': ', kind: 'punct' },
       { text: `"${name}"`, kind: 'string' },
-      { text: ', ', kind: 'punct' },
-      { text: '"arguments"', kind: 'key' },
-      { text: ': { ', kind: 'punct' },
-      ...argsTokens,
-      { text: ' } }', kind: 'punct' },
+      { text: ',', kind: 'punct' },
     ],
+    [
+      { text: '    ' },
+      { text: '"arguments"', kind: 'key' },
+      { text: ': {', kind: 'punct' },
+    ],
+    ...argsLines.map(tokens => [{ text: '      ' }, ...tokens]),
+    [{ text: '    }', kind: 'punct' }],
+    [{ text: '  }', kind: 'punct' }],
     [{ text: '}', kind: 'punct' }],
   ]
 }
@@ -86,60 +119,76 @@ function makeMcpSteps(): McpStepDef[] {
       id: 'outline',
       label: 'scene_get_outline',
       lines: mcpCallLines(1, 'scene_get_outline', [
-        { text: '"branch"', kind: 'key' },
-        { text: ': ', kind: 'punct' },
-        { text: '"main"', kind: 'string' },
+        [
+          { text: '"branch"', kind: 'key' },
+          { text: ': ', kind: 'punct' },
+          { text: '"main"', kind: 'string' },
+        ],
       ]),
     },
     {
       id: 'begin',
       label: 'proposal_begin',
       lines: mcpCallLines(2, 'proposal_begin', [
-        { text: '"proposal_id"', kind: 'key' },
-        { text: ': ', kind: 'punct' },
-        { text: '"lighting-01"', kind: 'string' },
-        { text: ', ', kind: 'punct' },
-        { text: '"title"', kind: 'key' },
-        { text: ': ', kind: 'punct' },
-        { text: '"Rim lighting pass"', kind: 'string' },
+        [
+          { text: '"proposal_id"', kind: 'key' },
+          { text: ': ', kind: 'punct' },
+          { text: '"lighting-01"', kind: 'string' },
+          { text: ',', kind: 'punct' },
+        ],
+        [
+          { text: '"title"', kind: 'key' },
+          { text: ': ', kind: 'punct' },
+          { text: '"Rim lighting pass"', kind: 'string' },
+        ],
       ]),
     },
     {
       id: 'draw',
       label: 'raster_draw_strokes',
       lines: mcpCallLines(3, 'raster_draw_strokes', [
-        { text: '"branch"', kind: 'key' },
-        { text: ': ', kind: 'punct' },
-        { text: '"proposal/lighting-01"', kind: 'string' },
-        { text: ', ', kind: 'punct' },
-        { text: '"layer_id"', kind: 'key' },
-        { text: ': ', kind: 'punct' },
-        { text: '1', kind: 'literal' },
-        { text: ', ', kind: 'punct' },
-        { text: '"brush_preset"', kind: 'key' },
-        { text: ': ', kind: 'punct' },
-        { text: '"airbrush"', kind: 'string' },
-        { text: ', ', kind: 'punct' },
-        { text: '"keypoints"', kind: 'key' },
-        { text: ': ', kind: 'punct' },
-        { text: '[[120, 80], [280, 140]]', kind: 'literal' },
+        [
+          { text: '"branch"', kind: 'key' },
+          { text: ': ', kind: 'punct' },
+          { text: '"proposal/lighting-01"', kind: 'string' },
+          { text: ',', kind: 'punct' },
+        ],
+        [
+          { text: '"layer_id"', kind: 'key' },
+          { text: ': ', kind: 'punct' },
+          { text: '1', kind: 'literal' },
+          { text: ', ', kind: 'punct' },
+          { text: '"brush_preset"', kind: 'key' },
+          { text: ': ', kind: 'punct' },
+          { text: '"airbrush"', kind: 'string' },
+          { text: ',', kind: 'punct' },
+        ],
+        [
+          { text: '"keypoints"', kind: 'key' },
+          { text: ': ', kind: 'punct' },
+          { text: '[[120, 80], [280, 140]]', kind: 'literal' },
+        ],
       ]),
     },
     {
       id: 'commit',
       label: 'proposal_commit',
       lines: mcpCallLines(4, 'proposal_commit', [
-        { text: '"proposal_id"', kind: 'key' },
-        { text: ': ', kind: 'punct' },
-        { text: '"lighting-01"', kind: 'string' },
-        { text: ', ', kind: 'punct' },
-        { text: '"target_branch"', kind: 'key' },
-        { text: ': ', kind: 'punct' },
-        { text: '"main"', kind: 'string' },
-        { text: ', ', kind: 'punct' },
-        { text: '"strategy"', kind: 'key' },
-        { text: ': ', kind: 'punct' },
-        { text: '"prefer_proposal"', kind: 'string' },
+        [
+          { text: '"proposal_id"', kind: 'key' },
+          { text: ': ', kind: 'punct' },
+          { text: '"lighting-01"', kind: 'string' },
+          { text: ',', kind: 'punct' },
+        ],
+        [
+          { text: '"target_branch"', kind: 'key' },
+          { text: ': ', kind: 'punct' },
+          { text: '"main"', kind: 'string' },
+          { text: ', ', kind: 'punct' },
+          { text: '"strategy"', kind: 'key' },
+          { text: ': ', kind: 'punct' },
+          { text: '"prefer_proposal"', kind: 'string' },
+        ],
       ]),
     },
   ]
@@ -573,8 +622,8 @@ function drawBlenderBridge(): void {
   if (!ctx)
     return
 
-  const W = 560
-  const H = 244
+  const W = BLENDER_W
+  const H = resolveBlenderHeight(canvas)
   const dpr = Math.min(window.devicePixelRatio || 1, 2)
   if (canvas.width !== W * dpr || canvas.height !== H * dpr) {
     canvas.width = W * dpr
@@ -586,7 +635,7 @@ function drawBlenderBridge(): void {
 
   const dark = isDark.value
   const leftBg = '#17191f'
-  const rightBg = dark ? '#1f232c' : '#ffffff'
+  const rightBg = dark ? '#141822' : '#fbfcfe'
   const dividerColor = dark ? '#334155' : '#cbd5e1'
   const splitX = W * 0.48
 
@@ -852,6 +901,11 @@ onMounted(() => {
   reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false
   drawBlenderBridge()
 
+  if ('ResizeObserver' in window && blenderCanvasRef.value) {
+    blenderResizeObserver = new ResizeObserver(() => scheduleBlenderDraw())
+    blenderResizeObserver.observe(blenderCanvasRef.value)
+  }
+
   if (!reducedMotion && 'IntersectionObserver' in window) {
     if (sizeCardRef.value) {
       const sRect = sizeCardRef.value.getBoundingClientRect()
@@ -898,6 +952,11 @@ onMounted(() => {
 onBeforeUnmount(() => {
   revealObserver?.disconnect()
   sizeObserver?.disconnect()
+  blenderResizeObserver?.disconnect()
+  if (blenderDrawFrame) {
+    cancelAnimationFrame(blenderDrawFrame)
+    blenderDrawFrame = 0
+  }
   if (copyTimer) {
     clearTimeout(copyTimer)
     copyTimer = null
@@ -946,6 +1005,7 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="saier-lp__theater-bezel">
+          <div class="saier-lp__bezel-spectrum" aria-hidden="true" />
           <ClientOnly>
             <SaierHeroShowcase />
             <template #fallback>
@@ -958,6 +1018,7 @@ onBeforeUnmount(() => {
 
     <!-- 2 & 3. Spec Ribbon + Bento Feature Showcase (Porcelain / Studio Dark Band) -->
     <section class="saier-lp__band saier-lp__band--b saier-lp__section saier-reveal">
+      <div class="saier-lp__ambient-orb saier-lp__ambient-orb--bento" aria-hidden="true" />
       <div class="saier-lp__container">
         <div class="saier-lp__spec-grid">
           <div v-for="spec in copy.specs" :key="spec.value" class="saier-lp__spec-cell">
@@ -1378,16 +1439,19 @@ onBeforeUnmount(() => {
 
     <!-- 5. Closing CTA (Porcelain / Studio Dark Band) -->
     <section class="saier-lp__band saier-lp__band--b saier-lp__closing saier-reveal">
-      <div class="saier-lp__container saier-lp__closing-inner">
-        <h2>{{ copy.closing.title }}</h2>
-        <p>{{ copy.closing.desc }}</p>
-        <div class="saier-lp__ctas">
-          <a :href="copy.closing.primaryHref" class="saier-lp__cta is-primary">
-            {{ copy.closing.primaryCta }}
-          </a>
-          <a :href="copy.closing.secondaryHref" class="saier-lp__cta is-secondary">
-            {{ copy.closing.secondaryCta }}
-          </a>
+      <div class="saier-lp__ambient-orb saier-lp__ambient-orb--closing" aria-hidden="true" />
+      <div class="saier-lp__container">
+        <div class="saier-lp__closing-inner">
+          <h2>{{ copy.closing.title }}</h2>
+          <p>{{ copy.closing.desc }}</p>
+          <div class="saier-lp__ctas">
+            <a :href="copy.closing.primaryHref" class="saier-lp__cta is-primary">
+              {{ copy.closing.primaryCta }}
+            </a>
+            <a :href="copy.closing.secondaryHref" class="saier-lp__cta is-secondary">
+              {{ copy.closing.secondaryCta }}
+            </a>
+          </div>
         </div>
       </div>
     </section>
@@ -1396,11 +1460,7 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .saier-lp {
-  --saier-band-a: #ffffff;
-  --saier-band-b: #f5f5f7;
-  --saier-card-surface: #ffffff;
-  --saier-obsidian-bg: #0f1219;
-  --saier-obsidian-surface: #161b26;
+  position: relative;
   color: var(--vp-c-text-1);
 }
 
@@ -1409,15 +1469,99 @@ onBeforeUnmount(() => {
 }
 
 .saier-lp__band--b {
+  position: relative;
+  overflow: hidden;
   border-top: 1px solid var(--vp-c-divider);
   border-bottom: 1px solid var(--vp-c-divider);
   background: var(--saier-band-b);
 }
 
 .saier-lp__container {
+  position: relative;
+  z-index: 1;
   max-width: 1180px;
   margin: 0 auto;
   padding: 0 24px;
+}
+
+.saier-lp__ambient-orb {
+  position: absolute;
+  border-radius: 50%;
+  pointer-events: none;
+  filter: blur(28px);
+}
+
+.saier-lp__ambient-orb--bento {
+  inset: 40px auto auto 50%;
+  width: 920px;
+  height: 460px;
+  transform: translateX(-50%);
+  background:
+    radial-gradient(closest-side at 30% 45%, rgb(37 99 235 / 11%), transparent 70%),
+    radial-gradient(closest-side at 72% 55%, rgb(6 182 212 / 9%), transparent 72%);
+}
+
+.saier-lp__ambient-orb--closing {
+  inset: -60px auto auto 50%;
+  width: 760px;
+  height: 360px;
+  transform: translateX(-50%);
+  background:
+    radial-gradient(closest-side at 42% 50%, rgb(37 99 235 / 10%), transparent 72%),
+    radial-gradient(closest-side at 65% 45%, rgb(236 72 153 / 7%), transparent 74%);
+}
+
+/* Shared Apple frosted glass material */
+.saier-lp__brand-badge,
+.saier-lp__cta.is-secondary,
+.saier-lp__theater-bezel,
+.saier-lp__spec-grid,
+.saier-lp__card,
+.saier-lp__track-card,
+.saier-lp__closing-inner {
+  border: 1px solid var(--saier-glass-border);
+  background: var(--saier-glass-bg);
+  -webkit-backdrop-filter: saturate(var(--saier-glass-saturate)) blur(var(--saier-glass-blur));
+  backdrop-filter: saturate(var(--saier-glass-saturate)) blur(var(--saier-glass-blur));
+  box-shadow: var(--saier-glass-highlight), var(--saier-glass-shadow);
+}
+
+/*
+ * Specular rim: a 1px gradient ring laid over the border that is brightest on
+ * the top edge and fades out before mid-height, so panes read as lit glass
+ * rather than flat outlined boxes.
+ */
+.saier-lp__spec-grid,
+.saier-lp__card,
+.saier-lp__track-card,
+.saier-lp__closing-inner {
+  position: relative;
+  isolation: isolate;
+}
+
+.saier-lp__spec-grid::before,
+.saier-lp__card::before,
+.saier-lp__track-card::before,
+.saier-lp__closing-inner::before {
+  position: absolute;
+  inset: -1px;
+  z-index: -1;
+  padding: 1px;
+  border-radius: inherit;
+  background: linear-gradient(180deg, var(--saier-glass-rim), transparent 46%);
+  content: '';
+  pointer-events: none;
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#000 0 0) content-box exclude,
+    linear-gradient(#000 0 0);
+}
+
+.saier-lp__card--obsidian::before {
+  background: linear-gradient(180deg, var(--saier-obsidian-rim), transparent 52%);
 }
 
 /* 1. Hero Theater */
@@ -1429,12 +1573,14 @@ onBeforeUnmount(() => {
 
 .saier-lp__hero-glow {
   position: absolute;
-  inset: -160px auto auto 50%;
-  width: 860px;
-  height: 460px;
+  inset: -140px auto auto 50%;
+  width: 920px;
+  height: 480px;
   transform: translateX(-50%);
   border-radius: 50%;
-  background: radial-gradient(closest-side, rgb(37 99 235 / 12%), transparent 74%);
+  background:
+    radial-gradient(closest-side at 44% 48%, rgb(37 99 235 / 14%), transparent 72%),
+    radial-gradient(closest-side at 62% 40%, rgb(6 182 212 / 10%), transparent 74%);
   pointer-events: none;
 }
 
@@ -1451,9 +1597,7 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 8px;
   padding: 5px 14px 5px 6px;
-  border: 1px solid var(--vp-c-divider);
   border-radius: 999px;
-  background: var(--saier-card-surface);
   color: var(--vp-c-text-2);
   font-size: 13px;
   font-weight: 550;
@@ -1468,19 +1612,21 @@ onBeforeUnmount(() => {
 .saier-lp__headline {
   margin: 26px 0 0;
   font-family: var(--saier-font-brand);
-  font-size: clamp(2.65rem, 6vw, 4.6rem);
+  font-size: clamp(2.65rem, 6vw, 4.5rem);
   font-weight: 700;
-  line-height: 1.05;
-  letter-spacing: -0.04em;
+  line-height: 1.06;
+  letter-spacing: -0.032em;
   color: var(--vp-c-text-1);
+  text-wrap: balance;
 }
 
 .saier-lp__subtitle {
-  max-width: 700px;
-  margin: 20px 0 0;
+  max-width: 680px;
+  margin: 22px 0 0;
   color: var(--vp-c-text-2);
-  font-size: clamp(1.02rem, 1.8vw, 1.24rem);
+  font-size: clamp(1.02rem, 1.8vw, 1.22rem);
   line-height: 1.62;
+  text-wrap: pretty;
 }
 
 .saier-lp__ctas {
@@ -1511,6 +1657,9 @@ onBeforeUnmount(() => {
 .saier-lp__cta.is-primary {
   background: var(--vp-c-brand-1);
   color: var(--saier-docs-on-accent);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 32%),
+    0 10px 24px -10px rgb(37 99 235 / 55%);
 }
 
 .saier-lp__cta.is-primary:hover {
@@ -1518,13 +1667,12 @@ onBeforeUnmount(() => {
 }
 
 .saier-lp__cta.is-secondary {
-  border: 1px solid var(--vp-c-divider);
-  background: var(--saier-card-surface);
   color: var(--vp-c-text-1);
 }
 
 .saier-lp__cta.is-secondary:hover {
   border-color: var(--vp-c-brand-1);
+  background: var(--saier-glass-bg-strong);
 }
 
 .saier-lp__cta.is-ghost {
@@ -1533,16 +1681,22 @@ onBeforeUnmount(() => {
 }
 
 .saier-lp__theater-bezel {
+  position: relative;
+  overflow: hidden;
   width: 100%;
   margin-top: 44px;
   padding: 10px;
-  border: 1px solid var(--vp-c-divider);
-  border-radius: 20px;
-  background: var(--vp-c-bg-alt);
-  box-shadow:
-    0 24px 56px -24px rgb(15 23 42 / 24%),
-    0 4px 16px -6px rgb(15 23 42 / 10%);
+  border-color: var(--saier-glass-border-strong);
+  border-radius: 22px;
+  box-shadow: var(--saier-glass-highlight), var(--saier-glass-shadow-elevated);
   text-align: left;
+}
+
+.saier-lp__bezel-spectrum {
+  height: 2px;
+  margin: -10px -10px 10px;
+  background: var(--saier-brand-spectrum);
+  opacity: 0.78;
 }
 
 .saier-lp__theater-skeleton {
@@ -1556,32 +1710,35 @@ onBeforeUnmount(() => {
   padding: 68px 0;
 }
 
+/* One continuous glass ribbon with hairline dividers, not four floating tiles. */
 .saier-lp__spec-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 16px;
+  border-radius: 22px;
 }
 
 .saier-lp__spec-cell {
-  padding: 22px 18px;
-  border: 1px solid var(--vp-c-divider);
-  border-radius: 18px;
-  background: var(--saier-card-surface);
+  padding: 26px 18px 24px;
   text-align: center;
 }
 
+.saier-lp__spec-cell + .saier-lp__spec-cell {
+  border-left: 1px solid var(--saier-glass-border);
+}
+
 .saier-lp__spec-value {
-  font-size: clamp(1.65rem, 2.8vw, 2.3rem);
+  font-size: clamp(1.65rem, 2.8vw, 2.25rem);
   font-weight: 700;
-  letter-spacing: -0.035em;
+  line-height: 1.1;
+  letter-spacing: -0.028em;
   color: var(--vp-c-text-1);
-  font-variant-numeric: tabular-nums;
 }
 
 .saier-lp__spec-label {
-  margin-top: 6px;
+  margin-top: 8px;
   color: var(--vp-c-text-2);
   font-size: 13px;
+  letter-spacing: 0.005em;
 }
 
 /* 3. Sections & Bento Grid */
@@ -1604,21 +1761,23 @@ onBeforeUnmount(() => {
 }
 
 .saier-lp__section-title {
-  margin: 8px 0 0;
+  margin: 10px 0 0;
   border: 0;
   padding: 0;
-  font-size: clamp(1.8rem, 3.4vw, 2.65rem);
+  font-size: clamp(1.8rem, 3.4vw, 2.6rem);
   font-weight: 700;
-  letter-spacing: -0.035em;
+  letter-spacing: -0.024em;
   line-height: 1.14;
+  text-wrap: balance;
 }
 
 .saier-lp__section-sub {
-  max-width: 680px;
+  max-width: 660px;
   margin: 14px auto 0;
   color: var(--vp-c-text-2);
   font-size: 15.5px;
   line-height: 1.62;
+  text-wrap: pretty;
 }
 
 .saier-lp__bento {
@@ -1631,19 +1790,25 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   padding: 30px;
-  border: 1px solid var(--vp-c-divider);
   border-radius: 24px;
-  background: var(--saier-card-surface);
-  box-shadow: 0 10px 28px -20px rgb(15 23 42 / 18%);
+  transition: border-color 0.2s ease;
+}
+
+.saier-lp__card:hover {
+  border-color: var(--saier-glass-border-strong);
 }
 
 .saier-lp__card--obsidian {
-  border-color: rgb(255 255 255 / 12%);
-  background: var(--saier-obsidian-bg);
+  border-color: var(--saier-obsidian-border);
+  background:
+    radial-gradient(520px circle at 85% 0%, rgb(37 99 235 / 16%), transparent 60%),
+    var(--saier-obsidian-bg);
   color: #f8fafc;
-  box-shadow:
-    inset 0 1px 0 rgb(255 255 255 / 8%),
-    0 20px 44px -22px rgb(0 0 0 / 55%);
+  box-shadow: var(--saier-obsidian-shadow);
+}
+
+.saier-lp__card.saier-lp__card--obsidian:hover {
+  border-color: rgb(96 165 250 / 34%);
 }
 
 .saier-lp__card--span7 {
@@ -1700,6 +1865,7 @@ onBeforeUnmount(() => {
   color: var(--vp-c-text-2);
   font-size: 14px;
   line-height: 1.58;
+  text-wrap: pretty;
 }
 
 .saier-lp__card--obsidian .saier-lp__card-desc {
@@ -1716,15 +1882,15 @@ onBeforeUnmount(() => {
 .saier-lp__seg-control {
   display: inline-flex;
   padding: 3px;
-  border: 1px solid var(--vp-c-divider);
-  border-radius: 9px;
-  background: var(--vp-c-bg-alt);
+  border: 1px solid var(--saier-glass-border);
+  border-radius: 10px;
+  background: var(--saier-glass-bg-subtle);
 }
 
 .saier-lp__seg-btn {
   padding: 4px 10px;
   border: 0;
-  border-radius: 6px;
+  border-radius: 7px;
   background: transparent;
   color: var(--vp-c-text-2);
   font-size: 12px;
@@ -1733,9 +1899,9 @@ onBeforeUnmount(() => {
 }
 
 .saier-lp__seg-btn.is-active {
-  background: var(--saier-card-surface);
+  background: var(--saier-glass-bg-strong);
   color: var(--vp-c-brand-1);
-  box-shadow: 0 1px 3px rgb(15 23 42 / 10%);
+  box-shadow: var(--saier-glass-highlight), 0 2px 6px rgb(15 23 42 / 10%);
 }
 
 /* Size Bars + Oversized Hero Metric */
@@ -1783,10 +1949,10 @@ onBeforeUnmount(() => {
 }
 
 .saier-lp__bar-track {
-  height: 10px;
+  height: 8px;
   border-radius: 999px;
-  background: var(--vp-c-bg-alt);
-  border: 1px solid var(--vp-c-divider);
+  background: var(--saier-track-bg);
+  box-shadow: inset 0 1px 1px rgb(15 23 42 / 6%);
   overflow: hidden;
 }
 
@@ -1794,7 +1960,7 @@ onBeforeUnmount(() => {
   height: 100%;
   border-radius: 999px;
   background: var(--vp-c-text-3);
-  opacity: 0.3;
+  opacity: 0.38;
   transition: width 0.55s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
@@ -1816,11 +1982,11 @@ onBeforeUnmount(() => {
 
 .saier-lp__mac-window {
   margin-top: auto;
-  border: 1px solid var(--vp-c-divider);
+  border: 1px solid var(--saier-glass-border-strong);
   border-radius: 14px;
   overflow: hidden;
-  background: var(--saier-card-surface);
-  box-shadow: 0 16px 32px -16px rgb(15 23 42 / 24%);
+  background: var(--saier-glass-bg-strong);
+  box-shadow: var(--saier-glass-highlight), 0 16px 32px -16px rgb(15 23 42 / 24%);
   transition: transform 0.2s ease-out;
 }
 
@@ -1829,8 +1995,10 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 12px;
   padding: 7px 11px;
-  border-bottom: 1px solid var(--vp-c-divider);
-  background: var(--vp-c-bg-alt);
+  border-bottom: 1px solid var(--saier-glass-border);
+  background: var(--saier-glass-bg);
+  -webkit-backdrop-filter: saturate(180%) blur(14px);
+  backdrop-filter: saturate(180%) blur(14px);
   font-size: 11px;
   color: var(--vp-c-text-2);
 }
@@ -1890,11 +2058,14 @@ onBeforeUnmount(() => {
   right: 12px;
   width: 144px;
   padding: 8px;
-  border: 1px solid var(--vp-c-divider);
-  border-radius: 10px;
-  background: rgb(255 255 255 / 90%);
-  backdrop-filter: blur(12px);
-  box-shadow: 0 10px 22px rgb(15 23 42 / 14%);
+  border: 1px solid rgb(15 23 42 / 12%);
+  border-radius: 11px;
+  background: rgb(255 255 255 / 74%);
+  -webkit-backdrop-filter: saturate(200%) blur(18px);
+  backdrop-filter: saturate(200%) blur(18px);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 88%),
+    0 12px 26px -6px rgb(15 23 42 / 18%);
 }
 
 .saier-lp__mac-panel-title {
@@ -2017,18 +2188,31 @@ onBeforeUnmount(() => {
   color: #60a5fa;
 }
 
-/* Blender Canvas */
+/*
+ * Blender Canvas: the stage takes its 560:244 ratio as a base size, then grows
+ * with the bento row (the MCP card sets the height) so the split viewport
+ * fills the card instead of leaving an empty band above it. The canvas redraws
+ * at the stage's exact ratio via ResizeObserver, so pixels never stretch.
+ */
 .saier-lp__blender-stage {
-  margin-top: auto;
-  border: 1px solid var(--vp-c-divider);
+  position: relative;
+  flex: 1 0 auto;
+  aspect-ratio: 560 / 244;
+  border: 1px solid var(--saier-glass-border-strong);
   border-radius: 14px;
   overflow: hidden;
+  background: #17191f;
+  background-clip: padding-box;
+  box-shadow: 0 10px 24px -18px rgb(15 23 42 / 40%);
 }
 
 .saier-lp__blender-canvas {
+  position: absolute;
+  inset: 0;
   display: block;
   width: 100%;
-  aspect-ratio: 560 / 244;
+  height: 100%;
+  object-fit: contain;
   cursor: grab;
   touch-action: none;
 }
@@ -2079,17 +2263,25 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   padding: 32px;
-  border: 1px solid var(--vp-c-divider);
   border-radius: 24px;
-  background: var(--saier-card-surface);
+  transition: border-color 0.2s ease;
+}
+
+.saier-lp__track-card:hover {
+  border-color: var(--saier-glass-border-strong);
 }
 
 .saier-lp__track-card.is-flagship {
-  border-color: rgb(96 165 250 / 40%);
+  border-color: var(--saier-obsidian-border);
   background:
-    radial-gradient(480px circle at 12% 0%, rgb(37 99 235 / 16%), transparent 60%),
+    radial-gradient(500px circle at 12% 0%, rgb(37 99 235 / 18%), transparent 60%),
     var(--saier-obsidian-bg);
   color: #f8fafc;
+  box-shadow: var(--saier-obsidian-shadow);
+}
+
+.saier-lp__track-card.is-flagship:hover {
+  border-color: rgb(96 165 250 / 34%);
 }
 
 .saier-lp__track-eyebrow {
@@ -2130,6 +2322,7 @@ onBeforeUnmount(() => {
   color: var(--vp-c-text-2);
   font-size: 14.5px;
   line-height: 1.62;
+  text-wrap: pretty;
 }
 
 .saier-lp__track-card.is-flagship p {
@@ -2159,9 +2352,19 @@ onBeforeUnmount(() => {
   color: #e2e8f0;
 }
 
+/* Pipeline strip and SDK copy row share one height so both track cards keep a common baseline. */
+.saier-lp__pipeline-strip,
+.saier-lp__sdk-copy {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  min-height: 50px;
+}
+
 .saier-lp__pipeline-strip {
   margin-bottom: 22px;
-  padding: 10px 13px;
+  padding: 10px 14px;
+  white-space: nowrap;
   border: 1px solid rgb(255 255 255 / 10%);
   border-radius: 10px;
   background: #090b10;
@@ -2177,10 +2380,10 @@ onBeforeUnmount(() => {
   gap: 12px;
   width: 100%;
   margin-bottom: 22px;
-  padding: 10px 14px;
-  border: 1px solid var(--vp-c-divider);
+  padding: 8px 8px 8px 14px;
+  border: 1px solid var(--saier-glass-border);
   border-radius: 10px;
-  background: var(--vp-c-bg-alt);
+  background: var(--saier-glass-bg-subtle);
   color: var(--vp-c-text-1);
   font-size: 12.5px;
 }
@@ -2191,9 +2394,10 @@ onBeforeUnmount(() => {
 
 .saier-lp__sdk-copy-btn {
   padding: 4px 10px;
-  border: 1px solid var(--vp-c-divider);
+  border: 1px solid var(--saier-glass-border-strong);
   border-radius: 7px;
-  background: var(--saier-card-surface);
+  background: var(--saier-glass-bg-strong);
+  box-shadow: var(--saier-glass-highlight);
   color: var(--vp-c-brand-1);
   font-size: 11.5px;
   font-weight: 600;
@@ -2218,15 +2422,26 @@ onBeforeUnmount(() => {
 
 /* 5. Closing CTA */
 .saier-lp__closing {
-  padding: 64px 0 80px;
+  padding: 72px 0 88px;
 }
 
 .saier-lp__closing-inner {
-  padding: 44px 28px;
-  border: 1px solid var(--vp-c-divider);
+  padding: 60px 32px 56px;
   border-radius: 26px;
-  background: var(--saier-card-surface);
   text-align: center;
+}
+
+/* Short spectrum tab: a bookend to the hero bezel's spectrum edge. */
+.saier-lp__closing-inner::after {
+  position: absolute;
+  top: -1px;
+  left: 50%;
+  width: 96px;
+  height: 3px;
+  border-radius: 0 0 3px 3px;
+  background: var(--saier-brand-spectrum);
+  content: '';
+  transform: translateX(-50%);
 }
 
 .saier-lp__closing-inner h2 {
@@ -2235,14 +2450,22 @@ onBeforeUnmount(() => {
   padding: 0;
   font-size: clamp(1.6rem, 3.2vw, 2.35rem);
   font-weight: 700;
-  letter-spacing: -0.03em;
+  line-height: 1.16;
+  letter-spacing: -0.024em;
+  text-wrap: balance;
 }
 
 .saier-lp__closing-inner p {
-  max-width: 600px;
-  margin: 12px auto 0;
+  max-width: 560px;
+  margin: 16px auto 0;
   color: var(--vp-c-text-2);
-  font-size: 15px;
+  font-size: 15.5px;
+  line-height: 1.65;
+  text-wrap: pretty;
+}
+
+.saier-lp__closing-inner .saier-lp__ctas {
+  margin-top: 28px;
 }
 
 /* Progressive scroll reveal (visible by default for SSR & reduced-motion) */
@@ -2257,10 +2480,35 @@ onBeforeUnmount(() => {
   transform: translateY(0);
 }
 
+.saier-lp :is(a, button, [tabindex='0']):focus-visible {
+  outline: 2px solid var(--vp-c-brand-1);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .saier-reveal.is-reveal-armed,
+  .saier-lp__bar-fill,
+  .saier-lp__cta,
+  .saier-lp__mac-window,
+  .saier-lp__spec-cell,
+  .saier-lp__card,
+  .saier-lp__track-card {
+    transition: none !important;
+  }
+}
+
 @media (max-width: 960px) {
   .saier-lp__spec-grid,
   .saier-lp__tracks-grid {
     grid-template-columns: 1fr 1fr;
+  }
+
+  .saier-lp__spec-cell:nth-child(odd) {
+    border-left: 0;
+  }
+
+  .saier-lp__spec-cell:nth-child(n + 3) {
+    border-top: 1px solid var(--saier-glass-border);
   }
 
   .saier-lp__workflow-strip {
@@ -2285,6 +2533,15 @@ onBeforeUnmount(() => {
     grid-template-columns: 1fr;
   }
 
+  .saier-lp__spec-cell + .saier-lp__spec-cell {
+    border-top: 1px solid var(--saier-glass-border);
+    border-left: 0;
+  }
+
+  .saier-lp__closing-inner {
+    padding: 44px 20px 40px;
+  }
+
   .saier-lp__card,
   .saier-lp__track-card {
     padding: 20px;
@@ -2302,18 +2559,34 @@ onBeforeUnmount(() => {
 </style>
 
 <style>
-html.dark .saier-lp {
-  --saier-band-a: #0b0c10;
-  --saier-band-b: #13151b;
-  --saier-card-surface: #181b23;
+html.dark .saier-lp .saier-lp__hero-glow {
+  background:
+    radial-gradient(closest-side at 44% 48%, rgb(96 165 250 / 16%), transparent 72%),
+    radial-gradient(closest-side at 62% 40%, rgb(6 182 212 / 12%), transparent 74%);
+}
+
+html.dark .saier-lp .saier-lp__ambient-orb--bento {
+  background:
+    radial-gradient(closest-side at 30% 45%, rgb(96 165 250 / 15%), transparent 70%),
+    radial-gradient(closest-side at 72% 55%, rgb(6 182 212 / 12%), transparent 72%);
+}
+
+html.dark .saier-lp .saier-lp__ambient-orb--closing {
+  background:
+    radial-gradient(closest-side at 42% 50%, rgb(96 165 250 / 14%), transparent 72%),
+    radial-gradient(closest-side at 65% 45%, rgb(236 72 153 / 10%), transparent 74%);
 }
 
 html.dark .saier-lp .saier-lp__mac-canvas-area {
-  background-color: #161922;
+  background-color: #141822;
   background-image: radial-gradient(rgb(255 255 255 / 12%) 1px, transparent 1px);
 }
 
 html.dark .saier-lp .saier-lp__mac-nspanel {
-  background: rgb(24 27 35 / 90%);
+  border-color: rgb(255 255 255 / 14%);
+  background: rgb(24 28 38 / 78%);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 14%),
+    0 14px 28px -8px rgb(0 0 0 / 55%);
 }
 </style>

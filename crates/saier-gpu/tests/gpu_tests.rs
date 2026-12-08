@@ -155,14 +155,26 @@ fn present_renderer_live_stroke_pipeline_builds_and_tracks_state() {
         wgpu::TextureFormat::Bgra8Unorm,
         wgpu::TextureFormat::Bgra8UnormSrgb,
     ] {
-        let mut renderer = engine.create_present_renderer(fmt, 512, 512);
+        let mut renderer = engine.create_present_renderer(fmt, 512, 512).unwrap();
         assert_eq!(renderer.canvas_size(), (512, 512));
         assert!(!renderer.live_stroke_has_content());
         assert!(renderer.exercise_live_stroke_for_test(&engine.device, &engine.queue, &[packed]));
         assert!(!renderer.live_stroke_has_content());
 
-        renderer.resize_canvas(&engine.device, &engine.queue, 1024, 768);
+        assert!(renderer
+            .resize_canvas_for_test(&engine.device, &engine.queue, 1024, 768)
+            .unwrap());
         assert_eq!(renderer.canvas_size(), (1024, 768));
         assert!(renderer.exercise_live_stroke_for_test(&engine.device, &engine.queue, &[packed]));
+
+        let limit = engine.max_texture_dimension_2d();
+        assert!(matches!(
+            engine.create_present_renderer(fmt, limit + 1, 512),
+            Err(GpuError::CanvasDimensionsExceedDeviceLimit { .. })
+        ));
+        assert!(matches!(
+            renderer.resize_canvas_for_test(&engine.device, &engine.queue, limit + 1, 512),
+            Err(GpuError::CanvasDimensionsExceedDeviceLimit { .. })
+        ));
     }
 }

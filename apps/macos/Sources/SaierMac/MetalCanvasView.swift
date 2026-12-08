@@ -1,0 +1,690 @@
+import AppKit
+import CSaierStudioFFI
+import Metal
+import QuartzCore
+import SwiftUI
+
+struct MetalCanvasView: NSViewRepresentable {
+    var model: StudioModel
+
+    func makeNSView(context: Context) -> MetalCanvasNSView {
+        let view = MetalCanvasNSView(model: model)
+        model.onRequestRender = { [weak view] in
+            view?.requestRender()
+        }
+        model.onBeforeShutdown = { [weak view] in
+            view?.detach()
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: MetalCanvasNSView, context: Context) {
+        nsView.updateModel(model)
+    }
+
+    static func dismantleNSView(_ nsView: MetalCanvasNSView, coordinator: ()) {
+        nsView.detach()
+    }
+}
+
+@MainActor
+final class MetalCanvasNSView: NSView {
+    private var model: StudioModel
+    private var metalLayer: CAMetalLayer?
+    private var displayLink: CADisplayLink?
+    private var attached = false
+    private var trackingArea: NSTrackingArea?
+    private var occlusionObserver: NSObjectProtocol?
+
+    private var spacePressed = false
+    private var isPanning = false
+    private var isEyedropperSampling = false
+    private var isResizingBrush = false
+    private var resizeStartPoint: CGPoint = .zero
+    private var resizeStartRadius: Float = 8.0
+    private var lastPanPoint: CGPoint = .zero
+    private var lastCursorRadiusKey: Int = -1
+    private var cachedBrushCursor: NSCursor?
+
+    override var isFlipped: Bool { true }
+    override var acceptsFirstResponder: Bool { true }
+
+    init(model: StudioModel) {
+        self.model = model
+        super.init(frame: .zero)
+        wantsLayer = true
+        registerForDraggedTypes([.fileURL])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func updateModel(_ next: StudioModel) {
+        if self.model !== next {
+            detach()
+            self.model.onRequestRender = nil
+            self.model.onBeforeShutdown = nil
+            self.model = next
+        }
+        next.onRequestRender = { [weak self] in
+            self?.requestRender()
+        }
+        next.onBeforeShutdown = { [weak self] in
+            self?.detach()
+        }
+        if window != nil && !attached {
+            syncLayerMetricsAndAttach(renderImmediately: true)
+        } else {
+            requestRender()
+        }
+    }
+
+    override func makeBackingLayer() -> CALayer {
+        let layer = CAMetalLayer()
+        layer.device = MTLCreateSystemDefaultDevice()
+        layer.pixelFormat = .bgra8Unorm
+        layer.framebufferOnly = true
+        layer.isOpaque = true
+        layer.maximumDrawableCount = 2
+        layer.allowsNextDrawableTimeout = true
+        self.metalLayer = layer
+        return layer
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let existing = occlusionObserver {
+            NotificationCenter.default.removeObserver(existing)
+            occlusionObserver = nil
+        }
+        if let window {
+            occlusionObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeOcclusionStateNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, let win = self.window else { return }
+                    if win.occlusionState.contains(.visible) {
+                        self.requestRender()
+                    }
+                }
+            }
+            ensureDisplayLink()
+            syncLayerMetricsAndAttach(renderImmediately: true)
+        } else {
+            detach()
+        }
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        syncLayerMetricsAndAttach(renderImmediately: true)
+    }
+
+    override func layout() {
+        super.layout()
+        syncLayerMetricsAndAttach(renderImmediately: true)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    private func ensureDisplayLink() {
+        guard displayLink == nil else { return }
+        let link = self.displayLink(target: self, selector: #selector(handleDisplayLink(_:)))
+        link.add(to: .main, forMode: .common)
+        link.isPaused = true
+        self.displayLink = link
+    }
+
+    func requestRender() {
+        ensureDisplayLink()
+        displayLink?.isPaused = false
+    }
+
+    @objc private func handleDisplayLink(_ sender: CADisplayLink) {
+        let keepRunning = renderNow()
+        if !keepRunning {
+            sender.isPaused = true
+        }
+    }
+
+    private func syncLayerMetricsAndAttach(renderImmediately: Bool) {
+        guard let window else { return }
+        guard let metalLayer = self.metalLayer ?? (self.layer as? CAMetalLayer) else { return }
+        self.metalLayer = metalLayer
+
+        let boundsSize = bounds.size
+        guard boundsSize.width > 1, boundsSize.height > 1 else { return }
+
+        let scale = max(window.backingScaleFactor, 1.0)
+        metalLayer.contentsScale = scale
+        let pixelW = max(UInt32((boundsSize.width * scale).rounded()), 1)
+        let pixelH = max(UInt32((boundsSize.height * scale).rounded()), 1)
+        let targetDrawable = CGSize(width: CGFloat(pixelW), height: CGFloat(pixelH))
+        if metalLayer.drawableSize != targetDrawable {
+            metalLayer.drawableSize = targetDrawable
+        }
+
+        let logicalW = Float(boundsSize.width)
+        let logicalH = Float(boundsSize.height)
+
+        guard let handle = model.activeHandle else { return }
+        if !attached {
+            let ptr = Unmanaged.passUnretained(metalLayer).toOpaque()
+            attached = saier_studio_attach_metal_layer(
+                handle,
+                ptr,
+                pixelW,
+                pixelH,
+                logicalW,
+                logicalH
+            )
+            if attached {
+                model.syncFromEngine(force: true)
+            }
+        } else {
+            saier_studio_resize_viewport(handle, pixelW, pixelH, logicalW, logicalH)
+        }
+
+        if renderImmediately {
+            if renderNow() {
+                requestRender()
+            }
+        }
+    }
+
+    @discardableResult
+    private func renderNow() -> Bool {
+        guard attached, let handle = model.activeHandle else { return false }
+        let more = saier_studio_render_frame(handle)
+        if !model.snapshot.isDrawing {
+            model.syncFromEngine(force: false)
+        }
+        return more
+    }
+
+    func detach() {
+        if let existing = occlusionObserver {
+            NotificationCenter.default.removeObserver(existing)
+            occlusionObserver = nil
+        }
+        displayLink?.invalidate()
+        displayLink = nil
+        guard attached else { return }
+        attached = false
+        if let handle = model.activeHandle {
+            saier_studio_detach_metal_layer(handle)
+        }
+    }
+
+    // MARK: - Pointer & Tablet Events
+
+    private func localPoint(from event: NSEvent) -> CGPoint {
+        convert(event.locationInWindow, from: nil)
+    }
+
+    private func effectivePressure(from event: NSEvent) -> Float {
+        if event.subtype == .tabletPoint {
+            return max(min(event.pressure, 1.0), 0.01)
+        }
+        return 0.85
+    }
+
+    private func updateTiltIfTablet(_ event: NSEvent) {
+        guard let handle = model.activeHandle else { return }
+        if event.subtype == .tabletPoint {
+            let tilt = event.tilt
+            saier_studio_set_pen_tilt(handle, Float(tilt.x * 60.0), Float(tilt.y * 60.0))
+        }
+    }
+
+    private func syncModifiers(_ flags: NSEvent.ModifierFlags) {
+        guard let handle = model.activeHandle else { return }
+        saier_studio_set_modifiers(
+            handle,
+            flags.contains(.shift),
+            flags.contains(.option),
+            flags.contains(.control),
+            flags.contains(.command),
+            spacePressed
+        )
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        guard let handle = model.activeHandle else { return }
+        let pt = localPoint(from: event)
+        syncModifiers(event.modifierFlags)
+
+        if spacePressed {
+            isPanning = true
+            lastPanPoint = pt
+            NSCursor.closedHand.set()
+            return
+        }
+
+        if event.modifierFlags.contains(.option) && event.modifierFlags.contains(.control) {
+            isResizingBrush = true
+            resizeStartPoint = pt
+            resizeStartRadius = model.snapshot.brushRadius
+            return
+        }
+
+        if event.modifierFlags.contains(.option) || model.snapshot.tool == "eyedropper" {
+            isEyedropperSampling = true
+            sampleEyedropper(at: pt)
+            return
+        }
+
+        if event.modifierFlags.contains(.shift) && !model.snapshot.freeTransformActive {
+            let ts = event.timestamp * 1000.0
+            saier_studio_draw_straight_line_to(
+                handle,
+                Float(pt.x),
+                Float(pt.y),
+                effectivePressure(from: event),
+                ts
+            )
+            model.syncFromEngine(force: true)
+            requestRender()
+            return
+        }
+
+        updateTiltIfTablet(event)
+        let ts = event.timestamp * 1000.0
+        saier_studio_pointer_begin(handle, Float(pt.x), Float(pt.y), effectivePressure(from: event), ts)
+        if model.snapshot.freeTransformActive {
+            model.syncFromEngine(force: true)
+        }
+        requestRender()
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let handle = model.activeHandle else { return }
+        let pt = localPoint(from: event)
+        if isPanning {
+            let dx = Float(pt.x - lastPanPoint.x)
+            let dy = Float(pt.y - lastPanPoint.y)
+            lastPanPoint = pt
+            saier_studio_pan_by(handle, dx, dy)
+            requestRender()
+            return
+        }
+
+        if isResizingBrush {
+            let dx = Float(pt.x - resizeStartPoint.x)
+            let nextRadius = max(0.5, min(150.0, resizeStartRadius + dx * 0.25))
+            model.setBrushRadius(nextRadius)
+            updateCanvasCursor(at: pt)
+            return
+        }
+
+        if isEyedropperSampling {
+            sampleEyedropper(at: pt)
+            return
+        }
+
+        updateTiltIfTablet(event)
+        let ts = event.timestamp * 1000.0
+        saier_studio_pointer_move(handle, Float(pt.x), Float(pt.y), effectivePressure(from: event), ts)
+        if model.snapshot.freeTransformActive {
+            model.syncFromEngine(force: true)
+        }
+        requestRender()
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if isPanning {
+            isPanning = false
+            updateCanvasCursor(at: localPoint(from: event))
+            return
+        }
+        if isResizingBrush {
+            isResizingBrush = false
+            updateCanvasCursor(at: localPoint(from: event))
+            return
+        }
+        guard let handle = model.activeHandle else { return }
+        if isEyedropperSampling {
+            isEyedropperSampling = false
+            saier_studio_set_eyedropper_loupe(handle, false, 0, 0, 0, 0, 0, 0)
+            model.syncFromEngine(force: true)
+            updateCanvasCursor(at: localPoint(from: event))
+            return
+        }
+        saier_studio_pointer_end(handle)
+        model.syncFromEngine(force: true)
+        requestRender()
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        isEyedropperSampling = true
+        sampleEyedropper(at: localPoint(from: event))
+    }
+
+    override func rightMouseDragged(with event: NSEvent) {
+        sampleEyedropper(at: localPoint(from: event))
+    }
+
+    override func rightMouseUp(with event: NSEvent) {
+        isEyedropperSampling = false
+        guard let handle = model.activeHandle else { return }
+        saier_studio_set_eyedropper_loupe(handle, false, 0, 0, 0, 0, 0, 0)
+        model.syncFromEngine(force: true)
+    }
+
+    private func sampleEyedropper(at pt: CGPoint) {
+        guard let handle = model.activeHandle else { return }
+        var rgba = [Float](repeating: 0, count: 4)
+        if saier_studio_sample_color_at(handle, Float(pt.x), Float(pt.y), &rgba) {
+            saier_studio_set_eyedropper_loupe(
+                handle,
+                true,
+                Float(pt.x),
+                Float(pt.y),
+                rgba[0],
+                rgba[1],
+                rgba[2],
+                rgba[3]
+            )
+            model.syncFromEngine(force: true)
+        }
+    }
+
+    override func otherMouseDown(with event: NSEvent) {
+        isPanning = true
+        lastPanPoint = localPoint(from: event)
+        NSCursor.closedHand.set()
+    }
+
+    override func otherMouseDragged(with event: NSEvent) {
+        guard let handle = model.activeHandle else { return }
+        let pt = localPoint(from: event)
+        let dx = Float(pt.x - lastPanPoint.x)
+        let dy = Float(pt.y - lastPanPoint.y)
+        lastPanPoint = pt
+        saier_studio_pan_by(handle, dx, dy)
+        requestRender()
+    }
+
+    override func otherMouseUp(with event: NSEvent) {
+        isPanning = false
+        updateCanvasCursor(at: localPoint(from: event))
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        guard let handle = model.activeHandle else { return }
+        let pt = localPoint(from: event)
+        saier_studio_pointer_hover(handle, Float(pt.x), Float(pt.y))
+        if event.modifierFlags.contains(.shift) {
+            model.syncFromEngine(force: true)
+        }
+        updateCanvasCursor(at: pt)
+    }
+
+    // MARK: - Drag & Drop Files
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        let canRead = sender.draggingPasteboard.canReadObject(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        )
+        return canRead ? .copy : []
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard let urls = sender.draggingPasteboard.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL], !urls.isEmpty else {
+            return false
+        }
+        model.handleDroppedURLs(urls)
+        return true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if let handle = model.activeHandle {
+            saier_studio_pointer_leave(handle)
+        }
+        NSCursor.arrow.set()
+    }
+
+    // MARK: - Trackpad & Scroll Navigation
+
+    override func magnify(with event: NSEvent) {
+        guard let handle = model.activeHandle else { return }
+        let pt = localPoint(from: event)
+        let factor = max(0.5, min(1.8, Float(1.0 + event.magnification)))
+        saier_studio_zoom_at(handle, Float(pt.x), Float(pt.y), factor)
+        model.syncFromEngine(force: true)
+        updateCanvasCursor(at: pt)
+        requestRender()
+    }
+
+    override func rotate(with event: NSEvent) {
+        guard let handle = model.activeHandle else { return }
+        let deltaRad = Float(-event.rotation * .pi / 180.0)
+        saier_studio_rotate_by(handle, deltaRad)
+        model.syncFromEngine(force: true)
+        requestRender()
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        guard let handle = model.activeHandle else { return }
+        let pt = localPoint(from: event)
+        if event.modifierFlags.contains(.option) || event.modifierFlags.contains(.command) {
+            let delta = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY * 0.008 : event.scrollingDeltaY * 0.08
+            let factor = Float(exp(delta))
+            saier_studio_zoom_at(handle, Float(pt.x), Float(pt.y), factor)
+            model.syncFromEngine(force: true)
+            updateCanvasCursor(at: pt)
+            requestRender()
+        } else {
+            let mul: CGFloat = event.hasPreciseScrollingDeltas ? 1.0 : 14.0
+            saier_studio_pan_by(
+                handle,
+                Float(event.scrollingDeltaX * mul),
+                Float(event.scrollingDeltaY * mul)
+            )
+            requestRender()
+        }
+    }
+
+    // MARK: - Keyboard Shortcuts & Hardware Brush Cursor
+
+    override func flagsChanged(with event: NSEvent) {
+        syncModifiers(event.modifierFlags)
+        if event.modifierFlags.contains(.shift) || model.snapshot.straightLinePreviewScreen != nil {
+            model.syncFromEngine(force: true)
+        }
+        updateCanvasCursor(at: .zero)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 { // Escape
+            if model.snapshot.freeTransformActive {
+                model.cancelFreeTransform()
+            } else if model.snapshot.hasSelection {
+                model.deselect()
+            }
+            return
+        }
+        if event.keyCode == 36 || event.keyCode == 76 { // Return / Enter
+            if model.snapshot.freeTransformActive {
+                model.commitFreeTransform()
+                return
+            }
+        }
+        if event.keyCode == 49 { // Space
+            if !spacePressed {
+                spacePressed = true
+                syncModifiers(event.modifierFlags)
+                NSCursor.openHand.set()
+            }
+            return
+        }
+        if event.keyCode == 48 { // Tab
+            model.toggleImmersive()
+            return
+        }
+        guard !event.modifierFlags.contains(.command),
+              !event.modifierFlags.contains(.control) else {
+            super.keyDown(with: event)
+            return
+        }
+
+        let shift = event.modifierFlags.contains(.shift)
+        let alt = event.modifierFlags.contains(.option)
+
+        if let code = Self.keyCodeName(from: event) {
+            if model.triggerKeyChord(code: code, cmd: false, shift: shift, alt: alt) {
+                updateCanvasCursor(at: .zero)
+                requestRender()
+                return
+            }
+        }
+
+        super.keyDown(with: event)
+    }
+
+    private static func keyCodeName(from event: NSEvent) -> String? {
+        switch event.keyCode {
+        case 33: return "left_bracket"
+        case 30: return "right_bracket"
+        case 43: return "comma"
+        case 24: return "equals"
+        case 27: return "minus"
+        case 51: return "backspace"
+        case 117: return "delete"
+        default:
+            break
+        }
+        guard let chars = event.charactersIgnoringModifiers?.lowercased(), chars.count == 1 else {
+            return nil
+        }
+        let ch = chars[chars.startIndex]
+        if (ch >= "a" && ch <= "z") || (ch >= "0" && ch <= "9") {
+            return String(ch)
+        }
+        switch ch {
+        case "[": return "left_bracket"
+        case "]": return "right_bracket"
+        case ",": return "comma"
+        case "=", "+": return "equals"
+        case "-": return "minus"
+        default: return nil
+        }
+    }
+
+    override func keyUp(with event: NSEvent) {
+        if event.keyCode == 49 {
+            spacePressed = false
+            syncModifiers(event.modifierFlags)
+            updateCanvasCursor(at: .zero)
+            return
+        }
+        super.keyUp(with: event)
+    }
+
+    private func updateCanvasCursor(at _: CGPoint) {
+        if spacePressed {
+            (isPanning ? NSCursor.closedHand : NSCursor.openHand).set()
+            return
+        }
+        let tool = model.snapshot.tool
+        if tool == "eyedropper" || NSEvent.modifierFlags.contains(.option) {
+            NSCursor.crosshair.set()
+            return
+        }
+        if tool == "select_rect" || tool == "select_lasso" || tool == "flood_fill" {
+            NSCursor.crosshair.set()
+            return
+        }
+
+        guard let handle = model.activeHandle else {
+            NSCursor.arrow.set()
+            return
+        }
+        let radiusPt = CGFloat(max(3.0, min(128.0, saier_studio_get_brush_cursor_radius_px(handle))))
+        let key = Int((radiusPt * 2.0).rounded())
+        if key != lastCursorRadiusKey || cachedBrushCursor == nil {
+            lastCursorRadiusKey = key
+            cachedBrushCursor = Self.makeBrushRingCursor(radius: radiusPt)
+        }
+        cachedBrushCursor?.set()
+    }
+
+    private static func makeBrushRingCursor(radius: CGFloat) -> NSCursor {
+        let side = max(16.0, ceil(radius * 2.0 + 8.0))
+        let size = NSSize(width: side, height: side)
+        let image = NSImage(size: size)
+        image.lockFocus()
+        let rect = NSRect(
+            x: side * 0.5 - radius,
+            y: side * 0.5 - radius,
+            width: radius * 2.0,
+            height: radius * 2.0
+        )
+        let outerPath = NSBezierPath(ovalIn: rect.insetBy(dx: -0.5, dy: -0.5))
+        outerPath.lineWidth = 1.25
+        NSColor.black.withAlphaComponent(0.75).setStroke()
+        outerPath.stroke()
+
+        let innerPath = NSBezierPath(ovalIn: rect.insetBy(dx: 0.5, dy: 0.5))
+        innerPath.lineWidth = 1.0
+        NSColor.white.withAlphaComponent(0.92).setStroke()
+        innerPath.stroke()
+
+        // Tiny center dot when brush is large
+        if radius >= 10.0 {
+            let dot = NSBezierPath(ovalIn: NSRect(x: side * 0.5 - 1.0, y: side * 0.5 - 1.0, width: 2.0, height: 2.0))
+            NSColor.black.withAlphaComponent(0.55).setFill()
+            dot.fill()
+        }
+        image.unlockFocus()
+        return NSCursor(image: image, hotSpot: NSPoint(x: side * 0.5, y: side * 0.5))
+    }
+
+    // MARK: - Accessibility
+
+    override func isAccessibilityElement() -> Bool {
+        true
+    }
+
+    override func accessibilityRole() -> NSAccessibility.Role? {
+        .group
+    }
+
+    override func accessibilityLabel() -> String? {
+        L10n.pick(model.isZh, "云绘主画布", "Saier Drawing Canvas")
+    }
+
+    override func accessibilityValue() -> Any? {
+        let isZh = model.isZh
+        let snap = model.snapshot
+        let toolName = ToolDescriptor.byId(snap.tool)?.label(isZh: isZh) ?? snap.tool
+        let layerName = snap.layers.first(where: { $0.isActive })?.name ?? ""
+        return L10n.pick(
+            isZh,
+            "画布 \(snap.canvasWidth)×\(snap.canvasHeight)，缩放 \(Int((snap.zoom * 100.0).rounded()))%，当前工具 \(toolName)，当前图层 \(layerName)",
+            "Canvas \(snap.canvasWidth)×\(snap.canvasHeight), Zoom \(Int((snap.zoom * 100.0).rounded()))%, Tool \(toolName), Layer \(layerName)"
+        )
+    }
+}

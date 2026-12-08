@@ -16,6 +16,10 @@ _LIVE_STATE = {
 }
 
 
+def _on_ref_plane_distance_update(self, context):
+    render_passes.reposition_reference_plane(context, float(self.ref_plane_distance))
+
+
 class SaierBridgeProperties(bpy.types.PropertyGroup):
     host: bpy.props.StringProperty(
         name="Host",
@@ -54,6 +58,31 @@ class SaierBridgeProperties(bpy.types.PropertyGroup):
         default=False,
         description="Render clean Freestyle line pass with automatic transparent background",
     )
+    include_depth: bpy.props.BoolProperty(
+        name="Depth Pass",
+        default=False,
+        description="Render normalized depth pass for FG/BG interleaving in Saier",
+    )
+    include_shadow_ao: bpy.props.BoolProperty(
+        name="Shadow / AO",
+        default=False,
+        description="Render ambient occlusion & contact shadow pass (Multiply fusion)",
+    )
+    include_emission: bpy.props.BoolProperty(
+        name="Emission Glow",
+        default=False,
+        description="Render scene Emission pass (Screen glow fusion)",
+    )
+    split_collections: bpy.props.BoolProperty(
+        name="Split Collections",
+        default=False,
+        description="Push each visible top-level Collection as a separate transparent pass (FG_* placed above 2D art)",
+    )
+    use_holdout_collections: bpy.props.BoolProperty(
+        name="Holdout Occlusion",
+        default=True,
+        description="Use true 3D Holdout masking between split collections during Camera Render",
+    )
     auto_perspective_guide: bpy.props.BoolProperty(
         name="Sync Perspective Guide",
         default=True,
@@ -69,19 +98,33 @@ class SaierBridgeProperties(bpy.types.PropertyGroup):
     pull_source: bpy.props.EnumProperty(
         name="Pull Source",
         items=[
+            ("all_2d", "2D Artwork Only", "Pull all visible 2D layers (excludes Blender slots)"),
             ("composite", "Full Canvas", "Pull flattened Saier composite"),
             ("active_layer", "Active Layer", "Pull only active transparent layer"),
         ],
-        default="composite",
+        default="all_2d",
     )
     pull_target: bpy.props.EnumProperty(
         name="Apply As",
         items=[
+            ("REF_PLANE", "2D Reference Card", "Create/update transparent camera-aligned 2D card in 3D space"),
             ("CAMERA_BG", "Camera Background", "Attach to active Camera background image"),
-            ("REF_PLANE", "Reference Plane", "Create/update camera-aligned reference plane"),
             ("CAMERA_PROJ", "Camera Projection", "Apply Window/UV_PROJECT material to active mesh"),
         ],
-        default="CAMERA_BG",
+        default="REF_PLANE",
+    )
+    ref_plane_distance: bpy.props.FloatProperty(
+        name="2D Card Depth",
+        default=3.0,
+        min=0.25,
+        max=50.0,
+        description="Slide the pulled 2D artwork card forward/back through 3D objects while locking screen scale",
+        update=_on_ref_plane_distance_update,
+    )
+    ref_plane_cast_shadow: bpy.props.BoolProperty(
+        name="2D Card Casts Shadow",
+        default=True,
+        description="Allow the transparent 2D artwork card silhouette to cast shadows onto 3D geometry",
     )
     status_text: bpy.props.StringProperty(
         name="Status",
@@ -91,8 +134,17 @@ class SaierBridgeProperties(bpy.types.PropertyGroup):
 
 def execute_push(context) -> str:
     props = context.scene.saier_bridge
-    if not props.include_shaded and not props.include_lineart:
-        raise RuntimeError("Enable at least one pass (Shaded or Line Art)")
+    if (
+        not props.include_shaded
+        and not props.include_lineart
+        and not props.include_depth
+        and not props.include_shadow_ao
+        and not props.include_emission
+        and not props.split_collections
+    ):
+        raise RuntimeError(
+            "Enable at least one pass (Shaded, Line Art, Depth, Shadow/AO, Emission, or Split Collections)"
+        )
 
     passes, res = render_passes.capture_passes(
         context,
@@ -100,15 +152,27 @@ def execute_push(context) -> str:
         max_dim=props.resolution_cap,
         include_shaded=props.include_shaded,
         include_lineart=props.include_lineart,
+        include_depth=props.include_depth,
+        split_collections=props.split_collections,
+        include_shadow_ao=props.include_shadow_ao,
+        include_emission=props.include_emission,
+        use_holdout_collections=props.use_holdout_collections,
+        ref_plane_cast_shadow=props.ref_plane_cast_shadow,
     )
-    prefer_viewport = props.capture_mode == "VIEWPORT" and not bpy.app.background
+    prefer_viewport = render_passes.resolve_capture_uses_opengl(
+        context,
+        props.capture_mode,
+        include_depth=props.include_depth,
+        include_shadow_ao=props.include_shadow_ao,
+        include_emission=props.include_emission,
+    )
     cam_payload = camera_sync.extract_camera_payload(
         context,
         resolution=res,
         prefer_viewport=prefer_viewport,
     )
 
-    payload = {
+    payload: dict[str, object] = {
         "scene_name": context.scene.name,
         "blender_version": ".".join(str(x) for x in bpy.app.version),
         "frame": int(context.scene.frame_current),
@@ -116,6 +180,9 @@ def execute_push(context) -> str:
         "passes": passes,
         "auto_perspective_guide": bool(props.auto_perspective_guide),
     }
+    ref_depth_norm = render_passes.compute_ref_plane_depth_norm(context)
+    if ref_depth_norm is not None:
+        payload["ref_plane_depth_norm"] = ref_depth_norm
     resp = bridge_client.push_sync(props.host, props.port, payload)
     msg = f"Synced {resp.get('received_passes', len(passes))} pass(es)"
     props.status_text = msg
@@ -189,7 +256,12 @@ class SAIER_OT_pull_canvas(bpy.types.Operator):
             if props.pull_target == "CAMERA_BG":
                 msg = render_passes.apply_as_camera_background(context, png_bytes)
             elif props.pull_target == "REF_PLANE":
-                msg = render_passes.apply_as_reference_plane(context, png_bytes)
+                msg = render_passes.apply_as_reference_plane(
+                    context,
+                    png_bytes,
+                    distance=float(props.ref_plane_distance),
+                    cast_shadow=bool(props.ref_plane_cast_shadow),
+                )
             else:
                 msg = render_passes.apply_as_camera_projection_material(context, png_bytes)
             props.status_text = msg
@@ -225,6 +297,14 @@ class SAIER_PT_bridge_panel(bpy.types.Panel):
         row_passes = col.row(align=True)
         row_passes.prop(props, "include_shaded")
         row_passes.prop(props, "include_lineart")
+        row_passes2 = col.row(align=True)
+        row_passes2.prop(props, "include_depth")
+        row_passes2.prop(props, "split_collections")
+        row_passes3 = col.row(align=True)
+        row_passes3.prop(props, "include_shadow_ao")
+        row_passes3.prop(props, "include_emission")
+        if props.split_collections:
+            col.prop(props, "use_holdout_collections")
         col.prop(props, "auto_perspective_guide")
         col.operator("saier.push_now", icon="EXPORT")
 
@@ -238,9 +318,12 @@ class SAIER_PT_bridge_panel(bpy.types.Panel):
         col.prop(props, "live_debounce_ms")
 
         pull_box = layout.box()
-        pull_box.label(text="Saier → Blender")
+        pull_box.label(text="Saier → Blender (2D Card)")
         pull_box.prop(props, "pull_source")
         pull_box.prop(props, "pull_target")
+        if props.pull_target == "REF_PLANE":
+            pull_box.prop(props, "ref_plane_distance")
+            pull_box.prop(props, "ref_plane_cast_shadow")
         pull_box.operator("saier.pull_canvas", icon="IMPORT")
 
         layout.label(text=props.status_text, icon="INFO")

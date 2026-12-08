@@ -88,6 +88,10 @@ enum WorkerMsg {
         tiles: HashMap<TileId, Arc<TileBuffer>>,
     },
     Flush(mpsc::Sender<()>),
+    ResetState {
+        next_seq: u64,
+        ack: mpsc::Sender<()>,
+    },
     Shutdown,
 }
 
@@ -172,6 +176,11 @@ impl TimelapseRecorder {
                         WorkerMsg::Flush(ack) => {
                             let _ = ack.send(());
                         }
+                        WorkerMsg::ResetState { next_seq, ack } => {
+                            last_hash = None;
+                            seq = next_seq;
+                            let _ = ack.send(());
+                        }
                         WorkerMsg::Shutdown => break,
                     }
                 }
@@ -190,6 +199,12 @@ impl TimelapseRecorder {
         }
     }
 
+    /// Returns the recorder configuration.
+    #[must_use]
+    pub const fn config(&self) -> &TimelapseConfig {
+        &self.config
+    }
+
     /// Enables or pauses commit-driven timelapse frame capture.
     pub fn set_enabled(&self, enabled: bool) {
         self.enabled.store(enabled, Ordering::Relaxed);
@@ -201,10 +216,17 @@ impl TimelapseRecorder {
         self.enabled.load(Ordering::Relaxed)
     }
 
-    /// Clears all recorded timelapse frames and byte counters after flushing the worker queue.
+    /// Clears all recorded timelapse frames and byte counters after resetting worker state.
     pub fn clear(&self) {
         let (ack_tx, ack_rx) = mpsc::channel();
-        if self.tx.send(WorkerMsg::Flush(ack_tx)).is_ok() {
+        if self
+            .tx
+            .send(WorkerMsg::ResetState {
+                next_seq: 1,
+                ack: ack_tx,
+            })
+            .is_ok()
+        {
             let _ = ack_rx.recv();
         }
         if let Ok(mut guard) = self.frames.lock() {
@@ -217,8 +239,16 @@ impl TimelapseRecorder {
 
     /// Replaces recorded frames (used when restoring a saved `.saier` project or autosave).
     pub fn replace_frames(&self, frames: Vec<TimelapseFrame>) {
+        let next_seq = frames.iter().map(|f| f.seq).max().unwrap_or(0) + 1;
         let (ack_tx, ack_rx) = mpsc::channel();
-        if self.tx.send(WorkerMsg::Flush(ack_tx)).is_ok() {
+        if self
+            .tx
+            .send(WorkerMsg::ResetState {
+                next_seq,
+                ack: ack_tx,
+            })
+            .is_ok()
+        {
             let _ = ack_rx.recv();
         }
         let total_bytes: usize = frames.iter().map(|f| f.png_bytes.len()).sum();
@@ -346,14 +376,16 @@ impl TimelapseRecorder {
             frames.iter().collect()
         };
 
+        let out_fps_f = out_fps as f32;
         let in_fps = if let Some(secs) = target_seconds {
             if selected.len() < (secs.max(1) as usize) * (out_fps as usize) {
-                ((selected.len() as f32) / (secs.max(1) as f32)).clamp(2.0, out_fps as f32)
+                let min_fps = 2.0_f32.min(out_fps_f);
+                ((selected.len() as f32) / (secs.max(1) as f32)).clamp(min_fps, out_fps_f)
             } else {
-                out_fps as f32
+                out_fps_f
             }
         } else {
-            (out_fps as f32).clamp(4.0, 12.0)
+            out_fps_f.clamp(1.0, 12.0)
         };
 
         let png_slices: Vec<&[u8]> = selected.iter().map(|f| f.png_bytes.as_slice()).collect();

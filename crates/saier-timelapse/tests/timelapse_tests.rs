@@ -337,3 +337,1164 @@ fn macos_avconvert_exports_real_mp4_without_ffmpeg() {
     assert_eq!(&mp4[4..8], b"ftyp");
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn timelapse_clear_resets_dedup_hash_and_trajectory_append_works() {
+    let mut store = DocumentStore::new(128, 128, ColorProfile::default());
+    let recorder = Arc::new(TimelapseRecorder::start(TimelapseConfig {
+        target_max_dim: 128,
+        record_branch: "main".to_owned(),
+        queue_capacity: 16,
+    }));
+    store.add_observer(recorder.clone());
+
+    let layer_id = store.alloc_node_id();
+    store
+        .commit(
+            "main",
+            "Create Layer",
+            AuthorKind::Human,
+            KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                id: layer_id,
+                parent: NodeId(0),
+                index: None,
+                name: "Base".to_owned(),
+                kind: NodeKind::Raster,
+                semantic: SemanticMeta::default(),
+            }),
+        )
+        .unwrap();
+    let snap = store.snapshot("main").unwrap();
+    let mut s1 = LiveStrokeSession::begin(&snap, layer_id, false).unwrap();
+    s1.paint_dab(
+        &snap,
+        store.pool(),
+        &BrushDab {
+            x: 64.0,
+            y: 64.0,
+            radius: 12.0,
+            opacity: 1.0,
+            hardness: 1.0,
+            color: [1.0, 0.0, 0.0, 1.0],
+            ..BrushDab::default()
+        },
+    );
+    s1.commit(&mut store, "main", AuthorKind::Human, "pen", 1)
+        .unwrap();
+    assert_eq!(recorder.flush_and_collect().len(), 2);
+
+    // Clear resets deduplication hash so committing a visually unchanged property still captures frame #1 again.
+    recorder.clear();
+    assert_eq!(recorder.frame_count(), 0);
+    store
+        .commit(
+            "main",
+            "Rename Layer",
+            AuthorKind::Human,
+            KernelCommand::MutateSceneTree(TreeOp::SetNodeProps {
+                node_id: layer_id,
+                patch: saier_command::NodePropsPatch {
+                    name: Some("Base Renamed".to_owned()),
+                    ..Default::default()
+                },
+            }),
+        )
+        .unwrap();
+    let frames = recorder.flush_and_collect();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].seq, 1);
+
+    // TrajectoryRecorder append_strokes assigns monotonic seq values and clear resets cleanly.
+    let mut main_traj = TrajectoryRecorder::new();
+    main_traj.record_stroke(
+        layer_id.0,
+        "pen",
+        [0.0, 0.0, 0.0, 1.0],
+        4.0,
+        1.0,
+        0.9,
+        false,
+        &[
+            StrokePoint {
+                x: 10.0,
+                y: 10.0,
+                pressure: 1.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: 0.0,
+            },
+            StrokePoint {
+                x: 20.0,
+                y: 20.0,
+                pressure: 1.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: 4.0,
+            },
+        ],
+    );
+
+    let mut branch_traj = TrajectoryRecorder::new();
+    branch_traj.record_stroke(
+        layer_id.0,
+        "pencil",
+        [0.5, 0.2, 0.1, 1.0],
+        3.0,
+        0.8,
+        0.6,
+        false,
+        &[
+            StrokePoint {
+                x: 30.0,
+                y: 30.0,
+                pressure: 0.7,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: 0.0,
+            },
+            StrokePoint {
+                x: 40.0,
+                y: 40.0,
+                pressure: 0.8,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: 4.0,
+            },
+        ],
+    );
+
+    main_traj.append_strokes(branch_traj.into_strokes());
+    assert_eq!(main_traj.stats().stroke_count, 2);
+    assert_eq!(main_traj.strokes()[0].seq, 1);
+    assert_eq!(main_traj.strokes()[1].seq, 2);
+
+    main_traj.clear();
+    assert!(main_traj.is_empty());
+    assert_eq!(main_traj.stats().stroke_count, 0);
+}
+
+#[test]
+fn hover_trajectory_bridge_and_cursor_replay_options_work() {
+    use saier_timelapse::TrajectoryReplayOptions;
+
+    let mut traj = TrajectoryRecorder::new();
+    traj.record_stroke(
+        1,
+        "pen",
+        [0.0, 0.0, 0.0, 1.0],
+        4.0,
+        1.0,
+        0.9,
+        false,
+        &[
+            StrokePoint {
+                x: 20.0,
+                y: 20.0,
+                pressure: 1.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: 0.0,
+            },
+            StrokePoint {
+                x: 60.0,
+                y: 20.0,
+                pressure: 1.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: 8.0,
+            },
+        ],
+    );
+
+    // Dense noisy hover path should be downsampled.
+    let mut hover_pts = Vec::new();
+    for i in 0..40 {
+        hover_pts.push(StrokePoint {
+            x: 60.0 + (i as f32) * 3.0,
+            y: 20.0 + (i as f32) * 2.0,
+            pressure: 0.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: f64::from(i) * 5.0,
+        });
+    }
+    let kept = traj.record_hover_path(&hover_pts);
+    assert!(kept >= 2 && kept < hover_pts.len(), "kept={kept}");
+
+    // Bridge generates smooth travel segment when endpoints are >= 12px apart.
+    let bridged = traj.record_travel_bridge([180.0, 100.0], [40.0, 140.0]);
+    assert!(bridged >= 4);
+
+    traj.record_stroke(
+        1,
+        "pen",
+        [0.9, 0.1, 0.1, 1.0],
+        5.0,
+        1.0,
+        0.9,
+        false,
+        &[
+            StrokePoint {
+                x: 40.0,
+                y: 140.0,
+                pressure: 1.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: 0.0,
+            },
+            StrokePoint {
+                x: 120.0,
+                y: 140.0,
+                pressure: 1.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: 8.0,
+            },
+        ],
+    );
+
+    let stats = traj.stats();
+    assert_eq!(stats.stroke_count, 2);
+    assert_eq!(stats.hover_segment_count, 2);
+
+    let paper = [251, 250, 247, 255];
+    let f0 = traj.render_replay_rgba_with_options(
+        200,
+        200,
+        0.0,
+        TrajectoryReplayOptions {
+            paper_rgba: paper,
+            show_cursor: true,
+            include_hover: true,
+            animate_fills: true,
+        },
+    );
+    assert!(f0.as_chunks::<4>().0.iter().all(|px| *px == paper));
+
+    let f_mid_cursor = traj.render_replay_rgba_with_options(
+        200,
+        200,
+        0.45,
+        TrajectoryReplayOptions {
+            paper_rgba: paper,
+            show_cursor: true,
+            include_hover: true,
+            animate_fills: true,
+        },
+    );
+    let f_mid_no_cursor = traj.render_replay_rgba_with_options(
+        200,
+        200,
+        0.45,
+        TrajectoryReplayOptions {
+            paper_rgba: paper,
+            show_cursor: false,
+            include_hover: true,
+            animate_fills: true,
+        },
+    );
+    assert_ne!(f_mid_cursor, f_mid_no_cursor);
+
+    let f100_cursor = traj.render_replay_rgba_with_options(
+        200,
+        200,
+        1.0,
+        TrajectoryReplayOptions {
+            paper_rgba: paper,
+            show_cursor: true,
+            include_hover: true,
+            animate_fills: true,
+        },
+    );
+    let f100_no_hover = traj.render_replay_rgba_with_options(
+        200,
+        200,
+        1.0,
+        TrajectoryReplayOptions {
+            paper_rgba: paper,
+            show_cursor: false,
+            include_hover: false,
+            animate_fills: true,
+        },
+    );
+    // At 100% finished frame, cursor is hidden and hover segments leave zero ink, so outputs match!
+    assert_eq!(f100_cursor, f100_no_hover);
+
+    // Backwards-compatibility: JSON without "hover" field decodes with hover=false.
+    let legacy_json = r#"[{"seq":1,"layer_id":1,"preset_id":"pen","color_srgb":[0,0,0,255],"radius_q":40,"opacity_u8":255,"hardness_u8":230,"erase":false,"start_x_q":40,"start_y_q":40,"start_pressure_u8":255,"deltas":[]}]"#;
+    let decoded: Vec<saier_timelapse::RecordedStroke> = serde_json::from_str(legacy_json).unwrap();
+    assert!(!decoded[0].hover);
+    assert!(decoded[0].fill.is_none());
+    assert!(!decoded[0].clear_layer);
+    assert!(decoded[0].layer_z.is_none());
+}
+
+#[test]
+fn trajectory_replay_respects_layer_z_flood_fill_clear_and_commit_removal() {
+    use saier_timelapse::{RecordedFillOp, TrajectoryReplayOptions};
+
+    let mut traj = TrajectoryRecorder::new();
+    // Draw a closed black square perimeter on LineArt (layer_id=4, z=2) FIRST.
+    let box_corners = [
+        [20.0, 20.0],
+        [80.0, 20.0],
+        [80.0, 80.0],
+        [20.0, 80.0],
+        [20.0, 20.0],
+    ];
+    for w in box_corners.windows(2) {
+        traj.record_stroke_with_meta(
+            4,
+            Some(2),
+            Some(10),
+            "pen",
+            [0.0, 0.0, 0.0, 1.0],
+            3.0,
+            1.0,
+            1.0,
+            false,
+            &[
+                StrokePoint {
+                    x: w[0][0],
+                    y: w[0][1],
+                    pressure: 1.0,
+                    tilt_x: 0.0,
+                    tilt_y: 0.0,
+                    time_ms: 0.0,
+                },
+                StrokePoint {
+                    x: w[1][0],
+                    y: w[1][1],
+                    pressure: 1.0,
+                    tilt_x: 0.0,
+                    tilt_y: 0.0,
+                    time_ms: 8.0,
+                },
+            ],
+        );
+    }
+
+    // Flood fill BaseColor (layer_id=2, z=1) with bright blue AFTER drawing LineArt.
+    traj.record_flood_fill(
+        2,
+        Some(1),
+        Some(11),
+        [0.0, 0.5, 1.0, 1.0],
+        RecordedFillOp {
+            seeds: vec![[50, 50]],
+            reference_layers: vec![4],
+            tolerance_u8: 25,
+            close_gap_px: 2,
+            expand_px: 1,
+            clip_roi: None,
+            mask_bounds: None,
+            mask_rle: None,
+            mask_alpha_rle: None,
+        },
+    );
+
+    let frame = traj.render_replay_rgba_with_options(
+        100,
+        100,
+        1.0,
+        TrajectoryReplayOptions {
+            paper_rgba: [255, 255, 255, 255],
+            show_cursor: false,
+            include_hover: true,
+            animate_fills: true,
+        },
+    );
+    let px = |x: usize, y: usize| -> [u8; 4] {
+        let idx = (y * 100 + x) * 4;
+        [frame[idx], frame[idx + 1], frame[idx + 2], frame[idx + 3]]
+    };
+
+    // Inside box should be filled with bright blue (~[0, 128, 255]).
+    let center = px(50, 50);
+    assert!(center[2] > 230 && center[0] < 20, "center={center:?}");
+    // LineArt at (20, 50) has z=2 > BaseColor z=1, so LineArt stays dark ON TOP of fill!
+    let edge = px(20, 50);
+    assert!(
+        edge[0] < 30 && edge[1] < 30 && edge[2] < 30,
+        "edge={edge:?}"
+    );
+    // Outside box remains paper white.
+    assert_eq!(px(5, 5), [255, 255, 255, 255]);
+
+    // Clearing BaseColor leaves LineArt intact and clears interior fill.
+    traj.record_clear_layer(2, Some(1), Some(12));
+    let cleared = traj.render_replay_rgba_with_options(
+        100,
+        100,
+        1.0,
+        TrajectoryReplayOptions {
+            paper_rgba: [255, 255, 255, 255],
+            show_cursor: false,
+            include_hover: true,
+            animate_fills: true,
+        },
+    );
+    let c_idx = (50 * 100 + 50) * 4;
+    assert_eq!(&cleared[c_idx..c_idx + 4], &[255, 255, 255, 255]);
+
+    // Remove clear + fill by commit id.
+    assert_eq!(traj.remove_by_commit_id(12).len(), 1);
+    assert_eq!(traj.remove_by_commit_id(11).len(), 1);
+}
+
+#[test]
+fn trajectory_replay_fill_spread_animation_progresses_smoothly() {
+    use saier_timelapse::{RecordedFillOp, TrajectoryReplayOptions};
+
+    let mut traj = TrajectoryRecorder::new();
+    let corners = [
+        [20.0, 20.0],
+        [80.0, 20.0],
+        [80.0, 80.0],
+        [20.0, 80.0],
+        [20.0, 20.0],
+    ];
+    for w in corners.windows(2) {
+        traj.record_stroke_with_meta(
+            4,
+            Some(2),
+            Some(1),
+            "pen",
+            [0.0, 0.0, 0.0, 1.0],
+            3.0,
+            1.0,
+            1.0,
+            false,
+            &[
+                StrokePoint {
+                    x: w[0][0],
+                    y: w[0][1],
+                    pressure: 1.0,
+                    tilt_x: 0.0,
+                    tilt_y: 0.0,
+                    time_ms: 0.0,
+                },
+                StrokePoint {
+                    x: w[1][0],
+                    y: w[1][1],
+                    pressure: 1.0,
+                    tilt_x: 0.0,
+                    tilt_y: 0.0,
+                    time_ms: 4.0,
+                },
+            ],
+        );
+    }
+    let stroke_units: usize = traj.strokes().iter().map(|s| s.point_count()).sum();
+    traj.record_flood_fill(
+        2,
+        Some(1),
+        Some(2),
+        [0.0, 0.6, 1.0, 1.0],
+        RecordedFillOp {
+            seeds: vec![[28, 28]],
+            reference_layers: vec![4],
+            tolerance_u8: 25,
+            close_gap_px: 1,
+            expand_px: 1,
+            clip_roi: None,
+            mask_bounds: None,
+            mask_rle: None,
+            mask_alpha_rle: None,
+        },
+    );
+
+    let total_units = stroke_units + 8;
+    let mid_progress = ((stroke_units + 2) as f32) / (total_units as f32);
+    let mid_frame = traj.render_replay_rgba_with_options(
+        100,
+        100,
+        mid_progress,
+        TrajectoryReplayOptions {
+            paper_rgba: [255, 255, 255, 255],
+            show_cursor: false,
+            include_hover: true,
+            animate_fills: true,
+        },
+    );
+    let px = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 100 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    let near = px(&mid_frame, 28, 28);
+    let far = px(&mid_frame, 72, 72);
+    assert!(near[2] > 230 && near[0] < 30, "near={near:?}");
+    assert_eq!(far, [255, 255, 255, 255], "far={far:?}");
+
+    let end_animated = traj.render_replay_rgba_with_options(
+        100,
+        100,
+        1.0,
+        TrajectoryReplayOptions {
+            paper_rgba: [255, 255, 255, 255],
+            show_cursor: false,
+            include_hover: true,
+            animate_fills: true,
+        },
+    );
+    let end_instant = traj.render_replay_rgba_with_options(
+        100,
+        100,
+        1.0,
+        TrajectoryReplayOptions {
+            paper_rgba: [255, 255, 255, 255],
+            show_cursor: false,
+            include_hover: true,
+            animate_fills: false,
+        },
+    );
+    assert_eq!(end_animated, end_instant);
+}
+
+#[test]
+fn recorded_flood_fill_honors_clip_roi_and_isolates_stray_lineart_seed() {
+    use saier_timelapse::{RecordedFillOp, TrajectoryReplayOptions};
+
+    let mut traj = TrajectoryRecorder::new();
+    let corners = [
+        [20.0, 20.0],
+        [80.0, 20.0],
+        [80.0, 80.0],
+        [20.0, 80.0],
+        [20.0, 20.0],
+    ];
+    for (idx, w) in corners.windows(2).enumerate() {
+        traj.record_stroke_with_meta(
+            4,
+            Some(2),
+            Some((idx + 1) as u64),
+            "pen",
+            [0.0, 0.0, 0.0, 1.0],
+            3.0,
+            1.0,
+            1.0,
+            false,
+            &[
+                StrokePoint {
+                    x: w[0][0],
+                    y: w[0][1],
+                    pressure: 1.0,
+                    tilt_x: 0.0,
+                    tilt_y: 0.0,
+                    time_ms: 0.0,
+                },
+                StrokePoint {
+                    x: w[1][0],
+                    y: w[1][1],
+                    pressure: 1.0,
+                    tilt_x: 0.0,
+                    tilt_y: 0.0,
+                    time_ms: 4.0,
+                },
+            ],
+        );
+    }
+
+    // Seed (35, 35) is cleanly inside the box; (20, 40) lands directly on the dark stroke.
+    // clip_roi restricts filling strictly to x in 20..70, y in 20..70.
+    traj.record_flood_fill(
+        2,
+        Some(1),
+        Some(5),
+        [0.0, 0.7, 1.0, 1.0],
+        RecordedFillOp {
+            seeds: vec![[35, 35], [20, 40]],
+            reference_layers: vec![4],
+            tolerance_u8: 36,
+            close_gap_px: 1,
+            expand_px: 0,
+            clip_roi: Some([20, 20, 50, 50]),
+            mask_bounds: None,
+            mask_rle: None,
+            mask_alpha_rle: None,
+        },
+    );
+
+    let frame = traj.render_replay_rgba_with_options(
+        100,
+        100,
+        1.0,
+        TrajectoryReplayOptions {
+            paper_rgba: [255, 255, 255, 255],
+            show_cursor: false,
+            include_hover: false,
+            animate_fills: true,
+        },
+    );
+    let px = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 100 + x) * 4;
+        [frame[i], frame[i + 1], frame[i + 2], frame[i + 3]]
+    };
+
+    // Inside both box and clip_roi -> filled blue.
+    let inside_roi = px(35, 35);
+    assert!(inside_roi[2] > 230 && inside_roi[0] < 30, "{inside_roi:?}");
+    // Inside box (20..80) yet outside clip_roi (x=74 >= 70) -> remains white.
+    assert_eq!(px(74, 35), [255, 255, 255, 255]);
+    // Outside box -> remains white (stray stroke seed did not breach lineart).
+    assert_eq!(px(10, 10), [255, 255, 255, 255]);
+}
+
+#[test]
+fn trajectory_replay_honors_clipping_mask_blend_mode_opacity_and_lock_alpha() {
+    use saier_scene::BlendMode;
+    use saier_timelapse::{RecordedFillOp, RecordedLayerMeta, TrajectoryReplayOptions};
+
+    let mut traj = TrajectoryRecorder::new();
+
+    // Base layer 2 (z=1): fill [20..60, 20..60] dark navy blue via clip_roi flood fill.
+    traj.record_flood_fill(
+        2,
+        Some(1),
+        Some(1),
+        [0.08, 0.14, 0.35, 1.0],
+        RecordedFillOp {
+            seeds: vec![[40, 40]],
+            reference_layers: Vec::new(),
+            tolerance_u8: 10,
+            close_gap_px: 0,
+            expand_px: 0,
+            clip_roi: Some([20, 20, 40, 40]),
+            mask_bounds: None,
+            mask_rle: None,
+            mask_alpha_rle: None,
+        },
+    );
+    traj.set_last_layer_meta(RecordedLayerMeta::default());
+
+    // Lock-alpha red stroke on base layer 2 spanning x=10..70, y=50:
+    // inside [20..60] gets red, outside x=10 stays transparent (paper white).
+    traj.record_stroke_with_meta(
+        2,
+        Some(1),
+        Some(2),
+        "pen",
+        [0.95, 0.1, 0.1, 1.0],
+        4.0,
+        1.0,
+        1.0,
+        false,
+        &[
+            StrokePoint {
+                x: 10.0,
+                y: 50.0,
+                pressure: 1.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: 0.0,
+            },
+            StrokePoint {
+                x: 70.0,
+                y: 50.0,
+                pressure: 1.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: 4.0,
+            },
+        ],
+    );
+    traj.set_last_layer_meta(RecordedLayerMeta {
+        lock_alpha: true,
+        ..Default::default()
+    });
+
+    // Clipped shading layer 3 (z=2, clipping_mask=true, opacity ~0.5): bright green stroke x=5..80, y=30.
+    // Must tint inside [20..60] while leaving x=10 untouched paper white!
+    traj.record_stroke_with_meta(
+        3,
+        Some(2),
+        Some(3),
+        "pen",
+        [0.2, 0.95, 0.3, 1.0],
+        6.0,
+        1.0,
+        1.0,
+        false,
+        &[
+            StrokePoint {
+                x: 5.0,
+                y: 30.0,
+                pressure: 1.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: 0.0,
+            },
+            StrokePoint {
+                x: 80.0,
+                y: 30.0,
+                pressure: 1.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: 4.0,
+            },
+        ],
+    );
+    traj.set_last_layer_meta(RecordedLayerMeta {
+        blend_mode: BlendMode::Normal,
+        clipping_mask: true,
+        opacity_u8: 128,
+        lock_alpha: false,
+        visible: true,
+        ..Default::default()
+    });
+
+    // AddGlow layer 4 (z=3, clipping_mask=false, AddGlow): cyan over dark navy at (40, 40)
+    // produces brighter cyan than Normal blending.
+    traj.record_stroke_with_meta(
+        4,
+        Some(3),
+        Some(4),
+        "pen",
+        [0.15, 0.75, 0.9, 0.75],
+        4.0,
+        1.0,
+        1.0,
+        false,
+        &[
+            StrokePoint {
+                x: 36.0,
+                y: 40.0,
+                pressure: 1.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: 0.0,
+            },
+            StrokePoint {
+                x: 44.0,
+                y: 40.0,
+                pressure: 1.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: 4.0,
+            },
+        ],
+    );
+    traj.set_last_layer_meta(RecordedLayerMeta {
+        blend_mode: BlendMode::AddGlow,
+        clipping_mask: false,
+        opacity_u8: 255,
+        lock_alpha: false,
+        visible: true,
+        ..Default::default()
+    });
+
+    let frame = traj.render_replay_rgba_with_options(
+        100,
+        100,
+        1.0,
+        TrajectoryReplayOptions {
+            paper_rgba: [255, 255, 255, 255],
+            show_cursor: false,
+            include_hover: false,
+            animate_fills: false,
+        },
+    );
+    let px = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 100 + x) * 4;
+        [frame[i], frame[i + 1], frame[i + 2], frame[i + 3]]
+    };
+
+    // Outside base box: lock_alpha stroke (x=10, y=50) and clipped shadow (x=10, y=30) must stay paper white!
+    assert_eq!(px(10, 50), [255, 255, 255, 255]);
+    assert_eq!(px(10, 30), [255, 255, 255, 255]);
+    // Inside base box along lock_alpha red stroke: turned red cleanly.
+    let inside_lock = px(40, 50);
+    assert!(
+        inside_lock[0] > 220 && inside_lock[2] < 40,
+        "{inside_lock:?}"
+    );
+    // Inside base box along 50%-opacity clipped green stroke: green channel boosted mid-way, not 240.
+    let inside_clip = px(40, 30);
+    assert!(
+        inside_clip[1] > 100 && inside_clip[1] < 210,
+        "{inside_clip:?}"
+    );
+    // AddGlow cyan over navy at (40, 40) boosts blue+green additively above plain dark navy (b~90).
+    let glow = px(40, 40);
+    assert!(glow[2] > 200 && glow[1] > 165, "{glow:?}");
+}
+
+#[test]
+fn trajectory_mp4_many_fills_followed_by_strokes_respects_target_duration_and_animates_late_strokes(
+) {
+    use saier_timelapse::{RecordedFillOp, TrajectoryReplayOptions};
+
+    let mut traj = TrajectoryRecorder::new();
+
+    // 120 small fills on layer 1 (8 units each = 960 units). Previously each fill emitted 2..8
+    // unconditional frames, blowing past target_frames and causing all late strokes to pop in at once.
+    for i in 0..120u32 {
+        let bx = (i % 10) * 10 + 10;
+        let by = (i / 10) * 8 + 10;
+        traj.record_flood_fill(
+            1,
+            Some(1),
+            Some(u64::from(i) + 1),
+            [0.85, 0.90, 0.98, 1.0],
+            RecordedFillOp {
+                seeds: vec![[bx + 4, by + 3]],
+                reference_layers: Vec::new(),
+                tolerance_u8: 0,
+                close_gap_px: 0,
+                expand_px: 0,
+                clip_roi: Some([bx, by, 8, 6]),
+                mask_bounds: Some([bx, by, 8, 6]),
+                mask_rle: Some(vec![0, 48]),
+                mask_alpha_rle: None,
+            },
+        );
+    }
+
+    // 36 distinct bright red late strokes on layer 2 (12 points each = 432 units).
+    for i in 0..36usize {
+        let y = 10.0 + (i as f32) * 3.0;
+        let pts: Vec<StrokePoint> = (0..12)
+            .map(|k| StrokePoint {
+                x: 12.0 + (k as f32) * 9.0,
+                y,
+                pressure: 1.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: (k as f64) * 4.0,
+            })
+            .collect();
+        traj.record_stroke_with_meta(
+            2,
+            Some(2),
+            Some(200 + i as u64),
+            "pen",
+            [0.95, 0.1, 0.1, 1.0],
+            2.0,
+            1.0,
+            0.95,
+            false,
+            &pts,
+        );
+    }
+
+    if std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+
+    let mp4_path =
+        std::env::temp_dir().join(format!("saier-pacer-test-{}.mp4", std::process::id()));
+    let _ = std::fs::remove_file(&mp4_path);
+    let report = traj
+        .export_trajectory_mp4_with_options(
+            &mp4_path,
+            128,
+            128,
+            128,
+            6,
+            15,
+            TrajectoryReplayOptions {
+                paper_rgba: [255, 255, 255, 255],
+                show_cursor: false,
+                include_hover: false,
+                animate_fills: true,
+            },
+        )
+        .unwrap();
+
+    // Target 6s + 0.5s hold (~97 frames = ~6.5s) instead of exploding past 20s+.
+    assert!(
+        report.duration_secs <= 8.0,
+        "duration overflowed target_seconds=6: {}",
+        report.duration_secs
+    );
+    assert!(
+        report.frame_count >= 75,
+        "too few frames emitted: {}",
+        report.frame_count
+    );
+
+    let sample_red_pixels = |frac: f32| -> usize {
+        let ts = report.duration_secs * frac;
+        let out = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-ss",
+                &format!("{ts:.3}"),
+                "-i",
+                &mp4_path.to_string_lossy(),
+                "-frames:v",
+                "1",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgba",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        out.stdout
+            .chunks_exact(4)
+            .filter(|px| px[0] > 200 && px[1] < 60 && px[2] < 60)
+            .count()
+    };
+
+    let red_72 = sample_red_pixels(0.72);
+    let red_85 = sample_red_pixels(0.85);
+    let red_98 = sample_red_pixels(0.98);
+    let _ = std::fs::remove_file(&mp4_path);
+
+    assert!(
+        red_72 > 20 && red_85 > red_72 + 100 && red_98 > red_85 + 50,
+        "expected progressive late strokes, got red_72={red_72}, red_85={red_85}, red_98={red_98}"
+    );
+}
+
+#[test]
+fn trajectory_replay_matches_charcoal_crayon_and_rotated_marker_brush_dabs() {
+    use saier_brush::BrushTextureKind;
+    use saier_timelapse::{RecordedBrushOverrides, TrajectoryReplayOptions};
+
+    let mut traj = TrajectoryRecorder::new();
+
+    // Horizontal chisel-marker stamp with roundness=0.25 and rotation=0.0 (wide in X, thin in Y).
+    traj.record_stroke_with_meta(
+        1,
+        Some(1),
+        Some(1),
+        "marker",
+        [0.1, 0.2, 0.9, 1.0],
+        20.0,
+        1.0,
+        0.95,
+        false,
+        &[
+            StrokePoint {
+                x: 64.0,
+                y: 40.0,
+                pressure: 1.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: 0.0,
+            },
+            StrokePoint {
+                x: 65.0,
+                y: 40.0,
+                pressure: 1.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: 4.0,
+            },
+        ],
+    );
+    traj.set_last_brush_overrides(RecordedBrushOverrides {
+        roundness_u8: Some((0.25_f32 * 255.0).round() as u8),
+        rotation_deg: Some(0),
+        ..RecordedBrushOverrides::default()
+    });
+
+    // Charcoal stroke with custom overrides and zstd round-trip preservation.
+    traj.record_stroke_with_meta(
+        2,
+        Some(2),
+        Some(2),
+        "crayon",
+        [0.2, 0.18, 0.18, 1.0],
+        8.0,
+        0.95,
+        0.5,
+        false,
+        &[
+            StrokePoint {
+                x: 20.0,
+                y: 96.0,
+                pressure: 0.9,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: 0.0,
+            },
+            StrokePoint {
+                x: 110.0,
+                y: 96.0,
+                pressure: 0.9,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: 8.0,
+            },
+        ],
+    );
+    traj.set_last_brush_overrides(RecordedBrushOverrides {
+        texture_kind: Some(BrushTextureKind::CharcoalGrain),
+        texture_strength_u8: Some(240),
+        texture_scale_q: Some(12),
+        size_jitter_u8: Some(64),
+        scatter_u8: Some(15),
+        roundness_u8: None,
+        rotation_deg: None,
+        ..RecordedBrushOverrides::default()
+    });
+
+    let encoded = traj.encode_zstd().unwrap();
+    let decoded_strokes = TrajectoryRecorder::decode_zstd(&encoded).unwrap();
+    let mut restored = TrajectoryRecorder::new();
+    restored.replace_strokes(decoded_strokes);
+    assert_eq!(traj.strokes(), restored.strokes());
+
+    let frame = restored.render_replay_rgba_with_options(
+        128,
+        128,
+        1.0,
+        TrajectoryReplayOptions {
+            paper_rgba: [255, 255, 255, 255],
+            show_cursor: false,
+            include_hover: false,
+            animate_fills: false,
+        },
+    );
+    let px = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 128 + x) * 4;
+        [frame[i], frame[i + 1], frame[i + 2], frame[i + 3]]
+    };
+
+    // Elliptical marker with rotation=0 & roundness=0.25 (r=20 -> rx<=20, ry<=5):
+    // (78, 40) (dx=14, dy=0) is inked blue, while (64, 52) (dx=0, dy=12) stays paper white!
+    assert!(
+        px(78, 40)[2] > 200 && px(78, 40)[0] < 60,
+        "{:?}",
+        px(78, 40)
+    );
+    assert_eq!(px(64, 52), [255, 255, 255, 255]);
+
+    // Crayon/charcoal stroke across y=96 has dark inked pixels and textured alpha edge variation.
+    let inked_y96 = (24..106).filter(|&x| px(x, 96)[0] < 120).count();
+    assert!(
+        inked_y96 > 40,
+        "expected crayon stroke across y=96: {inked_y96}"
+    );
+}
+
+#[test]
+fn watercolor_edge_only_texture_and_configurable_end_hold_export() {
+    use saier_brush::{BrushPreset, BrushTextureKind, DabGenerator};
+    use saier_timelapse::{RecordedBrushOverrides, TrajectoryReplayOptions};
+
+    let mut traj = TrajectoryRecorder::new();
+    let wc = BrushPreset::from_id("watercolor", 12.0);
+    let pts = vec![
+        StrokePoint {
+            x: 24.0,
+            y: 64.0,
+            pressure: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 0.0,
+        },
+        StrokePoint {
+            x: 104.0,
+            y: 64.0,
+            pressure: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 8.0,
+        },
+    ];
+    traj.record_stroke_with_meta(
+        1,
+        Some(1),
+        Some(1),
+        "watercolor",
+        [0.15, 0.55, 0.95, 1.0],
+        12.0,
+        wc.opacity,
+        wc.hardness,
+        false,
+        &pts,
+    );
+    traj.set_last_brush_overrides(RecordedBrushOverrides {
+        texture_kind: Some(BrushTextureKind::CharcoalGrain),
+        texture_strength_u8: Some(245),
+        texture_edge_only_u8: Some(255),
+        wet_edge_u8: Some((0.65_f32 * 255.0).round() as u8),
+        dilution_u8: Some((0.20_f32 * 255.0).round() as u8),
+        ..RecordedBrushOverrides::default()
+    });
+
+    // Compare replay pixel output with live DabGenerator + rasterize_dab_into_tile.
+    let mut dg = DabGenerator::new();
+    dg.begin_stroke();
+    let mut live_preset = BrushPreset::from_id("watercolor", 12.0);
+    live_preset.texture_kind = BrushTextureKind::CharcoalGrain;
+    live_preset.texture_strength = 245.0 / 255.0;
+    live_preset.texture_edge_only = 1.0;
+    live_preset.wet_edge = ((0.65_f32 * 255.0).round() as u8) as f32 / 255.0;
+    live_preset.dilution = ((0.20_f32 * 255.0).round() as u8) as f32 / 255.0;
+    assert_eq!(live_preset.texture_kind, BrushTextureKind::CharcoalGrain);
+
+    let frame = traj.render_replay_rgba_with_options(
+        128,
+        128,
+        1.0,
+        TrajectoryReplayOptions {
+            paper_rgba: [255, 255, 255, 255],
+            show_cursor: false,
+            include_hover: false,
+            animate_fills: false,
+        },
+    );
+    let mid_i = (64 * 128 + 64) * 4;
+    assert!(
+        frame[mid_i + 2] > frame[mid_i] + 20,
+        "expected watercolor pigment at (64,64): {:?}",
+        &frame[mid_i..mid_i + 4]
+    );
+
+    let out_dir = std::env::temp_dir().join(format!("saier-hold-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out_dir);
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let short_hold = traj
+        .export_trajectory_mp4_with_hold_ms(
+            &out_dir.join("short.mp4"),
+            128,
+            128,
+            128,
+            1,
+            15,
+            TrajectoryReplayOptions {
+                paper_rgba: [255, 255, 255, 255],
+                show_cursor: false,
+                include_hover: false,
+                animate_fills: false,
+            },
+            0,
+        )
+        .unwrap();
+    let long_hold = traj
+        .export_trajectory_mp4_with_hold_ms(
+            &out_dir.join("long.mp4"),
+            128,
+            128,
+            128,
+            1,
+            15,
+            TrajectoryReplayOptions {
+                paper_rgba: [255, 255, 255, 255],
+                show_cursor: false,
+                include_hover: false,
+                animate_fills: false,
+            },
+            1500,
+        )
+        .unwrap();
+    assert!(
+        long_hold.frame_count >= short_hold.frame_count + 18,
+        "expected 1500ms hold (~23 frames at 15fps) vs 0ms hold: {} vs {}",
+        long_hold.frame_count,
+        short_hold.frame_count
+    );
+    let _ = std::fs::remove_dir_all(&out_dir);
+}

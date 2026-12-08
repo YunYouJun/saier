@@ -12,7 +12,9 @@ use saier_studio::controller::{ActivePopover, RecentArtworkView, StudioAction, S
 use saier_studio::i18n::{self, Locale};
 use saier_studio::keymap::{KeyCommand, KeymapPreset};
 use saier_studio::native_dialog::pick_open_file;
+use saier_studio::platform_ux::{clamp_modal_height, DialogButtonOrder};
 use saier_studio::prefs::{PenButtonAction, WorkspacePreset};
+use saier_studio::theme::ThemeSpec;
 
 use crate::ui_egui::{
     floating_pill_frame, pen_button_action_label, ThemePalette, UiRuntimeState, BRAND_SIX_COLORS,
@@ -149,7 +151,7 @@ pub(crate) fn render_onboarding_modal(
     let loc = vm.locale;
     let screen = ctx.content_rect();
     let modal_w = (screen.width() - 48.0).clamp(480.0, 690.0);
-    let body_max_h = (screen.height() - 210.0).clamp(240.0, 440.0);
+    let body_max_h = clamp_modal_height(screen.height(), 210.0, 240.0, 440.0);
     let step = vm.onboarding_step.min(2);
 
     Area::new(Id::unique("saier_onboarding_modal"))
@@ -338,11 +340,17 @@ fn render_onboarding_step_habits(
             ui.horizontal_wrapped(|ui| {
                 for (id, name, is_dark) in vm.available_themes.iter().take(4) {
                     let active = vm.active_theme.id == *id;
-                    let swatch = if *is_dark {
-                        Color32::from_rgb(0x1c, 0x1e, 0x22)
+                    let swatch_rgba = if *is_dark {
+                        ThemeSpec::saier_dark().panel_bg
                     } else {
-                        Color32::from_rgb(0xf6, 0xf7, 0xf9)
+                        ThemeSpec::saier_light().panel_bg
                     };
+                    let swatch = Color32::from_rgba_unmultiplied(
+                        swatch_rgba[0],
+                        swatch_rgba[1],
+                        swatch_rgba[2],
+                        swatch_rgba[3],
+                    );
                     ui.horizontal(|ui| {
                         let (rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
                         ui.painter()
@@ -513,7 +521,7 @@ fn render_onboarding_step_tablet(
             let plot_size = Vec2::new(ui.available_width().clamp(140.0, 260.0), 108.0);
             let (plot_rect, _) = ui.allocate_exact_size(plot_size, Sense::hover());
             let painter = ui.painter_at(plot_rect);
-            painter.rect_filled(plot_rect, CornerRadius::same(6), p.toolbar_bg);
+            painter.rect_filled(plot_rect, CornerRadius::same(6), p.well_bg);
             painter.rect_stroke(
                 plot_rect,
                 CornerRadius::same(6),
@@ -824,7 +832,7 @@ pub(crate) fn render_welcome_modal(
     let loc = vm.locale;
     let screen = ctx.content_rect();
     let modal_w = (screen.width() - 48.0).clamp(520.0, 840.0);
-    let modal_max_h = (screen.height() - 56.0).clamp(360.0, 620.0);
+    let modal_max_h = clamp_modal_height(screen.height(), 56.0, 360.0, 620.0);
 
     Area::new(Id::unique("saier_welcome_modal"))
         .order(Order::Foreground)
@@ -898,20 +906,42 @@ pub(crate) fn render_welcome_modal(
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui.small_button(loc.pick("丢弃", "Discard")).clicked()
-                                        {
-                                            actions.push(StudioAction::DiscardAutosave);
-                                        }
-                                        if ui
-                                            .small_button(
-                                                RichText::new(loc.pick("恢复工程", "Restore"))
-                                                    .strong()
-                                                    .color(p.accent),
-                                            )
-                                            .clicked()
-                                        {
-                                            actions.push(StudioAction::RestoreAutosave);
-                                            actions.push(StudioAction::ClosePopovers);
+                                        if DialogButtonOrder::current().primary_on_right() {
+                                            if ui
+                                                .small_button(
+                                                    RichText::new(loc.pick("恢复工程", "Restore"))
+                                                        .strong()
+                                                        .color(p.accent),
+                                                )
+                                                .clicked()
+                                            {
+                                                actions.push(StudioAction::RestoreAutosave);
+                                                actions.push(StudioAction::ClosePopovers);
+                                            }
+                                            if ui
+                                                .small_button(loc.pick("丢弃", "Discard"))
+                                                .clicked()
+                                            {
+                                                actions.push(StudioAction::DiscardAutosave);
+                                            }
+                                        } else {
+                                            if ui
+                                                .small_button(loc.pick("丢弃", "Discard"))
+                                                .clicked()
+                                            {
+                                                actions.push(StudioAction::DiscardAutosave);
+                                            }
+                                            if ui
+                                                .small_button(
+                                                    RichText::new(loc.pick("恢复工程", "Restore"))
+                                                        .strong()
+                                                        .color(p.accent),
+                                                )
+                                                .clicked()
+                                            {
+                                                actions.push(StudioAction::RestoreAutosave);
+                                                actions.push(StudioAction::ClosePopovers);
+                                            }
                                         }
                                     },
                                 );
@@ -1275,7 +1305,11 @@ fn render_recent_artwork_card(
     card_w: f32,
     actions: &mut Vec<StudioAction>,
 ) {
-    let border_color = if entry.pinned { p.accent } else { p.border };
+    let border_color = if entry.pinned {
+        p.accent
+    } else {
+        p.control_border
+    };
     let card_fill = if entry.exists {
         p.control_bg
     } else {
@@ -1288,6 +1322,7 @@ fn render_recent_artwork_card(
             if entry.pinned { 1.25 } else { 1.0 },
             border_color,
         ))
+        .shadow(p.control_shadow)
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::same(8))
         .show(ui, |ui| {
@@ -1305,7 +1340,7 @@ fn render_recent_artwork_card(
                 },
             );
             let painter = ui.painter_at(thumb_rect);
-            painter.rect_filled(thumb_rect, CornerRadius::same(6), p.toolbar_bg);
+            painter.rect_filled(thumb_rect, CornerRadius::same(6), p.well_bg);
 
             if let Some(tex) = state.recent_artwork_thumbs.get(&entry.thumbnail_key) {
                 let tex_size = tex.resolution_vec2();
@@ -1357,14 +1392,14 @@ fn render_recent_artwork_card(
                 painter.rect_filled(
                     badge_rect,
                     CornerRadius::same(4),
-                    Color32::from_rgba_unmultiplied(0xef, 0x44, 0x44, 210),
+                    p.danger.gamma_multiply(0.85),
                 );
                 painter.text(
                     badge_rect.center(),
                     Align2::CENTER_CENTER,
                     loc.pick("文件缺失", "Missing"),
                     egui::FontId::proportional(10.0),
-                    Color32::WHITE,
+                    p.on_accent,
                 );
             }
             if thumb_resp.clicked() && entry.exists {

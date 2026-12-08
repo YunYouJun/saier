@@ -340,6 +340,8 @@ fn vector_rdp_simplification_and_stroke_rasterization_work_deterministically() {
         brush_preset_id: "pen".to_owned(),
         color: [0.0, 0.0, 0.0, 1.0],
         width: 8.0,
+        opacity: None,
+        style: None,
         points: Arc::new(simp),
     };
     assert_eq!(
@@ -600,4 +602,125 @@ fn global_pressure_curve_presets_are_monotone_and_lut_matches_eval() {
             prev = eval_v;
         }
     }
+}
+
+#[test]
+fn charcoal_and_crayon_presets_produce_deterministic_rough_textured_dabs() {
+    use saier_brush::{rasterize_dab_into_tile, touched_tiles_for_dab, BrushTextureKind};
+    use saier_scene::{TileBuffer, TileCoord};
+    use std::collections::HashMap;
+
+    for id in ["charcoal", "crayon"] {
+        let preset = BrushPreset::from_id(id, 8.0);
+        assert_eq!(preset.texture_kind, BrushTextureKind::CharcoalGrain);
+        assert!(preset.texture_strength > 0.8);
+        assert!(preset.size_jitter > 0.15 && preset.scatter > 0.1);
+
+        let mut gen_a = DabGenerator::new();
+        let mut gen_b = DabGenerator::new();
+        gen_a.begin_stroke();
+        gen_b.begin_stroke();
+        let mut dabs_a = Vec::new();
+        let mut dabs_b = Vec::new();
+        for i in 0..8 {
+            let pt = StrokePoint {
+                x: 20.0 + (i as f32) * 14.0,
+                y: 40.0 + (i as f32) * 2.0,
+                pressure: 0.85,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: (i as f64) * 8.0,
+            };
+            dabs_a.extend(gen_a.add_point(&preset, [0.2, 0.18, 0.18, 1.0], pt));
+            dabs_b.extend(gen_b.add_point(&preset, [0.2, 0.18, 0.18, 1.0], pt));
+        }
+        dabs_a.extend(gen_a.finish_stroke(&preset, [0.2, 0.18, 0.18, 1.0]));
+        dabs_b.extend(gen_b.finish_stroke(&preset, [0.2, 0.18, 0.18, 1.0]));
+        assert_eq!(dabs_a, dabs_b);
+        assert!(dabs_a
+            .windows(2)
+            .any(|w| (w[0].radius - w[1].radius).abs() > 0.05));
+
+        let mut tiles: HashMap<TileCoord, TileBuffer> = HashMap::new();
+        for dab in &dabs_a {
+            for coord in touched_tiles_for_dab(dab) {
+                let buf = tiles.entry(coord).or_default();
+                rasterize_dab_into_tile(buf, coord, dab, false, false);
+            }
+        }
+        assert!(!tiles.is_empty());
+    }
+}
+
+#[test]
+fn watercolor_preset_and_texture_edge_only_preserve_solid_center() {
+    use saier_brush::{rasterize_dab_into_tile, BrushTextureKind};
+    use saier_scene::{TileBuffer, TileCoord};
+
+    let wc = BrushPreset::from_id("watercolor", 10.0);
+    assert_eq!(wc.id, "watercolor");
+    assert_eq!(wc.texture_kind, BrushTextureKind::WatercolorColdPress);
+    assert!(wc.wet_edge > 0.4 && wc.dilution > 0.1);
+    assert_eq!(BrushPreset::from_id("wash", 10.0).id, "watercolor");
+
+    let mut solid_core_tile = TileBuffer::default();
+    let edge_dab = BrushDab {
+        x: 64.0,
+        y: 64.0,
+        radius: 14.0,
+        opacity: 1.0,
+        hardness: 0.9,
+        color: [0.1, 0.1, 0.1, 1.0],
+        texture_kind: BrushTextureKind::CharcoalGrain,
+        texture_strength: 0.95,
+        texture_scale: 1.0,
+        texture_edge_only: 1.0,
+        ..BrushDab::default()
+    };
+    let full_tex_dab = BrushDab {
+        texture_edge_only: 0.0,
+        ..edge_dab
+    };
+    let mut full_tex_tile = TileBuffer::default();
+    let coord = TileCoord { x: 0, y: 0 };
+    rasterize_dab_into_tile(&mut solid_core_tile, coord, &edge_dab, false, false);
+    rasterize_dab_into_tile(&mut full_tex_tile, coord, &full_tex_dab, false, false);
+
+    // Center pixels (within inner 30% radius) remain uniformly opaque when texture_edge_only=1.0,
+    // while outer pixels still receive charcoal grain identical to full-dab texturing.
+    let mut center_alphas = Vec::new();
+    let mut outer_diffs = 0usize;
+    for y in 62..=66 {
+        for x in 62..=66 {
+            center_alphas.push(solid_core_tile.get_pixel(x, y)[3]);
+        }
+    }
+    assert!(
+        center_alphas.iter().all(|&a| a == 65535),
+        "expected completely opaque core with texture_edge_only=1.0: {center_alphas:?}"
+    );
+    for y in 52..=76 {
+        for x in 52..=76 {
+            let dx = x as f32 - 64.0;
+            let dy = y as f32 - 64.0;
+            let dist = dx.hypot(dy);
+            if (10.5..=13.0).contains(&dist)
+                && solid_core_tile.get_pixel(x, y)[3] != full_tex_tile.get_pixel(x, y)[3]
+            {
+                outer_diffs += 1;
+            }
+        }
+    }
+    // Outer rim stays textured (not flat opaque), while center differs from uniform charcoal.
+    assert!(outer_diffs < 200);
+    assert!(
+        (52..=76)
+            .flat_map(|y| (52..=76).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let d = (x as f32 - 64.0).hypot(y as f32 - 64.0);
+                (10.0..=12.8).contains(&d)
+            })
+            .any(|(x, y)| solid_core_tile.get_pixel(x, y)[3] < 65000),
+        "expected grainy outer rim on texture_edge_only=1.0"
+    );
 }

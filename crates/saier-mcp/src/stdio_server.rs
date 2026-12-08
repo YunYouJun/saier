@@ -118,7 +118,12 @@ fn handle_request(
                 .cloned()
                 .unwrap_or_else(|| serde_json::json!({}));
 
-            // Automatically embed PNG base64 for MCP image responses on canvas_capture_view.
+            // Automatically embed PNG base64 for MCP image responses on canvas_capture_view
+            // and recording_export(kind = "trajectory_replay_frame").
+            let embed_image = name == "canvas_capture_view"
+                || (name == "recording_export"
+                    && arguments.get("kind").and_then(|v| v.as_str())
+                        == Some("trajectory_replay_frame"));
             if name == "canvas_capture_view" {
                 if let Some(obj) = arguments.as_object_mut() {
                     obj.insert(
@@ -126,12 +131,21 @@ fn handle_request(
                         serde_json::Value::Bool(true),
                     );
                 }
+            } else if embed_image {
+                if let Some(obj) = arguments.as_object_mut() {
+                    if !obj.contains_key("include_png_base64") {
+                        obj.insert(
+                            "include_png_base64".to_owned(),
+                            serde_json::Value::Bool(true),
+                        );
+                    }
+                }
             }
 
             match router.dispatch(&name, arguments) {
                 Ok(mut val) => {
                     let mut content = Vec::new();
-                    if name == "canvas_capture_view" {
+                    if embed_image {
                         if let Some(b64) = val
                             .as_object_mut()
                             .and_then(|o| o.remove("png_base64"))

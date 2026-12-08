@@ -34,3 +34,11 @@ logs
 
 # Rust / Cargo
 /target
+
+# Swift / macOS Native Shell
+/apps/macos/.build/
+/apps/macos/.swiftpm/
+
+# Python cache
+__pycache__/
+*.py[cod]

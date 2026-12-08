@@ -1,9 +1,11 @@
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
+use saier_brush::{rasterize_dab_into_tile, touched_tile_range_for_dab, DabGenerator, StrokePoint};
 use saier_scene::{
-    DocumentSnapshot, NodeContent, NodeId, SceneNode, SemanticRole, TileCoord, TileId,
+    DocumentSnapshot, NodeContent, NodeId, SceneNode, SemanticRole, TileBuffer, TileCoord, TileId,
+    VectorStroke, TILE_SIZE,
 };
 
 use crate::command::{
@@ -30,6 +32,10 @@ pub struct MergeReport {
     pub created_layers: Vec<NodeId>,
     pub forked_conflict_layers: Vec<NodeId>,
     pub merged_tile_count: usize,
+    #[serde(default)]
+    pub skipped_conflict_tiles: Vec<(NodeId, TileCoord)>,
+    #[serde(default)]
+    pub preserved_target_tiles: Vec<(NodeId, TileCoord)>,
 }
 
 /// Performs a tile-granularity 3-way merge of `proposal_branch` into `target_branch`.
@@ -64,6 +70,9 @@ pub fn merge_proposal(
     let mut created_layers = Vec::new();
     let mut forked_conflict_layers = Vec::new();
     let mut merged_tile_count = 0usize;
+    let mut skipped_conflict_tiles = Vec::new();
+    let mut preserved_target_tiles = Vec::new();
+    let mut reparented_parents: HashMap<NodeId, NodeId> = HashMap::new();
 
     // 1. Traverse proposal tree top-down so parents are created before children.
     let ordered_proposal_ids = collect_preorder(&proposal, proposal.root_id);
@@ -143,6 +152,25 @@ pub fn merge_proposal(
             // Existing node present in base, target, and proposal: 3-way merge.
             (Some(base_node), Some(target_node)) => {
                 let mut layer_touched = false;
+
+                if prop_node.parent != base_node.parent
+                    && (target_node.parent == base_node.parent
+                        || strategy == MergeStrategy::PreferProposal)
+                {
+                    if let Some(new_parent) = prop_node.parent {
+                        let new_index = proposal
+                            .node(new_parent)
+                            .and_then(|p| p.children.iter().position(|&c| c == node_id))
+                            .unwrap_or(usize::MAX);
+                        reparented_parents.insert(node_id, new_parent);
+                        commands.push(KernelCommand::MutateSceneTree(TreeOp::ReorderNode {
+                            node_id,
+                            new_parent,
+                            new_index,
+                        }));
+                        layer_touched = true;
+                    }
+                }
 
                 if let Some(patch) = diff_node_props(base_node, prop_node) {
                     if diff_node_props(base_node, target_node).is_none()
@@ -228,10 +256,17 @@ pub fn merge_proposal(
                                     }
                                     forked_conflict_layers.push(fork_id);
                                 }
-                                MergeStrategy::PreferProposal | MergeStrategy::PreferTarget => {}
+                                MergeStrategy::PreferTarget => {
+                                    skipped_conflict_tiles.extend(
+                                        conflicts.into_iter().map(|(coord, _)| (node_id, coord)),
+                                    );
+                                }
+                                MergeStrategy::PreferProposal => {}
                             }
                         }
 
+                        let applied_coords: HashSet<TileCoord> =
+                            deltas.iter().map(|d| d.coord).collect();
                         if !deltas.is_empty() {
                             merged_tile_count += deltas.len();
                             commands.push(KernelCommand::PatchRasterTiles {
@@ -240,6 +275,40 @@ pub fn merge_proposal(
                                 source_meta: None,
                             });
                             layer_touched = true;
+                        }
+                        if strategy != MergeStrategy::PreferProposal {
+                            for (&coord, &t_tid) in t_tiles.iter() {
+                                if b_tiles.get(&coord).copied() != Some(t_tid)
+                                    && !applied_coords.contains(&coord)
+                                {
+                                    preserved_target_tiles.push((node_id, coord));
+                                }
+                            }
+                            for (&coord, &b_tid) in b_tiles.iter() {
+                                if !t_tiles.contains_key(&coord) && !applied_coords.contains(&coord)
+                                {
+                                    // Target cleared/erased this base tile and merge did not overwrite it.
+                                    let _ = b_tid;
+                                    preserved_target_tiles.push((node_id, coord));
+                                }
+                            }
+                        } else {
+                            // Even under PreferProposal, if proposal equals base (p == b) on a tile
+                            // that target modified (t != b), three-way diff skips it and preserves target.
+                            for (&coord, &t_tid) in t_tiles.iter() {
+                                let b_tid = b_tiles.get(&coord).copied();
+                                let p_tid = p_tiles.get(&coord).copied();
+                                if b_tid != Some(t_tid) && p_tid == b_tid {
+                                    preserved_target_tiles.push((node_id, coord));
+                                }
+                            }
+                            for &coord in b_tiles.keys() {
+                                if !t_tiles.contains_key(&coord)
+                                    && p_tiles.get(&coord) == b_tiles.get(&coord)
+                                {
+                                    preserved_target_tiles.push((node_id, coord));
+                                }
+                            }
                         }
                     }
                     (
@@ -259,11 +328,9 @@ pub fn merge_proposal(
                         let base_ids: HashSet<u64> = b_strokes.iter().map(|s| s.id).collect();
                         let target_changed = t_strokes.len() != b_strokes.len()
                             || t_strokes.iter().any(|s| !base_ids.contains(&s.id));
-                        let added_on_proposal: Vec<VectorOp> = p_strokes
+                        let added_on_proposal: Vec<&VectorStroke> = p_strokes
                             .iter()
                             .filter(|s| !base_ids.contains(&s.id))
-                            .cloned()
-                            .map(VectorOp::AddStroke)
                             .collect();
 
                         if !added_on_proposal.is_empty() {
@@ -274,19 +341,184 @@ pub fn merge_proposal(
                                     conflicting_tiles: conflicts,
                                 });
                             }
-                            let (tile_deltas, _) = diff_tiles_three_way(
-                                b_tiles,
-                                t_tiles,
-                                p_tiles,
-                                MergeStrategy::PreferProposal,
-                            );
-                            merged_tile_count += tile_deltas.len();
-                            commands.push(KernelCommand::MutateVectorStrokes {
-                                layer_id: node_id,
-                                ops: added_on_proposal,
-                                tile_deltas,
-                            });
-                            layer_touched = true;
+                            let (mut tile_deltas, conflicts) =
+                                diff_tiles_three_way(b_tiles, t_tiles, p_tiles, strategy);
+                            if strategy == MergeStrategy::PreferTarget {
+                                let mut target_modified_tiles: HashSet<TileCoord> =
+                                    conflicts.iter().map(|(coord, _)| *coord).collect();
+                                for &coord in b_tiles.keys().chain(t_tiles.keys()) {
+                                    if b_tiles.get(&coord).copied() != t_tiles.get(&coord).copied()
+                                    {
+                                        target_modified_tiles.insert(coord);
+                                    }
+                                }
+                                let mut accepted_strokes: Vec<VectorStroke> = Vec::new();
+                                let mut accepted_tiles: HashSet<TileCoord> = HashSet::new();
+                                let mut rejected_tiles: HashSet<TileCoord> = HashSet::new();
+                                for &stroke in &added_on_proposal {
+                                    let touched =
+                                        vector_stroke_touched_tiles(stroke, target.canvas_size);
+                                    if touched.is_disjoint(&target_modified_tiles) {
+                                        accepted_tiles.extend(touched);
+                                        accepted_strokes.push(stroke.clone());
+                                    } else {
+                                        rejected_tiles.extend(touched);
+                                    }
+                                }
+                                for coord in rejected_tiles.difference(&accepted_tiles) {
+                                    skipped_conflict_tiles.push((node_id, *coord));
+                                }
+                                for (coord, _) in conflicts {
+                                    skipped_conflict_tiles.push((node_id, coord));
+                                }
+
+                                let safe_tiles: HashSet<TileCoord> = accepted_tiles
+                                    .difference(&rejected_tiles)
+                                    .copied()
+                                    .collect();
+                                let mixed_tiles: HashSet<TileCoord> = accepted_tiles
+                                    .intersection(&rejected_tiles)
+                                    .copied()
+                                    .collect();
+
+                                let mut final_deltas = Vec::new();
+                                let mut safe_sorted: Vec<TileCoord> =
+                                    safe_tiles.into_iter().collect();
+                                safe_sorted.sort();
+                                for coord in safe_sorted {
+                                    let before = t_tiles.get(&coord).copied();
+                                    let after = p_tiles.get(&coord).copied();
+                                    if before != after {
+                                        final_deltas.push(TileDelta {
+                                            coord,
+                                            before,
+                                            after,
+                                        });
+                                    }
+                                }
+
+                                if !mixed_tiles.is_empty() {
+                                    let mut combined: Vec<VectorStroke> = t_strokes.to_vec();
+                                    combined.extend(accepted_strokes.iter().cloned());
+                                    let mut scratch: HashMap<TileCoord, TileBuffer> =
+                                        HashMap::new();
+                                    for coord in &mixed_tiles {
+                                        scratch.insert(*coord, TileBuffer::default());
+                                    }
+                                    for stroke in &combined {
+                                        let preset = saier_brush::preset_for_vector_stroke(stroke);
+                                        let stroke_lock_alpha = stroke.lock_alpha();
+                                        let mut dg = DabGenerator::new();
+                                        dg.begin_stroke();
+                                        for (idx, pt) in stroke.points.iter().enumerate() {
+                                            let sp = StrokePoint {
+                                                x: pt.x,
+                                                y: pt.y,
+                                                pressure: pt.pressure,
+                                                tilt_x: pt.tilt_x,
+                                                tilt_y: pt.tilt_y,
+                                                time_ms: (idx as f64) * 4.0,
+                                            };
+                                            for dab in dg.add_point(&preset, stroke.color, sp) {
+                                                let (min_tx, max_tx, min_ty, max_ty) =
+                                                    touched_tile_range_for_dab(&dab);
+                                                for ty in min_ty..=max_ty {
+                                                    for tx in min_tx..=max_tx {
+                                                        let coord = TileCoord { x: tx, y: ty };
+                                                        if let Some(buf) = scratch.get_mut(&coord) {
+                                                            rasterize_dab_into_tile(
+                                                                buf,
+                                                                coord,
+                                                                &dab,
+                                                                false,
+                                                                stroke_lock_alpha,
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        for dab in dg.finish_stroke(&preset, stroke.color) {
+                                            let (min_tx, max_tx, min_ty, max_ty) =
+                                                touched_tile_range_for_dab(&dab);
+                                            for ty in min_ty..=max_ty {
+                                                for tx in min_tx..=max_tx {
+                                                    let coord = TileCoord { x: tx, y: ty };
+                                                    if let Some(buf) = scratch.get_mut(&coord) {
+                                                        rasterize_dab_into_tile(
+                                                            buf,
+                                                            coord,
+                                                            &dab,
+                                                            false,
+                                                            stroke_lock_alpha,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let mut mixed_sorted: Vec<TileCoord> =
+                                        mixed_tiles.into_iter().collect();
+                                    mixed_sorted.sort();
+                                    for coord in mixed_sorted {
+                                        let before = t_tiles.get(&coord).copied();
+                                        let after = scratch
+                                            .remove(&coord)
+                                            .and_then(|buf| store.pool_mut().insert(buf));
+                                        if before != after {
+                                            final_deltas.push(TileDelta {
+                                                coord,
+                                                before,
+                                                after,
+                                            });
+                                        }
+                                    }
+                                }
+
+                                final_deltas.sort_by_key(|d| d.coord);
+                                tile_deltas = final_deltas;
+
+                                let applied_coords: HashSet<TileCoord> =
+                                    tile_deltas.iter().map(|d| d.coord).collect();
+                                for &coord in &target_modified_tiles {
+                                    if !applied_coords.contains(&coord) {
+                                        preserved_target_tiles.push((node_id, coord));
+                                    }
+                                }
+                                if !accepted_strokes.is_empty() {
+                                    merged_tile_count += tile_deltas.len();
+                                    commands.push(KernelCommand::MutateVectorStrokes {
+                                        layer_id: node_id,
+                                        ops: accepted_strokes
+                                            .into_iter()
+                                            .map(VectorOp::AddStroke)
+                                            .collect(),
+                                        tile_deltas,
+                                    });
+                                    layer_touched = true;
+                                }
+                            } else {
+                                let applied_coords: HashSet<TileCoord> =
+                                    tile_deltas.iter().map(|d| d.coord).collect();
+                                for (&coord, &t_tid) in t_tiles.iter() {
+                                    if b_tiles.get(&coord).copied() != Some(t_tid)
+                                        && !applied_coords.contains(&coord)
+                                    {
+                                        preserved_target_tiles.push((node_id, coord));
+                                    }
+                                }
+                                merged_tile_count += tile_deltas.len();
+                                commands.push(KernelCommand::MutateVectorStrokes {
+                                    layer_id: node_id,
+                                    ops: added_on_proposal
+                                        .into_iter()
+                                        .cloned()
+                                        .map(VectorOp::AddStroke)
+                                        .collect(),
+                                    tile_deltas,
+                                });
+                                layer_touched = true;
+                            }
                         }
                     }
                     _ => {}
@@ -304,19 +536,54 @@ pub fn merge_proposal(
     }
 
     // 2. Nodes deleted on proposal (present in base & target, absent in proposal).
+    // Prune descendants of already-deleted groups so DeleteNode is emitted once per deleted subtree root.
+    let mut eligible_deletes: HashSet<NodeId> = HashSet::new();
     for (node_id, base_node) in base.nodes.iter() {
         if *node_id == base.root_id {
             continue;
         }
         if proposal.node(*node_id).is_none() {
             if let Some(target_node) = target.node(*node_id) {
-                if target_node == base_node || strategy == MergeStrategy::PreferProposal {
-                    commands.push(KernelCommand::MutateSceneTree(TreeOp::DeleteNode {
-                        node_id: *node_id,
-                    }));
+                if strategy == MergeStrategy::PreferProposal
+                    || (target_node == base_node
+                        && target_subtree_unchanged_and_deleted_in_proposal(
+                            &base, &target, &proposal, *node_id,
+                        ))
+                {
+                    eligible_deletes.insert(*node_id);
                 }
             }
         }
+    }
+    let effective_parent = |nid: NodeId| -> Option<NodeId> {
+        reparented_parents
+            .get(&nid)
+            .copied()
+            .or_else(|| target.node(nid).and_then(|n| n.parent))
+    };
+    let mut delete_roots: Vec<NodeId> = eligible_deletes
+        .iter()
+        .copied()
+        .filter(|&nid| {
+            let mut visited = HashSet::new();
+            let mut cur = effective_parent(nid);
+            while let Some(pid) = cur {
+                if !visited.insert(pid) {
+                    break;
+                }
+                if eligible_deletes.contains(&pid) {
+                    return false;
+                }
+                cur = effective_parent(pid);
+            }
+            true
+        })
+        .collect();
+    delete_roots.sort();
+    for node_id in delete_roots {
+        commands.push(KernelCommand::MutateSceneTree(TreeOp::DeleteNode {
+            node_id,
+        }));
     }
 
     let label = format!("Merge {proposal_branch}");
@@ -337,12 +604,19 @@ pub fn merge_proposal(
         Some(proposal_head),
     )?;
 
+    skipped_conflict_tiles.sort();
+    skipped_conflict_tiles.dedup();
+    preserved_target_tiles.sort();
+    preserved_target_tiles.dedup();
+
     Ok(MergeReport {
         merge_commit,
         merged_layers,
         created_layers,
         forked_conflict_layers,
         merged_tile_count,
+        skipped_conflict_tiles,
+        preserved_target_tiles,
     })
 }
 
@@ -388,7 +662,7 @@ fn diff_tiles_three_way(
                 before: t,
                 after: p,
             }),
-            MergeStrategy::PreferTarget => {}
+            MergeStrategy::PreferTarget => conflicts.push((coord, p)),
             MergeStrategy::FailOnConflict | MergeStrategy::ForkConflictingLayerToAiDraft => {
                 conflicts.push((coord, p));
             }
@@ -457,6 +731,80 @@ fn node_kind_of(node: &SceneNode) -> NodeKind {
         NodeContent::Vector { .. } => NodeKind::Vector,
         NodeContent::Adjustment(spec) => NodeKind::Adjustment(spec.clone()),
     }
+}
+
+fn vector_stroke_touched_tiles(
+    stroke: &VectorStroke,
+    canvas_size: (u32, u32),
+) -> HashSet<TileCoord> {
+    let mut out = HashSet::new();
+    if canvas_size.0 == 0 || canvas_size.1 == 0 {
+        return out;
+    }
+    let max_canvas_tx = (canvas_size.0.div_ceil(TILE_SIZE) as i32) - 1;
+    let max_canvas_ty = (canvas_size.1.div_ceil(TILE_SIZE) as i32) - 1;
+    let preset = saier_brush::preset_for_vector_stroke(stroke);
+    let mut dg = DabGenerator::new();
+    dg.begin_stroke();
+    let mut record = |dab: &saier_brush::BrushDab| {
+        let (min_tx, max_tx, min_ty, max_ty) = touched_tile_range_for_dab(dab);
+        for ty in min_ty.max(0)..=max_ty.min(max_canvas_ty) {
+            for tx in min_tx.max(0)..=max_tx.min(max_canvas_tx) {
+                out.insert(TileCoord { x: tx, y: ty });
+            }
+        }
+    };
+    for (idx, pt) in stroke.points.iter().enumerate() {
+        let sp = StrokePoint {
+            x: pt.x,
+            y: pt.y,
+            pressure: pt.pressure,
+            tilt_x: pt.tilt_x,
+            tilt_y: pt.tilt_y,
+            time_ms: (idx as f64) * 4.0,
+        };
+        for dab in dg.add_point(&preset, stroke.color, sp) {
+            record(&dab);
+        }
+    }
+    for dab in dg.finish_stroke(&preset, stroke.color) {
+        record(&dab);
+    }
+    out
+}
+
+fn target_subtree_unchanged_and_deleted_in_proposal(
+    base: &DocumentSnapshot,
+    target: &DocumentSnapshot,
+    proposal: &DocumentSnapshot,
+    root: NodeId,
+) -> bool {
+    let mut visited = HashSet::new();
+    let mut stack = vec![root];
+    while let Some(nid) = stack.pop() {
+        if !visited.insert(nid) {
+            continue;
+        }
+        let Some(t_node) = target.node(nid) else {
+            continue;
+        };
+        let Some(b_node) = base.node(nid) else {
+            return false;
+        };
+        if let Some(p_node) = proposal.node(nid) {
+            if nid != root && p_node.parent != b_node.parent && t_node.parent == b_node.parent {
+                continue;
+            }
+            return false;
+        }
+        if t_node != b_node {
+            return false;
+        }
+        for &child in &t_node.children {
+            stack.push(child);
+        }
+    }
+    true
 }
 
 fn non_default_props_patch(node: &SceneNode) -> NodePropsPatch {

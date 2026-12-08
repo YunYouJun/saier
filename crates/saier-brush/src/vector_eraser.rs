@@ -134,6 +134,8 @@ fn erase_segment_split(
             brush_preset_id: stroke.brush_preset_id.clone(),
             color: stroke.color,
             width: stroke.width,
+            opacity: stroke.opacity,
+            style: stroke.style.clone(),
             points: Arc::new(pts),
         });
     }
@@ -226,6 +228,8 @@ fn erase_up_to_intersection(
             brush_preset_id: stroke.brush_preset_id.clone(),
             color: stroke.color,
             width: stroke.width,
+            opacity: stroke.opacity,
+            style: stroke.style.clone(),
             points: Arc::new(piece),
         });
     }

@@ -10,6 +10,8 @@ mod desktop_chrome;
 #[cfg(feature = "desktop")]
 mod desktop_cursor;
 #[cfg(feature = "desktop")]
+mod macos_menu;
+#[cfg(feature = "desktop")]
 mod ui_color_wheel;
 #[cfg(feature = "desktop")]
 mod ui_egui;
@@ -33,7 +35,7 @@ use saier_command::{
     AuthorKind, DocumentStore, KernelCommand, LiveStrokeSession, NodeKind, TreeOp,
 };
 use saier_gpu::{GpuConfig, GpuEngine};
-use saier_mcp::{serve_stdio, McpToolRouter};
+use saier_mcp::{serve_stdio, McpToolRouter, ProjectIoAction, ProjectIoParams};
 use saier_scene::{
     ColorGamut, ColorProfile, NodeId, SemanticMeta, SemanticRole, TileBuffer, TileCoord,
 };
@@ -86,7 +88,7 @@ fn main() {
             attach_parent_console_if_needed();
             run_self_check();
         }
-        "mcp-stdio" => run_mcp_stdio(),
+        "mcp-stdio" => run_mcp_stdio(&raw_args),
         "bridge-serve" => {
             attach_parent_console_if_needed();
             run_bridge_serve();
@@ -132,14 +134,105 @@ fn run_bridge_serve() {
     }
 }
 
-fn run_mcp_stdio() {
+fn run_mcp_stdio(raw_args: &[String]) {
+    let opts = match saier_studio::McpStdioOptions::parse(raw_args) {
+        Ok(o) => o,
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(2);
+        }
+    };
+
+    let loaded_existing = opts.project_path.as_ref().is_some_and(|p| p.is_file());
+    let mut router = if let Some(ref project_path) = opts.project_path {
+        if loaded_existing {
+            let store = DocumentStore::new(
+                opts.width,
+                opts.height,
+                ColorProfile::LinearRgba16 {
+                    gamut: ColorGamut::DisplayP3,
+                },
+            );
+            let mut router = McpToolRouter::new(store);
+            if opts.timelapse_enabled {
+                router.attach_timelapse(TimelapseConfig {
+                    target_max_dim: opts.timelapse_max_dim,
+                    record_branch: "main".to_owned(),
+                    queue_capacity: 64,
+                });
+            }
+            if let Err(err) = router.project_io(ProjectIoParams {
+                action: ProjectIoAction::Load,
+                path: project_path.to_string_lossy().into_owned(),
+            }) {
+                eprintln!(
+                    "Failed to load MCP project '{}': {err}",
+                    project_path.display()
+                );
+                std::process::exit(1);
+            }
+            router
+        } else {
+            init_fresh_mcp_router(&opts)
+        }
+    } else {
+        init_fresh_mcp_router(&opts)
+    };
+    if opts.autosave {
+        if let Some(ref project_path) = opts.project_path {
+            if let Err(err) = router.bind_autosave_target(project_path, loaded_existing) {
+                eprintln!(
+                    "Failed to bind MCP autosave project '{}': {err}",
+                    project_path.display()
+                );
+                std::process::exit(1);
+            }
+        }
+    }
+    router.set_trajectory_enabled(opts.trajectory_enabled);
+    router.set_hover_trajectory_enabled(opts.hover_trajectory_enabled);
+
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    if let Err(err) = serve_stdio(
+        &mut router,
+        BufReader::new(stdin.lock()),
+        BufWriter::new(stdout.lock()),
+    ) {
+        eprintln!("MCP stdio server error: {err}");
+        std::process::exit(1);
+    }
+
+    if opts.autosave {
+        if let Some(ref project_path) = opts.project_path {
+            if let Err(err) = router.autosave_project_if_changed(project_path, loaded_existing) {
+                eprintln!(
+                    "Failed to autosave MCP project '{}': {err}",
+                    project_path.display()
+                );
+                std::process::exit(1);
+            }
+        }
+    }
+}
+
+fn init_fresh_mcp_router(opts: &saier_studio::McpStdioOptions) -> McpToolRouter {
     let mut store = DocumentStore::new(
-        2048,
-        2048,
+        opts.width,
+        opts.height,
         ColorProfile::LinearRgba16 {
             gamut: ColorGamut::DisplayP3,
         },
     );
+    let timelapse = opts.timelapse_enabled.then(|| {
+        let tl = Arc::new(TimelapseRecorder::start(TimelapseConfig {
+            target_max_dim: opts.timelapse_max_dim,
+            record_branch: "main".to_owned(),
+            queue_capacity: 64,
+        }));
+        store.add_observer(tl.clone());
+        tl
+    });
     let base_id = store.alloc_node_id();
     let _ = store.commit(
         "main",
@@ -158,16 +251,11 @@ fn run_mcp_stdio() {
         }),
     );
 
-    let mut router = McpToolRouter::new(store);
-    let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
-    if let Err(err) = serve_stdio(
-        &mut router,
-        BufReader::new(stdin.lock()),
-        BufWriter::new(stdout.lock()),
-    ) {
-        eprintln!("MCP stdio server error: {err}");
-        std::process::exit(1);
+    let router = McpToolRouter::new(store);
+    if let Some(tl) = timelapse {
+        router.with_timelapse(tl)
+    } else {
+        router
     }
 }
 

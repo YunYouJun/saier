@@ -4,6 +4,7 @@ use saier_scene::{TileBuffer, TileCoord, VectorPoint, VectorStroke};
 
 use crate::input::StrokePoint;
 use crate::stroke::{rasterize_dab_into_tile, touched_tiles_for_dab, BrushPreset, DabGenerator};
+use crate::texture::BrushTextureKind;
 
 /// Deterministic Ramer-Douglas-Peucker polyline simplification preserving endpoints and pressure.
 #[must_use]
@@ -131,6 +132,56 @@ pub fn evaluate_vector_stroke_samples(
     out
 }
 
+/// Reconstructs the exact [`BrushPreset`] (including style overrides) for a [`VectorStroke`].
+#[must_use]
+pub fn preset_for_vector_stroke(stroke: &VectorStroke) -> BrushPreset {
+    let mut preset = BrushPreset::from_id(&stroke.brush_preset_id, (stroke.width * 0.5).max(0.5));
+    if let Some(op) = stroke.opacity {
+        preset.opacity = op.clamp(0.0, 1.0);
+    }
+    if let Some(style) = &stroke.style {
+        if let Some(hardness) = style.hardness.filter(|v| v.is_finite()) {
+            preset.hardness = hardness.clamp(0.0, 1.0);
+        }
+        if let Some(kind) = style
+            .texture_kind
+            .as_deref()
+            .and_then(BrushTextureKind::parse)
+        {
+            preset.texture_kind = kind;
+        }
+        if let Some(strength) = style.texture_strength.filter(|v| v.is_finite()) {
+            preset.texture_strength = strength.clamp(0.0, 1.0);
+        }
+        if let Some(scale) = style.texture_scale.filter(|v| v.is_finite() && *v > 0.0) {
+            preset.texture_scale = scale.clamp(0.1, 16.0);
+        }
+        if let Some(edge_only) = style.texture_edge_only.filter(|v| v.is_finite()) {
+            preset.texture_edge_only = edge_only.clamp(0.0, 1.0);
+        }
+        if let Some(wet_edge) = style.wet_edge.filter(|v| v.is_finite()) {
+            preset.wet_edge = wet_edge.clamp(0.0, 1.0);
+        }
+        if let Some(dilution) = style.dilution.filter(|v| v.is_finite()) {
+            preset.dilution = dilution.clamp(0.0, 1.0);
+        }
+        if let Some(jitter) = style.size_jitter.filter(|v| v.is_finite()) {
+            preset.size_jitter = jitter.clamp(0.0, 1.0);
+        }
+        if let Some(scatter) = style.scatter.filter(|v| v.is_finite()) {
+            preset.scatter = scatter.clamp(0.0, 4.0);
+        }
+        if let Some(roundness) = style.roundness.filter(|v| v.is_finite()) {
+            preset.roundness = roundness.clamp(0.05, 1.0);
+        }
+        if let Some(rotation) = style.rotation.filter(|v| v.is_finite()) {
+            preset.rotation = rotation;
+            preset.angle_follow = false;
+        }
+    }
+    preset
+}
+
 /// Deterministically rasterizes a slice of [`VectorStroke`]s into cached `256x256` tiles.
 #[must_use]
 pub fn rasterize_vector_strokes_to_tiles(
@@ -139,9 +190,9 @@ pub fn rasterize_vector_strokes_to_tiles(
 ) -> HashMap<TileCoord, TileBuffer> {
     let mut scratch: HashMap<TileCoord, TileBuffer> = HashMap::new();
     for stroke in strokes {
-        let mut preset =
-            BrushPreset::from_id(&stroke.brush_preset_id, (stroke.width * 0.5).max(0.5));
+        let mut preset = preset_for_vector_stroke(stroke);
         preset.pressure_size.max = 2.5;
+        let stroke_lock_alpha = lock_alpha || stroke.lock_alpha();
         let samples = evaluate_vector_stroke_samples(&stroke.points, 6);
         let mut dg = DabGenerator::new();
         dg.begin_stroke();
@@ -157,14 +208,14 @@ pub fn rasterize_vector_strokes_to_tiles(
             for dab in dg.add_point(&preset, stroke.color, sp) {
                 for coord in touched_tiles_for_dab(&dab) {
                     let buf = scratch.entry(coord).or_default();
-                    rasterize_dab_into_tile(buf, coord, &dab, false, lock_alpha);
+                    rasterize_dab_into_tile(buf, coord, &dab, false, stroke_lock_alpha);
                 }
             }
         }
         for dab in dg.finish_stroke(&preset, stroke.color) {
             for coord in touched_tiles_for_dab(&dab) {
                 let buf = scratch.entry(coord).or_default();
-                rasterize_dab_into_tile(buf, coord, &dab, false, lock_alpha);
+                rasterize_dab_into_tile(buf, coord, &dab, false, stroke_lock_alpha);
             }
         }
     }

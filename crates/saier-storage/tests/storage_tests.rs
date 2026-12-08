@@ -341,3 +341,528 @@ fn jpeg_export_and_decode_roundtrip() {
     }
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn atomic_replace_preserves_busy_destination_and_wal() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "saier-atomic-replace-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let dest_path = tmp_dir.join("dest.saier");
+    let staging_path = tmp_dir.join("staging.saier");
+
+    let mut store_orig = DocumentStore::new(32, 32, ColorProfile::default());
+    let layer_orig = store_orig.alloc_node_id();
+    store_orig
+        .commit(
+            "main",
+            "Orig Layer",
+            AuthorKind::Human,
+            KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                id: layer_orig,
+                parent: NodeId(0),
+                index: None,
+                name: "Original".to_owned(),
+                kind: NodeKind::Raster,
+                semantic: SemanticMeta::default(),
+            }),
+        )
+        .unwrap();
+    {
+        let mut db = SaierProjectDb::open(&dest_path).unwrap();
+        db.save_store(&store_orig).unwrap();
+        db.checkpoint_and_close().unwrap();
+    }
+
+    // Hold destination in an exclusive transaction with WAL activity (uncheckpointed changes).
+    let mut blocker_conn = rusqlite::Connection::open(&dest_path).unwrap();
+    blocker_conn
+        .execute_batch("PRAGMA journal_mode = WAL;")
+        .unwrap();
+    {
+        let tx = blocker_conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Exclusive)
+            .unwrap();
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('wal_guard', 'preserved')",
+            [],
+        )
+        .unwrap();
+
+        let mut store_new = DocumentStore::new(32, 32, ColorProfile::default());
+        let layer_new = store_new.alloc_node_id();
+        store_new
+            .commit(
+                "main",
+                "Replacement Layer",
+                AuthorKind::Human,
+                KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                    id: layer_new,
+                    parent: NodeId(0),
+                    index: None,
+                    name: "Replaced".to_owned(),
+                    kind: NodeKind::Raster,
+                    semantic: SemanticMeta::default(),
+                }),
+            )
+            .unwrap();
+        {
+            let mut db_stage = SaierProjectDb::open(&staging_path).unwrap();
+            db_stage.save_store(&store_new).unwrap();
+            db_stage.checkpoint_and_close().unwrap();
+        }
+
+        // Must fail while destination is locked exclusively and MUST NOT delete destination WAL.
+        let err =
+            SaierProjectDb::replace_project_file_atomically(&staging_path, &dest_path).unwrap_err();
+        let _ = err;
+        assert!(staging_path.is_file());
+        tx.commit().unwrap();
+    }
+    drop(blocker_conn);
+
+    // Original WAL-committed metadata must still be intact.
+    let verify_conn = rusqlite::Connection::open(&dest_path).unwrap();
+    let val: String = verify_conn
+        .query_row("SELECT value FROM meta WHERE key = 'wal_guard'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(val, "preserved");
+    drop(verify_conn);
+
+    // Concurrent ProjectWriteLock holder blocks atomic replacement without touching dest or staging.
+    {
+        let _write_guard = saier_storage::ProjectWriteLock::try_acquire(&dest_path).unwrap();
+        let err =
+            SaierProjectDb::replace_project_file_atomically(&staging_path, &dest_path).unwrap_err();
+        assert!(
+            matches!(err, saier_storage::StorageError::Io(ref io) if io.kind() == std::io::ErrorKind::WouldBlock),
+            "expected WouldBlock while ProjectWriteLock held, got {err:?}"
+        );
+        assert!(staging_path.is_file());
+    }
+
+    // Now that the lock is released, atomic replacement succeeds and leaves no WAL sidecar.
+    SaierProjectDb::replace_project_file_atomically(&staging_path, &dest_path).unwrap();
+    assert!(!staging_path.exists());
+    assert!(!tmp_dir.join("dest.saier-wal").exists());
+
+    let db_after = SaierProjectDb::open(&dest_path).unwrap();
+    let loaded = db_after.load_store().unwrap();
+    let outline = loaded.snapshot("main").unwrap().to_outline();
+    assert_eq!(outline.root.children[0].name, "Replaced");
+    drop(db_after);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_destination_shares_canonical_project_write_lock() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("saier_symlink_lock_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let real_path = tmp_dir.join("artwork.saier");
+    let alias_path = tmp_dir.join("alias.saier");
+    let staging_path = tmp_dir.join("staging.saier");
+
+    let store_initial = DocumentStore::new(64, 64, ColorProfile::default());
+    {
+        let mut db = SaierProjectDb::open(&real_path).unwrap();
+        db.save_store(&store_initial).unwrap();
+        db.checkpoint_and_close().unwrap();
+    }
+    std::os::unix::fs::symlink(&real_path, &alias_path).unwrap();
+
+    let mut store_replaced = DocumentStore::new(64, 64, ColorProfile::default());
+    let nid = store_replaced.alloc_node_id();
+    store_replaced
+        .commit(
+            "main",
+            "Symlink replaced",
+            AuthorKind::Human,
+            KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                id: nid,
+                parent: NodeId(0),
+                index: None,
+                name: "SymlinkTarget".to_owned(),
+                kind: NodeKind::Raster,
+                semantic: SemanticMeta::default(),
+            }),
+        )
+        .unwrap();
+    {
+        let mut db = SaierProjectDb::open(&staging_path).unwrap();
+        db.save_store(&store_replaced).unwrap();
+        db.checkpoint_and_close().unwrap();
+    }
+
+    // Holding a write lock on the symlink blocks atomic replacement of its canonical target.
+    {
+        let _alias_lock = saier_storage::ProjectWriteLock::try_acquire(&alias_path).unwrap();
+        let err =
+            SaierProjectDb::replace_project_file_atomically(&staging_path, &real_path).unwrap_err();
+        assert!(
+            matches!(err, saier_storage::StorageError::Io(ref io) if io.kind() == std::io::ErrorKind::WouldBlock),
+            "expected WouldBlock across symlink/target lock, got {err:?}"
+        );
+    }
+
+    // Holding a write lock on the target also blocks acquiring the lock through the symlink.
+    {
+        let _real_lock = saier_storage::ProjectWriteLock::try_acquire(&real_path).unwrap();
+        let err = saier_storage::ProjectWriteLock::try_acquire(&alias_path)
+            .err()
+            .expect("expected symlink lock to conflict with target lock");
+        assert!(
+            matches!(err, saier_storage::StorageError::Io(ref io) if io.kind() == std::io::ErrorKind::WouldBlock),
+            "expected WouldBlock via symlink, got {err:?}"
+        );
+    }
+
+    // Replacing via the symlink resolves to the canonical target while keeping the symlink intact.
+    SaierProjectDb::replace_project_file_atomically(&staging_path, &alias_path).unwrap();
+    assert!(std::fs::symlink_metadata(&alias_path)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    let db_after = SaierProjectDb::open(&real_path).unwrap();
+    let loaded = db_after.load_store().unwrap();
+    let outline = loaded.snapshot("main").unwrap().to_outline();
+    assert_eq!(outline.root.children[0].name, "SymlinkTarget");
+    drop(db_after);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn hard_linked_project_refuses_write_lock_and_matches_identity() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "saier-storage-hardlink-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let orig_path = tmp_dir.join("orig.saier");
+    let link_path = tmp_dir.join("hardlink.saier");
+
+    let mut store = DocumentStore::new(128, 128, ColorProfile::default());
+    let layer_id = store.alloc_node_id();
+    store
+        .commit(
+            "main",
+            "Create layer",
+            AuthorKind::Human,
+            KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                id: layer_id,
+                parent: NodeId(0),
+                index: None,
+                name: "Layer".to_owned(),
+                kind: NodeKind::Raster,
+                semantic: SemanticMeta::default(),
+            }),
+        )
+        .unwrap();
+
+    {
+        let mut db = SaierProjectDb::open(&orig_path).unwrap();
+        db.save_store(&store).unwrap();
+    }
+
+    std::fs::hard_link(&orig_path, &link_path).unwrap();
+
+    assert!(saier_storage::is_hard_linked_file(&orig_path));
+    assert!(saier_storage::is_hard_linked_file(&link_path));
+    assert_eq!(
+        saier_storage::canonical_file_identity(&orig_path).unwrap(),
+        saier_storage::canonical_file_identity(&link_path).unwrap()
+    );
+
+    let err = saier_storage::ProjectWriteLock::try_acquire(&orig_path)
+        .err()
+        .expect("expected hard-linked project to refuse write lock");
+    assert!(
+        matches!(err, saier_storage::StorageError::Io(ref io) if io.kind() == std::io::ErrorKind::InvalidInput),
+        "expected InvalidInput for hard-linked file, got {err:?}"
+    );
+    let err_link = saier_storage::ProjectWriteLock::try_acquire(&link_path)
+        .err()
+        .expect("expected hard-link alias to refuse write lock");
+    assert!(
+        matches!(err_link, saier_storage::StorageError::Io(ref io) if io.kind() == std::io::ErrorKind::InvalidInput),
+        "expected InvalidInput for hard-link alias, got {err_link:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn checked_atomic_replace_rejects_stale_fingerprint() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "saier-storage-fingerprint-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let dest_path = tmp_dir.join("project.saier");
+    let staging_v1 = tmp_dir.join("staging-v1.saier");
+    let staging_v2 = tmp_dir.join("staging-v2.saier");
+
+    let mut store = DocumentStore::new(128, 128, ColorProfile::default());
+    let layer_id = store.alloc_node_id();
+    store
+        .commit(
+            "main",
+            "Initial",
+            AuthorKind::Human,
+            KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                id: layer_id,
+                parent: NodeId(0),
+                index: None,
+                name: "Initial".to_owned(),
+                kind: NodeKind::Raster,
+                semantic: SemanticMeta::default(),
+            }),
+        )
+        .unwrap();
+
+    {
+        let mut db = SaierProjectDb::open(&dest_path).unwrap();
+        db.save_store(&store).unwrap();
+    }
+    let initial_fp = saier_storage::project_file_fingerprint(&dest_path).unwrap();
+    assert!(initial_fp.is_some());
+
+    // External writer modifies `dest_path` -> fingerprint changes.
+    paint_dot(&mut store, layer_id, 32.0, 32.0, [1.0, 0.0, 0.0, 1.0]);
+    {
+        let mut db = SaierProjectDb::open(&dest_path).unwrap();
+        db.save_store(&store).unwrap();
+    }
+    let updated_fp = saier_storage::project_file_fingerprint(&dest_path).unwrap();
+    assert_ne!(initial_fp, updated_fp);
+
+    {
+        let mut db = SaierProjectDb::open(&staging_v1).unwrap();
+        db.save_store(&store).unwrap();
+    }
+
+    // Stale expected fingerprint must fail without clobbering.
+    let stale_res = SaierProjectDb::replace_project_file_atomically_checked(
+        &staging_v1,
+        &dest_path,
+        Some(initial_fp),
+    );
+    assert!(stale_res.is_err(), "expected stale fingerprint to fail");
+
+    // Current expected fingerprint succeeds.
+    {
+        let mut db = SaierProjectDb::open(&staging_v2).unwrap();
+        db.save_store(&store).unwrap();
+    }
+    SaierProjectDb::replace_project_file_atomically_checked(
+        &staging_v2,
+        &dest_path,
+        Some(updated_fp),
+    )
+    .unwrap();
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn write_lock_and_lock_only_contend_and_readonly_open_creates_no_sidecars() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "saier-storage-lock-readonly-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let proj_path = tmp_dir.join("project.saier");
+    let mut store = DocumentStore::new(64, 64, ColorProfile::default());
+    let layer_id = store.alloc_node_id();
+    store
+        .commit(
+            "main",
+            "Create",
+            AuthorKind::Human,
+            KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                id: layer_id,
+                parent: NodeId(0),
+                index: None,
+                name: "Layer".to_owned(),
+                kind: NodeKind::Raster,
+                semantic: SemanticMeta::default(),
+            }),
+        )
+        .unwrap();
+    paint_dot(&mut store, layer_id, 24.0, 24.0, [0.2, 0.4, 0.8, 1.0]);
+
+    {
+        let mut db = SaierProjectDb::open(&proj_path).unwrap();
+        db.save_store(&store).unwrap();
+        db.checkpoint_and_close().unwrap();
+    }
+
+    let wal_path = std::path::PathBuf::from(format!("{}-wal", proj_path.display()));
+    let shm_path = std::path::PathBuf::from(format!("{}-shm", proj_path.display()));
+    assert!(!wal_path.exists());
+    assert!(!shm_path.exists());
+
+    let before_fp = saier_storage::project_file_fingerprint(&proj_path).unwrap();
+
+    // Holding ProjectWriteLock blocks try_acquire_lock_only.
+    {
+        let _write_lock = saier_storage::ProjectWriteLock::try_acquire(&proj_path).unwrap();
+        let lock_only_err = saier_storage::ProjectWriteLock::try_acquire_lock_only(&proj_path)
+            .err()
+            .expect("expected lock_only to fail while write lock is held");
+        assert!(
+            matches!(lock_only_err, saier_storage::StorageError::Io(ref io) if io.kind() == std::io::ErrorKind::WouldBlock),
+            "expected WouldBlock, got {lock_only_err:?}"
+        );
+    }
+
+    // Holding try_acquire_lock_only blocks ProjectWriteLock::try_acquire AND allows read-only SQLite open without sidecars.
+    {
+        let _read_lock =
+            saier_storage::ProjectWriteLock::try_acquire_lock_only(&proj_path).unwrap();
+        let write_err = saier_storage::ProjectWriteLock::try_acquire(&proj_path)
+            .err()
+            .expect("expected write lock to fail while lock_only is held");
+        assert!(
+            matches!(write_err, saier_storage::StorageError::Io(ref io) if io.kind() == std::io::ErrorKind::WouldBlock),
+            "expected WouldBlock, got {write_err:?}"
+        );
+
+        let ro_db = SaierProjectDb::open_readonly(&proj_path).unwrap();
+        let loaded = ro_db.load_store().unwrap();
+        assert_eq!(loaded.snapshot("main").unwrap().canvas_size, (64, 64));
+        assert!(ro_db.load_trajectory_blob().unwrap().is_none());
+        assert!(ro_db.load_timelapse_frames().unwrap().is_empty());
+        assert!(ro_db.load_staged_trajectories().unwrap().is_empty());
+        assert!(ro_db.load_preview_png().unwrap().is_none());
+    }
+
+    assert!(!wal_path.exists(), "open_readonly must not create -wal");
+    assert!(!shm_path.exists(), "open_readonly must not create -shm");
+    assert_eq!(
+        saier_storage::project_file_fingerprint(&proj_path).unwrap(),
+        before_fp
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn readonly_open_on_legacy_wal_and_hardlink_creates_no_sidecars() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "saier-storage-legacy-wal-readonly-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let mut store = DocumentStore::new(64, 64, ColorProfile::default());
+    let layer_id = store.alloc_node_id();
+    store
+        .commit(
+            "main",
+            "Create",
+            AuthorKind::Human,
+            KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                id: layer_id,
+                parent: NodeId(0),
+                index: None,
+                name: "Layer".to_owned(),
+                kind: NodeKind::Raster,
+                semantic: SemanticMeta::default(),
+            }),
+        )
+        .unwrap();
+    paint_dot(&mut store, layer_id, 24.0, 24.0, [0.9, 0.2, 0.2, 1.0]);
+
+    // Case 1: DB header stays in WAL mode without switching to DELETE, read via hard-link alias.
+    let wal_header_db = tmp_dir.join("wal_header.saier");
+    {
+        let mut db = SaierProjectDb::open(&wal_header_db).unwrap();
+        db.save_store(&store).unwrap();
+        // Drop without switching to DELETE mode: flush WAL via TRUNCATE or closing connection cleanly
+        // leaves header journal_mode == WAL.
+    }
+    let _ = std::fs::remove_file(format!("{}-wal", wal_header_db.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", wal_header_db.display()));
+
+    let alias_dir = tmp_dir.join("alias_dir");
+    std::fs::create_dir_all(&alias_dir).unwrap();
+    let alias_path = alias_dir.join("alias.saier");
+    std::fs::hard_link(&wal_header_db, &alias_path).unwrap();
+    let alias_wal = std::path::PathBuf::from(format!("{}-wal", alias_path.display()));
+    let alias_shm = std::path::PathBuf::from(format!("{}-shm", alias_path.display()));
+    let before_alias_fp = saier_storage::project_file_fingerprint(&alias_path).unwrap();
+
+    {
+        let canonical_alias = saier_storage::resolve_canonical_project_path(&alias_path).unwrap();
+        let ro_db = SaierProjectDb::open_readonly(&canonical_alias).unwrap();
+        let loaded = ro_db.load_store().unwrap();
+        assert_eq!(loaded.snapshot("main").unwrap().canvas_size, (64, 64));
+    }
+    assert!(
+        !alias_wal.exists(),
+        "must not create -wal on hard-link alias"
+    );
+    assert!(
+        !alias_shm.exists(),
+        "must not create -shm on hard-link alias"
+    );
+    assert_eq!(
+        saier_storage::project_file_fingerprint(&alias_path).unwrap(),
+        before_alias_fp
+    );
+
+    // Case 2: Uncheckpointed legacy `-wal` sidecar present alongside WAL DB (no `-shm`).
+    let unckpt_db = tmp_dir.join("uncheckpointed.saier");
+    let unckpt_wal = std::path::PathBuf::from(format!("{}-wal", unckpt_db.display()));
+    let unckpt_shm = std::path::PathBuf::from(format!("{}-shm", unckpt_db.display()));
+    {
+        // Keep connection open OR force PRAGMA wal_autocheckpoint = 0 so `-wal` remains populated.
+        let mut db = SaierProjectDb::open(&unckpt_db).unwrap();
+        db.save_store(&store).unwrap();
+        // Copy out before closing so a real uncheckpointed `.saier` + `.saier-wal` pair exists without `-shm`.
+        let copy_db = tmp_dir.join("frozen_unckpt.saier");
+        let copy_wal = std::path::PathBuf::from(format!("{}-wal", copy_db.display()));
+        let copy_shm = std::path::PathBuf::from(format!("{}-shm", copy_db.display()));
+        std::fs::copy(&unckpt_db, &copy_db).unwrap();
+        assert!(
+            unckpt_wal.exists() && unckpt_wal.metadata().unwrap().len() > 0,
+            "expected non-empty -wal while WAL writer connection is still open"
+        );
+        std::fs::copy(&unckpt_wal, &copy_wal).unwrap();
+        drop(db);
+
+        let before_copy_fp = saier_storage::project_file_fingerprint(&copy_db).unwrap();
+        {
+            let ro_db = SaierProjectDb::open_readonly(&copy_db).unwrap();
+            let loaded = ro_db.load_store().unwrap();
+            assert_eq!(loaded.snapshot("main").unwrap().canvas_size, (64, 64));
+        }
+        assert!(
+            !copy_shm.exists(),
+            "open_readonly must not create -shm beside source file even when -wal exists"
+        );
+        assert_eq!(
+            saier_storage::project_file_fingerprint(&copy_db).unwrap(),
+            before_copy_fp
+        );
+    }
+    let _ = unckpt_shm;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

@@ -1,0 +1,23 @@
+[package]
+name = "saier-studio-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "C-ABI bridge exposing Saier Studio's Rust core engine and wgpu Metal renderer to native macOS shells."
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+saier-brush.workspace = true
+saier-gpu.workspace = true
+saier-scene.workspace = true
+saier-studio = { path = "../saier-studio", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+wgpu.workspace = true
+
+[dev-dependencies]
+saier-storage.workspace = true

@@ -1,8 +1,96 @@
 use serde::{Deserialize, Serialize};
 
-use crate::math::{Mat3, Vec3};
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+struct Vec3 {
+    x: f32,
+    y: f32,
+    z: f32,
+}
 
-/// Camera intrinsics and world-to-camera pose shared between Blender Z-up and Saier Y-up viewports.
+impl Vec3 {
+    const ZERO: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    };
+    const X: Self = Self {
+        x: 1.0,
+        y: 0.0,
+        z: 0.0,
+    };
+    const Y: Self = Self {
+        x: 0.0,
+        y: 1.0,
+        z: 0.0,
+    };
+    const Z: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        z: 1.0,
+    };
+
+    const fn new(x: f32, y: f32, z: f32) -> Self {
+        Self { x, y, z }
+    }
+
+    const fn from_array(a: [f32; 3]) -> Self {
+        Self {
+            x: a[0],
+            y: a[1],
+            z: a[2],
+        }
+    }
+
+    fn dot(self, rhs: Self) -> f32 {
+        self.x * rhs.x + self.y * rhs.y + self.z * rhs.z
+    }
+
+    fn length_sq(self) -> f32 {
+        self.dot(self)
+    }
+
+    fn normalized(self) -> Self {
+        let len = self.length_sq().sqrt();
+        if len <= 1e-8 {
+            Self::ZERO
+        } else {
+            Self {
+                x: self.x / len,
+                y: self.y / len,
+                z: self.z / len,
+            }
+        }
+    }
+
+    fn sub(self, rhs: Self) -> Self {
+        Self {
+            x: self.x - rhs.x,
+            y: self.y - rhs.y,
+            z: self.z - rhs.z,
+        }
+    }
+
+    fn scale(self, s: f32) -> Self {
+        Self {
+            x: self.x * s,
+            y: self.y * s,
+            z: self.z * s,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+struct Mat3 {
+    m: [[f32; 3]; 3],
+}
+
+impl Mat3 {
+    const fn col(&self, idx: usize) -> Vec3 {
+        Vec3::new(self.m[0][idx], self.m[1][idx], self.m[2][idx])
+    }
+}
+
+/// Camera intrinsics and world-to-camera pose synced from Blender Z-up (or Y-up) viewports.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CameraSpec {
     pub focal_length_mm: f32,
@@ -18,47 +106,15 @@ pub struct CameraSpec {
 
 impl Default for CameraSpec {
     fn default() -> Self {
-        orbit_camera_spec(0.55, 0.25, 3.8, [0.0, 0.95, 0.0], 50.0)
-    }
-}
-
-/// Builds a Y-up orbit [`CameraSpec`] looking at `target`.
-#[must_use]
-pub fn orbit_camera_spec(
-    yaw_rad: f32,
-    pitch_rad: f32,
-    distance: f32,
-    target: [f32; 3],
-    focal_length_mm: f32,
-) -> CameraSpec {
-    let clamped_pitch = pitch_rad.clamp(-1.45, 1.45);
-    let (sp, cp) = clamped_pitch.sin_cos();
-    let (sy, cy) = yaw_rad.sin_cos();
-    let dist = distance.max(0.4);
-    let t = Vec3::from_array(target);
-    let offset = Vec3::new(cp * sy * dist, sp * dist, cp * cy * dist);
-    let eye = t.add(offset);
-
-    let fwd = t.sub(eye).normalized();
-    let world_up = Vec3::Y;
-    let right = fwd.cross(world_up).normalized();
-    let right = if right.length_sq() < 1e-6 {
-        Vec3::X
-    } else {
-        right
-    };
-    let up = right.cross(fwd).normalized();
-    let back = fwd.scale(-1.0);
-    let rot = Mat3::from_cols(right, up, back);
-
-    CameraSpec {
-        focal_length_mm: focal_length_mm.max(8.0),
-        sensor_width_mm: 36.0,
-        sensor_height_mm: 24.0,
-        location: eye.to_array(),
-        rotation_3x3: rot.m,
-        z_up: false,
-        ortho: false,
+        Self {
+            focal_length_mm: 50.0,
+            sensor_width_mm: 36.0,
+            sensor_height_mm: 24.0,
+            location: [0.0, -5.0, 1.5],
+            rotation_3x3: [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]],
+            z_up: true,
+            ortho: false,
+        }
     }
 }
 
@@ -94,8 +150,7 @@ impl CameraSpec {
         }
     }
 
-    #[must_use]
-    pub fn basis(&self) -> (Vec3, Vec3, Vec3) {
+    fn basis(&self) -> (Vec3, Vec3, Vec3) {
         let m = Mat3 {
             m: self.rotation_3x3,
         };
@@ -109,12 +164,12 @@ impl CameraSpec {
     #[must_use]
     pub fn project_world_point(
         &self,
-        world_p: Vec3,
+        world_p: [f32; 3],
         canvas_w: u32,
         canvas_h: u32,
     ) -> Option<[f32; 3]> {
         let (right, up, fwd) = self.basis();
-        let rel = world_p.sub(Vec3::from_array(self.location));
+        let rel = Vec3::from_array(world_p).sub(Vec3::from_array(self.location));
         let cx = rel.dot(right);
         let cy = rel.dot(up);
         let cz = rel.dot(fwd);
@@ -175,8 +230,6 @@ pub fn compute_perspective_guide(
         let cz = dir_world.dot(fwd);
 
         if cz.abs() <= 1e-3 {
-            // Parallel to image plane (infinite VP): emit subtle parallel guide lines when
-            // aligned with vertical axis.
             let len_2d = (cx * cx + cy * cy).sqrt();
             if len_2d > 1e-4 {
                 let dir_2d = [cx / len_2d, -cy / len_2d];
@@ -217,13 +270,11 @@ pub fn compute_perspective_guide(
             visible_in_canvas,
         });
 
-        // Generate perspective fan rays converging toward the vanishing point, clipped to canvas.
         let to_center_x = w * 0.5 - vp_x;
         let to_center_y = h * 0.5 - vp_y;
         let dist_center = (to_center_x * to_center_x + to_center_y * to_center_y).sqrt();
 
         if dist_center < 24.0 {
-            // 1-point center VP: emit full radial spokes around the canvas center.
             for idx in 0..12 {
                 let ang = (idx as f32) * (std::f32::consts::TAU / 12.0);
                 let (sa, ca) = ang.sin_cos();
@@ -322,4 +373,150 @@ pub fn clip_segment_rect(
         return None;
     }
     Some((a, b))
+}
+
+/// Splits an `rgba` image into `(foreground_rgba, background_rgba)` using normalized `depth`
+/// (`0.0` = nearest, `1.0` = farthest, `f32::INFINITY` = background miss) at threshold `split_t`.
+#[must_use]
+pub fn split_rgba_by_depth(
+    rgba: &[u8],
+    depth: &[f32],
+    width: u32,
+    height: u32,
+    split_t: f32,
+    feather: f32,
+) -> (Vec<u8>, Vec<u8>) {
+    let pixel_count = (width as usize) * (height as usize);
+    let expected_len = pixel_count * 4;
+    if rgba.len() < expected_len || depth.len() < pixel_count {
+        return (vec![0u8; expected_len], vec![0u8; expected_len]);
+    }
+    let threshold = split_t.clamp(0.0, 1.0);
+    let half_feather = feather.max(0.0);
+
+    let mut fg = vec![0u8; expected_len];
+    let mut bg = vec![0u8; expected_len];
+
+    for (i, &d) in depth.iter().enumerate().take(pixel_count) {
+        let off = i * 4;
+        let a = rgba[off + 3];
+        if a == 0 || !d.is_finite() {
+            continue;
+        }
+        let fg_weight = if half_feather <= 1e-5 {
+            if d <= threshold {
+                1.0_f32
+            } else {
+                0.0_f32
+            }
+        } else {
+            let lo = threshold - half_feather;
+            let hi = threshold + half_feather;
+            if d <= lo {
+                1.0
+            } else if d >= hi {
+                0.0
+            } else {
+                1.0 - (d - lo) / (hi - lo)
+            }
+        };
+        let bg_weight = 1.0 - fg_weight;
+
+        if fg_weight > 1e-3 {
+            fg[off] = rgba[off];
+            fg[off + 1] = rgba[off + 1];
+            fg[off + 2] = rgba[off + 2];
+            fg[off + 3] = ((f32::from(a) * fg_weight).round()).clamp(0.0, 255.0) as u8;
+        }
+        if bg_weight > 1e-3 {
+            bg[off] = rgba[off];
+            bg[off + 1] = rgba[off + 1];
+            bg[off + 2] = rgba[off + 2];
+            bg[off + 3] = ((f32::from(a) * bg_weight).round()).clamp(0.0, 255.0) as u8;
+        }
+    }
+    (fg, bg)
+}
+
+/// Splits an incoming `rgba` image using an sRGB `depth_rgba` pass (where higher luminance =
+/// nearer to camera, `alpha == 0` = background miss) into `(foreground_rgba, background_rgba)`.
+#[must_use]
+pub fn split_rgba_by_depth_map(
+    rgba: &[u8],
+    depth_rgba: &[u8],
+    width: u32,
+    height: u32,
+    split_t: f32,
+    feather: f32,
+) -> (Vec<u8>, Vec<u8>) {
+    let pixel_count = (width as usize) * (height as usize);
+    let mut depth = vec![f32::INFINITY; pixel_count];
+    if depth_rgba.len() >= pixel_count * 4 {
+        for (i, slot) in depth.iter_mut().enumerate() {
+            let off = i * 4;
+            if depth_rgba[off + 3] == 0 {
+                continue;
+            }
+            let r = f32::from(depth_rgba[off]) / 255.0;
+            let g = f32::from(depth_rgba[off + 1]) / 255.0;
+            let b = f32::from(depth_rgba[off + 2]) / 255.0;
+            let lum = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0);
+            *slot = 1.0 - lum;
+        }
+    }
+    split_rgba_by_depth(rgba, &depth, width, height, split_t, feather)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_perspective_guide_solves_blender_z_up_two_point() {
+        let cam = CameraSpec {
+            focal_length_mm: 35.0,
+            sensor_width_mm: 36.0,
+            sensor_height_mm: 24.0,
+            location: [2.0, -5.0, 1.6],
+            rotation_3x3: [[0.866, 0.0, 0.5], [0.5, 0.0, -0.866], [0.0, 1.0, 0.0]],
+            z_up: true,
+            ortho: false,
+        };
+        let guide = compute_perspective_guide(&cam, 1024, 1024);
+        assert_eq!(guide.point_count, 2);
+        assert!(guide.horizon_segment.is_some());
+        assert!(!guide.rays.is_empty());
+    }
+
+    #[test]
+    fn split_rgba_by_depth_and_map_separate_fg_and_bg() {
+        let w = 3;
+        let h = 1;
+        let rgba = vec![
+            200, 100, 50, 255, // near
+            30, 80, 210, 255, // far
+            120, 120, 120, 255, // miss
+        ];
+        let depth = vec![0.1, 0.9, f32::INFINITY];
+        let (fg, bg) = split_rgba_by_depth(&rgba, &depth, w, h, 0.5, 0.0);
+        assert_eq!(fg[3], 255);
+        assert_eq!(fg[7], 0);
+        assert_eq!(fg[11], 0);
+        assert_eq!(bg[3], 0);
+        assert_eq!(bg[7], 255);
+        assert_eq!(bg[11], 0);
+
+        let depth_rgba = vec![
+            230, 230, 230, 255, // near -> d ~ 0.1
+            25, 25, 25, 255, // far -> d ~ 0.9
+            0, 0, 0, 0, // miss
+        ];
+        let (fg2, bg2) = split_rgba_by_depth_map(&rgba, &depth_rgba, w, h, 0.5, 0.0);
+        assert_eq!(fg2[3], 255);
+        assert_eq!(fg2[7], 0);
+        assert_eq!(fg2[11], 0);
+        assert_eq!(bg2[3], 0);
+        assert_eq!(bg2[7], 255);
+        assert_eq!(bg2[11], 0);
+    }
 }

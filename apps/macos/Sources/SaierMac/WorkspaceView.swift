@@ -1,0 +1,537 @@
+import SwiftUI
+
+struct WorkspaceView: View {
+    let windowID: UUID
+    var registry: WorkspaceRegistry
+    @Bindable var model: StudioModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private let stabilizerPresets: [UInt8] = [0, 3, 5, 8, 12, 15, 20]
+
+    var body: some View {
+        let isZh = model.isZh
+        let snap = model.snapshot
+
+        VStack(spacing: 0) {
+            if !model.isImmersive && snap.tabs.count > 1 {
+                DocumentTabStrip(model: model, tabs: snap.tabs)
+                Divider()
+            }
+
+            HStack(spacing: 0) {
+                if !model.isImmersive {
+                    ToolRailView(model: model)
+                    Divider()
+                }
+
+                VStack(spacing: 0) {
+                    ZStack {
+                        MetalCanvasView(model: model)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                        CanvasOverlayView(model: model)
+
+                        if model.isImmersive {
+                            VStack {
+                                HStack {
+                                    Spacer()
+                                    Button {
+                                        model.toggleImmersive()
+                                    } label: {
+                                        Label(
+                                            L10n.pick(isZh, "退出沉浸 (Tab)", "Exit Immersive (Tab)"),
+                                            systemImage: "arrow.down.right.and.arrow.up.left"
+                                        )
+                                        .font(MacTypography.captionMedium)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .macFloatingSurface(in: Capsule())
+                                    .accessibilityLabel(L10n.pick(isZh, "退出沉浸画布模式", "Exit Immersive Canvas Mode"))
+                                }
+                                Spacer()
+                            }
+                            .padding(14)
+                        }
+
+                        if snap.autosaveAvailable || snap.pendingCrashSummary != nil || snap.backgroundJobLabel != nil {
+                            VStack {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: MacSpacing.sm) {
+                                        if snap.autosaveAvailable || snap.pendingCrashSummary != nil {
+                                            RecoveryBannerView(model: model)
+                                        }
+                                        if let jobLabel = snap.backgroundJobLabel {
+                                            HStack(spacing: MacSpacing.xs) {
+                                                ProgressView()
+                                                    .controlSize(.small)
+                                                Text(jobLabel)
+                                                    .font(MacTypography.captionMedium)
+                                            }
+                                            .padding(.horizontal, MacSpacing.md)
+                                            .padding(.vertical, MacSpacing.xs)
+                                            .macFloatingSurface(in: Capsule())
+                                            .accessibilityElement(children: .combine)
+                                            .accessibilityLabel(jobLabel)
+                                        }
+                                    }
+                                    Spacer()
+                                }
+                                Spacer()
+                            }
+                            .padding(14)
+                        }
+
+                        if snap.freeTransformActive || snap.activeProposalId != nil || snap.replayMode || snap.animation.enabled {
+                            VStack(spacing: MacSpacing.sm) {
+                                Spacer()
+                                if snap.freeTransformActive {
+                                    FreeTransformFloatingBar(model: model)
+                                }
+                                if snap.activeProposalId != nil {
+                                    AiProposalFloatingBar(model: model)
+                                }
+                                if snap.replayMode {
+                                    ReplayFloatingBar(model: model)
+                                }
+                                if snap.animation.enabled {
+                                    AnimationTimelineFloatingBar(model: model)
+                                }
+                            }
+                            .padding(.bottom, MacSpacing.lg)
+                        }
+                    }
+
+                    if !model.isImmersive {
+                        Divider()
+                        StatusFooterBar(model: model)
+                    }
+                }
+            }
+        }
+        .background(
+            WindowChromeBridge(
+                windowID: windowID,
+                registry: registry,
+                model: model,
+                isDocumentEdited: model.hasAnyUnsavedChanges,
+                projectPath: snap.currentProjectPath
+            )
+        )
+        .navigationTitle(model.documentTitle)
+        .navigationSubtitle(model.documentSubtitle)
+        .inspector(
+            isPresented: Binding(
+                get: { !model.isImmersive && model.isInspectorPresented },
+                set: { model.isInspectorPresented = $0 }
+            )
+        ) {
+            InspectorContainerView(model: model)
+                .inspectorColumnWidth(min: 256, ideal: 272, max: 320)
+        }
+        .toolbar {
+            if !model.isImmersive {
+                ToolbarItemGroup(placement: .navigation) {
+                    Button {
+                        model.undo()
+                    } label: {
+                        Image(systemName: "arrow.uturn.backward")
+                    }
+                    .disabled(!snap.canUndo)
+                    .help(L10n.pick(isZh, "撤销 (⌘Z)", "Undo (⌘Z)"))
+                    .accessibilityLabel(L10n.pick(isZh, "撤销", "Undo"))
+
+                    Button {
+                        model.redo()
+                    } label: {
+                        Image(systemName: "arrow.uturn.forward")
+                    }
+                    .disabled(!snap.canRedo)
+                    .help(L10n.pick(isZh, "重做 (⇧⌘Z)", "Redo (⇧⌘Z)"))
+                    .accessibilityLabel(L10n.pick(isZh, "重做", "Redo"))
+                }
+
+                ToolbarItemGroup(placement: .principal) {
+                    Menu {
+                        ForEach(stabilizerPresets, id: \.self) { lvl in
+                            Button {
+                                model.setStabilizerLevel(lvl)
+                            } label: {
+                                if snap.stabilizerLevel == lvl {
+                                    Label("\(L10n.pick(isZh, "防抖", "Stabilizer")) \(lvl)", systemImage: "checkmark")
+                                } else {
+                                    Text("\(L10n.pick(isZh, "防抖", "Stabilizer")) \(lvl)")
+                                }
+                            }
+                        }
+                    } label: {
+                        Label(
+                            "\(L10n.pick(isZh, "防抖", "Stab")) \(snap.stabilizerLevel)",
+                            systemImage: "scribble"
+                        )
+                        .font(MacTypography.controlCompact)
+                    }
+                    .help(L10n.pick(isZh, "手抖修正等级", "Stroke Stabilizer"))
+                    .accessibilityLabel(L10n.pick(isZh, "手抖修正等级", "Stroke Stabilizer"))
+                    .accessibilityValue("\(snap.stabilizerLevel)")
+
+                    Divider()
+
+                    Button {
+                        model.zoomBy(0.8)
+                    } label: {
+                        Image(systemName: "minus.magnifyingglass")
+                    }
+                    .help(L10n.pick(isZh, "缩小 (⌘-)", "Zoom Out (⌘-)"))
+                    .accessibilityLabel(L10n.pick(isZh, "缩小画布", "Zoom Out"))
+
+                    Button {
+                        model.resetView()
+                    } label: {
+                        Text("\(Int((snap.zoom * 100.0).rounded()))%")
+                            .font(MacTypography.monoValue)
+                            .frame(minWidth: 42)
+                    }
+                    .help(L10n.pick(isZh, "重置视图居中 (⌘1)", "Fit to Window (⌘1)"))
+                    .accessibilityLabel(L10n.pick(isZh, "画布缩放比例，点击重置居中", "Canvas Zoom, click to fit window"))
+                    .accessibilityValue("\(Int((snap.zoom * 100.0).rounded()))%")
+
+                    Button {
+                        model.zoomBy(1.25)
+                    } label: {
+                        Image(systemName: "plus.magnifyingglass")
+                    }
+                    .help(L10n.pick(isZh, "放大 (⌘+)", "Zoom In (⌘+)"))
+                    .accessibilityLabel(L10n.pick(isZh, "放大画布", "Zoom In"))
+
+                    Toggle(
+                        isOn: Binding(
+                            get: { snap.flipH },
+                            set: { _ in model.toggleFlipHorizontal() }
+                        )
+                    ) {
+                        Image(systemName: "arrow.left.and.right.righttriangle.left.righttriangle.right")
+                    }
+                    .toggleStyle(.button)
+                    .help(L10n.pick(isZh, "水平镜像 (H)", "Flip Horizontal (H)"))
+                    .accessibilityLabel(L10n.pick(isZh, "水平镜像预览", "Flip View Horizontal"))
+
+                    Toggle(
+                        isOn: Binding(
+                            get: { snap.showGrid },
+                            set: { _ in model.toggleGrid() }
+                        )
+                    ) {
+                        Image(systemName: "grid")
+                    }
+                    .toggleStyle(.button)
+                    .help(L10n.pick(isZh, "参考网格 (⌘')", "Reference Grid (⌘')"))
+                    .accessibilityLabel(L10n.pick(isZh, "参考网格", "Reference Grid"))
+                }
+
+                ToolbarItemGroup(placement: .primaryAction) {
+                    Toggle(
+                        isOn: $model.showFilterPanel
+                    ) {
+                        Image(systemName: "camera.filters")
+                    }
+                    .toggleStyle(.button)
+                    .help(L10n.pick(isZh, "滤镜与实时调色浮窗 (⌘U)", "Filters & Adjustments Panel (⌘U)"))
+                    .accessibilityLabel(L10n.pick(isZh, "滤镜与实时调色浮窗", "Filters and Adjustments Panel"))
+
+                    Menu {
+                        Button(L10n.pick(isZh, "整图分屏浮窗", "Canvas Preview Panel")) {
+                            model.setSplitViewMode(snap.splitPreview.mode == "canvas_preview" ? "off" : "canvas_preview")
+                        }
+                        Button(L10n.pick(isZh, "水平镜像校型浮窗", "Mirror Check Panel")) {
+                            model.setSplitViewMode(snap.splitPreview.mode == "canvas_mirror" ? "off" : "canvas_mirror")
+                        }
+                        Toggle(
+                            L10n.pick(isZh, "灰阶素描检查", "Grayscale Value Check"),
+                            isOn: Binding(
+                                get: { snap.splitPreview.grayscale },
+                                set: { _ in model.toggleSplitGrayscale() }
+                            )
+                        )
+                        Divider()
+                        Button(L10n.pick(isZh, "逐帧动画时间轴", "Animation Timeline")) {
+                            model.toggleAnimationTimeline()
+                        }
+                    } label: {
+                        Image(systemName: "rectangle.split.2x1")
+                            .foregroundStyle((snap.splitPreview.mode != "off" || snap.animation.enabled) ? Color.accentColor : Color.primary)
+                    }
+                    .help(L10n.pick(isZh, "分屏校型浮窗与动画", "Split Preview Panel & Animation"))
+                    .accessibilityLabel(L10n.pick(isZh, "分屏校型与动画", "Split Preview and Animation"))
+
+                    Toggle(
+                        isOn: Binding(
+                            get: { snap.refImage.visible },
+                            set: { _ in model.toggleReferenceWindow() }
+                        )
+                    ) {
+                        Image(systemName: "photo.on.rectangle")
+                    }
+                    .toggleStyle(.button)
+                    .help(L10n.pick(isZh, "独立参考图浮窗 (⌥⌘R)", "Reference Image Panel (⌥⌘R)"))
+                    .accessibilityLabel(L10n.pick(isZh, "独立参考图浮窗", "Reference Image Panel"))
+
+                    Button {
+                        model.showBlenderPopover.toggle()
+                    } label: {
+                        Image(systemName: "cube.transparent")
+                            .foregroundStyle(snap.blenderBridge.running ? Color.accentColor : Color.primary)
+                    }
+                    .help(L10n.pick(isZh, "Blender 3D 联动与层级融合", "Blender 3D Bridge & Interleaving"))
+                    .accessibilityLabel(L10n.pick(isZh, "Blender 3D 联动", "Blender 3D Bridge"))
+                    .popover(isPresented: $model.showBlenderPopover, arrowEdge: .bottom) {
+                        BlenderBridgePopoverView(model: model)
+                    }
+
+                    Menu {
+                        Toggle(
+                            L10n.pick(isZh, "录制绘画过程", "Record Process"),
+                            isOn: Binding(
+                                get: { snap.timelapseRecording },
+                                set: { _ in model.toggleTimelapseRecording() }
+                            )
+                        )
+                        Toggle(
+                            L10n.pick(isZh, "包含抬笔移动轨迹", "Include Pen-Up Travel"),
+                            isOn: Binding(
+                                get: { snap.hoverTrajectoryEnabled },
+                                set: { _ in model.toggleHoverTrajectory() }
+                            )
+                        )
+                        .disabled(!snap.timelapseRecording)
+                        Button(L10n.pick(isZh, "画布内回放", "Replay in Canvas")) {
+                            model.toggleReplayMode()
+                        }
+                        Divider()
+                        Button(L10n.pick(isZh, "导出 30 秒延时 MP4…", "Export 30s Timelapse MP4…")) {
+                            model.exportTimelapseMp4Panel(targetSecs: 30)
+                        }
+                        Button(L10n.pick(isZh, "导出完整延时 MP4…", "Export Full Timelapse MP4…")) {
+                            model.exportTimelapseMp4Panel(targetSecs: nil)
+                        }
+                        Button(L10n.pick(isZh, "导出逐笔轨迹 MP4…", "Export Stroke Trajectory MP4…")) {
+                            model.exportTrajectoryMp4Panel()
+                        }
+                        Divider()
+                        Button(L10n.pick(isZh, "清空录制缓存", "Clear Recording"), role: .destructive) {
+                            model.clearTimelapseRecording()
+                        }
+                    } label: {
+                        Image(systemName: snap.timelapseRecording ? "record.circle.fill" : "record.circle")
+                            .foregroundStyle(snap.timelapseRecording ? MacSurfaceRole.recordingIndicator : Color.primary)
+                    }
+                    .help(L10n.pick(isZh, "默认同步录制延时帧与完整运笔轨迹，可在回放条切换查看或导出", "Records timelapse and full brush travel automatically; switch modes in replay bar"))
+                    .accessibilityLabel(L10n.pick(isZh, "延时录制与回放", "Timelapse and Replay"))
+                    .accessibilityValue(snap.timelapseRecording ? L10n.pick(isZh, "录制中", "Recording") : L10n.pick(isZh, "已暂停", "Paused"))
+
+                    Menu {
+                        Button(L10n.pick(isZh, "保存工程 (⌘S)", "Save Project (⌘S)")) {
+                            model.saveProject()
+                        }
+                        Button(L10n.pick(isZh, "导出 PNG…", "Export PNG…")) {
+                            model.exportPngPanel()
+                        }
+                        Button(L10n.pick(isZh, "导出 PSD…", "Export PSD…")) {
+                            model.exportPsdPanel()
+                        }
+                        Divider()
+                        Button(L10n.pick(isZh, "打开 / 导入…", "Open / Import…")) {
+                            model.openProjectPanel()
+                        }
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                    .help(L10n.pick(isZh, "保存与导出", "Save & Export"))
+                    .accessibilityLabel(L10n.pick(isZh, "保存与导出", "Save and Export"))
+
+                    Menu {
+                        ForEach(["system", "light", "dark"], id: \.self) { mode in
+                            Button {
+                                registry.setThemeModeAll(mode)
+                            } label: {
+                                if snap.themeMode == mode {
+                                    Label(L10n.appearanceLabel(isZh: isZh, mode: mode), systemImage: "checkmark")
+                                } else {
+                                    Text(L10n.appearanceLabel(isZh: isZh, mode: mode))
+                                }
+                            }
+                        }
+                    } label: {
+                        Image(systemName: snap.themeMode == "system" ? "circle.lefthalf.filled" : (snap.darkTheme ? "moon.fill" : "sun.max"))
+                    }
+                    .help(L10n.pick(isZh, "外观模式（跟随系统 / 浅色 / 深色）", "Appearance (System / Light / Dark)"))
+                    .accessibilityLabel(L10n.pick(isZh, "外观模式", "Appearance"))
+                    .accessibilityValue(L10n.appearanceLabel(isZh: isZh, mode: snap.themeMode))
+
+                    Button {
+                        model.isInspectorPresented.toggle()
+                    } label: {
+                        Image(systemName: "sidebar.right")
+                    }
+                    .help(L10n.pick(isZh, "显示/隐藏检查器 (⌥⌘I)", "Toggle Inspector (⌥⌘I)"))
+                    .accessibilityLabel(L10n.pick(isZh, "显示或隐藏右侧检查器", "Toggle Right Inspector"))
+                    .accessibilityValue(model.isInspectorPresented ? L10n.pick(isZh, "已展开", "Shown") : L10n.pick(isZh, "已收起", "Hidden"))
+                }
+            }
+        }
+        .sheet(isPresented: $model.showResizeSheet) {
+            CanvasResizeSheet(model: model)
+        }
+        .preferredColorScheme(model.preferredColorScheme)
+        .macMotionAnimation(model.isImmersive, reduceMotion: reduceMotion)
+    }
+}
+
+private struct DocumentTabStrip: View {
+    var model: StudioModel
+    let tabs: [MacDocumentTab]
+    @State private var hoveredTabId: UInt64? = nil
+
+    var body: some View {
+        let isZh = model.isZh
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: MacSpacing.xxs) {
+                ForEach(tabs) { tab in
+                    let isHovered = hoveredTabId == tab.id
+                    HStack(spacing: MacSpacing.xs) {
+                        Button {
+                            model.switchDocumentTab(tab.index)
+                        } label: {
+                            HStack(spacing: MacSpacing.xxs) {
+                                Text(tab.title)
+                                    .font(tab.active ? MacTypography.captionMedium : MacTypography.caption)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .buttonStyle(.plain)
+
+                        if tab.active || isHovered || tab.dirty {
+                            Button {
+                                model.closeDocumentTabWithConfirmation(tab.index)
+                            } label: {
+                                Group {
+                                    if tab.dirty && !isHovered {
+                                        Circle()
+                                            .fill(Color.accentColor)
+                                            .frame(width: 6, height: 6)
+                                    } else {
+                                        Image(systemName: "xmark")
+                                            .font(.system(size: 9, weight: .semibold))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .frame(width: 14, height: 14)
+                            }
+                            .buttonStyle(.plain)
+                            .help(L10n.pick(isZh, "关闭标签页", "Close Tab"))
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: MacRadius.sm, style: .continuous)
+                            .fill(
+                                tab.active
+                                    ? MacSurfaceRole.controlWellBackground
+                                    : (isHovered ? Color.primary.opacity(0.05) : Color.clear)
+                            )
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: MacRadius.sm, style: .continuous)
+                            .strokeBorder(tab.active ? Color.primary.opacity(0.12) : .clear, lineWidth: 0.5)
+                    )
+                    .onHover { hovering in
+                        hoveredTabId = hovering ? tab.id : (hoveredTabId == tab.id ? nil : hoveredTabId)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel(tab.title)
+                    .accessibilityValue(tab.dirty ? L10n.pick(isZh, "未保存", "Unsaved") : "")
+                    .accessibilityAddTraits(tab.active ? [.isButton, .isSelected] : [.isButton])
+                    .accessibilityAction(named: L10n.pick(isZh, "关闭标签", "Close Tab")) {
+                        model.closeDocumentTabWithConfirmation(tab.index)
+                    }
+                }
+
+                Button {
+                    model.newDocumentTab()
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 22)
+                }
+                .buttonStyle(.plain)
+                .help(L10n.pick(isZh, "新建画布标签 (⌘T)", "New Tab (⌘T)"))
+                .accessibilityLabel(L10n.pick(isZh, "新建画布标签", "New Canvas Tab"))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+        }
+        .frame(height: 30)
+        .background(MacSurfaceRole.tabStripBackground)
+    }
+}
+
+private struct StatusFooterBar: View {
+    var model: StudioModel
+
+    var body: some View {
+        let isZh = model.isZh
+        let snap = model.snapshot
+        let activeToolLabel = ToolDescriptor.byId(snap.tool)?.label(isZh: isZh) ?? snap.tool
+
+        HStack(spacing: MacSpacing.md) {
+            if !snap.statusMessage.isEmpty {
+                Text(snap.statusMessage)
+                    .font(MacTypography.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+
+            Spacer(minLength: MacSpacing.sm)
+
+            HStack(spacing: 10) {
+                if snap.timelapseRecording && snap.timelapseFrames > 0 {
+                    Text("REC \(snap.timelapseFrames)f")
+                        .foregroundStyle(MacSurfaceRole.recordingIndicator)
+                }
+                if let pos = snap.cursorDocPos, pos.count == 2 {
+                    Text("\(Int(pos[0].rounded())), \(Int(pos[1].rounded()))")
+                        .foregroundStyle(.tertiary)
+                    Text("·")
+                        .foregroundStyle(.quaternary)
+                }
+                Text("\(snap.canvasWidth)×\(snap.canvasHeight)")
+                Text("·")
+                    .foregroundStyle(.quaternary)
+                Text("\(Int((snap.zoom * 100.0).rounded()))%")
+                Text("·")
+                    .foregroundStyle(.quaternary)
+                Text("\(Int(snap.rotationDeg.rounded()))°")
+                Text("·")
+                    .foregroundStyle(.quaternary)
+                Text(activeToolLabel)
+            }
+            .font(MacTypography.monoValue)
+            .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, MacSpacing.md)
+        .frame(height: 22)
+        .background(MacSurfaceRole.statusBarBackground)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(
+            L10n.pick(
+                isZh,
+                "状态栏：\(snap.canvasWidth)×\(snap.canvasHeight)，缩放 \(Int((snap.zoom * 100.0).rounded()))%，当前工具 \(activeToolLabel)",
+                "Status: \(snap.canvasWidth)×\(snap.canvasHeight), Zoom \(Int((snap.zoom * 100.0).rounded()))%, Tool \(activeToolLabel)"
+            )
+        )
+    }
+}

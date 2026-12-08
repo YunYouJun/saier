@@ -13,7 +13,9 @@ use saier_studio::i18n::{blend_label, tool_label, Locale};
 use saier_studio::keymap::{KeyChord, KeyCodeName, KeyCommand, KeymapPreset, KeymapRegistry};
 use saier_studio::prefs::{StudioPreferences, WindowGeometryPrefs};
 use saier_studio::theme::{ThemeRegistry, ThemeSpec};
-use saier_studio::{extract_initial_open_file, is_macos_app_bundle_exe, resolve_launch_mode};
+use saier_studio::{
+    extract_initial_open_file, is_macos_app_bundle_exe, resolve_launch_mode, McpStdioOptions,
+};
 
 #[test]
 fn selection_and_free_transform_commit_and_undo_cleanly() {
@@ -102,6 +104,15 @@ fn theme_spec_keymap_presets_and_plugins_work_end_to_end() {
     let json = dark.to_json_pretty().unwrap();
     let parsed = ThemeSpec::from_json(&json).unwrap();
     assert_eq!(dark, parsed);
+
+    let light = ThemeSpec::saier_light();
+    let light_json = light.to_json_pretty().unwrap();
+    let light_parsed = ThemeSpec::from_json(&light_json).unwrap();
+    assert_eq!(light, light_parsed);
+    assert!(light.control_bg[0] > light.panel_bg[0]);
+    assert!(light.panel_bg[0] > light.toolbar_bg[0]);
+    assert!(light.toolbar_bg[0] > light.canvas_backdrop[0]);
+    assert!(light.border[3] >= 30);
 
     let mut reg = ThemeRegistry::new();
     assert!(reg.active().is_dark);
@@ -592,4 +603,1789 @@ fn auto_system_theme_tracks_os_until_user_pins_theme() {
     assert_eq!(ctrl.themes().active().id, "saier_dark");
     assert!(!ctrl.apply_system_theme_if_auto(true));
     assert_eq!(ctrl.themes().active().id, "saier_dark");
+}
+
+#[test]
+fn mcp_stdio_options_parse_defaults_and_flags() {
+    let defaults = McpStdioOptions::parse(&["mcp-stdio".to_owned()]).unwrap();
+    assert_eq!(defaults, McpStdioOptions::default());
+
+    let parsed = McpStdioOptions::parse(&[
+        "mcp-stdio".to_owned(),
+        "--width".to_owned(),
+        "512".to_owned(),
+        "--height".to_owned(),
+        "768".to_owned(),
+        "--timelapse-max-dim".to_owned(),
+        "256".to_owned(),
+        "--no-timelapse".to_owned(),
+        "--no-trajectory".to_owned(),
+        "--no-hover".to_owned(),
+        "--project".to_owned(),
+        "/tmp/test-demo.saier".to_owned(),
+        "--autosave".to_owned(),
+    ])
+    .unwrap();
+    assert_eq!(parsed.width, 512);
+    assert_eq!(parsed.height, 768);
+    assert_eq!(parsed.timelapse_max_dim, 256);
+    assert!(!parsed.timelapse_enabled);
+    assert!(!parsed.trajectory_enabled);
+    assert!(!parsed.hover_trajectory_enabled);
+    assert_eq!(
+        parsed.project_path.as_deref(),
+        Some(Path::new("/tmp/test-demo.saier"))
+    );
+    assert!(parsed.autosave);
+
+    assert!(McpStdioOptions::parse(&["mcp-stdio".to_owned(), "--unknown".to_owned()]).is_err());
+    assert!(McpStdioOptions::parse(&[
+        "mcp-stdio".to_owned(),
+        "--width".to_owned(),
+        "4".to_owned()
+    ])
+    .is_err());
+}
+
+#[test]
+fn mcp_stdio_binary_headless_draw_record_and_autosave_project() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let tmp_dir = std::env::temp_dir().join(format!("saier-studio-mcp-bin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let project_path = tmp_dir.join("headless.saier");
+    let traj_json_path = tmp_dir.join("traj.json");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_saier-studio"))
+        .args([
+            "mcp-stdio",
+            "--width",
+            "256",
+            "--height",
+            "256",
+            "--timelapse-max-dim",
+            "128",
+            "--project",
+            project_path.to_str().unwrap(),
+            "--autosave",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn saier-studio mcp-stdio");
+
+    let requests = [
+        serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {
+                "name": "raster_draw_strokes",
+                "arguments": {
+                    "branch": "main",
+                    "layer_id": 1,
+                    "brush_preset": "pen",
+                    "radius": 6.0,
+                    "color": [0.9, 0.25, 0.2, 1.0],
+                    "keypoints": [[32.0, 32.0], [128.0, 96.0], [200.0, 180.0]]
+                }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {
+                "name": "recording_get_status",
+                "arguments": { "flush": true }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {
+                "name": "recording_export",
+                "arguments": {
+                    "kind": "trajectory_json",
+                    "output_path": traj_json_path.to_string_lossy()
+                }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {
+                "name": "recording_export",
+                "arguments": {
+                    "kind": "trajectory_replay_frame",
+                    "progress": 1.0,
+                    "max_dim": 128
+                }
+            }
+        }),
+    ];
+
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        for req in &requests {
+            writeln!(stdin, "{req}").unwrap();
+        }
+        stdin.flush().unwrap();
+    }
+
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "saier-studio mcp-stdio exited with {:?}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let responses: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(responses.len(), 5);
+    for resp in &responses[1..] {
+        assert_eq!(resp["result"]["isError"], false, "error response: {resp}");
+    }
+
+    let status_text = responses[2]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    let status: serde_json::Value = serde_json::from_str(status_text).unwrap();
+    assert_eq!(status["timelapse_attached"], true);
+    assert_eq!(status["trajectory"]["stroke_count"], 1);
+    assert!(status["timelapse"]["recorded_frames"].as_u64().unwrap() >= 1);
+
+    assert!(traj_json_path.is_file());
+    let replay_content = responses[4]["result"]["content"].as_array().unwrap();
+    assert_eq!(replay_content[0]["type"], "image");
+    assert_eq!(replay_content[0]["mimeType"], "image/png");
+
+    // Verify --autosave persisted the .saier database with both timelapse frames and trajectory blob.
+    assert!(project_path.is_file());
+    let db = saier_storage::SaierProjectDb::open(&project_path).unwrap();
+    let store = db.load_store().unwrap();
+    assert_eq!(store.snapshot("main").unwrap().canvas_size, (256, 256));
+    let tl_frames = db.load_timelapse_frames().unwrap();
+    assert!(!tl_frames.is_empty());
+    let traj_blob = db.load_trajectory_blob().unwrap().unwrap();
+    let strokes = saier_timelapse::TrajectoryRecorder::decode_zstd(&traj_blob).unwrap();
+    assert_eq!(strokes.len(), 1);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn controller_records_hover_travel_by_default_and_toggles_cursor_replay() {
+    use saier_studio::controller::ReplaySource;
+
+    let mut ctrl = StudioController::new();
+    let vm0 = ctrl.view_model();
+    assert!(vm0.timelapse_recording);
+    assert!(vm0.hover_trajectory_enabled);
+    assert!(vm0.replay_show_cursor);
+
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1440.0, 900.0);
+    // Stroke 1
+    let [sx0, sy0] = ctrl.doc_to_screen(100.0, 100.0);
+    let [sx1, sy1] = ctrl.doc_to_screen(180.0, 100.0);
+    ctrl.set_cursor_pos(Some([sx0, sy0]));
+    ctrl.begin_pointer(sx0, sy0, 1.0, 0.0);
+    ctrl.move_pointer(sx1, sy1, 1.0, 10.0);
+    ctrl.end_pointer();
+
+    // Hover travel between stroke 1 and stroke 2
+    for step in 1..=6 {
+        let t = (step as f32) / 6.0;
+        let [hx, hy] = ctrl.doc_to_screen(180.0 + t * 140.0, 100.0 + t * 120.0);
+        ctrl.set_cursor_pos(Some([hx, hy]));
+        std::thread::sleep(Duration::from_millis(28));
+    }
+
+    // Stroke 2
+    let [sx2, sy2] = ctrl.doc_to_screen(320.0, 220.0);
+    let [sx3, sy3] = ctrl.doc_to_screen(400.0, 220.0);
+    ctrl.begin_pointer(sx2, sy2, 1.0, 200.0);
+    ctrl.move_pointer(sx3, sy3, 1.0, 210.0);
+    ctrl.end_pointer();
+
+    assert_eq!(ctrl.view_model().trajectory_strokes, 2);
+
+    // Switch to StrokeTrajectory replay and verify ToggleReplayShowCursor visibly changes mid-replay pixels.
+    ctrl.apply_action(StudioAction::ToggleReplayMode, 1440.0, 900.0);
+    ctrl.apply_action(
+        StudioAction::SetReplaySource(ReplaySource::StrokeTrajectory),
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SetReplayProgress(0.45), 1440.0, 900.0);
+    let with_cursor = ctrl.composite_committed_rgba().unwrap();
+
+    ctrl.apply_action(StudioAction::ToggleReplayShowCursor, 1440.0, 900.0);
+    assert!(!ctrl.view_model().replay_show_cursor);
+    let without_cursor = ctrl.composite_committed_rgba().unwrap();
+    assert_ne!(with_cursor, without_cursor);
+
+    ctrl.apply_action(StudioAction::ToggleHoverTrajectory, 1440.0, 900.0);
+    assert!(!ctrl.view_model().hover_trajectory_enabled);
+}
+
+#[test]
+fn per_tab_autosave_quit_checks_inactive_tabs_and_safe_open_routes_cleanly() {
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "saier-studio-tabs-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let _cleanup = TempDirGuard(tmp_dir.clone());
+
+    let mut ctrl = StudioController::new();
+    ctrl.set_autosave_dir_for_test(tmp_dir.join("autosave"));
+    let tab0_autosave = ctrl.autosave_session_path_for_test().to_path_buf();
+
+    // Draw on Tab 0, switch to Tab 1 WITHOUT calling autosave first, then invoke autosave_if_dirty:
+    // inactive dirty Tab 0 MUST still be autosaved.
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1440.0, 900.0);
+    let [sx0, sy0] = ctrl.doc_to_screen(120.0, 120.0);
+    let [sx1, sy1] = ctrl.doc_to_screen(200.0, 120.0);
+    ctrl.begin_pointer(sx0, sy0, 1.0, 0.0);
+    ctrl.move_pointer(sx1, sy1, 1.0, 10.0);
+    ctrl.end_pointer();
+
+    // Open Tab 1 with distinct autosave path; draw on Tab 1 and autosave both tabs.
+    ctrl.apply_action(
+        StudioAction::NewDocumentTab {
+            width: 512,
+            height: 512,
+        },
+        1440.0,
+        900.0,
+    );
+    let tab1_autosave = ctrl.autosave_session_path_for_test().to_path_buf();
+    assert_ne!(tab0_autosave, tab1_autosave);
+    let [sx2, sy2] = ctrl.doc_to_screen(80.0, 80.0);
+    let [sx3, sy3] = ctrl.doc_to_screen(140.0, 80.0);
+    ctrl.begin_pointer(sx2, sy2, 1.0, 20.0);
+    ctrl.move_pointer(sx3, sy3, 1.0, 30.0);
+    ctrl.end_pointer();
+    ctrl.autosave_if_dirty();
+    assert!(tab0_autosave.is_file());
+    assert!(tab1_autosave.is_file());
+
+    // RequestCloseDocumentTab on dirty inactive Tab 0 must open close-tab confirmation, not silently drop it.
+    ctrl.apply_action(StudioAction::RequestCloseDocumentTab(0), 1440.0, 900.0);
+    assert!(ctrl.view_model().pending_close_tab_title.is_some());
+    assert_eq!(ctrl.view_model().tabs.len(), 2);
+    assert!(tab0_autosave.is_file());
+    ctrl.apply_action(StudioAction::CancelCloseTab, 1440.0, 900.0);
+    assert!(ctrl.view_model().pending_close_tab_title.is_none());
+
+    // Saving Tab 1 must only delete Tab 1's autosave, preserving Tab 0's recovery file.
+    let tab1_save = tmp_dir.join("tab1.saier");
+    ctrl.apply_action(
+        StudioAction::SaveProjectAs(tab1_save.clone()),
+        1440.0,
+        900.0,
+    );
+    assert!(!tab1_autosave.exists());
+    assert!(tab0_autosave.is_file());
+
+    // Tab 1 is clean while inactive Tab 0 is dirty -> RequestQuit must open confirm dialog, NOT approve quit.
+    assert!(ctrl.has_any_unsaved_changes());
+    ctrl.apply_action(StudioAction::RequestQuit, 1440.0, 900.0);
+    assert!(!ctrl.should_quit());
+    assert!(ctrl.view_model().quit_confirm_open);
+
+    // SaveAndQuit saves inactive dirty Tab 0 (giving it a path or saving to its target) and approves quit.
+    ctrl.apply_action(StudioAction::SwitchDocumentTab(0), 1440.0, 900.0);
+    let tab0_save = tmp_dir.join("tab0.saier");
+    ctrl.apply_action(
+        StudioAction::SaveProjectAs(tab0_save.clone()),
+        1440.0,
+        900.0,
+    );
+    assert!(!tab0_autosave.exists());
+
+    // Dirty Tab 0 again, switch back to clean Tab 1, draw nothing, and test OpenRecentArtwork opens a new tab.
+    ctrl.apply_action(StudioAction::SwitchDocumentTab(0), 1440.0, 900.0);
+    ctrl.begin_pointer(sx0, sy0, 1.0, 40.0);
+    ctrl.move_pointer(sx1, sy1, 1.0, 50.0);
+    ctrl.end_pointer();
+    let count_before_open = ctrl.view_model().tabs.len();
+    ctrl.apply_action(
+        StudioAction::OpenRecentArtwork(tab1_save.clone()),
+        1440.0,
+        900.0,
+    );
+    // Because tab1_save is already open in Tab 1, it focuses Tab 1 cleanly instead of overwriting Tab 0.
+    assert_eq!(ctrl.view_model().tabs.len(), count_before_open);
+    assert!(ctrl.has_any_unsaved_changes());
+
+    // Verify opening an untracked .saier file on a dirty tab creates a new tab instead of overwriting.
+    let extra_save = tmp_dir.join("extra.saier");
+    std::fs::copy(&tab1_save, &extra_save).unwrap();
+    ctrl.apply_action(StudioAction::SwitchDocumentTab(0), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::OpenRecentArtwork(extra_save), 1440.0, 900.0);
+    assert_eq!(ctrl.view_model().tabs.len(), count_before_open + 1);
+
+    // Verify atomic fallback path reservation creates distinct non-colliding files strictly in tmp_dir.
+    let existing_single = tmp_dir.join(saier_studio::controller::DEFAULT_PROJECT_PATH);
+    std::fs::write(&existing_single, b"keep-me").unwrap();
+    let non_colliding_1 =
+        saier_studio::controller::next_non_colliding_project_path_in_dir(&tmp_dir, 1, true)
+            .unwrap();
+    let non_colliding_2 =
+        saier_studio::controller::next_non_colliding_project_path_in_dir(&tmp_dir, 1, true)
+            .unwrap();
+    assert_ne!(non_colliding_1, existing_single);
+    assert_ne!(non_colliding_2, existing_single);
+    assert_ne!(non_colliding_1, non_colliding_2);
+    assert!(non_colliding_1.is_file());
+    assert!(non_colliding_2.is_file());
+    assert_eq!(std::fs::read(&existing_single).unwrap(), b"keep-me");
+
+    // Verify blocking modal input flag is active during confirmation dialogs.
+    assert!(ctrl.has_blocking_modal());
+
+    // Explicitly verify SaveAndQuit saves a dirty inactive tab when another clean tab is active.
+    ctrl.apply_action(StudioAction::SaveAndQuit, 1440.0, 900.0);
+    assert!(ctrl.should_quit());
+    assert!(!ctrl.has_any_unsaved_changes());
+    assert!(!ctrl.has_blocking_modal());
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn desktop_flood_fill_triggers_nonblocking_spread_animation_and_records_trajectory() {
+    let mut ctrl = StudioController::new();
+    let _ = ctrl.sync_committed_cache_full();
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::FloodFill),
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SetColor([0.05, 0.45, 0.95, 1.0]),
+        1440.0,
+        900.0,
+    );
+
+    let [sx, sy] = ctrl.doc_to_screen(320.0, 320.0);
+    ctrl.begin_pointer(sx, sy, 1.0, 0.0);
+    ctrl.end_pointer();
+
+    assert!(ctrl.has_active_fill_spread());
+    assert_eq!(ctrl.view_model().trajectory_strokes, 1);
+
+    // Primed frame 0 + mid-animation ticks stream tight sub-rects cleanly and finish automatically.
+    assert!(ctrl.has_live_dirty());
+    let rects0 = ctrl.flush_live_dirty_rects();
+    assert_eq!(rects0.len(), 1);
+    assert!(ctrl.tick_fill_spread(0.05));
+    assert_eq!(ctrl.flush_live_dirty_rects().len(), 1);
+
+    assert!(ctrl.tick_fill_spread(0.30));
+    assert!(!ctrl.has_active_fill_spread());
+    let _ = ctrl.flush_live_dirty_rects();
+
+    // Final cached pixel at fill location matches full color.
+    let (cw, _) = ctrl.canvas_size();
+    let idx = ((320 * cw + 320) as usize) * 4;
+    let cached = ctrl.committed_rgba_cache();
+    assert!(
+        cached[idx + 2] > 235 && cached[idx] < 95,
+        "px={:?}",
+        &cached[idx..idx + 4]
+    );
+}
+
+#[test]
+fn close_tab_confirmation_targets_stable_tab_id_when_earlier_tab_closes() {
+    let mut ctrl = StudioController::new();
+    let _ = ctrl.sync_committed_cache_full();
+
+    // Tab 0 (A, clean), Tab 1 (B, dirty), Tab 2 (C, dirty).
+    ctrl.apply_action(
+        StudioAction::NewDocumentTab {
+            width: 256,
+            height: 256,
+        },
+        1440.0,
+        900.0,
+    );
+    let [sx, sy] = ctrl.doc_to_screen(100.0, 100.0);
+    ctrl.begin_pointer(sx, sy, 1.0, 0.0);
+    ctrl.move_pointer(sx + 20.0, sy, 1.0, 8.0);
+    ctrl.end_pointer();
+    ctrl.apply_action(
+        StudioAction::NewDocumentTab {
+            width: 256,
+            height: 256,
+        },
+        1440.0,
+        900.0,
+    );
+    ctrl.begin_pointer(sx, sy, 1.0, 0.0);
+    ctrl.move_pointer(sx + 20.0, sy, 1.0, 8.0);
+    ctrl.end_pointer();
+
+    let vm_initial = ctrl.view_model();
+    assert_eq!(vm_initial.tabs.len(), 3);
+    let id_b = vm_initial.tabs[1].id;
+    let id_c = vm_initial.tabs[2].id;
+
+    // Request close on Tab 1 (B) while dirty -> modal opens targeting B's stable ID.
+    ctrl.apply_action(StudioAction::RequestCloseDocumentTab(1), 1440.0, 900.0);
+    assert!(ctrl.has_blocking_modal());
+
+    // Even if Tab 0 (A) is closed before the user confirms, Tab B (not C) is discarded!
+    ctrl.apply_action(StudioAction::CloseDocumentTab(0), 1440.0, 900.0);
+    assert!(ctrl.has_blocking_modal());
+    ctrl.apply_action(StudioAction::ConfirmCloseTabDiscard, 1440.0, 900.0);
+    assert!(!ctrl.has_blocking_modal());
+
+    let remaining_ids: Vec<u64> = ctrl.view_model().tabs.iter().map(|t| t.id).collect();
+    assert_eq!(remaining_ids, vec![id_c]);
+    assert!(!remaining_ids.contains(&id_b));
+}
+
+#[test]
+fn next_non_colliding_project_path_errors_on_unwritable_dir() {
+    let missing_dir = std::env::temp_dir()
+        .join(format!("saier_missing_dir_{}", std::process::id()))
+        .join("nonexistent");
+    let err =
+        saier_studio::controller::next_non_colliding_project_path_in_dir(&missing_dir, 1, true)
+            .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+}
+
+#[cfg(unix)]
+#[test]
+fn save_and_quit_deduplicates_canonical_symlink_targets_across_tabs() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("saier_save_quit_canon_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let real_path = tmp_dir.join("shared.saier");
+    let alias_path = tmp_dir.join("alias.saier");
+
+    let mut ctrl = StudioController::new();
+    let _ = ctrl.sync_committed_cache_full();
+    ctrl.apply_action(
+        StudioAction::SaveProjectAs(real_path.clone()),
+        1440.0,
+        900.0,
+    );
+    std::os::unix::fs::symlink(&real_path, &alias_path).unwrap();
+
+    // Draw on Tab 0 (backed by real_path).
+    let [sx, sy] = ctrl.doc_to_screen(200.0, 200.0);
+    ctrl.begin_pointer(sx, sy, 1.0, 0.0);
+    ctrl.move_pointer(sx + 20.0, sy, 1.0, 8.0);
+    ctrl.end_pointer();
+
+    // Open alias_path in Tab 1 by loading it there, then make Tab 1 dirty too.
+    ctrl.apply_action(
+        StudioAction::NewDocumentTab {
+            width: 512,
+            height: 512,
+        },
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::LoadProjectFrom(alias_path), 1440.0, 900.0);
+    ctrl.begin_pointer(sx, sy, 1.0, 0.0);
+    ctrl.move_pointer(sx, sy + 20.0, 1.0, 8.0);
+    ctrl.end_pointer();
+
+    ctrl.apply_action(StudioAction::RequestQuit, 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SaveAndQuit, 1440.0, 900.0);
+
+    assert!(ctrl.should_quit());
+    let tabs = ctrl.view_model().tabs;
+    assert_eq!(tabs.len(), 2);
+    // Count .saier regular files in tmp_dir: must be 2 distinct saved files (shared.saier + fallback)!
+    let saved_files: Vec<std::path::PathBuf> = std::fs::read_dir(&tmp_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension().is_some_and(|e| e == "saier")
+                && std::fs::symlink_metadata(p)
+                    .map(|m| !m.file_type().is_symlink())
+                    .unwrap_or(false)
+        })
+        .collect();
+    assert_eq!(
+        saved_files.len(),
+        2,
+        "expected 2 distinct saved project files, got {saved_files:?}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn tab_switch_during_fill_spread_clears_animation_without_panic() {
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 1024,
+            height: 1024,
+        },
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::FloodFill),
+        1440.0,
+        900.0,
+    );
+
+    let [sx, sy] = ctrl.doc_to_screen(512.0, 512.0);
+    ctrl.begin_pointer(sx, sy, 1.0, 0.0);
+    ctrl.end_pointer();
+    assert!(
+        ctrl.has_active_fill_spread(),
+        "expected active fill spread after FloodFill on 1024x1024 canvas"
+    );
+
+    // Switch to a smaller 256x256 tab mid-animation; spread animation must reset safely.
+    ctrl.apply_action(
+        StudioAction::NewDocumentTab {
+            width: 256,
+            height: 256,
+        },
+        1440.0,
+        900.0,
+    );
+    assert!(!ctrl.has_active_fill_spread());
+    assert_eq!(ctrl.canvas_size(), (256, 256));
+
+    // Stepping animation and flushing live dirty rects on the smaller canvas must not panic.
+    ctrl.tick_fill_spread(0.05);
+    let _ = ctrl.flush_live_dirty_rects();
+
+    ctrl.apply_action(StudioAction::SwitchDocumentTab(0), 1440.0, 900.0);
+    assert!(!ctrl.has_active_fill_spread());
+    assert_eq!(ctrl.canvas_size(), (1024, 1024));
+}
+
+#[test]
+fn restore_autosave_on_dirty_tab_opens_new_tab() {
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 1024,
+            height: 1024,
+        },
+        1440.0,
+        900.0,
+    );
+
+    // Write a 512x512 recovery database into an isolated temp directory (never touching host app-data dir).
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "saier-studio-restore-autosave-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let recovery_path = tmp_dir.join("recovery.saier");
+    {
+        let mut store =
+            saier_command::DocumentStore::new(512, 512, saier_scene::ColorProfile::default());
+        let layer_id = store.alloc_node_id();
+        store
+            .commit(
+                "main",
+                "RecoveredLayer",
+                saier_command::AuthorKind::Human,
+                saier_command::KernelCommand::MutateSceneTree(saier_command::TreeOp::CreateNode {
+                    id: layer_id,
+                    parent: saier_scene::NodeId(0),
+                    index: None,
+                    name: "RecoveredLayer".to_owned(),
+                    kind: saier_command::NodeKind::Raster,
+                    semantic: saier_scene::SemanticMeta::default(),
+                }),
+            )
+            .unwrap();
+        let mut db = saier_storage::SaierProjectDb::open(&recovery_path).unwrap();
+        db.save_store(&store).unwrap();
+    }
+    ctrl.set_autosave_available_path_for_test(Some(recovery_path.clone()));
+
+    // Dirty the current 1024x1024 tab before triggering RestoreAutosave.
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1440.0, 900.0);
+    let [sx0, sy0] = ctrl.doc_to_screen(100.0, 100.0);
+    let [sx1, sy1] = ctrl.doc_to_screen(160.0, 100.0);
+    ctrl.begin_pointer(sx0, sy0, 1.0, 0.0);
+    ctrl.move_pointer(sx1, sy1, 1.0, 10.0);
+    ctrl.end_pointer();
+    assert!(ctrl.has_any_unsaved_changes());
+
+    ctrl.apply_action(StudioAction::RestoreAutosave, 1440.0, 900.0);
+    let vm = ctrl.view_model();
+    assert_eq!(
+        vm.tabs.len(),
+        2,
+        "expected RestoreAutosave on dirty tab to open a new tab"
+    );
+    assert_eq!(ctrl.canvas_size(), (512, 512));
+
+    // Original dirty 1024x1024 tab must still exist untouched.
+    ctrl.apply_action(StudioAction::SwitchDocumentTab(0), 1440.0, 900.0);
+    assert_eq!(ctrl.canvas_size(), (1024, 1024));
+    assert!(ctrl.has_any_unsaved_changes());
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn oversized_project_load_rejected_against_gpu_limit() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "saier-studio-gpu-limit-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let big_path = tmp_dir.join("big-1280.saier");
+
+    let mut saver = StudioController::new();
+    saver.apply_action(
+        StudioAction::NewCanvas {
+            width: 1280,
+            height: 1280,
+        },
+        1440.0,
+        900.0,
+    );
+    saver.apply_action(StudioAction::SaveProjectAs(big_path.clone()), 1440.0, 900.0);
+    assert!(big_path.is_file());
+
+    let mut loader = StudioController::new();
+    loader.apply_action(
+        StudioAction::NewCanvas {
+            width: 128,
+            height: 128,
+        },
+        1440.0,
+        900.0,
+    );
+    loader.set_max_gpu_canvas_dim(1024);
+    assert_eq!(loader.max_gpu_canvas_dim(), 1024);
+
+    loader.apply_action(StudioAction::LoadProjectFrom(big_path), 1440.0, 900.0);
+    assert_eq!(
+        loader.canvas_size(),
+        (128, 128),
+        "expected oversized project load to be rejected and preserve current canvas"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn mcp_cli_autosave_preserves_external_edits_when_unmodified_and_fails_on_unwritable_dest() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "saier-studio-mcp-autosave-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let proj_path = tmp_dir.join("external.saier");
+
+    // Seed initial project with layer "Initial".
+    let mut initial_store =
+        saier_command::DocumentStore::new(256, 256, saier_scene::ColorProfile::default());
+    let l1 = initial_store.alloc_node_id();
+    initial_store
+        .commit(
+            "main",
+            "Create Initial",
+            saier_command::AuthorKind::Human,
+            saier_command::KernelCommand::MutateSceneTree(saier_command::TreeOp::CreateNode {
+                id: l1,
+                parent: saier_scene::NodeId(0),
+                index: None,
+                name: "Initial".to_owned(),
+                kind: saier_command::NodeKind::Raster,
+                semantic: saier_scene::SemanticMeta::default(),
+            }),
+        )
+        .unwrap();
+    {
+        let mut db = saier_storage::SaierProjectDb::open(&proj_path).unwrap();
+        db.save_store(&initial_store).unwrap();
+    }
+
+    // Part A: Launch `saier-studio mcp-stdio --project ... --autosave`, run read-only initialize,
+    // externally modify `proj_path`, then close stdin. Unmodified server must NOT overwrite external edit.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_saier-studio"))
+        .arg("mcp-stdio")
+        .arg("--no-timelapse")
+        .arg("--project")
+        .arg(&proj_path)
+        .arg("--autosave")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert!(line.contains("\"id\":1"));
+
+    // External writer saves an updated version while mcp-stdio holds no mutations.
+    let mut external_store =
+        saier_command::DocumentStore::new(256, 256, saier_scene::ColorProfile::default());
+    let l2 = external_store.alloc_node_id();
+    external_store
+        .commit(
+            "main",
+            "ExternalEdit",
+            saier_command::AuthorKind::Human,
+            saier_command::KernelCommand::MutateSceneTree(saier_command::TreeOp::CreateNode {
+                id: l2,
+                parent: saier_scene::NodeId(0),
+                index: None,
+                name: "ExternalEdit".to_owned(),
+                kind: saier_command::NodeKind::Raster,
+                semantic: saier_scene::SemanticMeta::default(),
+            }),
+        )
+        .unwrap();
+    {
+        let mut db = saier_storage::SaierProjectDb::open(&proj_path).unwrap();
+        db.save_store(&external_store).unwrap();
+    }
+
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(
+        status.success(),
+        "expected clean exit on unmodified read-only session"
+    );
+
+    let db_after = saier_storage::SaierProjectDb::open(&proj_path).unwrap();
+    let loaded_after = db_after.load_store().unwrap();
+    let outline = loaded_after.snapshot("main").unwrap().to_outline();
+    assert_eq!(outline.root.children[0].name, "ExternalEdit");
+    drop(db_after);
+
+    // Part B: Mutating session with --autosave pointing under a regular-file parent must exit non-zero.
+    let blocker_file = tmp_dir.join("not-a-dir");
+    std::fs::write(&blocker_file, b"file").unwrap();
+    let impossible_dest = blocker_file.join("out.saier");
+
+    let mut fail_child = Command::new(env!("CARGO_BIN_EXE_saier-studio"))
+        .arg("mcp-stdio")
+        .arg("--no-timelapse")
+        .arg("--project")
+        .arg(&impossible_dest)
+        .arg("--autosave")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    {
+        let mut f_stdin = fail_child.stdin.take().unwrap();
+        writeln!(
+            f_stdin,
+            "{}",
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "layer_mutate",
+                    "arguments": {
+                        "branch": "main",
+                        "action": "create",
+                        "kind": "raster",
+                        "name": "DirtyLayer"
+                    }
+                }
+            })
+        )
+        .unwrap();
+        f_stdin.flush().unwrap();
+    }
+    let fail_output = fail_child.wait_with_output().unwrap();
+    assert!(
+        !fail_output.status.success(),
+        "expected non-zero exit code when autosave destination is unwritable"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn mcp_cli_autosave_rejects_external_edits_when_dirty_or_after_project_io_switch() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "saier-studio-mcp-conflict-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    for switch_path_mid_session in [false, true] {
+        let proj_a = tmp_dir.join(format!("proj-a-{switch_path_mid_session}.saier"));
+        let proj_b = tmp_dir.join(format!("proj-b-{switch_path_mid_session}.saier"));
+
+        let mut store_a =
+            saier_command::DocumentStore::new(256, 256, saier_scene::ColorProfile::default());
+        let l1 = store_a.alloc_node_id();
+        store_a
+            .commit(
+                "main",
+                "Create SeedA",
+                saier_command::AuthorKind::Human,
+                saier_command::KernelCommand::MutateSceneTree(saier_command::TreeOp::CreateNode {
+                    id: l1,
+                    parent: saier_scene::NodeId(0),
+                    index: None,
+                    name: "SeedA".to_owned(),
+                    kind: saier_command::NodeKind::Raster,
+                    semantic: saier_scene::SemanticMeta::default(),
+                }),
+            )
+            .unwrap();
+        {
+            let mut db = saier_storage::SaierProjectDb::open(&proj_a).unwrap();
+            db.save_store(&store_a).unwrap();
+        }
+
+        let mut child = Command::new(env!("CARGO_BIN_EXE_saier-studio"))
+            .arg("mcp-stdio")
+            .arg("--no-timelapse")
+            .arg("--project")
+            .arg(&proj_a)
+            .arg("--autosave")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let mut stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        writeln!(
+            stdin,
+            "{}",
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "layer_mutate",
+                    "arguments": {
+                        "branch": "main",
+                        "action": "create",
+                        "kind": "raster",
+                        "name": "McpDirtyLayer"
+                    }
+                }
+            })
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.contains("\"id\":1"));
+
+        if switch_path_mid_session {
+            writeln!(
+                stdin,
+                "{}",
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "project_io",
+                        "arguments": {
+                            "action": "save",
+                            "path": proj_b.to_string_lossy()
+                        }
+                    }
+                })
+            )
+            .unwrap();
+            writeln!(
+                stdin,
+                "{}",
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "layer_mutate",
+                        "arguments": {
+                            "branch": "main",
+                            "action": "create",
+                            "kind": "raster",
+                            "name": "McpEditAfterSwitch"
+                        }
+                    }
+                })
+            )
+            .unwrap();
+            stdin.flush().unwrap();
+            for _ in 0..2 {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+            }
+        }
+
+        // External writer updates proj_a before MCP exits.
+        let mut ext_store =
+            saier_command::DocumentStore::new(256, 256, saier_scene::ColorProfile::default());
+        let lext = ext_store.alloc_node_id();
+        ext_store
+            .commit(
+                "main",
+                "ExternalWinner",
+                saier_command::AuthorKind::Human,
+                saier_command::KernelCommand::MutateSceneTree(saier_command::TreeOp::CreateNode {
+                    id: lext,
+                    parent: saier_scene::NodeId(0),
+                    index: None,
+                    name: "ExternalWinner".to_owned(),
+                    kind: saier_command::NodeKind::Raster,
+                    semantic: saier_scene::SemanticMeta::default(),
+                }),
+            )
+            .unwrap();
+        {
+            let mut db = saier_storage::SaierProjectDb::open(&proj_a).unwrap();
+            db.save_store(&ext_store).unwrap();
+        }
+
+        drop(stdin);
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            !output.status.success(),
+            "expected non-zero exit on stale autosave conflict (switch={switch_path_mid_session})"
+        );
+
+        let db_check = saier_storage::SaierProjectDb::open(&proj_a).unwrap();
+        let outline = db_check
+            .load_store()
+            .unwrap()
+            .snapshot("main")
+            .unwrap()
+            .to_outline();
+        assert_eq!(outline.root.children.len(), 1);
+        assert_eq!(outline.root.children[0].name, "ExternalWinner");
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn drop_file_opens_new_tab_when_active_tab_is_dirty_and_imports_png_as_layer() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "saier-studio-drop-file-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let dropped_proj = tmp_dir.join("dropped.saier");
+    let dropped_png = tmp_dir.join("overlay.png");
+
+    // Prepare dropped .saier (128x128) and dropped .png (8x8).
+    {
+        let mut saver = StudioController::new();
+        saver.set_autosave_dir_for_test(tmp_dir.join("autosave-saver"));
+        saver.apply_action(
+            StudioAction::NewCanvas {
+                width: 128,
+                height: 128,
+            },
+            1440.0,
+            900.0,
+        );
+        saver.apply_action(
+            StudioAction::SaveProjectAs(dropped_proj.clone()),
+            1440.0,
+            900.0,
+        );
+    }
+    {
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 8, 8);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            let pixels = vec![255u8; 8 * 8 * 4];
+            writer.write_image_data(&pixels).unwrap();
+        }
+        std::fs::write(&dropped_png, png_bytes).unwrap();
+    }
+
+    let mut ctrl = StudioController::new();
+    ctrl.set_autosave_dir_for_test(tmp_dir.join("autosave-ctrl"));
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 512,
+            height: 512,
+        },
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1440.0, 900.0);
+    let [sx0, sy0] = ctrl.doc_to_screen(80.0, 80.0);
+    let [sx1, sy1] = ctrl.doc_to_screen(140.0, 80.0);
+    ctrl.begin_pointer(sx0, sy0, 1.0, 0.0);
+    ctrl.move_pointer(sx1, sy1, 1.0, 10.0);
+    ctrl.end_pointer();
+    assert!(ctrl.has_unsaved_changes());
+
+    // Dropping a .saier on a dirty tab opens a new tab instead of overwriting dirty work.
+    ctrl.apply_action(StudioAction::DropFile(dropped_proj), 1440.0, 900.0);
+    assert_eq!(ctrl.view_model().tabs.len(), 2);
+    assert_eq!(ctrl.canvas_size(), (128, 128));
+
+    // Dropping a .png imports as a layer in the active tab rather than opening a tab.
+    let layers_before = ctrl.view_model().layers.len();
+    ctrl.apply_action(StudioAction::DropFile(dropped_png), 1440.0, 900.0);
+    assert_eq!(ctrl.view_model().tabs.len(), 2);
+    assert_eq!(ctrl.view_model().layers.len(), layers_before + 1);
+
+    // Tab 0 (dirty 512x512 artwork) remains intact.
+    ctrl.apply_action(StudioAction::SwitchDocumentTab(0), 1440.0, 900.0);
+    assert_eq!(ctrl.canvas_size(), (512, 512));
+    assert!(ctrl.has_unsaved_changes());
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn save_as_to_recovery_path_or_symlink_is_rejected_and_preserves_file_on_close() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "saier-studio-recovery-save-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let recovery_dir = tmp_dir.join("autosave");
+    std::fs::create_dir_all(&recovery_dir).unwrap();
+    let recovered_file = recovery_dir.join("session-old-1.saier");
+
+    {
+        let mut store =
+            saier_command::DocumentStore::new(512, 512, saier_scene::ColorProfile::default());
+        let l1 = store.alloc_node_id();
+        store
+            .commit(
+                "main",
+                "Recovered",
+                saier_command::AuthorKind::Human,
+                saier_command::KernelCommand::MutateSceneTree(saier_command::TreeOp::CreateNode {
+                    id: l1,
+                    parent: saier_scene::NodeId(0),
+                    index: None,
+                    name: "Recovered".to_owned(),
+                    kind: saier_command::NodeKind::Raster,
+                    semantic: saier_scene::SemanticMeta::default(),
+                }),
+            )
+            .unwrap();
+        let mut db = saier_storage::SaierProjectDb::open(&recovered_file).unwrap();
+        db.save_store(&store).unwrap();
+    }
+
+    let mut ctrl = StudioController::new();
+    ctrl.set_autosave_dir_for_test(recovery_dir);
+    ctrl.set_autosave_available_path_for_test(Some(recovered_file.clone()));
+    ctrl.apply_action(StudioAction::RestoreAutosave, 1440.0, 900.0);
+    assert!(ctrl.has_unsaved_changes());
+
+    // Saving back over the recovery path must be refused.
+    ctrl.apply_action(
+        StudioAction::SaveProjectAs(recovered_file.clone()),
+        1440.0,
+        900.0,
+    );
+    assert!(ctrl.has_unsaved_changes());
+
+    #[cfg(unix)]
+    {
+        let symlink_dest = tmp_dir.join("alias-to-recovery.saier");
+        std::os::unix::fs::symlink(&recovered_file, &symlink_dest).unwrap();
+        ctrl.apply_action(StudioAction::SaveProjectAs(symlink_dest), 1440.0, 900.0);
+        assert!(ctrl.has_unsaved_changes());
+    }
+
+    // Saving to a normal user path succeeds, cleans recovery, and closing the tab preserves user file.
+    let user_dest = tmp_dir.join("user-art.saier");
+    ctrl.apply_action(
+        StudioAction::SaveProjectAs(user_dest.clone()),
+        1440.0,
+        900.0,
+    );
+    assert!(!ctrl.has_unsaved_changes());
+    assert!(user_dest.is_file());
+
+    ctrl.apply_action(
+        StudioAction::NewDocumentTab {
+            width: 256,
+            height: 256,
+        },
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::CloseDocumentTab(0), 1440.0, 900.0);
+    assert!(
+        user_dest.is_file(),
+        "expected saved user project to remain intact after closing tab"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn undo_to_oversized_historical_canvas_is_rejected_against_gpu_limit() {
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 1280,
+            height: 1280,
+        },
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(
+        StudioAction::ResizeCanvas {
+            width: 512,
+            height: 512,
+            anchor_center: true,
+        },
+        1440.0,
+        900.0,
+    );
+    assert_eq!(ctrl.canvas_size(), (512, 512));
+
+    ctrl.set_max_gpu_canvas_dim(1024);
+    ctrl.apply_action(StudioAction::Undo, 1440.0, 900.0);
+    assert_eq!(
+        ctrl.canvas_size(),
+        (512, 512),
+        "expected undo back to 1280x1280 to be rejected when GPU limit is 1024"
+    );
+
+    // Restore limit to redo down -> make oversized second edit, resize down, shrink limit, and test Redo rejection too.
+    let mut ctrl2 = StudioController::new();
+    ctrl2.apply_action(
+        StudioAction::NewCanvas {
+            width: 512,
+            height: 512,
+        },
+        1440.0,
+        900.0,
+    );
+    ctrl2.apply_action(
+        StudioAction::ResizeCanvas {
+            width: 1280,
+            height: 1280,
+            anchor_center: true,
+        },
+        1440.0,
+        900.0,
+    );
+    ctrl2.apply_action(StudioAction::Undo, 1440.0, 900.0);
+    assert_eq!(ctrl2.canvas_size(), (512, 512));
+    ctrl2.set_max_gpu_canvas_dim(1024);
+    ctrl2.apply_action(StudioAction::Redo, 1440.0, 900.0);
+    assert_eq!(
+        ctrl2.canvas_size(),
+        (512, 512),
+        "expected redo forward to 1280x1280 to be rejected when GPU limit is 1024"
+    );
+}
+
+#[test]
+fn selection_clipped_flood_fill_replay_stays_inside_selection() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "saier-studio-sel-fill-replay-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let proj_path = tmp_dir.join("sel-fill.saier");
+
+    let mut ctrl = StudioController::new();
+    ctrl.set_autosave_dir_for_test(tmp_dir.join("autosave"));
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 256,
+            height: 256,
+        },
+        1440.0,
+        900.0,
+    );
+
+    // Create a rectangular selection over [60..140, 60..140].
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::SelectRect),
+        1440.0,
+        900.0,
+    );
+    let [sx0, sy0] = ctrl.doc_to_screen(60.0, 60.0);
+    let [sx1, sy1] = ctrl.doc_to_screen(140.0, 140.0);
+    ctrl.begin_pointer(sx0, sy0, 1.0, 0.0);
+    ctrl.move_pointer(sx1, sy1, 1.0, 10.0);
+    ctrl.end_pointer();
+
+    // FloodFill inside selection with bright red.
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::FloodFill),
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SetColor([0.95, 0.05, 0.05, 1.0]),
+        1440.0,
+        900.0,
+    );
+    let [fx, fy] = ctrl.doc_to_screen(100.0, 100.0);
+    ctrl.begin_pointer(fx, fy, 1.0, 20.0);
+    ctrl.end_pointer();
+
+    // Finish spread animation & save project so we inspect persisted trajectory replay.
+    ctrl.tick_fill_spread(1.0);
+    ctrl.apply_action(
+        StudioAction::SaveProjectAs(proj_path.clone()),
+        1440.0,
+        900.0,
+    );
+    assert!(ctrl.last_save_succeeded());
+
+    let db = saier_storage::SaierProjectDb::open_readonly(&proj_path).unwrap();
+    let blob = db.load_trajectory_blob().unwrap().unwrap();
+    let strokes = saier_timelapse::TrajectoryRecorder::decode_zstd(&blob).unwrap();
+    let mut rec = saier_timelapse::TrajectoryRecorder::new();
+    rec.replace_strokes(strokes);
+    let replay = rec.render_replay_rgba_with_options(
+        256,
+        256,
+        1.0,
+        saier_timelapse::TrajectoryReplayOptions {
+            paper_rgba: [255, 255, 255, 255],
+            show_cursor: false,
+            include_hover: false,
+            animate_fills: true,
+        },
+    );
+
+    let px = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 256 + x) * 4;
+        [replay[i], replay[i + 1], replay[i + 2], replay[i + 3]]
+    };
+    let live = ctrl.composite_committed_rgba().unwrap();
+    let live_px = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 256 + x) * 4;
+        [live[i], live[i + 1], live[i + 2], live[i + 3]]
+    };
+    let inside = px(100, 100);
+    let live_in = live_px(100, 100);
+    assert!(
+        inside[0] > 230
+            && inside[1] < 80
+            && inside[2] < 80
+            && inside[0].abs_diff(live_in[0]) <= 3
+            && inside[1].abs_diff(live_in[1]) <= 3,
+        "expected red inside selection matching canvas, replay={inside:?}, live={live_in:?}"
+    );
+    let outside = px(20, 20);
+    assert_eq!(
+        outside,
+        [255, 255, 255, 255],
+        "replay leaked outside selection: {outside:?}"
+    );
+    let live_out = live_px(20, 20);
+    assert_ne!(
+        live_out, live_in,
+        "canvas should not be filled outside selection"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn studio_stale_same_project_save_is_rejected_and_atomic() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "saier-studio-stale-save-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let proj_path = tmp_dir.join("shared.saier");
+
+    {
+        let mut init = StudioController::new();
+        init.set_autosave_dir_for_test(tmp_dir.join("autosave-init"));
+        init.apply_action(
+            StudioAction::NewCanvas {
+                width: 128,
+                height: 128,
+            },
+            1440.0,
+            900.0,
+        );
+        init.apply_action(
+            StudioAction::SaveProjectAs(proj_path.clone()),
+            1440.0,
+            900.0,
+        );
+        assert!(init.last_save_succeeded());
+    }
+
+    // Two Studio windows/controllers open the same project.
+    let mut win1 = StudioController::new();
+    win1.set_autosave_dir_for_test(tmp_dir.join("autosave-w1"));
+    win1.apply_action(
+        StudioAction::LoadProjectFrom(proj_path.clone()),
+        1440.0,
+        900.0,
+    );
+
+    let mut win2 = StudioController::new();
+    win2.set_autosave_dir_for_test(tmp_dir.join("autosave-w2"));
+    win2.apply_action(
+        StudioAction::LoadProjectFrom(proj_path.clone()),
+        1440.0,
+        900.0,
+    );
+
+    // Window 1 saves first -> succeeds.
+    win1.apply_action(StudioAction::AddRasterLayer, 1440.0, 900.0);
+    let win1_layers = win1.view_model().layers.len();
+    win1.apply_action(StudioAction::SaveProject, 1440.0, 900.0);
+    assert!(win1.last_save_succeeded());
+
+    // Window 2 has stale fingerprint -> saving back to same path must be rejected and leave Window 1's save intact!
+    win2.apply_action(StudioAction::AddVectorLayer, 1440.0, 900.0);
+    win2.apply_action(StudioAction::AddVectorLayer, 1440.0, 900.0);
+    win2.apply_action(StudioAction::SaveProject, 1440.0, 900.0);
+    assert!(
+        !win2.last_save_succeeded(),
+        "stale save from second window must be rejected"
+    );
+    assert!(win2.has_unsaved_changes());
+
+    let db = saier_storage::SaierProjectDb::open_readonly(&proj_path).unwrap();
+    let loaded = db.load_store().unwrap();
+    assert_eq!(
+        loaded.snapshot("main").unwrap().nodes.len() - 1,
+        win1_layers,
+        "destination file must retain Window 1's atomic save"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn out_of_bounds_pointer_down_completes_active_fill_spread() {
+    let mut ctrl = StudioController::new();
+    let _ = ctrl.sync_committed_cache_full();
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::FloodFill),
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SetColor([0.1, 0.2, 0.9, 1.0]), 1440.0, 900.0);
+
+    let [fx, fy] = ctrl.doc_to_screen(300.0, 300.0);
+    ctrl.begin_pointer(fx, fy, 1.0, 0.0);
+    ctrl.end_pointer();
+    assert!(ctrl.has_active_fill_spread());
+
+    // Clear dirty flag right after initial tick, then send an out-of-bounds pointer_down.
+    ctrl.committed_dirty = false;
+    let [ox, oy] = ctrl.doc_to_screen(-500.0, -500.0);
+    ctrl.begin_pointer(ox, oy, 1.0, 10.0);
+    assert!(
+        !ctrl.has_active_fill_spread(),
+        "active fill spread must be cleared on out-of-bounds pointer_down"
+    );
+    assert!(
+        ctrl.committed_dirty,
+        "cancelling fill spread on out-of-bounds click must mark committed_dirty so final pixels upload"
+    );
+}
+
+#[test]
+fn rejected_save_as_onto_existing_hardlinked_empty_file_preserves_files() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "saier-studio-empty-hardlink-saveas-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let empty_path = tmp_dir.join("empty.saier");
+    let alias_path = tmp_dir.join("empty_alias.saier");
+    std::fs::write(&empty_path, b"").unwrap();
+    std::fs::hard_link(&empty_path, &alias_path).unwrap();
+
+    let before_empty_id = saier_storage::canonical_file_identity(&empty_path).unwrap();
+    let before_alias_id = saier_storage::canonical_file_identity(&alias_path).unwrap();
+    assert_eq!(before_empty_id, before_alias_id);
+
+    let mut ctrl = StudioController::new();
+    ctrl.set_autosave_dir_for_test(tmp_dir.join("autosave"));
+    ctrl.apply_action(
+        StudioAction::SaveProjectAs(empty_path.clone()),
+        1440.0,
+        900.0,
+    );
+
+    assert!(
+        !ctrl.last_save_succeeded(),
+        "SaveProjectAs onto a hard-linked file must be rejected"
+    );
+    assert!(
+        empty_path.exists(),
+        "existing 0-byte empty.saier must not be unlinked"
+    );
+    assert!(alias_path.exists(), "hard-link alias must still exist");
+    assert_eq!(std::fs::metadata(&empty_path).unwrap().len(), 0);
+    assert_eq!(std::fs::metadata(&alias_path).unwrap().len(), 0);
+    assert_eq!(
+        saier_storage::canonical_file_identity(&empty_path).unwrap(),
+        saier_storage::canonical_file_identity(&alias_path).unwrap()
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn review12_blender_tab_isolation_depth_sync_pairing_bg_layer_order_and_install_abort() {
+    use saier_scene::BlendMode;
+    use saier_studio::bridge::{BridgeDecodedPass, BridgeDecodedSync, BridgePassKind};
+
+    let mut ctrl = StudioController::new();
+    // Reduce to a strict 1-layer document so we specifically test BG insertion behind the sole paint layer.
+    let initial_layers = ctrl.view_model().layers;
+    for extra in initial_layers.iter().skip(1) {
+        ctrl.apply_action(StudioAction::DeleteLayer(extra.id), 1440.0, 900.0);
+    }
+    let sole_layers = ctrl.view_model().layers;
+    assert_eq!(sole_layers.len(), 1);
+    let tab1_layer = sole_layers[0].id;
+    let rgba_64 = vec![200u8; 64 * 64 * 4];
+
+    // 1. Single-layer document: apply_bridge_sync with Shaded + Depth must insert BG beneath the user's paint layer!
+    ctrl.apply_bridge_sync(BridgeDecodedSync {
+        scene_name: "SceneA".to_owned(),
+        blender_version: Some("5.3.0".to_owned()),
+        frame: Some(1),
+        camera: Some(saier_studio::perspective::CameraSpec::default()),
+        source_resolution: Some([64, 64]),
+        auto_perspective_guide: true,
+        ref_plane_depth_norm: Some(0.25),
+        passes: vec![
+            BridgeDecodedPass {
+                kind: BridgePassKind::Shaded,
+                slot_name: None,
+                layer_name: None,
+                auto_white_to_alpha: false,
+                opacity: 1.0,
+                blend_mode: BlendMode::Normal,
+                insert_above_active: false,
+                width: 64,
+                height: 64,
+                rgba: rgba_64,
+            },
+            BridgeDecodedPass {
+                kind: BridgePassKind::Depth,
+                slot_name: None,
+                layer_name: None,
+                auto_white_to_alpha: false,
+                opacity: 0.0,
+                blend_mode: BlendMode::Normal,
+                insert_above_active: false,
+                width: 64,
+                height: 64,
+                rgba: vec![128u8; 64 * 64 * 4],
+            },
+        ],
+    });
+    // `view_model().layers` is ordered top-to-bottom (`0` = foreground-most, last = bottom-most).
+    let layers_after_sync = ctrl.view_model().layers;
+    let paint_pos = layers_after_sync
+        .iter()
+        .position(|l| l.id == tab1_layer)
+        .expect("paint layer remains");
+    let bg_pos = layers_after_sync
+        .iter()
+        .position(|l| l.name.contains("BG"))
+        .expect("BG layer created");
+    let fg_pos = layers_after_sync
+        .iter()
+        .position(|l| l.name.contains("FG"))
+        .expect("FG layer created");
+    assert!(
+        fg_pos < paint_pos && paint_pos < bg_pos,
+        "Expected FG ({fg_pos}) above paint layer ({paint_pos}) above BG ({bg_pos}): {:?}",
+        layers_after_sync
+            .iter()
+            .map(|l| &l.name)
+            .collect::<Vec<_>>()
+    );
+
+    // 2. Switching to a new tab isolates bridge_slot_layers, bridge_depth_split_t, and depth cache!
+    let vm_tab1 = ctrl.view_model();
+    assert!(vm_tab1.blender_bridge.has_depth_pass);
+    assert!((vm_tab1.blender_bridge.depth_split_t - 0.25).abs() < 1e-4);
+    assert!(vm_tab1.perspective_overlay.available);
+    assert!(vm_tab1.perspective_overlay.source_label.contains("SceneA"));
+    ctrl.apply_action(
+        StudioAction::NewDocumentTab {
+            width: 512,
+            height: 512,
+        },
+        1440.0,
+        900.0,
+    );
+    let tab2_paint_layer = ctrl.view_model().layers[0].id;
+    let vm_tab2_initial = ctrl.view_model();
+    assert!(
+        !vm_tab2_initial.blender_bridge.has_depth_pass,
+        "new tab must not inherit Tab 1's cached depth pass"
+    );
+    assert!(
+        (vm_tab2_initial.blender_bridge.depth_split_t - 0.50).abs() < 1e-4,
+        "new tab must reset bridge_depth_split_t to default 0.50 instead of leaking Tab 1's 0.25, got {}",
+        vm_tab2_initial.blender_bridge.depth_split_t
+    );
+    assert!(
+        !vm_tab2_initial.perspective_overlay.available
+            && vm_tab2_initial.perspective_overlay.source_label.is_empty(),
+        "new tab must not inherit Tab 1's Blender perspective guide: {:?}",
+        vm_tab2_initial.perspective_overlay.source_label
+    );
+
+    // Push ONLY Depth onto Tab 2 (no paired Shaded): must NOT reuse stale cache or corrupt Tab 2's paint layer.
+    ctrl.apply_bridge_sync(BridgeDecodedSync {
+        scene_name: "SceneB".to_owned(),
+        blender_version: Some("5.3.0".to_owned()),
+        frame: Some(2),
+        camera: None,
+        source_resolution: Some([64, 64]),
+        auto_perspective_guide: false,
+        ref_plane_depth_norm: None,
+        passes: vec![BridgeDecodedPass {
+            kind: BridgePassKind::Depth,
+            slot_name: None,
+            layer_name: None,
+            auto_white_to_alpha: false,
+            opacity: 0.0,
+            blend_mode: BlendMode::Normal,
+            insert_above_active: false,
+            width: 64,
+            height: 64,
+            rgba: vec![64u8; 64 * 64 * 4],
+        }],
+    });
+    let vm_tab2_depth_only = ctrl.view_model();
+    assert!(
+        !vm_tab2_depth_only.blender_bridge.has_depth_pass,
+        "depth-only push without paired Shaded in same sync must not report ready depth pair"
+    );
+    assert!(
+        ctrl.view_model()
+            .layers
+            .iter()
+            .any(|l| l.id == tab2_paint_layer && !l.name.contains("Blender")),
+        "Tab 2 paint layer must not be hijacked by Tab 1 bridge slot ID"
+    );
+
+    // Switch BACK to Tab 1 -> preserves Tab 1's 0.25 depth_split_t and paired depth cache; Save also preserves it, while Load and in-place RestoreAutosave reset to 0.50!
+    ctrl.apply_action(StudioAction::SwitchDocumentTab(0), 1440.0, 900.0);
+    let vm_back_tab1 = ctrl.view_model();
+    assert!(vm_back_tab1.blender_bridge.has_depth_pass);
+    assert!(
+        (vm_back_tab1.blender_bridge.depth_split_t - 0.25).abs() < 1e-4,
+        "switching back to Tab 1 must restore 0.25, got {}",
+        vm_back_tab1.blender_bridge.depth_split_t
+    );
+    assert!(
+        vm_back_tab1.perspective_overlay.available
+            && vm_back_tab1
+                .perspective_overlay
+                .source_label
+                .contains("SceneA"),
+        "switching back to Tab 1 must restore Tab 1's Blender perspective guide"
+    );
+    let io_tmp = std::env::temp_dir().join(format!(
+        "saier-studio-depth-save-load-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&io_tmp).unwrap();
+    let saved_p1 = io_tmp.join("tab1.saier");
+    ctrl.apply_action(StudioAction::SaveProjectAs(saved_p1.clone()), 1440.0, 900.0);
+    assert!(
+        (ctrl.view_model().blender_bridge.depth_split_t - 0.25).abs() < 1e-4,
+        "SaveProjectAs must preserve active tab depth_split_t (0.25)"
+    );
+    assert!(
+        ctrl.view_model().perspective_overlay.available,
+        "SaveProjectAs must preserve active tab perspective guide"
+    );
+    ctrl.apply_action(StudioAction::LoadProjectFrom(saved_p1), 1440.0, 900.0);
+    assert!(
+        (ctrl.view_model().blender_bridge.depth_split_t - 0.50).abs() < 1e-4,
+        "OpenProject must reset depth_split_t to 0.50"
+    );
+    assert!(
+        !ctrl.view_model().perspective_overlay.available
+            && ctrl
+                .view_model()
+                .perspective_overlay
+                .source_label
+                .is_empty(),
+        "OpenProject must clear perspective guide from previous document"
+    );
+
+    // Prepare clean Tab 2 with a custom 0.25 threshold, then trigger in-place RestoreAutosave -> must reset to 0.50!
+    let rec_path = io_tmp.join("rec.saier");
+    {
+        let store =
+            saier_command::DocumentStore::new(512, 512, saier_scene::ColorProfile::default());
+        let mut db = saier_storage::SaierProjectDb::open(&rec_path).unwrap();
+        db.save_store(&store).unwrap();
+    }
+    ctrl.apply_action(
+        StudioAction::NewDocumentTab {
+            width: 512,
+            height: 512,
+        },
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_bridge_sync(BridgeDecodedSync {
+        scene_name: "SceneRec".to_owned(),
+        blender_version: Some("5.3.0".to_owned()),
+        frame: Some(3),
+        camera: Some(saier_studio::perspective::CameraSpec::default()),
+        source_resolution: Some([64, 64]),
+        auto_perspective_guide: true,
+        ref_plane_depth_norm: Some(0.25),
+        passes: vec![],
+    });
+    assert!((ctrl.view_model().blender_bridge.depth_split_t - 0.25).abs() < 1e-4);
+    assert!(ctrl.view_model().perspective_overlay.available);
+    ctrl.set_autosave_available_path_for_test(Some(rec_path));
+    ctrl.apply_action(StudioAction::RestoreAutosave, 1440.0, 900.0);
+    assert!(
+        (ctrl.view_model().blender_bridge.depth_split_t - 0.50).abs() < 1e-4,
+        "in-place RestoreAutosave must reset depth_split_t to 0.50"
+    );
+    assert!(
+        !ctrl.view_model().perspective_overlay.available
+            && ctrl
+                .view_model()
+                .perspective_overlay
+                .source_label
+                .is_empty(),
+        "in-place RestoreAutosave must clear perspective guide from replaced document"
+    );
+    let _ = std::fs::remove_dir_all(&io_tmp);
+
+    // 3. launch_blender_with_bridge aborts cleanly when extension installation fails or exits 0 without sentinel.
+    let tmp = std::env::temp_dir().join(format!(
+        "saier-blender-abort-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    for (suffix, exit_0_swallow) in [("err", false), ("swallowed_zero", true)] {
+        let launch_marker = tmp.join(format!("launched_{suffix}.txt"));
+        let fake_blender = tmp.join(format!("fake_blender_{suffix}.sh"));
+        let bg_code = if exit_0_swallow { "exit 0" } else { "exit 1" };
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo \"Blender 5.3.0\"\n  exit 0\nfi\nif [ \"$1\" = \"--command\" ]; then\n  exit 1\nfi\nif [ \"$1\" = \"--background\" ]; then\n  {bg_code}\nfi\necho launched > \"{}\"\nexit 0\n",
+            launch_marker.display()
+        );
+        std::fs::write(&fake_blender, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mut perms = std::fs::metadata(&fake_blender).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_blender, perms).unwrap();
+        }
+        ctrl.apply_action(
+            StudioAction::SetCustomBlenderPath(Some(fake_blender.to_string_lossy().into_owned())),
+            1440.0,
+            900.0,
+        );
+        ctrl.apply_action(
+            StudioAction::LaunchBlenderWithBridge { blend_path: None },
+            1440.0,
+            900.0,
+        );
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert!(
+            !launch_marker.exists(),
+            "Blender must NOT launch ({suffix}) when bridge extension install fails or lacks sentinel"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
 }

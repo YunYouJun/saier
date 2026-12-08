@@ -30,14 +30,17 @@ pub use smudge::{
     sample_tile_disk_color, touched_tile_range_for_disk, SmudgeConfig, SmudgeState,
 };
 pub use stroke::{
-    rasterize_dab_into_tile, rasterize_dab_into_tile_with_options,
+    effective_texture_strength, rasterize_dab_into_tile, rasterize_dab_into_tile_with_options,
     rasterize_dab_into_tile_with_tip, touched_tile_range_for_dab, touched_tiles_for_dab,
     BrushAuthor, BrushDab, BrushPreset, DabGenerator,
 };
 pub use texture::{sample_brush_texture, BrushTextureKind, CustomBrushTexture, CustomBrushTip};
 pub use vector_edit::{
     evaluate_vector_stroke_samples, find_nearest_control_point, find_nearest_stroke_segment,
-    rasterize_vector_strokes_to_tiles, simplify_polyline_rdp,
+    preset_for_vector_stroke, rasterize_vector_strokes_to_tiles, simplify_polyline_rdp,
 };
 pub use vector_eraser::{erase_vector_strokes_at, VectorEraseMode};
-pub use vector_fit::{sample_catmull_rom, PressureEnvelope};
+pub use vector_fit::{
+    sample_catmull_rom, sample_catmull_rom_with_closed, sample_catmull_rom_with_pressures,
+    sample_path_with_corners, sample_polyline_with_pressures, PressureEnvelope,
+};

@@ -7,10 +7,11 @@ use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
-use saier_3d::CameraSpec;
 use saier_mcp::{decode_png_to_rgba, encode_rgba_to_png};
 use saier_scene::BlendMode;
 use serde::{Deserialize, Serialize};
+
+use crate::perspective::CameraSpec;
 
 pub const DEFAULT_BRIDGE_PORT: u16 = 47392;
 pub const BRIDGE_PROTOCOL_VERSION: &str = "saier.blender-bridge.v1";
@@ -33,6 +34,11 @@ pub enum BridgePassKind {
     LineArt,
     Depth,
     Normal,
+    #[serde(rename = "shadow_ao")]
+    ShadowAo,
+    Emission,
+    #[serde(rename = "object_id")]
+    ObjectId,
 }
 
 impl BridgePassKind {
@@ -43,6 +49,9 @@ impl BridgePassKind {
             Self::LineArt => "blender:lineart",
             Self::Depth => "blender:depth",
             Self::Normal => "blender:normal",
+            Self::ShadowAo => "blender:shadow_ao",
+            Self::Emission => "blender:emission",
+            Self::ObjectId => "blender:object_id",
         }
     }
 
@@ -57,6 +66,12 @@ impl BridgePassKind {
             (Self::Depth, false) => "Blender · Depth",
             (Self::Normal, true) => "Blender · 法线通道",
             (Self::Normal, false) => "Blender · Normal",
+            (Self::ShadowAo, true) => "Blender · 阴影与环境遮蔽",
+            (Self::ShadowAo, false) => "Blender · Shadow & AO",
+            (Self::Emission, true) => "Blender · 自发光溢出",
+            (Self::Emission, false) => "Blender · Emission Glow",
+            (Self::ObjectId, true) => "Blender · 物体选区 ID",
+            (Self::ObjectId, false) => "Blender · Object ID",
         }
     }
 }
@@ -68,6 +83,8 @@ pub enum BridgePassBlendMode {
     Multiply,
     Screen,
     Overlay,
+    #[serde(alias = "Add")]
+    AddGlow,
 }
 
 impl BridgePassBlendMode {
@@ -78,6 +95,7 @@ impl BridgePassBlendMode {
             Self::Multiply => BlendMode::Multiply,
             Self::Screen => BlendMode::Screen,
             Self::Overlay => BlendMode::Overlay,
+            Self::AddGlow => BlendMode::AddGlow,
         }
     }
 }
@@ -123,6 +141,12 @@ pub struct BridgePassPayload {
     pub opacity: f32,
     #[serde(default)]
     pub blend_mode: BridgePassBlendMode,
+    #[serde(default)]
+    pub slot_name: Option<String>,
+    #[serde(default)]
+    pub layer_name: Option<String>,
+    #[serde(default)]
+    pub insert_above_active: bool,
 }
 
 const fn default_opacity() -> f32 {
@@ -145,6 +169,8 @@ pub struct BridgeSyncRequest {
     pub passes: Vec<BridgePassPayload>,
     #[serde(default = "default_true")]
     pub auto_perspective_guide: bool,
+    #[serde(default)]
+    pub ref_plane_depth_norm: Option<f32>,
 }
 
 /// Already-decoded pass image delivered to [`crate::controller::StudioController`].
@@ -157,6 +183,9 @@ pub struct BridgeDecodedPass {
     pub auto_white_to_alpha: bool,
     pub opacity: f32,
     pub blend_mode: BlendMode,
+    pub slot_name: Option<String>,
+    pub layer_name: Option<String>,
+    pub insert_above_active: bool,
 }
 
 /// Decoded Blender sync message ready for non-blocking main-thread layer application.
@@ -169,6 +198,7 @@ pub struct BridgeDecodedSync {
     pub source_resolution: Option<[u32; 2]>,
     pub passes: Vec<BridgeDecodedPass>,
     pub auto_perspective_guide: bool,
+    pub ref_plane_depth_norm: Option<f32>,
 }
 
 /// Latest exported RGBA snapshots served on `GET /v1/canvas` for Saier -> Blender pull.
@@ -178,6 +208,7 @@ pub struct BridgeExportSnapshot {
     pub height: u32,
     pub composite_rgba: Vec<u8>,
     pub active_layer_rgba: Vec<u8>,
+    pub art_2d_rgba: Vec<u8>,
 }
 
 impl BridgeExportSnapshot {
@@ -189,6 +220,7 @@ impl BridgeExportSnapshot {
             height,
             composite_rgba: vec![0u8; len],
             active_layer_rgba: vec![0u8; len],
+            art_2d_rgba: vec![0u8; len],
         }
     }
 }
@@ -442,6 +474,9 @@ fn handle_connection(
                     auto_white_to_alpha: pass.auto_white_to_alpha,
                     opacity: pass.opacity.clamp(0.0, 1.0),
                     blend_mode: pass.blend_mode.to_scene_blend(),
+                    slot_name: pass.slot_name.clone(),
+                    layer_name: pass.layer_name.clone(),
+                    insert_above_active: pass.insert_above_active,
                 });
             }
 
@@ -459,6 +494,7 @@ fn handle_connection(
                 source_resolution,
                 passes: decoded_passes,
                 auto_perspective_guide: parsed.auto_perspective_guide,
+                ref_plane_depth_norm: parsed.ref_plane_depth_norm,
             };
 
             if tx.send(event).is_err() {
@@ -492,16 +528,20 @@ fn handle_connection(
         }
         ("GET", "/v1/canvas") => {
             client_active.store(true, Ordering::Relaxed);
-            let active_only = query_param(query, "mode") == Some("active_layer");
+            let mode_str = match query_param(query, "mode") {
+                Some("active_layer") => "active_layer",
+                Some("all_2d") => "all_2d",
+                _ => "composite",
+            };
             let as_json = query_param(query, "format") == Some("json");
             let snapshot = export_cache
                 .lock()
                 .map(|g| g.clone())
                 .unwrap_or_else(|_| BridgeExportSnapshot::empty(canvas_size.0, canvas_size.1));
-            let pixels = if active_only {
-                &snapshot.active_layer_rgba
-            } else {
-                &snapshot.composite_rgba
+            let pixels = match mode_str {
+                "active_layer" => &snapshot.active_layer_rgba,
+                "all_2d" => &snapshot.art_2d_rgba,
+                _ => &snapshot.composite_rgba,
             };
             match encode_rgba_to_png(pixels, snapshot.width, snapshot.height) {
                 Ok(png_bytes) => {
@@ -510,7 +550,7 @@ fn handle_connection(
                             "ok": true,
                             "width": snapshot.width,
                             "height": snapshot.height,
-                            "mode": if active_only { "active_layer" } else { "composite" },
+                            "mode": mode_str,
                             "png_base64": BASE64.encode(&png_bytes),
                         })
                         .to_string();
@@ -679,4 +719,45 @@ fn write_http_response(
     stream.write_all(header.as_bytes())?;
     stream.write_all(body)?;
     stream.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bridge_sync_request_deserializes_legacy_and_extended_passes() {
+        let json = r#"{
+            "scene_name": "PosterScene",
+            "passes": [
+                {
+                    "kind": "shaded",
+                    "png_base64": "AAAA"
+                },
+                {
+                    "kind": "depth",
+                    "png_base64": "BBBB",
+                    "opacity": 0.0
+                },
+                {
+                    "kind": "shaded",
+                    "png_base64": "CCCC",
+                    "slot_name": "col:FG_Text",
+                    "layer_name": "Blender · FG_Text",
+                    "insert_above_active": true
+                }
+            ]
+        }"#;
+        let parsed: BridgeSyncRequest = serde_json::from_str(json).expect("valid bridge JSON");
+        assert_eq!(parsed.passes.len(), 3);
+        assert_eq!(parsed.passes[0].slot_name, None);
+        assert!(!parsed.passes[0].insert_above_active);
+        assert_eq!(parsed.passes[1].kind, BridgePassKind::Depth);
+        assert_eq!(parsed.passes[2].slot_name.as_deref(), Some("col:FG_Text"));
+        assert_eq!(
+            parsed.passes[2].layer_name.as_deref(),
+            Some("Blender · FG_Text")
+        );
+        assert!(parsed.passes[2].insert_above_active);
+    }
 }

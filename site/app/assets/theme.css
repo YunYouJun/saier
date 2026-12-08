@@ -24,17 +24,17 @@
   --saier-color-panel: var(--ylf-editor-panel);
   --saier-color-panel-raised: rgb(255 255 255 / 98%);
   --saier-color-field: var(--ylf-editor-field);
-  --saier-color-surface: rgb(25 31 43 / 6%);
-  --saier-color-surface-hover: rgb(25 31 43 / 10%);
+  --saier-color-surface: rgb(25 25 30 / 4.5%);
+  --saier-color-surface-hover: rgb(25 25 30 / 8.5%);
   --saier-color-surface-active: rgb(37 99 235 / 12%);
-  --saier-color-surface-strong: rgb(25 31 43 / 16%);
+  --saier-color-surface-strong: rgb(25 25 30 / 14%);
   --saier-color-border: var(--ylf-editor-border);
-  --saier-color-border-strong: rgb(25 31 43 / 24%);
+  --saier-color-border-strong: rgb(25 25 30 / 22%);
   --saier-color-text: var(--ylf-editor-fg);
   --saier-color-text-muted: var(--ylf-editor-muted);
   --saier-color-text-subtle: #6c6c74;
   --saier-color-text-disabled: rgb(32 36 43 / 32%);
-  --saier-color-control-track: rgb(25 31 43 / 16%);
+  --saier-color-control-track: rgb(25 25 30 / 14%);
   --saier-color-control-thumb: #fff;
   --saier-color-accent: var(--ylf-editor-accent);
   --saier-color-on-accent: #fff;
@@ -62,9 +62,9 @@
   --saier-color-info-text: #155e75;
   --saier-color-scrim: rgb(15 23 42 / 34%);
   --saier-shadow-panel: var(--ylf-editor-shadow);
-  --saier-shadow-dialog: 0 24px 70px rgb(15 23 42 / 22%);
-  --saier-shadow-menu: 0 18px 50px rgb(15 23 42 / 18%);
-  --saier-shadow-control: 0 4px 12px rgb(15 23 42 / 20%);
+  --saier-shadow-dialog: 0 2px 6px rgb(18 20 26 / 10%), 0 24px 64px -12px rgb(18 20 26 / 22%);
+  --saier-shadow-menu: 0 1px 3px rgb(18 20 26 / 10%), 0 12px 32px -6px rgb(18 20 26 / 18%);
+  --saier-shadow-control: 0 1px 2px rgb(18 20 26 / 14%), 0 2px 6px rgb(18 20 26 / 10%);
 }
 
 .dark,

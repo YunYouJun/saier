@@ -21,6 +21,18 @@ impl BrushTextureKind {
     ];
 
     #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "none" => Some(Self::None),
+            "paper_grain" => Some(Self::PaperGrain),
+            "watercolor_cold_press" => Some(Self::WatercolorColdPress),
+            "canvas_weave" => Some(Self::CanvasWeave),
+            "charcoal_grain" => Some(Self::CharcoalGrain),
+            _ => Option::None,
+        }
+    }
+
+    #[must_use]
     pub const fn id(self) -> &'static str {
         match self {
             Self::None => "none",

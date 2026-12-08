@@ -1126,16 +1126,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
-name = "saier-3d"
-version = "0.1.0"
-dependencies = [
- "base64",
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
 name = "saier-brush"
 version = "0.1.0"
 dependencies = [
@@ -1178,6 +1168,8 @@ dependencies = [
  "saier-brush",
  "saier-command",
  "saier-scene",
+ "saier-storage",
+ "saier-timelapse",
  "serde",
  "serde_json",
  "thiserror",
@@ -1216,7 +1208,6 @@ dependencies = [
  "egui-wgpu",
  "png",
  "pollster",
- "saier-3d",
  "saier-brush",
  "saier-command",
  "saier-gpu",
@@ -1228,6 +1219,20 @@ dependencies = [
  "serde",
  "serde_json",
  "skrifa",
+ "wgpu",
+]
+
+[[package]]
+name = "saier-studio-ffi"
+version = "0.1.0"
+dependencies = [
+ "saier-brush",
+ "saier-gpu",
+ "saier-scene",
+ "saier-storage",
+ "saier-studio",
+ "serde",
+ "serde_json",
  "wgpu",
 ]
 

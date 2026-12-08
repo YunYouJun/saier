@@ -52,27 +52,27 @@ impl ThemeSpec {
         }
     }
 
-    /// Default bright daylight studio theme (SAI2 / CSP clean light tokens).
+    /// Default bright daylight studio theme (neutral silver-grey + raised white controls).
     #[must_use]
     pub fn saier_light() -> Self {
         Self {
             id: "saier_light".to_owned(),
             name: "素白画板 (默认亮色)".to_owned(),
             is_dark: false,
-            panel_bg: [0xf6, 0xf7, 0xf9, 255],
-            toolbar_bg: [0xee, 0xf0, 0xf4, 254],
-            control_bg: [0xe6, 0xe9, 0xef, 255],
-            control_hover: [0xd9, 0xde, 0xe8, 255],
-            border: [15, 23, 42, 20],
-            text_primary: [0x18, 0x1c, 0x24, 255],
-            text_muted: [0x64, 0x6e, 0x7a, 255],
+            panel_bg: [0xf2, 0xf3, 0xf5, 255],
+            toolbar_bg: [0xe8, 0xe9, 0xec, 255],
+            control_bg: [0xff, 0xff, 0xff, 255],
+            control_hover: [0xee, 0xf0, 0xf3, 255],
+            border: [24, 26, 32, 34],
+            text_primary: [0x1d, 0x1e, 0x22, 255],
+            text_muted: [0x62, 0x63, 0x6b, 255],
             accent: [0x25, 0x63, 0xeb, 255],
-            accent_fill: [0x25, 0x63, 0xeb, 34],
-            canvas_backdrop: [0xdc, 0xdf, 0xe6, 255],
-            shadow_color: [15, 23, 42, 34],
-            panel_radius: 12,
-            control_radius: 7,
-            shadow_blur: 18,
+            accent_fill: [0x25, 0x63, 0xeb, 28],
+            canvas_backdrop: [0xd4, 0xd5, 0xd9, 255],
+            shadow_color: [18, 20, 26, 36],
+            panel_radius: 10,
+            control_radius: 6,
+            shadow_blur: 20,
         }
     }
 

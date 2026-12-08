@@ -1,12 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use saier_3d::{
-    build_builtin_scene, compute_perspective_guide, load_model_from_path, render_reference_view,
-    BuiltinModelKind, MannequinPose, PerspectiveGuide, PosePreset, Render3DConfig, Scene3D,
-    ShadingMode,
-};
 use saier_brush::{
     apply_liquify_dab, apply_smudge_dab_with_source, erase_vector_strokes_at,
     export_single_preset_package, find_nearest_control_point, find_nearest_stroke_segment,
@@ -24,24 +20,30 @@ use saier_gpu::{FrameTelemetry, GpuEngine, GpuLiveDab, PresentUniforms};
 use saier_mcp::McpToolRouter;
 use saier_scene::{
     blend_premul_pixel, composite_roi, composite_roi_with_layer_override,
-    composite_roi_with_overrides, f32_to_u16, linear_to_srgb_u8, smart_flood_fill,
-    srgb_u8_to_linear, u16_to_f32, ActiveLayerCompositeCache, AdjustmentSpec, BlendMode,
-    ColorGamut, ColorProfile, DocumentSnapshot, FloodFillParams, NodeContent, NodeId, RectU32,
+    composite_roi_with_overrides, compute_fill_spread_field, eval_fill_spread_alpha, f32_to_u16,
+    linear_to_srgb_f32, linear_to_srgb_u8, smart_flood_fill, srgb_u8_to_linear, u16_to_f32,
+    ActiveLayerCompositeCache, AdjustmentSpec, BlendMode, ColorGamut, ColorProfile,
+    DocumentSnapshot, FillSpreadField, FloodFillParams, NodeContent, NodeId, RectU32,
     SelectionMask, SelectionOp, SemanticMeta, SemanticRole, TileBuffer, TileCoord, TileId,
     TileSource, VectorPoint, VectorStroke, TILE_SIZE,
 };
 use saier_storage::{
-    decode_image_file_to_rgba8, export_psd_to_path, export_rgba8_to_jpeg_path,
-    import_psd_from_path, SaierProjectDb, StoredTimelapseFrame,
+    canonical_file_identity, decode_image_file_to_rgba8, export_psd_to_path,
+    export_rgba8_to_jpeg_path, import_psd_from_path, is_hard_linked_file, project_file_fingerprint,
+    resolve_canonical_project_path, ProjectFileIdentity, ProjectWriteLock, SaierProjectDb,
+    StoredTimelapseFrame,
 };
 pub use saier_timelapse::VideoEncoderBackend;
 use saier_timelapse::{
-    detect_video_backend, install_ffmpeg_on_demand, TimelapseConfig, TimelapseFrame,
-    TimelapseRecorder, TrajectoryRecorder,
+    detect_video_backend, encode_fill_mask_rle, install_ffmpeg_on_demand,
+    resolve_ancestor_clip_groups, resolve_clip_base_ref, RecordedFillOp, RecordedLayerMeta,
+    TimelapseConfig, TimelapseFrame, TimelapseRecorder, TrajectoryRecorder,
+    TrajectoryReplayOptions,
 };
 
+use crate::blender_runtime::{self, BlenderInstallation};
 use crate::bridge::{
-    configured_bridge_port, BridgeDecodedSync, BridgeExportSnapshot, BridgeServer,
+    configured_bridge_port, BridgeDecodedSync, BridgeExportSnapshot, BridgePassKind, BridgeServer,
 };
 use crate::cursor::{
     should_draw_brush_ring, BrushCursorSpec, BrushRingKind, CanvasCursorInput, CanvasNavState,
@@ -53,8 +55,9 @@ use crate::diagnostics::{
     DiagnosticSnapshot, PendingCrashReport, INPUT_TRACE_CAPACITY,
 };
 use crate::filters::{
-    apply_brightness_contrast, apply_gaussian_blur, apply_hue_saturation, apply_invert_colors,
-    apply_levels, apply_outline_stroke, apply_tone_curves,
+    apply_brightness_contrast, apply_chromatic_aberration, apply_drop_shadow, apply_film_grain,
+    apply_gaussian_blur, apply_halftone_dots, apply_hue_saturation, apply_invert_colors,
+    apply_levels, apply_outline_stroke, apply_tone_curves, poster_gradient_map_spec,
 };
 use crate::i18n::{
     key_command_label, keymap_preset_label, plugin_action_description, plugin_action_label,
@@ -62,11 +65,15 @@ use crate::i18n::{
 };
 use crate::keymap::{KeyChord, KeyCommand, KeymapPreset, KeymapRegistry};
 use crate::native_dialog::{open_external_url, pick_save_file, reveal_path_in_file_manager};
+use crate::perspective::{
+    compute_perspective_guide, split_rgba_by_depth_map, CameraSpec, PerspectiveGuide,
+};
 use crate::plugin::{register_builtin_plugins, PluginHost, PluginManifest, PluginRegistry};
 use crate::prefs::{
-    autosave_project_path, recent_paths_equal, recent_thumbnail_key, recent_thumbnails_dir,
-    updates_cache_dir, DockSide, PenButtonAction, RecentArtworkEntry, SplitViewMode, StudioPanelId,
-    StudioPreferences, WindowGeometryPrefs, WorkspaceLayout, WorkspacePreset,
+    autosave_dir, autosave_project_path, recent_paths_equal, recent_thumbnail_key,
+    recent_thumbnails_dir, updates_cache_dir, DockSide, PenButtonAction, RecentArtworkEntry,
+    SplitViewMode, StudioPanelId, StudioPreferences, WindowGeometryPrefs, WorkspaceLayout,
+    WorkspacePreset,
 };
 use crate::rulers::{
     expand_symmetry_dabs, expand_symmetry_point, snap_stroke_point, RulerMode, RulerState,
@@ -280,7 +287,7 @@ pub enum ActivePopover {
     Layers,
     Actions,
     PluginsAndKeys,
-    Reference3D,
+    BlenderBridge,
     Shortcuts,
     About,
     Welcome,
@@ -302,15 +309,7 @@ pub struct RecentArtworkView {
     pub thumbnail_key: String,
 }
 
-/// Active tab inside the 3D Reference & Blender Bridge popover.
-#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
-pub enum Reference3DTab {
-    #[default]
-    BlenderBridge,
-    Models3D,
-}
-
-/// Screen-projected 1/2/3-point perspective overlay derived from Blender or 3D Studio camera.
+/// Screen-projected 1/2/3-point perspective overlay derived from Blender camera.
 #[derive(Clone, Debug, Default)]
 pub struct PerspectiveOverlayViewModel {
     pub enabled: bool,
@@ -324,7 +323,7 @@ pub struct PerspectiveOverlayViewModel {
     pub rays_screen: Vec<(char, [f32; 2], [f32; 2])>,
 }
 
-/// Live Blender 5.2 LTS loopback bridge status exposed to UI.
+/// Live Blender loopback bridge & managed runtime status exposed to UI.
 #[derive(Clone, Debug)]
 pub struct BlenderBridgeViewModel {
     pub running: bool,
@@ -333,28 +332,15 @@ pub struct BlenderBridgeViewModel {
     pub last_scene: Option<String>,
     pub last_blender_version: Option<String>,
     pub active_pass_layers: usize,
+    pub has_depth_pass: bool,
+    pub depth_split_t: f32,
     pub status_note: String,
-}
-
-/// Built-in 3D scene/mannequin studio state exposed to UI.
-#[derive(Clone, Debug)]
-pub struct Reference3DViewModel {
-    pub tab: Reference3DTab,
-    pub builtin_kind: BuiltinModelKind,
-    pub external_model_name: Option<String>,
-    pub humanoid_bones_count: usize,
-    pub shading: ShadingMode,
-    pub yaw_deg: f32,
-    pub pitch_deg: f32,
-    pub distance: f32,
-    pub focal_length_mm: f32,
-    pub light_azimuth_deg: f32,
-    pub light_elevation_deg: f32,
-    pub show_ground_grid: bool,
-    pub live_canvas_sync: bool,
-    pub pose: MannequinPose,
-    pub triangle_count: usize,
-    pub has_canvas_layer: bool,
+    pub blender_detected: bool,
+    pub blender_path: Option<String>,
+    pub blender_version: Option<String>,
+    pub blender_source: Option<String>,
+    pub extension_installed: bool,
+    pub install_in_progress: bool,
 }
 
 /// Pure UI projection of a single layer row.
@@ -479,12 +465,14 @@ pub struct StudioViewModel {
     pub timelapse_frames: usize,
     pub timelapse_bytes: usize,
     pub timelapse_recording: bool,
+    pub hover_trajectory_enabled: bool,
     pub trajectory_strokes: usize,
     pub trajectory_compressed_bytes: usize,
     pub replay_mode: bool,
     pub replay_progress: f32,
     pub replay_playing: bool,
     pub replay_source: ReplaySource,
+    pub replay_show_cursor: bool,
     pub video_backend: VideoEncoderBackend,
     pub background_job_label: Option<String>,
     pub active_proposal_id: Option<String>,
@@ -530,9 +518,9 @@ pub struct StudioViewModel {
     pub plugins: Vec<(PluginManifest, bool)>,
     pub perspective_overlay: PerspectiveOverlayViewModel,
     pub blender_bridge: BlenderBridgeViewModel,
-    pub ref3d: Reference3DViewModel,
     pub has_unsaved_changes: bool,
     pub quit_confirm_open: bool,
+    pub pending_close_tab_title: Option<String>,
     pub autosave_available: bool,
     pub recent_files: Vec<String>,
     pub recent_artworks: Vec<RecentArtworkView>,
@@ -617,6 +605,7 @@ pub struct DocumentTabView {
     pub title: String,
     pub dirty: bool,
     pub active: bool,
+    pub document_generation: u64,
 }
 
 impl StudioViewModel {
@@ -730,6 +719,15 @@ pub enum StudioAction {
     PanToDocPoint(f32, f32),
     SaveProject,
     SaveProjectAs(PathBuf),
+    SaveTabProject {
+        tab_id: u64,
+        expected_generation: Option<u64>,
+    },
+    SaveTabProjectAs {
+        tab_id: u64,
+        expected_generation: Option<u64>,
+        path: PathBuf,
+    },
     LoadProject,
     LoadProjectFrom(PathBuf),
     ExportPsd,
@@ -745,6 +743,10 @@ pub enum StudioAction {
     },
     SwitchDocumentTab(usize),
     CloseDocumentTab(usize),
+    RequestCloseDocumentTab(usize),
+    ConfirmCloseTabDiscard,
+    SaveAndCloseTab,
+    CancelCloseTab,
     NewCanvas {
         width: u32,
         height: u32,
@@ -773,9 +775,11 @@ pub enum StudioAction {
     ExportTrajectoryMp4To(PathBuf),
     InstallFfmpegOnDemand,
     ToggleTimelapseRecording,
+    ToggleHoverTrajectory,
     ClearTimelapseRecording,
     ToggleReplayMode,
     SetReplaySource(ReplaySource),
+    ToggleReplayShowCursor,
     ToggleReplayPlaying,
     SetReplayProgress(f32),
     SetSelectionOp(SelectionOp),
@@ -803,7 +807,16 @@ pub enum StudioAction {
         sat_delta: f32,
         light_delta: f32,
     },
+    PreviewHueSaturation {
+        hue_deg: f32,
+        sat_delta: f32,
+        light_delta: f32,
+    },
     ApplyBrightnessContrast {
+        brightness: f32,
+        contrast: f32,
+    },
+    PreviewBrightnessContrast {
         brightness: f32,
         contrast: f32,
     },
@@ -812,12 +825,64 @@ pub enum StudioAction {
         gamma: f32,
         white: f32,
     },
+    PreviewLevels {
+        black: f32,
+        gamma: f32,
+        white: f32,
+    },
     ApplyGaussianBlur(f32),
+    PreviewGaussianBlur(f32),
     ApplyOutlineStroke {
         width_px: f32,
         color: [f32; 4],
     },
+    PreviewOutlineStroke {
+        width_px: f32,
+        color: [f32; 4],
+    },
     ApplyInvertColors,
+    PreviewInvertColors,
+    ApplyDropShadow {
+        offset_x: f32,
+        offset_y: f32,
+        blur_radius: f32,
+        color: [f32; 4],
+    },
+    PreviewDropShadow {
+        offset_x: f32,
+        offset_y: f32,
+        blur_radius: f32,
+        color: [f32; 4],
+    },
+    ApplyFilmGrain {
+        amount: f32,
+        monochrome: bool,
+        seed: u32,
+    },
+    PreviewFilmGrain {
+        amount: f32,
+        monochrome: bool,
+        seed: u32,
+    },
+    ApplyChromaticAberration {
+        shift_px: f32,
+        radial: bool,
+    },
+    PreviewChromaticAberration {
+        shift_px: f32,
+        radial: bool,
+    },
+    ApplyHalftoneDots {
+        cell_size: f32,
+        contrast: f32,
+        angle_deg: f32,
+    },
+    PreviewHalftoneDots {
+        cell_size: f32,
+        contrast: f32,
+        angle_deg: f32,
+    },
+    ClearFilterPreview,
     SetRulerMode(RulerMode),
     SetRulerOrigin([f32; 2]),
     SetRulerAngleDeg(f32),
@@ -898,33 +963,22 @@ pub enum StudioAction {
     ClearBlenderLayers,
     TogglePerspectiveGuide,
     SetPerspectiveGuideOpacity(f32),
-    SetRef3DTab(Reference3DTab),
-    SelectBuiltin3DModel(BuiltinModelKind),
-    LoadExternal3DModel(String),
-    SetRef3DShading(ShadingMode),
-    OrbitRef3D {
-        dyaw_rad: f32,
-        dpitch_rad: f32,
+    SplitBlenderByDepth(f32),
+    ApplyPosterGradientMapPreset(String),
+    RefreshBlenderDetection,
+    InstallBlenderOnDemand,
+    InstallBlenderBridgeExtension,
+    SetCustomBlenderPath(Option<String>),
+    LaunchBlenderWithBridge {
+        blend_path: Option<String>,
     },
-    SetRef3DDistance(f32),
-    SetRef3DFocalLength(f32),
-    SetRef3DLight {
-        azimuth_deg: f32,
-        elevation_deg: f32,
-    },
-    ToggleRef3DGroundGrid,
-    ToggleRef3DLiveCanvas,
-    ApplyMannequinPosePreset(PosePreset),
-    SetMannequinPose(MannequinPose),
-    SyncRef3DToCanvas,
-    BakeRef3DLineArtLayer,
-    ResetRef3DCamera,
     RequestQuit,
     ConfirmQuitDiscard,
     SaveAndQuit,
     CancelQuit,
     RestoreAutosave,
     DiscardAutosave,
+    DiscardOwnedAutosaves,
     DropFile(PathBuf),
     CopySelection,
     CutSelection,
@@ -941,6 +995,12 @@ pub enum StudioAction {
         pos: [f32; 2],
     },
     ApplyToneCurves {
+        rgb: Vec<[f32; 2]>,
+        r: Vec<[f32; 2]>,
+        g: Vec<[f32; 2]>,
+        b: Vec<[f32; 2]>,
+    },
+    PreviewToneCurves {
         rgb: Vec<[f32; 2]>,
         r: Vec<[f32; 2]>,
         g: Vec<[f32; 2]>,
@@ -1015,10 +1075,14 @@ struct ClipboardBuffer {
 
 struct DocumentTabSnapshot {
     id: u64,
+    document_generation: u64,
     title: String,
     canvas_w: u32,
     canvas_h: u32,
     current_project_path: Option<PathBuf>,
+    last_loaded_file_fingerprint: Option<(PathBuf, Option<(u64, u64)>)>,
+    autosave_session_path: PathBuf,
+    restored_recovery_path: Option<PathBuf>,
     store: DocumentStore,
     active_layer: NodeId,
     zoom: f32,
@@ -1030,10 +1094,30 @@ struct DocumentTabSnapshot {
     trajectory: TrajectoryRecorder,
     last_saved_commit_id: Option<CommitId>,
     last_autosave_commit_id: Option<CommitId>,
+    bridge_slot_layers: HashMap<String, NodeId>,
+    bridge_depth_split_t: f32,
+    bridge_last_shaded: Option<BridgeCachedPass>,
+    bridge_last_depth: Option<BridgeCachedPass>,
+    perspective_enabled: bool,
+    perspective_source_label: String,
+    perspective_guide: Option<PerspectiveGuide>,
+}
+
+#[derive(Clone)]
+struct BridgeCachedPass {
+    sync_seq: u64,
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
 }
 
 impl DocumentTabSnapshot {
-    fn placeholder(id: u64, title: String, timelapse_enabled: bool) -> Self {
+    fn placeholder(
+        id: u64,
+        document_generation: u64,
+        title: String,
+        timelapse_enabled: bool,
+    ) -> Self {
         let mut store = DocumentStore::new(
             1,
             1,
@@ -1045,10 +1129,14 @@ impl DocumentTabSnapshot {
         store.add_observer(timelapse.clone());
         Self {
             id,
+            document_generation,
             title,
             canvas_w: 1,
             canvas_h: 1,
             current_project_path: None,
+            last_loaded_file_fingerprint: None,
+            autosave_session_path: next_autosave_session_path(),
+            restored_recovery_path: None,
             store,
             active_layer: NodeId(1),
             zoom: 1.0,
@@ -1060,6 +1148,13 @@ impl DocumentTabSnapshot {
             trajectory: TrajectoryRecorder::new(),
             last_saved_commit_id: None,
             last_autosave_commit_id: None,
+            bridge_slot_layers: HashMap::new(),
+            bridge_depth_split_t: 0.50,
+            bridge_last_shaded: None,
+            bridge_last_depth: None,
+            perspective_enabled: true,
+            perspective_source_label: String::new(),
+            perspective_guide: None,
         }
     }
 }
@@ -1075,6 +1170,7 @@ pub enum ReplaySource {
 struct BgJobResult {
     message: String,
     refresh_backend: bool,
+    refresh_blender: bool,
 }
 
 fn make_fresh_timelapse(enabled: bool) -> Arc<TimelapseRecorder> {
@@ -1678,20 +1774,44 @@ impl ToolBrushProfile {
     }
 }
 
+struct ActiveFillSpread {
+    spread: FillSpreadField,
+    before_rgba: Vec<u8>,
+    after_rgba: Vec<u8>,
+    elapsed_secs: f32,
+    duration_secs: f32,
+}
+
+struct FilterPreviewState {
+    layer_id: NodeId,
+    base_commit_id: Option<CommitId>,
+    override_tiles: HashMap<TileCoord, TileBuffer>,
+}
+
 /// Framework-agnostic headless controller driving `Saier Studio`.
 pub struct StudioController {
     canvas_w: u32,
     canvas_h: u32,
     current_project_path: Option<PathBuf>,
+    last_loaded_file_fingerprint: Option<(PathBuf, Option<(u64, u64)>)>,
+    document_generation: u64,
+    next_document_generation: u64,
+    last_save_succeeded: bool,
     router: McpToolRouter,
     timelapse: Arc<TimelapseRecorder>,
     timelapse_enabled: bool,
+    hover_trajectory_enabled: bool,
     trajectory: TrajectoryRecorder,
     active_stroke_points: Vec<StrokePoint>,
+    pending_hover_points: Vec<StrokePoint>,
+    hover_origin: std::time::Instant,
+    last_hover_doc_pos: Option<[f32; 2]>,
+    last_hover_time_ms: f64,
     replay_mode: bool,
     replay_progress: f32,
     replay_playing: bool,
     replay_source: ReplaySource,
+    replay_show_cursor: bool,
     video_backend: VideoEncoderBackend,
     bg_job_label: Option<String>,
     bg_job_rx: Option<std::sync::mpsc::Receiver<BgJobResult>>,
@@ -1787,6 +1907,8 @@ pub struct StudioController {
     committed_rgba_cache: Vec<u8>,
     active_layer_cache: ActiveLayerCompositeCache,
     live_dirty_tiles: HashMap<TileCoord, RectU32>,
+    active_fill_spread: Option<ActiveFillSpread>,
+    pending_fill_spread_rect: Option<(RectU32, Vec<u8>)>,
     overlay_rgba: Vec<u8>,
     pub overlay_dirty: bool,
     pub committed_dirty: bool,
@@ -1824,22 +1946,27 @@ pub struct StudioController {
     bridge_last_error: Option<String>,
     bridge_last_blender_version: Option<String>,
     bridge_slot_layers: HashMap<String, NodeId>,
+    bridge_depth_split_t: f32,
+    bridge_sync_seq: u64,
+    bridge_last_shaded: Option<BridgeCachedPass>,
+    bridge_last_depth: Option<BridgeCachedPass>,
     perspective_enabled: bool,
     perspective_opacity: f32,
     perspective_source_label: String,
     perspective_guide: Option<PerspectiveGuide>,
-    ref3d_tab: Reference3DTab,
-    ref3d_builtin_kind: BuiltinModelKind,
-    ref3d_external_scene: Option<Scene3D>,
-    ref3d_scene_cache: Scene3D,
-    ref3d_pose: MannequinPose,
-    ref3d_config: Render3DConfig,
-    ref3d_live_canvas_sync: bool,
-    ref3d_preview_rgba: Vec<u8>,
-    ref3d_preview_rev: u64,
+    blender_install: Option<BlenderInstallation>,
+    blender_extension_installed: bool,
+    blender_custom_path: Option<String>,
+    blender_install_in_progress: bool,
     last_saved_commit_id: Option<CommitId>,
     quit_confirm_open: bool,
+    pending_close_tab_id: Option<u64>,
     quit_approved: bool,
+    filter_preview: Option<FilterPreviewState>,
+    max_gpu_canvas_dim: u32,
+    autosave_session_path: PathBuf,
+    custom_autosave_dir: Option<PathBuf>,
+    restored_recovery_path: Option<PathBuf>,
     autosave_available_path: Option<PathBuf>,
     last_autosave_commit_id: Option<CommitId>,
     prefs_loaded: bool,
@@ -1981,22 +2108,32 @@ impl StudioController {
             },
         );
 
-        let default_pose = MannequinPose::default();
-        let default_scene = build_builtin_scene(BuiltinModelKind::Mannequin, &default_pose);
+        let detected_blender = blender_runtime::detect_blender_fast(None);
+        let extension_installed = blender_runtime::is_bridge_extension_installed();
 
         let mut ctrl = Self {
             canvas_w: CANVAS_W,
             canvas_h: CANVAS_H,
             current_project_path: None,
+            last_loaded_file_fingerprint: None,
+            document_generation: 1,
+            next_document_generation: 2,
+            last_save_succeeded: false,
             router: McpToolRouter::new(store),
             timelapse,
             timelapse_enabled: true,
+            hover_trajectory_enabled: true,
             trajectory: TrajectoryRecorder::new(),
             active_stroke_points: Vec::with_capacity(256),
+            pending_hover_points: Vec::with_capacity(128),
+            hover_origin: std::time::Instant::now(),
+            last_hover_doc_pos: None,
+            last_hover_time_ms: 0.0,
             replay_mode: false,
             replay_progress: 1.0,
             replay_playing: false,
             replay_source: ReplaySource::TimelapseFrames,
+            replay_show_cursor: true,
             video_backend: detect_video_backend().0,
             bg_job_label: None,
             bg_job_rx: None,
@@ -2107,6 +2244,8 @@ impl StudioController {
             committed_rgba_cache: Vec::new(),
             active_layer_cache: ActiveLayerCompositeCache::new(),
             live_dirty_tiles: HashMap::new(),
+            active_fill_spread: None,
+            pending_fill_spread_rect: None,
             overlay_rgba: vec![0u8; (CANVAS_W * CANVAS_H * 4) as usize],
             overlay_dirty: false,
             committed_dirty: true,
@@ -2152,22 +2291,27 @@ impl StudioController {
             bridge_last_error: None,
             bridge_last_blender_version: None,
             bridge_slot_layers: HashMap::new(),
+            bridge_depth_split_t: 0.50,
+            bridge_sync_seq: 0,
+            bridge_last_shaded: None,
+            bridge_last_depth: None,
             perspective_enabled: true,
             perspective_opacity: 0.55,
             perspective_source_label: String::new(),
             perspective_guide: None,
-            ref3d_tab: Reference3DTab::BlenderBridge,
-            ref3d_builtin_kind: BuiltinModelKind::Mannequin,
-            ref3d_external_scene: None,
-            ref3d_scene_cache: default_scene,
-            ref3d_pose: default_pose,
-            ref3d_config: Render3DConfig::default(),
-            ref3d_live_canvas_sync: false,
-            ref3d_preview_rgba: vec![0u8; 256 * 256 * 4],
-            ref3d_preview_rev: 0,
+            blender_install: detected_blender,
+            blender_extension_installed: extension_installed,
+            blender_custom_path: None,
+            blender_install_in_progress: false,
             last_saved_commit_id: None,
             quit_confirm_open: false,
+            pending_close_tab_id: None,
             quit_approved: false,
+            filter_preview: None,
+            max_gpu_canvas_dim: 8192,
+            autosave_session_path: next_autosave_session_path(),
+            custom_autosave_dir: None,
+            restored_recovery_path: None,
             autosave_available_path: None,
             last_autosave_commit_id: None,
             prefs_loaded: false,
@@ -2189,6 +2333,7 @@ impl StudioController {
             recent_thumbs_revision: 0,
             clipboard: None,
             tabs: vec![DocumentTabSnapshot::placeholder(
+                1,
                 1,
                 locale.pick("未命名 1", "Untitled 1").to_owned(),
                 true,
@@ -2218,7 +2363,6 @@ impl StudioController {
         ctrl.refresh_layer_thumbnails();
         ctrl.refresh_navigator_thumbnail();
         ctrl.refresh_bridge_export_cache();
-        ctrl.render_ref3d_preview();
         ctrl.last_saved_commit_id = ctrl.router.store().head_commit_id("main").ok();
         ctrl.last_autosave_commit_id = ctrl.last_saved_commit_id;
         ctrl
@@ -2236,6 +2380,7 @@ impl StudioController {
         };
         let (nw, nh) = (snap.canvas_size.0.max(1), snap.canvas_size.1.max(1));
         if nw != self.canvas_w || nh != self.canvas_h {
+            self.clear_fill_spread();
             self.canvas_w = nw;
             self.canvas_h = nh;
             self.overlay_rgba = vec![0u8; (nw as usize) * (nh as usize) * 4];
@@ -2248,6 +2393,54 @@ impl StudioController {
             self.reset_gpu_live_stroke();
             self.overlay_dirty = true;
             self.committed_dirty = true;
+        }
+    }
+
+    /// Sets the maximum 2D texture side length supported by the active GPU device.
+    pub fn set_max_gpu_canvas_dim(&mut self, max_dim: u32) {
+        self.max_gpu_canvas_dim = max_dim.clamp(1024, 16_384);
+    }
+
+    /// Returns whether the most recent save command persisted successfully.
+    #[must_use]
+    pub const fn last_save_succeeded(&self) -> bool {
+        self.last_save_succeeded
+    }
+
+    fn bump_document_generation(&mut self) -> u64 {
+        let gen_id = self.next_document_generation;
+        self.next_document_generation = self.next_document_generation.saturating_add(1);
+        self.document_generation = gen_id;
+        gen_id
+    }
+
+    fn reset_document_bridge_state(&mut self) {
+        self.bridge_slot_layers.clear();
+        self.bridge_depth_split_t = 0.50;
+        self.bridge_last_shaded = None;
+        self.bridge_last_depth = None;
+        self.perspective_enabled = true;
+        self.perspective_source_label.clear();
+        self.perspective_guide = None;
+    }
+
+    /// Maximum canvas side length supported cleanly without exceeding GPU texture limits.
+    #[must_use]
+    pub const fn max_gpu_canvas_dim(&self) -> u32 {
+        self.max_gpu_canvas_dim
+    }
+
+    fn validate_canvas_dimensions_for_gpu(&mut self, w: u32, h: u32) -> bool {
+        let max_dim = self.max_gpu_canvas_dim.max(1024);
+        if w == 0 || h == 0 || w > max_dim || h > max_dim {
+            self.status_message = if self.locale == Locale::ZhCn {
+                format!("画布尺寸 {w}×{h} 超出当前 GPU 纹理上限 ({max_dim}×{max_dim})")
+            } else {
+                format!("Canvas size {w}×{h} exceeds GPU 2D texture limit ({max_dim}×{max_dim})")
+            };
+            false
+        } else {
+            true
         }
     }
 
@@ -2302,6 +2495,46 @@ impl StudioController {
 
     pub fn set_cursor_pos(&mut self, pos: Option<[f32; 2]>) {
         self.cursor_screen_pos = pos;
+        match pos {
+            Some([sx, sy])
+                if !self.drawing_active
+                    && !self.replay_mode
+                    && self.timelapse_enabled
+                    && self.hover_trajectory_enabled =>
+            {
+                let [dx, dy] = self.screen_to_doc(sx, sy);
+                if self.is_doc_point_in_bounds([dx, dy]) {
+                    let now_ms = self.hover_origin.elapsed().as_secs_f64() * 1000.0;
+                    let should_push = match self.last_hover_doc_pos {
+                        None => true,
+                        Some([px, py]) => {
+                            let dist = (dx - px).hypot(dy - py);
+                            let dt = now_ms - self.last_hover_time_ms;
+                            dist >= 6.0 && (dt >= 25.0 || dist >= 24.0)
+                        }
+                    };
+                    if should_push {
+                        if self.pending_hover_points.len() >= 512 {
+                            self.pending_hover_points.drain(..256);
+                        }
+                        self.pending_hover_points.push(StrokePoint {
+                            x: dx,
+                            y: dy,
+                            pressure: 0.0,
+                            tilt_x: 0.0,
+                            tilt_y: 0.0,
+                            time_ms: now_ms,
+                        });
+                        self.last_hover_doc_pos = Some([dx, dy]);
+                        self.last_hover_time_ms = now_ms;
+                    }
+                }
+            }
+            None => {
+                self.last_hover_doc_pos = None;
+            }
+            _ => {}
+        }
     }
 
     pub fn set_brush_resize_preview(&mut self, preview: Option<([f32; 2], f32)>) {
@@ -2362,7 +2595,86 @@ impl StudioController {
 
     #[must_use]
     pub fn has_live_dirty(&self) -> bool {
-        !self.live_dirty_tiles.is_empty()
+        !self.live_dirty_tiles.is_empty() || self.pending_fill_spread_rect.is_some()
+    }
+
+    #[must_use]
+    pub const fn has_active_fill_spread(&self) -> bool {
+        self.active_fill_spread.is_some()
+    }
+
+    fn clear_fill_spread(&mut self) {
+        self.active_fill_spread = None;
+        self.pending_fill_spread_rect = None;
+    }
+
+    /// Advances an active Procreate-style flood-fill spread wave, patching the CPU cache
+    /// and staging the tight bounding rect for GPU sub-rect upload.
+    pub fn tick_fill_spread(&mut self, dt_secs: f32) -> bool {
+        let Some(ref mut anim) = self.active_fill_spread else {
+            return false;
+        };
+        let bounds = anim.spread.bounds;
+        let expected_len = (bounds.width as usize)
+            .saturating_mul(bounds.height as usize)
+            .saturating_mul(4);
+        if bounds.width == 0
+            || bounds.height == 0
+            || bounds.x.saturating_add(bounds.width) > self.canvas_w
+            || bounds.y.saturating_add(bounds.height) > self.canvas_h
+            || anim.before_rgba.len() != expected_len
+            || anim.after_rgba.len() != expected_len
+            || anim.spread.distances.len()
+                != (bounds.width as usize).saturating_mul(bounds.height as usize)
+        {
+            self.clear_fill_spread();
+            return false;
+        }
+        anim.elapsed_secs += dt_secs.max(0.0);
+        let t = (anim.elapsed_secs / anim.duration_secs.max(0.01)).clamp(0.0, 1.0);
+        let bounds = anim.spread.bounds;
+        let len = expected_len;
+        let mut blended = Vec::with_capacity(len);
+
+        if t >= 1.0 {
+            blended.extend_from_slice(&anim.after_rgba);
+        } else {
+            let feather = (f32::from(anim.spread.max_dist) * 0.14).clamp(4.0, 26.0);
+            for (idx, &dist) in anim.spread.distances.iter().enumerate() {
+                let p = idx * 4;
+                let k = eval_fill_spread_alpha(dist, anim.spread.max_dist, t, feather);
+                if k <= 0.0 {
+                    blended.extend_from_slice(&anim.before_rgba[p..p + 4]);
+                } else if k >= 0.999 {
+                    blended.extend_from_slice(&anim.after_rgba[p..p + 4]);
+                } else {
+                    let crest = if k > 0.08 && k < 0.88 {
+                        (1.0 - (2.0 * k - 1.0).abs()) * 16.0
+                    } else {
+                        0.0
+                    };
+                    let inv = 1.0 - k;
+                    for c in 0..3 {
+                        let b = f32::from(anim.before_rgba[p + c]);
+                        let a = (f32::from(anim.after_rgba[p + c]) + crest).min(255.0);
+                        blended.push((b * inv + a * k).round().clamp(0.0, 255.0) as u8);
+                    }
+                    let ba = f32::from(anim.before_rgba[p + 3]);
+                    let aa = f32::from(anim.after_rgba[p + 3]);
+                    blended.push((ba * inv + aa * k).round().clamp(0.0, 255.0) as u8);
+                }
+            }
+        }
+
+        if t >= 1.0 {
+            self.active_fill_spread = None;
+            self.thumbnails_dirty = true;
+        }
+
+        self.ensure_committed_cache_size();
+        self.patch_committed_cache_rect(bounds, &blended);
+        self.pending_fill_spread_rect = Some((bounds, blended));
+        true
     }
 
     #[must_use]
@@ -2509,6 +2821,8 @@ impl StudioController {
 
     /// Re-composites the full document into the CPU RGBA cache and clears dirty flags.
     pub fn sync_committed_cache_full(&mut self) -> Option<&[u8]> {
+        self.active_fill_spread = None;
+        self.pending_fill_spread_rect = None;
         let rgba = self.composite_committed_rgba()?;
         self.committed_rgba_cache = rgba;
         self.live_dirty_tiles.clear();
@@ -2529,7 +2843,19 @@ impl StudioController {
     }
 
     fn patch_committed_cache_rect(&mut self, rect: RectU32, roi_rgba: &[u8]) {
+        if rect.width == 0
+            || rect.height == 0
+            || rect.x.saturating_add(rect.width) > self.canvas_w
+            || rect.y.saturating_add(rect.height) > self.canvas_h
+        {
+            return;
+        }
         let row_bytes = (rect.width as usize) * 4;
+        let expected_src = (rect.height as usize) * row_bytes;
+        let expected_cache = (self.canvas_w as usize) * (self.canvas_h as usize) * 4;
+        if roi_rgba.len() < expected_src || self.committed_rgba_cache.len() < expected_cache {
+            return;
+        }
         for row in 0..rect.height {
             let src_start = (row as usize) * row_bytes;
             let dst_start = (((rect.y + row) * self.canvas_w + rect.x) as usize) * 4;
@@ -2541,8 +2867,9 @@ impl StudioController {
     /// Composites only the accumulated per-tile live dirty rects (using the active-layer partition
     /// cache when eligible) and patches the CPU RGBA cache, returning tight sub-rects for GPU upload.
     pub fn flush_live_dirty_rects(&mut self) -> Vec<(RectU32, Vec<u8>)> {
+        let pending_fill = self.pending_fill_spread_rect.take();
         if self.live_dirty_tiles.is_empty() {
-            return Vec::new();
+            return pending_fill.into_iter().collect();
         }
         let mut items: Vec<(TileCoord, RectU32)> = self.live_dirty_tiles.drain().collect();
         items.sort_by_key(|(coord, _)| *coord);
@@ -2550,7 +2877,7 @@ impl StudioController {
         let Ok(snap) = self.router.store().snapshot("main") else {
             return Vec::new();
         };
-        if self.free_transform.is_none() && !self.replay_mode {
+        if self.free_transform.is_none() && !self.replay_mode && self.filter_preview.is_none() {
             self.active_layer_cache.ensure_valid(
                 &snap,
                 self.router.store().pool(),
@@ -2628,6 +2955,9 @@ impl StudioController {
             self.patch_committed_cache_rect(rect, &roi_rgba);
             out.push((rect, roi_rgba));
         }
+        if let Some(fill_rect) = pending_fill {
+            out.push(fill_rect);
+        }
         out
     }
 
@@ -2654,7 +2984,7 @@ impl StudioController {
         }
         let rect = union_rect?;
         let snap = self.router.store().snapshot("main").ok()?;
-        if self.free_transform.is_none() && !self.replay_mode {
+        if self.free_transform.is_none() && !self.replay_mode && self.filter_preview.is_none() {
             self.active_layer_cache.ensure_valid(
                 &snap,
                 self.router.store().pool(),
@@ -3039,12 +3369,17 @@ impl StudioController {
                     if res.refresh_backend {
                         self.video_backend = detect_video_backend().0;
                     }
+                    if res.refresh_blender {
+                        self.blender_install_in_progress = false;
+                        self.refresh_blender_detection();
+                    }
                     changed = true;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.bg_job_rx = None;
                     self.bg_job_label = None;
+                    self.blender_install_in_progress = false;
                     changed = true;
                 }
             }
@@ -3246,11 +3581,16 @@ impl StudioController {
                     return Some(frame_rgba);
                 }
             }
-            return Some(self.trajectory.render_replay_rgba(
+            return Some(self.trajectory.render_replay_rgba_with_options(
                 self.canvas_w,
                 self.canvas_h,
                 self.replay_progress,
-                [251, 250, 247, 255],
+                TrajectoryReplayOptions {
+                    paper_rgba: [251, 250, 247, 255],
+                    show_cursor: self.replay_show_cursor,
+                    include_hover: self.hover_trajectory_enabled,
+                    animate_fills: true,
+                },
             ));
         }
         let snap = self.router.store().snapshot("main").ok()?;
@@ -3298,6 +3638,22 @@ impl StudioController {
                 ));
             }
         }
+        if let Some(fp) = &self.filter_preview {
+            if fp.base_commit_id == self.router.store().head_commit_id("main").ok()
+                && fp.layer_id == self.active_layer
+            {
+                let mut rgba = composite_roi_with_layer_override(
+                    &snap,
+                    self.router.store().pool(),
+                    RectU32::new(0, 0, self.canvas_w, self.canvas_h),
+                    Some((fp.layer_id, &fp.override_tiles)),
+                );
+                if self.animation.enabled && self.animation.onion_skin_enabled {
+                    self.blend_onion_skin_overlay(&snap, &mut rgba);
+                }
+                return Some(rgba);
+            }
+        }
         Some(composite_roi(
             &snap,
             self.router.store().pool(),
@@ -3332,6 +3688,11 @@ impl StudioController {
     }
 
     #[must_use]
+    pub const fn has_blocking_modal(&self) -> bool {
+        self.quit_confirm_open || self.pending_close_tab_id.is_some()
+    }
+
+    #[must_use]
     pub const fn cursor_screen_pos(&self) -> Option<[f32; 2]> {
         self.cursor_screen_pos
     }
@@ -3344,6 +3705,16 @@ impl StudioController {
     #[must_use]
     pub const fn free_transform_active(&self) -> bool {
         self.free_transform.is_some()
+    }
+
+    #[must_use]
+    pub const fn is_replay_playing(&self) -> bool {
+        self.replay_playing
+    }
+
+    #[must_use]
+    pub const fn is_animation_playing(&self) -> bool {
+        self.animation.enabled && self.animation.playing
     }
 
     #[must_use]
@@ -3491,6 +3862,22 @@ impl StudioController {
                     None,
                     Some((session.layer_id, session.scratch_tiles())),
                 ));
+            }
+        }
+        if let Some(fp) = &self.filter_preview {
+            if fp.base_commit_id == self.router.store().head_commit_id("main").ok()
+                && fp.layer_id == self.active_layer
+            {
+                let mut rgba = composite_roi_with_layer_override(
+                    &snap,
+                    self.router.store().pool(),
+                    RectU32::new(0, 0, self.canvas_w, self.canvas_h),
+                    Some((fp.layer_id, &fp.override_tiles)),
+                );
+                if self.animation.enabled && self.animation.onion_skin_enabled {
+                    self.blend_onion_skin_overlay(&snap, &mut rgba);
+                }
+                return Some(rgba);
             }
         }
         Some(composite_roi(
@@ -3747,6 +4134,26 @@ impl StudioController {
             .keys()
             .filter(|k| k.starts_with("blender:"))
             .count();
+        let blender_has_depth = matches!(
+            (&self.bridge_last_shaded, &self.bridge_last_depth),
+            (Some(shaded), Some(depth))
+                if shaded.sync_seq == depth.sync_seq
+                    && shaded.width == depth.width
+                    && shaded.height == depth.height
+        );
+        let blender_detected = self.blender_install.is_some();
+        let blender_path = self
+            .blender_install
+            .as_ref()
+            .map(|i| i.executable.to_string_lossy().into_owned());
+        let blender_version = self
+            .blender_install
+            .as_ref()
+            .and_then(|i| i.version.clone());
+        let blender_source = self
+            .blender_install
+            .as_ref()
+            .map(|i| i.source.as_str().to_owned());
         let blender_bridge = if let Some(srv) = &self.bridge_server {
             BlenderBridgeViewModel {
                 running: true,
@@ -3755,6 +4162,8 @@ impl StudioController {
                 last_scene: srv.last_scene(),
                 last_blender_version: self.bridge_last_blender_version.clone(),
                 active_pass_layers: blender_pass_count,
+                has_depth_pass: blender_has_depth,
+                depth_split_t: self.bridge_depth_split_t,
                 status_note: self
                     .locale
                     .pick(
@@ -3762,6 +4171,12 @@ impl StudioController {
                         "Listening · Ready for Blender",
                     )
                     .to_owned(),
+                blender_detected,
+                blender_path,
+                blender_version,
+                blender_source,
+                extension_installed: self.blender_extension_installed,
+                install_in_progress: self.blender_install_in_progress,
             }
         } else {
             BlenderBridgeViewModel {
@@ -3771,31 +4186,20 @@ impl StudioController {
                 last_scene: None,
                 last_blender_version: self.bridge_last_blender_version.clone(),
                 active_pass_layers: blender_pass_count,
+                has_depth_pass: blender_has_depth,
+                depth_split_t: self.bridge_depth_split_t,
                 status_note: self.bridge_last_error.clone().unwrap_or_else(|| {
                     self.locale
                         .pick("桥接服务已暂停", "Bridge paused")
                         .to_owned()
                 }),
+                blender_detected,
+                blender_path,
+                blender_version,
+                blender_source,
+                extension_installed: self.blender_extension_installed,
+                install_in_progress: self.blender_install_in_progress,
             }
-        };
-
-        let ref3d = Reference3DViewModel {
-            tab: self.ref3d_tab,
-            builtin_kind: self.ref3d_builtin_kind,
-            external_model_name: self.ref3d_external_scene.as_ref().map(|s| s.name.clone()),
-            humanoid_bones_count: self.ref3d_scene_cache.humanoid_bones.len(),
-            shading: self.ref3d_config.shading,
-            yaw_deg: self.ref3d_config.yaw_rad.to_degrees(),
-            pitch_deg: self.ref3d_config.pitch_rad.to_degrees(),
-            distance: self.ref3d_config.distance,
-            focal_length_mm: self.ref3d_config.focal_length_mm,
-            light_azimuth_deg: self.ref3d_config.light_azimuth_deg,
-            light_elevation_deg: self.ref3d_config.light_elevation_deg,
-            show_ground_grid: self.ref3d_config.show_ground_grid,
-            live_canvas_sync: self.ref3d_live_canvas_sync,
-            pose: self.ref3d_pose.clone(),
-            triangle_count: self.ref3d_scene_cache.triangle_count(),
-            has_canvas_layer: self.bridge_slot_layers.contains_key("builtin:3d"),
         };
 
         let tool_icons = ActiveTool::ALL
@@ -4041,12 +4445,14 @@ impl StudioController {
             timelapse_frames: tl.recorded_frames,
             timelapse_bytes: tl.compressed_bytes,
             timelapse_recording: self.timelapse_enabled,
+            hover_trajectory_enabled: self.hover_trajectory_enabled,
             trajectory_strokes: traj.stroke_count,
             trajectory_compressed_bytes: traj.compressed_bytes,
             replay_mode: self.replay_mode,
             replay_progress: self.replay_progress,
             replay_playing: self.replay_playing,
             replay_source: self.replay_source,
+            replay_show_cursor: self.replay_show_cursor,
             video_backend: self.video_backend,
             background_job_label: self.bg_job_label.clone(),
             active_proposal_id: self.active_proposal_id.clone(),
@@ -4114,9 +4520,12 @@ impl StudioController {
             plugins,
             perspective_overlay,
             blender_bridge,
-            ref3d,
             has_unsaved_changes: self.has_unsaved_changes(),
             quit_confirm_open: self.quit_confirm_open,
+            pending_close_tab_title: self
+                .pending_close_tab_id
+                .and_then(|id| self.tabs.iter().find(|t| t.id == id))
+                .map(|t| t.title.clone()),
             autosave_available: self.autosave_available_path.is_some(),
             recent_files: self.recent_files.clone(),
             recent_artworks: self
@@ -4173,12 +4582,18 @@ impl StudioController {
                     } else {
                         tab.store.head_commit_id("main").ok() != tab.last_saved_commit_id
                     };
+                    let document_generation = if active {
+                        self.document_generation
+                    } else {
+                        tab.document_generation
+                    };
                     DocumentTabView {
                         id: tab.id,
                         index,
                         title: tab.title.clone(),
                         dirty,
                         active,
+                        document_generation,
                     }
                 })
                 .collect(),
@@ -4757,7 +5172,17 @@ impl StudioController {
                 }
             }
             StudioAction::Undo => {
+                self.clear_filter_preview();
                 if self.router.store_mut().undo("main").is_ok() {
+                    if let Ok(snap) = self.router.store().snapshot("main") {
+                        if !self.validate_canvas_dimensions_for_gpu(
+                            snap.canvas_size.0,
+                            snap.canvas_size.1,
+                        ) {
+                            let _ = self.router.store_mut().redo("main");
+                            return;
+                        }
+                    }
                     self.reset_gpu_live_stroke();
                     self.sync_canvas_dimensions_from_store();
                     self.last_stroke_end_doc = None;
@@ -4767,7 +5192,17 @@ impl StudioController {
                 }
             }
             StudioAction::Redo => {
+                self.clear_filter_preview();
                 if self.router.store_mut().redo("main").is_ok() {
+                    if let Ok(snap) = self.router.store().snapshot("main") {
+                        if !self.validate_canvas_dimensions_for_gpu(
+                            snap.canvas_size.0,
+                            snap.canvas_size.1,
+                        ) {
+                            let _ = self.router.store_mut().undo("main");
+                            return;
+                        }
+                    }
                     self.reset_gpu_live_stroke();
                     self.sync_canvas_dimensions_from_store();
                     self.last_stroke_end_doc = None;
@@ -4927,14 +5362,53 @@ impl StudioController {
                 self.active_popover = ActivePopover::None;
             }
             StudioAction::SaveProject => {
-                let target = self
-                    .current_project_path
-                    .clone()
-                    .unwrap_or_else(|| PathBuf::from(DEFAULT_PROJECT_PATH));
-                self.save_project_to_path(&target);
+                self.last_save_succeeded = false;
+                let (target, owned_empty_reservation) = match self.current_project_path.clone() {
+                    Some(p) => (p, None),
+                    None => {
+                        let tab_id = self.tabs.get(self.active_tab_index).map_or(1, |t| t.id);
+                        match reserve_non_colliding_project_path(tab_id, self.tabs.len() <= 1) {
+                            Ok((p, reserved_id)) => (p, Some(reserved_id)),
+                            Err(e) => {
+                                self.status_message = format!(
+                                    "{}: {e}",
+                                    loc.pick("保存工程失败", "Save project failed")
+                                );
+                                return;
+                            }
+                        }
+                    }
+                };
+                self.save_project_to_path(&target, owned_empty_reservation);
             }
             StudioAction::SaveProjectAs(path) => {
-                self.save_project_to_path(&path);
+                self.last_save_succeeded = false;
+                self.save_project_to_path(&path, None);
+            }
+            StudioAction::SaveTabProject {
+                tab_id,
+                expected_generation,
+            } => {
+                self.save_tab_project_by_id(
+                    tab_id,
+                    expected_generation,
+                    None,
+                    viewport_w,
+                    viewport_h,
+                );
+            }
+            StudioAction::SaveTabProjectAs {
+                tab_id,
+                expected_generation,
+                path,
+            } => {
+                self.save_tab_project_by_id(
+                    tab_id,
+                    expected_generation,
+                    Some(&path),
+                    viewport_w,
+                    viewport_h,
+                );
             }
             StudioAction::LoadProject => {
                 self.load_project_from_path(Path::new(DEFAULT_PROJECT_PATH));
@@ -4972,7 +5446,68 @@ impl StudioController {
                 self.switch_document_tab(idx);
             }
             StudioAction::CloseDocumentTab(idx) => {
+                if self.tabs.get(idx).map(|t| t.id) == self.pending_close_tab_id {
+                    self.pending_close_tab_id = None;
+                }
                 self.close_document_tab(idx);
+            }
+            StudioAction::RequestCloseDocumentTab(idx) => {
+                if self.tabs.len() <= 1 || idx >= self.tabs.len() {
+                    return;
+                }
+                let dirty = if idx == self.active_tab_index {
+                    self.has_unsaved_changes()
+                } else {
+                    self.tabs[idx].store.head_commit_id("main").ok()
+                        != self.tabs[idx].last_saved_commit_id
+                };
+                if dirty {
+                    self.pending_close_tab_id = Some(self.tabs[idx].id);
+                } else {
+                    self.close_document_tab(idx);
+                }
+            }
+            StudioAction::ConfirmCloseTabDiscard => {
+                if let Some(tab_id) = self.pending_close_tab_id.take() {
+                    if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
+                        self.close_document_tab(idx);
+                    }
+                }
+            }
+            StudioAction::SaveAndCloseTab => {
+                if let Some(tab_id) = self.pending_close_tab_id.take() {
+                    if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
+                        if idx != self.active_tab_index {
+                            self.switch_document_tab(idx);
+                        }
+                        let (target, owned_empty_reservation) =
+                            match self.current_project_path.clone() {
+                                Some(p) => (p, None),
+                                None => {
+                                    match reserve_non_colliding_project_path(
+                                        tab_id,
+                                        self.tabs.len() <= 1,
+                                    ) {
+                                        Ok((p, reserved_id)) => (p, Some(reserved_id)),
+                                        Err(e) => {
+                                            self.status_message = format!(
+                                                "{}: {e}",
+                                                loc.pick("保存工程失败", "Save project failed")
+                                            );
+                                            return;
+                                        }
+                                    }
+                                }
+                            };
+                        self.save_project_to_path(&target, owned_empty_reservation);
+                        if !self.has_unsaved_changes() {
+                            self.close_document_tab(self.active_tab_index);
+                        }
+                    }
+                }
+            }
+            StudioAction::CancelCloseTab => {
+                self.pending_close_tab_id = None;
             }
             StudioAction::NewCanvas { width, height } => {
                 self.reset_to_new_canvas(width, height, viewport_w, viewport_h);
@@ -5115,6 +5650,26 @@ impl StudioController {
                     },
                 );
             }
+            StudioAction::PreviewHueSaturation {
+                hue_deg,
+                sat_delta,
+                light_delta,
+            } => {
+                let cw = self.canvas_w;
+                let ch = self.canvas_h;
+                let sel = (!self.selection.is_empty()).then(|| self.selection.clone());
+                self.preview_raster_filter(|tiles, pool| {
+                    apply_hue_saturation(
+                        tiles,
+                        pool,
+                        (cw, ch),
+                        sel.as_ref(),
+                        hue_deg,
+                        sat_delta,
+                        light_delta,
+                    )
+                });
+            }
             StudioAction::ApplyBrightnessContrast {
                 brightness,
                 contrast,
@@ -5136,6 +5691,24 @@ impl StudioController {
                     },
                 );
             }
+            StudioAction::PreviewBrightnessContrast {
+                brightness,
+                contrast,
+            } => {
+                let cw = self.canvas_w;
+                let ch = self.canvas_h;
+                let sel = (!self.selection.is_empty()).then(|| self.selection.clone());
+                self.preview_raster_filter(|tiles, pool| {
+                    apply_brightness_contrast(
+                        tiles,
+                        pool,
+                        (cw, ch),
+                        sel.as_ref(),
+                        brightness,
+                        contrast,
+                    )
+                });
+            }
             StudioAction::ApplyLevels {
                 black,
                 gamma,
@@ -5145,6 +5718,18 @@ impl StudioController {
                 let ch = self.canvas_h;
                 let sel = (!self.selection.is_empty()).then(|| self.selection.clone());
                 self.apply_raster_filter(loc.pick("色阶", "Levels"), |tiles, pool| {
+                    apply_levels(tiles, pool, (cw, ch), sel.as_ref(), black, gamma, white)
+                });
+            }
+            StudioAction::PreviewLevels {
+                black,
+                gamma,
+                white,
+            } => {
+                let cw = self.canvas_w;
+                let ch = self.canvas_h;
+                let sel = (!self.selection.is_empty()).then(|| self.selection.clone());
+                self.preview_raster_filter(|tiles, pool| {
                     apply_levels(tiles, pool, (cw, ch), sel.as_ref(), black, gamma, white)
                 });
             }
@@ -5159,11 +5744,27 @@ impl StudioController {
                     },
                 );
             }
+            StudioAction::PreviewGaussianBlur(radius_px) => {
+                let cw = self.canvas_w;
+                let ch = self.canvas_h;
+                let sel = (!self.selection.is_empty()).then(|| self.selection.clone());
+                self.preview_raster_filter(|tiles, pool| {
+                    apply_gaussian_blur(tiles, pool, (cw, ch), sel.as_ref(), radius_px)
+                });
+            }
             StudioAction::ApplyOutlineStroke { width_px, color } => {
                 let cw = self.canvas_w;
                 let ch = self.canvas_h;
                 let sel = (!self.selection.is_empty()).then(|| self.selection.clone());
                 self.apply_raster_filter(loc.pick("图层描边", "Outline"), |tiles, pool| {
+                    apply_outline_stroke(tiles, pool, (cw, ch), sel.as_ref(), width_px, color)
+                });
+            }
+            StudioAction::PreviewOutlineStroke { width_px, color } => {
+                let cw = self.canvas_w;
+                let ch = self.canvas_h;
+                let sel = (!self.selection.is_empty()).then(|| self.selection.clone());
+                self.preview_raster_filter(|tiles, pool| {
                     apply_outline_stroke(tiles, pool, (cw, ch), sel.as_ref(), width_px, color)
                 });
             }
@@ -5174,6 +5775,177 @@ impl StudioController {
                 self.apply_raster_filter(loc.pick("反相", "Invert Colors"), |tiles, pool| {
                     apply_invert_colors(tiles, pool, (cw, ch), sel.as_ref())
                 });
+            }
+            StudioAction::PreviewInvertColors => {
+                let cw = self.canvas_w;
+                let ch = self.canvas_h;
+                let sel = (!self.selection.is_empty()).then(|| self.selection.clone());
+                self.preview_raster_filter(|tiles, pool| {
+                    apply_invert_colors(tiles, pool, (cw, ch), sel.as_ref())
+                });
+            }
+            StudioAction::ApplyDropShadow {
+                offset_x,
+                offset_y,
+                blur_radius,
+                color,
+            } => {
+                let cw = self.canvas_w;
+                let ch = self.canvas_h;
+                let sel = (!self.selection.is_empty()).then(|| self.selection.clone());
+                self.apply_raster_filter(loc.pick("投影", "Drop Shadow"), |tiles, pool| {
+                    apply_drop_shadow(
+                        tiles,
+                        pool,
+                        (cw, ch),
+                        sel.as_ref(),
+                        offset_x,
+                        offset_y,
+                        blur_radius,
+                        color,
+                    )
+                });
+            }
+            StudioAction::PreviewDropShadow {
+                offset_x,
+                offset_y,
+                blur_radius,
+                color,
+            } => {
+                let cw = self.canvas_w;
+                let ch = self.canvas_h;
+                let sel = (!self.selection.is_empty()).then(|| self.selection.clone());
+                self.preview_raster_filter(|tiles, pool| {
+                    apply_drop_shadow(
+                        tiles,
+                        pool,
+                        (cw, ch),
+                        sel.as_ref(),
+                        offset_x,
+                        offset_y,
+                        blur_radius,
+                        color,
+                    )
+                });
+            }
+            StudioAction::ApplyFilmGrain {
+                amount,
+                monochrome,
+                seed,
+            } => {
+                let cw = self.canvas_w;
+                let ch = self.canvas_h;
+                let sel = (!self.selection.is_empty()).then(|| self.selection.clone());
+                self.apply_raster_filter(loc.pick("纸纹噪点", "Film Grain"), |tiles, pool| {
+                    apply_film_grain(
+                        tiles,
+                        pool,
+                        (cw, ch),
+                        sel.as_ref(),
+                        amount,
+                        monochrome,
+                        seed,
+                    )
+                });
+            }
+            StudioAction::PreviewFilmGrain {
+                amount,
+                monochrome,
+                seed,
+            } => {
+                let cw = self.canvas_w;
+                let ch = self.canvas_h;
+                let sel = (!self.selection.is_empty()).then(|| self.selection.clone());
+                self.preview_raster_filter(|tiles, pool| {
+                    apply_film_grain(
+                        tiles,
+                        pool,
+                        (cw, ch),
+                        sel.as_ref(),
+                        amount,
+                        monochrome,
+                        seed,
+                    )
+                });
+            }
+            StudioAction::ApplyChromaticAberration { shift_px, radial } => {
+                let cw = self.canvas_w;
+                let ch = self.canvas_h;
+                let sel = (!self.selection.is_empty()).then(|| self.selection.clone());
+                self.apply_raster_filter(
+                    loc.pick("色散", "Chromatic Aberration"),
+                    |tiles, pool| {
+                        apply_chromatic_aberration(
+                            tiles,
+                            pool,
+                            (cw, ch),
+                            sel.as_ref(),
+                            shift_px,
+                            radial,
+                        )
+                    },
+                );
+            }
+            StudioAction::PreviewChromaticAberration { shift_px, radial } => {
+                let cw = self.canvas_w;
+                let ch = self.canvas_h;
+                let sel = (!self.selection.is_empty()).then(|| self.selection.clone());
+                self.preview_raster_filter(|tiles, pool| {
+                    apply_chromatic_aberration(
+                        tiles,
+                        pool,
+                        (cw, ch),
+                        sel.as_ref(),
+                        shift_px,
+                        radial,
+                    )
+                });
+            }
+            StudioAction::ApplyHalftoneDots {
+                cell_size,
+                contrast,
+                angle_deg,
+            } => {
+                let cw = self.canvas_w;
+                let ch = self.canvas_h;
+                let sel = (!self.selection.is_empty()).then(|| self.selection.clone());
+                self.apply_raster_filter(
+                    loc.pick("半调网点", "Halftone Dots"),
+                    |tiles, pool| {
+                        apply_halftone_dots(
+                            tiles,
+                            pool,
+                            (cw, ch),
+                            sel.as_ref(),
+                            cell_size,
+                            contrast,
+                            angle_deg,
+                        )
+                    },
+                );
+            }
+            StudioAction::PreviewHalftoneDots {
+                cell_size,
+                contrast,
+                angle_deg,
+            } => {
+                let cw = self.canvas_w;
+                let ch = self.canvas_h;
+                let sel = (!self.selection.is_empty()).then(|| self.selection.clone());
+                self.preview_raster_filter(|tiles, pool| {
+                    apply_halftone_dots(
+                        tiles,
+                        pool,
+                        (cw, ch),
+                        sel.as_ref(),
+                        cell_size,
+                        contrast,
+                        angle_deg,
+                    )
+                });
+            }
+            StudioAction::ClearFilterPreview => {
+                self.clear_filter_preview();
             }
             StudioAction::SetRulerMode(mode) => {
                 self.ruler.mode = mode;
@@ -5361,14 +6133,19 @@ impl StudioController {
             }
             StudioAction::ExportTrajectoryMp4 => {
                 let out_path = PathBuf::from("saier-trajectory-replay.mp4");
-                match self.trajectory.export_trajectory_mp4(
+                match self.trajectory.export_trajectory_mp4_with_options(
                     &out_path,
                     self.canvas_w,
                     self.canvas_h,
                     1024,
                     15,
                     30,
-                    [251, 250, 247, 255],
+                    TrajectoryReplayOptions {
+                        paper_rgba: [251, 250, 247, 255],
+                        show_cursor: self.replay_show_cursor,
+                        include_hover: self.hover_trajectory_enabled,
+                        animate_fills: true,
+                    },
                 ) {
                     Ok(rep) => {
                         let zh = matches!(loc, Locale::ZhCn);
@@ -5405,22 +6182,51 @@ impl StudioController {
             StudioAction::ToggleTimelapseRecording => {
                 self.timelapse_enabled = !self.timelapse_enabled;
                 self.timelapse.set_enabled(self.timelapse_enabled);
+                if !self.timelapse_enabled {
+                    self.pending_hover_points.clear();
+                    self.last_hover_doc_pos = None;
+                }
                 self.status_message = if self.timelapse_enabled {
-                    loc.pick("已恢复延时摄影自动录制", "Timelapse recording resumed")
+                    loc.pick("已开启绘画过程录制", "Process recording resumed")
                 } else {
-                    loc.pick("已暂停延时摄影录制", "Timelapse recording paused")
+                    loc.pick("已暂停绘画过程录制", "Process recording paused")
                 }
                 .to_owned();
             }
+            StudioAction::ToggleHoverTrajectory => {
+                self.hover_trajectory_enabled = !self.hover_trajectory_enabled;
+                if !self.hover_trajectory_enabled {
+                    self.pending_hover_points.clear();
+                    self.last_hover_doc_pos = None;
+                }
+                self.status_message = if self.hover_trajectory_enabled {
+                    loc.pick(
+                        "已开启抬笔移动轨迹录制",
+                        "Pen-up cursor travel recording enabled",
+                    )
+                } else {
+                    loc.pick(
+                        "已关闭抬笔移动轨迹录制",
+                        "Pen-up cursor travel recording disabled",
+                    )
+                }
+                .to_owned();
+                if self.replay_mode && self.replay_source == ReplaySource::StrokeTrajectory {
+                    self.committed_dirty = true;
+                }
+            }
             StudioAction::ClearTimelapseRecording => {
                 self.timelapse.clear();
+                self.trajectory.clear();
+                self.pending_hover_points.clear();
+                self.last_hover_doc_pos = None;
                 self.status_message = loc
                     .pick(
-                        "已清空当前文档延时摄影帧缓存",
-                        "Cleared timelapse recording",
+                        "已清空当前文档录制缓存",
+                        "Cleared timelapse and trajectory recording",
                     )
                     .to_owned();
-                if self.replay_mode && self.replay_source == ReplaySource::TimelapseFrames {
+                if self.replay_mode {
                     self.committed_dirty = true;
                 }
             }
@@ -5471,6 +6277,12 @@ impl StudioController {
             StudioAction::SetReplaySource(src) => {
                 self.replay_source = src;
                 if self.replay_mode {
+                    self.committed_dirty = true;
+                }
+            }
+            StudioAction::ToggleReplayShowCursor => {
+                self.replay_show_cursor = !self.replay_show_cursor;
+                if self.replay_mode && self.replay_source == ReplaySource::StrokeTrajectory {
                     self.committed_dirty = true;
                 }
             }
@@ -5560,6 +6372,7 @@ impl StudioController {
                     }),
                 );
                 self.active_layer = id;
+                self.sync_desktop_trajectory_meta();
                 self.refresh_layer_thumbnails();
                 self.status_message = format!("{} {name}", loc.pick("新建", "Created"));
             }
@@ -5580,6 +6393,7 @@ impl StudioController {
                     }),
                 );
                 self.active_layer = id;
+                self.sync_desktop_trajectory_meta();
                 self.refresh_layer_thumbnails();
                 self.status_message = format!("{} {name}", loc.pick("新建", "Created"));
             }
@@ -5615,6 +6429,7 @@ impl StudioController {
                     }),
                 );
                 self.active_layer = id;
+                self.sync_desktop_trajectory_meta();
                 self.refresh_layer_thumbnails();
                 self.status_message = format!("{} {name}", loc.pick("新建", "Created"));
             }
@@ -5728,6 +6543,7 @@ impl StudioController {
             }
             StudioAction::MergeLayerDown(id) => self.merge_layer_down(id),
             StudioAction::SelectLayer(id) => {
+                self.clear_filter_preview();
                 self.last_stroke_end_doc = None;
                 self.active_layer = id;
             }
@@ -5816,13 +6632,12 @@ impl StudioController {
             StudioAction::TogglePerspectiveGuide => {
                 self.perspective_enabled = !self.perspective_enabled;
                 if self.perspective_enabled && self.perspective_guide.is_none() {
-                    let out = render_reference_view(&self.ref3d_scene_cache, &self.ref3d_config);
                     self.perspective_guide = Some(compute_perspective_guide(
-                        &out.camera,
+                        &CameraSpec::default(),
                         self.canvas_w,
                         self.canvas_h,
                     ));
-                    self.perspective_source_label = "3D Studio".to_owned();
+                    self.perspective_source_label = "Default Camera".to_owned();
                 }
                 self.status_message = if self.perspective_enabled {
                     loc.pick("已开启透视辅助线", "Perspective guide enabled")
@@ -5835,160 +6650,56 @@ impl StudioController {
             StudioAction::SetPerspectiveGuideOpacity(op) => {
                 self.perspective_opacity = op.clamp(0.1, 1.0);
             }
-            StudioAction::SetRef3DTab(tab) => {
-                self.ref3d_tab = tab;
+            StudioAction::SplitBlenderByDepth(threshold) => {
+                self.bridge_depth_split_t = threshold.clamp(0.02, 0.98);
+                self.split_blender_by_depth(self.bridge_depth_split_t);
             }
-            StudioAction::SelectBuiltin3DModel(kind) => {
-                self.ref3d_builtin_kind = kind;
-                self.ref3d_external_scene = None;
-                self.ref3d_scene_cache = build_builtin_scene(kind, &self.ref3d_pose);
-                self.ref3d_config.target = match kind {
-                    BuiltinModelKind::Mannequin => [0.0, 0.90, 0.0],
-                    BuiltinModelKind::InteriorRoom => [0.0, 0.85, -0.30],
-                    BuiltinModelKind::StreetCorner => [-0.25, 0.95, -0.35],
-                    BuiltinModelKind::StillLifePrimitives => [0.0, 0.50, 0.0],
+            StudioAction::ApplyPosterGradientMapPreset(preset) => {
+                self.apply_poster_gradient_map_preset(&preset);
+            }
+            StudioAction::RefreshBlenderDetection => {
+                self.refresh_blender_detection();
+                self.status_message = match &self.blender_install {
+                    Some(inst) => format!(
+                        "{}: {}",
+                        loc.pick("已检测到 Blender", "Detected Blender"),
+                        inst.version.as_deref().unwrap_or("OK")
+                    ),
+                    None => loc
+                        .pick("未检测到本地 Blender", "Blender not found locally")
+                        .to_owned(),
                 };
-                self.render_ref3d_preview();
-                if self.ref3d_live_canvas_sync {
-                    self.sync_ref3d_to_canvas(None, false);
-                }
             }
-            StudioAction::LoadExternal3DModel(path_str) => {
-                let trimmed = path_str.trim().trim_matches('"').trim_matches('\'');
-                if trimmed.is_empty() {
-                    self.status_message = loc
+            StudioAction::InstallBlenderOnDemand => {
+                self.start_install_blender_on_demand();
+            }
+            StudioAction::InstallBlenderBridgeExtension => {
+                self.start_install_blender_bridge_extension();
+            }
+            StudioAction::SetCustomBlenderPath(path) => {
+                self.blender_custom_path =
+                    path.map(|p| p.trim().to_owned()).filter(|p| !p.is_empty());
+                self.refresh_blender_detection();
+                self.save_user_preferences();
+                self.status_message = match &self.blender_install {
+                    Some(inst) => format!(
+                        "{}: {}",
+                        loc.pick("已绑定 Blender 路径", "Bound Blender path"),
+                        inst.executable.display()
+                    ),
+                    None => loc
                         .pick(
-                            "请输入 .obj / .glb / .gltf / .vrm 模型路径",
-                            "Enter a .obj / .glb / .gltf / .vrm model path",
+                            "指定路径未找到有效 Blender",
+                            "Valid Blender executable not found at path",
                         )
-                        .to_owned();
-                } else {
-                    match load_model_from_path(Path::new(trimmed)) {
-                        Ok(scene) => {
-                            let bones = scene.humanoid_bones.len();
-                            let tris = scene.triangle_count();
-                            let name = scene.name.clone();
-                            self.ref3d_external_scene = Some(scene.clone());
-                            self.ref3d_scene_cache = scene;
-                            self.ref3d_config.target = [0.0, 0.90, 0.0];
-                            self.render_ref3d_preview();
-                            if self.ref3d_live_canvas_sync {
-                                self.sync_ref3d_to_canvas(None, false);
-                            }
-                            self.status_message = format!(
-                                "{} {name} ({tris} tris, {bones} VRM bones)",
-                                loc.pick("已载入 3D 模型", "Loaded 3D model")
-                            );
-                        }
-                        Err(err) => {
-                            self.status_message = format!(
-                                "{}: {err}",
-                                loc.pick("载入 3D 模型失败", "Failed to load 3D model")
-                            );
-                        }
-                    }
-                }
-            }
-            StudioAction::SetRef3DShading(shading) => {
-                self.ref3d_config.shading = shading;
-                self.render_ref3d_preview();
-                if self.ref3d_live_canvas_sync {
-                    self.sync_ref3d_to_canvas(None, false);
-                }
-            }
-            StudioAction::OrbitRef3D {
-                dyaw_rad,
-                dpitch_rad,
-            } => {
-                self.ref3d_config.yaw_rad += dyaw_rad;
-                self.ref3d_config.pitch_rad =
-                    (self.ref3d_config.pitch_rad + dpitch_rad).clamp(-1.42, 1.42);
-                self.render_ref3d_preview();
-                if self.ref3d_live_canvas_sync {
-                    self.sync_ref3d_to_canvas(None, false);
-                }
-            }
-            StudioAction::SetRef3DDistance(dist) => {
-                self.ref3d_config.distance = dist.clamp(1.1, 10.0);
-                self.render_ref3d_preview();
-                if self.ref3d_live_canvas_sync {
-                    self.sync_ref3d_to_canvas(None, false);
-                }
-            }
-            StudioAction::SetRef3DFocalLength(mm) => {
-                self.ref3d_config.focal_length_mm = mm.clamp(14.0, 150.0);
-                self.render_ref3d_preview();
-                if self.ref3d_live_canvas_sync {
-                    self.sync_ref3d_to_canvas(None, false);
-                }
-            }
-            StudioAction::SetRef3DLight {
-                azimuth_deg,
-                elevation_deg,
-            } => {
-                self.ref3d_config.light_azimuth_deg = azimuth_deg;
-                self.ref3d_config.light_elevation_deg = elevation_deg.clamp(-20.0, 88.0);
-                self.render_ref3d_preview();
-                if self.ref3d_live_canvas_sync {
-                    self.sync_ref3d_to_canvas(None, false);
-                }
-            }
-            StudioAction::ToggleRef3DGroundGrid => {
-                self.ref3d_config.show_ground_grid = !self.ref3d_config.show_ground_grid;
-                self.render_ref3d_preview();
-                if self.ref3d_live_canvas_sync {
-                    self.sync_ref3d_to_canvas(None, false);
-                }
-            }
-            StudioAction::ToggleRef3DLiveCanvas => {
-                self.ref3d_live_canvas_sync = !self.ref3d_live_canvas_sync;
-                if self.ref3d_live_canvas_sync {
-                    self.sync_ref3d_to_canvas(None, false);
-                }
-            }
-            StudioAction::ApplyMannequinPosePreset(preset) => {
-                self.ref3d_builtin_kind = BuiltinModelKind::Mannequin;
-                self.ref3d_external_scene = None;
-                self.ref3d_pose = MannequinPose::from_preset(preset);
-                self.ref3d_scene_cache =
-                    build_builtin_scene(BuiltinModelKind::Mannequin, &self.ref3d_pose);
-                self.render_ref3d_preview();
-                if self.ref3d_live_canvas_sync {
-                    self.sync_ref3d_to_canvas(None, false);
-                }
-            }
-            StudioAction::SetMannequinPose(pose) => {
-                self.ref3d_builtin_kind = BuiltinModelKind::Mannequin;
-                self.ref3d_external_scene = None;
-                self.ref3d_pose = pose;
-                self.ref3d_scene_cache =
-                    build_builtin_scene(BuiltinModelKind::Mannequin, &self.ref3d_pose);
-                self.render_ref3d_preview();
-                if self.ref3d_live_canvas_sync {
-                    self.sync_ref3d_to_canvas(None, false);
-                }
-            }
-            StudioAction::SyncRef3DToCanvas => {
-                self.sync_ref3d_to_canvas(None, false);
-            }
-            StudioAction::BakeRef3DLineArtLayer => {
-                self.sync_ref3d_to_canvas(Some(ShadingMode::LineArt), true);
-            }
-            StudioAction::ResetRef3DCamera => {
-                let shading = self.ref3d_config.shading;
-                let grid = self.ref3d_config.show_ground_grid;
-                self.ref3d_config = Render3DConfig {
-                    shading,
-                    show_ground_grid: grid,
-                    ..Render3DConfig::default()
+                        .to_owned(),
                 };
-                self.render_ref3d_preview();
-                if self.ref3d_live_canvas_sync {
-                    self.sync_ref3d_to_canvas(None, false);
-                }
+            }
+            StudioAction::LaunchBlenderWithBridge { blend_path } => {
+                self.launch_blender_with_bridge(blend_path.as_deref());
             }
             StudioAction::RequestQuit => {
-                if self.has_unsaved_changes() {
+                if self.has_any_unsaved_changes() {
                     self.quit_confirm_open = true;
                 } else {
                     self.quit_approved = true;
@@ -5997,16 +6708,80 @@ impl StudioController {
             StudioAction::ConfirmQuitDiscard => {
                 self.quit_confirm_open = false;
                 self.quit_approved = true;
-                let _ = std::fs::remove_file(autosave_project_path());
-                self.autosave_available_path = None;
+                self.remove_owned_autosave_files();
             }
             StudioAction::SaveAndQuit => {
-                let target = self
-                    .current_project_path
-                    .clone()
-                    .unwrap_or_else(|| PathBuf::from(DEFAULT_PROJECT_PATH));
-                self.save_project_to_path(&target);
-                if !self.has_unsaved_changes() {
+                let original_idx = self.active_tab_index;
+                let single_tab = self.tabs.len() <= 1;
+                let dirty_indices: Vec<usize> = (0..self.tabs.len())
+                    .filter(|&idx| {
+                        if idx == self.active_tab_index {
+                            self.has_unsaved_changes()
+                        } else {
+                            self.tabs[idx].store.head_commit_id("main").ok()
+                                != self.tabs[idx].last_saved_commit_id
+                        }
+                    })
+                    .collect();
+                let mut saved_targets: HashSet<ProjectFileIdentity> = HashSet::new();
+                let mut saved_canonical_paths: HashSet<PathBuf> = HashSet::new();
+                for idx in dirty_indices {
+                    if idx != self.active_tab_index {
+                        self.switch_document_tab(idx);
+                    }
+                    let existing_ok = match self.current_project_path.as_ref() {
+                        Some(p) if !is_hard_linked_file(p) => {
+                            let ident = canonical_file_identity(p)
+                                .unwrap_or_else(|_| ProjectFileIdentity::CanonicalPath(p.clone()));
+                            let canon_seen = resolve_canonical_project_path(p)
+                                .ok()
+                                .is_some_and(|cp| saved_canonical_paths.contains(&cp));
+                            !saved_targets.contains(&ident) && !canon_seen
+                        }
+                        _ => false,
+                    };
+                    let (target, owned_empty_reservation) = if existing_ok {
+                        (self.current_project_path.clone().unwrap(), None)
+                    } else {
+                        let tab_id = self.tabs.get(self.active_tab_index).map_or(1, |t| t.id);
+                        let fallback_res = match self
+                            .current_project_path
+                            .as_deref()
+                            .and_then(Path::parent)
+                            .filter(|dir| !dir.as_os_str().is_empty())
+                        {
+                            Some(dir) => {
+                                reserve_non_colliding_project_path_in_dir(dir, tab_id, single_tab)
+                            }
+                            None => reserve_non_colliding_project_path(tab_id, single_tab),
+                        };
+                        match fallback_res {
+                            Ok((p, reserved_id)) => (p, Some(reserved_id)),
+                            Err(e) => {
+                                self.status_message = format!(
+                                    "{}: {e}",
+                                    loc.pick("保存工程失败", "Save project failed")
+                                );
+                                continue;
+                            }
+                        }
+                    };
+                    if let Ok(ident) = canonical_file_identity(&target) {
+                        saved_targets.insert(ident);
+                    }
+                    if let Ok(cp) = resolve_canonical_project_path(&target) {
+                        saved_canonical_paths.insert(cp);
+                    }
+                    if self.save_project_to_path(&target, owned_empty_reservation) {
+                        if let Ok(ident) = canonical_file_identity(&target) {
+                            saved_targets.insert(ident);
+                        }
+                    }
+                }
+                if original_idx < self.tabs.len() && original_idx != self.active_tab_index {
+                    self.switch_document_tab(original_idx);
+                }
+                if !self.has_any_unsaved_changes() {
                     self.quit_confirm_open = false;
                     self.quit_approved = true;
                 }
@@ -6015,19 +6790,26 @@ impl StudioController {
                 self.quit_confirm_open = false;
             }
             StudioAction::RestoreAutosave => {
-                self.restore_autosave_session();
+                self.restore_autosave_session(viewport_w, viewport_h);
             }
             StudioAction::DiscardAutosave => {
                 if let Some(p) = self.autosave_available_path.take() {
-                    let _ = std::fs::remove_file(p);
+                    remove_autosave_bundle(&p);
+                    release_claimed_recovery_path(&p);
                 }
-                let _ = std::fs::remove_file(autosave_project_path());
+                if let Some(p) = self.restored_recovery_path.take() {
+                    remove_autosave_bundle(&p);
+                    release_claimed_recovery_path(&p);
+                }
                 self.status_message = loc
                     .pick("已丢弃自动恢复文件", "Discarded autosave recovery")
                     .to_owned();
             }
+            StudioAction::DiscardOwnedAutosaves => {
+                self.remove_owned_autosave_files();
+            }
             StudioAction::DropFile(path) => {
-                self.handle_drop_file(&path);
+                self.handle_drop_file(&path, viewport_w, viewport_h);
             }
             StudioAction::CopySelection => self.copy_selection(),
             StudioAction::CutSelection => self.cut_selection(),
@@ -6055,6 +6837,14 @@ impl StudioController {
                 let ch = self.canvas_h;
                 let sel = (!self.selection.is_empty()).then(|| self.selection.clone());
                 self.apply_raster_filter(loc.pick("色调曲线", "Tone Curves"), |tiles, pool| {
+                    apply_tone_curves(tiles, pool, (cw, ch), sel.as_ref(), &rgb, &r, &g, &b)
+                });
+            }
+            StudioAction::PreviewToneCurves { rgb, r, g, b } => {
+                let cw = self.canvas_w;
+                let ch = self.canvas_h;
+                let sel = (!self.selection.is_empty()).then(|| self.selection.clone());
+                self.preview_raster_filter(|tiles, pool| {
                     apply_tone_curves(tiles, pool, (cw, ch), sel.as_ref(), &rgb, &r, &g, &b)
                 });
             }
@@ -6519,17 +7309,22 @@ impl StudioController {
             .copied()
             .rfind(|&c| c != id)
             .or_else(|| (parent_id != snap.root_id).then_some(parent_id));
-        if self
-            .router
-            .store_mut()
-            .commit(
-                "main",
-                self.locale.pick("删除图层", "Delete Layer"),
-                AuthorKind::Human,
-                KernelCommand::MutateSceneTree(TreeOp::DeleteNode { node_id: id }),
-            )
-            .is_ok()
-        {
+        let deleted_ids = desktop_collect_subtree_ids(&snap, id);
+        if let Ok(commit_id) = self.router.store_mut().commit(
+            "main",
+            self.locale.pick("删除图层", "Delete Layer"),
+            AuthorKind::Human,
+            KernelCommand::MutateSceneTree(TreeOp::DeleteNode { node_id: id }),
+        ) {
+            if self.timelapse_enabled {
+                for did in deleted_ids {
+                    if self.trajectory.has_live_layer(did.0) {
+                        self.trajectory
+                            .record_delete_layer(did.0, Some(commit_id.0));
+                    }
+                }
+                self.sync_desktop_trajectory_meta();
+            }
             if self.editing_mask_layer == Some(id) {
                 self.editing_mask_layer = None;
             }
@@ -6592,6 +7387,77 @@ impl StudioController {
                     .pick("图层已下移", "Moved layer down")
                     .to_owned()
             };
+        }
+    }
+
+    /// Reorders `dragged_id` relative to `target_id` in top-to-bottom UI order.
+    pub fn reorder_layer_relative(
+        &mut self,
+        dragged_id: NodeId,
+        target_id: NodeId,
+        place_above: bool,
+    ) -> bool {
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return false;
+        };
+        if dragged_id == target_id || dragged_id == snap.root_id || target_id == snap.root_id {
+            return false;
+        }
+        let Some(dragged_node) = snap.node(dragged_id) else {
+            return false;
+        };
+        let Some(target_node) = snap.node(target_id) else {
+            return false;
+        };
+        let new_parent = target_node.parent.unwrap_or(snap.root_id);
+        if dragged_id == new_parent || is_node_ancestor(&snap, dragged_id, new_parent) {
+            return false;
+        }
+        let Some(parent_node) = snap.node(new_parent) else {
+            return false;
+        };
+        let mut simulated: Vec<NodeId> = parent_node
+            .children
+            .iter()
+            .copied()
+            .filter(|&c| c != dragged_id)
+            .collect();
+        let Some(target_pos) = simulated.iter().position(|&c| c == target_id) else {
+            return false;
+        };
+        let new_index = if place_above {
+            target_pos + 1
+        } else {
+            target_pos
+        };
+        simulated.insert(new_index, dragged_id);
+        if dragged_node.parent == Some(new_parent) && simulated == parent_node.children {
+            return false;
+        }
+        if self
+            .router
+            .store_mut()
+            .commit(
+                "main",
+                self.locale.pick("调整图层顺序", "Reorder Layer"),
+                AuthorKind::Human,
+                KernelCommand::MutateSceneTree(TreeOp::ReorderNode {
+                    node_id: dragged_id,
+                    new_parent,
+                    new_index,
+                }),
+            )
+            .is_ok()
+        {
+            self.committed_dirty = true;
+            self.status_message = self
+                .locale
+                .pick("已调整图层顺序", "Reordered layer")
+                .to_owned();
+            self.refresh_layer_thumbnails();
+            true
+        } else {
+            false
         }
     }
 
@@ -7149,12 +8015,18 @@ impl StudioController {
             AuthorKind::Human,
             KernelCommand::MutateSceneTree(TreeOp::SetNodeProps { node_id, patch }),
         );
+        self.sync_desktop_trajectory_meta();
         self.committed_dirty = true;
     }
 
     pub fn begin_pointer(&mut self, sx: f32, sy: f32, pressure: f32, timestamp_ms: f64) {
         if !sx.is_finite() || !sy.is_finite() {
             return;
+        }
+        self.clear_filter_preview();
+        if self.active_fill_spread.is_some() {
+            self.clear_fill_spread();
+            self.committed_dirty = true;
         }
         let [dx, dy] = self.screen_to_doc(sx, sy);
 
@@ -7263,8 +8135,14 @@ impl StudioController {
                         .to_owned();
                     return;
                 }
+                if self.active_fill_spread.is_some() {
+                    self.active_fill_spread = None;
+                    self.pending_fill_spread_rect = None;
+                    let _ = self.sync_committed_cache_full();
+                }
                 if let Ok(snap) = self.router.store().snapshot("main") {
                     let ref_layers = self.resolve_reference_layers(&snap, self.fill_sample_mode);
+                    let ref_layer_u64s: Vec<u64> = ref_layers.iter().map(|id| id.0).collect();
                     let ff = FloodFillParams {
                         reference_layers: ref_layers,
                         target_layer: self.active_layer,
@@ -7275,7 +8153,42 @@ impl StudioController {
                         expand_px: self.fill_expand_px.max(0) as u32,
                         roi: None,
                     };
-                    if let Some(output) = smart_flood_fill(&snap, self.router.store().pool(), &ff) {
+                    if let Some(mut output) =
+                        smart_flood_fill(&snap, self.router.store().pool(), &ff)
+                    {
+                        if !self.selection.is_empty() {
+                            if let Some(sp) = output.spread.take() {
+                                let bw = sp.bounds.width as usize;
+                                let bh = sp.bounds.height as usize;
+                                let mut masked = vec![false; bw * bh];
+                                for ly in 0..bh {
+                                    let doc_y = (sp.bounds.y + ly as u32) as i32;
+                                    for lx in 0..bw {
+                                        let doc_x = (sp.bounds.x + lx as u32) as i32;
+                                        let idx = ly * bw + lx;
+                                        if sp.distances[idx] != u16::MAX
+                                            && self.selection.alpha_at(doc_x, doc_y) > 0.0
+                                        {
+                                            masked[idx] = true;
+                                        }
+                                    }
+                                }
+                                if masked.iter().any(|&v| v) {
+                                    let sx = (dx as u32).saturating_sub(sp.bounds.x) as usize;
+                                    let sy = (dy as u32).saturating_sub(sp.bounds.y) as usize;
+                                    let mut seeds = Vec::new();
+                                    if sx < bw && sy < bh && masked[sy * bw + sx] {
+                                        seeds.push((sx, sy));
+                                    } else if let Some((first_idx, _)) =
+                                        masked.iter().enumerate().find(|(_, v)| **v)
+                                    {
+                                        seeds.push((first_idx % bw, first_idx / bw));
+                                    }
+                                    output.spread =
+                                        compute_fill_spread_field(&masked, sp.bounds, &seeds);
+                                }
+                            }
+                        }
                         let existing = snap
                             .node(self.active_layer)
                             .and_then(|n| n.tiles())
@@ -7306,7 +8219,10 @@ impl StudioController {
                             }
                         }
                         if !deltas.is_empty() {
-                            let _ = self.router.store_mut().commit(
+                            let before_rgba = output.spread.as_ref().map(|spread| {
+                                composite_roi(&snap, self.router.store().pool(), spread.bounds)
+                            });
+                            let commit_res = self.router.store_mut().commit(
                                 "main",
                                 "参考层封闭填色",
                                 AuthorKind::Human,
@@ -7316,6 +8232,56 @@ impl StudioController {
                                     source_meta: None,
                                 },
                             );
+                            let spread_mask = output.spread.as_ref().map(encode_fill_mask_rle);
+                            let effective_roi = output.effective_roi;
+                            if let Ok(commit_id) = commit_res {
+                                self.record_desktop_flood_fill(
+                                    &snap,
+                                    self.active_layer,
+                                    commit_id.0,
+                                    dx as u32,
+                                    dy as u32,
+                                    &ref_layer_u64s,
+                                    self.fill_tolerance,
+                                    self.fill_close_gap_px,
+                                    self.fill_expand_px.max(0) as u32,
+                                    effective_roi,
+                                    spread_mask,
+                                );
+                            }
+                            if let (Some(spread), Some(before_rgba)) = (output.spread, before_rgba)
+                            {
+                                if spread.max_dist >= 2
+                                    && !self.replay_mode
+                                    && self.free_transform.is_none()
+                                {
+                                    if let Ok(after_snap) = self.router.store().snapshot("main") {
+                                        let after_rgba = composite_roi(
+                                            &after_snap,
+                                            self.router.store().pool(),
+                                            spread.bounds,
+                                        );
+                                        let duration_secs = (0.11
+                                            + (f32::from(spread.max_dist) / 1200.0))
+                                            .clamp(0.11, 0.24);
+                                        self.active_fill_spread = Some(ActiveFillSpread {
+                                            spread,
+                                            before_rgba,
+                                            after_rgba,
+                                            elapsed_secs: 0.0,
+                                            duration_secs,
+                                        });
+                                        self.tick_fill_spread(0.016);
+                                        self.thumbnails_dirty = true;
+                                        self.status_message = format!(
+                                            "{} ({} px)",
+                                            self.locale.pick("封闭填色完成", "Flood fill complete"),
+                                            output.filled_pixel_count
+                                        );
+                                        return;
+                                    }
+                                }
+                            }
                             self.committed_dirty = true;
                             self.status_message = format!(
                                 "{} ({} px)",
@@ -8026,6 +8992,8 @@ impl StudioController {
                         brush_preset_id: self.current_preset().id,
                         color: self.color,
                         width: self.brush_radius * 2.0,
+                        opacity: None,
+                        style: None,
                         points: Arc::new(simplified),
                     };
                     self.commit_vector_stroke_add(stroke, "矢量手绘笔迹");
@@ -8053,6 +9021,8 @@ impl StudioController {
                             brush_preset_id: self.current_preset().id,
                             color: self.color,
                             width: self.brush_radius * 2.0,
+                            opacity: None,
+                            style: None,
                             points: Arc::new(pts),
                         };
                         self.commit_vector_stroke_add(stroke, "矢量对称手绘");
@@ -8299,10 +9269,9 @@ impl StudioController {
                 self.committed_dirty = true;
             }
             let recorded_pts = std::mem::take(&mut self.active_stroke_points);
-            self.trajectory.record_stroke(
+            self.record_completed_stroke_trajectory(
                 self.active_layer.0,
                 &preset_id,
-                self.color,
                 self.brush_radius,
                 self.brush_opacity,
                 self.brush_hardness,
@@ -8398,10 +9367,9 @@ impl StudioController {
             preset.id.clone(),
             steps + 1,
         );
-        self.trajectory.record_stroke(
+        self.record_completed_stroke_trajectory(
             self.active_layer.0,
             &preset.id,
-            self.color,
             self.brush_radius,
             self.brush_opacity,
             self.brush_hardness,
@@ -8410,6 +9378,156 @@ impl StudioController {
         );
         self.last_stroke_end_doc = Some([dx, dy]);
         self.thumbnails_dirty = true;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_completed_stroke_trajectory(
+        &mut self,
+        layer_id: u64,
+        preset_id: &str,
+        radius: f32,
+        opacity: f32,
+        hardness: f32,
+        erase: bool,
+        points: &[StrokePoint],
+    ) {
+        let hover_pts = std::mem::take(&mut self.pending_hover_points);
+        self.last_hover_doc_pos = None;
+        if !self.timelapse_enabled || points.is_empty() {
+            return;
+        }
+        if self.hover_trajectory_enabled {
+            if hover_pts.len() >= 2 {
+                self.trajectory.record_hover_path(&hover_pts);
+            } else if let (Some(prev), Some(first)) = (self.trajectory.last_point(), points.first())
+            {
+                self.trajectory
+                    .record_travel_bridge(prev, [first.x, first.y]);
+            }
+        }
+        self.trajectory.record_stroke(
+            layer_id, preset_id, self.color, radius, opacity, hardness, erase, points,
+        );
+        if let Ok(snap) = self.router.store().snapshot("main") {
+            if let Some(node) = snap.node(NodeId(layer_id)) {
+                self.trajectory.set_last_layer_meta(RecordedLayerMeta {
+                    blend_mode: node.blend_mode,
+                    clipping_mask: node.clipping_mask,
+                    opacity_u8: (node.opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
+                    lock_alpha: node.lock_alpha,
+                    visible: desktop_node_effective_visible(&snap, NodeId(layer_id)),
+                    clip_base: resolve_clip_base_ref(&snap, NodeId(layer_id)),
+                    ancestor_clip_groups: resolve_ancestor_clip_groups(&snap, NodeId(layer_id)),
+                });
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_desktop_flood_fill(
+        &mut self,
+        snap: &DocumentSnapshot,
+        layer_id: NodeId,
+        commit_id: u64,
+        sx: u32,
+        sy: u32,
+        reference_layers: &[u64],
+        tolerance: f32,
+        close_gap_px: u32,
+        expand_px: u32,
+        effective_roi: Option<RectU32>,
+        fill_mask: Option<([u32; 4], Vec<u32>)>,
+    ) {
+        let hover_pts = std::mem::take(&mut self.pending_hover_points);
+        self.last_hover_doc_pos = None;
+        if !self.timelapse_enabled {
+            return;
+        }
+        if self.hover_trajectory_enabled {
+            if hover_pts.len() >= 2 {
+                self.trajectory.record_hover_path(&hover_pts);
+            } else if let Some(prev) = self.trajectory.last_point() {
+                self.trajectory
+                    .record_travel_bridge(prev, [sx as f32, sy as f32]);
+            }
+        }
+        let srgb = [
+            linear_to_srgb_f32(self.color[0]),
+            linear_to_srgb_f32(self.color[1]),
+            linear_to_srgb_f32(self.color[2]),
+            self.color[3].clamp(0.0, 1.0),
+        ];
+        let layer_z = desktop_layer_z_index(snap, layer_id);
+        let (mask_bounds, mask_rle) = match fill_mask {
+            Some((b, r)) => (Some(b), Some(r)),
+            None => (None, None),
+        };
+        self.trajectory.record_flood_fill(
+            layer_id.0,
+            layer_z,
+            Some(commit_id),
+            srgb,
+            RecordedFillOp {
+                seeds: vec![[sx, sy]],
+                reference_layers: reference_layers.to_vec(),
+                tolerance_u8: (tolerance.clamp(0.0, 1.0) * 255.0).round() as u8,
+                close_gap_px: close_gap_px.min(u32::from(u8::MAX)) as u8,
+                expand_px: expand_px.min(u32::from(u8::MAX)) as u8,
+                clip_roi: effective_roi.map(|r| [r.x, r.y, r.width, r.height]),
+                mask_bounds,
+                mask_rle,
+                mask_alpha_rle: None,
+            },
+        );
+        if let Some(node) = snap.node(layer_id) {
+            self.trajectory.set_last_layer_meta(RecordedLayerMeta {
+                blend_mode: node.blend_mode,
+                clipping_mask: node.clipping_mask,
+                opacity_u8: (node.opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
+                lock_alpha: node.lock_alpha,
+                visible: desktop_node_effective_visible(snap, layer_id),
+                clip_base: resolve_clip_base_ref(snap, layer_id),
+                ancestor_clip_groups: resolve_ancestor_clip_groups(snap, layer_id),
+            });
+        }
+    }
+
+    fn sync_desktop_trajectory_meta(&mut self) {
+        if !self.timelapse_enabled {
+            return;
+        }
+        self.refresh_desktop_trajectory_meta();
+    }
+
+    fn refresh_desktop_trajectory_meta(&mut self) {
+        if self.trajectory.strokes().is_empty() {
+            return;
+        }
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return;
+        };
+        let updates: HashMap<u64, (Option<i32>, RecordedLayerMeta)> = snap
+            .nodes
+            .iter()
+            .map(|(&nid, node)| {
+                (
+                    nid.0,
+                    (
+                        desktop_layer_z_index(&snap, nid),
+                        RecordedLayerMeta {
+                            blend_mode: node.blend_mode,
+                            clipping_mask: node.clipping_mask,
+                            opacity_u8: (node.opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
+                            lock_alpha: node.lock_alpha,
+                            visible: desktop_node_effective_visible(&snap, nid),
+                            clip_base: resolve_clip_base_ref(&snap, nid),
+                            ancestor_clip_groups: resolve_ancestor_clip_groups(&snap, nid),
+                        },
+                    ),
+                )
+            })
+            .collect();
+        self.trajectory.sync_all_layer_meta(&updates);
     }
 
     #[must_use]
@@ -8688,7 +9806,7 @@ impl StudioController {
             },
             KeyCommand::CloseTab => {
                 if self.tabs.len() > 1 {
-                    StudioAction::CloseDocumentTab(self.active_tab_index)
+                    StudioAction::RequestCloseDocumentTab(self.active_tab_index)
                 } else {
                     StudioAction::ClosePopovers
                 }
@@ -8767,6 +9885,15 @@ impl StudioController {
             KeyCommand::ToggleTheme => StudioAction::ToggleTheme,
         };
         self.apply_action(action, viewport_w, viewport_h);
+    }
+
+    /// Resolves a normalized [`KeyChord`] against the active keymap preset and executes it.
+    pub fn handle_key_chord(&mut self, chord: KeyChord, viewport_w: f32, viewport_h: f32) -> bool {
+        let Some(cmd) = self.keymap.resolve(chord) else {
+            return false;
+        };
+        self.execute_key_command(cmd, viewport_w, viewport_h);
+        true
     }
 
     fn begin_free_transform(&mut self) {
@@ -9165,11 +10292,48 @@ impl StudioController {
             self.bridge_last_blender_version = Some(ver);
         }
 
+        if let Some(depth_t) = sync.ref_plane_depth_norm {
+            if depth_t.is_finite() {
+                self.bridge_depth_split_t = depth_t.clamp(0.02, 0.98);
+            }
+        }
+
+        self.bridge_sync_seq = self.bridge_sync_seq.wrapping_add(1);
+        let sync_seq = self.bridge_sync_seq;
+        let mut received_depth = false;
         for pass in sync.passes {
-            let slot = pass.kind.slot_key();
-            let layer_name = pass.kind.default_layer_name(zh);
+            if pass.kind == BridgePassKind::Shaded && pass.slot_name.is_none() {
+                self.bridge_last_shaded = Some(BridgeCachedPass {
+                    sync_seq,
+                    width: pass.width,
+                    height: pass.height,
+                    rgba: pass.rgba.clone(),
+                });
+            } else if pass.kind == BridgePassKind::Depth {
+                self.bridge_last_depth = Some(BridgeCachedPass {
+                    sync_seq,
+                    width: pass.width,
+                    height: pass.height,
+                    rgba: pass.rgba.clone(),
+                });
+                received_depth = true;
+            }
+            let slot = pass
+                .slot_name
+                .as_deref()
+                .map(|s| format!("blender:{s}"))
+                .unwrap_or_else(|| pass.kind.slot_key().to_owned());
+            let layer_name = pass
+                .layer_name
+                .as_deref()
+                .unwrap_or_else(|| pass.kind.default_layer_name(zh));
+            let insert_above = pass.insert_above_active
+                || matches!(
+                    pass.kind,
+                    BridgePassKind::ShadowAo | BridgePassKind::Emission
+                );
             self.replace_or_create_reference_layer(
-                slot,
+                &slot,
                 layer_name,
                 SemanticRole::Reference,
                 pass.blend_mode,
@@ -9178,7 +10342,12 @@ impl StudioController {
                 pass.width,
                 pass.height,
                 pass.auto_white_to_alpha,
+                insert_above,
             );
+        }
+
+        if received_depth {
+            self.split_blender_by_depth(self.bridge_depth_split_t);
         }
 
         if sync.auto_perspective_guide {
@@ -9234,12 +10403,56 @@ impl StudioController {
         let active_rgba = self
             .render_single_layer_rgba(self.active_layer)
             .unwrap_or_else(|| vec![0u8; expected_len]);
+        let blender_excluded: HashSet<NodeId> = self
+            .bridge_slot_layers
+            .iter()
+            .filter(|(k, _)| k.starts_with("blender:"))
+            .map(|(_, &id)| id)
+            .collect();
+        let art_2d_rgba = if blender_excluded.is_empty() {
+            composite.clone()
+        } else {
+            self.composite_excluding_layers(&blender_excluded)
+                .unwrap_or_else(|| composite.clone())
+        };
         if let Ok(mut guard) = self.bridge_export_cache.lock() {
             guard.width = self.canvas_w;
             guard.height = self.canvas_h;
             guard.composite_rgba = composite;
             guard.active_layer_rgba = active_rgba;
+            guard.art_2d_rgba = art_2d_rgba;
         }
+    }
+
+    fn composite_excluding_layers(&self, excluded: &HashSet<NodeId>) -> Option<Vec<u8>> {
+        let snap = self.router.store().snapshot("main").ok()?;
+        let root = snap.node(snap.root_id)?;
+        let mut nodes = (*snap.nodes).clone();
+        if let Some(root_mut) = nodes.get_mut(&snap.root_id) {
+            let mut r = (**root_mut).clone();
+            r.children.retain(|id| !excluded.contains(id));
+            *root_mut = Arc::new(r);
+        }
+        for node_arc in nodes.values_mut() {
+            if node_arc.children.iter().any(|id| excluded.contains(id)) {
+                let mut n = (**node_arc).clone();
+                n.children.retain(|id| !excluded.contains(id));
+                *node_arc = Arc::new(n);
+            }
+        }
+        let _ = root;
+        let filtered = DocumentSnapshot {
+            revision_id: snap.revision_id,
+            root_id: snap.root_id,
+            nodes: Arc::new(nodes),
+            canvas_size: snap.canvas_size,
+            color_profile: snap.color_profile,
+        };
+        Some(composite_roi(
+            &filtered,
+            self.router.store().pool(),
+            RectU32::new(0, 0, self.canvas_w, self.canvas_h),
+        ))
     }
 
     fn render_single_layer_rgba(&self, layer_id: NodeId) -> Option<Vec<u8>> {
@@ -9286,6 +10499,7 @@ impl StudioController {
         src_w: u32,
         src_h: u32,
         auto_white_to_alpha: bool,
+        insert_top: bool,
     ) {
         if src_w == 0 || src_h == 0 || rgba.len() < (src_w as usize) * (src_h as usize) * 4 {
             return;
@@ -9293,14 +10507,16 @@ impl StudioController {
 
         let mut target_layer = self.bridge_slot_layers.get(slot_key).copied();
         if let Some(lid) = target_layer {
-            let still_exists = self
+            let valid_slot_layer = self
                 .router
                 .store()
                 .snapshot("main")
                 .ok()
                 .and_then(|s| s.node(lid).cloned())
-                .is_some();
-            if !still_exists {
+                .is_some_and(|n| {
+                    n.semantic.role == role && matches!(n.content, NodeContent::Raster { .. })
+                });
+            if !valid_slot_layer {
                 target_layer = None;
             }
         }
@@ -9310,6 +10526,7 @@ impl StudioController {
             commands.push(KernelCommand::MutateSceneTree(TreeOp::SetNodeProps {
                 node_id: lid,
                 patch: NodePropsPatch {
+                    visible: Some(true),
                     opacity: Some(opacity),
                     blend_mode: Some(blend_mode),
                     ..Default::default()
@@ -9318,17 +10535,25 @@ impl StudioController {
             lid
         } else {
             let lid = self.router.store_mut().alloc_node_id();
-            let insert_idx = self
-                .router
-                .store()
-                .snapshot("main")
-                .ok()
-                .and_then(|s| s.node(s.root_id).map(|r| r.children.len().min(1)))
-                .unwrap_or(0);
+            let insert_idx = if insert_top {
+                None
+            } else {
+                self.router.store().snapshot("main").ok().and_then(|s| {
+                    s.node(s.root_id).map(|r| {
+                        r.children
+                            .iter()
+                            .position(|id| {
+                                s.node(*id)
+                                    .is_some_and(|n| n.semantic.role != SemanticRole::Background)
+                            })
+                            .unwrap_or(r.children.len())
+                    })
+                })
+            };
             commands.push(KernelCommand::MutateSceneTree(TreeOp::CreateNode {
                 id: lid,
                 parent: NodeId(0),
-                index: Some(insert_idx),
+                index: insert_idx,
                 name: layer_name.to_owned(),
                 kind: NodeKind::Raster,
                 semantic: SemanticMeta {
@@ -9596,128 +10821,327 @@ impl StudioController {
         );
     }
 
-    fn render_ref3d_preview(&mut self) {
-        let cfg = Render3DConfig {
-            width: 256,
-            height: 256,
-            ..self.ref3d_config.clone()
+    fn set_slot_layer_visible(&mut self, slot_key: &str, visible: bool) {
+        let Some(&lid) = self.bridge_slot_layers.get(slot_key) else {
+            return;
         };
-        let out = render_reference_view(&self.ref3d_scene_cache, &cfg);
-        self.ref3d_preview_rgba = out.rgba;
-        self.ref3d_preview_rev = self.ref3d_preview_rev.wrapping_add(1);
+        let _ = self.router.store_mut().commit(
+            "main",
+            "Toggle reference slot visibility",
+            AuthorKind::Human,
+            KernelCommand::MutateSceneTree(TreeOp::SetNodeProps {
+                node_id: lid,
+                patch: NodePropsPatch {
+                    visible: Some(visible),
+                    ..Default::default()
+                },
+            }),
+        );
     }
 
-    #[must_use]
-    pub fn ref3d_preview_rgba(&self) -> &[u8] {
-        &self.ref3d_preview_rgba
-    }
-
-    #[must_use]
-    pub const fn ref3d_preview_revision(&self) -> u64 {
-        self.ref3d_preview_rev
-    }
-
-    fn sync_ref3d_to_canvas(&mut self, shading_override: Option<ShadingMode>, bake_lineart: bool) {
-        let shading = shading_override.unwrap_or(self.ref3d_config.shading);
-        let cfg = Render3DConfig {
-            width: self.canvas_w,
-            height: self.canvas_h,
-            shading,
-            show_ground_grid: if bake_lineart {
-                false
-            } else {
-                self.ref3d_config.show_ground_grid
-            },
-            ..self.ref3d_config.clone()
-        };
-        let out = render_reference_view(&self.ref3d_scene_cache, &cfg);
-        self.perspective_guide = Some(out.perspective);
-        self.perspective_source_label = format!("3D · {}", self.ref3d_scene_cache.name);
-        self.perspective_enabled = true;
-
-        if bake_lineart {
-            let slot = format!("builtin:lineart:{}", self.ref3d_preview_rev);
-            let name = format!(
-                "{} · {}",
-                self.locale.pick("3D 提取线稿", "3D LineArt"),
-                self.ref3d_scene_cache.name
-            );
-            self.replace_or_create_reference_layer(
-                &slot,
-                &name,
-                SemanticRole::LineArt,
-                BlendMode::Normal,
-                1.0,
-                &out.rgba,
-                out.width,
-                out.height,
-                false,
-            );
-            self.bridge_slot_layers.remove(&slot);
+    fn split_blender_by_depth(&mut self, threshold: f32) {
+        let (Some(shaded), Some(depth)) = (&self.bridge_last_shaded, &self.bridge_last_depth)
+        else {
             self.status_message = self
                 .locale
                 .pick(
-                    "已烘焙 3D 透明底线稿到独立图层",
-                    "Baked 3D transparent Line Art layer",
+                    "请先从 Blender 推送 Shaded 与 Depth 通道",
+                    "Push both Shaded and Depth passes from Blender first",
                 )
                 .to_owned();
-        } else {
-            let name = format!(
-                "{} · {}",
-                self.locale.pick("3D 参考", "3D Ref"),
-                self.ref3d_scene_cache.name
-            );
-            self.replace_or_create_reference_layer(
-                "builtin:3d",
-                &name,
-                SemanticRole::Reference,
-                BlendMode::Normal,
-                0.85,
-                &out.rgba,
-                out.width,
-                out.height,
-                false,
-            );
+            return;
+        };
+        if shaded.sync_seq != depth.sync_seq
+            || shaded.width != depth.width
+            || shaded.height != depth.height
+        {
             self.status_message = self
                 .locale
                 .pick(
-                    "已同步 3D 模型与透视尺到画布",
-                    "Synced 3D reference & perspective guide to canvas",
+                    "请同时推送同一帧的 Shaded 与 Depth 通道后再拆分",
+                    "Push paired Shaded and Depth passes from the same Blender sync before splitting",
                 )
                 .to_owned();
+            return;
         }
+        let w = shaded.width;
+        let h = shaded.height;
+        let (fg_rgba, bg_rgba) =
+            split_rgba_by_depth_map(&shaded.rgba, &depth.rgba, w, h, threshold, 0.04);
+        let bg_name = self
+            .locale
+            .pick("Blender · 背景层 (BG)", "Blender · Background (BG)");
+        let fg_name = self
+            .locale
+            .pick("Blender · 前景层 (FG)", "Blender · Foreground (FG)");
 
+        self.set_slot_layer_visible("blender:shaded", false);
+        self.replace_or_create_reference_layer(
+            "blender:bg",
+            bg_name,
+            SemanticRole::Reference,
+            BlendMode::Normal,
+            0.90,
+            &bg_rgba,
+            w,
+            h,
+            false,
+            false,
+        );
+        self.replace_or_create_reference_layer(
+            "blender:fg",
+            fg_name,
+            SemanticRole::Reference,
+            BlendMode::Normal,
+            0.95,
+            &fg_rgba,
+            w,
+            h,
+            false,
+            true,
+        );
         self.refresh_layer_thumbnails();
         self.refresh_navigator_thumbnail();
         self.refresh_bridge_export_cache();
         self.committed_dirty = true;
+        self.status_message = format!(
+            "{} ({:.0}%)",
+            self.locale.pick(
+                "已按深度拆分为 Blender 前景/背景层",
+                "Split Blender into FG/BG layers"
+            ),
+            threshold * 100.0
+        );
     }
 
-    fn persist_timelapse_and_trajectory(&self, db: &mut SaierProjectDb) -> (usize, usize) {
-        let frames = self.timelapse.flush_and_collect();
-        let stored: Vec<StoredTimelapseFrame> = frames
-            .iter()
-            .map(|f| StoredTimelapseFrame {
-                seq: f.seq as i64,
-                commit_id: f.commit_id,
-                author: f.author_label.clone(),
-                width: f.width,
-                height: f.height,
-                png_bytes: f.png_bytes.clone(),
-            })
-            .collect();
-        let _ = db.replace_timelapse_frames(&stored);
-        let traj_bytes = self
-            .trajectory
-            .encode_zstd()
-            .ok()
-            .map(|blob| {
-                let len = blob.len();
-                let _ = db.save_trajectory_blob(&blob);
-                len
-            })
-            .unwrap_or(0);
-        (stored.len(), traj_bytes)
+    /// Refreshes local Blender detection (`--version` + extension installed status).
+    pub fn refresh_blender_detection(&mut self) {
+        let report = blender_runtime::detect_blender_full(self.blender_custom_path.as_deref());
+        self.blender_install = report.installation;
+        self.blender_extension_installed = report.extension_installed;
+    }
+
+    fn start_install_blender_on_demand(&mut self) {
+        let loc = self.locale;
+        let label = loc
+            .pick(
+                "正在按需下载安装独立 Blender 组件，请稍候…",
+                "Downloading & installing Blender on demand…",
+            )
+            .to_owned();
+        self.blender_install_in_progress = true;
+        self.spawn_background_job(
+            label,
+            move || match blender_runtime::install_blender_on_demand() {
+                Ok(inst) => BgJobResult {
+                    message: format!(
+                        "{}: {} ({})",
+                        loc.pick("Blender 按需安装完成", "Blender installed on demand"),
+                        inst.executable.display(),
+                        inst.version.as_deref().unwrap_or("LTS")
+                    ),
+                    refresh_backend: false,
+                    refresh_blender: true,
+                },
+                Err(err) => BgJobResult {
+                    message: format!(
+                        "{}: {err}",
+                        loc.pick("按需安装 Blender 失败", "On-demand Blender install failed")
+                    ),
+                    refresh_backend: false,
+                    refresh_blender: true,
+                },
+            },
+        );
+    }
+
+    fn start_install_blender_bridge_extension(&mut self) {
+        let loc = self.locale;
+        let Some(exe) = self.blender_install.as_ref().map(|i| i.executable.clone()) else {
+            self.status_message = loc
+                .pick(
+                    "未检测到本地 Blender，请先按需安装或手动指定路径",
+                    "Blender not found; install on demand or choose Blender path first",
+                )
+                .to_owned();
+            return;
+        };
+        let label = loc
+            .pick(
+                "正在向 Blender 安装 Saier 桥接扩展…",
+                "Installing Saier Bridge extension into Blender…",
+            )
+            .to_owned();
+        self.blender_install_in_progress = true;
+        self.spawn_background_job(
+            label,
+            move || match blender_runtime::install_bridge_extension(&exe) {
+                Ok(msg) => BgJobResult {
+                    message: format!(
+                        "{} ({msg})",
+                        loc.pick(
+                            "已安装 Blender 桥接扩展",
+                            "Installed Blender bridge extension"
+                        )
+                    ),
+                    refresh_backend: false,
+                    refresh_blender: true,
+                },
+                Err(err) => BgJobResult {
+                    message: format!(
+                        "{}: {err}",
+                        loc.pick(
+                            "安装 Blender 桥接扩展失败",
+                            "Bridge extension install failed"
+                        )
+                    ),
+                    refresh_backend: false,
+                    refresh_blender: true,
+                },
+            },
+        );
+    }
+
+    fn launch_blender_with_bridge(&mut self, blend_path: Option<&str>) {
+        let loc = self.locale;
+        if self.blender_install.is_none() {
+            self.refresh_blender_detection();
+        }
+        let Some(exe) = self.blender_install.as_ref().map(|i| i.executable.clone()) else {
+            self.status_message = loc
+                .pick(
+                    "未检测到本地 Blender，请先一键安装或指定路径",
+                    "Blender not found; install on demand or set Blender path first",
+                )
+                .to_owned();
+            return;
+        };
+
+        if self.bridge_server.is_none() {
+            self.start_bridge_default();
+        }
+        let Some(port) = self.bridge_port() else {
+            return;
+        };
+        self.refresh_bridge_export_cache();
+
+        if !blender_runtime::is_bridge_extension_up_to_date(&exe) {
+            if let Err(err) = blender_runtime::install_bridge_extension(&exe) {
+                self.blender_extension_installed = false;
+                self.status_message = format!(
+                    "{}: {err}",
+                    loc.pick(
+                        "安装或启用 Blender 桥接扩展失败，已中止启动",
+                        "Failed to install or enable Blender bridge extension; launch aborted",
+                    )
+                );
+                return;
+            }
+            if !blender_runtime::is_bridge_extension_up_to_date(&exe) {
+                self.blender_extension_installed = false;
+                self.status_message = loc
+                    .pick(
+                        "Blender 桥接扩展安装后校验未通过（未启用或版本不匹配），已中止启动",
+                        "Blender bridge extension failed post-install enabled/version verification; launch aborted",
+                    )
+                    .to_owned();
+                return;
+            }
+            self.blender_extension_installed = true;
+        } else {
+            self.blender_extension_installed = true;
+        }
+
+        let blend = blend_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(Path::new);
+        match blender_runtime::launch_blender_with_bridge(&exe, port, self.canvas_size(), blend) {
+            Ok(()) => {
+                self.status_message = format!(
+                    "{} (127.0.0.1:{port})",
+                    loc.pick(
+                        "已启动 Blender 并自动回连 Saier 桥接",
+                        "Launched Blender pre-wired to Saier Bridge"
+                    )
+                );
+            }
+            Err(err) => {
+                self.status_message = format!(
+                    "{}: {err}",
+                    loc.pick("启动 Blender 失败", "Failed to launch Blender")
+                );
+            }
+        }
+    }
+
+    fn apply_poster_gradient_map_preset(&mut self, preset: &str) {
+        let Some(spec) = poster_gradient_map_spec(preset) else {
+            return;
+        };
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return;
+        };
+        let Some(root) = snap.node(snap.root_id) else {
+            return;
+        };
+        let active_idx = root.children.iter().position(|&id| id == self.active_layer);
+        let active_node = snap.node(self.active_layer);
+        let should_clip = active_idx.is_some_and(|idx| idx > 0)
+            && active_node.is_some_and(|n| {
+                n.semantic.role == SemanticRole::Reference
+                    || n.tiles().is_some_and(|t| !t.is_empty())
+            });
+        let insert_idx = if should_clip {
+            active_idx.map(|idx| idx + 1)
+        } else {
+            None
+        };
+        let id = self.router.store_mut().alloc_node_id();
+        let name = format!(
+            "{} · {}",
+            self.locale.pick("渐变映射", "Gradient Map"),
+            preset
+        );
+        let mut commands = vec![KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+            id,
+            parent: NodeId(0),
+            index: insert_idx,
+            name: name.clone(),
+            kind: NodeKind::Adjustment(spec),
+            semantic: SemanticMeta::default(),
+        })];
+        if should_clip {
+            commands.push(KernelCommand::MutateSceneTree(TreeOp::SetNodeProps {
+                node_id: id,
+                patch: NodePropsPatch {
+                    clipping_mask: Some(true),
+                    ..Default::default()
+                },
+            }));
+        }
+        let _ = self.router.store_mut().commit(
+            "main",
+            &name,
+            AuthorKind::Human,
+            KernelCommand::Transaction {
+                label: name.clone(),
+                author: AuthorKind::Human,
+                commands,
+            },
+        );
+        self.active_layer = id;
+        self.committed_dirty = true;
+        self.refresh_layer_thumbnails();
+        self.refresh_navigator_thumbnail();
+        self.status_message = format!("{} {name}", self.locale.pick("已套用", "Applied"));
+    }
+
+    fn persist_timelapse_and_trajectory(
+        &self,
+        db: &mut SaierProjectDb,
+    ) -> Result<(usize, usize), String> {
+        persist_tab_timelapse_and_trajectory(db, &self.timelapse, &self.trajectory)
     }
 
     fn restore_timelapse_and_trajectory(&mut self, db: &SaierProjectDb) {
@@ -9740,6 +11164,7 @@ impl StudioController {
         if let Ok(Some(blob)) = db.load_trajectory_blob() {
             if let Ok(strokes) = TrajectoryRecorder::decode_zstd(&blob) {
                 self.trajectory.replace_strokes(strokes);
+                self.refresh_desktop_trajectory_meta();
                 return;
             }
         }
@@ -9789,6 +11214,7 @@ impl StudioController {
                     out_dir.display()
                 ),
                 refresh_backend: false,
+                refresh_blender: false,
             },
             Err(err) => BgJobResult {
                 message: format!(
@@ -9796,6 +11222,7 @@ impl StudioController {
                     loc.pick("导出 PNG 帧序列失败", "PNG sequence export failed")
                 ),
                 refresh_backend: false,
+                refresh_blender: false,
             },
         });
     }
@@ -9825,6 +11252,7 @@ impl StudioController {
                         (rep.file_bytes as f64) / 1024.0
                     ),
                     refresh_backend: true,
+                    refresh_blender: false,
                 },
                 Err(err) => BgJobResult {
                     message: format!(
@@ -9832,6 +11260,7 @@ impl StudioController {
                         loc.pick("导出延时视频失败", "Timelapse export failed")
                     ),
                     refresh_backend: false,
+                    refresh_blender: false,
                 },
             }
         });
@@ -9843,6 +11272,12 @@ impl StudioController {
         let traj = self.trajectory.clone();
         let cw = self.canvas_w;
         let ch = self.canvas_h;
+        let opts = TrajectoryReplayOptions {
+            paper_rgba: [251, 250, 247, 255],
+            show_cursor: self.replay_show_cursor,
+            include_hover: self.hover_trajectory_enabled,
+            animate_fills: true,
+        };
         let label = loc
             .pick(
                 "正在后台渲染逐笔轨迹视频…",
@@ -9850,8 +11285,7 @@ impl StudioController {
             )
             .to_owned();
         self.spawn_background_job(label, move || {
-            match traj.export_trajectory_mp4(&out_path, cw, ch, 1024, 15, 30, [251, 250, 247, 255])
-            {
+            match traj.export_trajectory_mp4_with_options(&out_path, cw, ch, 1024, 15, 30, opts) {
                 Ok(rep) => BgJobResult {
                     message: format!(
                         "{} -> {} [{}] ({} {}, {:.1} KB)",
@@ -9863,6 +11297,7 @@ impl StudioController {
                         (rep.file_bytes as f64) / 1024.0
                     ),
                     refresh_backend: true,
+                    refresh_blender: false,
                 },
                 Err(err) => BgJobResult {
                     message: format!(
@@ -9870,6 +11305,7 @@ impl StudioController {
                         loc.pick("导出轨迹视频失败", "Trajectory export failed")
                     ),
                     refresh_backend: false,
+                    refresh_blender: false,
                 },
             }
         });
@@ -9894,6 +11330,7 @@ impl StudioController {
                     bin_path.display()
                 ),
                 refresh_backend: true,
+                refresh_blender: false,
             },
             Err(err) => BgJobResult {
                 message: format!(
@@ -9904,65 +11341,245 @@ impl StudioController {
                     )
                 ),
                 refresh_backend: true,
+                refresh_blender: false,
             },
         });
     }
 
-    fn save_project_to_path(&mut self, path: &Path) {
+    fn save_tab_project_by_id(
+        &mut self,
+        tab_id: u64,
+        expected_generation: Option<u64>,
+        explicit_path: Option<&Path>,
+        _viewport_w: f32,
+        _viewport_h: f32,
+    ) -> bool {
+        self.last_save_succeeded = false;
         let loc = self.locale;
-        match SaierProjectDb::open(path) {
-            Ok(mut db) => match db.save_store(self.router.store()) {
-                Ok(stats) => {
-                    let (tl_frames, traj_bytes) = self.persist_timelapse_and_trajectory(&mut db);
-                    self.current_project_path = Some(path.to_path_buf());
-                    if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
-                        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                            if !stem.is_empty() {
-                                tab.title = stem.to_owned();
+        let Some(target_idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return false;
+        };
+        let tab_gen = if target_idx == self.active_tab_index {
+            self.document_generation
+        } else {
+            self.tabs[target_idx].document_generation
+        };
+        if let Some(expected_gen) = expected_generation {
+            if tab_gen != expected_gen {
+                self.status_message = loc
+                    .pick(
+                        "标签页文档已更换，已取消过期的保存操作",
+                        "Tab document changed; cancelled stale save operation",
+                    )
+                    .to_owned();
+                return false;
+            }
+        }
+        let orig_tab_id = self.tabs.get(self.active_tab_index).map(|t| t.id);
+        if target_idx != self.active_tab_index {
+            self.switch_document_tab(target_idx);
+        }
+        let (target_path, owned_empty_reservation) = match explicit_path {
+            Some(p) => (p.to_path_buf(), None),
+            None => match self.current_project_path.clone() {
+                Some(p) => (p, None),
+                None => {
+                    let res = match self.custom_autosave_dir.as_deref() {
+                        Some(dir) => reserve_non_colliding_project_path_in_dir(
+                            dir,
+                            tab_id,
+                            self.tabs.len() <= 1,
+                        ),
+                        None => reserve_non_colliding_project_path(tab_id, self.tabs.len() <= 1),
+                    };
+                    match res {
+                        Ok((p, reserved_id)) => (p, Some(reserved_id)),
+                        Err(e) => {
+                            self.status_message =
+                                format!("{}: {e}", loc.pick("保存工程失败", "Save project failed"));
+                            if let Some(orig_id) = orig_tab_id.filter(|&id| id != tab_id) {
+                                if let Some(orig_idx) =
+                                    self.tabs.iter().position(|t| t.id == orig_id)
+                                {
+                                    if orig_idx != self.active_tab_index {
+                                        self.switch_document_tab(orig_idx);
+                                    }
+                                }
                             }
+                            return false;
                         }
                     }
-                    self.last_saved_commit_id = self.router.store().head_commit_id("main").ok();
-                    self.last_autosave_commit_id = self.last_saved_commit_id;
-                    let autosave_path = autosave_project_path();
-                    if path != autosave_path {
-                        let _ = std::fs::remove_file(autosave_path);
-                        self.autosave_available_path = None;
-                    }
-                    let captured = self.capture_current_canvas_thumbnail();
-                    if let Some((tw, th, _, ref png_bytes)) = captured {
-                        let _ = db.save_preview_png(tw, th, png_bytes);
-                    }
-                    self.record_recent_artwork_with_preview(path, captured);
-                    self.status_message = format!(
-                        "{} {} (+{} {}, {} {}, {} {} B)",
-                        loc.pick("已保存", "Saved"),
-                        path.display(),
-                        stats.written_tiles,
-                        loc.pick("瓦片", "tiles"),
-                        loc.pick("延时", "timelapse"),
-                        tl_frames,
-                        loc.pick("轨迹", "trajectory"),
-                        traj_bytes
-                    );
-                }
-                Err(e) => {
-                    self.status_message =
-                        format!("{}: {e}", loc.pick("保存工程失败", "Save project failed"));
                 }
             },
+        };
+        let ok = self.save_project_to_path(&target_path, owned_empty_reservation);
+        if let Some(orig_id) = orig_tab_id.filter(|&id| id != tab_id) {
+            if let Some(orig_idx) = self.tabs.iter().position(|t| t.id == orig_id) {
+                if orig_idx != self.active_tab_index {
+                    self.switch_document_tab(orig_idx);
+                }
+            }
+        }
+        self.last_save_succeeded = ok;
+        ok
+    }
+
+    fn save_project_to_path(
+        &mut self,
+        path: &Path,
+        owned_empty_reservation: Option<ProjectFileIdentity>,
+    ) -> bool {
+        self.last_save_succeeded = false;
+        let loc = self.locale;
+        let io_path = match resolve_canonical_project_path(path) {
+            Ok(resolved) => resolved,
             Err(e) => {
-                self.status_message = format!(
-                    "{}: {e}",
-                    loc.pick("打开工程文件失败", "Open project failed")
+                cleanup_reserved_empty_file(path, owned_empty_reservation.as_ref());
+                self.status_message =
+                    format!("{}: {e}", loc.pick("保存工程失败", "Save project failed"));
+                return false;
+            }
+        };
+        let canonical_session = resolve_canonical_project_path(&self.autosave_session_path)
+            .unwrap_or_else(|_| self.autosave_session_path.clone());
+        let canonical_legacy_autosave = resolve_canonical_project_path(&autosave_project_path())
+            .unwrap_or_else(|_| autosave_project_path());
+        let canonical_autosave_dir = resolve_canonical_project_path(&self.effective_autosave_dir())
+            .unwrap_or_else(|_| self.effective_autosave_dir());
+        let canonical_restored = self
+            .restored_recovery_path
+            .as_deref()
+            .map(|p| resolve_canonical_project_path(p).unwrap_or_else(|_| p.to_path_buf()));
+        let io_identity = canonical_file_identity(&io_path).ok();
+        let is_recovery_identity = |candidate: &Path| -> bool {
+            io_identity.is_some() && canonical_file_identity(candidate).ok() == io_identity
+        };
+        if io_path == canonical_session
+            || io_path == canonical_legacy_autosave
+            || io_path.starts_with(&canonical_autosave_dir)
+            || canonical_restored.as_deref() == Some(io_path.as_path())
+            || is_recovery_identity(&self.autosave_session_path)
+            || is_recovery_identity(&autosave_project_path())
+            || self
+                .restored_recovery_path
+                .as_deref()
+                .is_some_and(is_recovery_identity)
+        {
+            cleanup_reserved_empty_file(&io_path, owned_empty_reservation.as_ref());
+            self.status_message = loc
+                .pick(
+                    "不能覆盖内部自动恢复路径，请选择其他保存位置",
+                    "Cannot overwrite internal autosave recovery path; choose another destination",
+                )
+                .to_owned();
+            return false;
+        }
+
+        if let Some(parent) = io_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    cleanup_reserved_empty_file(&io_path, owned_empty_reservation.as_ref());
+                    self.status_message =
+                        format!("{}: {e}", loc.pick("保存工程失败", "Save project failed"));
+                    return false;
+                }
+            }
+        }
+
+        let expected_fp = match &self.last_loaded_file_fingerprint {
+            Some((loaded_path, fp)) if *loaded_path == io_path => Some(*fp),
+            _ => None,
+        };
+        let staging_path = temp_staging_project_path(&io_path);
+        remove_autosave_bundle(&staging_path);
+
+        let write_result = (|| -> Result<_, String> {
+            let mut db = SaierProjectDb::open(&staging_path).map_err(|e| e.to_string())?;
+            let stats = db
+                .save_store(self.router.store())
+                .map_err(|e| e.to_string())?;
+            let (tl_frames, traj_bytes) = self.persist_timelapse_and_trajectory(&mut db)?;
+            let captured = self.capture_current_canvas_thumbnail();
+            if let Some((tw, th, _, ref png_bytes)) = captured {
+                db.save_preview_png(tw, th, png_bytes)
+                    .map_err(|e| e.to_string())?;
+            }
+            db.checkpoint_and_close().map_err(|e| e.to_string())?;
+            remove_sqlite_sidecars_only(&staging_path);
+            let new_fp = SaierProjectDb::replace_project_file_atomically_checked(
+                &staging_path,
+                &io_path,
+                expected_fp,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok((stats, tl_frames, traj_bytes, captured, new_fp))
+        })();
+
+        match write_result {
+            Ok((stats, tl_frames, traj_bytes, captured, new_fp)) => {
+                self.current_project_path = Some(path.to_path_buf());
+                self.last_loaded_file_fingerprint = Some((io_path, Some(new_fp)));
+                if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        if !stem.is_empty() {
+                            tab.title = stem.to_owned();
+                        }
+                    }
+                }
+                self.last_saved_commit_id = self.router.store().head_commit_id("main").ok();
+                self.last_autosave_commit_id = self.last_saved_commit_id;
+                remove_tab_autosave_files(
+                    &self.autosave_session_path,
+                    &mut self.restored_recovery_path,
                 );
+                self.record_recent_artwork_with_preview(path, captured);
+                self.status_message = format!(
+                    "{} {} (+{} {}, {} {}, {} {} B)",
+                    loc.pick("已保存", "Saved"),
+                    path.display(),
+                    stats.written_tiles,
+                    loc.pick("瓦片", "tiles"),
+                    loc.pick("延时", "timelapse"),
+                    tl_frames,
+                    loc.pick("轨迹", "trajectory"),
+                    traj_bytes
+                );
+                self.last_save_succeeded = true;
+                true
+            }
+            Err(e) => {
+                remove_autosave_bundle(&staging_path);
+                cleanup_reserved_empty_file(&io_path, owned_empty_reservation.as_ref());
+                self.status_message =
+                    format!("{}: {e}", loc.pick("保存工程失败", "Save project failed"));
+                false
             }
         }
     }
 
     fn load_project_from_path(&mut self, path: &Path) {
+        self.clear_filter_preview();
         let loc = self.locale;
-        let Ok(db) = SaierProjectDb::open(path) else {
+        let Ok(io_path) = resolve_canonical_project_path(path) else {
+            self.status_message = format!(
+                "{}: {}",
+                loc.pick("无法打开工程", "Cannot open project"),
+                path.display()
+            );
+            return;
+        };
+        let Ok(_read_lock) = ProjectWriteLock::try_acquire_lock_only(&io_path) else {
+            self.status_message = format!(
+                "{}: {}",
+                loc.pick(
+                    "工程正在写入，无法读取",
+                    "Project is locked by another writer"
+                ),
+                path.display()
+            );
+            return;
+        };
+        let Ok(db) = SaierProjectDb::open_readonly(&io_path) else {
             self.status_message = format!(
                 "{}: {}",
                 loc.pick("无法打开工程", "Cannot open project"),
@@ -9972,16 +11589,31 @@ impl StudioController {
         };
         match db.load_store() {
             Ok(loaded) => {
-                let top_id = loaded
-                    .snapshot("main")
-                    .ok()
-                    .and_then(|s| s.node(s.root_id).and_then(|r| r.children.last().copied()))
+                let Ok(snap) = loaded.snapshot("main") else {
+                    self.status_message =
+                        loc.pick("读取工程失败", "Load project failed").to_owned();
+                    return;
+                };
+                if !self.validate_canvas_dimensions_for_gpu(snap.canvas_size.0, snap.canvas_size.1)
+                {
+                    return;
+                }
+                let loaded_fp = project_file_fingerprint(&io_path).ok().flatten();
+                let top_id = snap
+                    .node(snap.root_id)
+                    .and_then(|r| r.children.last().copied())
                     .unwrap_or(NodeId(1));
+                self.clear_fill_spread();
                 *self.router.store_mut() = loaded;
                 self.router.store_mut().add_observer(self.timelapse.clone());
                 self.active_layer = top_id;
                 self.restore_timelapse_and_trajectory(&db);
+                drop(db);
+                drop(_read_lock);
                 self.current_project_path = Some(path.to_path_buf());
+                self.last_loaded_file_fingerprint = Some((io_path, loaded_fp));
+                self.bump_document_generation();
+                self.reset_document_bridge_state();
                 if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
                     if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                         if !stem.is_empty() {
@@ -10030,20 +11662,32 @@ impl StudioController {
     }
 
     fn import_psd_from_path_action(&mut self, path: &Path) {
+        self.clear_filter_preview();
         let loc = self.locale;
         match import_psd_from_path(path) {
             Ok(loaded) => {
-                let top_id = loaded
-                    .snapshot("main")
-                    .ok()
-                    .and_then(|s| s.node(s.root_id).and_then(|r| r.children.last().copied()))
+                let Ok(snap) = loaded.snapshot("main") else {
+                    self.status_message = loc.pick("读取 PSD 失败", "Load PSD failed").to_owned();
+                    return;
+                };
+                if !self.validate_canvas_dimensions_for_gpu(snap.canvas_size.0, snap.canvas_size.1)
+                {
+                    return;
+                }
+                let top_id = snap
+                    .node(snap.root_id)
+                    .and_then(|r| r.children.last().copied())
                     .unwrap_or(NodeId(1));
+                self.clear_fill_spread();
                 *self.router.store_mut() = loaded;
                 self.timelapse.clear();
                 self.trajectory = TrajectoryRecorder::new();
                 self.router.store_mut().add_observer(self.timelapse.clone());
                 self.active_layer = top_id;
                 self.current_project_path = None;
+                self.last_loaded_file_fingerprint = None;
+                self.bump_document_generation();
+                self.reset_document_bridge_state();
                 if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
                     if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                         if !stem.is_empty() {
@@ -10224,8 +11868,15 @@ impl StudioController {
     }
 
     fn reset_to_new_canvas(&mut self, width: u32, height: u32, viewport_w: f32, viewport_h: f32) {
-        let w = width.clamp(16, 16384);
-        let h = height.clamp(16, 16384);
+        self.clear_filter_preview();
+        self.clear_fill_spread();
+        remove_tab_autosave_files(
+            &self.autosave_session_path,
+            &mut self.restored_recovery_path,
+        );
+        let max_dim = self.max_gpu_canvas_dim.clamp(16, 16384);
+        let w = width.clamp(16, max_dim);
+        let h = height.clamp(16, max_dim);
         let loc = self.locale;
         let mut store = DocumentStore::new(
             w,
@@ -10316,11 +11967,13 @@ impl StudioController {
         *self.router.store_mut() = store;
         self.active_layer = line_layer;
         self.current_project_path = None;
+        self.last_loaded_file_fingerprint = None;
+        self.bump_document_generation();
         self.last_saved_commit_id = self.router.store().head_commit_id("main").ok();
         self.last_autosave_commit_id = self.last_saved_commit_id;
         self.trajectory = TrajectoryRecorder::new();
         self.active_proposal_id = None;
-        self.bridge_slot_layers.clear();
+        self.reset_document_bridge_state();
         self.sync_canvas_dimensions_from_store();
         self.reset_gpu_live_stroke();
         self.rotation_rad = 0.0;
@@ -10383,6 +12036,8 @@ impl StudioController {
                                     brush_preset_id: st.brush_preset_id.clone(),
                                     color: st.color,
                                     width: (st.width * scale_width).max(0.5),
+                                    opacity: st.opacity,
+                                    style: st.style.clone(),
                                     points: Arc::new(pts),
                                 }
                             })
@@ -10583,8 +12238,9 @@ impl StudioController {
     }
 
     fn resize_canvas_document(&mut self, width: u32, height: u32, anchor_center: bool) {
-        let nw = width.clamp(16, 16384);
-        let nh = height.clamp(16, 16384);
+        let max_dim = self.max_gpu_canvas_dim.clamp(16, 16384);
+        let nw = width.clamp(16, max_dim);
+        let nh = height.clamp(16, max_dim);
         let dx = if anchor_center {
             (nw as i32 - self.canvas_w as i32) / 2
         } else {
@@ -10624,8 +12280,9 @@ impl StudioController {
                 .to_owned();
             return;
         };
-        let nw = bounds.width.clamp(16, 16384);
-        let nh = bounds.height.clamp(16, 16384);
+        let max_dim = self.max_gpu_canvas_dim.clamp(16, 16384);
+        let nw = bounds.width.clamp(16, max_dim);
+        let nh = bounds.height.clamp(16, max_dim);
         let dx = -(bounds.x as i32);
         let dy = -(bounds.y as i32);
         let label = self.locale.pick("裁剪画布", "Crop Canvas").to_owned();
@@ -10649,8 +12306,9 @@ impl StudioController {
     }
 
     fn rescale_image_document(&mut self, width: u32, height: u32) {
-        let nw = width.clamp(16, 16384);
-        let nh = height.clamp(16, 16384);
+        let max_dim = self.max_gpu_canvas_dim.clamp(16, 16384);
+        let nw = width.clamp(16, max_dim);
+        let nh = height.clamp(16, max_dim);
         let sx = (nw as f32) / (self.canvas_w.max(1) as f32);
         let sy = (nh as f32) / (self.canvas_h.max(1) as f32);
         let label = self
@@ -10866,6 +12524,8 @@ impl StudioController {
             brush_preset_id: self.current_preset().id,
             color: self.color,
             width: self.brush_radius * 2.0,
+            opacity: None,
+            style: None,
             points: Arc::new(pts),
         };
         self.commit_vector_stroke_add(stroke, "绘制矢量曲线");
@@ -11367,10 +13027,60 @@ impl StudioController {
         }
     }
 
+    fn clear_filter_preview(&mut self) {
+        if self.filter_preview.take().is_some() {
+            self.committed_dirty = true;
+        }
+    }
+
+    fn preview_raster_filter<F>(&mut self, f: F)
+    where
+        F: FnOnce(&BTreeMap<TileCoord, TileId>, &mut saier_scene::TilePool) -> Vec<TileDelta>,
+    {
+        let base_commit_id = self.router.store().head_commit_id("main").ok();
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return;
+        };
+        let Some(node) = snap.node(self.active_layer) else {
+            return;
+        };
+        let NodeContent::Raster { tiles } = &node.content else {
+            self.status_message = self
+                .locale
+                .pick(
+                    "滤镜仅支持栅格图层",
+                    "Filters require an active Raster layer",
+                )
+                .to_owned();
+            return;
+        };
+        let mut scratch_pool = self.router.store().pool().clone();
+        let deltas = f(tiles, &mut scratch_pool);
+        if deltas.is_empty() {
+            self.clear_filter_preview();
+            return;
+        }
+        let mut override_tiles = HashMap::with_capacity(deltas.len());
+        for delta in deltas {
+            let buf = delta
+                .after
+                .and_then(|tid| scratch_pool.get_tile(tid).map(|arc| (**arc).clone()))
+                .unwrap_or_else(TileBuffer::new_empty);
+            override_tiles.insert(delta.coord, buf);
+        }
+        self.filter_preview = Some(FilterPreviewState {
+            layer_id: self.active_layer,
+            base_commit_id,
+            override_tiles,
+        });
+        self.committed_dirty = true;
+    }
+
     fn apply_raster_filter<F>(&mut self, label: &str, f: F)
     where
         F: FnOnce(&BTreeMap<TileCoord, TileId>, &mut saier_scene::TilePool) -> Vec<TileDelta>,
     {
+        self.clear_filter_preview();
         let Ok(snap) = self.router.store().snapshot("main") else {
             return;
         };
@@ -11539,12 +13249,18 @@ impl StudioController {
         self.pen_button_1 = prefs.pen_button_1;
         self.pen_button_2 = prefs.pen_button_2;
         self.workspace_layout = prefs.workspace_layout;
-
-        let autosave_path = autosave_project_path();
-        if autosave_path.exists() {
-            self.autosave_available_path = Some(autosave_path);
+        self.blender_custom_path = prefs
+            .blender_executable_path
+            .map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty());
+        if self.blender_custom_path.is_some() {
+            self.blender_install =
+                blender_runtime::detect_blender_fast(self.blender_custom_path.as_deref());
         }
+
         if std::env::var_os("SAIER_DISABLE_PREFS").is_none() {
+            self.autosave_available_path =
+                claim_orphaned_recovery_path(&self.autosave_session_path);
             self.pending_crash_report = detect_unseen_crash_in_dir(&crashes_dir());
             if self.prefs_loaded {
                 self.hydrate_recent_thumbnails();
@@ -11583,6 +13299,7 @@ impl StudioController {
             window_geometry: self.window_geometry.clone(),
             left_dock_width: self.left_dock_width,
             right_dock_width: self.right_dock_width,
+            blender_executable_path: self.blender_custom_path.clone(),
         };
         prefs.save();
     }
@@ -11631,6 +13348,33 @@ impl StudioController {
         changed
     }
 
+    /// Returns `true` if the user pinned an explicit theme instead of following the OS appearance.
+    #[must_use]
+    pub const fn is_theme_pinned(&self) -> bool {
+        self.theme_pinned
+    }
+
+    /// Switches to automatic OS appearance tracking and applies the current OS light/dark state.
+    pub fn set_theme_follow_system(&mut self, prefers_light: bool) -> bool {
+        self.theme_pinned = false;
+        let target_id = if prefers_light {
+            "saier_light"
+        } else {
+            "saier_dark"
+        };
+        let mut changed = true;
+        if self.themes.active().id != target_id && self.themes.select(target_id) {
+            self.dark_theme = self.themes.active().is_dark;
+            changed = true;
+        }
+        self.status_message = self
+            .locale
+            .pick("外观: 跟随系统", "Appearance: Follow System")
+            .to_owned();
+        self.save_user_preferences_if_loaded();
+        changed
+    }
+
     /// Applies the OS light/dark theme automatically when the user has not explicitly pinned a theme.
     pub fn apply_system_theme_if_auto(&mut self, prefers_light: bool) -> bool {
         if self.theme_pinned {
@@ -11664,53 +13408,154 @@ impl StudioController {
         self.router.store().head_commit_id("main").ok() != self.last_saved_commit_id
     }
 
+    /// Returns `true` if the active document or any inactive tab has unsaved commits.
+    #[must_use]
+    pub fn has_any_unsaved_changes(&self) -> bool {
+        if self.has_unsaved_changes() {
+            return true;
+        }
+        self.tabs.iter().enumerate().any(|(idx, tab)| {
+            idx != self.active_tab_index
+                && tab.store.head_commit_id("main").ok() != tab.last_saved_commit_id
+        })
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn autosave_session_path_for_test(&self) -> &Path {
+        &self.autosave_session_path
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn restored_recovery_path_for_test(&self) -> Option<&Path> {
+        self.restored_recovery_path.as_deref()
+    }
+
+    #[doc(hidden)]
+    pub fn set_autosave_available_path_for_test(&mut self, path: Option<PathBuf>) {
+        self.autosave_available_path = path;
+    }
+
+    #[doc(hidden)]
+    pub fn set_autosave_dir_for_test(&mut self, dir: PathBuf) {
+        self.custom_autosave_dir = Some(dir.clone());
+        self.autosave_session_path = next_autosave_session_path_in_dir(&dir);
+        for tab in &mut self.tabs {
+            tab.autosave_session_path = next_autosave_session_path_in_dir(&dir);
+        }
+    }
+
+    fn effective_autosave_dir(&self) -> PathBuf {
+        self.custom_autosave_dir
+            .clone()
+            .unwrap_or_else(autosave_dir)
+    }
+
     /// Returns `true` once a quit request has been approved by the user (or no unsaved edits).
     #[must_use]
     pub const fn should_quit(&self) -> bool {
         self.quit_approved
     }
 
-    /// Writes a background recovery snapshot if uncommitted edits occurred since last autosave.
+    /// Writes background recovery snapshots for all tabs (active + inactive) that have
+    /// uncommitted edits since their last autosave.
     pub fn autosave_if_dirty(&mut self) {
-        if self.drawing_active {
-            return;
-        }
-        let head = self.router.store().head_commit_id("main").ok();
-        if head == self.last_saved_commit_id || head == self.last_autosave_commit_id {
-            return;
-        }
-        let path = autosave_project_path();
-        if let Ok(mut db) = SaierProjectDb::open(&path) {
-            if db.save_store(self.router.store()).is_ok() {
-                let _ = self.persist_timelapse_and_trajectory(&mut db);
+        if !self.drawing_active {
+            let head = self.router.store().head_commit_id("main").ok();
+            if head != self.last_saved_commit_id
+                && head != self.last_autosave_commit_id
+                && write_autosave_snapshot(
+                    &self.autosave_session_path,
+                    self.router.store(),
+                    &self.timelapse,
+                    &self.trajectory,
+                )
+            {
                 self.last_autosave_commit_id = head;
+            }
+        }
+        let active_idx = self.active_tab_index;
+        for (idx, tab) in self.tabs.iter_mut().enumerate() {
+            if idx == active_idx {
+                continue;
+            }
+            let head = tab.store.head_commit_id("main").ok();
+            if head == tab.last_saved_commit_id || head == tab.last_autosave_commit_id {
+                continue;
+            }
+            if write_autosave_snapshot(
+                &tab.autosave_session_path,
+                &tab.store,
+                &tab.timelapse,
+                &tab.trajectory,
+            ) {
+                tab.last_autosave_commit_id = head;
             }
         }
     }
 
-    fn restore_autosave_session(&mut self) {
+    fn remove_owned_autosave_files(&mut self) {
+        remove_tab_autosave_files(
+            &self.autosave_session_path,
+            &mut self.restored_recovery_path,
+        );
+        let active_idx = self.active_tab_index;
+        for (idx, tab) in self.tabs.iter_mut().enumerate() {
+            if idx != active_idx {
+                remove_tab_autosave_files(
+                    &tab.autosave_session_path,
+                    &mut tab.restored_recovery_path,
+                );
+            }
+        }
+        // Preserve offered un-restored recovery snapshots from other crashed sessions; only
+        // release our claim unless the user explicitly clicked DiscardAutosave.
+        if let Some(p) = self.autosave_available_path.take() {
+            release_claimed_recovery_path(&p);
+        }
+    }
+
+    fn restore_autosave_session(&mut self, viewport_w: f32, viewport_h: f32) {
+        self.clear_filter_preview();
         let loc = self.locale;
         let path = self
             .autosave_available_path
-            .take()
-            .unwrap_or_else(autosave_project_path);
-        let Ok(db) = SaierProjectDb::open(&path) else {
+            .clone()
+            .unwrap_or_else(|| self.autosave_session_path.clone());
+        let Ok(db) = SaierProjectDb::open_readonly(&path) else {
             self.status_message = loc
                 .pick("无法读取自动恢复文件", "Failed to read autosave recovery")
                 .to_owned();
             return;
         };
         if let Ok(loaded) = db.load_store() {
-            let top_id = loaded
-                .snapshot("main")
-                .ok()
-                .and_then(|s| s.node(s.root_id).and_then(|r| r.children.last().copied()))
+            let Ok(snap) = loaded.snapshot("main") else {
+                self.status_message = loc
+                    .pick("无法读取自动恢复文件", "Failed to read autosave recovery")
+                    .to_owned();
+                return;
+            };
+            if !self.validate_canvas_dimensions_for_gpu(snap.canvas_size.0, snap.canvas_size.1) {
+                return;
+            }
+            if self.has_unsaved_changes() || self.current_project_path.is_some() {
+                self.new_document_tab(self.canvas_w, self.canvas_h, viewport_w, viewport_h);
+            }
+            let top_id = snap
+                .node(snap.root_id)
+                .and_then(|r| r.children.last().copied())
                 .unwrap_or(NodeId(1));
+            self.clear_fill_spread();
             *self.router.store_mut() = loaded;
             self.router.store_mut().add_observer(self.timelapse.clone());
             self.active_layer = top_id;
             self.restore_timelapse_and_trajectory(&db);
+            drop(db);
             self.current_project_path = None;
+            self.last_loaded_file_fingerprint = None;
+            self.reset_document_bridge_state();
+            self.bump_document_generation();
             // Mark restored document as unsaved so quit/save prompts remind the user to save it.
             self.last_saved_commit_id = None;
             self.last_autosave_commit_id = self.router.store().head_commit_id("main").ok();
@@ -11718,6 +13563,11 @@ impl StudioController {
             self.committed_dirty = true;
             self.refresh_layer_thumbnails();
             self.refresh_navigator_thumbnail();
+            self.autosave_available_path = None;
+            if path != self.autosave_session_path {
+                // Retain the recovered snapshot on disk until saved, closed, or explicitly discarded.
+                self.restored_recovery_path = Some(path);
+            }
             self.status_message = loc
                 .pick("已恢复上次自动保存的工程", "Restored autosaved session")
                 .to_owned();
@@ -11729,7 +13579,10 @@ impl StudioController {
         path: &Path,
         preview: Option<(u32, u32, Vec<u8>, Vec<u8>)>,
     ) {
-        if path == autosave_project_path() {
+        if path == autosave_project_path()
+            || path == self.autosave_session_path
+            || path.starts_with(self.effective_autosave_dir().as_path())
+        {
             return;
         }
         let path_str = path.display().to_string();
@@ -11933,15 +13786,16 @@ impl StudioController {
         self.active_popover = ActivePopover::None;
     }
 
-    fn handle_drop_file(&mut self, path: &Path) {
+    fn handle_drop_file(&mut self, path: &Path, viewport_w: f32, viewport_h: f32) {
         let ext = path
             .extension()
             .and_then(|s| s.to_str())
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
         match ext.as_str() {
-            "saier" | "sqlite" | "db" => self.load_project_from_path(path),
-            "psd" => self.import_psd_from_path_action(path),
+            "saier" | "sqlite" | "db" | "psd" => {
+                self.open_recent_artwork_path(path, viewport_w, viewport_h);
+            }
             "png" | "jpg" | "jpeg" | "webp" | "bmp" => self.import_image_as_layer(path),
             _ => {
                 self.status_message = format!(
@@ -12402,6 +14256,7 @@ impl StudioController {
 
     /// Attaches the desktop `wgpu` engine so large round brush strokes can use compute acceleration.
     pub fn set_gpu_engine(&mut self, gpu: Arc<GpuEngine>) {
+        self.set_max_gpu_canvas_dim(gpu.max_texture_dimension_2d());
         self.gpu_engine = Some(gpu);
     }
 
@@ -12501,14 +14356,29 @@ impl StudioController {
     }
 
     fn swap_active_with_tab(&mut self, idx: usize) {
-        let Some(tab) = self.tabs.get_mut(idx) else {
+        if idx >= self.tabs.len() {
             return;
-        };
+        }
+        self.clear_fill_spread();
+        let tab = &mut self.tabs[idx];
         std::mem::swap(&mut self.canvas_w, &mut tab.canvas_w);
         std::mem::swap(&mut self.canvas_h, &mut tab.canvas_h);
+        std::mem::swap(&mut self.document_generation, &mut tab.document_generation);
         std::mem::swap(
             &mut self.current_project_path,
             &mut tab.current_project_path,
+        );
+        std::mem::swap(
+            &mut self.last_loaded_file_fingerprint,
+            &mut tab.last_loaded_file_fingerprint,
+        );
+        std::mem::swap(
+            &mut self.autosave_session_path,
+            &mut tab.autosave_session_path,
+        );
+        std::mem::swap(
+            &mut self.restored_recovery_path,
+            &mut tab.restored_recovery_path,
         );
         std::mem::swap(self.router.store_mut(), &mut tab.store);
         std::mem::swap(&mut self.active_layer, &mut tab.active_layer);
@@ -12527,6 +14397,19 @@ impl StudioController {
             &mut self.last_autosave_commit_id,
             &mut tab.last_autosave_commit_id,
         );
+        std::mem::swap(&mut self.bridge_slot_layers, &mut tab.bridge_slot_layers);
+        std::mem::swap(
+            &mut self.bridge_depth_split_t,
+            &mut tab.bridge_depth_split_t,
+        );
+        std::mem::swap(&mut self.bridge_last_shaded, &mut tab.bridge_last_shaded);
+        std::mem::swap(&mut self.bridge_last_depth, &mut tab.bridge_last_depth);
+        std::mem::swap(&mut self.perspective_enabled, &mut tab.perspective_enabled);
+        std::mem::swap(
+            &mut self.perspective_source_label,
+            &mut tab.perspective_source_label,
+        );
+        std::mem::swap(&mut self.perspective_guide, &mut tab.perspective_guide);
     }
 
     fn refresh_after_tab_switch(&mut self) {
@@ -12542,27 +14425,38 @@ impl StudioController {
         self.active_vector_freehand = None;
         self.active_vector_curve.clear();
         self.active_proposal_id = None;
+        self.filter_preview = None;
+        self.clear_fill_spread();
         self.active_layer_cache.invalidate();
         self.live_dirty_tiles.clear();
+        self.pending_hover_points.clear();
+        self.last_hover_doc_pos = None;
         self.reset_gpu_live_stroke();
         self.rebuild_selection_contours();
         self.overlay_dirty = true;
         self.committed_dirty = true;
         self.refresh_layer_thumbnails();
         self.refresh_navigator_thumbnail();
+        self.refresh_bridge_export_cache();
     }
 
     fn new_document_tab(&mut self, width: u32, height: u32, viewport_w: f32, viewport_h: f32) {
         self.swap_active_with_tab(self.active_tab_index);
         let tab_num = self.next_tab_id;
         self.next_tab_id += 1;
+        let placeholder_gen = self.next_document_generation;
+        self.next_document_generation = self.next_document_generation.saturating_add(1);
         let title = format!("{} {}", self.locale.pick("未命名", "Untitled"), tab_num);
         self.tabs.push(DocumentTabSnapshot::placeholder(
             tab_num,
+            placeholder_gen,
             title,
             self.timelapse_enabled,
         ));
         self.active_tab_index = self.tabs.len() - 1;
+        let autosave_root = self.effective_autosave_dir();
+        self.autosave_session_path = next_autosave_session_path_in_dir(&autosave_root);
+        self.restored_recovery_path = None;
         self.reset_to_new_canvas(width, height, viewport_w, viewport_h);
         self.status_message = format!(
             "{} ({}×{})",
@@ -12593,7 +14487,14 @@ impl StudioController {
         if self.tabs.len() <= 1 || idx >= self.tabs.len() {
             return;
         }
+        if self.tabs.get(idx).map(|t| t.id) == self.pending_close_tab_id {
+            self.pending_close_tab_id = None;
+        }
         if idx == self.active_tab_index {
+            remove_tab_autosave_files(
+                &self.autosave_session_path,
+                &mut self.restored_recovery_path,
+            );
             let next_idx = if idx + 1 < self.tabs.len() {
                 idx + 1
             } else {
@@ -12608,6 +14509,12 @@ impl StudioController {
             };
             self.refresh_after_tab_switch();
         } else {
+            if let Some(tab) = self.tabs.get_mut(idx) {
+                remove_tab_autosave_files(
+                    &tab.autosave_session_path,
+                    &mut tab.restored_recovery_path,
+                );
+            }
             self.tabs.remove(idx);
             if idx < self.active_tab_index {
                 self.active_tab_index -= 1;
@@ -13105,4 +15012,414 @@ fn encode_rgba_to_png_bytes(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<
         writer.write_image_data(rgba).ok()?;
     }
     Some(out)
+}
+
+impl Drop for StudioController {
+    fn drop(&mut self) {
+        if !self.has_unsaved_changes() {
+            remove_tab_autosave_files(
+                &self.autosave_session_path,
+                &mut self.restored_recovery_path,
+            );
+        } else {
+            release_claimed_recovery_path(&self.autosave_session_path);
+            if let Some(p) = self.restored_recovery_path.take() {
+                release_claimed_recovery_path(&p);
+            }
+        }
+        let active_idx = self.active_tab_index;
+        for (idx, tab) in self.tabs.iter_mut().enumerate() {
+            if idx == active_idx {
+                continue;
+            }
+            let tab_dirty = tab.store.head_commit_id("main").ok() != tab.last_saved_commit_id;
+            if !tab_dirty {
+                remove_tab_autosave_files(
+                    &tab.autosave_session_path,
+                    &mut tab.restored_recovery_path,
+                );
+            } else {
+                release_claimed_recovery_path(&tab.autosave_session_path);
+                if let Some(p) = tab.restored_recovery_path.take() {
+                    release_claimed_recovery_path(&p);
+                }
+            }
+        }
+        if let Some(p) = self.autosave_available_path.take() {
+            release_claimed_recovery_path(&p);
+        }
+    }
+}
+
+fn remove_tab_autosave_files(session_path: &Path, restored_path: &mut Option<PathBuf>) {
+    remove_autosave_bundle(session_path);
+    release_claimed_recovery_path(session_path);
+    if let Some(p) = restored_path.take() {
+        remove_autosave_bundle(&p);
+        release_claimed_recovery_path(&p);
+    }
+}
+
+fn persist_tab_timelapse_and_trajectory(
+    db: &mut SaierProjectDb,
+    timelapse: &TimelapseRecorder,
+    trajectory: &TrajectoryRecorder,
+) -> Result<(usize, usize), String> {
+    let frames = timelapse.flush_and_collect();
+    let stored: Vec<StoredTimelapseFrame> = frames
+        .iter()
+        .map(|f| StoredTimelapseFrame {
+            seq: f.seq as i64,
+            commit_id: f.commit_id,
+            author: f.author_label.clone(),
+            width: f.width,
+            height: f.height,
+            png_bytes: f.png_bytes.clone(),
+        })
+        .collect();
+    db.replace_timelapse_frames(&stored)
+        .map_err(|e| e.to_string())?;
+    let blob = trajectory.encode_zstd().map_err(|e| e.to_string())?;
+    let traj_bytes = blob.len();
+    db.save_trajectory_blob(&blob).map_err(|e| e.to_string())?;
+    Ok((stored.len(), traj_bytes))
+}
+
+fn write_autosave_snapshot(
+    path: &Path,
+    store: &DocumentStore,
+    timelapse: &TimelapseRecorder,
+    trajectory: &TrajectoryRecorder,
+) -> bool {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && std::fs::create_dir_all(parent).is_err() {
+            return false;
+        }
+    }
+    let staging = temp_staging_project_path(path);
+    remove_autosave_bundle(&staging);
+    let ok = (|| -> Result<(), String> {
+        let mut db = SaierProjectDb::open(&staging).map_err(|e| e.to_string())?;
+        db.save_store(store).map_err(|e| e.to_string())?;
+        persist_tab_timelapse_and_trajectory(&mut db, timelapse, trajectory)?;
+        db.checkpoint_and_close().map_err(|e| e.to_string())?;
+        remove_sqlite_sidecars_only(&staging);
+        std::fs::rename(&staging, path).map_err(|e| e.to_string())?;
+        Ok(())
+    })()
+    .is_ok();
+    if !ok {
+        remove_autosave_bundle(&staging);
+    }
+    ok
+}
+
+fn try_reserve_new_project_file(
+    candidate: &Path,
+) -> Result<Option<ProjectFileIdentity>, std::io::Error> {
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(candidate)
+    {
+        Ok(file) => {
+            let ident = saier_storage::file_identity_from_handle(&file)
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            Ok(Some(ident))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn reserve_non_colliding_project_path_in_dir(
+    dir: &Path,
+    tab_id: u64,
+    single_tab: bool,
+) -> Result<(PathBuf, ProjectFileIdentity), std::io::Error> {
+    if single_tab && tab_id == 1 {
+        let default_path = dir.join(DEFAULT_PROJECT_PATH);
+        if let Some(ident) = try_reserve_new_project_file(&default_path)? {
+            return Ok((default_path, ident));
+        }
+        for suffix in 1u64..=10_000 {
+            let candidate = dir.join(format!("saier-studio-project-{suffix}.saier"));
+            if let Some(ident) = try_reserve_new_project_file(&candidate)? {
+                return Ok((candidate, ident));
+            }
+        }
+    } else {
+        for suffix in 1u64..=10_000 {
+            let candidate = if suffix == 1 {
+                dir.join(format!("saier-studio-project-tab-{tab_id}.saier"))
+            } else {
+                dir.join(format!("saier-studio-project-tab-{tab_id}-{suffix}.saier"))
+            };
+            if let Some(ident) = try_reserve_new_project_file(&candidate)? {
+                return Ok((candidate, ident));
+            }
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    for attempt in 0u64..=10_000 {
+        let fallback = dir.join(format!(
+            "saier-studio-project-tab-{tab_id}-{nanos}-{attempt}.saier"
+        ));
+        if let Some(ident) = try_reserve_new_project_file(&fallback)? {
+            return Ok((fallback, ident));
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "exhausted non-colliding project path reservation candidates",
+    ))
+}
+
+fn reserve_non_colliding_project_path(
+    tab_id: u64,
+    single_tab: bool,
+) -> Result<(PathBuf, ProjectFileIdentity), std::io::Error> {
+    reserve_non_colliding_project_path_in_dir(Path::new("."), tab_id, single_tab)
+}
+
+#[doc(hidden)]
+pub fn next_non_colliding_project_path_in_dir(
+    dir: &Path,
+    tab_id: u64,
+    single_tab: bool,
+) -> Result<PathBuf, std::io::Error> {
+    reserve_non_colliding_project_path_in_dir(dir, tab_id, single_tab).map(|(p, _)| p)
+}
+
+fn next_autosave_session_path_in_dir(dir: &Path) -> PathBuf {
+    static NEXT_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = NEXT_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!("session-{}-{seq}.saier", std::process::id()))
+}
+
+fn next_autosave_session_path() -> PathBuf {
+    next_autosave_session_path_in_dir(&autosave_dir())
+}
+
+fn parse_session_pid(file_name: &str) -> Option<u32> {
+    let rest = file_name.strip_prefix("session-")?.strip_suffix(".saier")?;
+    let (pid_str, _seq) = rest.split_once('-')?;
+    pid_str.parse::<u32>().ok()
+}
+
+#[cfg(unix)]
+fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let Ok(pid_i32) = i32::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: `kill(pid, 0)` performs a signal-0 existence check without delivering any signal.
+    let rc = unsafe { kill(pid_i32, 0) };
+    if rc == 0 {
+        return true;
+    }
+    // POSIX EPERM (= 1): process exists under another UID.
+    std::io::Error::last_os_error().raw_os_error() == Some(1)
+}
+
+#[cfg(windows)]
+fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> isize;
+        fn GetExitCodeProcess(process: isize, exit_code: *mut u32) -> i32;
+        fn CloseHandle(object: isize) -> i32;
+        fn GetLastError() -> u32;
+    }
+    // SAFETY: Win32 query handle opened and closed deterministically when non-null.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle == 0 {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut exit_code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut exit_code);
+        CloseHandle(handle);
+        ok != 0 && exit_code == STILL_ACTIVE
+    }
+}
+
+#[cfg(all(not(unix), not(windows)))]
+fn is_process_alive(_pid: u32) -> bool {
+    true
+}
+
+fn claimed_recovery_paths() -> &'static Mutex<HashSet<PathBuf>> {
+    static CLAIMED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    CLAIMED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn claim_orphaned_recovery_path(own_session_path: &Path) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    let dir = autosave_dir();
+    let own_pid = std::process::id();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p == own_session_path {
+                continue;
+            }
+            let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if let Some(pid) = parse_session_pid(name) {
+                if pid != own_pid && !is_process_alive(pid) && p.is_file() {
+                    candidates.push(p);
+                }
+            }
+        }
+    }
+    candidates.sort();
+    let legacy = autosave_project_path();
+    if legacy.is_file() {
+        candidates.push(legacy);
+    }
+
+    let mut guard = claimed_recovery_paths().lock().ok()?;
+    for candidate in candidates {
+        if !guard.contains(&candidate) {
+            guard.insert(candidate.clone());
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn release_claimed_recovery_path(path: &Path) {
+    if let Ok(mut guard) = claimed_recovery_paths().lock() {
+        guard.remove(path);
+    }
+}
+
+fn cleanup_reserved_empty_file(path: &Path, expected_identity: Option<&ProjectFileIdentity>) {
+    let Some(expected) = expected_identity else {
+        return;
+    };
+    if std::fs::metadata(path).is_ok_and(|m| m.len() == 0)
+        && canonical_file_identity(path).ok().as_ref() == Some(expected)
+    {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn desktop_node_effective_visible(snap: &DocumentSnapshot, node_id: NodeId) -> bool {
+    let mut visited = HashSet::new();
+    let mut cur = Some(node_id);
+    while let Some(nid) = cur {
+        if !visited.insert(nid) {
+            return false;
+        }
+        let Some(node) = snap.node(nid) else {
+            return false;
+        };
+        if !node.visible {
+            return false;
+        }
+        cur = node.parent;
+    }
+    true
+}
+
+fn desktop_collect_subtree_ids(snap: &DocumentSnapshot, root: NodeId) -> Vec<NodeId> {
+    fn walk(
+        snap: &DocumentSnapshot,
+        nid: NodeId,
+        visited: &mut HashSet<NodeId>,
+        out: &mut Vec<NodeId>,
+    ) {
+        if !visited.insert(nid) {
+            return;
+        }
+        out.push(nid);
+        if let Some(node) = snap.node(nid) {
+            for &child in &node.children {
+                walk(snap, child, visited, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut visited = HashSet::new();
+    if snap.node(root).is_some() {
+        walk(snap, root, &mut visited, &mut out);
+    }
+    out
+}
+
+fn desktop_layer_z_index(snap: &DocumentSnapshot, target: NodeId) -> Option<i32> {
+    fn walk(
+        snap: &DocumentSnapshot,
+        node_id: NodeId,
+        target: NodeId,
+        visited: &mut HashSet<NodeId>,
+        counter: &mut i32,
+    ) -> Option<i32> {
+        if !visited.insert(node_id) {
+            return None;
+        }
+        if node_id == target {
+            return Some(*counter);
+        }
+        *counter += 1;
+        let node = snap.node(node_id)?;
+        for &child in &node.children {
+            if let Some(found) = walk(snap, child, target, visited, counter) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    let mut counter = 0i32;
+    let mut visited = HashSet::new();
+    walk(snap, snap.root_id, target, &mut visited, &mut counter)
+}
+
+fn temp_staging_project_path(path: &Path) -> PathBuf {
+    static NEXT_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = NEXT_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("project.saier");
+    let staging_name = format!(
+        ".{file_name}.staging-{}-{nanos}-{seq}.tmp",
+        std::process::id()
+    );
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(staging_name),
+        _ => PathBuf::from(staging_name),
+    }
+}
+
+fn remove_sqlite_sidecars_only(path: &Path) {
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    let _ = std::fs::remove_file(PathBuf::from(wal));
+    let mut shm = path.as_os_str().to_os_string();
+    shm.push("-shm");
+    let _ = std::fs::remove_file(PathBuf::from(shm));
+}
+
+fn remove_autosave_bundle(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    remove_sqlite_sidecars_only(path);
 }

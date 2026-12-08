@@ -417,6 +417,7 @@ pub fn render_color_popover(
     let swatch_r = (swatch_cell * 0.41).clamp(6.5, 10.0);
     egui::Frame::new()
         .fill(control_bg)
+        .stroke(Stroke::new(1.0, border))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(egui::Margin::same(6))
         .show(ui, |ui| {
@@ -433,6 +434,8 @@ pub fn render_color_popover(
                         let (r, resp) =
                             ui.allocate_exact_size(Vec2::splat(swatch_cell), egui::Sense::click());
                         ui.painter().circle_filled(r.center(), swatch_r, c);
+                        ui.painter()
+                            .circle_stroke(r.center(), swatch_r, Stroke::new(0.75, border));
                         let is_cur = (vm.color[0] - sw[0]).abs() < 0.02
                             && (vm.color[1] - sw[1]).abs() < 0.02
                             && (vm.color[2] - sw[2]).abs() < 0.02

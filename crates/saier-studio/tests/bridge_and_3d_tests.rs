@@ -3,9 +3,9 @@ use std::net::TcpStream;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
-use saier_3d::{BuiltinModelKind, PosePreset, ShadingMode};
 use saier_mcp::{decode_png_to_rgba, encode_rgba_to_png};
 use saier_scene::SemanticRole;
+use saier_studio::blender_runtime::{parse_blender_version, write_embedded_bridge_extension_zip};
 use saier_studio::controller::{StudioAction, StudioController};
 
 fn send_http(port: u16, method: &str, path: &str, body: Option<&[u8]>) -> (u16, Vec<u8>) {
@@ -71,7 +71,7 @@ fn blender_bridge_roundtrip_sync_freeze_and_canvas_pull() {
 
     let sync_payload = serde_json::json!({
         "scene_name": "CyberAlley",
-        "blender_version": "5.2.0 LTS",
+        "blender_version": "5.3.0",
         "frame": 1,
         "auto_perspective_guide": true,
         "camera": {
@@ -138,7 +138,7 @@ fn blender_bridge_roundtrip_sync_freeze_and_canvas_pull() {
     assert!(ctrl.poll_bridge());
     assert_eq!(ctrl.view_model().layers.len(), initial_layers + 4);
 
-    // 5. Bidirectional pull from Saier (/v1/canvas)
+    // 5. Bidirectional pull from Saier (/v1/canvas: composite, active_layer, and all_2d)
     let (c_status, composite_png) = send_http(port, "GET", "/v1/canvas?mode=composite", None);
     assert_eq!(c_status, 200);
     let (decoded_comp, cw, ch) = decode_png_to_rgba(&composite_png).unwrap();
@@ -150,77 +150,174 @@ fn blender_bridge_roundtrip_sync_freeze_and_canvas_pull() {
     let (_, aw, ah) = decode_png_to_rgba(&active_png).unwrap();
     assert_eq!((aw, ah), (1024, 1024));
 
+    // all_2d excludes Blender reference layers so Blender's Saier_RefPlane receives clean 2D artwork
+    let (d2_status, art2d_png) = send_http(port, "GET", "/v1/canvas?mode=all_2d", None);
+    assert_eq!(d2_status, 200);
+    let (decoded_art2d, dw, dh) = decode_png_to_rgba(&art2d_png).unwrap();
+    assert_eq!((dw, dh), (1024, 1024));
+    assert_ne!(decoded_art2d, decoded_comp);
+
     ctrl.stop_bridge();
 }
 
 #[test]
-fn builtin_3d_mannequin_obj_import_and_lineart_bake_work_end_to_end() {
+fn blender_multilayer_fusion_depth_alignment_and_poster_filters_work() {
     let mut ctrl = StudioController::new();
-    let rev0 = ctrl.ref3d_preview_revision();
+    let port = ctrl.start_bridge(0).expect("bridge start");
 
+    // 1. Poster GradientMap preset + poster filters on a painted raster layer
+    ctrl.apply_action(StudioAction::AddRasterLayer, 1280.0, 800.0);
+    let paint_layer = ctrl.view_model().active_layer.unwrap().id;
     ctrl.apply_action(
-        StudioAction::ApplyMannequinPosePreset(PosePreset::ActionPunch),
+        StudioAction::ApplyPosterGradientMapPreset("gradient_map_cyber_blue".to_owned()),
         1280.0,
         800.0,
     );
-    let rev1 = ctrl.ref3d_preview_revision();
-    assert!(rev1 > rev0);
+    assert!(ctrl
+        .view_model()
+        .layers
+        .iter()
+        .any(|l| l.is_adjustment && l.name.contains("cyber_blue")));
+    ctrl.apply_action(StudioAction::Undo, 1280.0, 800.0);
+    assert!(!ctrl
+        .view_model()
+        .layers
+        .iter()
+        .any(|l| l.is_adjustment && l.name.contains("cyber_blue")));
+
+    ctrl.apply_action(StudioAction::SelectLayer(paint_layer), 1280.0, 800.0);
+    ctrl.apply_action(StudioAction::ResetView, 1280.0, 800.0);
+    ctrl.begin_pointer(640.0, 400.0, 0.8, 10.0);
+    ctrl.move_pointer(660.0, 420.0, 0.8, 20.0);
+    ctrl.end_pointer();
+    assert!(ctrl.view_model().active_layer.unwrap().tile_count > 0);
 
     ctrl.apply_action(
-        StudioAction::OrbitRef3D {
-            dyaw_rad: 0.4,
-            dpitch_rad: 0.15,
+        StudioAction::ApplyDropShadow {
+            offset_x: 6.0,
+            offset_y: 6.0,
+            blur_radius: 2.0,
+            color: [0.0, 0.0, 0.0, 0.8],
         },
         1280.0,
         800.0,
     );
-    assert!(ctrl.ref3d_preview_revision() > rev1);
-
-    let base_layers = ctrl.view_model().layers.len();
     ctrl.apply_action(
-        StudioAction::SetRef3DShading(ShadingMode::CelToon),
+        StudioAction::ApplyFilmGrain {
+            amount: 0.12,
+            monochrome: true,
+            seed: 7,
+        },
         1280.0,
         800.0,
     );
-    ctrl.apply_action(StudioAction::SyncRef3DToCanvas, 1280.0, 800.0);
-    assert_eq!(ctrl.view_model().layers.len(), base_layers + 1);
-    assert!(ctrl.view_model().perspective_overlay.available);
+    ctrl.apply_action(
+        StudioAction::ApplyChromaticAberration {
+            shift_px: 2.5,
+            radial: false,
+        },
+        1280.0,
+        800.0,
+    );
+    ctrl.apply_action(
+        StudioAction::ApplyHalftoneDots {
+            cell_size: 6.0,
+            contrast: 0.75,
+            angle_deg: 25.0,
+        },
+        1280.0,
+        800.0,
+    );
+    assert!(ctrl.view_model().active_layer.unwrap().tile_count > 0);
+    ctrl.apply_action(StudioAction::Undo, 1280.0, 800.0);
 
-    ctrl.apply_action(StudioAction::BakeRef3DLineArtLayer, 1280.0, 800.0);
-    let vm = ctrl.view_model();
-    assert_eq!(vm.layers.len(), base_layers + 2);
-    assert!(vm
+    // 2. Blender multi-pass fusion: Shaded + Depth + ref_plane_depth_norm + FG collection + ShadowAo + Emission
+    let w = 64u32;
+    let h = 64u32;
+    let mut shaded_rgba = vec![180u8; (w * h * 4) as usize];
+    for px in shaded_rgba.as_chunks_mut::<4>().0 {
+        px[3] = 255;
+    }
+    let mut depth_rgba = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = ((y * w + x) as usize) * 4;
+            let val = if y < h / 2 { 235 } else { 30 };
+            depth_rgba[idx] = val;
+            depth_rgba[idx + 1] = val;
+            depth_rgba[idx + 2] = val;
+            depth_rgba[idx + 3] = 255;
+        }
+    }
+    let shaded_png = encode_rgba_to_png(&shaded_rgba, w, h).unwrap();
+    let depth_png = encode_rgba_to_png(&depth_rgba, w, h).unwrap();
+    let sync_payload = serde_json::json!({
+        "scene_name": "PosterStageBlender",
+        "ref_plane_depth_norm": 0.42,
+        "passes": [
+            { "kind": "shaded", "png_base64": BASE64.encode(&shaded_png), "opacity": 0.85 },
+            { "kind": "depth", "png_base64": BASE64.encode(&depth_png), "opacity": 0.0 },
+            {
+                "kind": "shaded",
+                "png_base64": BASE64.encode(&shaded_png),
+                "slot_name": "col:FG_Text",
+                "layer_name": "Blender · FG_Text",
+                "insert_above_active": true
+            },
+            {
+                "kind": "shadow_ao",
+                "png_base64": BASE64.encode(&shaded_png),
+                "opacity": 0.45,
+                "blend_mode": "Multiply"
+            },
+            {
+                "kind": "emission",
+                "png_base64": BASE64.encode(&shaded_png),
+                "opacity": 0.85,
+                "blend_mode": "Screen"
+            }
+        ]
+    });
+    let (status, _) = send_http(
+        port,
+        "POST",
+        "/v1/sync",
+        Some(&serde_json::to_vec(&sync_payload).unwrap()),
+    );
+    assert_eq!(status, 200);
+    assert!(ctrl.poll_bridge());
+
+    let vm_b = ctrl.view_model();
+    assert!(vm_b.blender_bridge.has_depth_pass);
+    assert!((vm_b.blender_bridge.depth_split_t - 0.42).abs() < 1e-4);
+    assert!(vm_b.layers.iter().any(|l| l.name == "Blender · FG_Text"));
+    assert!(vm_b
         .layers
         .iter()
-        .any(|l| l.role == SemanticRole::LineArt && l.tile_count > 0));
+        .any(|l| l.name.contains("Shadow") || l.name.contains("阴影")));
+    assert!(vm_b
+        .layers
+        .iter()
+        .any(|l| l.name.contains("Emission") || l.name.contains("自发光")));
+    assert!(vm_b.layers.iter().any(|l| l.name.contains("(FG)")));
+    assert!(vm_b.layers.iter().any(|l| l.name.contains("(BG)")));
 
-    // Load temporary .obj file
-    let tmp_dir = std::env::temp_dir();
-    let obj_path = tmp_dir.join("saier_test_pyramid.obj");
-    std::fs::write(
-        &obj_path,
-        "v 0 1 0\nv -1 0 1\nv 1 0 1\nv 0 0 -1\nf 1 2 3\nf 1 3 4\nf 1 4 2\nf 2 4 3\n",
-    )
-    .unwrap();
-    ctrl.apply_action(
-        StudioAction::LoadExternal3DModel(obj_path.to_string_lossy().into_owned()),
-        1280.0,
-        800.0,
-    );
-    let _ = std::fs::remove_file(&obj_path);
-    let vm2 = ctrl.view_model();
+    ctrl.apply_action(StudioAction::SplitBlenderByDepth(0.35), 1280.0, 800.0);
+    assert!((ctrl.view_model().blender_bridge.depth_split_t - 0.35).abs() < 1e-4);
+    ctrl.stop_bridge();
+}
+
+#[test]
+fn blender_runtime_version_parser_and_embedded_extension_zip_work() {
     assert_eq!(
-        vm2.ref3d.external_model_name.as_deref(),
-        Some("saier_test_pyramid")
+        parse_blender_version("Blender 5.3.0\n"),
+        Some("5.3.0".to_owned())
     );
-    assert_eq!(vm2.ref3d.triangle_count, 4);
-
-    // Switch back to built-in scene
-    ctrl.apply_action(
-        StudioAction::SelectBuiltin3DModel(BuiltinModelKind::InteriorRoom),
-        1280.0,
-        800.0,
-    );
-    assert!(ctrl.view_model().ref3d.external_model_name.is_none());
-    assert!(ctrl.view_model().ref3d.triangle_count > 20);
+    let zip_path = std::env::temp_dir().join("saier_integration_test_bridge.zip");
+    let _ = std::fs::remove_file(&zip_path);
+    write_embedded_bridge_extension_zip(&zip_path).expect("zip generation");
+    let bytes = std::fs::read(&zip_path).unwrap();
+    let _ = std::fs::remove_file(&zip_path);
+    assert!(bytes.len() > 4096);
+    assert!(bytes.starts_with(b"PK\x03\x04"));
 }

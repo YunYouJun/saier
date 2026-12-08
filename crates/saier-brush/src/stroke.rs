@@ -51,6 +51,8 @@ pub struct BrushPreset {
     pub texture_strength: f32,
     #[serde(default = "default_texture_scale")]
     pub texture_scale: f32,
+    #[serde(default)]
+    pub texture_edge_only: f32,
     #[serde(default = "default_tip_id")]
     pub tip_id: String,
     #[serde(default = "default_roundness")]
@@ -110,6 +112,7 @@ impl BrushPreset {
             texture_kind: BrushTextureKind::None,
             texture_strength: 0.0,
             texture_scale: 1.0,
+            texture_edge_only: 0.0,
             tip_id: "round-hard".to_owned(),
             roundness: 1.0,
             rotation: 0.0,
@@ -182,6 +185,76 @@ impl BrushPreset {
         }
     }
 
+    /// Gritty charcoal stick preset with strong paper tooth and micro-edge jitter.
+    #[must_use]
+    pub fn default_charcoal(radius: f32) -> Self {
+        Self {
+            id: "charcoal".to_owned(),
+            name: "Charcoal".to_owned(),
+            base_radius: radius.max(0.8),
+            spacing: 0.14,
+            hardness: 0.38,
+            opacity: 0.92,
+            pressure_size: PressureCurve {
+                gamma: 1.0,
+                min: 0.35,
+                max: 1.0,
+            },
+            pressure_opacity: PressureCurve {
+                gamma: 1.05,
+                min: 0.30,
+                max: 1.0,
+            },
+            texture_kind: BrushTextureKind::CharcoalGrain,
+            texture_strength: 0.92,
+            texture_scale: 1.0,
+            texture_edge_only: 0.20,
+            tip_id: "charcoal-rough".to_owned(),
+            roundness: 0.72,
+            angle_follow: true,
+            scatter: 0.16,
+            size_jitter: 0.22,
+            opacity_jitter: 0.12,
+            angle_jitter: 0.35,
+            ..Self::default_pen(radius)
+        }
+    }
+
+    /// Rough crayon / dry marker outline preset with fuzzy tooth and organic edge bite.
+    #[must_use]
+    pub fn default_crayon(radius: f32) -> Self {
+        Self {
+            id: "crayon".to_owned(),
+            name: "Rough Crayon".to_owned(),
+            base_radius: radius.max(0.8),
+            spacing: 0.15,
+            hardness: 0.50,
+            opacity: 0.96,
+            pressure_size: PressureCurve {
+                gamma: 0.95,
+                min: 0.40,
+                max: 1.0,
+            },
+            pressure_opacity: PressureCurve {
+                gamma: 1.0,
+                min: 0.45,
+                max: 1.0,
+            },
+            texture_kind: BrushTextureKind::CharcoalGrain,
+            texture_strength: 0.88,
+            texture_scale: 1.15,
+            texture_edge_only: 0.65,
+            tip_id: "crayon-rough".to_owned(),
+            roundness: 0.76,
+            angle_follow: true,
+            scatter: 0.14,
+            size_jitter: 0.20,
+            opacity_jitter: 0.08,
+            angle_jitter: 0.30,
+            ..Self::default_pen(radius)
+        }
+    }
+
     /// Smooth felt-tip / copic marker preset (SAI2 Marker).
     #[must_use]
     pub fn default_marker(radius: f32) -> Self {
@@ -209,13 +282,48 @@ impl BrushPreset {
         }
     }
 
+    /// Wet-edge cold-press watercolor wash preset.
+    #[must_use]
+    pub fn default_watercolor(radius: f32) -> Self {
+        Self {
+            id: "watercolor".to_owned(),
+            name: "Watercolor".to_owned(),
+            base_radius: radius.max(1.0),
+            spacing: 0.11,
+            hardness: 0.35,
+            opacity: 0.42,
+            pressure_size: PressureCurve {
+                gamma: 1.0,
+                min: 0.45,
+                max: 1.0,
+            },
+            pressure_opacity: PressureCurve {
+                gamma: 1.15,
+                min: 0.15,
+                max: 1.0,
+            },
+            texture_kind: BrushTextureKind::WatercolorColdPress,
+            texture_strength: 0.48,
+            texture_scale: 1.25,
+            texture_edge_only: 0.0,
+            wet_edge: 0.55,
+            dilution: 0.25,
+            size_jitter: 0.04,
+            tip_id: "watercolor-wet".to_owned(),
+            ..Self::default_pen(radius)
+        }
+    }
+
     /// Resolves a preset by identifier with fallback to a default pen.
     #[must_use]
     pub fn from_id(id: &str, radius: f32) -> Self {
         match id {
             "airbrush" | "soft" => Self::default_airbrush(radius),
             "pencil" => Self::default_pencil(radius),
+            "charcoal" => Self::default_charcoal(radius),
+            "crayon" | "rough_pen" | "rough" => Self::default_crayon(radius),
             "marker" => Self::default_marker(radius),
+            "watercolor" | "wash" => Self::default_watercolor(radius),
             _ => {
                 let mut pen = Self::default_pen(radius);
                 if !id.is_empty() {
@@ -242,6 +350,8 @@ pub struct BrushDab {
     pub texture_strength: f32,
     #[serde(default = "default_texture_scale")]
     pub texture_scale: f32,
+    #[serde(default)]
+    pub texture_edge_only: f32,
     #[serde(default = "default_roundness")]
     pub roundness: f32,
     #[serde(default)]
@@ -266,6 +376,7 @@ impl Default for BrushDab {
             texture_kind: BrushTextureKind::None,
             texture_strength: 0.0,
             texture_scale: 1.0,
+            texture_edge_only: 0.0,
             roundness: 1.0,
             rotation: 0.0,
             wet_edge: 0.0,
@@ -329,6 +440,9 @@ impl DabGenerator {
         point: StrokePoint,
     ) -> Vec<BrushDab> {
         let mut dabs = Vec::new();
+        if !point.x.is_finite() || !point.y.is_finite() || !point.pressure.is_finite() {
+            return dabs;
+        }
         let Some(p1) = self.p1 else {
             self.rng = SplitMix64::new(preset.seed);
             dabs.push(make_dab(
@@ -422,10 +536,11 @@ impl DabGenerator {
         point: StrokePoint,
         out: &mut Vec<BrushDab>,
     ) {
+        const MAX_DABS_PER_SEGMENT: usize = 100_000;
         let dx = point.x - prev.x;
         let dy = point.y - prev.y;
         let seg_len = dx.hypot(dy);
-        if seg_len <= 1e-4 {
+        if !dx.is_finite() || !dy.is_finite() || !seg_len.is_finite() || seg_len <= 1e-4 {
             return;
         }
         let stroke_angle = dy.atan2(dx);
@@ -437,7 +552,8 @@ impl DabGenerator {
         let step = (approx_radius * 2.0 * preset.spacing.clamp(0.05, 2.0)).max(0.5);
 
         let mut dist = step - self.carry_dist;
-        while dist <= seg_len {
+        let mut emitted = 0usize;
+        while dist <= seg_len && emitted < MAX_DABS_PER_SEGMENT {
             let t = (dist / seg_len).clamp(0.0, 1.0);
             let interp = StrokePoint {
                 x: prev.x + dx * t,
@@ -449,9 +565,14 @@ impl DabGenerator {
             };
             out.push(make_dab(preset, color, interp, stroke_angle, &mut self.rng));
             dist += step;
+            emitted += 1;
         }
 
-        self.carry_dist = seg_len - (dist - step);
+        self.carry_dist = if dist <= seg_len {
+            0.0
+        } else {
+            seg_len - (dist - step)
+        };
     }
 
     /// Ends the active stroke.
@@ -488,7 +609,7 @@ fn subdivide_catmull_rom_segment(
     let d01 = (q1.x - q0.x).hypot(q1.y - q0.y);
     let d12 = (q2.x - q1.x).hypot(q2.y - q1.y);
     let d23 = (q3.x - q2.x).hypot(q3.y - q2.y);
-    if d12 <= EPSILON {
+    if !d01.is_finite() || !d12.is_finite() || !d23.is_finite() || d12 <= EPSILON {
         return Vec::new();
     }
 
@@ -597,6 +718,7 @@ fn make_dab(
         texture_kind: preset.texture_kind,
         texture_strength: preset.texture_strength,
         texture_scale: preset.texture_scale,
+        texture_edge_only: preset.texture_edge_only.clamp(0.0, 1.0),
         roundness: preset.roundness.clamp(0.05, 1.0),
         rotation,
         wet_edge: preset.wet_edge.clamp(0.0, 1.0),
@@ -605,31 +727,45 @@ fn make_dab(
     }
 }
 
+/// Evaluates radial edge-weighted texture strength so solid cores stay opaque while edges show paper tooth.
+#[inline]
+#[must_use]
+pub fn effective_texture_strength(base_strength: f32, edge_only: f32, rx: f32, ny: f32) -> f32 {
+    let base = base_strength.clamp(0.0, 1.0);
+    let edge = edge_only.clamp(0.0, 1.0);
+    if edge <= 1e-4 {
+        return base;
+    }
+    let r_norm = (rx * rx + ny * ny).sqrt().clamp(0.0, 1.0);
+    let edge_t = ((r_norm - 0.30) / 0.70).clamp(0.0, 1.0);
+    let edge_weight = (1.0 - edge) + edge * (edge_t * edge_t * (3.0 - 2.0 * edge_t));
+    (base * edge_weight).clamp(0.0, 1.0)
+}
+
 /// Returns the inclusive tile coordinate bounds `(min_tx, max_tx, min_ty, max_ty)` overlapping `dab`.
 #[inline]
 #[must_use]
 pub fn touched_tile_range_for_dab(dab: &BrushDab) -> (i32, i32, i32, i32) {
-    let pad = dab.radius.ceil() as i32 + 1;
-    let min_px = dab.x.floor() as i32 - pad;
-    let max_px = dab.x.ceil() as i32 + pad;
-    let min_py = dab.y.floor() as i32 - pad;
-    let max_py = dab.y.ceil() as i32 + pad;
-
-    let min_tx = min_px.div_euclid(TILE_SIZE as i32);
-    let max_tx = max_px.div_euclid(TILE_SIZE as i32);
-    let min_ty = min_py.div_euclid(TILE_SIZE as i32);
-    let max_ty = max_py.div_euclid(TILE_SIZE as i32);
-    (min_tx, max_tx, min_ty, max_ty)
+    crate::smudge::touched_tile_range_for_disk(dab.x, dab.y, dab.radius)
 }
 
 /// Returns every [`TileCoord`] whose bounding box overlaps `dab`.
 #[must_use]
 pub fn touched_tiles_for_dab(dab: &BrushDab) -> Vec<TileCoord> {
+    const MAX_TILES_PER_DAB: usize = 4096;
     let (min_tx, max_tx, min_ty, max_ty) = touched_tile_range_for_dab(dab);
-    let cap = ((max_tx - min_tx + 1).max(0) as usize) * ((max_ty - min_ty + 1).max(0) as usize);
+    if max_tx < min_tx || max_ty < min_ty {
+        return Vec::new();
+    }
+    let nx = (i64::from(max_tx) - i64::from(min_tx) + 1).max(0) as usize;
+    let ny = (i64::from(max_ty) - i64::from(min_ty) + 1).max(0) as usize;
+    let cap = nx.saturating_mul(ny).min(MAX_TILES_PER_DAB);
     let mut coords = Vec::with_capacity(cap);
     for ty in min_ty..=max_ty {
         for tx in min_tx..=max_tx {
+            if coords.len() >= MAX_TILES_PER_DAB {
+                return coords;
+            }
             coords.push(TileCoord { x: tx, y: ty });
         }
     }
@@ -715,6 +851,7 @@ pub fn rasterize_dab_into_tile_with_tip(
     let inv_edge = 1.0 / (outer - inner_norm).max(0.01);
     let wet_edge = dab.wet_edge.clamp(0.0, 1.0);
     let has_wet_edge = wet_edge > 0.0;
+    let edge_only = dab.texture_edge_only.clamp(0.0, 1.0);
     let has_texture = custom_texture.is_some()
         || (dab.texture_kind != BrushTextureKind::None && dab.texture_strength > 1e-4);
     let col_r = dab.color[0].clamp(0.0, 1.0);
@@ -862,14 +999,20 @@ pub fn rasterize_dab_into_tile_with_tip(
             }
 
             let tex_mul = if has_texture {
-                sample_brush_texture(
-                    dab.texture_kind,
-                    doc_x,
-                    doc_y,
-                    dab.texture_scale,
-                    dab.texture_strength,
-                    custom_texture,
-                )
+                let eff_tex_strength =
+                    effective_texture_strength(dab.texture_strength, edge_only, rx, ny);
+                if eff_tex_strength <= 1e-4 && custom_texture.is_none() {
+                    1.0
+                } else {
+                    sample_brush_texture(
+                        dab.texture_kind,
+                        doc_x,
+                        doc_y,
+                        dab.texture_scale,
+                        eff_tex_strength,
+                        custom_texture,
+                    )
+                }
             } else {
                 1.0
             };

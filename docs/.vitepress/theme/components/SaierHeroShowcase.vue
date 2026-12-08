@@ -53,8 +53,6 @@ const copy = computed(() => {
         mcp: 'saier-studio mcp-stdio · 21 tools · MVCC',
         timelapse: '0.25px Δ + zstd · Compact MP4 / MOV',
       },
-      footprint: '~9.6 MB Native Binary · Zero Electron',
-      mcpSpec: 'Native MCP · 21 Tools (saier-studio mcp-stdio)',
       brushKinds: {
         spectrum: 'Spectrum',
         ink: 'Ink Pen',
@@ -136,8 +134,6 @@ const copy = computed(() => {
       mcp: 'saier-studio mcp-stdio · 21 原生工具 · MVCC',
       timelapse: '0.25px Δ + zstd · 极小体积 MP4 / MOV',
     },
-    footprint: '约 9.6 MB 原生客户端 · 零 Electron',
-    mcpSpec: '原生 MCP · 21 工具 (saier-studio mcp-stdio)',
     brushKinds: {
       spectrum: '彩虹笔刷',
       ink: '勾线墨笔',
@@ -1630,8 +1626,6 @@ onBeforeUnmount(() => {
 
     <footer class="saier-showcase__footer">
       <div class="saier-showcase__telemetry">
-        <span class="saier-showcase__badge">{{ copy.footprint }}</span>
-        <span class="saier-showcase__badge is-accent">{{ copy.mcpSpec }}</span>
         <span v-if="mode === 'brush' && userPointCount > 0" class="saier-showcase__rec">
           <span class="saier-showcase__rec-dot" />
           {{ copy.recLabel }} · {{ userPointCount }} {{ copy.pointsUnit }}
@@ -1649,12 +1643,11 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .saier-showcase {
-  margin: 20px auto 32px;
+  margin: 0;
   border: 1px solid var(--vp-c-divider);
   border-radius: 12px;
   overflow: hidden;
   background: var(--vp-c-bg-alt);
-  box-shadow: 0 12px 32px -12px rgb(15 23 42 / 14%);
   color: var(--vp-c-text-1);
 }
 
@@ -1939,24 +1932,6 @@ onBeforeUnmount(() => {
   gap: 10px 14px;
   color: var(--vp-c-text-3);
   font-variant-numeric: tabular-nums;
-}
-
-.saier-showcase__badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 8px;
-  border: 1px solid var(--vp-c-divider);
-  border-radius: 999px;
-  background: var(--vp-c-bg-alt);
-  color: var(--vp-c-text-2);
-  font-size: 11.5px;
-  font-weight: 550;
-}
-
-.saier-showcase__badge.is-accent {
-  border-color: var(--vp-c-brand-1);
-  background: var(--vp-c-brand-soft);
-  color: var(--vp-c-brand-1);
 }
 
 .saier-showcase__telemetry code {

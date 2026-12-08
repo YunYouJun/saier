@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -31,7 +30,7 @@ pub struct TimelapseConfig {
 impl Default for TimelapseConfig {
     fn default() -> Self {
         Self {
-            target_max_dim: 1024,
+            target_max_dim: 512,
             record_branch: "main".to_owned(),
             queue_capacity: 64,
         }
@@ -450,20 +449,8 @@ fn fnv1a_bytes(bytes: &[u8]) -> u64 {
 }
 
 fn encode_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, TimelapseError> {
-    let mut out = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(Cursor::new(&mut out), width, height);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_compression(png::Compression::High);
-        let mut writer = encoder
-            .write_header()
-            .map_err(|e| TimelapseError::Png(e.to_string()))?;
-        writer
-            .write_image_data(rgba)
-            .map_err(|e| TimelapseError::Png(e.to_string()))?;
-    }
-    Ok(out)
+    saier_storage::encode_rgba8_to_compact_png(rgba, width, height)
+        .map_err(|e| TimelapseError::Png(e.to_string()))
 }
 
 pub(crate) fn downscale_rgba(

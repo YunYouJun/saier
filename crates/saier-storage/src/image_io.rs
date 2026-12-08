@@ -540,3 +540,71 @@ fn decode_png_file_to_rgba8(path: &Path) -> Result<(u32, u32, Vec<u8>), StorageE
     }
     Ok((w, h, rgba))
 }
+
+/// Encodes straight RGBA8 pixels to PNG, optionally stripping the alpha channel to RGB when
+/// `strip_opaque_alpha` is `true` and every pixel is opaque, and selecting fast or archival
+/// DEFLATE compression.
+pub fn encode_rgba8_to_png(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    strip_opaque_alpha: bool,
+    high_compression: bool,
+) -> Result<Vec<u8>, StorageError> {
+    if width == 0 || height == 0 {
+        return Err(StorageError::InvalidFormat(
+            "png dimensions must be non-zero".to_owned(),
+        ));
+    }
+    let pixel_count = (width as usize).saturating_mul(height as usize);
+    let expected_len = pixel_count.saturating_mul(4);
+    if rgba.len() != expected_len {
+        return Err(StorageError::InvalidFormat(format!(
+            "png pixel buffer length mismatch: expected {expected_len}, got {}",
+            rgba.len()
+        )));
+    }
+    let use_rgb = strip_opaque_alpha && rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255);
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_depth(png::BitDepth::Eight);
+        if high_compression {
+            encoder.set_compression(png::Compression::High);
+            encoder.set_filter(png::Filter::Adaptive);
+        } else {
+            encoder.set_compression(png::Compression::Fast);
+        }
+        if use_rgb {
+            encoder.set_color(png::ColorType::Rgb);
+            let mut rgb = Vec::with_capacity(pixel_count * 3);
+            for px in rgba.as_chunks::<4>().0 {
+                rgb.extend_from_slice(&[px[0], px[1], px[2]]);
+            }
+            let mut writer = encoder
+                .write_header()
+                .map_err(|e| StorageError::InvalidFormat(e.to_string()))?;
+            writer
+                .write_image_data(&rgb)
+                .map_err(|e| StorageError::InvalidFormat(e.to_string()))?;
+        } else {
+            encoder.set_color(png::ColorType::Rgba);
+            let mut writer = encoder
+                .write_header()
+                .map_err(|e| StorageError::InvalidFormat(e.to_string()))?;
+            writer
+                .write_image_data(rgba)
+                .map_err(|e| StorageError::InvalidFormat(e.to_string()))?;
+        }
+    }
+    Ok(out)
+}
+
+/// Encodes straight RGBA8 pixels to a compact PNG, dropping the alpha channel to RGB when opaque.
+pub fn encode_rgba8_to_compact_png(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, StorageError> {
+    encode_rgba8_to_png(rgba, width, height, true, true)
+}

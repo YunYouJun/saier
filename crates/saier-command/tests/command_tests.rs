@@ -1476,3 +1476,59 @@ fn prefer_proposal_reparented_subgroup_still_deletes_deleted_grandchild_and_pres
         "mixed-tile vector rebuild must preserve hardness override"
     );
 }
+
+#[test]
+fn squash_and_rollback_reclaim_tiles_while_snapshot_redo_survives_rollback() {
+    let (mut store, layer_id) = setup_store_with_layer();
+    let base_id = store.head_commit_id("main").unwrap();
+
+    // Paint several overlapping dabs at the same coordinate so each commit allocates a new COW tile.
+    for i in 0..5 {
+        let c = 0.2 * ((i + 1) as f32);
+        paint_dot(
+            &mut store,
+            "main",
+            layer_id,
+            dot(32.0, 32.0, 8.0, [c, 0.3, 0.5, 1.0]),
+            false,
+        );
+    }
+    assert_eq!(store.pool().len(), 5);
+
+    // Squashing intermediate commits immediately frees the 4 intermediate tiles.
+    store
+        .squash_branch_commits_since("main", base_id, "Batch", AuthorKind::Human)
+        .unwrap();
+    assert_eq!(store.pool().len(), 1);
+
+    // Undo one commit, snapshot the redo stack, perform a trial commit + rollback, then restore
+    // the redo stack: redo() and snapshot() must still succeed without missing commits/tiles.
+    paint_dot(
+        &mut store,
+        "main",
+        layer_id,
+        dot(32.0, 32.0, 8.0, [0.9, 0.1, 0.1, 1.0]),
+        false,
+    );
+    let before_undo_head = store.head_commit_id("main").unwrap();
+    store.undo("main").unwrap();
+    let redo_anchor = store.head_commit_id("main").unwrap();
+    let saved_redo = store.snapshot_redo_stack("main");
+    assert_eq!(saved_redo, vec![before_undo_head]);
+
+    paint_dot(
+        &mut store,
+        "main",
+        layer_id,
+        dot(32.0, 32.0, 8.0, [0.1, 0.9, 0.1, 1.0]),
+        false,
+    );
+    store.rollback_branch_to("main", redo_anchor).unwrap();
+    store.restore_redo_stack("main", saved_redo);
+    assert_eq!(store.redo("main").unwrap(), before_undo_head);
+    assert!(store.snapshot("main").is_ok());
+
+    // Rolling back without a saved redo stack removes unreachable commits and reclaims their tiles.
+    store.rollback_branch_to("main", base_id).unwrap();
+    assert_eq!(store.pool().len(), 0);
+}

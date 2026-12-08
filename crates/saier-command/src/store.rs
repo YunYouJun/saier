@@ -374,6 +374,7 @@ impl DocumentStore {
                 observer.on_commit(branch, squashed_id, &author, &final_snapshot, &self.pool);
             }
         }
+        self.gc_unreferenced_pool_tiles();
         Ok(Some((squashed_id, replaced_ids)))
     }
 
@@ -417,6 +418,7 @@ impl DocumentStore {
                 self.commits.remove(&cid);
             }
         }
+        self.gc_unreferenced_pool_tiles();
         Ok(())
     }
 
@@ -504,6 +506,15 @@ impl DocumentStore {
         strategy: MergeStrategy,
     ) -> Result<MergeReport, CommandError> {
         merge_proposal(self, proposal_branch, target_branch, strategy)
+    }
+
+    /// Garbage-collects tiles in the pool not referenced by any commit currently in `self.commits`.
+    fn gc_unreferenced_pool_tiles(&mut self) -> usize {
+        let mut live_tiles = HashSet::new();
+        for node in self.commits.values() {
+            node.snapshot.collect_live_tile_ids(&mut live_tiles);
+        }
+        self.pool.gc(&live_tiles)
     }
 
     /// Garbage-collects tiles not referenced by any commit reachable from active

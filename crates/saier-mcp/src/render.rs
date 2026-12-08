@@ -276,19 +276,8 @@ const fn role_color(role: SemanticRole, id: NodeId) -> [u8; 4] {
 
 /// Encodes straight RGBA8 pixels to a PNG byte vector.
 pub fn encode_rgba_to_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, McpError> {
-    let mut bytes = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(Cursor::new(&mut bytes), width, height);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder
-            .write_header()
-            .map_err(|e| McpError::Validation(format!("png header error: {e}")))?;
-        writer
-            .write_image_data(rgba)
-            .map_err(|e| McpError::Validation(format!("png encode error: {e}")))?;
-    }
-    Ok(bytes)
+    saier_storage::encode_rgba8_to_png(rgba, width, height, false, false)
+        .map_err(|e| McpError::Validation(format!("png encode error: {e}")))
 }
 
 /// Decodes a PNG byte slice into straight RGBA8 pixels `(rgba, width, height)`.

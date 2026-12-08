@@ -866,3 +866,127 @@ fn readonly_open_on_legacy_wal_and_hardlink_creates_no_sidecars() {
     let _ = unckpt_shm;
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn v2_planar_delta_tile_roundtrip_and_orphan_prune_vacuum_work() {
+    let tmp_dir = std::env::temp_dir().join(format!("saier-storage-v2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let db_path = tmp_dir.join("v2.saier");
+
+    let mut store = DocumentStore::new(512, 512, ColorProfile::default());
+    let layer_id = store.alloc_node_id();
+    store
+        .commit(
+            "main",
+            "Create Layer",
+            AuthorKind::Human,
+            KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                id: layer_id,
+                parent: NodeId(0),
+                index: None,
+                name: "Layer".to_owned(),
+                kind: NodeKind::Raster,
+                semantic: SemanticMeta::default(),
+            }),
+        )
+        .unwrap();
+
+    // Populate a tile exercising smooth gradients, wraparound (65535 -> 0 -> 1), and noise.
+    let tile_len = (saier_scene::TILE_SIZE as usize) * (saier_scene::TILE_SIZE as usize);
+    let mut expected_pixels = Vec::with_capacity(tile_len);
+    for i in 0..tile_len {
+        let r = if i % 3 == 0 {
+            65535u16
+        } else {
+            ((i * 257) % 65536) as u16
+        };
+        let g = ((i ^ (i >> 3)) & 0xFFFF) as u16;
+        let b = (65535usize.saturating_sub(i % 65536)) as u16;
+        let a = if i % 5 == 0 { 0u16 } else { 65535u16 };
+        expected_pixels.push([r, g, b, a]);
+    }
+    let tile_buf = TileBuffer::from_raw_pixels(expected_pixels.clone()).unwrap();
+    let before_tid = store.pool().get(saier_scene::TileId(0));
+    assert!(before_tid.is_none());
+
+    // Paint two overlapping tiles directly via paint_dot across multiple strokes, then keep a branch or undo.
+    let base_commit = store.head_commit_id("main").unwrap();
+    for step in 0..6u32 {
+        let c = 0.15 * ((step + 1) as f32);
+        paint_dot(
+            &mut store,
+            layer_id,
+            100.0 + (step as f32) * 3.0,
+            100.0,
+            [c, 0.4, 0.8, 1.0],
+        );
+    }
+
+    // Also attach the exact gradient+wraparound tile into a raster patch on a vector/raster node via commit.
+    let wrap_tid = store.pool_mut().insert(tile_buf).unwrap();
+    store
+        .commit(
+            "main",
+            "Set wraparound tile",
+            AuthorKind::Human,
+            KernelCommand::PatchRasterTiles {
+                layer_id,
+                deltas: vec![saier_command::TileDelta {
+                    coord: TileCoord { x: 1, y: 1 },
+                    before: None,
+                    after: Some(wrap_tid),
+                }],
+                source_meta: None,
+            },
+        )
+        .unwrap();
+
+    // Save with all intermediate commits first (creates 7 tiles on disk).
+    {
+        let mut db = SaierProjectDb::open(&db_path).unwrap();
+        let stats1 = db.save_store(&store).unwrap();
+        assert_eq!(stats1.written_tiles, 7);
+        assert_eq!(stats1.pruned_tiles, 0);
+        db.checkpoint_and_close().unwrap();
+    }
+    let size_before_prune = std::fs::metadata(&db_path).unwrap().len();
+
+    // Verify lossless pixel roundtrip for the wraparound tile.
+    {
+        let db = SaierProjectDb::open_readonly(&db_path).unwrap();
+        let reloaded = db.load_store().unwrap();
+        let rt_tid = reloaded
+            .snapshot("main")
+            .unwrap()
+            .node(layer_id)
+            .unwrap()
+            .tiles()
+            .unwrap()[&TileCoord { x: 1, y: 1 }];
+        assert_eq!(
+            reloaded.pool().get(rt_tid).unwrap().as_pixels(),
+            expected_pixels.as_slice()
+        );
+    }
+
+    // Squash intermediate commits back to base_commit -> orphan tiles removed -> re-saving prunes & VACUUMs.
+    store
+        .squash_branch_commits_since("main", base_commit, "Squashed strokes", AuthorKind::Human)
+        .unwrap();
+    assert_eq!(store.pool().len(), 2);
+
+    {
+        let mut db = SaierProjectDb::open(&db_path).unwrap();
+        let stats2 = db.save_store(&store).unwrap();
+        assert_eq!(stats2.pruned_tiles, 5);
+        assert_eq!(stats2.skipped_existing_tiles, 2);
+        db.checkpoint_and_close().unwrap();
+    }
+    let size_after_prune = std::fs::metadata(&db_path).unwrap().len();
+    assert!(
+        size_after_prune < size_before_prune,
+        "expected VACUUM after pruning 5 tiles to shrink .saier: before={size_before_prune}, after={size_after_prune}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

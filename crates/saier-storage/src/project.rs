@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io::{BufRead, BufReader, Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -17,7 +18,7 @@ use saier_scene::{
 
 use crate::error::StorageError;
 
-const FORMAT_VERSION: &str = "saier.native.v1";
+const FORMAT_VERSION: &str = "saier.native.v2";
 
 /// Incremental save statistics returned by [`SaierProjectDb::save_store`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +26,7 @@ pub struct SaveStats {
     pub total_commits: usize,
     pub written_tiles: usize,
     pub skipped_existing_tiles: usize,
+    pub pruned_tiles: usize,
     pub compressed_bytes: usize,
 }
 
@@ -49,7 +51,29 @@ struct PersistedMeta {
     next_revision_id: u64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
+struct PersistedCommit {
+    id: CommitId,
+    parent: Option<CommitId>,
+    second_parent: Option<CommitId>,
+    label: String,
+    author: AuthorKind,
+    command: KernelCommand,
+    snapshot: PersistedSnapshot,
+}
+
+#[derive(Serialize)]
+struct PersistedCommitRef<'a> {
+    id: CommitId,
+    parent: Option<CommitId>,
+    second_parent: Option<CommitId>,
+    label: &'a str,
+    author: &'a AuthorKind,
+    command: &'a KernelCommand,
+    snapshot: PersistedSnapshotRef<'a>,
+}
+
+#[derive(Deserialize)]
 struct PersistedSnapshot {
     revision_id: RevisionId,
     root_id: NodeId,
@@ -58,7 +82,16 @@ struct PersistedSnapshot {
     nodes: Vec<PersistedNode>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
+struct PersistedSnapshotRef<'a> {
+    revision_id: RevisionId,
+    root_id: NodeId,
+    canvas_size: (u32, u32),
+    color_profile: ColorProfile,
+    nodes: Vec<PersistedNodeRef<'a>>,
+}
+
+#[derive(Deserialize)]
 struct PersistedNode {
     id: NodeId,
     name: String,
@@ -81,11 +114,31 @@ struct PersistedNode {
     content: PersistedContent,
 }
 
+#[derive(Serialize)]
+struct PersistedNodeRef<'a> {
+    id: NodeId,
+    name: &'a str,
+    parent: Option<NodeId>,
+    children: &'a [NodeId],
+    visible: bool,
+    opacity: f32,
+    blend_mode: BlendMode,
+    clipping_mask: bool,
+    lock_alpha: bool,
+    transform: Affine2D,
+    bounds: Rect,
+    mask_tiles: Option<Vec<(TileCoord, TileId)>>,
+    mask_enabled: bool,
+    watercolor_fringe: f32,
+    semantic: &'a SemanticMeta,
+    content: PersistedContentRef<'a>,
+}
+
 const fn default_mask_enabled() -> bool {
     true
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 enum PersistedContent {
     Group,
     Raster {
@@ -96,6 +149,19 @@ enum PersistedContent {
         cached_tiles: Vec<(TileCoord, TileId)>,
     },
     Adjustment(AdjustmentSpec),
+}
+
+#[derive(Serialize)]
+enum PersistedContentRef<'a> {
+    Group,
+    Raster {
+        tiles: Vec<(TileCoord, TileId)>,
+    },
+    Vector {
+        strokes: &'a [VectorStroke],
+        cached_tiles: Vec<(TileCoord, TileId)>,
+    },
+    Adjustment(&'a AdjustmentSpec),
 }
 
 struct ReadonlyTempDir(PathBuf);
@@ -209,14 +275,9 @@ impl SaierProjectDb {
                 content_hash INTEGER NOT NULL,
                 zstd_pixels BLOB NOT NULL
             );
-            CREATE TABLE IF NOT EXISTS commits (
-                commit_id INTEGER PRIMARY KEY,
-                parent_id INTEGER,
-                second_parent_id INTEGER,
-                label TEXT NOT NULL,
-                author_json TEXT NOT NULL,
-                command_json TEXT NOT NULL,
-                snapshot_json TEXT NOT NULL
+            CREATE TABLE IF NOT EXISTS history (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                zstd_blob BLOB NOT NULL
             );
             CREATE TABLE IF NOT EXISTS branches (
                 name TEXT PRIMARY KEY,
@@ -306,8 +367,53 @@ impl SaierProjectDb {
     }
 
     /// Incrementally saves `store` into SQLite: already-stored `TileId`s with matching content hash
-    /// are skipped without re-compression.
+    /// are skipped without re-compression, unreachable tiles are pruned, and the commit DAG is stored
+    /// as a single `zstd`-compressed blob.
     pub fn save_store(&mut self, store: &DocumentStore) -> Result<SaveStats, StorageError> {
+        let mut visited_commits = HashSet::new();
+        let mut queue: VecDeque<CommitId> = VecDeque::new();
+        for &head in store.branch_heads().values() {
+            if visited_commits.insert(head) {
+                queue.push_back(head);
+            }
+        }
+        let mut reachable_commits = Vec::new();
+        let mut live_tile_ids = HashSet::new();
+        while let Some(cid) = queue.pop_front() {
+            let Some(node) = store.commit_node(cid) else {
+                continue;
+            };
+            node.snapshot.collect_live_tile_ids(&mut live_tile_ids);
+            reachable_commits.push(node);
+            if let Some(p) = node.parent {
+                if visited_commits.insert(p) {
+                    queue.push_back(p);
+                }
+            }
+            if let Some(p2) = node.second_parent {
+                if visited_commits.insert(p2) {
+                    queue.push_back(p2);
+                }
+            }
+        }
+        reachable_commits.sort_by_key(|c| c.id.0);
+
+        let mut sorted_live_tiles: Vec<TileId> = live_tile_ids.iter().copied().collect();
+        sorted_live_tiles.sort_by_key(|t| t.0);
+
+        let stored_version = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'project_meta'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|raw| serde_json::from_str::<PersistedMeta>(&raw).ok())
+            .map(|m| m.format_version);
+        let same_format = stored_version.as_deref() == Some(FORMAT_VERSION);
+
+        let mut existing_tile_ids = Vec::new();
         let mut existing_tile_hashes: HashMap<u64, i64> = HashMap::new();
         {
             let mut stmt = self
@@ -318,55 +424,71 @@ impl SaierProjectDb {
             })?;
             for r in rows {
                 let (tid, hash) = r?;
-                existing_tile_hashes.insert(tid, hash);
+                existing_tile_ids.push(tid);
+                if same_format {
+                    existing_tile_hashes.insert(tid, hash);
+                }
             }
         }
 
         let tx = self.conn.transaction()?;
         let mut stats = SaveStats::default();
 
+        if !same_format {
+            tx.execute("DROP TABLE IF EXISTS commits", [])?;
+        }
+
         {
             let mut insert_tile = tx.prepare(
                 "INSERT OR REPLACE INTO tiles (tile_id, content_hash, zstd_pixels) VALUES (?1, ?2, ?3)",
             )?;
 
-            for (&tile_id, entry) in store.pool().iter() {
+            for tile_id in sorted_live_tiles {
+                let entry = store.pool().entry(tile_id).ok_or_else(|| {
+                    StorageError::CorruptData(format!("missing live tile {}", tile_id.0))
+                })?;
                 if existing_tile_hashes.get(&tile_id.0) == Some(&(entry.hash as i64)) {
                     stats.skipped_existing_tiles += 1;
                     continue;
                 }
                 let raw = encode_tile_bytes(&entry.data);
-                let compressed = zstd::encode_all(raw.as_slice(), 3)?;
+                let compressed = zstd::encode_all(raw.as_slice(), 6)?;
                 stats.compressed_bytes += compressed.len();
-                insert_tile.execute(params![tile_id.0 as i64, entry.hash as i64, compressed,])?;
+                insert_tile.execute(params![tile_id.0 as i64, entry.hash as i64, compressed])?;
                 stats.written_tiles += 1;
             }
         }
 
-        tx.execute("DELETE FROM commits", [])?;
         {
-            let mut upsert_commit = tx.prepare(
-                "INSERT INTO commits
-                 (commit_id, parent_id, second_parent_id, label, author_json, command_json, snapshot_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            )?;
-            for commit in store.all_commits() {
-                let author_json = serde_json::to_string(&commit.author)?;
-                let command_json = serde_json::to_string(&commit.command)?;
-                let snapshot_json =
-                    serde_json::to_string(&to_persisted_snapshot(&commit.snapshot))?;
-                upsert_commit.execute(params![
-                    commit.id.0 as i64,
-                    commit.parent.map(|p| p.0 as i64),
-                    commit.second_parent.map(|p| p.0 as i64),
-                    commit.label,
-                    author_json,
-                    command_json,
-                    snapshot_json,
-                ])?;
-                stats.total_commits += 1;
+            let mut delete_tile = tx.prepare("DELETE FROM tiles WHERE tile_id = ?1")?;
+            for existing_id in existing_tile_ids {
+                if !live_tile_ids.contains(&TileId(existing_id)) {
+                    delete_tile.execute(params![existing_id as i64])?;
+                    stats.pruned_tiles += 1;
+                }
             }
         }
+
+        stats.total_commits = reachable_commits.len();
+        let mut history_encoder = zstd::stream::write::Encoder::new(Vec::new(), 6)?;
+        for commit in &reachable_commits {
+            let commit_ref = PersistedCommitRef {
+                id: commit.id,
+                parent: commit.parent,
+                second_parent: commit.second_parent,
+                label: &commit.label,
+                author: &commit.author,
+                command: &commit.command,
+                snapshot: to_persisted_snapshot_ref(&commit.snapshot),
+            };
+            serde_json::to_writer(&mut history_encoder, &commit_ref)?;
+            history_encoder.write_all(b"\n")?;
+        }
+        let history_zstd = history_encoder.finish()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO history (id, zstd_blob) VALUES (1, ?1)",
+            params![history_zstd],
+        )?;
 
         tx.execute("DELETE FROM branches", [])?;
         {
@@ -393,6 +515,22 @@ impl SaierProjectDb {
         )?;
 
         tx.commit()?;
+
+        if let Ok(freelist_count) = self
+            .conn
+            .query_row("PRAGMA freelist_count", [], |row| row.get::<_, i64>(0))
+        {
+            let page_count = self
+                .conn
+                .query_row("PRAGMA page_count", [], |row| row.get::<_, i64>(0))
+                .unwrap_or(0);
+            if freelist_count > 0
+                && (stats.pruned_tiles > 0 || freelist_count * 4 >= page_count.max(1))
+            {
+                let _ = self.conn.execute_batch("VACUUM;");
+            }
+        }
+
         Ok(stats)
     }
 
@@ -437,43 +575,38 @@ impl SaierProjectDb {
         }
         let pool = TilePool::from_entries(meta.next_tile_id, entries);
 
+        let history_zstd: Vec<u8> =
+            self.conn
+                .query_row("SELECT zstd_blob FROM history WHERE id = 1", [], |row| {
+                    row.get(0)
+                })?;
+        let history_decoder = zstd::stream::read::Decoder::new(Cursor::new(history_zstd))?;
+        let mut reader = BufReader::new(history_decoder);
         let mut commits = HashMap::new();
-        {
-            let mut stmt = self.conn.prepare(
-                "SELECT commit_id, parent_id, second_parent_id, label, author_json, command_json, snapshot_json
-                 FROM commits",
-            )?;
-            let rows = stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, i64>(0)? as u64,
-                    row.get::<_, Option<i64>>(1)?.map(|v| CommitId(v as u64)),
-                    row.get::<_, Option<i64>>(2)?.map(|v| CommitId(v as u64)),
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, String>(6)?,
-                ))
-            })?;
-            for row in rows {
-                let (cid, parent, second_parent, label, author_json, command_json, snapshot_json) =
-                    row?;
-                let author: AuthorKind = serde_json::from_str(&author_json)?;
-                let command: KernelCommand = serde_json::from_str(&command_json)?;
-                let persisted_snap: PersistedSnapshot = serde_json::from_str(&snapshot_json)?;
-                let snapshot = from_persisted_snapshot(persisted_snap);
-                commits.insert(
-                    CommitId(cid),
-                    CommitNode {
-                        id: CommitId(cid),
-                        parent,
-                        second_parent,
-                        label,
-                        author,
-                        command,
-                        snapshot,
-                    },
-                );
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let read_bytes = reader.read_line(&mut line)?;
+            if read_bytes == 0 {
+                break;
             }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let pc: PersistedCommit = serde_json::from_str(trimmed)?;
+            commits.insert(
+                pc.id,
+                CommitNode {
+                    id: pc.id,
+                    parent: pc.parent,
+                    second_parent: pc.second_parent,
+                    label: pc.label,
+                    author: pc.author,
+                    command: pc.command,
+                    snapshot: from_persisted_snapshot(pc.snapshot),
+                },
+            );
         }
 
         let mut branches = BTreeMap::new();
@@ -739,17 +872,32 @@ impl SaierProjectDb {
 
 fn encode_tile_bytes(tile: &TileBuffer) -> Vec<u8> {
     let pixels = tile.as_pixels();
-    let mut out = Vec::with_capacity(pixels.len() * 8);
-    for px in pixels {
-        for ch in px {
-            out.extend_from_slice(&ch.to_le_bytes());
+    let tile_size = TILE_SIZE as usize;
+    let pixel_count = tile_size * tile_size;
+    let mut out = vec![0u8; pixel_count * 8];
+    for (ch, ch_planes) in out.chunks_exact_mut(pixel_count * 2).enumerate() {
+        let (hi_plane, lo_plane) = ch_planes.split_at_mut(pixel_count);
+        for (px_row, (hi_row, lo_row)) in pixels.chunks_exact(tile_size).zip(
+            hi_plane
+                .chunks_exact_mut(tile_size)
+                .zip(lo_plane.chunks_exact_mut(tile_size)),
+        ) {
+            let mut prev = 0u16;
+            for ((&px, hi), lo) in px_row.iter().zip(hi_row.iter_mut()).zip(lo_row.iter_mut()) {
+                let val = px[ch];
+                let delta = val.wrapping_sub(prev);
+                prev = val;
+                *hi = (delta >> 8) as u8;
+                *lo = (delta & 0xFF) as u8;
+            }
         }
     }
     out
 }
 
 fn decode_tile_bytes(bytes: &[u8]) -> Result<TileBuffer, StorageError> {
-    let expected_pixels = (TILE_SIZE as usize) * (TILE_SIZE as usize);
+    let tile_size = TILE_SIZE as usize;
+    let expected_pixels = tile_size * tile_size;
     let expected_bytes = expected_pixels * 8;
     if bytes.len() != expected_bytes {
         return Err(StorageError::CorruptData(format!(
@@ -757,28 +905,35 @@ fn decode_tile_bytes(bytes: &[u8]) -> Result<TileBuffer, StorageError> {
             bytes.len()
         )));
     }
-    let mut pixels = Vec::with_capacity(expected_pixels);
-    for chunk in bytes.as_chunks::<8>().0 {
-        pixels.push([
-            u16::from_le_bytes([chunk[0], chunk[1]]),
-            u16::from_le_bytes([chunk[2], chunk[3]]),
-            u16::from_le_bytes([chunk[4], chunk[5]]),
-            u16::from_le_bytes([chunk[6], chunk[7]]),
-        ]);
+    let mut pixels = vec![[0u16; 4]; expected_pixels];
+    for (ch, ch_planes) in bytes.chunks_exact(expected_pixels * 2).enumerate() {
+        let (hi_plane, lo_plane) = ch_planes.split_at(expected_pixels);
+        for (px_row, (hi_row, lo_row)) in pixels.chunks_exact_mut(tile_size).zip(
+            hi_plane
+                .chunks_exact(tile_size)
+                .zip(lo_plane.chunks_exact(tile_size)),
+        ) {
+            let mut prev = 0u16;
+            for ((px, &hi), &lo) in px_row.iter_mut().zip(hi_row.iter()).zip(lo_row.iter()) {
+                let delta = u16::from_le_bytes([lo, hi]);
+                prev = prev.wrapping_add(delta);
+                px[ch] = prev;
+            }
+        }
     }
     TileBuffer::from_raw_pixels(pixels)
         .ok_or_else(|| StorageError::CorruptData("invalid tile buffer pixel count".to_owned()))
 }
 
-fn to_persisted_snapshot(snap: &DocumentSnapshot) -> PersistedSnapshot {
+fn to_persisted_snapshot_ref(snap: &DocumentSnapshot) -> PersistedSnapshotRef<'_> {
     let nodes = snap
         .nodes
         .values()
-        .map(|node| PersistedNode {
+        .map(|node| PersistedNodeRef {
             id: node.id,
-            name: node.name.clone(),
+            name: &node.name,
             parent: node.parent,
-            children: node.children.clone(),
+            children: &node.children,
             visible: node.visible,
             opacity: node.opacity,
             blend_mode: node.blend_mode,
@@ -792,25 +947,25 @@ fn to_persisted_snapshot(snap: &DocumentSnapshot) -> PersistedSnapshot {
                 .map(|m| m.iter().map(|(&k, &v)| (k, v)).collect()),
             mask_enabled: node.mask_enabled,
             watercolor_fringe: node.watercolor_fringe,
-            semantic: node.semantic.clone(),
+            semantic: &node.semantic,
             content: match &node.content {
-                NodeContent::Group => PersistedContent::Group,
-                NodeContent::Raster { tiles } => PersistedContent::Raster {
+                NodeContent::Group => PersistedContentRef::Group,
+                NodeContent::Raster { tiles } => PersistedContentRef::Raster {
                     tiles: tiles.iter().map(|(&k, &v)| (k, v)).collect(),
                 },
                 NodeContent::Vector {
                     strokes,
                     cached_tiles,
-                } => PersistedContent::Vector {
-                    strokes: strokes.as_ref().clone(),
+                } => PersistedContentRef::Vector {
+                    strokes: strokes.as_slice(),
                     cached_tiles: cached_tiles.iter().map(|(&k, &v)| (k, v)).collect(),
                 },
-                NodeContent::Adjustment(spec) => PersistedContent::Adjustment(spec.clone()),
+                NodeContent::Adjustment(spec) => PersistedContentRef::Adjustment(spec),
             },
         })
         .collect();
 
-    PersistedSnapshot {
+    PersistedSnapshotRef {
         revision_id: snap.revision_id,
         root_id: snap.root_id,
         canvas_size: snap.canvas_size,

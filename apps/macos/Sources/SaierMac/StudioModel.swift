@@ -1,0 +1,1794 @@
+import AppKit
+import CoreGraphics
+import CSaierStudioFFI
+import Foundation
+import Observation
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct MacLayerItem: Identifiable, Codable, Equatable, Sendable {
+    let id: UInt64
+    let parentId: UInt64?
+    let name: String
+    let kind: String
+    let visible: Bool
+    let opacity: Float
+    let blendMode: String
+    let clippingMask: Bool
+    let lockAlpha: Bool
+    let isActive: Bool
+    let isGroup: Bool
+    let isAdjustment: Bool
+    let depth: Int
+    let hasMask: Bool
+    let maskEnabled: Bool
+    let editingMask: Bool
+    let collapsed: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case parentId = "parent_id"
+        case name
+        case kind
+        case visible
+        case opacity
+        case blendMode = "blend_mode"
+        case clippingMask = "clipping_mask"
+        case lockAlpha = "lock_alpha"
+        case isActive = "is_active"
+        case isGroup = "is_group"
+        case isAdjustment = "is_adjustment"
+        case depth
+        case hasMask = "has_mask"
+        case maskEnabled = "mask_enabled"
+        case editingMask = "editing_mask"
+        case collapsed
+    }
+}
+
+struct MacRecentArtwork: Identifiable, Codable, Equatable, Sendable {
+    var id: String { path }
+    let path: String
+    let title: String
+    let formatBadge: String
+    let exists: Bool
+    let pinned: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case path
+        case title
+        case formatBadge = "format_badge"
+        case exists
+        case pinned
+    }
+}
+
+struct MacDocumentTab: Identifiable, Codable, Equatable, Sendable {
+    let id: UInt64
+    let index: Int
+    let title: String
+    let dirty: Bool
+    let active: Bool
+    let documentGeneration: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case index
+        case title
+        case dirty
+        case active
+        case documentGeneration = "document_generation"
+    }
+}
+
+struct MacReferenceImageView: Codable, Equatable, Sendable {
+    var visible: Bool = false
+    var loaded: Bool = false
+    var width: UInt32 = 0
+    var height: UInt32 = 0
+    var zoom: Float = 1.0
+    var flipH: Bool = false
+    var grayscale: Bool = false
+    var rev: UInt64 = 0
+
+    enum CodingKeys: String, CodingKey {
+        case visible
+        case loaded
+        case width
+        case height
+        case zoom
+        case flipH = "flip_h"
+        case grayscale
+        case rev
+    }
+}
+
+struct MacCustomBrushPreset: Identifiable, Codable, Equatable, Sendable {
+    let id: String
+    let name: String
+    let radius: Float
+    let opacity: Float
+}
+
+struct MacAnimationView: Codable, Equatable, Sendable {
+    var enabled: Bool = false
+    var playing: Bool = false
+    var fps: Float = 12.0
+    var currentFrame: Int = 0
+    var frameCount: Int = 0
+    var frameNames: [String] = []
+    var onionSkinEnabled: Bool = true
+    var onionSkinOpacity: Float = 0.25
+
+    enum CodingKeys: String, CodingKey {
+        case enabled
+        case playing
+        case fps
+        case currentFrame = "current_frame"
+        case frameCount = "frame_count"
+        case frameNames = "frame_names"
+        case onionSkinEnabled = "onion_skin_enabled"
+        case onionSkinOpacity = "onion_skin_opacity"
+    }
+}
+
+struct MacSplitPreviewView: Codable, Equatable, Sendable {
+    var mode: String = "off"
+    var grayscale: Bool = false
+    var width: UInt32 = 0
+    var height: UInt32 = 0
+    var rev: UInt64 = 0
+}
+
+struct MacBlenderBridgeView: Codable, Equatable, Sendable {
+    var running: Bool = false
+    var port: UInt16 = 0
+    var syncCount: UInt64 = 0
+    var hasDepthPass: Bool = false
+    var depthSplitT: Float = 0.50
+    var statusNote: String = ""
+    var blenderDetected: Bool = false
+    var blenderPath: String? = nil
+    var blenderVersion: String? = nil
+    var blenderSource: String? = nil
+    var extensionInstalled: Bool = false
+    var installInProgress: Bool = false
+
+    enum CodingKeys: String, CodingKey {
+        case running
+        case port
+        case syncCount = "sync_count"
+        case hasDepthPass = "has_depth_pass"
+        case depthSplitT = "depth_split_t"
+        case statusNote = "status_note"
+        case blenderDetected = "blender_detected"
+        case blenderPath = "blender_path"
+        case blenderVersion = "blender_version"
+        case blenderSource = "blender_source"
+        case extensionInstalled = "extension_installed"
+        case installInProgress = "install_in_progress"
+    }
+}
+
+struct MacStudioSnapshot: Codable, Equatable, Sendable {
+    var revision: UInt64 = 0
+    var locale: String = "zh-CN"
+    var canvasWidth: UInt32 = 1024
+    var canvasHeight: UInt32 = 1024
+    var hasUnsavedChanges: Bool = false
+    var currentProjectPath: String? = nil
+    var autosaveAvailable: Bool = false
+    var pendingCrashSummary: String? = nil
+    var tool: String = "pen"
+    var brushRadius: Float = 8.0
+    var brushOpacity: Float = 1.0
+    var brushHardness: Float = 0.85
+    var brushRoundness: Float = 1.0
+    var brushTexture: String = "none"
+    var brushTextureStrength: Float = 0.0
+    var brushRotation: Float = 0.0
+    var brushAngleFollow: Bool = false
+    var brushScatter: Float = 0.0
+    var brushSizeJitter: Float = 0.0
+    var brushAngleJitter: Float = 0.0
+    var watercolorDilution: Float = 0.3
+    var watercolorPersistence: Float = 0.7
+    var watercolorWetEdge: Float = 0.3
+    var smudgeSampleAllLayers: Bool = false
+    var customPresets: [MacCustomBrushPreset] = []
+    var activeCustomPresetId: String? = nil
+    var pressureCurvePoints: [[Float]] = [[0, 0], [0.33, 0.33], [0.67, 0.67], [1, 1]]
+    var keymapPreset: String = "saier"
+    var stabilizerLevel: UInt8 = 3
+    var stabilizerLabel: String = "3"
+    var pressureAffectsSize: Bool = true
+    var pressureAffectsOpacity: Bool = false
+    var color: [Float] = [0.1, 0.12, 0.18, 1.0]
+    var secondaryColor: [Float] = [1.0, 1.0, 1.0, 1.0]
+    var transparentEraseMode: Bool = false
+    var recentColors: [[Float]] = []
+    var userSwatches: [[Float]] = []
+    var zoom: Float = 1.0
+    var rotationDeg: Float = 0.0
+    var flipH: Bool = false
+    var showGrid: Bool = false
+    var darkTheme: Bool = false
+    var themeMode: String = "system"
+    var activeThemeId: String = "saier_light"
+    var statusMessage: String = ""
+    var cursorDocPos: [Float]? = nil
+    var fps: Double = 0
+    var isDrawing: Bool = false
+    var canUndo: Bool = false
+    var canRedo: Bool = false
+    var hasClipboard: Bool = false
+    var activeLayerId: UInt64? = nil
+    var layers: [MacLayerItem] = []
+    var recentArtworks: [MacRecentArtwork] = []
+    var toolShortcuts: [String: String] = [:]
+    var thumbnailsRev: UInt64 = 0
+    var navigatorRev: UInt64 = 0
+    var tabs: [MacDocumentTab] = []
+    var activeTabIndex: Int = 0
+    var activeProposalId: String? = nil
+    var proposalOpacity: Float = 0.85
+    var proposalSplitMode: Bool = false
+    var proposalSplitX: Float = 0.5
+    var timelapseRecording: Bool = true
+    var hoverTrajectoryEnabled: Bool = true
+    var timelapseFrames: Int = 0
+    var timelapseBytes: Int = 0
+    var trajectoryStrokes: Int = 0
+    var replayMode: Bool = false
+    var replayPlaying: Bool = false
+    var replayProgress: Float = 0.0
+    var replaySource: String = "timelapse"
+    var replayShowCursor: Bool = true
+    var backgroundJobLabel: String? = nil
+    var refImage: MacReferenceImageView = MacReferenceImageView()
+    var blenderBridge: MacBlenderBridgeView = MacBlenderBridgeView()
+    var symmetryMode: String = "none"
+    var symmetryRadialCount: UInt8 = 6
+    var symmetryAxisScreen: [Float] = [0, 0]
+    var rulerMode: String = "none"
+    var hasSelection: Bool = false
+    var selectionSegmentsScreen: [[Float]] = []
+    var activeRectPreviewScreen: [[Float]]? = nil
+    var freeTransformActive: Bool = false
+    var transformMode: String = "scale_rotate"
+    var transformCornersScreen: [[Float]]? = nil
+    var transformRotateKnobScreen: [Float]? = nil
+    var transformMeshPointsScreen: [[Float]] = []
+    var transformSummary: String? = nil
+    var straightLinePreviewScreen: [[Float]]? = nil
+    var stabilizerGuideScreen: [[Float]]? = nil
+    var eyedropperLoupePos: [Float]? = nil
+    var eyedropperLoupeColor: [Float]? = nil
+    var eyedropperCompareColor: [Float]? = nil
+    var vectorControlPointsScreen: [[Float]] = []
+    var vectorCurvePreviewScreen: [[Float]] = []
+    var animation: MacAnimationView = MacAnimationView()
+    var splitPreview: MacSplitPreviewView = MacSplitPreviewView()
+
+    enum CodingKeys: String, CodingKey {
+        case revision
+        case locale
+        case canvasWidth = "canvas_width"
+        case canvasHeight = "canvas_height"
+        case hasUnsavedChanges = "has_unsaved_changes"
+        case currentProjectPath = "current_project_path"
+        case autosaveAvailable = "autosave_available"
+        case pendingCrashSummary = "pending_crash_summary"
+        case tool
+        case brushRadius = "brush_radius"
+        case brushOpacity = "brush_opacity"
+        case brushHardness = "brush_hardness"
+        case brushRoundness = "brush_roundness"
+        case brushTexture = "brush_texture"
+        case brushTextureStrength = "brush_texture_strength"
+        case brushRotation = "brush_rotation"
+        case brushAngleFollow = "brush_angle_follow"
+        case brushScatter = "brush_scatter"
+        case brushSizeJitter = "brush_size_jitter"
+        case brushAngleJitter = "brush_angle_jitter"
+        case watercolorDilution = "watercolor_dilution"
+        case watercolorPersistence = "watercolor_persistence"
+        case watercolorWetEdge = "watercolor_wet_edge"
+        case smudgeSampleAllLayers = "smudge_sample_all_layers"
+        case customPresets = "custom_presets"
+        case activeCustomPresetId = "active_custom_preset_id"
+        case pressureCurvePoints = "pressure_curve_points"
+        case keymapPreset = "keymap_preset"
+        case stabilizerLevel = "stabilizer_level"
+        case stabilizerLabel = "stabilizer_label"
+        case pressureAffectsSize = "pressure_affects_size"
+        case pressureAffectsOpacity = "pressure_affects_opacity"
+        case color
+        case secondaryColor = "secondary_color"
+        case transparentEraseMode = "transparent_erase_mode"
+        case recentColors = "recent_colors"
+        case userSwatches = "user_swatches"
+        case zoom
+        case rotationDeg = "rotation_deg"
+        case flipH = "flip_h"
+        case showGrid = "show_grid"
+        case darkTheme = "dark_theme"
+        case themeMode = "theme_mode"
+        case activeThemeId = "active_theme_id"
+        case statusMessage = "status_message"
+        case cursorDocPos = "cursor_doc_pos"
+        case fps
+        case isDrawing = "is_drawing"
+        case canUndo = "can_undo"
+        case canRedo = "can_redo"
+        case hasClipboard = "has_clipboard"
+        case activeLayerId = "active_layer_id"
+        case layers
+        case recentArtworks = "recent_artworks"
+        case toolShortcuts = "tool_shortcuts"
+        case thumbnailsRev = "thumbnails_rev"
+        case navigatorRev = "navigator_rev"
+        case tabs
+        case activeTabIndex = "active_tab_index"
+        case activeProposalId = "active_proposal_id"
+        case proposalOpacity = "proposal_opacity"
+        case proposalSplitMode = "proposal_split_mode"
+        case proposalSplitX = "proposal_split_x"
+        case timelapseRecording = "timelapse_recording"
+        case hoverTrajectoryEnabled = "hover_trajectory_enabled"
+        case timelapseFrames = "timelapse_frames"
+        case timelapseBytes = "timelapse_bytes"
+        case trajectoryStrokes = "trajectory_strokes"
+        case replayMode = "replay_mode"
+        case replayPlaying = "replay_playing"
+        case replayProgress = "replay_progress"
+        case replaySource = "replay_source"
+        case replayShowCursor = "replay_show_cursor"
+        case backgroundJobLabel = "background_job_label"
+        case refImage = "ref_image"
+        case blenderBridge = "blender_bridge"
+        case symmetryMode = "symmetry_mode"
+        case symmetryRadialCount = "symmetry_radial_count"
+        case symmetryAxisScreen = "symmetry_axis_screen"
+        case rulerMode = "ruler_mode"
+        case hasSelection = "has_selection"
+        case selectionSegmentsScreen = "selection_segments_screen"
+        case activeRectPreviewScreen = "active_rect_preview_screen"
+        case freeTransformActive = "free_transform_active"
+        case transformMode = "transform_mode"
+        case transformCornersScreen = "transform_corners_screen"
+        case transformRotateKnobScreen = "transform_rotate_knob_screen"
+        case transformMeshPointsScreen = "transform_mesh_points_screen"
+        case transformSummary = "transform_summary"
+        case straightLinePreviewScreen = "straight_line_preview_screen"
+        case stabilizerGuideScreen = "stabilizer_guide_screen"
+        case eyedropperLoupePos = "eyedropper_loupe_pos"
+        case eyedropperLoupeColor = "eyedropper_loupe_color"
+        case eyedropperCompareColor = "eyedropper_compare_color"
+        case vectorControlPointsScreen = "vector_control_points_screen"
+        case vectorCurvePreviewScreen = "vector_curve_preview_screen"
+        case animation
+        case splitPreview = "split_preview"
+    }
+}
+
+enum InspectorTab: String, CaseIterable, Identifiable {
+    case brush
+    case color
+    case layers
+
+    var id: String { rawValue }
+
+    func title(isZh: Bool) -> String {
+        switch self {
+        case .brush: return isZh ? "笔刷" : "Brush"
+        case .color: return isZh ? "色彩" : "Color"
+        case .layers: return isZh ? "图层" : "Layers"
+        }
+    }
+}
+
+struct ToolDescriptor: Identifiable, Hashable {
+    let id: String
+    let nameZh: String
+    let nameEn: String
+    let symbol: String
+    let shortcut: String
+    let section: Int
+
+    func label(isZh: Bool) -> String { isZh ? nameZh : nameEn }
+
+    static let railTools: [ToolDescriptor] = [
+        ToolDescriptor(id: "pen", nameZh: "勾线笔", nameEn: "Pen", symbol: "pencil.tip", shortcut: "B", section: 0),
+        ToolDescriptor(id: "pencil", nameZh: "铅笔", nameEn: "Pencil", symbol: "pencil", shortcut: "N", section: 0),
+        ToolDescriptor(id: "marker", nameZh: "马克笔", nameEn: "Marker", symbol: "highlighter", shortcut: "M", section: 0),
+        ToolDescriptor(id: "watercolor", nameZh: "水彩笔", nameEn: "Watercolor", symbol: "paintbrush.pointed", shortcut: "W", section: 0),
+        ToolDescriptor(id: "airbrush", nameZh: "喷枪", nameEn: "Airbrush", symbol: "sparkles", shortcut: "A", section: 0),
+        ToolDescriptor(id: "smudge", nameZh: "涂抹", nameEn: "Smudge", symbol: "hand.draw", shortcut: "S", section: 0),
+        ToolDescriptor(id: "eraser", nameZh: "橡皮", nameEn: "Eraser", symbol: "eraser", shortcut: "E", section: 1),
+        ToolDescriptor(id: "flood_fill", nameZh: "油漆桶", nameEn: "Fill", symbol: "drop.fill", shortcut: "G", section: 1),
+        ToolDescriptor(id: "eyedropper", nameZh: "吸管", nameEn: "Eyedropper", symbol: "eyedropper", shortcut: "I", section: 1),
+        ToolDescriptor(id: "select_rect", nameZh: "矩形选区", nameEn: "Rect Select", symbol: "rectangle.dashed", shortcut: "U", section: 2),
+        ToolDescriptor(id: "select_lasso", nameZh: "套索", nameEn: "Lasso", symbol: "lasso", shortcut: "Q", section: 2),
+        ToolDescriptor(id: "liquify", nameZh: "液化", nameEn: "Liquify", symbol: "wind", shortcut: "⇧L", section: 2),
+    ]
+
+    static let brushFamilyTools: [ToolDescriptor] = railTools.filter { $0.section == 0 }
+
+    static func byId(_ id: String) -> ToolDescriptor? {
+        railTools.first { $0.id == id }
+    }
+}
+
+struct BlendModeOption: Identifiable, Hashable {
+    let id: String
+    let nameZh: String
+    let nameEn: String
+
+    func label(isZh: Bool) -> String { isZh ? nameZh : nameEn }
+
+    static let all: [BlendModeOption] = [
+        BlendModeOption(id: "normal", nameZh: "正常", nameEn: "Normal"),
+        BlendModeOption(id: "pass_through", nameZh: "穿透", nameEn: "Pass Through"),
+        BlendModeOption(id: "multiply", nameZh: "正片叠底", nameEn: "Multiply"),
+        BlendModeOption(id: "screen", nameZh: "滤色", nameEn: "Screen"),
+        BlendModeOption(id: "overlay", nameZh: "叠加", nameEn: "Overlay"),
+        BlendModeOption(id: "add_glow", nameZh: "发光/线性减淡", nameEn: "Add (Glow)"),
+        BlendModeOption(id: "shade_shine", nameZh: "明暗对比", nameEn: "Shade/Shine"),
+        BlendModeOption(id: "darken", nameZh: "变暗", nameEn: "Darken"),
+        BlendModeOption(id: "lighten", nameZh: "变亮", nameEn: "Lighten"),
+        BlendModeOption(id: "color_dodge", nameZh: "颜色减淡", nameEn: "Color Dodge"),
+        BlendModeOption(id: "color_burn", nameZh: "颜色加深", nameEn: "Color Burn"),
+        BlendModeOption(id: "linear_burn", nameZh: "线性加深", nameEn: "Linear Burn"),
+        BlendModeOption(id: "soft_light", nameZh: "柔光", nameEn: "Soft Light"),
+        BlendModeOption(id: "hard_light", nameZh: "强光", nameEn: "Hard Light"),
+        BlendModeOption(id: "hue", nameZh: "色相", nameEn: "Hue"),
+        BlendModeOption(id: "saturation", nameZh: "饱和度", nameEn: "Saturation"),
+        BlendModeOption(id: "color", nameZh: "颜色", nameEn: "Color"),
+        BlendModeOption(id: "luminosity", nameZh: "明度", nameEn: "Luminosity"),
+    ]
+}
+
+private final class StudioHandleBox {
+    private(set) var pointer: OpaquePointer?
+
+    init() {
+        self.pointer = saier_studio_create()
+    }
+
+    func invalidate() {
+        guard let ptr = pointer else { return }
+        pointer = nil
+        saier_studio_detach_metal_layer(ptr)
+        saier_studio_destroy(ptr)
+    }
+
+    deinit {
+        invalidate()
+    }
+}
+
+@MainActor
+@Observable
+final class StudioModel {
+    private let handleBox = StudioHandleBox()
+    var snapshot = MacStudioSnapshot()
+    var layerThumbnails: [UInt64: CGImage] = [:]
+    var navigatorImage: CGImage? = nil
+    var referenceImage: CGImage? = nil
+    var splitPreviewImage: CGImage? = nil
+    var isInspectorPresented: Bool = true
+    var inspectorTab: InspectorTab = .layers
+    var isImmersive: Bool = false
+    var showFilterPanel: Bool = false {
+        didSet { onStateChanged?() }
+    }
+    var showResizeSheet: Bool = false
+    var showBlenderPopover: Bool = false
+
+    @ObservationIgnored weak var hostWindow: NSWindow?
+    @ObservationIgnored var panelPresenter: ((NSSavePanel, @escaping @MainActor () -> Void, @escaping @MainActor (URL) -> Void) -> Void)?
+    @ObservationIgnored var onRequestRender: (() -> Void)?
+    @ObservationIgnored var onStateChanged: (() -> Void)?
+    @ObservationIgnored var onBeforeShutdown: (() -> Void)?
+    @ObservationIgnored private var syncedRevision: UInt64 = 0
+    @ObservationIgnored private var syncedThumbsRev: UInt64 = 0
+    @ObservationIgnored private var syncedNavRev: UInt64 = 0
+    @ObservationIgnored private var syncedRefImgRev: UInt64 = 0
+    @ObservationIgnored private var syncedSplitRev: UInt64 = 0
+    @ObservationIgnored private var appearanceObserver: NSKeyValueObservation?
+    @ObservationIgnored private var bgPollTimer: Timer?
+    @ObservationIgnored private var autosaveTimer: Timer?
+    @ObservationIgnored private var isDestroyed = false
+
+    var activeHandle: OpaquePointer? {
+        isDestroyed ? nil : handleBox.pointer
+    }
+
+    var hasAnyUnsavedChanges: Bool {
+        snapshot.hasUnsavedChanges || snapshot.tabs.contains(where: { $0.dirty })
+    }
+
+    var isZh: Bool {
+        snapshot.locale.lowercased().hasPrefix("zh")
+    }
+
+    var preferredColorScheme: ColorScheme? {
+        switch snapshot.themeMode {
+        case "dark": return .dark
+        case "light": return .light
+        default: return nil
+        }
+    }
+
+    var documentTitle: String {
+        if let activeTab = snapshot.tabs.first(where: { $0.active }), !activeTab.title.isEmpty {
+            return activeTab.title
+        }
+        if let path = snapshot.currentProjectPath, !path.isEmpty {
+            return URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+        }
+        return L10n.pick(isZh, "未命名画布", "Untitled")
+    }
+
+    var documentSubtitle: String {
+        "\(snapshot.canvasWidth)×\(snapshot.canvasHeight) · \(Int((snapshot.zoom * 100.0).rounded()))%"
+    }
+
+    func shortcutLabel(for tool: ToolDescriptor) -> String {
+        snapshot.toolShortcuts[tool.id] ?? tool.shortcut
+    }
+
+    var primaryColor: Color {
+        let c = snapshot.color
+        guard c.count >= 3 else { return .black }
+        return Color(.sRGB, red: Double(c[0]), green: Double(c[1]), blue: Double(c[2]), opacity: 1.0)
+    }
+
+    var secondaryColor: Color {
+        let c = snapshot.secondaryColor
+        guard c.count >= 3 else { return .white }
+        return Color(.sRGB, red: Double(c[0]), green: Double(c[1]), blue: Double(c[2]), opacity: 1.0)
+    }
+
+    init() {
+        syncFromEngine(force: true)
+    }
+
+    func startAppearanceObservation() {
+        guard !isDestroyed else { return }
+        if appearanceObserver == nil {
+            syncSystemAppearance()
+            appearanceObserver = NSApplication.shared.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    self?.syncSystemAppearance()
+                }
+            }
+        }
+        if bgPollTimer == nil {
+            bgPollTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.pollBackgroundIfActive()
+                }
+            }
+        }
+        if autosaveTimer == nil {
+            autosaveTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.autosaveTick()
+                }
+            }
+        }
+    }
+
+    private func autosaveTick() {
+        guard let handle = activeHandle, hasAnyUnsavedChanges else { return }
+        saier_studio_autosave_if_dirty(handle)
+    }
+
+    private func pollBackgroundIfActive() {
+        guard let handle = activeHandle else { return }
+        guard snapshot.backgroundJobLabel != nil
+            || snapshot.blenderBridge.running
+            || snapshot.blenderBridge.installInProgress else { return }
+        if saier_studio_poll_background(handle) {
+            syncFromEngine(force: true)
+            onRequestRender?()
+        }
+    }
+
+    func shutdown() {
+        guard !isDestroyed else { return }
+        onBeforeShutdown?()
+        onBeforeShutdown = nil
+        onRequestRender = nil
+        onStateChanged = nil
+        isDestroyed = true
+        autosaveTimer?.invalidate()
+        autosaveTimer = nil
+        bgPollTimer?.invalidate()
+        bgPollTimer = nil
+        appearanceObserver?.invalidate()
+        appearanceObserver = nil
+        handleBox.invalidate()
+    }
+
+    func syncSystemAppearance() {
+        guard activeHandle != nil else { return }
+        let match = NSApplication.shared.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])
+        let prefersLight = match != .darkAqua
+        dispatch(["type": "set_system_appearance", "prefers_light": prefersLight])
+    }
+
+    func syncFromEngine(force: Bool = false) {
+        guard let handle = activeHandle else { return }
+        let rev = saier_studio_get_state_revision(handle)
+        if !force && rev == syncedRevision {
+            return
+        }
+        guard let cStr = saier_studio_copy_state_json(handle) else { return }
+        defer { saier_studio_free_string(cStr) }
+        let jsonString = String(cString: cStr)
+        guard let data = jsonString.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode(MacStudioSnapshot.self, from: data) else {
+            return
+        }
+        snapshot = decoded
+        syncedRevision = rev
+
+        if force || decoded.thumbnailsRev != syncedThumbsRev {
+            refreshLayerThumbnails(for: decoded.layers)
+            syncedThumbsRev = decoded.thumbnailsRev
+        }
+        if force || decoded.navigatorRev != syncedNavRev {
+            refreshNavigatorImage()
+            syncedNavRev = decoded.navigatorRev
+        }
+        if force || decoded.refImage.rev != syncedRefImgRev {
+            refreshReferenceImage()
+            syncedRefImgRev = decoded.refImage.rev
+        }
+        if force || decoded.splitPreview.rev != syncedSplitRev {
+            refreshSplitPreviewImage()
+            syncedSplitRev = decoded.splitPreview.rev
+        }
+        onStateChanged?()
+    }
+
+    private func refreshSplitPreviewImage() {
+        guard let handle = activeHandle else { return }
+        var w: UInt32 = 0
+        var h: UInt32 = 0
+        guard saier_studio_get_split_preview_size(handle, &w, &h), w > 0, h > 0 else {
+            splitPreviewImage = nil
+            return
+        }
+        var buffer = [UInt8](repeating: 0, count: Int(w) * Int(h) * 4)
+        var outW: UInt32 = 0
+        var outH: UInt32 = 0
+        let ok = buffer.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
+            return saier_studio_copy_split_preview_rgba(handle, base, raw.count, &outW, &outH)
+        }
+        if ok, outW > 0, outH > 0 {
+            splitPreviewImage = Self.makeCGImage(rgba: buffer, width: Int(outW), height: Int(outH))
+        }
+    }
+
+    private func refreshReferenceImage() {
+        guard let handle = activeHandle else { return }
+        var w: UInt32 = 0
+        var h: UInt32 = 0
+        guard saier_studio_get_reference_image_size(handle, &w, &h), w > 0, h > 0 else {
+            referenceImage = nil
+            return
+        }
+        var buffer = [UInt8](repeating: 0, count: Int(w) * Int(h) * 4)
+        var outW: UInt32 = 0
+        var outH: UInt32 = 0
+        let ok = buffer.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
+            return saier_studio_copy_reference_image_rgba(handle, base, raw.count, &outW, &outH)
+        }
+        if ok, outW > 0, outH > 0 {
+            referenceImage = Self.makeCGImage(rgba: buffer, width: Int(outW), height: Int(outH))
+        }
+    }
+
+    private func refreshLayerThumbnails(for layers: [MacLayerItem]) {
+        guard let handle = activeHandle else { return }
+        let side = 48
+        var buffer = [UInt8](repeating: 0, count: side * side * 4)
+        var next: [UInt64: CGImage] = [:]
+        var outW: UInt32 = 0
+        var outH: UInt32 = 0
+        for layer in layers {
+            let ok = buffer.withUnsafeMutableBytes { raw in
+                guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
+                return saier_studio_copy_layer_thumbnail_rgba(handle, layer.id, base, raw.count, &outW, &outH)
+            }
+            if ok, outW > 0, outH > 0, let img = Self.makeCGImage(rgba: buffer, width: Int(outW), height: Int(outH)) {
+                next[layer.id] = img
+            }
+        }
+        layerThumbnails = next
+    }
+
+    private func refreshNavigatorImage() {
+        guard let handle = activeHandle else { return }
+        let side = 256
+        var buffer = [UInt8](repeating: 0, count: side * side * 4)
+        var outW: UInt32 = 0
+        var outH: UInt32 = 0
+        let ok = buffer.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
+            return saier_studio_copy_navigator_rgba(handle, base, raw.count, &outW, &outH)
+        }
+        if ok, outW > 0, outH > 0 {
+            navigatorImage = Self.makeCGImage(rgba: buffer, width: Int(outW), height: Int(outH))
+        }
+    }
+
+    private static func makeCGImage(rgba: [UInt8], width: Int, height: Int) -> CGImage? {
+        guard rgba.count >= width * height * 4 else { return nil }
+        let data = Data(rgba)
+        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue)
+        return CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo,
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )
+    }
+
+    @discardableResult
+    func dispatch(_ payload: [String: Any]) -> Bool {
+        guard let handle = activeHandle,
+              let data = try? JSONSerialization.data(withJSONObject: payload),
+              let json = String(data: data, encoding: .utf8) else {
+            return false
+        }
+        let ok = json.withCString { cStr in
+            saier_studio_dispatch_command_json(handle, cStr)
+        }
+        syncFromEngine(force: true)
+        if ok {
+            onRequestRender?()
+        }
+        return ok
+    }
+
+    // MARK: - High-level Intent Helpers
+
+    func selectTool(_ tool: String) { dispatch(["type": "select_tool", "tool": tool]) }
+    func setBrushRadius(_ value: Float) { dispatch(["type": "set_brush_radius", "value": value]) }
+    func setBrushOpacity(_ value: Float) { dispatch(["type": "set_brush_opacity", "value": value]) }
+    func setBrushHardness(_ value: Float) { dispatch(["type": "set_brush_hardness", "value": value]) }
+    func setStabilizerLevel(_ level: UInt8) { dispatch(["type": "set_stabilizer_level", "level": Int(level)]) }
+    func setPressureAffectsSize(_ enabled: Bool) { dispatch(["type": "set_pressure_affects_size", "enabled": enabled]) }
+    func setPressureAffectsOpacity(_ enabled: Bool) { dispatch(["type": "set_pressure_affects_opacity", "enabled": enabled]) }
+
+    func setColorRGBA(_ rgba: [Float]) {
+        dispatch(["type": "set_color", "rgba": rgba.map { Double($0) }])
+    }
+
+    func setColor(_ swiftColor: Color) {
+        guard let ns = NSColor(swiftColor).usingColorSpace(.sRGB) else { return }
+        setColorRGBA([Float(ns.redComponent), Float(ns.greenComponent), Float(ns.blueComponent), 1.0])
+    }
+
+    func swapColors() { dispatch(["type": "swap_colors"]) }
+    func toggleTransparentErase() { dispatch(["type": "toggle_transparent_color"]) }
+    func addCurrentColorSwatch() {
+        dispatch(["type": "add_user_swatch", "rgba": snapshot.color.map { Double($0) }])
+    }
+
+    func undo() { dispatch(["type": "undo"]) }
+    func redo() { dispatch(["type": "redo"]) }
+    func resetView() { dispatch(["type": "reset_view"]) }
+    func zoomBy(_ factor: Float) { dispatch(["type": "zoom_by", "factor": factor]) }
+    func zoomActualPixels() { dispatch(["type": "zoom_actual_pixels"]) }
+    func toggleFlipHorizontal() { dispatch(["type": "toggle_flip_horizontal"]) }
+    func rotateByDeg(_ deg: Float) { dispatch(["type": "rotate_by_deg", "deg": deg]) }
+    func resetRotation() { dispatch(["type": "reset_rotation"]) }
+    func toggleGrid() { dispatch(["type": "toggle_grid"]) }
+    func toggleTheme() { dispatch(["type": "toggle_theme"]) }
+    func setThemeMode(_ mode: String) {
+        let match = NSApplication.shared.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])
+        let prefersLight = match != .darkAqua
+        dispatch(["type": "set_theme_mode", "mode": mode, "prefers_light": prefersLight])
+    }
+    func toggleImmersive() {
+        isImmersive.toggle()
+        onStateChanged?()
+    }
+    func setShowFilterPanel(_ show: Bool) {
+        showFilterPanel = show
+    }
+    func setLocale(_ tag: String) { dispatch(["type": "set_locale", "locale": tag]) }
+
+    func addRasterLayer() { dispatch(["type": "add_raster_layer"]) }
+    func addVectorLayer() { dispatch(["type": "add_vector_layer"]) }
+    func addGroupLayer() { dispatch(["type": "add_group_layer"]) }
+    func addAdjustmentLayer(kind: String) { dispatch(["type": "add_adjustment_layer", "kind": kind]) }
+    func selectLayer(_ id: UInt64) { dispatch(["type": "select_layer", "id": id]) }
+    func deleteLayer(_ id: UInt64) { dispatch(["type": "delete_layer", "id": id]) }
+    func duplicateLayer(_ id: UInt64) { dispatch(["type": "duplicate_layer", "id": id]) }
+    func clearLayer(_ id: UInt64) { dispatch(["type": "clear_layer", "id": id]) }
+    func mergeLayerDown(_ id: UInt64) { dispatch(["type": "merge_layer_down", "id": id]) }
+    func moveLayerUp(_ id: UInt64) { dispatch(["type": "move_layer_up", "id": id]) }
+    func moveLayerDown(_ id: UInt64) { dispatch(["type": "move_layer_down", "id": id]) }
+    func reorderLayer(draggedId: UInt64, targetId: UInt64, placeAbove: Bool) -> Bool {
+        dispatch([
+            "type": "reorder_layer",
+            "dragged_id": draggedId,
+            "target_id": targetId,
+            "place_above": placeAbove,
+        ])
+    }
+    func toggleGroupCollapsed(_ id: UInt64) { dispatch(["type": "toggle_group_collapsed", "id": id]) }
+    func setLayerVisible(_ id: UInt64, visible: Bool) { dispatch(["type": "set_layer_visible", "id": id, "visible": visible]) }
+    func setLayerOpacity(_ id: UInt64, opacity: Float) { dispatch(["type": "set_layer_opacity", "id": id, "opacity": opacity]) }
+    func setLayerBlendMode(_ id: UInt64, mode: String) { dispatch(["type": "set_layer_blend_mode", "id": id, "blend_mode": mode]) }
+    func setLayerLockAlpha(_ id: UInt64, locked: Bool) { dispatch(["type": "set_layer_lock_alpha", "id": id, "locked": locked]) }
+    func setLayerClipping(_ id: UInt64, clipping: Bool) { dispatch(["type": "set_layer_clipping", "id": id, "clipping": clipping]) }
+    func renameLayer(_ id: UInt64, name: String) { dispatch(["type": "rename_layer", "id": id, "name": name]) }
+
+    // MARK: - Native File Panels (Non-Blocking Sheet Modals)
+
+    private func presentPanel(
+        _ panel: NSSavePanel,
+        onCancel: (@MainActor () -> Void)? = nil,
+        onComplete: @escaping @MainActor (URL) -> Void
+    ) {
+        if let panelPresenter {
+            panelPresenter(panel, { onCancel?() }, onComplete)
+            return
+        }
+        if let window = hostWindow ?? NSApp.keyWindow {
+            panel.beginSheetModal(for: window) { response in
+                Task { @MainActor in
+                    if response == .OK, let url = panel.url {
+                        onComplete(url)
+                    } else {
+                        onCancel?()
+                    }
+                }
+            }
+        } else if panel.runModal() == .OK, let url = panel.url {
+            onComplete(url)
+        } else {
+            onCancel?()
+        }
+    }
+
+    func newCanvas(width: UInt32 = 2048, height: UInt32 = 2048) {
+        dispatch(["type": "new_canvas", "width": Int(width), "height": Int(height)])
+    }
+
+    func newCanvasSafely(width: UInt32 = 2048, height: UInt32 = 2048) {
+        guard snapshot.hasUnsavedChanges else {
+            newCanvas(width: width, height: height)
+            return
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = L10n.pick(
+            isZh,
+            "新建画布前是否保存「\(documentTitle)」？",
+            "Save changes to \"\(documentTitle)\" before replacing with a new canvas?"
+        )
+        alert.informativeText = L10n.pick(
+            isZh,
+            "在当前窗口新建画布将替换当前标签页内容，未保存的绘制内容将会丢失。",
+            "Creating a new canvas in this window replaces the active tab. Your unsaved edits will be lost if you don't save."
+        )
+        alert.addButton(withTitle: L10n.save(isZh: isZh))
+        alert.addButton(withTitle: L10n.cancel(isZh: isZh))
+        let dontSaveBtn = alert.addButton(withTitle: L10n.dontSave(isZh: isZh))
+        dontSaveBtn.hasDestructiveAction = true
+
+        let targetTabId = snapshot.tabs.first(where: { $0.active })?.id
+        let handleResponse: @MainActor (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            guard let self else { return }
+            let activateTarget: @MainActor () -> Bool = {
+                guard let targetTabId else { return true }
+                guard let idx = self.snapshot.tabs.firstIndex(where: { $0.id == targetTabId }) else {
+                    return false
+                }
+                if !self.snapshot.tabs[idx].active {
+                    self.switchDocumentTab(idx)
+                }
+                return true
+            }
+            switch response {
+            case .alertFirstButtonReturn:
+                self.saveProject(tabId: targetTabId) { [weak self] saved in
+                    guard let self, saved, activateTarget() else { return }
+                    self.newCanvas(width: width, height: height)
+                }
+            case .alertThirdButtonReturn:
+                guard activateTarget() else { return }
+                self.newCanvas(width: width, height: height)
+            default:
+                break
+            }
+        }
+
+        if let window = hostWindow ?? NSApp.keyWindow {
+            alert.beginSheetModal(for: window) { response in
+                Task { @MainActor in
+                    handleResponse(response)
+                }
+            }
+        } else {
+            handleResponse(alert.runModal())
+        }
+    }
+
+    private static let documentReplacingExtensions: Set<String> = ["saier", "sqlite", "db", "psd"]
+
+    static func canonicalPathKey(_ path: String) -> String {
+        let fm = FileManager.default
+        var cur = URL(fileURLWithPath: path)
+        var hops = 0
+        while hops < 40 {
+            if let attrs = try? fm.attributesOfItem(atPath: cur.path),
+               (attrs[.type] as? FileAttributeType) == .typeSymbolicLink,
+               let target = try? fm.destinationOfSymbolicLink(atPath: cur.path)
+            {
+                let next = target.hasPrefix("/")
+                    ? URL(fileURLWithPath: target)
+                    : cur.deletingLastPathComponent().appendingPathComponent(target)
+                cur = next.standardizedFileURL
+                hops += 1
+            } else {
+                break
+            }
+        }
+        return cur.resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    static func canonicalDestinationKeys(_ path: String) -> Set<String> {
+        let canonPath = canonicalPathKey(path)
+        var keys: Set<String> = ["path:\(canonPath)"]
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: canonPath),
+           let dev = attrs[.systemNumber] as? NSNumber,
+           let ino = attrs[.systemFileNumber] as? NSNumber
+        {
+            keys.insert("inode:\(dev.uint64Value):\(ino.uint64Value)")
+        }
+        return keys
+    }
+
+    static func isHardLinkedFile(_ path: String) -> Bool {
+        let canonPath = canonicalPathKey(path)
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: canonPath),
+              (attrs[.type] as? FileAttributeType) == .typeRegular,
+              let links = attrs[.referenceCount] as? NSNumber
+        else {
+            return false
+        }
+        return links.intValue > 1
+    }
+
+    private func loadDocumentReplacingActiveTab(path: String) {
+        let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
+        if ext == "psd" {
+            dispatch(["type": "drop_file", "path": path])
+        } else {
+            dispatch(["type": "load_project_from", "path": path])
+        }
+    }
+
+    func openProjectSafely(path: String) {
+        guard snapshot.hasUnsavedChanges else {
+            loadDocumentReplacingActiveTab(path: path)
+            return
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = L10n.pick(
+            isZh,
+            "打开项目前是否保存「\(documentTitle)」？",
+            "Save changes to \"\(documentTitle)\" before opening?"
+        )
+        alert.informativeText = L10n.pick(
+            isZh,
+            "打开该文档将替换当前画布标签页，未保存的更改将会丢失。",
+            "Opening this document replaces the active tab. Your unsaved edits will be lost if you don't save."
+        )
+        alert.addButton(withTitle: L10n.save(isZh: isZh))
+        alert.addButton(withTitle: L10n.cancel(isZh: isZh))
+        let dontSaveBtn = alert.addButton(withTitle: L10n.dontSave(isZh: isZh))
+        dontSaveBtn.hasDestructiveAction = true
+
+        let targetTabId = snapshot.tabs.first(where: { $0.active })?.id
+        let handleResponse: @MainActor (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            guard let self else { return }
+            let activateTarget: @MainActor () -> Bool = {
+                guard let targetTabId else { return true }
+                guard let idx = self.snapshot.tabs.firstIndex(where: { $0.id == targetTabId }) else {
+                    return false
+                }
+                if !self.snapshot.tabs[idx].active {
+                    self.switchDocumentTab(idx)
+                }
+                return true
+            }
+            switch response {
+            case .alertFirstButtonReturn:
+                self.saveProject(tabId: targetTabId) { [weak self] saved in
+                    guard let self, saved, activateTarget() else { return }
+                    self.loadDocumentReplacingActiveTab(path: path)
+                }
+            case .alertThirdButtonReturn:
+                guard activateTarget() else { return }
+                self.loadDocumentReplacingActiveTab(path: path)
+            default:
+                break
+            }
+        }
+
+        if let window = hostWindow ?? NSApp.keyWindow {
+            alert.beginSheetModal(for: window) { response in
+                Task { @MainActor in
+                    handleResponse(response)
+                }
+            }
+        } else {
+            handleResponse(alert.runModal())
+        }
+    }
+
+    func openProjectPanel() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        var types: [UTType] = [.png, .jpeg]
+        if let saierType = UTType(filenameExtension: "saier") { types.insert(saierType, at: 0) }
+        if let psdType = UTType(filenameExtension: "psd") { types.append(psdType) }
+        panel.allowedContentTypes = types
+        presentPanel(panel) { [weak self] url in
+            let ext = url.pathExtension.lowercased()
+            if Self.documentReplacingExtensions.contains(ext) {
+                self?.openProjectSafely(path: url.path)
+            } else {
+                self?.dispatch(["type": "import_image_as_layer", "path": url.path])
+            }
+        }
+    }
+
+    func saveProject(tabId: UInt64? = nil, completion: (@MainActor (Bool) -> Void)? = nil) {
+        let resolvedTabId = tabId ?? snapshot.tabs.first(where: { $0.active })?.id
+        if let targetId = resolvedTabId {
+            guard let targetTab = snapshot.tabs.first(where: { $0.id == targetId }) else {
+                completion?(false)
+                return
+            }
+            let targetDocGen = targetTab.documentGeneration
+            if !targetTab.active {
+                switchDocumentTab(targetTab.index)
+            }
+            if snapshot.currentProjectPath != nil {
+                let ok = dispatch([
+                    "type": "save_project",
+                    "tab_id": Int(targetId),
+                    "expected_generation": targetDocGen,
+                ])
+                completion?(ok)
+            } else {
+                saveProjectAsPanel(tabId: targetId, avoidingDestinations: []) { ok, _ in
+                    completion?(ok)
+                }
+            }
+        } else if snapshot.currentProjectPath != nil {
+            let ok = dispatch(["type": "save_project"])
+            completion?(ok)
+        } else {
+            saveProjectAsPanel(completion: completion)
+        }
+    }
+
+    func saveProjectAsPanel(tabId: UInt64? = nil, completion: (@MainActor (Bool) -> Void)? = nil) {
+        saveProjectAsPanel(tabId: tabId, avoidingDestinations: []) { ok, _ in
+            completion?(ok)
+        }
+    }
+
+    func saveProjectAsPanel(
+        tabId: UInt64? = nil,
+        avoidingDestinations: Set<String>,
+        completion: @escaping @MainActor (Bool, Set<String>) -> Void
+    ) {
+        let targetTab = tabId.flatMap { id in snapshot.tabs.first(where: { $0.id == id }) }
+            ?? snapshot.tabs.first(where: { $0.active })
+        if tabId != nil && targetTab == nil {
+            completion(false, [])
+            return
+        }
+        let targetTabId = targetTab?.id
+        let targetDocGen = targetTab?.documentGeneration
+        let tabTitle = targetTab?.title
+        let panel = NSSavePanel()
+        let baseName = (tabTitle?.isEmpty == false ? tabTitle : nil) ?? (documentTitle.isEmpty ? "Untitled" : documentTitle)
+        panel.nameFieldStringValue = "\(baseName).saier"
+        if let saierType = UTType(filenameExtension: "saier") {
+            panel.allowedContentTypes = [saierType]
+        }
+        presentPanel(
+            panel,
+            onCancel: {
+                completion(false, [])
+            },
+            onComplete: { [weak self] url in
+                guard let self else {
+                    completion(false, [])
+                    return
+                }
+                if let targetTabId {
+                    guard let currentTab = self.snapshot.tabs.first(where: { $0.id == targetTabId }),
+                          targetDocGen == nil || currentTab.documentGeneration == targetDocGen
+                    else {
+                        completion(false, [])
+                        return
+                    }
+                }
+                let candidateKeys = Self.canonicalDestinationKeys(url.path)
+                let isDuplicate = !avoidingDestinations.isDisjoint(with: candidateKeys)
+                let isHardLinked = Self.isHardLinkedFile(url.path)
+                if isDuplicate || isHardLinked {
+                    let dupAlert = NSAlert()
+                    dupAlert.alertStyle = .warning
+                    dupAlert.messageText = isHardLinked
+                        ? L10n.pick(
+                            self.isZh,
+                            "拒绝覆盖存在多个硬链接的项目文件",
+                            "Cannot save in place to a hard-linked project file"
+                        )
+                        : L10n.pick(
+                            self.isZh,
+                            "目标文件已用于本次保存中的其他标签页",
+                            "Destination already used by another tab in this save batch"
+                        )
+                    dupAlert.informativeText = L10n.pick(
+                        self.isZh,
+                        "为避免覆盖其他标签页或共享硬链接副本，请选择一个全新的文件名再试。",
+                        "Choose a separate file name to avoid overwriting another tab or hard-linked copy."
+                    )
+                    dupAlert.addButton(withTitle: L10n.pick(self.isZh, "好", "OK"))
+                    if let window = self.hostWindow ?? NSApp.keyWindow {
+                        dupAlert.beginSheetModal(for: window) { _ in
+                            Task { @MainActor in
+                                completion(false, [])
+                            }
+                        }
+                    } else {
+                        dupAlert.runModal()
+                        completion(false, [])
+                    }
+                    return
+                }
+                var cmd: [String: Any] = ["type": "save_project_as", "path": url.path]
+                if let targetTabId {
+                    cmd["tab_id"] = Int(targetTabId)
+                }
+                if let targetDocGen {
+                    cmd["expected_generation"] = targetDocGen
+                }
+                let ok = self.dispatch(cmd)
+                completion(ok, ok ? Self.canonicalDestinationKeys(url.path) : [])
+            }
+        )
+    }
+
+    func saveAllDirtyTabs(completion: @escaping @MainActor (Bool) -> Void) {
+        saveAllDirtyTabs(usedDestinations: []) { saved, _ in
+            completion(saved)
+        }
+    }
+
+    func saveAllDirtyTabs(
+        usedDestinations: Set<String>,
+        completion: @escaping @MainActor (Bool, Set<String>) -> Void
+    ) {
+        let dirtyTabIds = snapshot.tabs.filter(\.dirty).map(\.id)
+        if dirtyTabIds.isEmpty {
+            if snapshot.hasUnsavedChanges {
+                let activeTabId = snapshot.tabs.first(where: { $0.active })?.id
+                if let existing = snapshot.currentProjectPath, !Self.isHardLinkedFile(existing) {
+                    let keys = Self.canonicalDestinationKeys(existing)
+                    if usedDestinations.isDisjoint(with: keys) {
+                        var nextSet = usedDestinations
+                        saveProject(tabId: activeTabId) { saved in
+                            if saved { nextSet.formUnion(Self.canonicalDestinationKeys(existing)) }
+                            completion(saved, nextSet)
+                        }
+                        return
+                    }
+                }
+                saveProjectAsPanel(tabId: activeTabId, avoidingDestinations: usedDestinations) { ok, savedKeys in
+                    var nextSet = usedDestinations
+                    nextSet.formUnion(savedKeys)
+                    completion(ok, nextSet)
+                }
+            } else {
+                completion(true, usedDestinations)
+            }
+            return
+        }
+        let originalActiveTabId = snapshot.tabs.first(where: { $0.active })?.id
+        func saveNext(_ remainingIds: [UInt64], _ destinations: Set<String>) {
+            guard let nextTabId = remainingIds.first else {
+                if let origId = originalActiveTabId,
+                   let origIdx = snapshot.tabs.firstIndex(where: { $0.id == origId })
+                {
+                    switchDocumentTab(origIdx)
+                }
+                completion(!hasAnyUnsavedChanges, destinations)
+                return
+            }
+            guard let resolvedIdx = snapshot.tabs.firstIndex(where: { $0.id == nextTabId }) else {
+                saveNext(Array(remainingIds.dropFirst()), destinations)
+                return
+            }
+            guard snapshot.tabs[resolvedIdx].dirty else {
+                saveNext(Array(remainingIds.dropFirst()), destinations)
+                return
+            }
+            if !snapshot.tabs[resolvedIdx].active {
+                switchDocumentTab(resolvedIdx)
+            }
+            if let existing = snapshot.currentProjectPath, !Self.isHardLinkedFile(existing) {
+                let keys = Self.canonicalDestinationKeys(existing)
+                if destinations.isDisjoint(with: keys) {
+                    saveProject(tabId: nextTabId) { saved in
+                        guard saved else {
+                            completion(false, destinations)
+                            return
+                        }
+                        var updated = destinations
+                        updated.formUnion(Self.canonicalDestinationKeys(existing))
+                        saveNext(Array(remainingIds.dropFirst()), updated)
+                    }
+                    return
+                }
+            }
+            saveProjectAsPanel(tabId: nextTabId, avoidingDestinations: destinations) { saved, savedKeys in
+                guard saved else {
+                    completion(false, destinations)
+                    return
+                }
+                var updated = destinations
+                updated.formUnion(savedKeys)
+                saveNext(Array(remainingIds.dropFirst()), updated)
+            }
+        }
+        saveNext(dirtyTabIds, usedDestinations)
+    }
+
+    func exportPngPanel() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "Artwork.png"
+        panel.allowedContentTypes = [.png]
+        presentPanel(panel) { [weak self] url in
+            self?.dispatch(["type": "export_png_to", "path": url.path])
+        }
+    }
+
+    func exportPsdPanel() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "Artwork.psd"
+        if let psdType = UTType(filenameExtension: "psd") {
+            panel.allowedContentTypes = [psdType]
+        }
+        presentPanel(panel) { [weak self] url in
+            self?.dispatch(["type": "export_psd_to", "path": url.path])
+        }
+    }
+
+    // MARK: - M3 Tabs, Proposal, Timelapse, Reference, 3D, Guides & Filters
+
+    func newDocumentTab(width: UInt32 = 2048, height: UInt32 = 2048) {
+        dispatch(["type": "new_document_tab", "width": Int(width), "height": Int(height)])
+    }
+
+    func switchDocumentTab(_ index: Int) {
+        dispatch(["type": "switch_document_tab", "index": index])
+    }
+
+    func closeDocumentTab(_ index: Int) {
+        dispatch(["type": "close_document_tab", "index": index])
+    }
+
+    func closeDocumentTabWithConfirmation(_ index: Int) {
+        guard snapshot.tabs.indices.contains(index) else { return }
+        let tab = snapshot.tabs[index]
+        guard tab.dirty else {
+            closeDocumentTab(index)
+            return
+        }
+        switchDocumentTab(index)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = L10n.pick(
+            isZh,
+            "关闭前是否保存「\(tab.title)」？",
+            "Save changes to \"\(tab.title)\" before closing?"
+        )
+        alert.informativeText = L10n.pick(
+            isZh,
+            "如果不保存，此标签页未保存的绘制内容将会丢失。",
+            "Your unsaved edits in this tab will be lost if you don't save."
+        )
+        alert.addButton(withTitle: L10n.save(isZh: isZh))
+        alert.addButton(withTitle: L10n.cancel(isZh: isZh))
+        let dontSaveBtn = alert.addButton(withTitle: L10n.dontSave(isZh: isZh))
+        dontSaveBtn.hasDestructiveAction = true
+
+        let targetTabId = tab.id
+        let handleResponse: @MainActor (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            guard let self else { return }
+            guard let resolvedIndex = self.snapshot.tabs.firstIndex(where: { $0.id == targetTabId }) else {
+                return
+            }
+            switch response {
+            case .alertFirstButtonReturn:
+                if !self.snapshot.tabs[resolvedIndex].active {
+                    self.switchDocumentTab(resolvedIndex)
+                }
+                self.saveProject(tabId: targetTabId) { [weak self] saved in
+                    guard let self, saved else { return }
+                    guard let closeIdx = self.snapshot.tabs.firstIndex(where: { $0.id == targetTabId }),
+                          !self.snapshot.tabs[closeIdx].dirty
+                    else {
+                        return
+                    }
+                    self.closeDocumentTab(closeIdx)
+                }
+            case .alertThirdButtonReturn:
+                self.closeDocumentTab(resolvedIndex)
+            default:
+                break
+            }
+        }
+
+        if let window = hostWindow ?? NSApp.keyWindow {
+            alert.beginSheetModal(for: window) { response in
+                Task { @MainActor in
+                    handleResponse(response)
+                }
+            }
+        } else {
+            handleResponse(alert.runModal())
+        }
+    }
+
+    func closeCurrentWindowWithConfirmation() {
+        guard let window = hostWindow ?? NSApp.keyWindow else { return }
+        guard hasAnyUnsavedChanges else {
+            window.close()
+            return
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = L10n.pick(
+            isZh,
+            "关闭前是否保存「\(documentTitle)」？",
+            "Save changes to \"\(documentTitle)\" before closing?"
+        )
+        alert.informativeText = L10n.pick(
+            isZh,
+            "如果不保存，此文档窗口未保存的绘制内容将会丢失。",
+            "Your unsaved edits in this window will be lost if you don't save."
+        )
+        alert.addButton(withTitle: L10n.save(isZh: isZh))
+        alert.addButton(withTitle: L10n.cancel(isZh: isZh))
+        let dontSaveBtn = alert.addButton(withTitle: L10n.dontSave(isZh: isZh))
+        dontSaveBtn.hasDestructiveAction = true
+
+        alert.beginSheetModal(for: window) { [weak self, weak window] response in
+            Task { @MainActor in
+                guard let self, let window else { return }
+                switch response {
+                case .alertFirstButtonReturn:
+                    self.saveAllDirtyTabs { saved in
+                        if saved {
+                            window.close()
+                        }
+                    }
+                case .alertThirdButtonReturn:
+                    self.discardOwnedAutosaves()
+                    window.close()
+                default:
+                    break
+                }
+            }
+        }
+    }
+
+    func triggerDemoAiProposal() { dispatch(["type": "trigger_demo_ai_proposal"]) }
+    func setProposalOpacity(_ value: Float) { dispatch(["type": "proposal_set_opacity", "value": value]) }
+    func setProposalSplitMode(_ enabled: Bool) { dispatch(["type": "proposal_set_split_mode", "enabled": enabled]) }
+    func setProposalSplitX(_ value: Float) { dispatch(["type": "proposal_set_split_x", "value": value]) }
+    func acceptProposal() { dispatch(["type": "proposal_accept"]) }
+    func forkProposal() { dispatch(["type": "proposal_fork"]) }
+    func rejectProposal() { dispatch(["type": "proposal_reject"]) }
+
+    func toggleTimelapseRecording() { dispatch(["type": "toggle_timelapse_recording"]) }
+    func toggleHoverTrajectory() { dispatch(["type": "toggle_hover_trajectory"]) }
+    func clearTimelapseRecording() { dispatch(["type": "clear_timelapse_recording"]) }
+    func toggleReplayMode() { dispatch(["type": "toggle_replay_mode"]) }
+    func setReplaySource(_ source: String) { dispatch(["type": "set_replay_source", "source": source]) }
+    func toggleReplayShowCursor() { dispatch(["type": "toggle_replay_show_cursor"]) }
+    func toggleReplayPlaying() { dispatch(["type": "toggle_replay_playing"]) }
+    func setReplayProgress(_ progress: Float) { dispatch(["type": "set_replay_progress", "progress": progress]) }
+
+    func exportTimelapseMp4Panel(targetSecs: UInt32?) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = targetSecs == 30 ? "Timelapse-30s.mp4" : "Timelapse.mp4"
+        panel.allowedContentTypes = [.mpeg4Movie]
+        presentPanel(panel) { [weak self] url in
+            var payload: [String: Any] = ["type": "export_timelapse_mp4_to", "path": url.path]
+            if let secs = targetSecs {
+                payload["target_secs"] = Int(secs)
+            }
+            self?.dispatch(payload)
+        }
+    }
+
+    func exportTrajectoryMp4Panel() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "StrokeReplay.mp4"
+        panel.allowedContentTypes = [.mpeg4Movie]
+        presentPanel(panel) { [weak self] url in
+            self?.dispatch(["type": "export_trajectory_mp4_to", "path": url.path])
+        }
+    }
+
+    func toggleReferenceWindow() { dispatch(["type": "toggle_reference_window"]) }
+    func clearReferenceImage() { dispatch(["type": "clear_reference_image"]) }
+    func toggleReferenceFlipH() { dispatch(["type": "toggle_reference_flip_h"]) }
+    func toggleReferenceGrayscale() { dispatch(["type": "toggle_reference_grayscale"]) }
+    func setReferenceZoom(_ zoom: Float) { dispatch(["type": "set_reference_zoom", "zoom": zoom]) }
+    func pickReferenceColor(x: UInt32, y: UInt32) {
+        dispatch(["type": "pick_reference_color", "x": Int(x), "y": Int(y)])
+    }
+
+    func loadReferenceImagePanel() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.png, .jpeg]
+        presentPanel(panel) { [weak self] url in
+            self?.dispatch(["type": "load_reference_image", "path": url.path])
+        }
+    }
+
+    func toggleBridgeServer() { dispatch(["type": "toggle_bridge_server"]) }
+    func freezeBlenderLayers() { dispatch(["type": "freeze_blender_layers"]) }
+    func clearBlenderLayers() { dispatch(["type": "clear_blender_layers"]) }
+    func splitBlenderByDepth(_ threshold: Float) {
+        dispatch(["type": "split_blender_by_depth", "threshold": threshold])
+    }
+    func applyPosterGradientMapPreset(_ preset: String) {
+        dispatch(["type": "apply_poster_gradient_map_preset", "preset": preset])
+    }
+    func refreshBlenderDetection() { dispatch(["type": "refresh_blender_detection"]) }
+    func installBlenderOnDemand() { dispatch(["type": "install_blender_on_demand"]) }
+    func installBlenderBridgeExtension() { dispatch(["type": "install_blender_bridge_extension"]) }
+    func setCustomBlenderPath(_ path: String?) {
+        if let path {
+            dispatch(["type": "set_custom_blender_path", "path": path])
+        } else {
+            dispatch(["type": "set_custom_blender_path"])
+        }
+    }
+    func launchBlenderWithBridge(blendPath: String? = nil) {
+        if let blendPath {
+            dispatch(["type": "launch_blender_with_bridge", "blend_path": blendPath])
+        } else {
+            dispatch(["type": "launch_blender_with_bridge"])
+        }
+    }
+
+    func chooseCustomBlenderPathPanel() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.treatsFilePackagesAsDirectories = false
+        var types: [UTType] = [.application]
+        if let exe = UTType(filenameExtension: "") {
+            types.append(exe)
+        }
+        panel.allowedContentTypes = types
+        presentPanel(panel) { [weak self] url in
+            self?.setCustomBlenderPath(url.path)
+        }
+    }
+
+    func openBlendSceneWithBridgePanel() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        if let blendType = UTType(filenameExtension: "blend") {
+            panel.allowedContentTypes = [blendType]
+        }
+        presentPanel(panel) { [weak self] url in
+            self?.launchBlenderWithBridge(blendPath: url.path)
+        }
+    }
+
+    func setSymmetryMode(_ mode: String) { dispatch(["type": "set_symmetry_mode", "mode": mode]) }
+    func setSymmetryRadialCount(_ count: UInt8) { dispatch(["type": "set_symmetry_radial_count", "count": Int(count)]) }
+    func setRulerMode(_ mode: String) { dispatch(["type": "set_ruler_mode", "mode": mode]) }
+
+    func selectAll() { dispatch(["type": "select_all"]) }
+    func deselect() { dispatch(["type": "deselect"]) }
+    func invertSelection() { dispatch(["type": "invert_selection"]) }
+
+    func addLayerMask(_ id: UInt64) { dispatch(["type": "add_layer_mask", "id": id]) }
+    func deleteLayerMask(_ id: UInt64) { dispatch(["type": "delete_layer_mask", "id": id]) }
+    func toggleLayerMaskEnabled(_ id: UInt64) { dispatch(["type": "toggle_layer_mask_enabled", "id": id]) }
+    func toggleEditLayerMask(_ id: UInt64) { dispatch(["type": "toggle_edit_layer_mask", "id": id]) }
+
+    func applyHueSaturation(hueDeg: Float, satDelta: Float, lightDelta: Float) {
+        dispatch([
+            "type": "apply_hue_saturation",
+            "hue_deg": hueDeg,
+            "sat_delta": satDelta,
+            "light_delta": lightDelta,
+        ])
+    }
+
+    func previewHueSaturation(hueDeg: Float, satDelta: Float, lightDelta: Float) {
+        dispatch([
+            "type": "preview_hue_saturation",
+            "hue_deg": hueDeg,
+            "sat_delta": satDelta,
+            "light_delta": lightDelta,
+        ])
+    }
+
+    func applyBrightnessContrast(brightness: Float, contrast: Float) {
+        dispatch([
+            "type": "apply_brightness_contrast",
+            "brightness": brightness,
+            "contrast": contrast,
+        ])
+    }
+
+    func previewBrightnessContrast(brightness: Float, contrast: Float) {
+        dispatch([
+            "type": "preview_brightness_contrast",
+            "brightness": brightness,
+            "contrast": contrast,
+        ])
+    }
+
+    func applyGaussianBlur(radius: Float) {
+        dispatch(["type": "apply_gaussian_blur", "radius": radius])
+    }
+
+    func previewGaussianBlur(radius: Float) {
+        dispatch(["type": "preview_gaussian_blur", "radius": radius])
+    }
+
+    func applyInvertColors() {
+        dispatch(["type": "apply_invert_colors"])
+    }
+
+    func previewInvertColors() {
+        dispatch(["type": "preview_invert_colors"])
+    }
+
+    func clearFilterPreview() {
+        dispatch(["type": "clear_filter_preview"])
+    }
+
+    func flipCanvasDocumentHorizontal() { dispatch(["type": "flip_canvas_document_horizontal"]) }
+    func flipCanvasDocumentVertical() { dispatch(["type": "flip_canvas_document_vertical"]) }
+    func rotateCanvasDocument90Cw() { dispatch(["type": "rotate_canvas_document_90_cw"]) }
+    func resizeCanvas(width: UInt32, height: UInt32, anchorCenter: Bool) {
+        dispatch([
+            "type": "resize_canvas",
+            "width": Int(width),
+            "height": Int(height),
+            "anchor_center": anchorCenter,
+        ])
+    }
+
+    // MARK: - P0/P1 Recovery, Transform, Brush Dynamics, Curve, Animation & Split Preview
+
+    func restoreAutosave() { dispatch(["type": "restore_autosave"]) }
+    func discardAutosave() { dispatch(["type": "discard_autosave"]) }
+    func discardOwnedAutosaves() { dispatch(["type": "discard_owned_autosaves"]) }
+    func dismissCrashNotice() { dispatch(["type": "dismiss_crash_notice"]) }
+
+    func handleDroppedURLs(_ urls: [URL]) {
+        var docPaths: [String] = []
+        for url in urls {
+            let ext = url.pathExtension.lowercased()
+            if Self.documentReplacingExtensions.contains(ext) {
+                docPaths.append(url.path)
+            } else {
+                dispatch(["type": "drop_file", "path": url.path])
+            }
+        }
+        guard !docPaths.isEmpty else { return }
+        if docPaths.count == 1, let path = docPaths.first {
+            openProjectSafely(path: path)
+            return
+        }
+        for (idx, path) in docPaths.enumerated() {
+            if idx == 0 && !snapshot.hasUnsavedChanges && snapshot.currentProjectPath == nil {
+                loadDocumentReplacingActiveTab(path: path)
+            } else {
+                newDocumentTab()
+                loadDocumentReplacingActiveTab(path: path)
+            }
+        }
+    }
+
+    func beginFreeTransform() { dispatch(["type": "begin_free_transform"]) }
+    func commitFreeTransform() { dispatch(["type": "commit_free_transform"]) }
+    func cancelFreeTransform() { dispatch(["type": "cancel_free_transform"]) }
+    func setTransformMode(_ mode: String) { dispatch(["type": "set_transform_mode", "mode": mode]) }
+    func flipTransformHorizontal() { dispatch(["type": "flip_transform_horizontal"]) }
+    func flipTransformVertical() { dispatch(["type": "flip_transform_vertical"]) }
+    func transformRotateByDeg(_ deg: Float) { dispatch(["type": "transform_rotate_by_deg", "deg": deg]) }
+    func transformScaleBy(_ factor: Float) { dispatch(["type": "transform_scale_by", "factor": factor]) }
+
+    func setBrushTexture(_ texture: String) { dispatch(["type": "set_brush_texture", "texture": texture]) }
+    func setBrushTextureStrength(_ value: Float) { dispatch(["type": "set_brush_texture_strength", "value": value]) }
+    func setBrushRoundness(_ value: Float) { dispatch(["type": "set_brush_roundness", "value": value]) }
+    func setBrushRotation(_ value: Float) { dispatch(["type": "set_brush_rotation", "value": value]) }
+    func setBrushAngleFollow(_ enabled: Bool) { dispatch(["type": "set_brush_angle_follow", "enabled": enabled]) }
+    func setBrushScatter(_ value: Float) { dispatch(["type": "set_brush_scatter", "value": value]) }
+    func setBrushSizeJitter(_ value: Float) { dispatch(["type": "set_brush_size_jitter", "value": value]) }
+    func setBrushAngleJitter(_ value: Float) { dispatch(["type": "set_brush_angle_jitter", "value": value]) }
+    func setWatercolorDilution(_ value: Float) { dispatch(["type": "set_watercolor_dilution", "value": value]) }
+    func setWatercolorPersistence(_ value: Float) { dispatch(["type": "set_watercolor_persistence", "value": value]) }
+    func setWatercolorWetEdge(_ value: Float) { dispatch(["type": "set_watercolor_wet_edge", "value": value]) }
+    func setSmudgeSampleAllLayers(_ enabled: Bool) { dispatch(["type": "set_smudge_sample_all_layers", "enabled": enabled]) }
+
+    func saveCustomBrushPreset() { dispatch(["type": "save_custom_brush_preset"]) }
+    func selectCustomBrushPreset(_ id: String) { dispatch(["type": "select_custom_brush_preset", "id": id]) }
+    func deleteCustomBrushPreset(_ id: String) { dispatch(["type": "delete_custom_brush_preset", "id": id]) }
+    func exportBrushPackage() { dispatch(["type": "export_brush_package"]) }
+    func importBrushPackage() { dispatch(["type": "import_brush_package"]) }
+
+    func applyPressureCurvePreset(_ preset: String) { dispatch(["type": "apply_pressure_curve_preset", "preset": preset]) }
+    func setGlobalPressureCurve(_ points: [[Float]]) {
+        dispatch(["type": "set_global_pressure_curve", "points": points.map { $0.map { Double($0) } }])
+    }
+    func setKeymapPreset(_ preset: String) { dispatch(["type": "set_keymap_preset", "preset": preset]) }
+
+    func toggleAnimationTimeline() { dispatch(["type": "toggle_animation_timeline"]) }
+    func addAnimationFrame() { dispatch(["type": "add_animation_frame"]) }
+    func duplicateAnimationFrame() { dispatch(["type": "duplicate_animation_frame"]) }
+    func deleteAnimationFrame() { dispatch(["type": "delete_animation_frame"]) }
+    func selectAnimationFrame(_ index: Int) { dispatch(["type": "select_animation_frame", "index": index]) }
+    func toggleAnimationPlayback() { dispatch(["type": "toggle_animation_playback"]) }
+    func setAnimationFps(_ fps: Float) { dispatch(["type": "set_animation_fps", "fps": fps]) }
+    func toggleOnionSkin() { dispatch(["type": "toggle_onion_skin"]) }
+    func setOnionSkinOpacity(_ value: Float) { dispatch(["type": "set_onion_skin_opacity", "value": value]) }
+
+    func applyToneCurves(_ rgb: [[Float]]) {
+        dispatch(["type": "apply_tone_curves", "rgb": rgb.map { $0.map { Double($0) } }])
+    }
+    func previewToneCurves(_ rgb: [[Float]]) {
+        dispatch(["type": "preview_tone_curves", "rgb": rgb.map { $0.map { Double($0) } }])
+    }
+    func applyLevels(black: Float, gamma: Float, white: Float) {
+        dispatch(["type": "apply_levels", "black": black, "gamma": gamma, "white": white])
+    }
+    func previewLevels(black: Float, gamma: Float, white: Float) {
+        dispatch(["type": "preview_levels", "black": black, "gamma": gamma, "white": white])
+    }
+    func applyOutlineStroke(widthPx: Float, color: Color) {
+        guard let ns = NSColor(color).usingColorSpace(.sRGB) else { return }
+        dispatch([
+            "type": "apply_outline_stroke",
+            "width_px": widthPx,
+            "color": [ns.redComponent, ns.greenComponent, ns.blueComponent, 1.0],
+        ])
+    }
+    func previewOutlineStroke(widthPx: Float, color: Color) {
+        guard let ns = NSColor(color).usingColorSpace(.sRGB) else { return }
+        dispatch([
+            "type": "preview_outline_stroke",
+            "width_px": widthPx,
+            "color": [ns.redComponent, ns.greenComponent, ns.blueComponent, 1.0],
+        ])
+    }
+    func applyDropShadow(offsetX: Float, offsetY: Float, blurRadius: Float, color: Color) {
+        guard let ns = NSColor(color).usingColorSpace(.sRGB) else { return }
+        dispatch([
+            "type": "apply_drop_shadow",
+            "offset_x": offsetX,
+            "offset_y": offsetY,
+            "blur_radius": blurRadius,
+            "color": [ns.redComponent, ns.greenComponent, ns.blueComponent, 0.78],
+        ])
+    }
+    func previewDropShadow(offsetX: Float, offsetY: Float, blurRadius: Float, color: Color) {
+        guard let ns = NSColor(color).usingColorSpace(.sRGB) else { return }
+        dispatch([
+            "type": "preview_drop_shadow",
+            "offset_x": offsetX,
+            "offset_y": offsetY,
+            "blur_radius": blurRadius,
+            "color": [ns.redComponent, ns.greenComponent, ns.blueComponent, 0.78],
+        ])
+    }
+    func applyFilmGrain(amount: Float, monochrome: Bool, seed: UInt32 = 42) {
+        dispatch(["type": "apply_film_grain", "amount": amount, "monochrome": monochrome, "seed": Int(seed)])
+    }
+    func previewFilmGrain(amount: Float, monochrome: Bool, seed: UInt32 = 42) {
+        dispatch(["type": "preview_film_grain", "amount": amount, "monochrome": monochrome, "seed": Int(seed)])
+    }
+    func applyChromaticAberration(shiftPx: Float, radial: Bool) {
+        dispatch(["type": "apply_chromatic_aberration", "shift_px": shiftPx, "radial": radial])
+    }
+    func previewChromaticAberration(shiftPx: Float, radial: Bool) {
+        dispatch(["type": "preview_chromatic_aberration", "shift_px": shiftPx, "radial": radial])
+    }
+    func applyHalftoneDots(cellSize: Float, contrast: Float, angleDeg: Float) {
+        dispatch(["type": "apply_halftone_dots", "cell_size": cellSize, "contrast": contrast, "angle_deg": angleDeg])
+    }
+    func previewHalftoneDots(cellSize: Float, contrast: Float, angleDeg: Float) {
+        dispatch(["type": "preview_halftone_dots", "cell_size": cellSize, "contrast": contrast, "angle_deg": angleDeg])
+    }
+
+    func setSplitViewMode(_ mode: String) { dispatch(["type": "set_split_view_mode", "mode": mode]) }
+    func toggleSplitGrayscale() { dispatch(["type": "toggle_split_grayscale"]) }
+
+    // MARK: - Edit, Selection, Recent & Keymap Dispatch
+
+    func cutSelection() { dispatch(["type": "cut_selection"]) }
+    func copySelection() { dispatch(["type": "copy_selection"]) }
+    func pasteClipboard() { dispatch(["type": "paste_clipboard"]) }
+
+    func expandSelection(px: UInt32 = 2) { dispatch(["type": "expand_selection", "px": Int(px)]) }
+    func contractSelection(px: UInt32 = 2) { dispatch(["type": "contract_selection", "px": Int(px)]) }
+    func featherSelection(px: UInt32 = 4) { dispatch(["type": "feather_selection", "px": Int(px)]) }
+    func selectLayerOpacity(_ id: UInt64) { dispatch(["type": "select_layer_opacity", "id": id]) }
+    func cropToSelection() { dispatch(["type": "crop_to_selection"]) }
+
+    func openRecentArtwork(path: String) {
+        let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
+        if Self.documentReplacingExtensions.contains(ext) {
+            openProjectSafely(path: path)
+        } else {
+            dispatch(["type": "import_image_as_layer", "path": path])
+        }
+    }
+
+    func clearRecentArtworks() { dispatch(["type": "clear_recent_artworks"]) }
+    func pruneMissingRecentArtworks() { dispatch(["type": "prune_missing_recent_artworks"]) }
+
+    @discardableResult
+    func triggerKeyChord(code: String, cmd: Bool = false, shift: Bool = false, alt: Bool = false) -> Bool {
+        dispatch([
+            "type": "trigger_key_chord",
+            "code": code,
+            "cmd": cmd,
+            "shift": shift,
+            "alt": alt,
+        ])
+    }
+}

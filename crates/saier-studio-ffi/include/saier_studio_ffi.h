@@ -1,0 +1,152 @@
+#ifndef SAIER_STUDIO_FFI_H
+#define SAIER_STUDIO_FFI_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*
+ * Threading, Ownership & Lifetime Rules:
+ * - Each SaierStudioHandle* must be owned/serialized on a single thread (e.g., macOS MainActor).
+ *   Concurrent calls on the same handle, or overlapping calls with saier_studio_destroy, are UB.
+ * - Any CAMetalLayer pointer passed to saier_studio_attach_metal_layer must remain valid until
+ *   saier_studio_detach_metal_layer or saier_studio_destroy returns.
+ * - Caller-supplied pixel buffers (out_buf, out_rgba4) must be valid writable memory of at least
+ *   the requested byte count.
+ * - Strings returned by saier_studio_copy_state_json must be freed exactly once via
+ *   saier_studio_free_string.
+ */
+typedef struct SaierStudioHandle SaierStudioHandle;
+
+SaierStudioHandle *saier_studio_create(void);
+void saier_studio_destroy(SaierStudioHandle *handle);
+
+bool saier_studio_attach_metal_layer(
+    SaierStudioHandle *handle,
+    void *ca_metal_layer,
+    uint32_t pixel_w,
+    uint32_t pixel_h,
+    float logical_w,
+    float logical_h);
+void saier_studio_detach_metal_layer(SaierStudioHandle *handle);
+void saier_studio_resize_viewport(
+    SaierStudioHandle *handle,
+    uint32_t pixel_w,
+    uint32_t pixel_h,
+    float logical_w,
+    float logical_h);
+bool saier_studio_render_frame(SaierStudioHandle *handle);
+
+void saier_studio_pointer_begin(
+    SaierStudioHandle *handle,
+    float sx,
+    float sy,
+    float pressure,
+    double timestamp_ms);
+void saier_studio_pointer_move(
+    SaierStudioHandle *handle,
+    float sx,
+    float sy,
+    float pressure,
+    double timestamp_ms);
+void saier_studio_pointer_end(SaierStudioHandle *handle);
+void saier_studio_pointer_hover(SaierStudioHandle *handle, float sx, float sy);
+void saier_studio_pointer_leave(SaierStudioHandle *handle);
+void saier_studio_set_pen_tilt(
+    SaierStudioHandle *handle,
+    float tilt_x_deg,
+    float tilt_y_deg);
+void saier_studio_set_modifiers(
+    SaierStudioHandle *handle,
+    bool shift,
+    bool alt,
+    bool ctrl,
+    bool cmd,
+    bool space);
+
+void saier_studio_pan_by(SaierStudioHandle *handle, float dx, float dy);
+void saier_studio_zoom_at(
+    SaierStudioHandle *handle,
+    float sx,
+    float sy,
+    float factor);
+void saier_studio_rotate_by(SaierStudioHandle *handle, float delta_rad);
+void saier_studio_center_canvas(SaierStudioHandle *handle);
+
+bool saier_studio_sample_color_at(
+    SaierStudioHandle *handle,
+    float sx,
+    float sy,
+    float *out_rgba4);
+
+uint64_t saier_studio_get_state_revision(const SaierStudioHandle *handle);
+float saier_studio_get_brush_cursor_radius_px(const SaierStudioHandle *handle);
+char *saier_studio_copy_state_json(const SaierStudioHandle *handle);
+bool saier_studio_dispatch_command_json(
+    SaierStudioHandle *handle,
+    const char *json);
+
+bool saier_studio_copy_layer_thumbnail_rgba(
+    const SaierStudioHandle *handle,
+    uint64_t layer_id,
+    uint8_t *out_buf,
+    size_t buf_len,
+    uint32_t *out_w,
+    uint32_t *out_h);
+bool saier_studio_copy_navigator_rgba(
+    const SaierStudioHandle *handle,
+    uint8_t *out_buf,
+    size_t buf_len,
+    uint32_t *out_w,
+    uint32_t *out_h);
+
+bool saier_studio_poll_background(SaierStudioHandle *handle);
+bool saier_studio_get_reference_image_size(
+    const SaierStudioHandle *handle,
+    uint32_t *out_w,
+    uint32_t *out_h);
+bool saier_studio_copy_reference_image_rgba(
+    const SaierStudioHandle *handle,
+    uint8_t *out_buf,
+    size_t buf_len,
+    uint32_t *out_w,
+    uint32_t *out_h);
+
+void saier_studio_draw_straight_line_to(
+    SaierStudioHandle *handle,
+    float sx,
+    float sy,
+    float pressure,
+    double timestamp_ms);
+void saier_studio_autosave_if_dirty(SaierStudioHandle *handle);
+void saier_studio_set_eyedropper_loupe(
+    SaierStudioHandle *handle,
+    bool active,
+    float sx,
+    float sy,
+    float r,
+    float g,
+    float b,
+    float a);
+bool saier_studio_get_split_preview_size(
+    const SaierStudioHandle *handle,
+    uint32_t *out_w,
+    uint32_t *out_h);
+bool saier_studio_copy_split_preview_rgba(
+    const SaierStudioHandle *handle,
+    uint8_t *out_buf,
+    size_t buf_len,
+    uint32_t *out_w,
+    uint32_t *out_h);
+
+void saier_studio_free_string(char *ptr);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* SAIER_STUDIO_FFI_H */

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use saier_command::TileDelta;
 use saier_scene::{
     build_curve_lut, f32_to_u16, linear_to_srgb_u8, sample_curve_lut, srgb_u8_to_linear,
-    u16_to_f32, SelectionMask, TileBuffer, TileCoord, TileId, TilePool, TILE_SIZE,
+    u16_to_f32, AdjustmentSpec, SelectionMask, TileBuffer, TileCoord, TileId, TilePool, TILE_SIZE,
 };
 
 #[inline]
@@ -518,4 +518,500 @@ pub fn apply_outline_stroke(
     }
 
     commit_linear_canvas_deltas(tiles, pool, canvas_size, selection, &orig, &out)
+}
+
+#[inline]
+fn hash_u32(mut x: u32) -> u32 {
+    x = x.wrapping_add(0x9E37_79B9);
+    x = (x ^ (x >> 16)).wrapping_mul(0x85EB_CA6B);
+    x = (x ^ (x >> 13)).wrapping_mul(0xC2B2_AE35);
+    x ^ (x >> 16)
+}
+
+#[inline]
+fn hash_noise_signed(x: usize, y: usize, seed: u32, ch: u32) -> f32 {
+    let h = hash_u32(
+        (x as u32).wrapping_mul(73856093)
+            ^ (y as u32).wrapping_mul(19349663)
+            ^ seed.wrapping_mul(83492791)
+            ^ ch.wrapping_mul(2654435761),
+    );
+    // Zero-mean centered [-1.0, 1.0]
+    (h as f32 / u32::MAX as f32) * 2.0 - 1.0
+}
+
+fn sample_linear_bilinear(buf: &[[f32; 4]], cw: usize, ch: usize, fx: f32, fy: f32) -> [f32; 4] {
+    if cw == 0 || ch == 0 {
+        return [0.0; 4];
+    }
+    let cx = fx.clamp(0.0, (cw - 1) as f32);
+    let cy = fy.clamp(0.0, (ch - 1) as f32);
+    let x0 = cx.floor() as usize;
+    let y0 = cy.floor() as usize;
+    let x1 = (x0 + 1).min(cw - 1);
+    let y1 = (y0 + 1).min(ch - 1);
+    let tx = cx - x0 as f32;
+    let ty = cy - y0 as f32;
+
+    let p00 = buf[y0 * cw + x0];
+    let p10 = buf[y0 * cw + x1];
+    let p01 = buf[y1 * cw + x0];
+    let p11 = buf[y1 * cw + x1];
+    let mut out = [0.0_f32; 4];
+    for c in 0..4 {
+        let top = p00[c] + (p10[c] - p00[c]) * tx;
+        let bot = p01[c] + (p11[c] - p01[c]) * tx;
+        out[c] = top + (bot - top) * ty;
+    }
+    out
+}
+
+/// Applies a crisp or soft drop shadow beneath opaque pixels in `tiles`.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_drop_shadow(
+    tiles: &BTreeMap<TileCoord, TileId>,
+    pool: &mut TilePool,
+    canvas_size: (u32, u32),
+    selection: Option<&SelectionMask>,
+    offset_x: f32,
+    offset_y: f32,
+    blur_radius: f32,
+    color_srgb: [f32; 4],
+) -> Vec<TileDelta> {
+    if tiles.is_empty() || canvas_size.0 == 0 || canvas_size.1 == 0 {
+        return Vec::new();
+    }
+    let (cw, ch) = (canvas_size.0 as usize, canvas_size.1 as usize);
+    let orig = read_linear_canvas(tiles, pool, canvas_size);
+
+    // 1. Shift source alpha by (-offset_x, -offset_y) so shadow appears at +offset.
+    let mut shifted_a = vec![0.0_f32; cw * ch];
+    for y in 0..ch {
+        let sy = y as f32 - offset_y;
+        if sy < 0.0 || sy > (ch - 1) as f32 {
+            continue;
+        }
+        for x in 0..cw {
+            let sx = x as f32 - offset_x;
+            if sx < 0.0 || sx > (cw - 1) as f32 {
+                continue;
+            }
+            shifted_a[y * cw + x] =
+                sample_linear_bilinear(&orig, cw, ch, sx, sy)[3].clamp(0.0, 1.0);
+        }
+    }
+
+    // 2. Separable Gaussian blur on alpha when blur_radius > 0.25.
+    let radius = blur_radius.clamp(0.0, 48.0);
+    let shadow_alpha = if radius <= 0.25 {
+        shifted_a
+    } else {
+        let r_int = radius.ceil() as isize;
+        let sigma = (radius * 0.5).max(0.5);
+        let two_sigma2 = 2.0 * sigma * sigma;
+        let mut kernel = Vec::with_capacity((r_int * 2 + 1) as usize);
+        let mut k_sum = 0.0_f32;
+        for d in -r_int..=r_int {
+            let w = (-((d * d) as f32) / two_sigma2).exp();
+            kernel.push(w);
+            k_sum += w;
+        }
+        for w in &mut kernel {
+            *w /= k_sum.max(1e-6);
+        }
+
+        let mut horiz = vec![0.0_f32; cw * ch];
+        for y in 0..ch {
+            let row = y * cw;
+            for x in 0..cw {
+                let mut acc = 0.0_f32;
+                for (ki, &kw) in kernel.iter().enumerate() {
+                    let sx = (x as isize + ki as isize - r_int).clamp(0, cw as isize - 1) as usize;
+                    acc += shifted_a[row + sx] * kw;
+                }
+                horiz[row + x] = acc;
+            }
+        }
+        let mut vert = vec![0.0_f32; cw * ch];
+        for y in 0..ch {
+            for x in 0..cw {
+                let mut acc = 0.0_f32;
+                for (ki, &kw) in kernel.iter().enumerate() {
+                    let sy = (y as isize + ki as isize - r_int).clamp(0, ch as isize - 1) as usize;
+                    acc += horiz[sy * cw + x] * kw;
+                }
+                vert[y * cw + x] = acc;
+            }
+        }
+        vert
+    };
+
+    let sh_lin = [
+        srgb_to_linear_f32(color_srgb[0]),
+        srgb_to_linear_f32(color_srgb[1]),
+        srgb_to_linear_f32(color_srgb[2]),
+    ];
+    let sh_alpha_mul = color_srgb[3].clamp(0.0, 1.0);
+
+    let mut out = orig.clone();
+    for i in 0..(cw * ch) {
+        let sa = (shadow_alpha[i] * sh_alpha_mul).clamp(0.0, 1.0);
+        if sa <= 1e-4 {
+            continue;
+        }
+        let fg = orig[i];
+        let fg_a = fg[3].clamp(0.0, 1.0);
+        let inv_fg_a = 1.0 - fg_a;
+        out[i] = [
+            (fg[0] + sh_lin[0] * sa * inv_fg_a).clamp(0.0, 1.0),
+            (fg[1] + sh_lin[1] * sa * inv_fg_a).clamp(0.0, 1.0),
+            (fg[2] + sh_lin[2] * sa * inv_fg_a).clamp(0.0, 1.0),
+            (fg_a + sa * inv_fg_a).clamp(0.0, 1.0),
+        ];
+    }
+
+    commit_linear_canvas_deltas(tiles, pool, canvas_size, selection, &orig, &out)
+}
+
+/// Applies deterministic film grain / paper noise in sRGB space on pixels with `alpha > 0`.
+pub fn apply_film_grain(
+    tiles: &BTreeMap<TileCoord, TileId>,
+    pool: &mut TilePool,
+    canvas_size: (u32, u32),
+    selection: Option<&SelectionMask>,
+    amount: f32,
+    monochrome: bool,
+    seed: u32,
+) -> Vec<TileDelta> {
+    let amt = amount.clamp(0.0, 0.5);
+    if amt <= 1e-4 || tiles.is_empty() || canvas_size.0 == 0 || canvas_size.1 == 0 {
+        return Vec::new();
+    }
+    let (cw, ch) = (canvas_size.0 as usize, canvas_size.1 as usize);
+    let mut touched_buffers = Vec::new();
+
+    for (&coord, &tid) in tiles {
+        let Some(arc) = pool.get(tid) else {
+            continue;
+        };
+        let mut buf = (**arc).clone();
+        let (ox, oy) = coord.pixel_origin();
+        let mut changed = false;
+
+        for ly in 0..TILE_SIZE {
+            let py = oy + ly as i32;
+            if py < 0 || py >= ch as i32 {
+                continue;
+            }
+            for lx in 0..TILE_SIZE {
+                let px = ox + lx as i32;
+                if px < 0 || px >= cw as i32 {
+                    continue;
+                }
+                if selection.is_some_and(|s| !s.is_selected(px as u32, py as u32)) {
+                    continue;
+                }
+                let raw = buf.get_pixel(lx, ly);
+                if raw[3] == 0 {
+                    continue;
+                }
+                let a = u16_to_f32(raw[3]).clamp(0.0, 1.0);
+                if a <= 1e-6 {
+                    continue;
+                }
+                let inv_a = 1.0 / a;
+                let sr = linear_to_srgb_f32(u16_to_f32(raw[0]) * inv_a);
+                let sg = linear_to_srgb_f32(u16_to_f32(raw[1]) * inv_a);
+                let sb = linear_to_srgb_f32(u16_to_f32(raw[2]) * inv_a);
+
+                let n0 = hash_noise_signed(px as usize, py as usize, seed, 0) * amt;
+                let (n1, n2) = if monochrome {
+                    (n0, n0)
+                } else {
+                    (
+                        hash_noise_signed(px as usize, py as usize, seed, 1) * amt,
+                        hash_noise_signed(px as usize, py as usize, seed, 2) * amt,
+                    )
+                };
+
+                let nr = (sr + n0).clamp(0.0, 1.0);
+                let ng = (sg + n1).clamp(0.0, 1.0);
+                let nb = (sb + n2).clamp(0.0, 1.0);
+                let out_raw = [
+                    f32_to_u16(srgb_to_linear_f32(nr) * a),
+                    f32_to_u16(srgb_to_linear_f32(ng) * a),
+                    f32_to_u16(srgb_to_linear_f32(nb) * a),
+                    raw[3],
+                ];
+                if out_raw != raw {
+                    buf.set_pixel(lx, ly, out_raw);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            touched_buffers.push((coord, Some(tid), buf));
+        }
+    }
+
+    let mut deltas = Vec::with_capacity(touched_buffers.len());
+    for (coord, before, buf) in touched_buffers {
+        let after = pool.insert(buf);
+        if before != after {
+            deltas.push(TileDelta {
+                coord,
+                before,
+                after,
+            });
+        }
+    }
+    deltas
+}
+
+/// Applies horizontal or radial RGB chromatic aberration by shifting R and B channels.
+pub fn apply_chromatic_aberration(
+    tiles: &BTreeMap<TileCoord, TileId>,
+    pool: &mut TilePool,
+    canvas_size: (u32, u32),
+    selection: Option<&SelectionMask>,
+    shift_px: f32,
+    radial: bool,
+) -> Vec<TileDelta> {
+    let shift = shift_px.clamp(-32.0, 32.0);
+    if shift.abs() <= 1e-3 || tiles.is_empty() || canvas_size.0 == 0 || canvas_size.1 == 0 {
+        return Vec::new();
+    }
+    let (cw, ch) = (canvas_size.0 as usize, canvas_size.1 as usize);
+    let orig = read_linear_canvas(tiles, pool, canvas_size);
+    let mut out = orig.clone();
+    let cx = (cw as f32) * 0.5;
+    let cy = (ch as f32) * 0.5;
+    let max_r = cx.hypot(cy).max(1.0);
+
+    for y in 0..ch {
+        for x in 0..cw {
+            let (dx, dy) = if radial {
+                let vx = (x as f32) - cx;
+                let vy = (y as f32) - cy;
+                let dist = vx.hypot(vy);
+                if dist <= 1e-4 {
+                    (0.0, 0.0)
+                } else {
+                    let scale = (dist / max_r) * shift;
+                    (vx / dist * scale, vy / dist * scale)
+                }
+            } else {
+                (shift, 0.0)
+            };
+
+            let pr = sample_linear_bilinear(&orig, cw, ch, (x as f32) - dx, (y as f32) - dy);
+            let pg = orig[y * cw + x];
+            let pb = sample_linear_bilinear(&orig, cw, ch, (x as f32) + dx, (y as f32) + dy);
+            let a = pg[3].max(pr[3]).max(pb[3]).clamp(0.0, 1.0);
+            out[y * cw + x] = [pr[0], pg[1], pb[2], a];
+        }
+    }
+
+    commit_linear_canvas_deltas(tiles, pool, canvas_size, selection, &orig, &out)
+}
+
+/// Applies rotated halftone dot screening while preserving original hue and alpha.
+pub fn apply_halftone_dots(
+    tiles: &BTreeMap<TileCoord, TileId>,
+    pool: &mut TilePool,
+    canvas_size: (u32, u32),
+    selection: Option<&SelectionMask>,
+    cell_size: f32,
+    contrast: f32,
+    angle_deg: f32,
+) -> Vec<TileDelta> {
+    if tiles.is_empty() || canvas_size.0 == 0 || canvas_size.1 == 0 {
+        return Vec::new();
+    }
+    let cell = cell_size.clamp(3.0, 32.0);
+    let cont = contrast.clamp(0.0, 1.0);
+    let (sin_a, cos_a) = angle_deg.to_radians().sin_cos();
+    let (cw, ch) = (canvas_size.0 as usize, canvas_size.1 as usize);
+    let orig = read_linear_canvas(tiles, pool, canvas_size);
+    let mut out = orig.clone();
+
+    for y in 0..ch {
+        for x in 0..cw {
+            let idx = y * cw + x;
+            let px = orig[idx];
+            let a = px[3].clamp(0.0, 1.0);
+            if a <= 1e-4 {
+                continue;
+            }
+            let inv_a = 1.0 / a;
+            let sr = linear_to_srgb_f32(px[0] * inv_a);
+            let sg = linear_to_srgb_f32(px[1] * inv_a);
+            let sb = linear_to_srgb_f32(px[2] * inv_a);
+            let lum = (0.2126 * sr + 0.7152 * sg + 0.0722 * sb).clamp(0.0, 1.0);
+
+            // Rotate into dot grid space
+            let fx = (x as f32) + 0.5;
+            let fy = (y as f32) + 0.5;
+            let gx = (fx * cos_a + fy * sin_a) / cell;
+            let gy = (-fx * sin_a + fy * cos_a) / cell;
+            let dx = gx - gx.floor() - 0.5;
+            let dy = gy - gy.floor() - 0.5;
+            let dist = dx.hypot(dy); // 0 at center, ~0.707 at corner
+
+            // Darker luminance => larger ink dot radius
+            let ink_radius = (1.0 - lum).sqrt() * 0.56;
+            let edge_aa = (1.0 / cell).max(0.06);
+            let in_dot = ((ink_radius + edge_aa - dist) / (2.0 * edge_aa)).clamp(0.0, 1.0);
+
+            // Blend smoothly between paper-bright and ink-darkened version of pixel
+            let ink_r = sr * (1.0 - cont * 0.35);
+            let ink_g = sg * (1.0 - cont * 0.35);
+            let ink_b = sb * (1.0 - cont * 0.35);
+            let paper_r = sr + (1.0 - sr) * cont * 0.75;
+            let paper_g = sg + (1.0 - sg) * cont * 0.75;
+            let paper_b = sb + (1.0 - sb) * cont * 0.75;
+            let target_r = paper_r + (ink_r - paper_r) * in_dot;
+            let target_g = paper_g + (ink_g - paper_g) * in_dot;
+            let target_b = paper_b + (ink_b - paper_b) * in_dot;
+            let blend = 0.5 + 0.5 * cont;
+            let nr = (sr + (target_r - sr) * blend).clamp(0.0, 1.0);
+            let ng = (sg + (target_g - sg) * blend).clamp(0.0, 1.0);
+            let nb = (sb + (target_b - sb) * blend).clamp(0.0, 1.0);
+
+            out[idx] = [
+                srgb_to_linear_f32(nr) * a,
+                srgb_to_linear_f32(ng) * a,
+                srgb_to_linear_f32(nb) * a,
+                a,
+            ];
+        }
+    }
+
+    commit_linear_canvas_deltas(tiles, pool, canvas_size, selection, &orig, &out)
+}
+
+#[inline]
+const fn hex_srgb(r: u8, g: u8, b: u8) -> [f32; 4] {
+    [
+        (r as f32) / 255.0,
+        (g as f32) / 255.0,
+        (b as f32) / 255.0,
+        1.0,
+    ]
+}
+
+/// Curated poster-grade `GradientMap` presets for converting 3D white models into stylized anime/graphic palettes.
+#[must_use]
+pub fn poster_gradient_map_spec(preset: &str) -> Option<AdjustmentSpec> {
+    match preset.trim().to_ascii_lowercase().as_str() {
+        "gradient_map" | "gradient_map_cyber_blue" | "cyber_blue" => {
+            Some(AdjustmentSpec::GradientMap {
+                stops: vec![
+                    (0.00, hex_srgb(7, 11, 26)),
+                    (0.38, hex_srgb(29, 78, 216)),
+                    (0.75, hex_srgb(56, 189, 248)),
+                    (1.00, hex_srgb(248, 250, 252)),
+                ],
+            })
+        }
+        "gradient_map_retro_warm" | "retro_warm" => Some(AdjustmentSpec::GradientMap {
+            stops: vec![
+                (0.00, hex_srgb(30, 20, 16)),
+                (0.42, hex_srgb(185, 56, 44)),
+                (0.78, hex_srgb(245, 158, 11)),
+                (1.00, hex_srgb(255, 247, 230)),
+            ],
+        }),
+        "gradient_map_angel_cyan" | "angel_cyan" => Some(AdjustmentSpec::GradientMap {
+            stops: vec![
+                (0.00, hex_srgb(30, 58, 138)),
+                (0.45, hex_srgb(14, 165, 233)),
+                (0.80, hex_srgb(254, 240, 138)),
+                (1.00, hex_srgb(255, 255, 255)),
+            ],
+        }),
+        "gradient_map_mono_print" | "mono_print" => Some(AdjustmentSpec::GradientMap {
+            stops: vec![
+                (0.00, hex_srgb(15, 23, 42)),
+                (0.55, hex_srgb(100, 116, 139)),
+                (1.00, hex_srgb(241, 245, 249)),
+            ],
+        }),
+        "gradient_map_acid_pop" | "acid_pop" => Some(AdjustmentSpec::GradientMap {
+            stops: vec![
+                (0.00, hex_srgb(30, 16, 56)),
+                (0.45, hex_srgb(236, 72, 153)),
+                (0.80, hex_srgb(190, 242, 100)),
+                (1.00, hex_srgb(255, 255, 255)),
+            ],
+        }),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_square_layer(pool: &mut TilePool) -> BTreeMap<TileCoord, TileId> {
+        let mut buf = TileBuffer::default();
+        for y in 20..44 {
+            for x in 20..44 {
+                buf.set_pixel(
+                    x,
+                    y,
+                    [
+                        f32_to_u16(0.5),
+                        f32_to_u16(0.4),
+                        f32_to_u16(0.3),
+                        f32_to_u16(1.0),
+                    ],
+                );
+            }
+        }
+        let mut tiles = BTreeMap::new();
+        if let Some(tid) = pool.insert(buf) {
+            tiles.insert(TileCoord { x: 0, y: 0 }, tid);
+        }
+        tiles
+    }
+
+    #[test]
+    fn poster_filters_produce_deterministic_non_empty_deltas() {
+        let mut pool = TilePool::new();
+        let tiles = make_square_layer(&mut pool);
+        let size = (64, 64);
+
+        let d_shadow = apply_drop_shadow(
+            &tiles,
+            &mut pool,
+            size,
+            None,
+            4.0,
+            4.0,
+            2.0,
+            [0.0, 0.0, 0.0, 0.8],
+        );
+        assert!(!d_shadow.is_empty());
+
+        let d_grain1 = apply_film_grain(&tiles, &mut pool, size, None, 0.15, true, 42);
+        let d_grain2 = apply_film_grain(&tiles, &mut pool, size, None, 0.15, true, 42);
+        assert!(!d_grain1.is_empty());
+        assert_eq!(
+            pool.get(d_grain1[0].after.unwrap()).unwrap().as_ref(),
+            pool.get(d_grain2[0].after.unwrap()).unwrap().as_ref()
+        );
+
+        let d_ca = apply_chromatic_aberration(&tiles, &mut pool, size, None, 3.0, false);
+        assert!(!d_ca.is_empty());
+
+        let d_ht = apply_halftone_dots(&tiles, &mut pool, size, None, 6.0, 0.8, 30.0);
+        assert!(!d_ht.is_empty());
+
+        assert!(poster_gradient_map_spec("gradient_map_cyber_blue").is_some());
+        assert!(poster_gradient_map_spec("gradient_map_retro_warm").is_some());
+        assert!(poster_gradient_map_spec("gradient_map_angel_cyan").is_some());
+        assert!(poster_gradient_map_spec("gradient_map_mono_print").is_some());
+        assert!(poster_gradient_map_spec("gradient_map_acid_pop").is_some());
+    }
 }

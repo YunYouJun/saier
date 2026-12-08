@@ -98,6 +98,8 @@ fn vector_intersection_eraser_trims_only_dangling_arm() {
         brush_preset_id: "pen".to_owned(),
         color: [0.0, 0.0, 0.0, 1.0],
         width: 4.0,
+        opacity: None,
+        style: None,
         points: Arc::new(vec![
             VectorPoint {
                 x: 0.0,
@@ -120,6 +122,8 @@ fn vector_intersection_eraser_trims_only_dangling_arm() {
         brush_preset_id: "pen".to_owned(),
         color: [0.0, 0.0, 0.0, 1.0],
         width: 4.0,
+        opacity: None,
+        style: None,
         points: Arc::new(vec![
             VectorPoint {
                 x: 50.0,

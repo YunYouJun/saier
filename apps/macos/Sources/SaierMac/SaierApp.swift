@@ -1,0 +1,677 @@
+import AppKit
+import SwiftUI
+
+@main
+struct SaierApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @State private var registry = WorkspaceRegistry.shared
+
+    var body: some Scene {
+        WindowGroup(registry.isZh ? "云绘" : "Saier", id: "workspace") {
+            DocumentWindowRootView(registry: registry, appDelegate: appDelegate)
+        }
+        .windowStyle(.titleBar)
+        .windowToolbarStyle(.unified(showsTitle: true))
+        .defaultSize(width: 1400, height: 880)
+        .commands {
+            WorkspaceCommands(registry: registry)
+        }
+
+        Settings {
+            SettingsView(registry: registry)
+        }
+    }
+}
+
+private struct DocumentWindowRootView: View {
+    var registry: WorkspaceRegistry
+    var appDelegate: AppDelegate
+
+    @Environment(\.openWindow) private var openWindow
+    @State private var windowID = UUID()
+    @State private var model: StudioModel? = nil
+
+    var body: some View {
+        Group {
+            if let model {
+                WorkspaceView(windowID: windowID, registry: registry, model: model)
+            } else {
+                Color.clear
+                    .frame(minWidth: 960, minHeight: 620)
+            }
+        }
+        .onAppear {
+            appDelegate.registry = registry
+            registry.openNewWorkspaceWindow = {
+                openWindow(id: "workspace")
+            }
+            let activeModel: StudioModel
+            if let existing = model {
+                activeModel = existing
+            } else {
+                let created = StudioModel()
+                model = created
+                activeModel = created
+            }
+            registry.register(id: windowID, model: activeModel)
+            activeModel.startAppearanceObservation()
+        }
+    }
+}
+
+private struct WorkspaceCommands: Commands {
+    var registry: WorkspaceRegistry
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some Commands {
+        let model = registry.activeModel
+        let isZh = model?.isZh ?? registry.isZh
+        let snap = model?.snapshot ?? MacStudioSnapshot()
+
+        CommandGroup(replacing: .newItem) {
+            Button(L10n.pick(isZh, "新建文档窗口", "New Document Window")) {
+                openWindow(id: "workspace")
+            }
+            .keyboardShortcut("n", modifiers: [.command])
+
+            Button(L10n.pick(isZh, "新建画布标签 (2048×2048)", "New Tab (2048×2048)")) {
+                model?.newDocumentTab(width: 2048, height: 2048)
+            }
+            .keyboardShortcut("t", modifiers: [.command])
+            .disabled(model == nil)
+
+            Menu(L10n.pick(isZh, "在当前窗口新建画布", "New Canvas in Window")) {
+                Button(L10n.pick(isZh, "2048×2048 (标准)", "2048×2048 (Standard)")) {
+                    model?.newCanvasSafely(width: 2048, height: 2048)
+                }
+                Button(L10n.pick(isZh, "1024×1024 (轻量草图)", "1024×1024 (Draft)")) {
+                    model?.newCanvasSafely(width: 1024, height: 1024)
+                }
+            }
+            .disabled(model == nil)
+
+            Divider()
+
+            Button(L10n.pick(isZh, "打开工程或图片…", "Open Project or Image…")) {
+                if let model {
+                    model.openProjectPanel()
+                } else {
+                    openWindow(id: "workspace")
+                }
+            }
+            .keyboardShortcut("o", modifiers: [.command])
+
+            Menu(L10n.pick(isZh, "打开最近使用的项目", "Open Recent")) {
+                if snap.recentArtworks.isEmpty {
+                    Text(L10n.pick(isZh, "暂无最近项目", "No Recent Items"))
+                } else {
+                    ForEach(snap.recentArtworks) { entry in
+                        Button {
+                            model?.openRecentArtwork(path: entry.path)
+                        } label: {
+                            let suffix = entry.exists ? "" : (isZh ? " (已移动)" : " (Missing)")
+                            Text("\(entry.title) [\(entry.formatBadge)]\(suffix)")
+                        }
+                        .disabled(!entry.exists || model == nil)
+                    }
+                    Divider()
+                    Button(L10n.pick(isZh, "清理失效记录", "Prune Missing Items")) {
+                        model?.pruneMissingRecentArtworks()
+                    }
+                    Button(L10n.pick(isZh, "清空最近列表", "Clear Menu")) {
+                        model?.clearRecentArtworks()
+                    }
+                }
+            }
+            .disabled(model == nil)
+
+            Divider()
+
+            Button(
+                snap.tabs.count > 1
+                    ? L10n.pick(isZh, "关闭当前画布标签", "Close Current Tab")
+                    : L10n.pick(isZh, "关闭窗口", "Close Window")
+            ) {
+                guard let model else { return }
+                if snap.tabs.count > 1 {
+                    model.closeDocumentTabWithConfirmation(snap.activeTabIndex)
+                } else {
+                    model.closeCurrentWindowWithConfirmation()
+                }
+            }
+            .keyboardShortcut("w", modifiers: [.command])
+            .disabled(model == nil)
+
+            Divider()
+
+            Button(L10n.save(isZh: isZh)) {
+                model?.saveProject()
+            }
+            .keyboardShortcut("s", modifiers: [.command])
+            .disabled(model == nil)
+
+            Button(L10n.pick(isZh, "另存为…", "Save As…")) {
+                model?.saveProjectAsPanel()
+            }
+            .keyboardShortcut("s", modifiers: [.command, .shift])
+            .disabled(model == nil)
+
+            Divider()
+
+            Button(L10n.pick(isZh, "导出 PNG…", "Export PNG…")) {
+                model?.exportPngPanel()
+            }
+            .keyboardShortcut("e", modifiers: [.command, .shift])
+            .disabled(model == nil)
+
+            Button(L10n.pick(isZh, "导出 PSD…", "Export PSD…")) {
+                model?.exportPsdPanel()
+            }
+            .disabled(model == nil)
+
+            Menu(L10n.pick(isZh, "导出延时视频", "Export Timelapse")) {
+                Button(L10n.pick(isZh, "导出 30 秒延时 MP4…", "Export 30s Timelapse MP4…")) {
+                    model?.exportTimelapseMp4Panel(targetSecs: 30)
+                }
+                Button(L10n.pick(isZh, "导出完整延时 MP4…", "Export Full Timelapse MP4…")) {
+                    model?.exportTimelapseMp4Panel(targetSecs: nil)
+                }
+                Button(L10n.pick(isZh, "导出逐笔轨迹 MP4…", "Export Stroke Trajectory MP4…")) {
+                    model?.exportTrajectoryMp4Panel()
+                }
+            }
+            .disabled(model == nil)
+        }
+
+        CommandGroup(replacing: .undoRedo) {
+            Button(L10n.pick(isZh, "撤销", "Undo")) {
+                model?.undo()
+            }
+            .keyboardShortcut("z", modifiers: [.command])
+            .disabled(!(model?.snapshot.canUndo ?? false))
+
+            Button(L10n.pick(isZh, "重做", "Redo")) {
+                model?.redo()
+            }
+            .keyboardShortcut("z", modifiers: [.command, .shift])
+            .disabled(!(model?.snapshot.canRedo ?? false))
+        }
+
+        CommandGroup(after: .undoRedo) {
+            Divider()
+
+            Button(L10n.pick(isZh, "剪切选区", "Cut")) {
+                model?.cutSelection()
+            }
+            .keyboardShortcut("x", modifiers: [.command])
+            .disabled(model == nil)
+
+            Button(L10n.pick(isZh, "拷贝选区", "Copy")) {
+                model?.copySelection()
+            }
+            .keyboardShortcut("c", modifiers: [.command])
+            .disabled(model == nil)
+
+            Button(L10n.pick(isZh, "粘贴为新图层", "Paste")) {
+                model?.pasteClipboard()
+            }
+            .keyboardShortcut("v", modifiers: [.command])
+            .disabled(!(model?.snapshot.hasClipboard ?? false))
+
+            Divider()
+
+            Button(L10n.pick(isZh, "自由变换", "Free Transform")) {
+                guard let model else { return }
+                if model.snapshot.freeTransformActive {
+                    model.commitFreeTransform()
+                } else {
+                    model.beginFreeTransform()
+                }
+            }
+            .keyboardShortcut("t", modifiers: [.command, .shift])
+            .disabled(model == nil)
+
+            Button(L10n.pick(isZh, "交换前景色/背景色", "Swap Foreground/Background")) {
+                model?.swapColors()
+            }
+            .disabled(model == nil)
+
+            Button(L10n.pick(isZh, "切换透明色擦除", "Toggle Transparent Color")) {
+                model?.toggleTransparentErase()
+            }
+            .disabled(model == nil)
+        }
+
+        CommandMenu(L10n.pick(isZh, "图像", "Image")) {
+            Button(L10n.pick(isZh, "调整画布尺寸…", "Resize Canvas…")) {
+                model?.showResizeSheet = true
+            }
+            .disabled(model == nil)
+
+            Button(L10n.pick(isZh, "裁剪到选区", "Crop to Selection")) {
+                model?.cropToSelection()
+            }
+            .disabled(!(model?.snapshot.hasSelection ?? false))
+
+            Divider()
+
+            Button(L10n.pick(isZh, "水平翻转画布文档", "Flip Document Horizontal")) {
+                model?.flipCanvasDocumentHorizontal()
+            }
+            .disabled(model == nil)
+
+            Button(L10n.pick(isZh, "垂直翻转画布文档", "Flip Document Vertical")) {
+                model?.flipCanvasDocumentVertical()
+            }
+            .disabled(model == nil)
+
+            Button(L10n.pick(isZh, "顺时针旋转画布 90°", "Rotate Document 90° CW")) {
+                model?.rotateCanvasDocument90Cw()
+            }
+            .disabled(model == nil)
+        }
+
+        CommandMenu(L10n.pick(isZh, "图层", "Layer")) {
+            Button(L10n.pick(isZh, "新建栅格图层", "New Raster Layer")) {
+                model?.addRasterLayer()
+            }
+            .keyboardShortcut("n", modifiers: [.command, .shift])
+            .disabled(model == nil)
+
+            Button(L10n.pick(isZh, "新建矢量图层", "New Vector Layer")) {
+                model?.addVectorLayer()
+            }
+            .disabled(model == nil)
+
+            Button(L10n.pick(isZh, "新建图层组", "New Group")) {
+                model?.addGroupLayer()
+            }
+            .disabled(model == nil)
+
+            Menu(L10n.pick(isZh, "新建调整图层", "New Adjustment Layer")) {
+                Button(L10n.pick(isZh, "色相 / 饱和度", "Hue / Saturation")) {
+                    model?.addAdjustmentLayer(kind: "hue_saturation")
+                }
+                Button(L10n.pick(isZh, "亮度 / 对比度", "Brightness / Contrast")) {
+                    model?.addAdjustmentLayer(kind: "brightness_contrast")
+                }
+                Button(L10n.pick(isZh, "色阶", "Levels")) {
+                    model?.addAdjustmentLayer(kind: "levels")
+                }
+                Button(L10n.pick(isZh, "色调曲线", "Tone Curves")) {
+                    model?.addAdjustmentLayer(kind: "curves")
+                }
+                Button(L10n.pick(isZh, "色彩平衡", "Color Balance")) {
+                    model?.addAdjustmentLayer(kind: "color_balance")
+                }
+                Divider()
+                Button(L10n.pick(isZh, "渐变映射 · 赛博蓝", "Gradient Map · Cyber Blue")) {
+                    model?.applyPosterGradientMapPreset("gradient_map_cyber_blue")
+                }
+                Button(L10n.pick(isZh, "渐变映射 · 暖红胶片", "Gradient Map · Retro Warm")) {
+                    model?.applyPosterGradientMapPreset("gradient_map_retro_warm")
+                }
+                Button(L10n.pick(isZh, "渐变映射 · 天使青柠", "Gradient Map · Angel Cyan")) {
+                    model?.applyPosterGradientMapPreset("gradient_map_angel_cyan")
+                }
+                Button(L10n.pick(isZh, "渐变映射 · 黑白印刷", "Gradient Map · Mono Print")) {
+                    model?.applyPosterGradientMapPreset("gradient_map_mono_print")
+                }
+                Button(L10n.pick(isZh, "渐变映射 · 酸性波普", "Gradient Map · Acid Pop")) {
+                    model?.applyPosterGradientMapPreset("gradient_map_acid_pop")
+                }
+            }
+            .disabled(model == nil)
+
+            if let activeId = snap.activeLayerId {
+                Divider()
+
+                Button(L10n.pick(isZh, "复制当前图层", "Duplicate Layer")) {
+                    model?.duplicateLayer(activeId)
+                }
+                .keyboardShortcut("j", modifiers: [.command])
+
+                Button(L10n.pick(isZh, "向下合并图层", "Merge Down")) {
+                    model?.mergeLayerDown(activeId)
+                }
+                .keyboardShortcut("e", modifiers: [.command])
+
+                Button(L10n.pick(isZh, "添加图层蒙版", "Add Layer Mask")) {
+                    model?.addLayerMask(activeId)
+                }
+
+                Button(L10n.pick(isZh, "清空当前图层", "Clear Layer")) {
+                    model?.clearLayer(activeId)
+                }
+
+                Button(L10n.pick(isZh, "删除当前图层", "Delete Layer")) {
+                    model?.deleteLayer(activeId)
+                }
+            }
+        }
+
+        CommandMenu(L10n.pick(isZh, "选择", "Select")) {
+            Button(L10n.pick(isZh, "全选", "Select All")) {
+                model?.selectAll()
+            }
+            .keyboardShortcut("a", modifiers: [.command])
+            .disabled(model == nil)
+
+            Button(L10n.pick(isZh, "取消选区", "Deselect")) {
+                model?.deselect()
+            }
+            .keyboardShortcut("d", modifiers: [.command])
+            .disabled(!(model?.snapshot.hasSelection ?? false))
+
+            Button(L10n.pick(isZh, "反选", "Invert Selection")) {
+                model?.invertSelection()
+            }
+            .keyboardShortcut("i", modifiers: [.command, .shift])
+            .disabled(model == nil)
+
+            Divider()
+
+            Button(L10n.pick(isZh, "扩展选区 (+2px)", "Expand Selection (+2px)")) {
+                model?.expandSelection(px: 2)
+            }
+            .disabled(!(model?.snapshot.hasSelection ?? false))
+
+            Button(L10n.pick(isZh, "收缩选区 (-2px)", "Contract Selection (-2px)")) {
+                model?.contractSelection(px: 2)
+            }
+            .disabled(!(model?.snapshot.hasSelection ?? false))
+
+            Button(L10n.pick(isZh, "羽化选区 (4px)", "Feather Selection (4px)")) {
+                model?.featherSelection(px: 4)
+            }
+            .disabled(!(model?.snapshot.hasSelection ?? false))
+
+            if let activeId = snap.activeLayerId {
+                Divider()
+                Button(L10n.pick(isZh, "载入图层不透明度选区", "Select Layer Opacity")) {
+                    model?.selectLayerOpacity(activeId)
+                }
+            }
+        }
+
+        CommandMenu(L10n.pick(isZh, "滤镜", "Filter")) {
+            Button(L10n.pick(isZh, "滤镜与实时调色浮窗…", "Filters & Live Adjustments Panel…")) {
+                model?.showFilterPanel.toggle()
+            }
+            .keyboardShortcut("u", modifiers: [.command])
+            .disabled(model == nil)
+
+            Divider()
+
+            Button(L10n.pick(isZh, "快速反色", "Invert Colors")) {
+                model?.applyInvertColors()
+            }
+            .disabled(model == nil)
+
+            Button(L10n.pick(isZh, "快速高斯模糊 (3px)", "Quick Gaussian Blur (3px)")) {
+                model?.applyGaussianBlur(radius: 3.0)
+            }
+            .disabled(model == nil)
+
+            Button(L10n.pick(isZh, "快速描边 (2px)", "Quick Outline Stroke (2px)")) {
+                model?.applyOutlineStroke(widthPx: 2.0, color: .black)
+            }
+            .disabled(model == nil)
+        }
+
+        CommandMenu(L10n.pick(isZh, "视图", "View")) {
+            Button(L10n.pick(isZh, "放大", "Zoom In")) {
+                model?.zoomBy(1.25)
+            }
+            .keyboardShortcut("=", modifiers: [.command])
+            .disabled(model == nil)
+
+            Button(L10n.pick(isZh, "缩小", "Zoom Out")) {
+                model?.zoomBy(0.8)
+            }
+            .keyboardShortcut("-", modifiers: [.command])
+            .disabled(model == nil)
+
+            Button(L10n.pick(isZh, "实际像素 (100%)", "Actual Pixels (100%)")) {
+                model?.zoomActualPixels()
+            }
+            .keyboardShortcut("0", modifiers: [.command])
+            .disabled(model == nil)
+
+            Button(L10n.pick(isZh, "适应窗口居中", "Fit to Window")) {
+                model?.resetView()
+            }
+            .keyboardShortcut("1", modifiers: [.command])
+            .disabled(model == nil)
+
+            Divider()
+
+            Button(L10n.pick(isZh, "水平镜像预览", "Flip View Horizontal")) {
+                model?.toggleFlipHorizontal()
+            }
+            .disabled(model == nil)
+
+            Button(L10n.pick(isZh, "独立分屏校型浮窗", "Split Canvas Floating Panel")) {
+                let next = snap.splitPreview.mode == "off" ? "canvas_mirror" : "off"
+                model?.setSplitViewMode(next)
+            }
+            .disabled(model == nil)
+
+            Button(L10n.pick(isZh, "重置旋转角度", "Reset Rotation")) {
+                model?.resetRotation()
+            }
+            .disabled(model == nil)
+
+            Button(L10n.pick(isZh, "显示/隐藏参考网格", "Toggle Grid")) {
+                model?.toggleGrid()
+            }
+            .keyboardShortcut("'", modifiers: [.command])
+            .disabled(model == nil)
+
+            Divider()
+
+            Button(L10n.pick(isZh, "显示/隐藏右侧检查器", "Toggle Inspector")) {
+                model?.isInspectorPresented.toggle()
+            }
+            .keyboardShortcut("i", modifiers: [.command, .option])
+            .disabled(model == nil)
+
+            Button(L10n.pick(isZh, "沉浸画布模式", "Toggle Immersive Mode")) {
+                model?.toggleImmersive()
+            }
+            .disabled(model == nil)
+
+            if snap.tabs.count > 1 {
+                Divider()
+                Button(L10n.pick(isZh, "上一个画布标签", "Show Previous Tab")) {
+                    let prev = (snap.activeTabIndex - 1 + snap.tabs.count) % snap.tabs.count
+                    model?.switchDocumentTab(prev)
+                }
+                .keyboardShortcut(.tab, modifiers: [.control, .shift])
+
+                Button(L10n.pick(isZh, "下一个画布标签", "Show Next Tab")) {
+                    let next = (snap.activeTabIndex + 1) % snap.tabs.count
+                    model?.switchDocumentTab(next)
+                }
+                .keyboardShortcut(.tab, modifiers: [.control])
+            }
+
+            Divider()
+
+            Menu(L10n.pick(isZh, "外观模式", "Appearance")) {
+                ForEach(["system", "light", "dark"], id: \.self) { mode in
+                    Button {
+                        registry.setThemeModeAll(mode)
+                    } label: {
+                        if snap.themeMode == mode {
+                            Label(L10n.appearanceLabel(isZh: isZh, mode: mode), systemImage: "checkmark")
+                        } else {
+                            Text(L10n.appearanceLabel(isZh: isZh, mode: mode))
+                        }
+                    }
+                }
+            }
+
+            Menu(L10n.pick(isZh, "界面语言", "Language")) {
+                Button {
+                    registry.setLocaleAll("zh-CN")
+                } label: {
+                    if isZh {
+                        Label("简体中文", systemImage: "checkmark")
+                    } else {
+                        Text("简体中文")
+                    }
+                }
+                Button {
+                    registry.setLocaleAll("en-US")
+                } label: {
+                    if !isZh {
+                        Label("English", systemImage: "checkmark")
+                    } else {
+                        Text("English")
+                    }
+                }
+            }
+        }
+
+        CommandMenu(L10n.pick(isZh, "工具与协同", "Tools & Studio")) {
+            ForEach(ToolDescriptor.railTools) { tool in
+                let sc = model?.shortcutLabel(for: tool) ?? tool.shortcut
+                Button("\(tool.label(isZh: isZh)) (\(sc))") {
+                    model?.selectTool(tool.id)
+                }
+                .disabled(model == nil)
+            }
+
+            Divider()
+
+            Button(L10n.pick(isZh, "独立参考图浮窗", "Reference Image Panel")) {
+                model?.toggleReferenceWindow()
+            }
+            .keyboardShortcut("r", modifiers: [.command, .option])
+            .disabled(model == nil)
+
+            Button(L10n.pick(isZh, "Blender 3D 联动", "Blender 3D Bridge")) {
+                model?.showBlenderPopover = true
+            }
+            .disabled(model == nil)
+
+            Button(L10n.pick(isZh, "逐帧动画时间轴", "Animation Timeline")) {
+                model?.toggleAnimationTimeline()
+            }
+            .disabled(model == nil)
+
+            Button(L10n.pick(isZh, "AI 提案分支对比演示", "Demo AI Proposal Branch")) {
+                model?.triggerDemoAiProposal()
+            }
+            .disabled(model == nil)
+
+            Divider()
+
+            Button(L10n.pick(isZh, "画布内延时回放", "Replay in Canvas")) {
+                model?.toggleReplayMode()
+            }
+            .disabled(model == nil)
+        }
+
+        CommandGroup(after: .windowArrangement) {
+            Divider()
+
+            Button(L10n.pick(isZh, "参考图浮动窗口", "Reference Image Panel")) {
+                model?.toggleReferenceWindow()
+            }
+            .disabled(model == nil)
+
+            Button(L10n.pick(isZh, "分屏校型浮动窗口", "Split Preview Panel")) {
+                let next = snap.splitPreview.mode == "off" ? "canvas_mirror" : "off"
+                model?.setSplitViewMode(next)
+            }
+            .disabled(model == nil)
+
+            Button(L10n.pick(isZh, "滤镜与实时调色浮动窗口", "Filters & Adjustments Panel")) {
+                model?.showFilterPanel.toggle()
+            }
+            .disabled(model == nil)
+        }
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    var registry: WorkspaceRegistry = WorkspaceRegistry.shared
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        registry.routeOpenedURLs(urls)
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            registry.openNewWorkspaceWindow?()
+        }
+        return true
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard registry.anyUnsavedChanges() else {
+            return .terminateNow
+        }
+        let dirty = registry.dirtyModels()
+        let isZh = registry.isZh
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        if dirty.count == 1, let single = dirty.first {
+            alert.messageText = L10n.pick(
+                isZh,
+                "退出前是否保存「\(single.documentTitle)」？",
+                "Save changes to \"\(single.documentTitle)\" before quitting?"
+            )
+            alert.informativeText = L10n.pick(
+                isZh,
+                "如果不保存，自上次保存以来的绘制内容将会丢失。",
+                "Your unsaved changes will be lost if you don't save."
+            )
+        } else {
+            alert.messageText = L10n.pick(
+                isZh,
+                "有 \(dirty.count) 个文档尚未保存，是否保存？",
+                "You have \(dirty.count) documents with unsaved changes."
+            )
+            alert.informativeText = L10n.pick(
+                isZh,
+                "如果不保存，未保存的绘制内容将会丢失。",
+                "Your unsaved changes will be lost if you don't save."
+            )
+        }
+        alert.addButton(withTitle: L10n.pick(isZh, "全部保存", "Save All"))
+        alert.addButton(withTitle: L10n.cancel(isZh: isZh))
+        let dontSaveBtn = alert.addButton(withTitle: L10n.dontSave(isZh: isZh))
+        dontSaveBtn.hasDestructiveAction = true
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            registry.saveAllDirtyModels(dirty) { allSaved in
+                NSApp.reply(toApplicationShouldTerminate: allSaved)
+            }
+            return .terminateLater
+        case .alertThirdButtonReturn:
+            for model in dirty {
+                model.discardOwnedAutosaves()
+            }
+            return .terminateNow
+        default:
+            return .terminateCancel
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        registry.shutdownAll()
+    }
+}

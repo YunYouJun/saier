@@ -1,8 +1,66 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use saier_brush::{PressureEnvelope, VectorEraseMode};
 use saier_command::{CommitId, MergeStrategy, NodePropsPatch};
-use saier_scene::{BlendMode, NodeId, RectU32, SemanticMeta, SemanticRole};
+use saier_scene::{
+    linear_to_srgb_f32, srgb_to_linear_f32, BlendMode, NodeId, RectU32, SemanticMeta, SemanticRole,
+};
+use saier_timelapse::{RecordedStroke, TimelapseStats, TrajectoryStats, VideoEncoderBackend};
+
+/// Color space encoding of `[r, g, b, a]` color parameters passed to MCP tools.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorSpaceInput {
+    #[default]
+    Srgb,
+    Linear,
+}
+
+impl ColorSpaceInput {
+    #[must_use]
+    pub fn to_linear_rgba(self, rgba: [f32; 4]) -> [f32; 4] {
+        let a = rgba[3].clamp(0.0, 1.0);
+        match self {
+            Self::Srgb => [
+                srgb_to_linear_f32(rgba[0]),
+                srgb_to_linear_f32(rgba[1]),
+                srgb_to_linear_f32(rgba[2]),
+                a,
+            ],
+            Self::Linear => [
+                rgba[0].clamp(0.0, 1.0),
+                rgba[1].clamp(0.0, 1.0),
+                rgba[2].clamp(0.0, 1.0),
+                a,
+            ],
+        }
+    }
+
+    #[must_use]
+    pub fn to_srgb_rgba(self, rgba: [f32; 4]) -> [f32; 4] {
+        let a = rgba[3].clamp(0.0, 1.0);
+        match self {
+            Self::Srgb => [
+                rgba[0].clamp(0.0, 1.0),
+                rgba[1].clamp(0.0, 1.0),
+                rgba[2].clamp(0.0, 1.0),
+                a,
+            ],
+            Self::Linear => [
+                linear_to_srgb_f32(rgba[0]),
+                linear_to_srgb_f32(rgba[1]),
+                linear_to_srgb_f32(rgba[2]),
+                a,
+            ],
+        }
+    }
+}
+
+fn default_one() -> usize {
+    1
+}
 
 fn default_main_branch() -> String {
     "main".to_owned()
@@ -10,6 +68,10 @@ fn default_main_branch() -> String {
 
 fn default_subdivisions() -> usize {
     12
+}
+
+fn default_shape_subdivisions() -> usize {
+    8
 }
 
 fn default_envelope() -> PressureEnvelope {
@@ -22,6 +84,26 @@ fn default_brush_radius() -> f32 {
 
 fn default_tolerance() -> f32 {
     0.1
+}
+
+fn default_brush_preset() -> String {
+    "pen".to_owned()
+}
+
+fn default_stroke_color() -> [f32; 4] {
+    [0.0, 0.0, 0.0, 1.0]
+}
+
+fn default_pressure() -> f32 {
+    1.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -144,6 +226,9 @@ pub enum LayerMutateAction {
         node_id: NodeId,
         semantic: SemanticMeta,
     },
+    Clear {
+        node_id: NodeId,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -160,6 +245,10 @@ pub struct LayerMutateResult {
     pub node_id: NodeId,
 }
 
+fn default_feather_px() -> f32 {
+    0.0
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VectorDrawStrokesParams {
     #[serde(default = "default_main_branch")]
@@ -169,7 +258,41 @@ pub struct VectorDrawStrokesParams {
     #[serde(default = "default_brush_radius")]
     pub radius: f32,
     pub color: [f32; 4],
+    #[serde(default)]
+    pub color_space: ColorSpaceInput,
+    #[serde(default)]
+    pub opacity: Option<f32>,
+    #[serde(default)]
+    pub hardness: Option<f32>,
+    #[serde(default)]
+    pub texture_kind: Option<String>,
+    #[serde(default)]
+    pub texture_strength: Option<f32>,
+    #[serde(default)]
+    pub texture_scale: Option<f32>,
+    #[serde(default)]
+    pub texture_edge_only: Option<f32>,
+    #[serde(default)]
+    pub wet_edge: Option<f32>,
+    #[serde(default)]
+    pub dilution: Option<f32>,
+    #[serde(default)]
+    pub size_jitter: Option<f32>,
+    #[serde(default)]
+    pub scatter: Option<f32>,
+    #[serde(default)]
+    pub roundness: Option<f32>,
+    #[serde(default)]
+    pub rotation: Option<f32>,
     pub keypoints: Vec<[f32; 2]>,
+    #[serde(default)]
+    pub keypoint_pressures: Option<Vec<f32>>,
+    #[serde(default = "default_true")]
+    pub smooth: bool,
+    #[serde(default)]
+    pub sharp_corners: Option<Vec<usize>>,
+    #[serde(default)]
+    pub closed: bool,
     #[serde(default = "default_subdivisions")]
     pub subdivisions_per_segment: usize,
     #[serde(default = "default_envelope")]
@@ -186,6 +309,32 @@ pub struct VectorDrawStrokesResult {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RasterFillShapeParams {
+    #[serde(default = "default_main_branch")]
+    pub branch: String,
+    pub layer_id: NodeId,
+    pub keypoints: Vec<[f32; 2]>,
+    #[serde(default = "default_true")]
+    pub smooth: bool,
+    #[serde(default)]
+    pub sharp_corners: Option<Vec<usize>>,
+    #[serde(default = "default_shape_subdivisions")]
+    pub subdivisions_per_segment: usize,
+    pub color: [f32; 4],
+    #[serde(default)]
+    pub color_space: ColorSpaceInput,
+    #[serde(default = "default_feather_px")]
+    pub feather_px: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RasterFillShapeResult {
+    pub commit_id: CommitId,
+    pub filled_pixel_count: usize,
+    pub touched_tile_count: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SmartFloodFillParams {
     #[serde(default = "default_main_branch")]
     pub branch: String,
@@ -194,6 +343,8 @@ pub struct SmartFloodFillParams {
     pub reference_layers: Vec<NodeId>,
     pub seed_points: Vec<[u32; 2]>,
     pub color: [f32; 4],
+    #[serde(default)]
+    pub color_space: ColorSpaceInput,
     #[serde(default = "default_tolerance")]
     pub tolerance: f32,
     #[serde(default)]
@@ -209,6 +360,8 @@ pub struct SmartFloodFillResult {
     pub commit_id: CommitId,
     pub filled_pixel_count: usize,
     pub touched_tile_count: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub ignored_seed_count: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -250,4 +403,274 @@ pub struct VectorEraseIntersectionResult {
     pub before_stroke_count: usize,
     pub after_stroke_count: usize,
     pub touched_tile_count: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StrokePointInput {
+    pub x: f32,
+    pub y: f32,
+    #[serde(default = "default_pressure")]
+    pub pressure: f32,
+    #[serde(default)]
+    pub tilt_x: f32,
+    #[serde(default)]
+    pub tilt_y: f32,
+    #[serde(default)]
+    pub time_ms: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RasterDrawStrokesParams {
+    #[serde(default = "default_main_branch")]
+    pub branch: String,
+    pub layer_id: NodeId,
+    #[serde(default = "default_brush_preset")]
+    pub brush_preset: String,
+    #[serde(default = "default_brush_radius")]
+    pub radius: f32,
+    #[serde(default = "default_stroke_color")]
+    pub color: [f32; 4],
+    #[serde(default)]
+    pub color_space: ColorSpaceInput,
+    #[serde(default)]
+    pub opacity: Option<f32>,
+    #[serde(default)]
+    pub hardness: Option<f32>,
+    #[serde(default)]
+    pub texture_kind: Option<String>,
+    #[serde(default)]
+    pub texture_strength: Option<f32>,
+    #[serde(default)]
+    pub texture_scale: Option<f32>,
+    #[serde(default)]
+    pub texture_edge_only: Option<f32>,
+    #[serde(default)]
+    pub wet_edge: Option<f32>,
+    #[serde(default)]
+    pub dilution: Option<f32>,
+    #[serde(default)]
+    pub size_jitter: Option<f32>,
+    #[serde(default)]
+    pub scatter: Option<f32>,
+    #[serde(default)]
+    pub roundness: Option<f32>,
+    #[serde(default)]
+    pub rotation: Option<f32>,
+    #[serde(default)]
+    pub erase: bool,
+    #[serde(default)]
+    pub keypoints: Vec<[f32; 2]>,
+    #[serde(default)]
+    pub keypoint_pressures: Option<Vec<f32>>,
+    #[serde(default = "default_true")]
+    pub smooth: bool,
+    #[serde(default)]
+    pub sharp_corners: Option<Vec<usize>>,
+    #[serde(default)]
+    pub closed: bool,
+    #[serde(default)]
+    pub points: Option<Vec<StrokePointInput>>,
+    #[serde(default = "default_subdivisions")]
+    pub subdivisions_per_segment: usize,
+    #[serde(default = "default_envelope")]
+    pub envelope: PressureEnvelope,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RasterDrawStrokesResult {
+    pub commit_id: CommitId,
+    pub point_count: usize,
+    pub dab_count: usize,
+    pub touched_tile_count: usize,
+    pub recorded_in_trajectory: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RecordingGetStatusParams {
+    #[serde(default = "default_true")]
+    pub flush: bool,
+    #[serde(default)]
+    pub include_strokes: bool,
+    #[serde(default)]
+    pub include_zstd_base64: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordingStatusResult {
+    pub timelapse_attached: bool,
+    pub timelapse_enabled: bool,
+    pub timelapse_record_branch: Option<String>,
+    pub timelapse_max_dim: Option<u32>,
+    pub timelapse: TimelapseStats,
+    pub trajectory_enabled: bool,
+    #[serde(default = "default_true")]
+    pub hover_trajectory_enabled: bool,
+    pub trajectory: TrajectoryStats,
+    pub staged_proposal_strokes: BTreeMap<String, usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strokes: Option<Vec<RecordedStroke>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trajectory_zstd_base64: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RecordingConfigureParams {
+    #[serde(default)]
+    pub timelapse_enabled: Option<bool>,
+    #[serde(default)]
+    pub trajectory_enabled: Option<bool>,
+    #[serde(default)]
+    pub hover_trajectory_enabled: Option<bool>,
+    #[serde(default)]
+    pub timelapse_max_dim: Option<u32>,
+    #[serde(default)]
+    pub clear_timelapse: bool,
+    #[serde(default)]
+    pub clear_trajectory: bool,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordingExportKind {
+    TrajectoryJson,
+    TrajectoryZstd,
+    TrajectoryReplayFrame,
+    TrajectoryVideo,
+    TimelapsePngSequence,
+    TimelapseVideo,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RecordingExportParams {
+    pub kind: RecordingExportKind,
+    #[serde(default = "default_main_branch")]
+    pub branch: String,
+    #[serde(default)]
+    pub output_path: Option<String>,
+    #[serde(default)]
+    pub max_dim: Option<u32>,
+    #[serde(default)]
+    pub target_seconds: Option<u32>,
+    #[serde(default)]
+    pub end_hold_secs: Option<f32>,
+    #[serde(default)]
+    pub fps: Option<u32>,
+    #[serde(default)]
+    pub progress: Option<f32>,
+    #[serde(default)]
+    pub paper_rgba: Option<[u8; 4]>,
+    #[serde(default)]
+    pub include_png_base64: bool,
+    #[serde(default = "default_true")]
+    pub show_cursor: bool,
+    #[serde(default = "default_true")]
+    pub include_hover: bool,
+    #[serde(default = "default_true")]
+    pub animate_fills: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecordingExportResult {
+    pub kind: RecordingExportKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend: Option<VideoEncoderBackend>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stroke_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<f32>,
+    pub bytes_written: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_base64: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strokes: Option<Vec<RecordedStroke>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub png_base64: Option<String>,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectIoAction {
+    Save,
+    Load,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProjectIoParams {
+    pub action: ProjectIoAction,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectIoResult {
+    pub action: ProjectIoAction,
+    pub path: String,
+    pub canvas_size: (u32, u32),
+    pub total_commits: usize,
+    pub written_tiles: usize,
+    pub timelapse_frames: usize,
+    pub trajectory_strokes: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PointerMoveParams {
+    #[serde(default = "default_main_branch")]
+    pub branch: String,
+    #[serde(default)]
+    pub keypoints: Vec<[f32; 2]>,
+    #[serde(default)]
+    pub points: Option<Vec<StrokePointInput>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PointerMoveResult {
+    pub point_count: usize,
+    pub recorded: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HistoryStepParams {
+    #[serde(default = "default_main_branch")]
+    pub branch: String,
+    #[serde(default = "default_one")]
+    pub steps: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryStepResult {
+    pub branch: String,
+    pub commit_id: CommitId,
+    pub applied_steps: usize,
+    pub can_redo: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BatchOpInput {
+    pub tool: String,
+    #[serde(default)]
+    pub arguments: serde_json::Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BatchExecuteParams {
+    #[serde(default = "default_main_branch")]
+    pub branch: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    pub operations: Vec<BatchOpInput>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BatchExecuteResult {
+    pub branch: String,
+    pub commit_id: Option<CommitId>,
+    pub operation_count: usize,
+    pub results: Vec<serde_json::Value>,
 }

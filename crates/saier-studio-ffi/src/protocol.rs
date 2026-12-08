@@ -1,0 +1,1826 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use saier_brush::{BrushTextureKind, GlobalPressureCurve, PressureCurvePreset};
+use saier_scene::{AdjustmentSpec, BlendMode, NodeId};
+use saier_studio::controller::{
+    ActiveTool, ReplaySource, StudioAction, StudioController, StudioViewModel, TransformMode,
+};
+use saier_studio::filters::poster_gradient_map_spec;
+use saier_studio::i18n::Locale;
+use saier_studio::keymap::{KeyChord, KeyCodeName, KeymapPreset};
+use saier_studio::prefs::SplitViewMode;
+use saier_studio::rulers::{RulerMode, SymmetryMode};
+use serde::{Deserialize, Serialize};
+
+/// Flattened, UI-ready projection of a single layer row for native frontends.
+#[derive(Clone, Debug, Serialize)]
+pub struct MacLayerItem {
+    pub id: u64,
+    pub parent_id: Option<u64>,
+    pub name: String,
+    pub kind: String,
+    pub visible: bool,
+    pub opacity: f32,
+    pub blend_mode: String,
+    pub clipping_mask: bool,
+    pub lock_alpha: bool,
+    pub is_active: bool,
+    pub is_group: bool,
+    pub is_adjustment: bool,
+    pub depth: usize,
+    pub has_mask: bool,
+    pub mask_enabled: bool,
+    pub editing_mask: bool,
+    pub collapsed: bool,
+}
+
+/// Recent artwork entry projected for macOS Open Recent menus.
+#[derive(Clone, Debug, Serialize)]
+pub struct MacRecentArtwork {
+    pub path: String,
+    pub title: String,
+    pub format_badge: String,
+    pub exists: bool,
+    pub pinned: bool,
+}
+
+/// Document tab summary for multi-tab workspace bar.
+#[derive(Clone, Debug, Serialize)]
+pub struct MacDocumentTab {
+    pub id: u64,
+    pub index: usize,
+    pub title: String,
+    pub dirty: bool,
+    pub active: bool,
+    pub document_generation: u64,
+}
+
+/// Reference image window state.
+#[derive(Clone, Debug, Serialize)]
+pub struct MacReferenceImageView {
+    pub visible: bool,
+    pub loaded: bool,
+    pub width: u32,
+    pub height: u32,
+    pub zoom: f32,
+    pub flip_h: bool,
+    pub grayscale: bool,
+    pub rev: u64,
+}
+
+/// Live Blender loopback bridge & runtime state.
+#[derive(Clone, Debug, Serialize)]
+pub struct MacBlenderBridgeView {
+    pub running: bool,
+    pub port: u16,
+    pub sync_count: u64,
+    pub has_depth_pass: bool,
+    pub depth_split_t: f32,
+    pub status_note: String,
+    pub blender_detected: bool,
+    pub blender_path: Option<String>,
+    pub blender_version: Option<String>,
+    pub blender_source: Option<String>,
+    pub extension_installed: bool,
+    pub install_in_progress: bool,
+}
+
+/// Saved custom brush preset summary.
+#[derive(Clone, Debug, Serialize)]
+pub struct MacCustomBrushPreset {
+    pub id: String,
+    pub name: String,
+    pub radius: f32,
+    pub opacity: f32,
+}
+
+/// Frame-by-frame animation timeline state.
+#[derive(Clone, Debug, Serialize)]
+pub struct MacAnimationView {
+    pub enabled: bool,
+    pub playing: bool,
+    pub fps: f32,
+    pub current_frame: usize,
+    pub frame_count: usize,
+    pub frame_names: Vec<String>,
+    pub onion_skin_enabled: bool,
+    pub onion_skin_opacity: f32,
+}
+
+/// Split-view preview / value-check state.
+#[derive(Clone, Debug, Serialize)]
+pub struct MacSplitPreviewView {
+    pub mode: String,
+    pub grayscale: bool,
+    pub width: u32,
+    pub height: u32,
+    pub rev: u64,
+}
+
+/// JSON-serializable state snapshot consumed by the macOS SwiftUI thin shell.
+#[derive(Clone, Debug, Serialize)]
+pub struct MacStudioSnapshot {
+    pub revision: u64,
+    pub locale: String,
+    pub canvas_width: u32,
+    pub canvas_height: u32,
+    pub has_unsaved_changes: bool,
+    pub current_project_path: Option<String>,
+    pub autosave_available: bool,
+    pub pending_crash_summary: Option<String>,
+    pub tool: String,
+    pub brush_radius: f32,
+    pub brush_opacity: f32,
+    pub brush_hardness: f32,
+    pub brush_roundness: f32,
+    pub brush_texture: String,
+    pub brush_texture_strength: f32,
+    pub brush_rotation: f32,
+    pub brush_angle_follow: bool,
+    pub brush_scatter: f32,
+    pub brush_size_jitter: f32,
+    pub brush_angle_jitter: f32,
+    pub watercolor_dilution: f32,
+    pub watercolor_persistence: f32,
+    pub watercolor_wet_edge: f32,
+    pub smudge_sample_all_layers: bool,
+    pub custom_presets: Vec<MacCustomBrushPreset>,
+    pub active_custom_preset_id: Option<String>,
+    pub pressure_curve_points: [[f32; 2]; 4],
+    pub keymap_preset: String,
+    pub stabilizer_level: u8,
+    pub stabilizer_label: String,
+    pub pressure_affects_size: bool,
+    pub pressure_affects_opacity: bool,
+    pub color: [f32; 4],
+    pub secondary_color: [f32; 4],
+    pub transparent_erase_mode: bool,
+    pub recent_colors: Vec<[f32; 4]>,
+    pub user_swatches: Vec<[f32; 4]>,
+    pub zoom: f32,
+    pub rotation_deg: f32,
+    pub flip_h: bool,
+    pub show_grid: bool,
+    pub dark_theme: bool,
+    pub theme_mode: String,
+    pub active_theme_id: String,
+    pub status_message: String,
+    pub cursor_doc_pos: Option<[f32; 2]>,
+    pub fps: f64,
+    pub is_drawing: bool,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub has_clipboard: bool,
+    pub active_layer_id: Option<u64>,
+    pub layers: Vec<MacLayerItem>,
+    pub recent_artworks: Vec<MacRecentArtwork>,
+    pub tool_shortcuts: BTreeMap<String, String>,
+    pub thumbnails_rev: u64,
+    pub navigator_rev: u64,
+    pub tabs: Vec<MacDocumentTab>,
+    pub active_tab_index: usize,
+    pub active_proposal_id: Option<String>,
+    pub proposal_opacity: f32,
+    pub proposal_split_mode: bool,
+    pub proposal_split_x: f32,
+    pub timelapse_recording: bool,
+    pub hover_trajectory_enabled: bool,
+    pub timelapse_frames: usize,
+    pub timelapse_bytes: usize,
+    pub trajectory_strokes: usize,
+    pub replay_mode: bool,
+    pub replay_playing: bool,
+    pub replay_progress: f32,
+    pub replay_source: String,
+    pub replay_show_cursor: bool,
+    pub background_job_label: Option<String>,
+    pub ref_image: MacReferenceImageView,
+    pub blender_bridge: MacBlenderBridgeView,
+    pub symmetry_mode: String,
+    pub symmetry_radial_count: u8,
+    pub symmetry_axis_screen: [f32; 2],
+    pub ruler_mode: String,
+    pub has_selection: bool,
+    pub selection_segments_screen: Vec<[f32; 4]>,
+    pub active_rect_preview_screen: Option<[[f32; 2]; 4]>,
+    pub free_transform_active: bool,
+    pub transform_mode: String,
+    pub transform_corners_screen: Option<[[f32; 2]; 4]>,
+    pub transform_rotate_knob_screen: Option<[f32; 2]>,
+    pub transform_mesh_points_screen: Vec<[f32; 2]>,
+    pub transform_summary: Option<String>,
+    pub straight_line_preview_screen: Option<[[f32; 2]; 2]>,
+    pub stabilizer_guide_screen: Option<[[f32; 2]; 2]>,
+    pub eyedropper_loupe_pos: Option<[f32; 2]>,
+    pub eyedropper_loupe_color: Option<[f32; 4]>,
+    pub eyedropper_compare_color: Option<[f32; 4]>,
+    pub vector_control_points_screen: Vec<[f32; 4]>,
+    pub vector_curve_preview_screen: Vec<[f32; 2]>,
+    pub animation: MacAnimationView,
+    pub split_preview: MacSplitPreviewView,
+}
+
+/// JSON-deserializable commands dispatched from the macOS SwiftUI thin shell.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MacStudioCommand {
+    SelectTool {
+        tool: String,
+    },
+    SetBrushRadius {
+        value: f32,
+    },
+    SetBrushOpacity {
+        value: f32,
+    },
+    SetBrushHardness {
+        value: f32,
+    },
+    SetBrushTexture {
+        texture: String,
+    },
+    SetBrushTextureStrength {
+        value: f32,
+    },
+    SetBrushRoundness {
+        value: f32,
+    },
+    SetBrushRotation {
+        value: f32,
+    },
+    SetBrushAngleFollow {
+        enabled: bool,
+    },
+    SetBrushScatter {
+        value: f32,
+    },
+    SetBrushSizeJitter {
+        value: f32,
+    },
+    SetBrushAngleJitter {
+        value: f32,
+    },
+    SetWatercolorDilution {
+        value: f32,
+    },
+    SetWatercolorPersistence {
+        value: f32,
+    },
+    SetWatercolorWetEdge {
+        value: f32,
+    },
+    SetSmudgeSampleAllLayers {
+        enabled: bool,
+    },
+    SaveCustomBrushPreset,
+    SelectCustomBrushPreset {
+        id: String,
+    },
+    DeleteCustomBrushPreset {
+        id: String,
+    },
+    ExportBrushPackage,
+    ImportBrushPackage,
+    ApplyPressureCurvePreset {
+        preset: String,
+    },
+    SetGlobalPressureCurve {
+        points: [[f32; 2]; 4],
+    },
+    SetKeymapPreset {
+        preset: String,
+    },
+    SetStabilizerLevel {
+        level: u8,
+    },
+    SetPressureAffectsSize {
+        enabled: bool,
+    },
+    SetPressureAffectsOpacity {
+        enabled: bool,
+    },
+    SetColor {
+        rgba: [f32; 4],
+    },
+    SetSecondaryColor {
+        rgba: [f32; 4],
+    },
+    SwapColors,
+    ToggleTransparentColor,
+    AddUserSwatch {
+        rgba: [f32; 4],
+    },
+    Undo,
+    Redo,
+    ResetView,
+    ZoomBy {
+        factor: f32,
+    },
+    ZoomActualPixels,
+    ToggleFlipHorizontal,
+    RotateByDeg {
+        deg: f32,
+    },
+    ResetRotation,
+    ToggleGrid,
+    ToggleTheme,
+    SetDarkTheme {
+        dark: bool,
+    },
+    SetSystemAppearance {
+        prefers_light: bool,
+    },
+    AddRasterLayer,
+    AddVectorLayer,
+    AddGroupLayer,
+    SelectLayer {
+        id: u64,
+    },
+    DeleteLayer {
+        id: u64,
+    },
+    DuplicateLayer {
+        id: u64,
+    },
+    ClearLayer {
+        id: u64,
+    },
+    MergeLayerDown {
+        id: u64,
+    },
+    MoveLayerUp {
+        id: u64,
+    },
+    MoveLayerDown {
+        id: u64,
+    },
+    SetLayerVisible {
+        id: u64,
+        visible: bool,
+    },
+    SetLayerOpacity {
+        id: u64,
+        opacity: f32,
+    },
+    SetLayerBlendMode {
+        id: u64,
+        blend_mode: String,
+    },
+    SetLayerLockAlpha {
+        id: u64,
+        locked: bool,
+    },
+    SetLayerClipping {
+        id: u64,
+        clipping: bool,
+    },
+    RenameLayer {
+        id: u64,
+        name: String,
+    },
+    NewCanvas {
+        width: u32,
+        height: u32,
+    },
+    SaveProject {
+        #[serde(default)]
+        tab_id: Option<u64>,
+        #[serde(default)]
+        expected_generation: Option<u64>,
+    },
+    SaveProjectAs {
+        path: String,
+        #[serde(default)]
+        tab_id: Option<u64>,
+        #[serde(default)]
+        expected_generation: Option<u64>,
+    },
+    LoadProjectFrom {
+        path: String,
+    },
+    ExportPngTo {
+        path: String,
+    },
+    ExportPsdTo {
+        path: String,
+    },
+    ImportImageAsLayer {
+        path: String,
+    },
+    SetLocale {
+        locale: String,
+    },
+    // P0: Autosave, Crash Recovery & Drag-and-Drop
+    RestoreAutosave,
+    DiscardAutosave,
+    DiscardOwnedAutosaves,
+    DismissCrashNotice,
+    DropFile {
+        path: String,
+    },
+    // P0: Free Transform
+    BeginFreeTransform,
+    CommitFreeTransform,
+    CancelFreeTransform,
+    SetTransformMode {
+        mode: String,
+    },
+    FlipTransformHorizontal,
+    FlipTransformVertical,
+    TransformRotateByDeg {
+        deg: f32,
+    },
+    TransformScaleBy {
+        factor: f32,
+    },
+    // M3: Document Tabs
+    NewDocumentTab {
+        width: u32,
+        height: u32,
+    },
+    SwitchDocumentTab {
+        index: usize,
+    },
+    CloseDocumentTab {
+        index: usize,
+    },
+    // M3: AI Proposal
+    TriggerDemoAiProposal,
+    ProposalSetOpacity {
+        value: f32,
+    },
+    ProposalSetSplitMode {
+        enabled: bool,
+    },
+    ProposalSetSplitX {
+        value: f32,
+    },
+    ProposalAccept,
+    ProposalFork,
+    ProposalReject,
+    // M3: Timelapse & Replay
+    ToggleTimelapseRecording,
+    ToggleHoverTrajectory,
+    ClearTimelapseRecording,
+    ToggleReplayMode,
+    SetReplaySource {
+        source: String,
+    },
+    ToggleReplayShowCursor,
+    ToggleReplayPlaying,
+    SetReplayProgress {
+        progress: f32,
+    },
+    ExportTimelapseMp4To {
+        path: String,
+        target_secs: Option<u32>,
+    },
+    ExportTrajectoryMp4To {
+        path: String,
+    },
+    // M3: Reference Image
+    ToggleReferenceWindow,
+    LoadReferenceImage {
+        path: String,
+    },
+    ClearReferenceImage,
+    ToggleReferenceFlipH,
+    ToggleReferenceGrayscale,
+    SetReferenceZoom {
+        zoom: f32,
+    },
+    PickReferenceColor {
+        x: u32,
+        y: u32,
+    },
+    // M3: Blender 3D Bridge & Runtime
+    ToggleBridgeServer,
+    FreezeBlenderLayers,
+    ClearBlenderLayers,
+    SplitBlenderByDepth {
+        threshold: f32,
+    },
+    ApplyPosterGradientMapPreset {
+        preset: String,
+    },
+    RefreshBlenderDetection,
+    InstallBlenderOnDemand,
+    InstallBlenderBridgeExtension,
+    SetCustomBlenderPath {
+        path: Option<String>,
+    },
+    LaunchBlenderWithBridge {
+        blend_path: Option<String>,
+    },
+    // M3: Guides, Symmetry, Selection, Masks, Filters & Document Transforms
+    SetSymmetryMode {
+        mode: String,
+    },
+    SetSymmetryRadialCount {
+        count: u8,
+    },
+    SetRulerMode {
+        mode: String,
+    },
+    SelectAll,
+    Deselect,
+    InvertSelection,
+    AddLayerMask {
+        id: u64,
+    },
+    DeleteLayerMask {
+        id: u64,
+    },
+    ToggleLayerMaskEnabled {
+        id: u64,
+    },
+    ToggleEditLayerMask {
+        id: u64,
+    },
+    ApplyHueSaturation {
+        hue_deg: f32,
+        sat_delta: f32,
+        light_delta: f32,
+    },
+    PreviewHueSaturation {
+        hue_deg: f32,
+        sat_delta: f32,
+        light_delta: f32,
+    },
+    ApplyBrightnessContrast {
+        brightness: f32,
+        contrast: f32,
+    },
+    PreviewBrightnessContrast {
+        brightness: f32,
+        contrast: f32,
+    },
+    ApplyGaussianBlur {
+        radius: f32,
+    },
+    PreviewGaussianBlur {
+        radius: f32,
+    },
+    ApplyInvertColors,
+    PreviewInvertColors,
+    ApplyToneCurves {
+        rgb: Vec<[f32; 2]>,
+    },
+    PreviewToneCurves {
+        rgb: Vec<[f32; 2]>,
+    },
+    ApplyLevels {
+        black: f32,
+        gamma: f32,
+        white: f32,
+    },
+    PreviewLevels {
+        black: f32,
+        gamma: f32,
+        white: f32,
+    },
+    ApplyOutlineStroke {
+        width_px: f32,
+        color: [f32; 4],
+    },
+    PreviewOutlineStroke {
+        width_px: f32,
+        color: [f32; 4],
+    },
+    ApplyDropShadow {
+        offset_x: f32,
+        offset_y: f32,
+        blur_radius: f32,
+        color: [f32; 4],
+    },
+    PreviewDropShadow {
+        offset_x: f32,
+        offset_y: f32,
+        blur_radius: f32,
+        color: [f32; 4],
+    },
+    ApplyFilmGrain {
+        amount: f32,
+        monochrome: bool,
+        seed: u32,
+    },
+    PreviewFilmGrain {
+        amount: f32,
+        monochrome: bool,
+        seed: u32,
+    },
+    ApplyChromaticAberration {
+        shift_px: f32,
+        radial: bool,
+    },
+    PreviewChromaticAberration {
+        shift_px: f32,
+        radial: bool,
+    },
+    ApplyHalftoneDots {
+        cell_size: f32,
+        contrast: f32,
+        angle_deg: f32,
+    },
+    PreviewHalftoneDots {
+        cell_size: f32,
+        contrast: f32,
+        angle_deg: f32,
+    },
+    ClearFilterPreview,
+    FlipCanvasDocumentHorizontal,
+    FlipCanvasDocumentVertical,
+    #[serde(rename = "rotate_canvas_document_90_cw")]
+    RotateCanvasDocument90Cw,
+    ResizeCanvas {
+        width: u32,
+        height: u32,
+        anchor_center: bool,
+    },
+    // P1: Animation & Split Preview
+    ToggleAnimationTimeline,
+    AddAnimationFrame,
+    DuplicateAnimationFrame,
+    DeleteAnimationFrame,
+    SelectAnimationFrame {
+        index: usize,
+    },
+    ToggleAnimationPlayback,
+    SetAnimationFps {
+        fps: f32,
+    },
+    ToggleOnionSkin,
+    SetOnionSkinOpacity {
+        value: f32,
+    },
+    SetSplitViewMode {
+        mode: String,
+    },
+    ToggleSplitGrayscale,
+    // P2: Native macOS HIG & Pro App parity
+    SetThemeMode {
+        mode: String,
+        #[serde(default)]
+        prefers_light: bool,
+    },
+    ReorderLayer {
+        dragged_id: u64,
+        target_id: u64,
+        place_above: bool,
+    },
+    ToggleGroupCollapsed {
+        id: u64,
+    },
+    CutSelection,
+    CopySelection,
+    PasteClipboard,
+    ExpandSelection {
+        px: u32,
+    },
+    ContractSelection {
+        px: u32,
+    },
+    FeatherSelection {
+        px: u32,
+    },
+    SelectLayerOpacity {
+        id: u64,
+    },
+    CropToSelection,
+    AddAdjustmentLayer {
+        kind: String,
+    },
+    ClearRecentArtworks,
+    PruneMissingRecentArtworks,
+    TriggerKeyChord {
+        code: String,
+        #[serde(default)]
+        cmd: bool,
+        #[serde(default)]
+        shift: bool,
+        #[serde(default)]
+        alt: bool,
+    },
+}
+
+/// Projects [`StudioViewModel`] and controller state into a [`MacStudioSnapshot`].
+#[must_use]
+pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapshot {
+    let vm: StudioViewModel = ctrl.view_model_for_frame(false);
+    let store = ctrl.store();
+    let can_undo = store
+        .head_commit_id("main")
+        .ok()
+        .and_then(|head| store.commit_node(head))
+        .is_some_and(|node| node.parent.is_some());
+    let can_redo = store.can_redo("main");
+    let theme_mode = if !ctrl.is_theme_pinned() {
+        "system".to_owned()
+    } else if vm.dark_theme {
+        "dark".to_owned()
+    } else {
+        "light".to_owned()
+    };
+
+    let layers: Vec<MacLayerItem> = vm
+        .layers
+        .iter()
+        .map(|l| MacLayerItem {
+            id: l.id.0,
+            parent_id: l.parent_id.map(|p| p.0),
+            name: l.name.clone(),
+            kind: l.kind_label.to_owned(),
+            visible: l.visible,
+            opacity: l.opacity,
+            blend_mode: blend_mode_to_str(l.blend_mode).to_owned(),
+            clipping_mask: l.clipping_mask,
+            lock_alpha: l.lock_alpha,
+            is_active: l.is_active,
+            is_group: l.is_group,
+            is_adjustment: l.is_adjustment,
+            depth: l.depth,
+            has_mask: l.has_mask,
+            mask_enabled: l.mask_enabled,
+            editing_mask: l.editing_mask,
+            collapsed: l.collapsed,
+        })
+        .collect();
+
+    let recent_artworks: Vec<MacRecentArtwork> = vm
+        .recent_artworks
+        .iter()
+        .take(10)
+        .map(|r| MacRecentArtwork {
+            path: r.path.clone(),
+            title: r.title.clone(),
+            format_badge: r.format_badge.clone(),
+            exists: r.exists,
+            pinned: r.pinned,
+        })
+        .collect();
+
+    let mut tool_shortcuts: BTreeMap<String, String> = BTreeMap::new();
+    for (tool, fallback) in &vm.tool_shortcuts {
+        let label = vm
+            .keymap_snapshot
+            .chord_for(tool.key_command())
+            .map(|c| c.display_label_for_os(true))
+            .unwrap_or_else(|| fallback.clone());
+        tool_shortcuts.insert(tool_to_str(*tool).to_owned(), label);
+    }
+
+    let tabs: Vec<MacDocumentTab> = vm
+        .tabs
+        .iter()
+        .map(|t| MacDocumentTab {
+            id: t.id,
+            index: t.index,
+            title: t.title.clone(),
+            dirty: t.dirty,
+            active: t.active,
+            document_generation: t.document_generation,
+        })
+        .collect();
+
+    let custom_presets: Vec<MacCustomBrushPreset> = vm
+        .custom_presets
+        .iter()
+        .map(|p| MacCustomBrushPreset {
+            id: p.id.clone(),
+            name: p.name.clone(),
+            radius: p.radius,
+            opacity: p.opacity,
+        })
+        .collect();
+
+    let (_, _, _, ref_img_rev) = ctrl.reference_image_pixels();
+    let ref_image = MacReferenceImageView {
+        visible: vm.ref_image.visible,
+        loaded: vm.ref_image.loaded,
+        width: vm.ref_image.width,
+        height: vm.ref_image.height,
+        zoom: vm.ref_image.zoom,
+        flip_h: vm.ref_image.flip_h,
+        grayscale: vm.ref_image.grayscale,
+        rev: ref_img_rev,
+    };
+
+    let blender_bridge = MacBlenderBridgeView {
+        running: vm.blender_bridge.running,
+        port: vm.blender_bridge.port,
+        sync_count: vm.blender_bridge.sync_count,
+        has_depth_pass: vm.blender_bridge.has_depth_pass,
+        depth_split_t: vm.blender_bridge.depth_split_t,
+        status_note: vm.blender_bridge.status_note,
+        blender_detected: vm.blender_bridge.blender_detected,
+        blender_path: vm.blender_bridge.blender_path,
+        blender_version: vm.blender_bridge.blender_version,
+        blender_source: vm.blender_bridge.blender_source,
+        extension_installed: vm.blender_bridge.extension_installed,
+        install_in_progress: vm.blender_bridge.install_in_progress,
+    };
+
+    let selection_segments_screen: Vec<[f32; 4]> = vm
+        .selection_segments_screen
+        .iter()
+        .take(512)
+        .map(|&(a, b)| [a[0], a[1], b[0], b[1]])
+        .collect();
+
+    let (sp_w, sp_h, _, sp_rev) = ctrl.split_preview_pixels();
+    let split_preview = MacSplitPreviewView {
+        mode: split_view_mode_to_str(vm.workspace_layout.split_view).to_owned(),
+        grayscale: vm.workspace_layout.split_grayscale,
+        width: sp_w,
+        height: sp_h,
+        rev: sp_rev,
+    };
+
+    let animation = MacAnimationView {
+        enabled: vm.animation.enabled,
+        playing: vm.animation.playing,
+        fps: vm.animation.fps,
+        current_frame: vm.animation.current_frame,
+        frame_count: vm.animation.frame_count,
+        frame_names: vm.animation.frame_names,
+        onion_skin_enabled: vm.animation.onion_skin_enabled,
+        onion_skin_opacity: vm.animation.onion_skin_opacity,
+    };
+
+    let (eyedropper_loupe_pos, eyedropper_loupe_color) = match vm.eyedropper_loupe {
+        Some((pos, col)) => (Some(pos), Some(col)),
+        None => (None, None),
+    };
+
+    let vector_control_points_screen: Vec<[f32; 4]> = vm
+        .vector_control_points_screen
+        .iter()
+        .take(256)
+        .map(|&(pt, r, sel)| [pt[0], pt[1], r, if sel { 1.0 } else { 0.0 }])
+        .collect();
+
+    MacStudioSnapshot {
+        revision,
+        locale: vm.locale.code().to_owned(),
+        canvas_width: vm.canvas_width,
+        canvas_height: vm.canvas_height,
+        has_unsaved_changes: vm.has_unsaved_changes,
+        current_project_path: vm.current_project_path,
+        autosave_available: vm.autosave_available,
+        pending_crash_summary: vm.pending_crash_summary,
+        tool: tool_to_str(vm.tool).to_owned(),
+        brush_radius: vm.brush_radius,
+        brush_opacity: vm.brush_opacity,
+        brush_hardness: vm.brush_hardness,
+        brush_roundness: vm.brush_roundness,
+        brush_texture: vm.brush_texture.id().to_owned(),
+        brush_texture_strength: vm.brush_texture_strength,
+        brush_rotation: vm.brush_rotation,
+        brush_angle_follow: vm.brush_angle_follow,
+        brush_scatter: vm.brush_scatter,
+        brush_size_jitter: vm.brush_size_jitter,
+        brush_angle_jitter: vm.brush_angle_jitter,
+        watercolor_dilution: vm.watercolor_dilution,
+        watercolor_persistence: vm.watercolor_persistence,
+        watercolor_wet_edge: vm.watercolor_wet_edge,
+        smudge_sample_all_layers: vm.smudge_sample_all_layers,
+        custom_presets,
+        active_custom_preset_id: vm.active_custom_preset_id,
+        pressure_curve_points: vm.global_pressure_curve.points,
+        keymap_preset: keymap_preset_to_str(vm.keymap_preset).to_owned(),
+        stabilizer_level: vm.stabilizer_level,
+        stabilizer_label: vm.stabilizer_label,
+        pressure_affects_size: vm.pressure_affects_size,
+        pressure_affects_opacity: vm.pressure_affects_opacity,
+        color: vm.color,
+        secondary_color: vm.secondary_color,
+        transparent_erase_mode: vm.transparent_erase_mode,
+        recent_colors: vm.recent_colors,
+        user_swatches: vm.user_swatches,
+        zoom: vm.zoom,
+        rotation_deg: vm.rotation_rad.to_degrees(),
+        flip_h: vm.flip_h,
+        show_grid: vm.show_grid,
+        dark_theme: vm.dark_theme,
+        theme_mode,
+        active_theme_id: vm.active_theme.id,
+        status_message: vm.status_message,
+        cursor_doc_pos: vm.cursor_doc_pos,
+        fps: vm.fps,
+        is_drawing: ctrl.is_drawing(),
+        can_undo,
+        can_redo,
+        has_clipboard: vm.has_clipboard,
+        active_layer_id: vm.active_layer.map(|l| l.id.0),
+        layers,
+        recent_artworks,
+        tool_shortcuts,
+        thumbnails_rev: ctrl.thumbnails_revision(),
+        navigator_rev: ctrl.navigator_revision(),
+        tabs,
+        active_tab_index: vm.active_tab_index,
+        active_proposal_id: vm.active_proposal_id,
+        proposal_opacity: vm.proposal_opacity,
+        proposal_split_mode: vm.proposal_split_mode,
+        proposal_split_x: vm.proposal_split_x,
+        timelapse_recording: vm.timelapse_recording,
+        hover_trajectory_enabled: vm.hover_trajectory_enabled,
+        timelapse_frames: vm.timelapse_frames,
+        timelapse_bytes: vm.timelapse_bytes,
+        trajectory_strokes: vm.trajectory_strokes,
+        replay_mode: vm.replay_mode,
+        replay_playing: vm.replay_playing,
+        replay_progress: vm.replay_progress,
+        replay_source: match vm.replay_source {
+            ReplaySource::TimelapseFrames => "timelapse",
+            ReplaySource::StrokeTrajectory => "trajectory",
+        }
+        .to_owned(),
+        replay_show_cursor: vm.replay_show_cursor,
+        background_job_label: vm.background_job_label,
+        ref_image,
+        blender_bridge,
+        symmetry_mode: symmetry_mode_to_str(vm.symmetry_mode).to_owned(),
+        symmetry_radial_count: vm.symmetry_radial_count,
+        symmetry_axis_screen: vm.symmetry_axis_screen,
+        ruler_mode: ruler_mode_to_str(vm.ruler_mode).to_owned(),
+        has_selection: vm.has_selection,
+        selection_segments_screen,
+        active_rect_preview_screen: vm.active_rect_preview_screen,
+        free_transform_active: vm.free_transform_active,
+        transform_mode: transform_mode_to_str(vm.transform_mode).to_owned(),
+        transform_corners_screen: vm.transform_corners_screen,
+        transform_rotate_knob_screen: vm.transform_rotate_knob_screen,
+        transform_mesh_points_screen: vm.transform_mesh_points_screen,
+        transform_summary: vm.transform_summary,
+        straight_line_preview_screen: vm.straight_line_preview_screen.map(|(a, b)| [a, b]),
+        stabilizer_guide_screen: vm.stabilizer_guide_screen.map(|(a, b)| [a, b]),
+        eyedropper_loupe_pos,
+        eyedropper_loupe_color,
+        eyedropper_compare_color: vm.eyedropper_compare_color,
+        vector_control_points_screen,
+        vector_curve_preview_screen: vm.vector_curve_preview_screen,
+        animation,
+        split_preview,
+    }
+}
+
+/// Converts a [`MacStudioCommand`] into a [`StudioAction`] (or special controller call)
+/// and applies it onto `ctrl`.
+pub fn apply_mac_command(
+    ctrl: &mut StudioController,
+    cmd: MacStudioCommand,
+    logical_w: f32,
+    logical_h: f32,
+) -> bool {
+    let vw = logical_w.max(1.0);
+    let vh = logical_h.max(1.0);
+    let action = match cmd {
+        MacStudioCommand::SelectTool { tool } => {
+            let Some(t) = str_to_tool(&tool) else {
+                return false;
+            };
+            StudioAction::SelectTool(t)
+        }
+        MacStudioCommand::SetBrushRadius { value } => StudioAction::SetRadius(value),
+        MacStudioCommand::SetBrushOpacity { value } => StudioAction::SetOpacity(value),
+        MacStudioCommand::SetBrushHardness { value } => StudioAction::SetHardness(value),
+        MacStudioCommand::SetBrushTexture { texture } => {
+            let Some(tex) = str_to_brush_texture(&texture) else {
+                return false;
+            };
+            StudioAction::SetBrushTexture(tex)
+        }
+        MacStudioCommand::SetBrushTextureStrength { value } => {
+            StudioAction::SetBrushTextureStrength(value)
+        }
+        MacStudioCommand::SetBrushRoundness { value } => StudioAction::SetBrushRoundness(value),
+        MacStudioCommand::SetBrushRotation { value } => StudioAction::SetBrushRotation(value),
+        MacStudioCommand::SetBrushAngleFollow { enabled } => {
+            StudioAction::SetBrushAngleFollow(enabled)
+        }
+        MacStudioCommand::SetBrushScatter { value } => StudioAction::SetBrushScatter(value),
+        MacStudioCommand::SetBrushSizeJitter { value } => StudioAction::SetBrushSizeJitter(value),
+        MacStudioCommand::SetBrushAngleJitter { value } => StudioAction::SetBrushAngleJitter(value),
+        MacStudioCommand::SetWatercolorDilution { value } => {
+            StudioAction::SetWatercolorDilution(value)
+        }
+        MacStudioCommand::SetWatercolorPersistence { value } => {
+            StudioAction::SetWatercolorPersistence(value)
+        }
+        MacStudioCommand::SetWatercolorWetEdge { value } => {
+            StudioAction::SetWatercolorWetEdge(value)
+        }
+        MacStudioCommand::SetSmudgeSampleAllLayers { enabled } => {
+            StudioAction::SetSmudgeSampleAllLayers(enabled)
+        }
+        MacStudioCommand::SaveCustomBrushPreset => StudioAction::SaveCustomBrushPreset,
+        MacStudioCommand::SelectCustomBrushPreset { id } => {
+            StudioAction::SelectCustomBrushPreset(id)
+        }
+        MacStudioCommand::DeleteCustomBrushPreset { id } => {
+            StudioAction::DeleteCustomBrushPreset(id)
+        }
+        MacStudioCommand::ExportBrushPackage => StudioAction::ExportBrushPackage,
+        MacStudioCommand::ImportBrushPackage => StudioAction::ImportBrushPackage,
+        MacStudioCommand::ApplyPressureCurvePreset { preset } => {
+            let Some(p) = str_to_pressure_curve_preset(&preset) else {
+                return false;
+            };
+            StudioAction::ApplyPressureCurvePreset(p)
+        }
+        MacStudioCommand::SetGlobalPressureCurve { points } => {
+            StudioAction::SetGlobalPressureCurve(GlobalPressureCurve { points })
+        }
+        MacStudioCommand::SetKeymapPreset { preset } => {
+            let Some(p) = str_to_keymap_preset(&preset) else {
+                return false;
+            };
+            StudioAction::SetKeymapPreset(p)
+        }
+        MacStudioCommand::SetStabilizerLevel { level } => StudioAction::SetStabilizerLevel(level),
+        MacStudioCommand::SetPressureAffectsSize { enabled } => {
+            StudioAction::SetPressureAffectsSize(enabled)
+        }
+        MacStudioCommand::SetPressureAffectsOpacity { enabled } => {
+            StudioAction::SetPressureAffectsOpacity(enabled)
+        }
+        MacStudioCommand::SetColor { rgba } => StudioAction::SetColor(rgba),
+        MacStudioCommand::SetSecondaryColor { rgba } => StudioAction::SetSecondaryColor(rgba),
+        MacStudioCommand::SwapColors => StudioAction::SwapColors,
+        MacStudioCommand::ToggleTransparentColor => StudioAction::ToggleTransparentColor,
+        MacStudioCommand::AddUserSwatch { rgba } => StudioAction::AddUserSwatch(rgba),
+        MacStudioCommand::Undo => StudioAction::Undo,
+        MacStudioCommand::Redo => StudioAction::Redo,
+        MacStudioCommand::ResetView => StudioAction::ResetView,
+        MacStudioCommand::ZoomBy { factor } => StudioAction::ZoomBy(factor),
+        MacStudioCommand::ZoomActualPixels => StudioAction::ZoomActualPixels,
+        MacStudioCommand::ToggleFlipHorizontal => StudioAction::ToggleFlipHorizontal,
+        MacStudioCommand::RotateByDeg { deg } => StudioAction::RotateBy(deg.to_radians()),
+        MacStudioCommand::ResetRotation => StudioAction::ResetRotation,
+        MacStudioCommand::ToggleGrid => StudioAction::ToggleGrid,
+        MacStudioCommand::ToggleTheme => StudioAction::ToggleTheme,
+        MacStudioCommand::SetDarkTheme { dark } => {
+            StudioAction::SelectTheme(if dark { "saier_dark" } else { "saier_light" }.to_owned())
+        }
+        MacStudioCommand::SetSystemAppearance { prefers_light } => {
+            return ctrl.apply_system_theme_if_auto(prefers_light);
+        }
+        MacStudioCommand::AddRasterLayer => StudioAction::AddRasterLayer,
+        MacStudioCommand::AddVectorLayer => StudioAction::AddVectorLayer,
+        MacStudioCommand::AddGroupLayer => StudioAction::AddGroupLayer,
+        MacStudioCommand::SelectLayer { id } => StudioAction::SelectLayer(NodeId(id)),
+        MacStudioCommand::DeleteLayer { id } => StudioAction::DeleteLayer(NodeId(id)),
+        MacStudioCommand::DuplicateLayer { id } => StudioAction::DuplicateLayer(NodeId(id)),
+        MacStudioCommand::ClearLayer { id } => StudioAction::ClearLayer(NodeId(id)),
+        MacStudioCommand::MergeLayerDown { id } => StudioAction::MergeLayerDown(NodeId(id)),
+        MacStudioCommand::MoveLayerUp { id } => StudioAction::MoveLayerUp(NodeId(id)),
+        MacStudioCommand::MoveLayerDown { id } => StudioAction::MoveLayerDown(NodeId(id)),
+        MacStudioCommand::SetLayerVisible { id, visible } => {
+            StudioAction::SetLayerVisible(NodeId(id), visible)
+        }
+        MacStudioCommand::SetLayerOpacity { id, opacity } => {
+            StudioAction::SetLayerOpacity(NodeId(id), opacity)
+        }
+        MacStudioCommand::SetLayerBlendMode { id, blend_mode } => {
+            let Some(mode) = str_to_blend_mode(&blend_mode) else {
+                return false;
+            };
+            StudioAction::SetLayerBlendMode(NodeId(id), mode)
+        }
+        MacStudioCommand::SetLayerLockAlpha { id, locked } => {
+            StudioAction::SetLayerLockAlpha(NodeId(id), locked)
+        }
+        MacStudioCommand::SetLayerClipping { id, clipping } => {
+            StudioAction::SetLayerClipping(NodeId(id), clipping)
+        }
+        MacStudioCommand::RenameLayer { id, name } => StudioAction::RenameLayer {
+            id: NodeId(id),
+            name,
+        },
+        MacStudioCommand::NewCanvas { width, height } => StudioAction::NewCanvas { width, height },
+        MacStudioCommand::SaveProject {
+            tab_id,
+            expected_generation,
+        } => {
+            match tab_id {
+                Some(id) => ctrl.apply_action(
+                    StudioAction::SaveTabProject {
+                        tab_id: id,
+                        expected_generation,
+                    },
+                    vw,
+                    vh,
+                ),
+                None => ctrl.apply_action(StudioAction::SaveProject, vw, vh),
+            }
+            return ctrl.last_save_succeeded();
+        }
+        MacStudioCommand::SaveProjectAs {
+            path,
+            tab_id,
+            expected_generation,
+        } => {
+            match tab_id {
+                Some(id) => ctrl.apply_action(
+                    StudioAction::SaveTabProjectAs {
+                        tab_id: id,
+                        expected_generation,
+                        path: PathBuf::from(path),
+                    },
+                    vw,
+                    vh,
+                ),
+                None => ctrl.apply_action(StudioAction::SaveProjectAs(PathBuf::from(path)), vw, vh),
+            }
+            return ctrl.last_save_succeeded();
+        }
+        MacStudioCommand::LoadProjectFrom { path } => {
+            StudioAction::LoadProjectFrom(PathBuf::from(path))
+        }
+        MacStudioCommand::ExportPngTo { path } => StudioAction::ExportPngTo(PathBuf::from(path)),
+        MacStudioCommand::ExportPsdTo { path } => StudioAction::ExportPsdTo(PathBuf::from(path)),
+        MacStudioCommand::ImportImageAsLayer { path } => {
+            StudioAction::ImportImageAsLayer(PathBuf::from(path))
+        }
+        MacStudioCommand::SetLocale { locale } => {
+            let Some(loc) = Locale::from_tag(&locale) else {
+                return false;
+            };
+            StudioAction::SetLocale(loc)
+        }
+        // P0: Autosave, Crash Recovery & Drag-and-Drop
+        MacStudioCommand::RestoreAutosave => StudioAction::RestoreAutosave,
+        MacStudioCommand::DiscardAutosave => StudioAction::DiscardAutosave,
+        MacStudioCommand::DiscardOwnedAutosaves => StudioAction::DiscardOwnedAutosaves,
+        MacStudioCommand::DismissCrashNotice => StudioAction::DismissCrashNotice,
+        MacStudioCommand::DropFile { path } => StudioAction::DropFile(PathBuf::from(path)),
+        // P0: Free Transform
+        MacStudioCommand::BeginFreeTransform => StudioAction::BeginFreeTransform,
+        MacStudioCommand::CommitFreeTransform => StudioAction::CommitFreeTransform,
+        MacStudioCommand::CancelFreeTransform => StudioAction::CancelFreeTransform,
+        MacStudioCommand::SetTransformMode { mode } => {
+            let Some(m) = str_to_transform_mode(&mode) else {
+                return false;
+            };
+            StudioAction::SetTransformMode(m)
+        }
+        MacStudioCommand::FlipTransformHorizontal => StudioAction::FlipTransformHorizontal,
+        MacStudioCommand::FlipTransformVertical => StudioAction::FlipTransformVertical,
+        MacStudioCommand::TransformRotateByDeg { deg } => {
+            StudioAction::TransformRotateBy(deg.to_radians())
+        }
+        MacStudioCommand::TransformScaleBy { factor } => StudioAction::TransformScaleBy(factor),
+        // M3: Document Tabs
+        MacStudioCommand::NewDocumentTab { width, height } => {
+            StudioAction::NewDocumentTab { width, height }
+        }
+        MacStudioCommand::SwitchDocumentTab { index } => StudioAction::SwitchDocumentTab(index),
+        MacStudioCommand::CloseDocumentTab { index } => StudioAction::CloseDocumentTab(index),
+        // M3: AI Proposal
+        MacStudioCommand::TriggerDemoAiProposal => StudioAction::TriggerDemoAiProposal,
+        MacStudioCommand::ProposalSetOpacity { value } => StudioAction::ProposalSetOpacity(value),
+        MacStudioCommand::ProposalSetSplitMode { enabled } => {
+            StudioAction::ProposalSetSplitMode(enabled)
+        }
+        MacStudioCommand::ProposalSetSplitX { value } => StudioAction::ProposalSetSplitX(value),
+        MacStudioCommand::ProposalAccept => StudioAction::ProposalAccept,
+        MacStudioCommand::ProposalFork => StudioAction::ProposalFork,
+        MacStudioCommand::ProposalReject => StudioAction::ProposalReject,
+        // M3: Timelapse & Replay
+        MacStudioCommand::ToggleTimelapseRecording => StudioAction::ToggleTimelapseRecording,
+        MacStudioCommand::ToggleHoverTrajectory => StudioAction::ToggleHoverTrajectory,
+        MacStudioCommand::ClearTimelapseRecording => StudioAction::ClearTimelapseRecording,
+        MacStudioCommand::ToggleReplayMode => StudioAction::ToggleReplayMode,
+        MacStudioCommand::SetReplaySource { source } => {
+            let src = match source.as_str() {
+                "trajectory" => ReplaySource::StrokeTrajectory,
+                _ => ReplaySource::TimelapseFrames,
+            };
+            StudioAction::SetReplaySource(src)
+        }
+        MacStudioCommand::ToggleReplayShowCursor => StudioAction::ToggleReplayShowCursor,
+        MacStudioCommand::ToggleReplayPlaying => StudioAction::ToggleReplayPlaying,
+        MacStudioCommand::SetReplayProgress { progress } => {
+            StudioAction::SetReplayProgress(progress)
+        }
+        MacStudioCommand::ExportTimelapseMp4To { path, target_secs } => {
+            StudioAction::ExportTimelapseMp4To {
+                path: PathBuf::from(path),
+                target_secs,
+            }
+        }
+        MacStudioCommand::ExportTrajectoryMp4To { path } => {
+            StudioAction::ExportTrajectoryMp4To(PathBuf::from(path))
+        }
+        // M3: Reference Image
+        MacStudioCommand::ToggleReferenceWindow => StudioAction::ToggleReferenceWindow,
+        MacStudioCommand::LoadReferenceImage { path } => {
+            StudioAction::LoadReferenceImage(PathBuf::from(path))
+        }
+        MacStudioCommand::ClearReferenceImage => StudioAction::ClearReferenceImage,
+        MacStudioCommand::ToggleReferenceFlipH => StudioAction::ToggleReferenceFlipH,
+        MacStudioCommand::ToggleReferenceGrayscale => StudioAction::ToggleReferenceGrayscale,
+        MacStudioCommand::SetReferenceZoom { zoom } => StudioAction::SetReferenceZoom(zoom),
+        MacStudioCommand::PickReferenceColor { x, y } => StudioAction::PickReferenceColor { x, y },
+        // M3: Blender 3D Bridge & Runtime
+        MacStudioCommand::ToggleBridgeServer => StudioAction::ToggleBridgeServer,
+        MacStudioCommand::FreezeBlenderLayers => StudioAction::FreezeBlenderLayers,
+        MacStudioCommand::ClearBlenderLayers => StudioAction::ClearBlenderLayers,
+        MacStudioCommand::SplitBlenderByDepth { threshold } => {
+            StudioAction::SplitBlenderByDepth(threshold)
+        }
+        MacStudioCommand::ApplyPosterGradientMapPreset { preset } => {
+            StudioAction::ApplyPosterGradientMapPreset(preset)
+        }
+        MacStudioCommand::RefreshBlenderDetection => StudioAction::RefreshBlenderDetection,
+        MacStudioCommand::InstallBlenderOnDemand => StudioAction::InstallBlenderOnDemand,
+        MacStudioCommand::InstallBlenderBridgeExtension => {
+            StudioAction::InstallBlenderBridgeExtension
+        }
+        MacStudioCommand::SetCustomBlenderPath { path } => StudioAction::SetCustomBlenderPath(path),
+        MacStudioCommand::LaunchBlenderWithBridge { blend_path } => {
+            StudioAction::LaunchBlenderWithBridge { blend_path }
+        }
+        // M3: Guides, Symmetry, Selection, Masks, Filters & Document Transforms
+        MacStudioCommand::SetSymmetryMode { mode } => {
+            let Some(m) = str_to_symmetry_mode(&mode) else {
+                return false;
+            };
+            StudioAction::SetSymmetryMode(m)
+        }
+        MacStudioCommand::SetSymmetryRadialCount { count } => {
+            StudioAction::SetSymmetryRadialCount(count)
+        }
+        MacStudioCommand::SetRulerMode { mode } => {
+            let Some(m) = str_to_ruler_mode(&mode) else {
+                return false;
+            };
+            StudioAction::SetRulerMode(m)
+        }
+        MacStudioCommand::SelectAll => StudioAction::SelectAll,
+        MacStudioCommand::Deselect => StudioAction::Deselect,
+        MacStudioCommand::InvertSelection => StudioAction::InvertSelection,
+        MacStudioCommand::AddLayerMask { id } => StudioAction::AddLayerMask(NodeId(id)),
+        MacStudioCommand::DeleteLayerMask { id } => StudioAction::DeleteLayerMask(NodeId(id)),
+        MacStudioCommand::ToggleLayerMaskEnabled { id } => {
+            StudioAction::ToggleLayerMaskEnabled(NodeId(id))
+        }
+        MacStudioCommand::ToggleEditLayerMask { id } => {
+            StudioAction::ToggleEditLayerMask(NodeId(id))
+        }
+        MacStudioCommand::ApplyHueSaturation {
+            hue_deg,
+            sat_delta,
+            light_delta,
+        } => StudioAction::ApplyHueSaturation {
+            hue_deg,
+            sat_delta,
+            light_delta,
+        },
+        MacStudioCommand::PreviewHueSaturation {
+            hue_deg,
+            sat_delta,
+            light_delta,
+        } => StudioAction::PreviewHueSaturation {
+            hue_deg,
+            sat_delta,
+            light_delta,
+        },
+        MacStudioCommand::ApplyBrightnessContrast {
+            brightness,
+            contrast,
+        } => StudioAction::ApplyBrightnessContrast {
+            brightness,
+            contrast,
+        },
+        MacStudioCommand::PreviewBrightnessContrast {
+            brightness,
+            contrast,
+        } => StudioAction::PreviewBrightnessContrast {
+            brightness,
+            contrast,
+        },
+        MacStudioCommand::ApplyGaussianBlur { radius } => StudioAction::ApplyGaussianBlur(radius),
+        MacStudioCommand::PreviewGaussianBlur { radius } => {
+            StudioAction::PreviewGaussianBlur(radius)
+        }
+        MacStudioCommand::ApplyInvertColors => StudioAction::ApplyInvertColors,
+        MacStudioCommand::PreviewInvertColors => StudioAction::PreviewInvertColors,
+        MacStudioCommand::ApplyToneCurves { rgb } => StudioAction::ApplyToneCurves {
+            rgb,
+            r: vec![[0.0, 0.0], [1.0, 1.0]],
+            g: vec![[0.0, 0.0], [1.0, 1.0]],
+            b: vec![[0.0, 0.0], [1.0, 1.0]],
+        },
+        MacStudioCommand::PreviewToneCurves { rgb } => StudioAction::PreviewToneCurves {
+            rgb,
+            r: vec![[0.0, 0.0], [1.0, 1.0]],
+            g: vec![[0.0, 0.0], [1.0, 1.0]],
+            b: vec![[0.0, 0.0], [1.0, 1.0]],
+        },
+        MacStudioCommand::ApplyLevels {
+            black,
+            gamma,
+            white,
+        } => StudioAction::ApplyLevels {
+            black,
+            gamma,
+            white,
+        },
+        MacStudioCommand::PreviewLevels {
+            black,
+            gamma,
+            white,
+        } => StudioAction::PreviewLevels {
+            black,
+            gamma,
+            white,
+        },
+        MacStudioCommand::ApplyOutlineStroke { width_px, color } => {
+            StudioAction::ApplyOutlineStroke { width_px, color }
+        }
+        MacStudioCommand::PreviewOutlineStroke { width_px, color } => {
+            StudioAction::PreviewOutlineStroke { width_px, color }
+        }
+        MacStudioCommand::ApplyDropShadow {
+            offset_x,
+            offset_y,
+            blur_radius,
+            color,
+        } => StudioAction::ApplyDropShadow {
+            offset_x,
+            offset_y,
+            blur_radius,
+            color,
+        },
+        MacStudioCommand::PreviewDropShadow {
+            offset_x,
+            offset_y,
+            blur_radius,
+            color,
+        } => StudioAction::PreviewDropShadow {
+            offset_x,
+            offset_y,
+            blur_radius,
+            color,
+        },
+        MacStudioCommand::ApplyFilmGrain {
+            amount,
+            monochrome,
+            seed,
+        } => StudioAction::ApplyFilmGrain {
+            amount,
+            monochrome,
+            seed,
+        },
+        MacStudioCommand::PreviewFilmGrain {
+            amount,
+            monochrome,
+            seed,
+        } => StudioAction::PreviewFilmGrain {
+            amount,
+            monochrome,
+            seed,
+        },
+        MacStudioCommand::ApplyChromaticAberration { shift_px, radial } => {
+            StudioAction::ApplyChromaticAberration { shift_px, radial }
+        }
+        MacStudioCommand::PreviewChromaticAberration { shift_px, radial } => {
+            StudioAction::PreviewChromaticAberration { shift_px, radial }
+        }
+        MacStudioCommand::ApplyHalftoneDots {
+            cell_size,
+            contrast,
+            angle_deg,
+        } => StudioAction::ApplyHalftoneDots {
+            cell_size,
+            contrast,
+            angle_deg,
+        },
+        MacStudioCommand::PreviewHalftoneDots {
+            cell_size,
+            contrast,
+            angle_deg,
+        } => StudioAction::PreviewHalftoneDots {
+            cell_size,
+            contrast,
+            angle_deg,
+        },
+        MacStudioCommand::ClearFilterPreview => StudioAction::ClearFilterPreview,
+        MacStudioCommand::FlipCanvasDocumentHorizontal => {
+            StudioAction::FlipCanvasDocumentHorizontal
+        }
+        MacStudioCommand::FlipCanvasDocumentVertical => StudioAction::FlipCanvasDocumentVertical,
+        MacStudioCommand::RotateCanvasDocument90Cw => StudioAction::RotateCanvasDocument90Cw,
+        MacStudioCommand::ResizeCanvas {
+            width,
+            height,
+            anchor_center,
+        } => StudioAction::ResizeCanvas {
+            width,
+            height,
+            anchor_center,
+        },
+        // P1: Animation & Split Preview
+        MacStudioCommand::ToggleAnimationTimeline => StudioAction::ToggleAnimationTimeline,
+        MacStudioCommand::AddAnimationFrame => StudioAction::AddAnimationFrame,
+        MacStudioCommand::DuplicateAnimationFrame => StudioAction::DuplicateAnimationFrame,
+        MacStudioCommand::DeleteAnimationFrame => StudioAction::DeleteAnimationFrame,
+        MacStudioCommand::SelectAnimationFrame { index } => {
+            StudioAction::SelectAnimationFrame(index)
+        }
+        MacStudioCommand::ToggleAnimationPlayback => StudioAction::ToggleAnimationPlayback,
+        MacStudioCommand::SetAnimationFps { fps } => StudioAction::SetAnimationFps(fps),
+        MacStudioCommand::ToggleOnionSkin => StudioAction::ToggleOnionSkin,
+        MacStudioCommand::SetOnionSkinOpacity { value } => StudioAction::SetOnionSkinOpacity(value),
+        MacStudioCommand::SetSplitViewMode { mode } => {
+            let Some(m) = str_to_split_view_mode(&mode) else {
+                return false;
+            };
+            StudioAction::SetSplitViewMode(m)
+        }
+        MacStudioCommand::ToggleSplitGrayscale => StudioAction::ToggleSplitGrayscale,
+        // P2: Native macOS HIG & Pro App parity
+        MacStudioCommand::SetThemeMode {
+            mode,
+            prefers_light,
+        } => match mode.as_str() {
+            "system" => {
+                ctrl.set_theme_follow_system(prefers_light);
+                return true;
+            }
+            "light" => StudioAction::SelectTheme("saier_light".to_owned()),
+            "dark" => StudioAction::SelectTheme("saier_dark".to_owned()),
+            _ => return false,
+        },
+        MacStudioCommand::ReorderLayer {
+            dragged_id,
+            target_id,
+            place_above,
+        } => {
+            return ctrl.reorder_layer_relative(NodeId(dragged_id), NodeId(target_id), place_above);
+        }
+        MacStudioCommand::ToggleGroupCollapsed { id } => {
+            StudioAction::ToggleGroupCollapsed(NodeId(id))
+        }
+        MacStudioCommand::CutSelection => StudioAction::CutSelection,
+        MacStudioCommand::CopySelection => StudioAction::CopySelection,
+        MacStudioCommand::PasteClipboard => StudioAction::PasteClipboard,
+        MacStudioCommand::ExpandSelection { px } => StudioAction::ExpandSelection(px),
+        MacStudioCommand::ContractSelection { px } => StudioAction::ContractSelection(px),
+        MacStudioCommand::FeatherSelection { px } => StudioAction::FeatherSelection(px),
+        MacStudioCommand::SelectLayerOpacity { id } => StudioAction::SelectLayerOpacity(NodeId(id)),
+        MacStudioCommand::CropToSelection => StudioAction::CropToSelection,
+        MacStudioCommand::AddAdjustmentLayer { kind } => {
+            let Some(spec) = str_to_adjustment_spec(&kind) else {
+                return false;
+            };
+            StudioAction::AddAdjustmentLayer(spec)
+        }
+        MacStudioCommand::ClearRecentArtworks => StudioAction::ClearRecentArtworks,
+        MacStudioCommand::PruneMissingRecentArtworks => StudioAction::PruneMissingRecentArtworks,
+        MacStudioCommand::TriggerKeyChord {
+            code,
+            cmd,
+            shift,
+            alt,
+        } => {
+            let Some(key_code) = str_to_key_code_name(&code) else {
+                return false;
+            };
+            let chord = KeyChord {
+                code: key_code,
+                cmd_or_ctrl: cmd,
+                shift,
+                alt,
+            };
+            return ctrl.handle_key_chord(chord, vw, vh);
+        }
+    };
+    ctrl.apply_action(action, vw, vh);
+    true
+}
+
+#[must_use]
+pub const fn tool_to_str(tool: ActiveTool) -> &'static str {
+    match tool {
+        ActiveTool::Pen => "pen",
+        ActiveTool::BinaryPen => "binary_pen",
+        ActiveTool::Pencil => "pencil",
+        ActiveTool::Marker => "marker",
+        ActiveTool::Watercolor => "watercolor",
+        ActiveTool::Airbrush => "airbrush",
+        ActiveTool::Smudge => "smudge",
+        ActiveTool::Liquify => "liquify",
+        ActiveTool::Eraser => "eraser",
+        ActiveTool::FloodFill => "flood_fill",
+        ActiveTool::VectorIntersectionEraser => "vector_eraser",
+        ActiveTool::VectorCurve => "vector_curve",
+        ActiveTool::VectorEdit => "vector_edit",
+        ActiveTool::VectorPressure => "vector_pressure",
+        ActiveTool::Gradient => "gradient",
+        ActiveTool::Text => "text",
+        ActiveTool::Eyedropper => "eyedropper",
+        ActiveTool::SelectRect => "select_rect",
+        ActiveTool::SelectLasso => "select_lasso",
+        ActiveTool::MagicWand => "magic_wand",
+        ActiveTool::SelectionPen => "selection_pen",
+        ActiveTool::SelectionEraser => "selection_eraser",
+    }
+}
+
+#[must_use]
+pub fn str_to_tool(name: &str) -> Option<ActiveTool> {
+    match name {
+        "pen" => Some(ActiveTool::Pen),
+        "binary_pen" => Some(ActiveTool::BinaryPen),
+        "pencil" => Some(ActiveTool::Pencil),
+        "marker" => Some(ActiveTool::Marker),
+        "watercolor" => Some(ActiveTool::Watercolor),
+        "airbrush" => Some(ActiveTool::Airbrush),
+        "smudge" => Some(ActiveTool::Smudge),
+        "liquify" => Some(ActiveTool::Liquify),
+        "eraser" => Some(ActiveTool::Eraser),
+        "flood_fill" => Some(ActiveTool::FloodFill),
+        "vector_eraser" => Some(ActiveTool::VectorIntersectionEraser),
+        "vector_curve" => Some(ActiveTool::VectorCurve),
+        "vector_edit" => Some(ActiveTool::VectorEdit),
+        "vector_pressure" => Some(ActiveTool::VectorPressure),
+        "gradient" => Some(ActiveTool::Gradient),
+        "text" => Some(ActiveTool::Text),
+        "eyedropper" => Some(ActiveTool::Eyedropper),
+        "select_rect" => Some(ActiveTool::SelectRect),
+        "select_lasso" => Some(ActiveTool::SelectLasso),
+        "magic_wand" => Some(ActiveTool::MagicWand),
+        "selection_pen" => Some(ActiveTool::SelectionPen),
+        "selection_eraser" => Some(ActiveTool::SelectionEraser),
+        _ => None,
+    }
+}
+
+#[must_use]
+pub const fn blend_mode_to_str(mode: BlendMode) -> &'static str {
+    match mode {
+        BlendMode::Normal => "normal",
+        BlendMode::Multiply => "multiply",
+        BlendMode::Screen => "screen",
+        BlendMode::Overlay => "overlay",
+        BlendMode::AddGlow => "add_glow",
+        BlendMode::Erase => "erase",
+        BlendMode::Darken => "darken",
+        BlendMode::Lighten => "lighten",
+        BlendMode::ColorDodge => "color_dodge",
+        BlendMode::ColorBurn => "color_burn",
+        BlendMode::LinearBurn => "linear_burn",
+        BlendMode::SoftLight => "soft_light",
+        BlendMode::HardLight => "hard_light",
+        BlendMode::ShadeShine => "shade_shine",
+        BlendMode::PassThrough => "pass_through",
+        BlendMode::Hue => "hue",
+        BlendMode::Saturation => "saturation",
+        BlendMode::Color => "color",
+        BlendMode::Luminosity => "luminosity",
+    }
+}
+
+#[must_use]
+pub fn str_to_blend_mode(name: &str) -> Option<BlendMode> {
+    match name {
+        "normal" => Some(BlendMode::Normal),
+        "multiply" => Some(BlendMode::Multiply),
+        "screen" => Some(BlendMode::Screen),
+        "overlay" => Some(BlendMode::Overlay),
+        "add_glow" => Some(BlendMode::AddGlow),
+        "erase" => Some(BlendMode::Erase),
+        "darken" => Some(BlendMode::Darken),
+        "lighten" => Some(BlendMode::Lighten),
+        "color_dodge" => Some(BlendMode::ColorDodge),
+        "color_burn" => Some(BlendMode::ColorBurn),
+        "linear_burn" => Some(BlendMode::LinearBurn),
+        "soft_light" => Some(BlendMode::SoftLight),
+        "hard_light" => Some(BlendMode::HardLight),
+        "shade_shine" => Some(BlendMode::ShadeShine),
+        "pass_through" => Some(BlendMode::PassThrough),
+        "hue" => Some(BlendMode::Hue),
+        "saturation" => Some(BlendMode::Saturation),
+        "color" => Some(BlendMode::Color),
+        "luminosity" => Some(BlendMode::Luminosity),
+        _ => None,
+    }
+}
+
+#[must_use]
+pub const fn symmetry_mode_to_str(mode: SymmetryMode) -> &'static str {
+    match mode {
+        SymmetryMode::None => "none",
+        SymmetryMode::Vertical => "vertical",
+        SymmetryMode::Horizontal => "horizontal",
+        SymmetryMode::Quad => "quad",
+        SymmetryMode::Radial => "radial",
+    }
+}
+
+#[must_use]
+pub fn str_to_symmetry_mode(name: &str) -> Option<SymmetryMode> {
+    match name {
+        "none" => Some(SymmetryMode::None),
+        "vertical" => Some(SymmetryMode::Vertical),
+        "horizontal" => Some(SymmetryMode::Horizontal),
+        "quad" => Some(SymmetryMode::Quad),
+        "radial" => Some(SymmetryMode::Radial),
+        _ => None,
+    }
+}
+
+#[must_use]
+pub const fn ruler_mode_to_str(mode: RulerMode) -> &'static str {
+    match mode {
+        RulerMode::None => "none",
+        RulerMode::Straight => "straight",
+        RulerMode::Ellipse => "ellipse",
+        RulerMode::PerspectiveSnap => "perspective",
+    }
+}
+
+#[must_use]
+pub fn str_to_ruler_mode(name: &str) -> Option<RulerMode> {
+    match name {
+        "none" => Some(RulerMode::None),
+        "straight" => Some(RulerMode::Straight),
+        "ellipse" => Some(RulerMode::Ellipse),
+        "perspective" => Some(RulerMode::PerspectiveSnap),
+        _ => None,
+    }
+}
+
+#[must_use]
+pub fn str_to_brush_texture(name: &str) -> Option<BrushTextureKind> {
+    match name {
+        "none" => Some(BrushTextureKind::None),
+        "paper_grain" => Some(BrushTextureKind::PaperGrain),
+        "watercolor_cold_press" => Some(BrushTextureKind::WatercolorColdPress),
+        "canvas_weave" => Some(BrushTextureKind::CanvasWeave),
+        "charcoal_grain" => Some(BrushTextureKind::CharcoalGrain),
+        _ => None,
+    }
+}
+
+#[must_use]
+pub const fn transform_mode_to_str(mode: TransformMode) -> &'static str {
+    match mode {
+        TransformMode::ScaleRotate => "scale_rotate",
+        TransformMode::PerspectiveDeform => "perspective",
+        TransformMode::MeshWarp => "mesh_warp",
+    }
+}
+
+#[must_use]
+pub fn str_to_transform_mode(name: &str) -> Option<TransformMode> {
+    match name {
+        "scale_rotate" => Some(TransformMode::ScaleRotate),
+        "perspective" => Some(TransformMode::PerspectiveDeform),
+        "mesh_warp" => Some(TransformMode::MeshWarp),
+        _ => None,
+    }
+}
+
+#[must_use]
+pub fn str_to_pressure_curve_preset(name: &str) -> Option<PressureCurvePreset> {
+    match name {
+        "linear" => Some(PressureCurvePreset::Linear),
+        "soft" => Some(PressureCurvePreset::Soft),
+        "firm" => Some(PressureCurvePreset::Firm),
+        "fine_ink" => Some(PressureCurvePreset::FineInk),
+        _ => None,
+    }
+}
+
+#[must_use]
+pub const fn keymap_preset_to_str(preset: KeymapPreset) -> &'static str {
+    match preset {
+        KeymapPreset::SaierDefault => "saier",
+        KeymapPreset::Sai2 => "sai2",
+        KeymapPreset::Csp => "csp",
+        KeymapPreset::Photoshop => "photoshop",
+    }
+}
+
+#[must_use]
+pub fn str_to_keymap_preset(name: &str) -> Option<KeymapPreset> {
+    match name {
+        "saier" => Some(KeymapPreset::SaierDefault),
+        "sai2" => Some(KeymapPreset::Sai2),
+        "csp" => Some(KeymapPreset::Csp),
+        "photoshop" => Some(KeymapPreset::Photoshop),
+        _ => None,
+    }
+}
+
+#[must_use]
+pub const fn split_view_mode_to_str(mode: SplitViewMode) -> &'static str {
+    match mode {
+        SplitViewMode::Off => "off",
+        SplitViewMode::CanvasPreview => "canvas_preview",
+        SplitViewMode::CanvasMirror => "canvas_mirror",
+        SplitViewMode::ReferencePane => "reference_pane",
+    }
+}
+
+#[must_use]
+pub fn str_to_split_view_mode(name: &str) -> Option<SplitViewMode> {
+    match name {
+        "off" => Some(SplitViewMode::Off),
+        "canvas_preview" => Some(SplitViewMode::CanvasPreview),
+        "canvas_mirror" => Some(SplitViewMode::CanvasMirror),
+        "reference_pane" => Some(SplitViewMode::ReferencePane),
+        _ => None,
+    }
+}
+
+#[must_use]
+pub fn str_to_adjustment_spec(kind: &str) -> Option<AdjustmentSpec> {
+    match kind {
+        "hue_saturation" => Some(AdjustmentSpec::HueSaturation {
+            hue: 0.0,
+            saturation: 0.0,
+            lightness: 0.0,
+        }),
+        "brightness_contrast" => Some(AdjustmentSpec::BrightnessContrast {
+            brightness: 0.0,
+            contrast: 0.0,
+        }),
+        "levels" => Some(AdjustmentSpec::Levels {
+            black: 0.0,
+            gamma: 1.0,
+            white: 1.0,
+        }),
+        "curves" => Some(AdjustmentSpec::Curves {
+            rgb: vec![[0.0, 0.0], [1.0, 1.0]],
+            r: vec![[0.0, 0.0], [1.0, 1.0]],
+            g: vec![[0.0, 0.0], [1.0, 1.0]],
+            b: vec![[0.0, 0.0], [1.0, 1.0]],
+        }),
+        "color_balance" => Some(AdjustmentSpec::ColorBalance {
+            shadows: [0.0, 0.0, 0.0],
+            midtones: [0.0, 0.0, 0.0],
+            highlights: [0.0, 0.0, 0.0],
+        }),
+        _ => poster_gradient_map_spec(kind),
+    }
+}
+
+#[must_use]
+pub fn str_to_key_code_name(code: &str) -> Option<KeyCodeName> {
+    match code.to_ascii_lowercase().as_str() {
+        "a" => Some(KeyCodeName::A),
+        "b" => Some(KeyCodeName::B),
+        "c" => Some(KeyCodeName::C),
+        "d" => Some(KeyCodeName::D),
+        "e" => Some(KeyCodeName::E),
+        "f" => Some(KeyCodeName::F),
+        "g" => Some(KeyCodeName::G),
+        "h" => Some(KeyCodeName::H),
+        "i" => Some(KeyCodeName::I),
+        "j" => Some(KeyCodeName::J),
+        "k" => Some(KeyCodeName::K),
+        "l" => Some(KeyCodeName::L),
+        "m" => Some(KeyCodeName::M),
+        "n" => Some(KeyCodeName::N),
+        "o" => Some(KeyCodeName::O),
+        "p" => Some(KeyCodeName::P),
+        "q" => Some(KeyCodeName::Q),
+        "r" => Some(KeyCodeName::R),
+        "s" => Some(KeyCodeName::S),
+        "t" => Some(KeyCodeName::T),
+        "u" => Some(KeyCodeName::U),
+        "v" => Some(KeyCodeName::V),
+        "w" => Some(KeyCodeName::W),
+        "x" => Some(KeyCodeName::X),
+        "y" => Some(KeyCodeName::Y),
+        "z" => Some(KeyCodeName::Z),
+        "0" => Some(KeyCodeName::Num0),
+        "1" => Some(KeyCodeName::Num1),
+        "2" => Some(KeyCodeName::Num2),
+        "3" => Some(KeyCodeName::Num3),
+        "4" => Some(KeyCodeName::Num4),
+        "5" => Some(KeyCodeName::Num5),
+        "6" => Some(KeyCodeName::Num6),
+        "7" => Some(KeyCodeName::Num7),
+        "8" => Some(KeyCodeName::Num8),
+        "9" => Some(KeyCodeName::Num9),
+        "left_bracket" | "[" => Some(KeyCodeName::LeftBracket),
+        "right_bracket" | "]" => Some(KeyCodeName::RightBracket),
+        "comma" | "," => Some(KeyCodeName::Comma),
+        "equals" | "=" | "+" => Some(KeyCodeName::Equals),
+        "minus" | "-" => Some(KeyCodeName::Minus),
+        "tab" => Some(KeyCodeName::Tab),
+        "enter" => Some(KeyCodeName::Enter),
+        "escape" => Some(KeyCodeName::Escape),
+        "backspace" => Some(KeyCodeName::Backspace),
+        "delete" => Some(KeyCodeName::Delete),
+        "space" => Some(KeyCodeName::Space),
+        _ => None,
+    }
+}

@@ -12,6 +12,9 @@ pub enum StorageError {
     #[error("zstd compression/decompression error: {0}")]
     Compression(#[from] std::io::Error),
 
+    #[error("io error: {0}")]
+    Io(std::io::Error),
+
     #[error("corrupt project data: {0}")]
     CorruptData(String),
 

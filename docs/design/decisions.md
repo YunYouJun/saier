@@ -328,17 +328,18 @@ export function usePainter(painter: Painter) {
 
 **非目标**：首期不做重型商业化支付分账与闭源 DRM 加密笔刷。
 
-## D19 — 原生 3D 辅助参考与 Blender 5.2 LTS 实时桥接协议 {#d19}
+## D19 — 统一 Blender 3D 联动、按需安装与双向图层融合 {#d19}
 
-> ✅ **已定（2026-12-07）**。详见 [3D Reference Engine & Blender 5.2 LTS Live Bridge](./3d-reference-and-blender)。
+> ✅ **已定（2026-12-07；2026-12-08 架构收口）**。详见 [Blender 3D Integration & Live Bridge](./3d-reference-and-blender)。
 
-**背景**：原画与插画流程高频依赖 3D 场景白模、透视参考与人体素体摆拍；直接依赖外部工具导图再拖入画布会频繁打断手绘节奏，而过早将重型 Assimp / C++ 3D 引擎强耦合进主渲染线程又会拖慢 240Hz 压感跟手并破坏跨平台 CI 确定性。
+**背景**：早期设计曾并行保留内置纯 Rust CPU 3D 光栅器（`crates/saier-3d`）与 Blender 桥接。但在实际海报/白模工作流中，高质量白模与立体场景依赖 Workbench Cavity/Shadow、EEVEE/Cycles 光照、倒角、曲线字效与 Holdout 分层遮挡——在绘画软件内部重新造轮子复刻完整 3D 渲染管线复杂度失控且画质远逊于 Blender。
 
 **决策**：
 
-1. **双支柱并行落地**：优先围绕体验最优的原生桌面端 `Saier Studio` 推进，同时提供 **Blender 5.2 LTS 本地实时桥接（`saier.blender-bridge.v1`）** 与 **内置纯 Rust 3D 参考引擎（`crates/saier-3d`）**。
-2. **零外部依赖回环桥接**：`Saier Studio` 在后台线程以纯标准库 `TcpListener` 监听 `127.0.0.1`（默认端口 `47392`），Blender 端使用符合 Blender 4.5+ / 5.2 LTS Extension 规范的纯 Python 标准库插件（`addons/blender-saier-bridge/`），实现渲染/线稿多通道推送、相机矩阵透视同步与反向画布回传。
-3. **非破坏性参考图层与固化**：外部 Blender 与内置 3D 引擎渲染出的参考画面均落入固定插槽的 `SemanticRole::Reference` 图层进行原地覆盖刷新，不污染撤销历史，且支持一键固化（Freeze）为普通绘画图层或烘焙透明底线稿层。
-4. **共享透视求解器**：`saier-3d::perspective` 统一服务于 Blender Z-up 相机与内置 Y-up 轨道相机，将地平线与 1/2/3 点灭点精确投影至画布文档空间。
+1. **全面以 Blender 为唯一 3D 引擎，移除内置 3D 渲染器**：删除 `crates/saier-3d` 及其内置人偶/场景/海报舞台渲染代码，仅保留极简零依赖的 `saier_studio::perspective`（Z-up 相机灭点求解 + 深度图前后景切分），将核心研发聚焦在 2D 绘画引擎与平面海报后处理。
+2. **开箱即用生命周期（检测 / 一键按需安装 / 自动装扩展）**：`saier_studio::blender_runtime` 自动探测系统 Blender（macOS `.app` / Windows / Linux `PATH`），未安装时支持从官方镜像按需下载便携包至 `app_data_dir()/blender`（无需管理员权限），通过内嵌打包与 Blender CLI 自动部署 `saier_studio_bridge` 扩展，并支持一键拉起 pre-wired Blender 工程。
+3. **双向 2D ↔ 3D 层级摆放与光影融合（`saier.blender-bridge.v1`）**：
+   - **Saier → Blender（2D 透明卡片对齐）**：通过 `GET /v1/canvas?mode=all_2d` 导出纯 2D 创作层（排除已有 Blender 槽位），在 Blender 中生成视角锁定的带透明通道 `Saier_RefPlane`（支持调节景深前滑/后滑而锁定屏幕尺度，并可开启剪影投射阴影到 3D 场景地面/墙面）。
+   - **Blender → Saier（Holdout 分层与光影通道）**：支持 Collection **Holdout 精准遮挡拆分**（`FG_*` 自动置于 2D 角色之上）、`ref_plane_depth_norm` 自动对齐深度切分阈值、以及 `Shadow/AO`（`Multiply`）与 `Emission`（`Screen`）光影融合通道回传。
 
-**非目标**：首期不在 `saier-3d` 中复刻完整离线光线追踪或节点式材质编辑（这部分由 Blender 联动直接承担），外部骨骼模型导入首期聚焦静态网格与内置 FK 人偶摆拍。
+**非目标**：不在 `Saier Studio` 内自研通用 3D 网格光栅器、阴影贴图、材质节点编辑或 3D 骨骼编辑器。

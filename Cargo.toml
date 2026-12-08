@@ -6,10 +6,10 @@ members = [
   "crates/saier-command",
   "crates/saier-gpu",
   "crates/saier-mcp",
-  "crates/saier-3d",
   "crates/saier-storage",
   "crates/saier-timelapse",
   "crates/saier-studio",
+  "crates/saier-studio-ffi",
 ]
 
 [workspace.package]
@@ -35,7 +35,6 @@ skrifa = "0.49"
 thiserror = "2.0"
 wgpu = "30.0"
 zstd = "0.14"
-saier-3d = { path = "crates/saier-3d" }
 saier-scene = { path = "crates/saier-scene" }
 saier-brush = { path = "crates/saier-brush" }
 saier-command = { path = "crates/saier-command" }

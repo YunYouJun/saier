@@ -17,7 +17,6 @@ egui = { workspace = true, optional = true }
 egui-wgpu = { workspace = true, optional = true }
 png.workspace = true
 pollster.workspace = true
-saier-3d.workspace = true
 saier-brush.workspace = true
 saier-command.workspace = true
 saier-gpu.workspace = true

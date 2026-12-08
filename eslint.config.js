@@ -5,6 +5,7 @@ export default antfu(
     unocss: true,
     formatters: true,
     ignores: [
+      'apps/macos/**',
       'apps/mobile/www/**',
       'addons/**',
       'crates/**',

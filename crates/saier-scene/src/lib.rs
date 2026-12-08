@@ -13,15 +13,20 @@ pub use compositor::{
     composite_roi_with_layer_override, composite_roi_with_overrides, sample_curve_lut,
     ActiveLayerCompositeCache,
 };
-pub use flood_fill::{smart_flood_fill, FloodFillOutput, FloodFillParams};
+pub use flood_fill::{
+    compute_fill_spread_field, compute_flood_fill_mask_rgba, eval_fill_spread_alpha,
+    rasterize_filled_polygon, smart_flood_fill, FillShapeParams, FillSpreadField,
+    FloodFillMaskResult, FloodFillOutput, FloodFillParams,
+};
 pub use node::{
     compute_tile_bounds, AdjustmentSpec, NodeContent, SceneNode, VectorPoint, VectorStroke,
+    VectorStrokeStyle,
 };
 pub use selection::{SelectionMask, SelectionOp};
 pub use snapshot::{DocumentSnapshot, OutlineNode, PointHit, SceneOutline};
 pub use tile::{
-    f32_to_u16, linear_to_srgb_u8, srgb_u8_to_linear, u16_to_f32, TileBuffer, TileEntry, TilePool,
-    TileResidency, TileSource,
+    f32_to_u16, linear_to_srgb_f32, linear_to_srgb_u8, srgb_to_linear_f32, srgb_u8_to_linear,
+    u16_to_f32, TileBuffer, TileEntry, TilePool, TileResidency, TileSource,
 };
 pub use types::{
     Affine2D, BlendMode, ColorGamut, ColorProfile, NodeId, Rect, RectU32, RevisionId, SemanticMeta,

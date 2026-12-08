@@ -93,6 +93,30 @@ pub fn srgb_u8_to_linear(srgb: u8) -> f32 {
     init_srgb_to_linear_lut()[usize::from(srgb)]
 }
 
+/// Converts a normalized sRGB channel value in `[0.0, 1.0]` to linear light `[0.0, 1.0]`.
+#[inline]
+#[must_use]
+pub fn srgb_to_linear_f32(srgb: f32) -> f32 {
+    let c = srgb.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Converts a normalized linear light channel value in `[0.0, 1.0]` to sRGB `[0.0, 1.0]`.
+#[inline]
+#[must_use]
+pub fn linear_to_srgb_f32(linear: f32) -> f32 {
+    let c = linear.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
 /// Premultiplied linear 16-bit RGBA pixel buffer for a single `256x256` tile.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TileBuffer {

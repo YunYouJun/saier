@@ -1,0 +1,4 @@
+module CSaierStudioFFI {
+    header "saier_studio_ffi.h"
+    export *
+}

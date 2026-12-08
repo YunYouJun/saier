@@ -13,6 +13,7 @@ use saier_gpu::{GpuConfig, GpuEngine, SwapchainLatencyMode};
 
 use crate::desktop_chrome::{detect_system_prefers_light, sync_native_window_chrome};
 use crate::desktop_cursor::{egui_cursor_to_studio, DesktopCursorManager};
+use crate::macos_menu::{resolve_menu_command, NativeMenuBar};
 use crate::ui_egui::{
     build_live_stroke_overlay_shapes, install_system_fonts, render_ui, sync_ui_textures,
     theme_accent_color, UiRuntimeState,
@@ -37,6 +38,7 @@ use saier_studio::frame_pacing::{
 };
 use saier_studio::i18n::Locale;
 use saier_studio::keymap::{KeyChord, KeyCodeName, KeyCommand};
+use saier_studio::platform_ux::TopMenuMnemonic;
 use saier_studio::pointer_filter::{PenMotionAction, PointerGuard, RectBounds};
 use saier_studio::prefs::{PenButtonAction, StudioPreferences, WindowGeometryPrefs};
 use saier_studio::APP_IDENTIFIER;
@@ -280,6 +282,9 @@ fn begin_primary_canvas_gesture(
     ctrl: &mut StudioController,
     input: &mut DesktopInputState,
 ) {
+    if ctrl.has_blocking_modal() {
+        return;
+    }
     if ctrl.active_popover() != ActivePopover::None {
         ctrl.apply_action(StudioAction::ClosePopovers, vw, vh);
         return;
@@ -387,6 +392,7 @@ fn handle_sdl_event(
     pacer: &mut DesktopFramePacer,
     input: &mut DesktopInputState,
     capturing_shortcut: &mut Option<KeyCommand>,
+    open_menu_mnemonic: &mut Option<TopMenuMnemonic>,
     canvas_rect: egui::Rect,
     now_ms: u64,
 ) {
@@ -617,7 +623,13 @@ fn handle_sdl_event(
                 });
             }
 
-            if !wants_kb {
+            if ctrl.has_blocking_modal() {
+                if kc == Keycode::Escape && !cmd_or_ctrl && !shift && !alt && !repeat {
+                    ctrl.apply_action(StudioAction::CancelQuit, vw, vh);
+                    ctrl.apply_action(StudioAction::CancelCloseTab, vw, vh);
+                    pacer.request_redraw();
+                }
+            } else if !wants_kb {
                 if let Some(code) = sdl_keycode_to_name(kc) {
                     let chord = KeyChord {
                         code,
@@ -638,6 +650,14 @@ fn handle_sdl_event(
                         if !repeat || allow_repeat {
                             ctrl.apply_action(StudioAction::ExecuteKeyCommand(cmd), vw, vh);
                         }
+                    } else if !repeat && alt && !cmd_or_ctrl && !shift && !ctrl.is_drawing() {
+                        #[cfg(not(target_os = "macos"))]
+                        if let Some(mnemonic) = TopMenuMnemonic::from_key_code(code) {
+                            *open_menu_mnemonic = Some(mnemonic);
+                            pacer.request_redraw();
+                        }
+                        #[cfg(target_os = "macos")]
+                        let _ = open_menu_mnemonic;
                     }
                 }
             }
@@ -800,7 +820,8 @@ fn handle_sdl_event(
             ..
         } => {
             let (x, y) = metrics.window_to_logical(x, y);
-            let allow_canvas_start = !egui_ctx.egui_wants_pointer_input()
+            let allow_canvas_start = !ctrl.has_blocking_modal()
+                && !egui_ctx.egui_wants_pointer_input()
                 && !is_pos_over_egui(egui_ctx, Pos2::new(x, y), canvas_rect);
             if eraser && allow_canvas_start {
                 if input.pen_eraser_override_prev_tool.is_none() {
@@ -854,7 +875,8 @@ fn handle_sdl_event(
             timestamp, x, y, ..
         } => {
             let (x, y) = metrics.window_to_logical(x, y);
-            let allow_canvas_start = !egui_ctx.egui_wants_pointer_input()
+            let allow_canvas_start = !ctrl.has_blocking_modal()
+                && !egui_ctx.egui_wants_pointer_input()
                 && !is_pos_over_egui(egui_ctx, Pos2::new(x, y), canvas_rect);
             let ts = (timestamp as f64) / 1_000_000.0;
             match input.pointer_guard.on_pen_motion(
@@ -981,7 +1003,8 @@ fn handle_sdl_event(
         }
         Event::PenButtonDown { button, x, y, .. } => {
             let (x, y) = metrics.window_to_logical(x, y);
-            let allow_canvas_start = !egui_ctx.egui_wants_pointer_input()
+            let allow_canvas_start = !ctrl.has_blocking_modal()
+                && !egui_ctx.egui_wants_pointer_input()
                 && !is_pos_over_egui(egui_ctx, Pos2::new(x, y), canvas_rect);
             if allow_canvas_start {
                 release_pen_button_override(input, ctrl, vw, vh);
@@ -1126,7 +1149,8 @@ fn handle_sdl_event(
                     modifiers,
                 });
             }
-            if !egui_ctx.egui_wants_pointer_input()
+            if !ctrl.has_blocking_modal()
+                && !egui_ctx.egui_wants_pointer_input()
                 && !is_pos_over_egui(egui_ctx, Pos2::new(x, y), canvas_rect)
             {
                 if ctrl.active_popover() != ActivePopover::None {
@@ -1379,7 +1403,7 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
         gpu_backend: gpu.backend_name.clone(),
         gpu_adapter: gpu.adapter_name.clone(),
     });
-    let mut present = gpu.create_present_renderer(surface_config.format, CANVAS_W, CANVAS_H);
+    let mut present = gpu.create_present_renderer(surface_config.format, CANVAS_W, CANVAS_H)?;
 
     let egui_ctx = egui::Context::default();
     install_system_fonts(&egui_ctx);
@@ -1399,6 +1423,8 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
     }
     let mut last_chrome_theme_id = Some(ctrl.themes().active().id.clone());
     sync_native_window_chrome(&window, ctrl.themes().active());
+    let mut native_menu = NativeMenuBar::new();
+    native_menu.sync_if_needed(&ctrl.view_model_for_frame(false));
     ctrl.maybe_start_startup_update_check();
     ctrl.start_bridge_default();
     let mut last_locale = ctrl.locale();
@@ -1454,6 +1480,7 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
             || input.scrub_zooming
             || last_replay_playing
             || last_anim_playing
+            || ctrl.has_active_fill_spread()
             || ctrl.has_pending_background_job()
             || ctrl.committed_dirty
             || ctrl.has_live_dirty()
@@ -1485,6 +1512,7 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
                     &mut pacer,
                     &mut input,
                     &mut ui_state.capturing_shortcut,
+                    &mut ui_state.open_menu_mnemonic,
                     ui_state.last_canvas_rect,
                     now_ms,
                 );
@@ -1502,9 +1530,26 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
                 &mut pacer,
                 &mut input,
                 &mut ui_state.capturing_shortcut,
+                &mut ui_state.open_menu_mnemonic,
                 ui_state.last_canvas_rect,
                 now_ms,
             );
+        }
+        let pending_menu_cmds = native_menu.drain_commands();
+        if !pending_menu_cmds.is_empty() && !ctrl.has_blocking_modal() {
+            let m = query_window_metrics(&window);
+            let menu_vm = ctrl.view_model_for_frame(false);
+            for cmd in pending_menu_cmds {
+                if let Some(act) = resolve_menu_command(cmd, &menu_vm, &ui_state) {
+                    ctrl.apply_action(act, m.logical_w, m.logical_h);
+                }
+            }
+            if ctrl.should_quit() {
+                input.running = false;
+            }
+            had_events = true;
+            cached_static_ui_jobs.clear();
+            pacer.request_redraw();
         }
         let loop_now_ms = start_instant.elapsed().as_millis() as u64;
         if reconcile_live_modifiers(&sdl, &mut input, &mut ctrl, loop_now_ms) {
@@ -1549,6 +1594,7 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
             || input.scrub_zooming
             || last_replay_playing
             || last_anim_playing
+            || ctrl.has_active_fill_spread()
             || ctrl.has_pending_background_job()
             || ctrl.committed_dirty
             || ctrl.has_live_dirty()
@@ -1607,16 +1653,10 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
             && pix_w > 0
             && pix_h > 0
         {
-            surface_config.width = pix_w;
-            surface_config.height = pix_h;
+            let max_tex_dim = gpu.max_texture_dimension_2d().max(1);
+            surface_config.width = pix_w.clamp(1, max_tex_dim);
+            surface_config.height = pix_h.clamp(1, max_tex_dim);
             surface.configure(&gpu.device, &surface_config);
-        }
-
-        let (cw, ch) = ctrl.canvas_size();
-        if present.canvas_size() != (cw, ch) {
-            present.resize_canvas(&gpu.device, &gpu.queue, cw, ch);
-            ctrl.committed_dirty = true;
-            ctrl.overlay_dirty = true;
         }
 
         // CRITICAL: Acquire the swapchain frame BEFORE any gpu.queue.write_* calls so
@@ -1640,8 +1680,9 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
                 ) {
                     let (nw, nh) = window.size_in_pixels();
                     if nw > 0 && nh > 0 {
-                        surface_config.width = nw;
-                        surface_config.height = nh;
+                        let max_tex_dim = gpu.max_texture_dimension_2d().max(1);
+                        surface_config.width = nw.clamp(1, max_tex_dim);
+                        surface_config.height = nh.clamp(1, max_tex_dim);
                         surface.configure(&gpu.device, &surface_config);
                     }
                 }
@@ -1652,6 +1693,21 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
         };
         let mut frame = present.begin_frame(surface_texture);
 
+        let (cw, ch) = ctrl.canvas_size();
+        let canvas_textures_ready = match frame.resize_canvas(&gpu.device, &gpu.queue, cw, ch) {
+            Ok(recreated) => {
+                if recreated {
+                    ctrl.committed_dirty = true;
+                    ctrl.overlay_dirty = true;
+                }
+                true
+            }
+            Err(err) => {
+                eprintln!("GPU canvas resize rejected ({cw}x{ch}): {err}");
+                false
+            }
+        };
+
         let frame_start = Instant::now();
         let dt_ms = (frame_start - prev_frame_instant).as_secs_f64() * 1000.0;
         prev_frame_instant = frame_start;
@@ -1660,13 +1716,17 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
         }
         let dt_secs = ((dt_ms / 1000.0) as f32).min(0.1);
         ctrl.tick_replay(dt_secs);
+        if ctrl.tick_fill_spread(dt_secs) {
+            pacer.request_redraw();
+        }
         if ctrl.tick_animation(dt_secs) {
             pacer.request_redraw();
         }
 
         let mut dirty_rects_uploaded: Vec<(u32, u32, u32, u32)> = Vec::new();
-        let committed_flushed = ctrl.committed_dirty || ctrl.has_live_dirty();
-        if ctrl.committed_dirty {
+        let committed_flushed =
+            canvas_textures_ready && (ctrl.committed_dirty || ctrl.has_live_dirty());
+        if canvas_textures_ready && ctrl.committed_dirty {
             if let Some(rgba) = ctrl.sync_committed_cache_full() {
                 frame.upload_committed(&gpu.queue, rgba);
                 dirty_rects_uploaded.push((0, 0, cw, ch));
@@ -1677,7 +1737,7 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
             sync_ui_textures(&egui_ctx, &mut ui_state, &ctrl);
             ctrl.thumbnails_dirty = false;
             last_thumb_refresh = Instant::now();
-        } else if ctrl.has_live_dirty() {
+        } else if canvas_textures_ready && ctrl.has_live_dirty() {
             for (rect, roi_rgba) in ctrl.flush_live_dirty_rects() {
                 frame.upload_committed_subrect(
                     &gpu.queue,
@@ -1700,18 +1760,17 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
             sync_ui_textures(&egui_ctx, &mut ui_state, &ctrl);
             ctrl.thumbnails_dirty = false;
             last_thumb_refresh = Instant::now();
-        } else if ctrl.ref3d_preview_revision() != ui_state.ref3d_preview_rev
-            || ctrl.brush_icons_revision() != ui_state.brush_icons_rev
+        } else if ctrl.brush_icons_revision() != ui_state.brush_icons_rev
             || ctrl.reference_image_pixels().3 != ui_state.ref_img_rev
             || ctrl.split_preview_pixels().3 != ui_state.split_preview_rev
         {
             sync_ui_textures(&egui_ctx, &mut ui_state, &ctrl);
         }
-        if ctrl.overlay_dirty {
+        if canvas_textures_ready && ctrl.overlay_dirty {
             frame.upload_overlay(&gpu.queue, ctrl.overlay_rgba());
             ctrl.overlay_dirty = false;
         }
-        if ctrl.proposal_dirty {
+        if canvas_textures_ready && ctrl.proposal_dirty {
             if let Some(rgba) = ctrl.composite_proposal_rgba() {
                 frame.upload_proposal(&gpu.queue, &rgba);
             }
@@ -1779,6 +1838,7 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
             && !ctrl.proposal_dirty
             && !last_replay_playing
             && !last_anim_playing
+            && !ctrl.has_active_fill_spread()
             && !last_has_selection
             && ctrl.active_popover() == ActivePopover::None;
 
@@ -1821,6 +1881,7 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
                     | ActivePopover::Welcome
             );
             let vm = ctrl.view_model_for_frame(include_settings_lists);
+            native_menu.sync_if_needed(&vm);
             if last_chrome_theme_id.as_deref() != Some(vm.active_theme.id.as_str()) {
                 sync_native_window_chrome(&window, &vm.active_theme);
                 last_chrome_theme_id = Some(vm.active_theme.id.clone());
@@ -1842,6 +1903,13 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
                 .or_default()
                 .native_pixels_per_point = Some(scale_factor);
 
+            #[cfg(not(target_os = "macos"))]
+            {
+                ui_state.show_menu_mnemonics = input.alt_held
+                    && !ctrl.is_drawing()
+                    && !input.resizing_brush
+                    && !input.rotating;
+            }
             let mut pending_actions = Vec::new();
             let mut full_output = egui_ctx.run_ui(raw_input, |ui| {
                 pending_actions = render_ui(ui, &vm, &mut ui_state);
@@ -1857,6 +1925,10 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
             for act in pending_actions {
                 ctrl.apply_action(act, vw, vh);
             }
+            native_menu.set_shortcut_suppression(
+                egui_ctx.egui_wants_keyboard_input(),
+                ui_state.capturing_shortcut.is_some(),
+            );
             if ctrl.should_quit() {
                 input.running = false;
             }

@@ -451,3 +451,1028 @@ fn layer_mask_and_adjustment_commands_undo_redo_cleanly() {
         .unwrap()
         .is_empty());
 }
+
+#[test]
+fn squash_branch_commits_since_creates_single_undoable_transaction_and_notifies_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct CountingObserver(Arc<AtomicUsize>);
+    impl saier_command::CommitObserver for CountingObserver {
+        fn on_commit(
+            &self,
+            _branch: &str,
+            _commit_id: saier_command::CommitId,
+            _author: &AuthorKind,
+            _snapshot: &saier_scene::DocumentSnapshot,
+            _pool: &saier_scene::TilePool,
+        ) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let (mut store, layer_id) = setup_store_with_layer();
+    let count = Arc::new(AtomicUsize::new(0));
+    store.add_observer(Arc::new(CountingObserver(Arc::clone(&count))));
+
+    let base = store.head_commit_id("main").unwrap();
+    store.set_observers_paused(true);
+    paint_dot(
+        &mut store,
+        "main",
+        layer_id,
+        dot(30.0, 30.0, 5.0, [1.0, 0.0, 0.0, 1.0]),
+        false,
+    );
+    paint_dot(
+        &mut store,
+        "main",
+        layer_id,
+        dot(60.0, 60.0, 5.0, [0.0, 1.0, 0.0, 1.0]),
+        false,
+    );
+    paint_dot(
+        &mut store,
+        "main",
+        layer_id,
+        dot(90.0, 90.0, 5.0, [0.0, 0.0, 1.0, 1.0]),
+        false,
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+
+    store.set_observers_paused(false);
+    let (squashed_id, replaced) = store
+        .squash_branch_commits_since("main", base, "Batch paint", AuthorKind::Human)
+        .unwrap()
+        .unwrap();
+    assert_eq!(replaced.len(), 3);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        store.commit_node(squashed_id).unwrap().command,
+        KernelCommand::Transaction { ref commands, .. } if commands.len() == 3
+    ));
+
+    // One undo reverts back directly to `base`.
+    let after_undo = store.undo("main").unwrap();
+    assert_eq!(after_undo, base);
+
+    // Test rollback_branch_to drops uncommitted batch work.
+    paint_dot(
+        &mut store,
+        "main",
+        layer_id,
+        dot(40.0, 40.0, 5.0, [1.0; 4]),
+        false,
+    );
+    assert_ne!(store.head_commit_id("main").unwrap(), base);
+    store.rollback_branch_to("main", base).unwrap();
+    assert_eq!(store.head_commit_id("main").unwrap(), base);
+}
+
+#[test]
+fn squash_and_rollback_preserve_transitive_ancestors_on_shared_branch() {
+    let (mut store, layer_id) = setup_store_with_layer();
+    let commit_a = store.head_commit_id("main").unwrap();
+
+    paint_dot(
+        &mut store,
+        "main",
+        layer_id,
+        dot(30.0, 30.0, 5.0, [1.0, 0.0, 0.0, 1.0]),
+        false,
+    );
+    let commit_b = store.head_commit_id("main").unwrap();
+
+    paint_dot(
+        &mut store,
+        "main",
+        layer_id,
+        dot(60.0, 60.0, 5.0, [0.0, 1.0, 0.0, 1.0]),
+        false,
+    );
+    let commit_c = store.head_commit_id("main").unwrap();
+
+    // Branch `feature` starts at C, sharing transitive ancestor B -> A.
+    store.create_branch("feature", "main").unwrap();
+    assert_eq!(store.head_commit_id("feature").unwrap(), commit_c);
+
+    // Paint D on `main` and squash `main` since A (or rollback `main` to A);
+    // first test squashing `main` since A while `feature` still points at C.
+    paint_dot(
+        &mut store,
+        "main",
+        layer_id,
+        dot(90.0, 90.0, 5.0, [0.0, 0.0, 1.0, 1.0]),
+        false,
+    );
+    let (_squashed, _replaced) = store
+        .squash_branch_commits_since("main", commit_a, "Squash main", AuthorKind::Human)
+        .unwrap()
+        .unwrap();
+
+    // `feature` must still be able to walk back C -> B -> A intact!
+    assert_eq!(store.undo("feature").unwrap(), commit_b);
+    assert_eq!(store.undo("feature").unwrap(), commit_a);
+
+    // Re-advance `feature` back to C via redo, then roll `main` all the way back to A.
+    assert_eq!(store.redo("feature").unwrap(), commit_b);
+    assert_eq!(store.redo("feature").unwrap(), commit_c);
+
+    store.rollback_branch_to("main", commit_a).unwrap();
+    assert_eq!(store.head_commit_id("main").unwrap(), commit_a);
+
+    // `feature` still retains C -> B -> A after `main`'s rollback.
+    assert_eq!(store.undo("feature").unwrap(), commit_b);
+    assert_eq!(store.undo("feature").unwrap(), commit_a);
+}
+
+#[test]
+fn rollback_preserves_shared_chain_via_second_parent() {
+    let (mut store, layer_id) = setup_store_with_layer();
+    let commit_a = store.head_commit_id("main").unwrap();
+
+    // Create `other` at A before advancing `main` so `other` diverges without sharing heads later.
+    store.create_branch("other", "main").unwrap();
+    paint_dot(
+        &mut store,
+        "other",
+        layer_id,
+        dot(140.0, 140.0, 5.0, [0.5, 0.5, 0.0, 1.0]),
+        false,
+    );
+
+    paint_dot(
+        &mut store,
+        "main",
+        layer_id,
+        dot(20.0, 20.0, 5.0, [1.0, 0.0, 0.0, 1.0]),
+        false,
+    );
+    let commit_b = store.head_commit_id("main").unwrap();
+
+    paint_dot(
+        &mut store,
+        "main",
+        layer_id,
+        dot(50.0, 50.0, 5.0, [0.0, 1.0, 0.0, 1.0]),
+        false,
+    );
+    let commit_c = store.head_commit_id("main").unwrap();
+
+    // Branch `topic` starts at C and merges into `other` (`second_parent = Some(commit_c)`), then
+    // `topic` is discarded so `commit_c` is referenced ONLY via `other`'s `second_parent` (no redo stack!).
+    store.create_branch("topic", "main").unwrap();
+    store
+        .merge_proposal("topic", "other", MergeStrategy::PreferTarget)
+        .unwrap();
+    store.discard_branch("topic").unwrap();
+
+    // Advance `main` to D (`A -> B -> C -> D`) and roll `main` back to A.
+    paint_dot(
+        &mut store,
+        "main",
+        layer_id,
+        dot(90.0, 90.0, 5.0, [0.0, 0.0, 1.0, 1.0]),
+        false,
+    );
+    let commit_d = store.head_commit_id("main").unwrap();
+    store.rollback_branch_to("main", commit_a).unwrap();
+    assert_eq!(store.head_commit_id("main").unwrap(), commit_a);
+
+    // D is pruned, whereas multi-commit shared chain C -> B -> A stays intact solely via `second_parent`.
+    assert!(store.commit_node(commit_d).is_none());
+    assert!(store.commit_node(commit_c).is_some());
+    assert!(store.commit_node(commit_b).is_some());
+    assert!(store.commit_node(commit_a).is_some());
+}
+
+#[test]
+fn rollback_preserves_shared_chain_via_redo_root() {
+    let (mut store, layer_id) = setup_store_with_layer();
+    let commit_a = store.head_commit_id("main").unwrap();
+
+    paint_dot(
+        &mut store,
+        "main",
+        layer_id,
+        dot(20.0, 20.0, 5.0, [1.0, 0.0, 0.0, 1.0]),
+        false,
+    );
+    let commit_b = store.head_commit_id("main").unwrap();
+
+    paint_dot(
+        &mut store,
+        "main",
+        layer_id,
+        dot(50.0, 50.0, 5.0, [0.0, 1.0, 0.0, 1.0]),
+        false,
+    );
+    let commit_c = store.head_commit_id("main").unwrap();
+
+    // Branch `redo_branch` starts at C and undoes back to A so ONLY its redo stack anchors B and C (no merge second parent!).
+    store.create_branch("redo_branch", "main").unwrap();
+    assert_eq!(store.undo("redo_branch").unwrap(), commit_b);
+    assert_eq!(store.undo("redo_branch").unwrap(), commit_a);
+
+    // Advance `main` to D (`A -> B -> C -> D`) and roll `main` back to A.
+    paint_dot(
+        &mut store,
+        "main",
+        layer_id,
+        dot(90.0, 90.0, 5.0, [0.0, 0.0, 1.0, 1.0]),
+        false,
+    );
+    let commit_d = store.head_commit_id("main").unwrap();
+    store.rollback_branch_to("main", commit_a).unwrap();
+    assert_eq!(store.head_commit_id("main").unwrap(), commit_a);
+
+    // D is pruned, whereas C -> B -> A stays intact solely via redo root and replays back to C.
+    assert!(store.commit_node(commit_d).is_none());
+    assert!(store.commit_node(commit_c).is_some());
+    assert!(store.commit_node(commit_b).is_some());
+    assert!(store.commit_node(commit_a).is_some());
+    assert_eq!(store.redo("redo_branch").unwrap(), commit_b);
+    assert_eq!(store.redo("redo_branch").unwrap(), commit_c);
+}
+
+#[test]
+fn cyclic_reorder_rejected_and_group_delete_prefer_proposal_and_vector_prefer_target() {
+    use saier_scene::{NodeContent, VectorStroke};
+    use std::sync::Arc;
+
+    // 1. Cyclic ReorderNode must return InvalidParent and never create a parent cycle.
+    let mut store = DocumentStore::new(512, 512, ColorProfile::default());
+    let grp_id = store.alloc_node_id();
+    let sub_grp_id = store.alloc_node_id();
+    let child_id = store.alloc_node_id();
+    store
+        .commit(
+            "main",
+            "Create tree",
+            AuthorKind::Human,
+            KernelCommand::Transaction {
+                label: "Create tree".to_owned(),
+                author: AuthorKind::Human,
+                commands: vec![
+                    KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                        id: grp_id,
+                        parent: NodeId(0),
+                        index: None,
+                        name: "Grp".to_owned(),
+                        kind: NodeKind::Group,
+                        semantic: SemanticMeta::default(),
+                    }),
+                    KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                        id: sub_grp_id,
+                        parent: grp_id,
+                        index: None,
+                        name: "SubGrp".to_owned(),
+                        kind: NodeKind::Group,
+                        semantic: SemanticMeta::default(),
+                    }),
+                    KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                        id: child_id,
+                        parent: sub_grp_id,
+                        index: None,
+                        name: "Child".to_owned(),
+                        kind: NodeKind::Raster,
+                        semantic: SemanticMeta::default(),
+                    }),
+                ],
+            },
+        )
+        .unwrap();
+
+    assert!(matches!(
+        store.commit(
+            "main",
+            "Self cycle",
+            AuthorKind::Human,
+            KernelCommand::MutateSceneTree(TreeOp::ReorderNode {
+                node_id: grp_id,
+                new_parent: grp_id,
+                new_index: 0,
+            }),
+        ),
+        Err(saier_command::CommandError::InvalidParent(_))
+    ));
+    assert!(matches!(
+        store.commit(
+            "main",
+            "Descendant cycle",
+            AuthorKind::Human,
+            KernelCommand::MutateSceneTree(TreeOp::ReorderNode {
+                node_id: grp_id,
+                new_parent: sub_grp_id,
+                new_index: 0,
+            }),
+        ),
+        Err(saier_command::CommandError::InvalidParent(_))
+    ));
+
+    // 2. PreferProposal deleting a populated group (grp + sub_grp + child) succeeds cleanly.
+    store.create_branch("proposal/del_grp", "main").unwrap();
+    store
+        .commit(
+            "proposal/del_grp",
+            "Delete populated group",
+            AuthorKind::Agent {
+                agent_id: "ai".to_owned(),
+            },
+            KernelCommand::MutateSceneTree(TreeOp::DeleteNode { node_id: grp_id }),
+        )
+        .unwrap();
+    // Mutate child on main to confirm PreferProposal deletes populated subtree anyway without NodeNotFound.
+    paint_dot(
+        &mut store,
+        "main",
+        child_id,
+        dot(30.0, 30.0, 5.0, [1.0, 0.0, 0.0, 1.0]),
+        false,
+    );
+    store
+        .merge_proposal("proposal/del_grp", "main", MergeStrategy::PreferProposal)
+        .unwrap();
+    let post_del_snap = store.snapshot("main").unwrap();
+    assert!(post_del_snap.node(grp_id).is_none());
+    assert!(post_del_snap.node(sub_grp_id).is_none());
+    assert!(post_del_snap.node(child_id).is_none());
+
+    // 3. PreferTarget vector conflict does NOT append the rejected proposal stroke to node.strokes.
+    use saier_command::{TileDelta, VectorOp};
+    use saier_scene::{TileBuffer, VectorPoint};
+
+    let vec_id = store.alloc_node_id();
+    store
+        .commit(
+            "main",
+            "Create vec",
+            AuthorKind::Human,
+            KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                id: vec_id,
+                parent: NodeId(0),
+                index: None,
+                name: "Vec".to_owned(),
+                kind: NodeKind::Vector,
+                semantic: SemanticMeta::default(),
+            }),
+        )
+        .unwrap();
+    store.create_branch("proposal/vec_pt", "main").unwrap();
+
+    // Commit conflicting tile (0,0) on both main (red) and proposal (blue).
+    let mut red_buf = TileBuffer::default();
+    saier_brush::rasterize_dab_into_tile(
+        &mut red_buf,
+        TileCoord { x: 0, y: 0 },
+        &dot(32.0, 32.0, 8.0, [1.0, 0.0, 0.0, 1.0]),
+        false,
+        false,
+    );
+    let red_tid = store.pool_mut().insert(red_buf).unwrap();
+    let target_sid = store.alloc_stroke_id();
+    store
+        .commit(
+            "main",
+            "Target vector stroke",
+            AuthorKind::Human,
+            KernelCommand::MutateVectorStrokes {
+                layer_id: vec_id,
+                ops: vec![VectorOp::AddStroke(VectorStroke {
+                    id: target_sid,
+                    brush_preset_id: "pen".to_owned(),
+                    color: [1.0, 0.0, 0.0, 1.0],
+                    width: 16.0,
+                    opacity: Some(1.0),
+                    style: None,
+                    points: Arc::new(vec![VectorPoint {
+                        x: 32.0,
+                        y: 32.0,
+                        pressure: 1.0,
+                        tilt_x: 0.0,
+                        tilt_y: 0.0,
+                    }]),
+                })],
+                tile_deltas: vec![TileDelta {
+                    coord: TileCoord { x: 0, y: 0 },
+                    before: None,
+                    after: Some(red_tid),
+                }],
+            },
+        )
+        .unwrap();
+
+    let mut blue_buf = TileBuffer::default();
+    saier_brush::rasterize_dab_into_tile(
+        &mut blue_buf,
+        TileCoord { x: 0, y: 0 },
+        &dot(40.0, 40.0, 8.0, [0.0, 0.0, 1.0, 1.0]),
+        false,
+        false,
+    );
+    let blue_tid = store.pool_mut().insert(blue_buf).unwrap();
+    let prop_sid = store.alloc_stroke_id();
+    store
+        .commit(
+            "proposal/vec_pt",
+            "Proposal vector stroke",
+            AuthorKind::Agent {
+                agent_id: "ai".to_owned(),
+            },
+            KernelCommand::MutateVectorStrokes {
+                layer_id: vec_id,
+                ops: vec![VectorOp::AddStroke(VectorStroke {
+                    id: prop_sid,
+                    brush_preset_id: "pen".to_owned(),
+                    color: [0.0, 0.0, 1.0, 1.0],
+                    width: 16.0,
+                    opacity: Some(1.0),
+                    style: None,
+                    points: Arc::new(vec![VectorPoint {
+                        x: 40.0,
+                        y: 40.0,
+                        pressure: 1.0,
+                        tilt_x: 0.0,
+                        tilt_y: 0.0,
+                    }]),
+                })],
+                tile_deltas: vec![TileDelta {
+                    coord: TileCoord { x: 0, y: 0 },
+                    before: None,
+                    after: Some(blue_tid),
+                }],
+            },
+        )
+        .unwrap();
+
+    store
+        .merge_proposal("proposal/vec_pt", "main", MergeStrategy::PreferTarget)
+        .unwrap();
+    let final_snap = store.snapshot("main").unwrap();
+    match &final_snap.node(vec_id).unwrap().content {
+        NodeContent::Vector { strokes, .. } => {
+            assert_eq!(
+                strokes.len(),
+                1,
+                "rejected proposal stroke must not be appended"
+            );
+            assert_eq!(strokes[0].id, target_sid);
+        }
+        other => panic!("expected vector content, got {other:?}"),
+    }
+}
+
+#[test]
+fn prefer_proposal_group_delete_preserves_reparented_child_and_mixed_tile_report() {
+    use saier_command::{TileDelta, VectorOp};
+    use saier_scene::{TileBuffer, VectorPoint, VectorStroke};
+
+    // 1. Reparenting a child out of a group and deleting the group on proposal preserves the child on merge.
+    let mut store = DocumentStore::new(512, 512, ColorProfile::default());
+    let grp_id = store.alloc_node_id();
+    let child_id = store.alloc_node_id();
+    store
+        .commit(
+            "main",
+            "Create group+child",
+            AuthorKind::Human,
+            KernelCommand::Transaction {
+                label: "Create group+child".to_owned(),
+                author: AuthorKind::Human,
+                commands: vec![
+                    KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                        id: grp_id,
+                        parent: NodeId(0),
+                        index: None,
+                        name: "Grp".to_owned(),
+                        kind: NodeKind::Group,
+                        semantic: SemanticMeta::default(),
+                    }),
+                    KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                        id: child_id,
+                        parent: grp_id,
+                        index: None,
+                        name: "KeptChild".to_owned(),
+                        kind: NodeKind::Raster,
+                        semantic: SemanticMeta::default(),
+                    }),
+                ],
+            },
+        )
+        .unwrap();
+    paint_dot(
+        &mut store,
+        "main",
+        child_id,
+        dot(32.0, 32.0, 8.0, [1.0, 0.0, 0.0, 1.0]),
+        false,
+    );
+
+    store.create_branch("proposal/rescue", "main").unwrap();
+    store
+        .commit(
+            "proposal/rescue",
+            "Move child out and delete group",
+            AuthorKind::Agent {
+                agent_id: "ai".to_owned(),
+            },
+            KernelCommand::Transaction {
+                label: "Rescue child".to_owned(),
+                author: AuthorKind::Agent {
+                    agent_id: "ai".to_owned(),
+                },
+                commands: vec![
+                    KernelCommand::MutateSceneTree(TreeOp::ReorderNode {
+                        node_id: child_id,
+                        new_parent: NodeId(0),
+                        new_index: 0,
+                    }),
+                    KernelCommand::MutateSceneTree(TreeOp::DeleteNode { node_id: grp_id }),
+                ],
+            },
+        )
+        .unwrap();
+
+    store
+        .merge_proposal("proposal/rescue", "main", MergeStrategy::PreferProposal)
+        .unwrap();
+    let merged = store.snapshot("main").unwrap();
+    assert!(merged.node(grp_id).is_none());
+    let kept = merged
+        .node(child_id)
+        .expect("reparented child must survive group deletion");
+    assert_eq!(kept.parent, Some(NodeId(0)));
+
+    // 2. PreferTarget mixed-tile vector merge does NOT mark accepted tile (1,0) in skipped_conflict_tiles.
+    let vec_id = store.alloc_node_id();
+    store
+        .commit(
+            "main",
+            "Create vec",
+            AuthorKind::Human,
+            KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                id: vec_id,
+                parent: NodeId(0),
+                index: None,
+                name: "Vec".to_owned(),
+                kind: NodeKind::Vector,
+                semantic: SemanticMeta::default(),
+            }),
+        )
+        .unwrap();
+    store.create_branch("proposal/mixed_vec", "main").unwrap();
+
+    // Target paints tile (0,0).
+    let mut t_buf = TileBuffer::default();
+    saier_brush::rasterize_dab_into_tile(
+        &mut t_buf,
+        TileCoord { x: 0, y: 0 },
+        &dot(100.0, 64.0, 8.0, [1.0, 0.0, 0.0, 1.0]),
+        false,
+        false,
+    );
+    let t_tid = store.pool_mut().insert(t_buf).unwrap();
+    let t_sid = store.alloc_stroke_id();
+    store
+        .commit(
+            "main",
+            "Target stroke",
+            AuthorKind::Human,
+            KernelCommand::MutateVectorStrokes {
+                layer_id: vec_id,
+                ops: vec![VectorOp::AddStroke(VectorStroke {
+                    id: t_sid,
+                    brush_preset_id: "pen".to_owned(),
+                    color: [1.0, 0.0, 0.0, 1.0],
+                    width: 16.0,
+                    opacity: Some(1.0),
+                    style: None,
+                    points: Arc::new(vec![VectorPoint {
+                        x: 100.0,
+                        y: 64.0,
+                        pressure: 1.0,
+                        tilt_x: 0.0,
+                        tilt_y: 0.0,
+                    }]),
+                })],
+                tile_deltas: vec![TileDelta {
+                    coord: TileCoord { x: 0, y: 0 },
+                    before: None,
+                    after: Some(t_tid),
+                }],
+            },
+        )
+        .unwrap();
+
+    // Proposal adds rejected stroke spanning (0,0)+(1,0) AND accepted stroke in (1,0).
+    let mut p0 = TileBuffer::default();
+    let mut p1 = TileBuffer::default();
+    saier_brush::rasterize_dab_into_tile(
+        &mut p0,
+        TileCoord { x: 0, y: 0 },
+        &dot(200.0, 64.0, 8.0, [0.0, 0.0, 1.0, 1.0]),
+        false,
+        false,
+    );
+    saier_brush::rasterize_dab_into_tile(
+        &mut p1,
+        TileCoord { x: 1, y: 0 },
+        &dot(300.0, 64.0, 8.0, [0.0, 0.0, 1.0, 1.0]),
+        false,
+        false,
+    );
+    saier_brush::rasterize_dab_into_tile(
+        &mut p1,
+        TileCoord { x: 1, y: 0 },
+        &dot(360.0, 128.0, 8.0, [0.0, 1.0, 0.0, 1.0]),
+        false,
+        false,
+    );
+    let p0_tid = store.pool_mut().insert(p0).unwrap();
+    let p1_tid = store.pool_mut().insert(p1).unwrap();
+    let rej_sid = store.alloc_stroke_id();
+    let acc_sid = store.alloc_stroke_id();
+    store
+        .commit(
+            "proposal/mixed_vec",
+            "Proposal mixed strokes",
+            AuthorKind::Agent {
+                agent_id: "ai".to_owned(),
+            },
+            KernelCommand::MutateVectorStrokes {
+                layer_id: vec_id,
+                ops: vec![
+                    VectorOp::AddStroke(VectorStroke {
+                        id: rej_sid,
+                        brush_preset_id: "pen".to_owned(),
+                        color: [0.0, 0.0, 1.0, 1.0],
+                        width: 16.0,
+                        opacity: Some(1.0),
+                        style: None,
+                        points: Arc::new(vec![
+                            VectorPoint {
+                                x: 200.0,
+                                y: 64.0,
+                                pressure: 1.0,
+                                tilt_x: 0.0,
+                                tilt_y: 0.0,
+                            },
+                            VectorPoint {
+                                x: 300.0,
+                                y: 64.0,
+                                pressure: 1.0,
+                                tilt_x: 0.0,
+                                tilt_y: 0.0,
+                            },
+                        ]),
+                    }),
+                    VectorOp::AddStroke(VectorStroke {
+                        id: acc_sid,
+                        brush_preset_id: "pen".to_owned(),
+                        color: [0.0, 1.0, 0.0, 1.0],
+                        width: 16.0,
+                        opacity: Some(1.0),
+                        style: None,
+                        points: Arc::new(vec![VectorPoint {
+                            x: 360.0,
+                            y: 128.0,
+                            pressure: 1.0,
+                            tilt_x: 0.0,
+                            tilt_y: 0.0,
+                        }]),
+                    }),
+                ],
+                tile_deltas: vec![
+                    TileDelta {
+                        coord: TileCoord { x: 0, y: 0 },
+                        before: None,
+                        after: Some(p0_tid),
+                    },
+                    TileDelta {
+                        coord: TileCoord { x: 1, y: 0 },
+                        before: None,
+                        after: Some(p1_tid),
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+    let report = store
+        .merge_proposal("proposal/mixed_vec", "main", MergeStrategy::PreferTarget)
+        .unwrap();
+    assert!(
+        !report
+            .skipped_conflict_tiles
+            .contains(&(vec_id, TileCoord { x: 1, y: 0 })),
+        "mixed tile (1,0) with accepted stroke must not be marked skipped: {:?}",
+        report.skipped_conflict_tiles
+    );
+    assert!(report
+        .skipped_conflict_tiles
+        .contains(&(vec_id, TileCoord { x: 0, y: 0 })));
+}
+
+#[test]
+fn prefer_proposal_reparented_subgroup_still_deletes_deleted_grandchild_and_preserves_vector_hardness(
+) {
+    use saier_brush::{
+        preset_for_vector_stroke, rasterize_dab_into_tile, DabGenerator, StrokePoint,
+    };
+    use saier_command::{TileDelta, VectorOp};
+    use saier_scene::{TileBuffer, VectorPoint, VectorStroke, VectorStrokeStyle};
+
+    // 1. Move Subgroup out of ParentGroup, delete PaintedChild inside Subgroup, and delete ParentGroup.
+    let mut store = DocumentStore::new(512, 512, ColorProfile::default());
+    let parent_grp = store.alloc_node_id();
+    let sub_grp = store.alloc_node_id();
+    let child_layer = store.alloc_node_id();
+    store
+        .commit(
+            "main",
+            "Create nested hierarchy",
+            AuthorKind::Human,
+            KernelCommand::Transaction {
+                label: "Create nested hierarchy".to_owned(),
+                author: AuthorKind::Human,
+                commands: vec![
+                    KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                        id: parent_grp,
+                        parent: NodeId(0),
+                        index: None,
+                        name: "ParentGroup".to_owned(),
+                        kind: NodeKind::Group,
+                        semantic: SemanticMeta::default(),
+                    }),
+                    KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                        id: sub_grp,
+                        parent: parent_grp,
+                        index: None,
+                        name: "SubGroup".to_owned(),
+                        kind: NodeKind::Group,
+                        semantic: SemanticMeta::default(),
+                    }),
+                    KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                        id: child_layer,
+                        parent: sub_grp,
+                        index: None,
+                        name: "PaintedChild".to_owned(),
+                        kind: NodeKind::Raster,
+                        semantic: SemanticMeta::default(),
+                    }),
+                ],
+            },
+        )
+        .unwrap();
+    paint_dot(
+        &mut store,
+        "main",
+        child_layer,
+        dot(32.0, 32.0, 8.0, [1.0, 0.0, 0.0, 1.0]),
+        false,
+    );
+
+    store
+        .create_branch("proposal/reparent_del", "main")
+        .unwrap();
+    store
+        .commit(
+            "proposal/reparent_del",
+            "Move subgroup out, delete child and parent group",
+            AuthorKind::Agent {
+                agent_id: "ai".to_owned(),
+            },
+            KernelCommand::Transaction {
+                label: "Rescue subgroup, prune child & parent".to_owned(),
+                author: AuthorKind::Agent {
+                    agent_id: "ai".to_owned(),
+                },
+                commands: vec![
+                    KernelCommand::MutateSceneTree(TreeOp::ReorderNode {
+                        node_id: sub_grp,
+                        new_parent: NodeId(0),
+                        new_index: 0,
+                    }),
+                    KernelCommand::MutateSceneTree(TreeOp::DeleteNode {
+                        node_id: child_layer,
+                    }),
+                    KernelCommand::MutateSceneTree(TreeOp::DeleteNode {
+                        node_id: parent_grp,
+                    }),
+                ],
+            },
+        )
+        .unwrap();
+
+    store
+        .merge_proposal(
+            "proposal/reparent_del",
+            "main",
+            MergeStrategy::PreferProposal,
+        )
+        .unwrap();
+    let merged = store.snapshot("main").unwrap();
+    assert!(merged.node(parent_grp).is_none());
+    let kept_sub = merged
+        .node(sub_grp)
+        .expect("reparented subgroup must survive parent deletion");
+    assert_eq!(kept_sub.parent, Some(NodeId(0)));
+    assert!(
+        merged.node(child_layer).is_none(),
+        "deleted grandchild inside reparented subgroup must stay deleted after merge"
+    );
+
+    // 2. PreferTarget mixed-tile vector rebuild preserves per-stroke hardness override.
+    let vec_id = store.alloc_node_id();
+    store
+        .commit(
+            "main",
+            "Create vec",
+            AuthorKind::Human,
+            KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                id: vec_id,
+                parent: NodeId(0),
+                index: None,
+                name: "VecHardness".to_owned(),
+                kind: NodeKind::Vector,
+                semantic: SemanticMeta::default(),
+            }),
+        )
+        .unwrap();
+    store.create_branch("proposal/hard_vec", "main").unwrap();
+
+    let t_sid = store.alloc_stroke_id();
+    let mut t_buf = TileBuffer::default();
+    rasterize_dab_into_tile(
+        &mut t_buf,
+        TileCoord { x: 0, y: 0 },
+        &dot(100.0, 64.0, 8.0, [1.0, 0.0, 0.0, 1.0]),
+        false,
+        false,
+    );
+    let t_tid = store.pool_mut().insert(t_buf).unwrap();
+    store
+        .commit(
+            "main",
+            "Target stroke",
+            AuthorKind::Human,
+            KernelCommand::MutateVectorStrokes {
+                layer_id: vec_id,
+                ops: vec![VectorOp::AddStroke(VectorStroke {
+                    id: t_sid,
+                    brush_preset_id: "pen".to_owned(),
+                    color: [1.0, 0.0, 0.0, 1.0],
+                    width: 16.0,
+                    opacity: Some(1.0),
+                    style: None,
+                    points: Arc::new(vec![VectorPoint {
+                        x: 100.0,
+                        y: 64.0,
+                        pressure: 1.0,
+                        tilt_x: 0.0,
+                        tilt_y: 0.0,
+                    }]),
+                })],
+                tile_deltas: vec![TileDelta {
+                    coord: TileCoord { x: 0, y: 0 },
+                    before: None,
+                    after: Some(t_tid),
+                }],
+            },
+        )
+        .unwrap();
+
+    let soft_stroke = VectorStroke {
+        id: store.alloc_stroke_id(),
+        brush_preset_id: "pen".to_owned(),
+        color: [0.0, 1.0, 0.0, 1.0],
+        width: 32.0,
+        opacity: Some(1.0),
+        style: Some(VectorStrokeStyle {
+            hardness: Some(0.0),
+            ..Default::default()
+        }),
+        points: Arc::new(vec![VectorPoint {
+            x: 340.0,
+            y: 120.0,
+            pressure: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+        }]),
+    };
+    let mut expected_soft_tile = TileBuffer::default();
+    let soft_preset = preset_for_vector_stroke(&soft_stroke);
+    let mut dg = DabGenerator::new();
+    dg.begin_stroke();
+    let sp = StrokePoint {
+        x: 340.0,
+        y: 120.0,
+        pressure: 1.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        time_ms: 0.0,
+    };
+    for dab in dg
+        .add_point(&soft_preset, soft_stroke.color, sp)
+        .into_iter()
+        .chain(dg.finish_stroke(&soft_preset, soft_stroke.color))
+    {
+        rasterize_dab_into_tile(
+            &mut expected_soft_tile,
+            TileCoord { x: 1, y: 0 },
+            &dab,
+            false,
+            false,
+        );
+    }
+
+    let mut p0 = TileBuffer::default();
+    rasterize_dab_into_tile(
+        &mut p0,
+        TileCoord { x: 0, y: 0 },
+        &dot(200.0, 64.0, 8.0, [0.0, 0.0, 1.0, 1.0]),
+        false,
+        false,
+    );
+    let mut p1 = expected_soft_tile.clone();
+    rasterize_dab_into_tile(
+        &mut p1,
+        TileCoord { x: 1, y: 0 },
+        &dot(300.0, 64.0, 8.0, [0.0, 0.0, 1.0, 1.0]),
+        false,
+        false,
+    );
+    let p0_tid = store.pool_mut().insert(p0).unwrap();
+    let p1_tid = store.pool_mut().insert(p1).unwrap();
+    let rej_sid = store.alloc_stroke_id();
+    store
+        .commit(
+            "proposal/hard_vec",
+            "Proposal soft + rejected strokes",
+            AuthorKind::Agent {
+                agent_id: "ai".to_owned(),
+            },
+            KernelCommand::MutateVectorStrokes {
+                layer_id: vec_id,
+                ops: vec![
+                    VectorOp::AddStroke(VectorStroke {
+                        id: rej_sid,
+                        brush_preset_id: "pen".to_owned(),
+                        color: [0.0, 0.0, 1.0, 1.0],
+                        width: 16.0,
+                        opacity: Some(1.0),
+                        style: None,
+                        points: Arc::new(vec![
+                            VectorPoint {
+                                x: 200.0,
+                                y: 64.0,
+                                pressure: 1.0,
+                                tilt_x: 0.0,
+                                tilt_y: 0.0,
+                            },
+                            VectorPoint {
+                                x: 300.0,
+                                y: 64.0,
+                                pressure: 1.0,
+                                tilt_x: 0.0,
+                                tilt_y: 0.0,
+                            },
+                        ]),
+                    }),
+                    VectorOp::AddStroke(soft_stroke),
+                ],
+                tile_deltas: vec![
+                    TileDelta {
+                        coord: TileCoord { x: 0, y: 0 },
+                        before: None,
+                        after: Some(p0_tid),
+                    },
+                    TileDelta {
+                        coord: TileCoord { x: 1, y: 0 },
+                        before: None,
+                        after: Some(p1_tid),
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+    store
+        .merge_proposal("proposal/hard_vec", "main", MergeStrategy::PreferTarget)
+        .unwrap();
+    let final_snap = store.snapshot("main").unwrap();
+    let final_tile = final_snap
+        .node(vec_id)
+        .unwrap()
+        .tiles()
+        .unwrap()
+        .get(&TileCoord { x: 1, y: 0 })
+        .and_then(|tid| store.pool().get(*tid))
+        .unwrap();
+    let px_idx = 120usize * (saier_scene::TILE_SIZE as usize) + (340usize - 256usize + 10usize);
+    assert_eq!(
+        final_tile.as_pixels()[px_idx],
+        expected_soft_tile.as_pixels()[px_idx],
+        "mixed-tile vector rebuild must preserve hardness override"
+    );
+}

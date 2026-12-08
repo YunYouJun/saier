@@ -22,6 +22,13 @@ pub enum GpuError {
 
     #[error("failed to map GPU readback buffer: {0}")]
     BufferMap(String),
+
+    #[error("canvas dimensions {width}x{height} exceed GPU max_texture_dimension_2d ({max_dim})")]
+    CanvasDimensionsExceedDeviceLimit {
+        width: u32,
+        height: u32,
+        max_dim: u32,
+    },
 }
 
 #[repr(C)]
@@ -127,6 +134,12 @@ impl GpuEngine {
         Self::from_adapter(adapter)
     }
 
+    /// Maximum 2D texture side length supported by the active GPU device.
+    #[must_use]
+    pub fn max_texture_dimension_2d(&self) -> u32 {
+        self.device.limits().max_texture_dimension_2d
+    }
+
     /// Initializes a `wgpu` engine and surface configuration for an interactive window.
     pub fn new_for_surface(
         instance: &wgpu::Instance,
@@ -194,11 +207,12 @@ impl GpuEngine {
             .unwrap_or(wgpu::CompositeAlphaMode::Auto);
 
         let engine = Self::from_adapter(adapter)?;
+        let max_tex_dim = engine.max_texture_dimension_2d().max(1);
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
-            width: width.max(1),
-            height: height.max(1),
+            width: width.clamp(1, max_tex_dim),
+            height: height.clamp(1, max_tex_dim),
             present_mode,
             alpha_mode,
             view_formats: vec![],
@@ -213,11 +227,19 @@ impl GpuEngine {
         let info = adapter.get_info();
         let adapter_name = info.name;
         let backend_name = format!("{:?}", info.backend);
+        let default_limits = wgpu::Limits::default();
+        let adapter_limits = adapter.limits();
+        let required_limits = wgpu::Limits {
+            max_texture_dimension_2d: adapter_limits
+                .max_texture_dimension_2d
+                .clamp(default_limits.max_texture_dimension_2d, 16_384),
+            ..default_limits
+        };
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("saier-gpu-device"),
             required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default(),
+            required_limits,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
@@ -470,20 +492,29 @@ impl GpuEngine {
     }
 
     /// Creates a [`PresentRenderer`] targeting `surface_format` for the interactive viewport.
-    #[must_use]
     pub fn create_present_renderer(
         &self,
         surface_format: wgpu::TextureFormat,
         canvas_width: u32,
         canvas_height: u32,
-    ) -> PresentRenderer {
-        PresentRenderer::new(
+    ) -> Result<PresentRenderer, GpuError> {
+        let w = canvas_width.max(1);
+        let h = canvas_height.max(1);
+        let max_dim = self.max_texture_dimension_2d();
+        if w > max_dim || h > max_dim {
+            return Err(GpuError::CanvasDimensionsExceedDeviceLimit {
+                width: w,
+                height: h,
+                max_dim,
+            });
+        }
+        Ok(PresentRenderer::new(
             &self.device,
             &self.queue,
             surface_format,
-            canvas_width,
-            canvas_height,
-        )
+            w,
+            h,
+        ))
     }
 }
 
@@ -524,13 +555,12 @@ struct PresentLayerTextures {
 impl PresentRenderer {
     fn create_layer_textures(
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
         tex_format: wgpu::TextureFormat,
         w: u32,
         h: u32,
     ) -> PresentLayerTextures {
         let create_layer_tex = |label: &str| {
-            let tex = device.create_texture(&wgpu::TextureDescriptor {
+            device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
                 size: wgpu::Extent3d {
                     width: w,
@@ -543,10 +573,7 @@ impl PresentRenderer {
                 format: tex_format,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
-            });
-            let blank = vec![0u8; (w * h * 4) as usize];
-            write_rgba_texture(queue, &tex, w, h, &blank);
-            tex
+            })
         };
 
         let committed_tex = create_layer_tex("saier-committed-tex");
@@ -576,35 +603,6 @@ impl PresentRenderer {
             live_stroke_tex,
             live_stroke_view,
         }
-    }
-
-    fn clear_live_texture_now(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        live_stroke_view: &wgpu::TextureView,
-    ) {
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("saier-live-stroke-init-clear"),
-        });
-        {
-            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("saier-live-stroke-clear-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: live_stroke_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-        }
-        queue.submit(Some(encoder.finish()));
     }
 
     fn create_bind_group(
@@ -658,7 +656,7 @@ impl PresentRenderer {
 
     fn new(
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        _queue: &wgpu::Queue,
         surface_format: wgpu::TextureFormat,
         canvas_width: u32,
         canvas_height: u32,
@@ -672,7 +670,9 @@ impl PresentRenderer {
         } else {
             wgpu::TextureFormat::Rgba8Unorm
         };
-        let layers = Self::create_layer_textures(device, queue, tex_format, w, h);
+        // Newly created wgpu textures are zero-initialized; defer all `queue.write_*`
+        // uploads until `PresentFrame::begin_frame()` acquires a swapchain drawable.
+        let layers = Self::create_layer_textures(device, tex_format, w, h);
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("saier-canvas-sampler"),
@@ -891,10 +891,6 @@ impl PresentRenderer {
             mapped_at_creation: false,
         });
 
-        // Clear the GPU live-stroke layer and flush blank layer uploads immediately so
-        // staging buffers are reclaimed even if the window starts occluded before frame 1.
-        Self::clear_live_texture_now(device, queue, &layers.live_stroke_view);
-
         Self {
             pipeline,
             uniform_buf,
@@ -965,19 +961,28 @@ impl PresentRenderer {
     }
 
     /// Recreates internal canvas textures and bind group when the document dimensions change.
-    pub fn resize_canvas(
+    /// Returns `Ok(true)` if textures were recreated, `Ok(false)` if unchanged, or `Err` if bounds exceed device limits.
+    fn resize_canvas_inner(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         canvas_width: u32,
         canvas_height: u32,
-    ) {
+    ) -> Result<bool, GpuError> {
         let w = canvas_width.max(1);
         let h = canvas_height.max(1);
-        if self.canvas_width == w && self.canvas_height == h {
-            return;
+        let max_dim = device.limits().max_texture_dimension_2d;
+        if w > max_dim || h > max_dim {
+            return Err(GpuError::CanvasDimensionsExceedDeviceLimit {
+                width: w,
+                height: h,
+                max_dim,
+            });
         }
-        let layers = Self::create_layer_textures(device, queue, self.tex_format, w, h);
+        if self.canvas_width == w && self.canvas_height == h {
+            return Ok(false);
+        }
+        let layers = Self::create_layer_textures(device, self.tex_format, w, h);
         let bind_group =
             Self::create_bind_group(device, &self.bgl, &self.uniform_buf, &self.sampler, &layers);
         let live_dab_uniforms = LiveDabUniforms {
@@ -998,8 +1003,18 @@ impl PresentRenderer {
         self.bind_group = bind_group;
         self.canvas_width = w;
         self.canvas_height = h;
-        // Clear the GPU live-stroke layer and flush blank uploads immediately so Metal staging buffers are reclaimed.
-        Self::clear_live_texture_now(device, queue, &self.live_stroke_view);
+        Ok(true)
+    }
+
+    #[doc(hidden)]
+    pub fn resize_canvas_for_test(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        canvas_width: u32,
+        canvas_height: u32,
+    ) -> Result<bool, GpuError> {
+        self.resize_canvas_inner(device, queue, canvas_width, canvas_height)
     }
 
     /// Headless smoke helper verifying GPU instanced live-dab stamping and clearing against an offscreen target.
@@ -1054,7 +1069,28 @@ impl PresentRenderer {
             timeout: None,
         });
         let had_content = self.live_stroke_has_content;
-        Self::clear_live_texture_now(device, queue, &self.live_stroke_view);
+        let mut clear_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("saier-live-stroke-test-clear"),
+        });
+        {
+            let _pass = clear_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("saier-live-stroke-clear-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.live_stroke_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
+        queue.submit(Some(clear_encoder.finish()));
         self.live_stroke_has_content = false;
         had_content
     }
@@ -1082,6 +1118,17 @@ pub struct PresentFrame<'a> {
 }
 
 impl PresentFrame<'_> {
+    pub fn resize_canvas(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        canvas_width: u32,
+        canvas_height: u32,
+    ) -> Result<bool, GpuError> {
+        self.renderer
+            .resize_canvas_inner(device, queue, canvas_width, canvas_height)
+    }
+
     pub fn upload_committed(&self, queue: &wgpu::Queue, rgba: &[u8]) {
         write_rgba_texture(
             queue,

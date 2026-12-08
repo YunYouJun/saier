@@ -1,0 +1,1679 @@
+//! C-ABI bridge exposing [`StudioController`] and `wgpu` Metal presentation to native macOS shells.
+
+pub mod protocol;
+
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::slice;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[cfg(target_os = "macos")]
+use saier_gpu::{GpuConfig, SwapchainLatencyMode};
+use saier_gpu::{GpuEngine, PresentRenderer};
+use saier_scene::NodeId;
+use saier_studio::controller::{StudioAction, StudioController, NAV_SIZE, THUMB_SIZE};
+use saier_studio::cursor::CanvasNavState;
+use saier_studio::i18n::Locale;
+
+use crate::protocol::{apply_mac_command, build_snapshot, MacStudioCommand};
+
+struct GpuSurfaceState {
+    _instance: wgpu::Instance,
+    surface: wgpu::Surface<'static>,
+    gpu: Arc<GpuEngine>,
+    surface_config: wgpu::SurfaceConfiguration,
+    present: PresentRenderer,
+    pixel_w: u32,
+    pixel_h: u32,
+    needs_reconfigure: bool,
+}
+
+/// Opaque engine handle owned by the native host shell.
+///
+/// # Threading & Lifetime Contract
+///
+/// - Each [`SaierStudioHandle`] is single-owner / externally serialized (for example, confined to the
+///   macOS `MainActor`). Concurrent calls on the same handle, or overlapping calls with
+///   [`saier_studio_destroy`], are undefined behavior.
+/// - Any `ca_metal_layer` pointer passed to [`saier_studio_attach_metal_layer`] must remain valid
+///   until [`saier_studio_detach_metal_layer`] or [`saier_studio_destroy`] completes.
+pub struct SaierStudioHandle {
+    ctrl: StudioController,
+    gpu_state: Option<GpuSurfaceState>,
+    logical_w: f32,
+    logical_h: f32,
+    state_revision: u64,
+    has_centered: bool,
+    last_frame_instant: Instant,
+    last_thumb_refresh: Instant,
+}
+
+impl SaierStudioHandle {
+    fn new_internal() -> Self {
+        let mut ctrl = StudioController::new_with_locale(Locale::detect_system());
+        ctrl.init_desktop_session_with_options(true);
+        ctrl.refresh_layer_thumbnails();
+        ctrl.refresh_navigator_thumbnail();
+        let now = Instant::now();
+        Self {
+            ctrl,
+            gpu_state: None,
+            logical_w: 1200.0,
+            logical_h: 800.0,
+            state_revision: 1,
+            has_centered: false,
+            last_frame_instant: now,
+            last_thumb_refresh: now,
+        }
+    }
+
+    fn bump_revision(&mut self) {
+        self.state_revision = self.state_revision.wrapping_add(1);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn attach_metal_layer(
+        &mut self,
+        ca_metal_layer: *mut c_void,
+        pixel_w: u32,
+        pixel_h: u32,
+        logical_w: f32,
+        logical_h: f32,
+    ) -> bool {
+        if ca_metal_layer.is_null() || pixel_w == 0 || pixel_h == 0 {
+            return false;
+        }
+        self.gpu_state = None;
+        self.logical_w = logical_w.max(1.0);
+        self.logical_h = logical_h.max(1.0);
+
+        let instance = wgpu::Instance::default();
+        let surface_res = unsafe {
+            instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(
+                ca_metal_layer,
+            ))
+        };
+        let Ok(surface) = surface_res else {
+            return false;
+        };
+
+        let gpu_cfg = GpuConfig {
+            latency_mode: SwapchainLatencyMode::MailboxLowLatency,
+            ..GpuConfig::default()
+        };
+        let Ok((gpu, surface_config)) =
+            GpuEngine::new_for_surface(&instance, &surface, pixel_w, pixel_h, gpu_cfg)
+        else {
+            return false;
+        };
+        let gpu = Arc::new(gpu);
+        let (cw, ch) = self.ctrl.canvas_size();
+        let Ok(present) = gpu.create_present_renderer(surface_config.format, cw, ch) else {
+            return false;
+        };
+
+        self.ctrl.set_gpu_engine(gpu.clone());
+        self.ctrl.set_gpu_live_stroke_enabled(true);
+        self.ctrl.committed_dirty = true;
+        if !self.has_centered {
+            self.ctrl.center_canvas(self.logical_w, self.logical_h);
+            self.has_centered = true;
+        }
+        self.gpu_state = Some(GpuSurfaceState {
+            _instance: instance,
+            surface,
+            gpu,
+            surface_config,
+            present,
+            pixel_w,
+            pixel_h,
+            needs_reconfigure: false,
+        });
+        self.bump_revision();
+        true
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn attach_metal_layer(
+        &mut self,
+        _ca_metal_layer: *mut c_void,
+        _pixel_w: u32,
+        _pixel_h: u32,
+        _logical_w: f32,
+        _logical_h: f32,
+    ) -> bool {
+        false
+    }
+
+    fn detach_metal_layer(&mut self) {
+        self.ctrl.set_gpu_live_stroke_enabled(false);
+        self.gpu_state = None;
+    }
+
+    fn resize_viewport(&mut self, pixel_w: u32, pixel_h: u32, logical_w: f32, logical_h: f32) {
+        let next_lw = logical_w.max(1.0);
+        let next_lh = logical_h.max(1.0);
+        let old_lw = self.logical_w;
+        let old_lh = self.logical_h;
+        self.logical_w = next_lw;
+        self.logical_h = next_lh;
+
+        if self.has_centered && ((next_lw - old_lw).abs() > 0.5 || (next_lh - old_lh).abs() > 0.5) {
+            self.ctrl
+                .pan_by((next_lw - old_lw) * 0.5, (next_lh - old_lh) * 0.5);
+        }
+
+        if let Some(gs) = &mut self.gpu_state {
+            let max_dim = gs.gpu.max_texture_dimension_2d().max(1);
+            let clamped_w = pixel_w.min(max_dim);
+            let clamped_h = pixel_h.min(max_dim);
+            if clamped_w > 0
+                && clamped_h > 0
+                && (gs.pixel_w != clamped_w || gs.pixel_h != clamped_h)
+            {
+                gs.pixel_w = clamped_w;
+                gs.pixel_h = clamped_h;
+                gs.surface_config.width = clamped_w;
+                gs.surface_config.height = clamped_h;
+                gs.needs_reconfigure = true;
+            }
+        }
+    }
+
+    fn render_frame(&mut self) -> bool {
+        let Some(gs) = &mut self.gpu_state else {
+            return false;
+        };
+        if gs.pixel_w == 0 || gs.pixel_h == 0 {
+            return false;
+        }
+
+        if gs.needs_reconfigure {
+            gs.surface.configure(&gs.gpu.device, &gs.surface_config);
+            gs.needs_reconfigure = false;
+        }
+
+        let surface_texture = match gs.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(tex) => tex,
+            wgpu::CurrentSurfaceTexture::Suboptimal(tex) => {
+                gs.needs_reconfigure = true;
+                tex
+            }
+            wgpu::CurrentSurfaceTexture::Occluded => {
+                let _ = gs.gpu.device.poll(wgpu::PollType::Poll);
+                return false;
+            }
+            wgpu::CurrentSurfaceTexture::Timeout => {
+                let _ = gs.gpu.device.poll(wgpu::PollType::Poll);
+                return self.ctrl.committed_dirty
+                    || self.ctrl.has_live_dirty()
+                    || self.ctrl.has_active_fill_spread()
+                    || self.ctrl.is_replay_playing()
+                    || self.ctrl.is_animation_playing();
+            }
+            wgpu::CurrentSurfaceTexture::Outdated
+            | wgpu::CurrentSurfaceTexture::Lost
+            | wgpu::CurrentSurfaceTexture::Validation => {
+                gs.surface.configure(&gs.gpu.device, &gs.surface_config);
+                gs.needs_reconfigure = false;
+                let _ = gs.gpu.device.poll(wgpu::PollType::Poll);
+                return true;
+            }
+        };
+
+        let mut frame = gs.present.begin_frame(surface_texture);
+
+        let (cw, ch) = self.ctrl.canvas_size();
+        let canvas_textures_ready = match frame.resize_canvas(&gs.gpu.device, &gs.gpu.queue, cw, ch)
+        {
+            Ok(recreated) => {
+                if recreated {
+                    self.ctrl.committed_dirty = true;
+                }
+                true
+            }
+            Err(_) => false,
+        };
+
+        let now = Instant::now();
+        let dt_ms = (now - self.last_frame_instant).as_secs_f64() * 1000.0;
+        self.last_frame_instant = now;
+        if dt_ms > 0.0 && dt_ms < 250.0 {
+            self.ctrl.telemetry.record_frame_ms(dt_ms);
+        }
+        let dt_secs = ((dt_ms / 1000.0) as f32).min(0.1);
+        self.ctrl.tick_replay(dt_secs);
+        self.ctrl.tick_fill_spread(dt_secs);
+
+        let mut rev_bumped = self.ctrl.tick_animation(dt_secs);
+        if canvas_textures_ready && self.ctrl.committed_dirty {
+            if let Some(rgba) = self.ctrl.sync_committed_cache_full() {
+                frame.upload_committed(&gs.gpu.queue, rgba);
+            }
+            self.ctrl.refresh_layer_thumbnails();
+            self.ctrl.refresh_navigator_thumbnail();
+            self.ctrl.thumbnails_dirty = false;
+            self.last_thumb_refresh = now;
+            rev_bumped = true;
+        } else if canvas_textures_ready && self.ctrl.has_live_dirty() {
+            for (rect, roi_rgba) in self.ctrl.flush_live_dirty_rects() {
+                frame.upload_committed_subrect(
+                    &gs.gpu.queue,
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                    &roi_rgba,
+                );
+            }
+        }
+
+        if self.ctrl.thumbnails_dirty
+            && !self.ctrl.is_drawing()
+            && self.last_thumb_refresh.elapsed() >= Duration::from_millis(120)
+        {
+            self.ctrl.refresh_active_layer_thumbnail();
+            self.ctrl.refresh_navigator_thumbnail();
+            self.ctrl.thumbnails_dirty = false;
+            self.last_thumb_refresh = now;
+            rev_bumped = true;
+        }
+
+        if canvas_textures_ready && self.ctrl.overlay_dirty {
+            frame.upload_overlay(&gs.gpu.queue, self.ctrl.overlay_rgba());
+            self.ctrl.overlay_dirty = false;
+        }
+        if canvas_textures_ready && self.ctrl.proposal_dirty {
+            if let Some(rgba) = self.ctrl.composite_proposal_rgba() {
+                frame.upload_proposal(&gs.gpu.queue, &rgba);
+            }
+            self.ctrl.proposal_dirty = false;
+        }
+
+        let uniforms = self.ctrl.present_uniforms(self.logical_w, self.logical_h);
+        frame.update_uniforms(&gs.gpu.queue, &uniforms);
+
+        let (clear_live, live_dabs) = self.ctrl.take_gpu_live_frame_ops();
+        let view = frame.create_view();
+        let mut encoder = gs
+            .gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("saier-native-frame"),
+            });
+
+        if !live_dabs.is_empty() {
+            frame.stamp_live_dabs(
+                &gs.gpu.device,
+                &gs.gpu.queue,
+                &mut encoder,
+                &live_dabs,
+                clear_live,
+            );
+        } else if clear_live {
+            frame.clear_live_stroke(&mut encoder);
+        }
+
+        frame.render(&mut encoder, &view);
+        gs.gpu.queue.submit(Some(encoder.finish()));
+        frame.present(&gs.gpu.queue);
+
+        let more_work = gs.needs_reconfigure;
+
+        if rev_bumped {
+            self.bump_revision();
+        }
+
+        self.ctrl.is_drawing()
+            || self.ctrl.is_replay_playing()
+            || self.ctrl.is_animation_playing()
+            || self.ctrl.has_active_fill_spread()
+            || self.ctrl.committed_dirty
+            || self.ctrl.has_live_dirty()
+            || self.ctrl.has_pending_gpu_live_dabs()
+            || self.ctrl.needs_gpu_live_clear()
+            || self.ctrl.overlay_dirty
+            || self.ctrl.proposal_dirty
+            || more_work
+    }
+}
+
+/// Allocates and initializes a new [`SaierStudioHandle`].
+#[no_mangle]
+pub extern "C" fn saier_studio_create() -> *mut SaierStudioHandle {
+    Box::into_raw(Box::new(SaierStudioHandle::new_internal()))
+}
+
+/// Destroys a [`SaierStudioHandle`] previously returned by [`saier_studio_create`].
+///
+/// # Safety
+///
+/// `handle` must either be null or a valid, unfreed pointer returned by [`saier_studio_create`].
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_destroy(handle: *mut SaierStudioHandle) {
+    if !handle.is_null() {
+        drop(unsafe { Box::from_raw(handle) });
+    }
+}
+
+/// Binds a macOS `CAMetalLayer` pointer to the handle's `wgpu` surface and `PresentRenderer`.
+///
+/// # Safety
+///
+/// `handle` must be a valid pointer from [`saier_studio_create`], and `ca_metal_layer` must be
+/// a valid retained `CAMetalLayer*` whose backing `NSView` outlives this attachment.
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_attach_metal_layer(
+    handle: *mut SaierStudioHandle,
+    ca_metal_layer: *mut c_void,
+    pixel_w: u32,
+    pixel_h: u32,
+    logical_w: f32,
+    logical_h: f32,
+) -> bool {
+    let Some(studio) = (unsafe { handle.as_mut() }) else {
+        return false;
+    };
+    studio.attach_metal_layer(ca_metal_layer, pixel_w, pixel_h, logical_w, logical_h)
+}
+
+/// Detaches any active `CAMetalLayer` and releases GPU surface resources before view teardown.
+///
+/// # Safety
+///
+/// `handle` must either be null or a valid pointer from [`saier_studio_create`].
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_detach_metal_layer(handle: *mut SaierStudioHandle) {
+    if let Some(studio) = unsafe { handle.as_mut() } {
+        studio.detach_metal_layer();
+    }
+}
+
+/// Updates the canvas viewport pixel and logical sizes, flagging swapchain reconfiguration if needed.
+///
+/// # Safety
+///
+/// `handle` must either be null or a valid pointer from [`saier_studio_create`].
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_resize_viewport(
+    handle: *mut SaierStudioHandle,
+    pixel_w: u32,
+    pixel_h: u32,
+    logical_w: f32,
+    logical_h: f32,
+) {
+    if let Some(studio) = unsafe { handle.as_mut() } {
+        studio.resize_viewport(pixel_w, pixel_h, logical_w, logical_h);
+    }
+}
+
+/// Renders one frame onto the attached `CAMetalLayer`. Returns `true` if another immediate frame
+/// is needed (active stroke, dirty uploads, or pending swapchain reconfigure).
+///
+/// # Safety
+///
+/// `handle` must either be null or a valid pointer from [`saier_studio_create`].
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_render_frame(handle: *mut SaierStudioHandle) -> bool {
+    let Some(studio) = (unsafe { handle.as_mut() }) else {
+        return false;
+    };
+    studio.render_frame()
+}
+
+/// Begins a primary pointer/stylus stroke or gesture at view-local logical coordinates `(sx, sy)`.
+///
+/// # Safety
+///
+/// `handle` must either be null or a valid pointer from [`saier_studio_create`].
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_pointer_begin(
+    handle: *mut SaierStudioHandle,
+    sx: f32,
+    sy: f32,
+    pressure: f32,
+    timestamp_ms: f64,
+) {
+    if let Some(studio) = unsafe { handle.as_mut() } {
+        studio.ctrl.set_cursor_pos(Some([sx, sy]));
+        studio.ctrl.begin_pointer(sx, sy, pressure, timestamp_ms);
+        studio.bump_revision();
+    }
+}
+
+/// Continues an active pointer/stylus stroke at view-local logical coordinates `(sx, sy)`.
+///
+/// # Safety
+///
+/// `handle` must either be null or a valid pointer from [`saier_studio_create`].
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_pointer_move(
+    handle: *mut SaierStudioHandle,
+    sx: f32,
+    sy: f32,
+    pressure: f32,
+    timestamp_ms: f64,
+) {
+    if let Some(studio) = unsafe { handle.as_mut() } {
+        studio.ctrl.set_cursor_pos(Some([sx, sy]));
+        studio.ctrl.move_pointer(sx, sy, pressure, timestamp_ms);
+        if studio.ctrl.free_transform_active() {
+            studio.bump_revision();
+        }
+    }
+}
+
+/// Ends an active pointer/stylus stroke and refreshes UI thumbnails/revision.
+///
+/// # Safety
+///
+/// `handle` must either be null or a valid pointer from [`saier_studio_create`].
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_pointer_end(handle: *mut SaierStudioHandle) {
+    if let Some(studio) = unsafe { handle.as_mut() } {
+        studio.ctrl.end_pointer();
+        studio.ctrl.refresh_active_layer_thumbnail();
+        studio.ctrl.refresh_navigator_thumbnail();
+        studio.ctrl.thumbnails_dirty = false;
+        studio.bump_revision();
+    }
+}
+
+/// Updates hover cursor coordinates without initiating a stroke.
+///
+/// # Safety
+///
+/// `handle` must either be null or a valid pointer from [`saier_studio_create`].
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_pointer_hover(
+    handle: *mut SaierStudioHandle,
+    sx: f32,
+    sy: f32,
+) {
+    if let Some(studio) = unsafe { handle.as_mut() } {
+        studio.ctrl.set_cursor_pos(Some([sx, sy]));
+    }
+}
+
+/// Clears hover cursor coordinates when the pointer exits the canvas view.
+///
+/// # Safety
+///
+/// `handle` must either be null or a valid pointer from [`saier_studio_create`].
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_pointer_leave(handle: *mut SaierStudioHandle) {
+    if let Some(studio) = unsafe { handle.as_mut() } {
+        studio.ctrl.set_cursor_pos(None);
+    }
+}
+
+/// Feeds stylus tilt angles in degrees (`[-90, 90]`).
+///
+/// # Safety
+///
+/// `handle` must either be null or a valid pointer from [`saier_studio_create`].
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_set_pen_tilt(
+    handle: *mut SaierStudioHandle,
+    tilt_x_deg: f32,
+    tilt_y_deg: f32,
+) {
+    if let Some(studio) = unsafe { handle.as_mut() } {
+        studio.ctrl.set_pen_tilt(tilt_x_deg, tilt_y_deg);
+    }
+}
+
+/// Synchronizes active keyboard modifier flags and spacebar state into the controller.
+///
+/// # Safety
+///
+/// `handle` must either be null or a valid pointer from [`saier_studio_create`].
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_set_modifiers(
+    handle: *mut SaierStudioHandle,
+    shift: bool,
+    alt: bool,
+    ctrl: bool,
+    cmd: bool,
+    space: bool,
+) {
+    if let Some(studio) = unsafe { handle.as_mut() } {
+        studio.ctrl.set_shift_held(shift);
+        studio.ctrl.set_alt_held(alt);
+        studio.ctrl.set_canvas_nav_state(CanvasNavState {
+            space_held: space,
+            alt_held: alt,
+            ctrl_or_gui_held: ctrl || cmd,
+            ..CanvasNavState::default()
+        });
+    }
+}
+
+/// Pans the canvas viewport by `(dx, dy)` logical points.
+///
+/// # Safety
+///
+/// `handle` must either be null or a valid pointer from [`saier_studio_create`].
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_pan_by(handle: *mut SaierStudioHandle, dx: f32, dy: f32) {
+    if let Some(studio) = unsafe { handle.as_mut() } {
+        studio.ctrl.pan_by(dx, dy);
+        studio.bump_revision();
+    }
+}
+
+/// Zooms the canvas around view-local logical point `(sx, sy)` by multiplicative `factor`.
+///
+/// # Safety
+///
+/// `handle` must either be null or a valid pointer from [`saier_studio_create`].
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_zoom_at(
+    handle: *mut SaierStudioHandle,
+    sx: f32,
+    sy: f32,
+    factor: f32,
+) {
+    if let Some(studio) = unsafe { handle.as_mut() } {
+        studio.ctrl.zoom_at(sx, sy, factor);
+        studio.bump_revision();
+    }
+}
+
+/// Rotates the canvas viewport by `delta_rad` radians.
+///
+/// # Safety
+///
+/// `handle` must either be null or a valid pointer from [`saier_studio_create`].
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_rotate_by(handle: *mut SaierStudioHandle, delta_rad: f32) {
+    if let Some(studio) = unsafe { handle.as_mut() } {
+        studio.ctrl.apply_action(
+            StudioAction::RotateBy(delta_rad),
+            studio.logical_w,
+            studio.logical_h,
+        );
+        studio.bump_revision();
+    }
+}
+
+/// Resets canvas view rotation/flip and centers it within the current viewport.
+///
+/// # Safety
+///
+/// `handle` must either be null or a valid pointer from [`saier_studio_create`].
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_center_canvas(handle: *mut SaierStudioHandle) {
+    if let Some(studio) = unsafe { handle.as_mut() } {
+        studio
+            .ctrl
+            .apply_action(StudioAction::ResetView, studio.logical_w, studio.logical_h);
+        studio.has_centered = true;
+        studio.bump_revision();
+    }
+}
+
+/// Samples the flattened sRGB `[r, g, b, a]` color (`0..1`) at view-local `(sx, sy)`.
+///
+/// # Safety
+///
+/// `handle` must be a valid pointer from [`saier_studio_create`], and `out_rgba4` must point
+/// to a writable buffer of at least 4 `f32` elements.
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_sample_color_at(
+    handle: *mut SaierStudioHandle,
+    sx: f32,
+    sy: f32,
+    out_rgba4: *mut f32,
+) -> bool {
+    let Some(studio) = (unsafe { handle.as_mut() }) else {
+        return false;
+    };
+    if out_rgba4.is_null() {
+        return false;
+    }
+    let Some(rgba) = studio.ctrl.sample_color_at_screen(sx, sy) else {
+        return false;
+    };
+    let out = unsafe { slice::from_raw_parts_mut(out_rgba4, 4) };
+    out.copy_from_slice(&rgba);
+    studio.ctrl.apply_action(
+        StudioAction::PickColorAtScreen(sx, sy),
+        studio.logical_w,
+        studio.logical_h,
+    );
+    studio.bump_revision();
+    true
+}
+
+/// Returns the monotonically increasing UI state revision counter.
+///
+/// # Safety
+///
+/// `handle` must either be null or a valid pointer from [`saier_studio_create`].
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_get_state_revision(handle: *const SaierStudioHandle) -> u64 {
+    let Some(studio) = (unsafe { handle.as_ref() }) else {
+        return 0;
+    };
+    studio.state_revision
+}
+
+/// Returns the active brush cursor screen radius in logical points (`>= 3.0`).
+///
+/// # Safety
+///
+/// `handle` must either be null or a valid pointer from [`saier_studio_create`].
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_get_brush_cursor_radius_px(
+    handle: *const SaierStudioHandle,
+) -> f32 {
+    let Some(studio) = (unsafe { handle.as_ref() }) else {
+        return 6.0;
+    };
+    f32::from(studio.ctrl.brush_cursor_spec().radius_px)
+}
+
+/// Serializes the current [`protocol::MacStudioSnapshot`] as a NUL-terminated UTF-8 JSON string.
+/// The caller must release the returned pointer using [`saier_studio_free_string`].
+///
+/// # Safety
+///
+/// `handle` must either be null or a valid pointer from [`saier_studio_create`].
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_copy_state_json(
+    handle: *const SaierStudioHandle,
+) -> *mut c_char {
+    let Some(studio) = (unsafe { handle.as_ref() }) else {
+        return std::ptr::null_mut();
+    };
+    let snap = build_snapshot(&studio.ctrl, studio.state_revision);
+    let Ok(json) = serde_json::to_string(&snap) else {
+        return std::ptr::null_mut();
+    };
+    CString::new(json)
+        .map(CString::into_raw)
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// Parses and applies a JSON-encoded [`MacStudioCommand`] onto the engine.
+///
+/// # Safety
+///
+/// `handle` must be a valid pointer from [`saier_studio_create`], and `json` must be a valid
+/// NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_dispatch_command_json(
+    handle: *mut SaierStudioHandle,
+    json: *const c_char,
+) -> bool {
+    let Some(studio) = (unsafe { handle.as_mut() }) else {
+        return false;
+    };
+    if json.is_null() {
+        return false;
+    }
+    let Ok(raw) = (unsafe { CStr::from_ptr(json) }).to_str() else {
+        return false;
+    };
+    let Ok(cmd) = serde_json::from_str::<MacStudioCommand>(raw) else {
+        return false;
+    };
+    let ok = apply_mac_command(&mut studio.ctrl, cmd, studio.logical_w, studio.logical_h);
+    studio.bump_revision();
+    ok
+}
+
+/// Copies the `48x48` straight RGBA8 thumbnail of `layer_id` into `out_buf`.
+///
+/// # Safety
+///
+/// `handle` must be a valid pointer from [`saier_studio_create`]; `out_buf` must point to at
+/// least `buf_len` writable bytes; `out_w` and `out_h` may be null or valid writable `u32` pointers.
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_copy_layer_thumbnail_rgba(
+    handle: *const SaierStudioHandle,
+    layer_id: u64,
+    out_buf: *mut u8,
+    buf_len: usize,
+    out_w: *mut u32,
+    out_h: *mut u32,
+) -> bool {
+    let Some(studio) = (unsafe { handle.as_ref() }) else {
+        return false;
+    };
+    if out_buf.is_null() {
+        return false;
+    }
+    let Some(rgba) = studio.ctrl.layer_thumbnail_rgba(NodeId(layer_id)) else {
+        return false;
+    };
+    if rgba.len() > buf_len {
+        return false;
+    }
+    let dst = unsafe { slice::from_raw_parts_mut(out_buf, rgba.len()) };
+    dst.copy_from_slice(rgba);
+    if let Some(w_ptr) = unsafe { out_w.as_mut() } {
+        *w_ptr = THUMB_SIZE;
+    }
+    if let Some(h_ptr) = unsafe { out_h.as_mut() } {
+        *h_ptr = THUMB_SIZE;
+    }
+    true
+}
+
+/// Copies the `256x256` straight RGBA8 navigator preview bitmap into `out_buf`.
+///
+/// # Safety
+///
+/// `handle` must be a valid pointer from [`saier_studio_create`]; `out_buf` must point to at
+/// least `buf_len` writable bytes; `out_w` and `out_h` may be null or valid writable `u32` pointers.
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_copy_navigator_rgba(
+    handle: *const SaierStudioHandle,
+    out_buf: *mut u8,
+    buf_len: usize,
+    out_w: *mut u32,
+    out_h: *mut u32,
+) -> bool {
+    let Some(studio) = (unsafe { handle.as_ref() }) else {
+        return false;
+    };
+    if out_buf.is_null() {
+        return false;
+    }
+    let rgba = studio.ctrl.navigator_rgba();
+    let expected = (NAV_SIZE as usize) * (NAV_SIZE as usize) * 4;
+    if rgba.len() != expected || rgba.len() > buf_len {
+        return false;
+    }
+    let dst = unsafe { slice::from_raw_parts_mut(out_buf, rgba.len()) };
+    dst.copy_from_slice(rgba);
+    if let Some(w_ptr) = unsafe { out_w.as_mut() } {
+        *w_ptr = NAV_SIZE;
+    }
+    if let Some(h_ptr) = unsafe { out_h.as_mut() } {
+        *h_ptr = NAV_SIZE;
+    }
+    true
+}
+
+/// Polls async background jobs (MP4 export, Blender bridge) and returns `true` if UI state changed.
+///
+/// # Safety
+///
+/// `handle` must either be null or a valid pointer from [`saier_studio_create`].
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_poll_background(handle: *mut SaierStudioHandle) -> bool {
+    let Some(studio) = (unsafe { handle.as_mut() }) else {
+        return false;
+    };
+    let bg_changed = studio.ctrl.poll_background_jobs();
+    let bridge_changed = studio.ctrl.poll_bridge();
+    if bg_changed || bridge_changed {
+        studio.bump_revision();
+        true
+    } else {
+        false
+    }
+}
+
+/// Queries the loaded reference image dimensions `(width, height)` in pixels.
+///
+/// # Safety
+///
+/// `handle` must be a valid pointer from [`saier_studio_create`]; `out_w` and `out_h` must be
+/// non-null writable `u32` pointers.
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_get_reference_image_size(
+    handle: *const SaierStudioHandle,
+    out_w: *mut u32,
+    out_h: *mut u32,
+) -> bool {
+    let Some(studio) = (unsafe { handle.as_ref() }) else {
+        return false;
+    };
+    if out_w.is_null() || out_h.is_null() {
+        return false;
+    }
+    let (w, h, rgba, _) = studio.ctrl.reference_image_pixels();
+    let expected = (w as usize) * (h as usize) * 4;
+    if w == 0 || h == 0 || rgba.len() != expected {
+        return false;
+    }
+    unsafe {
+        *out_w = w;
+        *out_h = h;
+    }
+    true
+}
+
+/// Copies the loaded reference image RGBA8 pixels (with active flip/grayscale applied) into `out_buf`.
+///
+/// # Safety
+///
+/// `handle` must be a valid pointer from [`saier_studio_create`]; `out_buf` must point to at
+/// least `buf_len` writable bytes; `out_w` and `out_h` may be null or valid writable `u32` pointers.
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_copy_reference_image_rgba(
+    handle: *const SaierStudioHandle,
+    out_buf: *mut u8,
+    buf_len: usize,
+    out_w: *mut u32,
+    out_h: *mut u32,
+) -> bool {
+    let Some(studio) = (unsafe { handle.as_ref() }) else {
+        return false;
+    };
+    if out_buf.is_null() {
+        return false;
+    }
+    let (w, h, rgba, _) = studio.ctrl.reference_image_pixels();
+    let expected = (w as usize) * (h as usize) * 4;
+    if w == 0 || h == 0 || rgba.len() != expected || expected > buf_len {
+        return false;
+    }
+    let vm_ref = studio.ctrl.view_model_for_frame(false).ref_image;
+    let dst = unsafe { slice::from_raw_parts_mut(out_buf, expected) };
+    dst.copy_from_slice(rgba);
+    if vm_ref.flip_h {
+        let uw = w as usize;
+        for y in 0..(h as usize) {
+            let row = &mut dst[y * uw * 4..(y + 1) * uw * 4];
+            for x in 0..(uw / 2) {
+                let opp = uw - 1 - x;
+                for c in 0..4 {
+                    row.swap(x * 4 + c, opp * 4 + c);
+                }
+            }
+        }
+    }
+    if vm_ref.grayscale {
+        for px in dst.chunks_exact_mut(4) {
+            let luma =
+                (0.299 * f32::from(px[0]) + 0.587 * f32::from(px[1]) + 0.114 * f32::from(px[2]))
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            px[0] = luma;
+            px[1] = luma;
+            px[2] = luma;
+        }
+    }
+    if let Some(w_ptr) = unsafe { out_w.as_mut() } {
+        *w_ptr = w;
+    }
+    if let Some(h_ptr) = unsafe { out_h.as_mut() } {
+        *h_ptr = h;
+    }
+    true
+}
+
+/// Draws a straight line segment from the previous stroke endpoint to `(sx, sy)` (Shift+click).
+///
+/// # Safety
+///
+/// `handle` must either be null or a valid pointer from [`saier_studio_create`].
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_draw_straight_line_to(
+    handle: *mut SaierStudioHandle,
+    sx: f32,
+    sy: f32,
+    pressure: f32,
+    timestamp_ms: f64,
+) {
+    if let Some(studio) = unsafe { handle.as_mut() } {
+        studio.ctrl.set_cursor_pos(Some([sx, sy]));
+        studio
+            .ctrl
+            .draw_straight_line_to(sx, sy, pressure, timestamp_ms);
+        studio.ctrl.refresh_active_layer_thumbnail();
+        studio.ctrl.refresh_navigator_thumbnail();
+        studio.ctrl.thumbnails_dirty = false;
+        studio.bump_revision();
+    }
+}
+
+/// Persists dirty project state to the autosave recovery path if needed.
+///
+/// # Safety
+///
+/// `handle` must either be null or a valid pointer from [`saier_studio_create`].
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_autosave_if_dirty(handle: *mut SaierStudioHandle) {
+    if let Some(studio) = unsafe { handle.as_mut() } {
+        studio.ctrl.autosave_if_dirty();
+    }
+}
+
+/// Updates or clears the floating dual-color eyedropper loupe overlay state.
+///
+/// # Safety
+///
+/// `handle` must either be null or a valid pointer from [`saier_studio_create`].
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn saier_studio_set_eyedropper_loupe(
+    handle: *mut SaierStudioHandle,
+    active: bool,
+    sx: f32,
+    sy: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+) {
+    if let Some(studio) = unsafe { handle.as_mut() } {
+        if active {
+            studio
+                .ctrl
+                .set_eyedropper_loupe(Some(([sx, sy], [r, g, b, a])));
+        } else {
+            studio.ctrl.set_eyedropper_loupe(None);
+        }
+        studio.bump_revision();
+    }
+}
+
+/// Queries the split-preview bitmap dimensions `(width, height)` in pixels.
+///
+/// # Safety
+///
+/// `handle` must be a valid pointer from [`saier_studio_create`]; `out_w` and `out_h` must be
+/// non-null writable `u32` pointers.
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_get_split_preview_size(
+    handle: *const SaierStudioHandle,
+    out_w: *mut u32,
+    out_h: *mut u32,
+) -> bool {
+    let Some(studio) = (unsafe { handle.as_ref() }) else {
+        return false;
+    };
+    if out_w.is_null() || out_h.is_null() {
+        return false;
+    }
+    let (w, h, rgba, _) = studio.ctrl.split_preview_pixels();
+    let expected = (w as usize) * (h as usize) * 4;
+    if w == 0 || h == 0 || rgba.len() != expected {
+        return false;
+    }
+    unsafe {
+        *out_w = w;
+        *out_h = h;
+    }
+    true
+}
+
+/// Copies the split-view preview/value-check RGBA8 pixels into `out_buf`.
+///
+/// # Safety
+///
+/// `handle` must be a valid pointer from [`saier_studio_create`]; `out_buf` must point to at
+/// least `buf_len` writable bytes; `out_w` and `out_h` may be null or valid writable `u32` pointers.
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_copy_split_preview_rgba(
+    handle: *const SaierStudioHandle,
+    out_buf: *mut u8,
+    buf_len: usize,
+    out_w: *mut u32,
+    out_h: *mut u32,
+) -> bool {
+    let Some(studio) = (unsafe { handle.as_ref() }) else {
+        return false;
+    };
+    if out_buf.is_null() {
+        return false;
+    }
+    let (w, h, rgba, _) = studio.ctrl.split_preview_pixels();
+    let expected = (w as usize) * (h as usize) * 4;
+    if w == 0 || h == 0 || rgba.len() != expected || expected > buf_len {
+        return false;
+    }
+    let dst = unsafe { slice::from_raw_parts_mut(out_buf, expected) };
+    dst.copy_from_slice(rgba);
+    if let Some(w_ptr) = unsafe { out_w.as_mut() } {
+        *w_ptr = w;
+    }
+    if let Some(h_ptr) = unsafe { out_h.as_mut() } {
+        *h_ptr = h;
+    }
+    true
+}
+
+/// Frees a C string previously returned by [`saier_studio_copy_state_json`].
+///
+/// # Safety
+///
+/// `ptr` must either be null or a pointer previously returned by [`saier_studio_copy_state_json`]
+/// that has not already been freed.
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_free_string(ptr: *mut c_char) {
+    if !ptr.is_null() {
+        drop(unsafe { CString::from_raw(ptr) });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static FFI_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct IsolatedAppDataDirGuard {
+        dir: std::path::PathBuf,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl IsolatedAppDataDirGuard {
+        fn enter(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("saier_ffi_{name}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let prev = std::env::var_os("SAIER_APP_DATA_DIR");
+            std::env::set_var("SAIER_APP_DATA_DIR", &dir);
+            Self { dir, prev }
+        }
+    }
+
+    impl Drop for IsolatedAppDataDirGuard {
+        fn drop(&mut self) {
+            if let Some(ref p) = self.prev {
+                std::env::set_var("SAIER_APP_DATA_DIR", p);
+            } else {
+                std::env::remove_var("SAIER_APP_DATA_DIR");
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn ffi_lifecycle_commands_stroke_and_thumbnails_roundtrip() {
+        let _env_guard = FFI_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _data_guard = IsolatedAppDataDirGuard::enter("lifecycle");
+        std::env::set_var("SAIER_DISABLE_PREFS", "1");
+        let handle = saier_studio_create();
+        assert!(!handle.is_null());
+
+        unsafe {
+            saier_studio_resize_viewport(handle, 1600, 1000, 800.0, 500.0);
+            saier_studio_center_canvas(handle);
+
+            let rev_initial = saier_studio_get_state_revision(handle);
+            assert!(rev_initial >= 1);
+
+            let json_ptr = saier_studio_copy_state_json(handle);
+            assert!(!json_ptr.is_null());
+            let json_str = CStr::from_ptr(json_ptr).to_str().unwrap().to_owned();
+            saier_studio_free_string(json_ptr);
+            let val: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+            assert_eq!(val["canvas_width"], 1024);
+            assert_eq!(val["canvas_height"], 1024);
+            assert!(val["layers"].as_array().is_some_and(|l| !l.is_empty()));
+
+            let first_layer_id = val["layers"][0]["id"].as_u64().unwrap();
+            let mut thumb_buf = vec![0u8; (THUMB_SIZE as usize) * (THUMB_SIZE as usize) * 4];
+            let mut tw = 0u32;
+            let mut th = 0u32;
+            assert!(saier_studio_copy_layer_thumbnail_rgba(
+                handle,
+                first_layer_id,
+                thumb_buf.as_mut_ptr(),
+                thumb_buf.len(),
+                &mut tw,
+                &mut th,
+            ));
+            assert_eq!((tw, th), (THUMB_SIZE, THUMB_SIZE));
+
+            let mut nav_buf = vec![0u8; (NAV_SIZE as usize) * (NAV_SIZE as usize) * 4];
+            let mut nw = 0u32;
+            let mut nh = 0u32;
+            assert!(saier_studio_copy_navigator_rgba(
+                handle,
+                nav_buf.as_mut_ptr(),
+                nav_buf.len(),
+                &mut nw,
+                &mut nh,
+            ));
+            assert_eq!((nw, nh), (NAV_SIZE, NAV_SIZE));
+
+            for cmd_json in [
+                r#"{"type":"select_tool","tool":"watercolor"}"#,
+                r#"{"type":"set_brush_radius","value":18.5}"#,
+                r#"{"type":"set_color","rgba":[0.9,0.2,0.1,1.0]}"#,
+                r#"{"type":"add_raster_layer"}"#,
+                r#"{"type":"toggle_theme"}"#,
+            ] {
+                let c_cmd = CString::new(cmd_json).unwrap();
+                assert!(saier_studio_dispatch_command_json(handle, c_cmd.as_ptr()));
+            }
+
+            assert!(saier_studio_get_state_revision(handle) > rev_initial);
+
+            saier_studio_pointer_begin(handle, 400.0, 250.0, 0.7, 10.0);
+            saier_studio_pointer_move(handle, 430.0, 270.0, 0.85, 18.0);
+            saier_studio_pointer_end(handle);
+
+            let c_undo = CString::new(r#"{"type":"undo"}"#).unwrap();
+            assert!(saier_studio_dispatch_command_json(handle, c_undo.as_ptr()));
+            let c_redo = CString::new(r#"{"type":"redo"}"#).unwrap();
+            assert!(saier_studio_dispatch_command_json(handle, c_redo.as_ptr()));
+
+            let radius_px = saier_studio_get_brush_cursor_radius_px(handle);
+            assert!(radius_px >= 3.0);
+
+            saier_studio_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn ffi_m3_tabs_proposal_guides_masks_filters_and_3d_roundtrip() {
+        let _env_guard = FFI_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _data_guard = IsolatedAppDataDirGuard::enter("m3");
+        std::env::set_var("SAIER_DISABLE_PREFS", "1");
+        let handle = saier_studio_create();
+        assert!(!handle.is_null());
+
+        unsafe {
+            saier_studio_resize_viewport(handle, 1600, 1000, 800.0, 500.0);
+            saier_studio_center_canvas(handle);
+
+            let read_snapshot = || -> serde_json::Value {
+                let ptr = saier_studio_copy_state_json(handle);
+                assert!(!ptr.is_null());
+                let s = CStr::from_ptr(ptr).to_str().unwrap().to_owned();
+                saier_studio_free_string(ptr);
+                serde_json::from_str(&s).unwrap()
+            };
+
+            let run_cmd = |json: &str| {
+                let c = CString::new(json).unwrap();
+                assert!(
+                    saier_studio_dispatch_command_json(handle, c.as_ptr()),
+                    "failed command: {json}"
+                );
+            };
+
+            // 1. Document Tabs
+            run_cmd(r#"{"type":"new_document_tab","width":512,"height":512}"#);
+            let snap_tab = read_snapshot();
+            assert_eq!(snap_tab["tabs"].as_array().map(Vec::len), Some(2));
+            assert_eq!(snap_tab["canvas_width"], 512);
+            run_cmd(r#"{"type":"switch_document_tab","index":0}"#);
+            run_cmd(r#"{"type":"close_document_tab","index":1}"#);
+
+            // 2. Symmetry, Ruler, Selection & Mask
+            run_cmd(r#"{"type":"set_symmetry_mode","mode":"vertical"}"#);
+            run_cmd(r#"{"type":"set_ruler_mode","mode":"straight"}"#);
+            run_cmd(r#"{"type":"select_all"}"#);
+            let snap_sel = read_snapshot();
+            assert_eq!(snap_sel["has_selection"], true);
+            assert_eq!(snap_sel["symmetry_mode"], "vertical");
+            assert_eq!(snap_sel["ruler_mode"], "straight");
+            run_cmd(r#"{"type":"deselect"}"#);
+
+            let active_layer_id = snap_sel["active_layer_id"].as_u64().unwrap();
+            run_cmd(&format!(
+                r#"{{"type":"add_layer_mask","id":{active_layer_id}}}"#
+            ));
+            run_cmd(&format!(
+                r#"{{"type":"toggle_layer_mask_enabled","id":{active_layer_id}}}"#
+            ));
+            run_cmd(&format!(
+                r#"{{"type":"delete_layer_mask","id":{active_layer_id}}}"#
+            ));
+
+            // 3. Filters & AI Proposal
+            run_cmd(
+                r#"{"type":"apply_hue_saturation","hue_deg":15.0,"sat_delta":0.1,"light_delta":0.0}"#,
+            );
+            run_cmd(r#"{"type":"apply_brightness_contrast","brightness":0.05,"contrast":0.1}"#);
+            run_cmd(r#"{"type":"apply_gaussian_blur","radius":1.5}"#);
+            run_cmd(r#"{"type":"apply_invert_colors"}"#);
+
+            run_cmd(r#"{"type":"trigger_demo_ai_proposal"}"#);
+            let snap_prop = read_snapshot();
+            assert!(snap_prop["active_proposal_id"].is_string());
+            run_cmd(r#"{"type":"proposal_set_split_mode","enabled":true}"#);
+            run_cmd(r#"{"type":"proposal_reject"}"#);
+            let snap_after_reject = read_snapshot();
+            assert!(snap_after_reject["active_proposal_id"].is_null());
+
+            // 4. Timelapse & Replay
+            run_cmd(r#"{"type":"toggle_timelapse_recording"}"#);
+            run_cmd(r#"{"type":"toggle_replay_mode"}"#);
+            run_cmd(r#"{"type":"toggle_replay_mode"}"#);
+
+            // 5. Blender Bridge & Runtime Detection
+            run_cmd(r#"{"type":"refresh_blender_detection"}"#);
+            run_cmd(r#"{"type":"toggle_bridge_server"}"#);
+            let snap_bridge = read_snapshot();
+            assert!(snap_bridge["blender_bridge"]["running"].as_bool().is_some());
+
+            let _ = saier_studio_poll_background(handle);
+            saier_studio_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn ffi_p0_p1_transform_presets_curve_animation_and_split_preview() {
+        let _env_guard = FFI_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let data_guard = IsolatedAppDataDirGuard::enter("p0p1");
+        std::env::set_var("SAIER_DISABLE_PREFS", "1");
+        let handle = saier_studio_create();
+        assert!(!handle.is_null());
+
+        unsafe {
+            saier_studio_resize_viewport(handle, 1600, 1000, 800.0, 500.0);
+            saier_studio_center_canvas(handle);
+
+            let read_snapshot = || -> serde_json::Value {
+                let ptr = saier_studio_copy_state_json(handle);
+                assert!(!ptr.is_null());
+                let s = CStr::from_ptr(ptr).to_str().unwrap().to_owned();
+                saier_studio_free_string(ptr);
+                serde_json::from_str(&s).unwrap()
+            };
+
+            let run_cmd = |json: &str| {
+                let c = CString::new(json).unwrap();
+                assert!(
+                    saier_studio_dispatch_command_json(handle, c.as_ptr()),
+                    "failed command: {json}"
+                );
+            };
+
+            // Stroke + Shift straight line
+            saier_studio_pointer_begin(handle, 300.0, 200.0, 0.8, 10.0);
+            saier_studio_pointer_move(handle, 350.0, 240.0, 0.8, 20.0);
+            saier_studio_pointer_end(handle);
+            saier_studio_draw_straight_line_to(handle, 420.0, 260.0, 0.8, 30.0);
+
+            // Free Transform
+            run_cmd(r#"{"type":"begin_free_transform"}"#);
+            let snap_ft = read_snapshot();
+            assert_eq!(snap_ft["free_transform_active"], true);
+            run_cmd(r#"{"type":"set_transform_mode","mode":"mesh_warp"}"#);
+            let snap_mesh = read_snapshot();
+            assert_eq!(snap_mesh["transform_mode"], "mesh_warp");
+            assert!(!snap_mesh["transform_mesh_points_screen"]
+                .as_array()
+                .unwrap()
+                .is_empty());
+            run_cmd(r#"{"type":"commit_free_transform"}"#);
+
+            // Advanced brush, presets, pressure curve & keymap
+            run_cmd(r#"{"type":"set_brush_texture","texture":"watercolor_cold_press"}"#);
+            run_cmd(r#"{"type":"set_brush_texture_strength","value":0.6}"#);
+            run_cmd(r#"{"type":"set_watercolor_dilution","value":0.5}"#);
+            run_cmd(r#"{"type":"save_custom_brush_preset"}"#);
+            run_cmd(r#"{"type":"apply_pressure_curve_preset","preset":"fine_ink"}"#);
+            run_cmd(r#"{"type":"set_keymap_preset","preset":"sai2"}"#);
+            let snap_adv = read_snapshot();
+            assert_eq!(snap_adv["brush_texture"], "watercolor_cold_press");
+            assert_eq!(snap_adv["keymap_preset"], "sai2");
+            assert!(!snap_adv["custom_presets"].as_array().unwrap().is_empty());
+
+            // Animation timeline
+            run_cmd(r#"{"type":"toggle_animation_timeline"}"#);
+            run_cmd(r#"{"type":"add_animation_frame"}"#);
+            run_cmd(r#"{"type":"toggle_onion_skin"}"#);
+            let snap_anim = read_snapshot();
+            assert_eq!(snap_anim["animation"]["enabled"], true);
+            assert!(snap_anim["animation"]["frame_count"].as_u64().unwrap() >= 2);
+            run_cmd(r#"{"type":"toggle_animation_timeline"}"#);
+
+            // Split preview & advanced filters
+            run_cmd(r#"{"type":"set_split_view_mode","mode":"canvas_mirror"}"#);
+            run_cmd(r#"{"type":"toggle_split_grayscale"}"#);
+            let mut sw = 0u32;
+            let mut sh = 0u32;
+            assert!(saier_studio_get_split_preview_size(
+                handle, &mut sw, &mut sh
+            ));
+            assert!(sw > 0 && sh > 0);
+            let mut sp_buf = vec![0u8; (sw as usize) * (sh as usize) * 4];
+            assert!(saier_studio_copy_split_preview_rgba(
+                handle,
+                sp_buf.as_mut_ptr(),
+                sp_buf.len(),
+                &mut sw,
+                &mut sh,
+            ));
+
+            run_cmd(r#"{"type":"apply_tone_curves","rgb":[[0.0,0.0],[0.5,0.6],[1.0,1.0]]}"#);
+            run_cmd(r#"{"type":"apply_levels","black":0.05,"gamma":1.1,"white":0.95}"#);
+            run_cmd(r#"{"type":"apply_outline_stroke","width_px":2.0,"color":[0.0,0.0,0.0,1.0]}"#);
+
+            // Blender Bridge + Poster Filters FFI round-trip
+            run_cmd(r#"{"type":"split_blender_by_depth","threshold":0.42}"#);
+            let snap_b = read_snapshot();
+            assert!(snap_b["blender_bridge"]["blender_detected"].is_boolean());
+            assert!(snap_b["blender_bridge"]["extension_installed"].is_boolean());
+            run_cmd(
+                r#"{"type":"apply_poster_gradient_map_preset","preset":"gradient_map_cyber_blue"}"#,
+            );
+            run_cmd(r#"{"type":"add_raster_layer"}"#);
+            run_cmd(
+                r#"{"type":"apply_drop_shadow","offset_x":4.0,"offset_y":4.0,"blur_radius":2.0,"color":[0.0,0.0,0.0,0.8]}"#,
+            );
+            run_cmd(r#"{"type":"apply_film_grain","amount":0.1,"monochrome":true,"seed":1}"#);
+            run_cmd(r#"{"type":"apply_chromatic_aberration","shift_px":2.0,"radial":false}"#);
+            run_cmd(
+                r#"{"type":"apply_halftone_dots","cell_size":6.0,"contrast":0.7,"angle_deg":30.0}"#,
+            );
+            run_cmd(r#"{"type":"freeze_blender_layers"}"#);
+            run_cmd(r#"{"type":"clear_blender_layers"}"#);
+
+            // Eyedropper loupe & isolated autosave verification + cleanup
+            saier_studio_set_eyedropper_loupe(handle, true, 320.0, 220.0, 0.2, 0.4, 0.8, 1.0);
+            let snap_loupe = read_snapshot();
+            assert!(snap_loupe["eyedropper_loupe_pos"].is_array());
+            saier_studio_set_eyedropper_loupe(handle, false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+            saier_studio_autosave_if_dirty(handle);
+            let autosave_dir = data_guard.dir.join("autosaves");
+            let saved_bundles: Vec<std::path::PathBuf> = std::fs::read_dir(&autosave_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|e| e == "saier"))
+                .collect();
+            assert_eq!(
+                saved_bundles.len(),
+                1,
+                "expected 1 readable autosave snapshot in {}, got {saved_bundles:?}",
+                autosave_dir.display()
+            );
+            let loaded_autosave = saier_storage::SaierProjectDb::open(&saved_bundles[0])
+                .unwrap()
+                .load_store()
+                .unwrap();
+            assert!(loaded_autosave.snapshot("main").is_ok());
+
+            run_cmd(r#"{"type":"discard_owned_autosaves"}"#);
+            assert!(
+                !saved_bundles[0].exists(),
+                "expected discard_owned_autosaves to remove {}",
+                saved_bundles[0].display()
+            );
+
+            saier_studio_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn ffi_p2_native_hig_redo_theme_reorder_keymap_and_commands() {
+        let _env_guard = FFI_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _data_guard = IsolatedAppDataDirGuard::enter("p2");
+        std::env::set_var("SAIER_DISABLE_PREFS", "1");
+        let handle = saier_studio_create();
+        assert!(!handle.is_null());
+
+        unsafe {
+            saier_studio_resize_viewport(handle, 1600, 1000, 800.0, 500.0);
+            saier_studio_center_canvas(handle);
+
+            let read_snapshot = || -> serde_json::Value {
+                let ptr = saier_studio_copy_state_json(handle);
+                assert!(!ptr.is_null());
+                let s = CStr::from_ptr(ptr).to_str().unwrap().to_owned();
+                saier_studio_free_string(ptr);
+                serde_json::from_str(&s).unwrap()
+            };
+
+            let run_cmd = |json: &str| -> bool {
+                let c = CString::new(json).unwrap();
+                saier_studio_dispatch_command_json(handle, c.as_ptr())
+            };
+
+            // 1. can_redo lifecycle
+            let snap0 = read_snapshot();
+            assert_eq!(snap0["can_redo"], false);
+            assert!(run_cmd(r#"{"type":"add_raster_layer"}"#));
+            let snap1 = read_snapshot();
+            assert_eq!(snap1["can_undo"], true);
+            assert_eq!(snap1["can_redo"], false);
+            assert!(run_cmd(r#"{"type":"undo"}"#));
+            let snap2 = read_snapshot();
+            assert_eq!(snap2["can_redo"], true);
+            assert!(run_cmd(r#"{"type":"redo"}"#));
+            let snap3 = read_snapshot();
+            assert_eq!(snap3["can_redo"], false);
+
+            // 2. 3-state theme mode (system / light / dark)
+            assert!(run_cmd(r#"{"type":"set_theme_mode","mode":"dark"}"#));
+            let snap_dark = read_snapshot();
+            assert_eq!(snap_dark["theme_mode"], "dark");
+            assert_eq!(snap_dark["dark_theme"], true);
+
+            assert!(run_cmd(r#"{"type":"set_theme_mode","mode":"light"}"#));
+            let snap_light = read_snapshot();
+            assert_eq!(snap_light["theme_mode"], "light");
+            assert_eq!(snap_light["dark_theme"], false);
+
+            assert!(run_cmd(
+                r#"{"type":"set_theme_mode","mode":"system","prefers_light":false}"#
+            ));
+            let snap_sys = read_snapshot();
+            assert_eq!(snap_sys["theme_mode"], "system");
+            assert_eq!(snap_sys["dark_theme"], true);
+
+            // 3. Layer drag-reorder relative
+            assert!(run_cmd(r#"{"type":"add_raster_layer"}"#));
+            let snap_layers = read_snapshot();
+            let layers = snap_layers["layers"].as_array().unwrap();
+            assert!(layers.len() >= 2);
+            let top_id = layers[0]["id"].as_u64().unwrap();
+            let bottom_id = layers.last().unwrap()["id"].as_u64().unwrap();
+            // Self-move should be rejected cleanly
+            assert!(!run_cmd(&format!(
+                r#"{{"type":"reorder_layer","dragged_id":{top_id},"target_id":{top_id},"place_above":false}}"#
+            )));
+            // Move top layer below bottom layer
+            assert!(run_cmd(&format!(
+                r#"{{"type":"reorder_layer","dragged_id":{top_id},"target_id":{bottom_id},"place_above":false}}"#
+            )));
+            let snap_reordered = read_snapshot();
+            let reordered = snap_reordered["layers"].as_array().unwrap();
+            assert_eq!(reordered.last().unwrap()["id"].as_u64(), Some(top_id));
+
+            // 4. Keymap-driven TriggerKeyChord & tool_shortcuts projection
+            assert!(run_cmd(
+                r#"{"type":"set_keymap_preset","preset":"photoshop"}"#
+            ));
+            let snap_ps = read_snapshot();
+            assert!(snap_ps["tool_shortcuts"].is_object());
+            // In Photoshop preset, 'e' selects Eraser
+            assert!(run_cmd(
+                r#"{"type":"trigger_key_chord","code":"e","cmd":false,"shift":false,"alt":false}"#
+            ));
+            let snap_eraser = read_snapshot();
+            assert_eq!(snap_eraser["tool"], "eraser");
+
+            // 5. Selection, clipboard & adjustment layers
+            assert!(run_cmd(r#"{"type":"select_all"}"#));
+            assert!(run_cmd(r#"{"type":"expand_selection","px":2}"#));
+            assert!(run_cmd(r#"{"type":"contract_selection","px":1}"#));
+            assert!(run_cmd(r#"{"type":"feather_selection","px":2}"#));
+            assert!(run_cmd(r#"{"type":"copy_selection"}"#));
+            assert!(run_cmd(r#"{"type":"paste_clipboard"}"#));
+            assert!(run_cmd(
+                r#"{"type":"add_adjustment_layer","kind":"hue_saturation"}"#
+            ));
+            let snap_adj = read_snapshot();
+            assert!(snap_adj["layers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|l| l["is_adjustment"] == true));
+
+            saier_studio_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn ffi_filter_preview_is_non_committing_and_clears_cleanly() {
+        let _env_guard = FFI_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _data_guard = IsolatedAppDataDirGuard::enter("filter_preview");
+        std::env::set_var("SAIER_DISABLE_PREFS", "1");
+        let handle = saier_studio_create();
+        assert!(!handle.is_null());
+
+        unsafe {
+            unsafe fn run_cmd(handle: *mut SaierStudioHandle, json: &str) -> bool {
+                let c = CString::new(json).unwrap();
+                unsafe { saier_studio_dispatch_command_json(handle, c.as_ptr()) }
+            }
+            unsafe fn read_snapshot(handle: *const SaierStudioHandle) -> serde_json::Value {
+                let ptr = unsafe { saier_studio_copy_state_json(handle) };
+                assert!(!ptr.is_null());
+                let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+                unsafe { saier_studio_free_string(ptr) };
+                serde_json::from_str(&s).unwrap()
+            }
+
+            // Paint a stroke on BaseColor so the active raster layer has pixels to filter.
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"set_color","rgba":[0.9,0.2,0.1,1.0]}"#,
+            ));
+            saier_studio_resize_viewport(handle, 1280, 800, 1280.0, 800.0);
+            saier_studio_center_canvas(handle);
+            let (before_rgba, head_before) = {
+                let studio = &mut *handle;
+                let [sx, sy] = studio.ctrl.doc_to_screen(200.0, 200.0);
+                studio.ctrl.begin_pointer(sx, sy, 1.0, 0.0);
+                studio.ctrl.move_pointer(sx + 20.0, sy, 1.0, 8.0);
+                studio.ctrl.end_pointer();
+                let before = studio.ctrl.sync_committed_cache_full().unwrap().to_vec();
+                let head = studio.ctrl.store().head_commit_id("main").unwrap();
+                (before, head)
+            };
+            let can_undo_before = read_snapshot(handle)["can_undo"].as_bool().unwrap();
+
+            // Live filter preview changes rendered output WITHOUT adding a commit!
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"preview_hue_saturation","hue_deg":120.0,"sat_delta":0.0,"light_delta":0.0}"#,
+            ));
+            assert_eq!(
+                read_snapshot(handle)["can_undo"].as_bool().unwrap(),
+                can_undo_before
+            );
+            let preview_rgba = {
+                let studio = &mut *handle;
+                assert_eq!(
+                    studio.ctrl.store().head_commit_id("main").unwrap(),
+                    head_before
+                );
+                studio.ctrl.sync_committed_cache_full().unwrap().to_vec()
+            };
+            assert_ne!(preview_rgba, before_rgba);
+
+            // Clearing filter preview restores exact pixels with zero undo/history impact.
+            assert!(run_cmd(handle, r#"{"type":"clear_filter_preview"}"#));
+            let restored_rgba = {
+                let studio = &mut *handle;
+                assert_eq!(
+                    studio.ctrl.store().head_commit_id("main").unwrap(),
+                    head_before
+                );
+                studio.ctrl.sync_committed_cache_full().unwrap().to_vec()
+            };
+            assert_eq!(restored_rgba, before_rgba);
+
+            // Apply once commits cleanly and clears preview.
+            assert!(run_cmd(handle, r#"{"type":"preview_invert_colors"}"#));
+            assert!(run_cmd(handle, r#"{"type":"apply_invert_colors"}"#));
+            {
+                let studio = &*handle;
+                assert_ne!(
+                    studio.ctrl.store().head_commit_id("main").unwrap(),
+                    head_before
+                );
+            }
+
+            run_cmd(handle, r#"{"type":"discard_owned_autosaves"}"#);
+            saier_studio_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn ffi_save_project_as_with_explicit_tab_id_saves_target_tab_when_inactive() {
+        let _env_guard = FFI_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _data_guard = IsolatedAppDataDirGuard::enter("save_tab_id");
+        std::env::set_var("SAIER_DISABLE_PREFS", "1");
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("saier-ffi-save-tab-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let tab0_path = tmp_dir.join("tab0-by-id.saier");
+
+        let handle = saier_studio_create();
+        assert!(!handle.is_null());
+
+        unsafe {
+            unsafe fn run_cmd(handle: *mut SaierStudioHandle, json: &str) -> bool {
+                let c = CString::new(json).unwrap();
+                unsafe { saier_studio_dispatch_command_json(handle, c.as_ptr()) }
+            }
+            unsafe fn read_snapshot(handle: *const SaierStudioHandle) -> serde_json::Value {
+                let ptr = unsafe { saier_studio_copy_state_json(handle) };
+                assert!(!ptr.is_null());
+                let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+                unsafe { saier_studio_free_string(ptr) };
+                serde_json::from_str(&s).unwrap()
+            }
+
+            // Dirty tab 0.
+            assert!(run_cmd(handle, r#"{"type":"add_raster_layer"}"#));
+            let snap0 = read_snapshot(handle);
+            let tab0_id = snap0["tabs"][0]["id"].as_u64().unwrap();
+            assert_eq!(snap0["tabs"][0]["dirty"], true);
+
+            // Create and dirty tab 1 so tab 1 is active.
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"new_document_tab","width":256,"height":256}"#
+            ));
+            assert!(run_cmd(handle, r#"{"type":"add_raster_layer"}"#));
+            let snap1 = read_snapshot(handle);
+            let tab1_id = snap1["tabs"][1]["id"].as_u64().unwrap();
+            assert_ne!(tab0_id, tab1_id);
+            assert_eq!(snap1["tabs"][1]["active"], true);
+            assert_eq!(snap1["tabs"][1]["dirty"], true);
+
+            // Save tab 0 by explicit `tab_id` while tab 1 stays active.
+            let cmd = serde_json::json!({
+                "type": "save_project_as",
+                "path": tab0_path.to_string_lossy(),
+                "tab_id": tab0_id,
+            })
+            .to_string();
+            assert!(run_cmd(handle, &cmd));
+
+            assert!(tab0_path.is_file());
+            let snap_after = read_snapshot(handle);
+            let tab0_after = snap_after["tabs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["id"].as_u64() == Some(tab0_id))
+                .unwrap();
+            let tab1_after = snap_after["tabs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["id"].as_u64() == Some(tab1_id))
+                .unwrap();
+            assert_eq!(tab0_after["dirty"], false);
+            assert_eq!(tab1_after["dirty"], true);
+            assert_eq!(tab1_after["active"], true);
+
+            run_cmd(handle, r#"{"type":"discard_owned_autosaves"}"#);
+            saier_studio_destroy(handle);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+}

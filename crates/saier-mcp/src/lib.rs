@@ -10,9 +10,13 @@ pub use router::{McpError, McpToolRouter};
 pub use stdio_server::serve_stdio;
 pub use tools::{
     CanvasCaptureViewParams, CaptureViewResult, LayerKindInput, LayerMutateAction,
-    LayerMutateParams, LayerMutateResult, ProposalBeginParams, ProposalBeginResult,
+    LayerMutateParams, LayerMutateResult, PointerMoveParams, PointerMoveResult, ProjectIoAction,
+    ProjectIoParams, ProjectIoResult, ProposalBeginParams, ProposalBeginResult,
     ProposalCommitParams, ProposalDiscardParams, ProposalDiscardResult, RasterApplyPatchParams,
-    RasterApplyPatchResult, SceneGetOutlineParams, SceneQueryPointParams, SmartFloodFillParams,
-    SmartFloodFillResult, VectorDrawStrokesParams, VectorDrawStrokesResult,
+    RasterApplyPatchResult, RasterDrawStrokesParams, RasterDrawStrokesResult,
+    RasterFillShapeParams, RasterFillShapeResult, RecordingConfigureParams, RecordingExportKind,
+    RecordingExportParams, RecordingExportResult, RecordingGetStatusParams, RecordingStatusResult,
+    SceneGetOutlineParams, SceneQueryPointParams, SmartFloodFillParams, SmartFloodFillResult,
+    StrokePointInput, VectorDrawStrokesParams, VectorDrawStrokesResult,
     VectorEraseIntersectionParams, VectorEraseIntersectionResult,
 };

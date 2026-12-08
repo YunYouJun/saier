@@ -35,11 +35,12 @@ saier/
 │   ├── saier-mcp/              # M1/M3: 无头 & JSON-RPC stdio MCP Server、PNG/包围盒截图与原生协同原语
 │   ├── saier-storage/          # M4: SQLite WAL + zstd 内容寻址增量 `.saier` 工程持久化
 │   ├── saier-timelapse/        # M4: CommitObserver 驱动的 Procreate 风格后台原生录制
-│   ├── saier-studio/           # M2/M4: 桌面壳层（SDL3 压感笔 + wgpu + 深度定制现代 egui）与自检入口
+│   ├── saier-studio/           # M2/M4: 跨平台核心控制器 + 桌面壳层（SDL3 压感笔 + wgpu + egui）与自检入口
+│   ├── saier-studio-ffi/       # C-ABI 桥接层：向原生平台壳暴露 StudioController 与 CAMetalLayer/wgpu 渲染
 │   └── saier-wasm/             # 远期: 给 Web 版 @saier/core 复用的 WASM 桥
 ├── schemas/                    # TS 与 Rust 共享的 JSON Schema（MCP 工具契约 / BrushPreset / Project）
 ├── packages/                   # 现有 TS SDK：@saier/core, @saier/pixi, saier, @saier/vue, @saier/shodo
-├── apps/                       # 现有 Electron / Mobile shell
+├── apps/                       # 桌面与移动壳（macos 原生 SwiftUI+AppKit / electron / mobile）
 ├── site/                       # 现有 Nuxt 在线工作台
 └── docs/                       # VitePress 设计文档与任务卡
 ```
@@ -149,4 +150,6 @@ saier-gpu ───────────┴───────────�
 ### M4 — 人机协同 UX、专业绘画工具、持久化与原生录制 ✅ 已完成
 
 - **范围**：桌面端 AI 提案半透明/分屏对比与一键 Accept / Fork / Reject 栏、参考图层封闭填色（`smart_flood_fill`）、CSP 风格矢量线稿交点擦除（`erase_vector_strokes_at`）、CPU 顺序混色涂抹（`apply_smudge_dab`）、SQLite WAL + `zstd` 内容寻址增量 `.saier` 工程持久化（`saier-storage`）、Commit 驱动 Procreate 风格后台原生绘制录制（`saier-timelapse` 接入 `CommitObserver`），以及中英文 UI 多语言支持与 macOS `.app` 本地化打包（`LSHasLocalizedDisplayName`、`云绘` / `Saier` 双语显示名与原生 Liquid Glass `AppIcon.icon` -> `Assets.car` + `AppIcon.icns`）。
-- **后续演进**：M4 已覆盖核心引擎与原型桌面验证；桌面壳层确立为 **`SDL3 + wgpu + 深度定制现代 egui`**（配合原生 OS 窗口暗/亮色同步、运笔期间静态 UI 网格缓存、OS 硬件笔刷圆圈光标，以及按需引入 `egui_tiles` / `egui_dock` 自由停靠布局，不再迁移 `GPUI`），后续引擎侧重点推进系统硬件视频编码（VideoToolbox / MediaFoundation）、GPU 常驻瓦片直绘与数位板压感深度增强。
+- **后续演进**：M4 已覆盖核心引擎与原型桌面验证；引擎架构确立为 **Rust 核心内核（`saier-{scene,brush,command,gpu,mcp,storage,timelapse}` + `StudioController`）+ 多桌面薄壳并存**：
+  - **macOS 原生旗舰壳（`crates/saier-studio-ffi` + `apps/macos`）**：SwiftUI + AppKit 原生壳（Unified Toolbar、`NSMenu`、`.inspector()`、CoreText、SF Symbols），画布 `NSView` 直接将 `CAMetalLayer` 绑定给 Rust `wgpu` 与 `CADisplayLink` 按需渲染，兼顾 240Hz 数位笔热路径与完整 Apple Pro Apps 体验（含 AI 提案对比栏、参考图浮窗、3D 人偶与 Blender 桥接浮窗、延时录制与回放、对称/尺规、图层蒙版与滤镜调色，通过 `pnpm studio:macos:native:app` / `studio:macos:native:release` 构建分发）。
+  - **跨平台通用壳（`crates/saier-studio`：`SDL3 + wgpu + egui`）**：继续服务 Windows / Linux 及无 Xcode 环境的跨平台桌面交付；后续引擎侧继续推进系统硬件视频编码（VideoToolbox / MediaFoundation）、GPU 常驻瓦片直绘与数位板压感深度增强。

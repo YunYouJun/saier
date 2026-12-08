@@ -9,6 +9,7 @@ pub const APP_DISPLAY_NAME: &str = APP_NAME_ZH;
 /// Reverse-DNS application identifier for OS app metadata.
 pub const APP_IDENTIFIER: &str = "fun.yunle.saier";
 
+pub mod blender_runtime;
 pub mod bridge;
 pub mod controller;
 pub mod cursor;
@@ -19,6 +20,8 @@ pub mod frame_pacing;
 pub mod i18n;
 pub mod keymap;
 pub mod native_dialog;
+pub mod perspective;
+pub mod platform_ux;
 pub mod plugin;
 pub mod pointer_filter;
 pub mod prefs;
@@ -77,7 +80,7 @@ fn is_supported_initial_open_file(arg: &str) -> bool {
     p.extension().and_then(|s| s.to_str()).is_some_and(|ext| {
         matches!(
             ext.to_ascii_lowercase().as_str(),
-            "saier" | "png" | "jpg" | "jpeg" | "psd" | "obj"
+            "saier" | "png" | "jpg" | "jpeg" | "psd"
         )
     })
 }
@@ -200,4 +203,128 @@ pub fn decode_custom_icon_png(
         }
     }
     Ok((out_size, out_size, out))
+}
+
+/// Parsed CLI configuration for `saier-studio mcp-stdio`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpStdioOptions {
+    pub width: u32,
+    pub height: u32,
+    pub timelapse_enabled: bool,
+    pub timelapse_max_dim: u32,
+    pub trajectory_enabled: bool,
+    pub hover_trajectory_enabled: bool,
+    pub project_path: Option<std::path::PathBuf>,
+    pub autosave: bool,
+}
+
+impl Default for McpStdioOptions {
+    fn default() -> Self {
+        Self {
+            width: 2048,
+            height: 2048,
+            timelapse_enabled: true,
+            timelapse_max_dim: 1024,
+            trajectory_enabled: true,
+            hover_trajectory_enabled: true,
+            project_path: None,
+            autosave: false,
+        }
+    }
+}
+
+impl McpStdioOptions {
+    /// Parses CLI flags passed to `saier-studio mcp-stdio`.
+    pub fn parse(raw_args: &[String]) -> Result<Self, String> {
+        const USAGE: &str = "Usage: saier-studio mcp-stdio [--width <px>] [--height <px>] [--timelapse-max-dim <px>] [--no-timelapse] [--no-trajectory] [--no-hover] [--project <path.saier>] [--autosave]";
+
+        let filtered: Vec<&str> = raw_args
+            .iter()
+            .map(String::as_str)
+            .filter(|a| !a.starts_with("-psn_"))
+            .collect();
+        let flags = if filtered.first() == Some(&"mcp-stdio") {
+            &filtered[1..]
+        } else {
+            &filtered[..]
+        };
+
+        let mut opts = Self::default();
+        let mut i = 0;
+        while i < flags.len() {
+            match flags[i] {
+                "--width" => {
+                    let val = flags
+                        .get(i + 1)
+                        .ok_or_else(|| format!("--width requires a value. {USAGE}"))?;
+                    let w: u32 = val
+                        .parse()
+                        .map_err(|_| format!("Invalid --width '{val}'. {USAGE}"))?;
+                    if !(16..=16384).contains(&w) {
+                        return Err(format!("--width must be in 16..=16384, got {w}. {USAGE}"));
+                    }
+                    opts.width = w;
+                    i += 2;
+                }
+                "--height" => {
+                    let val = flags
+                        .get(i + 1)
+                        .ok_or_else(|| format!("--height requires a value. {USAGE}"))?;
+                    let h: u32 = val
+                        .parse()
+                        .map_err(|_| format!("Invalid --height '{val}'. {USAGE}"))?;
+                    if !(16..=16384).contains(&h) {
+                        return Err(format!("--height must be in 16..=16384, got {h}. {USAGE}"));
+                    }
+                    opts.height = h;
+                    i += 2;
+                }
+                "--timelapse-max-dim" => {
+                    let val = flags
+                        .get(i + 1)
+                        .ok_or_else(|| format!("--timelapse-max-dim requires a value. {USAGE}"))?;
+                    let d: u32 = val
+                        .parse()
+                        .map_err(|_| format!("Invalid --timelapse-max-dim '{val}'. {USAGE}"))?;
+                    if d < 64 {
+                        return Err(format!(
+                            "--timelapse-max-dim must be >= 64, got {d}. {USAGE}"
+                        ));
+                    }
+                    opts.timelapse_max_dim = d;
+                    i += 2;
+                }
+                "--no-timelapse" => {
+                    opts.timelapse_enabled = false;
+                    i += 1;
+                }
+                "--no-trajectory" => {
+                    opts.trajectory_enabled = false;
+                    i += 1;
+                }
+                "--no-hover" => {
+                    opts.hover_trajectory_enabled = false;
+                    i += 1;
+                }
+                "--project" => {
+                    let val = flags
+                        .get(i + 1)
+                        .ok_or_else(|| format!("--project requires a path. {USAGE}"))?;
+                    if val.trim().is_empty() {
+                        return Err(format!("--project path must not be empty. {USAGE}"));
+                    }
+                    opts.project_path = Some(std::path::PathBuf::from(val));
+                    i += 2;
+                }
+                "--autosave" => {
+                    opts.autosave = true;
+                    i += 1;
+                }
+                other => {
+                    return Err(format!("Unknown mcp-stdio flag '{other}'. {USAGE}"));
+                }
+            }
+        }
+        Ok(opts)
+    }
 }

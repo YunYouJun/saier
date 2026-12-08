@@ -51,11 +51,20 @@ impl SmudgeState {
 #[inline]
 #[must_use]
 pub fn touched_tile_range_for_disk(cx: f32, cy: f32, radius: f32) -> (i32, i32, i32, i32) {
-    let pad = radius.ceil() as i32 + 1;
-    let min_tx = (cx.floor() as i32 - pad).div_euclid(TILE_SIZE as i32);
-    let max_tx = (cx.ceil() as i32 + pad).div_euclid(TILE_SIZE as i32);
-    let min_ty = (cy.floor() as i32 - pad).div_euclid(TILE_SIZE as i32);
-    let max_ty = (cy.ceil() as i32 + pad).div_euclid(TILE_SIZE as i32);
+    const MAX_DISK_COORD_ABS: f64 = 1_000_000.0;
+    const MAX_DISK_RADIUS: f64 = 2_048.0;
+    if !cx.is_finite() || !cy.is_finite() || !radius.is_finite() || radius < 0.0 {
+        return (0, -1, 0, -1);
+    }
+    let cx_f = f64::from(cx).clamp(-MAX_DISK_COORD_ABS, MAX_DISK_COORD_ABS);
+    let cy_f = f64::from(cy).clamp(-MAX_DISK_COORD_ABS, MAX_DISK_COORD_ABS);
+    let r_f = f64::from(radius).min(MAX_DISK_RADIUS);
+    let pad = r_f.ceil() as i32 + 1;
+    let tile_sz = TILE_SIZE as i32;
+    let min_tx = (cx_f.floor() as i32 - pad).div_euclid(tile_sz);
+    let max_tx = (cx_f.ceil() as i32 + pad).div_euclid(tile_sz);
+    let min_ty = (cy_f.floor() as i32 - pad).div_euclid(tile_sz);
+    let max_ty = (cy_f.ceil() as i32 + pad).div_euclid(tile_sz);
     (min_tx, max_tx, min_ty, max_ty)
 }
 

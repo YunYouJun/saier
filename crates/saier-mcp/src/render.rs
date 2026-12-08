@@ -108,6 +108,148 @@ pub fn draw_bounds_overlay(
     }
 }
 
+/// Draws readable numeric coordinate labels along the top (`x`) and left (`y`) edges
+/// of an already-rendered ROI buffer whenever `grid_step_px` is enabled.
+pub fn draw_grid_labels(rgba: &mut [u8], width: u32, height: u32, roi: RectU32, grid_step_px: u32) {
+    if width == 0 || height == 0 || roi.width == 0 || roi.height == 0 || grid_step_px == 0 {
+        return;
+    }
+
+    let scale_x = (width as f32) / (roi.width as f32);
+    let scale_y = (height as f32) / (roi.height as f32);
+    let pill_h = 11u32;
+
+    // Top-edge X coordinate labels.
+    let first_x = roi.x.div_ceil(grid_step_px) * grid_step_px;
+    let end_x = roi.x.saturating_add(roi.width);
+    let mut last_top_right = 0u32;
+    let mut doc_x = first_x;
+    while doc_x < end_x {
+        let sx = ((doc_x - roi.x) as f32 * scale_x).round() as u32;
+        let label = doc_x.to_string();
+        let pill_w = (label.len() as u32) * 6 + 3;
+        let px = sx.saturating_add(2);
+        if px + pill_w < width && (last_top_right == 0 || px >= last_top_right + 4) {
+            draw_coord_pill(rgba, width, height, px, 2, &label);
+            last_top_right = px + pill_w;
+        }
+        doc_x = doc_x.saturating_add(grid_step_px);
+    }
+
+    // Left-edge Y coordinate labels (offset below top label strip to avoid overlap).
+    let first_y = roi.y.div_ceil(grid_step_px) * grid_step_px;
+    let end_y = roi.y.saturating_add(roi.height);
+    let mut last_left_bottom = pill_h + 4;
+    let mut doc_y = first_y;
+    while doc_y < end_y {
+        let sy = ((doc_y - roi.y) as f32 * scale_y).round() as u32;
+        let label = doc_y.to_string();
+        let pill_w = (label.len() as u32) * 6 + 3;
+        let py = sy.saturating_add(2);
+        if pill_w + 4 < width && py + pill_h < height && py >= last_left_bottom + 3 {
+            draw_coord_pill(rgba, width, height, 2, py, &label);
+            last_left_bottom = py + pill_h;
+        }
+        doc_y = doc_y.saturating_add(grid_step_px);
+    }
+}
+
+fn draw_coord_pill(rgba: &mut [u8], width: u32, height: u32, x0: u32, y0: u32, text: &str) {
+    let char_count = text.len() as u32;
+    if char_count == 0 {
+        return;
+    }
+    let pill_w = char_count * 6 + 3;
+    let pill_h = 11u32;
+    let bg = [16, 20, 28, 215];
+    for dy in 0..pill_h {
+        let py = y0 + dy;
+        if py >= height {
+            break;
+        }
+        for dx in 0..pill_w {
+            let px = x0 + dx;
+            if px >= width {
+                break;
+            }
+            // Round corners by skipping the 4 outer corners of the pill.
+            let is_corner = (dx == 0 || dx + 1 == pill_w) && (dy == 0 || dy + 1 == pill_h);
+            if !is_corner {
+                blend_px_over(rgba, width, px, py, bg);
+            }
+        }
+    }
+
+    for (ci, b) in text.bytes().enumerate() {
+        let Some(glyph) = digit_glyph_5x7(b) else {
+            continue;
+        };
+        let gx = x0 + 2 + (ci as u32) * 6;
+        let gy = y0 + 2;
+        for (row, bits) in glyph.iter().enumerate() {
+            for col in 0..5u32 {
+                if (bits & (1 << (4 - col))) != 0 {
+                    put_px(
+                        rgba,
+                        width,
+                        gx + col,
+                        gy + (row as u32),
+                        [255, 255, 255, 255],
+                    );
+                }
+            }
+        }
+    }
+}
+
+const fn digit_glyph_5x7(ch: u8) -> Option<[u8; 7]> {
+    match ch {
+        b'0' => Some([
+            0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
+        ]),
+        b'1' => Some([
+            0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ]),
+        b'2' => Some([
+            0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111,
+        ]),
+        b'3' => Some([
+            0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110,
+        ]),
+        b'4' => Some([
+            0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+        ]),
+        b'5' => Some([
+            0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
+        ]),
+        b'6' => Some([
+            0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110,
+        ]),
+        b'7' => Some([
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+        ]),
+        b'8' => Some([
+            0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+        ]),
+        b'9' => Some([
+            0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110,
+        ]),
+        _ => None,
+    }
+}
+
+fn blend_px_over(rgba: &mut [u8], width: u32, x: u32, y: u32, color: [u8; 4]) {
+    let idx = ((y * width + x) as usize) * 4;
+    if idx + 3 < rgba.len() {
+        let sa = f32::from(color[3]) / 255.0;
+        let inv = 1.0 - sa;
+        rgba[idx] = (f32::from(color[0]) * sa + f32::from(rgba[idx]) * inv).round() as u8;
+        rgba[idx + 1] = (f32::from(color[1]) * sa + f32::from(rgba[idx + 1]) * inv).round() as u8;
+        rgba[idx + 2] = (f32::from(color[2]) * sa + f32::from(rgba[idx + 2]) * inv).round() as u8;
+        rgba[idx + 3] = 255;
+    }
+}
+
 fn put_px(rgba: &mut [u8], width: u32, x: u32, y: u32, color: [u8; 4]) {
     let idx = ((y * width + x) as usize) * 4;
     if idx + 3 < rgba.len() {

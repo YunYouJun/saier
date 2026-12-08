@@ -7,11 +7,11 @@
   "$defs": {
     "PassKind": {
       "type": "string",
-      "enum": ["shaded", "lineart", "depth", "normal"]
+      "enum": ["shaded", "lineart", "depth", "normal", "shadow_ao", "emission", "object_id"]
     },
     "PassBlendMode": {
       "type": "string",
-      "enum": ["Normal", "Multiply", "Screen", "Overlay"]
+      "enum": ["Normal", "Multiply", "Screen", "Overlay", "AddGlow"]
     },
     "ProjectionType": {
       "type": "string",
@@ -65,7 +65,10 @@
         "png_base64": { "type": "string", "minLength": 1 },
         "auto_white_to_alpha": { "type": "boolean", "default": false },
         "opacity": { "type": "number", "minimum": 0, "maximum": 1, "default": 1.0 },
-        "blend_mode": { "$ref": "#/$defs/PassBlendMode" }
+        "blend_mode": { "$ref": "#/$defs/PassBlendMode" },
+        "slot_name": { "type": "string" },
+        "layer_name": { "type": "string" },
+        "insert_above_active": { "type": "boolean", "default": false }
       }
     },
     "HealthResponse": {
@@ -99,7 +102,8 @@
           "minItems": 1,
           "items": { "$ref": "#/$defs/PassPayload" }
         },
-        "auto_perspective_guide": { "type": "boolean", "default": true }
+        "auto_perspective_guide": { "type": "boolean", "default": true },
+        "ref_plane_depth_norm": { "type": "number", "minimum": 0, "maximum": 1 }
       }
     },
     "SyncResponse": {

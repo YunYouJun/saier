@@ -64,6 +64,39 @@
           "required": ["kind", "min_end"]
         }
       ]
+    },
+    "StrokePointInput": {
+      "type": "object",
+      "required": ["x", "y"],
+      "properties": {
+        "x": { "type": "number" },
+        "y": { "type": "number" },
+        "pressure": { "type": "number", "minimum": 0, "maximum": 1, "default": 1.0 },
+        "tilt_x": { "type": "number", "default": 0.0 },
+        "tilt_y": { "type": "number", "default": 0.0 },
+        "time_ms": { "type": "number", "minimum": 0 }
+      }
+    },
+    "RecordingExportKind": {
+      "type": "string",
+      "enum": [
+        "trajectory_json",
+        "trajectory_zstd",
+        "trajectory_replay_frame",
+        "trajectory_video",
+        "timelapse_png_sequence",
+        "timelapse_video"
+      ]
+    },
+    "ProjectIoAction": {
+      "type": "string",
+      "enum": ["save", "load"]
+    },
+    "ColorSpaceInput": {
+      "type": "string",
+      "description": "Color space for [r, g, b, a] payloads. Unified v1 default is \"srgb\" across all color-accepting tools; legacy linear payloads can pass \"linear\".",
+      "enum": ["srgb", "linear"],
+      "default": "srgb"
     }
   },
   "properties": {
@@ -134,8 +167,9 @@
         "branch": { "type": "string" },
         "action": {
           "type": "string",
-          "enum": ["create", "delete", "reorder", "set_props", "set_semantic"]
-        }
+          "enum": ["create", "delete", "reorder", "set_props", "set_semantic", "clear"]
+        },
+        "node_id": { "type": "integer", "minimum": 1 }
       }
     },
     "vector_draw_strokes": {
@@ -152,6 +186,19 @@
           "minItems": 4,
           "maxItems": 4
         },
+        "color_space": { "$ref": "#/$defs/ColorSpaceInput" },
+        "opacity": { "type": "number", "minimum": 0, "maximum": 1 },
+        "hardness": { "type": "number", "minimum": 0, "maximum": 1 },
+        "texture_kind": { "type": "string", "enum": ["none", "paper_grain", "watercolor_cold_press", "canvas_weave", "charcoal_grain"] },
+        "texture_strength": { "type": "number", "minimum": 0, "maximum": 1 },
+        "texture_scale": { "type": "number", "minimum": 0.1, "maximum": 16 },
+        "texture_edge_only": { "type": "number", "minimum": 0, "maximum": 1 },
+        "wet_edge": { "type": "number", "minimum": 0, "maximum": 1 },
+        "dilution": { "type": "number", "minimum": 0, "maximum": 1 },
+        "size_jitter": { "type": "number", "minimum": 0, "maximum": 1 },
+        "scatter": { "type": "number", "minimum": 0, "maximum": 4 },
+        "roundness": { "type": "number", "minimum": 0.05, "maximum": 1 },
+        "rotation": { "type": "number" },
         "keypoints": {
           "type": "array",
           "minItems": 2,
@@ -162,6 +209,16 @@
             "maxItems": 2
           }
         },
+        "keypoint_pressures": {
+          "type": "array",
+          "items": { "type": "number", "minimum": 0, "maximum": 1 }
+        },
+        "smooth": { "type": "boolean", "default": true },
+        "sharp_corners": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 0 }
+        },
+        "closed": { "type": "boolean", "default": false },
         "subdivisions_per_segment": { "type": "integer", "minimum": 1, "default": 12 },
         "envelope": { "$ref": "#/$defs/PressureEnvelope" }
       }
@@ -192,9 +249,20 @@
           "minItems": 4,
           "maxItems": 4
         },
+        "color_space": { "$ref": "#/$defs/ColorSpaceInput" },
         "tolerance": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.1 },
         "close_gap_px": { "type": "integer", "minimum": 0, "default": 0 },
-        "expand_px": { "type": "integer", "minimum": 0, "default": 0 }
+        "expand_px": { "type": "integer", "minimum": 0, "default": 0 },
+        "roi": {
+          "type": "object",
+          "required": ["x", "y", "width", "height"],
+          "properties": {
+            "x": { "type": "integer", "minimum": 0 },
+            "y": { "type": "integer", "minimum": 0 },
+            "width": { "type": "integer", "minimum": 1 },
+            "height": { "type": "integer", "minimum": 1 }
+          }
+        }
       }
     },
     "raster_apply_patch": {
@@ -232,6 +300,204 @@
         },
         "radius": { "type": "number", "exclusiveMinimum": 0 },
         "mode": { "$ref": "#/$defs/VectorEraseMode" }
+      }
+    },
+    "raster_draw_strokes": {
+      "type": "object",
+      "required": ["layer_id"],
+      "anyOf": [
+        { "required": ["points"] },
+        { "required": ["keypoints"] }
+      ],
+      "properties": {
+        "branch": { "type": "string", "default": "main" },
+        "layer_id": { "type": "integer", "minimum": 1 },
+        "brush_preset": { "type": "string", "default": "pen" },
+        "radius": { "type": "number", "exclusiveMinimum": 0, "default": 4.0 },
+        "color": {
+          "type": "array",
+          "items": { "type": "number", "minimum": 0, "maximum": 1 },
+          "minItems": 4,
+          "maxItems": 4
+        },
+        "color_space": { "$ref": "#/$defs/ColorSpaceInput" },
+        "opacity": { "type": "number", "minimum": 0, "maximum": 1 },
+        "hardness": { "type": "number", "minimum": 0, "maximum": 1 },
+        "texture_kind": { "type": "string", "enum": ["none", "paper_grain", "watercolor_cold_press", "canvas_weave", "charcoal_grain"] },
+        "texture_strength": { "type": "number", "minimum": 0, "maximum": 1 },
+        "texture_scale": { "type": "number", "minimum": 0.1, "maximum": 16 },
+        "texture_edge_only": { "type": "number", "minimum": 0, "maximum": 1 },
+        "wet_edge": { "type": "number", "minimum": 0, "maximum": 1 },
+        "dilution": { "type": "number", "minimum": 0, "maximum": 1 },
+        "size_jitter": { "type": "number", "minimum": 0, "maximum": 1 },
+        "scatter": { "type": "number", "minimum": 0, "maximum": 4 },
+        "roundness": { "type": "number", "minimum": 0.05, "maximum": 1 },
+        "rotation": { "type": "number" },
+        "erase": { "type": "boolean", "default": false },
+        "keypoints": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "type": "array",
+            "items": { "type": "number" },
+            "minItems": 2,
+            "maxItems": 2
+          }
+        },
+        "keypoint_pressures": {
+          "type": "array",
+          "items": { "type": "number", "minimum": 0, "maximum": 1 }
+        },
+        "smooth": { "type": "boolean", "default": true },
+        "sharp_corners": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 0 }
+        },
+        "closed": { "type": "boolean", "default": false },
+        "points": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/StrokePointInput" }
+        },
+        "subdivisions_per_segment": { "type": "integer", "minimum": 1, "default": 12 },
+        "envelope": { "$ref": "#/$defs/PressureEnvelope" }
+      }
+    },
+    "raster_fill_shape": {
+      "type": "object",
+      "required": ["layer_id", "keypoints", "color"],
+      "properties": {
+        "branch": { "type": "string", "default": "main" },
+        "layer_id": { "type": "integer", "minimum": 1 },
+        "keypoints": {
+          "type": "array",
+          "minItems": 3,
+          "items": {
+            "type": "array",
+            "items": { "type": "number" },
+            "minItems": 2,
+            "maxItems": 2
+          }
+        },
+        "smooth": { "type": "boolean", "default": true },
+        "sharp_corners": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 0 }
+        },
+        "subdivisions_per_segment": { "type": "integer", "minimum": 1, "default": 8 },
+        "color": {
+          "type": "array",
+          "items": { "type": "number", "minimum": 0, "maximum": 1 },
+          "minItems": 4,
+          "maxItems": 4
+        },
+        "color_space": { "$ref": "#/$defs/ColorSpaceInput" },
+        "feather_px": { "type": "number", "minimum": 0, "default": 0.0 }
+      }
+    },
+    "recording_get_status": {
+      "type": "object",
+      "properties": {
+        "flush": { "type": "boolean", "default": true },
+        "include_strokes": { "type": "boolean", "default": false },
+        "include_zstd_base64": { "type": "boolean", "default": false }
+      }
+    },
+    "recording_configure": {
+      "type": "object",
+      "properties": {
+        "timelapse_enabled": { "type": "boolean" },
+        "trajectory_enabled": { "type": "boolean" },
+        "hover_trajectory_enabled": { "type": "boolean" },
+        "timelapse_max_dim": { "type": "integer", "minimum": 64 },
+        "clear_timelapse": { "type": "boolean", "default": false },
+        "clear_trajectory": { "type": "boolean", "default": false }
+      }
+    },
+    "recording_export": {
+      "type": "object",
+      "required": ["kind"],
+      "properties": {
+        "kind": { "$ref": "#/$defs/RecordingExportKind" },
+        "branch": { "type": "string", "default": "main" },
+        "output_path": { "type": "string" },
+        "max_dim": { "type": "integer", "minimum": 16 },
+        "target_seconds": { "type": "integer", "minimum": 1 },
+        "end_hold_secs": { "type": "number", "minimum": 0, "maximum": 10 },
+        "fps": { "type": "integer", "minimum": 1 },
+        "progress": { "type": "number", "minimum": 0, "maximum": 1 },
+        "paper_rgba": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 0, "maximum": 255 },
+          "minItems": 4,
+          "maxItems": 4
+        },
+        "include_png_base64": { "type": "boolean", "default": false },
+        "show_cursor": { "type": "boolean", "default": true },
+        "include_hover": { "type": "boolean", "default": true },
+        "animate_fills": { "type": "boolean", "default": true }
+      }
+    },
+    "pointer_move": {
+      "type": "object",
+      "properties": {
+        "branch": { "type": "string", "default": "main" },
+        "keypoints": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": { "type": "number" },
+            "minItems": 2,
+            "maxItems": 2
+          }
+        },
+        "points": {
+          "type": "array",
+          "minItems": 2,
+          "items": { "$ref": "#/$defs/StrokePointInput" }
+        }
+      }
+    },
+    "project_io": {
+      "type": "object",
+      "required": ["action", "path"],
+      "properties": {
+        "action": { "$ref": "#/$defs/ProjectIoAction" },
+        "path": { "type": "string", "minLength": 1 }
+      }
+    },
+    "history_undo": {
+      "type": "object",
+      "properties": {
+        "branch": { "type": "string", "default": "main" },
+        "steps": { "type": "integer", "minimum": 1, "default": 1 }
+      }
+    },
+    "history_redo": {
+      "type": "object",
+      "properties": {
+        "branch": { "type": "string", "default": "main" },
+        "steps": { "type": "integer", "minimum": 1, "default": 1 }
+      }
+    },
+    "batch_execute": {
+      "type": "object",
+      "required": ["operations"],
+      "properties": {
+        "branch": { "type": "string", "default": "main" },
+        "label": { "type": "string" },
+        "operations": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["tool"],
+            "properties": {
+              "tool": { "type": "string" },
+              "arguments": { "type": "object" }
+            }
+          }
+        }
       }
     }
   }

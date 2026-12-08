@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "saier_studio_bridge"
-version = "0.1.0"
+version = "0.2.0"
 name = "Saier Studio Bridge"
 tagline = "Real-time bidirectional bridge to Saier Studio (云绘)"
 maintainer = "YunYouJun <me@yunyoujun.cn>"

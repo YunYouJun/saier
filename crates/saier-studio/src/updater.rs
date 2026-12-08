@@ -599,7 +599,7 @@ pub fn sha256_file_hex(path: &Path) -> Result<String, String> {
     Ok(hasher.finalize_hex())
 }
 
-fn configure_silent_command(cmd: &mut Command) -> &mut Command {
+pub(crate) fn configure_silent_command(cmd: &mut Command) -> &mut Command {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -725,7 +725,15 @@ pub fn fetch_manifest(urls: &[String]) -> Result<ReleaseManifestV1, String> {
     Err(last_err)
 }
 
-fn download_url_to_path(url: &str, dest: &Path) -> Result<(), String> {
+pub(crate) fn download_url_to_path_with_timeout(
+    url: &str,
+    dest: &Path,
+    max_time_secs: u64,
+) -> Result<(), String> {
+    if !is_safe_http_url(url) {
+        return Err(format!("refused unsafe download URL: {url}"));
+    }
+    let max_time_str = max_time_secs.max(15).to_string();
     #[cfg(not(target_os = "windows"))]
     {
         let mut last_err = String::from("curl unavailable");
@@ -738,7 +746,7 @@ fn download_url_to_path(url: &str, dest: &Path) -> Result<(), String> {
                     "--connect-timeout",
                     "10",
                     "--max-time",
-                    "300",
+                    &max_time_str,
                     "-o",
                 ])
                 .arg(dest)
@@ -770,7 +778,7 @@ fn download_url_to_path(url: &str, dest: &Path) -> Result<(), String> {
                 "--connect-timeout",
                 "10",
                 "--max-time",
-                "300",
+                &max_time_str,
                 "-o",
             ])
             .arg(dest)
@@ -793,10 +801,11 @@ fn download_url_to_path(url: &str, dest: &Path) -> Result<(), String> {
         configure_silent_command(&mut ps);
         let script = "$ErrorActionPreference = 'Stop'; \
              $ProgressPreference = 'SilentlyContinue'; \
-             Invoke-WebRequest -UseBasicParsing -TimeoutSec 300 -Uri $env:SAIER_FETCH_URL -OutFile $env:SAIER_FETCH_DEST";
+             Invoke-WebRequest -UseBasicParsing -TimeoutSec ([int]$env:SAIER_FETCH_TIMEOUT) -Uri $env:SAIER_FETCH_URL -OutFile $env:SAIER_FETCH_DEST";
         match ps
             .env("SAIER_FETCH_URL", url)
             .env("SAIER_FETCH_DEST", dest)
+            .env("SAIER_FETCH_TIMEOUT", &max_time_str)
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .output()
         {
@@ -808,6 +817,10 @@ fn download_url_to_path(url: &str, dest: &Path) -> Result<(), String> {
             Err(e) => Err(format!("{curl_err}; powershell failed: {e}")),
         }
     }
+}
+
+fn download_url_to_path(url: &str, dest: &Path) -> Result<(), String> {
+    download_url_to_path_with_timeout(url, dest, 300)
 }
 
 /// Downloads `asset` into `dest_dir` and verifies its SHA-256 digest before returning the final path.

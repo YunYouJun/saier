@@ -293,10 +293,16 @@ pub fn app_data_dir() -> PathBuf {
     PathBuf::from(".saier-config")
 }
 
-/// Location of the crash-recovery autosave `.saier` project container.
+/// Location of the legacy single-file crash-recovery autosave `.saier` project container.
 #[must_use]
 pub fn autosave_project_path() -> PathBuf {
     app_data_dir().join("autosave.saier")
+}
+
+/// Directory storing per-window isolated crash-recovery `.saier` project containers.
+#[must_use]
+pub fn autosave_dir() -> PathBuf {
+    app_data_dir().join("autosaves")
 }
 
 /// Location of the serialized user preferences file.
@@ -315,6 +321,12 @@ pub fn recent_thumbnails_dir() -> PathBuf {
 #[must_use]
 pub fn updates_cache_dir() -> PathBuf {
     app_data_dir().join("updates")
+}
+
+/// Directory where on-demand managed Blender installs and bundled bridge zips are stored.
+#[must_use]
+pub fn blender_install_dir() -> PathBuf {
+    app_data_dir().join("blender")
 }
 
 fn normalize_recent_path_key(path: &str) -> String {
@@ -437,6 +449,8 @@ pub struct StudioPreferences {
     pub left_dock_width: Option<f32>,
     #[serde(default)]
     pub right_dock_width: Option<f32>,
+    #[serde(default)]
+    pub blender_executable_path: Option<String>,
 }
 
 impl Default for StudioPreferences {
@@ -462,6 +476,7 @@ impl Default for StudioPreferences {
             window_geometry: None,
             left_dock_width: None,
             right_dock_width: None,
+            blender_executable_path: None,
         }
     }
 }

@@ -1,6 +1,8 @@
 use saier_scene::{NodeId, TileCoord};
 use thiserror::Error;
 
+use crate::command::CommitId;
+
 /// Errors produced by [`crate::DocumentStore`], [`crate::LiveStrokeSession`], and merge operations.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum CommandError {
@@ -39,4 +41,7 @@ pub enum CommandError {
 
     #[error("nothing to redo on branch: {0}")]
     NothingToRedo(String),
+
+    #[error("commit not found on branch primary chain: {0:?}")]
+    CommitNotFound(CommitId),
 }

@@ -271,6 +271,7 @@ pub fn parse_brush_package_json(json: &str) -> Result<DecodedBrushPackage, Brush
             texture_kind: map_paper_id_to_kind(p.paper_texture_id.as_deref()),
             texture_strength: p.paper_texture_strength.unwrap_or(0.0).clamp(0.0, 1.0),
             texture_scale: p.paper_texture_scale.unwrap_or(1.0).clamp(0.1, 16.0),
+            texture_edge_only: 0.0,
             tip_id: p.tip_id.clone(),
             roundness: p.roundness.clamp(0.05, 1.0),
             rotation: p.rotation,

@@ -53,6 +53,7 @@ pub struct DocumentStore {
     branches: BTreeMap<String, CommitId>,
     redo_stacks: HashMap<String, Vec<CommitId>>,
     observers: Vec<Arc<dyn CommitObserver>>,
+    observers_paused: bool,
     next_commit_id: u64,
     next_node_id: u64,
     next_stroke_id: u64,
@@ -102,6 +103,7 @@ impl DocumentStore {
             branches,
             redo_stacks: HashMap::new(),
             observers: Vec::new(),
+            observers_paused: false,
             next_commit_id: 1,
             next_node_id: 1,
             next_stroke_id: 1,
@@ -123,6 +125,7 @@ impl DocumentStore {
             branches,
             redo_stacks: HashMap::new(),
             observers: Vec::new(),
+            observers_paused: false,
             next_commit_id: counters.next_commit_id,
             next_node_id: counters.next_node_id,
             next_stroke_id: counters.next_stroke_id,
@@ -133,6 +136,11 @@ impl DocumentStore {
     /// Registers a commit observer (e.g., Procreate-style timelapse recorder).
     pub fn add_observer(&mut self, observer: Arc<dyn CommitObserver>) {
         self.observers.push(observer);
+    }
+
+    /// Temporarily pauses or resumes notifying registered [`CommitObserver`]s on commit.
+    pub fn set_observers_paused(&mut self, paused: bool) {
+        self.observers_paused = paused;
     }
 
     /// Returns monotonic id counters for persistence.
@@ -279,10 +287,162 @@ impl DocumentStore {
         if let Some(redo) = self.redo_stacks.get_mut(branch) {
             redo.clear();
         }
-        for observer in &self.observers {
-            observer.on_commit(branch, commit_id, &author, &next_snapshot, &self.pool);
+        if !self.observers_paused {
+            for observer in &self.observers {
+                observer.on_commit(branch, commit_id, &author, &next_snapshot, &self.pool);
+            }
         }
         Ok(commit_id)
+    }
+
+    /// Squashes all linear primary-parent commits made on `branch` strictly after `base_commit`
+    /// into a single [`KernelCommand::Transaction`] commit and notifies observers once (unless paused).
+    /// Returns `Ok(None)` if `branch` is still at `base_commit`.
+    pub fn squash_branch_commits_since(
+        &mut self,
+        branch: &str,
+        base_commit: CommitId,
+        label: impl Into<String>,
+        author: AuthorKind,
+    ) -> Result<Option<(CommitId, Vec<CommitId>)>, CommandError> {
+        let head = self.head_commit_id(branch)?;
+        if head == base_commit {
+            return Ok(None);
+        }
+
+        let mut chain_rev = Vec::new();
+        let mut cursor = Some(head);
+        let mut reached_base = false;
+        while let Some(cid) = cursor {
+            if cid == base_commit {
+                reached_base = true;
+                break;
+            }
+            let node = self
+                .commits
+                .get(&cid)
+                .ok_or(CommandError::CommitNotFound(cid))?;
+            chain_rev.push(cid);
+            cursor = node.parent;
+        }
+        if !reached_base {
+            return Err(CommandError::CommitNotFound(base_commit));
+        }
+
+        chain_rev.reverse();
+        let replaced_ids = chain_rev;
+        let commands: Vec<KernelCommand> = replaced_ids
+            .iter()
+            .map(|cid| self.commits[cid].command.clone())
+            .collect();
+        let mut final_snapshot = self.commits[&head].snapshot.clone();
+        final_snapshot.revision_id = RevisionId(self.next_revision_id);
+        self.next_revision_id += 1;
+
+        let squashed_id = CommitId(self.next_commit_id);
+        self.next_commit_id += 1;
+
+        let label_str = label.into();
+        let squashed_node = CommitNode {
+            id: squashed_id,
+            parent: Some(base_commit),
+            second_parent: None,
+            label: label_str.clone(),
+            author: author.clone(),
+            command: KernelCommand::Transaction {
+                label: label_str,
+                author: author.clone(),
+                commands,
+            },
+            snapshot: final_snapshot.clone(),
+        };
+
+        let protected = self.collect_protected_commits(branch);
+        for cid in &replaced_ids {
+            if !protected.contains(cid) {
+                self.commits.remove(cid);
+            }
+        }
+
+        self.commits.insert(squashed_id, squashed_node);
+        self.branches.insert(branch.to_owned(), squashed_id);
+        if let Some(redo) = self.redo_stacks.get_mut(branch) {
+            redo.clear();
+        }
+        if !self.observers_paused {
+            for observer in &self.observers {
+                observer.on_commit(branch, squashed_id, &author, &final_snapshot, &self.pool);
+            }
+        }
+        Ok(Some((squashed_id, replaced_ids)))
+    }
+
+    /// Rolls back `branch` to `target_commit` and removes intermediate commits created strictly after it.
+    pub fn rollback_branch_to(
+        &mut self,
+        branch: &str,
+        target_commit: CommitId,
+    ) -> Result<(), CommandError> {
+        let head = self.head_commit_id(branch)?;
+        if head == target_commit {
+            return Ok(());
+        }
+
+        let mut to_remove = Vec::new();
+        let mut cursor = Some(head);
+        let mut reached_target = false;
+        while let Some(cid) = cursor {
+            if cid == target_commit {
+                reached_target = true;
+                break;
+            }
+            let node = self
+                .commits
+                .get(&cid)
+                .ok_or(CommandError::CommitNotFound(cid))?;
+            to_remove.push(cid);
+            cursor = node.parent;
+        }
+        if !reached_target {
+            return Err(CommandError::CommitNotFound(target_commit));
+        }
+
+        let protected = self.collect_protected_commits(branch);
+        self.branches.insert(branch.to_owned(), target_commit);
+        if let Some(redo) = self.redo_stacks.get_mut(branch) {
+            redo.clear();
+        }
+        for cid in to_remove {
+            if !protected.contains(&cid) {
+                self.commits.remove(&cid);
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_protected_commits(&self, excluding_branch: &str) -> HashSet<CommitId> {
+        let mut protected = HashSet::new();
+        let mut stack: Vec<CommitId> = self
+            .branches
+            .iter()
+            .filter(|(b, _)| b.as_str() != excluding_branch)
+            .map(|(_, &cid)| cid)
+            .chain(self.redo_stacks.values().flatten().copied())
+            .collect();
+        while let Some(cid) = stack.pop() {
+            if !protected.insert(cid) {
+                continue;
+            }
+            if let Some(node) = self.commits.get(&cid) {
+                if let Some(p) = node.parent {
+                    stack.push(p);
+                }
+                if let Some(p2) = node.second_parent {
+                    stack.push(p2);
+                }
+            }
+        }
+        protected
     }
 
     /// Moves `branch` back one commit along its primary parent chain.
@@ -297,6 +457,29 @@ impl DocumentStore {
             .push(head);
         self.branches.insert(branch.to_owned(), parent);
         Ok(parent)
+    }
+
+    /// Returns `true` if `branch` currently has at least one commit available to redo.
+    #[must_use]
+    pub fn can_redo(&self, branch: &str) -> bool {
+        self.redo_stacks
+            .get(branch)
+            .is_some_and(|stack| !stack.is_empty())
+    }
+
+    /// Clones the current redo stack for `branch` (used to preserve redo history across atomic rollbacks).
+    #[must_use]
+    pub fn snapshot_redo_stack(&self, branch: &str) -> Vec<CommitId> {
+        self.redo_stacks.get(branch).cloned().unwrap_or_default()
+    }
+
+    /// Restores a previously snapshotted redo stack for `branch`.
+    pub fn restore_redo_stack(&mut self, branch: &str, stack: Vec<CommitId>) {
+        if stack.is_empty() {
+            self.redo_stacks.remove(branch);
+        } else {
+            self.redo_stacks.insert(branch.to_owned(), stack);
+        }
     }
 
     /// Re-applies the most recently undone commit on `branch`.
@@ -608,6 +791,9 @@ impl DocumentStore {
                 if *node_id == root_id {
                     return Err(CommandError::CannotDeleteRoot);
                 }
+                if *node_id == *new_parent {
+                    return Err(CommandError::InvalidParent(*new_parent));
+                }
                 let existing = nodes
                     .get(node_id)
                     .ok_or(CommandError::NodeNotFound(*node_id))?
@@ -617,6 +803,14 @@ impl DocumentStore {
                     .ok_or(CommandError::InvalidParent(*new_parent))?;
                 if !matches!(parent_arc.content, NodeContent::Group) {
                     return Err(CommandError::InvalidParent(*new_parent));
+                }
+                let mut visited = HashSet::new();
+                let mut ancestor = Some(*new_parent);
+                while let Some(aid) = ancestor {
+                    if aid == *node_id || !visited.insert(aid) {
+                        return Err(CommandError::InvalidParent(*new_parent));
+                    }
+                    ancestor = nodes.get(&aid).and_then(|n| n.parent);
                 }
 
                 if let Some(old_parent_id) = existing.parent {

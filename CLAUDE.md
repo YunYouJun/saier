@@ -19,12 +19,13 @@
 The architecture rewrite is planned in **`docs/design/`** (a VitePress section). **Read it before making any structural change.**
 
 - `docs/design/index.md` — overview: current-state diagnosis, target architecture, package layout
-- `docs/design/roadmap.md` — the ordered execution plan (phases P0–P9, milestones M1–M5)
+- `docs/design/roadmap.md` — the ordered execution plan (phases P0–P15, milestones M1–M5)
 - `docs/design/interfaces.md` — core TS contracts (`BrushEngine` / `SurfaceBackend` / `Document`)
-- `docs/design/decisions.md` — key architectural decisions (ADR, D1–D6)
+- `docs/design/decisions.md` — key architectural decisions (ADR, D1–D19)
 - `docs/design/testing.md` — testing & determinism strategy
 - `docs/design/ui-guidelines.md` — shared UI / interaction rules; read before changing DOM interfaces, including scroll edge fades
 - `docs/design/native-engine.md` — Rust + wgpu + MCP native engine architecture & M1–M4 roadmap (ADR D17)
+- `docs/design/release-engineering.md` — cross-platform release tags, `studio-latest.json` manifest & auto-updater
 
 **How to execute**:
 
@@ -48,10 +49,13 @@ pnpm typecheck      # tsc --noEmit
 pnpm test           # vitest
 pnpm docs:build     # build docs
 pnpm rust:check         # cargo fmt + clippy + test --workspace
-pnpm studio:mcp         # run headless native MCP stdio server
-pnpm studio:desktop     # run native SDL3 + wgpu + egui desktop studio
-pnpm studio:macos:bundle # build localized macOS .app bundle (云绘 / Saier)
-pnpm studio:macos:app   # bundle and launch localized macOS .app
+pnpm studio:mcp                # run headless native MCP stdio server
+pnpm studio:desktop            # run native SDL3 + wgpu + egui desktop studio
+pnpm studio:macos:bundle       # build localized macOS .app bundle (云绘 / Saier)
+pnpm studio:macos:app          # bundle and launch localized macOS .app
+pnpm studio:macos:native       # build FFI & run native macOS SwiftUI app
+pnpm studio:macos:native:bundle # build native SwiftUI SaierNative.app bundle
+pnpm studio:macos:native:app   # bundle and launch native SwiftUI SaierNative.app
 ```
 
 ## Repository Layout
@@ -63,8 +67,10 @@ packages/
   pixi/           # @saier/pixi — Pixi backends (RenderTexture + tile) + viewport
   vue/            # @saier/vue — Vue UI
   shodo/          # @saier/shodo — experimental calligraphy stroke engine (algorithms to harvest)
-crates/           # Rust native engine workspace (saier-{scene,brush,command,gpu,mcp,storage,timelapse,studio})
-schemas/          # Shared TS <-> Rust JSON schemas (MCP tools, presets, project contracts)
+crates/           # Rust native engine workspace (saier-{scene,brush,command,gpu,mcp,storage,timelapse,studio,studio-ffi})
+apps/macos/       # Native macOS SwiftUI + AppKit + Metal desktop shell (links saier-studio-ffi)
+addons/           # Blender 5.2 LTS live bridge extension (addons/blender-saier-bridge)
+schemas/          # Shared TS <-> Rust JSON schemas (MCP tools, presets, project, release manifest)
 examples/         # vue / react integrations
 site/             # Nuxt landing + interactive demos
 docs/             # VitePress documentation (guide + design/roadmap)
@@ -77,7 +83,7 @@ Target packages introduced by the rewrite (see `docs/design/`): **`core`** (Pixi
 - ESM only (`"type": "module"`).
 - Strict TypeScript.
 - Follow @antfu/eslint-config defaults (no prettier, no semicolons, single quotes). Run `pnpm lint` before finishing.
-- Target **PixiJS v8** APIs (decision D3). **P0–P5 are implemented and committed** (`9152804`), and **D8 restructure / rename is complete** (`353722a`): packages now live at `packages/{core,pixi,saier,vue,shodo}` with `saier`, `@saier/core`, `@saier/pixi`, and `@saier/vue` as the active package names. The raster paint pipeline, real eraser, bbox/tile undo, headless controller, input feel (sampler / stabilizer / pressure curves), brush family (pen / pencil / marker / airbrush / calligraphy), layer stack, and shared `usePainter()` are in place. The old per-stroke `Graphics` brush/eraser are gone. **Current local state**: `main` is ahead of `origin/main` by 2 commits and has uncommitted example build-gate fixes; do not assume a clean tree until `git status` says so.
+- Target **PixiJS v8** APIs (decision D3). **P0–P5 are implemented and committed** (`9152804`), and **D8 restructure / rename is complete** (`353722a`): packages now live at `packages/{core,pixi,saier,vue,shodo}` with `saier`, `@saier/core`, `@saier/pixi`, and `@saier/vue` as the active package names. The raster paint pipeline, real eraser, bbox/tile undo, headless controller, input feel (sampler / stabilizer / pressure curves), brush family (pen / pencil / marker / airbrush / calligraphy), layer stack, and shared `usePainter()` are in place. The old per-stroke `Graphics` brush/eraser are gone. Check `git status` before assuming a clean working tree.
 - All brush math in **document space**, independent of zoom / DPR (decision D2).
 - Avoid `Date.now()` / `Math.random()` in brush / stabilizer logic — use injectable seeds (determinism; see `docs/design/testing.md`).
 - Native desktop (`crates/saier-studio` / `crates/saier-gpu`): always acquire a `wgpu::SurfaceTexture` and bind it via `PresentRenderer::begin_frame()` before any `queue.write_*` upload, handle every `wgpu::CurrentSurfaceTexture` variant exhaustively (never call `surface.configure()` on `Occluded` or `Timeout`), and pace occluded/minimized/idle loops through `DesktopFramePacer` + `wait_event_timeout` to avoid unsubmitted Metal staging buffer leaks and idle CPU spin.

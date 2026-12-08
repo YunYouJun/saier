@@ -1,75 +1,21 @@
-# Nuxt 3 Minimal Starter
+# 云绘 Saier Web App (`site/`)
 
-Look at the [Nuxt 3 documentation](https://nuxt.com/docs/getting-started/introduction) to learn more.
+Nuxt 4 SPA frontend for **云绘 Saier**, combining the Web painting workspace (`@saier/core` + `@saier/pixi` + `@saier/vue`), stroke recording/replay, quick watermark workbench, OAuth 2.1 + `storage.yunle.fun` cloud sync, and the native client download portal.
 
-## Setup
+## Key Routes
 
-Make sure to install the dependencies:
+| Route                                      | Purpose                                                                                                          |
+| ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
+| `/`                                        | Main Web painting workspace & cloud rooms                                                                        |
+| `/download`                                | Native desktop client (`Saier Studio`) download portal with `studio-latest.json` metadata & SHA-256 verification |
+| `/shodo`                                   | Experimental calligraphy stroke playground                                                                       |
+| `/watermark-lab`                           | Quick watermark workbench                                                                                        |
+| `/auth/callback`, `/auth/storage/callback` | OAuth 2.1 + PKCE callbacks                                                                                       |
 
-```bash
-# npm
-npm install
-
-# pnpm
-pnpm install
-
-# yarn
-yarn install
-
-# bun
-bun install
-```
-
-## Development Server
-
-Start the development server on `http://localhost:3000`:
+## Commands (from repository root)
 
 ```bash
-# npm
-npm run dev
-
-# pnpm
-pnpm run dev
-
-# yarn
-yarn dev
-
-# bun
-bun run dev
+pnpm dev            # start the Nuxt site (Web workspace + /download)
+pnpm dev:site:sso   # start behind local HTTPS gateway (https://saier.yunle.localhost:3452)
+pnpm build:site     # build production site
 ```
-
-## Production
-
-Build the application for production:
-
-```bash
-# npm
-npm run build
-
-# pnpm
-pnpm run build
-
-# yarn
-yarn build
-
-# bun
-bun run build
-```
-
-Locally preview production build:
-
-```bash
-# npm
-npm run preview
-
-# pnpm
-pnpm run preview
-
-# yarn
-yarn preview
-
-# bun
-bun run preview
-```
-
-Check out the [deployment documentation](https://nuxt.com/docs/getting-started/deployment) for more information.

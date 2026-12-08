@@ -6,22 +6,50 @@ import { groupIconMdPlugin } from 'vitepress-plugin-group-icons'
 import { version } from '../../../package.json'
 import { appIcon } from '../../../site/app/constants/brand'
 
-const GUIDES: DefaultTheme.NavItemWithLink[] = [
-  { text: 'What is 云绘 / Saier?', link: '/guide/what-is' },
+const GUIDES_ZH: DefaultTheme.NavItemWithLink[] = [
+  { text: '什么是云绘 / Saier？', link: '/guide/what-is' },
+  { text: '与 SAI / Procreate / Krita 对比', link: '/guide/comparisons' },
+  { text: '客户端下载 (Saier Studio)', link: '/guide/download' },
+  { text: 'Saier Studio 桌面端指南', link: '/guide/studio-guide' },
+  { text: 'MCP AI 协绘接入指南', link: '/guide/mcp-agent' },
+  { text: 'Blender 5.2 实时桥接', link: '/guide/blender-bridge' },
   { text: '特色功能与亮点', link: '/guide/features' },
-  { text: 'Getting Started', link: '/guide/getting-started' },
-  { text: 'Local SSO Development', link: '/guide/local-sso-development' },
-  { text: 'Custom Brushes', link: '/guide/custom-brushes' },
-  { text: 'Stroke Recording', link: '/guide/stroke-recording' },
+  { text: '自定义笔刷', link: '/guide/custom-brushes' },
+  { text: '笔迹录制与回放', link: '/guide/stroke-recording' },
 ]
 
-// Engineering / planning docs — the source of truth executing agents (codex)
-// follow. Keep this list in sync with the `/design/` sidebar below.
+const DEVELOPERS_ZH: DefaultTheme.NavItemWithLink[] = [
+  { text: '快速上手（SDK & 源码）', link: '/guide/getting-started' },
+  { text: '本地 OAuth 2.1 联调', link: '/guide/local-sso-development' },
+  { text: 'Core 接口契约', link: '/design/interfaces' },
+  { text: '跨平台发布规范', link: '/design/release-engineering' },
+]
+
+const GUIDES_EN: DefaultTheme.NavItemWithLink[] = [
+  { text: 'What is Saier?', link: '/en/guide/what-is' },
+  { text: 'vs. SAI / Procreate / Krita', link: '/en/guide/comparisons' },
+  { text: 'Download Saier Studio', link: '/en/guide/download' },
+  { text: 'Saier Studio Desktop Guide', link: '/en/guide/studio-guide' },
+  { text: 'MCP AI Collaboration Guide', link: '/en/guide/mcp-agent' },
+  { text: 'Blender 5.2 Live Bridge', link: '/en/guide/blender-bridge' },
+  { text: 'Features & Highlights', link: '/en/guide/features' },
+  { text: 'Custom Brushes', link: '/en/guide/custom-brushes' },
+  { text: 'Stroke Recording & Replay', link: '/en/guide/stroke-recording' },
+]
+
+const DEVELOPERS_EN: DefaultTheme.NavItemWithLink[] = [
+  { text: 'Getting Started (SDK & Repo)', link: '/en/guide/getting-started' },
+  { text: 'Local OAuth 2.1 Development', link: '/en/guide/local-sso-development' },
+  { text: 'Core Interfaces', link: '/design/interfaces' },
+  { text: 'Release Engineering', link: '/design/release-engineering' },
+]
+
+// Engineering / planning docs — the source of truth executing agents follow.
 const DESIGN: DefaultTheme.NavItemWithLink[] = [
   { text: 'Overview', link: '/design/' },
   { text: 'Roadmap (P0–P15)', link: '/design/roadmap' },
   { text: 'Core Interfaces', link: '/design/interfaces' },
-  { text: 'Decisions (ADR)', link: '/design/decisions' },
+  { text: 'Decisions (ADR D1–D19)', link: '/design/decisions' },
   { text: 'UI Design Guidelines', link: '/design/ui-guidelines' },
   { text: '品牌与色彩', link: '/design/brand' },
   { text: 'Testing & Determinism', link: '/design/testing' },
@@ -31,6 +59,9 @@ const DESIGN: DefaultTheme.NavItemWithLink[] = [
   { text: 'Native Engine (Rust + MCP)', link: '/design/native-engine' },
   { text: '3D Reference & Blender Bridge', link: '/design/3d-reference-and-blender' },
   { text: 'Brush Studio & Marketplace', link: '/design/brush-ecosystem' },
+  { text: 'Release Engineering', link: '/design/release-engineering' },
+  { text: 'Browser Compatibility Matrix', link: '/design/browser-compatibility-matrix' },
+  { text: 'Public Beta Checklist', link: '/design/public-beta-checklist' },
   { text: 'CloudBase 退出与迁移', link: '/design/cloudbase-migration' },
   { text: 'YunLeFun Test Accounts', link: '/design/test-accounts' },
 ]
@@ -104,6 +135,17 @@ const TASKS_P6: DefaultTheme.NavItemWithLink[] = [
   { text: 'P6-07 · Verify layer features', link: '/design/tasks/P6-07-verify-layer-features' },
 ]
 
+const DESIGN_SIDEBAR: DefaultTheme.SidebarItem[] = [
+  { text: 'Design', items: DESIGN },
+  { text: 'Tasks · P0', collapsed: true, items: TASKS_P0 },
+  { text: 'Tasks · P1', collapsed: true, items: TASKS_P1 },
+  { text: 'Tasks · P2', collapsed: true, items: TASKS_P2 },
+  { text: 'Tasks · P3', collapsed: true, items: TASKS_P3 },
+  { text: 'Tasks · P4', collapsed: true, items: TASKS_P4 },
+  { text: 'Tasks · P5', collapsed: true, items: TASKS_P5 },
+  { text: 'Tasks · P6', collapsed: false, items: TASKS_P6 },
+]
+
 const vpConfig = getVitepressConfig({
   repo: 'https://github.com/YunYouJun/saier',
 })
@@ -112,8 +154,7 @@ export default defineConfig({
   ...vpConfig,
 
   title: '云绘 Saier',
-  description: '云绘（Saier）—— 云乐坊旗下的在线绘画工作台',
-  lang: 'zh-CN',
+  description: '云绘（Saier）—— 云乐坊旗下 Web 与原生桌面（Rust + wgpu）绘画工作台',
   markdown: {
     codeTransformers: [
       transformerTwoslash(),
@@ -125,47 +166,127 @@ export default defineConfig({
   },
   cleanUrls: true,
 
+  locales: {
+    root: {
+      label: '简体中文',
+      lang: 'zh-CN',
+      title: '云绘 Saier',
+      description: '云绘（Saier）—— 云乐坊旗下 Web 与原生桌面（Rust + wgpu）绘画工作台',
+      themeConfig: {
+        nav: [
+          {
+            text: '使用指南',
+            items: [{ items: GUIDES_ZH }],
+          },
+          {
+            text: '开发者',
+            items: [{ items: DEVELOPERS_ZH }],
+          },
+          {
+            text: '架构设计',
+            items: [
+              { items: DESIGN },
+              { items: [{ text: '任务卡索引', link: '/design/tasks/' }] },
+            ],
+          },
+          { text: '下载客户端', link: '/guide/download' },
+          { text: 'Web 工作台', link: 'https://saier.yunle.fun' },
+          {
+            text: `v${version}`,
+            items: [
+              { text: 'Release Notes', link: 'https://github.com/YunYouJun/saier/releases' },
+            ],
+          },
+        ],
+        sidebar: {
+          '/guide/': [
+            { text: '使用指南', items: GUIDES_ZH },
+            { text: '开发者与 SDK', items: DEVELOPERS_ZH },
+          ],
+          '/design/': DESIGN_SIDEBAR,
+        },
+        outline: {
+          label: '本页目录',
+        },
+        docFooter: {
+          prev: '上一页',
+          next: '下一页',
+        },
+        lastUpdated: {
+          text: '最后更新于',
+        },
+      },
+    },
+    en: {
+      label: 'English',
+      lang: 'en-US',
+      link: '/en/',
+      title: 'Saier · 云绘',
+      description: 'Saier — Dual-track Web (PixiJS v8) & Native Desktop (Rust + wgpu) Digital Painting Studio',
+      themeConfig: {
+        nav: [
+          {
+            text: 'Guide',
+            items: [{ items: GUIDES_EN }],
+          },
+          {
+            text: 'Developers',
+            items: [{ items: DEVELOPERS_EN }],
+          },
+          {
+            text: 'Design',
+            items: [
+              { items: DESIGN },
+              { items: [{ text: 'Tasks', link: '/design/tasks/' }] },
+            ],
+          },
+          { text: 'Download', link: '/en/guide/download' },
+          { text: 'Web Studio', link: 'https://saier.yunle.fun' },
+          {
+            text: `v${version}`,
+            items: [
+              { text: 'Release Notes', link: 'https://github.com/YunYouJun/saier/releases' },
+            ],
+          },
+        ],
+        sidebar: {
+          '/en/guide/': [
+            { text: 'Guide', items: GUIDES_EN },
+            { text: 'Developers & SDK', items: DEVELOPERS_EN },
+          ],
+          '/design/': DESIGN_SIDEBAR,
+        },
+      },
+    },
+  },
+
   themeConfig: {
     ...vpConfig.themeConfig,
     logo: { src: appIcon.src, alt: '云绘 Saier' },
 
     search: {
       provider: 'local',
-    },
-
-    nav: [
-      {
-        text: 'Guide',
-        items: [{ items: GUIDES }],
+      options: {
+        locales: {
+          root: {
+            translations: {
+              button: {
+                buttonText: '搜索文档',
+                buttonAriaLabel: '搜索文档',
+              },
+              modal: {
+                noResultsText: '未找到相关结果',
+                resetButtonTitle: '清除查询条件',
+                footer: {
+                  selectText: '选择',
+                  navigateText: '切换',
+                  closeText: '关闭',
+                },
+              },
+            },
+          },
+        },
       },
-      {
-        text: 'Design',
-        items: [
-          { items: DESIGN },
-          { items: [{ text: 'Tasks', link: '/design/tasks/' }] },
-        ],
-      },
-      {
-        text: `v${version}`,
-        items: [
-          { text: 'Release Notes', link: 'https://github.com/YunYouJun/saier/releases' },
-        ],
-      },
-    ],
-    sidebar: {
-      '/guide/': [
-        { text: 'Guide', items: GUIDES },
-      ],
-      '/design/': [
-        { text: 'Design', items: DESIGN },
-        { text: 'Tasks · P0', collapsed: true, items: TASKS_P0 },
-        { text: 'Tasks · P1', collapsed: false, items: TASKS_P1 },
-        { text: 'Tasks · P2', collapsed: true, items: TASKS_P2 },
-        { text: 'Tasks · P3', collapsed: true, items: TASKS_P3 },
-        { text: 'Tasks · P4', collapsed: true, items: TASKS_P4 },
-        { text: 'Tasks · P5', collapsed: true, items: TASKS_P5 },
-        { text: 'Tasks · P6', collapsed: false, items: TASKS_P6 },
-      ],
     },
 
     socialLinks: [
@@ -183,7 +304,7 @@ export default defineConfig({
     ['link', { rel: 'icon', href: appIcon.faviconSvgSrc, type: 'image/svg+xml', sizes: 'any' }],
     ['meta', { name: 'author', content: 'YunYouJun' }],
     ['meta', { property: 'og:title', content: '云绘 Saier' }],
-    ['meta', { property: 'og:description', content: '云绘（Saier）—— 云乐坊旗下的在线绘画工作台' }],
+    ['meta', { property: 'og:description', content: '云绘（Saier）—— 云乐坊旗下 Web 与原生桌面绘画工作台' }],
     ['meta', { name: 'viewport', content: 'width=device-width, initial-scale=1.0, viewport-fit=cover' }],
   ],
 })

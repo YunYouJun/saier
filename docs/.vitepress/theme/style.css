@@ -158,3 +158,21 @@
 .DocSearch {
   --docsearch-primary-color: var(--vp-c-brand-1) !important;
 }
+
+.saier-home-showcase {
+  max-width: 1152px;
+  margin: 0 auto;
+  padding: 0 24px;
+}
+
+@media (min-width: 640px) {
+  .saier-home-showcase {
+    padding: 0 48px;
+  }
+}
+
+@media (min-width: 960px) {
+  .saier-home-showcase {
+    padding: 0 64px;
+  }
+}

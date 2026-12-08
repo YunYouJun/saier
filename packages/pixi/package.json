@@ -8,11 +8,13 @@
     "email": "me@yunyoujun.cn"
   },
   "license": "MIT",
+  "homepage": "https://saier.yunle.fun",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/YunYouJun/saier.git",
     "directory": "packages/pixi"
   },
+  "bugs": "https://github.com/YunYouJun/saier/issues",
   "sideEffects": false,
   "exports": {
     ".": {

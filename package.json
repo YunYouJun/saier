@@ -4,13 +4,19 @@
   "version": "0.1.6-beta.1",
   "private": true,
   "packageManager": "pnpm@11.10.0",
-  "description": "Elegant online painting runtime powered by PixiJS",
+  "description": "云绘 Saier — Elegant Web (PixiJS v8) & Native Desktop (Rust + wgpu) painting studio.",
   "author": {
     "email": "me@yunyoujun.cn",
     "name": "YunYouJun",
     "url": "https://yunyoujun.cn"
   },
   "license": "MPL-2.0",
+  "homepage": "https://saier.yunle.fun",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/YunYouJun/saier.git"
+  },
+  "bugs": "https://github.com/YunYouJun/saier/issues",
   "keywords": [],
   "scripts": {
     "build": "pnpm build:lib && pnpm build:site",

@@ -1,0 +1,40 @@
+---
+title: Features & Highlights
+---
+
+# Saier Features & Highlights
+
+**云绘 (Saier)** follows a dual-track architecture: a zero-install **Web Painting Studio** and a high-performance **Native Desktop Engine (`Saier Studio`)** built for long drawing sessions and AI-native collaboration.
+
+## Dual-Track Matrix
+
+| Dimension                | Web Studio (`site/` + `@saier/*`)                                                                        | Native Desktop `Saier Studio` (`crates/*` + `apps/macos`)                                              |
+| ------------------------ | -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| **Positioning**          | Zero-install browser painting, cloud rooms, quick watermark lab                                          | High-FPS low-latency tablet painting, large projects & AI collaboration                                |
+| **Footprint**            | Zero install (browser-instant)                                                                           | ~9 MB pure-Rust binary (macOS `.dmg` ~9.6 MB / Win `.zip` ~8.7 MB / MCP CLI ~4 MB), zero Electron      |
+| **Core Architecture**    | Pixi-agnostic tiled raster core `@saier/core` + PixiJS v8 display `@saier/pixi`                          | Rust + `wgpu` (WGSL Compute) + native macOS SwiftUI/Metal & cross-platform SDL3/egui                   |
+| **Autosave & Recovery**  | IndexedDB debounced local drafts, `beforeunload` guard & crash recovery                                  | Incremental `.saier` SQLite WAL save, 60s background autosave & crash recovery                         |
+| **Timelapse & Replay**   | Semantic stroke recording (`saier.stroke-log.v1`) & isolated playback                                    | Commit-driven pure-canvas background recording + 30s MP4 / Trajectory MP4 / PNG export                 |
+| **Native MCP & 3D Sync** | Cloud projects, synced custom brushes (`auth.yunle.fun` + `storage.yunle.fun`), cloud rooms & Pictionary | Built-in `saier-studio mcp-stdio` (21 native tools + MVCC shadow branches) + Blender 5.2 LTS live sync |
+
+---
+
+## Core Highlights
+
+1. **~9 MB Ultra-Light Native Binary (Zero Electron / Zero Bundled FFmpeg)**: Built with full-LTO pure Rust (`~9.6 MB` macOS `.dmg`, `~8.7 MB` Windows `.zip`, `~4.0–4.1 MB` headless MCP CLI, `~10 KB` Blender bridge). No Electron/Chromium runtime and no static FFmpeg bundle (uses local FFmpeg → macOS `avconvert` → built-in QuickTime `.mov`), delivering instant cold start.
+2. **AI Native Collaboration (21 Built-in MCP Tools + MVCC Shadow Branches)**: Built-in headless `saier-studio mcp-stdio` connects directly to Claude Desktop, Cursor, or Codex CLI with zero third-party plugins while keeping human painting on `main` lock-free; review AI `proposal/*` branches with split-curtain comparison and single-step `Cmd/Ctrl+Z` undo (see the [MCP Collaboration Guide](/en/guide/mcp-agent)).
+3. **Painterly Feel & Dual-Mode Stabilizer**: Hardware pen pressure/tilt capture via `SDL3`, **SAI2 dual stabilizer** (`0–15` weighted smoothing + `S-1..S-7` pull-string), centripetal Catmull-Rom curve smoothing, wet watercolor mixing, smudge, paper grains, and `.saierbrush` / `.myb` / `.abr` import.
+4. **Dual-Mode Recording & Pure Timelapse**: Semantic `saier.stroke-log.v1` replay on Web; commit-driven, UI-free background timelapse on Desktop with 3-tier export (FFmpeg → macOS `avconvert` → pure-Rust QuickTime `.mov`).
+5. **Incremental `.saier` & Multi-Layer PSD**: Content-addressed `256×256` tile storage in SQLite WAL + `zstd`, 60s autosave, and full PSD group/mask/blend-mode interoperability.
+6. **OAuth 2.1 Cloud Sync & Rooms**: Unified sign-in via `auth.yunle.fun`, project/brush sync on `storage.yunle.fun`, and invite-link collaborative cloud rooms with `viewer` / `driver` / `multi-editor` permissions.
+7. **Pro Efficiency & Blender 5.2 Live Bridge**: Reference-layer gap-closing flood fill, CSP-style vector intersection eraser, liquify, 4×4 mesh warp, tone curves, cel animation onion skin, `Saier` / `SAI2` / `CSP` / `Photoshop` keymap presets, and live Blender viewport/perspective sync.
+8. **Quick Watermark Workbench**: Drop/paste an image in the Web app to create a pixel-exact canvas with text/image watermarks, grid snapping, and seamless transition into the full painting workspace.
+
+## Further Reading
+
+- [Download Saier Studio](/en/guide/download)
+- [Saier Studio Desktop Guide](/en/guide/studio-guide)
+- [MCP AI Collaboration Guide](/en/guide/mcp-agent)
+- [Blender 5.2 Live Bridge Guide](/en/guide/blender-bridge)
+- [Custom Brushes](/en/guide/custom-brushes)
+- [Stroke Recording](/en/guide/stroke-recording)

@@ -1239,7 +1239,9 @@ fn trajectory_mp4_many_fills_followed_by_strokes_respects_target_duration_and_an
             .unwrap();
         assert!(out.status.success());
         out.stdout
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|px| px[0] > 200 && px[1] < 60 && px[2] < 60)
             .count()
     };

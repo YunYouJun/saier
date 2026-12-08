@@ -9,5 +9,6 @@ description = "Immutable hybrid scene graph, CoW 256x256 linear-16 tile pool, an
 
 [dependencies]
 serde.workspace = true
+
+[dev-dependencies]
 serde_json.workspace = true
-thiserror.workspace = true

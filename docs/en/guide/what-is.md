@@ -1,9 +1,9 @@
-# What is Saier (云绘)?
+# What is Saier?
 
-**云绘 (Saier)** is YunLeFun's dual-track digital painting platform — keeping `saier`, `@saier/*` npm package names, APIs, and project formats consistent across Web and Native.
+**Saier** is YunLeFun's open-source digital painting ecosystem built around two purposefully separate engine tracks — keeping `saier`, `@saier/*` npm package names, APIs, and project formats consistent:
 
-1. **Web Painting Runtime (`saier` / `@saier/*` + `site/`)**: Built on [PixiJS v8](https://pixijs.com/) and a renderer-agnostic tiled raster engine (`@saier/core`), delivering zero-install browser painting, semantic stroke replay, quick watermark workbench, OAuth 2.1 cloud sync (`auth.yunle.fun` + `storage.yunle.fun`), and collaborative cloud rooms.
-2. **Saier Studio Native Desktop (`crates/*` + `apps/macos`)**: A high-throughput Rust + `wgpu` painting studio built for low-latency pen input and AI-native collaboration — shipping prebuilt cross-platform desktop binaries (`Saier.app` / `saier-studio.exe`) alongside a source-buildable native macOS SwiftUI + Metal shell (`apps/macos`), 60s `.saier` autosave, pure-canvas timelapse MP4 export, headless MCP stdio server, and Blender 5.2 LTS live bridge.
+1. **Saier Studio Flagship Desktop (`crates/*` + `apps/macos`)**: The primary high-throughput **Rust + `wgpu`** illustration studio for low-latency pen sessions and AI-native collaboration. Ships sub-10 MB prebuilt cross-platform binaries (`Saier.app` / `saier-studio.exe`) alongside a source-buildable native macOS SwiftUI + AppKit + Metal shell (`apps/macos`), 60s `.saier` autosave, `0.25px` trajectory recording & pure-canvas video export, a 21-tool headless MCP stdio server, and the ~10 KB Blender 5.2 LTS live bridge.
+2. **Saier Web Independent Engine & SDK (`saier` / `@saier/*` + `site/`)**: A separate **TypeScript + [PixiJS v8](https://pixijs.com/) + `@saier/core`** browser engine built specifically for zero-install online sketching, Quick Watermark Workbench (`/watermark-lab`), OAuth 2.1 cloud sync (`auth.yunle.fun` + `storage.yunle.fun`), multiplayer rooms, and embedding a painting canvas into web apps via npm.
 
 ## Architecture Overview
 

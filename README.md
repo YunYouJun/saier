@@ -9,7 +9,10 @@
 
 **简体中文** | [English](./README.en.md)
 
-**云绘**是云乐坊旗下的双端绘画工作台，英文名与开源项目名仍为 **Saier** —— 融合 SAI / Procreate / Krita 之长，同时提供零安装即开即用的 **Web 绘画运行时（PixiJS v8 + `@saier/core`）** 与高性能 **原生桌面端（Saier Studio / Rust + `wgpu`）**。
+**云绘**是云乐坊旗下的双路线数字绘画平台，英文名与开源项目名仍为 **Saier**：
+
+- **桌面端旗舰 · `Saier Studio`（Rust + `wgpu`）**：约 **9 MB 级** 原生桌面客户端，专为高帧率数位板手绘、60s `.saier` 自动保存、`0.25px` 轨迹录制、21 工具 MCP AI 协绘与 Blender 5.2 实时桥接打造。
+- **独立 Web 引擎 & SDK · `Saier Web` & `saier`（TypeScript + PixiJS v8）**：独立的浏览器绘画运行时，专注零安装在线试画、快速水印工作台、OAuth 2.1 云房间互动，以及可嵌入其他 Web 应用的 `@saier/*` 开源 npm SDK。
 
 ## Links
 

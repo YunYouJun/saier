@@ -1,4 +1,4 @@
-# 云绘 Saier
+# Saier
 
 [![NPM](https://img.shields.io/npm/v/saier.svg?style=flat-square)](https://www.npmjs.com/package/saier)
 [![GitHub Release](https://img.shields.io/github/v/release/YunYouJun/saier?filter=studio-v*&label=Studio&style=flat-square)](https://github.com/YunYouJun/saier/releases)
@@ -9,7 +9,10 @@
 
 [简体中文](./README.md) | **English**
 
-**Saier (云绘)** is YunLeFun's dual-track digital painting platform — blending the painterly feel of SAI, Procreate, and Krita across a zero-install **Web Painting Runtime (PixiJS v8 + `@saier/core`)** and a high-performance **Native Desktop Studio (`Saier Studio` / Rust + `wgpu`)**.
+**Saier** is YunLeFun's open-source digital painting platform with two purposefully separate engine tracks:
+
+- **Flagship Desktop · `Saier Studio` (Rust + `wgpu`)**: A ~9 MB pure-Rust native painting application engineered for low-latency pen input, 60s `.saier` autosave, `0.25px` trajectory video export, 21-tool native MCP AI collaboration, and live Blender 5.2 camera sync.
+- **Independent Web Engine & SDK · `Saier Web` & `saier` (TypeScript + PixiJS v8)**: A separate browser-native engine built for zero-install online sketching, Quick Watermark Workbench, OAuth 2.1 multiplayer cloud rooms, and embedding `@saier/*` packages into web applications via npm.
 
 ## Links
 

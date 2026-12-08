@@ -4,7 +4,7 @@ title: Comparisons (SAI / Procreate / Krita)
 
 # Saier vs. SAI / Procreate / Krita
 
-**云绘 (Saier)** does not set out to clone any single painting app. Instead, it combines the **snappy stabilizer feel of SAI**, the **intuitive, UI-free timelapse focus of Procreate**, and the **open-source ethos of Krita**, while pushing four distinct architectural advantages:
+**Saier** does not set out to clone any single painting app. Instead, it combines the **snappy stabilizer feel of SAI**, the **intuitive, UI-free timelapse focus of Procreate**, and the **open-source ethos of Krita**, while pushing four distinct architectural advantages:
 
 1. **True Cross-Platform Reach (Web + macOS + Windows + Linux CLI)** — instant zero-install browser painting paired with an offline native desktop client;
 2. **~9 MB Ultra-Light Footprint & Rust + `wgpu` Performance** — built without Electron/Chromium or bundled static FFmpeg bloat;

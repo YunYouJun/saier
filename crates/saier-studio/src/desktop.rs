@@ -496,6 +496,12 @@ fn handle_sdl_event(
             if reconcile_live_modifiers(sdl, input, ctrl, now_ms) {
                 pacer.request_redraw();
             }
+            if ctrl.check_external_project_change() {
+                pacer.request_redraw();
+            }
+            if ctrl.refresh_sync_library_if_changed(false) {
+                pacer.request_redraw();
+            }
             input.raw_egui_events.push(egui::Event::WindowFocused(true));
         }
         Event::Window {

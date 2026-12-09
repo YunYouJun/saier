@@ -31,7 +31,7 @@ use saier_storage::{
     canonical_file_identity, decode_image_file_to_rgba8, export_psd_to_path,
     export_rgba8_to_jpeg_path, import_psd_from_path, is_hard_linked_file, project_file_fingerprint,
     resolve_canonical_project_path, ProjectFileIdentity, ProjectWriteLock, SaierProjectDb,
-    StoredTimelapseFrame,
+    StagedProjectDir, StorageError, StoredTimelapseFrame,
 };
 pub use saier_timelapse::VideoEncoderBackend;
 use saier_timelapse::{
@@ -70,14 +70,20 @@ use crate::perspective::{
 };
 use crate::plugin::{register_builtin_plugins, PluginHost, PluginManifest, PluginRegistry};
 use crate::prefs::{
-    autosave_dir, autosave_project_path, recent_paths_equal, recent_thumbnail_key,
-    recent_thumbnails_dir, updates_cache_dir, DockSide, PenButtonAction, RecentArtworkEntry,
-    SplitViewMode, StudioPanelId, StudioPreferences, WindowGeometryPrefs, WorkspaceLayout,
-    WorkspacePreset,
+    autosave_dir, autosave_project_path, default_local_library_dir, recent_paths_equal,
+    recent_thumbnail_key, recent_thumbnails_dir, updates_cache_dir, DockSide, PenButtonAction,
+    RecentArtworkEntry, SplitViewMode, StudioPanelId, StudioPreferences, WindowGeometryPrefs,
+    WorkspaceLayout, WorkspacePreset,
 };
 use crate::rulers::{
     expand_symmetry_dabs, expand_symmetry_point, snap_stroke_point, RulerMode, RulerState,
     SymmetryMode, SymmetryState,
+};
+use crate::sync_library::{
+    decode_icon_base64_to_rgba, detect_cloud_drive_suggestion, encode_icon_rgba_to_base64,
+    generate_device_id, library_dir_fast_fingerprint, load_and_merge_library_dir,
+    publish_device_brushes, publish_device_keymap, publish_device_stylus, publish_device_swatches,
+    swatch_rgba_key, ArtistLibraryState, CloudDriveSuggestion, LwwClock,
 };
 use crate::theme::{ThemeRegistry, ThemeSpec};
 use crate::updater::{self, TargetPlatform, UpdateInfo, UpdateJobEvent, UpdateState};
@@ -519,6 +525,7 @@ pub struct StudioViewModel {
     pub perspective_overlay: PerspectiveOverlayViewModel,
     pub blender_bridge: BlenderBridgeViewModel,
     pub has_unsaved_changes: bool,
+    pub external_conflict_path: Option<String>,
     pub quit_confirm_open: bool,
     pub pending_close_tab_title: Option<String>,
     pub autosave_available: bool,
@@ -538,6 +545,10 @@ pub struct StudioViewModel {
     pub update: UpdateViewModel,
     pub pending_crash_summary: Option<String>,
     pub pending_crash_path: Option<String>,
+    pub sync_library_dir: Option<String>,
+    pub suggested_cloud_provider: Option<String>,
+    pub suggested_cloud_library_dir: Option<String>,
+    pub sync_library_status: String,
 }
 
 /// Minimal per-frame overlay data needed while actively painting on the canvas,
@@ -730,6 +741,10 @@ pub enum StudioAction {
     },
     LoadProject,
     LoadProjectFrom(PathBuf),
+    LoadProjectFromStaged {
+        display_path: PathBuf,
+        staged_path: PathBuf,
+    },
     ExportPsd,
     ExportPsdTo(PathBuf),
     ImportPsd,
@@ -979,6 +994,15 @@ pub enum StudioAction {
     RestoreAutosave,
     DiscardAutosave,
     DiscardOwnedAutosaves,
+    CheckExternalFileChanges,
+    ResolveConflictSaveCopy,
+    ResolveConflictReload,
+    ResolveConflictOverwrite,
+    DismissExternalConflict,
+    SetSyncLibraryDir(Option<PathBuf>),
+    SetSyncLibraryDirWithoutPersist(Option<PathBuf>),
+    SyncLibraryNow,
+    RevealSyncLibraryDir,
     DropFile(PathBuf),
     CopySelection,
     CutSelection,
@@ -1081,6 +1105,8 @@ struct DocumentTabSnapshot {
     canvas_h: u32,
     current_project_path: Option<PathBuf>,
     last_loaded_file_fingerprint: Option<(PathBuf, Option<(u64, u64)>)>,
+    last_loaded_file_meta: Option<ProjectDiskMeta>,
+    external_conflict_path: Option<PathBuf>,
     autosave_session_path: PathBuf,
     restored_recovery_path: Option<PathBuf>,
     store: DocumentStore,
@@ -1135,6 +1161,8 @@ impl DocumentTabSnapshot {
             canvas_h: 1,
             current_project_path: None,
             last_loaded_file_fingerprint: None,
+            last_loaded_file_meta: None,
+            external_conflict_path: None,
             autosave_session_path: next_autosave_session_path(),
             restored_recovery_path: None,
             store,
@@ -1794,6 +1822,8 @@ pub struct StudioController {
     canvas_h: u32,
     current_project_path: Option<PathBuf>,
     last_loaded_file_fingerprint: Option<(PathBuf, Option<(u64, u64)>)>,
+    last_loaded_file_meta: Option<ProjectDiskMeta>,
+    external_conflict_path: Option<PathBuf>,
     document_generation: u64,
     next_document_generation: u64,
     last_save_succeeded: bool,
@@ -1807,6 +1837,17 @@ pub struct StudioController {
     hover_origin: std::time::Instant,
     last_hover_doc_pos: Option<[f32; 2]>,
     last_hover_time_ms: f64,
+    device_id: String,
+    lww_clock: LwwClock,
+    sync_library_dir: Option<PathBuf>,
+    library_migrated: bool,
+    library_state: ArtistLibraryState,
+    last_library_dir_fingerprint: Option<u64>,
+    pending_sync_domains: [bool; 4],
+    sync_library_status: String,
+    suggested_cloud_drive: Option<CloudDriveSuggestion>,
+    pending_coordinated_saves: HashMap<u64, PendingCoordinatedSave>,
+    next_coordinated_save_id: u64,
     replay_mode: bool,
     replay_progress: f32,
     replay_playing: bool,
@@ -2110,12 +2151,16 @@ impl StudioController {
 
         let detected_blender = blender_runtime::detect_blender_fast(None);
         let extension_installed = blender_runtime::is_bridge_extension_installed();
+        let initial_device_id = generate_device_id();
+        let suggested_cloud_drive = detect_cloud_drive_suggestion();
 
         let mut ctrl = Self {
             canvas_w: CANVAS_W,
             canvas_h: CANVAS_H,
             current_project_path: None,
             last_loaded_file_fingerprint: None,
+            last_loaded_file_meta: None,
+            external_conflict_path: None,
             document_generation: 1,
             next_document_generation: 2,
             last_save_succeeded: false,
@@ -2129,6 +2174,17 @@ impl StudioController {
             hover_origin: std::time::Instant::now(),
             last_hover_doc_pos: None,
             last_hover_time_ms: 0.0,
+            device_id: initial_device_id.clone(),
+            lww_clock: LwwClock::new(initial_device_id),
+            sync_library_dir: None,
+            library_migrated: false,
+            library_state: ArtistLibraryState::default(),
+            last_library_dir_fingerprint: None,
+            pending_sync_domains: [false; 4],
+            sync_library_status: String::new(),
+            suggested_cloud_drive,
+            pending_coordinated_saves: HashMap::new(),
+            next_coordinated_save_id: 1,
             replay_mode: false,
             replay_progress: 1.0,
             replay_playing: false,
@@ -4521,6 +4577,10 @@ impl StudioController {
             perspective_overlay,
             blender_bridge,
             has_unsaved_changes: self.has_unsaved_changes(),
+            external_conflict_path: self
+                .external_conflict_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
             quit_confirm_open: self.quit_confirm_open,
             pending_close_tab_title: self
                 .pending_close_tab_id
@@ -4562,7 +4622,7 @@ impl StudioController {
                         height: entry.height,
                         last_opened_unix_secs: entry.last_opened_unix_secs,
                         pinned: entry.pinned,
-                        exists: p.exists(),
+                        exists: path_or_icloud_stub_exists(p),
                         thumbnail_key,
                     }
                 })
@@ -4644,6 +4704,19 @@ impl StudioController {
                 .pending_crash_report
                 .as_ref()
                 .map(|r| r.path.display().to_string()),
+            sync_library_dir: self
+                .sync_library_dir
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            suggested_cloud_provider: self
+                .suggested_cloud_drive
+                .as_ref()
+                .map(|s| s.provider_label.clone()),
+            suggested_cloud_library_dir: self
+                .suggested_cloud_drive
+                .as_ref()
+                .map(|s| s.suggested_dir.to_string_lossy().into_owned()),
+            sync_library_status: self.sync_library_status.clone(),
         }
     }
 
@@ -4809,13 +4882,24 @@ impl StudioController {
                 self.save_active_tool_profile();
             }
             StudioAction::SaveCustomBrushPreset => {
+                static NEXT_BRUSH_ID_SEQ: AtomicU64 = AtomicU64::new(1);
                 let idx = self.custom_presets.len() + 1;
+                let stamp = self.lww_clock.tick();
+                let short_dev = self.short_device_id();
+                let uniq_seq = NEXT_BRUSH_ID_SEQ.fetch_add(1, Ordering::Relaxed);
                 let mut preset = self.current_preset();
-                preset.id = format!("custom-{idx}");
+                preset.id = format!(
+                    "brush-{short_dev}-{}-{}-{uniq_seq}",
+                    stamp.updated_at_ms,
+                    std::process::id()
+                );
                 preset.name = format!("{} #{idx}", loc.pick("自定义笔刷", "Custom Brush"));
                 preset.icon = Some(self.active_brush_icon_id());
                 self.active_custom_preset_id = Some(preset.id.clone());
                 self.custom_presets.push(preset.clone());
+                let brush_id = preset.id.clone();
+                self.record_brush_preset_in_library(&preset, stamp);
+                self.persist_sync_domain(SyncDomain::Brushes, Some(&brush_id));
                 self.status_message = format!(
                     "{}: {}",
                     loc.pick("已保存自定义笔刷", "Saved custom brush"),
@@ -4852,6 +4936,9 @@ impl StudioController {
                     self.active_custom_preset_id = None;
                 }
                 if self.custom_presets.len() < before_len {
+                    let stamp = self.lww_clock.tick();
+                    self.library_state.record_brush_delete(&id, stamp);
+                    self.persist_sync_domain(SyncDomain::Brushes, Some(&id));
                     self.status_message = loc
                         .pick("已删除自定义笔刷", "Deleted custom brush")
                         .to_owned();
@@ -4860,8 +4947,16 @@ impl StudioController {
             StudioAction::RenameCustomBrushPreset { id, name } => {
                 let trimmed = name.trim();
                 if !trimmed.is_empty() {
+                    let mut updated = None;
                     if let Some(preset) = self.custom_presets.iter_mut().find(|p| p.id == id) {
                         preset.name = trimmed.to_owned();
+                        updated = Some(preset.clone());
+                    }
+                    if let Some(preset) = updated {
+                        let stamp = self.lww_clock.tick();
+                        let brush_id = preset.id.clone();
+                        self.record_brush_preset_in_library(&preset, stamp);
+                        self.persist_sync_domain(SyncDomain::Brushes, Some(&brush_id));
                         self.status_message = format!(
                             "{}: {}",
                             loc.pick("已重命名笔刷", "Renamed brush"),
@@ -4873,14 +4968,22 @@ impl StudioController {
             StudioAction::SetActiveBrushIcon(icon_id) => {
                 let trimmed = icon_id.trim().to_owned();
                 if !trimmed.is_empty() {
+                    let mut updated = None;
                     if let Some(active_id) = self.active_custom_preset_id.clone() {
                         if let Some(preset) =
                             self.custom_presets.iter_mut().find(|p| p.id == active_id)
                         {
                             preset.icon = Some(trimmed.clone());
+                            updated = Some(preset.clone());
                         }
                     } else {
                         self.tool_icons.insert(self.tool, trimmed.clone());
+                    }
+                    if let Some(preset) = updated {
+                        let stamp = self.lww_clock.tick();
+                        let brush_id = preset.id.clone();
+                        self.record_brush_preset_in_library(&preset, stamp);
+                        self.persist_sync_domain(SyncDomain::Brushes, Some(&brush_id));
                     }
                     self.status_message = format!(
                         "{}: {}",
@@ -4890,13 +4993,21 @@ impl StudioController {
                 }
             }
             StudioAction::ResetActiveBrushIcon => {
+                let mut updated = None;
                 if let Some(active_id) = self.active_custom_preset_id.clone() {
                     if let Some(preset) = self.custom_presets.iter_mut().find(|p| p.id == active_id)
                     {
                         preset.icon = None;
+                        updated = Some(preset.clone());
                     }
                 } else {
                     self.tool_icons.remove(&self.tool);
+                }
+                if let Some(preset) = updated {
+                    let stamp = self.lww_clock.tick();
+                    let brush_id = preset.id.clone();
+                    self.record_brush_preset_in_library(&preset, stamp);
+                    self.persist_sync_domain(SyncDomain::Brushes, Some(&brush_id));
                 }
                 self.status_message = loc
                     .pick("已恢复默认笔刷图标", "Restored default brush icon")
@@ -4915,10 +5026,12 @@ impl StudioController {
                                 .chars()
                                 .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
                                 .collect::<String>();
-                            let asset_id = format!(
-                                "custom:{stem}-{}",
-                                self.brush_icons_revision.wrapping_add(1)
-                            );
+                            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+                            for &b in &rgba {
+                                hash ^= u64::from(b);
+                                hash = hash.wrapping_mul(0x0100_0000_01b3);
+                            }
+                            let asset_id = format!("custom:{stem}-{hash:016x}");
                             self.custom_brush_icons.insert(
                                 asset_id.clone(),
                                 CustomBrushIconAsset {
@@ -4929,14 +5042,22 @@ impl StudioController {
                                 },
                             );
                             self.brush_icons_revision = self.brush_icons_revision.wrapping_add(1);
+                            let mut updated = None;
                             if let Some(active_id) = self.active_custom_preset_id.clone() {
                                 if let Some(preset) =
                                     self.custom_presets.iter_mut().find(|p| p.id == active_id)
                                 {
                                     preset.icon = Some(asset_id.clone());
+                                    updated = Some(preset.clone());
                                 }
                             } else {
                                 self.tool_icons.insert(self.tool, asset_id.clone());
+                            }
+                            if let Some(preset) = updated {
+                                let stamp = self.lww_clock.tick();
+                                let brush_id = preset.id.clone();
+                                self.record_brush_preset_in_library(&preset, stamp);
+                                self.persist_sync_domain(SyncDomain::Brushes, Some(&brush_id));
                             }
                             self.status_message = format!(
                                 "{}: {asset_id}",
@@ -5002,6 +5123,10 @@ impl StudioController {
                             self.active_custom_preset_id = Some(first.id.clone());
                             self.custom_presets.retain(|p| p.id != first.id);
                             self.custom_presets.push(first.clone());
+                            let stamp = self.lww_clock.tick();
+                            let brush_id = first.id.clone();
+                            self.record_brush_preset_in_library(&first, stamp);
+                            self.persist_sync_domain(SyncDomain::Brushes, Some(&brush_id));
                             self.save_active_tool_profile();
                             self.status_message = format!(
                                 "{}: {}",
@@ -5415,6 +5540,12 @@ impl StudioController {
             }
             StudioAction::LoadProjectFrom(path) => {
                 self.load_project_from_path(&path);
+            }
+            StudioAction::LoadProjectFromStaged {
+                display_path,
+                staged_path,
+            } => {
+                self.load_project_from_staged_path(&display_path, &staged_path);
             }
             StudioAction::ExportPsd => {
                 self.export_psd_to_path_action(Path::new(DEFAULT_PSD_PATH));
@@ -5978,6 +6109,8 @@ impl StudioController {
             }
             StudioAction::SetKeymapPreset(preset) => {
                 self.keymap = KeymapRegistry::from_preset(preset);
+                self.record_keymap_in_library();
+                self.persist_sync_domain(SyncDomain::Keymap, None);
                 self.status_message = format!(
                     "{}: {}",
                     loc.pick("已切换快捷键方案", "Keymap preset"),
@@ -5987,6 +6120,8 @@ impl StudioController {
             }
             StudioAction::RebindKeyCommand { command, chord } => {
                 let displaced = self.keymap.rebind(command, chord);
+                self.record_keymap_in_library();
+                self.persist_sync_domain(SyncDomain::Keymap, None);
                 let cmd_lbl = key_command_label(loc, command);
                 let key_lbl = chord.display_label();
                 self.status_message = match displaced {
@@ -6005,6 +6140,8 @@ impl StudioController {
             }
             StudioAction::UnbindKeyCommand(command) => {
                 self.keymap.unbind(command);
+                self.record_keymap_in_library();
+                self.persist_sync_domain(SyncDomain::Keymap, None);
                 self.status_message = format!(
                     "{}: {}",
                     loc.pick("已清除快捷键", "Cleared shortcut"),
@@ -6014,6 +6151,8 @@ impl StudioController {
             }
             StudioAction::ResetKeyCommand(command) => {
                 self.keymap.reset_command(command);
+                self.record_keymap_in_library();
+                self.persist_sync_domain(SyncDomain::Keymap, None);
                 self.status_message = format!(
                     "{}: {}",
                     loc.pick("已恢复默认快捷键", "Reset shortcut"),
@@ -6023,6 +6162,8 @@ impl StudioController {
             }
             StudioAction::ResetKeymapToPreset => {
                 self.keymap.reset_all();
+                self.record_keymap_in_library();
+                self.persist_sync_domain(SyncDomain::Keymap, None);
                 self.status_message = loc
                     .pick(
                         "已恢复当前方案全部默认快捷键",
@@ -6525,12 +6666,20 @@ impl StudioController {
                         && (s[2] - c[2]).abs() < 0.01
                 }) {
                     self.user_swatches.push(c);
+                    let stamp = self.lww_clock.tick();
+                    let sk = swatch_rgba_key(c);
+                    self.library_state.record_swatch_upsert(c, stamp);
+                    self.persist_sync_domain(SyncDomain::Swatches, Some(&sk));
                     self.save_user_preferences_if_loaded();
                 }
             }
             StudioAction::RemoveUserSwatch(idx) => {
                 if idx < self.user_swatches.len() {
-                    self.user_swatches.remove(idx);
+                    let removed = self.user_swatches.remove(idx);
+                    let stamp = self.lww_clock.tick();
+                    let sk = swatch_rgba_key(removed);
+                    self.library_state.record_swatch_delete(removed, stamp);
+                    self.persist_sync_domain(SyncDomain::Swatches, Some(&sk));
                     self.save_user_preferences_if_loaded();
                 }
             }
@@ -6808,6 +6957,39 @@ impl StudioController {
             StudioAction::DiscardOwnedAutosaves => {
                 self.remove_owned_autosave_files();
             }
+            StudioAction::CheckExternalFileChanges => {
+                self.check_external_project_change();
+                self.refresh_sync_library_if_changed(false);
+            }
+            StudioAction::ResolveConflictSaveCopy => {
+                self.resolve_conflict_save_copy();
+            }
+            StudioAction::ResolveConflictReload => {
+                self.resolve_conflict_reload();
+            }
+            StudioAction::ResolveConflictOverwrite => {
+                self.resolve_conflict_overwrite();
+            }
+            StudioAction::DismissExternalConflict => {
+                self.external_conflict_path = None;
+            }
+            StudioAction::SetSyncLibraryDir(dir) => {
+                self.set_sync_library_dir_with_persist(dir, true);
+            }
+            StudioAction::SetSyncLibraryDirWithoutPersist(dir) => {
+                self.set_sync_library_dir_with_persist(dir, false);
+            }
+            StudioAction::SyncLibraryNow => {
+                self.refresh_sync_library_if_changed(true);
+            }
+            StudioAction::RevealSyncLibraryDir => {
+                let target = self
+                    .sync_library_dir
+                    .clone()
+                    .unwrap_or_else(default_local_library_dir);
+                let _ = std::fs::create_dir_all(&target);
+                let _ = reveal_path_in_file_manager(&target);
+            }
             StudioAction::DropFile(path) => {
                 self.handle_drop_file(&path, viewport_w, viewport_h);
             }
@@ -7053,12 +7235,16 @@ impl StudioController {
                 let sanitized = curve.sanitized();
                 self.pressure_curve_lut = sanitized.build_lut();
                 self.global_pressure_curve = sanitized;
+                self.record_stylus_in_library();
+                self.persist_sync_domain(SyncDomain::Stylus, None);
                 self.save_user_preferences_if_loaded();
             }
             StudioAction::ApplyPressureCurvePreset(preset) => {
                 let curve = GlobalPressureCurve::from_preset(preset);
                 self.pressure_curve_lut = curve.build_lut();
                 self.global_pressure_curve = curve;
+                self.record_stylus_in_library();
+                self.persist_sync_domain(SyncDomain::Stylus, None);
                 self.status_message = format!(
                     "{}: {}",
                     loc.pick("压感曲线预设", "Pressure curve"),
@@ -7077,6 +7263,8 @@ impl StudioController {
                     2 => self.pen_button_2 = action,
                     _ => {}
                 }
+                self.record_stylus_in_library();
+                self.persist_sync_domain(SyncDomain::Stylus, None);
                 self.save_user_preferences_if_loaded();
             }
             StudioAction::SetWorkspacePreset(preset) => {
@@ -7231,7 +7419,7 @@ impl StudioController {
                 let mut removed = 0usize;
                 let mut removed_keys = Vec::new();
                 self.recent_artworks.retain(|entry| {
-                    if Path::new(&entry.path).exists() {
+                    if path_or_icloud_stub_exists(Path::new(&entry.path)) {
                         true
                     } else {
                         removed += 1;
@@ -11424,20 +11612,119 @@ impl StudioController {
         ok
     }
 
+    pub fn check_external_project_change(&mut self) -> bool {
+        let Some(display_path) = self.current_project_path.clone() else {
+            return false;
+        };
+        let Some((ref io_path, Some(loaded_fp))) = self.last_loaded_file_fingerprint else {
+            return false;
+        };
+        let io_path = io_path.clone();
+
+        let disk_meta = match std::fs::metadata(&io_path) {
+            Ok(_) => file_meta_tuple(&io_path),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let changed = self.external_conflict_path.as_ref() != Some(&display_path);
+                self.external_conflict_path = Some(display_path);
+                return changed;
+            }
+            Err(_) => return false,
+        };
+
+        if self.last_loaded_file_meta.is_some() && disk_meta == self.last_loaded_file_meta {
+            return false;
+        }
+
+        let Ok(_read_lock) = ProjectWriteLock::try_acquire_lock_only(&io_path) else {
+            return false;
+        };
+        let Ok(current_fp) = project_file_fingerprint(&io_path) else {
+            return false;
+        };
+        if current_fp == Some(loaded_fp) {
+            self.last_loaded_file_meta = disk_meta;
+            let cleared = self.external_conflict_path.take().is_some();
+            return cleared;
+        }
+
+        let changed = self.external_conflict_path.as_ref() != Some(&display_path);
+        self.external_conflict_path = Some(display_path);
+        changed
+    }
+
+    fn resolve_conflict_save_copy(&mut self) {
+        let loc = self.locale;
+        let Some(target) = self
+            .external_conflict_path
+            .clone()
+            .or_else(|| self.current_project_path.clone())
+        else {
+            return;
+        };
+        let conflict_path = build_conflict_copy_path(&target);
+        if self.save_project_to_path_with_policy(
+            &conflict_path,
+            None,
+            SaveConflictPolicy::NoClobber,
+        ) {
+            self.status_message = format!(
+                "{}: {}",
+                loc.pick("已另存冲突副本", "Saved conflict copy"),
+                conflict_path.display()
+            );
+        }
+    }
+
+    fn resolve_conflict_reload(&mut self) {
+        let Some(target) = self
+            .external_conflict_path
+            .clone()
+            .or_else(|| self.current_project_path.clone())
+        else {
+            return;
+        };
+        self.load_project_from_path(&target);
+    }
+
+    fn resolve_conflict_overwrite(&mut self) {
+        let Some(target) = self
+            .external_conflict_path
+            .clone()
+            .or_else(|| self.current_project_path.clone())
+        else {
+            return;
+        };
+        self.save_project_to_path_with_policy(&target, None, SaveConflictPolicy::ForceOverwrite);
+    }
+
     fn save_project_to_path(
         &mut self,
         path: &Path,
         owned_empty_reservation: Option<ProjectFileIdentity>,
     ) -> bool {
-        self.last_save_succeeded = false;
+        self.save_project_to_path_with_policy(
+            path,
+            owned_empty_reservation,
+            SaveConflictPolicy::Checked,
+        )
+    }
+
+    fn prepare_staged_project_bundle(
+        &mut self,
+        path: &Path,
+        owned_empty_reservation: Option<ProjectFileIdentity>,
+        policy: SaveConflictPolicy,
+        save_id: u64,
+    ) -> Result<PendingCoordinatedSave, String> {
         let loc = self.locale;
         let io_path = match resolve_canonical_project_path(path) {
             Ok(resolved) => resolved,
             Err(e) => {
                 cleanup_reserved_empty_file(path, owned_empty_reservation.as_ref());
-                self.status_message =
-                    format!("{}: {e}", loc.pick("保存工程失败", "Save project failed"));
-                return false;
+                return Err(format!(
+                    "{}: {e}",
+                    loc.pick("保存工程失败", "Save project failed")
+                ));
             }
         };
         let canonical_session = resolve_canonical_project_path(&self.autosave_session_path)
@@ -11466,61 +11753,420 @@ impl StudioController {
                 .is_some_and(is_recovery_identity)
         {
             cleanup_reserved_empty_file(&io_path, owned_empty_reservation.as_ref());
-            self.status_message = loc
+            return Err(loc
                 .pick(
                     "不能覆盖内部自动恢复路径，请选择其他保存位置",
                     "Cannot overwrite internal autosave recovery path; choose another destination",
                 )
-                .to_owned();
-            return false;
+                .to_owned());
         }
 
         if let Some(parent) = io_path.parent() {
             if !parent.as_os_str().is_empty() {
                 if let Err(e) = std::fs::create_dir_all(parent) {
                     cleanup_reserved_empty_file(&io_path, owned_empty_reservation.as_ref());
-                    self.status_message =
-                        format!("{}: {e}", loc.pick("保存工程失败", "Save project failed"));
-                    return false;
+                    return Err(format!(
+                        "{}: {e}",
+                        loc.pick("保存工程失败", "Save project failed")
+                    ));
                 }
             }
         }
 
-        let expected_fp = match &self.last_loaded_file_fingerprint {
-            Some((loaded_path, fp)) if *loaded_path == io_path => Some(*fp),
-            _ => None,
-        };
-        let staging_path = temp_staging_project_path(&io_path);
-        remove_autosave_bundle(&staging_path);
+        if let Some(ref reserved_ident) = owned_empty_reservation {
+            if canonical_file_identity(&io_path).ok().as_ref() != Some(reserved_ident) {
+                return Err(format!(
+                    "{}: {}",
+                    loc.pick("保存工程失败", "Save project failed"),
+                    loc.pick(
+                        "目标保留文件在保存前已发生外部变更",
+                        "Reserved project file changed externally before save"
+                    )
+                ));
+            }
+        }
 
-        let write_result = (|| -> Result<_, String> {
-            let mut db = SaierProjectDb::open(&staging_path).map_err(|e| e.to_string())?;
-            let stats = db
-                .save_store(self.router.store())
-                .map_err(|e| e.to_string())?;
-            let (tl_frames, traj_bytes) = self.persist_timelapse_and_trajectory(&mut db)?;
+        let expected_fp = match policy {
+            SaveConflictPolicy::NoClobber => Some(None),
+            SaveConflictPolicy::ForceOverwrite => None,
+            SaveConflictPolicy::Checked => {
+                if owned_empty_reservation.is_some() {
+                    Some(Some((0, 0xcbf2_9ce4_8422_2325)))
+                } else {
+                    match &self.last_loaded_file_fingerprint {
+                        Some((loaded_path, fp)) if *loaded_path == io_path => Some(*fp),
+                        _ => None,
+                    }
+                }
+            }
+        };
+
+        let saved_commit_id = self.router.store().head_commit_id("main").ok();
+        let tab_id = self.tabs.get(self.active_tab_index).map_or(1, |t| t.id);
+        let target_doc_gen = self.document_generation;
+
+        let prep_res = (|| -> Result<PendingCoordinatedSave, StorageError> {
+            let staging_dir = StagedProjectDir::create()?;
+            let staging_path = staging_dir.db_path();
+            let mut db = SaierProjectDb::open(&staging_path)?;
+            let stats = db.save_store(self.router.store())?;
+            let (tl_frames, traj_bytes) = self
+                .persist_timelapse_and_trajectory(&mut db)
+                .map_err(|e| StorageError::Io(std::io::Error::other(e)))?;
             let captured = self.capture_current_canvas_thumbnail();
             if let Some((tw, th, _, ref png_bytes)) = captured {
-                db.save_preview_png(tw, th, png_bytes)
-                    .map_err(|e| e.to_string())?;
+                db.save_preview_png(tw, th, png_bytes)?;
             }
-            db.checkpoint_and_close().map_err(|e| e.to_string())?;
-            remove_sqlite_sidecars_only(&staging_path);
-            let new_fp = SaierProjectDb::replace_project_file_atomically_checked(
-                &staging_path,
-                &io_path,
+            db.checkpoint_and_close()?;
+            Ok(PendingCoordinatedSave {
+                save_id,
+                tab_id,
+                target_doc_gen,
+                display_path: path.to_path_buf(),
+                io_path: io_path.clone(),
+                staging_dir,
+                staging_path,
                 expected_fp,
-            )
-            .map_err(|e| e.to_string())?;
-            Ok((stats, tl_frames, traj_bytes, captured, new_fp))
+                owned_empty_reservation: owned_empty_reservation.clone(),
+                saved_commit_id,
+                written_tiles: stats.written_tiles,
+                tl_frames,
+                traj_bytes,
+                captured,
+            })
         })();
 
-        match write_result {
-            Ok((stats, tl_frames, traj_bytes, captured, new_fp)) => {
-                self.current_project_path = Some(path.to_path_buf());
-                self.last_loaded_file_fingerprint = Some((io_path, Some(new_fp)));
+        match prep_res {
+            Ok(pending) => Ok(pending),
+            Err(e) => {
+                cleanup_reserved_empty_file(&io_path, owned_empty_reservation.as_ref());
+                Err(format!(
+                    "{}: {e}",
+                    loc.pick("保存工程失败", "Save project failed")
+                ))
+            }
+        }
+    }
+
+    fn apply_save_publish_outcome(
+        &mut self,
+        pending: PendingCoordinatedSave,
+        publish_result: Result<(u64, u64), StorageError>,
+    ) -> bool {
+        let loc = self.locale;
+        match publish_result {
+            Ok(new_fp) => {
+                self.current_project_path = Some(pending.display_path.clone());
+                self.last_loaded_file_meta = file_meta_tuple(&pending.io_path);
+                self.last_loaded_file_fingerprint = Some((pending.io_path.clone(), Some(new_fp)));
+                self.external_conflict_path = None;
                 if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
-                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    if let Some(stem) = pending.display_path.file_stem().and_then(|s| s.to_str()) {
+                        if !stem.is_empty() {
+                            tab.title = stem.to_owned();
+                        }
+                    }
+                }
+                self.last_saved_commit_id = pending.saved_commit_id;
+                if self.router.store().head_commit_id("main").ok() == pending.saved_commit_id {
+                    self.last_autosave_commit_id = pending.saved_commit_id;
+                    remove_tab_autosave_files(
+                        &self.autosave_session_path,
+                        &mut self.restored_recovery_path,
+                    );
+                }
+                self.record_recent_artwork_with_preview(&pending.display_path, pending.captured);
+                self.status_message = format!(
+                    "{} {} (+{} {}, {} {}, {} {} B)",
+                    loc.pick("已保存", "Saved"),
+                    pending.display_path.display(),
+                    pending.written_tiles,
+                    loc.pick("瓦片", "tiles"),
+                    loc.pick("延时", "timelapse"),
+                    pending.tl_frames,
+                    loc.pick("轨迹", "trajectory"),
+                    pending.traj_bytes
+                );
+                self.last_save_succeeded = true;
+                true
+            }
+            Err(StorageError::ExternalConflict { .. }) => {
+                cleanup_reserved_empty_file(
+                    &pending.io_path,
+                    pending.owned_empty_reservation.as_ref(),
+                );
+                self.external_conflict_path = Some(pending.display_path);
+                self.status_message = loc
+                    .pick(
+                        "磁盘上的工程已被外部修改，已阻止覆盖；请选择处理方式",
+                        "Project changed on disk; save paused to prevent overwrite",
+                    )
+                    .to_owned();
+                false
+            }
+            Err(e) => {
+                cleanup_reserved_empty_file(
+                    &pending.io_path,
+                    pending.owned_empty_reservation.as_ref(),
+                );
+                self.status_message =
+                    format!("{}: {e}", loc.pick("保存工程失败", "Save project failed"));
+                false
+            }
+        }
+    }
+
+    fn save_project_to_path_with_policy(
+        &mut self,
+        path: &Path,
+        owned_empty_reservation: Option<ProjectFileIdentity>,
+        policy: SaveConflictPolicy,
+    ) -> bool {
+        self.last_save_succeeded = false;
+        let pending =
+            match self.prepare_staged_project_bundle(path, owned_empty_reservation, policy, 0) {
+                Ok(p) => p,
+                Err(msg) => {
+                    self.status_message = msg;
+                    return false;
+                }
+            };
+        let publish_result = SaierProjectDb::replace_project_file_atomically_checked_with_identity(
+            &pending.staging_path,
+            &pending.io_path,
+            pending.expected_fp,
+            pending.owned_empty_reservation.as_ref(),
+        );
+        self.apply_save_publish_outcome(pending, publish_result)
+    }
+
+    /// Stages the active/specified tab's `.saier` bundle off-volume so an external coordinator
+    /// (such as macOS `NSFileCoordinator`) can publish `staging_path` onto `dest_path` without
+    /// blocking the UI thread or holding controller borrows across coordination callbacks.
+    pub fn prepare_coordinated_save(
+        &mut self,
+        explicit_path: Option<&Path>,
+        target_tab_id: Option<u64>,
+        expected_generation: Option<u64>,
+        policy: SaveConflictPolicy,
+    ) -> CoordinatedSavePrep {
+        let loc = self.locale;
+        let target_idx = match target_tab_id {
+            Some(id) => match self.tabs.iter().position(|t| t.id == id) {
+                Some(idx) => idx,
+                None => {
+                    return CoordinatedSavePrep {
+                        ok: false,
+                        conflict: false,
+                        error: Some(
+                            loc.pick("保存目标标签页不存在", "Target tab no longer exists")
+                                .to_owned(),
+                        ),
+                        save_id: 0,
+                        staging_path: String::new(),
+                        dest_path: String::new(),
+                        expected_fp_mode: "none".to_owned(),
+                        expected_fp_len: None,
+                        expected_fp_hash: None,
+                    };
+                }
+            },
+            None => self.active_tab_index,
+        };
+        let tab_gen = if target_idx == self.active_tab_index {
+            self.document_generation
+        } else {
+            self.tabs[target_idx].document_generation
+        };
+        if let Some(expected_gen) = expected_generation {
+            if tab_gen != expected_gen {
+                return CoordinatedSavePrep {
+                    ok: false,
+                    conflict: false,
+                    error: Some(
+                        loc.pick(
+                            "标签页文档已更换，已取消过期的保存操作",
+                            "Tab document changed; cancelled stale save operation",
+                        )
+                        .to_owned(),
+                    ),
+                    save_id: 0,
+                    staging_path: String::new(),
+                    dest_path: String::new(),
+                    expected_fp_mode: "none".to_owned(),
+                    expected_fp_len: None,
+                    expected_fp_hash: None,
+                };
+            }
+        }
+
+        let orig_tab_id = self.tabs.get(self.active_tab_index).map(|t| t.id);
+        let switched_tab_id = self.tabs.get(target_idx).map(|t| t.id);
+        if target_idx != self.active_tab_index {
+            self.switch_document_tab(target_idx);
+        }
+
+        let target_path = explicit_path
+            .map(Path::to_path_buf)
+            .or_else(|| self.current_project_path.clone());
+        let prep_result = match target_path {
+            Some(ref p) => {
+                let save_id = self.next_coordinated_save_id;
+                self.next_coordinated_save_id =
+                    self.next_coordinated_save_id.wrapping_add(1).max(1);
+                self.prepare_staged_project_bundle(p, None, policy, save_id)
+            }
+            None => Err(loc
+                .pick("尚未指定保存路径", "No save destination specified")
+                .to_owned()),
+        };
+
+        if let (Some(orig_id), Some(target_id)) = (orig_tab_id, switched_tab_id) {
+            if orig_id != target_id {
+                if let Some(orig_idx) = self.tabs.iter().position(|t| t.id == orig_id) {
+                    if orig_idx != self.active_tab_index {
+                        self.switch_document_tab(orig_idx);
+                    }
+                }
+            }
+        }
+
+        match prep_result {
+            Ok(pending) => {
+                let save_id = pending.save_id;
+                let staging_path = pending.staging_path.to_string_lossy().into_owned();
+                let dest_path = pending.io_path.to_string_lossy().into_owned();
+                let (expected_fp_mode, expected_fp_len, expected_fp_hash) =
+                    match pending.expected_fp {
+                        None => ("none".to_owned(), None, None),
+                        Some(None) => ("absent".to_owned(), None, None),
+                        Some(Some((len, hash))) => ("present".to_owned(), Some(len), Some(hash)),
+                    };
+                self.pending_coordinated_saves.insert(save_id, pending);
+                CoordinatedSavePrep {
+                    ok: true,
+                    conflict: false,
+                    error: None,
+                    save_id,
+                    staging_path,
+                    dest_path,
+                    expected_fp_mode,
+                    expected_fp_len,
+                    expected_fp_hash,
+                }
+            }
+            Err(msg) => {
+                self.status_message = msg.clone();
+                CoordinatedSavePrep {
+                    ok: false,
+                    conflict: false,
+                    error: Some(msg),
+                    save_id: 0,
+                    staging_path: String::new(),
+                    dest_path: String::new(),
+                    expected_fp_mode: "none".to_owned(),
+                    expected_fp_len: None,
+                    expected_fp_hash: None,
+                }
+            }
+        }
+    }
+
+    /// Completes a previously staged coordinated save once the host's file coordinator finishes.
+    pub fn finalize_coordinated_save(
+        &mut self,
+        save_id: u64,
+        outcome: &str,
+        new_fp: Option<(u64, u64)>,
+        error_message: Option<&str>,
+    ) -> bool {
+        let Some(pending) = self.pending_coordinated_saves.remove(&save_id) else {
+            return false;
+        };
+        let target_idx = self.tabs.iter().position(|t| t.id == pending.tab_id);
+        let Some(target_idx) = target_idx else {
+            return false;
+        };
+        let target_doc_gen = if target_idx == self.active_tab_index {
+            self.document_generation
+        } else {
+            self.tabs[target_idx].document_generation
+        };
+        if target_doc_gen != pending.target_doc_gen {
+            return false;
+        }
+
+        let orig_tab_id = self.tabs.get(self.active_tab_index).map(|t| t.id);
+        let target_tab_id = pending.tab_id;
+        if target_idx != self.active_tab_index {
+            self.switch_document_tab(target_idx);
+        }
+
+        let publish_res = match outcome {
+            "ok" => match new_fp {
+                Some(fp) => Ok(fp),
+                None => Err(StorageError::Io(std::io::Error::other(
+                    error_message.unwrap_or("missing fingerprint from coordinated save"),
+                ))),
+            },
+            "conflict" => Err(StorageError::ExternalConflict {
+                path: pending.display_path.clone(),
+            }),
+            _ => Err(StorageError::Io(std::io::Error::other(
+                error_message.unwrap_or("coordinated save failed"),
+            ))),
+        };
+        let ok = self.apply_save_publish_outcome(pending, publish_res);
+
+        if let Some(orig_id) = orig_tab_id.filter(|&id| id != target_tab_id) {
+            if let Some(orig_idx) = self.tabs.iter().position(|t| t.id == orig_id) {
+                if orig_idx != self.active_tab_index {
+                    self.switch_document_tab(orig_idx);
+                }
+            }
+        }
+        self.last_save_succeeded = ok;
+        ok
+    }
+
+    fn load_project_from_open_db(
+        &mut self,
+        display_path: &Path,
+        io_path: PathBuf,
+        db: SaierProjectDb,
+    ) {
+        let loc = self.locale;
+        match db.load_store() {
+            Ok(loaded) => {
+                let Ok(snap) = loaded.snapshot("main") else {
+                    self.status_message =
+                        loc.pick("读取工程失败", "Load project failed").to_owned();
+                    return;
+                };
+                if !self.validate_canvas_dimensions_for_gpu(snap.canvas_size.0, snap.canvas_size.1)
+                {
+                    return;
+                }
+                let loaded_fp = db.source_fingerprint();
+                let loaded_meta = file_meta_tuple(&io_path);
+                let top_id = snap
+                    .node(snap.root_id)
+                    .and_then(|r| r.children.last().copied())
+                    .unwrap_or(NodeId(1));
+                self.clear_fill_spread();
+                *self.router.store_mut() = loaded;
+                self.router.store_mut().add_observer(self.timelapse.clone());
+                self.active_layer = top_id;
+                self.restore_timelapse_and_trajectory(&db);
+                drop(db);
+                self.current_project_path = Some(display_path.to_path_buf());
+                self.last_loaded_file_meta = loaded_meta;
+                self.last_loaded_file_fingerprint = Some((io_path, loaded_fp));
+                self.external_conflict_path = None;
+                self.bump_document_generation();
+                self.reset_document_bridge_state();
+                if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+                    if let Some(stem) = display_path.file_stem().and_then(|s| s.to_str()) {
                         if !stem.is_empty() {
                             tab.title = stem.to_owned();
                         }
@@ -11528,33 +12174,42 @@ impl StudioController {
                 }
                 self.last_saved_commit_id = self.router.store().head_commit_id("main").ok();
                 self.last_autosave_commit_id = self.last_saved_commit_id;
-                remove_tab_autosave_files(
-                    &self.autosave_session_path,
-                    &mut self.restored_recovery_path,
-                );
-                self.record_recent_artwork_with_preview(path, captured);
+                self.sync_canvas_dimensions_from_store();
+                self.committed_dirty = true;
+                self.refresh_layer_thumbnails();
+                self.refresh_navigator_thumbnail();
+                let captured = self.capture_current_canvas_thumbnail();
+                self.record_recent_artwork_with_preview(display_path, captured);
                 self.status_message = format!(
-                    "{} {} (+{} {}, {} {}, {} {} B)",
-                    loc.pick("已保存", "Saved"),
-                    path.display(),
-                    stats.written_tiles,
-                    loc.pick("瓦片", "tiles"),
-                    loc.pick("延时", "timelapse"),
-                    tl_frames,
-                    loc.pick("轨迹", "trajectory"),
-                    traj_bytes
+                    "{} {}",
+                    loc.pick("已载入", "Loaded"),
+                    display_path.display()
                 );
-                self.last_save_succeeded = true;
-                true
             }
             Err(e) => {
-                remove_autosave_bundle(&staging_path);
-                cleanup_reserved_empty_file(&io_path, owned_empty_reservation.as_ref());
                 self.status_message =
-                    format!("{}: {e}", loc.pick("保存工程失败", "Save project failed"));
-                false
+                    format!("{}: {e}", loc.pick("读取工程失败", "Load project failed"));
             }
         }
+    }
+
+    fn load_project_from_staged_path(&mut self, display_path: &Path, staged_path: &Path) {
+        self.clear_filter_preview();
+        let loc = self.locale;
+        let io_path = resolve_canonical_project_path(display_path)
+            .unwrap_or_else(|_| display_path.to_path_buf());
+        let Ok(db) = SaierProjectDb::open_readonly(staged_path) else {
+            self.status_message = format!(
+                "{}: {}",
+                loc.pick("无法打开工程", "Cannot open project"),
+                display_path.display()
+            );
+            return;
+        };
+        self.load_project_from_open_db(display_path, io_path, db);
+        // Clear disk metadata shortcut because `display_path` could have been replaced between
+        // coordinator staging and load completion; next focus check verifies full fingerprint.
+        self.last_loaded_file_meta = None;
     }
 
     fn load_project_from_path(&mut self, path: &Path) {
@@ -11568,16 +12223,12 @@ impl StudioController {
             );
             return;
         };
-        let Ok(_read_lock) = ProjectWriteLock::try_acquire_lock_only(&io_path) else {
-            self.status_message = format!(
-                "{}: {}",
-                loc.pick(
-                    "工程正在写入，无法读取",
-                    "Project is locked by another writer"
-                ),
-                path.display()
-            );
-            return;
+        let _read_lock = match ProjectWriteLock::try_acquire_lock_only(&io_path) {
+            Ok(lock) => lock,
+            Err(e) => {
+                self.status_message = format_read_lock_error_message(loc, path, &e);
+                return;
+            }
         };
         let Ok(db) = SaierProjectDb::open_readonly(&io_path) else {
             self.status_message = format!(
@@ -11587,56 +12238,7 @@ impl StudioController {
             );
             return;
         };
-        match db.load_store() {
-            Ok(loaded) => {
-                let Ok(snap) = loaded.snapshot("main") else {
-                    self.status_message =
-                        loc.pick("读取工程失败", "Load project failed").to_owned();
-                    return;
-                };
-                if !self.validate_canvas_dimensions_for_gpu(snap.canvas_size.0, snap.canvas_size.1)
-                {
-                    return;
-                }
-                let loaded_fp = project_file_fingerprint(&io_path).ok().flatten();
-                let top_id = snap
-                    .node(snap.root_id)
-                    .and_then(|r| r.children.last().copied())
-                    .unwrap_or(NodeId(1));
-                self.clear_fill_spread();
-                *self.router.store_mut() = loaded;
-                self.router.store_mut().add_observer(self.timelapse.clone());
-                self.active_layer = top_id;
-                self.restore_timelapse_and_trajectory(&db);
-                drop(db);
-                drop(_read_lock);
-                self.current_project_path = Some(path.to_path_buf());
-                self.last_loaded_file_fingerprint = Some((io_path, loaded_fp));
-                self.bump_document_generation();
-                self.reset_document_bridge_state();
-                if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
-                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                        if !stem.is_empty() {
-                            tab.title = stem.to_owned();
-                        }
-                    }
-                }
-                self.last_saved_commit_id = self.router.store().head_commit_id("main").ok();
-                self.last_autosave_commit_id = self.last_saved_commit_id;
-                self.sync_canvas_dimensions_from_store();
-                self.committed_dirty = true;
-                self.refresh_layer_thumbnails();
-                self.refresh_navigator_thumbnail();
-                let captured = self.capture_current_canvas_thumbnail();
-                self.record_recent_artwork_with_preview(path, captured);
-                self.status_message =
-                    format!("{} {}", loc.pick("已载入", "Loaded"), path.display());
-            }
-            Err(e) => {
-                self.status_message =
-                    format!("{}: {e}", loc.pick("读取工程失败", "Load project failed"));
-            }
-        }
+        self.load_project_from_open_db(path, io_path, db);
     }
 
     fn export_psd_to_path_action(&mut self, path: &Path) {
@@ -11686,6 +12288,8 @@ impl StudioController {
                 self.active_layer = top_id;
                 self.current_project_path = None;
                 self.last_loaded_file_fingerprint = None;
+                self.last_loaded_file_meta = None;
+                self.external_conflict_path = None;
                 self.bump_document_generation();
                 self.reset_document_bridge_state();
                 if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
@@ -11968,6 +12572,8 @@ impl StudioController {
         self.active_layer = line_layer;
         self.current_project_path = None;
         self.last_loaded_file_fingerprint = None;
+        self.last_loaded_file_meta = None;
+        self.external_conflict_path = None;
         self.bump_document_generation();
         self.last_saved_commit_id = self.router.store().head_commit_id("main").ok();
         self.last_autosave_commit_id = self.last_saved_commit_id;
@@ -13198,6 +13804,10 @@ impl StudioController {
         let auto_open = std::env::var_os("SAIER_DISABLE_PREFS").is_none();
         self.apply_loaded_preferences(prefs, has_initial_file, auto_open);
         self.prefs_loaded = true;
+        if auto_open {
+            self.init_sync_library_on_startup();
+            self.hydrate_recent_thumbnails();
+        }
     }
 
     /// Applies pre-loaded preferences to this controller (testable without touching user config files).
@@ -13207,6 +13817,22 @@ impl StudioController {
         has_initial_file: bool,
         auto_open_startup_ui: bool,
     ) {
+        if let Some(dev_id) = prefs
+            .device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.device_id = dev_id.to_owned();
+            self.lww_clock.set_device_id(dev_id);
+        }
+        self.sync_library_dir = prefs
+            .sync_library_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        self.library_migrated = prefs.library_migrated;
         self.theme_pinned = prefs.theme_id.is_some();
         self.window_geometry = prefs.window_geometry.clone();
         self.left_dock_width = prefs
@@ -13276,9 +13902,8 @@ impl StudioController {
         }
     }
 
-    /// Persists user preferences (locale, theme, keymap, swatches, recent artworks, onboarding, dock visibility, updates).
-    pub fn save_user_preferences(&self) {
-        let prefs = StudioPreferences {
+    fn build_studio_preferences(&self) -> StudioPreferences {
+        StudioPreferences {
             locale: Some(self.locale),
             theme_id: self.theme_pinned.then(|| self.themes.active().id.clone()),
             keymap_preset: Some(self.keymap.preset()),
@@ -13300,8 +13925,653 @@ impl StudioController {
             left_dock_width: self.left_dock_width,
             right_dock_width: self.right_dock_width,
             blender_executable_path: self.blender_custom_path.clone(),
+            device_id: Some(self.device_id.clone()),
+            sync_library_dir: self
+                .sync_library_dir
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            library_migrated: self.library_migrated,
+        }
+    }
+
+    /// Persists user preferences (locale, theme, keymap, swatches, recent artworks, onboarding, dock visibility, updates).
+    pub fn save_user_preferences(&self) {
+        self.build_studio_preferences().save();
+    }
+
+    fn short_device_id(&self) -> &str {
+        let trimmed = self
+            .device_id
+            .strip_prefix("dev-")
+            .unwrap_or(&self.device_id);
+        &trimmed[..trimmed.len().min(6)]
+    }
+
+    fn record_brush_preset_in_library(
+        &mut self,
+        preset: &BrushPreset,
+        stamp: crate::sync_library::LwwStamp,
+    ) {
+        let tip = self.custom_tips.get(&preset.tip_id).cloned();
+        let icon_b64 = preset
+            .icon
+            .as_deref()
+            .filter(|id| id.starts_with("custom:"))
+            .and_then(|id| self.custom_brush_icons.get(id))
+            .and_then(|asset| encode_icon_rgba_to_base64(asset.width, asset.height, &asset.rgba));
+        self.library_state.record_brush_upsert(
+            stamp,
+            preset.clone(),
+            tip,
+            preset.icon.clone(),
+            icon_b64,
+        );
+    }
+
+    fn record_keymap_in_library(&mut self) {
+        let stamp = self.lww_clock.tick();
+        self.library_state.record_keymap(
+            stamp,
+            self.keymap.preset(),
+            self.keymap.export_overrides(),
+        );
+    }
+
+    fn record_stylus_in_library(&mut self) {
+        let stamp = self.lww_clock.tick();
+        self.library_state.record_stylus(
+            stamp,
+            self.global_pressure_curve.clone(),
+            self.pen_button_1,
+            self.pen_button_2,
+        );
+    }
+
+    fn publish_domain_on_state(
+        device_id: &str,
+        dir: &Path,
+        state: &mut ArtistLibraryState,
+        clock: &mut LwwClock,
+        domain: SyncDomain,
+        edited_key: Option<&str>,
+        local_edit_made: bool,
+    ) -> std::io::Result<()> {
+        match domain {
+            SyncDomain::Brushes => publish_device_brushes(dir, device_id, state, clock, edited_key),
+            SyncDomain::Swatches => {
+                publish_device_swatches(dir, device_id, state, clock, edited_key)
+            }
+            SyncDomain::Keymap => {
+                publish_device_keymap(dir, device_id, state, clock, local_edit_made)
+            }
+            SyncDomain::Stylus => {
+                publish_device_stylus(dir, device_id, state, clock, local_edit_made)
+            }
+        }
+    }
+
+    fn persist_sync_domain(&mut self, domain: SyncDomain, edited_key: Option<&str>) {
+        let prefs_enabled = self.prefs_loaded && std::env::var_os("SAIER_DISABLE_PREFS").is_none();
+        let mut local_ok = true;
+        let mut local_err_msg = None;
+        if prefs_enabled {
+            let local_dir = default_local_library_dir();
+            if let Err(err) = Self::publish_domain_on_state(
+                &self.device_id,
+                &local_dir,
+                &mut self.library_state,
+                &mut self.lww_clock,
+                domain,
+                edited_key,
+                true,
+            ) {
+                local_ok = false;
+                local_err_msg = Some(err.to_string());
+            }
+        }
+        if let Some(ref sync_dir) = self.sync_library_dir.clone() {
+            match Self::publish_domain_on_state(
+                &self.device_id,
+                sync_dir,
+                &mut self.library_state,
+                &mut self.lww_clock,
+                domain,
+                edited_key,
+                true,
+            ) {
+                Ok(()) => {
+                    self.pending_sync_domains[domain as usize] = false;
+                    self.apply_library_state_to_controller();
+                    self.sync_library_status = if local_ok {
+                        self.locale
+                            .pick(
+                                "已保存本地变更至同步目录",
+                                "Local changes saved to sync folder",
+                            )
+                            .to_owned()
+                    } else {
+                        format!(
+                            "{}: {}",
+                            self.locale.pick(
+                                "同步目录已保存，本地镜像写入失败",
+                                "Saved to sync folder; local mirror failed"
+                            ),
+                            local_err_msg.as_deref().unwrap_or("")
+                        )
+                    };
+                }
+                Err(err) => {
+                    self.pending_sync_domains[domain as usize] = true;
+                    self.sync_library_status = if local_ok {
+                        format!(
+                            "{}: {err}",
+                            self.locale.pick(
+                                "同步目录写入失败（已保留本地副本）",
+                                "Sync folder write failed (kept locally)"
+                            )
+                        )
+                    } else {
+                        format!(
+                            "{}: sync={err}; local={}",
+                            self.locale.pick(
+                                "本地与同步目录写入均失败",
+                                "Both local and sync library writes failed"
+                            ),
+                            local_err_msg.as_deref().unwrap_or("")
+                        )
+                    };
+                }
+            }
+        } else if !local_ok {
+            self.sync_library_status = format!(
+                "{}: {}",
+                self.locale
+                    .pick("本地资源库写入失败", "Local library write failed"),
+                local_err_msg.as_deref().unwrap_or("")
+            );
+        }
+    }
+
+    fn apply_library_state_to_controller(&mut self) {
+        if !self.library_state.brushes.is_empty() {
+            let mut presets = Vec::new();
+            for entry in self.library_state.active_brushes() {
+                if let Some(ref preset) = entry.preset {
+                    presets.push(preset.clone());
+                }
+                if let Some(ref tip) = entry.tip {
+                    self.custom_tips.insert(tip.id.clone(), tip.clone());
+                }
+                if let (Some(ref icon_id), Some(ref b64)) = (&entry.icon_id, &entry.icon_png_base64)
+                {
+                    if !self.custom_brush_icons.contains_key(icon_id) {
+                        if let Some((w, h, rgba)) = decode_icon_base64_to_rgba(b64) {
+                            self.custom_brush_icons.insert(
+                                icon_id.clone(),
+                                CustomBrushIconAsset {
+                                    id: icon_id.clone(),
+                                    width: w,
+                                    height: h,
+                                    rgba,
+                                },
+                            );
+                            self.brush_icons_revision = self.brush_icons_revision.wrapping_add(1);
+                        }
+                    }
+                }
+            }
+            self.custom_presets = presets;
+            if let Some(ref active_id) = self.active_custom_preset_id {
+                if !self.custom_presets.iter().any(|p| p.id == *active_id) {
+                    self.active_custom_preset_id = None;
+                }
+            }
+        }
+
+        if !self.library_state.swatches.is_empty() {
+            self.user_swatches = self.library_state.active_swatches();
+        }
+
+        if let Some(ref km) = self.library_state.keymap {
+            let mut next_keymap = KeymapRegistry::from_preset(km.preset);
+            next_keymap.apply_overrides(&km.overrides);
+            self.keymap = next_keymap;
+        }
+
+        if let Some(ref st) = self.library_state.stylus {
+            let sanitized = st.pressure_curve.sanitized();
+            self.pressure_curve_lut = sanitized.build_lut();
+            self.global_pressure_curve = sanitized;
+            self.pen_button_1 = st.pen_button_1;
+            self.pen_button_2 = st.pen_button_2;
+        }
+    }
+
+    fn init_sync_library_on_startup(&mut self) {
+        let local_dir = default_local_library_dir();
+        let _ = load_and_merge_library_dir(
+            &local_dir,
+            &mut self.library_state,
+            Some(&mut self.lww_clock),
+        );
+        if let Some(ref sync_dir) = self.sync_library_dir.clone() {
+            let report = load_and_merge_library_dir(
+                sync_dir,
+                &mut self.library_state,
+                Some(&mut self.lww_clock),
+            );
+            self.last_library_dir_fingerprint = Some(report.directory_fingerprint);
+            if report.files_read > 0 {
+                self.sync_library_status = self
+                    .locale
+                    .pick(
+                        "已从同步目录刷新资源库",
+                        "Library refreshed from sync folder",
+                    )
+                    .to_owned();
+            }
+        }
+
+        if !self.library_migrated {
+            let mut seeded_any = false;
+            if self.library_state.swatches.is_empty() && !self.user_swatches.is_empty() {
+                for c in self.user_swatches.clone() {
+                    let stamp = self.lww_clock.tick();
+                    self.library_state.record_swatch_upsert(c, stamp);
+                }
+                seeded_any = true;
+            }
+            if self.library_state.keymap.is_none()
+                && (self.keymap.preset() != KeymapPreset::default()
+                    || !self.keymap.export_overrides().is_empty())
+            {
+                self.record_keymap_in_library();
+                seeded_any = true;
+            }
+            if self.library_state.stylus.is_none()
+                && (self.global_pressure_curve != GlobalPressureCurve::default()
+                    || self.pen_button_1 != PenButtonAction::Eyedropper
+                    || self.pen_button_2 != PenButtonAction::PanCanvas)
+            {
+                self.record_stylus_in_library();
+                seeded_any = true;
+            }
+            self.library_migrated = true;
+            if seeded_any {
+                for d in [SyncDomain::Swatches, SyncDomain::Keymap, SyncDomain::Stylus] {
+                    let _ = Self::publish_domain_on_state(
+                        &self.device_id,
+                        &local_dir,
+                        &mut self.library_state,
+                        &mut self.lww_clock,
+                        d,
+                        None,
+                        false,
+                    );
+                }
+            }
+            let _ = self.build_studio_preferences().save_checked();
+        } else {
+            let _ = self.build_studio_preferences().save_checked();
+        }
+
+        self.apply_library_state_to_controller();
+    }
+
+    fn set_sync_library_dir_with_persist(
+        &mut self,
+        next_dir: Option<PathBuf>,
+        persist_prefs: bool,
+    ) {
+        let loc = self.locale;
+        let prefs_enabled =
+            persist_prefs && self.prefs_loaded && std::env::var_os("SAIER_DISABLE_PREFS").is_none();
+
+        let Some(dir) = next_dir.filter(|p| !p.as_os_str().is_empty()) else {
+            if prefs_enabled {
+                let local_dir = default_local_library_dir();
+                for d in SyncDomain::ALL {
+                    let _ = Self::publish_domain_on_state(
+                        &self.device_id,
+                        &local_dir,
+                        &mut self.library_state,
+                        &mut self.lww_clock,
+                        d,
+                        None,
+                        false,
+                    );
+                }
+            }
+            let prev_dir = self.sync_library_dir.take();
+            self.last_library_dir_fingerprint = None;
+            self.pending_sync_domains = [false; 4];
+            if prefs_enabled {
+                if let Err(err) = self.build_studio_preferences().save_checked() {
+                    self.sync_library_dir = prev_dir;
+                    self.sync_library_status = format!(
+                        "{}: {err}",
+                        loc.pick("保存设置失败", "Failed saving settings")
+                    );
+                    return;
+                }
+            }
+            self.sync_library_status = loc
+                .pick("已切换回本地默认资源库", "Using local default library")
+                .to_owned();
+            self.status_message = self.sync_library_status.clone();
+            return;
         };
-        prefs.save();
+
+        if dir.is_file() {
+            self.sync_library_status = loc
+                .pick(
+                    "同步目录不能是现有文件",
+                    "Sync library path must be a folder",
+                )
+                .to_owned();
+            self.status_message = self.sync_library_status.clone();
+            return;
+        }
+
+        let Ok(canonical_dir) = resolve_canonical_project_path(&dir) else {
+            self.sync_library_status = loc
+                .pick("无效的同步目录路径", "Invalid sync library path")
+                .to_owned();
+            self.status_message = self.sync_library_status.clone();
+            return;
+        };
+        let canonical_autosave_dir = resolve_canonical_project_path(&self.effective_autosave_dir())
+            .unwrap_or_else(|_| self.effective_autosave_dir());
+        let canonical_legacy_autosave = resolve_canonical_project_path(&autosave_project_path())
+            .unwrap_or_else(|_| autosave_project_path());
+        if canonical_dir == canonical_autosave_dir
+            || canonical_dir.starts_with(&canonical_autosave_dir)
+            || canonical_dir == canonical_legacy_autosave
+        {
+            self.sync_library_status = loc
+                .pick(
+                    "同步目录不能指向内部自动恢复目录",
+                    "Sync library cannot point inside internal autosave directory",
+                )
+                .to_owned();
+            self.status_message = self.sync_library_status.clone();
+            return;
+        }
+
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            self.sync_library_status = format!(
+                "{}: {err}",
+                loc.pick("无法创建同步目录", "Cannot create sync folder")
+            );
+            self.status_message = self.sync_library_status.clone();
+            return;
+        }
+
+        // Non-destructive merge with any existing remote replicas in `dir`. Do not stamp
+        // defaults when remote `.icloud` stubs or unreadable/unsupported files are present.
+        let mut staged_state = self.library_state.clone();
+        let mut staged_clock = self.lww_clock.clone();
+        let report = load_and_merge_library_dir(&dir, &mut staged_state, Some(&mut staged_clock));
+        if report.pending_icloud_files == 0
+            && staged_state.keymap.is_none()
+            && (self.keymap.preset() != KeymapPreset::default()
+                || !self.keymap.export_overrides().is_empty())
+        {
+            let stamp = staged_clock.tick();
+            staged_state.record_keymap(stamp, self.keymap.preset(), self.keymap.export_overrides());
+        }
+        if report.pending_icloud_files == 0
+            && staged_state.stylus.is_none()
+            && (self.global_pressure_curve != GlobalPressureCurve::default()
+                || self.pen_button_1 != PenButtonAction::Eyedropper
+                || self.pen_button_2 != PenButtonAction::PanCanvas)
+        {
+            let stamp = staged_clock.tick();
+            staged_state.record_stylus(
+                stamp,
+                self.global_pressure_curve.clone(),
+                self.pen_button_1,
+                self.pen_button_2,
+            );
+        }
+
+        let prev_state = std::mem::replace(&mut self.library_state, staged_state);
+        let prev_clock = std::mem::replace(&mut self.lww_clock, staged_clock);
+        let prev_dir = self.sync_library_dir.clone();
+
+        let mut skipped_schema_domains = 0usize;
+        for d in SyncDomain::ALL {
+            match Self::publish_domain_on_state(
+                &self.device_id,
+                &dir,
+                &mut self.library_state,
+                &mut self.lww_clock,
+                d,
+                None,
+                false,
+            ) {
+                Ok(()) => {
+                    self.pending_sync_domains[d as usize] = false;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    // Same-device evicted `.icloud` stub pending hydration: queue retry without clobbering.
+                    self.pending_sync_domains[d as usize] = true;
+                    skipped_schema_domains += 1;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+                    // Existing file has unsupported schema or is corrupt; preserve on disk rather than clobbering.
+                    skipped_schema_domains += 1;
+                }
+                Err(err) => {
+                    self.library_state = prev_state;
+                    self.lww_clock = prev_clock;
+                    self.sync_library_status = format!(
+                        "{}: {err}",
+                        loc.pick("写入同步目录失败", "Failed writing sync folder")
+                    );
+                    self.status_message = self.sync_library_status.clone();
+                    return;
+                }
+            }
+        }
+
+        self.sync_library_dir = Some(dir.clone());
+        if prefs_enabled {
+            if let Err(err) = self.build_studio_preferences().save_checked() {
+                self.sync_library_dir = prev_dir;
+                self.library_state = prev_state;
+                self.lww_clock = prev_clock;
+                self.sync_library_status = format!(
+                    "{}: {err}",
+                    loc.pick("保存设置失败", "Failed saving settings")
+                );
+                self.status_message = self.sync_library_status.clone();
+                return;
+            }
+            let local_dir = default_local_library_dir();
+            for d in SyncDomain::ALL {
+                let _ = Self::publish_domain_on_state(
+                    &self.device_id,
+                    &local_dir,
+                    &mut self.library_state,
+                    &mut self.lww_clock,
+                    d,
+                    None,
+                    false,
+                );
+            }
+        }
+
+        self.apply_library_state_to_controller();
+        self.last_library_dir_fingerprint = if report.pending_icloud_files == 0 {
+            Some(library_dir_fast_fingerprint(&dir))
+        } else {
+            None
+        };
+        self.sync_library_status = if report.pending_icloud_files > 0 {
+            format!(
+                "{} ({} iCloud): {}",
+                loc.pick(
+                    "同步目录已连接，等待云端副本下载",
+                    "Sync folder linked; waiting for iCloud stubs"
+                ),
+                report.pending_icloud_files,
+                dir.display()
+            )
+        } else if skipped_schema_domains > 0 {
+            format!(
+                "{} ({}): {}",
+                loc.pick(
+                    "同步目录已启用，已跳过更高版本副本",
+                    "Sync folder ready; preserved newer-schema files"
+                ),
+                skipped_schema_domains,
+                dir.display()
+            )
+        } else {
+            format!(
+                "{}: {}",
+                loc.pick("已启用同步目录", "Sync library folder ready"),
+                dir.display()
+            )
+        };
+        self.status_message = self.sync_library_status.clone();
+    }
+
+    /// Checks the active sync library folder (or local mirror) for external replica updates and
+    /// merges them deterministically, returning `true` when in-memory assets changed.
+    pub fn refresh_sync_library_if_changed(&mut self, force: bool) -> bool {
+        let target_dir = if let Some(ref dir) = self.sync_library_dir {
+            dir.clone()
+        } else if self.prefs_loaded && std::env::var_os("SAIER_DISABLE_PREFS").is_none() {
+            default_local_library_dir()
+        } else {
+            return false;
+        };
+
+        let has_pending = self.sync_library_dir.as_ref() == Some(&target_dir)
+            && self.pending_sync_domains.iter().any(|&p| p);
+        let fast_fp = library_dir_fast_fingerprint(&target_dir);
+        if !force && !has_pending && self.last_library_dir_fingerprint == Some(fast_fp) {
+            return false;
+        }
+
+        let report = load_and_merge_library_dir(
+            &target_dir,
+            &mut self.library_state,
+            Some(&mut self.lww_clock),
+        );
+        self.last_library_dir_fingerprint = if report.pending_icloud_files == 0 {
+            Some(report.directory_fingerprint)
+        } else {
+            None
+        };
+
+        let mut flushed_pending = false;
+        let should_flush_sync =
+            self.sync_library_dir.as_ref() == Some(&target_dir) && (has_pending || force);
+        if should_flush_sync {
+            for d in SyncDomain::ALL {
+                let domain_has_data = match d {
+                    SyncDomain::Brushes => !self.library_state.brushes.is_empty(),
+                    SyncDomain::Swatches => !self.library_state.swatches.is_empty(),
+                    SyncDomain::Keymap => self.library_state.keymap.is_some(),
+                    SyncDomain::Stylus => self.library_state.stylus.is_some(),
+                };
+                if (self.pending_sync_domains[d as usize] || (force && domain_has_data))
+                    && Self::publish_domain_on_state(
+                        &self.device_id,
+                        &target_dir,
+                        &mut self.library_state,
+                        &mut self.lww_clock,
+                        d,
+                        None,
+                        false,
+                    )
+                    .is_ok()
+                {
+                    let was_pending = self.pending_sync_domains[d as usize];
+                    self.pending_sync_domains[d as usize] = false;
+                    if was_pending {
+                        flushed_pending = true;
+                    }
+                }
+            }
+            if flushed_pending {
+                self.last_library_dir_fingerprint = if report.pending_icloud_files == 0 {
+                    Some(library_dir_fast_fingerprint(&target_dir))
+                } else {
+                    None
+                };
+            }
+        }
+
+        if report.changed {
+            self.apply_library_state_to_controller();
+            if self.prefs_loaded && std::env::var_os("SAIER_DISABLE_PREFS").is_none() {
+                let local_dir = default_local_library_dir();
+                if local_dir != target_dir {
+                    for d in SyncDomain::ALL {
+                        let _ = Self::publish_domain_on_state(
+                            &self.device_id,
+                            &local_dir,
+                            &mut self.library_state,
+                            &mut self.lww_clock,
+                            d,
+                            None,
+                            false,
+                        );
+                    }
+                }
+            }
+            self.sync_library_status = self
+                .locale
+                .pick(
+                    "已从同步目录刷新资源库",
+                    "Library refreshed from sync folder",
+                )
+                .to_owned();
+            if force {
+                self.status_message = self.sync_library_status.clone();
+            }
+            true
+        } else if flushed_pending {
+            self.sync_library_status = self
+                .locale
+                .pick(
+                    "已将待同步变更上传至同步目录",
+                    "Pending local library changes saved to sync folder",
+                )
+                .to_owned();
+            if force {
+                self.status_message = self.sync_library_status.clone();
+            }
+            true
+        } else {
+            if force {
+                self.sync_library_status = if self.pending_sync_domains.iter().any(|&p| p) {
+                    self.locale
+                        .pick(
+                            "存在待写入同步目录的本地变更，将继续重试",
+                            "Pending local library writes remain queued for sync folder",
+                        )
+                        .to_owned()
+                } else if !report.warnings.is_empty() || report.pending_icloud_files > 0 {
+                    self.locale
+                        .pick(
+                            "部分远端文件暂不可读或仍在下载，已保留本地状态",
+                            "Some remote files pending/skipped; local library kept",
+                        )
+                        .to_owned()
+                } else {
+                    self.locale
+                        .pick("资源库已是最新状态", "Library is up to date")
+                        .to_owned()
+                };
+                self.status_message = self.sync_library_status.clone();
+            }
+            false
+        }
     }
 
     #[must_use]
@@ -13396,9 +14666,15 @@ impl StudioController {
         }
     }
 
-    fn save_user_preferences_if_loaded(&self) {
+    fn save_user_preferences_if_loaded(&mut self) {
         if self.prefs_loaded {
-            self.save_user_preferences();
+            if let Err(err) = self.build_studio_preferences().save_checked() {
+                self.status_message = format!(
+                    "{}: {err}",
+                    self.locale
+                        .pick("保存偏好设置失败", "Failed saving preferences")
+                );
+            }
         }
     }
 
@@ -13554,6 +14830,8 @@ impl StudioController {
             drop(db);
             self.current_project_path = None;
             self.last_loaded_file_fingerprint = None;
+            self.last_loaded_file_meta = None;
+            self.external_conflict_path = None;
             self.reset_document_bridge_state();
             self.bump_document_generation();
             // Mark restored document as unsaved so quit/save prompts remind the user to save it.
@@ -13662,6 +14940,11 @@ impl StudioController {
         }
     }
 
+    #[doc(hidden)]
+    pub fn hydrate_recent_thumbnails_for_test(&mut self) {
+        self.hydrate_recent_thumbnails();
+    }
+
     fn hydrate_recent_thumbnails(&mut self) {
         let thumb_dir = recent_thumbnails_dir();
         let prefs_enabled = self.prefs_loaded && std::env::var_os("SAIER_DISABLE_PREFS").is_none();
@@ -13685,12 +14968,25 @@ impl StudioController {
                 }
             }
             let src_path = Path::new(&entry.path);
+            let is_icloud_stub = src_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|name| name.starts_with('.') && name.ends_with(".icloud"));
+            if is_icloud_stub {
+                continue;
+            }
             let is_saier = src_path
                 .extension()
                 .and_then(|s| s.to_str())
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("saier"));
             if is_saier && src_path.exists() {
-                if let Ok(db) = SaierProjectDb::open(src_path) {
+                let Ok(canonical) = resolve_canonical_project_path(src_path) else {
+                    continue;
+                };
+                let Ok(_read_lock) = ProjectWriteLock::try_acquire_lock_only(&canonical) else {
+                    continue;
+                };
+                if let Ok(db) = SaierProjectDb::open_readonly_for_preview(&canonical) {
                     if let Ok(Some((_, _, png_bytes))) = db.load_preview_png() {
                         if let Some((w, h, rgba)) = crate::decode_png_rgba_bytes(&png_bytes) {
                             if prefs_enabled && std::fs::create_dir_all(&thumb_dir).is_ok() {
@@ -14371,6 +15667,14 @@ impl StudioController {
         std::mem::swap(
             &mut self.last_loaded_file_fingerprint,
             &mut tab.last_loaded_file_fingerprint,
+        );
+        std::mem::swap(
+            &mut self.last_loaded_file_meta,
+            &mut tab.last_loaded_file_meta,
+        );
+        std::mem::swap(
+            &mut self.external_conflict_path,
+            &mut tab.external_conflict_path,
         );
         std::mem::swap(
             &mut self.autosave_session_path,
@@ -15411,4 +16715,266 @@ fn remove_sqlite_sidecars_only(path: &Path) {
 fn remove_autosave_bundle(path: &Path) {
     let _ = std::fs::remove_file(path);
     remove_sqlite_sidecars_only(path);
+}
+
+/// Returns `true` if `path` exists locally or has an evicted sibling `.<name>.icloud` stub.
+fn path_or_icloud_stub_exists(path: &Path) -> bool {
+    if path.exists() {
+        return true;
+    }
+    let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if file_name.is_empty() || (file_name.starts_with('.') && file_name.ends_with(".icloud")) {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    parent.join(format!(".{file_name}.icloud")).exists()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SyncDomain {
+    Brushes,
+    Swatches,
+    Keymap,
+    Stylus,
+}
+
+impl SyncDomain {
+    const ALL: [Self; 4] = [Self::Brushes, Self::Swatches, Self::Keymap, Self::Stylus];
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveConflictPolicy {
+    Checked,
+    NoClobber,
+    ForceOverwrite,
+}
+
+/// Metadata fingerprint of a project file and any legacy WAL sidecar on disk.
+type ProjectDiskMeta = (
+    Option<ProjectFileIdentity>,
+    u64,
+    Option<std::time::SystemTime>,
+    bool,
+    u64,
+    Option<std::time::SystemTime>,
+);
+
+/// Staged project bundle prepared off the destination volume for coordinated cloud publishing.
+pub struct PendingCoordinatedSave {
+    pub save_id: u64,
+    pub tab_id: u64,
+    pub target_doc_gen: u64,
+    pub display_path: PathBuf,
+    pub io_path: PathBuf,
+    pub staging_dir: StagedProjectDir,
+    pub staging_path: PathBuf,
+    pub expected_fp: Option<Option<(u64, u64)>>,
+    pub owned_empty_reservation: Option<ProjectFileIdentity>,
+    pub saved_commit_id: Option<CommitId>,
+    pub written_tiles: usize,
+    pub tl_frames: usize,
+    pub traj_bytes: usize,
+    pub captured: Option<(u32, u32, Vec<u8>, Vec<u8>)>,
+}
+
+/// Serializable descriptor returned by [`StudioController::prepare_coordinated_save`] so an external
+/// file coordinator (`NSFileCoordinator`) can publish `staging_path` onto `dest_path`.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct CoordinatedSavePrep {
+    pub ok: bool,
+    pub conflict: bool,
+    pub error: Option<String>,
+    pub save_id: u64,
+    pub staging_path: String,
+    pub dest_path: String,
+    pub expected_fp_mode: String,
+    pub expected_fp_len: Option<u64>,
+    pub expected_fp_hash: Option<u64>,
+}
+
+/// Stateless outcome produced by [`publish_staged_project_checked`] inside an external file
+/// coordinator (`NSFileCoordinator`) callback.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct CoordinatedPublishResult {
+    pub outcome: String,
+    pub new_fp_len: Option<u64>,
+    pub new_fp_hash: Option<u64>,
+    pub message: Option<String>,
+}
+
+/// Atomically publishes a staged `.saier` bundle to `dest_path` using lock + fingerprint checks.
+///
+/// Safe to execute on a background coordination thread while `MainActor` owns `StudioController`.
+#[must_use]
+pub fn publish_staged_project_checked(
+    staging_path: &Path,
+    dest_path: &Path,
+    expected_fp_mode: &str,
+    expected_fp_len: Option<u64>,
+    expected_fp_hash: Option<u64>,
+) -> CoordinatedPublishResult {
+    let expected_fp = match expected_fp_mode {
+        "none" => None,
+        "absent" => Some(None),
+        "present" => match (expected_fp_len, expected_fp_hash) {
+            (Some(len), Some(hash)) => Some(Some((len, hash))),
+            _ => {
+                return CoordinatedPublishResult {
+                    outcome: "error".to_owned(),
+                    new_fp_len: None,
+                    new_fp_hash: None,
+                    message: Some("incomplete 'present' fingerprint guard".to_owned()),
+                };
+            }
+        },
+        other => {
+            return CoordinatedPublishResult {
+                outcome: "error".to_owned(),
+                new_fp_len: None,
+                new_fp_hash: None,
+                message: Some(format!("invalid expected_fp_mode '{other}'")),
+            };
+        }
+    };
+    match SaierProjectDb::replace_project_file_atomically_checked(
+        staging_path,
+        dest_path,
+        expected_fp,
+    ) {
+        Ok((len, hash)) => CoordinatedPublishResult {
+            outcome: "ok".to_owned(),
+            new_fp_len: Some(len),
+            new_fp_hash: Some(hash),
+            message: None,
+        },
+        Err(StorageError::ExternalConflict { .. }) => CoordinatedPublishResult {
+            outcome: "conflict".to_owned(),
+            new_fp_len: None,
+            new_fp_hash: None,
+            message: Some("external conflict detected during coordinated save".to_owned()),
+        },
+        Err(err) => CoordinatedPublishResult {
+            outcome: "error".to_owned(),
+            new_fp_len: None,
+            new_fp_hash: None,
+            message: Some(err.to_string()),
+        },
+    }
+}
+
+fn file_meta_tuple(path: &Path) -> Option<ProjectDiskMeta> {
+    std::fs::metadata(path).ok().map(|m| {
+        let mut wal_os = path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let wal_meta = std::fs::metadata(PathBuf::from(wal_os)).ok();
+        (
+            canonical_file_identity(path).ok(),
+            m.len(),
+            m.modified().ok(),
+            wal_meta.is_some(),
+            wal_meta.as_ref().map_or(0, std::fs::Metadata::len),
+            wal_meta.and_then(|wm| wm.modified().ok()),
+        )
+    })
+}
+
+/// Converts days since Unix epoch (1970-01-01) to `(year, month, day)` in UTC using
+/// Howard Hinnant's civil calendar algorithm.
+const fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m as u32, d as u32)
+}
+
+fn build_conflict_copy_path(original_path: &Path) -> PathBuf {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let days = secs.div_euclid(86_400);
+    let day_secs = secs.rem_euclid(86_400);
+    let hour = day_secs / 3600;
+    let min = (day_secs % 3600) / 60;
+    let sec = day_secs % 60;
+    let (year, month, day) = civil_from_days(days);
+
+    let stem = original_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("project");
+    let ext = original_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("saier");
+    let stamp = format!("{year:04}-{month:02}-{day:02} {hour:02}-{min:02}-{sec:02}");
+    let parent = original_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let first = parent.join(format!("{stem} (conflict {stamp}).{ext}"));
+    if !first.exists() {
+        return first;
+    }
+    for n in 2..=999u32 {
+        let candidate = parent.join(format!("{stem} (conflict {stamp}-{n}).{ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    parent.join(format!(
+        "{stem} (conflict {stamp}-{}).{ext}",
+        std::process::id()
+    ))
+}
+
+fn format_read_lock_error_message(loc: Locale, path: &Path, err: &StorageError) -> String {
+    match err {
+        StorageError::Io(ref io) if io.kind() == std::io::ErrorKind::WouldBlock => {
+            format!(
+                "{}: {}",
+                loc.pick(
+                    "工程正在写入，无法读取",
+                    "Project is locked by another writer"
+                ),
+                path.display()
+            )
+        }
+        other => format!(
+            "{}: {} ({other})",
+            loc.pick("无法打开工程", "Cannot open project"),
+            path.display()
+        ),
+    }
+}
+
+#[cfg(test)]
+mod conflict_and_lock_tests {
+    use super::*;
+
+    #[test]
+    fn read_lock_error_message_distinguishes_would_block_from_io_errors() {
+        let p = Path::new("/tmp/art.saier");
+        let busy = StorageError::Io(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+        assert!(format_read_lock_error_message(Locale::En, p, &busy)
+            .contains("Project is locked by another writer"));
+
+        let perm = StorageError::Io(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        let msg = format_read_lock_error_message(Locale::En, p, &perm);
+        assert!(msg.contains("Cannot open project"));
+        assert!(!msg.contains("locked by another writer"));
+    }
 }

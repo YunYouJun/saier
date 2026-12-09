@@ -55,12 +55,64 @@ struct WorkspaceView: View {
                             .padding(14)
                         }
 
-                        if snap.autosaveAvailable || snap.pendingCrashSummary != nil || snap.backgroundJobLabel != nil {
+                        if snap.autosaveAvailable || snap.pendingCrashSummary != nil || snap.externalConflictPath != nil || snap.backgroundJobLabel != nil || model.cloudTransferStatus != nil || model.cloudTransferError != nil {
                             VStack {
                                 HStack {
                                     VStack(alignment: .leading, spacing: MacSpacing.sm) {
-                                        if snap.autosaveAvailable || snap.pendingCrashSummary != nil {
+                                        if snap.autosaveAvailable || snap.pendingCrashSummary != nil || snap.externalConflictPath != nil {
                                             RecoveryBannerView(model: model)
+                                        }
+                                        if let cloudStatus = model.cloudTransferStatus {
+                                            HStack(spacing: MacSpacing.xs) {
+                                                ProgressView()
+                                                    .controlSize(.small)
+                                                Text(
+                                                    L10n.pick(
+                                                        isZh,
+                                                        cloudStatus.kind == .downloadingDocument
+                                                            ? "正在从 iCloud 下载「\(cloudStatus.displayName)」..."
+                                                            : (cloudStatus.kind == .coordinatingDocument
+                                                                ? "正在准备云端文档「\(cloudStatus.displayName)」..."
+                                                                : (cloudStatus.kind == .coordinatingSave
+                                                                    ? "正在安全写入云端文档「\(cloudStatus.displayName)」..."
+                                                                    : "正在同步云端资源库...")),
+                                                        cloudStatus.kind == .downloadingDocument
+                                                            ? "Downloading \"\(cloudStatus.displayName)\" from iCloud..."
+                                                            : (cloudStatus.kind == .coordinatingDocument
+                                                                ? "Coordinating \"\(cloudStatus.displayName)\"..."
+                                                                : (cloudStatus.kind == .coordinatingSave
+                                                                    ? "Saving \"\(cloudStatus.displayName)\" cleanly..."
+                                                                    : "Hydrating cloud library..."))
+                                                    )
+                                                )
+                                                .font(MacTypography.captionMedium)
+                                                Button(L10n.cancel(isZh: isZh)) {
+                                                    model.cancelCloudTransfer()
+                                                }
+                                                .buttonStyle(.borderless)
+                                                .font(MacTypography.captionMedium)
+                                            }
+                                            .padding(.horizontal, MacSpacing.md)
+                                            .padding(.vertical, MacSpacing.xs)
+                                            .macFloatingSurface(in: Capsule())
+                                        }
+                                        if let cloudError = model.cloudTransferError {
+                                            HStack(spacing: MacSpacing.xs) {
+                                                Image(systemName: "icloud.slash")
+                                                    .foregroundStyle(.orange)
+                                                Text(cloudError)
+                                                    .font(MacTypography.captionMedium)
+                                                Button {
+                                                    model.dismissCloudTransferError()
+                                                } label: {
+                                                    Image(systemName: "xmark")
+                                                        .font(.system(size: 10, weight: .semibold))
+                                                }
+                                                .buttonStyle(.borderless)
+                                            }
+                                            .padding(.horizontal, MacSpacing.md)
+                                            .padding(.vertical, MacSpacing.xs)
+                                            .macFloatingSurface(in: Capsule())
                                         }
                                         if let jobLabel = snap.backgroundJobLabel {
                                             HStack(spacing: MacSpacing.xs) {

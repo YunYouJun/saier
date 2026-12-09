@@ -177,6 +177,11 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
     var canvasHeight: UInt32 = 1024
     var hasUnsavedChanges: Bool = false
     var currentProjectPath: String? = nil
+    var externalConflictPath: String? = nil
+    var syncLibraryDir: String? = nil
+    var suggestedCloudProvider: String? = nil
+    var suggestedCloudLibraryDir: String? = nil
+    var syncLibraryStatus: String = ""
     var autosaveAvailable: Bool = false
     var pendingCrashSummary: String? = nil
     var tool: String = "pen"
@@ -277,6 +282,11 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
         case canvasHeight = "canvas_height"
         case hasUnsavedChanges = "has_unsaved_changes"
         case currentProjectPath = "current_project_path"
+        case externalConflictPath = "external_conflict_path"
+        case syncLibraryDir = "sync_library_dir"
+        case suggestedCloudProvider = "suggested_cloud_provider"
+        case suggestedCloudLibraryDir = "suggested_cloud_library_dir"
+        case syncLibraryStatus = "sync_library_status"
         case autosaveAvailable = "autosave_available"
         case pendingCrashSummary = "pending_crash_summary"
         case tool
@@ -468,6 +478,43 @@ private final class StudioHandleBox {
     }
 }
 
+private final class CloudWatcherBox {
+    var activeDocumentTransfers: [UUID: CloudCoordinateCancellable] = [:]
+    var activeLibraryRequestID: UUID?
+    var activeLibraryDirPath: String?
+    var activeLibraryCancellable: CloudCoordinateCancellable?
+    var watchedProjectPath: String?
+    var projectPresenter: (any CloudFilePresenterToken)?
+    var watchedLibraryPath: String?
+    var libraryPresenter: (any CloudFilePresenterToken)?
+
+    func cancelAllDocumentTransfers() {
+        let items = Array(activeDocumentTransfers.values)
+        activeDocumentTransfers.removeAll()
+        for item in items {
+            item.cancel()
+        }
+    }
+
+    func invalidate() {
+        cancelAllDocumentTransfers()
+        activeLibraryRequestID = nil
+        activeLibraryDirPath = nil
+        activeLibraryCancellable?.cancel()
+        activeLibraryCancellable = nil
+        projectPresenter?.stop()
+        projectPresenter = nil
+        watchedProjectPath = nil
+        libraryPresenter?.stop()
+        libraryPresenter = nil
+        watchedLibraryPath = nil
+    }
+
+    deinit {
+        invalidate()
+    }
+}
+
 @MainActor
 @Observable
 final class StudioModel {
@@ -477,6 +524,8 @@ final class StudioModel {
     var navigatorImage: CGImage? = nil
     var referenceImage: CGImage? = nil
     var splitPreviewImage: CGImage? = nil
+    var cloudTransferStatus: CloudTransferStatus? = nil
+    var cloudTransferError: String? = nil
     var isInspectorPresented: Bool = true
     var inspectorTab: InspectorTab = .layers
     var isImmersive: Bool = false
@@ -487,6 +536,8 @@ final class StudioModel {
     var showBlenderPopover: Bool = false
 
     @ObservationIgnored weak var hostWindow: NSWindow?
+    @ObservationIgnored var cloudCoordinator: any CloudDocumentCoordinating = LiveCloudDocumentCoordinator()
+    @ObservationIgnored private let cloudWatcherBox = CloudWatcherBox()
     @ObservationIgnored var panelPresenter: ((NSSavePanel, @escaping @MainActor () -> Void, @escaping @MainActor (URL) -> Void) -> Void)?
     @ObservationIgnored var onRequestRender: (() -> Void)?
     @ObservationIgnored var onStateChanged: (() -> Void)?
@@ -604,6 +655,9 @@ final class StudioModel {
         onRequestRender = nil
         onStateChanged = nil
         isDestroyed = true
+        cloudWatcherBox.invalidate()
+        cloudTransferStatus = nil
+        cloudTransferError = nil
         autosaveTimer?.invalidate()
         autosaveTimer = nil
         bgPollTimer?.invalidate()
@@ -652,6 +706,7 @@ final class StudioModel {
             refreshSplitPreviewImage()
             syncedSplitRev = decoded.splitPreview.rev
         }
+        syncCloudWatchers(for: decoded)
         onStateChanged?()
     }
 
@@ -897,15 +952,23 @@ final class StudioModel {
         let dontSaveBtn = alert.addButton(withTitle: L10n.dontSave(isZh: isZh))
         dontSaveBtn.hasDestructiveAction = true
 
-        let targetTabId = snapshot.tabs.first(where: { $0.active })?.id
+        let targetTab = snapshot.tabs.first(where: { $0.active })
+        let targetTabId = targetTab?.id
+        let targetDocGen = targetTab?.documentGeneration
         let handleResponse: @MainActor (NSApplication.ModalResponse) -> Void = { [weak self] response in
             guard let self else { return }
-            let activateTarget: @MainActor () -> Bool = {
-                guard let targetTabId else { return true }
+            let activateTarget: @MainActor (Bool) -> Bool = { requireClean in
+                guard let targetTabId else {
+                    return !requireClean || !self.snapshot.hasUnsavedChanges
+                }
                 guard let idx = self.snapshot.tabs.firstIndex(where: { $0.id == targetTabId }) else {
                     return false
                 }
-                if !self.snapshot.tabs[idx].active {
+                let tab = self.snapshot.tabs[idx]
+                if requireClean && (tab.dirty || (targetDocGen != nil && tab.documentGeneration != targetDocGen)) {
+                    return false
+                }
+                if !tab.active {
                     self.switchDocumentTab(idx)
                 }
                 return true
@@ -913,11 +976,11 @@ final class StudioModel {
             switch response {
             case .alertFirstButtonReturn:
                 self.saveProject(tabId: targetTabId) { [weak self] saved in
-                    guard let self, saved, activateTarget() else { return }
+                    guard let self, saved, activateTarget(true) else { return }
                     self.newCanvas(width: width, height: height)
                 }
             case .alertThirdButtonReturn:
-                guard activateTarget() else { return }
+                guard activateTarget(false) else { return }
                 self.newCanvas(width: width, height: height)
             default:
                 break
@@ -981,12 +1044,202 @@ final class StudioModel {
         return links.intValue > 1
     }
 
-    private func loadDocumentReplacingActiveTab(path: String) {
-        let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
+    private func dispatchOpenDocument(displayPath: String, stagedPath: String?) {
+        if let stagedPath {
+            let ext = URL(fileURLWithPath: displayPath).pathExtension.lowercased()
+            if ext == "psd" {
+                dispatch(["type": "drop_file", "path": stagedPath])
+            } else {
+                dispatch([
+                    "type": "load_project_from_staged",
+                    "display_path": displayPath,
+                    "staged_path": stagedPath,
+                ])
+            }
+            return
+        }
+        let ext = URL(fileURLWithPath: displayPath).pathExtension.lowercased()
         if ext == "psd" {
-            dispatch(["type": "drop_file", "path": path])
+            dispatch(["type": "drop_file", "path": displayPath])
         } else {
-            dispatch(["type": "load_project_from", "path": path])
+            dispatch(["type": "load_project_from", "path": displayPath])
+        }
+    }
+
+    private func loadDocumentReplacingActiveTab(path: String) {
+        loadOrHydrateDocument(path: path, inNewTab: false)
+    }
+
+    private func loadOrHydrateDocument(path: String, inNewTab: Bool) {
+        let url = URL(fileURLWithPath: path)
+        let state = cloudCoordinator.inspect(url)
+        if case let .local(localURL) = state {
+            if inNewTab {
+                newDocumentTab()
+            }
+            dispatchOpenDocument(displayPath: localURL.path, stagedPath: nil)
+            return
+        }
+
+        if !inNewTab {
+            cloudWatcherBox.cancelAllDocumentTransfers()
+        }
+        let requestID = UUID()
+        let activeTabBefore = snapshot.tabs.first(where: { $0.active })
+        let expectedTabId = activeTabBefore?.id
+        let expectedDocGen = activeTabBefore?.documentGeneration
+
+        cloudTransferError = nil
+        cloudTransferStatus = CloudTransferStatus(
+            requestID: requestID,
+            displayName: state.logicalURL.lastPathComponent,
+            kind: state.isEvicted ? .downloadingDocument : .coordinatingDocument
+        )
+
+        let token = cloudCoordinator.coordinateRead(for: state) { [weak self] result in
+            Task { @MainActor [weak self] in
+                let cleanupStaged: () -> Void = {
+                    if case let .success(payload) = result, let staged = payload.stagedURL {
+                        try? FileManager.default.removeItem(at: staged.deletingLastPathComponent())
+                    }
+                }
+                guard let self, !self.isDestroyed else {
+                    cleanupStaged()
+                    return
+                }
+                guard self.cloudWatcherBox.activeDocumentTransfers.removeValue(forKey: requestID) != nil else {
+                    cleanupStaged()
+                    return
+                }
+                if self.cloudTransferStatus?.requestID == requestID {
+                    self.cloudTransferStatus = nil
+                }
+
+                switch result {
+                case let .success(payload):
+                    defer {
+                        if let staged = payload.stagedURL {
+                            try? FileManager.default.removeItem(at: staged.deletingLastPathComponent())
+                        }
+                    }
+                    if inNewTab {
+                        self.newDocumentTab()
+                    } else if let expectedTabId {
+                        let currentTab = self.snapshot.tabs.first(where: { $0.id == expectedTabId })
+                        let activeNow = self.snapshot.tabs.first(where: { $0.active })
+                        let becameDirty = currentTab?.dirty ?? self.snapshot.hasUnsavedChanges
+                        let tabChanged = currentTab == nil
+                            || (expectedDocGen != nil && currentTab?.documentGeneration != expectedDocGen)
+                            || activeNow?.id != expectedTabId
+                        if becameDirty || tabChanged {
+                            self.newDocumentTab()
+                        }
+                    } else if self.snapshot.hasUnsavedChanges {
+                        self.newDocumentTab()
+                    }
+                    self.dispatchOpenDocument(
+                        displayPath: payload.logicalURL.path,
+                        stagedPath: payload.stagedURL?.path
+                    )
+
+                case let .failure(error):
+                    if error is CancellationError {
+                        return
+                    }
+                    let nsErr = error as NSError
+                    if nsErr.domain == NSCocoaErrorDomain && nsErr.code == NSUserCancelledError {
+                        return
+                    }
+                    self.cloudTransferError = L10n.pick(
+                        self.isZh,
+                        "无法从云端加载「\(state.logicalURL.lastPathComponent)」：\(error.localizedDescription)",
+                        "Could not download \"\(state.logicalURL.lastPathComponent)\": \(error.localizedDescription)"
+                    )
+                }
+            }
+        }
+        cloudWatcherBox.activeDocumentTransfers[requestID] = token
+    }
+
+    func cancelCloudTransfer() {
+        cloudWatcherBox.cancelAllDocumentTransfers()
+        cloudWatcherBox.activeLibraryRequestID = nil
+        cloudWatcherBox.activeLibraryDirPath = nil
+        cloudWatcherBox.activeLibraryCancellable?.cancel()
+        cloudWatcherBox.activeLibraryCancellable = nil
+        cloudTransferStatus = nil
+    }
+
+    func dismissCloudTransferError() {
+        cloudTransferError = nil
+    }
+
+    private func syncCloudWatchers(for decoded: MacStudioSnapshot) {
+        if cloudWatcherBox.watchedProjectPath != decoded.currentProjectPath {
+            cloudWatcherBox.projectPresenter?.stop()
+            cloudWatcherBox.projectPresenter = nil
+            cloudWatcherBox.watchedProjectPath = decoded.currentProjectPath
+
+            if let projPath = decoded.currentProjectPath, !projPath.isEmpty {
+                let url = URL(fileURLWithPath: projPath)
+                if cloudCoordinator.inspect(url).requiresCoordination {
+                    cloudWatcherBox.projectPresenter = cloudCoordinator.makeFilePresenter(
+                        for: url,
+                        watchSubitems: false
+                    ) { [weak self] in
+                        Task { @MainActor [weak self] in
+                            guard let self, !self.isDestroyed else { return }
+                            self.checkExternalFileChanges()
+                        }
+                    }
+                }
+            }
+        }
+
+        if cloudWatcherBox.watchedLibraryPath != decoded.syncLibraryDir {
+            cloudWatcherBox.libraryPresenter?.stop()
+            cloudWatcherBox.libraryPresenter = nil
+            cloudWatcherBox.watchedLibraryPath = decoded.syncLibraryDir
+            cloudWatcherBox.activeLibraryRequestID = nil
+            cloudWatcherBox.activeLibraryDirPath = nil
+            cloudWatcherBox.activeLibraryCancellable?.cancel()
+            cloudWatcherBox.activeLibraryCancellable = nil
+
+            if let libPath = decoded.syncLibraryDir, !libPath.isEmpty {
+                let url = URL(fileURLWithPath: libPath, isDirectory: true)
+                cloudWatcherBox.libraryPresenter = cloudCoordinator.makeFilePresenter(
+                    for: url,
+                    watchSubitems: true
+                ) { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self, !self.isDestroyed else { return }
+                        self.hydrateCloudLibrary(in: libPath, refreshEvenIfZero: true)
+                    }
+                }
+                hydrateCloudLibrary(in: libPath, refreshEvenIfZero: false)
+            }
+        }
+    }
+
+    private func hydrateCloudLibrary(in directoryPath: String, refreshEvenIfZero: Bool) {
+        cloudWatcherBox.activeLibraryCancellable?.cancel()
+        let requestID = UUID()
+        cloudWatcherBox.activeLibraryRequestID = requestID
+        cloudWatcherBox.activeLibraryDirPath = directoryPath
+        let dirURL = URL(fileURLWithPath: directoryPath, isDirectory: true)
+        cloudWatcherBox.activeLibraryCancellable = cloudCoordinator.hydrateUbiquitousLibrary(in: dirURL) { [weak self] hydratedCount in
+            Task { @MainActor [weak self] in
+                guard let self, !self.isDestroyed else { return }
+                guard self.cloudWatcherBox.activeLibraryRequestID == requestID,
+                      self.cloudWatcherBox.activeLibraryDirPath == directoryPath else {
+                    return
+                }
+                self.cloudWatcherBox.activeLibraryCancellable = nil
+                self.cloudWatcherBox.activeLibraryRequestID = nil
+                if hydratedCount > 0 || refreshEvenIfZero {
+                    self.dispatch(["type": "sync_library_now"])
+                }
+            }
         }
     }
 
@@ -1012,15 +1265,23 @@ final class StudioModel {
         let dontSaveBtn = alert.addButton(withTitle: L10n.dontSave(isZh: isZh))
         dontSaveBtn.hasDestructiveAction = true
 
-        let targetTabId = snapshot.tabs.first(where: { $0.active })?.id
+        let targetTab = snapshot.tabs.first(where: { $0.active })
+        let targetTabId = targetTab?.id
+        let targetDocGen = targetTab?.documentGeneration
         let handleResponse: @MainActor (NSApplication.ModalResponse) -> Void = { [weak self] response in
             guard let self else { return }
-            let activateTarget: @MainActor () -> Bool = {
-                guard let targetTabId else { return true }
+            let activateTarget: @MainActor (Bool) -> Bool = { requireClean in
+                guard let targetTabId else {
+                    return !requireClean || !self.snapshot.hasUnsavedChanges
+                }
                 guard let idx = self.snapshot.tabs.firstIndex(where: { $0.id == targetTabId }) else {
                     return false
                 }
-                if !self.snapshot.tabs[idx].active {
+                let tab = self.snapshot.tabs[idx]
+                if requireClean && (tab.dirty || (targetDocGen != nil && tab.documentGeneration != targetDocGen)) {
+                    return false
+                }
+                if !tab.active {
                     self.switchDocumentTab(idx)
                 }
                 return true
@@ -1028,11 +1289,16 @@ final class StudioModel {
             switch response {
             case .alertFirstButtonReturn:
                 self.saveProject(tabId: targetTabId) { [weak self] saved in
-                    guard let self, saved, activateTarget() else { return }
+                    guard let self, saved else { return }
+                    if !activateTarget(true) {
+                        // User made new edits while async save ran: open in a new tab instead of discarding.
+                        self.loadOrHydrateDocument(path: path, inNewTab: true)
+                        return
+                    }
                     self.loadDocumentReplacingActiveTab(path: path)
                 }
             case .alertThirdButtonReturn:
-                guard activateTarget() else { return }
+                guard activateTarget(false) else { return }
                 self.loadDocumentReplacingActiveTab(path: path)
             default:
                 break
@@ -1060,13 +1326,223 @@ final class StudioModel {
         if let psdType = UTType(filenameExtension: "psd") { types.append(psdType) }
         panel.allowedContentTypes = types
         presentPanel(panel) { [weak self] url in
-            let ext = url.pathExtension.lowercased()
+            guard let self else { return }
+            let ext = self.cloudCoordinator.logicalExtension(for: url)
             if Self.documentReplacingExtensions.contains(ext) {
-                self?.openProjectSafely(path: url.path)
+                self.openProjectSafely(path: url.path)
             } else {
-                self?.dispatch(["type": "import_image_as_layer", "path": url.path])
+                self.dispatch(["type": "import_image_as_layer", "path": url.path])
             }
         }
+    }
+
+    private struct CoordinatedSavePrepDTO: Decodable {
+        let ok: Bool
+        let error: String?
+        let saveId: UInt64
+        let stagingPath: String
+        let destPath: String
+        let expectedFpMode: String
+        let expectedFpLen: UInt64?
+        let expectedFpHash: UInt64?
+
+        enum CodingKeys: String, CodingKey {
+            case ok, error
+            case saveId = "save_id"
+            case stagingPath = "staging_path"
+            case destPath = "dest_path"
+            case expectedFpMode = "expected_fp_mode"
+            case expectedFpLen = "expected_fp_len"
+            case expectedFpHash = "expected_fp_hash"
+        }
+    }
+
+    private struct CoordinatedPublishResDTO: Decodable {
+        let outcome: String
+        let newFpLen: UInt64?
+        let newFpHash: UInt64?
+        let message: String?
+
+        enum CodingKeys: String, CodingKey {
+            case outcome
+            case newFpLen = "new_fp_len"
+            case newFpHash = "new_fp_hash"
+            case message
+        }
+    }
+
+    private func shouldCoordinateSave(to path: String) -> Bool {
+        let url = URL(fileURLWithPath: path)
+        if cloudCoordinator.inspect(url).requiresCoordination
+            || cloudCoordinator.inspect(url.deletingLastPathComponent()).requiresCoordination
+        {
+            return true
+        }
+        return cloudWatcherBox.projectPresenter != nil && cloudWatcherBox.watchedProjectPath == path
+    }
+
+    private func performCoordinatedSave(
+        explicitPath: String?,
+        targetPath: String,
+        tabId: UInt64?,
+        expectedGeneration: UInt64?,
+        forceOverwrite: Bool,
+        noClobber: Bool = false,
+        completion: @escaping @MainActor (Bool) -> Void
+    ) {
+        guard let handle = activeHandle else {
+            completion(false)
+            return
+        }
+        var reqObj: [String: Any] = [
+            "force_overwrite": forceOverwrite,
+            "no_clobber": noClobber,
+        ]
+        if let explicitPath { reqObj["path"] = explicitPath }
+        if let tabId { reqObj["tab_id"] = Int(tabId) }
+        if let expectedGeneration { reqObj["expected_generation"] = expectedGeneration }
+
+        guard let reqData = try? JSONSerialization.data(withJSONObject: reqObj),
+              let reqStr = String(data: reqData, encoding: .utf8),
+              let prepPtr = reqStr.withCString({ saier_studio_prepare_coordinated_save_json(handle, $0) })
+        else {
+            completion(false)
+            return
+        }
+        defer { saier_studio_free_string(prepPtr) }
+        let prepJson = String(cString: prepPtr)
+        guard let prepData = prepJson.data(using: .utf8),
+              let prep = try? JSONDecoder().decode(CoordinatedSavePrepDTO.self, from: prepData)
+        else {
+            completion(false)
+            return
+        }
+        guard prep.ok else {
+            syncFromEngine(force: true)
+            onRequestRender?()
+            completion(false)
+            return
+        }
+
+        let requestID = UUID()
+        let destURL = URL(fileURLWithPath: prep.destPath)
+        let stagingPath = prep.stagingPath
+        let fpMode = prep.expectedFpMode
+        let fpLen = prep.expectedFpLen
+        let fpHash = prep.expectedFpHash
+
+        cloudTransferError = nil
+        cloudTransferStatus = CloudTransferStatus(
+            requestID: requestID,
+            displayName: URL(fileURLWithPath: targetPath).lastPathComponent,
+            kind: .coordinatingSave
+        )
+
+        let token = cloudCoordinator.coordinateWrite(
+            to: destURL,
+            presenter: cloudWatcherBox.projectPresenter,
+            writer: { coordinatedURL in
+                var pubReq: [String: Any] = [
+                    "staging_path": stagingPath,
+                    "dest_path": coordinatedURL.path,
+                    "expected_fp_mode": fpMode,
+                ]
+                if let fpLen { pubReq["expected_fp_len"] = fpLen }
+                if let fpHash { pubReq["expected_fp_hash"] = fpHash }
+                guard let reqBytes = try? JSONSerialization.data(withJSONObject: pubReq),
+                      let reqStr = String(data: reqBytes, encoding: .utf8),
+                      let outPtr = reqStr.withCString({ saier_studio_publish_staged_project_json($0) })
+                else {
+                    return .failure(CocoaError(.fileWriteUnknown))
+                }
+                defer { saier_studio_free_string(outPtr) }
+                let outStr = String(cString: outPtr)
+                guard let data = outStr.data(using: .utf8) else {
+                    return .failure(CocoaError(.fileWriteUnknown))
+                }
+                return .success(data)
+            },
+            completion: { [weak self] result in
+                Task { @MainActor [weak self] in
+                    guard let self, !self.isDestroyed, let activeHandle = self.activeHandle else {
+                        completion(false)
+                        return
+                    }
+                    let wasActive = self.cloudWatcherBox.activeDocumentTransfers.removeValue(forKey: requestID) != nil
+                    if !wasActive {
+                        // If cancel happened after disk publish already succeeded, still finalize so
+                        // `last_loaded_file_fingerprint` stays accurate.
+                        if case let .success(data) = result,
+                           let parsed = try? JSONDecoder().decode(CoordinatedPublishResDTO.self, from: data),
+                           parsed.outcome == "ok"
+                        {
+                            var okFin: [String: Any] = ["save_id": prep.saveId, "outcome": "ok"]
+                            if let len = parsed.newFpLen { okFin["new_fp_len"] = len }
+                            if let hash = parsed.newFpHash { okFin["new_fp_hash"] = hash }
+                            var didFinalize = false
+                            if let finData = try? JSONSerialization.data(withJSONObject: okFin),
+                               let finStr = String(data: finData, encoding: .utf8)
+                            {
+                                didFinalize = finStr.withCString { saier_studio_finalize_coordinated_save_json(activeHandle, $0) }
+                            }
+                            self.syncFromEngine(force: true)
+                            self.onRequestRender?()
+                            completion(didFinalize)
+                            return
+                        }
+                        let finReq: [String: Any] = [
+                            "save_id": prep.saveId,
+                            "outcome": "error",
+                            "error_message": "Cancelled",
+                        ]
+                        if let finData = try? JSONSerialization.data(withJSONObject: finReq),
+                           let finStr = String(data: finData, encoding: .utf8)
+                        {
+                            _ = finStr.withCString { saier_studio_finalize_coordinated_save_json(activeHandle, $0) }
+                        }
+                        completion(false)
+                        return
+                    }
+                    if self.cloudTransferStatus?.requestID == requestID {
+                        self.cloudTransferStatus = nil
+                    }
+
+                    var finReq: [String: Any] = ["save_id": prep.saveId]
+                    switch result {
+                    case let .success(data):
+                        if let parsed = try? JSONDecoder().decode(CoordinatedPublishResDTO.self, from: data) {
+                            finReq["outcome"] = parsed.outcome
+                            if let len = parsed.newFpLen { finReq["new_fp_len"] = len }
+                            if let hash = parsed.newFpHash { finReq["new_fp_hash"] = hash }
+                            if let msg = parsed.message { finReq["error_message"] = msg }
+                        } else {
+                            finReq["outcome"] = "error"
+                            finReq["error_message"] = "Invalid publish response"
+                        }
+                    case let .failure(error):
+                        finReq["outcome"] = "error"
+                        finReq["error_message"] = error.localizedDescription
+                        if !(error is CancellationError) {
+                            let nsErr = error as NSError
+                            if !(nsErr.domain == NSCocoaErrorDomain && nsErr.code == NSUserCancelledError) {
+                                self.cloudTransferError = error.localizedDescription
+                            }
+                        }
+                    }
+
+                    var ok = false
+                    if let finData = try? JSONSerialization.data(withJSONObject: finReq),
+                       let finStr = String(data: finData, encoding: .utf8)
+                    {
+                        ok = finStr.withCString { saier_studio_finalize_coordinated_save_json(activeHandle, $0) }
+                    }
+                    self.syncFromEngine(force: true)
+                    self.onRequestRender?()
+                    completion(ok)
+                }
+            }
+        )
+        cloudWatcherBox.activeDocumentTransfers[requestID] = token
     }
 
     func saveProject(tabId: UInt64? = nil, completion: (@MainActor (Bool) -> Void)? = nil) {
@@ -1080,7 +1556,19 @@ final class StudioModel {
             if !targetTab.active {
                 switchDocumentTab(targetTab.index)
             }
-            if snapshot.currentProjectPath != nil {
+            if let existingPath = snapshot.currentProjectPath {
+                if shouldCoordinateSave(to: existingPath) {
+                    performCoordinatedSave(
+                        explicitPath: nil,
+                        targetPath: existingPath,
+                        tabId: targetId,
+                        expectedGeneration: targetDocGen,
+                        forceOverwrite: false
+                    ) { ok in
+                        completion?(ok)
+                    }
+                    return
+                }
                 let ok = dispatch([
                     "type": "save_project",
                     "tab_id": Int(targetId),
@@ -1092,7 +1580,19 @@ final class StudioModel {
                     completion?(ok)
                 }
             }
-        } else if snapshot.currentProjectPath != nil {
+        } else if let existingPath = snapshot.currentProjectPath {
+            if shouldCoordinateSave(to: existingPath) {
+                performCoordinatedSave(
+                    explicitPath: nil,
+                    targetPath: existingPath,
+                    tabId: nil,
+                    expectedGeneration: nil,
+                    forceOverwrite: false
+                ) { ok in
+                    completion?(ok)
+                }
+                return
+            }
             let ok = dispatch(["type": "save_project"])
             completion?(ok)
         } else {
@@ -1176,6 +1676,18 @@ final class StudioModel {
                     } else {
                         dupAlert.runModal()
                         completion(false, [])
+                    }
+                    return
+                }
+                if self.shouldCoordinateSave(to: url.path) {
+                    self.performCoordinatedSave(
+                        explicitPath: url.path,
+                        targetPath: url.path,
+                        tabId: targetTabId,
+                        expectedGeneration: targetDocGen,
+                        forceOverwrite: false
+                    ) { ok in
+                        completion(ok, ok ? Self.canonicalDestinationKeys(url.path) : [])
                     }
                     return
                 }
@@ -1617,11 +2129,121 @@ final class StudioModel {
     func discardAutosave() { dispatch(["type": "discard_autosave"]) }
     func discardOwnedAutosaves() { dispatch(["type": "discard_owned_autosaves"]) }
     func dismissCrashNotice() { dispatch(["type": "dismiss_crash_notice"]) }
+    func checkExternalFileChanges() { dispatch(["type": "check_external_file_changes"]) }
+    private static func buildConflictCopyURL(for originalPath: String) -> URL {
+        let original = URL(fileURLWithPath: originalPath)
+        let parent = original.deletingLastPathComponent()
+        let ext = original.pathExtension.isEmpty ? "saier" : original.pathExtension
+        let stemBase = original.deletingPathExtension().lastPathComponent
+        let stem = stemBase.isEmpty ? "project" : stemBase
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.timeZone = TimeZone(secondsFromGMT: 0)
+        fmt.dateFormat = "yyyy-MM-dd HH-mm-ss"
+        let stamp = fmt.string(from: Date())
+
+        let first = parent.appendingPathComponent("\(stem) (conflict \(stamp)).\(ext)")
+        if !FileManager.default.fileExists(atPath: first.path) {
+            return first
+        }
+        for n in 2...999 {
+            let candidate = parent.appendingPathComponent("\(stem) (conflict \(stamp)-\(n)).\(ext)")
+            if !FileManager.default.fileExists(atPath: candidate.path) {
+                return candidate
+            }
+        }
+        return parent.appendingPathComponent("\(stem) (conflict \(stamp)-\(ProcessInfo.processInfo.processIdentifier)).\(ext)")
+    }
+
+    func resolveConflictSaveCopy() {
+        if let conflictPath = snapshot.externalConflictPath ?? snapshot.currentProjectPath,
+           shouldCoordinateSave(to: conflictPath)
+        {
+            let copyURL = Self.buildConflictCopyURL(for: conflictPath)
+            performCoordinatedSave(
+                explicitPath: copyURL.path,
+                targetPath: copyURL.path,
+                tabId: nil,
+                expectedGeneration: nil,
+                forceOverwrite: false,
+                noClobber: true,
+                completion: { _ in }
+            )
+            return
+        }
+        dispatch(["type": "resolve_conflict_save_copy"])
+    }
+    func resolveConflictReload() {
+        if let target = snapshot.externalConflictPath ?? snapshot.currentProjectPath,
+           cloudCoordinator.inspect(URL(fileURLWithPath: target)).requiresCoordination
+        {
+            loadOrHydrateDocument(path: target, inNewTab: false)
+            return
+        }
+        dispatch(["type": "resolve_conflict_reload"])
+    }
+    func resolveConflictOverwrite() {
+        if let conflictPath = snapshot.externalConflictPath ?? snapshot.currentProjectPath,
+           shouldCoordinateSave(to: conflictPath)
+        {
+            performCoordinatedSave(
+                explicitPath: conflictPath,
+                targetPath: conflictPath,
+                tabId: nil,
+                expectedGeneration: nil,
+                forceOverwrite: true,
+                completion: { _ in }
+            )
+            return
+        }
+        dispatch(["type": "resolve_conflict_overwrite"])
+    }
+    func dismissExternalConflict() { dispatch(["type": "dismiss_external_conflict"]) }
+    func setSyncLibraryDir(_ path: String?, persistPrefs: Bool = true) {
+        var cmd: [String: Any] = [
+            "type": "set_sync_library_dir",
+            "persist_prefs": persistPrefs,
+        ]
+        if let path {
+            cmd["path"] = path
+        }
+        dispatch(cmd)
+    }
+    func syncLibraryNow() {
+        dispatch(["type": "sync_library_now"])
+        if let libPath = snapshot.syncLibraryDir, !libPath.isEmpty {
+            hydrateCloudLibrary(in: libPath, refreshEvenIfZero: false)
+        }
+    }
+    func revealSyncLibraryDir() { dispatch(["type": "reveal_sync_library_dir"]) }
+    func chooseSyncLibraryFolderPanel(onSelected: @escaping @MainActor (String) -> Void) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.message = L10n.pick(
+            isZh,
+            "选择用于多设备同步的资源库目录（推荐 iCloud Drive / OneDrive / Dropbox 中的 SaierLibrary 文件夹）",
+            "Choose a folder to sync your artist library (e.g. a SaierLibrary folder inside iCloud Drive / OneDrive / Dropbox)"
+        )
+        panel.prompt = L10n.pick(isZh, "选择目录", "Choose Folder")
+        if let current = snapshot.syncLibraryDir, !current.isEmpty {
+            panel.directoryURL = URL(fileURLWithPath: current)
+        }
+        presentPanel(
+            panel,
+            onCancel: {},
+            onComplete: { url in
+                onSelected(url.path)
+            }
+        )
+    }
 
     func handleDroppedURLs(_ urls: [URL]) {
         var docPaths: [String] = []
         for url in urls {
-            let ext = url.pathExtension.lowercased()
+            let ext = cloudCoordinator.logicalExtension(for: url)
             if Self.documentReplacingExtensions.contains(ext) {
                 docPaths.append(url.path)
             } else {
@@ -1635,10 +2257,9 @@ final class StudioModel {
         }
         for (idx, path) in docPaths.enumerated() {
             if idx == 0 && !snapshot.hasUnsavedChanges && snapshot.currentProjectPath == nil {
-                loadDocumentReplacingActiveTab(path: path)
+                loadOrHydrateDocument(path: path, inNewTab: false)
             } else {
-                newDocumentTab()
-                loadDocumentReplacingActiveTab(path: path)
+                loadOrHydrateDocument(path: path, inNewTab: true)
             }
         }
     }
@@ -1770,7 +2391,7 @@ final class StudioModel {
     func cropToSelection() { dispatch(["type": "crop_to_selection"]) }
 
     func openRecentArtwork(path: String) {
-        let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
+        let ext = cloudCoordinator.logicalExtension(for: URL(fileURLWithPath: path))
         if Self.documentReplacingExtensions.contains(ext) {
             openProjectSafely(path: path)
         } else {

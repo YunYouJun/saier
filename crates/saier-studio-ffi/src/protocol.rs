@@ -13,6 +13,10 @@ use saier_studio::prefs::SplitViewMode;
 use saier_studio::rulers::{RulerMode, SymmetryMode};
 use serde::{Deserialize, Serialize};
 
+const fn default_true() -> bool {
+    true
+}
+
 /// Flattened, UI-ready projection of a single layer row for native frontends.
 #[derive(Clone, Debug, Serialize)]
 pub struct MacLayerItem {
@@ -127,6 +131,11 @@ pub struct MacStudioSnapshot {
     pub canvas_height: u32,
     pub has_unsaved_changes: bool,
     pub current_project_path: Option<String>,
+    pub external_conflict_path: Option<String>,
+    pub sync_library_dir: Option<String>,
+    pub suggested_cloud_provider: Option<String>,
+    pub suggested_cloud_library_dir: Option<String>,
+    pub sync_library_status: String,
     pub autosave_available: bool,
     pub pending_crash_summary: Option<String>,
     pub tool: String,
@@ -399,6 +408,10 @@ pub enum MacStudioCommand {
     LoadProjectFrom {
         path: String,
     },
+    LoadProjectFromStaged {
+        display_path: String,
+        staged_path: String,
+    },
     ExportPngTo {
         path: String,
     },
@@ -416,6 +429,18 @@ pub enum MacStudioCommand {
     DiscardAutosave,
     DiscardOwnedAutosaves,
     DismissCrashNotice,
+    CheckExternalFileChanges,
+    ResolveConflictSaveCopy,
+    ResolveConflictReload,
+    ResolveConflictOverwrite,
+    DismissExternalConflict,
+    SetSyncLibraryDir {
+        path: Option<String>,
+        #[serde(default = "default_true")]
+        persist_prefs: bool,
+    },
+    SyncLibraryNow,
+    RevealSyncLibraryDir,
     DropFile {
         path: String,
     },
@@ -867,6 +892,11 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
         canvas_height: vm.canvas_height,
         has_unsaved_changes: vm.has_unsaved_changes,
         current_project_path: vm.current_project_path,
+        external_conflict_path: vm.external_conflict_path,
+        sync_library_dir: vm.sync_library_dir,
+        suggested_cloud_provider: vm.suggested_cloud_provider,
+        suggested_cloud_library_dir: vm.suggested_cloud_library_dir,
+        sync_library_status: vm.sync_library_status,
         autosave_available: vm.autosave_available,
         pending_crash_summary: vm.pending_crash_summary,
         tool: tool_to_str(vm.tool).to_owned(),
@@ -1139,6 +1169,13 @@ pub fn apply_mac_command(
         MacStudioCommand::LoadProjectFrom { path } => {
             StudioAction::LoadProjectFrom(PathBuf::from(path))
         }
+        MacStudioCommand::LoadProjectFromStaged {
+            display_path,
+            staged_path,
+        } => StudioAction::LoadProjectFromStaged {
+            display_path: PathBuf::from(display_path),
+            staged_path: PathBuf::from(staged_path),
+        },
         MacStudioCommand::ExportPngTo { path } => StudioAction::ExportPngTo(PathBuf::from(path)),
         MacStudioCommand::ExportPsdTo { path } => StudioAction::ExportPsdTo(PathBuf::from(path)),
         MacStudioCommand::ImportImageAsLayer { path } => {
@@ -1155,6 +1192,23 @@ pub fn apply_mac_command(
         MacStudioCommand::DiscardAutosave => StudioAction::DiscardAutosave,
         MacStudioCommand::DiscardOwnedAutosaves => StudioAction::DiscardOwnedAutosaves,
         MacStudioCommand::DismissCrashNotice => StudioAction::DismissCrashNotice,
+        MacStudioCommand::CheckExternalFileChanges => StudioAction::CheckExternalFileChanges,
+        MacStudioCommand::ResolveConflictSaveCopy => StudioAction::ResolveConflictSaveCopy,
+        MacStudioCommand::ResolveConflictReload => StudioAction::ResolveConflictReload,
+        MacStudioCommand::ResolveConflictOverwrite => StudioAction::ResolveConflictOverwrite,
+        MacStudioCommand::DismissExternalConflict => StudioAction::DismissExternalConflict,
+        MacStudioCommand::SetSyncLibraryDir {
+            path,
+            persist_prefs,
+        } => {
+            if persist_prefs {
+                StudioAction::SetSyncLibraryDir(path.map(PathBuf::from))
+            } else {
+                StudioAction::SetSyncLibraryDirWithoutPersist(path.map(PathBuf::from))
+            }
+        }
+        MacStudioCommand::SyncLibraryNow => StudioAction::SyncLibraryNow,
+        MacStudioCommand::RevealSyncLibraryDir => StudioAction::RevealSyncLibraryDir,
         MacStudioCommand::DropFile { path } => StudioAction::DropFile(PathBuf::from(path)),
         // P0: Free Transform
         MacStudioCommand::BeginFreeTransform => StudioAction::BeginFreeTransform,

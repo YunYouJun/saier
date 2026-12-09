@@ -2389,3 +2389,921 @@ fn review12_blender_tab_isolation_depth_sync_pairing_bg_layer_order_and_install_
     }
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn studio_save_load_and_cross_env_mcp_lock_leave_zero_sidecar_pollution() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::process::{Command, Stdio};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "saier-studio-cloud-safe-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let proj_dir = tmp_dir.join("cloud_folder");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let proj_path = proj_dir.join("artwork.saier");
+
+    let mut ctrl = StudioController::new();
+    ctrl.set_autosave_dir_for_test(tmp_dir.join("autosave-gui"));
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 128,
+            height: 128,
+        },
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SaveProjectAs(proj_path.clone()),
+        1440.0,
+        900.0,
+    );
+    assert!(ctrl.last_save_succeeded());
+
+    let mut reader = StudioController::new();
+    reader.set_autosave_dir_for_test(tmp_dir.join("autosave-reader"));
+    reader.apply_action(
+        StudioAction::LoadProjectFrom(proj_path.clone()),
+        1440.0,
+        900.0,
+    );
+    assert_eq!(reader.view_model().canvas_width, 128);
+
+    let list_entries = || {
+        let mut names: Vec<String> = std::fs::read_dir(&proj_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(
+        list_entries(),
+        vec!["artwork.saier"],
+        "Studio save/load must leave zero .lock/.tmp/-wal/-shm files in user directory"
+    );
+
+    // Hold ProjectWriteLock in this process, then spawn `saier-studio mcp-stdio` with a
+    // different SAIER_APP_DATA_DIR and verify `project_io(load)` contends cleanly on the
+    // shared machine-local lock without creating any lock file in `proj_dir`.
+    let _write_lock = saier_storage::ProjectWriteLock::try_acquire(&proj_path).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_saier-studio"))
+        .env("SAIER_APP_DATA_DIR", tmp_dir.join("mcp-app-data"))
+        .arg("mcp-stdio")
+        .arg("--no-timelapse")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut out_reader = BufReader::new(stdout);
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} })
+    )
+    .unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "project_io",
+                "arguments": {
+                    "action": "load",
+                    "path": proj_path.to_string_lossy()
+                }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let mut init_line = String::new();
+    out_reader.read_line(&mut init_line).unwrap();
+    assert!(init_line.contains("\"id\":1"));
+
+    let mut load_line = String::new();
+    out_reader.read_line(&mut load_line).unwrap();
+    assert!(
+        load_line.contains("\"id\":2") && load_line.contains("locked by another writer"),
+        "expected mcp-stdio project_io(load) to contend on shared machine-local lock, got: {load_line}"
+    );
+
+    drop(stdin);
+    let _ = child.wait().unwrap();
+    drop(_write_lock);
+    assert_eq!(list_entries(), vec!["artwork.saier"]);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn external_sync_conflict_detection_and_three_way_resolution() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "saier-studio-conflict-ux-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let proj_path = tmp_dir.join("shared.saier");
+
+    // Initial save.
+    {
+        let mut init = StudioController::new();
+        init.set_autosave_dir_for_test(tmp_dir.join("autosave-init"));
+        init.apply_action(
+            StudioAction::NewCanvas {
+                width: 128,
+                height: 128,
+            },
+            1440.0,
+            900.0,
+        );
+        init.apply_action(
+            StudioAction::SaveProjectAs(proj_path.clone()),
+            1440.0,
+            900.0,
+        );
+        assert!(init.last_save_succeeded());
+    }
+
+    // Open in win1 and simulate an external sync update from another device.
+    let mut win1 = StudioController::new();
+    win1.set_autosave_dir_for_test(tmp_dir.join("autosave-w1"));
+    win1.apply_action(
+        StudioAction::LoadProjectFrom(proj_path.clone()),
+        1440.0,
+        900.0,
+    );
+    assert!(win1.view_model().external_conflict_path.is_none());
+
+    let write_external_revision = |extra_layers: usize| {
+        let mut ext = StudioController::new();
+        ext.set_autosave_dir_for_test(tmp_dir.join("autosave-ext"));
+        ext.apply_action(
+            StudioAction::LoadProjectFrom(proj_path.clone()),
+            1440.0,
+            900.0,
+        );
+        for _ in 0..extra_layers {
+            ext.apply_action(StudioAction::AddRasterLayer, 1440.0, 900.0);
+        }
+        ext.apply_action(StudioAction::SaveProject, 1440.0, 900.0);
+        assert!(ext.last_save_succeeded());
+        ext.view_model().layers.len()
+    };
+
+    let ext_v1_layers = write_external_revision(1);
+
+    // 1. Focus check detects external modification without saving.
+    win1.apply_action(StudioAction::CheckExternalFileChanges, 1440.0, 900.0);
+    assert!(win1.view_model().external_conflict_path.is_some());
+
+    // 2. Dismiss hides banner, but SaveProject still guards against overwrite & resurfaces banner.
+    win1.apply_action(StudioAction::DismissExternalConflict, 1440.0, 900.0);
+    assert!(win1.view_model().external_conflict_path.is_none());
+
+    win1.apply_action(StudioAction::AddVectorLayer, 1440.0, 900.0);
+    win1.apply_action(StudioAction::AddVectorLayer, 1440.0, 900.0);
+    let local_layers = win1.view_model().layers.len();
+    assert_ne!(local_layers, ext_v1_layers);
+
+    win1.apply_action(StudioAction::SaveProject, 1440.0, 900.0);
+    assert!(!win1.last_save_succeeded());
+    assert!(win1.view_model().external_conflict_path.is_some());
+
+    // 3. Per-tab isolation: switching to a fresh tab clears conflict banner, switching back restores it.
+    win1.apply_action(
+        StudioAction::NewDocumentTab {
+            width: 128,
+            height: 128,
+        },
+        1440.0,
+        900.0,
+    );
+    assert!(win1.view_model().external_conflict_path.is_none());
+    win1.apply_action(StudioAction::SwitchDocumentTab(0), 1440.0, 900.0);
+    assert!(win1.view_model().external_conflict_path.is_some());
+
+    // 4. ResolveConflictSaveCopy writes non-clobber conflict copy and preserves original external file.
+    win1.apply_action(StudioAction::ResolveConflictSaveCopy, 1440.0, 900.0);
+    assert!(win1.last_save_succeeded());
+    assert!(win1.view_model().external_conflict_path.is_none());
+    let conflict_copy_path = win1.view_model().current_project_path.clone().unwrap();
+    assert!(
+        conflict_copy_path.contains(" (conflict ") && conflict_copy_path.ends_with(".saier"),
+        "unexpected conflict copy path: {conflict_copy_path}"
+    );
+    assert_ne!(
+        std::path::Path::new(&conflict_copy_path),
+        proj_path.as_path()
+    );
+
+    let orig_db = saier_storage::SaierProjectDb::open_readonly(&proj_path).unwrap();
+    let orig_loaded = orig_db.load_store().unwrap();
+    assert_eq!(
+        orig_loaded.snapshot("main").unwrap().nodes.len() - 1,
+        ext_v1_layers
+    );
+    drop(orig_db);
+
+    // 5. ResolveConflictReload reloads external version on fresh conflict.
+    let mut win2 = StudioController::new();
+    win2.set_autosave_dir_for_test(tmp_dir.join("autosave-w2"));
+    win2.apply_action(
+        StudioAction::LoadProjectFrom(proj_path.clone()),
+        1440.0,
+        900.0,
+    );
+    let ext_v2_layers = write_external_revision(2);
+    win2.apply_action(StudioAction::CheckExternalFileChanges, 1440.0, 900.0);
+    assert!(win2.view_model().external_conflict_path.is_some());
+    win2.apply_action(StudioAction::ResolveConflictReload, 1440.0, 900.0);
+    assert!(win2.view_model().external_conflict_path.is_none());
+    assert_eq!(win2.view_model().layers.len(), ext_v2_layers);
+
+    // 6. ResolveConflictOverwrite updates disk version and allows subsequent normal saves.
+    let _ext_v3_layers = write_external_revision(1);
+    win2.apply_action(StudioAction::AddVectorLayer, 1440.0, 900.0);
+    win2.apply_action(StudioAction::AddVectorLayer, 1440.0, 900.0);
+    win2.apply_action(StudioAction::AddVectorLayer, 1440.0, 900.0);
+    let win2_local_layers = win2.view_model().layers.len();
+    win2.apply_action(StudioAction::SaveProject, 1440.0, 900.0);
+    assert!(!win2.last_save_succeeded());
+    assert!(win2.view_model().external_conflict_path.is_some());
+
+    win2.apply_action(StudioAction::ResolveConflictOverwrite, 1440.0, 900.0);
+    assert!(win2.last_save_succeeded());
+    assert!(win2.view_model().external_conflict_path.is_none());
+
+    let final_db = saier_storage::SaierProjectDb::open_readonly(&proj_path).unwrap();
+    let final_loaded = final_db.load_store().unwrap();
+    assert_eq!(
+        final_loaded.snapshot("main").unwrap().nodes.len() - 1,
+        win2_local_layers
+    );
+    drop(final_db);
+
+    win2.apply_action(StudioAction::AddRasterLayer, 1440.0, 900.0);
+    win2.apply_action(StudioAction::SaveProject, 1440.0, 900.0);
+    assert!(win2.last_save_succeeded());
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn hydrate_recent_thumbnails_uses_readonly_and_preserves_clean_and_legacy_wal() {
+    use saier_studio::prefs::RecentArtworkEntry;
+
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "saier-hydrate-thumbs-{}-{uniq}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let clean_path = tmp_dir.join("clean.saier");
+    let legacy_path = tmp_dir.join("legacy_wal.saier");
+
+    // 1. Produce a clean `.saier` project with embedded preview PNG via StudioController.
+    let mut writer = StudioController::new();
+    writer.set_autosave_dir_for_test(tmp_dir.join("autosave-writer"));
+    writer.apply_action(StudioAction::SetColor([0.9, 0.2, 0.2, 1.0]), 1440.0, 900.0);
+    writer.apply_action(StudioAction::SetRadius(24.0), 1440.0, 900.0);
+    let [sx0, sy0] = writer.doc_to_screen(200.0, 200.0);
+    let [sx1, sy1] = writer.doc_to_screen(400.0, 400.0);
+    writer.begin_pointer(sx0, sy0, 1.0, 0.0);
+    writer.move_pointer(sx1, sy1, 1.0, 10.0);
+    writer.end_pointer();
+    writer.apply_action(
+        StudioAction::SaveProjectAs(clean_path.clone()),
+        1440.0,
+        900.0,
+    );
+    assert!(writer.last_save_succeeded());
+
+    // Verify clean.saier has no WAL sidecars.
+    let clean_wal = std::path::PathBuf::from(format!("{}-wal", clean_path.display()));
+    let clean_shm = std::path::PathBuf::from(format!("{}-shm", clean_path.display()));
+    assert!(!clean_wal.exists());
+    assert!(!clean_shm.exists());
+
+    // 2. Create a legacy WAL-header `.saier` fixture with preview PNG preserved inside.
+    std::fs::copy(&clean_path, &legacy_path).unwrap();
+    {
+        let _db = saier_storage::SaierProjectDb::open(&legacy_path).unwrap();
+        // Dropping open() without switching to DELETE leaves WAL header & optional sidecar.
+    }
+    let _ = std::fs::remove_file(format!("{}-wal", legacy_path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", legacy_path.display()));
+
+    let clean_fp_before = saier_storage::project_file_fingerprint(&clean_path).unwrap();
+    let legacy_fp_before = saier_storage::project_file_fingerprint(&legacy_path).unwrap();
+    assert!(clean_fp_before.is_some());
+    assert!(legacy_fp_before.is_some());
+
+    // 3. Hydrate thumbnails on a fresh controller with unique keys (cache miss -> open_readonly).
+    let clean_key = format!("test-thumb-clean-{uniq}");
+    let legacy_key = format!("test-thumb-legacy-{uniq}");
+    let mut reader = StudioController::new();
+    reader.set_autosave_dir_for_test(tmp_dir.join("autosave-reader"));
+    reader.apply_loaded_preferences(
+        StudioPreferences {
+            recent_artworks: vec![
+                RecentArtworkEntry {
+                    path: clean_path.to_string_lossy().into_owned(),
+                    title: "clean".to_owned(),
+                    width: 1024,
+                    height: 1024,
+                    last_opened_unix_secs: 1,
+                    pinned: false,
+                    thumbnail_key: Some(clean_key.clone()),
+                },
+                RecentArtworkEntry {
+                    path: legacy_path.to_string_lossy().into_owned(),
+                    title: "legacy".to_owned(),
+                    width: 1024,
+                    height: 1024,
+                    last_opened_unix_secs: 2,
+                    pinned: false,
+                    thumbnail_key: Some(legacy_key.clone()),
+                },
+            ],
+            ..StudioPreferences::default()
+        },
+        false,
+        false,
+    );
+
+    reader.hydrate_recent_thumbnails_for_test();
+
+    assert!(reader.recent_thumbnails_revision() > 0);
+    assert!(reader.recent_thumbnails().contains_key(&clean_key));
+    assert!(reader.recent_thumbnails().contains_key(&legacy_key));
+    assert!(
+        !clean_wal.exists(),
+        "hydration must not create -wal on clean .saier"
+    );
+    assert!(
+        !clean_shm.exists(),
+        "hydration must not create -shm on clean .saier"
+    );
+    assert!(
+        !std::path::PathBuf::from(format!("{}-wal", legacy_path.display())).exists(),
+        "hydration must not recreate -wal on legacy .saier"
+    );
+    assert_eq!(
+        saier_storage::project_file_fingerprint(&clean_path).unwrap(),
+        clean_fp_before
+    );
+    assert_eq!(
+        saier_storage::project_file_fingerprint(&legacy_path).unwrap(),
+        legacy_fp_before
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn studio_preferences_atomic_save_leaves_no_tmp_files() {
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tmp_dir =
+        std::env::temp_dir().join(format!("saier-prefs-atomic-{}-{uniq}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let prefs_path = tmp_dir.join("preferences.json");
+    let mut prefs = StudioPreferences {
+        device_id: Some("dev-atomic-001".to_owned()),
+        sync_library_dir: Some(
+            tmp_dir
+                .join("Cloud/SaierLibrary")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        library_migrated: true,
+        keymap_preset: Some(KeymapPreset::Sai2),
+        ..StudioPreferences::default()
+    };
+    prefs.save_to_path(&prefs_path).unwrap();
+
+    // Second atomic overwrite replaces cleanly.
+    prefs.device_id = Some("dev-atomic-002".to_owned());
+    prefs.keymap_preset = Some(KeymapPreset::Csp);
+    prefs.save_to_path(&prefs_path).unwrap();
+
+    let reloaded = StudioPreferences::load_from_path(&prefs_path);
+    assert_eq!(reloaded.device_id.as_deref(), Some("dev-atomic-002"));
+    assert_eq!(reloaded.keymap_preset, Some(KeymapPreset::Csp));
+    assert_eq!(
+        reloaded.sync_library_dir.as_deref(),
+        prefs.sync_library_dir.as_deref()
+    );
+    assert!(reloaded.library_migrated);
+
+    let entries: Vec<String> = std::fs::read_dir(&tmp_dir)
+        .unwrap()
+        .filter_map(|e| e.ok().and_then(|d| d.file_name().into_string().ok()))
+        .collect();
+    assert_eq!(entries, vec!["preferences.json".to_owned()]);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn sync_library_two_controllers_merge_brushes_swatches_keymap_and_stylus() {
+    use saier_brush::PressureCurvePreset;
+
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "saier-sync-lib-merge-{}-{uniq}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let sync_dir = tmp_dir.join("iCloudDrive/SaierLibrary");
+
+    let autosave_a = tmp_dir.join("autosave-a");
+    let mut dev_a = StudioController::new();
+    dev_a.set_autosave_dir_for_test(autosave_a.clone());
+
+    let mut dev_b = StudioController::new();
+    dev_b.set_autosave_dir_for_test(tmp_dir.join("autosave-b"));
+
+    // 1. Reject internal autosave directory as sync library target.
+    dev_a.apply_action(
+        StudioAction::SetSyncLibraryDir(Some(autosave_a.clone())),
+        1440.0,
+        900.0,
+    );
+    assert!(dev_a.view_model().sync_library_dir.is_none());
+
+    // 2. Connect both controllers to the shared sync directory.
+    dev_a.apply_action(
+        StudioAction::SetSyncLibraryDir(Some(sync_dir.clone())),
+        1440.0,
+        900.0,
+    );
+    dev_b.apply_action(
+        StudioAction::SetSyncLibraryDir(Some(sync_dir.clone())),
+        1440.0,
+        900.0,
+    );
+    assert_eq!(
+        dev_a.view_model().sync_library_dir.as_deref(),
+        Some(sync_dir.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        dev_b.view_model().sync_library_dir.as_deref(),
+        Some(sync_dir.to_string_lossy().as_ref())
+    );
+
+    // 3. Edit brush preset (save + rename), user swatch, keymap, and stylus curve on dev_a.
+    dev_a.apply_action(StudioAction::SaveCustomBrushPreset, 1440.0, 900.0);
+    let brush1_id = dev_a.view_model().active_custom_preset_id.clone().unwrap();
+    dev_a.apply_action(
+        StudioAction::RenameCustomBrushPreset {
+            id: brush1_id.clone(),
+            name: "Gouache Study".to_owned(),
+        },
+        1440.0,
+        900.0,
+    );
+    dev_a.apply_action(
+        StudioAction::AddUserSwatch([0.8, 0.2, 0.3, 1.0]),
+        1440.0,
+        900.0,
+    );
+    dev_a.apply_action(
+        StudioAction::SetKeymapPreset(KeymapPreset::Csp),
+        1440.0,
+        900.0,
+    );
+    dev_a.apply_action(
+        StudioAction::ApplyPressureCurvePreset(PressureCurvePreset::Firm),
+        1440.0,
+        900.0,
+    );
+
+    // 4. Simulate focus gain with NO project open via CheckExternalFileChanges on dev_b.
+    dev_b.apply_action(StudioAction::CheckExternalFileChanges, 1440.0, 900.0);
+    let vm_b = dev_b.view_model();
+    assert_eq!(vm_b.keymap_preset, KeymapPreset::Csp);
+    assert_eq!(
+        vm_b.global_pressure_curve,
+        saier_brush::GlobalPressureCurve::from_preset(PressureCurvePreset::Firm)
+    );
+    assert!(vm_b
+        .custom_presets
+        .iter()
+        .any(|p| p.id == brush1_id && p.name == "Gouache Study"));
+    assert!(vm_b
+        .user_swatches
+        .iter()
+        .any(|c| (c[0] - 0.8).abs() < 1e-4 && (c[1] - 0.2).abs() < 1e-4));
+
+    // 5. Delete brush1 on dev_b and create brush2 on dev_b, then SyncLibraryNow on dev_a.
+    dev_b.apply_action(
+        StudioAction::DeleteCustomBrushPreset(brush1_id.clone()),
+        1440.0,
+        900.0,
+    );
+    dev_b.apply_action(StudioAction::SaveCustomBrushPreset, 1440.0, 900.0);
+    let brush2_id = dev_b.view_model().active_custom_preset_id.clone().unwrap();
+
+    dev_a.apply_action(StudioAction::SyncLibraryNow, 1440.0, 900.0);
+    let ids_a: Vec<String> = dev_a
+        .view_model()
+        .custom_presets
+        .iter()
+        .map(|p| p.id.clone())
+        .collect();
+    let ids_b: Vec<String> = dev_b
+        .view_model()
+        .custom_presets
+        .iter()
+        .map(|p| p.id.clone())
+        .collect();
+    assert_eq!(ids_a, ids_b);
+    assert!(!ids_a.contains(&brush1_id), "tombstone must remove brush1");
+    assert!(ids_a.contains(&brush2_id), "new brush2 must merge");
+
+    // 6. Verify two distinct per-device replica subdirectories under sync_dir/devices.
+    let device_dirs: Vec<String> = std::fs::read_dir(sync_dir.join("devices"))
+        .unwrap()
+        .filter_map(|e| e.ok().and_then(|d| d.file_name().into_string().ok()))
+        .collect();
+    assert_eq!(device_dirs.len(), 2);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn prune_missing_recent_artworks_preserves_evicted_icloud_stub() {
+    use saier_studio::prefs::RecentArtworkEntry;
+
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tmp_dir =
+        std::env::temp_dir().join(format!("saier-prune-icloud-{}-{uniq}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let evicted_logical = tmp_dir.join("sketch.saier");
+    let evicted_stub = tmp_dir.join(".sketch.saier.icloud");
+    std::fs::write(&evicted_stub, b"stub").unwrap();
+
+    let truly_missing = tmp_dir.join("gone.saier");
+
+    let mut ctrl = StudioController::new();
+    ctrl.set_autosave_dir_for_test(tmp_dir.join("autosave"));
+    ctrl.apply_loaded_preferences(
+        StudioPreferences {
+            recent_artworks: vec![
+                RecentArtworkEntry {
+                    path: evicted_logical.to_string_lossy().into_owned(),
+                    title: "sketch".to_owned(),
+                    width: 1024,
+                    height: 1024,
+                    last_opened_unix_secs: 10,
+                    pinned: false,
+                    thumbnail_key: None,
+                },
+                RecentArtworkEntry {
+                    path: truly_missing.to_string_lossy().into_owned(),
+                    title: "gone".to_owned(),
+                    width: 1024,
+                    height: 1024,
+                    last_opened_unix_secs: 5,
+                    pinned: false,
+                    thumbnail_key: None,
+                },
+            ],
+            ..StudioPreferences::default()
+        },
+        false,
+        false,
+    );
+
+    let vm_before = ctrl.view_model();
+    assert_eq!(vm_before.recent_artworks.len(), 2);
+    assert!(
+        vm_before.recent_artworks[0].exists,
+        "evicted artwork with .icloud stub should be reported as available"
+    );
+    assert!(!vm_before.recent_artworks[1].exists);
+
+    ctrl.apply_action(StudioAction::PruneMissingRecentArtworks, 1440.0, 900.0);
+    let vm_after = ctrl.view_model();
+    assert_eq!(vm_after.recent_artworks.len(), 1);
+    assert_eq!(
+        vm_after.recent_artworks[0].path,
+        evicted_logical.to_string_lossy().as_ref()
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn sync_library_same_device_two_windows_preserve_both_edits() {
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "saier-same-device-win-{}-{uniq}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let sync_dir = tmp_dir.join("SharedLibrary");
+
+    let shared_device_id = format!("dev-same-{uniq}");
+    let mut win1 = StudioController::new();
+    win1.set_autosave_dir_for_test(tmp_dir.join("autosave-1"));
+    win1.apply_loaded_preferences(
+        StudioPreferences {
+            device_id: Some(shared_device_id.clone()),
+            ..StudioPreferences::default()
+        },
+        false,
+        false,
+    );
+
+    let mut win2 = StudioController::new();
+    win2.set_autosave_dir_for_test(tmp_dir.join("autosave-2"));
+    win2.apply_loaded_preferences(
+        StudioPreferences {
+            device_id: Some(shared_device_id.clone()),
+            ..StudioPreferences::default()
+        },
+        false,
+        false,
+    );
+
+    win1.apply_action(
+        StudioAction::SetSyncLibraryDir(Some(sync_dir.clone())),
+        1440.0,
+        900.0,
+    );
+    win2.apply_action(
+        StudioAction::SetSyncLibraryDir(Some(sync_dir.clone())),
+        1440.0,
+        900.0,
+    );
+
+    // Window 1 adds Brush A + Swatch A; Window 2 (without refreshing first) adds Brush B + Swatch B.
+    win1.apply_action(StudioAction::SaveCustomBrushPreset, 1440.0, 900.0);
+    let brush_a = win1.view_model().active_custom_preset_id.clone().unwrap();
+    win1.apply_action(
+        StudioAction::AddUserSwatch([0.1, 0.8, 0.2, 1.0]),
+        1440.0,
+        900.0,
+    );
+
+    win2.apply_action(StudioAction::SaveCustomBrushPreset, 1440.0, 900.0);
+    let brush_b = win2.view_model().active_custom_preset_id.clone().unwrap();
+    win2.apply_action(
+        StudioAction::AddUserSwatch([0.2, 0.3, 0.9, 1.0]),
+        1440.0,
+        900.0,
+    );
+    assert_ne!(brush_a, brush_b);
+
+    // Because `publish_device_*` reads and merges under `ProjectWriteLock`, Window 2 must already
+    // see Window 1's brush & swatch, and Window 1 sees both after `SyncLibraryNow`.
+    let ids_w2: Vec<String> = win2
+        .view_model()
+        .custom_presets
+        .iter()
+        .map(|p| p.id.clone())
+        .collect();
+    assert!(ids_w2.contains(&brush_a));
+    assert!(ids_w2.contains(&brush_b));
+
+    win1.apply_action(StudioAction::SyncLibraryNow, 1440.0, 900.0);
+    let ids_w1: Vec<String> = win1
+        .view_model()
+        .custom_presets
+        .iter()
+        .map(|p| p.id.clone())
+        .collect();
+    assert_eq!(ids_w1, ids_w2);
+    assert!(win1
+        .view_model()
+        .user_swatches
+        .iter()
+        .any(|c| (c[1] - 0.8).abs() < 0.02));
+    assert!(win1
+        .view_model()
+        .user_swatches
+        .iter()
+        .any(|c| (c[2] - 0.9).abs() < 0.02));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn enable_sync_with_pending_icloud_stub_preserves_remote_keymap_and_stylus() {
+    use saier_brush::{GlobalPressureCurve, PressureCurvePreset};
+    use saier_studio::sync_library::{
+        write_device_keymap, write_device_stylus, KeymapReplicaV1, LwwStamp, StylusReplicaV1,
+        SYNC_LIBRARY_SCHEMA_VERSION,
+    };
+
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "saier-pending-icloud-seed-{}-{uniq}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let sync_dir = tmp_dir.join("iCloudDrive/SaierLibrary");
+
+    let remote_dev_dir = sync_dir.join("devices").join("dev-ipad");
+    std::fs::create_dir_all(&remote_dev_dir).unwrap();
+    // Simulate evicted remote iCloud stubs before download finishes.
+    std::fs::write(remote_dev_dir.join(".keymap.v1.json.icloud"), b"stub").unwrap();
+    std::fs::write(remote_dev_dir.join(".stylus.v1.json.icloud"), b"stub").unwrap();
+
+    // New Mac with default settings enables sync while remote settings are still stubs.
+    let mut mac = StudioController::new();
+    mac.set_autosave_dir_for_test(tmp_dir.join("autosave-mac"));
+    mac.apply_action(
+        StudioAction::SetSyncLibraryDir(Some(sync_dir.clone())),
+        1440.0,
+        900.0,
+    );
+
+    // Later, the remote settings materialize with older timestamps (year 2024 ms).
+    let _ = std::fs::remove_file(remote_dev_dir.join(".keymap.v1.json.icloud"));
+    let _ = std::fs::remove_file(remote_dev_dir.join(".stylus.v1.json.icloud"));
+    let old_stamp = LwwStamp {
+        updated_at_ms: 1_700_000_000_000,
+        seq: 1,
+        device_id: "dev-ipad".to_owned(),
+    };
+    write_device_keymap(
+        &sync_dir,
+        "dev-ipad",
+        &KeymapReplicaV1 {
+            schema_version: SYNC_LIBRARY_SCHEMA_VERSION,
+            stamp: old_stamp.clone(),
+            preset: KeymapPreset::Csp,
+            overrides: Vec::new(),
+        },
+    )
+    .unwrap();
+    write_device_stylus(
+        &sync_dir,
+        "dev-ipad",
+        &StylusReplicaV1 {
+            schema_version: SYNC_LIBRARY_SCHEMA_VERSION,
+            stamp: old_stamp,
+            pressure_curve: GlobalPressureCurve::from_preset(PressureCurvePreset::Firm),
+            pen_button_1: saier_studio::prefs::PenButtonAction::Undo,
+            pen_button_2: saier_studio::prefs::PenButtonAction::PanCanvas,
+        },
+    )
+    .unwrap();
+
+    mac.apply_action(StudioAction::SyncLibraryNow, 1440.0, 900.0);
+    let vm = mac.view_model();
+    assert_eq!(vm.keymap_preset, KeymapPreset::Csp);
+    assert_eq!(
+        vm.global_pressure_curve,
+        GlobalPressureCurve::from_preset(PressureCurvePreset::Firm)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn external_wal_only_commit_triggers_focus_conflict_check() {
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "saier-wal-only-conflict-{}-{uniq}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let proj_path = tmp_dir.join("wal_watch.saier");
+
+    let mut ctrl = StudioController::new();
+    ctrl.set_autosave_dir_for_test(tmp_dir.join("autosave"));
+    ctrl.apply_action(
+        StudioAction::SaveProjectAs(proj_path.clone()),
+        1440.0,
+        900.0,
+    );
+    assert!(ctrl.last_save_succeeded());
+    ctrl.apply_action(
+        StudioAction::LoadProjectFrom(proj_path.clone()),
+        1440.0,
+        900.0,
+    );
+    assert!(ctrl.view_model().external_conflict_path.is_none());
+
+    // Open an external WAL writer and commit a preview/store update ONLY to `-wal` without closing it.
+    let mut ext_db = saier_storage::SaierProjectDb::open(&proj_path).unwrap();
+    let ext_store = ext_db.load_store().unwrap();
+    ext_db.save_preview_png(4, 4, &[1, 2, 3, 4]).unwrap();
+    let _ = ext_store;
+    let wal_path = std::path::PathBuf::from(format!("{}-wal", proj_path.display()));
+    assert!(wal_path.exists());
+
+    // Focus check while external writer keeps `-wal` open must detect external change via WAL meta.
+    ctrl.apply_action(StudioAction::CheckExternalFileChanges, 1440.0, 900.0);
+    assert!(
+        ctrl.view_model().external_conflict_path.is_some(),
+        "external WAL-only commit must invalidate fast focus shortcut"
+    );
+
+    drop(ext_db);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn failed_cloud_write_is_retained_and_flushed_on_sync_now() {
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tmp_dir =
+        std::env::temp_dir().join(format!("saier-pending-flush-{}-{uniq}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let sync_dir = tmp_dir.join("CloudLib");
+
+    let mut dev_a = StudioController::new();
+    dev_a.set_autosave_dir_for_test(tmp_dir.join("autosave-a"));
+    dev_a.apply_action(
+        StudioAction::SetSyncLibraryDir(Some(sync_dir.clone())),
+        1440.0,
+        900.0,
+    );
+
+    // Hold a machine-local lock on `devices/<dev_a>/brushes.v1.json` so dev_a's cloud write fails.
+    let dev_subdir = std::fs::read_dir(sync_dir.join("devices"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let target_brushes =
+        saier_storage::resolve_canonical_project_path(&dev_subdir.join("brushes.v1.json")).unwrap();
+    let lock = saier_storage::ProjectWriteLock::try_acquire(&target_brushes).unwrap();
+
+    dev_a.apply_action(StudioAction::SaveCustomBrushPreset, 1440.0, 900.0);
+    let brush_id = dev_a.view_model().active_custom_preset_id.clone().unwrap();
+    assert!(
+        dev_a
+            .view_model()
+            .sync_library_status
+            .to_lowercase()
+            .contains("failed")
+            || dev_a.view_model().sync_library_status.contains("失败")
+    );
+
+    // Release lock and run SyncLibraryNow -> pending outgoing change is flushed to disk.
+    drop(lock);
+    dev_a.apply_action(StudioAction::SyncLibraryNow, 1440.0, 900.0);
+
+    let mut dev_b = StudioController::new();
+    dev_b.set_autosave_dir_for_test(tmp_dir.join("autosave-b"));
+    dev_b.apply_action(
+        StudioAction::SetSyncLibraryDir(Some(sync_dir.clone())),
+        1440.0,
+        900.0,
+    );
+    assert!(dev_b
+        .view_model()
+        .custom_presets
+        .iter()
+        .any(|p| p.id == brush_id));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

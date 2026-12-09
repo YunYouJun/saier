@@ -20,4 +20,7 @@ pub enum StorageError {
 
     #[error("invalid interchange format: {0}")]
     InvalidFormat(String),
+
+    #[error("project file '{}' changed on disk since load; refusing to overwrite with stale snapshot", .path.display())]
+    ExternalConflict { path: std::path::PathBuf },
 }

@@ -94,6 +94,22 @@ final class WorkspaceRegistry {
         }
     }
 
+    func setSyncLibraryDirAll(_ path: String?) {
+        // Persist in one window (writes shared library/prefs), then update siblings without overwriting prefs.
+        var iterator = windowOrder.makeIterator()
+        guard let firstId = iterator.next(), let first = windows[firstId] else { return }
+        first.setSyncLibraryDir(path, persistPrefs: true)
+        while let id = iterator.next() {
+            windows[id]?.setSyncLibraryDir(path, persistPrefs: false)
+        }
+    }
+
+    func syncLibraryAll() {
+        for id in windowOrder {
+            windows[id]?.syncLibraryNow()
+        }
+    }
+
     func dirtyModels() -> [StudioModel] {
         windowOrder.compactMap { id in
             guard let model = windows[id], model.hasAnyUnsavedChanges else { return nil }

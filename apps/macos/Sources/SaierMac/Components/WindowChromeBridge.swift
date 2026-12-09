@@ -105,6 +105,7 @@ struct WindowChromeBridge: NSViewRepresentable {
                         Task { @MainActor [weak self] in
                             guard let self, let id = self.windowID else { return }
                             self.registry?.activate(id: id)
+                            self.model?.checkExternalFileChanges()
                         }
                     }
                     closeObserver = NotificationCenter.default.addObserver(

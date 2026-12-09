@@ -4,6 +4,7 @@ pub mod error;
 pub mod image_io;
 pub mod project;
 pub mod psd;
+pub mod sha256;
 
 pub use error::StorageError;
 pub use image_io::{
@@ -13,8 +14,9 @@ pub use image_io::{
 pub use project::{
     canonical_file_identity, file_identity_from_handle, is_hard_linked_file,
     project_file_fingerprint, resolve_canonical_project_path, ProjectFileIdentity,
-    ProjectWriteLock, SaierProjectDb, SaveStats, StoredTimelapseFrame,
+    ProjectWriteLock, SaierProjectDb, SaveStats, StagedProjectDir, StoredTimelapseFrame,
 };
 pub use psd::{
     decode_psd_bytes, encode_psd_bytes, export_psd_to_path, import_psd_from_path, PsdExportStats,
 };
+pub use sha256::{sha256_hex, Sha256};

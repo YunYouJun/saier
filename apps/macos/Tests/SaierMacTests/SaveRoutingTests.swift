@@ -156,4 +156,432 @@ final class SaveRoutingTests: XCTestCase {
             XCTAssertFalse(FileManager.default.fileExists(atPath: forbiddenDest.path))
         }
     }
+
+    func testExternalConflictSnapshotAndResolutionCommands() throws {
+        try withIsolatedEnvironment { tmpDir, _ in
+            let projPath = tmpDir.appendingPathComponent("shared.saier")
+
+            // Create initial project via writer1.
+            let writer1 = StudioModel()
+            defer { writer1.shutdown() }
+            XCTAssertTrue(writer1.dispatch(["type": "new_canvas", "width": 128, "height": 128]))
+            XCTAssertTrue(writer1.dispatch(["type": "save_project_as", "path": projPath.path]))
+
+            // Open in model under test.
+            let model = StudioModel()
+            defer { model.shutdown() }
+            XCTAssertTrue(model.dispatch(["type": "load_project_from", "path": projPath.path]))
+            XCTAssertNil(model.snapshot.externalConflictPath)
+
+            // Modify on disk via writer1.
+            XCTAssertTrue(writer1.dispatch(["type": "add_raster_layer"]))
+            XCTAssertTrue(writer1.dispatch(["type": "save_project"]))
+
+            // Focus check surfaces external conflict path in SwiftUI snapshot.
+            model.checkExternalFileChanges()
+            XCTAssertEqual(
+                URL(fileURLWithPath: try XCTUnwrap(model.snapshot.externalConflictPath)).lastPathComponent,
+                "shared.saier"
+            )
+
+            // Save conflict copy clears conflict and switches currentProjectPath to the new copy.
+            XCTAssertTrue(model.dispatch(["type": "add_vector_layer"]))
+            model.resolveConflictSaveCopy()
+            XCTAssertNil(model.snapshot.externalConflictPath)
+            let copyPath = try XCTUnwrap(model.snapshot.currentProjectPath)
+            XCTAssertTrue(copyPath.contains(" (conflict "))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: copyPath))
+        }
+    }
+
+    func testSyncLibraryFolderRoundtripAcrossTwoModels() throws {
+        try withIsolatedEnvironment { tmpDir, _ in
+            let syncDir = tmpDir.appendingPathComponent("CloudDrive/SaierLibrary")
+            try FileManager.default.createDirectory(at: syncDir, withIntermediateDirectories: true)
+
+            let modelA = StudioModel()
+            defer { modelA.shutdown() }
+            modelA.setSyncLibraryDir(syncDir.path)
+            XCTAssertEqual(modelA.snapshot.syncLibraryDir, syncDir.path)
+
+            // Create a custom brush preset, user swatch, and keymap on Device A.
+            XCTAssertTrue(modelA.dispatch(["type": "save_custom_brush_preset"]))
+            let brushId = try XCTUnwrap(modelA.snapshot.activeCustomPresetId)
+            XCTAssertTrue(modelA.dispatch(["type": "add_user_swatch", "rgba": [0.9, 0.25, 0.3, 1.0]]))
+            modelA.setKeymapPreset("csp")
+
+            // Point a second model to the same shared library directory and verify convergence.
+            let modelB = StudioModel()
+            defer { modelB.shutdown() }
+            modelB.setSyncLibraryDir(syncDir.path)
+            modelB.syncLibraryNow()
+
+            XCTAssertEqual(modelB.snapshot.syncLibraryDir, syncDir.path)
+            XCTAssertTrue(modelB.snapshot.customPresets.contains(where: { $0.id == brushId }))
+            XCTAssertEqual(modelB.snapshot.keymapPreset, "csp")
+            XCTAssertTrue(
+                modelB.snapshot.userSwatches.contains(where: { rgba in
+                    rgba.count == 4 && abs(rgba[0] - 0.9) < 0.01 && abs(rgba[1] - 0.25) < 0.01
+                })
+            )
+        }
+    }
+
+    func testCloudCoordinatorInspectsLocalAndLegacyICloudStubs() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("saier-cloud-inspect-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let coordinator = LiveCloudDocumentCoordinator()
+
+        let localFile = tmpDir.appendingPathComponent("local.saier")
+        try Data("sqlite".utf8).write(to: localFile)
+        XCTAssertEqual(coordinator.inspect(localFile), .local(localFile))
+        XCTAssertEqual(coordinator.logicalExtension(for: localFile), "saier")
+
+        // Evicted legacy `.name.saier.icloud` stub opened directly or via logical path.
+        let stubOnly = tmpDir.appendingPathComponent(".sketch.saier.icloud")
+        let logicalSketch = tmpDir.appendingPathComponent("sketch.saier")
+        try Data("stub".utf8).write(to: stubOnly)
+        XCTAssertEqual(
+            coordinator.inspect(stubOnly),
+            .evictedStub(stubURL: stubOnly, logicalURL: logicalSketch)
+        )
+        XCTAssertEqual(
+            coordinator.inspect(logicalSketch),
+            .evictedStub(stubURL: stubOnly, logicalURL: logicalSketch)
+        )
+        XCTAssertEqual(coordinator.logicalExtension(for: stubOnly), "saier")
+
+        // Malformed `.icloud` / `..icloud` names must not be parsed as hidden traversal targets.
+        XCTAssertNil(LiveCloudDocumentCoordinator.parseLegacyICloudStub(url: tmpDir.appendingPathComponent(".icloud")))
+        XCTAssertNil(LiveCloudDocumentCoordinator.parseLegacyICloudStub(url: tmpDir.appendingPathComponent("..icloud")))
+        XCTAssertNil(LiveCloudDocumentCoordinator.parseLegacyICloudStub(url: tmpDir.appendingPathComponent("...icloud")))
+
+        // Coordinated read of a local file returns on background queue.
+        let exp = expectation(description: "coordinated local read")
+        let resultBox = SendableBox<Result<CoordinatedReadPayload, Error>?>(nil)
+        _ = coordinator.coordinateRead(for: .local(localFile)) { res in
+            resultBox.set(res)
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 3.0)
+        let payload = try resultBox.get()?.get()
+        XCTAssertEqual(payload?.logicalURL, localFile)
+        XCTAssertNil(payload?.stagedURL)
+    }
+
+    func testEvictedCloudDocumentHydratesAsynchronouslyAndRespectsCancelAndDirtyTab() throws {
+        try withIsolatedEnvironment { tmpDir, _ in
+            // 1. Create a real `.saier` file to supply upon simulated iCloud materialization.
+            let cloudProj = tmpDir.appendingPathComponent("evicted_canvas.saier")
+            let writer = StudioModel()
+            defer { writer.shutdown() }
+            XCTAssertTrue(writer.dispatch(["type": "new_canvas", "width": 320, "height": 240]))
+            XCTAssertTrue(writer.dispatch(["type": "save_project_as", "path": cloudProj.path]))
+
+            let stubURL = tmpDir.appendingPathComponent(".evicted_canvas.saier.icloud")
+            try Data("stub".utf8).write(to: stubURL)
+
+            let mock = MockCloudDocumentCoordinator(delegate: LiveCloudDocumentCoordinator())
+            mock.stubbedEvictedLogical[stubURL.path] = cloudProj
+            mock.stubbedEvictedLogical[cloudProj.path] = cloudProj
+
+            let model = StudioModel()
+            defer { model.shutdown() }
+            model.cloudCoordinator = mock
+            XCTAssertTrue(model.dispatch(["type": "new_canvas", "width": 512, "height": 512]))
+
+            // 2. Open evicted stub: canvas must NOT switch until coordination completes.
+            model.openProjectSafely(path: stubURL.path)
+            XCTAssertEqual(model.cloudTransferStatus?.displayName, "evicted_canvas.saier")
+            XCTAssertEqual(model.cloudTransferStatus?.kind, .downloadingDocument)
+            XCTAssertEqual(model.snapshot.canvasWidth, 512)
+
+            // Complete first coordination with staged snapshot -> canvas loads 320x240 project
+            // and binds currentProjectPath to logical path.
+            let stagedURL1 = try mock.makeStagedCopy(from: cloudProj, tmpDir: tmpDir)
+            mock.completePendingRead(with: .success(CoordinatedReadPayload(logicalURL: cloudProj, stagedURL: stagedURL1)))
+            drainMainRunLoop(until: { model.cloudTransferStatus == nil && model.snapshot.canvasWidth == 320 })
+            XCTAssertEqual(model.snapshot.canvasWidth, 320)
+            XCTAssertEqual(model.snapshot.canvasHeight, 240)
+            XCTAssertEqual(model.snapshot.currentProjectPath, cloudProj.path)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: stagedURL1.path))
+
+            // 3. Cancel in-flight download -> status clears and late completion is ignored.
+            XCTAssertTrue(model.dispatch(["type": "new_canvas", "width": 640, "height": 480]))
+            model.openProjectSafely(path: stubURL.path)
+            XCTAssertNotNil(model.cloudTransferStatus)
+            model.cancelCloudTransfer()
+            XCTAssertNil(model.cloudTransferStatus)
+            XCTAssertEqual(mock.cancelCount, 1)
+            let stagedURL2 = try mock.makeStagedCopy(from: cloudProj, tmpDir: tmpDir)
+            mock.completePendingRead(with: .success(CoordinatedReadPayload(logicalURL: cloudProj, stagedURL: stagedURL2)))
+            drainMainRunLoop(seconds: 0.08)
+            XCTAssertEqual(model.snapshot.canvasWidth, 640)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: stagedURL2.path))
+
+            // 4. If tab becomes dirty while downloading, completion opens into a NEW tab instead of overwriting.
+            model.openProjectSafely(path: stubURL.path)
+            let tabsBefore = model.snapshot.tabs.count
+            XCTAssertTrue(model.dispatch(["type": "add_raster_layer"]))
+            XCTAssertTrue(model.snapshot.hasUnsavedChanges)
+            let stagedURL3 = try mock.makeStagedCopy(from: cloudProj, tmpDir: tmpDir)
+            mock.completePendingRead(with: .success(CoordinatedReadPayload(logicalURL: cloudProj, stagedURL: stagedURL3)))
+            drainMainRunLoop(until: { model.cloudTransferStatus == nil && model.snapshot.tabs.count == tabsBefore + 1 })
+            XCTAssertEqual(model.snapshot.tabs.count, tabsBefore + 1)
+            XCTAssertEqual(model.snapshot.canvasWidth, 320)
+        }
+    }
+
+    func testCloudLibraryHydrationTriggersSyncLibraryRefresh() throws {
+        try withIsolatedEnvironment { tmpDir, _ in
+            // Prepare remote device replica in an isolated staging dir FIRST so `syncDir` only has an evicted stub.
+            let prepDir = tmpDir.appendingPathComponent("PrepRemoteLib")
+            let syncDir = tmpDir.appendingPathComponent("iCloudDrive/SaierLibrary")
+            let stubDir = syncDir.appendingPathComponent("devices/dev-remote-ipad")
+            try FileManager.default.createDirectory(at: stubDir, withIntermediateDirectories: true)
+
+            let modelA = StudioModel()
+            defer { modelA.shutdown() }
+            modelA.setSyncLibraryDir(prepDir.path)
+            XCTAssertTrue(modelA.dispatch(["type": "save_custom_brush_preset"]))
+            let brushId = try XCTUnwrap(modelA.snapshot.activeCustomPresetId)
+
+            // Copy remote replica into an unreachable staging location and place an evicted stub in syncDir.
+            let deviceEntries = try FileManager.default.contentsOfDirectory(
+                at: prepDir.appendingPathComponent("devices"),
+                includingPropertiesForKeys: nil
+            )
+            let remoteJsonSrc = try XCTUnwrap(deviceEntries.first).appendingPathComponent("brushes.v1.json")
+            let remoteJsonDest = stubDir.appendingPathComponent("brushes.v1.json")
+            try Data("stub".utf8).write(to: stubDir.appendingPathComponent(".brushes.v1.json.icloud"))
+
+            let mock = MockCloudDocumentCoordinator(delegate: LiveCloudDocumentCoordinator())
+            mock.onLibraryHydrate = { dir in
+                if dir.path == syncDir.path, !FileManager.default.fileExists(atPath: remoteJsonDest.path) {
+                    try? FileManager.default.copyItem(at: remoteJsonSrc, to: remoteJsonDest)
+                    return 1
+                }
+                return 0
+            }
+            mock.libraryHydrateDelay = 0.03
+
+            let modelB = StudioModel()
+            defer { modelB.shutdown() }
+            modelB.cloudCoordinator = mock
+            modelB.setSyncLibraryDir(syncDir.path)
+
+            // Brush must NOT exist synchronously before mock hydration materializes `brushes.v1.json`.
+            XCTAssertFalse(modelB.snapshot.customPresets.contains(where: { $0.id == brushId }))
+
+            drainMainRunLoop(until: {
+                modelB.snapshot.customPresets.contains(where: { $0.id == brushId })
+            })
+            XCTAssertTrue(modelB.snapshot.customPresets.contains(where: { $0.id == brushId }))
+            XCTAssertGreaterThanOrEqual(mock.libraryHydrateCalls, 1)
+        }
+    }
+
+    func testCoordinatedSaveAndMultiFileDropCancellation() throws {
+        try withIsolatedEnvironment { tmpDir, _ in
+            let cloudProj = tmpDir.appendingPathComponent("coordinated_save.saier")
+            let writer = StudioModel()
+            defer { writer.shutdown() }
+            XCTAssertTrue(writer.dispatch(["type": "new_canvas", "width": 200, "height": 200]))
+            XCTAssertTrue(writer.dispatch(["type": "save_project_as", "path": cloudProj.path]))
+
+            let mock = MockCloudDocumentCoordinator(delegate: LiveCloudDocumentCoordinator())
+            mock.stubbedCoordinatedPaths.insert(cloudProj.path)
+
+            let model = StudioModel()
+            defer { model.shutdown() }
+            model.cloudCoordinator = mock
+
+            XCTAssertTrue(model.dispatch(["type": "load_project_from", "path": cloudProj.path]))
+            XCTAssertTrue(model.dispatch(["type": "add_raster_layer"]))
+            XCTAssertTrue(model.snapshot.hasUnsavedChanges)
+
+            // Asynchronous coordinated save writes via `NSFileCoordinator` path and marks tab clean.
+            let saveBox = SendableBox<Bool?>(nil)
+            model.saveProject { ok in
+                saveBox.set(ok)
+            }
+            XCTAssertGreaterThanOrEqual(mock.coordinateWriteCalls, 1)
+            drainMainRunLoop(until: { saveBox.get() != nil })
+            XCTAssertEqual(saveBox.get(), true)
+            XCTAssertFalse(model.snapshot.hasUnsavedChanges)
+            XCTAssertEqual(model.snapshot.currentProjectPath, cloudProj.path)
+
+            // Multi-file drop where items require coordination tracks every request through cancellation.
+            let dropA = tmpDir.appendingPathComponent("dropA.saier")
+            let dropB = tmpDir.appendingPathComponent("dropB.saier")
+            try FileManager.default.copyItem(at: cloudProj, to: dropA)
+            try FileManager.default.copyItem(at: cloudProj, to: dropB)
+            mock.stubbedEvictedLogical[dropA.path] = dropA
+            mock.stubbedEvictedLogical[dropB.path] = dropB
+
+            let tabsBefore = model.snapshot.tabs.count
+            model.handleDroppedURLs([dropA, dropB])
+            XCTAssertEqual(mock.pendingReadCount, 2)
+            model.cancelCloudTransfer()
+            XCTAssertEqual(mock.cancelCount, 2)
+
+            // Late completions for either dropped file must be ignored.
+            mock.completePendingRead(with: .success(CoordinatedReadPayload(logicalURL: dropA, stagedURL: nil)))
+            mock.completePendingRead(with: .success(CoordinatedReadPayload(logicalURL: dropB, stagedURL: nil)))
+            drainMainRunLoop(seconds: 0.08)
+            XCTAssertEqual(model.snapshot.tabs.count, tabsBefore)
+        }
+    }
+
+    private func drainMainRunLoop(seconds: TimeInterval = 0.2) {
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+    }
+
+    private func drainMainRunLoop(timeout: TimeInterval = 2.0, until condition: () -> Bool) {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() && Date() < deadline {
+            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+    }
+}
+
+private final class SendableBox<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: T
+
+    init(_ value: T) {
+        self.value = value
+    }
+
+    func set(_ newValue: T) {
+        lock.withLock { value = newValue }
+    }
+
+    func get() -> T {
+        lock.withLock { value }
+    }
+}
+
+private final class MockNoopPresenterToken: CloudFilePresenterToken, @unchecked Sendable {
+    func stop() {}
+}
+
+private final class MockCloudDocumentCoordinator: CloudDocumentCoordinating, @unchecked Sendable {
+    private let delegate: LiveCloudDocumentCoordinator
+    private let lock = NSLock()
+
+    var stubbedEvictedLogical: [String: URL] = [:]
+    var stubbedCoordinatedPaths: Set<String> = []
+    var libraryHydrateDelay: TimeInterval = 0.0
+    var onLibraryHydrate: (@Sendable (URL) -> Int)?
+    private(set) var libraryHydrateCalls: Int = 0
+    private(set) var coordinateWriteCalls: Int = 0
+    private(set) var cancelCount: Int = 0
+    private var pendingCompletions: [@Sendable (Result<CoordinatedReadPayload, Error>) -> Void] = []
+
+    var pendingReadCount: Int {
+        lock.withLock { pendingCompletions.count }
+    }
+
+    init(delegate: LiveCloudDocumentCoordinator) {
+        self.delegate = delegate
+    }
+
+    func makeStagedCopy(from src: URL, tmpDir: URL) throws -> URL {
+        let dir = tmpDir.appendingPathComponent("stage-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dest = dir.appendingPathComponent("project.saier")
+        try FileManager.default.copyItem(at: src, to: dest)
+        return dest
+    }
+
+    func inspect(_ url: URL) -> CloudItemState {
+        let (evictedLogical, isCoord) = lock.withLock {
+            (stubbedEvictedLogical[url.path], stubbedCoordinatedPaths.contains(url.path))
+        }
+        if let logical = evictedLogical {
+            let stubURL = URL(fileURLWithPath: url.path)
+            return .evictedStub(stubURL: stubURL, logicalURL: logical)
+        }
+        if isCoord {
+            return .ubiquitousLocal(url)
+        }
+        return delegate.inspect(url)
+    }
+
+    func logicalExtension(for url: URL) -> String {
+        inspect(url).logicalURL.pathExtension.lowercased()
+    }
+
+    func coordinateRead(
+        for state: CloudItemState,
+        completion: @escaping @Sendable (Result<CoordinatedReadPayload, Error>) -> Void
+    ) -> CloudCoordinateCancellable {
+        let token = CloudCoordinateCancellable { [weak self] in
+            self?.lock.withLock {
+                self?.cancelCount += 1
+            }
+        }
+        lock.withLock {
+            pendingCompletions.append(completion)
+        }
+        return token
+    }
+
+    func completePendingRead(with result: Result<CoordinatedReadPayload, Error>) {
+        let handler: (@Sendable (Result<CoordinatedReadPayload, Error>) -> Void)? = lock.withLock {
+            pendingCompletions.isEmpty ? nil : pendingCompletions.removeFirst()
+        }
+        handler?(result)
+    }
+
+    func coordinateWrite(
+        to destURL: URL,
+        presenter: (any CloudFilePresenterToken)?,
+        writer: @escaping @Sendable (URL) -> Result<Data, Error>,
+        completion: @escaping @Sendable (Result<Data, Error>) -> Void
+    ) -> CloudCoordinateCancellable {
+        lock.withLock { coordinateWriteCalls += 1 }
+        let token = CloudCoordinateCancellable()
+        DispatchQueue.global(qos: .userInitiated).async {
+            if token.isCancelled {
+                completion(.failure(CancellationError()))
+                return
+            }
+            completion(writer(destURL))
+        }
+        return token
+    }
+
+    func hydrateUbiquitousLibrary(
+        in directoryURL: URL,
+        completion: @escaping @Sendable (Int) -> Void
+    ) -> CloudCoordinateCancellable {
+        let (delay, hook) = lock.withLock { () -> (TimeInterval, (@Sendable (URL) -> Int)?) in
+            libraryHydrateCalls += 1
+            return (libraryHydrateDelay, onLibraryHydrate)
+        }
+        let token = CloudCoordinateCancellable()
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + delay) {
+            if !token.isCancelled {
+                let hydrated = hook?(directoryURL) ?? 0
+                completion(hydrated)
+            }
+        }
+        return token
+    }
+
+    func makeFilePresenter(
+        for url: URL,
+        watchSubitems: Bool,
+        onChange: @escaping @Sendable () -> Void
+    ) -> any CloudFilePresenterToken {
+        MockNoopPresenterToken()
+    }
 }

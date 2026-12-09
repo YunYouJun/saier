@@ -212,7 +212,8 @@ fn mcp_stdio_headless_drawing_with_timelapse_trajectory_and_project_io() {
     let traj_video_path = tmp_dir.join("trajectory.mp4");
     let tl_png_dir = tmp_dir.join("tl-frames");
     let tl_video_path = tmp_dir.join("timelapse.mp4");
-    let project_path = tmp_dir.join("project.saier");
+    let proj_dir = tmp_dir.join("proj");
+    let project_path = proj_dir.join("project.saier");
 
     let requests = [
         serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
@@ -605,6 +606,17 @@ fn mcp_stdio_headless_drawing_with_timelapse_trajectory_and_project_io() {
     assert_eq!(
         loaded_router.store().snapshot("main").unwrap().nodes.len(),
         3
+    );
+
+    let mut proj_dir_entries: Vec<String> = std::fs::read_dir(&proj_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    proj_dir_entries.sort();
+    assert_eq!(
+        proj_dir_entries,
+        vec!["project.saier"],
+        "project_io save/load must leave zero .lock/.tmp/-wal/-shm sidecars in project dir"
     );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -6007,5 +6019,101 @@ fn vector_erase_after_undo_marks_router_dirty() {
         "real vector_erase_intersection after undo must mark router dirty"
     );
 
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn mcp_external_wal_only_commit_rejects_stale_save_and_preserves_external_edit() {
+    let tmp = std::env::temp_dir().join(format!(
+        "saier-mcp-wal-conflict-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let proj_path = tmp.join("shared_wal.saier");
+
+    // 1. Router A creates and saves initial clean project.
+    let store_a = DocumentStore::new(128, 128, ColorProfile::default());
+    let mut router_a = McpToolRouter::new(store_a);
+    router_a
+        .dispatch(
+            "project_io",
+            serde_json::json!({ "action": "save", "path": proj_path.to_str().unwrap() }),
+        )
+        .unwrap();
+
+    // 2. Router B loads the project.
+    let mut router_b = McpToolRouter::new(DocumentStore::new(64, 64, ColorProfile::default()));
+    router_b
+        .dispatch(
+            "project_io",
+            serde_json::json!({ "action": "load", "path": proj_path.to_str().unwrap() }),
+        )
+        .unwrap();
+
+    // 3. External WAL writer commits an update exclusively to `-wal` while keeping DB handle open.
+    let mut ext_db = saier_storage::SaierProjectDb::open(&proj_path).unwrap();
+    let ext_store = ext_db.load_store().unwrap();
+    let mut ext_router = McpToolRouter::new(ext_store);
+    ext_router
+        .dispatch(
+            "layer_mutate",
+            serde_json::json!({
+                "branch": "main",
+                "action": "create",
+                "name": "FromExternalWAL",
+                "kind": "raster"
+            }),
+        )
+        .unwrap();
+    ext_db.save_store(ext_router.store()).unwrap();
+    let wal_path = std::path::PathBuf::from(format!("{}-wal", proj_path.display()));
+    assert!(wal_path.exists());
+
+    // 4. Router B mutates its own canvas and attempts to save -> must reject conflict and preserve external edit.
+    router_b
+        .dispatch(
+            "layer_mutate",
+            serde_json::json!({
+                "branch": "main",
+                "action": "create",
+                "name": "LocalOverwriteAttempt",
+                "kind": "raster"
+            }),
+        )
+        .unwrap();
+    let save_err = router_b
+        .dispatch(
+            "project_io",
+            serde_json::json!({ "action": "save", "path": proj_path.to_str().unwrap() }),
+        )
+        .unwrap_err();
+    let save_msg = save_err.to_string().to_lowercase();
+    assert!(
+        save_msg.contains("modified")
+            || save_msg.contains("conflict")
+            || save_msg.contains("external")
+            || save_msg.contains("changed"),
+        "unexpected save error: {save_err:?}"
+    );
+
+    // 5. Verify external WAL commit is completely preserved when reading back.
+    let verify_db = saier_storage::SaierProjectDb::open_readonly(&proj_path).unwrap();
+    let verify_store = verify_db.load_store().unwrap();
+    let verify_snap = verify_store.snapshot("main").unwrap();
+    assert!(verify_snap
+        .nodes
+        .values()
+        .any(|n| n.name == "FromExternalWAL"));
+    assert!(!verify_snap
+        .nodes
+        .values()
+        .any(|n| n.name == "LocalOverwriteAttempt"));
+
+    drop(verify_db);
+    drop(ext_db);
     let _ = std::fs::remove_dir_all(&tmp);
 }

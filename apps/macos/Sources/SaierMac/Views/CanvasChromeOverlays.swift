@@ -472,6 +472,48 @@ struct RecoveryBannerView: View {
                 .padding(.vertical, MacSpacing.sm)
                 .macFloatingSurface(in: Capsule())
             }
+
+            if let conflictPath = snap.externalConflictPath {
+                let fileName = URL(fileURLWithPath: conflictPath).lastPathComponent
+                HStack(spacing: MacSpacing.sm) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(MacSurfaceRole.statusWarning)
+                    Text(
+                        L10n.pick(
+                            isZh,
+                            "磁盘上的工程已被外部修改 (\(fileName))",
+                            "Project changed on disk (\(fileName))"
+                        )
+                    )
+                    .font(MacTypography.captionMedium)
+                    .lineLimit(1)
+                    .help(conflictPath)
+                    Button(L10n.pick(isZh, "另存冲突副本", "Save Conflict Copy")) {
+                        model.resolveConflictSaveCopy()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    Button(L10n.pick(isZh, "重新加载", "Reload")) {
+                        model.resolveConflictReload()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    Button(L10n.pick(isZh, "覆盖磁盘", "Overwrite")) {
+                        model.resolveConflictOverwrite()
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.red)
+                    .controlSize(.small)
+                    Button(L10n.pick(isZh, "忽略", "Dismiss")) {
+                        model.dismissExternalConflict()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                .padding(.horizontal, MacSpacing.md)
+                .padding(.vertical, MacSpacing.sm)
+                .macFloatingSurface(in: Capsule())
+            }
         }
     }
 }

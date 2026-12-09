@@ -1,0 +1,743 @@
+{
+  "version": "1.0.0",
+  "description": "Cross-language golden parity fixtures shared by @saier/core (TypeScript) and saier-brush (Rust).",
+  "sai2_stabilizer": [
+    {
+      "name": "off_level_0",
+      "level": 0,
+      "points": [
+        {
+          "x": 10,
+          "y": 20,
+          "pressure": 0.4,
+          "time": 0
+        },
+        {
+          "x": 24,
+          "y": 30,
+          "pressure": 0.6,
+          "time": 8
+        },
+        {
+          "x": 45,
+          "y": 28,
+          "pressure": 0.8,
+          "time": 16
+        },
+        {
+          "x": 60,
+          "y": 42,
+          "pressure": 0.5,
+          "time": 24
+        }
+      ],
+      "expected": {
+        "pushed": [
+          {
+            "x": 10,
+            "y": 20,
+            "pressure": 0.4
+          },
+          {
+            "x": 24,
+            "y": 30,
+            "pressure": 0.6
+          },
+          {
+            "x": 45,
+            "y": 28,
+            "pressure": 0.8
+          },
+          {
+            "x": 60,
+            "y": 42,
+            "pressure": 0.5
+          }
+        ],
+        "guide_segment": null,
+        "flushed": []
+      }
+    },
+    {
+      "name": "weighted_avg_level_10",
+      "level": 10,
+      "points": [
+        {
+          "x": 0,
+          "y": 0,
+          "pressure": 0.8,
+          "time": 0
+        },
+        {
+          "x": 10,
+          "y": 8,
+          "pressure": 0.8,
+          "time": 4
+        },
+        {
+          "x": 20,
+          "y": -6,
+          "pressure": 0.85,
+          "time": 8
+        },
+        {
+          "x": 30,
+          "y": 8,
+          "pressure": 0.9,
+          "time": 12
+        },
+        {
+          "x": 40,
+          "y": -4,
+          "pressure": 0.8,
+          "time": 16
+        },
+        {
+          "x": 55,
+          "y": 12,
+          "pressure": 0.75,
+          "time": 20
+        }
+      ],
+      "expected": {
+        "pushed": [
+          {
+            "x": 0,
+            "y": 0,
+            "pressure": 0.8
+          },
+          {
+            "x": 5.172414,
+            "y": 4.137931,
+            "pressure": 0.8
+          },
+          {
+            "x": 10.47619,
+            "y": 0.52381,
+            "pressure": 0.817857
+          },
+          {
+            "x": 15.925926,
+            "y": 2.592593,
+            "pressure": 0.840741
+          },
+          {
+            "x": 21.538462,
+            "y": 1.076923,
+            "pressure": 0.831538
+          },
+          {
+            "x": 28.333333,
+            "y": 3.253333,
+            "pressure": 0.815333
+          }
+        ],
+        "guide_segment": null,
+        "flushed": [
+          {
+            "x": 40,
+            "y": 7.08,
+            "pressure": 0.743992
+          },
+          {
+            "x": 48.333333,
+            "y": 9.813333,
+            "pressure": 0.67265
+          },
+          {
+            "x": 53.333333,
+            "y": 11.453333,
+            "pressure": 0.601308
+          },
+          {
+            "x": 55,
+            "y": 12,
+            "pressure": 0.529967
+          }
+        ]
+      }
+    },
+    {
+      "name": "pull_string_s5_level_20",
+      "level": 20,
+      "points": [
+        {
+          "x": 100,
+          "y": 100,
+          "pressure": 0.9,
+          "time": 0
+        },
+        {
+          "x": 105,
+          "y": 103,
+          "pressure": 0.8,
+          "time": 8
+        },
+        {
+          "x": 160,
+          "y": 100,
+          "pressure": 0.7,
+          "time": 16
+        },
+        {
+          "x": 190,
+          "y": 120,
+          "pressure": 0.6,
+          "time": 24
+        }
+      ],
+      "expected": {
+        "pushed": [
+          {
+            "x": 100,
+            "y": 100,
+            "pressure": 0.9
+          },
+          {
+            "x": 100,
+            "y": 100,
+            "pressure": 0.875
+          },
+          {
+            "x": 123.936,
+            "y": 100,
+            "pressure": 0.7441
+          },
+          {
+            "x": 153.30632,
+            "y": 108.891475,
+            "pressure": 0.636313
+          }
+        ],
+        "guide_segment": [
+          {
+            "x": 153.30632,
+            "y": 108.891475
+          },
+          {
+            "x": 190,
+            "y": 120
+          }
+        ],
+        "flushed": [
+          {
+            "x": 164.518278,
+            "y": 112.285747,
+            "pressure": 0.599195
+          },
+          {
+            "x": 173.691698,
+            "y": 115.062878,
+            "pressure": 0.562077
+          },
+          {
+            "x": 180.82658,
+            "y": 117.222869,
+            "pressure": 0.524958
+          },
+          {
+            "x": 185.922924,
+            "y": 118.765719,
+            "pressure": 0.48784
+          },
+          {
+            "x": 188.980731,
+            "y": 119.69143,
+            "pressure": 0.450722
+          },
+          {
+            "x": 190,
+            "y": 120,
+            "pressure": 0.413604
+          }
+        ]
+      }
+    },
+    {
+      "name": "pull_string_s7_level_22",
+      "level": 22,
+      "points": [
+        {
+          "x": 10,
+          "y": 10,
+          "pressure": 0.3,
+          "time": 0
+        },
+        {
+          "x": 40,
+          "y": 25,
+          "pressure": 0.5,
+          "time": 10
+        },
+        {
+          "x": 85,
+          "y": 15,
+          "pressure": 0.85,
+          "time": 20
+        },
+        {
+          "x": 130,
+          "y": 50,
+          "pressure": 0.9,
+          "time": 30
+        },
+        {
+          "x": 175,
+          "y": 45,
+          "pressure": 0.4,
+          "time": 40
+        }
+      ],
+      "expected": {
+        "pushed": [
+          {
+            "x": 10,
+            "y": 10,
+            "pressure": 0.3
+          },
+          {
+            "x": 10,
+            "y": 10,
+            "pressure": 0.35
+          },
+          {
+            "x": 39.30214,
+            "y": 11.953476,
+            "pressure": 0.756
+          },
+          {
+            "x": 83.746122,
+            "y": 30.597124,
+            "pressure": 0.872928
+          },
+          {
+            "x": 126.563496,
+            "y": 37.35512,
+            "pressure": 0.48891
+          }
+        ],
+        "guide_segment": [
+          {
+            "x": 126.563496,
+            "y": 37.35512
+          },
+          {
+            "x": 175,
+            "y": 45
+          }
+        ],
+        "flushed": [
+          {
+            "x": 141.363539,
+            "y": 39.691056,
+            "pressure": 0.460391
+          },
+          {
+            "x": 153.472665,
+            "y": 41.602276,
+            "pressure": 0.431871
+          },
+          {
+            "x": 162.890874,
+            "y": 43.08878,
+            "pressure": 0.403351
+          },
+          {
+            "x": 169.618166,
+            "y": 44.150569,
+            "pressure": 0.374831
+          },
+          {
+            "x": 173.654542,
+            "y": 44.787642,
+            "pressure": 0.346312
+          },
+          {
+            "x": 175,
+            "y": 45,
+            "pressure": 0.317792
+          }
+        ]
+      }
+    }
+  ],
+  "catmull_rom_subdivide": [
+    {
+      "name": "curved_arc",
+      "q0": {
+        "x": 0,
+        "y": 0,
+        "pressure": 0.2,
+        "time": 0
+      },
+      "q1": {
+        "x": 20,
+        "y": 10,
+        "pressure": 0.5,
+        "time": 8
+      },
+      "q2": {
+        "x": 60,
+        "y": 40,
+        "pressure": 0.8,
+        "time": 16
+      },
+      "q3": {
+        "x": 100,
+        "y": 20,
+        "pressure": 0.4,
+        "time": 24
+      },
+      "expected": [
+        {
+          "x": 24.405035,
+          "y": 13.246465,
+          "pressure": 0.5375
+        },
+        {
+          "x": 29.094174,
+          "y": 17.464224,
+          "pressure": 0.575
+        },
+        {
+          "x": 34.01036,
+          "y": 22.239564,
+          "pressure": 0.6125
+        },
+        {
+          "x": 39.096536,
+          "y": 27.158771,
+          "pressure": 0.65
+        },
+        {
+          "x": 44.295645,
+          "y": 31.808131,
+          "pressure": 0.6875
+        },
+        {
+          "x": 49.55063,
+          "y": 35.773932,
+          "pressure": 0.725
+        },
+        {
+          "x": 54.804434,
+          "y": 38.642459,
+          "pressure": 0.7625
+        },
+        {
+          "x": 60,
+          "y": 40,
+          "pressure": 0.8
+        }
+      ]
+    },
+    {
+      "name": "collinear_segment",
+      "q0": {
+        "x": 0,
+        "y": 50,
+        "pressure": 0.3,
+        "time": 0
+      },
+      "q1": {
+        "x": 20,
+        "y": 50,
+        "pressure": 0.5,
+        "time": 8
+      },
+      "q2": {
+        "x": 80,
+        "y": 50,
+        "pressure": 0.9,
+        "time": 16
+      },
+      "q3": {
+        "x": 120,
+        "y": 50,
+        "pressure": 0.4,
+        "time": 24
+      },
+      "expected": [
+        {
+          "x": 26.044254,
+          "y": 50,
+          "pressure": 0.55
+        },
+        {
+          "x": 33.023299,
+          "y": 50,
+          "pressure": 0.6
+        },
+        {
+          "x": 40.677703,
+          "y": 50,
+          "pressure": 0.65
+        },
+        {
+          "x": 48.748035,
+          "y": 50,
+          "pressure": 0.7
+        },
+        {
+          "x": 56.974862,
+          "y": 50,
+          "pressure": 0.75
+        },
+        {
+          "x": 65.098753,
+          "y": 50,
+          "pressure": 0.8
+        },
+        {
+          "x": 72.860277,
+          "y": 50,
+          "pressure": 0.85
+        },
+        {
+          "x": 80,
+          "y": 50,
+          "pressure": 0.9
+        }
+      ]
+    },
+    {
+      "name": "uneven_s_bend",
+      "q0": {
+        "x": 0,
+        "y": 0,
+        "pressure": 0.4,
+        "time": 0
+      },
+      "q1": {
+        "x": 5,
+        "y": 2,
+        "pressure": 0.5,
+        "time": 4
+      },
+      "q2": {
+        "x": 90,
+        "y": 40,
+        "pressure": 0.8,
+        "time": 12
+      },
+      "q3": {
+        "x": 95,
+        "y": 42,
+        "pressure": 0.9,
+        "time": 16
+      },
+      "expected": [
+        {
+          "x": 8.128734,
+          "y": 3.35389,
+          "pressure": 0.521429
+        },
+        {
+          "x": 12.615634,
+          "y": 5.335654,
+          "pressure": 0.542857
+        },
+        {
+          "x": 18.234341,
+          "y": 7.840649,
+          "pressure": 0.564286
+        },
+        {
+          "x": 24.758491,
+          "y": 10.764226,
+          "pressure": 0.585714
+        },
+        {
+          "x": 31.961726,
+          "y": 14.001741,
+          "pressure": 0.607143
+        },
+        {
+          "x": 39.617682,
+          "y": 17.448548,
+          "pressure": 0.628571
+        },
+        {
+          "x": 47.5,
+          "y": 21,
+          "pressure": 0.65
+        },
+        {
+          "x": 55.382318,
+          "y": 24.551452,
+          "pressure": 0.671429
+        },
+        {
+          "x": 63.038274,
+          "y": 27.998259,
+          "pressure": 0.692857
+        },
+        {
+          "x": 70.241509,
+          "y": 31.235774,
+          "pressure": 0.714286
+        },
+        {
+          "x": 76.765659,
+          "y": 34.159351,
+          "pressure": 0.735714
+        },
+        {
+          "x": 82.384366,
+          "y": 36.664346,
+          "pressure": 0.757143
+        },
+        {
+          "x": 86.871266,
+          "y": 38.64611,
+          "pressure": 0.778571
+        },
+        {
+          "x": 90,
+          "y": 40,
+          "pressure": 0.8
+        }
+      ]
+    },
+    {
+      "name": "translated_collinear",
+      "q0": {
+        "x": 1000,
+        "y": 50,
+        "pressure": 0.4,
+        "time": 0
+      },
+      "q1": {
+        "x": 1001,
+        "y": 50,
+        "pressure": 0.5,
+        "time": 8
+      },
+      "q2": {
+        "x": 1002,
+        "y": 50,
+        "pressure": 0.6,
+        "time": 16
+      },
+      "q3": {
+        "x": 1003,
+        "y": 50,
+        "pressure": 0.7,
+        "time": 24
+      },
+      "expected": [
+        {
+          "x": 1002,
+          "y": 50,
+          "pressure": 0.6
+        }
+      ]
+    }
+  ],
+  "dab_envelope": {
+    "name": "s_curve_pressure_sweep",
+    "params": {
+      "base_radius": 10,
+      "rust_spacing": 0.15,
+      "ts_spacing_ratio": 0.3,
+      "pressure_min": 0.2,
+      "pressure_max": 1
+    },
+    "points": [
+      {
+        "x": 10,
+        "y": 20,
+        "pressure": 0.25,
+        "time": 0
+      },
+      {
+        "x": 40,
+        "y": 60,
+        "pressure": 0.6,
+        "time": 12
+      },
+      {
+        "x": 90,
+        "y": 35,
+        "pressure": 1,
+        "time": 24
+      },
+      {
+        "x": 145,
+        "y": 75,
+        "pressure": 0.7,
+        "time": 36
+      },
+      {
+        "x": 190,
+        "y": 50,
+        "pressure": 0.3,
+        "time": 48
+      }
+    ],
+    "expected": {
+      "start": {
+        "x": 10,
+        "y": 20
+      },
+      "end": {
+        "x": 190,
+        "y": 50
+      },
+      "end_tolerance_px": 3,
+      "min_radius_bounds": [
+        3.9,
+        4.5
+      ],
+      "max_radius_bounds": [
+        9.5,
+        10.05
+      ],
+      "bbox": {
+        "min_x": 9.5,
+        "max_x": 190.5,
+        "min_y": 19.5,
+        "max_y": 75.5
+      },
+      "min_dabs": 95,
+      "max_dabs": 130
+    }
+  },
+  "constant_pressure_spacing": {
+    "name": "horizontal_constant_pressure_3px",
+    "params": {
+      "base_radius": 10,
+      "rust_spacing": 0.15,
+      "ts_spacing_ratio": 0.3,
+      "pressure_min": 0.2,
+      "pressure_max": 1
+    },
+    "points": [
+      {
+        "x": 0,
+        "y": 50,
+        "pressure": 1,
+        "time": 0
+      },
+      {
+        "x": 30,
+        "y": 50,
+        "pressure": 1,
+        "time": 10
+      },
+      {
+        "x": 60,
+        "y": 50,
+        "pressure": 1,
+        "time": 20
+      }
+    ],
+    "expected": {
+      "expected_step_px": 3,
+      "step_tolerance_px": 0.1,
+      "expected_radius": 10,
+      "min_dabs": 19,
+      "max_dabs": 22
+    }
+  }
+}

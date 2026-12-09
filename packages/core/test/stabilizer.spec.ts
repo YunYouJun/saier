@@ -89,4 +89,34 @@ describe('stabilizer', () => {
     expect(fastOut!.x).toBeCloseTo(15)
     expect(fastOut!.x).toBeGreaterThan(slowOut!.x)
   })
+
+  it('supports SAI2 23-level dual mode with guideSegment and multi-step flush', () => {
+    expect(Stabilizer.sai2Label(0)).toBe('0')
+    expect(Stabilizer.sai2Label(15)).toBe('15')
+    expect(Stabilizer.sai2Label(16)).toBe('S-1')
+    expect(Stabilizer.sai2Label(20)).toBe('S-5')
+    expect(Stabilizer.sai2Label(22)).toBe('S-7')
+
+    const pull = Stabilizer.fromSai2Level(20)
+    expect(pull.mode?.kind).toBe('pull-string')
+    const [p0] = pull.push(pt(100, 100, 0))
+    expect(p0!.x).toBeCloseTo(100)
+
+    const [p1] = pull.push(pt(105, 103, 8))
+    expect(p1!.x).toBeCloseTo(100)
+    expect(p1!.y).toBeCloseTo(100)
+    expect(pull.guideSegment()).toEqual([
+      { x: 100, y: 100 },
+      { x: 105, y: 103 },
+    ])
+
+    const [p2] = pull.push(pt(160, 100, 16))
+    expect(p2!.x).toBeGreaterThan(100)
+    expect(p2!.x).toBeLessThan(160)
+
+    const tail = pull.flush()
+    expect(tail).toHaveLength(6)
+    expect(tail.at(-1)!.x).toBeCloseTo(160)
+    expect(tail.at(-1)!.pressure).toBeLessThan(tail[0]!.pressure)
+  })
 })

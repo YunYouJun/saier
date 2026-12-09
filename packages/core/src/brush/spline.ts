@@ -52,8 +52,10 @@ export function subdivideCatmullRomSegment<T extends StrokeSplinePoint>(
   const b3x = q2.x
   const b3y = q2.y
 
-  const dd1 = Math.hypot(b0x - 2 * b1x + b2x, b0y - 2 * b1y + b2y)
-  const dd2 = Math.hypot(b1x - 2 * b2x + b3x, b1y - 2 * b2y + b3y)
+  const spanX = q2.x - q1.x
+  const spanY = q2.y - q1.y
+  const dd1 = Math.hypot(spanX - (2 * t1x + t2x) / 3, spanY - (2 * t1y + t2y) / 3)
+  const dd2 = Math.hypot((t1x + 2 * t2x) / 3 - spanX, (t1y + 2 * t2y) / 3 - spanY)
   const maxDd = Math.max(dd1, dd2)
 
   if (maxDd <= 1e-5)

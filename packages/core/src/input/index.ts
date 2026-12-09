@@ -17,5 +17,7 @@ export {
 
 export {
   Stabilizer,
+  type StabilizerGuideSegment,
+  type StabilizerMode,
   type StabilizerOptions,
 } from './Stabilizer'

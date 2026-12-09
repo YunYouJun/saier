@@ -60,93 +60,147 @@ struct CanvasOverlayView: View {
                 let cR = ruler.guideColor.count >= 3 ? Double(ruler.guideColor[0]) : 0.24
                 let cG = ruler.guideColor.count >= 3 ? Double(ruler.guideColor[1]) : 0.56
                 let cB = ruler.guideColor.count >= 3 ? Double(ruler.guideColor[2]) : 0.96
-                let alpha = min(max(Double(ruler.guideOpacity), 0.1), 1.0) * 0.8
+                let alpha = min(max(Double(ruler.guideOpacity), 0.1), 1.0) * (ruler.isFocused ? 0.85 : 0.45)
                 let gColor = Color(red: cR, green: cG, blue: cB, opacity: alpha)
-                let lineW: CGFloat = ruler.isActive ? 1.5 : 1.0
-                let span = hypot(size.width, size.height)
+                let rayAlpha = alpha * 0.72
+                let lineW: CGFloat = ruler.isFocused ? 1.5 : 1.0
+
+                for ray in ruler.raysScreen where ray.count == 5 {
+                    let axis = Int(ray[0].rounded())
+                    let rayColor: Color = switch axis {
+                    case 1:
+                        Color(red: 0.024, green: 0.714, blue: 0.831, opacity: rayAlpha)
+                    case 2:
+                        Color(red: 0.659, green: 0.333, blue: 0.969, opacity: rayAlpha)
+                    default:
+                        Color(red: cR, green: cG, blue: cB, opacity: rayAlpha)
+                    }
+                    var rp = Path()
+                    rp.move(to: CGPoint(x: CGFloat(ray[1]), y: CGFloat(ray[2])))
+                    rp.addLine(to: CGPoint(x: CGFloat(ray[3]), y: CGFloat(ray[4])))
+                    context.stroke(rp, with: .color(rayColor), lineWidth: 1.0)
+                }
+
+                if let horizon = ruler.horizonScreen, horizon.count == 2,
+                   horizon[0].count == 2, horizon[1].count == 2 {
+                    var hp = Path()
+                    hp.move(to: CGPoint(x: CGFloat(horizon[0][0]), y: CGFloat(horizon[0][1])))
+                    hp.addLine(to: CGPoint(x: CGFloat(horizon[1][0]), y: CGFloat(horizon[1][1])))
+                    context.stroke(hp, with: .color(.black.opacity(alpha * 0.45)), lineWidth: 3.0)
+                    context.stroke(
+                        hp,
+                        with: .color(Color(red: 0.96, green: 0.62, blue: 0.04, opacity: alpha)),
+                        lineWidth: ruler.isFocused ? 1.75 : 1.1
+                    )
+                }
 
                 switch ruler.kind {
-                case "parallel":
-                    let ang = Double(ruler.angleRad) + Double(snap.rotationDeg) * .pi / 180.0
-                    let s = CGFloat(sin(ang))
-                    let c = CGFloat(cos(ang))
-                    let nx = -s
-                    let ny = c
-                    var p = Path()
-                    for off in [-160.0, -80.0, 0.0, 80.0, 160.0] {
-                        let px = ox + nx * CGFloat(off)
-                        let py = oy + ny * CGFloat(off)
-                        p.move(to: CGPoint(x: px - c * span, y: py - s * span))
-                        p.addLine(to: CGPoint(x: px + c * span, y: py + s * span))
-                    }
-                    context.stroke(p, with: .color(gColor), lineWidth: lineW)
-
                 case "ellipse":
-                    let rx = max(8.0, CGFloat(ruler.radiiScreen[0]))
-                    let ry = max(8.0, CGFloat(ruler.radiiScreen[1]))
-                    let ang = Double(ruler.angleRad) + Double(snap.rotationDeg) * .pi / 180.0
-                    let rs = CGFloat(sin(ang))
-                    let rc = CGFloat(cos(ang))
+                    let rx = max(0.5, CGFloat(ruler.radiiScreen[0]))
+                    let ry = max(0.5, CGFloat(ruler.radiiScreen[1]))
+                    let as_ = CGFloat(sin(Double(ruler.angleRad)))
+                    let ac = CGFloat(cos(Double(ruler.angleRad)))
+                    let rotRad = Double(snap.rotationDeg) * .pi / 180.0
+                    let rs = CGFloat(sin(rotRad))
+                    let rc = CGFloat(cos(rotRad))
+                    let fx: CGFloat = snap.flipH ? -1.0 : 1.0
+                    let xform = { (vx: CGFloat, vy: CGFloat) -> CGVector in
+                        let mvx = vx * fx
+                        return CGVector(dx: mvx * rc - vy * rs, dy: mvx * rs + vy * rc)
+                    }
+                    let ux = xform(rx * ac, rx * as_)
+                    let uy = xform(-ry * as_, ry * ac)
                     var p = Path()
                     for i in 0...64 {
                         let t = (Double(i) / 64.0) * 2.0 * .pi
-                        let ex = rx * CGFloat(cos(t))
-                        let ey = ry * CGFloat(sin(t))
-                        let pt = CGPoint(x: ox + ex * rc - ey * rs, y: oy + ex * rs + ey * rc)
+                        let ct = CGFloat(cos(t))
+                        let st = CGFloat(sin(t))
+                        let pt = CGPoint(x: ox + ux.dx * ct + uy.dx * st, y: oy + ux.dy * ct + uy.dy * st)
                         if i == 0 { p.move(to: pt) } else { p.addLine(to: pt) }
                     }
                     context.stroke(p, with: .color(gColor), lineWidth: lineW)
+                    if ruler.isFocused {
+                        var axes = Path()
+                        axes.move(to: CGPoint(x: ox - ux.dx, y: oy - ux.dy))
+                        axes.addLine(to: CGPoint(x: ox + ux.dx, y: oy + ux.dy))
+                        axes.move(to: CGPoint(x: ox - uy.dx, y: oy - uy.dy))
+                        axes.addLine(to: CGPoint(x: ox + uy.dx, y: oy + uy.dy))
+                        context.stroke(
+                            axes,
+                            with: .color(Color(red: cR, green: cG, blue: cB, opacity: alpha * 0.45)),
+                            lineWidth: 1.0
+                        )
+                        if let rotH = ruler.handles.first(where: { $0.kind == "rotate" }),
+                           rotH.posScreen.count == 2 {
+                            var stem = Path()
+                            stem.move(to: CGPoint(x: ox - uy.dx, y: oy - uy.dy))
+                            stem.addLine(to: CGPoint(x: CGFloat(rotH.posScreen[0]), y: CGFloat(rotH.posScreen[1])))
+                            context.stroke(stem, with: .color(gColor), lineWidth: 1.2)
+                        }
+                    }
 
                 case "concentric":
-                    let baseR = max(32.0, CGFloat(ruler.radiiScreen[0]))
+                    let baseR = max(16.0, CGFloat(ruler.radiiScreen[0]))
                     for k in 1...3 {
                         let r = baseR * CGFloat(k) * 0.5
                         let circle = Path(ellipseIn: CGRect(x: ox - r, y: oy - r, width: r * 2, height: r * 2))
                         context.stroke(circle, with: .color(gColor), lineWidth: lineW)
                     }
 
-                case "radial":
-                    let origin = CGPoint(x: ox, y: oy)
-                    var p = Path()
-                    for k in 0..<12 {
-                        let ang = (Double(k) / 12.0) * 2.0 * .pi
-                        p.move(to: origin)
-                        p.addLine(to: CGPoint(x: ox + CGFloat(cos(ang)) * span, y: oy + CGFloat(sin(ang)) * span))
-                    }
-                    context.stroke(p, with: .color(gColor), lineWidth: lineW)
-                    context.fill(Path(ellipseIn: CGRect(x: ox - 4, y: oy - 4, width: 8, height: 8)), with: .color(gColor))
-
-                case "perspective_1p":
-                    let va = CGPoint(x: CGFloat(ruler.vpAScreen[0]), y: CGFloat(ruler.vpAScreen[1]))
-                    var p = Path()
-                    for k in 0..<8 {
-                        let ang = (Double(k) / 8.0) * 2.0 * .pi
-                        p.move(to: va)
-                        p.addLine(to: CGPoint(x: va.x + CGFloat(cos(ang)) * span, y: va.y + CGFloat(sin(ang)) * span))
-                    }
-                    context.stroke(p, with: .color(gColor), lineWidth: lineW)
-                    context.fill(Path(ellipseIn: CGRect(x: va.x - 5, y: va.y - 5, width: 10, height: 10)), with: .color(gColor))
-
-                case "perspective_2p", "perspective_3p":
-                    let va = CGPoint(x: CGFloat(ruler.vpAScreen[0]), y: CGFloat(ruler.vpAScreen[1]))
-                    let vb = CGPoint(x: CGFloat(ruler.vpBScreen[0]), y: CGFloat(ruler.vpBScreen[1]))
-                    var p = Path()
-                    p.move(to: va)
-                    p.addLine(to: vb)
-                    if ruler.kind == "perspective_3p" {
-                        let vc = CGPoint(x: CGFloat(ruler.vpCScreen[0]), y: CGFloat(ruler.vpCScreen[1]))
-                        p.move(to: va)
-                        p.addLine(to: vc)
-                        p.move(to: vb)
-                        p.addLine(to: vc)
-                        context.fill(Path(ellipseIn: CGRect(x: vc.x - 4.5, y: vc.y - 4.5, width: 9, height: 9)), with: .color(gColor))
-                    }
-                    context.stroke(p, with: .color(gColor), lineWidth: lineW)
-                    context.fill(Path(ellipseIn: CGRect(x: va.x - 4.5, y: va.y - 4.5, width: 9, height: 9)), with: .color(gColor))
-                    context.fill(Path(ellipseIn: CGRect(x: vb.x - 4.5, y: vb.y - 4.5, width: 9, height: 9)), with: .color(gColor))
-
                 default:
                     break
+                }
+
+                if let hMove = ruler.handles.first(where: { $0.kind == "horizon_move" }),
+                   let hRot = ruler.handles.first(where: { $0.kind == "horizon_rotate" }),
+                   hMove.posScreen.count == 2,
+                   hRot.posScreen.count == 2 {
+                    var hArm = Path()
+                    hArm.move(to: CGPoint(x: CGFloat(hMove.posScreen[0]), y: CGFloat(hMove.posScreen[1])))
+                    hArm.addLine(to: CGPoint(x: CGFloat(hRot.posScreen[0]), y: CGFloat(hRot.posScreen[1])))
+                    context.stroke(
+                        hArm,
+                        with: .color(Color(red: 0.96, green: 0.62, blue: 0.04, opacity: alpha)),
+                        lineWidth: 1.25
+                    )
+                }
+
+                for h in ruler.handles where h.posScreen.count == 2 {
+                    let hx = CGFloat(h.posScreen[0])
+                    let hy = CGFloat(h.posScreen[1])
+                    let r: CGFloat = (h.active || h.hovered) ? 6.5 : 5.0
+                    let fillColor: Color = if h.active {
+                        Color.accentColor
+                    } else if h.hovered || h.kind == "horizon_move" || h.kind == "horizon_rotate" {
+                        Color(red: 0.96, green: 0.62, blue: 0.04)
+                    } else {
+                        Color(red: cR, green: cG, blue: cB)
+                    }
+                    let shapePath: Path = if h.kind == "horizon_move" || h.kind == "horizon_rotate" {
+                        {
+                            var dp = Path()
+                            dp.move(to: CGPoint(x: hx, y: hy - r))
+                            dp.addLine(to: CGPoint(x: hx + r, y: hy))
+                            dp.addLine(to: CGPoint(x: hx, y: hy + r))
+                            dp.addLine(to: CGPoint(x: hx - r, y: hy))
+                            dp.closeSubpath()
+                            return dp
+                        }()
+                    } else {
+                        Path(ellipseIn: CGRect(x: hx - r, y: hy - r, width: r * 2, height: r * 2))
+                    }
+                    context.fill(shapePath, with: .color(fillColor))
+                    context.stroke(shapePath, with: .color(.white.opacity(0.95)), lineWidth: 1.4)
+                    if ruler.isFocused && !h.label.isEmpty {
+                        let txt = Text(h.label)
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundColor(.white)
+                        context.draw(
+                            context.resolve(txt),
+                            at: CGPoint(x: hx + 9, y: hy - 9),
+                            anchor: .bottomLeading
+                        )
+                    }
                 }
             }
 

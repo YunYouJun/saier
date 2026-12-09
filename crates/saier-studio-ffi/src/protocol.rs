@@ -54,6 +54,19 @@ pub struct MacLayerItem {
     pub ruler_kind: Option<String>,
     pub ruler_snap_enabled: bool,
     pub ruler_snap_vertical: bool,
+    pub ruler_grid_density: u8,
+    pub ruler_angle_deg: f32,
+    pub ruler_is_focused: bool,
+}
+
+/// Interactive canvas handle projected from a [`NodeContent::Ruler`] layer.
+#[derive(Clone, Debug, Serialize)]
+pub struct MacRulerHandleOverlay {
+    pub kind: String,
+    pub pos_screen: [f32; 2],
+    pub label: String,
+    pub hovered: bool,
+    pub active: bool,
 }
 
 /// Screen-space geometry of an independent [`NodeContent::Ruler`] layer overlay.
@@ -62,13 +75,19 @@ pub struct MacRulerLayerOverlay {
     pub id: u64,
     pub visible: bool,
     pub is_active: bool,
+    pub is_focused: bool,
+    pub locked: bool,
     pub kind: String,
     pub angle_rad: f32,
+    pub grid_density: u8,
     pub origin_screen: [f32; 2],
     pub radii_screen: [f32; 2],
     pub vp_a_screen: [f32; 2],
     pub vp_b_screen: [f32; 2],
     pub vp_c_screen: [f32; 2],
+    pub horizon_screen: Option<[[f32; 2]; 2]>,
+    pub rays_screen: Vec<[f32; 5]>,
+    pub handles: Vec<MacRulerHandleOverlay>,
     pub guide_color: [f32; 4],
     pub guide_opacity: f32,
 }
@@ -279,6 +298,9 @@ pub struct MacStudioSnapshot {
     pub stylus_backend: String,
     pub system_fonts: Vec<String>,
     pub ruler_layers: Vec<MacRulerLayerOverlay>,
+    pub ruler_drag_active: bool,
+    pub ruler_handle_hovered: bool,
+    pub focused_ruler_layer_id: Option<u64>,
 }
 
 /// JSON-deserializable commands dispatched from the macOS SwiftUI thin shell.
@@ -893,11 +915,22 @@ pub enum MacStudioCommand {
     AddRulerLayer {
         kind: String,
     },
+    FocusRulerLayer {
+        id: u64,
+    },
     UpdateRulerLayer {
         id: u64,
         kind: String,
         snap_enabled: bool,
         snap_vertical: bool,
+        #[serde(default)]
+        grid_density: Option<u8>,
+        #[serde(default)]
+        angle_deg: Option<f32>,
+        #[serde(default)]
+        level_horizon: bool,
+        #[serde(default)]
+        preview_only: bool,
     },
     SetStylusBackend {
         backend: String,
@@ -964,6 +997,12 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
                 .map(|r| ruler_layer_kind_to_str(r.kind).to_owned()),
             ruler_snap_enabled: l.ruler_spec.as_ref().is_some_and(|r| r.snap_enabled),
             ruler_snap_vertical: l.ruler_spec.as_ref().is_some_and(|r| r.snap_vertical),
+            ruler_grid_density: l.ruler_spec.as_ref().map_or(8, |r| r.grid_density),
+            ruler_angle_deg: l
+                .ruler_spec
+                .as_ref()
+                .map_or(0.0, |r| r.angle_rad.to_degrees()),
+            ruler_is_focused: vm.focused_ruler_layer == Some(l.id),
         })
         .collect();
 
@@ -1087,13 +1126,33 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
             id: r.id.0,
             visible: r.visible,
             is_active: r.is_active,
+            is_focused: r.is_focused,
+            locked: r.locked,
             kind: ruler_layer_kind_to_str(r.spec.kind).to_owned(),
             angle_rad: r.spec.angle_rad,
+            grid_density: r.spec.grid_density,
             origin_screen: r.origin_screen,
             radii_screen: r.radii_screen,
             vp_a_screen: r.vp_a_screen,
             vp_b_screen: r.vp_b_screen,
             vp_c_screen: r.vp_c_screen,
+            horizon_screen: r.horizon_screen.map(|(a, b)| [a, b]),
+            rays_screen: r
+                .rays_screen
+                .into_iter()
+                .map(|(axis, a, b)| [f32::from(axis), a[0], a[1], b[0], b[1]])
+                .collect(),
+            handles: r
+                .handles
+                .into_iter()
+                .map(|h| MacRulerHandleOverlay {
+                    kind: h.kind.as_str().to_owned(),
+                    pos_screen: h.pos_screen,
+                    label: h.label,
+                    hovered: h.hovered,
+                    active: h.active,
+                })
+                .collect(),
             guide_color: r.spec.guide_color,
             guide_opacity: r.spec.guide_opacity,
         })
@@ -1226,6 +1285,9 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
         stylus_backend: stylus_backend_to_str(vm.stylus_backend).to_owned(),
         system_fonts: vm.system_fonts,
         ruler_layers,
+        ruler_drag_active: vm.ruler_drag_active,
+        ruler_handle_hovered: vm.hovered_ruler_handle.is_some(),
+        focused_ruler_layer_id: vm.focused_ruler_layer.map(|id| id.0),
     }
 }
 
@@ -1955,11 +2017,16 @@ pub fn apply_mac_command(
         MacStudioCommand::AddRulerLayer { kind } => {
             StudioAction::AddRulerLayer(str_to_ruler_layer_kind(&kind))
         }
+        MacStudioCommand::FocusRulerLayer { id } => StudioAction::FocusRulerLayer(NodeId(id)),
         MacStudioCommand::UpdateRulerLayer {
             id,
             kind,
             snap_enabled,
             snap_vertical,
+            grid_density,
+            angle_deg,
+            level_horizon,
+            preview_only,
         } => {
             let mut spec = ctrl
                 .store()
@@ -1973,9 +2040,33 @@ pub fn apply_mac_command(
             spec.kind = str_to_ruler_layer_kind(&kind);
             spec.snap_enabled = snap_enabled;
             spec.snap_vertical = snap_vertical;
-            StudioAction::UpdateRulerLayer {
-                id: NodeId(id),
-                spec,
+            if let Some(d) = grid_density {
+                spec.grid_density = d.clamp(2, 32);
+            }
+            if let Some(deg) = angle_deg {
+                spec.angle_rad = deg.to_radians();
+            }
+            if level_horizon {
+                spec.angle_rad = 0.0;
+                if matches!(
+                    spec.kind,
+                    RulerLayerKind::Perspective2P | RulerLayerKind::Perspective3P
+                ) {
+                    let mid_y = (spec.vp_a[1] + spec.vp_b[1]) * 0.5;
+                    spec.vp_a[1] = mid_y;
+                    spec.vp_b[1] = mid_y;
+                }
+            }
+            if preview_only {
+                StudioAction::PreviewRulerLayer {
+                    id: NodeId(id),
+                    spec,
+                }
+            } else {
+                StudioAction::UpdateRulerLayer {
+                    id: NodeId(id),
+                    spec,
+                }
             }
         }
         MacStudioCommand::SetStylusBackend { backend } => {

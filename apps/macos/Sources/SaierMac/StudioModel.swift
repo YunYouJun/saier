@@ -38,6 +38,9 @@ struct MacLayerItem: Identifiable, Codable, Equatable, Sendable {
     let rulerKind: String?
     let rulerSnapEnabled: Bool
     let rulerSnapVertical: Bool
+    let rulerGridDensity: UInt8
+    let rulerAngleDeg: Float
+    let rulerIsFocused: Bool
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -71,6 +74,25 @@ struct MacLayerItem: Identifiable, Codable, Equatable, Sendable {
         case rulerKind = "ruler_kind"
         case rulerSnapEnabled = "ruler_snap_enabled"
         case rulerSnapVertical = "ruler_snap_vertical"
+        case rulerGridDensity = "ruler_grid_density"
+        case rulerAngleDeg = "ruler_angle_deg"
+        case rulerIsFocused = "ruler_is_focused"
+    }
+}
+
+struct MacRulerHandleOverlay: Codable, Equatable, Sendable {
+    let kind: String
+    let posScreen: [Float]
+    let label: String
+    let hovered: Bool
+    let active: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case kind
+        case posScreen = "pos_screen"
+        case label
+        case hovered
+        case active
     }
 }
 
@@ -78,13 +100,19 @@ struct MacRulerLayerOverlay: Identifiable, Codable, Equatable, Sendable {
     let id: UInt64
     let visible: Bool
     let isActive: Bool
+    let isFocused: Bool
+    let locked: Bool
     let kind: String
     let angleRad: Float
+    let gridDensity: UInt8
     let originScreen: [Float]
     let radiiScreen: [Float]
     let vpAScreen: [Float]
     let vpBScreen: [Float]
     let vpCScreen: [Float]
+    let horizonScreen: [[Float]]?
+    let raysScreen: [[Float]]
+    let handles: [MacRulerHandleOverlay]
     let guideColor: [Float]
     let guideOpacity: Float
 
@@ -92,13 +120,19 @@ struct MacRulerLayerOverlay: Identifiable, Codable, Equatable, Sendable {
         case id
         case visible
         case isActive = "is_active"
+        case isFocused = "is_focused"
+        case locked
         case kind
         case angleRad = "angle_rad"
+        case gridDensity = "grid_density"
         case originScreen = "origin_screen"
         case radiiScreen = "radii_screen"
         case vpAScreen = "vp_a_screen"
         case vpBScreen = "vp_b_screen"
         case vpCScreen = "vp_c_screen"
+        case horizonScreen = "horizon_screen"
+        case raysScreen = "rays_screen"
+        case handles
         case guideColor = "guide_color"
         case guideOpacity = "guide_opacity"
     }
@@ -349,6 +383,9 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
     var stylusBackend: String = "auto"
     var systemFonts: [String] = []
     var rulerLayers: [MacRulerLayerOverlay] = []
+    var rulerDragActive: Bool = false
+    var rulerHandleHovered: Bool = false
+    var focusedRulerLayerId: UInt64? = nil
 
     enum CodingKeys: String, CodingKey {
         case revision
@@ -471,6 +508,9 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
         case stylusBackend = "stylus_backend"
         case systemFonts = "system_fonts"
         case rulerLayers = "ruler_layers"
+        case rulerDragActive = "ruler_drag_active"
+        case rulerHandleHovered = "ruler_handle_hovered"
+        case focusedRulerLayerId = "focused_ruler_layer_id"
     }
 }
 
@@ -1035,14 +1075,39 @@ final class StudioModel {
     func addRulerLayer(kind: String = "perspective_2p") {
         dispatch(["type": "add_ruler_layer", "kind": kind])
     }
-    func updateRulerLayer(_ id: UInt64, kind: String, snapEnabled: Bool, snapVertical: Bool) {
-        dispatch([
+    func focusRulerLayer(_ id: UInt64) {
+        dispatch(["type": "focus_ruler_layer", "id": id])
+    }
+    func updateRulerLayer(
+        _ id: UInt64,
+        kind: String,
+        snapEnabled: Bool,
+        snapVertical: Bool,
+        gridDensity: UInt8? = nil,
+        angleDeg: Float? = nil,
+        levelHorizon: Bool = false,
+        previewOnly: Bool = false
+    ) {
+        var cmd: [String: Any] = [
             "type": "update_ruler_layer",
             "id": id,
             "kind": kind,
             "snap_enabled": snapEnabled,
             "snap_vertical": snapVertical,
-        ])
+        ]
+        if let gridDensity {
+            cmd["grid_density"] = Int(gridDensity)
+        }
+        if let angleDeg {
+            cmd["angle_deg"] = angleDeg
+        }
+        if levelHorizon {
+            cmd["level_horizon"] = true
+        }
+        if previewOnly {
+            cmd["preview_only"] = true
+        }
+        dispatch(cmd)
     }
     func setStylusBackend(_ backend: String) {
         dispatch(["type": "set_stylus_backend", "backend": backend])

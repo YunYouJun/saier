@@ -949,6 +949,10 @@ private struct LayersInspectorView: View {
     @State private var renameText: String = ""
     @State private var dropTargetId: UInt64? = nil
     @State private var dropPlaceAbove: Bool = true
+    @State private var draftRulerAngle: (UInt64, Float)? = nil
+    @State private var isEditingRulerAngle = false
+    @State private var draftRulerGridDensity: (UInt64, UInt8)? = nil
+    @State private var isEditingRulerGrid = false
     @FocusState private var layerStackFocused: Bool
 
     var body: some View {
@@ -1488,6 +1492,130 @@ private struct LayersInspectorView: View {
                                 .toggleStyle(.checkbox)
                                 .controlSize(.small)
                                 .font(MacTypography.caption)
+                            }
+                            if rKind == "parallel" || rKind == "ellipse" || rKind == "perspective_1p" {
+                                let shownAngle = draftRulerAngle?.0 == layer.id ? draftRulerAngle!.1 : layer.rulerAngleDeg
+                                HStack(spacing: MacSpacing.xs) {
+                                    Text(L10n.pick(isZh, "角度", "Angle"))
+                                        .font(MacTypography.caption)
+                                        .foregroundStyle(.secondary)
+                                    Slider(
+                                        value: Binding(
+                                            get: { Double(shownAngle) },
+                                            set: { nextVal in
+                                                let deg = Float(nextVal)
+                                                if isEditingRulerAngle {
+                                                    draftRulerAngle = (layer.id, deg)
+                                                }
+                                                model.updateRulerLayer(
+                                                    layer.id,
+                                                    kind: rKind,
+                                                    snapEnabled: layer.rulerSnapEnabled,
+                                                    snapVertical: layer.rulerSnapVertical,
+                                                    angleDeg: deg,
+                                                    previewOnly: isEditingRulerAngle
+                                                )
+                                            }
+                                        ),
+                                        in: -180...180,
+                                        onEditingChanged: { editing in
+                                            isEditingRulerAngle = editing
+                                            if !editing, let draft = draftRulerAngle, draft.0 == layer.id {
+                                                draftRulerAngle = nil
+                                                model.updateRulerLayer(
+                                                    layer.id,
+                                                    kind: rKind,
+                                                    snapEnabled: layer.rulerSnapEnabled,
+                                                    snapVertical: layer.rulerSnapVertical,
+                                                    angleDeg: draft.1,
+                                                    previewOnly: false
+                                                )
+                                            }
+                                        }
+                                    )
+                                    .controlSize(.small)
+                                    Text("\(Int(shownAngle.rounded()))°")
+                                        .font(MacTypography.caption)
+                                        .monospacedDigit()
+                                        .frame(width: 38, alignment: .trailing)
+                                }
+                            }
+                            if rKind == "parallel" || rKind == "radial" || rKind.hasPrefix("perspective_") {
+                                let shownDensity = draftRulerGridDensity?.0 == layer.id ? draftRulerGridDensity!.1 : layer.rulerGridDensity
+                                HStack(spacing: MacSpacing.xs) {
+                                    Text(L10n.pick(isZh, "网格密度", "Grid"))
+                                        .font(MacTypography.caption)
+                                        .foregroundStyle(.secondary)
+                                    Slider(
+                                        value: Binding(
+                                            get: { Double(shownDensity) },
+                                            set: { nextVal in
+                                                let d = UInt8(nextVal.rounded())
+                                                if isEditingRulerGrid {
+                                                    draftRulerGridDensity = (layer.id, d)
+                                                }
+                                                model.updateRulerLayer(
+                                                    layer.id,
+                                                    kind: rKind,
+                                                    snapEnabled: layer.rulerSnapEnabled,
+                                                    snapVertical: layer.rulerSnapVertical,
+                                                    gridDensity: d,
+                                                    previewOnly: isEditingRulerGrid
+                                                )
+                                            }
+                                        ),
+                                        in: 2...32,
+                                        step: 1,
+                                        onEditingChanged: { editing in
+                                            isEditingRulerGrid = editing
+                                            if !editing, let draft = draftRulerGridDensity, draft.0 == layer.id {
+                                                draftRulerGridDensity = nil
+                                                model.updateRulerLayer(
+                                                    layer.id,
+                                                    kind: rKind,
+                                                    snapEnabled: layer.rulerSnapEnabled,
+                                                    snapVertical: layer.rulerSnapVertical,
+                                                    gridDensity: draft.1,
+                                                    previewOnly: false
+                                                )
+                                            }
+                                        }
+                                    )
+                                    .controlSize(.small)
+                                    Text("\(shownDensity)")
+                                        .font(MacTypography.caption)
+                                        .monospacedDigit()
+                                        .frame(width: 24, alignment: .trailing)
+                                }
+                            }
+                            if rKind.hasPrefix("perspective_") || snap.rulerLayers.count > 1 {
+                                HStack(spacing: MacSpacing.xs) {
+                                    if rKind.hasPrefix("perspective_") {
+                                        Button(L10n.pick(isZh, "水平归零", "Level Horizon")) {
+                                            model.updateRulerLayer(
+                                                layer.id,
+                                                kind: rKind,
+                                                snapEnabled: layer.rulerSnapEnabled,
+                                                snapVertical: layer.rulerSnapVertical,
+                                                levelHorizon: true
+                                            )
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                    }
+                                    if snap.rulerLayers.count > 1 {
+                                        Button(
+                                            layer.rulerIsFocused
+                                                ? L10n.pick(isZh, "当前焦点", "Focused")
+                                                : L10n.pick(isZh, "设为焦点", "Focus")
+                                        ) {
+                                            model.focusRulerLayer(layer.id)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .tint(layer.rulerIsFocused ? .accentColor : nil)
+                                        .controlSize(.small)
+                                    }
+                                }
                             }
                         }
                     }

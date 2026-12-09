@@ -2047,15 +2047,7 @@ pub fn apply_mac_command(
                 spec.angle_rad = deg.to_radians();
             }
             if level_horizon {
-                spec.angle_rad = 0.0;
-                if matches!(
-                    spec.kind,
-                    RulerLayerKind::Perspective2P | RulerLayerKind::Perspective3P
-                ) {
-                    let mid_y = (spec.vp_a[1] + spec.vp_b[1]) * 0.5;
-                    spec.vp_a[1] = mid_y;
-                    spec.vp_b[1] = mid_y;
-                }
+                saier_studio::rulers::level_ruler_horizon(&mut spec);
             }
             if preview_only {
                 StudioAction::PreviewRulerLayer {

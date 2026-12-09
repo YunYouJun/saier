@@ -758,6 +758,27 @@ pub fn build_ruler_guide_rays_doc(
     }
 }
 
+/// Levels a perspective ruler horizon cleanly to 0° while preserving VP separation for 2P/3P.
+pub fn level_ruler_horizon(spec: &mut RulerLayerSpec) {
+    spec.angle_rad = 0.0;
+    if matches!(
+        spec.kind,
+        RulerLayerKind::Perspective2P | RulerLayerKind::Perspective3P
+    ) {
+        let mid_x = (spec.vp_a[0] + spec.vp_b[0]) * 0.5;
+        let mid_y = (spec.vp_a[1] + spec.vp_b[1]) * 0.5;
+        let half_dist =
+            ((spec.vp_b[0] - spec.vp_a[0]).hypot(spec.vp_b[1] - spec.vp_a[1]) * 0.5).max(32.0);
+        let sign = if spec.vp_b[0] < spec.vp_a[0] {
+            -1.0
+        } else {
+            1.0
+        };
+        spec.vp_a = [mid_x - sign * half_dist, mid_y];
+        spec.vp_b = [mid_x + sign * half_dist, mid_y];
+    }
+}
+
 /// Applies an interactive canvas handle drag to produce an updated [`RulerLayerSpec`].
 #[must_use]
 pub fn apply_ruler_handle_drag(
@@ -790,7 +811,8 @@ pub fn apply_ruler_handle_drag(
             };
         }
         RulerHandleKind::Angle => {
-            let raw = (cur_doc[1] - start_spec.origin[1]).atan2(cur_doc[0] - start_spec.origin[0]);
+            let cur_ang = (cur_doc[1] - pivot_doc[1]).atan2(cur_doc[0] - pivot_doc[0]);
+            let raw = start_spec.angle_rad + wrap_angle_pi(cur_ang - start_pointer_angle);
             next.angle_rad = wrap_angle_pi(if shift_held {
                 snap_angle_step(raw, 15.0)
             } else {
@@ -829,8 +851,8 @@ pub fn apply_ruler_handle_drag(
             }
         }
         RulerHandleKind::Rotate => {
-            let raw = (cur_doc[1] - start_spec.origin[1]).atan2(cur_doc[0] - start_spec.origin[0])
-                + std::f32::consts::FRAC_PI_2;
+            let cur_ang = (cur_doc[1] - pivot_doc[1]).atan2(cur_doc[0] - pivot_doc[0]);
+            let raw = start_spec.angle_rad + wrap_angle_pi(cur_ang - start_pointer_angle);
             next.angle_rad = wrap_angle_pi(if shift_held {
                 snap_angle_step(raw, 15.0)
             } else {
@@ -911,12 +933,13 @@ pub fn apply_ruler_handle_drag(
         }
         RulerHandleKind::HorizonRotate => {
             if start_spec.kind == RulerLayerKind::Perspective1P {
-                let raw = (cur_doc[1] - pivot_doc[1]).atan2(cur_doc[0] - pivot_doc[0]);
-                let target_ang = if shift_held {
+                let cur_ang = (cur_doc[1] - pivot_doc[1]).atan2(cur_doc[0] - pivot_doc[0]);
+                let raw = start_spec.angle_rad + wrap_angle_pi(cur_ang - start_pointer_angle);
+                let target_ang = wrap_angle_pi(if shift_held {
                     snap_angle_step(raw, 15.0)
                 } else {
                     raw
-                };
+                });
                 let d_ang = target_ang - start_spec.angle_rad;
                 let (s, c) = d_ang.sin_cos();
                 let vx = start_spec.vp_a[0] - pivot_doc[0];
@@ -925,7 +948,7 @@ pub fn apply_ruler_handle_drag(
                     pivot_doc[0] + vx * c - vy * s,
                     pivot_doc[1] + vx * s + vy * c,
                 ];
-                next.angle_rad = wrap_angle_pi(target_ang);
+                next.angle_rad = target_ang;
             } else {
                 let cur_ang = (cur_doc[1] - pivot_doc[1]).atan2(cur_doc[0] - pivot_doc[0]);
                 let start_h_ang = (start_spec.vp_b[1] - start_spec.vp_a[1])
@@ -1115,17 +1138,47 @@ mod tests {
         assert!((resized.radii[0] - 105.0).abs() < 1e-3);
 
         // Rotating into the lower-left quadrant must normalize angle into [-PI, PI].
+        let start_pt = [300.0, 220.0];
+        let start_ang = (start_pt[1] - ellipse.origin[1]).atan2(start_pt[0] - ellipse.origin[0]);
         let rotated = apply_ruler_handle_drag(
             &ellipse,
             RulerHandleKind::Rotate,
-            [300.0, 220.0],
+            start_pt,
             [220.0, 380.0],
             ellipse.origin,
-            0.0,
+            start_ang,
             false,
         );
         assert!(
             rotated.angle_rad >= -std::f32::consts::PI && rotated.angle_rad <= std::f32::consts::PI
         );
+
+        // Off-center grab on Rotate with zero move preserves starting angle exactly.
+        let off_pt = [308.0, 222.0];
+        let off_ang = (off_pt[1] - ellipse.origin[1]).atan2(off_pt[0] - ellipse.origin[0]);
+        let stationary = apply_ruler_handle_drag(
+            &ellipse,
+            RulerHandleKind::Rotate,
+            off_pt,
+            off_pt,
+            ellipse.origin,
+            off_ang,
+            false,
+        );
+        assert!((stationary.angle_rad - ellipse.angle_rad).abs() < 1e-5);
+
+        // Leveling a vertical 2P horizon rotates VPs about midpoint without collapsing them.
+        let mut vertical_2p = RulerLayerSpec {
+            kind: RulerLayerKind::Perspective2P,
+            vp_a: [400.0, 100.0],
+            vp_b: [400.0, 500.0],
+            angle_rad: std::f32::consts::FRAC_PI_2,
+            ..RulerLayerSpec::default()
+        };
+        level_ruler_horizon(&mut vertical_2p);
+        assert!(vertical_2p.angle_rad.abs() < 1e-6);
+        assert!((vertical_2p.vp_a[1] - 300.0).abs() < 1e-3);
+        assert!((vertical_2p.vp_b[1] - 300.0).abs() < 1e-3);
+        assert!((vertical_2p.vp_b[0] - vertical_2p.vp_a[0]).abs() >= 399.0);
     }
 }

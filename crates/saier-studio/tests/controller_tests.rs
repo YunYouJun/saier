@@ -3674,4 +3674,109 @@ fn ruler_focus_persists_across_select_save_reload_overlap_hidden_and_slider_prev
         .pos_screen;
     ctrl.set_cursor_pos(Some(b_handle));
     assert!(ctrl.view_model().straight_line_preview_screen.is_none());
+
+    // 7. Preserve ruler focus across unrelated stroke Undo/Redo.
+    ctrl.apply_action(StudioAction::SetLayerVisible(r_a, true), 1200.0, 900.0);
+    ctrl.apply_action(StudioAction::SelectLayer(r_a), 1200.0, 900.0);
+    ctrl.apply_action(StudioAction::SelectLayer(raster_id), 1200.0, 900.0);
+    assert_eq!(ctrl.focused_ruler_layer(), Some(r_a));
+    ctrl.set_shift_held(false);
+    ctrl.begin_pointer(sx0, sy0, 1.0, 200.0);
+    ctrl.move_pointer(sx1, sy1, 1.0, 210.0);
+    ctrl.end_pointer();
+    ctrl.apply_action(StudioAction::Undo, 1200.0, 900.0);
+    assert_eq!(ctrl.focused_ruler_layer(), Some(r_a));
+    ctrl.apply_action(StudioAction::Redo, 1200.0, 900.0);
+    assert_eq!(ctrl.focused_ruler_layer(), Some(r_a));
+
+    // 8. Unchanged UpdateRulerLayer spec does NOT append a commit.
+    let head_before_noop = ctrl.store().head_commit_id("main").unwrap();
+    let rb_spec_now = ctrl
+        .view_model()
+        .ruler_layers
+        .into_iter()
+        .find(|r| r.id == r_b)
+        .unwrap()
+        .spec;
+    ctrl.apply_action(
+        StudioAction::UpdateRulerLayer {
+            id: r_b,
+            spec: rb_spec_now,
+        },
+        1200.0,
+        900.0,
+    );
+    assert_eq!(
+        ctrl.store().head_commit_id("main").unwrap(),
+        head_before_noop
+    );
+
+    // 9. Point handle on unfocused ruler wins hit test over selected ruler's horizon line.
+    ctrl.apply_action(StudioAction::SelectLayer(r_b), 1200.0, 900.0);
+    let rb_horiz = ctrl
+        .view_model()
+        .ruler_layers
+        .into_iter()
+        .find(|r| r.id == r_b)
+        .unwrap()
+        .horizon_screen
+        .unwrap();
+    let horiz_mid_doc = ctrl.screen_to_doc(
+        (rb_horiz.0[0] + rb_horiz.1[0]) * 0.5,
+        (rb_horiz.0[1] + rb_horiz.1[1]) * 0.5,
+    );
+    let mut ra_on_horiz = ctrl
+        .view_model()
+        .ruler_layers
+        .into_iter()
+        .find(|r| r.id == r_a)
+        .unwrap()
+        .spec;
+    ra_on_horiz.vp_a = horiz_mid_doc;
+    ctrl.apply_action(
+        StudioAction::UpdateRulerLayer {
+            id: r_a,
+            spec: ra_on_horiz,
+        },
+        1200.0,
+        900.0,
+    );
+    let ra_handle_on_horiz = ctrl
+        .view_model()
+        .ruler_layers
+        .into_iter()
+        .find(|r| r.id == r_a)
+        .unwrap()
+        .handles[0]
+        .pos_screen;
+    assert_eq!(
+        ctrl.hit_test_ruler_handle_screen(ra_handle_on_horiz[0], ra_handle_on_horiz[1]),
+        Some((r_a, RulerHandleKind::VpA))
+    );
+
+    // 10. Small 80x80 canvas caps default stagger so a second 2P ruler stays separated.
+    let mut small = StudioController::new();
+    small.apply_action(
+        StudioAction::NewDocumentTab {
+            width: 80,
+            height: 80,
+        },
+        800.0,
+        600.0,
+    );
+    small.apply_action(
+        StudioAction::AddRulerLayer(RulerLayerKind::Perspective2P),
+        800.0,
+        600.0,
+    );
+    small.apply_action(
+        StudioAction::AddRulerLayer(RulerLayerKind::Perspective2P),
+        800.0,
+        600.0,
+    );
+    let small_layers = small.view_model().ruler_layers;
+    assert_eq!(small_layers.len(), 2);
+    let focused_small = small_layers.iter().find(|r| r.is_focused).unwrap();
+    assert!((focused_small.spec.vp_b[0] - focused_small.spec.vp_a[0]).abs() >= 20.0);
+    assert!(focused_small.horizon_screen.is_some());
 }

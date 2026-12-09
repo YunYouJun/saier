@@ -41,6 +41,7 @@
     "docs:preview": "pnpm -C docs run docs:preview",
     "lint": "eslint .",
     "perf:baseline": "SAIER_PERF_BASELINE=1 playwright test --config=playwright.perf.config.ts",
+    "perf:memory": "node scripts/memory-benchmark.mjs",
     "rust:fmt": "cargo fmt --all -- --check",
     "rust:clippy": "cargo clippy --workspace --all-targets -- -D warnings",
     "rust:test": "cargo test --workspace",

@@ -12,7 +12,7 @@ const here = dirname(fileURLToPath(import.meta.url))
 
 const GUIDES_ZH: DefaultTheme.NavItemWithLink[] = [
   { text: '什么是云绘 / Saier？', link: '/guide/what-is' },
-  { text: '与 SAI / Procreate / Krita 对比', link: '/guide/comparisons' },
+  { text: '主流绘画软件对比', link: '/guide/comparisons' },
   { text: '客户端下载 (Saier Studio)', link: '/guide/download' },
   { text: 'Saier Studio 桌面端指南', link: '/guide/studio-guide' },
   { text: 'MCP AI 协绘接入指南', link: '/guide/mcp-agent' },
@@ -31,7 +31,7 @@ const DEVELOPERS_ZH: DefaultTheme.NavItemWithLink[] = [
 
 const GUIDES_EN: DefaultTheme.NavItemWithLink[] = [
   { text: 'What is Saier?', link: '/en/guide/what-is' },
-  { text: 'vs. SAI / Procreate / Krita', link: '/en/guide/comparisons' },
+  { text: 'Software Comparisons', link: '/en/guide/comparisons' },
   { text: 'Download Saier Studio', link: '/en/guide/download' },
   { text: 'Saier Studio Desktop Guide', link: '/en/guide/studio-guide' },
   { text: 'MCP AI Collaboration Guide', link: '/en/guide/mcp-agent' },

@@ -35,7 +35,7 @@ For architecture details, see the [Design Overview](/design/) and [Native Engine
 
 ## Next Steps
 
-- [Saier vs. SAI / Procreate / Krita](/en/guide/comparisons) — cross-platform reach, ~9 MB footprint, macOS native UI & MCP comparison
+- [Software Comparisons](/en/guide/comparisons) — SAI2 / CSP / Photoshop / Krita / Procreate trade-offs & memory benchmark
 - [Download Saier Studio](/en/guide/download) — macOS / Windows binaries and SHA-256 verification
 - [Saier Studio Desktop Guide](/en/guide/studio-guide) — keymaps, `.saier` autosave, PSD I/O & timelapse export
 - [MCP AI Collaboration Guide](/en/guide/mcp-agent) — wire `saier-studio mcp-stdio` into Claude Desktop / Cursor / Codex CLI

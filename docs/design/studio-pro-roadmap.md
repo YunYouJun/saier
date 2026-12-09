@@ -1,0 +1,206 @@
+---
+title: Studio Pro Roadmap (M5–M8)
+---
+
+# Saier Studio 专业路线图（M5–M8）
+
+> 本文档承接 [Native Engine (M1–M4)](./native-engine)，把 **SAI2 级专业护城河与核心工程门槛**拆解为可逐项交付、可自动化验收的 `M5–M8` 执行待办。
+> 决策背景见 [Decisions](./decisions)；Web 线（`P0–P16`）演进见 [Roadmap (P0–P15)](./roadmap)。
+
+## 一、定位与执行约定
+
+- **承接关系**：`M1–M4` 已完成纯内核场景图、冷热双轨命令总线、MVCC 合并、Live MCP Server、`.saier` 持久化与双桌面壳基础；`M5–M8` 聚焦**画师日常手感、超大画布 GPU 管线、原生压感与专业生态迁移**。
+- **执行节奏**：**每次只推进一项（`M*-*`）**。每一项必须补齐对应的自动化测试或性能基准验证，确认双桌面壳行为不退化后再推进下一项。
+- **双壳一致边界**：目前同时维护 macOS 原生旗舰壳（`apps/macos`）与跨平台桌面壳（`crates/saier-studio`）。所有画布交互命中测试、拖拽状态机、Overlay 几何原语与核心渲染逻辑**优先下沉至 Rust 内核层（`StudioController` / `saier-gpu` / `saier-brush`）**，两端外壳只负责输入转发与渲染呈现，避免双端割裂。
+- **状态图例**：`⬜ 待开始` · `🟡 进行中` · `✅ 已完成`
+
+---
+
+## 二、已落地的 M4 能力基线（避免重复建设）
+
+核对仓内现有实现，以下 SAI2 高频能力已在 `M1–M4` 阶段落地并投入使用：
+
+- **23 级双模防抖与跟手输入**：`0..=15` 加权平均 + `S-1..S-7` 牵引绳防抖及收笔回追（`crates/saier-brush/src/input.rs`、`crates/saier-brush/src/predictor.rs`）。
+- **分屏视图与参考图辅助**：支持 `CanvasPreview`（画布预览）、`CanvasMirror`（镜像对称观察）、`ReferencePane`（参考图分屏）以及混色草稿纸（`crates/saier-studio/src/prefs.rs`、`crates/saier-studio/src/scratchpad.rs`）。
+- **线稿提取与图层纹理/水彩边缘**：支持亮度转透明（`luminance_to_alpha`）、图层级水彩边缘（`watercolor_fringe`）与程序化纸纹（`paper_texture`）（`crates/saier-scene/src/node.rs`、`crates/saier-scene/src/compositor.rs`）。
+- **自由变换与网格变形**：支持 `ScaleRotate`、透视变形（`PerspectiveDeform`）与网格变形（`MeshWarp`）（`crates/saier-studio/src/controller.rs`）。
+- **完整选区工具链**：选区笔、套索、魔棒、选区扩缩与羽化（`crates/saier-scene/src/selection.rs`）。
+- **矢量线稿与交点擦除**：支持 Catmull-Rom 矢量锚点增删/尖角、局部笔压修改及 CSP 风格交点擦除（`crates/saier-brush/src/vector_edit.rs`、`crates/saier-brush/src/vector_eraser.rs`）。
+- **原生延时摄影与硬件导出**：Commit 驱动后台录制，macOS 已支持内置 `/usr/bin/avconvert`（VideoToolbox 硬件 H.264）与按需 `ffmpeg`（`crates/saier-timelapse/src/video_io.rs`）。
+
+---
+
+## 三、总览与推荐执行顺序
+
+| 编号    | 里程碑                    | 待办事项                                                         | 前置依赖             | 状态      |
+| :------ | :------------------------ | :--------------------------------------------------------------- | :------------------- | :-------- |
+| `M5-01` | M5 · 视图与画布交互       | 画布缩小与旋转高质量抗锯齿（Mipmap + 高质量下采样）              | M2 `PresentRenderer` | ⬜ 待开始 |
+| `M5-02` | M5 · 视图与画布交互       | 独立透视尺 / 椭圆尺的画布直接交互手柄                            | M4 尺规内核          | ⬜ 待开始 |
+| `M5-03` | M5 · 视图与画布交互       | 笔锋倾斜角（Tilt / Azimuth）笔刷动力学闭环                       | M2 输入采集          | ⬜ 待开始 |
+| `M6-01` | M6 · GPU 瓦片与大画布性能 | 真正 GPU Tile Atlas 分块合成 + 瓦片 LZ4 压缩与磁盘换出           | M5-01                | ⬜ 待开始 |
+| `M6-02` | M6 · GPU 瓦片与大画布性能 | 纹理 / 自定义位图笔尖与大尺寸湿画混色（200px+）GPU Compute 化    | M6-01                | ⬜ 待开始 |
+| `M6-03` | M6 · GPU 瓦片与大画布性能 | 重型滤镜与液化 / 网格变形实时 GPU 预览                           | M6-01                | ⬜ 待开始 |
+| `M7-01` | M7 · 硬件驱动、排版与色彩 | 真正的 Windows 原生 Wintab（`wintab32.dll`）对接与多设备回归     | M2 输入线程          | ⬜ 待开始 |
+| `M7-02` | M7 · 硬件驱动、排版与色彩 | 画布内直接编辑文字体验（光标/选区/IME/旋转缩放框/富排版）        | M4 `TextLayerSpec`   | ⬜ 待开始 |
+| `M7-03` | M7 · 硬件驱动、排版与色彩 | 全链路色彩管理（ICC Profile / Display P3 真渲染 / CMYK 软打样）  | M6-01                | ⬜ 待开始 |
+| `M7-04` | M7 · 硬件驱动、排版与色彩 | Windows / Linux 零依赖原生视频编码（MediaFoundation）            | M4 `saier-timelapse` | ⬜ 待开始 |
+| `M8-01` | M8 · 老用户迁移生态       | `.sai2` 原生工程只读导入（一阶段：栅格层、分组、蒙版与混合模式） | M4 PSD 互通          | ⬜ 待开始 |
+| `M8-02` | M8 · 老用户迁移生态       | `.sai2` 矢量线稿层与透视尺导入（及写回可行性评估）               | M8-01                | ⬜ 待开始 |
+
+---
+
+## 四、详细里程碑拆解（M5–M8）
+
+### M5 · 视图质量与画布直接交互（最快见效、画师体感最直观）
+
+#### `M5-01` 画布缩小与旋转高质量抗锯齿（Mipmap + 高质量下采样）
+
+- **现状基线**：`crates/saier-gpu/src/engine.rs` 中 `committed_tex` 等合成纹理 `mip_level_count` 固定为 `1`；`crates/saier-gpu/src/shaders/canvas_present.wgsl` 仅在 `zoom >= 2.5` 时启用像素级平滑放大，在 `zoom < 1.0`（如 25%–66% 缩略视图）或旋转画布下只做单层双线性采样，细线稿容易闪烁、断线或发糊。
+- **目标范围**：
+  - 为 `committed_tex`（及后续 Tile Atlas）建立增量更新的 Mipmap 金字塔（Compute 生成，仅重算脏区域覆盖的 mip 区域）。
+  - 在 `canvas_present.wgsl` 根据当前缩放比与屏幕像素导数选择合适的 Mipmap 层级或 Area / Lanczos 滤波核。
+  - 确保 CPU 软件缩略/导出下采样与 GPU 实时视图在细线保留上表现一致。
+- **验收标准**：
+  - 4096×4096 画布上绘制 1px–2px 斜线稿，在 `zoom = 0.25 / 0.33 / 0.5 / 0.66` 与 15°/45° 旋转下无明显摩尔纹或断线；
+  - 单次局部落笔引发的 Mipmap 增量更新耗时 `< 0.5ms`（性能基准测试记录）。
+- **明确不做**：不在此阶段引入完整 GPU Tile Atlas 虚拟分页（留待 `M6-01`）。
+
+#### `M5-02` 独立透视尺 / 椭圆尺的画布直接交互手柄
+
+- **现状基线**：`crates/saier-studio/src/rulers.rs`、`crates/saier-studio/src/perspective.rs` 与 `crates/saier-scene/src/node.rs` 已支持直尺、椭圆尺、1/2/3 点透视尺类型切换与笔迹吸附，但调整参数仍主要依赖侧栏面板或 Blender 相机同步，缺乏画布内直接交互。
+- **目标范围**：
+  - 在 `StudioController`（`crates/saier-studio/src/controller.rs`）中建立统一的尺规画布命中测试（hit-test）与拖拽状态机，通过 Overlay 视图模型同时驱动 `apps/macos` 与 `crates/saier-studio` 双壳绘制。
+  - 支持在画布上直接拖拽 **VP1 / VP2 / VP3 消失点**（支持 Shift 锁定角度 / 吸附水平垂直）、**拖动与旋转地平线**。
+  - 支持在画布上直接拖拽**椭圆尺中心、长短轴与倾角手柄**。
+  - 支持多透视尺共存时的焦点切换、消失点网格密度与角度微调，并全部纳入撤回/重做历史。
+- **验收标准**：
+  - 鼠标/压感笔在画布直接拖动消失点、地平线与椭圆轴向时实时重算导引线与吸附，且可单步 `Ctrl+Z` 撤回；
+  - 补齐 `controller_tests` 状态机单测，验证 macOS SwiftUI 壳与 SDL3 壳共用同一份命中测试与手柄几何。
+- **明确不做**：不重构现有的 3D Blender Bridge 相机同步协议。
+
+#### `M5-03` 笔锋倾斜角（Tilt / Azimuth）笔刷动力学闭环
+
+- **现状基线**：`crates/saier-studio/src/desktop.rs` 与 `crates/saier-brush/src/input.rs` 已完整采集、平滑并插值 `tilt_x` / `tilt_y` 字段，但 `crates/saier-brush/src/stroke.rs` 光栅化 dab 时尚未将倾斜角接入笔刷动力学映射。
+- **目标范围**：
+  - 在 `BrushPreset` 与笔刷动力学评估中接入 `tilt_x` / `tilt_y` 计算倾角幅度（Altitude）与方位角（Azimuth）。
+  - 支持倾斜角驱动笔尖扁率（侧锋铺调子）、方位角跟随笔杆转向、以及与压感耦合的散射/纹理浓度曲线。
+  - 同步更新 `schemas/brush-preset.v2.json` 与铅笔/炭笔/平头刷默认预设。
+- **验收标准**：
+  - 注入确定性 `tilt_x` / `tilt_y` 轨迹序列时，输出像素与方位角旋转/侧锋拉宽预期严格一致（确定性黄金图单测通过）；
+  - 无倾斜硬件（鼠标或基础数位板 `tilt = 0`）行为完全向后兼容。
+- **明确不做**：不实现非物理的多自由度毛刷三维力学模拟。
+
+---
+
+### M6 · GPU 瓦片管线与超大画布性能（拉开与普通绘画软件的架构代差）
+
+#### `M6-01` 真正 GPU Tile Atlas 分块合成 + 瓦片 LZ4 压缩与磁盘换出
+
+- **现状基线**：`crates/saier-gpu/src/engine.rs` 的 `committed_tex` / `overlay_tex` / `live_stroke_tex` 仍为整张画布的单一 2D 纹理，受 GPU `max_texture_dimension_2d` 限制；`crates/saier-gpu/src/tile_atlas.rs` 仅用于脏瓦片计数与 LRU 遥测；`crates/saier-scene/src/tile.rs` 虽声明了 `TileResidency::{CompressedLz4, GpuResident, Evicted}`，实际仍常驻 `CpuResident`。
+- **目标范围**：
+  - 用真正的物理显存 `TileAtlas` 页表纹理 + 逻辑索引缓冲替换全图单体纹理，`canvas_present.wgsl` 通过视口可见瓦片间接寻址合成，突破单纹理尺寸限制。
+  - 落地 `TilePool` 三级驻留状态机：高频活跃瓦片驻留 GPU/CPU，冷历史快照瓦片按 LRU 压缩为 `CompressedLz4`，超阈值时换出至临时缓存目录（`Evicted`）并支持按需透明换入。
+- **验收标准**：
+  - 在 10000×10000 画布、50+ 图层与 100 步深撤销栈场景下，常驻内存与显存保持在设定预算内且不因 `max_texture_dimension_2d` 报错；
+  - 视口平移缩放与局部涂抹保持稳定帧率，无全图上传卡顿。
+- **明确不做**：不将云端协作房间（Web 版 `P13`）迁移到原生 GPU Tile Atlas。
+
+#### `M6-02` 纹理 / 自定义位图笔尖与大尺寸湿画混色（200px+）GPU Compute 化
+
+- **现状基线**：`crates/saier-gpu/src/engine.rs` 中的 WGSL Compute 热路径仅加速「圆形、无纹理、非二值」dab；凡开启 `smudge`/水彩混色、纸纹或自定义位图笔尖（`.saierbrush` / `.abr`），均回退至 CPU 瓦片光栅化路径，在 200px–500px 大笔刷下帧率压力显著高于 SAI2。
+- **目标范围**：
+  - 扩展 WGSL Compute 笔刷管线，支持笔尖纹理图集采样、圆度/切线旋转、纸纹调制、散射与确定性抖动。
+  - 设计 GPU Compute 湿画混色管线（Ping-Pong 局部工作块 / 瓦片邻域采样），处理 `color_amount` / `dilution` / `persistence` / `smudge` / `wet_edge`，消除逐 dab CPU-GPU 往返读回 stall。
+  - 保持与 `crates/saier-brush` CPU 确定性实现的可控容差对齐，仅在抬笔提交阶段回写权威 `TilePool`。
+- **验收标准**：
+  - 4096×4096 画布使用 250px 水彩/厚涂混色笔刷连续快速涂抹，目标端到端延迟与帧率达标（在 `perf_tests` 建立量化基线）；
+  - GPU 纹理笔刷与混色输出通过与 CPU 参考实现的容差一致性测试。
+- **明确不做**：不移除 CPU 确定性渲染路径（MCP 后台截图与无头 CI 测试仍依赖 CPU 路径）。
+
+#### `M6-03` 重型滤镜与液化 / 网格变形实时 GPU 预览
+
+- **现状基线**：`crates/saier-studio/src/filters.rs`（高斯模糊、色调曲线、描边、阴影、色散、半调网点等）以及 `Liquify` / `PerspectiveDeform` / `MeshWarp` 均在 CPU 遍历瓦片计算，在 4K–8K 画布实时拖拽参数或大笔径液化时延迟较高。
+- **目标范围**：
+  - 为高频滤镜与变形工具建立基于当前视口 ROI 的 GPU Compute 实时预览路径。
+  - 拖拽滑块或笔刷时仅实时更新预览纹理；点击确定或抬笔提交时再异步/并行写回权威 16-bit 线性瓦片并记录单步 Undo。
+- **验收标准**：
+  - 8K 画布拖动高斯模糊或色相饱和度滑块时实时预览流畅不掉帧；
+  - 提交后的权威像素结果与预览结果色差在 16-bit/8-bit 精度预期内。
+- **明确不做**：不引入节点式非破坏滤镜图（本阶段保持现有破坏式/调整层结构）。
+
+---
+
+### M7 · 硬件驱动、画布直编文字与专业色彩管理（解决主力画师与商稿痛点）
+
+#### `M7-01` 真正的 Windows 原生 Wintab（`wintab32.dll`）对接与多设备回归
+
+- **现状基线**：`crates/saier-studio/src/stylus_backend.rs` 目前仅向 SDL3 注入环境变量提示（如 `SAIER_WINDOWS_PEN_BACKEND=wintab`），但 SDL3 自身在 Windows 并不真正走原生 `wintab32.dll` 协议，无法解决旧款 Wacom / 国产数位板/旧驱动下的压感丢失与队列延迟问题。
+- **目标范围**：
+  - 在 `#[cfg(target_os = "windows")]` 下通过动态加载 `wintab32.dll`（`WTInfoA` / `WTOpenA` / `WTPacketsGet` / `WTEnable`）接管原始高频率压感、倾斜角、橡皮擦端与侧键事件包，直接喂入无锁 SPSC Ring Buffer。
+  - 在设置中保留「Windows Ink / Wintab 原生 / 自动」切换与热插拔重连，并确保缺少 `wintab32.dll` 时无崩溃优雅降级。
+  - 补充 Windows 实机多品牌数位板（Wacom / XP-Pen / Huion）与高 DPI 多屏坐标映射回归清单。
+- **验收标准**：
+  - Windows 实机开启 Wintab 模式后，画布可接收到真实高采样率压感与倾斜数据，无额外系统墨迹圆环/长按右键干扰；
+  - 多显示器不同缩放比（如 100% + 150%）下坐标精确对齐，无 `wintab32.dll` 的环境可正常启动并回退 Windows Ink。
+- **明确不做**：不修改 macOS（原生 `NSEvent` / Metal）与 Linux（SDL3 / libinput）输入栈。
+
+#### `M7-02` 画布内直接编辑文字体验
+
+- **现状基线**：`crates/saier-scene/src/node.rs`（`TextLayerSpec`）与 `crates/saier-studio/src/text_render.rs` 已支持字体、字号、描边与横竖排渲染，但交互上仍依赖侧栏文本框，缺少画布内直接点选与排版操作。
+- **目标范围**：
+  - 支持在画布上点击文字图层进入编辑态：显示闪烁光标、支持鼠标拖拽局部选中、双击选词、方向键/快捷键选区及系统 IME 组合态（Preedit）实时上屏。
+  - 提供画布内文本框四周控制手柄，支持直接拖动、缩放框区与旋转文本框角度。
+  - 补全富排版属性：字重（Bold/Regular 等）、斜体、左/中/右对齐、字距（Tracking）与行距（Leading）精细控制，并持久化至 `TextLayerSpec`。
+- **验收标准**：
+  - 中文/日文/英文 IME 在画布直接输入、选区替换、旋转文本框后实时光栅化对齐，支持单步 Undo/Redo 与 `.saier`/PSD 导出；
+  - 命中测试与编辑态状态机下沉 Rust 内核，macOS 壳与 SDL3 壳均可用。
+- **明确不做**：不做复杂的多样式富文本混排（单图层内逐字不同字体/颜色）或路径文字排版。
+
+#### `M7-03` 全链路色彩管理（ICC Profile / Display P3 真渲染 / CMYK 软打样）
+
+- **现状基线**：`crates/saier-scene/src/types.rs` 与 `crates/saier-storage/src/psd.rs` 虽声明了 `ColorGamut::DisplayP3`，但合成器、`canvas_present.wgsl` 与图像导入导出仍按隐式 sRGB 曲线处理，尚未落地真实的 ICC 色彩转换与印刷打样。
+- **目标范围**：
+  - 接入轻量 ICC Profile 解析与 3D LUT / 矩阵色域转换，支持在 PNG / JPEG / PSD 导入导出时读取与嵌入 ICC Profile。
+  - 在 macOS `CAMetalLayer`（Extended sRGB / Display P3）与支持广色域的桌面输出上打通真实 Display P3 渲染管线。
+  - 提供可开关的 **CMYK 软打样（Soft Proofing）** 与色域溢出警告视图，辅助同人志/商稿印刷校色。
+- **验收标准**：
+  - 导入带 Display P3 或 Adobe RGB ICC 的 PNG/PSD 时色彩还原准确，导出后在系统预览与 Photoshop 中比对无明显色偏；
+  - 开启 CMYK 软打样时画布高饱和霓虹色域按选定印刷配置文件实时衰减模拟，且不影响导出原图真实像素。
+- **明确不做**：不直接支持原生 CMYK 通道编辑（底层文档仍保持高精度线性 RGB 工作空间）。
+
+#### `M7-04` Windows / Linux 零依赖原生视频编码（MediaFoundation）
+
+- **现状基线**：`crates/saier-timelapse/src/video_io.rs` 在 macOS 已实现内置 `/usr/bin/avconvert`（VideoToolbox）零外置依赖硬件导出，但在 Windows / Linux 仍强依赖外部 `ffmpeg` 可执行文件或自动联网下载。
+- **目标范围**：
+  - 在 Windows 接入原生 MediaFoundation（`IMFSinkWriter`）实现开箱即用的 H.264 MP4 硬件/系统编码，对齐 macOS 零依赖体验。
+  - 保留 `ffmpeg` 作为高级编码或 Linux 发行版的兼容回退路径。
+- **验收标准**：
+  - 全新无 `ffmpeg` 的 Windows 环境可直接导出 1080p/2K/4K 延时摄影 MP4 且能在浏览器与微信正常播放。
+- **明确不做**：不在未安装硬件解码器的老旧设备上强行打包内置 GPL/LGPL 静态 `ffmpeg`。
+
+---
+
+### M8 · `.sai2` 老用户原生工程迁移生态（降低核心受众切换成本）
+
+#### `M8-01` `.sai2` 原生工程只读导入（一阶段：栅格层、分组、蒙版与混合模式）
+
+- **现状基线**：`crates/saier-storage/src/psd.rs` 已具备与 SAI2 通过 `.psd` 互通的基础能力，但尚不能直接解析 `.sai2` 原生二进制源文件。
+- **目标范围**：
+  - 在 `crates/saier-storage` 新增 `.sai2` 解析器（基于独立格式文档与样本工程回归测试）。
+  - 一阶段支持画布尺寸/DPI、普通栅格图层、图层组（文件夹）、图层透明度、不透明度锁定、剪贴蒙版、选区/图层蒙版以及 SAI2 特色混合模式（如发光、阴影、阴暗/高光等）的无损或等价映射。
+  - 对暂不支持的特性生成结构化兼容性诊断报告（与 PSD 导入体验一致，不静默丢数据）。
+- **验收标准**：
+  - 多组常见 `.sai2` 样本工程可正确解析并还原图层层级、混合视觉效果与像素校验；
+  - 畸形或损坏的 `.sai2` 文件返回明确 `StorageError`，不发生 panic 或内存越界。
+- **明确不做**：此阶段先不做 `.sai2` 文件写回覆盖导出。
+
+#### `M8-02` `.sai2` 矢量线稿层与透视尺导入（及写回可行性评估）
+
+- **现状基线**：Saier 已有原生的 `VectorStroke`（锚点/笔压/尖角）与独立透视尺数据结构，具备承接 SAI2 钢笔层与透视尺数据的基础。
+- **目标范围**：
+  - 解析 `.sai2` 钢笔（矢量）图层中的控制点坐标、局部粗细/笔压、笔刷类型与曲线插值参数，无损转换为 Saier 原生 `Vector` 图层（保留可继续用锚点编辑与交点橡皮擦修改的能力）。
+  - 解析 `.sai2` 独立透视尺（1/2/3 点消失点与辅助线配置），映射为 Saier 原生尺规对象。
+  - 在完成只读全覆盖验证后，输出 `.sai2` 写回格式的风险与工程成本评估结论。
+- **验收标准**：
+  - 导入含钢笔图层与透视尺的 `.sai2` 工程后，线条轮廓与原图基本一致，且可直接在画布上继续拖拽矢量锚点与透视消失点。
+- **明确不做**：在未完全掌握 `.sai2` 全部私有扩展块校验机制前，不默认开放 `.sai2` 覆盖原文件保存（保护老用户工程安全）。

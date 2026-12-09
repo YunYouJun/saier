@@ -137,7 +137,7 @@ impl<'a> PluginHost<'a> {
                 continue;
             };
             let (ox, oy) = coord.pixel_origin();
-            let mut next = (**buf).clone();
+            let mut next = (*buf).clone();
             let mut tile_changed = false;
 
             for ly in 0..TILE_SIZE {

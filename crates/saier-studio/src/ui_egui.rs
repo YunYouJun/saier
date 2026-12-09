@@ -5818,13 +5818,13 @@ fn render_actions_popover(
                     ui.label(RichText::new("W:").size(10.5));
                     ui.add(
                         egui::DragValue::new(&mut state.doc_edit_w)
-                            .range(64..=8192)
+                            .range(64..=32768)
                             .speed(8.0),
                     );
                     ui.label(RichText::new("H:").size(10.5));
                     ui.add(
                         egui::DragValue::new(&mut state.doc_edit_h)
-                            .range(64..=8192)
+                            .range(64..=32768)
                             .speed(8.0),
                     );
                     ui.checkbox(&mut state.resize_anchor_center, loc.pick("居中", "Center"));

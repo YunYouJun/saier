@@ -27,15 +27,21 @@ pub struct SelectionMask {
 }
 
 impl SelectionMask {
-    /// Creates an empty selection mask matching a document canvas size.
+    /// Creates an empty selection mask matching a document canvas size without allocating pixels.
     #[must_use]
     pub fn new_empty(width: u32, height: u32) -> Self {
-        let len = (width as usize).saturating_mul(height as usize);
         Self {
             width,
             height,
-            mask: vec![0; len],
+            mask: Vec::new(),
             bounds: None,
+        }
+    }
+
+    fn ensure_mask(&mut self) {
+        let len = (self.width as usize).saturating_mul(self.height as usize);
+        if self.mask.len() != len {
+            self.mask.resize(len, 0);
         }
     }
 
@@ -80,7 +86,12 @@ impl SelectionMask {
     /// Returns normalized selection coverage `[0.0..=1.0]` at document pixel `(x, y)`.
     #[must_use]
     pub fn alpha_at(&self, x: i32, y: i32) -> f32 {
-        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+        if self.mask.is_empty()
+            || x < 0
+            || y < 0
+            || x >= self.width as i32
+            || y >= self.height as i32
+        {
             return 0.0;
         }
         let idx = (y as usize) * (self.width as usize) + (x as usize);
@@ -89,20 +100,21 @@ impl SelectionMask {
 
     #[must_use]
     pub fn is_selected(&self, x: u32, y: u32) -> bool {
-        if x >= self.width || y >= self.height {
+        if self.mask.is_empty() || x >= self.width || y >= self.height {
             return false;
         }
         self.mask[(y as usize) * (self.width as usize) + (x as usize)] >= 128
     }
 
-    /// Clears the selection (`Deselect`).
+    /// Clears the selection (`Deselect`) and releases large dense storage.
     pub fn clear(&mut self) {
-        self.mask.fill(0);
+        self.mask = Vec::new();
         self.bounds = None;
     }
 
     /// Inverts every pixel in the selection mask (`InvertSelection`).
     pub fn invert(&mut self) {
+        self.ensure_mask();
         for px in &mut self.mask {
             *px = 255 - *px;
         }
@@ -111,6 +123,10 @@ impl SelectionMask {
 
     /// Recomputes tight axis-aligned bounding box of non-zero mask pixels.
     pub fn recompute_bounds(&mut self) {
+        if self.mask.is_empty() {
+            self.bounds = None;
+            return;
+        }
         let w = self.width as usize;
         let h = self.height as usize;
         let mut min_x = usize::MAX;
@@ -144,6 +160,10 @@ impl SelectionMask {
 
     /// Applies an axis-aligned rectangular selection in document pixel coordinates.
     pub fn apply_rect(&mut self, rect: RectU32, op: SelectionOp) {
+        if op == SelectionOp::Subtract && self.mask.is_empty() {
+            return;
+        }
+        self.ensure_mask();
         if op == SelectionOp::Replace {
             self.mask.fill(0);
         }
@@ -168,6 +188,10 @@ impl SelectionMask {
 
     /// Applies a freehand lasso polygon via deterministic even-odd scanline rasterization.
     pub fn apply_lasso_polygon(&mut self, points: &[[f32; 2]], op: SelectionOp) {
+        if op == SelectionOp::Subtract && self.mask.is_empty() {
+            return;
+        }
+        self.ensure_mask();
         if op == SelectionOp::Replace {
             self.mask.fill(0);
         }
@@ -219,6 +243,10 @@ impl SelectionMask {
 
     /// Applies an axis-aligned ellipse centered at `(cx, cy)` with radii `(rx, ry)`.
     pub fn apply_ellipse(&mut self, cx: f32, cy: f32, rx: f32, ry: f32, op: SelectionOp) {
+        if op == SelectionOp::Subtract && self.mask.is_empty() {
+            return;
+        }
+        self.ensure_mask();
         if op == SelectionOp::Replace {
             self.mask.fill(0);
         }
@@ -290,6 +318,10 @@ impl SelectionMask {
         contiguous: bool,
         op: SelectionOp,
     ) -> usize {
+        if op == SelectionOp::Subtract && self.mask.is_empty() {
+            return 0;
+        }
+        self.ensure_mask();
         if op == SelectionOp::Replace {
             self.mask.fill(0);
         }
@@ -424,7 +456,7 @@ impl SelectionMask {
         let w = self.width as usize;
 
         let sample = |x: u32, y: u32| -> bool {
-            if x >= self.width || y >= self.height {
+            if self.mask.is_empty() || x >= self.width || y >= self.height {
                 return false;
             }
             self.mask[(y as usize) * w + (x as usize)] >= 128
@@ -594,6 +626,10 @@ impl SelectionMask {
         if self.width == 0 || self.height == 0 || radius <= 0.0 {
             return;
         }
+        if erase && self.mask.is_empty() {
+            return;
+        }
+        self.ensure_mask();
         let r = radius.max(0.5);
         let pad = r.ceil() as i32 + 1;
         let x0 = (cx.floor() as i32 - pad).clamp(0, self.width as i32 - 1);
@@ -640,11 +676,15 @@ impl SelectionMask {
         height: u32,
     ) -> Self {
         let mut sel = Self::new_empty(width, height);
+        if tiles.is_empty() || width == 0 || height == 0 {
+            return sel;
+        }
         let w = width as usize;
         for (&coord, &tid) in tiles {
             let Some(tile) = pool.get_tile(tid) else {
                 continue;
             };
+            sel.ensure_mask();
             let (ox, oy) = coord.pixel_origin();
             for ly in 0..TILE_SIZE {
                 let dy = oy + ly as i32;

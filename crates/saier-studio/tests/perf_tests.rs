@@ -140,7 +140,7 @@ fn active_layer_cache_matches_full_compositor_bit_for_bit() {
     assert!(cache.is_valid_for(snap.revision_id, active_id, snap.canvas_size));
 
     let mut override_map = HashMap::new();
-    let mut scratch = (**store
+    let mut scratch = (*store
         .pool()
         .get(
             *snap

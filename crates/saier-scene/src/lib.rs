@@ -2,6 +2,7 @@
 
 pub mod compositor;
 pub mod flood_fill;
+pub mod lz4;
 pub mod node;
 pub mod selection;
 pub mod snapshot;
@@ -18,6 +19,9 @@ pub use flood_fill::{
     rasterize_filled_polygon, smart_flood_fill, FillShapeParams, FillSpreadField,
     FloodFillMaskResult, FloodFillOutput, FloodFillParams,
 };
+pub use lz4::{
+    compress_block, compress_tile_buffer, decompress_block, decompress_tile_buffer, Lz4Error,
+};
 pub use node::{
     compute_tile_bounds, AdjustmentSpec, LayerPaperTexture, NodeContent, RulerLayerKind,
     RulerLayerSpec, SceneNode, TextLayerSpec, TextOrientation, VectorPoint, VectorStroke,
@@ -29,7 +33,8 @@ pub use tile::{
     build_tiles_thumbnail_rgba8_area, compute_tile_thumbnail_contrib, downsample_rgba8_area,
     downsample_rgba8_area_subrect, f32_to_u16, finalize_thumbnail_accum, linear_to_srgb_f32,
     linear_to_srgb_u8, srgb_to_linear_f32, srgb_u8_to_linear, u16_to_f32, TileBuffer, TileEntry,
-    TilePool, TileResidency, TileSource,
+    TileEvictionReport, TilePool, TilePoolBudget, TilePoolStats, TileResidency, TileSource,
+    UnpromotedTileSource, TILE_CPU_BYTES,
 };
 pub use types::{
     Affine2D, BlendMode, ColorGamut, ColorProfile, NodeId, Rect, RectU32, RevisionId, SemanticMeta,

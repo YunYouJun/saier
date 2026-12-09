@@ -3939,3 +3939,90 @@ fn tilt_dynamics_tool_profiles_and_custom_presets_roundtrip() {
     );
     assert_eq!(tip_ctrl.view_model().brush_tilt_size, 0.0);
 }
+
+#[test]
+fn tiled_10000x10000_studio_controller_paints_and_avoids_dense_cache() {
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 10_000,
+            height: 10_000,
+        },
+        1200.0,
+        800.0,
+    );
+    assert_eq!(ctrl.canvas_size(), (10_000, 10_000));
+    assert!(ctrl.is_tiled_canvas());
+    assert!(ctrl.committed_rgba_cache().is_empty());
+    let (ow, oh) = ctrl.overlay_dimensions();
+    assert!(ow <= 2048 && oh <= 2048);
+    assert_eq!(ctrl.overlay_rgba().len(), (ow * oh * 4) as usize);
+
+    // Sync full must leave dense cache empty on >4096 tiled canvases.
+    assert!(ctrl.sync_committed_cache_full().is_none());
+    assert!(ctrl.committed_rgba_cache().is_empty());
+
+    // Paint crimson dot at (128, 128) in tile (0, 0) and far edge dot at (9900, 9900) in tile (38, 38).
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1200.0, 800.0);
+    ctrl.apply_action(StudioAction::SetRadius(24.0), 1200.0, 800.0);
+    ctrl.apply_action(
+        StudioAction::SetColor([0.92, 0.08, 0.08, 1.0]),
+        1200.0,
+        800.0,
+    );
+    let [s1x, s1y] = ctrl.doc_to_screen(128.0, 128.0);
+    ctrl.begin_pointer(s1x, s1y, 1.0, 0.0);
+    ctrl.end_pointer();
+
+    let [s2x, s2y] = ctrl.doc_to_screen(9900.0, 9900.0);
+    ctrl.begin_pointer(s2x, s2y, 1.0, 10.0);
+    ctrl.end_pointer();
+
+    let (w0, h0, tile0) = ctrl.composite_tile_rgba(0, 0).unwrap();
+    assert_eq!((w0, h0), (256, 256));
+    let idx0 = (128 * 256 + 128) * 4;
+    assert!(
+        tile0[idx0] > 200 && tile0[idx0 + 1] <= 100 && tile0[idx0] > tile0[idx0 + 2] + 100,
+        "expected crimson painted pixel in tile (0,0), got {:?}",
+        &tile0[idx0..idx0 + 4]
+    );
+
+    let (wf, hf, tile_far) = ctrl.composite_tile_rgba(38, 38).unwrap();
+    assert_eq!((wf, hf), (256, 256));
+    let lx = 9900 - 38 * 256;
+    let ly = 9900 - 38 * 256;
+    let idx_far = (ly * 256 + lx) * 4;
+    assert!(
+        tile_far[idx_far] > 200
+            && tile_far[idx_far + 1] <= 100
+            && tile_far[idx_far] > tile_far[idx_far + 2] + 100,
+        "expected crimson painted pixel in tile (38,38), got {:?}",
+        &tile_far[idx_far..idx_far + 4]
+    );
+
+    // Navigator refresh uses sampled grid and must NOT allocate a 400 MB dense cache.
+    ctrl.refresh_navigator_thumbnail();
+    assert!(ctrl.committed_rgba_cache().is_empty());
+    assert_eq!(ctrl.navigator_rgba().len(), 256 * 256 * 4);
+
+    // Fitting a 32768x32768 canvas inside a standard window must zoom below 8%.
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 32_768,
+            height: 32_768,
+        },
+        1200.0,
+        800.0,
+    );
+    assert!(ctrl.committed_rgba_cache().is_empty());
+    assert!(ctrl.view_model().zoom < 0.08);
+    assert!(ctrl.view_model().zoom >= 0.01);
+
+    // Painting and refreshing navigator on 32768x32768 stays bounded (no giant selection/timelapse OOM).
+    let [gx, gy] = ctrl.doc_to_screen(100.0, 100.0);
+    ctrl.begin_pointer(gx, gy, 1.0, 0.0);
+    ctrl.end_pointer();
+    ctrl.refresh_navigator_thumbnail();
+    assert!(ctrl.committed_rgba_cache().is_empty());
+    assert_eq!(ctrl.navigator_rgba().len(), 256 * 256 * 4);
+}

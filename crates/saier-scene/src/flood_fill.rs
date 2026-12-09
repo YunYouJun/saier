@@ -391,7 +391,7 @@ pub fn smart_flood_fill<T: TileSource>(
             existing_tiles
                 .get(&coord)
                 .and_then(|tid| pool.get_tile(*tid))
-                .map(|arc_buf| (**arc_buf).clone())
+                .map(|arc_buf| (*arc_buf).clone())
                 .unwrap_or_default()
         });
         buf.blend_pixel_over(lx, ly, params.color, lock_alpha);
@@ -1101,7 +1101,7 @@ pub fn rasterize_filled_polygon<T: TileSource>(
             existing_tiles
                 .get(&coord)
                 .and_then(|tid| pool.get_tile(*tid))
-                .map(|arc_buf| (**arc_buf).clone())
+                .map(|arc_buf| (*arc_buf).clone())
                 .unwrap_or_default()
         });
         let cov_f = f32::from(q) / 255.0;

@@ -101,7 +101,7 @@ where
         let Some(arc) = pool.get(tid) else {
             continue;
         };
-        let mut buf = (**arc).clone();
+        let mut buf = (*arc).clone();
         let (ox, oy) = coord.pixel_origin();
         let mut changed = false;
 
@@ -694,7 +694,7 @@ pub fn apply_film_grain(
         let Some(arc) = pool.get(tid) else {
             continue;
         };
-        let mut buf = (**arc).clone();
+        let mut buf = (*arc).clone();
         let (ox, oy) = coord.pixel_origin();
         let mut changed = false;
 

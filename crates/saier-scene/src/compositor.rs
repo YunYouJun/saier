@@ -617,6 +617,7 @@ fn blend_tiles_normal_onto_roi<T: TileSource>(
     for ty in min_ty..=max_ty {
         for tx in min_tx..=max_tx {
             let coord = TileCoord { x: tx, y: ty };
+            let held;
             let tile = if let Some(ov) = override_tiles.and_then(|m| m.get(&coord)) {
                 ov
             } else {
@@ -626,7 +627,8 @@ fn blend_tiles_normal_onto_roi<T: TileSource>(
                 let Some(t) = pool.get_tile(*tile_id) else {
                     continue;
                 };
-                t.as_ref()
+                held = t;
+                held.as_ref()
             };
 
             let (ox, oy) = coord.pixel_origin();
@@ -773,13 +775,15 @@ fn sample_node_mask<T: TileSource>(
     for ty in min_ty..=max_ty {
         for tx in min_tx..=max_tx {
             let coord = TileCoord { x: tx, y: ty };
+            let held;
             let tile = if let Some(ov) = override_tiles.and_then(|m| m.get(&coord)) {
                 ov
             } else if let Some(tid) = base_tiles.and_then(|m| m.get(&coord)) {
                 let Some(t) = pool.get_tile(*tid) else {
                     continue;
                 };
-                t.as_ref()
+                held = t;
+                held.as_ref()
             } else {
                 continue;
             };
@@ -828,13 +832,15 @@ fn sample_tiles_transformed_into_roi<T: TileSource>(
             x: sx.div_euclid(TILE_SIZE as i32),
             y: sy.div_euclid(TILE_SIZE as i32),
         };
+        let held;
         let tile = if let Some(ov) = override_tiles.and_then(|m| m.get(&coord)) {
             ov
         } else if let Some(tid) = tiles.get(&coord) {
             let Some(t) = pool.get_tile(*tid) else {
                 return [0.0; 4];
             };
-            t.as_ref()
+            held = t;
+            held.as_ref()
         } else {
             return [0.0; 4];
         };
@@ -1336,7 +1342,7 @@ fn sample_tiles_into_roi<T: TileSource>(
             let Some(tile) = pool.get_tile(*tile_id) else {
                 continue;
             };
-            blit_tile_to_roi(tile, coord, roi, opacity, out);
+            blit_tile_to_roi(&tile, coord, roi, opacity, out);
         }
     }
 }

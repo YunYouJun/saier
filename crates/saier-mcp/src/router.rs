@@ -1283,7 +1283,7 @@ impl McpToolRouter {
                     existing_tiles
                         .get(&coord)
                         .and_then(|tid| self.store.pool().get(*tid))
-                        .map(|arc_buf| (**arc_buf).clone())
+                        .map(|arc_buf| (*arc_buf).clone())
                         .unwrap_or_default()
                 });
                 rasterize_dab_into_tile(buf, coord, dab, false, lock_alpha);
@@ -1716,7 +1716,7 @@ impl McpToolRouter {
                     existing_tiles
                         .get(&coord)
                         .and_then(|tid| self.store.pool().get(*tid))
-                        .map(|arc_buf| (**arc_buf).clone())
+                        .map(|arc_buf| (*arc_buf).clone())
                         .unwrap_or_default()
                 });
                 buf.blend_pixel_over(lx, ly, [sr, sg, sb, sa], lock_alpha);
@@ -2041,7 +2041,7 @@ impl McpToolRouter {
                     existing_tiles
                         .get(&coord)
                         .and_then(|tid| self.store.pool().get(*tid))
-                        .map(|arc_buf| (**arc_buf).clone())
+                        .map(|arc_buf| (*arc_buf).clone())
                         .unwrap_or_default()
                 });
                 rasterize_dab_into_tile(buf, coord, dab, params.erase, lock_alpha);

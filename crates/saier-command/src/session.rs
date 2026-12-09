@@ -132,7 +132,7 @@ impl LiveStrokeSession {
                     base_tiles
                         .and_then(|tiles| tiles.get(&coord))
                         .and_then(|tile_id| pool.get(*tile_id))
-                        .map(|arc_buf| (**arc_buf).clone())
+                        .map(|arc_buf| (*arc_buf).clone())
                         .unwrap_or_default()
                 });
 
@@ -215,7 +215,7 @@ impl LiveStrokeSession {
                         base_tiles
                             .and_then(|tiles| tiles.get(&coord))
                             .and_then(|tile_id| pool.get(*tile_id))
-                            .map(|arc_buf| (**arc_buf).clone())
+                            .map(|arc_buf| (*arc_buf).clone())
                             .unwrap_or_default()
                     });
                 }
@@ -328,7 +328,7 @@ impl LiveStrokeSession {
                         base_tiles
                             .and_then(|tiles| tiles.get(&coord))
                             .and_then(|tile_id| pool.get(*tile_id))
-                            .map(|arc_buf| (**arc_buf).clone())
+                            .map(|arc_buf| (*arc_buf).clone())
                             .unwrap_or_default()
                     });
                     touched.entry(coord).or_default().push(*dab);

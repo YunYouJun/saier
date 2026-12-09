@@ -4,12 +4,16 @@ use wgpu::util::DeviceExt;
 
 use saier_brush::{BrushDab, BrushTextureKind};
 use saier_scene::{
-    f32_to_u16, linear_to_srgb_u8, srgb_u8_to_linear, u16_to_f32, TileBuffer, TileCoord, TileId,
-    TILE_SIZE,
+    downsample_rgba8_area, f32_to_u16, linear_to_srgb_u8, srgb_u8_to_linear, u16_to_f32,
+    TileBuffer, TileCoord, TileId, TILE_SIZE,
 };
 
 use crate::pipeline::{GpuConfig, SwapchainLatencyMode};
-use crate::tile_atlas::TileAtlasManager;
+use crate::tile_atlas::{
+    compute_overview_dimensions, compute_visible_tile_range, PhysicalTileAtlas,
+    PhysicalTileAtlasStats, TileAtlasBudget, TileAtlasManager, ATLAS_TILE_SIZE,
+    MAX_TILED_CANVAS_DIM, PAGE_TABLE_UNMAPPED, TILED_CANVAS_THRESHOLD,
+};
 
 /// Errors produced by [`GpuEngine`] and [`PresentRenderer`].
 #[derive(Debug, Error)]
@@ -26,7 +30,7 @@ pub enum GpuError {
     #[error("failed to map GPU readback buffer: {0}")]
     BufferMap(String),
 
-    #[error("canvas dimensions {width}x{height} exceed GPU max_texture_dimension_2d ({max_dim})")]
+    #[error("canvas dimensions {width}x{height} exceed GPU max limit ({max_dim})")]
     CanvasDimensionsExceedDeviceLimit {
         width: u32,
         height: u32,
@@ -110,6 +114,30 @@ pub struct PresentUniforms {
     pub surface_is_srgb: u32,
     pub _pad1: u32,
 }
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+struct PresentUniformsGpu {
+    viewport_size: [f32; 2],
+    canvas_size: [f32; 2],
+    pan: [f32; 2],
+    zoom: f32,
+    proposal_opacity: f32,
+    split_x: f32,
+    show_proposal: u32,
+    dark_theme: u32,
+    rotation_rad: f32,
+    flip_h: u32,
+    show_grid: u32,
+    surface_is_srgb: u32,
+    _pad1: u32,
+    tile_atlas_meta: [u32; 4],
+    overview_size: [f32; 2],
+    atlas_lod_switch: f32,
+    _pad2: f32,
+}
+
+const _: () = assert!(std::mem::size_of::<PresentUniformsGpu>() == 96);
 
 /// Core `wgpu` device, queue, and WGSL compute brush pipeline.
 pub struct GpuEngine {
@@ -495,6 +523,9 @@ impl GpuEngine {
     }
 
     /// Creates a [`PresentRenderer`] targeting `surface_format` for the interactive viewport.
+    ///
+    /// Canvases exceeding [`TILED_CANVAS_THRESHOLD`] or `max_texture_dimension_2d` automatically use
+    /// the bounded physical GPU [`TileAtlas`] + page-table pipeline up to [`MAX_TILED_CANVAS_DIM`].
     pub fn create_present_renderer(
         &self,
         surface_format: wgpu::TextureFormat,
@@ -504,19 +535,53 @@ impl GpuEngine {
         let w = canvas_width.max(1);
         let h = canvas_height.max(1);
         let max_dim = self.max_texture_dimension_2d();
-        if w > max_dim || h > max_dim {
+        let tiled =
+            w > TILED_CANVAS_THRESHOLD || h > TILED_CANVAS_THRESHOLD || w > max_dim || h > max_dim;
+        if w > MAX_TILED_CANVAS_DIM || h > MAX_TILED_CANVAS_DIM {
             return Err(GpuError::CanvasDimensionsExceedDeviceLimit {
                 width: w,
                 height: h,
-                max_dim,
+                max_dim: MAX_TILED_CANVAS_DIM,
             });
         }
-        Ok(PresentRenderer::new(
+        Ok(PresentRenderer::new_with_options(
             &self.device,
             &self.queue,
             surface_format,
             w,
             h,
+            tiled,
+            false,
+            TileAtlasBudget::default(),
+        ))
+    }
+
+    /// Creates a [`PresentRenderer`] explicitly running in tiled physical-atlas mode with `budget`.
+    pub fn create_tiled_present_renderer(
+        &self,
+        surface_format: wgpu::TextureFormat,
+        canvas_width: u32,
+        canvas_height: u32,
+        budget: TileAtlasBudget,
+    ) -> Result<PresentRenderer, GpuError> {
+        let w = canvas_width.max(1);
+        let h = canvas_height.max(1);
+        if w > MAX_TILED_CANVAS_DIM || h > MAX_TILED_CANVAS_DIM {
+            return Err(GpuError::CanvasDimensionsExceedDeviceLimit {
+                width: w,
+                height: h,
+                max_dim: MAX_TILED_CANVAS_DIM,
+            });
+        }
+        Ok(PresentRenderer::new_with_options(
+            &self.device,
+            &self.queue,
+            surface_format,
+            w,
+            h,
+            true,
+            true,
+            budget,
         ))
     }
 }
@@ -595,7 +660,28 @@ pub const MIP_LOD_BIAS: f32 = 0.65;
 pub fn effective_physical_zoom(uniforms: &PresentUniforms, target_w: u32, target_h: u32) -> f32 {
     let dpr_x = (target_w.max(1) as f32) / uniforms.viewport_size[0].max(1.0);
     let dpr_y = (target_h.max(1) as f32) / uniforms.viewport_size[1].max(1.0);
-    uniforms.zoom.max(0.05) * dpr_x.min(dpr_y).max(1e-4)
+    uniforms.zoom.max(0.01) * dpr_x.min(dpr_y).max(1e-4)
+}
+
+/// Returns the inclusive visible document tile range `(min_tx, min_ty, max_tx, max_ty)`
+/// for `uniforms` over a `canvas_w x canvas_h` canvas.
+#[must_use]
+pub fn visible_tile_range(
+    uniforms: &PresentUniforms,
+    canvas_w: u32,
+    canvas_h: u32,
+    pad_tiles: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    compute_visible_tile_range(
+        uniforms.viewport_size,
+        canvas_w,
+        canvas_h,
+        uniforms.pan,
+        uniforms.zoom,
+        uniforms.rotation_rad,
+        uniforms.flip_h != 0,
+        pad_tiles,
+    )
 }
 
 /// Returns `true` when the active viewport scale samples mip level `> 0` in `canvas_present.wgsl`.
@@ -860,6 +946,164 @@ impl MipmappedLayerTexture {
     }
 }
 
+struct PhysicalAtlasGpu {
+    enabled: bool,
+    texture: wgpu::Texture,
+    array_view: wgpu::TextureView,
+    mip_read_views: Vec<Vec<wgpu::TextureView>>,
+    mip_write_views: Vec<Vec<wgpu::TextureView>>,
+    slot_mip_bgs: Vec<Option<Vec<wgpu::BindGroup>>>,
+    dirty_slots: Vec<u32>,
+    page_table_buf: wgpu::Buffer,
+    page_table_cap: usize,
+    manager: PhysicalTileAtlas,
+    mip_count: u32,
+    tile_pad_scratch: Vec<u8>,
+}
+
+impl PhysicalAtlasGpu {
+    fn new(
+        device: &wgpu::Device,
+        enabled: bool,
+        canvas_w: u32,
+        canvas_h: u32,
+        budget: TileAtlasBudget,
+    ) -> Self {
+        let max_layers = device.limits().max_texture_array_layers.max(1);
+        let slot_count = if enabled {
+            budget.max_slots.clamp(1, max_layers)
+        } else {
+            1
+        };
+        let tex_dim = if enabled { ATLAS_TILE_SIZE } else { 1 };
+        let mip_count = if enabled {
+            mip_level_count_for_size(ATLAS_TILE_SIZE, ATLAS_TILE_SIZE)
+        } else {
+            1
+        };
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("saier-physical-tile-atlas"),
+            size: wgpu::Extent3d {
+                width: tex_dim,
+                height: tex_dim,
+                depth_or_array_layers: slot_count,
+            },
+            mip_level_count: mip_count,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::STORAGE_BINDING,
+            view_formats: &[wgpu::TextureFormat::Rgba8UnormSrgb],
+        });
+        let array_view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("saier-physical-tile-atlas-view"),
+            format: Some(wgpu::TextureFormat::Rgba8UnormSrgb),
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            usage: Some(wgpu::TextureUsages::TEXTURE_BINDING),
+            base_array_layer: 0,
+            array_layer_count: Some(slot_count),
+            ..Default::default()
+        });
+        let manager = if enabled {
+            PhysicalTileAtlas::new(slot_count, canvas_w, canvas_h)
+        } else {
+            PhysicalTileAtlas::new(1, 1, 1)
+        };
+        let (gx, gy) = manager.grid_size();
+        let entries = ((gx as usize) * (gy as usize)).max(1);
+        let init_pt = vec![PAGE_TABLE_UNMAPPED; entries];
+        let page_table_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("saier-tile-page-table"),
+            contents: bytemuck::cast_slice(&init_pt),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        Self {
+            enabled,
+            texture,
+            array_view,
+            mip_read_views: vec![Vec::new(); slot_count as usize],
+            mip_write_views: vec![Vec::new(); slot_count as usize],
+            slot_mip_bgs: vec![None; slot_count as usize],
+            dirty_slots: Vec::new(),
+            page_table_buf,
+            page_table_cap: entries,
+            manager,
+            mip_count,
+            tile_pad_scratch: if enabled {
+                vec![0u8; (ATLAS_TILE_SIZE as usize) * (ATLAS_TILE_SIZE as usize) * 4]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    fn ensure_slot_mip_bgs(
+        &mut self,
+        device: &wgpu::Device,
+        mipmap_tex_bgl_srgb: &wgpu::BindGroupLayout,
+        slot: u32,
+    ) {
+        let s = slot as usize;
+        if s >= self.slot_mip_bgs.len() || self.slot_mip_bgs[s].is_some() || self.mip_count <= 1 {
+            return;
+        }
+        let mut read_views = Vec::with_capacity(self.mip_count as usize);
+        let mut write_views = Vec::with_capacity(self.mip_count as usize);
+        for level in 0..self.mip_count {
+            read_views.push(self.texture.create_view(&wgpu::TextureViewDescriptor {
+                label: Some(&format!("saier-atlas-s{slot}-mip-read-{level}")),
+                format: Some(wgpu::TextureFormat::Rgba8UnormSrgb),
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                usage: Some(wgpu::TextureUsages::TEXTURE_BINDING),
+                base_mip_level: level,
+                mip_level_count: Some(1),
+                base_array_layer: slot,
+                array_layer_count: Some(1),
+                aspect: wgpu::TextureAspect::All,
+            }));
+            write_views.push(self.texture.create_view(&wgpu::TextureViewDescriptor {
+                label: Some(&format!("saier-atlas-s{slot}-mip-write-{level}")),
+                format: Some(wgpu::TextureFormat::Rgba8Unorm),
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                usage: Some(wgpu::TextureUsages::STORAGE_BINDING),
+                base_mip_level: level,
+                mip_level_count: Some(1),
+                base_array_layer: slot,
+                array_layer_count: Some(1),
+                aspect: wgpu::TextureAspect::All,
+            }));
+        }
+        let mut bgs = Vec::with_capacity((self.mip_count - 1) as usize);
+        for level in 0..(self.mip_count - 1) as usize {
+            bgs.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(&format!("saier-atlas-s{slot}-mip-bg-{level}")),
+                layout: mipmap_tex_bgl_srgb,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&read_views[level]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&write_views[level + 1]),
+                    },
+                ],
+            }));
+        }
+        self.mip_read_views[s] = read_views;
+        self.mip_write_views[s] = write_views;
+        self.slot_mip_bgs[s] = Some(bgs);
+    }
+
+    fn flush_page_table(&mut self, queue: &wgpu::Queue) {
+        if let Some(pt) = self.manager.take_page_table_if_dirty() {
+            queue.write_buffer(&self.page_table_buf, 0, bytemuck::cast_slice(pt));
+        }
+    }
+}
+
 /// Interactive canvas viewport renderer compositing committed canvas + GPU live stroke + Active Overlay + AI Proposal.
 pub struct PresentRenderer {
     pipeline: wgpu::RenderPipeline,
@@ -893,6 +1137,11 @@ pub struct PresentRenderer {
     live_stroke_has_content: bool,
     canvas_width: u32,
     canvas_height: u32,
+    layer_width: u32,
+    layer_height: u32,
+    forced_tiled: bool,
+    atlas_budget: TileAtlasBudget,
+    physical_atlas: PhysicalAtlasGpu,
     upload_scratch: Vec<u8>,
     atlas: TileAtlasManager,
     dirty_tile_uploads: u64,
@@ -959,6 +1208,7 @@ impl PresentRenderer {
         uniform_buf: &wgpu::Buffer,
         sampler: &wgpu::Sampler,
         layers: &PresentLayerTextures,
+        physical_atlas: &PhysicalAtlasGpu,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("saier-present-bg"),
@@ -988,19 +1238,38 @@ impl PresentRenderer {
                     binding: 5,
                     resource: wgpu::BindingResource::TextureView(&layers.live_stroke.full_view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&physical_atlas.array_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: physical_atlas.page_table_buf.as_entire_binding(),
+                },
             ],
         })
     }
 
-    fn new(
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_options(
         device: &wgpu::Device,
         _queue: &wgpu::Queue,
         surface_format: wgpu::TextureFormat,
         canvas_width: u32,
         canvas_height: u32,
+        tiled: bool,
+        forced_tiled: bool,
+        atlas_budget: TileAtlasBudget,
     ) -> Self {
         let w = canvas_width.max(1);
         let h = canvas_height.max(1);
+        let max_dim = device.limits().max_texture_dimension_2d.max(1);
+        let tiled = tiled || w > max_dim || h > max_dim;
+        let (layer_w, layer_h) = if tiled {
+            compute_overview_dimensions(w, h, max_dim)
+        } else {
+            (w, h)
+        };
         let surface_is_srgb = surface_format.is_srgb();
 
         // Layer textures store premultiplied sRGB bytes under Rgba8Unorm + Rgba8UnormSrgb view
@@ -1119,8 +1388,14 @@ impl PresentRenderer {
 
         // Newly created wgpu textures are zero-initialized; defer all `queue.write_*`
         // uploads until `PresentFrame::begin_frame()` acquires a swapchain drawable.
-        let layers =
-            Self::create_layer_textures(device, &mipmap_tex_bgl_srgb, &mipmap_tex_bgl_f16, w, h);
+        let layers = Self::create_layer_textures(
+            device,
+            &mipmap_tex_bgl_srgb,
+            &mipmap_tex_bgl_f16,
+            layer_w,
+            layer_h,
+        );
+        let physical_atlas = PhysicalAtlasGpu::new(device, tiled, w, h, atlas_budget);
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("saier-canvas-sampler"),
@@ -1148,9 +1423,20 @@ impl PresentRenderer {
             surface_is_srgb: u32::from(surface_is_srgb),
             _pad1: 0,
         };
+        let gpu_uniforms = Self::pack_gpu_uniforms(
+            &uniforms,
+            tiled,
+            physical_atlas.manager.grid_size(),
+            physical_atlas.mip_count,
+            w,
+            h,
+            layer_w,
+            layer_h,
+            surface_is_srgb,
+        );
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("saier-present-uniforms"),
-            contents: bytemuck::bytes_of(&uniforms),
+            contents: bytemuck::bytes_of(&gpu_uniforms),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
@@ -1213,10 +1499,37 @@ impl PresentRenderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
 
-        let bind_group = Self::create_bind_group(device, &bgl, &uniform_buf, &sampler, &layers);
+        let bind_group = Self::create_bind_group(
+            device,
+            &bgl,
+            &uniform_buf,
+            &sampler,
+            &layers,
+            &physical_atlas,
+        );
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("saier-canvas-present-wgsl"),
@@ -1375,15 +1688,87 @@ impl PresentRenderer {
             live_stroke_has_content: false,
             canvas_width: w,
             canvas_height: h,
+            layer_width: layer_w,
+            layer_height: layer_h,
+            forced_tiled,
+            atlas_budget,
+            physical_atlas,
             upload_scratch: Vec::new(),
             atlas: TileAtlasManager::new(1024),
             dirty_tile_uploads: 0,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn pack_gpu_uniforms(
+        uniforms: &PresentUniforms,
+        tiled: bool,
+        grid: (u32, u32),
+        atlas_mip_count: u32,
+        canvas_w: u32,
+        canvas_h: u32,
+        layer_w: u32,
+        layer_h: u32,
+        surface_is_srgb: bool,
+    ) -> PresentUniformsGpu {
+        let ov_ratio = ((canvas_w.max(1) as f32) / (layer_w.max(1) as f32))
+            .max((canvas_h.max(1) as f32) / (layer_h.max(1) as f32))
+            .max(1.0);
+        let atlas_lod_switch = if tiled && ov_ratio > 1.001 {
+            ov_ratio.log2()
+        } else {
+            0.0
+        };
+        PresentUniformsGpu {
+            viewport_size: uniforms.viewport_size,
+            canvas_size: uniforms.canvas_size,
+            pan: uniforms.pan,
+            zoom: uniforms.zoom,
+            proposal_opacity: uniforms.proposal_opacity,
+            split_x: uniforms.split_x,
+            show_proposal: uniforms.show_proposal,
+            dark_theme: uniforms.dark_theme,
+            rotation_rad: uniforms.rotation_rad,
+            flip_h: uniforms.flip_h,
+            show_grid: uniforms.show_grid,
+            surface_is_srgb: u32::from(surface_is_srgb),
+            _pad1: 0,
+            tile_atlas_meta: [
+                u32::from(tiled),
+                grid.0.max(1),
+                grid.1.max(1),
+                atlas_mip_count.max(1),
+            ],
+            overview_size: [layer_w.max(1) as f32, layer_h.max(1) as f32],
+            atlas_lod_switch,
+            _pad2: 0.0,
+        }
+    }
+
     #[must_use]
     pub const fn canvas_size(&self) -> (u32, u32) {
         (self.canvas_width, self.canvas_height)
+    }
+
+    #[must_use]
+    pub const fn overview_size(&self) -> (u32, u32) {
+        (self.layer_width, self.layer_height)
+    }
+
+    #[must_use]
+    pub const fn is_tiled_atlas_mode(&self) -> bool {
+        self.physical_atlas.enabled
+    }
+
+    #[must_use]
+    pub fn physical_atlas_stats(&self) -> PhysicalTileAtlasStats {
+        let mut ov_texels = 0u64;
+        let mips = mip_level_count_for_size(self.layer_width, self.layer_height);
+        for level in 0..mips {
+            let (mw, mh) = mip_dimensions(self.layer_width, self.layer_height, level);
+            ov_texels += u64::from(mw) * u64::from(mh);
+        }
+        self.physical_atlas.manager.stats(ov_texels * 4)
     }
 
     #[must_use]
@@ -1397,6 +1782,7 @@ impl PresentRenderer {
             || self.overlay_tex.has_dirty_mips()
             || self.proposal_tex.has_dirty_mips()
             || self.live_stroke.has_dirty_mips()
+            || !self.physical_atlas.dirty_slots.is_empty()
     }
 
     fn flush_dirty_mipmaps(
@@ -1410,28 +1796,58 @@ impl PresentRenderer {
         let mut p_dispatches = Vec::new();
         let mut l_dispatches = Vec::new();
         self.committed_tex.collect_dirty_dispatches(
-            self.canvas_width,
-            self.canvas_height,
+            self.layer_width,
+            self.layer_height,
             &mut c_dispatches,
         );
         self.overlay_tex.collect_dirty_dispatches(
-            self.canvas_width,
-            self.canvas_height,
+            self.layer_width,
+            self.layer_height,
             &mut o_dispatches,
         );
         self.proposal_tex.collect_dirty_dispatches(
-            self.canvas_width,
-            self.canvas_height,
+            self.layer_width,
+            self.layer_height,
             &mut p_dispatches,
         );
         self.live_stroke.collect_dirty_dispatches(
-            self.canvas_width,
-            self.canvas_height,
+            self.layer_width,
+            self.layer_height,
             &mut l_dispatches,
         );
 
-        let total =
-            c_dispatches.len() + o_dispatches.len() + p_dispatches.len() + l_dispatches.len();
+        let dirty_slots = std::mem::take(&mut self.physical_atlas.dirty_slots);
+        let mut atlas_slot_dispatches: Vec<(u32, usize, MipDispatchParams)> = Vec::new();
+        if self.physical_atlas.enabled
+            && !dirty_slots.is_empty()
+            && self.physical_atlas.mip_count > 1
+        {
+            for &slot in &dirty_slots {
+                self.physical_atlas
+                    .ensure_slot_mip_bgs(device, &self.mipmap_tex_bgl_srgb, slot);
+                for level in 0..(self.physical_atlas.mip_count - 1) as usize {
+                    let (sw, sh) = mip_dimensions(ATLAS_TILE_SIZE, ATLAS_TILE_SIZE, level as u32);
+                    let (dw, dh) =
+                        mip_dimensions(ATLAS_TILE_SIZE, ATLAS_TILE_SIZE, (level + 1) as u32);
+                    atlas_slot_dispatches.push((
+                        slot,
+                        level,
+                        MipDispatchParams {
+                            src_size: [sw, sh],
+                            dst_size: [dw, dh],
+                            dirty_origin: [0, 0],
+                            dirty_size: [dw, dh],
+                        },
+                    ));
+                }
+            }
+        }
+
+        let total = c_dispatches.len()
+            + o_dispatches.len()
+            + p_dispatches.len()
+            + l_dispatches.len()
+            + atlas_slot_dispatches.len();
         if total == 0 {
             return;
         }
@@ -1475,6 +1891,12 @@ impl PresentRenderer {
                 cursor += 1;
             }
         }
+        for (_, _, params) in &atlas_slot_dispatches {
+            let offset = cursor * self.mip_dispatch_stride;
+            let src_bytes = bytemuck::bytes_of(params);
+            self.mip_dispatch_staging[offset..offset + src_bytes.len()].copy_from_slice(src_bytes);
+            cursor += 1;
+        }
         queue.write_buffer(
             &self.mip_dispatch_buf,
             0,
@@ -1487,7 +1909,11 @@ impl PresentRenderer {
         });
         let mut dispatch_idx = 0usize;
         let stride = self.mip_dispatch_stride;
-        if !c_dispatches.is_empty() || !o_dispatches.is_empty() || !p_dispatches.is_empty() {
+        if !c_dispatches.is_empty()
+            || !o_dispatches.is_empty()
+            || !p_dispatches.is_empty()
+            || !atlas_slot_dispatches.is_empty()
+        {
             pass.set_pipeline(&self.mipmap_srgb_pipeline);
             for (tex, dispatches) in [
                 (&self.committed_tex, &c_dispatches),
@@ -1505,6 +1931,19 @@ impl PresentRenderer {
                     );
                     dispatch_idx += 1;
                 }
+            }
+            for &(slot, level, params) in &atlas_slot_dispatches {
+                let dyn_offset = (dispatch_idx * stride) as u32;
+                if let Some(Some(bgs)) = self.physical_atlas.slot_mip_bgs.get(slot as usize) {
+                    pass.set_bind_group(0, &bgs[level], &[]);
+                    pass.set_bind_group(1, &self.mip_dispatch_bg, &[dyn_offset]);
+                    pass.dispatch_workgroups(
+                        params.dirty_size[0].div_ceil(8),
+                        params.dirty_size[1].div_ceil(8),
+                        1,
+                    );
+                }
+                dispatch_idx += 1;
             }
         }
         if !l_dispatches.is_empty() {
@@ -1572,26 +2011,60 @@ impl PresentRenderer {
     ) -> Result<bool, GpuError> {
         let w = canvas_width.max(1);
         let h = canvas_height.max(1);
-        let max_dim = device.limits().max_texture_dimension_2d;
-        if w > max_dim || h > max_dim {
+        if w > MAX_TILED_CANVAS_DIM || h > MAX_TILED_CANVAS_DIM {
             return Err(GpuError::CanvasDimensionsExceedDeviceLimit {
                 width: w,
                 height: h,
-                max_dim,
+                max_dim: MAX_TILED_CANVAS_DIM,
             });
         }
         if self.canvas_width == w && self.canvas_height == h {
             return Ok(false);
         }
+        let max_dim = device.limits().max_texture_dimension_2d.max(1);
+        let tiled = self.forced_tiled
+            || w > TILED_CANVAS_THRESHOLD
+            || h > TILED_CANVAS_THRESHOLD
+            || w > max_dim
+            || h > max_dim;
+        let (layer_w, layer_h) = if tiled {
+            compute_overview_dimensions(w, h, max_dim)
+        } else {
+            (w, h)
+        };
         let layers = Self::create_layer_textures(
             device,
             &self.mipmap_tex_bgl_srgb,
             &self.mipmap_tex_bgl_f16,
-            w,
-            h,
+            layer_w,
+            layer_h,
         );
-        let bind_group =
-            Self::create_bind_group(device, &self.bgl, &self.uniform_buf, &self.sampler, &layers);
+        if self.physical_atlas.enabled != tiled {
+            self.physical_atlas = PhysicalAtlasGpu::new(device, tiled, w, h, self.atlas_budget);
+        } else if tiled {
+            self.physical_atlas.manager.resize_grid(w, h);
+            self.physical_atlas.dirty_slots.clear();
+            let (gx, gy) = self.physical_atlas.manager.grid_size();
+            let needed = ((gx as usize) * (gy as usize)).max(1);
+            if needed > self.physical_atlas.page_table_cap {
+                let init_pt = vec![PAGE_TABLE_UNMAPPED; needed];
+                self.physical_atlas.page_table_buf =
+                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("saier-tile-page-table"),
+                        contents: bytemuck::cast_slice(&init_pt),
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    });
+                self.physical_atlas.page_table_cap = needed;
+            }
+        }
+        let bind_group = Self::create_bind_group(
+            device,
+            &self.bgl,
+            &self.uniform_buf,
+            &self.sampler,
+            &layers,
+            &self.physical_atlas,
+        );
         let live_dab_uniforms = LiveDabUniforms {
             canvas_size: [w as f32, h as f32],
             _pad: [0.0, 0.0],
@@ -1610,7 +2083,175 @@ impl PresentRenderer {
         self.bind_group = bind_group;
         self.canvas_width = w;
         self.canvas_height = h;
+        self.layer_width = layer_w;
+        self.layer_height = layer_h;
         Ok(true)
+    }
+
+    fn upload_committed_tile_inner(
+        &mut self,
+        queue: &wgpu::Queue,
+        tx: u32,
+        ty: u32,
+        valid_w: u32,
+        valid_h: u32,
+        rgba: &[u8],
+    ) {
+        if !self.physical_atlas.enabled
+            || valid_w == 0
+            || valid_h == 0
+            || valid_w > ATLAS_TILE_SIZE
+            || valid_h > ATLAS_TILE_SIZE
+        {
+            return;
+        }
+        let expected = (valid_w as usize) * (valid_h as usize) * 4;
+        if rgba.len() != expected {
+            return;
+        }
+        let Some((slot, _)) = self.physical_atlas.manager.allocate_slot(tx, ty) else {
+            return;
+        };
+
+        let tile_w = ATLAS_TILE_SIZE as usize;
+        let vw = valid_w as usize;
+        let vh = valid_h as usize;
+        let scratch = &mut self.physical_atlas.tile_pad_scratch;
+        for row in 0..vh {
+            let src_row = &rgba[row * vw * 4..(row + 1) * vw * 4];
+            let dst_base = row * tile_w * 4;
+            scratch[dst_base..dst_base + vw * 4].copy_from_slice(src_row);
+            let edge_px = &src_row[(vw - 1) * 4..vw * 4];
+            for col in vw..tile_w {
+                let dst = dst_base + col * 4;
+                scratch[dst..dst + 4].copy_from_slice(edge_px);
+            }
+        }
+        let last_src_start = (vh - 1) * tile_w * 4;
+        for row in vh..tile_w {
+            let dst_start = row * tile_w * 4;
+            scratch.copy_within(last_src_start..last_src_start + tile_w * 4, dst_start);
+        }
+
+        premultiply_srgb_rgba8(scratch, &mut self.upload_scratch);
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.physical_atlas.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: 0,
+                    y: 0,
+                    z: slot,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &self.upload_scratch,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(ATLAS_TILE_SIZE * 4),
+                rows_per_image: Some(ATLAS_TILE_SIZE),
+            },
+            wgpu::Extent3d {
+                width: ATLAS_TILE_SIZE,
+                height: ATLAS_TILE_SIZE,
+                depth_or_array_layers: 1,
+            },
+        );
+        if !self.physical_atlas.dirty_slots.contains(&slot) {
+            self.physical_atlas.dirty_slots.push(slot);
+        }
+
+        self.upload_committed_tile_overview_only_inner(queue, tx, ty, valid_w, valid_h, rgba);
+        self.dirty_tile_uploads = self.dirty_tile_uploads.saturating_add(1);
+    }
+
+    fn upload_committed_tile_overview_only_inner(
+        &mut self,
+        queue: &wgpu::Queue,
+        tx: u32,
+        ty: u32,
+        valid_w: u32,
+        valid_h: u32,
+        rgba: &[u8],
+    ) {
+        if valid_w == 0 || valid_h == 0 || rgba.len() != (valid_w as usize) * (valid_h as usize) * 4
+        {
+            return;
+        }
+        let doc_x0 = u64::from(tx * ATLAS_TILE_SIZE);
+        let doc_y0 = u64::from(ty * ATLAS_TILE_SIZE);
+        let doc_x1 = (doc_x0 + u64::from(valid_w)).min(u64::from(self.canvas_width));
+        let doc_y1 = (doc_y0 + u64::from(valid_h)).min(u64::from(self.canvas_height));
+        if doc_x1 > doc_x0 && doc_y1 > doc_y0 {
+            let cw = u64::from(self.canvas_width.max(1));
+            let ch = u64::from(self.canvas_height.max(1));
+            let lw = u64::from(self.layer_width.max(1));
+            let lh = u64::from(self.layer_height.max(1));
+            let ox0 = ((doc_x0 * lw) / cw) as u32;
+            let oy0 = ((doc_y0 * lh) / ch) as u32;
+            let ox1 = ((doc_x1 * lw).div_ceil(cw) as u32).clamp(ox0 + 1, self.layer_width);
+            let oy1 = ((doc_y1 * lh).div_ceil(ch) as u32).clamp(oy0 + 1, self.layer_height);
+            let ow = ox1 - ox0;
+            let oh = oy1 - oy0;
+            let ov_sub = downsample_rgba8_area(rgba, valid_w, valid_h, ow, oh);
+            premultiply_srgb_rgba8(&ov_sub, &mut self.upload_scratch);
+            write_rgba_subrect(
+                queue,
+                &self.committed_tex.texture,
+                self.layer_width,
+                self.layer_height,
+                ox0,
+                oy0,
+                ow,
+                oh,
+                &self.upload_scratch,
+            );
+            self.committed_tex.mark_dirty_rect(
+                ox0,
+                oy0,
+                ow,
+                oh,
+                self.layer_width,
+                self.layer_height,
+            );
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn begin_tile_frame_for_test(
+        &mut self,
+        min_tx: u32,
+        min_ty: u32,
+        max_tx: u32,
+        max_ty: u32,
+    ) {
+        self.physical_atlas.manager.begin_frame();
+        self.physical_atlas
+            .manager
+            .touch_visible_rect(min_tx, min_ty, max_tx, max_ty);
+    }
+
+    #[doc(hidden)]
+    pub fn upload_committed_tile_for_test(
+        &mut self,
+        queue: &wgpu::Queue,
+        tx: u32,
+        ty: u32,
+        valid_w: u32,
+        valid_h: u32,
+        rgba: &[u8],
+    ) {
+        self.upload_committed_tile_inner(queue, tx, ty, valid_w, valid_h, rgba);
+    }
+
+    #[doc(hidden)]
+    pub fn invalidate_tile_for_test(&mut self, tx: u32, ty: u32) {
+        self.physical_atlas.manager.invalidate_tile(tx, ty);
+    }
+
+    #[doc(hidden)]
+    pub fn is_tile_resident_for_test(&self, tx: u32, ty: u32) -> bool {
+        self.physical_atlas.manager.is_resident(tx, ty)
     }
 
     #[doc(hidden)]
@@ -1843,15 +2484,22 @@ impl PresentRenderer {
             if let Some([x0, y0, x1, y1]) =
                 dabs_dirty_bounds(dabs, self.canvas_width, self.canvas_height)
             {
-                self.live_stroke.mark_dirty_rect(
-                    x0,
-                    y0,
-                    x1 - x0,
-                    y1 - y0,
+                let [lx0, ly0, lx1, ly1] = scale_doc_bounds_to_layer(
+                    [x0, y0, x1, y1],
                     self.canvas_width,
                     self.canvas_height,
+                    self.layer_width,
+                    self.layer_height,
                 );
-                self.live_stroke_bounds = Some([x0, y0, x1, y1]);
+                self.live_stroke.mark_dirty_rect(
+                    lx0,
+                    ly0,
+                    lx1 - lx0,
+                    ly1 - ly0,
+                    self.layer_width,
+                    self.layer_height,
+                );
+                self.live_stroke_bounds = Some([lx0, ly0, lx1, ly1]);
             }
             self.live_stroke_has_content = true;
         }
@@ -1978,7 +2626,21 @@ impl PresentRenderer {
         let mut adjusted = *uniforms;
         adjusted.surface_is_srgb = u32::from(self.surface_is_srgb);
         self.last_uniforms = adjusted;
-        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&adjusted));
+        let gpu_uniforms = Self::pack_gpu_uniforms(
+            &adjusted,
+            self.physical_atlas.enabled,
+            self.physical_atlas.manager.grid_size(),
+            self.physical_atlas.mip_count,
+            self.canvas_width,
+            self.canvas_height,
+            self.layer_width,
+            self.layer_height,
+            self.surface_is_srgb,
+        );
+        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&gpu_uniforms));
+        if self.physical_atlas.enabled {
+            self.physical_atlas.flush_page_table(queue);
+        }
 
         let t0 = std::time::Instant::now();
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -2079,7 +2741,248 @@ pub struct PresentFrame<'a> {
     surface_texture: wgpu::SurfaceTexture,
 }
 
+enum LayerSlot {
+    Committed,
+    Overlay,
+    Proposal,
+}
+
+impl PresentRenderer {
+    fn upload_layer_full(&mut self, queue: &wgpu::Queue, slot: LayerSlot, rgba: &[u8]) {
+        let lw = self.layer_width;
+        let lh = self.layer_height;
+        let cw = self.canvas_width;
+        let ch = self.canvas_height;
+        let layer_bytes = (lw as usize) * (lh as usize) * 4;
+        let canvas_bytes = (cw as usize) * (ch as usize) * 4;
+        let downsampled;
+        let src: &[u8] = if rgba.len() == layer_bytes {
+            rgba
+        } else if rgba.len() == canvas_bytes {
+            downsampled = downsample_rgba8_area(rgba, cw, ch, lw, lh);
+            &downsampled
+        } else {
+            return;
+        };
+        premultiply_srgb_rgba8(src, &mut self.upload_scratch);
+        let tex = match slot {
+            LayerSlot::Committed => &mut self.committed_tex,
+            LayerSlot::Overlay => &mut self.overlay_tex,
+            LayerSlot::Proposal => &mut self.proposal_tex,
+        };
+        write_rgba_texture(queue, &tex.texture, lw, lh, &self.upload_scratch);
+        tex.mark_full_dirty(lw, lh);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upload_layer_subrect(
+        &mut self,
+        queue: &wgpu::Queue,
+        slot: LayerSlot,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) {
+        let lw = self.layer_width;
+        let lh = self.layer_height;
+        let cw = self.canvas_width;
+        let ch = self.canvas_height;
+        if lw == cw && lh == ch {
+            premultiply_srgb_rgba8(rgba, &mut self.upload_scratch);
+            let tex = match slot {
+                LayerSlot::Committed => &mut self.committed_tex,
+                LayerSlot::Overlay => &mut self.overlay_tex,
+                LayerSlot::Proposal => &mut self.proposal_tex,
+            };
+            write_rgba_subrect(
+                queue,
+                &tex.texture,
+                lw,
+                lh,
+                x,
+                y,
+                width,
+                height,
+                &self.upload_scratch,
+            );
+            tex.mark_dirty_rect(x, y, width, height, lw, lh);
+            return;
+        }
+        // Tiled mode: accept either overview-space subrects or doc-space subrects safely.
+        let expected = (width as usize) * (height as usize) * 4;
+        if rgba.len() != expected || width == 0 || height == 0 {
+            return;
+        }
+        let doc_x0 = u64::from(x.min(cw));
+        let doc_y0 = u64::from(y.min(ch));
+        let doc_x1 = doc_x0.saturating_add(u64::from(width)).min(u64::from(cw));
+        let doc_y1 = doc_y0.saturating_add(u64::from(height)).min(u64::from(ch));
+        if doc_x1 <= doc_x0 || doc_y1 <= doc_y0 {
+            return;
+        }
+        let ox0 = ((doc_x0 * u64::from(lw)) / u64::from(cw.max(1))) as u32;
+        let oy0 = ((doc_y0 * u64::from(lh)) / u64::from(ch.max(1))) as u32;
+        let ox1 =
+            ((doc_x1 * u64::from(lw)).div_ceil(u64::from(cw.max(1))) as u32).clamp(ox0 + 1, lw);
+        let oy1 =
+            ((doc_y1 * u64::from(lh)).div_ceil(u64::from(ch.max(1))) as u32).clamp(oy0 + 1, lh);
+        let ow = ox1 - ox0;
+        let oh = oy1 - oy0;
+        let scaled = downsample_rgba8_area(rgba, width, height, ow, oh);
+        premultiply_srgb_rgba8(&scaled, &mut self.upload_scratch);
+        let tex = match slot {
+            LayerSlot::Committed => &mut self.committed_tex,
+            LayerSlot::Overlay => &mut self.overlay_tex,
+            LayerSlot::Proposal => &mut self.proposal_tex,
+        };
+        write_rgba_subrect(
+            queue,
+            &tex.texture,
+            lw,
+            lh,
+            ox0,
+            oy0,
+            ow,
+            oh,
+            &self.upload_scratch,
+        );
+        tex.mark_dirty_rect(ox0, oy0, ow, oh, lw, lh);
+    }
+}
+
 impl PresentFrame<'_> {
+    #[must_use]
+    pub const fn is_tiled_atlas_mode(&self) -> bool {
+        self.renderer.physical_atlas.enabled
+    }
+
+    #[must_use]
+    pub const fn overview_size(&self) -> (u32, u32) {
+        (self.renderer.layer_width, self.renderer.layer_height)
+    }
+
+    pub fn begin_tile_frame(&mut self, min_tx: u32, min_ty: u32, max_tx: u32, max_ty: u32) {
+        self.renderer.physical_atlas.manager.begin_frame();
+        self.renderer
+            .physical_atlas
+            .manager
+            .touch_visible_rect(min_tx, min_ty, max_tx, max_ty);
+    }
+
+    pub fn begin_tile_frame_coords(&mut self, coords: &[(u32, u32)]) {
+        self.renderer.physical_atlas.manager.begin_frame();
+        self.renderer.physical_atlas.manager.touch_coords(coords);
+    }
+
+    pub fn upload_committed_tile_overview_only(
+        &mut self,
+        queue: &wgpu::Queue,
+        tx: u32,
+        ty: u32,
+        valid_w: u32,
+        valid_h: u32,
+        rgba: &[u8],
+    ) {
+        self.renderer
+            .upload_committed_tile_overview_only_inner(queue, tx, ty, valid_w, valid_h, rgba);
+    }
+
+    #[must_use]
+    pub fn is_tile_resident(&self, tx: u32, ty: u32) -> bool {
+        self.renderer.physical_atlas.manager.is_resident(tx, ty)
+    }
+
+    pub fn invalidate_tile(&mut self, tx: u32, ty: u32) {
+        self.renderer.physical_atlas.manager.invalidate_tile(tx, ty);
+    }
+
+    pub fn invalidate_all_tiles(&mut self, queue: &wgpu::Queue) {
+        self.renderer.physical_atlas.manager.invalidate_all();
+        let lw = self.renderer.layer_width;
+        let lh = self.renderer.layer_height;
+        self.renderer.upload_scratch.clear();
+        self.renderer
+            .upload_scratch
+            .resize((lw as usize) * (lh as usize) * 4, 0);
+        write_rgba_texture(
+            queue,
+            &self.renderer.committed_tex.texture,
+            lw,
+            lh,
+            &self.renderer.upload_scratch,
+        );
+        self.renderer.committed_tex.mark_full_dirty(lw, lh);
+    }
+
+    /// Uploads a coarse `width x height` full-canvas preview into the fallback overview texture,
+    /// scaling cleanly into `(layer_width, layer_height)` without dense full-canvas buffers.
+    pub fn upload_committed_overview_coarse(
+        &mut self,
+        queue: &wgpu::Queue,
+        src_w: u32,
+        src_h: u32,
+        rgba: &[u8],
+    ) {
+        if src_w == 0 || src_h == 0 || rgba.len() != (src_w as usize) * (src_h as usize) * 4 {
+            return;
+        }
+        let lw = self.renderer.layer_width;
+        let lh = self.renderer.layer_height;
+        if src_w == lw && src_h == lh {
+            self.renderer
+                .upload_layer_full(queue, LayerSlot::Committed, rgba);
+            return;
+        }
+        let mut scaled = vec![0u8; (lw as usize) * (lh as usize) * 4];
+        for dy in 0..lh {
+            let fy = (((dy as f32 + 0.5) / (lh as f32)) * (src_h as f32) - 0.5)
+                .clamp(0.0, (src_h - 1) as f32);
+            let y0 = fy.floor() as u32;
+            let y1 = (y0 + 1).min(src_h - 1);
+            let ty = fy - (y0 as f32);
+            for dx in 0..lw {
+                let fx = (((dx as f32 + 0.5) / (lw as f32)) * (src_w as f32) - 0.5)
+                    .clamp(0.0, (src_w - 1) as f32);
+                let x0 = fx.floor() as u32;
+                let x1 = (x0 + 1).min(src_w - 1);
+                let tx = fx - (x0 as f32);
+
+                let i00 = ((y0 * src_w + x0) as usize) * 4;
+                let i10 = ((y0 * src_w + x1) as usize) * 4;
+                let i01 = ((y1 * src_w + x0) as usize) * 4;
+                let i11 = ((y1 * src_w + x1) as usize) * 4;
+                let dst = ((dy * lw + dx) as usize) * 4;
+                for c in 0..4 {
+                    let top = f32::from(rgba[i00 + c]) * (1.0 - tx) + f32::from(rgba[i10 + c]) * tx;
+                    let bot = f32::from(rgba[i01 + c]) * (1.0 - tx) + f32::from(rgba[i11 + c]) * tx;
+                    scaled[dst + c] = (top * (1.0 - ty) + bot * ty).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        self.renderer
+            .upload_layer_full(queue, LayerSlot::Committed, &scaled);
+    }
+
+    pub fn upload_committed_tile(
+        &mut self,
+        queue: &wgpu::Queue,
+        tx: u32,
+        ty: u32,
+        valid_w: u32,
+        valid_h: u32,
+        rgba: &[u8],
+    ) {
+        self.renderer
+            .upload_committed_tile_inner(queue, tx, ty, valid_w, valid_h, rgba);
+    }
+
+    #[must_use]
+    pub fn physical_atlas_stats(&self) -> PhysicalTileAtlasStats {
+        self.renderer.physical_atlas_stats()
+    }
+
     pub fn resize_canvas(
         &mut self,
         device: &wgpu::Device,
@@ -2092,17 +2995,8 @@ impl PresentFrame<'_> {
     }
 
     pub fn upload_committed(&mut self, queue: &wgpu::Queue, rgba: &[u8]) {
-        premultiply_srgb_rgba8(rgba, &mut self.renderer.upload_scratch);
-        write_rgba_texture(
-            queue,
-            &self.renderer.committed_tex.texture,
-            self.renderer.canvas_width,
-            self.renderer.canvas_height,
-            &self.renderer.upload_scratch,
-        );
         self.renderer
-            .committed_tex
-            .mark_full_dirty(self.renderer.canvas_width, self.renderer.canvas_height);
+            .upload_layer_full(queue, LayerSlot::Committed, rgba);
     }
 
     pub fn upload_committed_subrect(
@@ -2114,40 +3008,13 @@ impl PresentFrame<'_> {
         height: u32,
         rgba: &[u8],
     ) {
-        premultiply_srgb_rgba8(rgba, &mut self.renderer.upload_scratch);
-        write_rgba_subrect(
-            queue,
-            &self.renderer.committed_tex.texture,
-            self.renderer.canvas_width,
-            self.renderer.canvas_height,
-            x,
-            y,
-            width,
-            height,
-            &self.renderer.upload_scratch,
-        );
-        self.renderer.committed_tex.mark_dirty_rect(
-            x,
-            y,
-            width,
-            height,
-            self.renderer.canvas_width,
-            self.renderer.canvas_height,
-        );
+        self.renderer
+            .upload_layer_subrect(queue, LayerSlot::Committed, x, y, width, height, rgba);
     }
 
     pub fn upload_overlay(&mut self, queue: &wgpu::Queue, rgba: &[u8]) {
-        premultiply_srgb_rgba8(rgba, &mut self.renderer.upload_scratch);
-        write_rgba_texture(
-            queue,
-            &self.renderer.overlay_tex.texture,
-            self.renderer.canvas_width,
-            self.renderer.canvas_height,
-            &self.renderer.upload_scratch,
-        );
         self.renderer
-            .overlay_tex
-            .mark_full_dirty(self.renderer.canvas_width, self.renderer.canvas_height);
+            .upload_layer_full(queue, LayerSlot::Overlay, rgba);
     }
 
     pub fn upload_overlay_subrect(
@@ -2159,40 +3026,13 @@ impl PresentFrame<'_> {
         height: u32,
         rgba: &[u8],
     ) {
-        premultiply_srgb_rgba8(rgba, &mut self.renderer.upload_scratch);
-        write_rgba_subrect(
-            queue,
-            &self.renderer.overlay_tex.texture,
-            self.renderer.canvas_width,
-            self.renderer.canvas_height,
-            x,
-            y,
-            width,
-            height,
-            &self.renderer.upload_scratch,
-        );
-        self.renderer.overlay_tex.mark_dirty_rect(
-            x,
-            y,
-            width,
-            height,
-            self.renderer.canvas_width,
-            self.renderer.canvas_height,
-        );
+        self.renderer
+            .upload_layer_subrect(queue, LayerSlot::Overlay, x, y, width, height, rgba);
     }
 
     pub fn upload_proposal(&mut self, queue: &wgpu::Queue, rgba: &[u8]) {
-        premultiply_srgb_rgba8(rgba, &mut self.renderer.upload_scratch);
-        write_rgba_texture(
-            queue,
-            &self.renderer.proposal_tex.texture,
-            self.renderer.canvas_width,
-            self.renderer.canvas_height,
-            &self.renderer.upload_scratch,
-        );
         self.renderer
-            .proposal_tex
-            .mark_full_dirty(self.renderer.canvas_width, self.renderer.canvas_height);
+            .upload_layer_full(queue, LayerSlot::Proposal, rgba);
     }
 
     pub fn clear_live_stroke(&mut self, encoder: &mut wgpu::CommandEncoder) {
@@ -2221,8 +3061,8 @@ impl PresentFrame<'_> {
                 y0,
                 x1.saturating_sub(x0),
                 y1.saturating_sub(y0),
-                self.renderer.canvas_width,
-                self.renderer.canvas_height,
+                self.renderer.layer_width,
+                self.renderer.layer_height,
             );
         }
         self.renderer.live_stroke_has_content = false;
@@ -2264,8 +3104,8 @@ impl PresentFrame<'_> {
                     y0,
                     x1.saturating_sub(x0),
                     y1.saturating_sub(y0),
-                    self.renderer.canvas_width,
-                    self.renderer.canvas_height,
+                    self.renderer.layer_width,
+                    self.renderer.layer_height,
                 );
             }
             wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
@@ -2299,17 +3139,26 @@ impl PresentFrame<'_> {
             self.renderer.canvas_width,
             self.renderer.canvas_height,
         ) {
-            self.renderer.live_stroke.mark_dirty_rect(
-                x0,
-                y0,
-                x1.saturating_sub(x0),
-                y1.saturating_sub(y0),
+            let [lx0, ly0, lx1, ly1] = scale_doc_bounds_to_layer(
+                [x0, y0, x1, y1],
                 self.renderer.canvas_width,
                 self.renderer.canvas_height,
+                self.renderer.layer_width,
+                self.renderer.layer_height,
+            );
+            self.renderer.live_stroke.mark_dirty_rect(
+                lx0,
+                ly0,
+                lx1.saturating_sub(lx0),
+                ly1.saturating_sub(ly0),
+                self.renderer.layer_width,
+                self.renderer.layer_height,
             );
             self.renderer.live_stroke_bounds = Some(match self.renderer.live_stroke_bounds {
-                Some([px0, py0, px1, py1]) => [px0.min(x0), py0.min(y0), px1.max(x1), py1.max(y1)],
-                None => [x0, y0, x1, y1],
+                Some([px0, py0, px1, py1]) => {
+                    [px0.min(lx0), py0.min(ly0), px1.max(lx1), py1.max(ly1)]
+                }
+                None => [lx0, ly0, lx1, ly1],
             });
         }
         self.renderer.live_stroke_has_content = true;
@@ -2319,7 +3168,22 @@ impl PresentFrame<'_> {
         let mut adjusted = *uniforms;
         adjusted.surface_is_srgb = u32::from(self.renderer.surface_is_srgb);
         self.renderer.last_uniforms = adjusted;
-        queue.write_buffer(&self.renderer.uniform_buf, 0, bytemuck::bytes_of(&adjusted));
+        let gpu_uniforms = PresentRenderer::pack_gpu_uniforms(
+            &adjusted,
+            self.renderer.physical_atlas.enabled,
+            self.renderer.physical_atlas.manager.grid_size(),
+            self.renderer.physical_atlas.mip_count,
+            self.renderer.canvas_width,
+            self.renderer.canvas_height,
+            self.renderer.layer_width,
+            self.renderer.layer_height,
+            self.renderer.surface_is_srgb,
+        );
+        queue.write_buffer(
+            &self.renderer.uniform_buf,
+            0,
+            bytemuck::bytes_of(&gpu_uniforms),
+        );
     }
 
     #[must_use]
@@ -2347,6 +3211,9 @@ impl PresentFrame<'_> {
         target: &wgpu::TextureView,
         scissor_rect: Option<[u32; 4]>,
     ) {
+        if self.renderer.physical_atlas.enabled {
+            self.renderer.physical_atlas.flush_page_table(queue);
+        }
         let tex_size = self.surface_texture.texture.size();
         if viewport_samples_nonzero_mip(
             &self.renderer.last_uniforms,
@@ -2397,6 +3264,27 @@ impl PresentFrame<'_> {
     pub fn present(self, queue: &wgpu::Queue) {
         queue.present(self.surface_texture);
     }
+}
+
+fn scale_doc_bounds_to_layer(
+    bounds: [u32; 4],
+    canvas_w: u32,
+    canvas_h: u32,
+    layer_w: u32,
+    layer_h: u32,
+) -> [u32; 4] {
+    if canvas_w == layer_w && canvas_h == layer_h {
+        return bounds;
+    }
+    let cw = u64::from(canvas_w.max(1));
+    let ch = u64::from(canvas_h.max(1));
+    let lw = u64::from(layer_w.max(1));
+    let lh = u64::from(layer_h.max(1));
+    let x0 = ((u64::from(bounds[0]) * lw) / cw) as u32;
+    let y0 = ((u64::from(bounds[1]) * lh) / ch) as u32;
+    let x1 = ((u64::from(bounds[2]) * lw).div_ceil(cw) as u32).clamp(x0 + 1, layer_w);
+    let y1 = ((u64::from(bounds[3]) * lh).div_ceil(ch) as u32).clamp(y0 + 1, layer_h);
+    [x0, y0, x1, y1]
 }
 
 fn write_rgba_texture(

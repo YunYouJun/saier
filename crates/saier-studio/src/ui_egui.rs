@@ -2357,7 +2357,7 @@ fn render_brush_properties_section(
         loc.pick("笔径", "Size"),
         &format!("{radius:.0} px"),
         &mut radius,
-        1.0..=120.0,
+        1.0..=256.0,
         |v| actions.push(StudioAction::SetRadius(v)),
     );
 

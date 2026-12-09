@@ -371,7 +371,7 @@ final class MetalCanvasNSView: NSView {
 
         if isResizingBrush {
             let dx = Float(pt.x - resizeStartPoint.x)
-            let nextRadius = max(0.5, min(150.0, resizeStartRadius + dx * 0.25))
+            let nextRadius = max(0.5, min(256.0, resizeStartRadius + dx * 0.25))
             model.setBrushRadius(nextRadius)
             updateCanvasCursor(at: pt)
             return

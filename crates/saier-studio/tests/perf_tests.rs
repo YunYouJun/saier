@@ -390,3 +390,198 @@ fn studio_hot_paths_meet_high_fps_budgets() {
         "[perf] 8-layer 1024^2 composite: {comp_ms:.2} ms | 100-dab live stroke+flush: {stroke_ms:.2} ms | pen-up commit: {commit_ms:.2} ms | r=48 40-dab large brush: {large_ms:.2} ms | 30-dab smudge: {smudge_ms:.2} ms | 16-tile hash+empty: {hash_ms:.3} ms (xor={hash_xor})"
     );
 }
+
+#[test]
+fn gpu_wet_mix_4096_250px_meets_realtime_budget() {
+    use saier_brush::{
+        apply_mixing_dab, BrushTextureKind, CustomBrushTip, SmudgeConfig, SmudgeState,
+    };
+    use saier_gpu::{GpuConfig, GpuEngine, GpuError, PresentUniforms};
+    use std::sync::Arc;
+
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => Arc::new(e),
+        Err(GpuError::NoAdapter) => {
+            eprintln!(
+                "[perf] SKIPPED gpu_wet_mix_4096_250px_meets_realtime_budget (no GPU adapter)"
+            );
+            return;
+        }
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+
+    const CW: u32 = 4096;
+    const CH: u32 = 4096;
+    const FRAMES: usize = 10;
+    const STEPS_PER_FRAME: usize = 4;
+
+    // 1. CPU baseline (40 x 250px diameter ColdPress+bristle+wet_edge mixing dabs).
+    let tip = CustomBrushTip::builtin_by_id("bristle").unwrap();
+    let cfg = SmudgeConfig {
+        persistence: 0.75,
+        strength: 0.90,
+        hardness: 0.50,
+        paint_load: [0.20, 0.55, 0.85, 0.88],
+        blending: 0.65,
+        dilution: 0.15,
+        keep_opacity: false,
+    };
+    let cpu_dabs: Vec<BrushDab> = (0..(FRAMES * STEPS_PER_FRAME))
+        .map(|i| BrushDab {
+            x: 800.0 + (i as f32) * 32.0,
+            y: 1200.0 + (i as f32) * 14.0,
+            radius: 125.0,
+            opacity: 0.88,
+            hardness: 0.50,
+            color: [0.20, 0.55, 0.85, 1.0],
+            texture_kind: BrushTextureKind::WatercolorColdPress,
+            texture_strength: 0.65,
+            texture_scale: 1.0,
+            texture_edge_only: 0.35,
+            roundness: 0.72,
+            rotation: 0.3,
+            wet_edge: 0.45,
+            dilution: 0.15,
+            binary_mode: false,
+        })
+        .collect();
+    let mut cpu_tiles = HashMap::new();
+    let mut cpu_state = SmudgeState::new();
+    let t_cpu = Instant::now();
+    for dab in &cpu_dabs {
+        apply_mixing_dab(
+            &mut cpu_tiles,
+            None,
+            &mut cpu_state,
+            &cfg,
+            dab,
+            false,
+            None,
+            None,
+            Some(&tip),
+        );
+    }
+    let cpu_ms = t_cpu.elapsed().as_secs_f64() * 1000.0;
+
+    // 2. Real end-to-end StudioController 250px stroke on 4096x4096 (pointer -> GPU wet-mix -> viewport present + pen-up commit).
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: CW,
+            height: CH,
+        },
+        1440.0,
+        900.0,
+    );
+    ctrl.set_gpu_engine(Arc::clone(&engine));
+    ctrl.set_gpu_live_stroke_enabled(true);
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::Watercolor),
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SetRadius(125.0), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetOpacity(0.90), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetWatercolorWetEdge(0.45), 1440.0, 900.0);
+    ctrl.apply_action(
+        StudioAction::SetBrushTexture(BrushTextureKind::WatercolorColdPress),
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SetBrushTextureStrength(0.65), 1440.0, 900.0);
+    ctrl.apply_action(
+        StudioAction::SelectBuiltinBrushTip("bristle".to_owned()),
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SetColor([0.20, 0.55, 0.85, 1.0]),
+        1440.0,
+        900.0,
+    );
+    assert!((ctrl.view_model().brush_radius - 125.0).abs() < 1e-4);
+
+    let mut renderer = engine
+        .create_present_renderer(wgpu::TextureFormat::Bgra8UnormSrgb, CW, CH)
+        .unwrap();
+    let uniforms = PresentUniforms {
+        viewport_size: [1440.0, 900.0],
+        canvas_size: [CW as f32, CH as f32],
+        pan: [0.0, 0.0],
+        zoom: 0.35,
+        proposal_opacity: 0.0,
+        split_x: -1.0,
+        show_proposal: 0,
+        dark_theme: 1,
+        rotation_rad: 0.0,
+        flip_h: 0,
+        show_grid: 0,
+        surface_is_srgb: 1,
+        _pad1: 0,
+    };
+
+    let t_total = Instant::now();
+    let s0 = ctrl.doc_to_screen(800.0, 1200.0);
+    ctrl.begin_pointer(s0[0], s0[1], 0.9, 0.0);
+    assert!(ctrl.is_gpu_wet_mix_active());
+
+    let mut frame_times_ms = Vec::with_capacity(FRAMES);
+    let mut idx = 1usize;
+    for _ in 0..FRAMES {
+        let t_f = Instant::now();
+        for _ in 0..STEPS_PER_FRAME {
+            let doc_x = 800.0 + (idx as f32) * 32.0;
+            let doc_y = 1200.0 + (idx as f32) * 14.0;
+            let sp = ctrl.doc_to_screen(doc_x, doc_y);
+            ctrl.move_pointer(sp[0], sp[1], 0.9, (idx as f64) * 4.0);
+            idx += 1;
+        }
+        let recorded = ctrl.record_gpu_wet_mix_offscreen_for_test(
+            &mut renderer,
+            &engine.device,
+            &engine.queue,
+        );
+        assert!(recorded, "expected GPU wet-mix frame dispatch");
+        let _ = engine.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        frame_times_ms.push(t_f.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    let t_present = Instant::now();
+    let (presented_rgba, _) = renderer.render_existing_offscreen_for_test(
+        &engine.device,
+        &engine.queue,
+        &uniforms,
+        720,
+        450,
+    );
+    let present_readback_ms = t_present.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        presented_rgba
+            .chunks_exact(4)
+            .any(|px| px[2] > px[0].saturating_add(10)),
+        "presented viewport did not contain rendered blue wet-mix stroke"
+    );
+
+    let t_penup = Instant::now();
+    ctrl.end_pointer();
+    let penup_ms = t_penup.elapsed().as_secs_f64() * 1000.0;
+    let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+
+    let steady_avg_ms = if frame_times_ms.len() > 1 {
+        frame_times_ms[1..].iter().sum::<f64>() / ((frame_times_ms.len() - 1) as f64)
+    } else {
+        frame_times_ms[0]
+    };
+    let overall_avg_ms = frame_times_ms.iter().sum::<f64>() / (frame_times_ms.len() as f64);
+
+    println!(
+        "[perf] M6-02 4096^2 250px end-to-end (ColdPress+bristle+wet_edge): CPU_40dab={cpu_ms:.2} ms | GPU_total={total_ms:.2} ms (overall={overall_avg_ms:.2} ms/frame, steady={steady_avg_ms:.2} ms/frame, present_readback={present_readback_ms:.2} ms, penup_commit={penup_ms:.2} ms)"
+    );
+    assert!(
+        steady_avg_ms < 16.6,
+        "End-to-end 250px GPU wet-mix steady frame {steady_avg_ms:.2} ms exceeded 16.6ms (60fps) budget"
+    );
+}

@@ -1046,7 +1046,12 @@ pub fn effective_texture_strength(base_strength: f32, edge_only: f32, rx: f32, n
 #[inline]
 #[must_use]
 pub fn touched_tile_range_for_dab(dab: &BrushDab) -> (i32, i32, i32, i32) {
-    crate::smudge::touched_tile_range_for_disk(dab.x, dab.y, dab.radius)
+    let eff_radius = if dab.rotation.abs() > 1e-4 {
+        dab.radius * 1.45
+    } else {
+        dab.radius
+    };
+    crate::smudge::touched_tile_range_for_disk(dab.x, dab.y, eff_radius)
 }
 
 /// Returns every [`TileCoord`] whose bounding box overlaps `dab`.
@@ -1124,7 +1129,12 @@ pub fn rasterize_dab_into_tile_with_tip(
         return;
     }
     let (ox, oy) = tile_coord.pixel_origin();
-    let pad = dab.radius.ceil() as i32 + 1;
+    let has_rotation = dab.rotation.abs() > 1e-4;
+    let pad = if custom_tip.is_some() && has_rotation {
+        (dab.radius * 1.45).ceil() as i32 + 1
+    } else {
+        dab.radius.ceil() as i32 + 1
+    };
 
     let x0 = (dab.x.floor() as i32 - pad).max(ox);
     let x1 = (dab.x.ceil() as i32 + pad).min(ox + TILE_SIZE as i32 - 1);
@@ -1138,7 +1148,6 @@ pub fn rasterize_dab_into_tile_with_tip(
     let r = dab.radius.max(0.5);
     let inv_r = 1.0 / r;
     let inv_roundness = 1.0 / dab.roundness.clamp(0.05, 1.0);
-    let has_rotation = dab.rotation.abs() > 1e-4;
     let (sin_r, cos_r) = if has_rotation {
         (-dab.rotation).sin_cos()
     } else {

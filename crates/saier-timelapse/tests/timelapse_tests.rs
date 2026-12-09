@@ -1687,6 +1687,7 @@ fn codex2_tilted_stroke_and_ruler_clip_base_and_mix_op_replay() {
         blending_u8: 128,
         dilution_u8: 0,
         keep_opacity: false,
+        color_amount_u8: 255,
     });
     let frame = traj.render_replay_rgba_with_options(
         128,
@@ -1815,4 +1816,87 @@ fn trajectory_preserves_legacy_tilt_mode_vs_v2_overrides() {
     let img_v2_custom = v2_custom.render_replay_rgba_with_options(128, 128, 1.0, opts);
     assert_ne!(img_archived_legacy, img_v2_default);
     assert_ne!(img_v2_default, img_v2_custom);
+}
+
+#[test]
+fn trajectory_replay_respects_watercolor_color_amount_and_legacy_default() {
+    use saier_timelapse::{
+        RecordedMixKind, RecordedMixOp, TrajectoryRecorder, TrajectoryReplayOptions,
+    };
+
+    let opts = TrajectoryReplayOptions {
+        paper_rgba: [255, 255, 255, 255],
+        show_cursor: false,
+        include_hover: false,
+        animate_fills: false,
+    };
+    let pts = vec![
+        StrokePoint {
+            x: 32.0,
+            y: 64.0,
+            pressure: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 0.0,
+        },
+        StrokePoint {
+            x: 96.0,
+            y: 64.0,
+            pressure: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 40.0,
+        },
+    ];
+
+    let mut zero_load = TrajectoryRecorder::new();
+    zero_load.record_stroke(
+        1,
+        "watercolor",
+        [0.9, 0.1, 0.1, 1.0],
+        18.0,
+        0.9,
+        0.5,
+        false,
+        &pts,
+    );
+    zero_load.set_last_mix_op(RecordedMixOp {
+        kind: RecordedMixKind::Watercolor,
+        strength_u8: 230,
+        hardness_u8: 128,
+        persistence_u8: 200,
+        blending_u8: 200,
+        dilution_u8: 0,
+        keep_opacity: false,
+        color_amount_u8: 0,
+    });
+    let frame_zero = zero_load.render_replay_rgba_with_options(128, 128, 1.0, opts);
+    let idx = (64 * 128 + 64) * 4;
+    // With color_amount_u8 == 0 on a blank white canvas, pure pickup must not deposit red foreground.
+    assert!(
+        frame_zero[idx].abs_diff(frame_zero[idx + 2]) <= 4,
+        "expected pure-pickup replay with zero foreground deposit, got {:?}",
+        &frame_zero[idx..idx + 4]
+    );
+
+    // Legacy JSON without `color_amount_u8` deserializes to 255 and deposits foreground color.
+    let mut legacy_val = serde_json::to_value(zero_load.strokes()).unwrap();
+    legacy_val[0]["mix_op"]
+        .as_object_mut()
+        .unwrap()
+        .remove("color_amount_u8");
+    let decoded_legacy: Vec<saier_timelapse::RecordedStroke> =
+        serde_json::from_value(legacy_val).unwrap();
+    assert_eq!(
+        decoded_legacy[0].mix_op.as_ref().unwrap().color_amount_u8,
+        255
+    );
+    let mut full_load = TrajectoryRecorder::new();
+    full_load.replace_strokes(decoded_legacy);
+    let frame_full = full_load.render_replay_rgba_with_options(128, 128, 1.0, opts);
+    assert!(
+        frame_full[idx] > frame_full[idx + 2] + 40,
+        "legacy watercolor replay should deposit foreground red, got {:?}",
+        &frame_full[idx..idx + 4]
+    );
 }

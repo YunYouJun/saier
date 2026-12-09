@@ -1,8 +1,13 @@
+use std::sync::Arc;
+
 use bytemuck::{Pod, Zeroable};
 use thiserror::Error;
 use wgpu::util::DeviceExt;
 
-use saier_brush::{BrushDab, BrushTextureKind};
+use saier_brush::{
+    touched_tile_range_for_dab, BrushDab, BrushTextureKind, CustomBrushTexture, CustomBrushTip,
+    SmudgeConfig,
+};
 use saier_scene::{
     downsample_rgba8_area, f32_to_u16, linear_to_srgb_u8, srgb_u8_to_linear, u16_to_f32,
     TileBuffer, TileCoord, TileId, TILE_SIZE,
@@ -13,6 +18,9 @@ use crate::tile_atlas::{
     compute_overview_dimensions, compute_visible_tile_range, PhysicalTileAtlas,
     PhysicalTileAtlasStats, TileAtlasBudget, TileAtlasManager, ATLAS_TILE_SIZE,
     MAX_TILED_CANVAS_DIM, PAGE_TABLE_UNMAPPED, TILED_CANVAS_THRESHOLD,
+};
+use crate::wet_mix::{
+    create_r8_texture, stage_r8_texture_copy, write_r8_texture, GpuWetMixSession, WetMixPipelines,
 };
 
 /// Errors produced by [`GpuEngine`] and [`PresentRenderer`].
@@ -45,21 +53,41 @@ struct TileDispatchParams {
     origin_y: i32,
     dab_count: u32,
     flags: u32,
+    tip_size: [u32; 2],
+    paper_size: [u32; 2],
+    has_tip: u32,
+    has_paper: u32,
+    tile_count: u32,
+    _pad: u32,
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Pod, Zeroable)]
-struct GpuBrushDab {
-    x: f32,
-    y: f32,
-    radius: f32,
-    opacity: f32,
-    hardness: f32,
-    r: f32,
-    g: f32,
-    b: f32,
+const _: () = assert!(std::mem::size_of::<TileDispatchParams>() == 48);
+
+#[inline]
+const fn texture_kind_code(kind: BrushTextureKind) -> u32 {
+    match kind {
+        BrushTextureKind::None => 0,
+        BrushTextureKind::PaperGrain => 1,
+        BrushTextureKind::WatercolorColdPress => 2,
+        BrushTextureKind::CanvasWeave => 3,
+        BrushTextureKind::CharcoalGrain => 4,
+    }
 }
 
+fn hash_r8_asset(w: u32, h: u32, alpha: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in w.to_le_bytes().into_iter().chain(h.to_le_bytes()) {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for &b in alpha {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Unified 64-byte GPU brush dab record shared by tile compute, live overlay, and wet-mixing shaders.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct GpuLiveDab {
@@ -71,12 +99,29 @@ pub struct GpuLiveDab {
     pub r: f32,
     pub g: f32,
     pub b: f32,
+    pub roundness: f32,
+    pub rotation: f32,
+    pub wet_edge: f32,
+    pub dilution: f32,
+    pub texture_strength: f32,
+    pub texture_scale: f32,
+    pub texture_edge_only: f32,
+    pub flags: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<GpuLiveDab>() == 64);
+
+impl Default for GpuLiveDab {
+    fn default() -> Self {
+        Self::from_brush_dab(&BrushDab::default())
+    }
 }
 
 impl GpuLiveDab {
-    /// Packs a document-space [`BrushDab`] into a 32-byte GPU instance record.
+    /// Packs a document-space [`BrushDab`] into a 64-byte GPU instance record.
     #[must_use]
     pub const fn from_brush_dab(dab: &BrushDab) -> Self {
+        let flags = texture_kind_code(dab.texture_kind) | ((dab.binary_mode as u32) << 4);
         Self {
             x: dab.x,
             y: dab.y,
@@ -86,6 +131,14 @@ impl GpuLiveDab {
             r: dab.color[0],
             g: dab.color[1],
             b: dab.color[2],
+            roundness: dab.roundness,
+            rotation: dab.rotation,
+            wet_edge: dab.wet_edge,
+            dilution: dab.dilution,
+            texture_strength: dab.texture_strength,
+            texture_scale: dab.texture_scale,
+            texture_edge_only: dab.texture_edge_only,
+            flags,
         }
     }
 }
@@ -94,7 +147,10 @@ impl GpuLiveDab {
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 struct LiveDabUniforms {
     canvas_size: [f32; 2],
-    _pad: [f32; 2],
+    tip_size: [u32; 2],
+    paper_size: [u32; 2],
+    has_tip: u32,
+    has_paper: u32,
 }
 
 #[repr(C)]
@@ -147,6 +203,8 @@ pub struct GpuEngine {
     pub backend_name: String,
     brush_bgl: wgpu::BindGroupLayout,
     brush_pipeline: wgpu::ComputePipeline,
+    brush_dummy_view: wgpu::TextureView,
+    wet_mix_pipelines: Arc<WetMixPipelines>,
 }
 
 impl GpuEngine {
@@ -315,6 +373,36 @@ impl GpuEngine {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -333,6 +421,10 @@ impl GpuEngine {
             cache: None,
         });
 
+        let (_dummy_tex, brush_dummy_view) =
+            create_r8_texture(&device, "saier-brush-dummy-r8", 1, 1);
+        let wet_mix_pipelines = Arc::new(WetMixPipelines::new(&device));
+
         Ok(Self {
             device,
             queue,
@@ -340,7 +432,36 @@ impl GpuEngine {
             backend_name,
             brush_bgl,
             brush_pipeline,
+            brush_dummy_view,
+            wet_mix_pipelines,
         })
+    }
+
+    /// Starts a persistent GPU wet-mixing session for high-speed smudge / watercolor strokes.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn begin_wet_mix_session(
+        &self,
+        canvas_w: u32,
+        canvas_h: u32,
+        config: SmudgeConfig,
+        lock_alpha: bool,
+        sample_all: bool,
+        custom_texture: Option<&CustomBrushTexture>,
+        custom_tip: Option<&CustomBrushTip>,
+    ) -> GpuWetMixSession {
+        GpuWetMixSession::begin(
+            self.device.clone(),
+            self.queue.clone(),
+            Arc::clone(&self.wet_mix_pipelines),
+            canvas_w,
+            canvas_h,
+            config,
+            lock_alpha,
+            sample_all,
+            custom_texture,
+            custom_tip,
+        )
     }
 
     /// Dispatches the WGSL compute brush shader across a single `256x256` tile.
@@ -352,152 +473,292 @@ impl GpuEngine {
         erase: bool,
         lock_alpha: bool,
     ) -> Result<TileBuffer, GpuError> {
+        self.dispatch_brush_dabs_on_tile_with_assets(
+            tile, coord, dabs, erase, lock_alpha, None, None,
+        )
+    }
+
+    /// Dispatches the WGSL compute brush shader across a single `256x256` tile with optional
+    /// custom paper grain and custom bitmap tip assets.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_brush_dabs_on_tile_with_assets(
+        &self,
+        tile: &TileBuffer,
+        coord: TileCoord,
+        dabs: &[BrushDab],
+        erase: bool,
+        lock_alpha: bool,
+        custom_texture: Option<&CustomBrushTexture>,
+        custom_tip: Option<&CustomBrushTip>,
+    ) -> Result<TileBuffer, GpuError> {
         if dabs.is_empty() {
             return Ok(tile.clone());
         }
-
-        let (origin_x, origin_y) = coord.pixel_origin();
-        let flags = u32::from(erase) | (u32::from(lock_alpha) << 1);
-        let params = TileDispatchParams {
-            origin_x,
-            origin_y,
-            dab_count: dabs.len() as u32,
-            flags,
-        };
-
-        let gpu_dabs: Vec<GpuBrushDab> = dabs
-            .iter()
-            .map(|d| GpuBrushDab {
-                x: d.x,
-                y: d.y,
-                radius: d.radius,
-                opacity: d.opacity,
-                hardness: d.hardness,
-                r: d.color[0],
-                g: d.color[1],
-                b: d.color[2],
-            })
-            .collect();
-
-        let linear_pixels: Vec<[f32; 4]> = tile
-            .as_pixels()
-            .iter()
-            .map(|p| {
-                [
-                    u16_to_f32(p[0]),
-                    u16_to_f32(p[1]),
-                    u16_to_f32(p[2]),
-                    u16_to_f32(p[3]),
-                ]
-            })
-            .collect();
-
-        let byte_size = std::mem::size_of_val(linear_pixels.as_slice()) as u64;
-
-        let params_buf = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("tile-dispatch-params"),
-                contents: bytemuck::bytes_of(&params),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-
-        let dabs_buf = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("tile-dispatch-dabs"),
-                contents: bytemuck::cast_slice(&gpu_dabs),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
-
-        let pixels_buf = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("tile-dispatch-pixels"),
-                contents: bytemuck::cast_slice(&linear_pixels),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            });
-
-        let readback_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("tile-dispatch-readback"),
-            size: byte_size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("tile-dispatch-bg"),
-            layout: &self.brush_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: params_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: dabs_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: pixels_buf.as_entire_binding(),
-                },
-            ],
-        });
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("tile-dispatch-encoder"),
-            });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("tile-brush-pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.brush_pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            let wg = TILE_SIZE / 16;
-            pass.dispatch_workgroups(wg, wg, 1);
-        }
-        encoder.copy_buffer_to_buffer(&pixels_buf, 0, &readback_buf, 0, byte_size);
-        self.queue.submit(Some(encoder.finish()));
-
-        let slice = readback_buf.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx.send(res);
-        });
-        let _ = self.device.poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: None,
-        });
-        rx.recv()
-            .map_err(|e| GpuError::BufferMap(e.to_string()))?
-            .map_err(|e| GpuError::BufferMap(format!("{e:?}")))?;
-
-        let mapped = slice
-            .get_mapped_range()
-            .map_err(|e| GpuError::BufferMap(format!("{e:?}")))?;
-        let float_pixels: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
-        let u16_pixels: Vec<[u16; 4]> = float_pixels
-            .iter()
-            .map(|px| {
-                [
-                    f32_to_u16(px[0]),
-                    f32_to_u16(px[1]),
-                    f32_to_u16(px[2]),
-                    f32_to_u16(px[3]),
-                ]
-            })
-            .collect();
-        drop(mapped);
-        readback_buf.unmap();
-
-        Ok(TileBuffer::from_raw_pixels(u16_pixels).expect("tile pixel count matches"))
+        let mut results = self.dispatch_brush_dabs_on_tiles_batch(
+            &[(coord, tile.clone())],
+            dabs,
+            erase,
+            lock_alpha,
+            custom_texture,
+            custom_tip,
+        )?;
+        Ok(results
+            .pop()
+            .map(|(_, buf)| buf)
+            .unwrap_or_else(|| tile.clone()))
     }
 
-    /// Dispatches round, untextured, non-binary brush dabs via GPU compute when eligible,
-    /// returning `None` cleanly if the CPU rasterizer path is required.
+    /// Dispatches all touched tiles in batched GPU compute submissions (1 readback per <=64 tiles),
+    /// eliminating per-tile `map_async` synchronization stalls on large commits.
+    pub fn dispatch_brush_dabs_on_tiles_batch(
+        &self,
+        tiles: &[(TileCoord, TileBuffer)],
+        dabs: &[BrushDab],
+        erase: bool,
+        lock_alpha: bool,
+        custom_texture: Option<&CustomBrushTexture>,
+        custom_tip: Option<&CustomBrushTip>,
+    ) -> Result<Vec<(TileCoord, TileBuffer)>, GpuError> {
+        const MAX_BATCH_TILES: usize = 64;
+        if tiles.is_empty() || dabs.is_empty() {
+            return Ok(tiles.to_vec());
+        }
+
+        let gpu_dabs: Vec<GpuLiveDab> = dabs.iter().map(GpuLiveDab::from_brush_dab).collect();
+        let dab_ranges: Vec<(i32, i32, i32, i32)> =
+            dabs.iter().map(touched_tile_range_for_dab).collect();
+
+        let tip_tex_holder = custom_tip.map(|tip| {
+            let (tex, view) =
+                create_r8_texture(&self.device, "tile-brush-tip", tip.width, tip.height);
+            (tex, view, [tip.width, tip.height], &tip.alpha)
+        });
+        let paper_tex_holder = custom_texture.map(|paper| {
+            let (tex, view) =
+                create_r8_texture(&self.device, "tile-brush-paper", paper.width, paper.height);
+            (tex, view, [paper.width, paper.height], &paper.alpha)
+        });
+
+        let (has_tip, tip_size, tip_view) = match &tip_tex_holder {
+            Some((_, view, sz, _)) => (1u32, *sz, view),
+            None => (0u32, [1, 1], &self.brush_dummy_view),
+        };
+        let (has_paper, paper_size, paper_view) = match &paper_tex_holder {
+            Some((_, view, sz, _)) => (1u32, *sz, view),
+            None => (0u32, [1, 1], &self.brush_dummy_view),
+        };
+
+        let flags = u32::from(erase) | (u32::from(lock_alpha) << 1);
+        let tile_pixels = (TILE_SIZE as usize) * (TILE_SIZE as usize);
+        let mut out_tiles = Vec::with_capacity(tiles.len());
+        let mut assets_staged = false;
+
+        for chunk in tiles.chunks(MAX_BATCH_TILES) {
+            let chunk_len = chunk.len();
+            let first_origin = chunk[0].0.pixel_origin();
+
+            // Per-tile dab binning preserving chronological dab order without redundant global scans.
+            let mut binned_dabs: Vec<GpuLiveDab> = Vec::new();
+            let mut tile_ranges: Vec<[i32; 4]> = Vec::with_capacity(chunk_len);
+            for &(coord, _) in chunk {
+                let (ox, oy) = coord.pixel_origin();
+                let start = binned_dabs.len() as i32;
+                for (i, &(min_tx, max_tx, min_ty, max_ty)) in dab_ranges.iter().enumerate() {
+                    if coord.x >= min_tx
+                        && coord.x <= max_tx
+                        && coord.y >= min_ty
+                        && coord.y <= max_ty
+                    {
+                        binned_dabs.push(gpu_dabs[i]);
+                    }
+                }
+                let count = binned_dabs.len() as i32 - start;
+                tile_ranges.push([ox, oy, start, count]);
+            }
+
+            if binned_dabs.is_empty() {
+                out_tiles.extend(chunk.iter().cloned());
+                continue;
+            }
+
+            let params = TileDispatchParams {
+                origin_x: first_origin.0,
+                origin_y: first_origin.1,
+                dab_count: binned_dabs.len() as u32,
+                flags,
+                tip_size,
+                paper_size,
+                has_tip,
+                has_paper,
+                tile_count: chunk_len as u32,
+                _pad: 0,
+            };
+
+            let mut linear_pixels = Vec::with_capacity(chunk_len * tile_pixels);
+            for (_, tile) in chunk {
+                for p in tile.as_pixels() {
+                    linear_pixels.push([
+                        u16_to_f32(p[0]),
+                        u16_to_f32(p[1]),
+                        u16_to_f32(p[2]),
+                        u16_to_f32(p[3]),
+                    ]);
+                }
+            }
+
+            let byte_size = std::mem::size_of_val(linear_pixels.as_slice()) as u64;
+            let params_buf = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("tile-dispatch-params"),
+                    contents: bytemuck::bytes_of(&params),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+            let dabs_buf = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("tile-dispatch-binned-dabs"),
+                    contents: bytemuck::cast_slice(&binned_dabs),
+                    usage: wgpu::BufferUsages::STORAGE,
+                });
+            let origins_buf = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("tile-dispatch-origins"),
+                    contents: bytemuck::cast_slice(&tile_ranges),
+                    usage: wgpu::BufferUsages::STORAGE,
+                });
+            let pixels_buf = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("tile-dispatch-pixels"),
+                    contents: bytemuck::cast_slice(&linear_pixels),
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                });
+            let readback_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("tile-dispatch-readback"),
+                size: byte_size,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+
+            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("tile-dispatch-bg"),
+                layout: &self.brush_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: dabs_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: pixels_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(tip_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(paper_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: origins_buf.as_entire_binding(),
+                    },
+                ],
+            });
+
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("tile-dispatch-encoder"),
+                });
+            let mut _asset_staging: Vec<wgpu::Buffer> = Vec::new();
+            if !assets_staged {
+                if let Some((tex, _, sz, alpha)) = &tip_tex_holder {
+                    _asset_staging.push(stage_r8_texture_copy(
+                        &self.device,
+                        &mut encoder,
+                        tex,
+                        sz[0],
+                        sz[1],
+                        alpha,
+                    ));
+                }
+                if let Some((tex, _, sz, alpha)) = &paper_tex_holder {
+                    _asset_staging.push(stage_r8_texture_copy(
+                        &self.device,
+                        &mut encoder,
+                        tex,
+                        sz[0],
+                        sz[1],
+                        alpha,
+                    ));
+                }
+                assets_staged = true;
+            }
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("tile-brush-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.brush_pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                let wg = TILE_SIZE / 16;
+                pass.dispatch_workgroups(wg, wg, chunk_len as u32);
+            }
+            encoder.copy_buffer_to_buffer(&pixels_buf, 0, &readback_buf, 0, byte_size);
+            self.queue.submit(Some(encoder.finish()));
+
+            let slice = readback_buf.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+            let _ = self.device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            });
+            rx.recv()
+                .map_err(|e| GpuError::BufferMap(e.to_string()))?
+                .map_err(|e| GpuError::BufferMap(format!("{e:?}")))?;
+
+            let mapped = slice
+                .get_mapped_range()
+                .map_err(|e| GpuError::BufferMap(format!("{e:?}")))?;
+            let float_pixels: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
+            for (i, (coord, _)) in chunk.iter().enumerate() {
+                let slice_px = &float_pixels[i * tile_pixels..(i + 1) * tile_pixels];
+                let u16_pixels: Vec<[u16; 4]> = slice_px
+                    .iter()
+                    .map(|px| {
+                        [
+                            f32_to_u16(px[0]),
+                            f32_to_u16(px[1]),
+                            f32_to_u16(px[2]),
+                            f32_to_u16(px[3]),
+                        ]
+                    })
+                    .collect();
+                out_tiles.push((
+                    *coord,
+                    TileBuffer::from_raw_pixels(u16_pixels).expect("tile pixel count matches"),
+                ));
+            }
+            drop(mapped);
+            readback_buf.unmap();
+        }
+
+        Ok(out_tiles)
+    }
+
+    /// Dispatches brush dabs via GPU compute when non-empty (now supporting textures,
+    /// elliptical roundness/rotation, wet edge, dilution, and binary mode).
     #[must_use]
     pub fn try_dispatch_brush_dabs_on_tile(
         &self,
@@ -507,15 +768,7 @@ impl GpuEngine {
         erase: bool,
         lock_alpha: bool,
     ) -> Option<TileBuffer> {
-        let eligible = !dabs.is_empty()
-            && dabs.iter().all(|d| {
-                d.texture_kind == BrushTextureKind::None
-                    && d.texture_strength <= 0.001
-                    && !d.binary_mode
-                    && d.roundness >= 0.99
-                    && d.wet_edge <= 0.001
-            });
-        if !eligible {
+        if dabs.is_empty() {
             return None;
         }
         self.dispatch_brush_dabs_on_tile(tile, coord, dabs, erase, lock_alpha)
@@ -704,7 +957,8 @@ fn dabs_dirty_bounds(dabs: &[GpuLiveDab], canvas_w: u32, canvas_h: u32) -> Optio
     let mut max_x = f32::NEG_INFINITY;
     let mut max_y = f32::NEG_INFINITY;
     for d in dabs {
-        let ext = d.radius.max(0.5) + 2.0;
+        let mul = if d.rotation.abs() > 1e-4 { 1.45 } else { 1.0 };
+        let ext = d.radius.max(0.5) * mul + 2.0;
         min_x = min_x.min(d.x - ext);
         min_y = min_y.min(d.y - ext);
         max_x = max_x.max(d.x + ext);
@@ -1131,9 +1385,17 @@ pub struct PresentRenderer {
     live_stroke_bounds: Option<[u32; 4]>,
     live_dab_pipeline: wgpu::RenderPipeline,
     live_dab_uniform_buf: wgpu::Buffer,
+    live_dab_bgl: wgpu::BindGroupLayout,
     live_dab_bg: wgpu::BindGroup,
     live_dab_instance_buf: wgpu::Buffer,
     live_dab_instance_cap: usize,
+    live_dummy_view: wgpu::TextureView,
+    live_tip_tex: Option<(wgpu::Texture, wgpu::TextureView, u32, u32, u64)>,
+    live_paper_tex: Option<(wgpu::Texture, wgpu::TextureView, u32, u32, u64)>,
+    live_has_tip: u32,
+    live_has_paper: u32,
+    live_tip_size: [u32; 2],
+    live_paper_size: [u32; 2],
     live_stroke_has_content: bool,
     canvas_width: u32,
     canvas_height: u32,
@@ -1570,7 +1832,10 @@ impl PresentRenderer {
 
         let live_dab_uniforms = LiveDabUniforms {
             canvas_size: [w as f32, h as f32],
-            _pad: [0.0, 0.0],
+            tip_size: [1, 1],
+            paper_size: [1, 1],
+            has_tip: 0,
+            has_paper: 0,
         };
         let live_dab_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("saier-live-dab-uniforms"),
@@ -1579,24 +1844,58 @@ impl PresentRenderer {
         });
         let live_dab_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("saier-live-dab-bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
         });
+        let (_live_dummy_tex, live_dummy_view) =
+            create_r8_texture(device, "saier-live-dab-dummy-r8", 1, 1);
         let live_dab_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("saier-live-dab-bg"),
             layout: &live_dab_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: live_dab_uniform_buf.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: live_dab_uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&live_dummy_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&live_dummy_view),
+                },
+            ],
         });
         let live_dab_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("saier-live-dab-wgsl"),
@@ -1620,6 +1919,21 @@ impl PresentRenderer {
                     offset: 16,
                     shader_location: 1,
                     format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 32,
+                    shader_location: 2,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 48,
+                    shader_location: 3,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+                wgpu::VertexAttribute {
+                    offset: 60,
+                    shader_location: 4,
+                    format: wgpu::VertexFormat::Uint32,
                 },
             ],
         };
@@ -1682,9 +1996,17 @@ impl PresentRenderer {
             live_stroke_bounds: None,
             live_dab_pipeline,
             live_dab_uniform_buf,
+            live_dab_bgl,
             live_dab_bg,
             live_dab_instance_buf,
             live_dab_instance_cap,
+            live_dummy_view,
+            live_tip_tex: None,
+            live_paper_tex: None,
+            live_has_tip: 0,
+            live_has_paper: 0,
+            live_tip_size: [1, 1],
+            live_paper_size: [1, 1],
             live_stroke_has_content: false,
             canvas_width: w,
             canvas_height: h,
@@ -2067,7 +2389,10 @@ impl PresentRenderer {
         );
         let live_dab_uniforms = LiveDabUniforms {
             canvas_size: [w as f32, h as f32],
-            _pad: [0.0, 0.0],
+            tip_size: self.live_tip_size,
+            paper_size: self.live_paper_size,
+            has_tip: self.live_has_tip,
+            has_paper: self.live_has_paper,
         };
         queue.write_buffer(
             &self.live_dab_uniform_buf,
@@ -2353,6 +2678,159 @@ impl PresentRenderer {
             renderer: self,
             surface_texture,
         }
+    }
+
+    fn set_live_brush_assets_internal(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        custom_tip: Option<&CustomBrushTip>,
+        custom_texture: Option<&CustomBrushTexture>,
+    ) {
+        let mut changed = false;
+
+        match custom_tip {
+            Some(tip) => {
+                let hash = hash_r8_asset(tip.width, tip.height, &tip.alpha);
+                let needs_update = !matches!(
+                    &self.live_tip_tex,
+                    Some((_, _, w, h, h0)) if *w == tip.width && *h == tip.height && *h0 == hash
+                );
+                if needs_update {
+                    let (tex, view) =
+                        create_r8_texture(device, "saier-live-dab-tip", tip.width, tip.height);
+                    write_r8_texture(queue, &tex, tip.width, tip.height, &tip.alpha);
+                    self.live_tip_tex = Some((tex, view, tip.width, tip.height, hash));
+                    self.live_tip_size = [tip.width, tip.height];
+                    self.live_has_tip = 1;
+                    changed = true;
+                }
+            }
+            None if self.live_has_tip != 0 => {
+                self.live_tip_tex = None;
+                self.live_tip_size = [1, 1];
+                self.live_has_tip = 0;
+                changed = true;
+            }
+            None => {}
+        }
+
+        match custom_texture {
+            Some(paper) => {
+                let hash = hash_r8_asset(paper.width, paper.height, &paper.alpha);
+                let needs_update = !matches!(
+                    &self.live_paper_tex,
+                    Some((_, _, w, h, h0))
+                        if *w == paper.width && *h == paper.height && *h0 == hash
+                );
+                if needs_update {
+                    let (tex, view) = create_r8_texture(
+                        device,
+                        "saier-live-dab-paper",
+                        paper.width,
+                        paper.height,
+                    );
+                    write_r8_texture(queue, &tex, paper.width, paper.height, &paper.alpha);
+                    self.live_paper_tex = Some((tex, view, paper.width, paper.height, hash));
+                    self.live_paper_size = [paper.width, paper.height];
+                    self.live_has_paper = 1;
+                    changed = true;
+                }
+            }
+            None if self.live_has_paper != 0 => {
+                self.live_paper_tex = None;
+                self.live_paper_size = [1, 1];
+                self.live_has_paper = 0;
+                changed = true;
+            }
+            None => {}
+        }
+
+        if changed {
+            let live_dab_uniforms = LiveDabUniforms {
+                canvas_size: [self.canvas_width as f32, self.canvas_height as f32],
+                tip_size: self.live_tip_size,
+                paper_size: self.live_paper_size,
+                has_tip: self.live_has_tip,
+                has_paper: self.live_has_paper,
+            };
+            queue.write_buffer(
+                &self.live_dab_uniform_buf,
+                0,
+                bytemuck::bytes_of(&live_dab_uniforms),
+            );
+            let tip_view = self
+                .live_tip_tex
+                .as_ref()
+                .map_or(&self.live_dummy_view, |(_, v, ..)| v);
+            let paper_view = self
+                .live_paper_tex
+                .as_ref()
+                .map_or(&self.live_dummy_view, |(_, v, ..)| v);
+            self.live_dab_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("saier-live-dab-bg"),
+                layout: &self.live_dab_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.live_dab_uniform_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(tip_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(paper_view),
+                    },
+                ],
+            });
+        }
+    }
+
+    fn apply_gpu_wet_mix_internal(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        session: &mut GpuWetMixSession,
+        dabs: &[BrushDab],
+    ) {
+        if self.physical_atlas.enabled || dabs.is_empty() {
+            return;
+        }
+        let dirty_rects =
+            session.record_dabs_and_blit(encoder, &self.committed_tex.mip_write_views[0], dabs);
+        for [x, y, rw, rh] in dirty_rects {
+            self.committed_tex
+                .mark_dirty_rect(x, y, rw, rh, self.layer_width, self.layer_height);
+        }
+    }
+
+    /// Headless test helper binding custom live brush assets onto the live overlay pipeline.
+    #[doc(hidden)]
+    pub fn set_live_brush_assets_for_test(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        custom_tip: Option<&CustomBrushTip>,
+        custom_texture: Option<&CustomBrushTexture>,
+    ) {
+        self.set_live_brush_assets_internal(device, queue, custom_tip, custom_texture);
+    }
+
+    /// Headless test helper executing GPU wet-mixing and blitting into `committed_tex`.
+    #[doc(hidden)]
+    pub fn apply_wet_mix_for_test(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        session: &mut GpuWetMixSession,
+        dabs: &[BrushDab],
+    ) {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("saier-test-wet-mix-blit"),
+        });
+        self.apply_gpu_wet_mix_internal(&mut encoder, session, dabs);
+        queue.submit(Some(encoder.finish()));
     }
 
     /// Headless helper rendering `committed_rgba` (plus optional incremental `dirty_subrect`)
@@ -3162,6 +3640,29 @@ impl PresentFrame<'_> {
             });
         }
         self.renderer.live_stroke_has_content = true;
+    }
+
+    /// Uploads or clears optional custom bitmap brush tip / paper texture for GPU live strokes.
+    pub fn set_live_brush_assets(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        custom_tip: Option<&CustomBrushTip>,
+        custom_texture: Option<&CustomBrushTexture>,
+    ) {
+        self.renderer
+            .set_live_brush_assets_internal(device, queue, custom_tip, custom_texture);
+    }
+
+    /// Dispatches persistent GPU wet-mixing passes and blits updated tiles directly to `committed_tex`.
+    pub fn apply_gpu_wet_mix(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        session: &mut GpuWetMixSession,
+        dabs: &[BrushDab],
+    ) {
+        self.renderer
+            .apply_gpu_wet_mix_internal(encoder, session, dabs);
     }
 
     pub fn update_uniforms(&mut self, queue: &wgpu::Queue, uniforms: &PresentUniforms) {

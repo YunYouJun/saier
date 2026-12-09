@@ -4026,3 +4026,418 @@ fn tiled_10000x10000_studio_controller_paints_and_avoids_dense_cache() {
     assert!(ctrl.committed_rgba_cache().is_empty());
     assert_eq!(ctrl.navigator_rgba().len(), 256 * 256 * 4);
 }
+
+#[test]
+fn gpu_textured_live_stroke_and_wet_mix_commit_parity() {
+    use saier_brush::BrushTextureKind;
+    use saier_gpu::{GpuConfig, GpuEngine, GpuError};
+    use std::sync::Arc;
+
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => Arc::new(e),
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+
+    // 1. Textured, elliptical, tilted, bristle-tip Pencil stays on GPU live-stroke overlay.
+    let mut ctrl = StudioController::new();
+    ctrl.set_gpu_engine(Arc::clone(&engine));
+    ctrl.set_gpu_live_stroke_enabled(true);
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pencil), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetRadius(28.0), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetBrushRoundness(0.6), 1440.0, 900.0);
+    ctrl.apply_action(
+        StudioAction::SetBrushTexture(BrushTextureKind::PaperGrain),
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SetBrushTextureStrength(0.65), 1440.0, 900.0);
+    ctrl.apply_action(
+        StudioAction::SelectBuiltinBrushTip("bristle".to_owned()),
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SetColor([0.1, 0.25, 0.85, 1.0]),
+        1440.0,
+        900.0,
+    );
+    ctrl.set_pen_tilt(18.0, -9.0);
+
+    let [p0x, p0y] = ctrl.doc_to_screen(220.0, 220.0);
+    let [p1x, p1y] = ctrl.doc_to_screen(360.0, 260.0);
+    ctrl.begin_pointer(p0x, p0y, 0.85, 0.0);
+    assert!(ctrl.is_gpu_live_stroke_active());
+    assert!(ctrl.gpu_live_brush_tip().is_some());
+    ctrl.move_pointer(p1x, p1y, 0.90, 16.0);
+    assert!(ctrl.is_gpu_live_stroke_active());
+    let (_clr, live_dabs) = ctrl.take_gpu_live_frame_ops();
+    assert!(!live_dabs.is_empty());
+    let before = ctrl.composite_committed_rgba().unwrap();
+    ctrl.end_pointer();
+    assert!(!ctrl.is_gpu_live_stroke_active());
+    let after = ctrl.composite_committed_rgba().unwrap();
+    assert_ne!(before, after);
+
+    // 2. Watercolor wet-mix with attached GpuEngine activates GPU wet-mix session & commits tiles on pen-up.
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::Watercolor),
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SetRadius(40.0), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetWatercolorWetEdge(0.45), 1440.0, 900.0);
+    ctrl.apply_action(
+        StudioAction::SetColor([0.85, 0.15, 0.25, 1.0]),
+        1440.0,
+        900.0,
+    );
+    let [w0x, w0y] = ctrl.doc_to_screen(200.0, 300.0);
+    let [w1x, w1y] = ctrl.doc_to_screen(340.0, 310.0);
+    ctrl.begin_pointer(w0x, w0y, 0.9, 20.0);
+    assert!(ctrl.is_gpu_wet_mix_active());
+    assert!(ctrl.is_in_raster_stroke());
+    ctrl.move_pointer(w1x, w1y, 0.9, 36.0);
+    assert!(ctrl.has_pending_gpu_wet_mix_dabs());
+    let before_wc = ctrl.composite_committed_rgba().unwrap();
+    ctrl.end_pointer();
+    assert!(!ctrl.is_gpu_wet_mix_active());
+    assert!(!ctrl.has_pending_gpu_wet_mix_dabs());
+    let after_wc = ctrl.composite_committed_rgba().unwrap();
+    assert_ne!(before_wc, after_wc);
+}
+
+#[test]
+fn gpu_wet_mix_prevents_double_composite_pins_layer_and_supports_250px_color_amount() {
+    use saier_gpu::{GpuConfig, GpuEngine, GpuError, PresentUniforms};
+    use std::sync::Arc;
+
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => Arc::new(e),
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+
+    let mut ctrl = StudioController::new();
+    ctrl.set_gpu_engine(Arc::clone(&engine));
+    ctrl.set_gpu_live_stroke_enabled(true);
+
+    // Verify radius >= 125.0 (250px diameter) is not clamped down and color_amount controls load.
+    ctrl.apply_action(StudioAction::SetRadius(125.0), 1440.0, 900.0);
+    assert!((ctrl.view_model().brush_radius - 125.0).abs() < 1e-4);
+    ctrl.apply_action(StudioAction::SetBrushColorAmount(0.0), 1440.0, 900.0);
+
+    // Seed a semi-transparent green dab on top layer over white base layer, then add a 2nd layer.
+    let base_layer = ctrl.view_model().layers.last().unwrap().id;
+    let top_layer = ctrl.view_model().layers[0].id;
+    ctrl.apply_action(StudioAction::SelectLayer(top_layer), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetRadius(24.0), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetOpacity(0.45), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetColor([0.1, 0.8, 0.2, 1.0]), 1440.0, 900.0);
+    ctrl.set_gpu_live_stroke_enabled(false);
+    let [mx, my] = ctrl.doc_to_screen(120.0, 120.0);
+    ctrl.begin_pointer(mx, my, 1.0, 0.0);
+    ctrl.end_pointer();
+    ctrl.set_gpu_live_stroke_enabled(true);
+    let initial_full = ctrl.composite_committed_rgba().unwrap();
+
+    // Now paint with Watercolor *away* from (120, 120) at (180, 180) inside the same tile (0,0),
+    // and also switch active_layer to base_layer mid-stroke to test both fixes!
+    let (cw, ch) = ctrl.canvas_size();
+    let mut renderer = engine
+        .create_present_renderer(wgpu::TextureFormat::Bgra8UnormSrgb, cw, ch)
+        .unwrap();
+
+    ctrl.apply_action(
+        StudioAction::SetLayerVisible(top_layer, false),
+        1440.0,
+        900.0,
+    );
+    let base_before_rgba = ctrl.composite_committed_rgba().unwrap();
+    ctrl.apply_action(
+        StudioAction::SetLayerVisible(top_layer, true),
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SelectLayer(top_layer), 1440.0, 900.0);
+
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::Watercolor),
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SetBrushColorAmount(0.85), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetColor([0.9, 0.1, 0.1, 1.0]), 1440.0, 900.0);
+    let [wx, wy] = ctrl.doc_to_screen(190.0, 190.0);
+    ctrl.begin_pointer(wx, wy, 0.9, 10.0);
+    assert!(ctrl.record_gpu_wet_mix_offscreen_for_test(
+        &mut renderer,
+        &engine.device,
+        &engine.queue
+    ));
+
+    // Readback preview at (120, 120): must match initial translucent mark without double-compositing!
+    let uniforms = PresentUniforms {
+        viewport_size: [cw as f32, ch as f32],
+        canvas_size: [cw as f32, ch as f32],
+        pan: [0.0, 0.0],
+        zoom: 1.0,
+        proposal_opacity: 0.0,
+        split_x: -1.0,
+        show_proposal: 0,
+        dark_theme: 0,
+        rotation_rad: 0.0,
+        flip_h: 0,
+        show_grid: 0,
+        surface_is_srgb: 1,
+        _pad1: 0,
+    };
+    let (preview_rgba, _) = renderer.render_existing_offscreen_for_test(
+        &engine.device,
+        &engine.queue,
+        &uniforms,
+        cw,
+        ch,
+    );
+    let mark_idx = ((120 * cw + 120) * 4) as usize;
+    for ch_idx in 0..3 {
+        let diff = (i32::from(preview_rgba[mark_idx + ch_idx])
+            - i32::from(initial_full[mark_idx + ch_idx]))
+        .abs();
+        assert!(
+            diff <= 3,
+            "preview double-composited translucent mark at ch={ch_idx}: before={:?} preview={:?}",
+            &initial_full[mark_idx..mark_idx + 4],
+            &preview_rgba[mark_idx..mark_idx + 4]
+        );
+    }
+
+    // Switch layer mid-stroke, then lift pen: stroke must commit to pinned `top_layer`, NOT `base_layer`!
+    ctrl.apply_action(StudioAction::SelectLayer(base_layer), 1440.0, 900.0);
+    ctrl.end_pointer();
+    ctrl.apply_action(
+        StudioAction::SetLayerVisible(top_layer, false),
+        1440.0,
+        900.0,
+    );
+    let base_after_rgba = ctrl.composite_committed_rgba().unwrap();
+    assert_eq!(
+        base_before_rgba, base_after_rgba,
+        "pinned wet stroke leaked onto newly selected layer"
+    );
+    ctrl.apply_action(
+        StudioAction::SetLayerVisible(top_layer, true),
+        1440.0,
+        900.0,
+    );
+    let final_full = ctrl.composite_committed_rgba().unwrap();
+    assert_ne!(
+        final_full, initial_full,
+        "top_layer did not receive pinned wet stroke"
+    );
+}
+
+#[test]
+fn select_tool_eyedropper_mid_wet_stroke_commits_and_cleans_up() {
+    use saier_gpu::{GpuConfig, GpuEngine, GpuError};
+    use std::sync::Arc;
+
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => Arc::new(e),
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 512,
+            height: 512,
+        },
+        1440.0,
+        900.0,
+    );
+    ctrl.set_gpu_engine(engine);
+    ctrl.set_gpu_live_stroke_enabled(true);
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::Watercolor),
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SetRadius(24.0), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetColor([0.1, 0.3, 0.9, 1.0]), 1440.0, 900.0);
+    let before = ctrl.composite_committed_rgba().unwrap();
+
+    let p0 = ctrl.doc_to_screen(160.0, 160.0);
+    let p1 = ctrl.doc_to_screen(220.0, 160.0);
+    ctrl.begin_pointer(p0[0], p0[1], 0.9, 0.0);
+    ctrl.move_pointer(p1[0], p1[1], 0.9, 16.0);
+    assert!(ctrl.is_gpu_wet_mix_active());
+
+    // Switching to Eyedropper mid-stroke must finish & commit the active GPU wet-mix stroke cleanly.
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::Eyedropper),
+        1440.0,
+        900.0,
+    );
+    assert!(
+        !ctrl.is_gpu_wet_mix_active(),
+        "GPU wet-mix session was stranded after mid-stroke tool switch"
+    );
+    let after = ctrl.composite_committed_rgba().unwrap();
+    assert_ne!(
+        before, after,
+        "mid-stroke tool switch discarded active wet-mix stroke instead of committing"
+    );
+}
+
+#[test]
+fn select_tool_preserves_per_tool_color_amount() {
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 256,
+            height: 256,
+        },
+        1440.0,
+        900.0,
+    );
+    ctrl.set_gpu_live_stroke_enabled(false);
+    // Give Pen blending + zero color_amount (pure wet-mixing pickup), then switch away and back.
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetBrushBlending(0.8), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetBrushColorAmount(0.0), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetRadius(16.0), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetColor([0.9, 0.1, 0.1, 1.0]), 1440.0, 900.0);
+
+    // Switching to Watercolor must NOT inherit Pen's color_amount == 0.0.
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::Watercolor),
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SetColor([0.9, 0.1, 0.1, 1.0]), 1440.0, 900.0);
+    let before = ctrl.composite_committed_rgba().unwrap();
+    let w0 = ctrl.doc_to_screen(64.0, 64.0);
+    let w1 = ctrl.doc_to_screen(128.0, 64.0);
+    ctrl.begin_pointer(w0[0], w0[1], 0.9, 0.0);
+    ctrl.move_pointer(w1[0], w1[1], 0.9, 16.0);
+    ctrl.end_pointer();
+    let after_wc = ctrl.composite_committed_rgba().unwrap();
+    assert_ne!(
+        before, after_wc,
+        "Watercolor inherited zero color_amount from Pen and painted nothing"
+    );
+
+    // Switching back to Pen restores Pen's saved color_amount == 0.0 (pure pickup on empty white pixels).
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1440.0, 900.0);
+    let p0 = ctrl.doc_to_screen(64.0, 192.0);
+    let p1 = ctrl.doc_to_screen(128.0, 192.0);
+    ctrl.begin_pointer(p0[0], p0[1], 0.9, 0.0);
+    ctrl.move_pointer(p1[0], p1[1], 0.9, 32.0);
+    ctrl.end_pointer();
+    let after_pen = ctrl.composite_committed_rgba().unwrap();
+    assert_eq!(
+        after_wc, after_pen,
+        "Pen did not preserve its own color_amount == 0.0 after switching back"
+    );
+}
+
+#[test]
+fn rotated_square_tip_cross_tile_stroke_has_no_clipped_corners() {
+    let mut ctrl = StudioController::new();
+    let cw = 320u32;
+    let ch = 320u32;
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: cw,
+            height: ch,
+        },
+        1440.0,
+        900.0,
+    );
+    ctrl.set_gpu_live_stroke_enabled(false);
+    let square_tip = saier_brush::CustomBrushTip {
+        id: "test-solid-square".to_owned(),
+        name: "Test Solid Square".to_owned(),
+        width: 32,
+        height: 32,
+        alpha: vec![255; 32 * 32],
+    };
+
+    // 1. Dry Pen stroke with rotated square tip at x=178 (radius=48 -> rotated corner at x~110 < 128).
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1440.0, 900.0);
+    ctrl.register_custom_tip_for_test(square_tip.clone());
+    ctrl.apply_action(StudioAction::SetRadius(48.0), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetOpacity(1.0), 1440.0, 900.0);
+    ctrl.apply_action(
+        StudioAction::SetBrushRotation(std::f32::consts::FRAC_PI_4),
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SetColor([0.0, 0.0, 0.0, 1.0]), 1440.0, 900.0);
+    let _ = ctrl.flush_live_dirty_rect();
+
+    let p = ctrl.doc_to_screen(178.0, 80.0);
+    ctrl.begin_pointer(p[0], p[1], 1.0, 0.0);
+    ctrl.end_pointer();
+
+    let (dirty_rect, _) = ctrl
+        .flush_live_dirty_rect()
+        .expect("rotated square tip stroke should record dirty rect");
+    assert!(
+        dirty_rect.x < 128,
+        "rotated square-tip dirty rect missed cross-tile corner x<128: {dirty_rect:?}"
+    );
+    let rgba_pen = ctrl.composite_committed_rgba().unwrap();
+    let pen_corner_hit = (72..88).any(|y| {
+        (114..128).any(|x| {
+            let idx = (y * cw as usize + x) * 4;
+            rgba_pen[idx] < 245
+        })
+    });
+    assert!(
+        pen_corner_hit,
+        "rotated square-tip corner extending beyond radius into tile x=0 was clipped"
+    );
+
+    // 2. CPU Watercolor wet-mix stroke with the same rotated square tip at (178, 220).
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::Watercolor),
+        1440.0,
+        900.0,
+    );
+    ctrl.register_custom_tip_for_test(square_tip);
+    ctrl.apply_action(StudioAction::SetRadius(48.0), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetOpacity(0.95), 1440.0, 900.0);
+    ctrl.apply_action(
+        StudioAction::SetBrushRotation(std::f32::consts::FRAC_PI_4),
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SetColor([0.0, 0.0, 0.0, 1.0]), 1440.0, 900.0);
+    let _ = ctrl.flush_live_dirty_rect();
+
+    let w = ctrl.doc_to_screen(178.0, 220.0);
+    ctrl.begin_pointer(w[0], w[1], 1.0, 16.0);
+    ctrl.end_pointer();
+    let (wc_dirty, _) = ctrl
+        .flush_live_dirty_rect()
+        .expect("rotated wet-mix square tip should record dirty rect");
+    assert!(
+        wc_dirty.x < 128,
+        "rotated wet-mix dirty rect missed cross-tile corner x<128: {wc_dirty:?}"
+    );
+    let rgba_wc = ctrl.composite_committed_rgba().unwrap();
+    let wc_corner_hit = (212..228).any(|y| {
+        (114..128).any(|x| {
+            let idx = (y * cw as usize + x) * 4;
+            rgba_wc[idx] < 245
+        })
+    });
+    assert!(
+        wc_corner_hit,
+        "rotated wet-mix square corner extending beyond radius into tile x=0 was clipped"
+    );
+}

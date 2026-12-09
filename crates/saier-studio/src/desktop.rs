@@ -335,7 +335,7 @@ fn handle_canvas_motion(
 ) {
     if input.resizing_brush {
         let new_radius =
-            (input.gesture_start_value + (px - input.gesture_anchor[0]) * 0.35).clamp(1.0, 120.0);
+            (input.gesture_start_value + (px - input.gesture_anchor[0]) * 0.35).clamp(1.0, 256.0);
         ctrl.apply_action(StudioAction::SetRadius(new_radius), vw, vh);
         ctrl.set_brush_resize_preview(Some((input.gesture_anchor, new_radius)));
     } else if input.scrub_zooming {
@@ -1508,6 +1508,7 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
             || ctrl.committed_dirty
             || ctrl.has_live_dirty()
             || ctrl.has_pending_gpu_live_dabs()
+            || ctrl.has_pending_gpu_wet_mix_dabs()
             || ctrl.needs_gpu_live_clear()
             || thumb_ready
             || ctrl.overlay_dirty
@@ -1622,6 +1623,7 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
             || ctrl.committed_dirty
             || ctrl.has_live_dirty()
             || ctrl.has_pending_gpu_live_dabs()
+            || ctrl.has_pending_gpu_wet_mix_dabs()
             || ctrl.needs_gpu_live_clear()
             || thumb_ready
             || ctrl.overlay_dirty
@@ -1903,6 +1905,7 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
             && ctrl.active_popover() == ActivePopover::None;
 
         let frame_uniforms = ctrl.present_uniforms(vw, vh);
+        let live_tip = ctrl.gpu_live_brush_tip();
         let (clear_live, live_dabs) = ctrl.take_gpu_live_frame_ops();
 
         let (
@@ -2043,6 +2046,7 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
             });
 
         if !live_dabs.is_empty() {
+            frame.set_live_brush_assets(&gpu.device, &gpu.queue, live_tip.as_ref(), None);
             frame.stamp_live_dabs(
                 &gpu.device,
                 &gpu.queue,
@@ -2053,6 +2057,7 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
         } else if clear_live {
             frame.clear_live_stroke(&mut encoder);
         }
+        ctrl.record_gpu_wet_mix_frame(&mut encoder, &mut frame);
         frame.render_clipped(
             &gpu.device,
             &gpu.queue,
@@ -2118,6 +2123,7 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
             || ctrl.committed_dirty
             || ctrl.has_live_dirty()
             || ctrl.has_pending_gpu_live_dabs()
+            || ctrl.has_pending_gpu_wet_mix_dabs()
             || ctrl.needs_gpu_live_clear()
             || ctrl.overlay_dirty
             || ctrl.proposal_dirty

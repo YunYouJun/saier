@@ -1,9 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::{TileId, TILE_SIZE};
+use crate::types::{RectU32, TileCoord, TileId, TILE_SIZE};
 
 const INV_U16_MAX: f32 = 1.0 / 65535.0;
 
@@ -399,4 +399,347 @@ impl TilePool {
         self.tiles.retain(|id, _| live_ids.contains(id));
         before - self.tiles.len()
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn downsample_rgba8_area_rect(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst: &mut [u8],
+    dst_w: u32,
+    dst_h: u32,
+    dst_x0: u32,
+    dst_y0: u32,
+    dst_x1: u32,
+    dst_y1: u32,
+) {
+    if src_w == 0
+        || src_h == 0
+        || dst_w == 0
+        || dst_h == 0
+        || dst_x0 >= dst_x1
+        || dst_y0 >= dst_y1
+        || src.len() < (src_w as usize) * (src_h as usize) * 4
+        || dst.len() < (dst_w as usize) * (dst_h as usize) * 4
+    {
+        return;
+    }
+
+    if src_w == dst_w && src_h == dst_h {
+        let row_bytes = ((dst_x1 - dst_x0) as usize) * 4;
+        for y in dst_y0..dst_y1 {
+            let off = ((y as usize) * (src_w as usize) + (dst_x0 as usize)) * 4;
+            dst[off..off + row_bytes].copy_from_slice(&src[off..off + row_bytes]);
+        }
+        return;
+    }
+
+    if src_w.is_multiple_of(dst_w) && src_h.is_multiple_of(dst_h) {
+        let rx = src_w / dst_w;
+        let ry = src_h / dst_h;
+        let inv_area = 1.0 / ((rx * ry) as f32);
+        let srgb_lut = init_srgb_to_linear_lut();
+
+        for dy in dst_y0..dst_y1 {
+            let sy0 = dy * ry;
+            let sy1 = sy0 + ry;
+            for dx in dst_x0..dst_x1 {
+                let sx0 = dx * rx;
+                let sx1 = sx0 + rx;
+                let mut sum_r = 0.0_f32;
+                let mut sum_g = 0.0_f32;
+                let mut sum_b = 0.0_f32;
+                let mut sum_a = 0.0_f32;
+
+                for sy in sy0..sy1 {
+                    let row_off = (sy as usize) * (src_w as usize);
+                    for sx in sx0..sx1 {
+                        let s_idx = (row_off + (sx as usize)) * 4;
+                        let a_u8 = src[s_idx + 3];
+                        if a_u8 == 0 {
+                            continue;
+                        }
+                        if a_u8 == 255 {
+                            sum_r += srgb_lut[usize::from(src[s_idx])];
+                            sum_g += srgb_lut[usize::from(src[s_idx + 1])];
+                            sum_b += srgb_lut[usize::from(src[s_idx + 2])];
+                            sum_a += 1.0;
+                        } else {
+                            let a = f32::from(a_u8) * (1.0 / 255.0);
+                            sum_r += srgb_lut[usize::from(src[s_idx])] * a;
+                            sum_g += srgb_lut[usize::from(src[s_idx + 1])] * a;
+                            sum_b += srgb_lut[usize::from(src[s_idx + 2])] * a;
+                            sum_a += a;
+                        }
+                    }
+                }
+
+                let dst_idx = ((dy as usize) * (dst_w as usize) + (dx as usize)) * 4;
+                if sum_a <= 1e-6 {
+                    dst[dst_idx..dst_idx + 4].fill(0);
+                    continue;
+                }
+                let out_a = (sum_a * inv_area).clamp(0.0, 1.0);
+                if out_a <= 1e-4 {
+                    dst[dst_idx..dst_idx + 4].fill(0);
+                    continue;
+                }
+                let inv_a = 1.0 / sum_a;
+                dst[dst_idx] = linear_to_srgb_u8(sum_r * inv_a);
+                dst[dst_idx + 1] = linear_to_srgb_u8(sum_g * inv_a);
+                dst[dst_idx + 2] = linear_to_srgb_u8(sum_b * inv_a);
+                dst[dst_idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        return;
+    }
+
+    let scale_x = (src_w as f32) / (dst_w as f32);
+    let scale_y = (src_h as f32) / (dst_h as f32);
+    let srgb_lut = init_srgb_to_linear_lut();
+
+    for dy in dst_y0..dst_y1 {
+        let fy0 = (dy as f32) * scale_y;
+        let fy1 = ((dy + 1) as f32) * scale_y;
+        let sy_start = (fy0.floor() as u32).min(src_h - 1);
+        let sy_end = (fy1.ceil() as u32).clamp(sy_start + 1, src_h);
+
+        for dx in dst_x0..dst_x1 {
+            let fx0 = (dx as f32) * scale_x;
+            let fx1 = ((dx + 1) as f32) * scale_x;
+            let sx_start = (fx0.floor() as u32).min(src_w - 1);
+            let sx_end = (fx1.ceil() as u32).clamp(sx_start + 1, src_w);
+
+            let mut sum_r = 0.0_f32;
+            let mut sum_g = 0.0_f32;
+            let mut sum_b = 0.0_f32;
+            let mut sum_a = 0.0_f32;
+            let mut total_w = 0.0_f32;
+
+            for sy in sy_start..sy_end {
+                let wy = (fy1.min((sy + 1) as f32) - fy0.max(sy as f32)).max(0.0);
+                if wy <= 0.0 {
+                    continue;
+                }
+                let row_off = (sy as usize) * (src_w as usize);
+                for sx in sx_start..sx_end {
+                    let wx = (fx1.min((sx + 1) as f32) - fx0.max(sx as f32)).max(0.0);
+                    if wx <= 0.0 {
+                        continue;
+                    }
+                    let w = wx * wy;
+                    total_w += w;
+                    let s_idx = (row_off + (sx as usize)) * 4;
+                    let a_u8 = src[s_idx + 3];
+                    if a_u8 == 0 {
+                        continue;
+                    }
+                    let a = f32::from(a_u8) * (1.0 / 255.0);
+                    let aw = a * w;
+                    sum_r += srgb_lut[usize::from(src[s_idx])] * aw;
+                    sum_g += srgb_lut[usize::from(src[s_idx + 1])] * aw;
+                    sum_b += srgb_lut[usize::from(src[s_idx + 2])] * aw;
+                    sum_a += aw;
+                }
+            }
+
+            let dst_idx = ((dy as usize) * (dst_w as usize) + (dx as usize)) * 4;
+            if total_w <= 0.0 || sum_a <= 1e-6 {
+                dst[dst_idx..dst_idx + 4].fill(0);
+                continue;
+            }
+            let out_a = (sum_a / total_w).clamp(0.0, 1.0);
+            if out_a <= 1e-4 {
+                dst[dst_idx..dst_idx + 4].fill(0);
+                continue;
+            }
+            let inv_a = 1.0 / sum_a;
+            dst[dst_idx] = linear_to_srgb_u8(sum_r * inv_a);
+            dst[dst_idx + 1] = linear_to_srgb_u8(sum_g * inv_a);
+            dst[dst_idx + 2] = linear_to_srgb_u8(sum_b * inv_a);
+            dst[dst_idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+/// Downsamples an sRGB RGBA8 image to `dst_w x dst_h` using an exact premultiplied-linear area filter.
+#[must_use]
+pub fn downsample_rgba8_area(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<u8> {
+    let dst_len = (dst_w as usize) * (dst_h as usize) * 4;
+    let mut out = vec![0u8; dst_len];
+    downsample_rgba8_area_rect(
+        src, src_w, src_h, &mut out, dst_w, dst_h, 0, 0, dst_w, dst_h,
+    );
+    out
+}
+
+/// Incrementally updates only the destination pixels affected by `dirty` in `src` using area filtering.
+///
+/// Returns `[dx0, dy0, dx1, dy1]` in destination pixel coordinates.
+pub fn downsample_rgba8_area_subrect(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst: &mut [u8],
+    dst_w: u32,
+    dst_h: u32,
+    dirty: RectU32,
+) -> [u32; 4] {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || dirty.width == 0 || dirty.height == 0
+    {
+        return [0, 0, 0, 0];
+    }
+    let sx0 = dirty.x.min(src_w);
+    let sy0 = dirty.y.min(src_h);
+    let sx1 = dirty.x.saturating_add(dirty.width).min(src_w);
+    let sy1 = dirty.y.saturating_add(dirty.height).min(src_h);
+    if sx0 >= sx1 || sy0 >= sy1 {
+        return [0, 0, 0, 0];
+    }
+    let dx0 = (((sx0 as f64) * (dst_w as f64) / (src_w as f64)).floor() as u32).min(dst_w);
+    let dy0 = (((sy0 as f64) * (dst_h as f64) / (src_h as f64)).floor() as u32).min(dst_h);
+    let dx1 = (((sx1 as f64) * (dst_w as f64) / (src_w as f64)).ceil() as u32).min(dst_w);
+    let dy1 = (((sy1 as f64) * (dst_h as f64) / (src_h as f64)).ceil() as u32).min(dst_h);
+    downsample_rgba8_area_rect(src, src_w, src_h, dst, dst_w, dst_h, dx0, dy0, dx1, dy1);
+    [dx0, dy0, dx1, dy1]
+}
+
+/// Computes sparse `(cell_idx, premul_linear_rgba)` thumbnail contributions for one `256x256` tile.
+#[must_use]
+pub fn compute_tile_thumbnail_contrib(
+    coord: TileCoord,
+    tile: &TileBuffer,
+    canvas_w: u32,
+    canvas_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<(u16, [f32; 4])> {
+    if canvas_w == 0 || canvas_h == 0 || dst_w == 0 || dst_h == 0 {
+        return Vec::new();
+    }
+    let (ox, oy) = coord.pixel_origin();
+    let lx_start = (-ox).clamp(0, TILE_SIZE as i32) as u32;
+    let lx_end = (canvas_w as i32 - ox).clamp(0, TILE_SIZE as i32) as u32;
+    let ly_start = (-oy).clamp(0, TILE_SIZE as i32) as u32;
+    let ly_end = (canvas_h as i32 - oy).clamp(0, TILE_SIZE as i32) as u32;
+    if lx_start >= lx_end || ly_start >= ly_end {
+        return Vec::new();
+    }
+
+    let px_count = (dst_w as usize) * (dst_h as usize);
+    let mut local = vec![[0.0_f32; 4]; px_count];
+    let scale_x = (dst_w as f32) / (canvas_w as f32);
+    let scale_y = (dst_h as f32) / (canvas_h as f32);
+
+    for ly in ly_start..ly_end {
+        let py = (oy + ly as i32) as f32;
+        let gy0 = py * scale_y;
+        let gy1 = (py + 1.0) * scale_y;
+        let dy_start = (gy0.floor() as u32).min(dst_h - 1);
+        let dy_end = (gy1.ceil() as u32).clamp(dy_start + 1, dst_h);
+
+        for lx in lx_start..lx_end {
+            let raw = tile.get_pixel(lx, ly);
+            if raw[3] == 0 {
+                continue;
+            }
+            let r = u16_to_f32(raw[0]);
+            let g = u16_to_f32(raw[1]);
+            let b = u16_to_f32(raw[2]);
+            let a = u16_to_f32(raw[3]).clamp(0.0, 1.0);
+
+            let px = (ox + lx as i32) as f32;
+            let gx0 = px * scale_x;
+            let gx1 = (px + 1.0) * scale_x;
+            let dx_start = (gx0.floor() as u32).min(dst_w - 1);
+            let dx_end = (gx1.ceil() as u32).clamp(dx_start + 1, dst_w);
+
+            for dy in dy_start..dy_end {
+                let wy = (gy1.min((dy + 1) as f32) - gy0.max(dy as f32)).max(0.0);
+                if wy <= 0.0 {
+                    continue;
+                }
+                let row_off = (dy as usize) * (dst_w as usize);
+                for dx in dx_start..dx_end {
+                    let wx = (gx1.min((dx + 1) as f32) - gx0.max(dx as f32)).max(0.0);
+                    if wx <= 0.0 {
+                        continue;
+                    }
+                    let w = wx * wy;
+                    let dst = &mut local[row_off + (dx as usize)];
+                    dst[0] += r * w;
+                    dst[1] += g * w;
+                    dst[2] += b * w;
+                    dst[3] += a * w;
+                }
+            }
+        }
+    }
+
+    local
+        .into_iter()
+        .enumerate()
+        .filter(|(_, acc)| acc[3] > 0.0)
+        .map(|(idx, acc)| (idx as u16, acc))
+        .collect()
+}
+
+/// Converts accumulated premultiplied linear thumbnail cells to sRGB RGBA8.
+#[must_use]
+pub fn finalize_thumbnail_accum(accum: &[[f32; 4]]) -> Vec<u8> {
+    let mut out = vec![0u8; accum.len() * 4];
+    for (i, acc) in accum.iter().enumerate() {
+        let a = acc[3].clamp(0.0, 1.0);
+        if a <= 1e-4 {
+            continue;
+        }
+        let inv_a = 1.0 / acc[3];
+        let idx = i * 4;
+        out[idx] = linear_to_srgb_u8(acc[0] * inv_a);
+        out[idx + 1] = linear_to_srgb_u8(acc[1] * inv_a);
+        out[idx + 2] = linear_to_srgb_u8(acc[2] * inv_a);
+        out[idx + 3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+    out
+}
+
+/// Builds a `dst_w x dst_h` sRGB RGBA8 thumbnail from sparse linear-16 tiles using area filtering.
+#[must_use]
+pub fn build_tiles_thumbnail_rgba8_area(
+    tiles: &BTreeMap<TileCoord, TileId>,
+    pool: &TilePool,
+    canvas_w: u32,
+    canvas_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<u8> {
+    let px_count = (dst_w as usize) * (dst_h as usize);
+    if tiles.is_empty() || canvas_w == 0 || canvas_h == 0 || dst_w == 0 || dst_h == 0 {
+        return vec![0u8; px_count * 4];
+    }
+
+    let mut accum = vec![[0.0_f32; 4]; px_count];
+    for (&coord, &tid) in tiles {
+        let Some(tile) = pool.get(tid) else {
+            continue;
+        };
+        for (cell_idx, contrib) in
+            compute_tile_thumbnail_contrib(coord, tile, canvas_w, canvas_h, dst_w, dst_h)
+        {
+            let dst = &mut accum[usize::from(cell_idx)];
+            dst[0] += contrib[0];
+            dst[1] += contrib[1];
+            dst[2] += contrib[2];
+            dst[3] += contrib[3];
+        }
+    }
+
+    finalize_thumbnail_accum(&accum)
 }

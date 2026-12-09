@@ -26,8 +26,10 @@ pub use node::{
 pub use selection::{SelectionMask, SelectionOp};
 pub use snapshot::{DocumentSnapshot, OutlineNode, PointHit, SceneOutline};
 pub use tile::{
-    f32_to_u16, linear_to_srgb_f32, linear_to_srgb_u8, srgb_to_linear_f32, srgb_u8_to_linear,
-    u16_to_f32, TileBuffer, TileEntry, TilePool, TileResidency, TileSource,
+    build_tiles_thumbnail_rgba8_area, compute_tile_thumbnail_contrib, downsample_rgba8_area,
+    downsample_rgba8_area_subrect, f32_to_u16, finalize_thumbnail_accum, linear_to_srgb_f32,
+    linear_to_srgb_u8, srgb_to_linear_f32, srgb_u8_to_linear, u16_to_f32, TileBuffer, TileEntry,
+    TilePool, TileResidency, TileSource,
 };
 pub use types::{
     Affine2D, BlendMode, ColorGamut, ColorProfile, NodeId, Rect, RectU32, RevisionId, SemanticMeta,

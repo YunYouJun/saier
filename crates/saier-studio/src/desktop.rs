@@ -1787,7 +1787,18 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
             sync_ui_textures(&egui_ctx, &mut ui_state, &ctrl);
         }
         if canvas_textures_ready && ctrl.overlay_dirty {
-            frame.upload_overlay(&gpu.queue, ctrl.overlay_rgba());
+            if let Some((rect, sub_rgba)) = ctrl.take_overlay_dirty_subrect() {
+                frame.upload_overlay_subrect(
+                    &gpu.queue,
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                    &sub_rgba,
+                );
+            } else {
+                frame.upload_overlay(&gpu.queue, ctrl.overlay_rgba());
+            }
             ctrl.overlay_dirty = false;
         }
         if canvas_textures_ready && ctrl.proposal_dirty {
@@ -2013,7 +2024,13 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
         } else if clear_live {
             frame.clear_live_stroke(&mut encoder);
         }
-        frame.render_clipped(&mut encoder, &view, Some(canvas_scissor));
+        frame.render_clipped(
+            &gpu.device,
+            &gpu.queue,
+            &mut encoder,
+            &view,
+            Some(canvas_scissor),
+        );
 
         let screen_desc = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [surface_config.width, surface_config.height],

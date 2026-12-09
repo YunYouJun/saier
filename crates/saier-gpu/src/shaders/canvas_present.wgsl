@@ -36,8 +36,13 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
     return out;
 }
 
-fn over_straight(dst: vec3<f32>, src: vec4<f32>) -> vec3<f32> {
-    return src.rgb * src.a + dst * (1.0 - src.a);
+fn srgb_to_linear_channel(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    return select(
+        pow((x + 0.055) / 1.055, 2.4),
+        x / 12.92,
+        x <= 0.04045
+    );
 }
 
 fn linear_to_srgb_channel(c: f32) -> f32 {
@@ -49,21 +54,81 @@ fn linear_to_srgb_channel(c: f32) -> f32 {
     );
 }
 
-fn over_live_premul(dst: vec3<f32>, live: vec4<f32>, surface_is_srgb: u32) -> vec3<f32> {
-    let a = clamp(live.a, 0.0, 1.0);
+fn over_linear_premul(dst: vec3<f32>, src: vec4<f32>, surface_is_srgb: u32) -> vec3<f32> {
+    let a = clamp(src.a, 0.0, 1.0);
     if (a <= 0.0) {
         return dst;
     }
     if (surface_is_srgb != 0u) {
-        return live.rgb + dst * (1.0 - a);
+        return clamp(src.rgb + dst * (1.0 - a), vec3<f32>(0.0), vec3<f32>(1.0));
     }
-    let lin = clamp(live.rgb / a, vec3<f32>(0.0), vec3<f32>(1.0));
-    let srgb = vec3<f32>(
-        linear_to_srgb_channel(lin.r),
-        linear_to_srgb_channel(lin.g),
-        linear_to_srgb_channel(lin.b)
+    let dst_lin = vec3<f32>(
+        srgb_to_linear_channel(dst.r),
+        srgb_to_linear_channel(dst.g),
+        srgb_to_linear_channel(dst.b)
     );
-    return over_straight(dst, vec4<f32>(srgb, a));
+    let out_lin = clamp(src.rgb + dst_lin * (1.0 - a), vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec3<f32>(
+        linear_to_srgb_channel(out_lin.r),
+        linear_to_srgb_channel(out_lin.g),
+        linear_to_srgb_channel(out_lin.b)
+    );
+}
+
+fn magnified_pixel_aa_uv(doc_px: vec2<f32>, canvas_size: vec2<f32>, phys_zoom: f32) -> vec2<f32> {
+    let shifted = doc_px - vec2<f32>(0.5);
+    let f = fract(shifted);
+    let aa = clamp((f - 0.5) * phys_zoom + 0.5, vec2<f32>(0.0), vec2<f32>(1.0));
+    let min_uv = vec2<f32>(0.5) / canvas_size;
+    let max_uv = vec2<f32>(1.0) - min_uv;
+    return clamp(
+        (floor(shifted) + vec2<f32>(0.5) + aa) / canvas_size,
+        min_uv,
+        max_uv
+    );
+}
+
+fn sample_mipmapped_layer(
+    tex: texture_2d<f32>,
+    doc_px: vec2<f32>,
+    canvas_size: vec2<f32>,
+    ddx_doc: vec2<f32>,
+    ddy_doc: vec2<f32>,
+    texels_per_phys_px: f32,
+    phys_zoom: f32,
+    sin_r: f32,
+) -> vec4<f32> {
+    if (phys_zoom >= 2.5) {
+        let uv = magnified_pixel_aa_uv(doc_px, canvas_size, phys_zoom);
+        return textureSampleLevel(tex, tex_sampler, uv, 0.0);
+    }
+
+    if (abs(phys_zoom - 1.0) < 1e-3 && abs(sin_r) < 1e-4) {
+        let uv = clamp(doc_px / canvas_size, vec2<f32>(0.0), vec2<f32>(1.0));
+        return textureSampleLevel(tex, tex_sampler, uv, 0.0);
+    }
+
+    if (phys_zoom < 0.999 || abs(sin_r) >= 1e-4) {
+        let lod = max(0.0, log2(max(texels_per_phys_px, 1e-4)) - 0.65);
+        let min_uv = vec2<f32>(0.5) / canvas_size;
+        let max_uv = vec2<f32>(1.0) - min_uv;
+        let offsets = array<vec2<f32>, 4>(
+            vec2<f32>(-0.125, -0.375),
+            vec2<f32>(0.375, -0.125),
+            vec2<f32>(-0.375, 0.125),
+            vec2<f32>(0.125, 0.375)
+        );
+        var acc = vec4<f32>(0.0);
+        for (var i = 0u; i < 4u; i = i + 1u) {
+            let sample_doc = doc_px + ddx_doc * offsets[i].x + ddy_doc * offsets[i].y;
+            let sample_uv = clamp(sample_doc / canvas_size, min_uv, max_uv);
+            acc += textureSampleLevel(tex, tex_sampler, sample_uv, lod);
+        }
+        return acc * 0.25;
+    }
+
+    let uv = clamp(doc_px / canvas_size, vec2<f32>(0.0), vec2<f32>(1.0));
+    return textureSampleLevel(tex, tex_sampler, uv, 0.0);
 }
 
 @fragment
@@ -81,6 +146,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         ux = -ux;
     }
     let doc_px = vec2<f32>(ux, uy) + canvas_center_doc;
+    let ddx_doc = dpdx(doc_px);
+    let ddy_doc = dpdy(doc_px);
+    let texels_per_phys_px = max(length(ddx_doc), length(ddy_doc));
+    let phys_zoom = 1.0 / max(texels_per_phys_px, 1e-4);
+
     let canvas_size = max(u.canvas_size, vec2<f32>(1.0));
     let canvas_uv = doc_px / canvas_size;
 
@@ -101,36 +171,37 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let is_light = ((check_x + check_y) & 1u) == 0u;
     var color = select(vec3<f32>(0.84, 0.85, 0.88), vec3<f32>(0.91, 0.92, 0.94), is_light);
 
-    var sample_uv = canvas_uv;
-    if (zoom >= 2.5) {
-        let f = fract(doc_px);
-        let aa = clamp((f - 0.5) * zoom + 0.5, vec2<f32>(0.0), vec2<f32>(1.0));
-        sample_uv = (floor(doc_px) + aa) / canvas_size;
-    }
-
-    let committed = textureSample(committed_tex, tex_sampler, sample_uv);
-    let live_stroke = textureSample(live_stroke_tex, tex_sampler, sample_uv);
-    let overlay = textureSample(overlay_tex, tex_sampler, sample_uv);
-    let proposal = textureSample(proposal_tex, tex_sampler, sample_uv);
+    let committed = sample_mipmapped_layer(
+        committed_tex, doc_px, canvas_size, ddx_doc, ddy_doc, texels_per_phys_px, phys_zoom, s
+    );
+    let live_stroke = sample_mipmapped_layer(
+        live_stroke_tex, doc_px, canvas_size, ddx_doc, ddy_doc, texels_per_phys_px, phys_zoom, s
+    );
+    let overlay = sample_mipmapped_layer(
+        overlay_tex, doc_px, canvas_size, ddx_doc, ddy_doc, texels_per_phys_px, phys_zoom, s
+    );
+    let proposal = sample_mipmapped_layer(
+        proposal_tex, doc_px, canvas_size, ddx_doc, ddy_doc, texels_per_phys_px, phys_zoom, s
+    );
 
     if (u.show_proposal != 0u && u.split_x >= 0.0) {
         if (in.uv.x >= u.split_x) {
-            color = over_straight(color, proposal);
+            color = over_linear_premul(color, proposal, u.surface_is_srgb);
         } else {
-            color = over_straight(color, committed);
-            color = over_live_premul(color, live_stroke, u.surface_is_srgb);
-            color = over_straight(color, overlay);
+            color = over_linear_premul(color, committed, u.surface_is_srgb);
+            color = over_linear_premul(color, live_stroke, u.surface_is_srgb);
+            color = over_linear_premul(color, overlay, u.surface_is_srgb);
         }
         if (abs(in.uv.x - u.split_x) * u.viewport_size.x < 1.5) {
             color = vec3<f32>(0.376, 0.647, 0.980); // #60a5fa sky accent
         }
     } else {
-        color = over_straight(color, committed);
-        color = over_live_premul(color, live_stroke, u.surface_is_srgb);
-        color = over_straight(color, overlay);
+        color = over_linear_premul(color, committed, u.surface_is_srgb);
+        color = over_linear_premul(color, live_stroke, u.surface_is_srgb);
+        color = over_linear_premul(color, overlay, u.surface_is_srgb);
         if (u.show_proposal != 0u && u.proposal_opacity > 0.0) {
-            let prop_scaled = vec4<f32>(proposal.rgb, proposal.a * clamp(u.proposal_opacity, 0.0, 1.0));
-            color = over_straight(color, prop_scaled);
+            let prop_scaled = proposal * clamp(u.proposal_opacity, 0.0, 1.0);
+            color = over_linear_premul(color, prop_scaled, u.surface_is_srgb);
         }
     }
 
@@ -144,9 +215,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    if (zoom >= 10.0) {
+    if (phys_zoom >= 10.0) {
         let pf = fract(doc_px);
-        let px_dist = min(min(pf.x, 1.0 - pf.x), min(pf.y, 1.0 - pf.y)) * zoom;
+        let px_dist = min(min(pf.x, 1.0 - pf.x), min(pf.y, 1.0 - pf.y)) * phys_zoom;
         if (px_dist < 0.55) {
             let pixel_grid_col = select(vec3<f32>(0.45, 0.48, 0.55), vec3<f32>(0.55, 0.60, 0.70), u.dark_theme != 0u);
             color = mix(color, pixel_grid_col, 0.12);

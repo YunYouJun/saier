@@ -2,9 +2,14 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use saier_scene::{u16_to_f32, SelectionMask, TileBuffer, TileCoord, TILE_SIZE};
+use saier_scene::{f32_to_u16, u16_to_f32, SelectionMask, TileBuffer, TileCoord, TILE_SIZE};
 
-use crate::stroke::{rasterize_dab_into_tile_with_options, BrushDab};
+use crate::stroke::{rasterize_dab_into_tile_with_tip, BrushDab};
+use crate::texture::{CustomBrushTexture, CustomBrushTip};
+
+const fn default_blending() -> f32 {
+    1.0
+}
 
 /// Configuration for sequential CPU color-bucket smudge / watercolor mixing.
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -17,6 +22,15 @@ pub struct SmudgeConfig {
     pub hardness: f32,
     /// Optional base paint color injected alongside canvas pickup (`[r, g, b, a]`, `a=0` = pure smudge).
     pub paint_load: [f32; 4],
+    /// SAI2 blending pickup weight (`0.0` = pure paint, `1.0` = full canvas pickup mixing).
+    #[serde(default = "default_blending")]
+    pub blending: f32,
+    /// Water dilution (`0.0..=1.0`) thinning paint load and boosting canvas transparency blending.
+    #[serde(default)]
+    pub dilution: f32,
+    /// SAI2 Keep Opacity: preserves existing alpha on painted pixels while blending chroma.
+    #[serde(default)]
+    pub keep_opacity: bool,
 }
 
 impl Default for SmudgeConfig {
@@ -26,6 +40,9 @@ impl Default for SmudgeConfig {
             strength: 0.85,
             hardness: 0.45,
             paint_load: [0.0, 0.0, 0.0, 0.0],
+            blending: 1.0,
+            dilution: 0.0,
+            keep_opacity: false,
         }
     }
 }
@@ -202,29 +219,75 @@ pub fn apply_smudge_dab_with_source(
     lock_alpha: bool,
     selection: Option<&SelectionMask>,
 ) {
-    let sampled = sample_tile_disk_color(
-        sample_source.unwrap_or(tiles),
+    let dab = BrushDab {
         x,
         y,
-        (radius * 0.75).max(1.0),
+        radius,
+        opacity: config.strength.clamp(0.0, 1.0),
+        hardness: config.hardness,
+        color: [0.0, 0.0, 0.0, 1.0],
+        ..BrushDab::default()
+    };
+    apply_mixing_dab(
+        tiles,
+        sample_source,
+        state,
+        config,
+        &dab,
+        lock_alpha,
+        selection,
+        None,
+        None,
+    );
+}
+
+/// Executes a unified SAI2-style sequential pigment-mixing dab, preserving full [`BrushDab`]
+/// shape (`roundness`, `rotation`, `wet_edge`, `texture_*`), [`CustomBrushTexture`], and [`CustomBrushTip`].
+#[allow(clippy::too_many_arguments)]
+pub fn apply_mixing_dab(
+    tiles: &mut HashMap<TileCoord, TileBuffer>,
+    sample_source: Option<&HashMap<TileCoord, TileBuffer>>,
+    state: &mut SmudgeState,
+    config: &SmudgeConfig,
+    dab: &BrushDab,
+    lock_alpha: bool,
+    selection: Option<&SelectionMask>,
+    custom_texture: Option<&CustomBrushTexture>,
+    custom_tip: Option<&CustomBrushTip>,
+) {
+    let sampled = sample_tile_disk_color(
+        sample_source.unwrap_or(tiles),
+        dab.x,
+        dab.y,
+        (dab.radius * 0.75).max(1.0),
     );
     let p = config.persistence.clamp(0.0, 0.99);
+    let blending = config.blending.clamp(0.0, 1.0);
+    let dilution = config.dilution.clamp(0.0, 1.0);
+    let load_alpha = config.paint_load[3].clamp(0.0, 1.0) * (1.0 - dilution * 0.65);
 
     if !state.initialized {
-        if config.paint_load[3] > 0.0 {
-            let load_a = config.paint_load[3].clamp(0.0, 1.0);
+        if load_alpha > 0.0 {
+            let pickup_w = (1.0 - load_alpha) * blending;
+            let total_w = (load_alpha + pickup_w * sampled[3]).max(1e-6);
             state.bucket_rgba = [
-                config.paint_load[0] * load_a + sampled[0] * (1.0 - load_a),
-                config.paint_load[1] * load_a + sampled[1] * (1.0 - load_a),
-                config.paint_load[2] * load_a + sampled[2] * (1.0 - load_a),
-                sampled[3].max(load_a),
+                ((config.paint_load[0] * load_alpha + sampled[0] * sampled[3] * pickup_w)
+                    / total_w)
+                    .clamp(0.0, 1.0),
+                ((config.paint_load[1] * load_alpha + sampled[1] * sampled[3] * pickup_w)
+                    / total_w)
+                    .clamp(0.0, 1.0),
+                ((config.paint_load[2] * load_alpha + sampled[2] * sampled[3] * pickup_w)
+                    / total_w)
+                    .clamp(0.0, 1.0),
+                (load_alpha + sampled[3] * pickup_w).clamp(0.0, 1.0),
             ];
         } else {
             state.bucket_rgba = sampled;
         }
         state.initialized = true;
     } else {
-        // Premultiplied mix of previous bucket and current canvas sample.
+        // Premultiplied mix of previous bucket and current canvas sample scaled by `blending`.
         let prev = state.bucket_rgba;
         let prev_p = [
             prev[0] * prev[3],
@@ -238,26 +301,42 @@ pub fn apply_smudge_dab_with_source(
             sampled[2] * sampled[3],
             sampled[3],
         ];
-        let mix_a = prev_p[3] * p + samp_p[3] * (1.0 - p);
+        let pickup_ratio = (1.0 - p) * blending;
+        let keep_ratio = 1.0 - pickup_ratio;
+        let mix_a = prev_p[3] * keep_ratio + samp_p[3] * pickup_ratio;
         if mix_a > 1e-6 {
             state.bucket_rgba = [
-                ((prev_p[0] * p + samp_p[0] * (1.0 - p)) / mix_a).clamp(0.0, 1.0),
-                ((prev_p[1] * p + samp_p[1] * (1.0 - p)) / mix_a).clamp(0.0, 1.0),
-                ((prev_p[2] * p + samp_p[2] * (1.0 - p)) / mix_a).clamp(0.0, 1.0),
+                ((prev_p[0] * keep_ratio + samp_p[0] * pickup_ratio) / mix_a).clamp(0.0, 1.0),
+                ((prev_p[1] * keep_ratio + samp_p[1] * pickup_ratio) / mix_a).clamp(0.0, 1.0),
+                ((prev_p[2] * keep_ratio + samp_p[2] * pickup_ratio) / mix_a).clamp(0.0, 1.0),
                 mix_a.clamp(0.0, 1.0),
             ];
         } else {
             state.bucket_rgba = [0.0, 0.0, 0.0, 0.0];
         }
 
-        if config.paint_load[3] > 0.0 {
-            let w = (config.paint_load[3] * 0.35).clamp(0.0, 0.5);
+        if load_alpha > 0.0 {
+            let inject_w = (load_alpha * (1.0 - blending * 0.65)).clamp(0.05, 0.85);
             let cur = state.bucket_rgba;
+            let cur_a = cur[3];
+            let out_a = (cur_a * (1.0 - inject_w) + load_alpha * inject_w)
+                .max(load_alpha * (1.0 - dilution * 0.5))
+                .clamp(0.0, 1.0);
+            let denom = (cur_a * (1.0 - inject_w) + load_alpha * inject_w).max(1e-6);
             state.bucket_rgba = [
-                (cur[0] * (1.0 - w) + config.paint_load[0] * w).clamp(0.0, 1.0),
-                (cur[1] * (1.0 - w) + config.paint_load[1] * w).clamp(0.0, 1.0),
-                (cur[2] * (1.0 - w) + config.paint_load[2] * w).clamp(0.0, 1.0),
-                cur[3].max(config.paint_load[3]).clamp(0.0, 1.0),
+                ((cur[0] * cur_a * (1.0 - inject_w)
+                    + config.paint_load[0] * load_alpha * inject_w)
+                    / denom)
+                    .clamp(0.0, 1.0),
+                ((cur[1] * cur_a * (1.0 - inject_w)
+                    + config.paint_load[1] * load_alpha * inject_w)
+                    / denom)
+                    .clamp(0.0, 1.0),
+                ((cur[2] * cur_a * (1.0 - inject_w)
+                    + config.paint_load[2] * load_alpha * inject_w)
+                    / denom)
+                    .clamp(0.0, 1.0),
+                out_a,
             ];
         }
     }
@@ -266,37 +345,186 @@ pub fn apply_smudge_dab_with_source(
         return;
     }
 
-    let dab = BrushDab {
-        x,
-        y,
-        radius,
-        opacity: (state.bucket_rgba[3] * config.strength).clamp(0.0, 1.0),
-        hardness: config.hardness,
-        color: [
-            state.bucket_rgba[0],
-            state.bucket_rgba[1],
-            state.bucket_rgba[2],
-            1.0,
-        ],
-        texture_kind: crate::texture::BrushTextureKind::None,
-        texture_strength: 0.0,
-        texture_scale: 1.0,
-        ..BrushDab::default()
-    };
+    let mut mixed_dab = *dab;
+    mixed_dab.opacity =
+        (state.bucket_rgba[3] * config.strength.clamp(0.0, 1.0) * dab.opacity.max(0.01))
+            .clamp(0.0, 1.0);
+    // Avoid compounding dab.opacity twice when caller sets dab.opacity == config.strength
+    if config.paint_load[3] <= 0.0 {
+        mixed_dab.opacity = (state.bucket_rgba[3] * config.strength).clamp(0.0, 1.0);
+    }
+    mixed_dab.color = [
+        state.bucket_rgba[0],
+        state.bucket_rgba[1],
+        state.bucket_rgba[2],
+        1.0,
+    ];
+    // Dilution is already folded into bucket load; keep dab.dilution at 0 so rasterizer doesn't double-dilute.
+    mixed_dab.dilution = 0.0;
 
-    let pad = radius.ceil() as i32 + 1;
-    let min_tx = (x.floor() as i32 - pad).div_euclid(TILE_SIZE as i32);
-    let max_tx = (x.ceil() as i32 + pad).div_euclid(TILE_SIZE as i32);
-    let min_ty = (y.floor() as i32 - pad).div_euclid(TILE_SIZE as i32);
-    let max_ty = (y.ceil() as i32 + pad).div_euclid(TILE_SIZE as i32);
-
+    let effective_lock_alpha = lock_alpha || config.keep_opacity;
+    let (min_tx, max_tx, min_ty, max_ty) =
+        touched_tile_range_for_disk(mixed_dab.x, mixed_dab.y, mixed_dab.radius);
     for ty in min_ty..=max_ty {
         for tx in min_tx..=max_tx {
             let coord = TileCoord { x: tx, y: ty };
             let buf = tiles.entry(coord).or_default();
-            rasterize_dab_into_tile_with_options(
-                buf, coord, &dab, false, lock_alpha, selection, None,
+            rasterize_dab_into_tile_with_tip(
+                buf,
+                coord,
+                &mixed_dab,
+                false,
+                effective_lock_alpha,
+                selection,
+                custom_texture,
+                custom_tip,
             );
+        }
+    }
+}
+
+/// Applies an in-place local softening blur inside a circular dab without dragging pigment.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_blur_dab(
+    tiles: &mut HashMap<TileCoord, TileBuffer>,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    strength: f32,
+    hardness: f32,
+    lock_alpha: bool,
+    selection: Option<&SelectionMask>,
+) {
+    let r = radius.clamp(1.0, 256.0);
+    let str_clamped = strength.clamp(0.0, 1.0);
+    if str_clamped <= 1e-4 {
+        return;
+    }
+
+    let x0 = (cx - r).floor() as i32;
+    let y0 = (cy - r).floor() as i32;
+    let x1 = (cx + r).ceil() as i32;
+    let y1 = (cy + r).ceil() as i32;
+    if x1 < x0 || y1 < y0 {
+        return;
+    }
+    let w = (x1 - x0 + 1) as usize;
+    let h = (y1 - y0 + 1) as usize;
+
+    // Sample 1px padded region so border pixels have valid neighbors.
+    let sx0 = x0 - 1;
+    let sy0 = y0 - 1;
+    let sw = w + 2;
+    let sh = h + 2;
+    let mut src = vec![[0.0_f32; 4]; sw * sh];
+    for py in 0..sh {
+        let doc_y = sy0 + py as i32;
+        for px in 0..sw {
+            let doc_x = sx0 + px as i32;
+            let coord = TileCoord::from_pixel(doc_x, doc_y);
+            if let Some(tile) = tiles.get(&coord) {
+                let (ox, oy) = coord.pixel_origin();
+                let raw = tile.get_pixel((doc_x - ox) as u32, (doc_y - oy) as u32);
+                src[py * sw + px] = [
+                    u16_to_f32(raw[0]),
+                    u16_to_f32(raw[1]),
+                    u16_to_f32(raw[2]),
+                    u16_to_f32(raw[3]),
+                ];
+            }
+        }
+    }
+
+    let inner = hardness.clamp(0.0, 0.99);
+    let inv_edge = 1.0 / (1.0 - inner).max(0.01);
+    const K: [[f32; 3]; 3] = [
+        [1.0 / 16.0, 2.0 / 16.0, 1.0 / 16.0],
+        [2.0 / 16.0, 4.0 / 16.0, 2.0 / 16.0],
+        [1.0 / 16.0, 2.0 / 16.0, 1.0 / 16.0],
+    ];
+
+    for ly in 0..h {
+        let doc_y = y0 + ly as i32;
+        let dy = (doc_y as f32 + 0.5) - cy;
+        for lx in 0..w {
+            let doc_x = x0 + lx as i32;
+            let dx = (doc_x as f32 + 0.5) - cx;
+            let norm = dx.hypot(dy) / r;
+            if norm > 1.0 {
+                continue;
+            }
+            let sel_alpha = match selection {
+                Some(m) => m.alpha_at(doc_x, doc_y),
+                None => 1.0,
+            };
+            if sel_alpha <= 0.0 {
+                continue;
+            }
+            let falloff = if norm <= inner {
+                1.0
+            } else {
+                let t = ((norm - inner) * inv_edge).clamp(0.0, 1.0);
+                1.0 - t * t * (3.0 - 2.0 * t)
+            };
+            let blend = (str_clamped * falloff * sel_alpha).clamp(0.0, 1.0);
+            if blend <= 1e-4 {
+                continue;
+            }
+
+            let sx = lx + 1;
+            let sy = ly + 1;
+            let orig = src[sy * sw + sx];
+            if lock_alpha && orig[3] <= 1e-5 {
+                continue;
+            }
+            let mut acc = [0.0_f32; 4];
+            for (ky, row_k) in K.iter().enumerate() {
+                for (kx, &kw) in row_k.iter().enumerate() {
+                    let p = src[(sy + ky - 1) * sw + (sx + kx - 1)];
+                    acc[0] += p[0] * kw;
+                    acc[1] += p[1] * kw;
+                    acc[2] += p[2] * kw;
+                    acc[3] += p[3] * kw;
+                }
+            }
+
+            let coord = TileCoord::from_pixel(doc_x, doc_y);
+            let (ox, oy) = coord.pixel_origin();
+            let tile = tiles.entry(coord).or_default();
+            if lock_alpha {
+                // Blend straight color while preserving original premul alpha.
+                let orig_a = orig[3].clamp(1e-6, 1.0);
+                let orig_s = [orig[0] / orig_a, orig[1] / orig_a, orig[2] / orig_a];
+                let acc_a = acc[3];
+                let blur_s = if acc_a > 1e-5 {
+                    [acc[0] / acc_a, acc[1] / acc_a, acc[2] / acc_a]
+                } else {
+                    orig_s
+                };
+                let out_s = [
+                    (orig_s[0] * (1.0 - blend) + blur_s[0] * blend).clamp(0.0, 1.0),
+                    (orig_s[1] * (1.0 - blend) + blur_s[1] * blend).clamp(0.0, 1.0),
+                    (orig_s[2] * (1.0 - blend) + blur_s[2] * blend).clamp(0.0, 1.0),
+                ];
+                tile.set_pixel(
+                    (doc_x - ox) as u32,
+                    (doc_y - oy) as u32,
+                    [
+                        f32_to_u16(out_s[0] * orig_a),
+                        f32_to_u16(out_s[1] * orig_a),
+                        f32_to_u16(out_s[2] * orig_a),
+                        f32_to_u16(orig_a),
+                    ],
+                );
+            } else {
+                let out_px = [
+                    f32_to_u16((orig[0] * (1.0 - blend) + acc[0] * blend).clamp(0.0, 1.0)),
+                    f32_to_u16((orig[1] * (1.0 - blend) + acc[1] * blend).clamp(0.0, 1.0)),
+                    f32_to_u16((orig[2] * (1.0 - blend) + acc[2] * blend).clamp(0.0, 1.0)),
+                    f32_to_u16((orig[3] * (1.0 - blend) + acc[3] * blend).clamp(0.0, 1.0)),
+                ];
+                tile.set_pixel((doc_x - ox) as u32, (doc_y - oy) as u32, out_px);
+            }
         }
     }
 }

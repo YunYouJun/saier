@@ -1500,3 +1500,210 @@ fn watercolor_edge_only_texture_and_configurable_end_hold_export() {
     );
     let _ = std::fs::remove_dir_all(&out_dir);
 }
+
+#[test]
+fn codex2_tilted_stroke_and_ruler_clip_base_and_mix_op_replay() {
+    use saier_command::{DocumentStore, KernelCommand, NodeKind, TreeOp};
+    use saier_scene::{ColorProfile, NodeId, RulerLayerKind, RulerLayerSpec, SemanticMeta};
+    use saier_timelapse::{
+        resolve_ancestor_clip_groups, resolve_clip_base_ref, ClipBaseRef, ClipGroupChild,
+        RecordedMixKind, RecordedMixOp, TrajectoryReplayOptions,
+    };
+
+    // 1. Ruler placed between a painted base and clipped child or inside a group must be skipped.
+    let mut store = DocumentStore::new(128, 128, ColorProfile::default());
+    let base_id = store.alloc_node_id();
+    let ruler_id = store.alloc_node_id();
+    let clip_id = store.alloc_node_id();
+    let grp_id = store.alloc_node_id();
+    let grp_ruler_id = store.alloc_node_id();
+    let grp_child_id = store.alloc_node_id();
+    store
+        .commit(
+            "main",
+            "Setup ruler clipping scene",
+            saier_command::AuthorKind::Human,
+            KernelCommand::Transaction {
+                label: "Setup".to_owned(),
+                author: saier_command::AuthorKind::Human,
+                commands: vec![
+                    KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                        id: base_id,
+                        parent: NodeId(0),
+                        index: None,
+                        name: "Base".to_owned(),
+                        kind: NodeKind::Raster,
+                        semantic: SemanticMeta::default(),
+                    }),
+                    KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                        id: ruler_id,
+                        parent: NodeId(0),
+                        index: None,
+                        name: "Ruler".to_owned(),
+                        kind: NodeKind::Ruler(RulerLayerSpec {
+                            kind: RulerLayerKind::Parallel,
+                            ..RulerLayerSpec::default()
+                        }),
+                        semantic: SemanticMeta::default(),
+                    }),
+                    KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                        id: clip_id,
+                        parent: NodeId(0),
+                        index: None,
+                        name: "Clipped".to_owned(),
+                        kind: NodeKind::Raster,
+                        semantic: SemanticMeta::default(),
+                    }),
+                    KernelCommand::MutateSceneTree(TreeOp::SetNodeProps {
+                        node_id: clip_id,
+                        patch: saier_command::NodePropsPatch {
+                            clipping_mask: Some(true),
+                            ..Default::default()
+                        },
+                    }),
+                    KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                        id: grp_id,
+                        parent: NodeId(0),
+                        index: None,
+                        name: "Group".to_owned(),
+                        kind: NodeKind::Group,
+                        semantic: SemanticMeta::default(),
+                    }),
+                    KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                        id: grp_ruler_id,
+                        parent: grp_id,
+                        index: None,
+                        name: "GrpRuler".to_owned(),
+                        kind: NodeKind::Ruler(RulerLayerSpec::default()),
+                        semantic: SemanticMeta::default(),
+                    }),
+                    KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                        id: grp_child_id,
+                        parent: grp_id,
+                        index: None,
+                        name: "GrpChild".to_owned(),
+                        kind: NodeKind::Raster,
+                        semantic: SemanticMeta::default(),
+                    }),
+                    KernelCommand::MutateSceneTree(TreeOp::SetNodeProps {
+                        node_id: grp_child_id,
+                        patch: saier_command::NodePropsPatch {
+                            clipping_mask: Some(true),
+                            ..Default::default()
+                        },
+                    }),
+                ],
+            },
+        )
+        .unwrap();
+    let snap = store.snapshot("main").unwrap();
+    assert_eq!(
+        resolve_clip_base_ref(&snap, clip_id),
+        ClipBaseRef::Layer(base_id.0)
+    );
+    let ancestors = resolve_ancestor_clip_groups(&snap, grp_child_id);
+    if let Some(grp_clip_base) = ancestors.first().and_then(|g| match &g.clip_base {
+        ClipBaseRef::Group(spec) => Some(&spec.children),
+        _ => None,
+    }) {
+        assert!(!grp_clip_base
+            .iter()
+            .any(|c| matches!(c, ClipGroupChild::EmptyBase)));
+    }
+
+    // 2. Tilted stroke preserves tilt across JSON serialization + to_points(),
+    // and Blur RecordedMixOp softens an edge without painting foreground blue.
+    let mut traj = TrajectoryRecorder::new();
+    traj.record_stroke_with_meta(
+        2,
+        Some(1),
+        Some(1),
+        "pen",
+        [0.9, 0.1, 0.1, 1.0],
+        10.0,
+        1.0,
+        1.0,
+        false,
+        &[
+            StrokePoint {
+                x: 20.0,
+                y: 50.0,
+                pressure: 1.0,
+                tilt_x: 0.7,
+                tilt_y: -0.4,
+                time_ms: 0.0,
+            },
+            StrokePoint {
+                x: 90.0,
+                y: 50.0,
+                pressure: 1.0,
+                tilt_x: -0.3,
+                tilt_y: 0.6,
+                time_ms: 20.0,
+            },
+        ],
+    );
+    let json = serde_json::to_string(&traj.strokes()[0]).unwrap();
+    let decoded: saier_timelapse::RecordedStroke = serde_json::from_str(&json).unwrap();
+    let pts = decoded.to_points();
+    assert!((pts[0].tilt_x - 0.7).abs() < 0.02 && (pts[0].tilt_y + 0.4).abs() < 0.02);
+    assert!((pts[1].tilt_x + 0.3).abs() < 0.02 && (pts[1].tilt_y - 0.6).abs() < 0.02);
+
+    // Record a Blur op whose preset_id="pen" and color=blue: replay must blur, NOT paint blue.
+    traj.record_stroke_with_meta(
+        2,
+        Some(1),
+        Some(2),
+        "pen",
+        [0.0, 0.0, 1.0, 1.0],
+        8.0,
+        0.9,
+        0.5,
+        false,
+        &[
+            StrokePoint {
+                x: 50.0,
+                y: 42.0,
+                pressure: 1.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: 30.0,
+            },
+            StrokePoint {
+                x: 50.0,
+                y: 58.0,
+                pressure: 1.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: 40.0,
+            },
+        ],
+    );
+    traj.set_last_mix_op(RecordedMixOp {
+        kind: RecordedMixKind::Blur,
+        strength_u8: 230,
+        hardness_u8: 128,
+        persistence_u8: 128,
+        blending_u8: 128,
+        dilution_u8: 0,
+        keep_opacity: false,
+    });
+    let frame = traj.render_replay_rgba_with_options(
+        128,
+        128,
+        1.0,
+        TrajectoryReplayOptions {
+            paper_rgba: [255, 255, 255, 255],
+            show_cursor: false,
+            include_hover: false,
+            animate_fills: false,
+        },
+    );
+    let i = (50 * 128 + 50) * 4;
+    // Center of red bar must stay predominantly red, never overwritten with opaque blue.
+    assert!(
+        frame[i] > frame[i + 2] + 80,
+        "blur replay painted blue instead of softening red: {:?}",
+        &frame[i..i + 4]
+    );
+}

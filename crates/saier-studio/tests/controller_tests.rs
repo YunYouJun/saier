@@ -1,10 +1,17 @@
-use saier_scene::{AdjustmentSpec, BlendMode, RectU32, SelectionOp, SemanticRole};
+use saier_scene::{
+    AdjustmentSpec, BlendMode, NodeContent, RectU32, RulerLayerKind, RulerLayerSpec, SelectionOp,
+    SemanticRole, TextLayerSpec, TextOrientation,
+};
 use saier_studio::controller::{
     ActivePopover, ActiveTool, ReplaySource, StudioAction, StudioController, TransformMode,
     NAV_SIZE,
 };
-use saier_studio::rulers::{snap_stroke_point, RulerMode, RulerState, SymmetryMode};
+use saier_studio::prefs::{StudioPreferences, StylusBackendPref};
+use saier_studio::rulers::{
+    snap_stroke_point, snap_stroke_point_to_ruler_layer, RulerMode, RulerState, SymmetryMode,
+};
 use saier_studio::scratchpad::ScratchpadState;
+use saier_studio::stylus_backend::{resolve_effective_backend, sdl_stylus_hints};
 
 #[test]
 fn decoupled_studio_controller_handles_actions_headlessly() {
@@ -1911,4 +1918,1213 @@ fn open_recent_artwork_smart_tab_behavior() {
     assert_eq!(ctrl.view_model().active_popover, ActivePopover::Welcome);
 
     let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn sai2_mixing_blur_bristle_tip_and_min_size_density_work_in_controller() {
+    use saier_studio::controller::{ActiveTool, StudioAction, StudioController};
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 256,
+            height: 256,
+        },
+        800.0,
+        600.0,
+    );
+
+    // 1. Configure Pen with bristle tip, min_size/min_density, and blending > 0
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 800.0, 600.0);
+    ctrl.apply_action(
+        StudioAction::SelectBuiltinBrushTip("bristle".to_owned()),
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(StudioAction::SetBrushMinSize(0.25), 800.0, 600.0);
+    ctrl.apply_action(StudioAction::SetBrushMinDensity(0.4), 800.0, 600.0);
+    ctrl.apply_action(StudioAction::SetRadius(16.0), 800.0, 600.0);
+    ctrl.apply_action(StudioAction::SetColor([0.0, 0.0, 1.0, 1.0]), 800.0, 600.0);
+
+    let vm = ctrl.view_model();
+    assert_eq!(vm.active_tip_id, "bristle");
+    assert!((vm.brush_min_size - 0.25).abs() < 1e-4);
+    assert!((vm.brush_min_density - 0.4).abs() < 1e-4);
+
+    // Paint blue patch
+    let [sx0, sy0] = ctrl.doc_to_screen(80.0, 128.0);
+    let [sx1, sy1] = ctrl.doc_to_screen(160.0, 128.0);
+    ctrl.begin_pointer(sx0, sy0, 0.9, 1.0);
+    ctrl.move_pointer(sx1, sy1, 0.9, 16.0);
+    ctrl.end_pointer();
+
+    // Paint red across it with Pen blending = 0.7 -> commits mixed stroke
+    ctrl.apply_action(StudioAction::SetBrushBlending(0.7), 800.0, 600.0);
+    ctrl.apply_action(StudioAction::SetColor([1.0, 0.0, 0.0, 1.0]), 800.0, 600.0);
+    let [mx0, my0] = ctrl.doc_to_screen(96.0, 128.0);
+    let [mx1, my1] = ctrl.doc_to_screen(140.0, 128.0);
+    ctrl.begin_pointer(mx0, my0, 0.85, 32.0);
+    ctrl.move_pointer(mx1, my1, 0.85, 48.0);
+    ctrl.end_pointer();
+    assert!(ctrl.has_unsaved_changes());
+
+    // 2. Switch to Blur tool and soften edge, then verify Undo restores pre-blur pixels
+    let before_blur = ctrl.sync_committed_cache_full().unwrap().to_vec();
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Blur), 800.0, 600.0);
+    assert_eq!(ctrl.view_model().tool, ActiveTool::Blur);
+    ctrl.begin_pointer(mx0, my0, 0.9, 64.0);
+    ctrl.move_pointer(mx1, my1, 0.9, 80.0);
+    ctrl.end_pointer();
+    let after_blur = ctrl.sync_committed_cache_full().unwrap().to_vec();
+    assert_ne!(before_blur, after_blur);
+    ctrl.apply_action(StudioAction::Undo, 800.0, 600.0);
+    let after_undo = ctrl.sync_committed_cache_full().unwrap().to_vec();
+    assert_eq!(before_blur, after_undo);
+}
+
+#[test]
+fn sai2_vector_line_split_join_per_stroke_edits_and_transform() {
+    use saier_scene::NodeContent;
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 512,
+            height: 512,
+        },
+        1280.0,
+        800.0,
+    );
+    ctrl.apply_action(StudioAction::AddVectorLayer, 1280.0, 800.0);
+    let vec_id = ctrl.view_model().active_layer.unwrap().id;
+    assert!(ctrl.view_model().active_layer_is_vector);
+
+    // 1. VectorLine places sharp corner points (`corner == true`)
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::VectorLine),
+        1280.0,
+        800.0,
+    );
+    for (dx, dy, t) in [
+        (100.0, 100.0, 1.0),
+        (220.0, 100.0, 10.0),
+        (220.0, 220.0, 20.0),
+    ] {
+        let [sx, sy] = ctrl.doc_to_screen(dx, dy);
+        ctrl.begin_pointer(sx, sy, 1.0, t);
+        ctrl.end_pointer();
+    }
+    ctrl.apply_action(StudioAction::CommitActiveVectorCurve, 1280.0, 800.0);
+
+    let snap = ctrl.store().snapshot("main").unwrap();
+    let NodeContent::Vector { strokes, .. } = &snap.node(vec_id).unwrap().content else {
+        panic!("expected vector node");
+    };
+    assert_eq!(strokes.len(), 1);
+    let s1_id = strokes[0].id;
+    assert_eq!(strokes[0].points.len(), 3);
+    assert!(strokes[0].points.iter().all(|p| p.corner));
+
+    // 2. Select stroke + anchor in VectorEdit, edit width/color/preset, toggle corner
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::VectorEdit),
+        1280.0,
+        800.0,
+    );
+    let [mx, my] = ctrl.doc_to_screen(220.0, 100.0);
+    ctrl.begin_pointer(mx, my, 1.0, 30.0);
+    ctrl.end_pointer();
+    let vm = ctrl.view_model();
+    assert_eq!(vm.selected_vector_stroke_ids, vec![s1_id]);
+    assert_eq!(vm.selected_vector_anchor, Some((s1_id, 1)));
+    assert_eq!(vm.selected_vector_anchor_corner, Some(true));
+
+    ctrl.apply_action(
+        StudioAction::SetSelectedVectorStrokesWidth(12.0),
+        1280.0,
+        800.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SetSelectedVectorStrokesColor([0.1, 0.8, 0.2, 1.0]),
+        1280.0,
+        800.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SetSelectedVectorStrokesBrushPreset("pencil".to_owned()),
+        1280.0,
+        800.0,
+    );
+    ctrl.apply_action(
+        StudioAction::ToggleSelectedVectorAnchorCorner,
+        1280.0,
+        800.0,
+    );
+
+    let snap2 = ctrl.store().snapshot("main").unwrap();
+    let NodeContent::Vector { strokes: st2, .. } = &snap2.node(vec_id).unwrap().content else {
+        panic!("expected vector node");
+    };
+    assert!((st2[0].width - 12.0).abs() < 1e-4);
+    assert!((st2[0].color[1] - 0.8).abs() < 1e-4);
+    assert_eq!(st2[0].brush_preset_id, "pencil");
+    assert!(!st2[0].points[1].corner);
+
+    // 3. Split stroke at interior anchor -> 2 strokes, then Join back into 1 stroke + Undo
+    ctrl.apply_action(StudioAction::SplitSelectedVectorStroke, 1280.0, 800.0);
+    let snap3 = ctrl.store().snapshot("main").unwrap();
+    let NodeContent::Vector { strokes: st3, .. } = &snap3.node(vec_id).unwrap().content else {
+        panic!("expected vector node");
+    };
+    assert_eq!(st3.len(), 2);
+    assert_eq!(ctrl.view_model().selected_vector_stroke_ids.len(), 2);
+
+    ctrl.apply_action(StudioAction::JoinSelectedVectorStrokes, 1280.0, 800.0);
+    let snap4 = ctrl.store().snapshot("main").unwrap();
+    let NodeContent::Vector { strokes: st4, .. } = &snap4.node(vec_id).unwrap().content else {
+        panic!("expected vector node");
+    };
+    assert_eq!(st4.len(), 1);
+    assert_eq!(st4[0].points.len(), 3);
+
+    // 4. Transform selected stroke + verify Undo restores
+    let before_pt0 = st4[0].points[0];
+    ctrl.apply_action(
+        StudioAction::TransformSelectedVectorStrokes {
+            dx: 40.0,
+            dy: -20.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            rotation_rad: 0.0,
+        },
+        1280.0,
+        800.0,
+    );
+    let snap5 = ctrl.store().snapshot("main").unwrap();
+    let NodeContent::Vector { strokes: st5, .. } = &snap5.node(vec_id).unwrap().content else {
+        panic!("expected vector node");
+    };
+    assert!((st5[0].points[0].x - (before_pt0.x + 40.0)).abs() < 1e-3);
+    assert!((st5[0].points[0].y - (before_pt0.y - 20.0)).abs() < 1e-3);
+
+    ctrl.apply_action(StudioAction::Undo, 1280.0, 800.0);
+    let snap6 = ctrl.store().snapshot("main").unwrap();
+    let NodeContent::Vector { strokes: st6, .. } = &snap6.node(vec_id).unwrap().content else {
+        panic!("expected vector node");
+    };
+    assert!((st6[0].points[0].x - before_pt0.x).abs() < 1e-3);
+}
+
+#[test]
+fn phase3_lock_sel_source_ellipse_fill_stroke_multilayer_mesh_and_dpi() {
+    use saier_scene::{BlendMode, LayerPaperTexture};
+    use saier_studio::controller::{px_to_inches, px_to_mm, TransformMode};
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 256,
+            height: 256,
+        },
+        1280.0,
+        800.0,
+    );
+
+    // 1. Canvas DPI + unit conversion + Undo/Redo
+    assert!((ctrl.view_model().canvas_dpi - 300.0).abs() < 1e-3);
+    assert!((px_to_inches(300.0, 300.0) - 1.0).abs() < 1e-4);
+    assert!((px_to_mm(300.0, 300.0) - 25.4).abs() < 1e-3);
+    ctrl.apply_action(StudioAction::SetCanvasDpi(600.0), 1280.0, 800.0);
+    assert!((ctrl.view_model().canvas_dpi - 600.0).abs() < 1e-3);
+    ctrl.apply_action(StudioAction::Undo, 1280.0, 800.0);
+    assert!((ctrl.view_model().canvas_dpi - 300.0).abs() < 1e-3);
+    ctrl.apply_action(StudioAction::Redo, 1280.0, 800.0);
+    assert!((ctrl.view_model().canvas_dpi - 600.0).abs() < 1e-3);
+
+    // 2. ActiveTool::SelectEllipse + FillSelection + StrokeSelection + Layer Lock Guard
+    let base_id = ctrl.view_model().active_layer.unwrap().id;
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::SelectEllipse),
+        1280.0,
+        800.0,
+    );
+    let [ex0, ey0] = ctrl.doc_to_screen(40.0, 40.0);
+    let [ex1, ey1] = ctrl.doc_to_screen(120.0, 100.0);
+    ctrl.begin_pointer(ex0, ey0, 1.0, 1.0);
+    ctrl.move_pointer(ex1, ey1, 1.0, 10.0);
+    ctrl.end_pointer();
+    assert!(ctrl.view_model().has_selection);
+
+    ctrl.apply_action(StudioAction::SetColor([0.9, 0.1, 0.1, 1.0]), 1280.0, 800.0);
+    ctrl.apply_action(StudioAction::FillSelection, 1280.0, 800.0);
+    let after_fill = ctrl.sync_committed_cache_full().unwrap().to_vec();
+    assert!(after_fill[(70 * 256 + 80) * 4 + 3] > 0);
+
+    ctrl.apply_action(StudioAction::SetColor([0.0, 0.0, 0.9, 1.0]), 1280.0, 800.0);
+    ctrl.apply_action(
+        StudioAction::StrokeSelection { width_px: 4.0 },
+        1280.0,
+        800.0,
+    );
+    let after_stroke = ctrl.sync_committed_cache_full().unwrap().to_vec();
+    assert_ne!(after_fill, after_stroke);
+
+    // Lock base layer -> ClearLayer / FillSelection / DeleteLayer are blocked!
+    ctrl.apply_action(StudioAction::SetLayerLocked(base_id, true), 1280.0, 800.0);
+    assert!(ctrl.view_model().active_layer.unwrap().locked);
+    ctrl.apply_action(StudioAction::ClearLayer(base_id), 1280.0, 800.0);
+    assert_eq!(
+        ctrl.sync_committed_cache_full().unwrap().to_vec(),
+        after_stroke
+    );
+    ctrl.apply_action(StudioAction::SetLayerLocked(base_id, false), 1280.0, 800.0);
+
+    // 3. Blend modes Shade/Shine/BinaryColor & Paper texture + selection_source
+    ctrl.apply_action(
+        StudioAction::SetLayerBlendMode(base_id, BlendMode::Shade),
+        1280.0,
+        800.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SetLayerPaperTexture {
+            id: base_id,
+            texture: Some(LayerPaperTexture {
+                kind: "canvas".to_owned(),
+                scale: 1.0,
+                strength: 0.5,
+            }),
+        },
+        1280.0,
+        800.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SetLayerSelectionSource(base_id, true),
+        1280.0,
+        800.0,
+    );
+    assert!(ctrl.view_model().active_layer.unwrap().selection_source);
+
+    // 4. Multi-layer select + Multi-layer Free Transform + Dynamic MeshWarp (2..=8)
+    ctrl.apply_action(StudioAction::Deselect, 1280.0, 800.0);
+    ctrl.apply_action(StudioAction::AddRasterLayer, 1280.0, 800.0);
+    let top_id = ctrl.view_model().active_layer.unwrap().id;
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1280.0, 800.0);
+    let [px0, py0] = ctrl.doc_to_screen(140.0, 140.0);
+    let [px1, py1] = ctrl.doc_to_screen(180.0, 180.0);
+    ctrl.begin_pointer(px0, py0, 1.0, 20.0);
+    ctrl.move_pointer(px1, py1, 1.0, 30.0);
+    ctrl.end_pointer();
+
+    ctrl.apply_action(
+        StudioAction::SelectLayerMulti {
+            id: base_id,
+            additive: true,
+            range: false,
+        },
+        1280.0,
+        800.0,
+    );
+    assert_eq!(ctrl.view_model().selected_layer_ids.len(), 2);
+
+    ctrl.apply_action(StudioAction::BeginFreeTransform, 1280.0, 800.0);
+    assert!(ctrl.view_model().free_transform_active);
+    ctrl.apply_action(
+        StudioAction::SetTransformMode(TransformMode::MeshWarp),
+        1280.0,
+        800.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SetTransformMeshGrid { cols: 6, rows: 5 },
+        1280.0,
+        800.0,
+    );
+    let vm_mesh = ctrl.view_model();
+    assert_eq!(vm_mesh.transform_mesh_cols, 6);
+    assert_eq!(vm_mesh.transform_mesh_rows, 5);
+    assert_eq!(vm_mesh.transform_mesh_points_screen.len(), 30);
+
+    ctrl.apply_action(
+        StudioAction::SetTransformMeshPoint {
+            index: 0,
+            pos: [24.0, 24.0],
+        },
+        1280.0,
+        800.0,
+    );
+    ctrl.apply_action(StudioAction::CommitFreeTransform, 1280.0, 800.0);
+    assert!(!ctrl.view_model().free_transform_active);
+
+    // Group selected layers cleanly
+    ctrl.apply_action(StudioAction::SelectLayer(base_id), 1280.0, 800.0);
+    ctrl.apply_action(
+        StudioAction::SelectLayerMulti {
+            id: top_id,
+            additive: true,
+            range: false,
+        },
+        1280.0,
+        800.0,
+    );
+    ctrl.apply_action(StudioAction::GroupSelectedLayers, 1280.0, 800.0);
+    assert!(ctrl.view_model().active_layer.unwrap().is_group);
+}
+
+#[test]
+fn phase4_editable_text_layers_cjk_vertical_outline_persist_and_rasterize() {
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 512,
+            height: 512,
+        },
+        1280.0,
+        800.0,
+    );
+
+    let initial_spec = TextLayerSpec {
+        text: "云绘SAI2".to_owned(),
+        font_size: 40.0,
+        outline_width: 2.0,
+        x: 64.0,
+        y: 64.0,
+        ..TextLayerSpec::default()
+    };
+    ctrl.apply_action(
+        StudioAction::AddTextLayer(initial_spec.clone()),
+        1280.0,
+        800.0,
+    );
+    let active = ctrl.view_model().active_layer.unwrap();
+    let text_id = active.id;
+    assert_eq!(active.text_spec.as_ref().unwrap().text, "云绘SAI2");
+    assert!(active.tile_count > 0);
+
+    // Edit text, orientation (vertical), size, and outline cleanly
+    let vert_spec = TextLayerSpec {
+        text: "竖排测试".to_owned(),
+        font_size: 56.0,
+        orientation: TextOrientation::Vertical,
+        outline_width: 3.0,
+        ..initial_spec
+    };
+    ctrl.apply_action(
+        StudioAction::UpdateTextLayer {
+            id: text_id,
+            spec: vert_spec.clone(),
+        },
+        1280.0,
+        800.0,
+    );
+    let updated = ctrl.view_model().active_layer.unwrap();
+    assert_eq!(updated.text_spec.as_ref().unwrap().text, "竖排测试");
+    assert_eq!(
+        updated.text_spec.as_ref().unwrap().orientation,
+        TextOrientation::Vertical
+    );
+    assert!(updated.tile_count > 0);
+
+    // Undo restores original horizontal spec; Redo reapplies vertical spec
+    ctrl.apply_action(StudioAction::Undo, 1280.0, 800.0);
+    assert_eq!(
+        ctrl.view_model()
+            .active_layer
+            .unwrap()
+            .text_spec
+            .unwrap()
+            .text,
+        "云绘SAI2"
+    );
+    ctrl.apply_action(StudioAction::Redo, 1280.0, 800.0);
+    assert_eq!(
+        ctrl.view_model()
+            .active_layer
+            .unwrap()
+            .text_spec
+            .unwrap()
+            .text,
+        "竖排测试"
+    );
+
+    // Persist to .saier and reload in fresh controller
+    let tmp_path = std::env::temp_dir().join(format!(
+        "saier-phase4-text-{}-{}.saier",
+        std::process::id(),
+        1
+    ));
+    let _ = std::fs::remove_file(&tmp_path);
+    ctrl.apply_action(StudioAction::SaveProjectAs(tmp_path.clone()), 1280.0, 800.0);
+    let mut reloaded = StudioController::new();
+    reloaded.apply_action(
+        StudioAction::LoadProjectFrom(tmp_path.clone()),
+        1280.0,
+        800.0,
+    );
+    let _ = std::fs::remove_file(&tmp_path);
+
+    let snap = reloaded.store().snapshot("main").unwrap();
+    let has_text_node = snap.nodes.values().any(|n| {
+        matches!(
+            &n.content,
+            NodeContent::Text { spec, cached_tiles }
+                if spec.text == "竖排测试"
+                    && spec.orientation == TextOrientation::Vertical
+                    && !cached_tiles.is_empty()
+        )
+    });
+    assert!(has_text_node);
+
+    // Rasterize converts editable text layer into Raster layer
+    reloaded.apply_action(StudioAction::SelectLayer(text_id), 1280.0, 800.0);
+    reloaded.apply_action(StudioAction::RasterizeTextLayer(text_id), 1280.0, 800.0);
+    let after_rast = reloaded.view_model().active_layer.unwrap();
+    assert!(after_rast.text_spec.is_none());
+    assert!(after_rast.tile_count > 0);
+}
+
+#[test]
+fn phase4_independent_ruler_layers_snap_visibility_and_persist() {
+    // 1. Unit accuracy check for parallel, concentric, and perspective rulers
+    let parallel_spec = RulerLayerSpec {
+        kind: RulerLayerKind::Parallel,
+        origin: [200.0, 200.0],
+        angle_rad: 0.0,
+        ..RulerLayerSpec::default()
+    };
+    let snapped_p =
+        snap_stroke_point_to_ruler_layer(&parallel_spec, Some([100.0, 150.0]), [240.0, 210.0]);
+    assert!((snapped_p[0] - 240.0).abs() < 1e-3);
+    assert!((snapped_p[1] - 150.0).abs() < 1e-3);
+
+    let concentric_spec = RulerLayerSpec {
+        kind: RulerLayerKind::Concentric,
+        origin: [200.0, 200.0],
+        ..RulerLayerSpec::default()
+    };
+    let snapped_c =
+        snap_stroke_point_to_ruler_layer(&concentric_spec, Some([300.0, 200.0]), [200.0, 250.0]);
+    let dist_c = (snapped_c[0] - 200.0).hypot(snapped_c[1] - 200.0);
+    assert!((dist_c - 100.0).abs() < 1e-3);
+
+    let persp_spec = RulerLayerSpec {
+        kind: RulerLayerKind::Perspective2P,
+        vp_a: [50.0, 250.0],
+        vp_b: [450.0, 250.0],
+        snap_vertical: true,
+        ..RulerLayerSpec::default()
+    };
+    let snapped_v =
+        snap_stroke_point_to_ruler_layer(&persp_spec, Some([250.0, 120.0]), [255.0, 300.0]);
+    assert!((snapped_v[0] - 250.0).abs() < 1e-3);
+
+    // 2. Controller integration: stroke snapping + visibility toggle + .saier persistence
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 512,
+            height: 512,
+        },
+        1280.0,
+        800.0,
+    );
+    ctrl.apply_action(StudioAction::AddRasterLayer, 1280.0, 800.0);
+    let paint_layer_id = ctrl.view_model().active_layer.unwrap().id;
+
+    ctrl.apply_action(
+        StudioAction::AddRulerLayer(RulerLayerKind::Parallel),
+        1280.0,
+        800.0,
+    );
+    let ruler_id = ctrl.view_model().active_layer.unwrap().id;
+    assert_eq!(ctrl.view_model().ruler_layers.len(), 1);
+
+    ctrl.apply_action(StudioAction::SelectLayer(paint_layer_id), 1280.0, 800.0);
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1280.0, 800.0);
+    ctrl.apply_action(
+        StudioAction::SetColor([0.9, 0.15, 0.15, 1.0]),
+        1280.0,
+        800.0,
+    );
+    ctrl.apply_action(StudioAction::SetRadius(8.0), 1280.0, 800.0);
+    ctrl.apply_action(StudioAction::SetOpacity(1.0), 1280.0, 800.0);
+    ctrl.apply_action(StudioAction::SetStabilizerLevel(0), 1280.0, 800.0);
+
+    let [sx0, sy0] = ctrl.doc_to_screen(80.0, 140.0);
+    let [sx1, sy1] = ctrl.doc_to_screen(240.0, 230.0);
+    let [sx_snap, sy_snap] = ctrl.doc_to_screen(240.0, 140.0);
+    ctrl.begin_pointer(sx0, sy0, 1.0, 10.0);
+    ctrl.move_pointer(sx1, sy1, 1.0, 30.0);
+    ctrl.end_pointer();
+
+    // Parallel horizontal ruler keeps y=140 instead of jumping down to y=230
+    let on_snap_col = ctrl.sample_color_at_screen(sx_snap, sy_snap).unwrap();
+    let off_snap_col = ctrl.sample_color_at_screen(sx1, sy1).unwrap();
+    assert!(
+        on_snap_col[0] > 0.7 && on_snap_col[1] < 0.6,
+        "expected snapped red at (240,140), got on={on_snap_col:?}, off={off_snap_col:?}"
+    );
+    assert!(
+        off_snap_col[0] > 0.85 && off_snap_col[1] > 0.85,
+        "expected white at unsnapped (240,230), got off={off_snap_col:?}"
+    );
+
+    // Hiding the ruler layer disables snapping cleanly
+    ctrl.apply_action(
+        StudioAction::SetLayerVisible(ruler_id, false),
+        1280.0,
+        800.0,
+    );
+    let [ux0, uy0] = ctrl.doc_to_screen(80.0, 300.0);
+    let [ux1, uy1] = ctrl.doc_to_screen(240.0, 380.0);
+    ctrl.begin_pointer(ux0, uy0, 1.0, 40.0);
+    ctrl.move_pointer(ux1, uy1, 1.0, 60.0);
+    ctrl.end_pointer();
+    let free_col = ctrl.sample_color_at_screen(ux1, uy1).unwrap();
+    assert!(
+        free_col[0] > 0.7 && free_col[1] < 0.6,
+        "expected unsnapped red at (240,380), got free={free_col:?}"
+    );
+
+    // Persistence roundtrip preserves NodeContent::Ruler
+    let tmp_path = std::env::temp_dir().join(format!(
+        "saier-phase4-ruler-{}-{}.saier",
+        std::process::id(),
+        2
+    ));
+    let _ = std::fs::remove_file(&tmp_path);
+    ctrl.apply_action(StudioAction::SaveProjectAs(tmp_path.clone()), 1280.0, 800.0);
+    let mut reloaded = StudioController::new();
+    reloaded.apply_action(
+        StudioAction::LoadProjectFrom(tmp_path.clone()),
+        1280.0,
+        800.0,
+    );
+    let _ = std::fs::remove_file(&tmp_path);
+    assert!(reloaded
+        .view_model()
+        .ruler_layers
+        .iter()
+        .any(|r| r.spec.kind == RulerLayerKind::Parallel));
+}
+
+#[test]
+fn phase4_stylus_backend_selector_prefs_roundtrip_and_sdl_hints() {
+    use saier_studio::stylus_backend::supported_backends;
+
+    let auto_hints = sdl_stylus_hints(StylusBackendPref::Auto);
+    assert!(auto_hints.contains(&("SDL_PEN_MOUSE_EVENTS", "0")));
+    #[cfg(target_os = "windows")]
+    {
+        assert!(supported_backends().contains(&StylusBackendPref::WindowsInk));
+        assert!(!supported_backends().contains(&StylusBackendPref::Wintab));
+        assert_eq!(
+            resolve_effective_backend(StylusBackendPref::WindowsInk),
+            StylusBackendPref::WindowsInk
+        );
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        assert_eq!(supported_backends(), &[StylusBackendPref::Auto]);
+        assert_eq!(
+            resolve_effective_backend(StylusBackendPref::Wintab),
+            StylusBackendPref::Auto
+        );
+        assert!(
+            sdl_stylus_hints(StylusBackendPref::Wintab).contains(&("SDL_PEN_MOUSE_EVENTS", "0"))
+        );
+    }
+
+    // Backwards-compatible deserialization when stylus_backend field is absent
+    let legacy: StudioPreferences = serde_json::from_str("{}").unwrap();
+    assert_eq!(legacy.stylus_backend, StylusBackendPref::Auto);
+
+    let mut ctrl = StudioController::new();
+    assert_eq!(ctrl.view_model().stylus_backend, StylusBackendPref::Auto);
+    ctrl.apply_action(
+        StudioAction::SetStylusBackend(StylusBackendPref::Wintab),
+        1280.0,
+        800.0,
+    );
+    assert_eq!(ctrl.view_model().stylus_backend, StylusBackendPref::Wintab);
+
+    let prefs = StudioPreferences {
+        stylus_backend: StylusBackendPref::WindowsInk,
+        ..StudioPreferences::default()
+    };
+    let json = serde_json::to_string(&prefs).unwrap();
+    let decoded: StudioPreferences = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded.stylus_backend, StylusBackendPref::WindowsInk);
+
+    let mut ctrl2 = StudioController::new();
+    ctrl2.apply_loaded_preferences(decoded, true, false);
+    assert_eq!(
+        ctrl2.view_model().stylus_backend,
+        StylusBackendPref::WindowsInk
+    );
+}
+
+#[test]
+fn codex_p1_p2_regression_suite() {
+    // 1. [P1 #1] Tab isolation prevents cross-document layer deletion
+    let mut ctrl = StudioController::new();
+    let first_id = ctrl.view_model().layers[0].id;
+    let last_id = ctrl.view_model().layers.last().unwrap().id;
+    ctrl.apply_action(StudioAction::SelectLayer(first_id), 1280.0, 800.0);
+    ctrl.apply_action(
+        StudioAction::SelectLayerMulti {
+            id: last_id,
+            additive: true,
+            range: false,
+        },
+        1280.0,
+        800.0,
+    );
+    assert_eq!(ctrl.view_model().selected_layer_ids.len(), 2);
+
+    ctrl.apply_action(
+        StudioAction::NewDocumentTab {
+            width: 256,
+            height: 256,
+        },
+        1280.0,
+        800.0,
+    );
+    let new_tab_layer_count = ctrl.view_model().layers.len();
+    ctrl.apply_action(StudioAction::DeleteSelectedLayers, 1280.0, 800.0);
+    // Single-selected active layer in new tab cannot delete unrelated layers (e.g. NodeId(1), NodeId(3))
+    assert_eq!(ctrl.view_model().layers.len(), new_tab_layer_count - 1);
+
+    // 2. [P1 #2, P2 #3, P2 #10] Vector lock_alpha edit, layer lock guard, and split stroke order
+    let mut vctrl = StudioController::new();
+    vctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 512,
+            height: 512,
+        },
+        1280.0,
+        800.0,
+    );
+    vctrl.apply_action(StudioAction::AddVectorLayer, 1280.0, 800.0);
+    let vec_id = vctrl.view_model().active_layer.unwrap().id;
+    assert_eq!(vctrl.view_model().active_layer.unwrap().kind_id, "vector");
+    vctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::VectorLine),
+        1280.0,
+        800.0,
+    );
+    for (x, y) in [(40.0, 80.0), (140.0, 80.0), (240.0, 80.0)] {
+        let [sx, sy] = vctrl.doc_to_screen(x, y);
+        vctrl.begin_pointer(sx, sy, 1.0, 10.0);
+        vctrl.end_pointer();
+    }
+    vctrl.apply_action(StudioAction::CommitActiveVectorCurve, 1280.0, 800.0);
+    let s1_id = vctrl.view_model().selected_vector_stroke_ids[0];
+
+    // Add a second stroke on top
+    for (x, y) in [(100.0, 120.0), (180.0, 120.0)] {
+        let [sx, sy] = vctrl.doc_to_screen(x, y);
+        vctrl.begin_pointer(sx, sy, 1.0, 20.0);
+        vctrl.end_pointer();
+    }
+    vctrl.apply_action(StudioAction::CommitActiveVectorCurve, 1280.0, 800.0);
+    let s2_id = vctrl.view_model().selected_vector_stroke_ids[0];
+
+    // Enable alpha lock on the vector layer & edit stroke width -> artwork must remain visible!
+    vctrl.apply_action(StudioAction::SetLayerLockAlpha(vec_id, true), 1280.0, 800.0);
+    vctrl.apply_action(
+        StudioAction::SelectVectorStroke {
+            stroke_id: s1_id,
+            additive: false,
+        },
+        1280.0,
+        800.0,
+    );
+    vctrl.apply_action(
+        StudioAction::SetSelectedVectorStrokesWidth(12.0),
+        1280.0,
+        800.0,
+    );
+    assert!(
+        vctrl.view_model().active_layer.unwrap().tile_count > 0,
+        "vector edit under lock_alpha must keep cached tiles populated"
+    );
+
+    // Split s1 at its middle anchor -> s2 must remain last (topmost) in stroke list
+    let [mx, my] = vctrl.doc_to_screen(140.0, 80.0);
+    vctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::VectorEdit),
+        1280.0,
+        800.0,
+    );
+    vctrl.begin_pointer(mx, my, 1.0, 30.0);
+    vctrl.end_pointer();
+    vctrl.apply_action(StudioAction::SplitSelectedVectorStroke, 1280.0, 800.0);
+    let snap_split = vctrl.store().snapshot("main").unwrap();
+    let NodeContent::Vector { strokes, .. } = &snap_split.node(vec_id).unwrap().content else {
+        panic!("expected vector node");
+    };
+    assert_eq!(strokes.len(), 3);
+    assert_eq!(
+        strokes.last().unwrap().id,
+        s2_id,
+        "splitting earlier stroke must preserve later stroke on top"
+    );
+
+    // Locked vector layer blocks mutations
+    vctrl.apply_action(StudioAction::SetLayerLocked(vec_id, true), 1280.0, 800.0);
+    vctrl.apply_action(
+        StudioAction::SetSelectedVectorStrokesWidth(24.0),
+        1280.0,
+        800.0,
+    );
+    let snap_locked = vctrl.store().snapshot("main").unwrap();
+    let NodeContent::Vector {
+        strokes: locked_strokes,
+        ..
+    } = &snap_locked.node(vec_id).unwrap().content
+    else {
+        panic!("expected vector node");
+    };
+    assert!(
+        locked_strokes.iter().all(|s| (s.width - 24.0).abs() > 1.0),
+        "locked vector layer must block stroke width edits"
+    );
+    vctrl.apply_action(StudioAction::SetLayerLocked(vec_id, false), 1280.0, 800.0);
+
+    // 3. [P2 #7 & #8] Selection-scoped vector FT + PerspectiveDeform commit
+    // Select around s2 (y=120) so earlier strokes (y=80) remain unaffected
+    vctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::SelectRect),
+        1280.0,
+        800.0,
+    );
+    let [r0x, r0y] = vctrl.doc_to_screen(90.0, 105.0);
+    let [r1x, r1y] = vctrl.doc_to_screen(190.0, 135.0);
+    vctrl.begin_pointer(r0x, r0y, 1.0, 40.0);
+    vctrl.move_pointer(r1x, r1y, 1.0, 45.0);
+    vctrl.end_pointer();
+    vctrl.apply_action(StudioAction::BeginFreeTransform, 1280.0, 800.0);
+    assert!(vctrl.view_model().free_transform_active);
+    vctrl.apply_action(
+        StudioAction::SetTransformMode(TransformMode::PerspectiveDeform),
+        1280.0,
+        800.0,
+    );
+    let corners = vctrl.view_model().transform_corners_screen.unwrap();
+    // Drag top-right corner down-right in perspective mode
+    vctrl.begin_pointer(corners[1][0], corners[1][1], 1.0, 50.0);
+    vctrl.move_pointer(corners[1][0] + 20.0, corners[1][1] + 40.0, 1.0, 55.0);
+    vctrl.end_pointer();
+    vctrl.apply_action(StudioAction::CommitFreeTransform, 1280.0, 800.0);
+
+    let snap_ft = vctrl.store().snapshot("main").unwrap();
+    let NodeContent::Vector {
+        strokes: ft_strokes,
+        ..
+    } = &snap_ft.node(vec_id).unwrap().content
+    else {
+        panic!("expected vector node");
+    };
+    // Stroke 0 (y=80) was outside selection -> unchanged
+    assert!((ft_strokes[0].points[0].y - 80.0).abs() < 1e-2);
+    // Stroke s2 (at bottom) was inside selection -> moved cleanly by perspective transform
+    let moved_s2 = ft_strokes.iter().find(|s| s.id == s2_id).unwrap();
+    assert!((moved_s2.points[1].y - 120.0).abs() > 2.0);
+
+    // 4. [P2 #11 & #12 & #19] Text Resize + Rasterize preserves mask/paper + Blending trajectory
+    let mut tctrl = StudioController::new();
+    tctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 512,
+            height: 512,
+        },
+        1280.0,
+        800.0,
+    );
+    tctrl.apply_action(
+        StudioAction::AddTextLayer(TextLayerSpec {
+            text: "Geo".to_owned(),
+            x: 80.0,
+            y: 80.0,
+            font_size: 40.0,
+            ..TextLayerSpec::default()
+        }),
+        1280.0,
+        800.0,
+    );
+    let text_id = tctrl.view_model().active_layer.unwrap().id;
+    tctrl.apply_action(StudioAction::AddLayerMask(text_id), 1280.0, 800.0);
+    tctrl.apply_action(
+        StudioAction::SetLayerPaperTexture {
+            id: text_id,
+            texture: Some(saier_scene::LayerPaperTexture {
+                kind: "paper".to_owned(),
+                scale: 1.0,
+                strength: 0.5,
+            }),
+        },
+        1280.0,
+        800.0,
+    );
+    tctrl.apply_action(
+        StudioAction::ResizeCanvas {
+            width: 612,
+            height: 612,
+            anchor_center: true,
+        },
+        1280.0,
+        800.0,
+    );
+    let text_after_resize = tctrl.view_model().active_layer.unwrap().text_spec.unwrap();
+    assert!(
+        (text_after_resize.x - 130.0).abs() < 1e-3 && (text_after_resize.y - 130.0).abs() < 1e-3
+    );
+
+    tctrl.apply_action(StudioAction::RasterizeTextLayer(text_id), 1280.0, 800.0);
+    let rast = tctrl.view_model().active_layer.unwrap();
+    assert_eq!(rast.kind_id, "raster");
+    assert!(rast.has_mask);
+    assert_eq!(
+        rast.paper_texture.as_ref().map(|t| t.kind.as_str()),
+        Some("paper")
+    );
+
+    // Blending stroke must record trajectory points
+    tctrl.apply_action(StudioAction::AddRasterLayer, 1280.0, 800.0);
+    tctrl.apply_action(StudioAction::SetBrushBlending(0.6), 1280.0, 800.0);
+    let traj_before = tctrl.view_model().trajectory_strokes;
+    let [b0x, b0y] = tctrl.doc_to_screen(100.0, 100.0);
+    let [b1x, b1y] = tctrl.doc_to_screen(200.0, 100.0);
+    tctrl.begin_pointer(b0x, b0y, 1.0, 10.0);
+    tctrl.move_pointer(b1x, b1y, 1.0, 25.0);
+    tctrl.end_pointer();
+    assert_eq!(tctrl.view_model().trajectory_strokes, traj_before + 1);
+}
+
+#[test]
+fn codex_cycle2_regression_suite() {
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 160,
+            height: 160,
+        },
+        1280.0,
+        800.0,
+    );
+
+    // 1. Rotating and horizontal mirroring document rotates & mirrors editable text.
+    ctrl.apply_action(
+        StudioAction::AddTextLayer(TextLayerSpec {
+            text: "F".to_owned(),
+            font_size: 40.0,
+            x: 20.0,
+            y: 30.0,
+            color: [0.0, 0.0, 0.0, 1.0],
+            ..TextLayerSpec::default()
+        }),
+        1280.0,
+        800.0,
+    );
+    let text_id = ctrl.view_model().active_layer.unwrap().id;
+    ctrl.apply_action(StudioAction::FlipCanvasDocumentHorizontal, 1280.0, 800.0);
+    let flipped_spec = ctrl.view_model().active_layer.unwrap().text_spec.unwrap();
+    assert!(flipped_spec.flip_x);
+    assert!(flipped_spec.x > 120.0);
+    let flipped_rgba = ctrl.composite_committed_rgba().unwrap();
+    let has_right_ink = (20..75).any(|y| {
+        (100..155).any(|x| {
+            let idx = (y * 160 + x) * 4;
+            flipped_rgba[idx] < 180
+        })
+    });
+    assert!(has_right_ink, "flipped text did not render near right edge");
+
+    ctrl.apply_action(StudioAction::RotateCanvasDocument90Cw, 1280.0, 800.0);
+    let rotated_spec = ctrl.view_model().active_layer.unwrap().text_spec.unwrap();
+    assert!((rotated_spec.rotation_deg - 90.0).abs() < 1e-3);
+    assert_eq!(ctrl.view_model().active_layer.unwrap().id, text_id);
+
+    // 2. Layer locks block MergeLayerDown, ApplyBrightnessContrast, and DeleteLayer on unlocked group w/ locked child.
+    let mut lock_ctrl = StudioController::new();
+    lock_ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 128,
+            height: 128,
+        },
+        1280.0,
+        800.0,
+    );
+    let base_id = lock_ctrl
+        .view_model()
+        .layers
+        .iter()
+        .find(|l| {
+            l.kind_id == "raster" && l.name != lock_ctrl.view_model().active_layer.unwrap().name
+        })
+        .unwrap()
+        .id;
+    let upper_id = lock_ctrl.view_model().active_layer.unwrap().id;
+    lock_ctrl.apply_action(StudioAction::SetColor([0.8, 0.2, 0.2, 1.0]), 1280.0, 800.0);
+    let [sx0, sy0] = lock_ctrl.doc_to_screen(40.0, 40.0);
+    let [sx1, sy1] = lock_ctrl.doc_to_screen(60.0, 60.0);
+    lock_ctrl.begin_pointer(sx0, sy0, 1.0, 0.0);
+    lock_ctrl.move_pointer(sx1, sy1, 1.0, 10.0);
+    lock_ctrl.end_pointer();
+    let before_filter = lock_ctrl.composite_committed_rgba().unwrap();
+
+    lock_ctrl.apply_action(StudioAction::SetLayerLocked(upper_id, true), 1280.0, 800.0);
+    lock_ctrl.apply_action(
+        StudioAction::ApplyBrightnessContrast {
+            brightness: 0.4,
+            contrast: 0.4,
+        },
+        1280.0,
+        800.0,
+    );
+    assert_eq!(lock_ctrl.composite_committed_rgba().unwrap(), before_filter);
+
+    let count_before_merge = lock_ctrl.view_model().layers.len();
+    lock_ctrl.apply_action(StudioAction::MergeLayerDown(upper_id), 1280.0, 800.0);
+    assert_eq!(lock_ctrl.view_model().layers.len(), count_before_merge);
+
+    // Unlock upper, lock lower -> MergeLayerDown still blocked.
+    lock_ctrl.apply_action(StudioAction::SetLayerLocked(upper_id, false), 1280.0, 800.0);
+    lock_ctrl.apply_action(StudioAction::SetLayerLocked(base_id, true), 1280.0, 800.0);
+    lock_ctrl.apply_action(StudioAction::MergeLayerDown(upper_id), 1280.0, 800.0);
+    assert_eq!(lock_ctrl.view_model().layers.len(), count_before_merge);
+
+    // Unlocked group containing a locked descendant cannot be deleted.
+    lock_ctrl.apply_action(StudioAction::SelectLayer(base_id), 1280.0, 800.0);
+    lock_ctrl.apply_action(StudioAction::GroupSelectedLayers, 1280.0, 800.0);
+    let locked_grp = lock_ctrl.view_model().active_layer.unwrap().id;
+    let count_before_del = lock_ctrl.view_model().layers.len();
+    lock_ctrl.apply_action(StudioAction::DeleteLayer(locked_grp), 1280.0, 800.0);
+    assert_eq!(lock_ctrl.view_model().layers.len(), count_before_del);
+
+    // 3. Narrow 8x8 untouched mesh warp preserves 2px vector stroke width (~1.0 scale, NOT 1.26).
+    let mut vec_ctrl = StudioController::new();
+    vec_ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 160,
+            height: 160,
+        },
+        1280.0,
+        800.0,
+    );
+    vec_ctrl.apply_action(StudioAction::AddVectorLayer, 1280.0, 800.0);
+    vec_ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::VectorLine),
+        1280.0,
+        800.0,
+    );
+    vec_ctrl.apply_action(StudioAction::SetRadius(1.0), 1280.0, 800.0);
+    let [vx0, vy0] = vec_ctrl.doc_to_screen(40.0, 40.0);
+    let [vx1, vy1] = vec_ctrl.doc_to_screen(40.0, 48.0);
+    vec_ctrl.begin_pointer(vx0, vy0, 1.0, 0.0);
+    vec_ctrl.begin_pointer(vx1, vy1, 1.0, 10.0);
+    vec_ctrl.apply_action(StudioAction::CommitActiveVectorCurve, 1280.0, 800.0);
+    vec_ctrl.apply_action(StudioAction::BeginFreeTransform, 1280.0, 800.0);
+    vec_ctrl.apply_action(
+        StudioAction::SetTransformMode(TransformMode::MeshWarp),
+        1280.0,
+        800.0,
+    );
+    vec_ctrl.apply_action(StudioAction::CommitFreeTransform, 1280.0, 800.0);
+    let v_id = vec_ctrl.view_model().active_layer.unwrap().id;
+    let vsnap = vec_ctrl.store().snapshot("main").unwrap();
+    let NodeContent::Vector { strokes, .. } = &vsnap.node(v_id).unwrap().content else {
+        panic!("expected Vector node");
+    };
+    let width_after = strokes.first().unwrap().width;
+    assert!(
+        (width_after - 2.0).abs() < 0.05,
+        "untouched narrow mesh shrank vector stroke width to {width_after}"
+    );
+
+    // 4. GroupSelectedLayers keeps selected layers at their original Z position below unselected top layer,
+    // Undo removes undone layer from selected_layer_ids, FillSelection matches Brush color, Duplicate preserves paper_texture,
+    // Ruler overlay stays visible when collapsed and hidden when parent group is hidden, Watercolor blending=0 disables pigment pickup.
+    let mut gctrl = StudioController::new();
+    gctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 128,
+            height: 128,
+        },
+        1280.0,
+        800.0,
+    );
+    gctrl.apply_action(StudioAction::AddRasterLayer, 1280.0, 800.0);
+    let mid_a = gctrl.view_model().active_layer.unwrap().id;
+    gctrl.apply_action(StudioAction::AddRasterLayer, 1280.0, 800.0);
+    let mid_b = gctrl.view_model().active_layer.unwrap().id;
+    gctrl.apply_action(StudioAction::AddRasterLayer, 1280.0, 800.0);
+    let top_layer = gctrl.view_model().active_layer.unwrap().id;
+
+    // Group mid_a and mid_b together: top_layer must stay ABOVE the newly created group!
+    gctrl.apply_action(StudioAction::SelectLayer(mid_a), 1280.0, 800.0);
+    gctrl.apply_action(
+        StudioAction::SelectLayerMulti {
+            id: mid_b,
+            additive: true,
+            range: false,
+        },
+        1280.0,
+        800.0,
+    );
+    assert_eq!(gctrl.view_model().selected_layer_ids.len(), 2);
+    gctrl.apply_action(StudioAction::GroupSelectedLayers, 1280.0, 800.0);
+    let top_item_idx = gctrl
+        .view_model()
+        .layers
+        .iter()
+        .position(|l| l.id == top_layer)
+        .unwrap();
+    let grp_item_idx = gctrl
+        .view_model()
+        .layers
+        .iter()
+        .position(|l| l.kind_id == "group")
+        .unwrap();
+    assert!(
+        top_item_idx < grp_item_idx,
+        "grouped lower layers jumped above top layer: top={top_item_idx}, grp={grp_item_idx}"
+    );
+
+    // Undo removing newly added layer prunes selected_layer_ids cleanly.
+    gctrl.apply_action(StudioAction::AddRasterLayer, 1280.0, 800.0);
+    let transient = gctrl.view_model().active_layer.unwrap().id;
+    gctrl.apply_action(
+        StudioAction::SelectLayerMulti {
+            id: top_layer,
+            additive: true,
+            range: false,
+        },
+        1280.0,
+        800.0,
+    );
+    assert!(gctrl.view_model().selected_layer_ids.contains(&transient));
+    gctrl.apply_action(StudioAction::Undo, 1280.0, 800.0);
+    assert!(!gctrl.view_model().selected_layer_ids.contains(&transient));
+
+    // FillSelection matches Pen midtone color.
+    gctrl.apply_action(StudioAction::AddRasterLayer, 1280.0, 800.0);
+    gctrl.apply_action(StudioAction::SetColor([0.5, 0.5, 0.5, 1.0]), 1280.0, 800.0);
+    gctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::SelectRect),
+        1280.0,
+        800.0,
+    );
+    let [rx0, ry0] = gctrl.doc_to_screen(10.0, 10.0);
+    let [rx1, ry1] = gctrl.doc_to_screen(30.0, 30.0);
+    gctrl.begin_pointer(rx0, ry0, 1.0, 0.0);
+    gctrl.move_pointer(rx1, ry1, 1.0, 10.0);
+    gctrl.end_pointer();
+    gctrl.apply_action(StudioAction::FillSelection, 1280.0, 800.0);
+    gctrl.apply_action(StudioAction::Deselect, 1280.0, 800.0);
+    gctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1280.0, 800.0);
+    let [px0, py0] = gctrl.doc_to_screen(80.0, 80.0);
+    gctrl.begin_pointer(px0, py0, 1.0, 0.0);
+    gctrl.move_pointer(px0 + 1.0, py0 + 1.0, 1.0, 10.0);
+    gctrl.end_pointer();
+    let fill_cmp = gctrl.composite_committed_rgba().unwrap();
+    let fi = (20 * 128 + 20) * 4;
+    let bi = (80 * 128 + 80) * 4;
+    assert!(
+        (i16::from(fill_cmp[fi]) - i16::from(fill_cmp[bi])).abs() <= 2,
+        "fill RGB {:?} != brush RGB {:?}",
+        &fill_cmp[fi..fi + 4],
+        &fill_cmp[bi..bi + 4]
+    );
+
+    // DuplicateLayer preserves paper_texture & SetLayerSelectionSource rejects non-pixel layers.
+    let paint_id = gctrl.view_model().active_layer.unwrap().id;
+    gctrl.apply_action(
+        StudioAction::SetLayerPaperTexture {
+            id: paint_id,
+            texture: Some(saier_scene::LayerPaperTexture {
+                kind: "canvas".to_owned(),
+                scale: 1.2,
+                strength: 0.55,
+            }),
+        },
+        1280.0,
+        800.0,
+    );
+    gctrl.apply_action(StudioAction::DuplicateLayer(paint_id), 1280.0, 800.0);
+    assert_eq!(
+        gctrl
+            .view_model()
+            .active_layer
+            .unwrap()
+            .paper_texture
+            .as_ref()
+            .map(|t| t.kind.as_str()),
+        Some("canvas")
+    );
+
+    // Ruler inside group stays visible when collapsed and hides when group visibility is false.
+    gctrl.apply_action(
+        StudioAction::AddRulerLayer(RulerLayerKind::Parallel),
+        1280.0,
+        800.0,
+    );
+    let ruler_id = gctrl.view_model().active_layer.unwrap().id;
+    gctrl.apply_action(
+        StudioAction::SetLayerSelectionSource(ruler_id, true),
+        1280.0,
+        800.0,
+    );
+    assert!(
+        !gctrl.view_model().active_layer.unwrap().selection_source,
+        "non-pixel ruler must not become explicit selection source"
+    );
+    gctrl.apply_action(StudioAction::GroupSelectedLayers, 1280.0, 800.0);
+    let rgrp = gctrl.view_model().active_layer.unwrap().id;
+    gctrl.apply_action(StudioAction::ToggleGroupCollapsed(rgrp), 1280.0, 800.0);
+    assert!(
+        gctrl
+            .view_model()
+            .ruler_layers
+            .iter()
+            .any(|r| r.id == ruler_id && r.visible),
+        "ruler inside collapsed visible group should remain visible"
+    );
+    gctrl.apply_action(StudioAction::SetLayerVisible(rgrp, false), 1280.0, 800.0);
+    assert!(
+        gctrl
+            .view_model()
+            .ruler_layers
+            .iter()
+            .any(|r| r.id == ruler_id && !r.visible),
+        "ruler inside hidden group should become invisible"
+    );
+
+    // Zero Watercolor blending disables pigment pickup.
+    gctrl.apply_action(StudioAction::AddRasterLayer, 1280.0, 800.0);
+    gctrl.apply_action(
+        StudioAction::SetColor([0.9, 0.05, 0.05, 1.0]),
+        1280.0,
+        800.0,
+    );
+    let [wx0, wy0] = gctrl.doc_to_screen(40.0, 64.0);
+    let [wx1, wy1] = gctrl.doc_to_screen(90.0, 64.0);
+    gctrl.begin_pointer(wx0, wy0, 1.0, 0.0);
+    gctrl.move_pointer(wx1, wy1, 1.0, 10.0);
+    gctrl.end_pointer();
+    gctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::Watercolor),
+        1280.0,
+        800.0,
+    );
+    gctrl.apply_action(StudioAction::SetBrushBlending(0.0), 1280.0, 800.0);
+    gctrl.apply_action(StudioAction::SetColor([0.05, 0.1, 0.9, 1.0]), 1280.0, 800.0);
+    let [wx2, wy2] = gctrl.doc_to_screen(100.0, 64.0);
+    gctrl.begin_pointer(wx0, wy0, 1.0, 20.0);
+    gctrl.move_pointer(wx2, wy2, 1.0, 35.0);
+    gctrl.end_pointer();
+    let water_rgba = gctrl.composite_committed_rgba().unwrap();
+    let wi = (64 * 128 + 96) * 4;
+    assert!(
+        water_rgba[wi] <= water_rgba[wi + 1] && water_rgba[wi + 2] > 180,
+        "watercolor blending=0 picked up red pigment onto blank canvas at x=96: {:?}",
+        &water_rgba[wi..wi + 4]
+    );
 }

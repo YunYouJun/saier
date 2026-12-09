@@ -8,6 +8,16 @@ use saier_brush::GlobalPressureCurve;
 use crate::i18n::Locale;
 use crate::keymap::{KeymapOverride, KeymapPreset};
 
+/// Stylus driver backend preference (for Windows Wintab vs Windows Ink).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StylusBackendPref {
+    #[default]
+    Auto,
+    WindowsInk,
+    Wintab,
+}
+
 /// Action bound to a tablet stylus barrel side button during canvas interaction.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PenButtonAction {
@@ -464,6 +474,8 @@ pub struct StudioPreferences {
     pub sync_library_dir: Option<String>,
     #[serde(default)]
     pub library_migrated: bool,
+    #[serde(default)]
+    pub stylus_backend: StylusBackendPref,
 }
 
 impl Default for StudioPreferences {
@@ -493,6 +505,7 @@ impl Default for StudioPreferences {
             device_id: None,
             sync_library_dir: None,
             library_migrated: false,
+            stylus_backend: StylusBackendPref::Auto,
         }
     }
 }

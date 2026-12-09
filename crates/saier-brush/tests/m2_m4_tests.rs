@@ -107,6 +107,7 @@ fn vector_intersection_eraser_trims_only_dangling_arm() {
                 pressure: 1.0,
                 tilt_x: 0.0,
                 tilt_y: 0.0,
+                corner: false,
             },
             VectorPoint {
                 x: 100.0,
@@ -114,6 +115,7 @@ fn vector_intersection_eraser_trims_only_dangling_arm() {
                 pressure: 1.0,
                 tilt_x: 0.0,
                 tilt_y: 0.0,
+                corner: false,
             },
         ]),
     };
@@ -131,6 +133,7 @@ fn vector_intersection_eraser_trims_only_dangling_arm() {
                 pressure: 1.0,
                 tilt_x: 0.0,
                 tilt_y: 0.0,
+                corner: false,
             },
             VectorPoint {
                 x: 50.0,
@@ -138,6 +141,7 @@ fn vector_intersection_eraser_trims_only_dangling_arm() {
                 pressure: 1.0,
                 tilt_x: 0.0,
                 tilt_y: 0.0,
+                corner: false,
             },
         ]),
     };
@@ -178,6 +182,7 @@ fn sai2_watercolor_wet_mixing_blends_paint_load_with_canvas() {
         strength: 0.85,
         hardness: 0.45,
         paint_load: [1.0, 0.0, 0.0, 0.7],
+        ..SmudgeConfig::default()
     };
 
     for x in (48..=72).step_by(3) {

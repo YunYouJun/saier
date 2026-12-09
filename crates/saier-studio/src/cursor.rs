@@ -81,6 +81,7 @@ pub const fn is_brush_ring_tool(tool: ActiveTool) -> bool {
             | ActiveTool::Watercolor
             | ActiveTool::Airbrush
             | ActiveTool::Smudge
+            | ActiveTool::Blur
             | ActiveTool::Liquify
             | ActiveTool::Eraser
             | ActiveTool::VectorIntersectionEraser
@@ -96,6 +97,7 @@ pub const fn tool_mutates_active_layer(tool: ActiveTool) -> bool {
         tool,
         ActiveTool::Eyedropper
             | ActiveTool::SelectRect
+            | ActiveTool::SelectEllipse
             | ActiveTool::SelectLasso
             | ActiveTool::MagicWand
             | ActiveTool::SelectionPen
@@ -212,9 +214,11 @@ pub fn resolve_canvas_cursor(input: &CanvasCursorInput) -> Option<StudioCursor> 
         ActiveTool::MagicWand => StudioCursor::MagicWand,
         ActiveTool::SelectLasso => StudioCursor::Lasso,
         ActiveTool::Text => StudioCursor::IBeam,
-        ActiveTool::SelectRect | ActiveTool::Gradient | ActiveTool::VectorCurve => {
-            StudioCursor::Crosshair
-        }
+        ActiveTool::SelectRect
+        | ActiveTool::SelectEllipse
+        | ActiveTool::Gradient
+        | ActiveTool::VectorCurve
+        | ActiveTool::VectorLine => StudioCursor::Crosshair,
         ActiveTool::VectorEdit | ActiveTool::VectorPressure => StudioCursor::Arrow,
         tool if is_brush_ring_tool(tool) => StudioCursor::BrushPrecision,
         _ => StudioCursor::Crosshair,

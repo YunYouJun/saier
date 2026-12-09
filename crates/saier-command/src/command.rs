@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use saier_scene::{
-    AdjustmentSpec, Affine2D, BlendMode, NodeId, Rect, SemanticMeta, TileCoord, TileId,
-    VectorStroke,
+    AdjustmentSpec, Affine2D, BlendMode, LayerPaperTexture, NodeId, Rect, RulerLayerSpec,
+    SemanticMeta, TextLayerSpec, TileCoord, TileId, VectorStroke,
 };
 
 /// Monotonic identifier of a commit node in the History DAG.
@@ -47,6 +47,16 @@ pub enum NodeKind {
     Raster,
     Vector,
     Adjustment(AdjustmentSpec),
+    Text(TextLayerSpec),
+    Ruler(RulerLayerSpec),
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
 }
 
 /// Partial property update applied by [`TreeOp::SetNodeProps`].
@@ -61,6 +71,16 @@ pub struct NodePropsPatch {
     pub transform: Option<Affine2D>,
     #[serde(default)]
     pub watercolor_fringe: Option<f32>,
+    #[serde(default)]
+    pub locked: Option<bool>,
+    #[serde(default)]
+    pub selection_source: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub paper_texture: Option<Option<LayerPaperTexture>>,
 }
 
 /// Structural or property mutation on the scene tree.
@@ -100,6 +120,15 @@ pub enum TreeOp {
         node_id: NodeId,
         spec: AdjustmentSpec,
     },
+    SetTextSpec {
+        node_id: NodeId,
+        spec: TextLayerSpec,
+        tile_deltas: Vec<TileDelta>,
+    },
+    SetRulerSpec {
+        node_id: NodeId,
+        spec: RulerLayerSpec,
+    },
 }
 
 /// Deterministic, serializable kernel state-transition command.
@@ -123,6 +152,9 @@ pub enum KernelCommand {
     SetCanvasSize {
         width: u32,
         height: u32,
+    },
+    SetCanvasDpi {
+        dpi: f32,
     },
     Transaction {
         label: String,

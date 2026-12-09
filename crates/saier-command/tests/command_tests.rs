@@ -851,6 +851,7 @@ fn cyclic_reorder_rejected_and_group_delete_prefer_proposal_and_vector_prefer_ta
                         pressure: 1.0,
                         tilt_x: 0.0,
                         tilt_y: 0.0,
+                        corner: false,
                     }]),
                 })],
                 tile_deltas: vec![TileDelta {
@@ -894,6 +895,7 @@ fn cyclic_reorder_rejected_and_group_delete_prefer_proposal_and_vector_prefer_ta
                         pressure: 1.0,
                         tilt_x: 0.0,
                         tilt_y: 0.0,
+                        corner: false,
                     }]),
                 })],
                 tile_deltas: vec![TileDelta {
@@ -1053,6 +1055,7 @@ fn prefer_proposal_group_delete_preserves_reparented_child_and_mixed_tile_report
                         pressure: 1.0,
                         tilt_x: 0.0,
                         tilt_y: 0.0,
+                        corner: false,
                     }]),
                 })],
                 tile_deltas: vec![TileDelta {
@@ -1116,6 +1119,7 @@ fn prefer_proposal_group_delete_preserves_reparented_child_and_mixed_tile_report
                                 pressure: 1.0,
                                 tilt_x: 0.0,
                                 tilt_y: 0.0,
+                                corner: false,
                             },
                             VectorPoint {
                                 x: 300.0,
@@ -1123,6 +1127,7 @@ fn prefer_proposal_group_delete_preserves_reparented_child_and_mixed_tile_report
                                 pressure: 1.0,
                                 tilt_x: 0.0,
                                 tilt_y: 0.0,
+                                corner: false,
                             },
                         ]),
                     }),
@@ -1139,6 +1144,7 @@ fn prefer_proposal_group_delete_preserves_reparented_child_and_mixed_tile_report
                             pressure: 1.0,
                             tilt_x: 0.0,
                             tilt_y: 0.0,
+                            corner: false,
                         }]),
                     }),
                 ],
@@ -1331,6 +1337,7 @@ fn prefer_proposal_reparented_subgroup_still_deletes_deleted_grandchild_and_pres
                         pressure: 1.0,
                         tilt_x: 0.0,
                         tilt_y: 0.0,
+                        corner: false,
                     }]),
                 })],
                 tile_deltas: vec![TileDelta {
@@ -1358,6 +1365,7 @@ fn prefer_proposal_reparented_subgroup_still_deletes_deleted_grandchild_and_pres
             pressure: 1.0,
             tilt_x: 0.0,
             tilt_y: 0.0,
+            corner: false,
         }]),
     };
     let mut expected_soft_tile = TileBuffer::default();
@@ -1429,6 +1437,7 @@ fn prefer_proposal_reparented_subgroup_still_deletes_deleted_grandchild_and_pres
                                 pressure: 1.0,
                                 tilt_x: 0.0,
                                 tilt_y: 0.0,
+                                corner: false,
                             },
                             VectorPoint {
                                 x: 300.0,
@@ -1436,6 +1445,7 @@ fn prefer_proposal_reparented_subgroup_still_deletes_deleted_grandchild_and_pres
                                 pressure: 1.0,
                                 tilt_x: 0.0,
                                 tilt_y: 0.0,
+                                corner: false,
                             },
                         ]),
                     }),
@@ -1531,4 +1541,209 @@ fn squash_and_rollback_reclaim_tiles_while_snapshot_redo_survives_rollback() {
     // Rolling back without a saved redo stack removes unreachable commits and reclaims their tiles.
     store.rollback_branch_to("main", base_id).unwrap();
     assert_eq!(store.pool().len(), 0);
+}
+
+#[test]
+fn codex_three_way_merge_edits_existing_text_and_ruler_layers() {
+    use saier_command::TileDelta;
+    use saier_scene::{NodeContent, RulerLayerKind, RulerLayerSpec, TextLayerSpec, TileBuffer};
+
+    let mut store = DocumentStore::new(128, 128, ColorProfile::default());
+    let text_id = store.alloc_node_id();
+    let ruler_id = store.alloc_node_id();
+    let mut t1 = TileBuffer::new_empty();
+    t1.set_pixel(4, 4, [65535, 0, 0, 65535]);
+    let tid1 = store.pool_mut().insert(t1).unwrap();
+    let base_text = TextLayerSpec::default();
+    let base_ruler = RulerLayerSpec::default();
+
+    store
+        .commit(
+            "main",
+            "Create text + ruler",
+            AuthorKind::Human,
+            KernelCommand::Transaction {
+                label: "init".to_owned(),
+                author: AuthorKind::Human,
+                commands: vec![
+                    KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                        id: text_id,
+                        parent: NodeId(0),
+                        index: None,
+                        name: "Text".to_owned(),
+                        kind: NodeKind::Text(base_text.clone()),
+                        semantic: SemanticMeta::default(),
+                    }),
+                    KernelCommand::MutateSceneTree(TreeOp::SetTextSpec {
+                        node_id: text_id,
+                        spec: base_text.clone(),
+                        tile_deltas: vec![TileDelta {
+                            coord: TileCoord { x: 0, y: 0 },
+                            before: None,
+                            after: Some(tid1),
+                        }],
+                    }),
+                    KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                        id: ruler_id,
+                        parent: NodeId(0),
+                        index: None,
+                        name: "Ruler".to_owned(),
+                        kind: NodeKind::Ruler(base_ruler.clone()),
+                        semantic: SemanticMeta::default(),
+                    }),
+                ],
+            },
+        )
+        .unwrap();
+
+    store.create_branch("proposal/text_ruler", "main").unwrap();
+    let mut edited_text = base_text;
+    edited_text.text = "Merged".to_owned();
+    let mut t2 = TileBuffer::new_empty();
+    t2.set_pixel(12, 12, [0, 65535, 0, 65535]);
+    let tid2 = store.pool_mut().insert(t2).unwrap();
+    let mut edited_ruler = base_ruler;
+    edited_ruler.kind = RulerLayerKind::Perspective3P;
+
+    store
+        .commit(
+            "proposal/text_ruler",
+            "Edit text & ruler",
+            AuthorKind::Agent {
+                agent_id: "ai".to_owned(),
+            },
+            KernelCommand::Transaction {
+                label: "edit".to_owned(),
+                author: AuthorKind::Agent {
+                    agent_id: "ai".to_owned(),
+                },
+                commands: vec![
+                    KernelCommand::MutateSceneTree(TreeOp::SetTextSpec {
+                        node_id: text_id,
+                        spec: edited_text,
+                        tile_deltas: vec![TileDelta {
+                            coord: TileCoord { x: 0, y: 0 },
+                            before: Some(tid1),
+                            after: Some(tid2),
+                        }],
+                    }),
+                    KernelCommand::MutateSceneTree(TreeOp::SetRulerSpec {
+                        node_id: ruler_id,
+                        spec: edited_ruler,
+                    }),
+                ],
+            },
+        )
+        .unwrap();
+
+    store
+        .merge_proposal("proposal/text_ruler", "main", MergeStrategy::PreferTarget)
+        .unwrap();
+    let snap = store.snapshot("main").unwrap();
+    assert!(matches!(
+        &snap.node(text_id).unwrap().content,
+        NodeContent::Text { spec, cached_tiles }
+            if spec.text == "Merged" && cached_tiles.get(&TileCoord { x: 0, y: 0 }) == Some(&tid2)
+    ));
+    assert!(matches!(
+        &snap.node(ruler_id).unwrap().content,
+        NodeContent::Ruler(spec) if spec.kind == RulerLayerKind::Perspective3P
+    ));
+}
+
+#[test]
+fn codex2_paper_texture_patch_json_roundtrip_distinguishes_omit_and_clear() {
+    use saier_command::NodePropsPatch;
+    use saier_scene::LayerPaperTexture;
+
+    let mut store = DocumentStore::new(64, 64, ColorProfile::default());
+    let layer_id = store.alloc_node_id();
+    store
+        .commit(
+            "main",
+            "Create raster layer",
+            AuthorKind::Human,
+            KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                id: layer_id,
+                parent: NodeId(0),
+                index: None,
+                name: "Tex".to_owned(),
+                kind: NodeKind::Raster,
+                semantic: SemanticMeta::default(),
+            }),
+        )
+        .unwrap();
+
+    let tex = LayerPaperTexture {
+        kind: "watercolor".to_owned(),
+        scale: 1.5,
+        strength: 0.7,
+    };
+    let set_cmd = KernelCommand::MutateSceneTree(TreeOp::SetNodeProps {
+        node_id: layer_id,
+        patch: NodePropsPatch {
+            paper_texture: Some(Some(tex.clone())),
+            ..Default::default()
+        },
+    });
+    let set_json = serde_json::to_string(&set_cmd).unwrap();
+    let set_rt: KernelCommand = serde_json::from_str(&set_json).unwrap();
+    store
+        .commit("main", "Set tex", AuthorKind::Human, set_rt)
+        .unwrap();
+    assert_eq!(
+        store
+            .snapshot("main")
+            .unwrap()
+            .node(layer_id)
+            .unwrap()
+            .paper_texture,
+        Some(tex)
+    );
+
+    // Omitted field (`None`) must round-trip as `None` and keep texture intact.
+    let omit_cmd = KernelCommand::MutateSceneTree(TreeOp::SetNodeProps {
+        node_id: layer_id,
+        patch: NodePropsPatch {
+            opacity: Some(0.8),
+            paper_texture: None,
+            ..Default::default()
+        },
+    });
+    let omit_json = serde_json::to_string(&omit_cmd).unwrap();
+    let omit_rt: KernelCommand = serde_json::from_str(&omit_json).unwrap();
+    store
+        .commit("main", "Omit tex", AuthorKind::Human, omit_rt)
+        .unwrap();
+    assert!(store
+        .snapshot("main")
+        .unwrap()
+        .node(layer_id)
+        .unwrap()
+        .paper_texture
+        .is_some());
+
+    // Explicit clear (`Some(None)`) must serialize with null and deserialize as `Some(None)` to clear.
+    let clear_cmd = KernelCommand::MutateSceneTree(TreeOp::SetNodeProps {
+        node_id: layer_id,
+        patch: NodePropsPatch {
+            paper_texture: Some(None),
+            ..Default::default()
+        },
+    });
+    let clear_json = serde_json::to_string(&clear_cmd).unwrap();
+    let clear_rt: KernelCommand = serde_json::from_str(&clear_json).unwrap();
+    assert_eq!(clear_rt, clear_cmd);
+    store
+        .commit("main", "Clear tex", AuthorKind::Human, clear_rt)
+        .unwrap();
+    assert_eq!(
+        store
+            .snapshot("main")
+            .unwrap()
+            .node(layer_id)
+            .unwrap()
+            .paper_texture,
+        None
+    );
 }

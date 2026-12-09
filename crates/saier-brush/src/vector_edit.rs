@@ -102,14 +102,19 @@ pub fn evaluate_vector_stroke_samples(
     let subs = subdivisions_per_segment;
     let mut out = Vec::with_capacity((n - 1) * subs + 1);
     for seg in 0..(n - 1) {
-        let p0 = if seg == 0 {
+        let p1 = points[seg];
+        let p2 = points[seg + 1];
+        let seg_corner_both = p1.corner && p2.corner;
+        let p0 = if p1.corner {
+            extrapolate_vp(p1, p2)
+        } else if seg == 0 {
             extrapolate_vp(points[0], points[1])
         } else {
             points[seg - 1]
         };
-        let p1 = points[seg];
-        let p2 = points[seg + 1];
-        let p3 = if seg + 2 < n {
+        let p3 = if p2.corner {
+            extrapolate_vp(p2, p1)
+        } else if seg + 2 < n {
             points[seg + 2]
         } else {
             extrapolate_vp(points[n - 1], points[n - 2])
@@ -118,7 +123,11 @@ pub fn evaluate_vector_stroke_samples(
         let start_step = usize::from(seg > 0);
         for step in start_step..=subs {
             let t = (step as f32) / (subs as f32);
-            let [x, y] = catmull_rom_xy([p0.x, p0.y], [p1.x, p1.y], [p2.x, p2.y], [p3.x, p3.y], t);
+            let [x, y] = if seg_corner_both {
+                [p1.x + (p2.x - p1.x) * t, p1.y + (p2.y - p1.y) * t]
+            } else {
+                catmull_rom_xy([p0.x, p0.y], [p1.x, p1.y], [p2.x, p2.y], [p3.x, p3.y], t)
+            };
             let smooth_t = t * t * (3.0 - 2.0 * t);
             out.push(VectorPoint {
                 x,
@@ -126,6 +135,7 @@ pub fn evaluate_vector_stroke_samples(
                 pressure: (p1.pressure + (p2.pressure - p1.pressure) * smooth_t).max(0.02),
                 tilt_x: p1.tilt_x + (p2.tilt_x - p1.tilt_x) * t,
                 tilt_y: p1.tilt_y + (p2.tilt_y - p1.tilt_y) * t,
+                corner: false,
             });
         }
     }
@@ -242,6 +252,119 @@ fn extrapolate_vp(anchor: VectorPoint, neighbor: VectorPoint) -> VectorPoint {
         pressure: anchor.pressure,
         tilt_x: anchor.tilt_x,
         tilt_y: anchor.tilt_y,
+        corner: false,
+    }
+}
+
+/// Splits `stroke` at interior anchor `anchor_idx`, returning `(first_half, second_half)`.
+///
+/// The first half keeps `stroke.id`; the second half receives `new_stroke_id`.
+#[must_use]
+pub fn split_vector_stroke_at_anchor(
+    stroke: &VectorStroke,
+    anchor_idx: usize,
+    new_stroke_id: u64,
+) -> Option<(VectorStroke, VectorStroke)> {
+    if anchor_idx == 0 || anchor_idx + 1 >= stroke.points.len() {
+        return None;
+    }
+    let first = VectorStroke {
+        id: stroke.id,
+        brush_preset_id: stroke.brush_preset_id.clone(),
+        color: stroke.color,
+        width: stroke.width,
+        opacity: stroke.opacity,
+        style: stroke.style.clone(),
+        points: std::sync::Arc::new(stroke.points[..=anchor_idx].to_vec()),
+    };
+    let second = VectorStroke {
+        id: new_stroke_id,
+        brush_preset_id: stroke.brush_preset_id.clone(),
+        color: stroke.color,
+        width: stroke.width,
+        opacity: stroke.opacity,
+        style: stroke.style.clone(),
+        points: std::sync::Arc::new(stroke.points[anchor_idx..].to_vec()),
+    };
+    Some((first, second))
+}
+
+/// Joins two strokes `a` and `b` end-to-end into a single [`VectorStroke`], keeping `a`'s identity/style.
+///
+/// `a_end`: true connects from `a`'s last point (forward), false connects from `a`'s first point (reversed).
+/// `b_end`: true connects to `b`'s last point (reversed), false connects to `b`'s first point (forward).
+#[must_use]
+pub fn join_vector_strokes(
+    a: &VectorStroke,
+    a_end: bool,
+    b: &VectorStroke,
+    b_end: bool,
+) -> VectorStroke {
+    let mut pts_a: Vec<VectorPoint> = (*a.points).clone();
+    if !a_end {
+        pts_a.reverse();
+    }
+    let mut pts_b: Vec<VectorPoint> = (*b.points).clone();
+    if b_end {
+        pts_b.reverse();
+    }
+    if let (Some(last_a), Some(first_b)) = (pts_a.last_mut(), pts_b.first()) {
+        if (last_a.x - first_b.x).hypot(last_a.y - first_b.y) <= 1.0 {
+            last_a.corner = last_a.corner || first_b.corner;
+            pts_a.extend(pts_b.into_iter().skip(1));
+        } else {
+            pts_a.extend(pts_b);
+        }
+    } else {
+        pts_a.extend(pts_b);
+    }
+    VectorStroke {
+        id: a.id,
+        brush_preset_id: a.brush_preset_id.clone(),
+        color: a.color,
+        width: a.width,
+        opacity: a.opacity,
+        style: a.style.clone(),
+        points: std::sync::Arc::new(pts_a),
+    }
+}
+
+/// Deterministically transforms all control points of `stroke` around `origin`.
+#[must_use]
+pub fn transform_vector_stroke(
+    stroke: &VectorStroke,
+    origin: [f32; 2],
+    dx: f32,
+    dy: f32,
+    scale_x: f32,
+    scale_y: f32,
+    rot_rad: f32,
+) -> VectorStroke {
+    let (sin_r, cos_r) = rot_rad.sin_cos();
+    let points = stroke
+        .points
+        .iter()
+        .map(|p| {
+            let rx = (p.x - origin[0]) * scale_x;
+            let ry = (p.y - origin[1]) * scale_y;
+            VectorPoint {
+                x: origin[0] + rx * cos_r - ry * sin_r + dx,
+                y: origin[1] + rx * sin_r + ry * cos_r + dy,
+                pressure: p.pressure,
+                tilt_x: p.tilt_x,
+                tilt_y: p.tilt_y,
+                corner: p.corner,
+            }
+        })
+        .collect();
+    VectorStroke {
+        id: stroke.id,
+        brush_preset_id: stroke.brush_preset_id.clone(),
+        color: stroke.color,
+        width: stroke.width,
+        opacity: stroke.opacity,
+        style: stroke.style.clone(),
+        points: std::sync::Arc::new(points),
     }
 }
 

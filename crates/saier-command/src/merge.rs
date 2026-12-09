@@ -145,6 +145,22 @@ pub fn merge_proposal(
                             tile_deltas,
                         });
                     }
+                    NodeContent::Text { spec, cached_tiles } if !cached_tiles.is_empty() => {
+                        let tile_deltas: Vec<TileDelta> = cached_tiles
+                            .iter()
+                            .map(|(&coord, &tid)| TileDelta {
+                                coord,
+                                before: None,
+                                after: Some(tid),
+                            })
+                            .collect();
+                        merged_tile_count += tile_deltas.len();
+                        commands.push(KernelCommand::MutateSceneTree(TreeOp::SetTextSpec {
+                            node_id,
+                            spec: spec.clone(),
+                            tile_deltas,
+                        }));
+                    }
                     _ => {}
                 }
                 created_layers.push(node_id);
@@ -521,6 +537,168 @@ pub fn merge_proposal(
                             }
                         }
                     }
+                    (
+                        NodeContent::Text {
+                            spec: b_spec,
+                            cached_tiles: b_tiles,
+                        },
+                        NodeContent::Text {
+                            spec: t_spec,
+                            cached_tiles: t_tiles,
+                        },
+                        NodeContent::Text {
+                            spec: p_spec,
+                            cached_tiles: p_tiles,
+                        },
+                    ) => {
+                        let prop_changed = p_spec != b_spec || p_tiles != b_tiles;
+                        if prop_changed {
+                            let target_changed = t_spec != b_spec || t_tiles != b_tiles;
+                            let apply = if target_changed {
+                                match strategy {
+                                    MergeStrategy::FailOnConflict => {
+                                        let conflicts: Vec<TileCoord> =
+                                            p_tiles.keys().copied().collect();
+                                        return Err(CommandError::MergeConflict {
+                                            layer_id: node_id,
+                                            conflicting_tiles: conflicts,
+                                        });
+                                    }
+                                    MergeStrategy::PreferTarget => {
+                                        for &coord in p_tiles.keys() {
+                                            skipped_conflict_tiles.push((node_id, coord));
+                                        }
+                                        false
+                                    }
+                                    MergeStrategy::ForkConflictingLayerToAiDraft => {
+                                        let fork_id = store.alloc_node_id();
+                                        let parent = target_node.parent.unwrap_or(target.root_id);
+                                        let insert_idx = target.node(parent).and_then(|p| {
+                                            p.children
+                                                .iter()
+                                                .position(|&c| c == node_id)
+                                                .map(|idx| idx + 1)
+                                        });
+                                        let mut sem = prop_node.semantic.clone();
+                                        sem.role = SemanticRole::AiDraft;
+                                        commands.push(KernelCommand::MutateSceneTree(
+                                            TreeOp::CreateNode {
+                                                id: fork_id,
+                                                parent,
+                                                index: insert_idx,
+                                                name: format!("{} (AI Draft)", prop_node.name),
+                                                kind: NodeKind::Text(p_spec.clone()),
+                                                semantic: sem,
+                                            },
+                                        ));
+                                        let fork_deltas: Vec<TileDelta> = p_tiles
+                                            .iter()
+                                            .map(|(&coord, &tid)| TileDelta {
+                                                coord,
+                                                before: None,
+                                                after: Some(tid),
+                                            })
+                                            .collect();
+                                        merged_tile_count += fork_deltas.len();
+                                        if !fork_deltas.is_empty() {
+                                            commands.push(KernelCommand::MutateSceneTree(
+                                                TreeOp::SetTextSpec {
+                                                    node_id: fork_id,
+                                                    spec: p_spec.clone(),
+                                                    tile_deltas: fork_deltas,
+                                                },
+                                            ));
+                                        }
+                                        forked_conflict_layers.push(fork_id);
+                                        false
+                                    }
+                                    MergeStrategy::PreferProposal => true,
+                                }
+                            } else {
+                                true
+                            };
+                            if apply {
+                                let mut coords: HashSet<TileCoord> =
+                                    t_tiles.keys().copied().collect();
+                                coords.extend(p_tiles.keys().copied());
+                                let mut sorted_coords: Vec<TileCoord> =
+                                    coords.into_iter().collect();
+                                sorted_coords.sort();
+                                let mut deltas = Vec::new();
+                                for coord in sorted_coords {
+                                    let before = t_tiles.get(&coord).copied();
+                                    let after = p_tiles.get(&coord).copied();
+                                    if before != after {
+                                        deltas.push(TileDelta {
+                                            coord,
+                                            before,
+                                            after,
+                                        });
+                                    }
+                                }
+                                merged_tile_count += deltas.len();
+                                commands.push(KernelCommand::MutateSceneTree(
+                                    TreeOp::SetTextSpec {
+                                        node_id,
+                                        spec: p_spec.clone(),
+                                        tile_deltas: deltas,
+                                    },
+                                ));
+                                layer_touched = true;
+                            }
+                        }
+                    }
+                    (
+                        NodeContent::Ruler(b_spec),
+                        NodeContent::Ruler(t_spec),
+                        NodeContent::Ruler(p_spec),
+                    ) if p_spec != b_spec => {
+                        let apply = if t_spec != b_spec {
+                            match strategy {
+                                MergeStrategy::FailOnConflict => {
+                                    return Err(CommandError::MergeConflict {
+                                        layer_id: node_id,
+                                        conflicting_tiles: Vec::new(),
+                                    });
+                                }
+                                MergeStrategy::PreferTarget => false,
+                                MergeStrategy::ForkConflictingLayerToAiDraft => {
+                                    let fork_id = store.alloc_node_id();
+                                    let parent = target_node.parent.unwrap_or(target.root_id);
+                                    let insert_idx = target.node(parent).and_then(|p| {
+                                        p.children
+                                            .iter()
+                                            .position(|&c| c == node_id)
+                                            .map(|idx| idx + 1)
+                                    });
+                                    let mut sem = prop_node.semantic.clone();
+                                    sem.role = SemanticRole::AiDraft;
+                                    commands.push(KernelCommand::MutateSceneTree(
+                                        TreeOp::CreateNode {
+                                            id: fork_id,
+                                            parent,
+                                            index: insert_idx,
+                                            name: format!("{} (AI Draft)", prop_node.name),
+                                            kind: NodeKind::Ruler(p_spec.clone()),
+                                            semantic: sem,
+                                        },
+                                    ));
+                                    forked_conflict_layers.push(fork_id);
+                                    false
+                                }
+                                MergeStrategy::PreferProposal => true,
+                            }
+                        } else {
+                            true
+                        };
+                        if apply {
+                            commands.push(KernelCommand::MutateSceneTree(TreeOp::SetRulerSpec {
+                                node_id,
+                                spec: p_spec.clone(),
+                            }));
+                            layer_touched = true;
+                        }
+                    }
                     _ => {}
                 }
 
@@ -730,6 +908,8 @@ fn node_kind_of(node: &SceneNode) -> NodeKind {
         NodeContent::Raster { .. } => NodeKind::Raster,
         NodeContent::Vector { .. } => NodeKind::Vector,
         NodeContent::Adjustment(spec) => NodeKind::Adjustment(spec.clone()),
+        NodeContent::Text { spec, .. } => NodeKind::Text(spec.clone()),
+        NodeContent::Ruler(spec) => NodeKind::Ruler(spec.clone()),
     }
 }
 
@@ -817,5 +997,8 @@ fn non_default_props_patch(node: &SceneNode) -> NodePropsPatch {
         lock_alpha: node.lock_alpha.then_some(true),
         transform: (node.transform != saier_scene::Affine2D::IDENTITY).then_some(node.transform),
         watercolor_fringe: (node.watercolor_fringe > 0.001).then_some(node.watercolor_fringe),
+        locked: node.locked.then_some(true),
+        selection_source: node.selection_source.then_some(true),
+        paper_texture: node.paper_texture.as_ref().map(|t| Some(t.clone())),
     }
 }

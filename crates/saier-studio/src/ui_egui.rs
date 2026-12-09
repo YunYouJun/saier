@@ -10,8 +10,8 @@ use egui::{
 
 use saier_brush::{BrushTextureKind, GlobalPressureCurve, LiquifyMode, PressureCurvePreset};
 use saier_scene::{
-    build_curve_lut, linear_to_srgb_u8, AdjustmentSpec, BlendMode, NodeId, SelectionOp,
-    SemanticRole,
+    build_curve_lut, linear_to_srgb_u8, AdjustmentSpec, BlendMode, NodeId, RulerLayerKind,
+    SelectionOp, SemanticRole, TextLayerSpec, TextOrientation,
 };
 use saier_studio::controller::{
     ActivePopover, ActiveTool, LiveStrokeOverlayData, ReplaySource, SampleSourceMode, StudioAction,
@@ -21,7 +21,9 @@ use saier_studio::i18n::{self, Locale};
 use saier_studio::keymap::{KeyCommand, KeyCommandCategory, KeymapPreset};
 use saier_studio::native_dialog::{pick_folder, pick_open_file, pick_save_file};
 use saier_studio::platform_ux::{clamp_modal_height, DialogButtonOrder, TopMenuMnemonic};
-use saier_studio::prefs::{DockSide, PenButtonAction, SplitViewMode, StudioPanelId};
+use saier_studio::prefs::{
+    DockSide, PenButtonAction, SplitViewMode, StudioPanelId, StylusBackendPref,
+};
 use saier_studio::rulers::{RulerMode, SymmetryMode};
 use saier_studio::theme::ThemeSpec;
 
@@ -40,7 +42,7 @@ pub(crate) const BRAND_SIX_COLORS: [Color32; 6] = [
     Color32::from_rgb(0xec, 0x48, 0x99),
 ];
 
-const USER_BLEND_MODES: [BlendMode; 18] = [
+const USER_BLEND_MODES: [BlendMode; 21] = [
     BlendMode::Normal,
     BlendMode::PassThrough,
     BlendMode::Multiply,
@@ -48,6 +50,9 @@ const USER_BLEND_MODES: [BlendMode; 18] = [
     BlendMode::Overlay,
     BlendMode::AddGlow,
     BlendMode::ShadeShine,
+    BlendMode::Shade,
+    BlendMode::Shine,
+    BlendMode::BinaryColor,
     BlendMode::Darken,
     BlendMode::Lighten,
     BlendMode::LinearBurn,
@@ -1771,9 +1776,10 @@ fn render_bottom_status_bar(ui: &mut Ui, p: &ThemePalette, vm: &StudioViewModel)
                 };
                 ui.label(
                     RichText::new(format!(
-                        "{}×{} · {coord_txt} · {} ({}) · {} {}",
+                        "{}×{} ({:.0} DPI) · {coord_txt} · {} ({}) · {} {}",
                         vm.canvas_width,
                         vm.canvas_height,
+                        vm.canvas_dpi,
                         i18n::tool_label(loc, vm.tool),
                         vm.tool_shortcut(vm.tool),
                         loc.pick("抖动", "Stab"),
@@ -2150,6 +2156,7 @@ fn render_brush_properties_section(
                 ActiveTool::Watercolor,
                 ActiveTool::Airbrush,
                 ActiveTool::Smudge,
+                ActiveTool::Blur,
             ]
             .into_iter()
             .enumerate()
@@ -2376,6 +2383,49 @@ fn render_brush_properties_section(
         |v| actions.push(StudioAction::SetHardness(v)),
     );
 
+    let mut min_sz = vm.brush_min_size;
+    slider_row(
+        ui,
+        p,
+        loc.pick("最小直径", "Min Size"),
+        &format!("{:.0}%", min_sz * 100.0),
+        &mut min_sz,
+        0.0..=1.0,
+        |v| actions.push(StudioAction::SetBrushMinSize(v)),
+    );
+
+    let mut min_den = vm.brush_min_density;
+    slider_row(
+        ui,
+        p,
+        loc.pick("最小浓度", "Min Density"),
+        &format!("{:.0}%", min_den * 100.0),
+        &mut min_den,
+        0.0..=1.0,
+        |v| actions.push(StudioAction::SetBrushMinDensity(v)),
+    );
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(loc.pick("笔尖形状", "Tip"))
+                .size(10.5)
+                .color(p.text_muted),
+        );
+        for (id, zh, en) in [
+            ("round-hard", "圆头", "Round"),
+            ("bristle", "鬃毛", "Bristle"),
+            ("flat_bristle", "扁平鬃毛", "Flat Bristle"),
+        ] {
+            let active = vm.active_tip_id == id;
+            if ui
+                .selectable_label(active, RichText::new(loc.pick(zh, en)).size(10.0))
+                .clicked()
+            {
+                actions.push(StudioAction::SelectBuiltinBrushTip(id.to_owned()));
+            }
+        }
+    });
+
     let mode_tag = if vm.stabilizer_level == 0 {
         loc.pick("关闭", "Off")
     } else if vm.stabilizer_level <= 15 {
@@ -2440,7 +2490,15 @@ fn render_brush_properties_section(
         );
     }
 
-    if matches!(vm.tool, ActiveTool::Watercolor | ActiveTool::Smudge) {
+    if matches!(
+        vm.tool,
+        ActiveTool::Pen
+            | ActiveTool::Pencil
+            | ActiveTool::Marker
+            | ActiveTool::Watercolor
+            | ActiveTool::Airbrush
+            | ActiveTool::Smudge
+    ) {
         ui.add_space(4.0);
         ui.separator();
         ui.label(
@@ -2448,6 +2506,18 @@ fn render_brush_properties_section(
                 .size(11.0)
                 .color(p.accent),
         );
+        if vm.tool != ActiveTool::Smudge {
+            let mut blending = vm.brush_blending;
+            slider_row(
+                ui,
+                p,
+                loc.pick("混色", "Blending"),
+                &format!("{:.0}%", blending * 100.0),
+                &mut blending,
+                0.0..=1.0,
+                |v| actions.push(StudioAction::SetBrushBlending(v)),
+            );
+        }
         let mut dilution = vm.watercolor_dilution;
         slider_row(
             ui,
@@ -2479,6 +2549,16 @@ fn render_brush_properties_section(
                 0.0..=1.0,
                 |v| actions.push(StudioAction::SetWatercolorWetEdge(v)),
             );
+        }
+        let mut keep_op = vm.brush_keep_opacity;
+        if ui
+            .checkbox(
+                &mut keep_op,
+                RichText::new(loc.pick("保持不透明度 (Keep Opacity)", "Keep Opacity")).size(10.5),
+            )
+            .changed()
+        {
+            actions.push(StudioAction::SetBrushKeepOpacity(keep_op));
         }
         let mut sample_all = vm.smudge_sample_all_layers;
         if ui
@@ -2565,6 +2645,26 @@ fn render_brush_properties_section(
             0.02..=0.80,
             |v| actions.push(StudioAction::SetWandTolerance(v)),
         );
+        let mut gap = vm.wand_close_gap_px as f32;
+        slider_row(
+            ui,
+            p,
+            loc.pick("闭合缺口", "Close Gap"),
+            &format!("{} px", vm.wand_close_gap_px),
+            &mut gap,
+            0.0..=16.0,
+            |v| actions.push(StudioAction::SetWandCloseGap(v.round() as u32)),
+        );
+        let mut contiguous = vm.wand_contiguous;
+        if ui
+            .checkbox(
+                &mut contiguous,
+                RichText::new(loc.pick("仅连续区域", "Contiguous")).size(10.5),
+            )
+            .changed()
+        {
+            actions.push(StudioAction::SetWandContiguous(contiguous));
+        }
         ui.horizontal_wrapped(|ui| {
             for (mode, label) in [
                 (SampleSourceMode::LineArt, loc.pick("线稿层", "LineArt")),
@@ -2886,6 +2986,12 @@ fn render_brush_properties_section(
             if ui.small_button(loc.pick("羽化 3px", "Feather")).clicked() {
                 actions.push(StudioAction::FeatherSelection(3));
             }
+            if ui.small_button(loc.pick("填充", "Fill")).clicked() {
+                actions.push(StudioAction::FillSelection);
+            }
+            if ui.small_button(loc.pick("描边", "Stroke")).clicked() {
+                actions.push(StudioAction::StrokeSelection { width_px: 2.0 });
+            }
             if let Some(active) = &vm.active_layer {
                 if ui
                     .small_button(loc.pick("提取图层选区", "From Layer α"))
@@ -3093,6 +3199,35 @@ fn render_global_pressure_section(
                                     button: btn_idx,
                                     action: opt,
                                 });
+                            }
+                        }
+                    });
+            });
+        }
+        let supported = saier_studio::stylus_backend::supported_backends();
+        if supported.len() > 1 {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let label = loc.pick("数位笔驱动", "Stylus API");
+                ui.label(RichText::new(label).size(10.5).color(p.text_muted));
+                let combo_w = (ui.available_width() - 4.0).max(88.0);
+                let backend_label = |b: StylusBackendPref| match b {
+                    StylusBackendPref::Auto => loc.pick("自动 (Auto)", "Auto"),
+                    StylusBackendPref::WindowsInk => "Windows Ink",
+                    StylusBackendPref::Wintab => "Wintab",
+                };
+                let displayed =
+                    saier_studio::stylus_backend::resolve_effective_backend(vm.stylus_backend);
+                egui::ComboBox::from_id_salt("stylus_backend_combo")
+                    .width(combo_w)
+                    .selected_text(RichText::new(backend_label(displayed)).size(10.5))
+                    .show_ui(ui, |ui| {
+                        for &opt in supported {
+                            if ui
+                                .selectable_label(displayed == opt, backend_label(opt))
+                                .clicked()
+                            {
+                                actions.push(StudioAction::SetStylusBackend(opt));
                             }
                         }
                     });
@@ -3520,6 +3655,25 @@ fn render_navigator_section(
             if ui.button("-15°").clicked() {
                 actions.push(StudioAction::RotateBy(-15.0_f32.to_radians()));
             }
+            if ui
+                .small_button(format!("{:.0} DPI", vm.canvas_dpi))
+                .on_hover_text(loc.pick(
+                    "切换画布分辨率 (72/150/300/600 DPI)",
+                    "Cycle DPI (72/150/300/600)",
+                ))
+                .clicked()
+            {
+                let next_dpi = if vm.canvas_dpi < 140.0 {
+                    150.0
+                } else if vm.canvas_dpi < 290.0 {
+                    300.0
+                } else if vm.canvas_dpi < 590.0 {
+                    600.0
+                } else {
+                    72.0
+                };
+                actions.push(StudioAction::SetCanvasDpi(next_dpi));
+            }
         });
     });
 }
@@ -3534,8 +3688,8 @@ fn render_layers_section(
     let loc = vm.locale;
     let inner_w = ui.available_width();
 
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
         if ui
             .button(RichText::new(loc.pick("+ 栅格", "+ Raster")).size(10.5))
             .on_hover_text(loc.pick("新建栅格图层", "New Raster Layer"))
@@ -3551,6 +3705,33 @@ fn render_layers_section(
             actions.push(StudioAction::AddVectorLayer);
         }
         if ui
+            .button(RichText::new(loc.pick("+ 文字", "+ Text")).size(10.5))
+            .on_hover_text(loc.pick("新建可编辑文字图层", "New Editable Text Layer"))
+            .clicked()
+        {
+            let font_family = vm
+                .system_fonts
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "Default".to_owned());
+            actions.push(StudioAction::AddTextLayer(TextLayerSpec {
+                text: vm.text_tool_content.clone(),
+                font_family,
+                font_size: vm.text_tool_size,
+                color: vm.color,
+                x: (vm.canvas_width as f32 * 0.25).max(32.0),
+                y: (vm.canvas_height as f32 * 0.25).max(32.0),
+                ..TextLayerSpec::default()
+            }));
+        }
+        if ui
+            .button(RichText::new(loc.pick("+ 尺规", "+ Ruler")).size(10.5))
+            .on_hover_text(loc.pick("新建独立透视尺规图层", "New Independent Ruler Layer"))
+            .clicked()
+        {
+            actions.push(StudioAction::AddRulerLayer(RulerLayerKind::Perspective2P));
+        }
+        if ui
             .button(RichText::new(loc.pick("+ 调色", "+ Adj")).size(10.5))
             .on_hover_text(loc.pick("新建色相/饱和度调整图层", "New Adjustment Layer"))
             .clicked()
@@ -3563,23 +3744,21 @@ fn render_layers_section(
                 },
             ));
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if icon_pill_button(
-                ui,
-                Vec2::splat(24.0),
-                IconKind::Folder,
-                false,
-                p.text_primary,
-                p.control_hover,
-                p.accent_fill,
-                p.accent,
-                loc.pick("新建图层组", "New Layer Group"),
-            )
-            .clicked()
-            {
-                actions.push(StudioAction::AddGroupLayer);
-            }
-        });
+        if icon_pill_button(
+            ui,
+            Vec2::splat(24.0),
+            IconKind::Folder,
+            false,
+            p.text_primary,
+            p.control_hover,
+            p.accent_fill,
+            p.accent,
+            loc.pick("新建图层组", "New Layer Group"),
+        )
+        .clicked()
+        {
+            actions.push(StudioAction::AddGroupLayer);
+        }
     });
 
     if let Some(active) = &vm.active_layer {
@@ -3644,6 +3823,31 @@ fn render_layers_section(
             {
                 actions.push(StudioAction::SetLayerLockAlpha(active.id, lock_a));
             }
+            let mut locked = active.locked;
+            if ui
+                .checkbox(
+                    &mut locked,
+                    RichText::new(loc.pick("锁定", "Lock")).size(10.5),
+                )
+                .on_hover_text(loc.pick("防止误修改此图层", "Prevent edits on this layer"))
+                .changed()
+            {
+                actions.push(StudioAction::SetLayerLocked(active.id, locked));
+            }
+            let mut sel_src = active.selection_source;
+            if ui
+                .checkbox(
+                    &mut sel_src,
+                    RichText::new(loc.pick("选区源", "Sel Src")).size(10.5),
+                )
+                .on_hover_text(loc.pick(
+                    "设为魔棒/填充参考选区源图层",
+                    "Mark as reference layer for Magic Wand / Fill",
+                ))
+                .changed()
+            {
+                actions.push(StudioAction::SetLayerSelectionSource(active.id, sel_src));
+            }
             let is_line = active.role == SemanticRole::LineArt;
             if ui
                 .selectable_label(
@@ -3664,7 +3868,7 @@ fn render_layers_section(
                 actions.push(StudioAction::SetLayerRole(active.id, next_role));
             }
         });
-        // SAI2 Watercolor Edge + Layer Mask + Folder Nesting Controls
+        // SAI2 Watercolor Edge + Paper Texture + Layer Mask + Folder Nesting Controls
         if !active.is_adjustment {
             let mut fringe = active.watercolor_fringe;
             slider_row(
@@ -3681,6 +3885,76 @@ fn render_layers_section(
                     })
                 },
             );
+            let cur_paper_kind = active
+                .paper_texture
+                .as_ref()
+                .map_or("none", |t| t.kind.as_str());
+            let mut cur_paper_strength = active.paper_texture.as_ref().map_or(0.35, |t| t.strength);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(loc.pick("画纸质感", "Paper")).size(10.5));
+                for (kind_id, zh, en) in [
+                    ("none", "无", "None"),
+                    ("canvas", "画布", "Canvas"),
+                    ("watercolor", "水彩纸", "Watercolor"),
+                    ("paper", "和纸", "Paper"),
+                    ("noise", "细砂", "Grain"),
+                ] {
+                    if ui
+                        .selectable_label(cur_paper_kind == kind_id, loc.pick(zh, en))
+                        .clicked()
+                    {
+                        let tex = if kind_id == "none" {
+                            None
+                        } else {
+                            Some(saier_scene::LayerPaperTexture {
+                                kind: kind_id.to_owned(),
+                                scale: 1.0,
+                                strength: cur_paper_strength.max(0.25),
+                            })
+                        };
+                        actions.push(StudioAction::SetLayerPaperTexture {
+                            id: active.id,
+                            texture: tex,
+                        });
+                    }
+                }
+            });
+            if cur_paper_kind != "none" && !cur_paper_kind.is_empty() {
+                slider_row(
+                    ui,
+                    p,
+                    loc.pick("纸纹强度", "Paper Str"),
+                    &format!("{:.0}%", cur_paper_strength * 100.0),
+                    &mut cur_paper_strength,
+                    0.0..=1.0,
+                    |v| {
+                        actions.push(StudioAction::SetLayerPaperTexture {
+                            id: active.id,
+                            texture: Some(saier_scene::LayerPaperTexture {
+                                kind: cur_paper_kind.to_owned(),
+                                scale: 1.0,
+                                strength: v,
+                            }),
+                        })
+                    },
+                );
+            }
+        }
+        if vm.selected_layer_ids.len() >= 2 {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} {}",
+                        loc.pick("多选", "Sel"),
+                        vm.selected_layer_ids.len()
+                    ))
+                    .size(10.5)
+                    .color(p.accent),
+                );
+                if ui.small_button(loc.pick("编组", "Group")).clicked() {
+                    actions.push(StudioAction::GroupSelectedLayers);
+                }
+            });
         }
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
@@ -3819,14 +4093,226 @@ fn render_layers_section(
                     actions.push(StudioAction::RasterizeVectorLayer(active.id));
                 }
                 if !vm.vector_curve_preview_screen.is_empty()
-                    && vm.tool == ActiveTool::VectorCurve
+                    && matches!(vm.tool, ActiveTool::VectorCurve | ActiveTool::VectorLine)
                     && ui
-                        .small_button(loc.pick("确认曲线 (Enter)", "Commit Curve"))
+                        .small_button(loc.pick("确认路径 (Enter)", "Commit Path"))
                         .clicked()
                 {
                     actions.push(StudioAction::CommitActiveVectorCurve);
                 }
+                if !vm.selected_vector_stroke_ids.is_empty() || vm.selected_vector_anchor.is_some()
+                {
+                    if ui
+                        .small_button(loc.pick("改选中线色", "Color Selected"))
+                        .clicked()
+                    {
+                        actions.push(StudioAction::SetSelectedVectorStrokesColor(vm.color));
+                    }
+                    if ui
+                        .small_button(loc.pick("应用当前笔宽", "Apply Width"))
+                        .clicked()
+                    {
+                        actions.push(StudioAction::SetSelectedVectorStrokesWidth(
+                            vm.brush_radius * 2.0,
+                        ));
+                    }
+                    if ui
+                        .small_button(loc.pick("应用当前笔刷", "Apply Brush"))
+                        .clicked()
+                    {
+                        actions.push(StudioAction::SetSelectedVectorStrokesBrushPreset(
+                            match vm.tool {
+                                ActiveTool::Pencil => "pencil",
+                                ActiveTool::Marker => "marker",
+                                ActiveTool::Airbrush => "airbrush",
+                                _ => "pen",
+                            }
+                            .to_owned(),
+                        ));
+                    }
+                }
+                if vm.selected_vector_anchor.is_some() {
+                    let corner_lbl = match vm.selected_vector_anchor_corner {
+                        Some(true) => loc.pick("切换平滑", "Make Smooth"),
+                        _ => loc.pick("切换尖角", "Make Corner"),
+                    };
+                    if ui.small_button(corner_lbl).clicked() {
+                        actions.push(StudioAction::ToggleSelectedVectorAnchorCorner);
+                    }
+                    if ui
+                        .small_button(loc.pick("在此拆分路径", "Split at Anchor"))
+                        .clicked()
+                    {
+                        actions.push(StudioAction::SplitSelectedVectorStroke);
+                    }
+                }
+                if vm.selected_vector_stroke_ids.len() >= 2
+                    && ui
+                        .small_button(loc.pick("合并选中路径", "Join Strokes"))
+                        .clicked()
+                {
+                    actions.push(StudioAction::JoinSelectedVectorStrokes);
+                }
             });
+        }
+        if let Some(spec) = &active.text_spec {
+            let mut next = spec.clone();
+            let mut changed = false;
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(loc.pick("文字图层属性", "Text Layer"))
+                    .size(10.5)
+                    .color(p.accent),
+            );
+            changed |= ui
+                .add(
+                    egui::TextEdit::singleline(&mut next.text)
+                        .desired_width((inner_w - 8.0).max(80.0)),
+                )
+                .changed();
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(loc.pick("字体", "Font"))
+                        .size(10.5)
+                        .color(p.text_muted),
+                );
+                egui::ComboBox::from_id_salt("active_text_font_combo")
+                    .width((inner_w - 64.0).max(80.0))
+                    .selected_text(RichText::new(&next.font_family).size(10.5))
+                    .show_ui(ui, |ui| {
+                        for font in &vm.system_fonts {
+                            if ui
+                                .selectable_label(next.font_family == *font, font)
+                                .clicked()
+                            {
+                                next.font_family = font.clone();
+                                changed = true;
+                            }
+                        }
+                    });
+            });
+            changed |= ui
+                .add(
+                    egui::Slider::new(&mut next.font_size, 8.0..=200.0)
+                        .text(loc.pick("字号", "Size")),
+                )
+                .changed();
+            changed |= ui
+                .add(
+                    egui::Slider::new(&mut next.outline_width, 0.0..=16.0)
+                        .text(loc.pick("描边", "Outline")),
+                )
+                .changed();
+            ui.horizontal(|ui| {
+                if ui
+                    .selectable_label(
+                        next.orientation == TextOrientation::Horizontal,
+                        loc.pick("横排", "Horiz"),
+                    )
+                    .clicked()
+                {
+                    next.orientation = TextOrientation::Horizontal;
+                    changed = true;
+                }
+                if ui
+                    .selectable_label(
+                        next.orientation == TextOrientation::Vertical,
+                        loc.pick("竖排", "Vert"),
+                    )
+                    .clicked()
+                {
+                    next.orientation = TextOrientation::Vertical;
+                    changed = true;
+                }
+                if ui.small_button(loc.pick("栅格化", "Rasterize")).clicked() {
+                    actions.push(StudioAction::RasterizeTextLayer(active.id));
+                }
+            });
+            if changed {
+                actions.push(StudioAction::UpdateTextLayer {
+                    id: active.id,
+                    spec: next,
+                });
+            }
+        }
+        if let Some(spec) = &active.ruler_spec {
+            let mut next = spec.clone();
+            let mut changed = false;
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(loc.pick("尺规图层属性", "Ruler Layer"))
+                    .size(10.5)
+                    .color(p.accent),
+            );
+            let kind_label = |k: RulerLayerKind| match k {
+                RulerLayerKind::Parallel => loc.pick("平行线尺", "Parallel"),
+                RulerLayerKind::Ellipse => loc.pick("椭圆尺", "Ellipse"),
+                RulerLayerKind::Concentric => loc.pick("同心圆尺", "Concentric"),
+                RulerLayerKind::Radial => loc.pick("放射线尺", "Radial"),
+                RulerLayerKind::Perspective1P => loc.pick("一点透视", "1P Perspective"),
+                RulerLayerKind::Perspective2P => loc.pick("两点透视", "2P Perspective"),
+                RulerLayerKind::Perspective3P => loc.pick("三点透视", "3P Perspective"),
+            };
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(loc.pick("类型", "Kind"))
+                        .size(10.5)
+                        .color(p.text_muted),
+                );
+                egui::ComboBox::from_id_salt("active_ruler_kind_combo")
+                    .width((inner_w - 64.0).max(80.0))
+                    .selected_text(RichText::new(kind_label(next.kind)).size(10.5))
+                    .show_ui(ui, |ui| {
+                        for k in [
+                            RulerLayerKind::Parallel,
+                            RulerLayerKind::Ellipse,
+                            RulerLayerKind::Concentric,
+                            RulerLayerKind::Radial,
+                            RulerLayerKind::Perspective1P,
+                            RulerLayerKind::Perspective2P,
+                            RulerLayerKind::Perspective3P,
+                        ] {
+                            if ui.selectable_label(next.kind == k, kind_label(k)).clicked() {
+                                next.kind = k;
+                                changed = true;
+                            }
+                        }
+                    });
+            });
+            changed |= ui
+                .checkbox(
+                    &mut next.snap_enabled,
+                    loc.pick("启用笔刷吸附", "Snap Strokes"),
+                )
+                .changed();
+            changed |= ui
+                .checkbox(
+                    &mut next.snap_vertical,
+                    loc.pick("透视垂直线吸附", "Vertical Snap"),
+                )
+                .changed();
+            if matches!(
+                next.kind,
+                RulerLayerKind::Parallel | RulerLayerKind::Ellipse
+            ) {
+                let mut deg = next.angle_rad.to_degrees();
+                if ui
+                    .add(
+                        egui::Slider::new(&mut deg, -180.0..=180.0)
+                            .text(loc.pick("角度°", "Angle°")),
+                    )
+                    .changed()
+                {
+                    next.angle_rad = deg.to_radians();
+                    changed = true;
+                }
+            }
+            if changed {
+                actions.push(StudioAction::UpdateRulerLayer {
+                    id: active.id,
+                    spec: next,
+                });
+            }
         }
     }
 
@@ -3844,8 +4330,17 @@ fn render_layers_section(
             for layer in &vm.layers {
                 let row_fill = if layer.is_active {
                     p.accent_fill
+                } else if layer.is_selected {
+                    p.control_hover
                 } else {
                     p.control_bg
+                };
+                let row_stroke = if layer.is_active {
+                    Stroke::new(1.2, p.accent)
+                } else if layer.is_selected {
+                    Stroke::new(1.0, p.accent.linear_multiply(0.7))
+                } else {
+                    Stroke::new(1.0, p.control_border)
                 };
                 ui.horizontal(|ui| {
                     if layer.depth > 0 {
@@ -3853,14 +4348,7 @@ fn render_layers_section(
                     }
                     Frame::new()
                         .fill(row_fill)
-                        .stroke(Stroke::new(
-                            1.0,
-                            if layer.is_active {
-                                p.accent
-                            } else {
-                                p.control_border
-                            },
-                        ))
+                        .stroke(row_stroke)
                         .shadow(p.control_shadow)
                         .corner_radius(CornerRadius::same(7))
                         .inner_margin(Margin::symmetric(6, 5))
@@ -3912,7 +4400,16 @@ fn render_layers_section(
                                     egui::StrokeKind::Inside,
                                 );
                                 if t_resp.clicked() {
-                                    actions.push(StudioAction::SelectLayer(layer.id));
+                                    let mods = ui.input(|i| i.modifiers);
+                                    if mods.command || mods.ctrl || mods.shift {
+                                        actions.push(StudioAction::SelectLayerMulti {
+                                            id: layer.id,
+                                            additive: mods.command || mods.ctrl,
+                                            range: mods.shift,
+                                        });
+                                    } else {
+                                        actions.push(StudioAction::SelectLayer(layer.id));
+                                    }
                                 }
 
                                 ui.allocate_ui(Vec2::new(text_w, 30.0), |ui| {
@@ -4982,7 +5479,11 @@ fn draw_transform_overlay(
         return;
     }
     let loc = vm.locale;
-    if !vm.transform_mesh_points_screen.is_empty() && vm.transform_mesh_points_screen.len() == 16 {
+    let mesh_cols = vm.transform_mesh_cols.clamp(2, 8);
+    let mesh_rows = vm.transform_mesh_rows.clamp(2, 8);
+    if !vm.transform_mesh_points_screen.is_empty()
+        && vm.transform_mesh_points_screen.len() == mesh_cols * mesh_rows
+    {
         let painter = ctx
             .layer_painter(LayerId::new(
                 Order::Foreground,
@@ -4990,15 +5491,15 @@ fn draw_transform_overlay(
             ))
             .with_clip_rect(canvas_rect);
         let pts = &vm.transform_mesh_points_screen;
-        for row in 0..4usize {
-            let line: Vec<Pos2> = (0..4usize)
-                .map(|col| Pos2::new(pts[row * 4 + col][0], pts[row * 4 + col][1]))
+        for row in 0..mesh_rows {
+            let line: Vec<Pos2> = (0..mesh_cols)
+                .map(|col| Pos2::new(pts[row * mesh_cols + col][0], pts[row * mesh_cols + col][1]))
                 .collect();
             painter.add(Shape::line(line, Stroke::new(1.4, p.accent)));
         }
-        for col in 0..4usize {
-            let line: Vec<Pos2> = (0..4usize)
-                .map(|row| Pos2::new(pts[row * 4 + col][0], pts[row * 4 + col][1]))
+        for col in 0..mesh_cols {
+            let line: Vec<Pos2> = (0..mesh_rows)
+                .map(|row| Pos2::new(pts[row * mesh_cols + col][0], pts[row * mesh_cols + col][1]))
                 .collect();
             painter.add(Shape::line(line, Stroke::new(1.4, p.accent)));
         }
@@ -5081,6 +5582,20 @@ fn draw_transform_overlay(
                         .clicked()
                     {
                         actions.push(StudioAction::SetTransformMode(TransformMode::MeshWarp));
+                    }
+                    if is_mesh {
+                        for n in [2usize, 3, 4, 6] {
+                            if ui
+                                .selectable_label(
+                                    vm.transform_mesh_cols == n && vm.transform_mesh_rows == n,
+                                    format!("{n}×{n}"),
+                                )
+                                .clicked()
+                            {
+                                actions
+                                    .push(StudioAction::SetTransformMeshGrid { cols: n, rows: n });
+                            }
+                        }
                     }
                     if ui.button("-15°").clicked() {
                         actions.push(StudioAction::TransformRotateBy(-15.0_f32.to_radians()));
@@ -5743,7 +6258,10 @@ fn draw_ruler_and_symmetry_overlay(
     vm: &StudioViewModel,
     canvas_rect: Rect,
 ) {
-    if vm.ruler_mode == RulerMode::None && vm.symmetry_mode == SymmetryMode::None {
+    if vm.ruler_mode == RulerMode::None
+        && vm.symmetry_mode == SymmetryMode::None
+        && !vm.ruler_layers.iter().any(|r| r.visible)
+    {
         return;
     }
     let painter = ctx
@@ -5790,6 +6308,88 @@ fn draw_ruler_and_symmetry_overlay(
             painter.line_segment([va, vb], Stroke::new(1.2, guide_color));
             painter.circle_filled(va, 5.0, p.accent);
             painter.circle_filled(vb, 5.0, p.accent);
+        }
+    }
+
+    for ruler_layer in vm.ruler_layers.iter().filter(|r| r.visible) {
+        let alpha = (ruler_layer.spec.guide_opacity.clamp(0.1, 1.0) * 200.0) as u8;
+        let gc = Color32::from_rgba_unmultiplied(
+            (ruler_layer.spec.guide_color[0].clamp(0.0, 1.0) * 255.0) as u8,
+            (ruler_layer.spec.guide_color[1].clamp(0.0, 1.0) * 255.0) as u8,
+            (ruler_layer.spec.guide_color[2].clamp(0.0, 1.0) * 255.0) as u8,
+            alpha,
+        );
+        let stroke = Stroke::new(if ruler_layer.is_active { 1.5 } else { 1.0 }, gc);
+        let [ox, oy] = ruler_layer.origin_screen;
+        let span = canvas_rect.width().hypot(canvas_rect.height());
+        match ruler_layer.spec.kind {
+            RulerLayerKind::Parallel => {
+                let ang = ruler_layer.spec.angle_rad + vm.rotation_rad;
+                let (s, c) = ang.sin_cos();
+                let (nx, ny) = (-s, c);
+                for offset in [-160.0_f32, -80.0, 0.0, 80.0, 160.0] {
+                    let px = ox + nx * offset;
+                    let py = oy + ny * offset;
+                    painter.line_segment(
+                        [
+                            Pos2::new(px - c * span, py - s * span),
+                            Pos2::new(px + c * span, py + s * span),
+                        ],
+                        stroke,
+                    );
+                }
+            }
+            RulerLayerKind::Ellipse => {
+                let [rx, ry] = ruler_layer.radii_screen;
+                let (rs, rc) = (ruler_layer.spec.angle_rad + vm.rotation_rad).sin_cos();
+                let pts: Vec<Pos2> = (0..=64)
+                    .map(|i| {
+                        let t = (i as f32 / 64.0) * std::f32::consts::TAU;
+                        let ex = rx * t.cos();
+                        let ey = ry * t.sin();
+                        Pos2::new(ox + ex * rc - ey * rs, oy + ex * rs + ey * rc)
+                    })
+                    .collect();
+                painter.add(Shape::line(pts, stroke));
+            }
+            RulerLayerKind::Concentric => {
+                let base_r = ruler_layer.radii_screen[0].max(32.0);
+                for k in 1..=3 {
+                    let r = base_r * (k as f32 * 0.5);
+                    painter.circle_stroke(Pos2::new(ox, oy), r, stroke);
+                }
+            }
+            RulerLayerKind::Radial => {
+                let origin = Pos2::new(ox, oy);
+                for k in 0..12 {
+                    let ang = (k as f32 / 12.0) * std::f32::consts::TAU;
+                    let (s, c) = ang.sin_cos();
+                    painter.line_segment([origin, Pos2::new(ox + c * span, oy + s * span)], stroke);
+                }
+                painter.circle_filled(origin, 4.5, gc);
+            }
+            RulerLayerKind::Perspective1P => {
+                let va = Pos2::new(ruler_layer.vp_a_screen[0], ruler_layer.vp_a_screen[1]);
+                for k in 0..8 {
+                    let ang = (k as f32 / 8.0) * std::f32::consts::TAU;
+                    let (s, c) = ang.sin_cos();
+                    painter.line_segment([va, Pos2::new(va.x + c * span, va.y + s * span)], stroke);
+                }
+                painter.circle_filled(va, 5.5, gc);
+            }
+            RulerLayerKind::Perspective2P | RulerLayerKind::Perspective3P => {
+                let va = Pos2::new(ruler_layer.vp_a_screen[0], ruler_layer.vp_a_screen[1]);
+                let vb = Pos2::new(ruler_layer.vp_b_screen[0], ruler_layer.vp_b_screen[1]);
+                painter.line_segment([va, vb], stroke);
+                painter.circle_filled(va, 5.0, gc);
+                painter.circle_filled(vb, 5.0, gc);
+                if ruler_layer.spec.kind == RulerLayerKind::Perspective3P {
+                    let vc = Pos2::new(ruler_layer.vp_c_screen[0], ruler_layer.vp_c_screen[1]);
+                    painter.line_segment([va, vc], stroke);
+                    painter.line_segment([vb, vc], stroke);
+                    painter.circle_filled(vc, 5.0, gc);
+                }
+            }
         }
     }
 
@@ -6014,7 +6614,7 @@ fn render_plugins_keys_popover(
                             ))
                             .monospace()
                             .size(10.0)
-                            .color(p.text_secondary),
+                            .color(p.text_muted),
                         );
                         if !vm.sync_library_status.is_empty() {
                             ui.label(
@@ -6058,11 +6658,7 @@ fn render_plugins_keys_popover(
                                     "选择云盘同步资源库目录",
                                     "Choose Syncable Library Folder",
                                 );
-                                let initial = vm
-                                    .sync_library_dir
-                                    .as_deref()
-                                    .map(std::path::Path::new);
-                                if let Some(dir) = pick_folder(title, initial) {
+                                if let Some(dir) = pick_folder(title) {
                                     actions.push(StudioAction::SetSyncLibraryDir(Some(dir)));
                                 }
                             }

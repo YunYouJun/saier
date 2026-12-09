@@ -10,13 +10,19 @@ struct MacLayerItem: Identifiable, Codable, Equatable, Sendable {
     let id: UInt64
     let parentId: UInt64?
     let name: String
+    let kindId: String
     let kind: String
     let visible: Bool
     let opacity: Float
     let blendMode: String
     let clippingMask: Bool
     let lockAlpha: Bool
+    let locked: Bool
+    let selectionSource: Bool
+    let paperTextureKind: String?
+    let paperTextureStrength: Float
     let isActive: Bool
+    let isSelected: Bool
     let isGroup: Bool
     let isAdjustment: Bool
     let depth: Int
@@ -24,18 +30,32 @@ struct MacLayerItem: Identifiable, Codable, Equatable, Sendable {
     let maskEnabled: Bool
     let editingMask: Bool
     let collapsed: Bool
+    let textContent: String?
+    let textFontFamily: String?
+    let textFontSize: Float?
+    let textVertical: Bool
+    let textOutlineWidth: Float
+    let rulerKind: String?
+    let rulerSnapEnabled: Bool
+    let rulerSnapVertical: Bool
 
     enum CodingKeys: String, CodingKey {
         case id
         case parentId = "parent_id"
         case name
+        case kindId = "kind_id"
         case kind
         case visible
         case opacity
         case blendMode = "blend_mode"
         case clippingMask = "clipping_mask"
         case lockAlpha = "lock_alpha"
+        case locked
+        case selectionSource = "selection_source"
+        case paperTextureKind = "paper_texture_kind"
+        case paperTextureStrength = "paper_texture_strength"
         case isActive = "is_active"
+        case isSelected = "is_selected"
         case isGroup = "is_group"
         case isAdjustment = "is_adjustment"
         case depth
@@ -43,6 +63,44 @@ struct MacLayerItem: Identifiable, Codable, Equatable, Sendable {
         case maskEnabled = "mask_enabled"
         case editingMask = "editing_mask"
         case collapsed
+        case textContent = "text_content"
+        case textFontFamily = "text_font_family"
+        case textFontSize = "text_font_size"
+        case textVertical = "text_vertical"
+        case textOutlineWidth = "text_outline_width"
+        case rulerKind = "ruler_kind"
+        case rulerSnapEnabled = "ruler_snap_enabled"
+        case rulerSnapVertical = "ruler_snap_vertical"
+    }
+}
+
+struct MacRulerLayerOverlay: Identifiable, Codable, Equatable, Sendable {
+    let id: UInt64
+    let visible: Bool
+    let isActive: Bool
+    let kind: String
+    let angleRad: Float
+    let originScreen: [Float]
+    let radiiScreen: [Float]
+    let vpAScreen: [Float]
+    let vpBScreen: [Float]
+    let vpCScreen: [Float]
+    let guideColor: [Float]
+    let guideOpacity: Float
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case visible
+        case isActive = "is_active"
+        case kind
+        case angleRad = "angle_rad"
+        case originScreen = "origin_screen"
+        case radiiScreen = "radii_screen"
+        case vpAScreen = "vp_a_screen"
+        case vpBScreen = "vp_b_screen"
+        case vpCScreen = "vp_c_screen"
+        case guideColor = "guide_color"
+        case guideOpacity = "guide_opacity"
     }
 }
 
@@ -175,6 +233,7 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
     var locale: String = "zh-CN"
     var canvasWidth: UInt32 = 1024
     var canvasHeight: UInt32 = 1024
+    var canvasDpi: Float = 300.0
     var hasUnsavedChanges: Bool = false
     var currentProjectPath: String? = nil
     var externalConflictPath: String? = nil
@@ -196,6 +255,11 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
     var brushScatter: Float = 0.0
     var brushSizeJitter: Float = 0.0
     var brushAngleJitter: Float = 0.0
+    var brushMinSize: Float = 0.05
+    var brushMinDensity: Float = 0.65
+    var brushBlending: Float = 0.0
+    var brushKeepOpacity: Bool = false
+    var activeTipId: String = "round-hard"
     var watercolorDilution: Float = 0.3
     var watercolorPersistence: Float = 0.7
     var watercolorWetEdge: Float = 0.3
@@ -272,14 +336,26 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
     var eyedropperCompareColor: [Float]? = nil
     var vectorControlPointsScreen: [[Float]] = []
     var vectorCurvePreviewScreen: [[Float]] = []
+    var selectedVectorStrokeIds: [UInt64] = []
+    var selectedVectorAnchor: [UInt64]? = nil
+    var selectedVectorAnchorCorner: Bool? = nil
+    var wandCloseGapPx: UInt32 = 0
+    var wandContiguous: Bool = true
+    var transformMeshCols: Int = 4
+    var transformMeshRows: Int = 4
+    var selectedLayerIds: [UInt64] = []
     var animation: MacAnimationView = MacAnimationView()
     var splitPreview: MacSplitPreviewView = MacSplitPreviewView()
+    var stylusBackend: String = "auto"
+    var systemFonts: [String] = []
+    var rulerLayers: [MacRulerLayerOverlay] = []
 
     enum CodingKeys: String, CodingKey {
         case revision
         case locale
         case canvasWidth = "canvas_width"
         case canvasHeight = "canvas_height"
+        case canvasDpi = "canvas_dpi"
         case hasUnsavedChanges = "has_unsaved_changes"
         case currentProjectPath = "current_project_path"
         case externalConflictPath = "external_conflict_path"
@@ -301,6 +377,11 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
         case brushScatter = "brush_scatter"
         case brushSizeJitter = "brush_size_jitter"
         case brushAngleJitter = "brush_angle_jitter"
+        case brushMinSize = "brush_min_size"
+        case brushMinDensity = "brush_min_density"
+        case brushBlending = "brush_blending"
+        case brushKeepOpacity = "brush_keep_opacity"
+        case activeTipId = "active_tip_id"
         case watercolorDilution = "watercolor_dilution"
         case watercolorPersistence = "watercolor_persistence"
         case watercolorWetEdge = "watercolor_wet_edge"
@@ -377,8 +458,19 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
         case eyedropperCompareColor = "eyedropper_compare_color"
         case vectorControlPointsScreen = "vector_control_points_screen"
         case vectorCurvePreviewScreen = "vector_curve_preview_screen"
+        case selectedVectorStrokeIds = "selected_vector_stroke_ids"
+        case selectedVectorAnchor = "selected_vector_anchor"
+        case selectedVectorAnchorCorner = "selected_vector_anchor_corner"
+        case wandCloseGapPx = "wand_close_gap_px"
+        case wandContiguous = "wand_contiguous"
+        case transformMeshCols = "transform_mesh_cols"
+        case transformMeshRows = "transform_mesh_rows"
+        case selectedLayerIds = "selected_layer_ids"
         case animation
         case splitPreview = "split_preview"
+        case stylusBackend = "stylus_backend"
+        case systemFonts = "system_fonts"
+        case rulerLayers = "ruler_layers"
     }
 }
 
@@ -415,10 +507,12 @@ struct ToolDescriptor: Identifiable, Hashable {
         ToolDescriptor(id: "watercolor", nameZh: "水彩笔", nameEn: "Watercolor", symbol: "paintbrush.pointed", shortcut: "W", section: 0),
         ToolDescriptor(id: "airbrush", nameZh: "喷枪", nameEn: "Airbrush", symbol: "sparkles", shortcut: "A", section: 0),
         ToolDescriptor(id: "smudge", nameZh: "涂抹", nameEn: "Smudge", symbol: "hand.draw", shortcut: "S", section: 0),
+        ToolDescriptor(id: "blur", nameZh: "模糊笔", nameEn: "Blur", symbol: "drop.halffull", shortcut: "⇧R", section: 0),
         ToolDescriptor(id: "eraser", nameZh: "橡皮", nameEn: "Eraser", symbol: "eraser", shortcut: "E", section: 1),
         ToolDescriptor(id: "flood_fill", nameZh: "油漆桶", nameEn: "Fill", symbol: "drop.fill", shortcut: "G", section: 1),
         ToolDescriptor(id: "eyedropper", nameZh: "吸管", nameEn: "Eyedropper", symbol: "eyedropper", shortcut: "I", section: 1),
         ToolDescriptor(id: "select_rect", nameZh: "矩形选区", nameEn: "Rect Select", symbol: "rectangle.dashed", shortcut: "U", section: 2),
+        ToolDescriptor(id: "select_ellipse", nameZh: "椭圆选区", nameEn: "Ellipse Select", symbol: "circle.dashed", shortcut: "⇧U", section: 2),
         ToolDescriptor(id: "select_lasso", nameZh: "套索", nameEn: "Lasso", symbol: "lasso", shortcut: "Q", section: 2),
         ToolDescriptor(id: "liquify", nameZh: "液化", nameEn: "Liquify", symbol: "wind", shortcut: "⇧L", section: 2),
     ]
@@ -445,6 +539,9 @@ struct BlendModeOption: Identifiable, Hashable {
         BlendModeOption(id: "overlay", nameZh: "叠加", nameEn: "Overlay"),
         BlendModeOption(id: "add_glow", nameZh: "发光/线性减淡", nameEn: "Add (Glow)"),
         BlendModeOption(id: "shade_shine", nameZh: "明暗对比", nameEn: "Shade/Shine"),
+        BlendModeOption(id: "shade", nameZh: "阴影(Shade)", nameEn: "Shade"),
+        BlendModeOption(id: "shine", nameZh: "高光(Shine)", nameEn: "Shine"),
+        BlendModeOption(id: "binary_color", nameZh: "二值色彩", nameEn: "Binary Color"),
         BlendModeOption(id: "darken", nameZh: "变暗", nameEn: "Darken"),
         BlendModeOption(id: "lighten", nameZh: "变亮", nameEn: "Lighten"),
         BlendModeOption(id: "color_dodge", nameZh: "颜色减淡", nameEn: "Color Dodge"),
@@ -897,6 +994,59 @@ final class StudioModel {
     func setLayerLockAlpha(_ id: UInt64, locked: Bool) { dispatch(["type": "set_layer_lock_alpha", "id": id, "locked": locked]) }
     func setLayerClipping(_ id: UInt64, clipping: Bool) { dispatch(["type": "set_layer_clipping", "id": id, "clipping": clipping]) }
     func renameLayer(_ id: UInt64, name: String) { dispatch(["type": "rename_layer", "id": id, "name": name]) }
+    func commitActiveVectorCurve() { dispatch(["type": "commit_active_vector_curve"]) }
+    func cancelActiveVectorCurve() { dispatch(["type": "cancel_active_vector_curve"]) }
+    func rasterizeVectorLayer(_ id: UInt64) { dispatch(["type": "rasterize_vector_layer", "id": id]) }
+    func recolorActiveVectorLayer(color: [Float]) { dispatch(["type": "recolor_active_vector_layer", "color": color]) }
+    func setSelectedVectorStrokesWidth(_ width: Float) { dispatch(["type": "set_selected_vector_strokes_width", "width": width]) }
+    func setSelectedVectorStrokesColor(_ color: [Float]) { dispatch(["type": "set_selected_vector_strokes_color", "color": color]) }
+    func setSelectedVectorStrokesBrushPreset(_ presetId: String) { dispatch(["type": "set_selected_vector_strokes_brush_preset", "preset_id": presetId]) }
+    func toggleSelectedVectorAnchorCorner() { dispatch(["type": "toggle_selected_vector_anchor_corner"]) }
+    func splitSelectedVectorStroke() { dispatch(["type": "split_selected_vector_stroke"]) }
+    func joinSelectedVectorStrokes() { dispatch(["type": "join_selected_vector_strokes"]) }
+    func setLayerLocked(_ id: UInt64, locked: Bool) { dispatch(["type": "set_layer_locked", "id": id, "locked": locked]) }
+    func setLayerSelectionSource(_ id: UInt64, selectionSource: Bool) { dispatch(["type": "set_layer_selection_source", "id": id, "selection_source": selectionSource]) }
+    func setLayerPaperTexture(_ id: UInt64, kind: String?, strength: Float) {
+        var cmd: [String: Any] = ["type": "set_layer_paper_texture", "id": id, "strength": strength]
+        if let kind { cmd["kind"] = kind }
+        dispatch(cmd)
+    }
+    func setWandCloseGap(_ px: UInt32) { dispatch(["type": "set_wand_close_gap", "px": px]) }
+    func setWandContiguous(_ contiguous: Bool) { dispatch(["type": "set_wand_contiguous", "contiguous": contiguous]) }
+    func fillSelection() { dispatch(["type": "fill_selection"]) }
+    func strokeSelection(widthPx: Float = 2.0) { dispatch(["type": "stroke_selection", "width_px": widthPx]) }
+    func setCanvasDpi(_ dpi: Float) { dispatch(["type": "set_canvas_dpi", "dpi": dpi]) }
+    func setTransformMeshGrid(cols: Int, rows: Int) { dispatch(["type": "set_transform_mesh_grid", "cols": cols, "rows": rows]) }
+    func addTextLayer(text: String = "Saier", fontSize: Float = 42.0) {
+        dispatch(["type": "add_text_layer", "text": text, "font_size": fontSize])
+    }
+    func updateTextLayer(_ id: UInt64, text: String, fontFamily: String, fontSize: Float, vertical: Bool, outlineWidth: Float) {
+        dispatch([
+            "type": "update_text_layer",
+            "id": id,
+            "text": text,
+            "font_family": fontFamily,
+            "font_size": fontSize,
+            "vertical": vertical,
+            "outline_width": outlineWidth,
+        ])
+    }
+    func rasterizeTextLayer(_ id: UInt64) { dispatch(["type": "rasterize_text_layer", "id": id]) }
+    func addRulerLayer(kind: String = "perspective_2p") {
+        dispatch(["type": "add_ruler_layer", "kind": kind])
+    }
+    func updateRulerLayer(_ id: UInt64, kind: String, snapEnabled: Bool, snapVertical: Bool) {
+        dispatch([
+            "type": "update_ruler_layer",
+            "id": id,
+            "kind": kind,
+            "snap_enabled": snapEnabled,
+            "snap_vertical": snapVertical,
+        ])
+    }
+    func setStylusBackend(_ backend: String) {
+        dispatch(["type": "set_stylus_backend", "backend": backend])
+    }
 
     // MARK: - Native File Panels (Non-Blocking Sheet Modals)
 
@@ -2281,6 +2431,11 @@ final class StudioModel {
     func setBrushScatter(_ value: Float) { dispatch(["type": "set_brush_scatter", "value": value]) }
     func setBrushSizeJitter(_ value: Float) { dispatch(["type": "set_brush_size_jitter", "value": value]) }
     func setBrushAngleJitter(_ value: Float) { dispatch(["type": "set_brush_angle_jitter", "value": value]) }
+    func setBrushMinSize(_ value: Float) { dispatch(["type": "set_brush_min_size", "value": value]) }
+    func setBrushMinDensity(_ value: Float) { dispatch(["type": "set_brush_min_density", "value": value]) }
+    func setBrushBlending(_ value: Float) { dispatch(["type": "set_brush_blending", "value": value]) }
+    func setBrushKeepOpacity(_ enabled: Bool) { dispatch(["type": "set_brush_keep_opacity", "enabled": enabled]) }
+    func selectBuiltinBrushTip(_ tipId: String) { dispatch(["type": "select_builtin_brush_tip", "tip_id": tipId]) }
     func setWatercolorDilution(_ value: Float) { dispatch(["type": "set_watercolor_dilution", "value": value]) }
     func setWatercolorPersistence(_ value: Float) { dispatch(["type": "set_watercolor_persistence", "value": value]) }
     func setWatercolorWetEdge(_ value: Float) { dispatch(["type": "set_watercolor_wet_edge", "value": value]) }

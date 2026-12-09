@@ -276,17 +276,20 @@ pub enum IconKind {
     Watercolor,
     Airbrush,
     Smudge,
+    Blur,
     Liquify,
     Eraser,
     FloodFill,
     VectorEraser,
     VectorCurve,
+    VectorLine,
     VectorEdit,
     VectorPressure,
     Gradient,
     Text,
     Eyedropper,
     SelectRect,
+    SelectEllipse,
     SelectLasso,
     MagicWand,
     SelectionPen,
@@ -380,6 +383,12 @@ pub const BRUSH_ICON_PRESETS: &[BrushIconPreset] = &[
         kind: IconKind::Smudge,
     },
     BrushIconPreset {
+        id: "blur",
+        label_zh: "模糊",
+        label_en: "Blur",
+        kind: IconKind::Blur,
+    },
+    BrushIconPreset {
         id: "eraser",
         label_zh: "橡皮",
         label_en: "Eraser",
@@ -451,17 +460,20 @@ pub fn icon_kind_from_id(id: &str) -> Option<IconKind> {
         "watercolor" => Some(IconKind::Watercolor),
         "airbrush" => Some(IconKind::Airbrush),
         "smudge" => Some(IconKind::Smudge),
+        "blur" => Some(IconKind::Blur),
         "liquify" => Some(IconKind::Liquify),
         "eraser" => Some(IconKind::Eraser),
         "flood-fill" => Some(IconKind::FloodFill),
         "vector-eraser" => Some(IconKind::VectorEraser),
         "vector-curve" => Some(IconKind::VectorCurve),
+        "vector-line" => Some(IconKind::VectorLine),
         "vector-edit" => Some(IconKind::VectorEdit),
         "vector-pressure" => Some(IconKind::VectorPressure),
         "gradient" => Some(IconKind::Gradient),
         "text" => Some(IconKind::Text),
         "eyedropper" => Some(IconKind::Eyedropper),
         "select-rect" => Some(IconKind::SelectRect),
+        "select-ellipse" => Some(IconKind::SelectEllipse),
         "select-lasso" => Some(IconKind::SelectLasso),
         "magic-wand" => Some(IconKind::MagicWand),
         "selection-pen" => Some(IconKind::SelectionPen),
@@ -529,17 +541,20 @@ pub const fn tool_icon(tool: ActiveTool) -> IconKind {
         ActiveTool::Watercolor => IconKind::Watercolor,
         ActiveTool::Airbrush => IconKind::Airbrush,
         ActiveTool::Smudge => IconKind::Smudge,
+        ActiveTool::Blur => IconKind::Blur,
         ActiveTool::Liquify => IconKind::Liquify,
         ActiveTool::Eraser => IconKind::Eraser,
         ActiveTool::FloodFill => IconKind::FloodFill,
         ActiveTool::VectorIntersectionEraser => IconKind::VectorEraser,
         ActiveTool::VectorCurve => IconKind::VectorCurve,
+        ActiveTool::VectorLine => IconKind::VectorLine,
         ActiveTool::VectorEdit => IconKind::VectorEdit,
         ActiveTool::VectorPressure => IconKind::VectorPressure,
         ActiveTool::Gradient => IconKind::Gradient,
         ActiveTool::Text => IconKind::Text,
         ActiveTool::Eyedropper => IconKind::Eyedropper,
         ActiveTool::SelectRect => IconKind::SelectRect,
+        ActiveTool::SelectEllipse => IconKind::SelectEllipse,
         ActiveTool::SelectLasso => IconKind::SelectLasso,
         ActiveTool::MagicWand => IconKind::MagicWand,
         ActiveTool::SelectionPen => IconKind::SelectionPen,
@@ -654,6 +669,21 @@ pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, color: Color32,
             ));
             painter.circle_stroke(pt(0.75, -0.55), s * 0.20, stroke);
         }
+        IconKind::Blur => {
+            // Soft water-drop blur lens
+            painter.add(Shape::closed_line(
+                vec![
+                    pt(0.0, -0.82),
+                    pt(0.58, 0.08),
+                    pt(0.45, 0.62),
+                    pt(0.0, 0.80),
+                    pt(-0.45, 0.62),
+                    pt(-0.58, 0.08),
+                ],
+                stroke,
+            ));
+            painter.circle_stroke(pt(0.0, 0.25), s * 0.24, stroke);
+        }
         IconKind::Liquify => {
             painter.circle_stroke(c, s * 0.72, stroke);
             painter.add(Shape::line(
@@ -713,6 +743,23 @@ pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, color: Color32,
             ));
             painter.circle_filled(pt(-0.75, 0.60), stroke_w * 1.3, color);
             painter.circle_filled(pt(0.78, -0.45), stroke_w * 1.3, color);
+        }
+        IconKind::VectorLine => {
+            painter.line_segment([pt(-0.75, 0.55), pt(-0.15, -0.55)], stroke);
+            painter.line_segment([pt(-0.15, -0.55), pt(0.30, 0.35)], stroke);
+            painter.line_segment([pt(0.30, 0.35), pt(0.78, -0.45)], stroke);
+            for p in [
+                pt(-0.75, 0.55),
+                pt(-0.15, -0.55),
+                pt(0.30, 0.35),
+                pt(0.78, -0.45),
+            ] {
+                painter.rect_filled(
+                    Rect::from_center_size(p, Vec2::splat(s * 0.32)),
+                    CornerRadius::ZERO,
+                    color,
+                );
+            }
         }
         IconKind::VectorEdit => {
             painter.line_segment([pt(-0.75, 0.55), pt(0.0, -0.45)], stroke);
@@ -1025,6 +1072,20 @@ pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, color: Color32,
                 let y_end = (y + 0.30).min(0.68);
                 painter.line_segment([pt(-0.68, y), pt(-0.68, y_end)], stroke);
                 painter.line_segment([pt(0.68, y), pt(0.68, y_end)], stroke);
+            }
+        }
+        IconKind::SelectEllipse => {
+            // Dashed elliptical selection ring
+            for i in 0..8usize {
+                let a0 = (i as f32) * std::f32::consts::TAU / 8.0;
+                let a1 = a0 + std::f32::consts::TAU / 14.0;
+                painter.line_segment(
+                    [
+                        pt(a0.cos() * 0.72, a0.sin() * 0.56),
+                        pt(a1.cos() * 0.72, a1.sin() * 0.56),
+                    ],
+                    stroke,
+                );
             }
         }
         IconKind::SelectLasso => {

@@ -336,17 +336,20 @@ pub enum KeyCommand {
     ToolWatercolor,
     ToolAirbrush,
     ToolSmudge,
+    ToolBlur,
     ToolLiquify,
     ToolEraser,
     ToolFloodFill,
     ToolVectorEraser,
     ToolVectorCurve,
+    ToolVectorLine,
     ToolVectorEdit,
     ToolVectorPressure,
     ToolGradient,
     ToolText,
     ToolEyedropper,
     ToolSelectRect,
+    ToolSelectEllipse,
     ToolSelectLasso,
     ToolMagicWand,
     ToolSelectionPen,
@@ -447,17 +450,20 @@ impl KeyCommand {
         Self::ToolWatercolor,
         Self::ToolAirbrush,
         Self::ToolSmudge,
+        Self::ToolBlur,
         Self::ToolLiquify,
         Self::ToolEraser,
         Self::ToolFloodFill,
         Self::ToolVectorEraser,
         Self::ToolVectorCurve,
+        Self::ToolVectorLine,
         Self::ToolVectorEdit,
         Self::ToolVectorPressure,
         Self::ToolGradient,
         Self::ToolText,
         Self::ToolEyedropper,
         Self::ToolSelectRect,
+        Self::ToolSelectEllipse,
         Self::ToolSelectLasso,
         Self::ToolMagicWand,
         Self::ToolSelectionPen,
@@ -512,17 +518,20 @@ impl KeyCommand {
             | Self::ToolWatercolor
             | Self::ToolAirbrush
             | Self::ToolSmudge
+            | Self::ToolBlur
             | Self::ToolLiquify
             | Self::ToolEraser
             | Self::ToolFloodFill
             | Self::ToolVectorEraser
             | Self::ToolVectorCurve
+            | Self::ToolVectorLine
             | Self::ToolVectorEdit
             | Self::ToolVectorPressure
             | Self::ToolGradient
             | Self::ToolText
             | Self::ToolEyedropper
             | Self::ToolSelectRect
+            | Self::ToolSelectEllipse
             | Self::ToolSelectLasso
             | Self::ToolMagicWand
             | Self::ToolSelectionPen
@@ -540,17 +549,20 @@ impl KeyCommand {
             Self::ToolWatercolor => "工具: 水彩笔",
             Self::ToolAirbrush => "工具: 喷枪",
             Self::ToolSmudge => "工具: 涂抹",
+            Self::ToolBlur => "工具: 模糊笔",
             Self::ToolLiquify => "工具: 液化",
             Self::ToolEraser => "工具: 橡皮",
             Self::ToolFloodFill => "工具: 油漆桶",
             Self::ToolVectorEraser => "工具: 矢擦",
             Self::ToolVectorCurve => "工具: 矢量曲线",
+            Self::ToolVectorLine => "工具: 矢量折线",
             Self::ToolVectorEdit => "工具: 锚点编辑",
             Self::ToolVectorPressure => "工具: 矢量笔压",
             Self::ToolGradient => "工具: 渐变",
             Self::ToolText => "工具: 文字",
             Self::ToolEyedropper => "工具: 吸管",
             Self::ToolSelectRect => "工具: 矩形选区",
+            Self::ToolSelectEllipse => "工具: 椭圆选区",
             Self::ToolSelectLasso => "工具: 套索",
             Self::ToolMagicWand => "工具: 魔棒",
             Self::ToolSelectionPen => "工具: 选区笔",
@@ -607,17 +619,20 @@ impl KeyCommand {
             Self::ToolWatercolor => "Tool: Watercolor",
             Self::ToolAirbrush => "Tool: Airbrush",
             Self::ToolSmudge => "Tool: Smudge",
+            Self::ToolBlur => "Tool: Blur",
             Self::ToolLiquify => "Tool: Liquify",
             Self::ToolEraser => "Tool: Eraser",
             Self::ToolFloodFill => "Tool: Paint Bucket",
             Self::ToolVectorEraser => "Tool: Vector Eraser",
             Self::ToolVectorCurve => "Tool: Vector Curve",
+            Self::ToolVectorLine => "Tool: Vector Line",
             Self::ToolVectorEdit => "Tool: Vector Anchor Edit",
             Self::ToolVectorPressure => "Tool: Vector Weight Edit",
             Self::ToolGradient => "Tool: Gradient",
             Self::ToolText => "Tool: Text",
             Self::ToolEyedropper => "Tool: Eyedropper",
             Self::ToolSelectRect => "Tool: Rect Select",
+            Self::ToolSelectEllipse => "Tool: Ellipse Select",
             Self::ToolSelectLasso => "Tool: Lasso Select",
             Self::ToolMagicWand => "Tool: Magic Wand",
             Self::ToolSelectionPen => "Tool: Selection Pen",
@@ -780,6 +795,7 @@ impl KeymapRegistry {
                     (KeyChord::plain(KeyCodeName::W), KeyCommand::ToolWatercolor),
                     (KeyChord::plain(KeyCodeName::A), KeyCommand::ToolAirbrush),
                     (KeyChord::plain(KeyCodeName::S), KeyCommand::ToolSmudge),
+                    (KeyChord::shift(KeyCodeName::R), KeyCommand::ToolBlur),
                     (KeyChord::plain(KeyCodeName::E), KeyCommand::ToolEraser),
                     (KeyChord::plain(KeyCodeName::G), KeyCommand::ToolFloodFill),
                     (
@@ -787,6 +803,7 @@ impl KeymapRegistry {
                         KeyCommand::ToolVectorEraser,
                     ),
                     (KeyChord::plain(KeyCodeName::O), KeyCommand::ToolVectorCurve),
+                    (KeyChord::shift(KeyCodeName::O), KeyCommand::ToolVectorLine),
                     (KeyChord::plain(KeyCodeName::K), KeyCommand::ToolVectorEdit),
                     (
                         KeyChord::plain(KeyCodeName::P),
@@ -795,6 +812,10 @@ impl KeymapRegistry {
                     (KeyChord::plain(KeyCodeName::T), KeyCommand::ToolText),
                     (KeyChord::plain(KeyCodeName::I), KeyCommand::ToolEyedropper),
                     (KeyChord::plain(KeyCodeName::U), KeyCommand::ToolSelectRect),
+                    (
+                        KeyChord::shift(KeyCodeName::U),
+                        KeyCommand::ToolSelectEllipse,
+                    ),
                     (KeyChord::plain(KeyCodeName::Q), KeyCommand::ToolSelectLasso),
                     (KeyChord::plain(KeyCodeName::F), KeyCommand::ToolMagicWand),
                     (KeyChord::plain(KeyCodeName::L), KeyCommand::ToggleRightDock),
@@ -808,6 +829,7 @@ impl KeymapRegistry {
                     (KeyChord::plain(KeyCodeName::W), KeyCommand::ToolWatercolor),
                     (KeyChord::plain(KeyCodeName::A), KeyCommand::ToolAirbrush),
                     (KeyChord::plain(KeyCodeName::S), KeyCommand::ToolSmudge),
+                    (KeyChord::shift(KeyCodeName::R), KeyCommand::ToolBlur),
                     (KeyChord::plain(KeyCodeName::E), KeyCommand::ToolEraser),
                     (KeyChord::plain(KeyCodeName::G), KeyCommand::ToolFloodFill),
                     (KeyChord::plain(KeyCodeName::I), KeyCommand::ToolEyedropper),

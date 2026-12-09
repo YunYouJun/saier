@@ -1,4 +1,5 @@
 use saier_brush::BrushDab;
+use saier_scene::{RulerLayerKind, RulerLayerSpec};
 use serde::{Deserialize, Serialize};
 
 /// Active SAI2 geometric ruler / snap guide mode.
@@ -127,6 +128,112 @@ pub fn snap_stroke_point(
             } else {
                 sb
             }
+        }
+    }
+}
+
+/// Snaps `pt` deterministically onto an independent [`RulerLayerSpec`] guide.
+#[must_use]
+pub fn snap_stroke_point_to_ruler_layer(
+    spec: &RulerLayerSpec,
+    stroke_start: Option<[f32; 2]>,
+    pt: [f32; 2],
+) -> [f32; 2] {
+    if !spec.snap_enabled {
+        return pt;
+    }
+    let anchor = stroke_start.unwrap_or(pt);
+    let snap_line_dir = |origin: [f32; 2], dir: [f32; 2]| -> ([f32; 2], f32) {
+        let len = dir[0].hypot(dir[1]);
+        if len <= 1e-4 {
+            return (pt, f32::INFINITY);
+        }
+        let ux = dir[0] / len;
+        let uy = dir[1] / len;
+        let proj = (pt[0] - origin[0]) * ux + (pt[1] - origin[1]) * uy;
+        let snapped = [origin[0] + ux * proj, origin[1] + uy * proj];
+        let err = (pt[0] - snapped[0]).hypot(pt[1] - snapped[1]);
+        (snapped, err)
+    };
+    let snap_to_vp = |vp: [f32; 2]| -> ([f32; 2], f32) {
+        snap_line_dir(vp, [anchor[0] - vp[0], anchor[1] - vp[1]])
+    };
+
+    match spec.kind {
+        RulerLayerKind::Parallel => {
+            let dir = [spec.angle_rad.cos(), spec.angle_rad.sin()];
+            snap_line_dir(stroke_start.unwrap_or(spec.origin), dir).0
+        }
+        RulerLayerKind::Ellipse => {
+            let rx = spec.radii[0].max(8.0);
+            let ry = spec.radii[1].max(8.0);
+            let dx = pt[0] - spec.origin[0];
+            let dy = pt[1] - spec.origin[1];
+            let (s, c) = spec.angle_rad.sin_cos();
+            let lx = dx * c + dy * s;
+            let ly = -dx * s + dy * c;
+            let theta = (ly / ry).atan2(lx / rx);
+            let ex = rx * theta.cos();
+            let ey = ry * theta.sin();
+            [
+                spec.origin[0] + ex * c - ey * s,
+                spec.origin[1] + ex * s + ey * c,
+            ]
+        }
+        RulerLayerKind::Concentric => {
+            let r = (anchor[0] - spec.origin[0])
+                .hypot(anchor[1] - spec.origin[1])
+                .max(4.0);
+            let theta = (pt[1] - spec.origin[1]).atan2(pt[0] - spec.origin[0]);
+            [
+                spec.origin[0] + r * theta.cos(),
+                spec.origin[1] + r * theta.sin(),
+            ]
+        }
+        RulerLayerKind::Radial => snap_to_vp(spec.origin).0,
+        RulerLayerKind::Perspective1P => {
+            let mut best = snap_to_vp(spec.vp_a);
+            let h = snap_line_dir(anchor, [1.0, 0.0]);
+            if h.1 < best.1 {
+                best = h;
+            }
+            if spec.snap_vertical {
+                let v = snap_line_dir(anchor, [0.0, 1.0]);
+                if v.1 < best.1 {
+                    best = v;
+                }
+            }
+            best.0
+        }
+        RulerLayerKind::Perspective2P => {
+            let mut best = snap_to_vp(spec.vp_a);
+            let b = snap_to_vp(spec.vp_b);
+            if b.1 < best.1 {
+                best = b;
+            }
+            if spec.snap_vertical {
+                let v = snap_line_dir(anchor, [0.0, 1.0]);
+                if v.1 < best.1 {
+                    best = v;
+                }
+            }
+            best.0
+        }
+        RulerLayerKind::Perspective3P => {
+            let mut best = snap_to_vp(spec.vp_a);
+            for vp in [spec.vp_b, spec.vp_c] {
+                let cand = snap_to_vp(vp);
+                if cand.1 < best.1 {
+                    best = cand;
+                }
+            }
+            if spec.snap_vertical {
+                let v = snap_line_dir(anchor, [0.0, 1.0]);
+                if v.1 < best.1 {
+                    best = v;
+                }
+            }
+            best.0
         }
     }
 }

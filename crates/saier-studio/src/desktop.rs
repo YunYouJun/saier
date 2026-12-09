@@ -1076,6 +1076,9 @@ fn handle_sdl_event(
             }
             release_pen_button_override(input, ctrl, vw, vh);
             restore_pen_eraser_override(input, ctrl, vw, vh);
+            input.pen_tilt_x = 0.0;
+            input.pen_tilt_y = 0.0;
+            ctrl.set_pen_tilt(0.0, 0.0);
         }
         Event::MouseMotion {
             timestamp,
@@ -1118,6 +1121,11 @@ fn handle_sdl_event(
                     });
                 }
                 ctrl.set_cursor_pos(Some([x, y]));
+                if !from_pen {
+                    input.pen_tilt_x = 0.0;
+                    input.pen_tilt_y = 0.0;
+                    ctrl.set_pen_tilt(0.0, 0.0);
+                }
                 input
                     .raw_egui_events
                     .push(egui::Event::PointerMoved(Pos2::new(x, y)));
@@ -1135,6 +1143,11 @@ fn handle_sdl_event(
         } => {
             let (x, y) = metrics.window_to_logical(x, y);
             let from_pen = which == sdl3::sys::pen::SDL_PEN_MOUSEID.0;
+            if !from_pen {
+                input.pen_tilt_x = 0.0;
+                input.pen_tilt_y = 0.0;
+                ctrl.set_pen_tilt(0.0, 0.0);
+            }
             let btn = match mouse_btn {
                 MouseButton::Left => Some(egui::PointerButton::Primary),
                 MouseButton::Right => Some(egui::PointerButton::Secondary),
@@ -1321,9 +1334,10 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
         Some(saier_studio::app_version()),
         Some(APP_IDENTIFIER),
     );
+    let startup_prefs = StudioPreferences::load();
+    saier_studio::stylus_backend::apply_sdl_stylus_hints(startup_prefs.stylus_backend);
     let sdl = sdl3::init()?;
     let video = sdl.video()?;
-    let startup_prefs = StudioPreferences::load();
     let all_usable_bounds: Vec<(i32, i32, u32, u32)> = video
         .displays()
         .ok()

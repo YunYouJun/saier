@@ -11,8 +11,9 @@ pub use recorder::{
 pub use trajectory::{
     encode_fill_alpha_rle, encode_fill_mask_rle, resolve_ancestor_clip_groups,
     resolve_clip_base_ref, AncestorClipGroup, ClipBaseRef, ClipGroupChild, ClipGroupSpec,
-    RecordedBrushOverrides, RecordedFillOp, RecordedLayerMeta, RecordedStroke,
-    TrajectoryPointDelta, TrajectoryRecorder, TrajectoryReplayOptions, TrajectoryStats,
+    RecordedBrushOverrides, RecordedFillOp, RecordedLayerMeta, RecordedMixKind, RecordedMixOp,
+    RecordedStroke, TrajectoryPointDelta, TrajectoryRecorder, TrajectoryReplayOptions,
+    TrajectoryStats,
 };
 pub use video_io::{
     default_app_bin_dir, detect_video_backend, encode_jpeg_frames_to_mov,

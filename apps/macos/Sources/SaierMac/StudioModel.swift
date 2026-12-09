@@ -293,6 +293,11 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
     var brushMinDensity: Float = 0.65
     var brushBlending: Float = 0.0
     var brushKeepOpacity: Bool = false
+    var brushTiltSize: Float = 0.0
+    var brushTiltRoundness: Float = 0.0
+    var brushTiltAngleFollow: Float = 0.0
+    var brushTiltScatter: Float = 0.0
+    var brushTiltTextureDensity: Float = 0.0
     var activeTipId: String = "round-hard"
     var watercolorDilution: Float = 0.3
     var watercolorPersistence: Float = 0.7
@@ -418,6 +423,11 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
         case brushMinDensity = "brush_min_density"
         case brushBlending = "brush_blending"
         case brushKeepOpacity = "brush_keep_opacity"
+        case brushTiltSize = "brush_tilt_size"
+        case brushTiltRoundness = "brush_tilt_roundness"
+        case brushTiltAngleFollow = "brush_tilt_angle_follow"
+        case brushTiltScatter = "brush_tilt_scatter"
+        case brushTiltTextureDensity = "brush_tilt_texture_density"
         case activeTipId = "active_tip_id"
         case watercolorDilution = "watercolor_dilution"
         case watercolorPersistence = "watercolor_persistence"
@@ -2500,6 +2510,11 @@ final class StudioModel {
     func setBrushMinDensity(_ value: Float) { dispatch(["type": "set_brush_min_density", "value": value]) }
     func setBrushBlending(_ value: Float) { dispatch(["type": "set_brush_blending", "value": value]) }
     func setBrushKeepOpacity(_ enabled: Bool) { dispatch(["type": "set_brush_keep_opacity", "enabled": enabled]) }
+    func setBrushTiltSize(_ value: Float) { dispatch(["type": "set_brush_tilt_size", "value": value]) }
+    func setBrushTiltRoundness(_ value: Float) { dispatch(["type": "set_brush_tilt_roundness", "value": value]) }
+    func setBrushTiltAngleFollow(_ value: Float) { dispatch(["type": "set_brush_tilt_angle_follow", "value": value]) }
+    func setBrushTiltScatter(_ value: Float) { dispatch(["type": "set_brush_tilt_scatter", "value": value]) }
+    func setBrushTiltTextureDensity(_ value: Float) { dispatch(["type": "set_brush_tilt_texture_density", "value": value]) }
     func selectBuiltinBrushTip(_ tipId: String) { dispatch(["type": "select_builtin_brush_tip", "tip_id": tipId]) }
     func setWatercolorDilution(_ value: Float) { dispatch(["type": "set_watercolor_dilution", "value": value]) }
     func setWatercolorPersistence(_ value: Float) { dispatch(["type": "set_watercolor_persistence", "value": value]) }

@@ -117,6 +117,16 @@ pub struct BrushPackagePresetV1 {
     pub blending: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_opacity: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tilt_size: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tilt_roundness: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tilt_angle_follow: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tilt_scatter: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tilt_texture_density: Option<f32>,
     #[serde(default)]
     pub paper_texture_id: Option<String>,
     #[serde(default)]
@@ -292,6 +302,12 @@ pub fn parse_brush_package_json(json: &str) -> Result<DecodedBrushPackage, Brush
             wet_edge: p.wet_edge.unwrap_or(0.0).clamp(0.0, 1.0),
             blending: p.blending.or(p.smudge).unwrap_or(0.0).clamp(0.0, 1.0),
             keep_opacity: p.keep_opacity.unwrap_or(false),
+            tilt_size: p.tilt_size.unwrap_or(0.0).clamp(0.0, 2.0),
+            tilt_roundness: p.tilt_roundness.unwrap_or(0.0).clamp(0.0, 1.0),
+            tilt_angle_follow: p.tilt_angle_follow.unwrap_or(0.0).clamp(0.0, 1.0),
+            tilt_scatter: p.tilt_scatter.unwrap_or(0.0).clamp(0.0, 2.0),
+            tilt_texture_density: p.tilt_texture_density.unwrap_or(0.0).clamp(0.0, 1.0),
+            legacy_tilt: false,
             author: p.author.clone().or_else(|| pkg.author.clone()),
             license: p.license.clone().or_else(|| Some(pkg.license.clone())),
         })
@@ -366,6 +382,12 @@ pub fn export_single_preset_package(
             wet_edge: (preset.wet_edge > 0.0).then_some(preset.wet_edge),
             blending: (preset.blending > 0.0).then_some(preset.blending),
             keep_opacity: preset.keep_opacity.then_some(true),
+            tilt_size: (preset.tilt_size > 0.0).then_some(preset.tilt_size),
+            tilt_roundness: (preset.tilt_roundness > 0.0).then_some(preset.tilt_roundness),
+            tilt_angle_follow: (preset.tilt_angle_follow > 0.0).then_some(preset.tilt_angle_follow),
+            tilt_scatter: (preset.tilt_scatter > 0.0).then_some(preset.tilt_scatter),
+            tilt_texture_density: (preset.tilt_texture_density > 0.0)
+                .then_some(preset.tilt_texture_density),
             paper_texture_id: (preset.texture_kind != BrushTextureKind::None)
                 .then(|| preset.texture_kind.id().to_owned()),
             paper_texture_strength: (preset.texture_strength > 0.0)

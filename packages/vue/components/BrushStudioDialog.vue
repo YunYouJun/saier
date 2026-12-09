@@ -318,6 +318,8 @@ function padPointFromEvent(e: PointerEvent) {
     x: (e.clientX - rect.left) * scaleX,
     y: (e.clientY - rect.top) * scaleY,
     pressure: hasPressure ? e.pressure : 0.75,
+    ...(Number.isFinite(e.tiltX) ? { tiltX: e.tiltX } : {}),
+    ...(Number.isFinite(e.tiltY) ? { tiltY: e.tiltY } : {}),
     hasPressure,
     pointerType: e.pointerType || 'mouse',
     time: e.timeStamp || performance.now(),

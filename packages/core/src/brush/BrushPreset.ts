@@ -53,6 +53,7 @@ export type BrushCapability
     | 'pressure-curves'
     | 'airbrush-flow'
     | 'calligraphy-velocity'
+    | 'tilt-dynamics'
 
 export type BuiltinBrushPresetEngine = 'simple' | 'airbrush' | 'calligraphy' | 'smudge'
 
@@ -144,6 +145,16 @@ export interface BrushPreset {
   wetEdge?: number
   /** Per-dab pigment deposit strength, `0..1`; omitted means full density. */
   density?: number
+  /** Tilt magnitude contribution to dab size expansion, `0..2`. */
+  tiltSize?: number
+  /** Tilt magnitude contribution to footprint flattening (side-shading), `0..1`. */
+  tiltRoundness?: number
+  /** Stylus azimuth rotation blend strength, `0..1`. */
+  tiltAngleFollow?: number
+  /** Tilt + low-pressure coupled scatter boost, `0..2`. */
+  tiltScatter?: number
+  /** Tilt + low-pressure coupled paper tooth density boost, `0..1`. */
+  tiltTextureDensity?: number
   /** Paper texture id used by later paper-grain coverage modulation. */
   paperTextureId?: string
   /** Paper texture coverage modulation strength, `0..1`; `0` disables paper. */
@@ -224,6 +235,11 @@ export interface BrushEngineFromPresetOptions {
   persistence?: number
   wetEdge?: number
   density?: number
+  tiltSize?: number
+  tiltRoundness?: number
+  tiltAngleFollow?: number
+  tiltScatter?: number
+  tiltTextureDensity?: number
   paperTextureId?: string
   paperTextureStrength?: number
   paperTextureScale?: number
@@ -269,6 +285,11 @@ export const DEFAULT_BRUSH_PRESETS: readonly BrushPreset[] = [
     sizeCurve: 'ease-out',
     opacityCurve: 'ease-in',
     pressureFallback: 'velocity',
+    tiltSize: 0.9,
+    tiltRoundness: 0.65,
+    tiltAngleFollow: 1,
+    tiltScatter: 0.25,
+    tiltTextureDensity: 0.7,
   },
   {
     id: 'marker',
@@ -288,6 +309,9 @@ export const DEFAULT_BRUSH_PRESETS: readonly BrushPreset[] = [
     opacityCurve: 'linear',
     blendMode: 'max-alpha',
     rotation: -Math.PI / 7,
+    tiltSize: 0.35,
+    tiltRoundness: 0.35,
+    tiltAngleFollow: 0.9,
   },
   {
     id: 'airbrush',
@@ -410,6 +434,10 @@ export const DEFAULT_BRUSH_PRESETS: readonly BrushPreset[] = [
     paperTextureId: 'canvas-weave',
     paperTextureStrength: 0.28,
     paperTextureScale: 1,
+    tiltSize: 0.8,
+    tiltRoundness: 0.6,
+    tiltAngleFollow: 1,
+    tiltTextureDensity: 0.25,
     tags: ['painting', 'oil', 'bristle'],
   },
   {
@@ -434,6 +462,11 @@ export const DEFAULT_BRUSH_PRESETS: readonly BrushPreset[] = [
     paperTextureId: 'rough',
     paperTextureStrength: 0.58,
     paperTextureScale: 1.2,
+    tiltSize: 1.15,
+    tiltRoundness: 0.72,
+    tiltAngleFollow: 1,
+    tiltScatter: 0.4,
+    tiltTextureDensity: 0.85,
     tags: ['sketch', 'charcoal', 'texture'],
   },
   {
@@ -594,6 +627,18 @@ export function inferBrushCapabilities(preset: BrushPreset): BrushCapability[] {
     caps.add('pressure-curves')
   if (preset.paperTextureId && (preset.paperTextureStrength ?? 0) > 0)
     caps.add('custom-paper')
+  if (
+    (preset.engine === 'simple' || preset.engine === 'smudge')
+    && (
+      (preset.tiltSize ?? 0) > 0
+      || (preset.tiltRoundness ?? 0) > 0
+      || (preset.tiltAngleFollow ?? 0) > 0
+      || (preset.tiltScatter ?? 0) > 0
+      || (preset.tiltTextureDensity ?? 0) > 0
+    )
+  ) {
+    caps.add('tilt-dynamics')
+  }
   return [...caps]
 }
 
@@ -670,6 +715,11 @@ function resolveSimpleOptions(
     density: options.density ?? preset.density,
     dilution: options.dilution ?? preset.dilution,
     wetEdge: options.wetEdge ?? preset.wetEdge,
+    tiltSize: options.tiltSize ?? preset.tiltSize,
+    tiltRoundness: options.tiltRoundness ?? preset.tiltRoundness,
+    tiltAngleFollow: options.tiltAngleFollow ?? preset.tiltAngleFollow,
+    tiltScatter: options.tiltScatter ?? preset.tiltScatter,
+    tiltTextureDensity: options.tiltTextureDensity ?? preset.tiltTextureDensity,
     paperTextureId: options.paperTextureId ?? preset.paperTextureId,
     paperTextureStrength: options.paperTextureStrength ?? preset.paperTextureStrength,
     paperTextureScale: options.paperTextureScale ?? preset.paperTextureScale,
@@ -723,6 +773,11 @@ function resolveSmudgeOptions(
     density: options.density ?? preset.density,
     dilution: options.dilution ?? preset.dilution,
     wetEdge: options.wetEdge ?? preset.wetEdge,
+    tiltSize: options.tiltSize ?? preset.tiltSize,
+    tiltRoundness: options.tiltRoundness ?? preset.tiltRoundness,
+    tiltAngleFollow: options.tiltAngleFollow ?? preset.tiltAngleFollow,
+    tiltScatter: options.tiltScatter ?? preset.tiltScatter,
+    tiltTextureDensity: options.tiltTextureDensity ?? preset.tiltTextureDensity,
     paperTextureId: options.paperTextureId ?? preset.paperTextureId,
     paperTextureStrength: options.paperTextureStrength ?? preset.paperTextureStrength,
     paperTextureScale: options.paperTextureScale ?? preset.paperTextureScale,

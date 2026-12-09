@@ -42,6 +42,18 @@ pub struct VectorStrokeStyle {
     pub roundness: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotation: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tilt_size: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tilt_roundness: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tilt_angle_follow: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tilt_scatter: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tilt_texture_density: Option<f32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tilt_dynamics_v2: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lock_alpha: bool,
 }
@@ -60,6 +72,12 @@ impl VectorStrokeStyle {
             && self.scatter.is_none()
             && self.roundness.is_none()
             && self.rotation.is_none()
+            && self.tilt_size.is_none()
+            && self.tilt_roundness.is_none()
+            && self.tilt_angle_follow.is_none()
+            && self.tilt_scatter.is_none()
+            && self.tilt_texture_density.is_none()
+            && !self.tilt_dynamics_v2
             && !self.lock_alpha
     }
 }

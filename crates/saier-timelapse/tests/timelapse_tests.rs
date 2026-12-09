@@ -1707,3 +1707,112 @@ fn codex2_tilted_stroke_and_ruler_clip_base_and_mix_op_replay() {
         &frame[i..i + 4]
     );
 }
+
+#[test]
+fn trajectory_preserves_legacy_tilt_mode_vs_v2_overrides() {
+    use saier_timelapse::{RecordedBrushOverrides, TrajectoryRecorder, TrajectoryReplayOptions};
+
+    let pts = vec![
+        StrokePoint {
+            x: 32.0,
+            y: 64.0,
+            pressure: 0.7,
+            tilt_x: 0.8,
+            tilt_y: 0.0,
+            time_ms: 0.0,
+        },
+        StrokePoint {
+            x: 64.0,
+            y: 64.0,
+            pressure: 0.7,
+            tilt_x: 0.8,
+            tilt_y: 0.0,
+            time_ms: 16.0,
+        },
+    ];
+
+    // Legacy trajectory JSON (pre-M5-03 without `tilt_dynamics_v2`) keeps old tilt behavior even for pen.
+    let mut legacy = TrajectoryRecorder::new();
+    legacy.record_stroke(1, "pen", [0.0, 0.0, 0.0, 1.0], 6.0, 1.0, 0.9, false, &pts);
+    let mut legacy_json = serde_json::to_value(legacy.strokes()).unwrap();
+    legacy_json[0]
+        .as_object_mut()
+        .unwrap()
+        .remove("tilt_dynamics_v2");
+    let decoded_legacy_strokes: Vec<saier_timelapse::RecordedStroke> =
+        serde_json::from_value(legacy_json).unwrap();
+    let mut restored_legacy = TrajectoryRecorder::new();
+    for s in decoded_legacy_strokes {
+        restored_legacy.record_stroke(
+            s.layer_id,
+            &s.preset_id,
+            [0.0, 0.0, 0.0, 1.0],
+            6.0,
+            1.0,
+            0.9,
+            false,
+            &pts,
+        );
+    }
+    let opts = TrajectoryReplayOptions {
+        paper_rgba: [255, 255, 255, 255],
+        show_cursor: false,
+        include_hover: false,
+        animate_fills: false,
+    };
+    let mut zstd_legacy =
+        serde_json::from_value::<Vec<saier_timelapse::RecordedStroke>>(serde_json::json!([
+            serde_json::to_value(&legacy.strokes()[0]).unwrap()
+        ]))
+        .unwrap();
+    zstd_legacy[0].tilt_dynamics_v2 = false;
+    let legacy_bytes = serde_json::to_vec(&zstd_legacy).unwrap();
+    let legacy_zstd = zstd::encode_all(legacy_bytes.as_slice(), 3).unwrap();
+    let decoded_archived = TrajectoryRecorder::decode_zstd(&legacy_zstd).unwrap();
+    let mut archived_recorder = TrajectoryRecorder::new();
+    archived_recorder.replace_strokes(decoded_archived);
+    assert!(!archived_recorder.strokes()[0].tilt_dynamics_v2);
+
+    // V2 trajectory stroke preserves zero-tilt pen vs custom tilt override via `record_stroke_complete`.
+    let mut v2_default = TrajectoryRecorder::new();
+    v2_default.record_stroke_complete(
+        1,
+        None,
+        None,
+        "pen",
+        [0.0, 0.0, 0.0, 1.0],
+        6.0,
+        1.0,
+        0.9,
+        false,
+        &pts,
+        None,
+        None,
+    );
+    let mut v2_custom = TrajectoryRecorder::new();
+    v2_custom.record_stroke_complete(
+        1,
+        None,
+        None,
+        "pen",
+        [0.0, 0.0, 0.0, 1.0],
+        6.0,
+        1.0,
+        0.9,
+        false,
+        &pts,
+        None,
+        Some(RecordedBrushOverrides {
+            tilt_size_u8: Some(255),
+            tilt_roundness_u8: Some(200),
+            tilt_angle_follow_u8: Some(255),
+            ..Default::default()
+        }),
+    );
+    let img_archived_legacy =
+        archived_recorder.render_replay_rgba_with_options(128, 128, 1.0, opts);
+    let img_v2_default = v2_default.render_replay_rgba_with_options(128, 128, 1.0, opts);
+    let img_v2_custom = v2_custom.render_replay_rgba_with_options(128, 128, 1.0, opts);
+    assert_ne!(img_archived_legacy, img_v2_default);
+    assert_ne!(img_v2_default, img_v2_custom);
+}

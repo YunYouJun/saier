@@ -69,6 +69,16 @@ export interface SimpleBrushEngineOptions {
   seed?: number
   /** Per-dab pigment deposit strength `0..1`. Default `1`. */
   density?: number
+  /** Tilt magnitude contribution to dab size expansion `0..2`. Default `0`. */
+  tiltSize?: number
+  /** Tilt magnitude contribution to footprint flattening (side-shading) `0..1`. Default `0`. */
+  tiltRoundness?: number
+  /** Stylus azimuth rotation blend strength `0..1`. Default `0`. */
+  tiltAngleFollow?: number
+  /** Tilt + low-pressure coupled scatter boost `0..2`. Default `0`. */
+  tiltScatter?: number
+  /** Tilt + low-pressure coupled paper tooth density boost `0..1`. Default `0`. */
+  tiltTextureDensity?: number
   /** Per-dab dilution / wetness `0..1`. Default `0`. */
   dilution?: number
   /** Wet-edge pigment buildup `0..1`. Default `0`. */
@@ -129,6 +139,11 @@ interface ResolvedSimpleBrushEngineOptions {
   lightnessJitter: number
   seed: number
   density: number
+  tiltSize: number
+  tiltRoundness: number
+  tiltAngleFollow: number
+  tiltScatter: number
+  tiltTextureDensity: number
   dilution: number
   wetEdge: number
   paperTextureId?: string
@@ -168,6 +183,11 @@ const DEFAULTS = {
   lightnessJitter: 0,
   seed: 0x9E3779B9,
   density: 1,
+  tiltSize: 0,
+  tiltRoundness: 0,
+  tiltAngleFollow: 0,
+  tiltScatter: 0,
+  tiltTextureDensity: 0,
   dilution: 0,
   wetEdge: 0,
   paperTextureStrength: 0,
@@ -250,7 +270,16 @@ export class SimpleBrushEngine implements BrushEngine {
     if (!this.lastPoint) {
       if (this.options.curveSmoothing)
         this.spline.push({ ...point, pressure: resolvedPressure, hasPressure: true })
-      const dab = this.makeDab(point.x, point.y, resolvedPressure, 0, this.lastAngle)
+      const dab = this.makeDab(
+        point.x,
+        point.y,
+        resolvedPressure,
+        0,
+        this.lastAngle,
+        false,
+        point.tiltX ?? 0,
+        point.tiltY ?? 0,
+      )
       dabs.push(dab)
       this.lastPoint = point
       this.lastPressure = resolvedPressure
@@ -286,6 +315,8 @@ export class SimpleBrushEngine implements BrushEngine {
       this.strokeDistance,
       this.lastAngle,
       this.options.taperOut > 0,
+      this.lastPoint.tiltX ?? 0,
+      this.lastPoint.tiltY ?? 0,
     )
     dabs.push(dab)
     this.reset()
@@ -297,6 +328,10 @@ export class SimpleBrushEngine implements BrushEngine {
     const ax = prev.x
     const ay = prev.y
     const ap = this.lastPressure
+    const atx = prev.tiltX ?? 0
+    const aty = prev.tiltY ?? 0
+    const btx = point.tiltX ?? 0
+    const bty = point.tiltY ?? 0
     const dx = point.x - ax
     const dy = point.y - ay
     const segLen = Math.hypot(dx, dy)
@@ -323,9 +358,11 @@ export class SimpleBrushEngine implements BrushEngine {
       const px = lerp(ax, point.x, t)
       const py = lerp(ay, point.y, t)
       const pressure = lerp(ap, bp, t)
+      const tiltX = lerp(atx, btx, t)
+      const tiltY = lerp(aty, bty, t)
       const distance = segmentStartDistance + traveled
 
-      dabs.push(this.makeDab(px, py, pressure, distance, strokeAngle))
+      dabs.push(this.makeDab(px, py, pressure, distance, strokeAngle, false, tiltX, tiltY))
       this.lastPressure = pressure
       this.residual = 0
     }
@@ -370,6 +407,8 @@ export class SimpleBrushEngine implements BrushEngine {
     distance: number,
     strokeAngle: number,
     forceTaperEnd = false,
+    tiltXDeg = 0,
+    tiltYDeg = 0,
   ): BrushDab {
     const taper = forceTaperEnd
       ? this.options.taperMinFactor
@@ -377,7 +416,44 @@ export class SimpleBrushEngine implements BrushEngine {
 
     let radius = this.radiusFor(pressure, taper)
     let opacity = this.opacityFor(pressure)
+    let roundness = clampRange(this.options.roundness, 0.05, 1)
     let rotation = this.options.rotation + (this.options.angleFollow ? strokeAngle : 0)
+    let paperTextureStrength = clamp01(this.options.paperTextureStrength)
+    let effectiveScatter = clampRange(this.options.scatter, 0, 4)
+
+    // Spherical planar projection from W3C PointerEvent degree tilt (-90..90).
+    const tilt = evaluateTilt(tiltXDeg, tiltYDeg)
+    if (tilt.effective > 0) {
+      const t = tilt.effective
+      const p = clamp01(pressure)
+      const ts = clampRange(this.options.tiltSize, 0, 2)
+      if (ts > 0)
+        radius *= 1 + t * ts
+
+      const tr = clampRange(this.options.tiltRoundness, 0, 1)
+      if (tr > 0)
+        roundness = clampRange(roundness * (1 - t * tr), 0.05, 1)
+
+      const ta = clampRange(this.options.tiltAngleFollow, 0, 1)
+      if (ta > 0) {
+        const weight = this.options.angleFollow
+          ? clamp01(ta * t)
+          : clamp01(ta * clamp01(t / 0.15))
+        rotation = blendAngleCircular(rotation, this.options.rotation + tilt.azimuthRad, weight)
+      }
+
+      const ttd = clampRange(this.options.tiltTextureDensity, 0, 1)
+      if (ttd > 0) {
+        const toothCurve = t * (1 - 0.55 * p)
+        if ((this.options.paperTextureId !== undefined && this.options.paperTextureId.length > 0) || paperTextureStrength > 0)
+          paperTextureStrength = clamp01(paperTextureStrength + (1 - paperTextureStrength) * toothCurve * ttd)
+        opacity = clamp01(opacity * (1 - 0.35 * ttd * toothCurve))
+      }
+
+      const tsc = clampRange(this.options.tiltScatter, 0, 2)
+      if (tsc > 0)
+        effectiveScatter = clampRange(effectiveScatter + t * tsc * (1 - 0.45 * p), 0, 4)
+    }
 
     if (this.options.sizeJitter > 0) {
       const jitter = clamp01(this.options.sizeJitter)
@@ -395,10 +471,10 @@ export class SimpleBrushEngine implements BrushEngine {
 
     let dabX = x
     let dabY = y
-    if (this.options.scatter > 0 || this.options.scatterAlong > 0) {
+    if (effectiveScatter > 0 || this.options.scatterAlong > 0) {
       const perpAngle = strokeAngle + Math.PI / 2
-      const perpOffset = this.options.scatter > 0
-        ? this.rng.nextSigned() * radius * this.options.scatter
+      const perpOffset = effectiveScatter > 0
+        ? this.rng.nextSigned() * radius * effectiveScatter
         : 0
       const alongOffset = this.options.scatterAlong > 0
         ? this.rng.nextSigned() * radius * this.options.scatterAlong
@@ -413,7 +489,6 @@ export class SimpleBrushEngine implements BrushEngine {
       lightnessJitter: this.options.lightnessJitter,
     })
 
-    const roundness = clampRange(this.options.roundness, 0.05, 1)
     const paperTextureScale = clampRange(this.options.paperTextureScale, 0.1, 16)
 
     return {
@@ -430,7 +505,7 @@ export class SimpleBrushEngine implements BrushEngine {
       dilution: clamp01(this.options.dilution),
       wetEdge: clamp01(this.options.wetEdge),
       paperTextureId: this.options.paperTextureId,
-      paperTextureStrength: clamp01(this.options.paperTextureStrength),
+      paperTextureStrength,
       ...(Math.abs(paperTextureScale - 1) > 1e-4 ? { paperTextureScale } : {}),
       blendMode: this.options.blendMode,
     }
@@ -478,4 +553,48 @@ function clampRange(value: number, min: number, max: number): number {
   if (value > max)
     return max
   return value
+}
+
+const TILT_DEADZONE = 0.05
+const MAX_PLANAR_TILT_DEG = 89.95
+
+function wrapAnglePi(rad: number): number {
+  const tau = Math.PI * 2
+  return (((rad + Math.PI) % tau) + tau) % tau - Math.PI
+}
+
+function blendAngleCircular(base: number, target: number, weight: number): number {
+  const w = clamp01(weight)
+  if (w <= 0)
+    return base
+  if (w >= 1)
+    return target
+  const vx = (1 - w) * Math.cos(base) + w * Math.cos(target)
+  const vy = (1 - w) * Math.sin(base) + w * Math.sin(target)
+  if (vx * vx + vy * vy < 1e-6)
+    return base + wrapAnglePi(target - base) * w
+  return Math.atan2(vy, vx)
+}
+
+function evaluateTilt(tiltXDeg: number, tiltYDeg: number): {
+  azimuthRad: number
+  effective: number
+} {
+  const dx = Number.isFinite(tiltXDeg) ? clampRange(tiltXDeg, -90, 90) : 0
+  const dy = Number.isFinite(tiltYDeg) ? clampRange(tiltYDeg, -90, 90) : 0
+  const maxRad = MAX_PLANAR_TILT_DEG * Math.PI / 180
+  const thetaX = clampRange(dx * Math.PI / 180, -maxRad, maxRad)
+  const thetaY = clampRange(dy * Math.PI / 180, -maxRad, maxRad)
+  const px = Math.tan(thetaX)
+  const py = Math.tan(thetaY)
+  const atHorizon = Math.abs(dx) >= 90 || Math.abs(dy) >= 90
+  const magnitude = atHorizon
+    ? 1
+    : clamp01(Math.atan(Math.hypot(px, py)) / (Math.PI / 2))
+  if (magnitude <= TILT_DEADZONE)
+    return { azimuthRad: 0, effective: 0 }
+
+  const effective = clamp01((magnitude - TILT_DEADZONE) / (1 - TILT_DEADZONE))
+  const azimuthRad = Math.atan2(py, px)
+  return { azimuthRad, effective }
 }

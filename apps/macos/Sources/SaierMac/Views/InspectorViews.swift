@@ -339,6 +339,46 @@ private struct BrushInspectorView: View {
                     .controlSize(.small)
                     .font(MacTypography.caption)
 
+                    ScrubbableSliderRow(
+                        title: L10n.pick(isZh, "倾斜铺宽", "Tilt Size"),
+                        value: Double(snap.brushTiltSize * 100.0),
+                        range: 0...200,
+                        unit: "%",
+                        isZh: isZh
+                    ) { model.setBrushTiltSize(Float($0 / 100.0)) }
+
+                    ScrubbableSliderRow(
+                        title: L10n.pick(isZh, "侧锋扁率", "Tilt Flatten"),
+                        value: Double(snap.brushTiltRoundness * 100.0),
+                        range: 0...100,
+                        unit: "%",
+                        isZh: isZh
+                    ) { model.setBrushTiltRoundness(Float($0 / 100.0)) }
+
+                    ScrubbableSliderRow(
+                        title: L10n.pick(isZh, "方位角跟随", "Tilt Azimuth"),
+                        value: Double(snap.brushTiltAngleFollow * 100.0),
+                        range: 0...100,
+                        unit: "%",
+                        isZh: isZh
+                    ) { model.setBrushTiltAngleFollow(Float($0 / 100.0)) }
+
+                    ScrubbableSliderRow(
+                        title: L10n.pick(isZh, "倾斜散布", "Tilt Scatter"),
+                        value: Double(snap.brushTiltScatter * 100.0),
+                        range: 0...200,
+                        unit: "%",
+                        isZh: isZh
+                    ) { model.setBrushTiltScatter(Float($0 / 100.0)) }
+
+                    ScrubbableSliderRow(
+                        title: L10n.pick(isZh, "倾斜纸纹浓度", "Tilt Texture"),
+                        value: Double(snap.brushTiltTextureDensity * 100.0),
+                        range: 0...100,
+                        unit: "%",
+                        isZh: isZh
+                    ) { model.setBrushTiltTextureDensity(Float($0 / 100.0)) }
+
                     if ["pen", "pencil", "marker", "watercolor", "airbrush", "smudge"].contains(snap.tool) {
                         Divider()
                         if snap.tool != "smudge" {

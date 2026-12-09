@@ -252,7 +252,7 @@ final class MetalCanvasNSView: NSView {
         guard let handle = model.activeHandle else { return }
         if event.subtype == .tabletPoint {
             let tilt = event.tilt
-            saier_studio_set_pen_tilt(handle, Float(tilt.x * 60.0), Float(tilt.y * 60.0))
+            saier_studio_set_pen_tilt(handle, Float(tilt.x * 60.0), Float(-tilt.y * 60.0))
         } else {
             saier_studio_set_pen_tilt(handle, 0.0, 0.0)
         }

@@ -3780,3 +3780,162 @@ fn ruler_focus_persists_across_select_save_reload_overlap_hidden_and_slider_prev
     assert!((focused_small.spec.vp_b[0] - focused_small.spec.vp_a[0]).abs() >= 20.0);
     assert!(focused_small.horizon_screen.is_some());
 }
+
+#[test]
+fn tilt_dynamics_tool_profiles_and_custom_presets_roundtrip() {
+    let mut ctrl = StudioController::new();
+    // Default Pen starts with zero tilt dynamics for clean lineart.
+    let pen_vm = ctrl.view_model();
+    assert_eq!(pen_vm.tool, ActiveTool::Pen);
+    assert_eq!(pen_vm.brush_tilt_size, 0.0);
+
+    // Switching to Pencil activates side-shading tilt profile automatically.
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pencil), 800.0, 600.0);
+    let pencil_vm = ctrl.view_model();
+    assert_eq!(pencil_vm.tool, ActiveTool::Pencil);
+    assert!(pencil_vm.brush_tilt_size > 0.5);
+    assert!(pencil_vm.brush_tilt_roundness > 0.4);
+    assert!(pencil_vm.brush_tilt_angle_follow > 0.8);
+    assert!(pencil_vm.brush_tilt_texture_density > 0.4);
+
+    // Tweaking tilt sliders persists in tool profile & saves/loads via custom preset.
+    ctrl.apply_action(StudioAction::SetBrushTiltSize(1.4), 800.0, 600.0);
+    ctrl.apply_action(StudioAction::SetBrushTiltRoundness(0.75), 800.0, 600.0);
+    ctrl.apply_action(StudioAction::SetBrushTiltAngleFollow(0.8), 800.0, 600.0);
+    ctrl.apply_action(StudioAction::SetBrushTiltScatter(0.6), 800.0, 600.0);
+    ctrl.apply_action(StudioAction::SetBrushTiltTextureDensity(0.85), 800.0, 600.0);
+    ctrl.apply_action(StudioAction::SaveCustomBrushPreset, 800.0, 600.0);
+    let saved_id = ctrl
+        .view_model()
+        .active_custom_preset_id
+        .expect("saved custom preset id");
+
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 800.0, 600.0);
+    assert_eq!(ctrl.view_model().brush_tilt_size, 0.0);
+
+    ctrl.apply_action(
+        StudioAction::SelectCustomBrushPreset(saved_id),
+        800.0,
+        600.0,
+    );
+    let restored = ctrl.view_model();
+    assert!((restored.brush_tilt_size - 1.4).abs() < 1e-4);
+    assert!((restored.brush_tilt_roundness - 0.75).abs() < 1e-4);
+    assert!((restored.brush_tilt_angle_follow - 0.8).abs() < 1e-4);
+    assert!((restored.brush_tilt_scatter - 0.6).abs() < 1e-4);
+    assert!((restored.brush_tilt_texture_density - 0.85).abs() < 1e-4);
+
+    // Non-finite stylus tilt does not poison strokes.
+    ctrl.set_pen_tilt(f32::NAN, 45.0);
+    ctrl.begin_pointer(200.0, 200.0, 0.7, 0.0);
+    ctrl.move_pointer(240.0, 200.0, 0.7, 16.0);
+    ctrl.end_pointer();
+
+    // Vector layer freehand strokes preserve custom tilt overrides in `VectorStrokeStyle`.
+    ctrl.apply_action(StudioAction::AddVectorLayer, 800.0, 600.0);
+    let vec_id = ctrl.view_model().active_layer.unwrap().id;
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pencil), 800.0, 600.0);
+    ctrl.apply_action(StudioAction::SetBrushTiltRoundness(0.0), 800.0, 600.0);
+    ctrl.set_pen_tilt(65.0, 0.0);
+    let [vx0, vy0] = ctrl.doc_to_screen(220.0, 220.0);
+    let [vx1, vy1] = ctrl.doc_to_screen(320.0, 220.0);
+    ctrl.begin_pointer(vx0, vy0, 0.7, 30.0);
+    ctrl.move_pointer(vx1, vy1, 0.7, 46.0);
+    ctrl.end_pointer();
+
+    let snap = ctrl.store().snapshot("main").unwrap();
+    let saier_scene::NodeContent::Vector {
+        strokes,
+        cached_tiles,
+    } = &snap.node(vec_id).unwrap().content
+    else {
+        panic!("expected vector layer node");
+    };
+    assert_eq!(strokes.len(), 1);
+    let vec_preset = saier_brush::preset_for_vector_stroke(&strokes[0]);
+    assert!((vec_preset.tilt_roundness - 0.0).abs() < 1e-5);
+    assert!(strokes[0]
+        .style
+        .as_ref()
+        .is_some_and(|s| s.tilt_dynamics_v2));
+
+    // Legacy vector stroke (style: None) keeps pre-M5-03 legacy tilt evaluator after adding a new stroke or resizing.
+    let legacy_stroke = saier_scene::VectorStroke {
+        id: 999_001,
+        brush_preset_id: "pen".to_owned(),
+        color: [0.0, 0.0, 0.0, 1.0],
+        width: 12.0,
+        opacity: None,
+        style: None,
+        points: std::sync::Arc::new(vec![
+            saier_scene::VectorPoint {
+                x: 80.0,
+                y: 80.0,
+                pressure: 1.0,
+                tilt_x: 0.7,
+                tilt_y: 0.0,
+                corner: true,
+            },
+            saier_scene::VectorPoint {
+                x: 160.0,
+                y: 80.0,
+                pressure: 1.0,
+                tilt_x: 0.7,
+                tilt_y: 0.0,
+                corner: true,
+            },
+        ]),
+    };
+    let legacy_preset = saier_brush::preset_for_vector_stroke(&legacy_stroke);
+    assert!(legacy_preset.legacy_tilt);
+
+    let tiles_before_resize = cached_tiles.clone();
+    ctrl.apply_action(
+        StudioAction::ResizeCanvas {
+            width: 1024,
+            height: 1024,
+            anchor_center: false,
+        },
+        800.0,
+        600.0,
+    );
+    let snap_resized = ctrl.store().snapshot("main").unwrap();
+    let saier_scene::NodeContent::Vector {
+        strokes: resized_strokes,
+        cached_tiles: tiles_after_resize,
+    } = &snap_resized.node(vec_id).unwrap().content
+    else {
+        panic!("expected vector layer node");
+    };
+    assert_eq!(resized_strokes.len(), 1);
+    assert!(!tiles_after_resize.is_empty());
+    let coord = tiles_before_resize.keys().next().copied().unwrap();
+    let t_before = ctrl
+        .store()
+        .pool()
+        .get(tiles_before_resize.get(&coord).copied().unwrap())
+        .unwrap();
+    let t_after = ctrl
+        .store()
+        .pool()
+        .get(tiles_after_resize.get(&coord).copied().unwrap())
+        .unwrap();
+    assert_eq!(t_before.content_hash(), t_after.content_hash());
+
+    // Selecting Bristle tip from Pen then returning to Round Hard must restore Pen's zero tilt defaults.
+    let mut tip_ctrl = StudioController::new();
+    assert_eq!(tip_ctrl.view_model().tool, ActiveTool::Pen);
+    assert_eq!(tip_ctrl.view_model().brush_tilt_size, 0.0);
+    tip_ctrl.apply_action(
+        StudioAction::SelectBuiltinBrushTip("bristle".to_owned()),
+        800.0,
+        600.0,
+    );
+    assert!(tip_ctrl.view_model().brush_tilt_size > 0.4);
+    tip_ctrl.apply_action(
+        StudioAction::SelectBuiltinBrushTip("round-hard".to_owned()),
+        800.0,
+        600.0,
+    );
+    assert_eq!(tip_ctrl.view_model().brush_tilt_size, 0.0);
+}

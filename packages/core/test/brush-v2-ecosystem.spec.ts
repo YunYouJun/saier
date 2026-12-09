@@ -13,6 +13,7 @@ import {
   encodeBrushSharePayload,
   extractAbrBrushTips,
   filterMarketplaceEntries,
+  inferBrushCapabilities,
   installBrushPackage,
   PainterController,
   parseBrushPackage,
@@ -24,6 +25,7 @@ import {
   samplePaper,
   serializeBrushPackage,
   SimpleBrushEngine,
+  SmudgeEngine,
   TiledSurface,
 } from '../src'
 
@@ -313,5 +315,141 @@ describe('brush v2 engine, bitmap assets, packages & marketplace', () => {
     ], { category: 'lineart', query: 'crisp' })
 
     expect(filtered.map(e => e.slug)).toEqual(['a'])
+  })
+
+  it('evaluates tilt/azimuth dynamics deterministically and preserves zero-tilt compatibility', () => {
+    const pencil = DEFAULT_BRUSH_PRESETS.find(p => p.id === 'pencil')!
+    expect(pencil.tiltSize).toBeGreaterThan(0)
+    expect(inferBrushCapabilities(pencil)).toContain('tilt-dynamics')
+
+    const tiltedDabs = (() => {
+      const eng = createBrushEngineFromPreset(pencil)
+      eng.beginStroke({ color: { r: 0, g: 0, b: 0, a: 1 }, baseSize: 20 })
+      return [
+        ...eng.addPoint({ x: 20, y: 20, pressure: 0.6, tiltX: 60, tiltY: 0, time: 0 }),
+        ...eng.addPoint({ x: 80, y: 20, pressure: 0.6, tiltX: 60, tiltY: 0, time: 16 }),
+        ...eng.endStroke(),
+      ]
+    })()
+
+    const uprightDabs = (() => {
+      const eng = createBrushEngineFromPreset(pencil)
+      eng.beginStroke({ color: { r: 0, g: 0, b: 0, a: 1 }, baseSize: 20 })
+      return [
+        ...eng.addPoint({ x: 20, y: 20, pressure: 0.6, time: 0 }),
+        ...eng.addPoint({ x: 80, y: 20, pressure: 0.6, time: 16 }),
+        ...eng.endStroke(),
+      ]
+    })()
+
+    const uprightNoTiltOptions = (() => {
+      const eng = createBrushEngineFromPreset({
+        ...pencil,
+        tiltSize: 0,
+        tiltRoundness: 0,
+        tiltAngleFollow: 0,
+        tiltScatter: 0,
+        tiltTextureDensity: 0,
+      })
+      eng.beginStroke({ color: { r: 0, g: 0, b: 0, a: 1 }, baseSize: 20 })
+      return [
+        ...eng.addPoint({ x: 20, y: 20, pressure: 0.6, time: 0 }),
+        ...eng.addPoint({ x: 80, y: 20, pressure: 0.6, time: 16 }),
+        ...eng.endStroke(),
+      ]
+    })()
+
+    expect(uprightDabs).toEqual(uprightNoTiltOptions)
+    expect(tiltedDabs[0]!.radius).toBeGreaterThan(uprightDabs[0]!.radius)
+    expect(tiltedDabs[0]!.roundness ?? 1).toBeLessThan(uprightDabs[0]!.roundness ?? 1)
+    expect(Math.abs(tiltedDabs[0]!.rotation ?? 1)).toBeLessThan(0.05)
+
+    // Vertical tilt rotates azimuth by +PI/2.
+    const vertEng = createBrushEngineFromPreset(pencil)
+    vertEng.beginStroke({ color: { r: 0, g: 0, b: 0, a: 1 }, baseSize: 20 })
+    const vertStart = vertEng.addPoint({ x: 20, y: 20, pressure: 0.6, tiltX: 0, tiltY: 60, time: 0 })[0]!
+    expect(Math.abs((vertStart.rotation ?? 0) - Math.PI / 2)).toBeLessThan(0.05)
+
+    // Package roundtrip preserves tilt dynamics fields.
+    const pkg = createBrushPackage([pencil])
+    const parsed = parseBrushPackage(serializeBrushPackage(pkg))
+    expect(parsed.presets[0]?.tiltSize).toBe(pencil.tiltSize)
+    expect(parsed.presets[0]?.tiltRoundness).toBe(pencil.tiltRoundness)
+    expect(parsed.presets[0]?.tiltAngleFollow).toBe(pencil.tiltAngleFollow)
+    expect(parsed.presets[0]?.tiltScatter).toBe(pencil.tiltScatter)
+    expect(parsed.presets[0]?.tiltTextureDensity).toBe(pencil.tiltTextureDensity)
+
+    // Spherical planar projection (70 deg, 30 deg -> ~11.87 deg).
+    const diagEng = createBrushEngineFromPreset({ ...pencil, angleFollow: false })
+    diagEng.beginStroke({ color: { r: 0, g: 0, b: 0, a: 1 }, baseSize: 20 })
+    const diagDab = diagEng.addPoint({ x: 20, y: 20, pressure: 0.6, tiltX: 70, tiltY: 30, time: 0 })[0]!
+    expect(Math.abs((diagDab.rotation ?? 0) * 180 / Math.PI - 11.87)).toBeLessThan(0.25)
+
+    // Continuous azimuth follow across +/-pi wrap for marker (partial follow 0.9).
+    const marker = DEFAULT_BRUSH_PRESETS.find(p => p.id === 'marker')!
+    const markerEng = createBrushEngineFromPreset(marker)
+    markerEng.beginStroke({ color: { r: 0, g: 0, b: 0, a: 1 }, baseSize: 20 })
+    const wrapDabs = [
+      ...markerEng.addPoint({ x: 20, y: 50, pressure: 0.8, tiltX: -72, tiltY: 2, time: 0 }),
+      ...markerEng.addPoint({ x: 35, y: 50, pressure: 0.8, tiltX: -72, tiltY: 0.5, time: 8 }),
+      ...markerEng.addPoint({ x: 50, y: 50, pressure: 0.8, tiltX: -72, tiltY: -2, time: 16 }),
+      ...markerEng.endStroke(),
+    ]
+    for (let i = 1; i < wrapDabs.length; i++) {
+      const diff = (wrapDabs[i]!.rotation ?? 0) - (wrapDabs[i - 1]!.rotation ?? 0)
+      const wrapped = (((diff + Math.PI) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2) - Math.PI
+      expect(Math.abs(wrapped)).toBeLessThan(0.15)
+    }
+
+    // 360-degree loop at fixed tilt does not wind up partial azimuth blend.
+    const loopEng = createBrushEngineFromPreset({
+      ...pencil,
+      angleFollow: true,
+      tiltAngleFollow: 0.5,
+      scatter: 0,
+      tiltScatter: 0,
+    })
+    loopEng.beginStroke({ color: { r: 0, g: 0, b: 0, a: 1 }, baseSize: 16 })
+    const loopDabs = []
+    for (let i = 0; i <= 24; i++) {
+      const theta = (i / 24) * Math.PI * 2
+      loopDabs.push(...loopEng.addPoint({
+        x: 100 + Math.cos(theta) * 40,
+        y: 100 + Math.sin(theta) * 40,
+        pressure: 0.7,
+        tiltX: 54,
+        tiltY: 0,
+        time: i * 8,
+      }))
+    }
+    loopDabs.push(...loopEng.endStroke())
+    const rotDiff = (loopDabs.at(-1)!.rotation ?? 0) - (loopDabs[1]!.rotation ?? 0)
+    const wrappedLoopDiff = (((rotDiff + Math.PI) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2) - Math.PI
+    expect(Math.abs(wrappedLoopDiff)).toBeLessThan(0.25)
+
+    // Flattening does not thicken narrow roundness=0.05 tips.
+    const narrowEng = createBrushEngineFromPreset({ ...pencil, roundness: 0.05 })
+    narrowEng.beginStroke({ color: { r: 0, g: 0, b: 0, a: 1 }, baseSize: 20 })
+    const narrowDab = narrowEng.addPoint({ x: 20, y: 20, pressure: 0.5, tiltX: 70, tiltY: 0, time: 0 })[0]!
+    expect(narrowDab.roundness ?? 1).toBeLessThanOrEqual(0.05 + 1e-6)
+
+    // SmudgeEngine.prepareDab preserves tilt-modulated paperTextureStrength.
+    const wet = DEFAULT_BRUSH_PRESETS.find(p => p.id === 'watercolor')!
+    const smudge = new SmudgeEngine({
+      paperTextureId: wet.paperTextureId,
+      paperTextureStrength: 0.4,
+      tiltTextureDensity: 0.8,
+      smudge: 0.65,
+      colorAmount: 0.35,
+    })
+    smudge.beginStroke({ color: { r: 0.2, g: 0.3, b: 0.8, a: 1 }, baseSize: 24 })
+    const rawWetDab = smudge.addPoint({ x: 40, y: 40, pressure: 0.25, tiltX: 70, tiltY: 0, time: 0 })[0]!
+    expect(rawWetDab.paperTextureStrength).toBeGreaterThan(0.4)
+    const prepared = smudge.prepareDab(rawWetDab, { r: 0, g: 0, b: 0, a: 0 })
+    expect(prepared.paperTextureStrength).toBeCloseTo(rawWetDab.paperTextureStrength ?? 0, 5)
+
+    // Non-tilt engines (airbrush, calligraphy) do not falsely advertise tilt-dynamics.
+    const airbrush = DEFAULT_BRUSH_PRESETS.find(p => p.id === 'airbrush')!
+    expect(inferBrushCapabilities({ ...airbrush, tiltSize: 0.8 })).not.toContain('tilt-dynamics')
   })
 })

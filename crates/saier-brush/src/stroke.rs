@@ -22,6 +22,135 @@ fn default_tip_id() -> String {
     "round-hard".to_owned()
 }
 
+pub const TILT_DEADZONE: f32 = 0.05;
+
+/// Evaluated stylus tilt state derived from normalized `(tilt_x, tilt_y)` in `[-1.0, 1.0]`.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct TiltSample {
+    /// Clamped normalized tilt magnitude in `[0.0, 1.0]` (`0` = upright perpendicular to tablet).
+    pub magnitude: f32,
+    /// Stylus altitude angle above the tablet plane in radians (`PI/2` = upright, `0` = flat).
+    pub altitude_rad: f32,
+    /// Stylus azimuth angle in radians (`atan2(tilt_y, tilt_x)`); `0.0` inside deadzone.
+    pub azimuth_rad: f32,
+    /// Effective normalized tilt factor `[0.0, 1.0]` after [`TILT_DEADZONE`] remapping.
+    pub effective: f32,
+}
+
+#[inline]
+fn wrap_angle_pi(rad: f32) -> f32 {
+    (rad + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
+}
+
+#[inline]
+fn blend_angle_circular(base: f32, target: f32, weight: f32) -> f32 {
+    let w = weight.clamp(0.0, 1.0);
+    if w <= 0.0 {
+        return base;
+    }
+    if w >= 1.0 {
+        return target;
+    }
+    let (sb, cb) = base.sin_cos();
+    let (st, ct) = target.sin_cos();
+    let vx = (1.0 - w) * cb + w * ct;
+    let vy = (1.0 - w) * sb + w * st;
+    if vx * vx + vy * vy < 1e-6 {
+        base + wrap_angle_pi(target - base) * w
+    } else {
+        vy.atan2(vx)
+    }
+}
+
+/// Rotates projected 3D stylus tilt vectors from viewport space into document space
+/// so canvas rotation and horizontal flip preserve azimuth and altitude accurately.
+#[must_use]
+pub fn transform_tilt_to_doc(
+    tilt_x: f32,
+    tilt_y: f32,
+    view_rotation_rad: f32,
+    flip_h: bool,
+) -> (f32, f32) {
+    let tx = if tilt_x.is_finite() {
+        tilt_x.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let ty = if tilt_y.is_finite() {
+        tilt_y.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    if tx == 0.0 && ty == 0.0 {
+        return (0.0, 0.0);
+    }
+    let max_rad = 89.95_f32.to_radians();
+    let px = (tx * std::f32::consts::FRAC_PI_2)
+        .clamp(-max_rad, max_rad)
+        .tan();
+    let py = (ty * std::f32::consts::FRAC_PI_2)
+        .clamp(-max_rad, max_rad)
+        .tan();
+    let (s, c) = view_rotation_rad.sin_cos();
+    let mut ux = px * c + py * s;
+    let uy = -px * s + py * c;
+    if flip_h {
+        ux = -ux;
+    }
+    (
+        (ux.atan() / std::f32::consts::FRAC_PI_2).clamp(-1.0, 1.0),
+        (uy.atan() / std::f32::consts::FRAC_PI_2).clamp(-1.0, 1.0),
+    )
+}
+
+/// Evaluates stylus tilt magnitude, altitude, azimuth, and deadzone-remapped factor
+/// using spherical planar projection of `(tilt_x, tilt_y)` axis angles.
+#[must_use]
+pub fn evaluate_tilt(tilt_x: f32, tilt_y: f32) -> TiltSample {
+    let tx = if tilt_x.is_finite() {
+        tilt_x.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let ty = if tilt_y.is_finite() {
+        tilt_y.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let max_rad = 89.95_f32.to_radians();
+    let theta_x = (tx * std::f32::consts::FRAC_PI_2).clamp(-max_rad, max_rad);
+    let theta_y = (ty * std::f32::consts::FRAC_PI_2).clamp(-max_rad, max_rad);
+    let px = theta_x.tan();
+    let py = theta_y.tan();
+    let r = px.hypot(py);
+    let at_horizon = tx.abs() >= 1.0 || ty.abs() >= 1.0;
+    let (magnitude, altitude_rad) = if at_horizon {
+        (1.0, 0.0)
+    } else {
+        let zenith = r.atan().clamp(0.0, std::f32::consts::FRAC_PI_2);
+        let mag = (zenith / std::f32::consts::FRAC_PI_2).clamp(0.0, 1.0);
+        let alt = (std::f32::consts::FRAC_PI_2 - zenith).clamp(0.0, std::f32::consts::FRAC_PI_2);
+        (mag, alt)
+    };
+    if magnitude <= TILT_DEADZONE {
+        TiltSample {
+            magnitude,
+            altitude_rad,
+            azimuth_rad: 0.0,
+            effective: 0.0,
+        }
+    } else {
+        let effective = ((magnitude - TILT_DEADZONE) / (1.0 - TILT_DEADZONE)).clamp(0.0, 1.0);
+        let azimuth_rad = py.atan2(px);
+        TiltSample {
+            magnitude,
+            altitude_rad,
+            azimuth_rad,
+            effective,
+        }
+    }
+}
+
 /// Optional author metadata for shared/marketplace presets.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrushAuthor {
@@ -85,6 +214,19 @@ pub struct BrushPreset {
     pub blending: f32,
     #[serde(default)]
     pub keep_opacity: bool,
+    #[serde(default)]
+    pub tilt_size: f32,
+    #[serde(default)]
+    pub tilt_roundness: f32,
+    #[serde(default)]
+    pub tilt_angle_follow: f32,
+    #[serde(default)]
+    pub tilt_scatter: f32,
+    #[serde(default)]
+    pub tilt_texture_density: f32,
+    /// Pre-M5-03 legacy tilt evaluator toggle for unversioned vector/trajectory replay.
+    #[serde(default, skip)]
+    pub legacy_tilt: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<BrushAuthor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -133,6 +275,12 @@ impl BrushPreset {
             wet_edge: 0.0,
             blending: 0.0,
             keep_opacity: false,
+            tilt_size: 0.0,
+            tilt_roundness: 0.0,
+            tilt_angle_follow: 0.0,
+            tilt_scatter: 0.0,
+            tilt_texture_density: 0.0,
+            legacy_tilt: false,
             author: None,
             license: None,
         }
@@ -159,6 +307,11 @@ impl BrushPreset {
                 max: 1.0,
             },
             tip_id: "airbrush-soft".to_owned(),
+            tilt_size: 0.35,
+            tilt_roundness: 0.30,
+            tilt_angle_follow: 0.85,
+            tilt_scatter: 0.0,
+            tilt_texture_density: 0.0,
             ..Self::default_pen(radius)
         }
     }
@@ -187,6 +340,11 @@ impl BrushPreset {
             texture_strength: 0.45,
             texture_scale: 1.0,
             tip_id: "pencil-grain".to_owned(),
+            tilt_size: 0.90,
+            tilt_roundness: 0.65,
+            tilt_angle_follow: 1.0,
+            tilt_scatter: 0.25,
+            tilt_texture_density: 0.70,
             ..Self::default_pen(radius)
         }
     }
@@ -222,6 +380,11 @@ impl BrushPreset {
             size_jitter: 0.22,
             opacity_jitter: 0.12,
             angle_jitter: 0.35,
+            tilt_size: 1.15,
+            tilt_roundness: 0.72,
+            tilt_angle_follow: 1.0,
+            tilt_scatter: 0.40,
+            tilt_texture_density: 0.85,
             ..Self::default_pen(radius)
         }
     }
@@ -257,6 +420,11 @@ impl BrushPreset {
             size_jitter: 0.20,
             opacity_jitter: 0.08,
             angle_jitter: 0.30,
+            tilt_size: 0.75,
+            tilt_roundness: 0.55,
+            tilt_angle_follow: 0.90,
+            tilt_scatter: 0.25,
+            tilt_texture_density: 0.65,
             ..Self::default_pen(radius)
         }
     }
@@ -284,6 +452,11 @@ impl BrushPreset {
             tip_id: "marker-chisel".to_owned(),
             roundness: 0.45,
             rotation: -0.45,
+            tilt_size: 0.35,
+            tilt_roundness: 0.35,
+            tilt_angle_follow: 0.90,
+            tilt_scatter: 0.0,
+            tilt_texture_density: 0.0,
             ..Self::default_pen(radius)
         }
     }
@@ -317,6 +490,11 @@ impl BrushPreset {
             blending: 0.65,
             size_jitter: 0.04,
             tip_id: "watercolor-wet".to_owned(),
+            tilt_size: 0.45,
+            tilt_roundness: 0.40,
+            tilt_angle_follow: 0.75,
+            tilt_scatter: 0.0,
+            tilt_texture_density: 0.35,
             ..Self::default_pen(radius)
         }
     }
@@ -336,6 +514,11 @@ impl BrushPreset {
             angle_follow: true,
             blending: 0.35,
             persistence: 0.65,
+            tilt_size: 0.65,
+            tilt_roundness: 0.55,
+            tilt_angle_follow: 0.85,
+            tilt_scatter: 0.0,
+            tilt_texture_density: 0.20,
             ..Self::default_pen(radius)
         }
     }
@@ -355,6 +538,11 @@ impl BrushPreset {
             angle_follow: true,
             blending: 0.40,
             persistence: 0.70,
+            tilt_size: 0.80,
+            tilt_roundness: 0.60,
+            tilt_angle_follow: 1.0,
+            tilt_scatter: 0.0,
+            tilt_texture_density: 0.25,
             ..Self::default_pen(radius)
         }
     }
@@ -738,21 +926,63 @@ fn make_dab(
         } else {
             0.0
         };
+    let mut texture_strength = preset.texture_strength.clamp(0.0, 1.0);
+    let mut effective_scatter = preset.scatter.clamp(0.0, 4.0);
 
-    // Stylus tilt dynamics: flatten & orient brush footprint when tilted past deadzone (0.05).
-    // Zero tilt leaves radius/roundness/rotation bit-identical for deterministic golden baselines.
-    let tilt_mag = point.tilt_x.hypot(point.tilt_y).clamp(0.0, 1.0);
-    if tilt_mag > 0.05 {
-        roundness = (roundness * (1.0 - tilt_mag * 0.55)).clamp(0.12, 1.0);
-        radius *= 1.0 + tilt_mag * 0.65;
-        let tilt_angle = point.tilt_y.atan2(point.tilt_x);
-        if preset.angle_follow {
-            let delta = (tilt_angle - rotation + std::f32::consts::PI)
-                .rem_euclid(std::f32::consts::TAU)
-                - std::f32::consts::PI;
-            rotation += delta * (tilt_mag * 0.5);
-        } else {
-            rotation = preset.rotation + tilt_angle;
+    if preset.legacy_tilt {
+        let tilt_mag = point.tilt_x.hypot(point.tilt_y).clamp(0.0, 1.0);
+        if tilt_mag > 0.05 {
+            roundness = (roundness * (1.0 - tilt_mag * 0.55)).clamp(0.12, 1.0);
+            radius *= 1.0 + tilt_mag * 0.65;
+            let tilt_angle = point.tilt_y.atan2(point.tilt_x);
+            if preset.angle_follow {
+                let delta = wrap_angle_pi(tilt_angle - rotation);
+                rotation += delta * (tilt_mag * 0.5);
+            } else {
+                rotation = preset.rotation + tilt_angle;
+            }
+        }
+    } else {
+        // Stylus tilt dynamics: flatten & orient brush footprint when tilted past deadzone (0.05).
+        // Zero tilt leaves radius/roundness/rotation/scatter/texture bit-identical for deterministic baselines.
+        let tilt = evaluate_tilt(point.tilt_x, point.tilt_y);
+        if tilt.effective > 0.0 {
+            let t = tilt.effective;
+            let p = point.pressure.clamp(0.0, 1.0);
+            let ts = preset.tilt_size.clamp(0.0, 2.0);
+            if ts > 0.0 {
+                radius *= 1.0 + t * ts;
+            }
+            let tr = preset.tilt_roundness.clamp(0.0, 1.0);
+            if tr > 0.0 {
+                roundness = (roundness * (1.0 - t * tr)).clamp(0.05, 1.0);
+            }
+            let ta = preset.tilt_angle_follow.clamp(0.0, 1.0);
+            if ta > 0.0 {
+                let weight = if preset.angle_follow {
+                    (ta * t).clamp(0.0, 1.0)
+                } else {
+                    let conf = (t / 0.15).clamp(0.0, 1.0);
+                    (ta * conf).clamp(0.0, 1.0)
+                };
+                rotation =
+                    blend_angle_circular(rotation, preset.rotation + tilt.azimuth_rad, weight);
+            }
+            let ttd = preset.tilt_texture_density.clamp(0.0, 1.0);
+            if ttd > 0.0 {
+                let tooth_curve = t * (1.0 - 0.55 * p);
+                if preset.texture_kind != BrushTextureKind::None || texture_strength > 0.0 {
+                    texture_strength = (texture_strength
+                        + (1.0 - texture_strength) * tooth_curve * ttd)
+                        .clamp(0.0, 1.0);
+                }
+                opacity = (opacity * (1.0 - 0.35 * ttd * tooth_curve)).clamp(0.0, 1.0);
+            }
+            let tsc = preset.tilt_scatter.clamp(0.0, 2.0);
+            if tsc > 0.0 {
+                effective_scatter =
+                    (effective_scatter + t * tsc * (1.0 - 0.45 * p)).clamp(0.0, 4.0);
+            }
         }
     }
 
@@ -771,9 +1001,9 @@ fn make_dab(
 
     let mut x = point.x;
     let mut y = point.y;
-    if preset.scatter > 0.0 {
+    if effective_scatter > 0.0 {
         let perp = stroke_angle + std::f32::consts::FRAC_PI_2;
-        let offset = (rng.next_f32() * 2.0 - 1.0) * radius * preset.scatter.clamp(0.0, 4.0);
+        let offset = (rng.next_f32() * 2.0 - 1.0) * radius * effective_scatter;
         x += perp.cos() * offset;
         y += perp.sin() * offset;
     }
@@ -786,7 +1016,7 @@ fn make_dab(
         hardness: preset.hardness.clamp(0.0, 1.0),
         color,
         texture_kind: preset.texture_kind,
-        texture_strength: preset.texture_strength,
+        texture_strength,
         texture_scale: preset.texture_scale,
         texture_edge_only: preset.texture_edge_only.clamp(0.0, 1.0),
         roundness,

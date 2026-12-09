@@ -203,6 +203,8 @@ M12 = P15-05..06   // 受限 PSD 互通 —— “能与其它绘画工具交换
 
 每个 M 结束：demo 可用 + 验收标准全过 + 一次提交 / 发版。
 
+> 注：以上 `P0–P16` 为 Web / 在线运行时与协作生态路线；原生桌面引擎线（Rust + wgpu + MCP）的 `M1–M4` 见 [Native Engine](./native-engine)，后续专业深度打磨 `M5–M8` 见 [Studio Pro Roadmap (M5–M8)](./studio-pro-roadmap)。
+
 ## Risks & 排序回顾 {#risks}
 
 对整体排序的一次自检（诚实版）。**总判断：排序合理**，关键路径 `P0-02 → P1 → …` 正确，[D1](./decisions#d1)「RenderTexture 先行、tile 后置」让早期可交付。已知风险与校准：

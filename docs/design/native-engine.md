@@ -153,3 +153,7 @@ saier-gpu ───────────┴───────────�
 - **后续演进**：M4 已覆盖核心引擎与原型桌面验证；引擎架构确立为 **Rust 核心内核（`saier-{scene,brush,command,gpu,mcp,storage,timelapse}` + `StudioController`）+ 多桌面薄壳并存**：
   - **macOS 原生旗舰壳（`crates/saier-studio-ffi` + `apps/macos`）**：SwiftUI + AppKit 原生壳（Unified Toolbar、`NSMenu`、`.inspector()`、CoreText、SF Symbols），画布 `NSView` 直接将 `CAMetalLayer` 绑定给 Rust `wgpu` 与 `CADisplayLink` 按需渲染，兼顾 240Hz 数位笔热路径与完整 Apple Pro Apps 体验（含 AI 提案对比栏、参考图浮窗、3D 人偶与 Blender 桥接浮窗、延时录制与回放、对称/尺规、图层蒙版与滤镜调色，通过 `pnpm studio:macos:native:app` / `studio:macos:native:release` 构建分发）。
   - **跨平台通用壳（`crates/saier-studio`：`SDL3 + wgpu + egui`）**：继续服务 Windows / Linux 及无 Xcode 环境的跨平台桌面交付；后续引擎侧继续推进系统硬件视频编码（VideoToolbox / MediaFoundation）、GPU 常驻瓦片直绘与数位板压感深度增强。
+
+### M5–M8 后续专业深度打磨
+
+M1–M4 完成之后，针对 SAI2 级专业绘画体验的剩余核心门槛（画布缩放 Mipmap 抗锯齿、透视尺画布手柄、Tilt 动力学、GPU Tile Atlas + 200px+ 湿画混色 GPU 化、Windows 原生 `wintab32.dll`、画布直编文字、ICC/Display P3 色彩管理及 `.sai2` 工程导入）已拆解为可依次推进的 4 个里程碑，详见 [Studio Pro Roadmap (M5–M8)](./studio-pro-roadmap)。

@@ -61,6 +61,7 @@ const DESIGN_EN: DefaultTheme.NavItemWithLink[] = [
   { text: 'Watermark Workbench & PSD', link: '/design/watermark-workbench' },
   { text: 'Cloud Rooms', link: '/design/cloud-rooms' },
   { text: 'Native Engine (Rust + MCP)', link: '/design/native-engine' },
+  { text: 'Studio Pro Roadmap (M5–M8)', link: '/design/studio-pro-roadmap' },
   { text: '3D Reference & Blender Bridge', link: '/design/3d-reference-and-blender' },
   { text: 'Brush Studio & Marketplace', link: '/design/brush-ecosystem' },
   { text: 'Release Engineering', link: '/design/release-engineering' },
@@ -73,6 +74,8 @@ const DESIGN_EN: DefaultTheme.NavItemWithLink[] = [
 const DESIGN_ZH: DefaultTheme.NavItemWithLink[] = DESIGN_EN.map((item) => {
   if (item.link === '/design/brand')
     return { ...item, text: '品牌与色彩' }
+  if (item.link === '/design/studio-pro-roadmap')
+    return { ...item, text: 'Studio 专业路线图 (M5–M8)' }
   if (item.link === '/design/cloudbase-migration')
     return { ...item, text: 'CloudBase 退出与迁移' }
   return item

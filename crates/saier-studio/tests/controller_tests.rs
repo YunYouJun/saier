@@ -3128,3 +3128,52 @@ fn codex_cycle2_regression_suite() {
         &water_rgba[wi..wi + 4]
     );
 }
+
+#[test]
+fn incremental_navigator_cached_layer_thumbs_and_overlay_subrect_work() {
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewDocumentTab {
+            width: 256,
+            height: 256,
+        },
+        800.0,
+        600.0,
+    );
+    let _ = ctrl.sync_committed_cache_full();
+    ctrl.refresh_layer_thumbnails();
+    ctrl.refresh_navigator_thumbnail();
+
+    let bg_id = ctrl.view_model().layers.last().unwrap().id;
+    let bg_thumb_before = ctrl.layer_thumbnail_rgba(bg_id).unwrap().to_vec();
+
+    // Draw a localized stroke on a second layer, flush dirty rects, and incrementally refresh Navigator.
+    ctrl.apply_action(StudioAction::AddRasterLayer, 800.0, 600.0);
+    ctrl.apply_action(StudioAction::SetColor([0.9, 0.1, 0.2, 1.0]), 800.0, 600.0);
+    let [sx0, sy0] = ctrl.doc_to_screen(40.0, 40.0);
+    let [sx1, sy1] = ctrl.doc_to_screen(88.0, 88.0);
+    ctrl.begin_pointer(sx0, sy0, 1.0, 0.0);
+    ctrl.move_pointer(sx1, sy1, 1.0, 10.0);
+    let _ = ctrl.flush_live_dirty_rects();
+    ctrl.end_pointer();
+    let _ = ctrl.flush_live_dirty_rects();
+
+    ctrl.refresh_navigator_thumbnail();
+    ctrl.refresh_layer_thumbnails();
+    let incremental_nav = ctrl.navigator_rgba().to_vec();
+    assert_eq!(
+        ctrl.layer_thumbnail_rgba(bg_id).unwrap(),
+        bg_thumb_before.as_slice()
+    );
+
+    // Force a full rebuild and verify incremental Navigator matches full area downsampling.
+    let mut full_ctrl_copy = ctrl.composite_committed_rgba().unwrap();
+    let expected_nav = saier_scene::downsample_rgba8_area(&full_ctrl_copy, 256, 256, 256, 256);
+    full_ctrl_copy.clear();
+    assert_eq!(incremental_nav, expected_nav);
+
+    // Free Transform drag emits a tight overlay dirty subrect strictly smaller than the full canvas.
+    ctrl.apply_action(StudioAction::BeginFreeTransform, 800.0, 600.0);
+    let first_sub = ctrl.take_overlay_dirty_subrect().expect("tight ft subrect");
+    assert!(first_sub.0.width < 256 && first_sub.0.height < 256);
+}

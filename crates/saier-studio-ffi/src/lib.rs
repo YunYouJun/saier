@@ -283,7 +283,18 @@ impl SaierStudioHandle {
         }
 
         if canvas_textures_ready && self.ctrl.overlay_dirty {
-            frame.upload_overlay(&gs.gpu.queue, self.ctrl.overlay_rgba());
+            if let Some((rect, sub_rgba)) = self.ctrl.take_overlay_dirty_subrect() {
+                frame.upload_overlay_subrect(
+                    &gs.gpu.queue,
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                    &sub_rgba,
+                );
+            } else {
+                frame.upload_overlay(&gs.gpu.queue, self.ctrl.overlay_rgba());
+            }
             self.ctrl.overlay_dirty = false;
         }
         if canvas_textures_ready && self.ctrl.proposal_dirty {
@@ -317,7 +328,7 @@ impl SaierStudioHandle {
             frame.clear_live_stroke(&mut encoder);
         }
 
-        frame.render(&mut encoder, &view);
+        frame.render(&gs.gpu.device, &gs.gpu.queue, &mut encoder, &view);
         gs.gpu.queue.submit(Some(encoder.finish()));
         frame.present(&gs.gpu.queue);
 

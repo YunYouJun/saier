@@ -2258,6 +2258,10 @@ struct FilterPreviewState {
     override_tiles: HashMap<TileCoord, TileBuffer>,
 }
 
+type LayerThumbKey = (u32, u32, Arc<BTreeMap<TileCoord, TileId>>);
+type TileThumbCacheKey = (u32, u32, TileCoord, TileId);
+type TileThumbContrib = Vec<(u16, [f32; 4])>;
+
 /// Framework-agnostic headless controller driving `Saier Studio`.
 pub struct StudioController {
     canvas_w: u32,
@@ -2401,16 +2405,23 @@ pub struct StudioController {
     active_fill_spread: Option<ActiveFillSpread>,
     pending_fill_spread_rect: Option<(RectU32, Vec<u8>)>,
     overlay_rgba: Vec<u8>,
+    overlay_prev_bounds: Option<RectU32>,
+    overlay_dirty_rect: Option<RectU32>,
     pub overlay_dirty: bool,
     pub committed_dirty: bool,
     pub thumbnails_dirty: bool,
     pub proposal_dirty: bool,
     layer_thumbnails: HashMap<NodeId, Vec<u8>>,
+    layer_thumb_keys: HashMap<NodeId, LayerThumbKey>,
+    tile_thumb_contrib_cache: HashMap<TileThumbCacheKey, TileThumbContrib>,
     thumbnails_revision: u64,
     navigator_rgba: Vec<u8>,
+    navigator_dirty_rects: Vec<RectU32>,
+    navigator_needs_full_rebuild: bool,
     navigator_revision: u64,
     split_preview_w: u32,
     split_preview_h: u32,
+    split_preview_grayscale: bool,
     split_preview_rgba: Vec<u8>,
     split_preview_revision: u64,
     active_proposal_id: Option<String>,
@@ -2770,16 +2781,23 @@ impl StudioController {
             active_fill_spread: None,
             pending_fill_spread_rect: None,
             overlay_rgba: vec![0u8; (CANVAS_W * CANVAS_H * 4) as usize],
+            overlay_prev_bounds: None,
+            overlay_dirty_rect: None,
             overlay_dirty: false,
             committed_dirty: true,
             thumbnails_dirty: false,
             proposal_dirty: false,
             layer_thumbnails: HashMap::new(),
+            layer_thumb_keys: HashMap::new(),
+            tile_thumb_contrib_cache: HashMap::new(),
             thumbnails_revision: 0,
             navigator_rgba: vec![250u8; (NAV_SIZE * NAV_SIZE * 4) as usize],
+            navigator_dirty_rects: Vec::new(),
+            navigator_needs_full_rebuild: true,
             navigator_revision: 0,
             split_preview_w: 0,
             split_preview_h: 0,
+            split_preview_grayscale: false,
             split_preview_rgba: Vec::new(),
             split_preview_revision: 0,
             active_proposal_id: None,
@@ -2908,7 +2926,13 @@ impl StudioController {
             self.canvas_w = nw;
             self.canvas_h = nh;
             self.overlay_rgba = vec![0u8; (nw as usize) * (nh as usize) * 4];
+            self.overlay_prev_bounds = None;
+            self.overlay_dirty_rect = None;
             self.committed_rgba_cache.clear();
+            self.navigator_dirty_rects.clear();
+            self.navigator_needs_full_rebuild = true;
+            self.layer_thumb_keys.clear();
+            self.tile_thumb_contrib_cache.clear();
             self.selection = SelectionMask::new_empty(nw, nh);
             self.rebuild_selection_contours();
             self.free_transform = None;
@@ -3197,6 +3221,7 @@ impl StudioController {
 
         self.ensure_committed_cache_size();
         self.patch_committed_cache_rect(bounds, &blended);
+        self.navigator_dirty_rects.push(bounds);
         self.pending_fill_spread_rect = Some((bounds, blended));
         true
     }
@@ -3360,6 +3385,8 @@ impl StudioController {
         self.committed_rgba_cache = rgba;
         self.live_dirty_tiles.clear();
         self.committed_dirty = false;
+        self.navigator_dirty_rects.clear();
+        self.navigator_needs_full_rebuild = true;
         self.active_layer_cache.invalidate();
         Some(&self.committed_rgba_cache)
     }
@@ -3486,6 +3513,7 @@ impl StudioController {
                 continue;
             }
             self.patch_committed_cache_rect(rect, &roi_rgba);
+            self.navigator_dirty_rects.push(rect);
             out.push((rect, roi_rgba));
         }
         if let Some(fill_rect) = pending_fill {
@@ -3580,6 +3608,7 @@ impl StudioController {
         }
         self.ensure_committed_cache_size();
         self.patch_committed_cache_rect(rect, &roi_rgba);
+        self.navigator_dirty_rects.push(rect);
         Some((rect, roi_rgba))
     }
 
@@ -3704,41 +3733,59 @@ impl StudioController {
         ])
     }
 
-    fn build_layer_thumbnail_rgba(
-        tiles: &std::collections::BTreeMap<TileCoord, TileId>,
-        pool: &saier_scene::TilePool,
-        canvas_w: u32,
-        canvas_h: u32,
+    fn build_layer_thumbnail_cached(
+        &mut self,
+        nid: NodeId,
+        tiles: &Arc<BTreeMap<TileCoord, TileId>>,
     ) -> Vec<u8> {
-        let px_count = (THUMB_SIZE as usize) * (THUMB_SIZE as usize);
-        let mut rgba = vec![0u8; px_count * 4];
-        if !tiles.is_empty() && canvas_w > 0 && canvas_h > 0 {
-            for ty_i in 0..THUMB_SIZE {
-                let doc_y = ((ty_i * canvas_h + canvas_h / (2 * THUMB_SIZE)) / THUMB_SIZE)
-                    .min(canvas_h - 1) as i32;
-                for tx_i in 0..THUMB_SIZE {
-                    let doc_x = ((tx_i * canvas_w + canvas_w / (2 * THUMB_SIZE)) / THUMB_SIZE)
-                        .min(canvas_w - 1) as i32;
-                    let coord = TileCoord::from_pixel(doc_x, doc_y);
-                    let Some(tid) = tiles.get(&coord) else {
-                        continue;
-                    };
-                    let Some(tile) = pool.get(*tid) else {
-                        continue;
-                    };
-                    let (ox, oy) = coord.pixel_origin();
-                    let raw = tile.get_pixel((doc_x - ox) as u32, (doc_y - oy) as u32);
-                    let a = u16_to_f32(raw[3]).clamp(0.0, 1.0);
-                    if a > 1e-4 {
-                        let idx = ((ty_i * THUMB_SIZE + tx_i) as usize) * 4;
-                        rgba[idx] = linear_to_srgb_u8(u16_to_f32(raw[0]) / a);
-                        rgba[idx + 1] = linear_to_srgb_u8(u16_to_f32(raw[1]) / a);
-                        rgba[idx + 2] = linear_to_srgb_u8(u16_to_f32(raw[2]) / a);
-                        rgba[idx + 3] = (a * 255.0).round() as u8;
-                    }
+        if let Some((cw, ch, cached_arc)) = self.layer_thumb_keys.get(&nid) {
+            if *cw == self.canvas_w
+                && *ch == self.canvas_h
+                && (Arc::ptr_eq(cached_arc, tiles) || cached_arc.as_ref() == tiles.as_ref())
+            {
+                if let Some(existing) = self.layer_thumbnails.get(&nid) {
+                    return existing.clone();
                 }
             }
         }
+        let px_count = (THUMB_SIZE as usize) * (THUMB_SIZE as usize);
+        let rgba = if tiles.is_empty() || self.canvas_w == 0 || self.canvas_h == 0 {
+            vec![0u8; px_count * 4]
+        } else {
+            let pool = self.router.store().pool();
+            let mut accum = vec![[0.0_f32; 4]; px_count];
+            if self.tile_thumb_contrib_cache.len() > 2048 {
+                self.tile_thumb_contrib_cache.clear();
+            }
+            for (&coord, &tid) in tiles.iter() {
+                let key = (self.canvas_w, self.canvas_h, coord, tid);
+                if !self.tile_thumb_contrib_cache.contains_key(&key) {
+                    if let Some(tile) = pool.get(tid) {
+                        let contrib = saier_scene::compute_tile_thumbnail_contrib(
+                            coord,
+                            tile,
+                            self.canvas_w,
+                            self.canvas_h,
+                            THUMB_SIZE,
+                            THUMB_SIZE,
+                        );
+                        self.tile_thumb_contrib_cache.insert(key, contrib);
+                    }
+                }
+                if let Some(contrib) = self.tile_thumb_contrib_cache.get(&key) {
+                    for &(cell_idx, val) in contrib {
+                        let dst = &mut accum[usize::from(cell_idx)];
+                        dst[0] += val[0];
+                        dst[1] += val[1];
+                        dst[2] += val[2];
+                        dst[3] += val[3];
+                    }
+                }
+            }
+            saier_scene::finalize_thumbnail_accum(&accum)
+        };
+        self.layer_thumb_keys
+            .insert(nid, (self.canvas_w, self.canvas_h, Arc::clone(tiles)));
         rgba
     }
 
@@ -3750,15 +3797,10 @@ impl StudioController {
         let Some(node) = snap.node(self.active_layer) else {
             return;
         };
-        let Some(tiles) = node.tiles() else {
+        let Some(tiles) = node.tiles().map(Arc::clone) else {
             return;
         };
-        let rgba = Self::build_layer_thumbnail_rgba(
-            tiles,
-            self.router.store().pool(),
-            self.canvas_w,
-            self.canvas_h,
-        );
+        let rgba = self.build_layer_thumbnail_cached(self.active_layer, &tiles);
         self.layer_thumbnails.insert(self.active_layer, rgba);
         self.thumbnails_revision = self.thumbnails_revision.wrapping_add(1);
     }
@@ -3768,22 +3810,22 @@ impl StudioController {
         let Ok(snap) = self.router.store().snapshot("main") else {
             return;
         };
-        let pool = self.router.store().pool();
-        let mut next = HashMap::new();
+        let entries: Vec<(NodeId, Arc<BTreeMap<TileCoord, TileId>>)> = snap
+            .nodes
+            .iter()
+            .filter(|(&nid, _)| nid != snap.root_id)
+            .filter_map(|(&nid, node)| node.tiles().map(|t| (nid, Arc::clone(t))))
+            .collect();
 
-        for (&nid, node) in snap.nodes.iter() {
-            if nid == snap.root_id {
-                continue;
-            }
-            let Some(tiles) = node.tiles() else {
-                continue;
-            };
-            next.insert(
-                nid,
-                Self::build_layer_thumbnail_rgba(tiles, pool, self.canvas_w, self.canvas_h),
-            );
+        let mut next = HashMap::with_capacity(entries.len());
+        let mut live_ids = HashSet::with_capacity(entries.len());
+        for (nid, tiles) in entries {
+            live_ids.insert(nid);
+            let thumb = self.build_layer_thumbnail_cached(nid, &tiles);
+            next.insert(nid, thumb);
         }
 
+        self.layer_thumb_keys.retain(|id, _| live_ids.contains(id));
         self.layer_thumbnails = next;
         self.thumbnails_revision = self.thumbnails_revision.wrapping_add(1);
     }
@@ -3801,6 +3843,78 @@ impl StudioController {
     /// Rebuilds the `256x256` flattened Navigator preview thumbnail from the active canvas cache.
     pub fn refresh_navigator_thumbnail(&mut self) {
         let expected_len = (self.canvas_w as usize) * (self.canvas_h as usize) * 4;
+        let nav_expected_len = (NAV_SIZE as usize) * (NAV_SIZE as usize) * 4;
+
+        if !self.navigator_needs_full_rebuild
+            && !self.committed_dirty
+            && self.navigator_rgba.len() == nav_expected_len
+            && self.committed_rgba_cache.len() == expected_len
+        {
+            let rects = std::mem::take(&mut self.navigator_dirty_rects);
+            if !rects.is_empty() {
+                for &rect in &rects {
+                    saier_scene::downsample_rgba8_area_subrect(
+                        &self.committed_rgba_cache,
+                        self.canvas_w,
+                        self.canvas_h,
+                        &mut self.navigator_rgba,
+                        NAV_SIZE,
+                        NAV_SIZE,
+                        rect,
+                    );
+                }
+                self.navigator_revision = self.navigator_revision.wrapping_add(1);
+            }
+            if matches!(
+                self.workspace_layout.split_view,
+                SplitViewMode::CanvasPreview | SplitViewMode::CanvasMirror
+            ) {
+                let (sw, sh) = split_preview_dimensions(self.canvas_w, self.canvas_h);
+                let split_ready = self.split_preview_w == sw
+                    && self.split_preview_h == sh
+                    && self.split_preview_rgba.len() == (sw as usize) * (sh as usize) * 4
+                    && self.split_preview_grayscale == self.workspace_layout.split_grayscale;
+                if split_ready {
+                    if !rects.is_empty() {
+                        for &rect in &rects {
+                            let [dx0, dy0, dx1, dy1] = saier_scene::downsample_rgba8_area_subrect(
+                                &self.committed_rgba_cache,
+                                self.canvas_w,
+                                self.canvas_h,
+                                &mut self.split_preview_rgba,
+                                sw,
+                                sh,
+                                rect,
+                            );
+                            if self.workspace_layout.split_grayscale {
+                                convert_rgba_rect_grayscale(
+                                    &mut self.split_preview_rgba,
+                                    sw,
+                                    dx0,
+                                    dy0,
+                                    dx1,
+                                    dy1,
+                                );
+                            }
+                        }
+                        self.split_preview_revision = self.split_preview_revision.wrapping_add(1);
+                    }
+                } else if let Some((bw, bh, buf)) = build_split_preview_rgba(
+                    self.canvas_w,
+                    self.canvas_h,
+                    self.workspace_layout.split_grayscale,
+                    &self.committed_rgba_cache,
+                ) {
+                    self.split_preview_w = bw;
+                    self.split_preview_h = bh;
+                    self.split_preview_grayscale = self.workspace_layout.split_grayscale;
+                    self.split_preview_rgba = buf;
+                    self.split_preview_revision = self.split_preview_revision.wrapping_add(1);
+                }
+            }
+            return;
+        }
+
         let fallback;
         let full: &[u8] =
             if self.committed_rgba_cache.len() == expected_len && !self.committed_dirty {
@@ -3812,19 +3926,15 @@ impl StudioController {
                 fallback = rendered;
                 &fallback
             };
-        let mut nav = vec![0u8; (NAV_SIZE as usize) * (NAV_SIZE as usize) * 4];
-        for ny in 0..NAV_SIZE {
-            let sy = ((ny * self.canvas_h + self.canvas_h / (2 * NAV_SIZE)) / NAV_SIZE)
-                .min(self.canvas_h - 1);
-            for nx in 0..NAV_SIZE {
-                let sx = ((nx * self.canvas_w + self.canvas_w / (2 * NAV_SIZE)) / NAV_SIZE)
-                    .min(self.canvas_w - 1);
-                let src_idx = ((sy * self.canvas_w + sx) as usize) * 4;
-                let dst_idx = ((ny * NAV_SIZE + nx) as usize) * 4;
-                nav[dst_idx..dst_idx + 4].copy_from_slice(&full[src_idx..src_idx + 4]);
-            }
-        }
-        self.navigator_rgba = nav;
+        self.navigator_rgba = saier_scene::downsample_rgba8_area(
+            full,
+            self.canvas_w,
+            self.canvas_h,
+            NAV_SIZE,
+            NAV_SIZE,
+        );
+        self.navigator_needs_full_rebuild = false;
+        self.navigator_dirty_rects.clear();
         self.navigator_revision = self.navigator_revision.wrapping_add(1);
         if matches!(
             self.workspace_layout.split_view,
@@ -3838,6 +3948,7 @@ impl StudioController {
             ) {
                 self.split_preview_w = sw;
                 self.split_preview_h = sh;
+                self.split_preview_grayscale = self.workspace_layout.split_grayscale;
                 self.split_preview_rgba = buf;
                 self.split_preview_revision = self.split_preview_revision.wrapping_add(1);
             }
@@ -3877,6 +3988,40 @@ impl StudioController {
     #[must_use]
     pub fn overlay_rgba(&self) -> &[u8] {
         &self.overlay_rgba
+    }
+
+    /// Takes the tight dirty sub-rect of `overlay_rgba` for incremental GPU upload if smaller than full canvas.
+    pub fn take_overlay_dirty_subrect(&mut self) -> Option<(RectU32, Vec<u8>)> {
+        let rect = self.overlay_dirty_rect.take()?;
+        if rect.width == 0
+            || rect.height == 0
+            || (rect.x == 0
+                && rect.y == 0
+                && rect.width >= self.canvas_w
+                && rect.height >= self.canvas_h)
+        {
+            return None;
+        }
+        let x0 = rect.x.min(self.canvas_w);
+        let y0 = rect.y.min(self.canvas_h);
+        let x1 = rect.x.saturating_add(rect.width).min(self.canvas_w);
+        let y1 = rect.y.saturating_add(rect.height).min(self.canvas_h);
+        let w = x1.saturating_sub(x0);
+        let h = y1.saturating_sub(y0);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let expected = (self.canvas_w as usize) * (self.canvas_h as usize) * 4;
+        if self.overlay_rgba.len() < expected {
+            return None;
+        }
+        let row_bytes = (w as usize) * 4;
+        let mut sub = Vec::with_capacity((h as usize) * row_bytes);
+        for y in y0..y1 {
+            let start = ((y as usize) * (self.canvas_w as usize) + (x0 as usize)) * 4;
+            sub.extend_from_slice(&self.overlay_rgba[start..start + row_bytes]);
+        }
+        Some((RectU32::new(x0, y0, w, h), sub))
     }
 
     /// Returns `true` when an async video export or FFmpeg install job is running in the background.
@@ -11106,8 +11251,36 @@ impl StudioController {
         preset
     }
 
+    fn clear_overlay_rect_bytes(&mut self, rect: RectU32) {
+        let x0 = rect.x.min(self.canvas_w);
+        let y0 = rect.y.min(self.canvas_h);
+        let x1 = rect.x.saturating_add(rect.width).min(self.canvas_w);
+        let y1 = rect.y.saturating_add(rect.height).min(self.canvas_h);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let expected = (self.canvas_w as usize) * (self.canvas_h as usize) * 4;
+        if self.overlay_rgba.len() < expected {
+            return;
+        }
+        let row_bytes = ((x1 - x0) as usize) * 4;
+        for y in y0..y1 {
+            let start = ((y as usize) * (self.canvas_w as usize) + (x0 as usize)) * 4;
+            self.overlay_rgba[start..start + row_bytes].fill(0);
+        }
+    }
+
     fn clear_overlay(&mut self) {
-        self.overlay_rgba.fill(0);
+        if let Some(prev) = self.overlay_prev_bounds.take() {
+            self.clear_overlay_rect_bytes(prev);
+            self.overlay_dirty_rect = Some(match self.overlay_dirty_rect {
+                Some(d) => rect_u32_union(d, prev),
+                None => prev,
+            });
+        } else {
+            self.overlay_rgba.fill(0);
+            self.overlay_dirty_rect = None;
+        }
         self.overlay_dirty = true;
     }
 
@@ -11898,8 +12071,21 @@ impl StudioController {
     }
 
     fn sync_free_transform_overlay(&mut self) {
-        self.overlay_rgba.fill(0);
+        let prev_bounds = self.overlay_prev_bounds.take();
+        if let Some(prev) = prev_bounds {
+            self.clear_overlay_rect_bytes(prev);
+        } else {
+            self.overlay_rgba.fill(0);
+        }
         let Some(ft) = &self.free_transform else {
+            if let Some(prev) = prev_bounds {
+                self.overlay_dirty_rect = Some(match self.overlay_dirty_rect {
+                    Some(d) => rect_u32_union(d, prev),
+                    None => prev,
+                });
+            } else {
+                self.overlay_dirty_rect = None;
+            }
             self.overlay_dirty = true;
             return;
         };
@@ -11923,6 +12109,28 @@ impl StudioController {
                 self.overlay_rgba[idx + 2] = linear_to_srgb_u8(lin[2] / a);
                 self.overlay_rgba[idx + 3] = (a * 255.0).round() as u8;
             }
+        }
+        if x1 >= x0 && y1 >= y0 {
+            let new_bounds = RectU32::new(
+                x0 as u32,
+                y0 as u32,
+                (x1 - x0 + 1) as u32,
+                (y1 - y0 + 1) as u32,
+            );
+            let dirty = match prev_bounds {
+                Some(prev) => rect_u32_union(prev, new_bounds),
+                None => new_bounds,
+            };
+            self.overlay_prev_bounds = Some(new_bounds);
+            self.overlay_dirty_rect = Some(match self.overlay_dirty_rect {
+                Some(d) => rect_u32_union(d, dirty),
+                None => dirty,
+            });
+        } else if let Some(prev) = prev_bounds {
+            self.overlay_dirty_rect = Some(match self.overlay_dirty_rect {
+                Some(d) => rect_u32_union(d, prev),
+                None => prev,
+            });
         }
         self.overlay_dirty = true;
     }
@@ -18924,7 +19132,12 @@ impl StudioController {
         } else {
             self.overlay_rgba.fill(0);
         }
+        self.overlay_prev_bounds = None;
+        self.overlay_dirty_rect = None;
         self.committed_rgba_cache.clear();
+        self.navigator_dirty_rects.clear();
+        self.navigator_needs_full_rebuild = true;
+        self.layer_thumb_keys.clear();
         self.free_transform = None;
         self.live_session = None;
         self.active_vector_freehand = None;
@@ -19366,6 +19579,44 @@ impl StudioController {
     }
 }
 
+fn rect_u32_union(a: RectU32, b: RectU32) -> RectU32 {
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = a.x.saturating_add(a.width).max(b.x.saturating_add(b.width));
+    let y1 =
+        a.y.saturating_add(a.height)
+            .max(b.y.saturating_add(b.height));
+    RectU32::new(x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))
+}
+
+fn split_preview_dimensions(canvas_w: u32, canvas_h: u32) -> (u32, u32) {
+    let max_dim = canvas_w.max(canvas_h).max(1);
+    if max_dim <= 512 {
+        (canvas_w, canvas_h)
+    } else if canvas_w >= canvas_h {
+        (512, ((canvas_h * 512) / canvas_w).max(1))
+    } else {
+        (((canvas_w * 512) / canvas_h).max(1), 512)
+    }
+}
+
+fn convert_rgba_rect_grayscale(buf: &mut [u8], stride_w: u32, x0: u32, y0: u32, x1: u32, y1: u32) {
+    for y in y0..y1 {
+        let row = (y as usize) * (stride_w as usize);
+        for x in x0..x1 {
+            let idx = (row + (x as usize)) * 4;
+            let lum = (0.2126 * f32::from(buf[idx])
+                + 0.7152 * f32::from(buf[idx + 1])
+                + 0.0722 * f32::from(buf[idx + 2]))
+            .round()
+            .clamp(0.0, 255.0) as u8;
+            buf[idx] = lum;
+            buf[idx + 1] = lum;
+            buf[idx + 2] = lum;
+        }
+    }
+}
+
 fn build_split_preview_rgba(
     canvas_w: u32,
     canvas_h: u32,
@@ -19376,40 +19627,10 @@ fn build_split_preview_rgba(
     {
         return None;
     }
-    let max_dim = canvas_w.max(canvas_h).max(1);
-    let (sw, sh) = if max_dim <= 512 {
-        (canvas_w, canvas_h)
-    } else if canvas_w >= canvas_h {
-        (512, ((canvas_h * 512) / canvas_w).max(1))
-    } else {
-        (((canvas_w * 512) / canvas_h).max(1), 512)
-    };
-    let mut buf = vec![0u8; (sw as usize) * (sh as usize) * 4];
-    for py in 0..sh {
-        let sy = ((py * canvas_h + canvas_h / (2 * sh)) / sh).min(canvas_h - 1);
-        for px in 0..sw {
-            let sx = ((px * canvas_w + canvas_w / (2 * sw)) / sw).min(canvas_w - 1);
-            let src_idx = ((sy * canvas_w + sx) as usize) * 4;
-            let dst_idx = ((py * sw + px) as usize) * 4;
-            let r = full[src_idx];
-            let g = full[src_idx + 1];
-            let b = full[src_idx + 2];
-            let a = full[src_idx + 3];
-            if gray {
-                let lum = (0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b))
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
-                buf[dst_idx] = lum;
-                buf[dst_idx + 1] = lum;
-                buf[dst_idx + 2] = lum;
-                buf[dst_idx + 3] = a;
-            } else {
-                buf[dst_idx] = r;
-                buf[dst_idx + 1] = g;
-                buf[dst_idx + 2] = b;
-                buf[dst_idx + 3] = a;
-            }
-        }
+    let (sw, sh) = split_preview_dimensions(canvas_w, canvas_h);
+    let mut buf = saier_scene::downsample_rgba8_area(full, canvas_w, canvas_h, sw, sh);
+    if gray {
+        convert_rgba_rect_grayscale(&mut buf, sw, 0, 0, sw, sh);
     }
     Some((sw, sh, buf))
 }

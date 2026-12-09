@@ -2,10 +2,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use saier_scene::{
-    composite_roi, composite_roi_with_grid, composite_roi_with_layer_override, compute_tile_bounds,
-    f32_to_u16, Affine2D, BlendMode, ColorGamut, ColorProfile, DocumentSnapshot, NodeContent,
-    NodeId, Rect, RectU32, RevisionId, SceneNode, SelectionMask, SelectionOp, SemanticMeta,
-    SemanticRole, TileBuffer, TileCoord, TilePool, TILE_SIZE,
+    build_tiles_thumbnail_rgba8_area, composite_roi, composite_roi_with_grid,
+    composite_roi_with_layer_override, compute_tile_bounds, downsample_rgba8_area,
+    downsample_rgba8_area_subrect, f32_to_u16, Affine2D, BlendMode, ColorGamut, ColorProfile,
+    DocumentSnapshot, NodeContent, NodeId, Rect, RectU32, RevisionId, SceneNode, SelectionMask,
+    SelectionOp, SemanticMeta, SemanticRole, TileBuffer, TileCoord, TilePool, TILE_SIZE,
 };
 
 #[test]
@@ -1197,4 +1198,84 @@ fn codex_ruler_layer_does_not_break_clipping_stack_and_wand_seed_works() {
         hit > 500,
         "adjacent-to-wall seed with close_gap=3 must resolve interior, got {hit}"
     );
+}
+
+#[test]
+fn area_downsampler_preserves_offset_thin_lineart_and_is_halo_free() {
+    let cw = 1024u32;
+    let ch = 1024u32;
+    let mut img = vec![255u8; (cw * ch * 4) as usize];
+    for y in 16..1000u32 {
+        let x = y + 1;
+        let idx = ((y * cw + x) * 4) as usize;
+        img[idx] = 0;
+        img[idx + 1] = 0;
+        img[idx + 2] = 0;
+        img[idx + 3] = 255;
+    }
+
+    let nav = downsample_rgba8_area(&img, cw, ch, 256, 256);
+    assert_eq!(nav.len(), 256 * 256 * 4);
+    for d in 8..248u32 {
+        let idx = ((d * 256 + d) * 4) as usize;
+        assert!(
+            nav[idx] < 252,
+            "offset 1px diagonal dropped in area-filtered Navigator at ({d},{d}): r={}",
+            nav[idx]
+        );
+    }
+
+    // Opaque white next to transparent black produces zero dark fringe on 2x area downsample.
+    let mut edge = vec![0u8; (32 * 32 * 4) as usize];
+    for y in 0..32u32 {
+        for x in 0..16u32 {
+            let idx = ((y * 32 + x) * 4) as usize;
+            edge[idx..idx + 4].copy_from_slice(&[255, 255, 255, 255]);
+        }
+    }
+    let edge_down = downsample_rgba8_area(&edge, 32, 32, 16, 16);
+    for px in edge_down.chunks_exact(4) {
+        if px[3] > 0 {
+            assert!(
+                px[0] >= 254 && px[1] >= 254 && px[2] >= 254,
+                "dark fringe on transparent-black edge: {px:?}"
+            );
+        }
+    }
+
+    // Sparse tile thumbnail preserves offset 1px line in 48x48 output.
+    let mut pool = TilePool::new();
+    let mut tile = TileBuffer::new_empty();
+    for i in 10..240u32 {
+        tile.set_pixel(i + 1, i, [0, 0, 0, u16::MAX]);
+    }
+    let mut tiles = BTreeMap::new();
+    tiles.insert(TileCoord { x: 0, y: 0 }, pool.insert(tile).unwrap());
+    let thumb = build_tiles_thumbnail_rgba8_area(&tiles, &pool, 256, 256, 48, 48);
+    let covered = thumb.chunks_exact(4).filter(|p| p[3] > 0).count();
+    assert!(
+        covered >= 35,
+        "1px diagonal dropped in layer thumbnail: covered={covered}"
+    );
+
+    // Incremental subrect area downsampling matches full downsampling bit-for-bit.
+    let mut sub_dst = nav;
+    let mut patched = img;
+    for py in 120..240u32 {
+        for px in 300..440u32 {
+            let idx = ((py * cw + px) * 4) as usize;
+            patched[idx..idx + 4].copy_from_slice(&[180, 40, 210, 255]);
+        }
+    }
+    downsample_rgba8_area_subrect(
+        &patched,
+        cw,
+        ch,
+        &mut sub_dst,
+        256,
+        256,
+        RectU32::new(300, 120, 140, 120),
+    );
+    let full_dst = downsample_rgba8_area(&patched, cw, ch, 256, 256);
+    assert_eq!(sub_dst, full_dst);
 }

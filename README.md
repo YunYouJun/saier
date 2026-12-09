@@ -1,29 +1,29 @@
-# 云绘 Saier
+# Saier
 
 [![NPM](https://img.shields.io/npm/v/saier.svg?style=flat-square)](https://www.npmjs.com/package/saier)
 [![GitHub Release](https://img.shields.io/github/v/release/YunYouJun/saier?filter=studio-v*&label=Studio&style=flat-square)](https://github.com/YunYouJun/saier/releases)
-[![Docs](https://img.shields.io/badge/docs-docs.saier.yunle.fun-2563eb?style=flat-square)](https://docs.saier.yunle.fun)
+[![Docs](https://img.shields.io/badge/docs-docs.saier.yunle.fun-2563eb?style=flat-square)](https://docs.saier.yunle.fun/en/)
 [![CI](https://img.shields.io/github/actions/workflow/status/YunYouJun/saier/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/YunYouJun/saier/actions/workflows/ci.yml)
 [![Rust CI](https://img.shields.io/github/actions/workflow/status/YunYouJun/saier/rust.yml?branch=main&label=Rust&style=flat-square)](https://github.com/YunYouJun/saier/actions/workflows/rust.yml)
 [![License](https://img.shields.io/badge/license-MPL--2.0-blue?style=flat-square)](./LICENSE)
 
-**简体中文** | [English](./README.en.md)
+**English** | [简体中文](./README.zh-CN.md)
 
-**云绘**是云乐坊旗下的双路线数字绘画平台，英文名与开源项目名仍为 **Saier**：
+**Saier** is an open-source digital painting platform with two purposefully separate engine tracks:
 
-- **桌面端旗舰 · `Saier Studio`（Rust + `wgpu`）**：约 **9 MB 级** 原生桌面客户端，专为高帧率数位板手绘、60s `.saier` 自动保存、`0.25px` 轨迹录制、21 工具 MCP AI 协绘与 Blender 5.2 实时桥接打造。
-- **独立 Web 引擎 & SDK · `Saier Web` & `saier`（TypeScript + PixiJS v8）**：独立的浏览器绘画运行时，专注零安装在线试画、快速水印工作台、OAuth 2.1 云房间互动，以及可嵌入其他 Web 应用的 `@saier/*` 开源 npm SDK。
+- **Flagship Desktop · `Saier Studio` (Rust + `wgpu`)**: A ~9 MB pure-Rust native painting application engineered for low-latency pen input, 60s `.saier` autosave, `0.25px` trajectory video export, 21-tool native MCP AI collaboration, and live Blender 5.2 camera sync.
+- **Independent Web Engine & SDK · `Saier Web` & `saier` (TypeScript + PixiJS v8)**: A separate browser-native engine built for zero-install online sketching, Quick Watermark Workbench, OAuth 2.1 multiplayer cloud rooms, and embedding `@saier/*` packages into web applications via npm.
 
 ## Links
 
-|                               | URL                                                                     |
-| ----------------------------- | ----------------------------------------------------------------------- |
-| 🏠 **Landing / Homepage**     | <https://www.yunle.fun/apps/saier>                                      |
-| 🖼️ **Web App / Preview**      | <https://saier.yunle.fun>                                               |
-| 💻 **Native Client Download** | <https://saier.yunle.fun/download>                                      |
-| 📦 **GitHub Releases**        | <https://github.com/YunYouJun/saier/releases>                           |
-| 📖 **Docs**                   | <https://docs.saier.yunle.fun> (mirror: <https://saier-docs.pages.dev>) |
-| 📦 **npm**                    | <https://www.npmjs.com/package/saier>                                   |
+|                               | URL                                                                         |
+| ----------------------------- | --------------------------------------------------------------------------- |
+| 🏠 **Landing / Homepage**     | <https://www.yunle.fun/apps/saier>                                          |
+| 🖼️ **Web App / Preview**      | <https://saier.yunle.fun>                                                   |
+| 💻 **Native Client Download** | <https://saier.yunle.fun/download>                                          |
+| 📦 **GitHub Releases**        | <https://github.com/YunYouJun/saier/releases>                               |
+| 📖 **Docs**                   | <https://docs.saier.yunle.fun/en/> (mirror: <https://saier-docs.pages.dev>) |
+| 📦 **npm**                    | <https://www.npmjs.com/package/saier>                                       |
 
 > The production Nuxt app (`site/`) is deployed on EdgeOne Pages.
 > Cloudflare Pages hosts the VitePress docs (`docs/`) and the app mirror at <https://saier.pages.dev>.
@@ -31,48 +31,48 @@
 
 ---
 
-## Saier Studio 原生桌面客户端（Native Desktop Client）
+## Saier Studio (Native Desktop Client)
 
-面向专业插画长会话创作与 AI 原生协同的桌面客户端，基于 Rust + `wgpu`（Metal / Vulkan / DX12）构建：
+Built with Rust + `wgpu` (Metal / Vulkan / DX12) for low-latency pen sessions, large canvases, and AI-native collaboration:
 
-### 两种原生桌面形态
+### Two Native Desktop Targets
 
-- **跨平台桌面端（`crates/saier-studio` → `Saier.app` / `saier-studio.exe`）**：Rust + `SDL3` 原生数位板压感 + `wgpu` + `egui` 工作台，已在 GitHub Releases 提供预构建 macOS / Windows 安装包。
-- **macOS 原生壳（`apps/macos` + `crates/saier-studio-ffi` → `SaierNative.app`）**：SwiftUI + AppKit + `CAMetalLayer` / `wgpu`，支持原生菜单栏与悬浮 `NSPanel` 工具窗，可从源码直接运行或打包（详见 [`apps/macos/README.md`](./apps/macos/README.md)）。
+- **Cross-Platform Desktop (`crates/saier-studio` → `Saier.app` / `saier-studio.exe`)**: Rust + `SDL3` native tablet pen input + `wgpu` + `egui` workspace, shipped with prebuilt macOS & Windows installers on GitHub Releases.
+- **Native macOS Shell (`apps/macos` + `crates/saier-studio-ffi` → `SaierNative.app`)**: SwiftUI + AppKit (`NSApp.mainMenu` & floating `NSPanel` utility windows) + `CAMetalLayer` / `wgpu`, available to build and bundle from source (see [`apps/macos/README.md`](./apps/macos/README.md)).
 
-### 原生端核心特性
+### Core Native Capabilities
 
-- **约 9 MB 极致轻量体积（零 Electron / 零内置 FFmpeg）**：基于纯 Rust LTO 编译（`macOS .dmg` 约 **9.6 MB** / `Windows .zip` 约 **8.7 MB** / 无头 MCP CLI 约 **4.0–4.1 MB** / Blender 桥接仅 **10 KB**），内置 `SDL3` 而不打包 Electron/Chromium（立省百兆级体积）或静态 FFmpeg（延时导出采用 `FFmpeg → macOS avconvert → 内置 QuickTime .mov` 三级回退），冷启动极快、分发零负担。
-- **原生 MCP 协议 · 21 个工具直控画布**：内置无头 JSON-RPC 2.0 MCP Server（`saier-studio mcp-stdio`），无需第三方插件即可直连 Claude Desktop / Cursor / Codex CLI；AI 始终在 MVCC `proposal/*` 影子分支作画，不锁人类 `main` 主画布，配合**分屏卷帘 / 叠加对比**、**单步 `Cmd/Ctrl+Z` 整包撤回**与纯净延时过滤，协同安全可控。
-- **高性能引擎与画意手感**：Linear 16-bit `256×256` CoW 稀疏瓦片池、`wgpu` WGSL Compute 笔刷、SAI2 双模防抖（`0–15` 加权平滑 + `S-1..S-7` 牵引绳）与 Centripetal Catmull-Rom 曲线平滑、水彩湿混色、涂抹（Smudge）、纸纹材质与 `.myb` / `.abr` / `.saierbrush` 笔刷生态。
-- **专业绘画工具链**：液化、4×4 网格变形、色调曲线、参考图浮窗、逐帧动画与洋葱皮、透视尺、参考线稿封闭填色、矢量交点擦除。
-- **工程、纯净录制与 3D 桥接**：SQLite WAL 增量 `.saier` 工程与 60 秒后台自动保存/崩溃恢复、多标签文档、多图层 PSD（含图层组与蒙版）导入导出；Commit 驱动纯净画布后台延时录制与一键导出 MP4/MOV；Blender 5.2 LTS 实时相机与渲染通道桥接（[`addons/blender-saier-bridge`](./addons/blender-saier-bridge/README.md)）；内置基于 `studio-latest.json` 的 SHA-256 校验自动更新与手动关闭开关。
+- **~9 MB Ultra-Light Native Binary (Zero Electron / Zero Bundled FFmpeg)**: Compiled with full-LTO pure Rust (`~9.6 MB` macOS `.dmg`, `~8.7 MB` Windows `.zip`, `~4.0–4.1 MB` headless MCP CLI, `~10 KB` Blender bridge). Bundles `SDL3` without Electron/Chromium bloat or static FFmpeg (timelapse export uses a 3-tier cascade: FFmpeg → macOS `avconvert` → built-in QuickTime `.mov`), enabling instant cold start.
+- **Native MCP Protocol · 21 Built-in Tools**: Built-in headless JSON-RPC 2.0 MCP server (`saier-studio mcp-stdio`) connects directly to Claude Desktop, Cursor, or Codex CLI with no third-party bridge needed. AI always draws on isolated MVCC `proposal/*` shadow branches—never locking human `main`—with split-curtain/overlay review, single-step `Cmd/Ctrl+Z` rollback, and clean timelapse exclusion for discarded drafts.
+- **High-Throughput Raster & Brush Engine**: Linear 16-bit `256×256` CoW sparse tile pool, `wgpu` WGSL Compute brushes, SAI2 dual-mode stabilizer (`0–15` weighted smoothing + `S-1..S-7` pull-string) with centripetal Catmull-Rom curve smoothing, wet watercolor mixing, smudge, paper textures, and `.myb` / `.abr` / `.saierbrush` brush support.
+- **Pro Illustration Toolkit**: Liquify, 4×4 Mesh Warp, Tone Curves, Reference Window, Cel Animation with Onion Skin, Perspective Guides, reference-layer gap-closing Flood Fill, and CSP-style Vector Intersection Eraser.
+- **Projects, Clean Timelapse & 3D Bridge**: Incremental SQLite WAL `.saier` project storage with 60s background autosave & crash recovery, multi-tab workspace, multi-layer PSD import/export (preserving groups and masks), commit-driven UI-free background timelapse export, live Blender 5.2 LTS camera/pass sync ([`addons/blender-saier-bridge`](./addons/blender-saier-bridge/README.md)), and built-in `studio-latest.json` auto-updater with SHA-256 verification and an opt-out switch.
 
-### 下载安装（Downloads）
+### Downloads
 
-- **网页直链下载页**：<https://saier.yunle.fun/download>（自动识别当前系统并展示版本与 SHA-256 摘要）
-- **应用介绍与下载入口**：<https://www.yunle.fun/apps/saier>
-- **所有历史版本与安装包**：<https://github.com/YunYouJun/saier/releases>
-- **Release Manifest (`app-release-manifest.v1`)**：<https://cdn.jsdelivr.net/gh/YunYouJun/saier@release-meta/studio-latest.json>
+- **Web Download Portal**: <https://saier.yunle.fun/download> (auto-detects your OS and shows sizes + SHA-256 digests)
+- **App Homepage**: <https://www.yunle.fun/apps/saier>
+- **All Releases & Assets**: <https://github.com/YunYouJun/saier/releases>
+- **Release Manifest (`app-release-manifest.v1`)**: <https://cdn.jsdelivr.net/gh/YunYouJun/saier@release-meta/studio-latest.json>
 
-| 平台 / 组件                       | 产物格式                                                      | 参考体积           | 说明                                                                                                                                                  |
-| --------------------------------- | ------------------------------------------------------------- | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **macOS (Apple Silicon `arm64`)** | `Saier-Studio-macos-arm64.dmg` / `.zip`                       | 约 9.6 MB / 9.4 MB | 预构建自包含 `Saier.app`（Rust + `wgpu` Metal + 内置 `SDL3` + `egui`）；原生 SwiftUI 壳（`apps/macos`）支持通过 `pnpm studio:macos:native` 从源码构建 |
-| **Windows (`x86_64`)**            | `Saier-Studio-windows-x86_64.zip`                             | 约 8.7 MB          | 解压即用（包含 `saier-studio.exe` 与同目录 `SDL3.dll`）                                                                                               |
-| **Headless CLI / MCP Server**     | `saier-studio-cli-linux-x86_64.tar.gz` / `windows-x86_64.zip` | 约 4.1 MB / 4.0 MB | 无头 MCP stdio 服务（`saier-studio mcp-stdio`，21 个原生工具）                                                                                        |
-| **Blender 5.2 LTS Bridge**        | `saier-studio-blender-bridge.zip`                             | 约 10 KB           | 纯 Python 标准库扩展插件，配合桌面端实时同步白模相机与深度/遮罩通道                                                                                   |
+| Platform / Component              | Artifact                                                      | Approx. Size      | Notes                                                                                                                                                                            |
+| --------------------------------- | ------------------------------------------------------------- | ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **macOS (Apple Silicon `arm64`)** | `Saier-Studio-macos-arm64.dmg` / `.zip`                       | ~9.6 MB / ~9.4 MB | Prebuilt self-contained `Saier.app` (Rust + `wgpu` Metal + bundled `SDL3` + `egui`); native SwiftUI shell (`apps/macos`) can be built from source via `pnpm studio:macos:native` |
+| **Windows (`x86_64`)**            | `Saier-Studio-windows-x86_64.zip`                             | ~8.7 MB           | Portable archive containing `saier-studio.exe` and `SDL3.dll` (keep both in the same folder)                                                                                     |
+| **Headless CLI / MCP Server**     | `saier-studio-cli-linux-x86_64.tar.gz` / `windows-x86_64.zip` | ~4.1 MB / ~4.0 MB | Headless MCP stdio server (`saier-studio mcp-stdio`, 21 native tools)                                                                                                            |
+| **Blender 5.2 LTS Bridge**        | `saier-studio-blender-bridge.zip`                             | ~10 KB            | Pure Python stdlib extension for live camera perspective, viewport/render passes & bidirectional pull                                                                            |
 
-> **首次启动说明（未签名 MVP 构建）**：
+> **First-Launch Notes (Unsigned MVP Build)**:
 >
-> - **macOS Gatekeeper**：若提示无法打开，请右键 `Saier.app` → **打开**（或在 **系统设置 → 隐私与安全性 → 仍要打开**），或执行 `xattr -cr /Applications/Saier.app`。
-> - **Windows SmartScreen**：请完整解压 `.zip`（保持 `saier-studio.exe` 与 `SDL3.dll` 在同一目录），弹出提示时点击 **更多信息 → 仍要运行**。
+> - **macOS Gatekeeper**: Right-click `Saier.app` → **Open** (or **System Settings → Privacy & Security → Open Anyway**), or run `xattr -cr /Applications/Saier.app`.
+> - **Windows SmartScreen**: Extract the full `.zip` (keep `saier-studio.exe` and `SDL3.dll` in the same folder), then click **More info → Run anyway**.
 
 ---
 
-## Web 在线工作台与 SDK（Web Workspace & SDK）
+## Web Workspace & SDK
 
-- **Pixi-agnostic 光栅引擎**：`saier` 为默认绘画运行时，`@saier/core` 提供与渲染器解耦的瓦片光栅、笔刷、图层、锁透明、剪贴蒙版与亮度蒙版引擎，`@saier/pixi` 负责 PixiJS v8 显示与手势视口，`@saier/vue` 提供可复用控件，`@saier/shodo` 为实验性书法笔迹引擎。
-- **在线工作台能力**：支持语义笔迹录制回放（`saier.stroke-log.v1`）、快速水印工作台（`/watermark-lab`）、IndexedDB 本地草稿崩溃恢复，以及基于 OAuth 2.1（`auth.yunle.fun`）与 `storage.yunle.fun` 的云端工程/笔刷库同步与多人共享房间。
+- **Pixi-Agnostic Raster Engine**: `saier` is the umbrella runtime, `@saier/core` houses the renderer-independent tiled raster, brush, layer, lock-alpha, clipping, and luminance mask engine, `@saier/pixi` provides PixiJS v8 backends and touch/wheel viewport controls, `@saier/vue` provides Vue UI controls, and `@saier/shodo` is the experimental calligraphy engine.
+- **Web App Features**: Semantic stroke recording & isolated replay (`saier.stroke-log.v1`), Quick Watermark Workbench (`/watermark-lab`), IndexedDB local draft crash recovery, OAuth 2.1 cloud sync, and multiplayer cloud rooms.
 
 ### Usage
 
@@ -95,7 +95,7 @@ painter.useTool('brush')
 
 ### Legacy package name
 
-`pixi-painter` is the previous npm package name. New integrations should install `saier`; the release plan keeps `pixi-painter` only as a deprecated compatibility alias.
+`pixi-painter` is the previous npm package name. New integrations should install `saier`; `pixi-painter` is kept only as a deprecated compatibility alias.
 
 ---
 
@@ -113,20 +113,20 @@ apps/macos/       # Native macOS SwiftUI + AppKit + Metal desktop shell (links s
 addons/           # Blender 5.2 LTS live bridge extension (addons/blender-saier-bridge)
 schemas/          # Shared TS <-> Rust JSON schemas (MCP, presets, project, release manifest)
 site/             # Nuxt 4 web studio & /download page (see site/README.md)
-docs/             # VitePress documentation (guide + design/roadmap)
+docs/             # VitePress bilingual documentation (zh-CN + en-US)
 examples/         # Vue / React integration examples
 ```
 
 ## Documentation
 
-- **Guide & Design docs**: <https://docs.saier.yunle.fun> — or run `pnpm docs:dev` (VitePress site under [`docs/`](./docs))
-- **Client Downloads Guide**: [`docs/guide/download.md`](./docs/guide/download.md) — direct installers, SHA-256 verification, and building native clients from source.
-- **Saier Studio Desktop Guide**: [`docs/guide/studio-guide.md`](./docs/guide/studio-guide.md) — shortcut presets (`Saier` / `SAI2` / `CSP` / `Photoshop`), `.saier` autosave, PSD I/O, and timelapse MP4 export.
-- **MCP AI Collaboration Guide**: [`docs/guide/mcp-agent.md`](./docs/guide/mcp-agent.md) — connecting `saier-studio mcp-stdio` to Claude Desktop / Cursor / Codex CLI and MVCC shadow-branch review.
-- **Blender 5.2 Live Bridge Guide**: [`docs/guide/blender-bridge.md`](./docs/guide/blender-bridge.md) — extension setup, live viewport/Freestyle passes, and perspective sync.
-- **Features & Showcase**: [`docs/guide/features.md`](./docs/guide/features.md) — dual-track Web + Studio capabilities overview.
-- **Architecture roadmap** (for contributors / coding agents): [`docs/design/`](./docs/design/index.md) — Web rewrite phases (`P0–P15`), [`docs/design/native-engine.md`](./docs/design/native-engine.md) (Rust + wgpu + MCP), and [`docs/design/release-engineering.md`](./docs/design/release-engineering.md). See also [`AGENTS.md`](./AGENTS.md).
-- **Custom brushes**: [`docs/guide/custom-brushes.md`](./docs/guide/custom-brushes.md) covers runtime custom presets, external engine registration, and `.myb` preset mapping.
+- **Guide & Design docs**: <https://docs.saier.yunle.fun/en/> — or run `pnpm docs:dev` (VitePress site under [`docs/`](./docs))
+- **Client Downloads Guide**: [`docs/en/guide/download.md`](./docs/en/guide/download.md) — installers, SHA-256 verification, and building native clients from source.
+- **Saier Studio Desktop Guide**: [`docs/en/guide/studio-guide.md`](./docs/en/guide/studio-guide.md) — shortcut schemes (`Saier` / `SAI2` / `CSP` / `Photoshop`), `.saier` autosave, PSD I/O, and timelapse MP4 export.
+- **MCP AI Collaboration Guide**: [`docs/en/guide/mcp-agent.md`](./docs/en/guide/mcp-agent.md) — wiring `saier-studio mcp-stdio` into Claude Desktop / Cursor / Codex CLI and MVCC shadow-branch review.
+- **Blender 5.2 Live Bridge Guide**: [`docs/en/guide/blender-bridge.md`](./docs/en/guide/blender-bridge.md) — extension setup, live viewport/Freestyle passes, and perspective sync.
+- **Features & Showcase**: [`docs/en/guide/features.md`](./docs/en/guide/features.md) — dual-track Web + Studio capabilities overview.
+- **Architecture roadmap**: [`docs/design/`](./docs/design/index.md) — Web rewrite phases (`P0–P15`), [`docs/design/native-engine.md`](./docs/design/native-engine.md), and [`docs/design/release-engineering.md`](./docs/design/release-engineering.md). See also [`AGENTS.md`](./AGENTS.md).
+- **Custom brushes**: [`docs/en/guide/custom-brushes.md`](./docs/en/guide/custom-brushes.md) — runtime presets, external engines, `.saierbrush` packages, and `.myb` / `.abr` import.
 
 ## Development
 

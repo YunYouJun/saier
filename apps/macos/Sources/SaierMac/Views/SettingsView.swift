@@ -17,8 +17,13 @@ struct SettingsView: View {
                     .tabItem {
                         Label(L10n.pick(isZh, "快捷键与通用", "Keymap & General"), systemImage: "keyboard")
                     }
+
+                SyncLibrarySettingsTab(registry: registry, model: model)
+                    .tabItem {
+                        Label(L10n.pick(isZh, "同步与资源库", "Sync & Library"), systemImage: "icloud")
+                    }
             }
-            .frame(width: 500, height: 440)
+            .frame(width: 520, height: 470)
             .padding(MacSpacing.lg)
             .preferredColorScheme(model.preferredColorScheme)
         } else {
@@ -308,6 +313,104 @@ private struct GeneralSettingsTab: View {
                     }
                 }
                 .padding(.vertical, MacSpacing.xxs)
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+private struct SyncLibrarySettingsTab: View {
+    var registry: WorkspaceRegistry
+    var model: StudioModel
+
+    var body: some View {
+        let isZh = model.isZh
+        let snap = model.snapshot
+
+        Form {
+            Section(L10n.pick(isZh, "同步资源库文件夹", "Syncable Artist Library Folder")) {
+                LabeledContent(L10n.pick(isZh, "当前位置", "Current Folder")) {
+                    Text(
+                        snap.syncLibraryDir
+                            ?? L10n.pick(isZh, "本地默认目录（未启用云同步）", "Local Default (Not Synced)")
+                    )
+                    .font(MacTypography.monoCode)
+                    .foregroundStyle(snap.syncLibraryDir == nil ? .secondary : .primary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.trailing)
+                    .textSelection(.enabled)
+                }
+
+                if !snap.syncLibraryStatus.isEmpty {
+                    LabeledContent(L10n.pick(isZh, "同步状态", "Status")) {
+                        Text(snap.syncLibraryStatus)
+                            .font(MacTypography.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.trailing)
+                    }
+                }
+
+                HStack(spacing: MacSpacing.sm) {
+                    if let provider = snap.suggestedCloudProvider,
+                       let suggestedDir = snap.suggestedCloudLibraryDir,
+                       snap.syncLibraryDir != suggestedDir
+                    {
+                        Button(
+                            L10n.pick(isZh, "一键启用 \(provider)", "Use \(provider)")
+                        ) {
+                            registry.setSyncLibraryDirAll(suggestedDir)
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+
+                    Button(L10n.pick(isZh, "选择同步文件夹...", "Choose Folder...")) {
+                        model.chooseSyncLibraryFolderPanel { path in
+                            registry.setSyncLibraryDirAll(path)
+                        }
+                    }
+
+                    Button(L10n.pick(isZh, "立即刷新", "Refresh Now")) {
+                        registry.syncLibraryAll()
+                    }
+
+                    Button(L10n.pick(isZh, "在 Finder 中显示", "Reveal")) {
+                        model.revealSyncLibraryDir()
+                    }
+                }
+
+                if snap.syncLibraryDir != nil {
+                    Button(L10n.pick(isZh, "切回本地默认目录", "Use Local Default"), role: .destructive) {
+                        registry.setSyncLibraryDirAll(nil)
+                    }
+                }
+            }
+
+            Section(L10n.pick(isZh, "当前已合并资产", "Merged Artist Assets")) {
+                LabeledContent(L10n.pick(isZh, "自定义笔刷", "Custom Brushes")) {
+                    Text("\(snap.customPresets.count)")
+                        .font(MacTypography.monoCode)
+                }
+                LabeledContent(L10n.pick(isZh, "用户色板", "User Swatches")) {
+                    Text("\(snap.userSwatches.count)")
+                        .font(MacTypography.monoCode)
+                }
+                LabeledContent(L10n.pick(isZh, "快捷键方案", "Keymap Preset")) {
+                    Text(snap.keymapPreset)
+                        .font(MacTypography.monoCode)
+                }
+            }
+
+            Section(L10n.pick(isZh, "iCloud Drive / 网盘最佳实践说明", "iCloud Drive & Cloud Sync Notes")) {
+                Text(
+                    L10n.pick(
+                        isZh,
+                        "资源库会按设备编号拆分为独立 CRDT 增量文件（devices/<device_id>/*.v1.json），多台设备离线编辑笔刷、色板、快捷键和压感曲线也会自动合并，不会相互覆写。\n画布项目 (.saier) 建议直接保存在 iCloud Drive 或 OneDrive 文件夹中：写入前会先检查外部版本与文件锁，如遇多端同时编辑会提示保留冲突副本或覆盖。",
+                        "Your artist library writes per-device CRDT replica files (devices/<device_id>/*.v1.json), so brushes, swatches, keymaps, and pressure curves edited offline across Macs/devices merge without clobbering.\nSave .saier projects directly into iCloud Drive / OneDrive / Dropbox: Saier checks external timestamps and file locks before saving and offers conflict-copy resolution if two devices edited the same canvas."
+                    )
+                )
+                .font(MacTypography.caption)
+                .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)

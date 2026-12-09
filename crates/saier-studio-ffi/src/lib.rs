@@ -11,7 +11,10 @@ use std::time::{Duration, Instant};
 use saier_gpu::{GpuConfig, SwapchainLatencyMode};
 use saier_gpu::{GpuEngine, PresentRenderer};
 use saier_scene::NodeId;
-use saier_studio::controller::{StudioAction, StudioController, NAV_SIZE, THUMB_SIZE};
+use saier_studio::controller::{
+    publish_staged_project_checked, SaveConflictPolicy, StudioAction, StudioController, NAV_SIZE,
+    THUMB_SIZE,
+};
 use saier_studio::cursor::CanvasNavState;
 use saier_studio::i18n::Locale;
 
@@ -1051,6 +1054,155 @@ pub unsafe extern "C" fn saier_studio_free_string(ptr: *mut c_char) {
     if !ptr.is_null() {
         drop(unsafe { CString::from_raw(ptr) });
     }
+}
+
+#[derive(serde::Deserialize)]
+struct PrepareCoordinatedSaveReq {
+    path: Option<String>,
+    tab_id: Option<u64>,
+    expected_generation: Option<u64>,
+    #[serde(default)]
+    force_overwrite: bool,
+    #[serde(default)]
+    no_clobber: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct PublishStagedProjectReq {
+    staging_path: String,
+    dest_path: String,
+    expected_fp_mode: String,
+    expected_fp_len: Option<u64>,
+    expected_fp_hash: Option<u64>,
+}
+
+#[derive(serde::Deserialize)]
+struct FinalizeCoordinatedSaveReq {
+    save_id: u64,
+    outcome: String,
+    new_fp_len: Option<u64>,
+    new_fp_hash: Option<u64>,
+    error_message: Option<String>,
+}
+
+/// Phase 1 of two-phase coordinated save: snapshots the document into an app-local staging file.
+///
+/// The returned JSON string must be freed via [`saier_studio_free_string`].
+///
+/// # Safety
+///
+/// `handle` must be a valid pointer from [`saier_studio_create`] and `req_json` must be a valid
+/// NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_prepare_coordinated_save_json(
+    handle: *mut SaierStudioHandle,
+    req_json: *const c_char,
+) -> *mut c_char {
+    let Some(studio) = (unsafe { handle.as_mut() }) else {
+        return std::ptr::null_mut();
+    };
+    if req_json.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Ok(raw) = (unsafe { CStr::from_ptr(req_json) }).to_str() else {
+        return std::ptr::null_mut();
+    };
+    let Ok(req) = serde_json::from_str::<PrepareCoordinatedSaveReq>(raw) else {
+        return std::ptr::null_mut();
+    };
+    let policy = if req.no_clobber {
+        SaveConflictPolicy::NoClobber
+    } else if req.force_overwrite {
+        SaveConflictPolicy::ForceOverwrite
+    } else {
+        SaveConflictPolicy::Checked
+    };
+    let explicit = req.path.as_deref().map(std::path::Path::new);
+    let prep =
+        studio
+            .ctrl
+            .prepare_coordinated_save(explicit, req.tab_id, req.expected_generation, policy);
+    studio.bump_revision();
+    let Ok(json) = serde_json::to_string(&prep) else {
+        return std::ptr::null_mut();
+    };
+    CString::new(json)
+        .map(CString::into_raw)
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// Phase 2 of two-phase coordinated save (stateless & thread-safe): atomically publishes
+/// `staging_path` to `dest_path` under lock & fingerprint checks. Safe to run inside a
+/// background `NSFileCoordinator` writing accessor without touching any `SaierStudioHandle`.
+///
+/// The returned JSON string must be freed via [`saier_studio_free_string`].
+///
+/// # Safety
+///
+/// `req_json` must be a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_publish_staged_project_json(
+    req_json: *const c_char,
+) -> *mut c_char {
+    if req_json.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Ok(raw) = (unsafe { CStr::from_ptr(req_json) }).to_str() else {
+        return std::ptr::null_mut();
+    };
+    let Ok(req) = serde_json::from_str::<PublishStagedProjectReq>(raw) else {
+        return std::ptr::null_mut();
+    };
+    let res = publish_staged_project_checked(
+        std::path::Path::new(&req.staging_path),
+        std::path::Path::new(&req.dest_path),
+        &req.expected_fp_mode,
+        req.expected_fp_len,
+        req.expected_fp_hash,
+    );
+    let Ok(json) = serde_json::to_string(&res) else {
+        return std::ptr::null_mut();
+    };
+    CString::new(json)
+        .map(CString::into_raw)
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// Phase 3 of two-phase coordinated save: reconciles controller tab dirty state & recent artwork.
+///
+/// # Safety
+///
+/// `handle` must be a valid pointer from [`saier_studio_create`] and `req_json` must be a valid
+/// NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_finalize_coordinated_save_json(
+    handle: *mut SaierStudioHandle,
+    req_json: *const c_char,
+) -> bool {
+    let Some(studio) = (unsafe { handle.as_mut() }) else {
+        return false;
+    };
+    if req_json.is_null() {
+        return false;
+    }
+    let Ok(raw) = (unsafe { CStr::from_ptr(req_json) }).to_str() else {
+        return false;
+    };
+    let Ok(req) = serde_json::from_str::<FinalizeCoordinatedSaveReq>(raw) else {
+        return false;
+    };
+    let new_fp = match (req.new_fp_len, req.new_fp_hash) {
+        (Some(len), Some(hash)) => Some((len, hash)),
+        _ => None,
+    };
+    let ok = studio.ctrl.finalize_coordinated_save(
+        req.save_id,
+        &req.outcome,
+        new_fp,
+        req.error_message.as_deref(),
+    );
+    studio.bump_revision();
+    ok
 }
 
 #[cfg(test)]

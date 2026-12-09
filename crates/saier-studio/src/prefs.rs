@@ -305,6 +305,13 @@ pub fn autosave_dir() -> PathBuf {
     app_data_dir().join("autosaves")
 }
 
+/// Default machine-local artist library directory storing custom brushes, swatches, keymap,
+/// and stylus settings when no external sync folder is configured.
+#[must_use]
+pub fn default_local_library_dir() -> PathBuf {
+    app_data_dir().join("library")
+}
+
 /// Location of the serialized user preferences file.
 #[must_use]
 pub fn preferences_file_path() -> PathBuf {
@@ -451,6 +458,12 @@ pub struct StudioPreferences {
     pub right_dock_width: Option<f32>,
     #[serde(default)]
     pub blender_executable_path: Option<String>,
+    #[serde(default)]
+    pub device_id: Option<String>,
+    #[serde(default)]
+    pub sync_library_dir: Option<String>,
+    #[serde(default)]
+    pub library_migrated: bool,
 }
 
 impl Default for StudioPreferences {
@@ -477,6 +490,9 @@ impl Default for StudioPreferences {
             left_dock_width: None,
             right_dock_width: None,
             blender_executable_path: None,
+            device_id: None,
+            sync_library_dir: None,
+            library_migrated: false,
         }
     }
 }
@@ -547,21 +563,189 @@ impl StudioPreferences {
             .collect()
     }
 
-    /// Persists preferences to the OS config directory unless `SAIER_DISABLE_PREFS` is set.
-    pub fn save(&self) {
+    /// Persists preferences to the OS config directory unless `SAIER_DISABLE_PREFS` is set,
+    /// returning any I/O error.
+    pub fn save_checked(&self) -> std::io::Result<()> {
         if prefs_disabled() {
-            return;
+            return Ok(());
         }
-        let _ = self.save_to_path(&preferences_file_path());
+        self.save_to_path(&preferences_file_path())
     }
 
-    /// Persists preferences to an explicit JSON file path.
+    /// Persists preferences to the OS config directory unless `SAIER_DISABLE_PREFS` is set.
+    pub fn save(&self) {
+        let _ = self.save_checked();
+    }
+
+    /// Persists preferences atomically to an explicit JSON file path.
     pub fn save_to_path(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        fs::write(path, json)
+        atomic_write_bytes(path, json.as_bytes())
     }
+}
+
+struct AtomicTempGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for AtomicTempGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn same_unix_device(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        match (fs::metadata(a), fs::metadata(b)) {
+            (Ok(ma), Ok(mb)) => ma.dev() == mb.dev(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
+    }
+}
+
+fn rename_atomic_with_retry(src: &Path, dest: &Path) -> std::io::Result<()> {
+    if !cfg!(windows) {
+        return fs::rename(src, dest);
+    }
+    const BACKOFF_MS: [u64; 5] = [20, 40, 80, 160, 320];
+    let mut attempt = 0usize;
+    loop {
+        match fs::rename(src, dest) {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if attempt < BACKOFF_MS.len() && matches!(err.raw_os_error(), Some(32 | 33)) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn sync_parent_dir_best_effort(dir: &Path) {
+    #[cfg(unix)]
+    if let Ok(handle) = fs::File::open(dir) {
+        let _ = handle.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
+/// Atomically publishes `bytes` to `dest_path` using a machine-local lock and staging directory
+/// (same-volume rename on Unix with `CrossesDevices` / Windows sibling copy-swap fallback).
+pub(crate) fn atomic_write_bytes(dest_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let canonical_dest = saier_storage::resolve_canonical_project_path(dest_path)
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let dest_parent = canonical_dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(dest_parent)?;
+
+    let _write_lock = saier_storage::ProjectWriteLock::try_acquire(&canonical_dest)
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    atomic_write_bytes_locked(&canonical_dest, bytes)
+}
+
+/// Atomically publishes `bytes` to an already-canonical `canonical_dest` while the caller holds
+/// `ProjectWriteLock` on `canonical_dest`.
+pub(crate) fn atomic_write_bytes_locked(
+    canonical_dest: &Path,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let dest_parent = canonical_dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(dest_parent)?;
+
+    let existing_perms = fs::metadata(canonical_dest).ok().map(|m| m.permissions());
+
+    let staging_dir = saier_storage::StagedProjectDir::create()
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let stage_file = staging_dir.path().join("payload.tmp");
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&stage_file)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+
+    if !cfg!(windows) && same_unix_device(staging_dir.path(), dest_parent) {
+        if let Some(ref perms) = existing_perms {
+            let _ = fs::set_permissions(&stage_file, perms.clone());
+        }
+        match fs::rename(&stage_file, canonical_dest) {
+            Ok(()) => {
+                sync_parent_dir_best_effort(dest_parent);
+                return Ok(());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mut guard = None;
+    let mut swap_file = None;
+    for _ in 0..1024 {
+        let seq = NEXT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = dest_parent.join(format!(".saier-tmp-{pid}-{nanos}-{seq}.tmp"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                guard = Some(AtomicTempGuard {
+                    path: candidate,
+                    armed: true,
+                });
+                swap_file = Some(f);
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    let mut guard = guard.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to allocate exclusive atomic swap file",
+        )
+    })?;
+    let mut file = swap_file.expect("swap_file populated with guard");
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+
+    if let Some(ref perms) = existing_perms {
+        let _ = fs::set_permissions(&guard.path, perms.clone());
+    }
+    rename_atomic_with_retry(&guard.path, canonical_dest)?;
+    guard.armed = false;
+    sync_parent_dir_best_effort(dest_parent);
+    Ok(())
 }

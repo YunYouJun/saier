@@ -1090,6 +1090,14 @@ pub fn render_ui(
     if vm.pending_crash_summary.is_some() {
         render_crash_recovery_banner(&ctx, &p, vm, &mut actions);
     }
+    if vm.external_conflict_path.is_some()
+        && !matches!(
+            vm.active_popover,
+            ActivePopover::Welcome | ActivePopover::Onboarding
+        )
+    {
+        render_external_conflict_banner(&ctx, &p, vm, &mut actions);
+    }
     if vm.ref_image.visible && vm.workspace_layout.split_view != SplitViewMode::ReferencePane {
         render_reference_image_window(&ctx, &p, vm, state, &mut actions);
     }
@@ -5978,6 +5986,115 @@ fn render_plugins_keys_popover(
                         ui.add_space(6.0);
                         ui.separator();
 
+                        // 2.5 Syncable Artist Library (Cloud Drive / Local Folder)
+                        ui.label(
+                            RichText::new(loc.pick(
+                                "云盘同步资源库 (笔刷 / 色板 / 快捷键 / 压感)",
+                                "Syncable Library (Brushes / Swatches / Keymap / Stylus)",
+                            ))
+                            .size(11.5)
+                            .color(p.accent),
+                        );
+                        ui.label(
+                            RichText::new(loc.pick(
+                                "按设备独立写入增量副本，避免多端同时覆写冲突（兼容 iCloud Drive / OneDrive / Dropbox）。",
+                                "Writes per-device replicas to avoid cloud-sync overwrite conflicts (works with iCloud Drive / OneDrive / Dropbox).",
+                            ))
+                            .size(10.0)
+                            .color(p.text_muted),
+                        );
+                        let current_lib_label = vm.sync_library_dir.as_deref().unwrap_or_else(|| {
+                            loc.pick("本地默认目录（未同步）", "Local Default (Not Synced)")
+                        });
+                        ui.label(
+                            RichText::new(format!(
+                                "{}: {}",
+                                loc.pick("当前目录", "Folder"),
+                                current_lib_label
+                            ))
+                            .monospace()
+                            .size(10.0)
+                            .color(p.text_secondary),
+                        );
+                        if !vm.sync_library_status.is_empty() {
+                            ui.label(
+                                RichText::new(&vm.sync_library_status)
+                                    .size(10.0)
+                                    .color(p.text_muted),
+                            );
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            if let (Some(provider), Some(suggested_dir)) = (
+                                vm.suggested_cloud_provider.as_deref(),
+                                vm.suggested_cloud_library_dir.as_deref(),
+                            ) {
+                                let already_using =
+                                    vm.sync_library_dir.as_deref() == Some(suggested_dir);
+                                if !already_using
+                                    && ui
+                                        .button(
+                                            RichText::new(format!(
+                                                "{} ({})",
+                                                loc.pick("一键启用", "Use"),
+                                                provider
+                                            ))
+                                            .size(11.0),
+                                        )
+                                        .clicked()
+                                {
+                                    actions.push(StudioAction::SetSyncLibraryDir(Some(
+                                        std::path::PathBuf::from(suggested_dir),
+                                    )));
+                                }
+                            }
+                            if ui
+                                .button(
+                                    RichText::new(loc.pick("选择同步文件夹...", "Choose Folder..."))
+                                        .size(11.0),
+                                )
+                                .clicked()
+                            {
+                                let title = loc.pick(
+                                    "选择云盘同步资源库目录",
+                                    "Choose Syncable Library Folder",
+                                );
+                                let initial = vm
+                                    .sync_library_dir
+                                    .as_deref()
+                                    .map(std::path::Path::new);
+                                if let Some(dir) = pick_folder(title, initial) {
+                                    actions.push(StudioAction::SetSyncLibraryDir(Some(dir)));
+                                }
+                            }
+                            if ui
+                                .button(RichText::new(loc.pick("立即刷新", "Refresh")).size(11.0))
+                                .clicked()
+                            {
+                                actions.push(StudioAction::SyncLibraryNow);
+                            }
+                            if ui
+                                .button(
+                                    RichText::new(loc.pick("打开目录", "Reveal")).size(11.0),
+                                )
+                                .clicked()
+                            {
+                                actions.push(StudioAction::RevealSyncLibraryDir);
+                            }
+                            if vm.sync_library_dir.is_some()
+                                && ui
+                                    .button(
+                                        RichText::new(loc.pick("切回本地默认", "Use Local Default"))
+                                            .size(11.0),
+                                    )
+                                    .clicked()
+                            {
+                                actions.push(StudioAction::SetSyncLibraryDir(None));
+                            }
+                        });
+
+                        ui.add_space(6.0);
+                        ui.separator();
+
                         // 3. Plugins
                         ui.label(
                             RichText::new(loc.pick("内置插件扩展机制", "Extensions & Filters"))
@@ -7067,6 +7184,72 @@ fn render_crash_recovery_banner(
                     }
                     if ui.button(loc.pick("忽略", "Dismiss")).clicked() {
                         actions.push(StudioAction::DismissCrashNotice);
+                    }
+                });
+            });
+        });
+}
+
+fn render_external_conflict_banner(
+    ctx: &egui::Context,
+    p: &ThemePalette,
+    vm: &StudioViewModel,
+    actions: &mut Vec<StudioAction>,
+) {
+    let Some(ref conflict_path) = vm.external_conflict_path else {
+        return;
+    };
+    let loc = vm.locale;
+    let screen = ctx.content_rect();
+    let mut top_y = 68.0_f32;
+    if vm.autosave_available {
+        top_y += 46.0;
+    }
+    if vm.pending_crash_summary.is_some() {
+        top_y += 46.0;
+    }
+    let file_name = std::path::Path::new(conflict_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(conflict_path.as_str());
+
+    Area::new(Id::unique("saier_external_conflict_banner"))
+        .order(Order::Foreground)
+        .constrain_to(screen)
+        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, top_y))
+        .show(ctx, |ui| {
+            floating_pill_frame(p, (12, 8), 10).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("⚠").size(12.5).color(p.warning));
+                    let msg = ui.label(
+                        RichText::new(format!(
+                            "{} ({file_name})",
+                            loc.pick("磁盘上的工程已被外部修改", "Project changed on disk")
+                        ))
+                        .size(11.5)
+                        .color(p.text_primary),
+                    );
+                    msg.on_hover_text(conflict_path);
+                    if ui
+                        .button(
+                            RichText::new(loc.pick("另存冲突副本", "Save Conflict Copy")).strong(),
+                        )
+                        .clicked()
+                    {
+                        actions.push(StudioAction::ResolveConflictSaveCopy);
+                    }
+                    if ui.button(loc.pick("重新加载", "Reload")).clicked() {
+                        actions.push(StudioAction::ResolveConflictReload);
+                    }
+                    if ui
+                        .button(RichText::new(loc.pick("覆盖磁盘", "Overwrite")).color(p.danger))
+                        .clicked()
+                    {
+                        actions.push(StudioAction::ResolveConflictOverwrite);
+                    }
+                    if ui.button(loc.pick("忽略", "Dismiss")).clicked() {
+                        actions.push(StudioAction::DismissExternalConflict);
                     }
                 });
             });

@@ -990,3 +990,433 @@ fn v2_planar_delta_tile_roundtrip_and_orphan_prune_vacuum_work() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+fn sorted_dir_entries(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn write_lock_and_staged_save_leave_zero_extra_entries_in_project_dir() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "saier-storage-zero-sidecars-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let proj_path = tmp_dir.join("cloud_sync.saier");
+    let mut store = DocumentStore::new(64, 64, ColorProfile::default());
+    let layer_id = store.alloc_node_id();
+    store
+        .commit(
+            "main",
+            "Create",
+            AuthorKind::Human,
+            KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                id: layer_id,
+                parent: NodeId(0),
+                index: None,
+                name: "Layer".to_owned(),
+                kind: NodeKind::Raster,
+                semantic: SemanticMeta::default(),
+            }),
+        )
+        .unwrap();
+    paint_dot(&mut store, layer_id, 24.0, 24.0, [0.3, 0.7, 0.2, 1.0]);
+
+    {
+        let staging_dir = saier_storage::StagedProjectDir::create().unwrap();
+        let staging_db = staging_dir.db_path();
+        let mut db = SaierProjectDb::open(&staging_db).unwrap();
+        db.save_store(&store).unwrap();
+        db.checkpoint_and_close().unwrap();
+        SaierProjectDb::replace_project_file_atomically_checked(
+            &staging_db,
+            &proj_path,
+            Some(None),
+        )
+        .unwrap();
+    }
+    assert_eq!(sorted_dir_entries(&tmp_dir), vec!["cloud_sync.saier"]);
+
+    {
+        let _read_lock =
+            saier_storage::ProjectWriteLock::try_acquire_lock_only(&proj_path).unwrap();
+        let ro_db = SaierProjectDb::open_readonly(&proj_path).unwrap();
+        assert_eq!(
+            ro_db.source_fingerprint(),
+            saier_storage::project_file_fingerprint(&proj_path).unwrap()
+        );
+        let loaded = ro_db.load_store().unwrap();
+        assert_eq!(loaded.snapshot("main").unwrap().canvas_size, (64, 64));
+    }
+    assert_eq!(sorted_dir_entries(&tmp_dir), vec!["cloud_sync.saier"]);
+
+    {
+        let _write_lock = saier_storage::ProjectWriteLock::try_acquire(&proj_path).unwrap();
+    }
+    assert_eq!(sorted_dir_entries(&tmp_dir), vec!["cloud_sync.saier"]);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn readonly_open_succeeds_in_read_only_directory() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("saier-storage-ro-dir-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let proj_path = tmp_dir.join("shared_ro.saier");
+    let mut store = DocumentStore::new(64, 64, ColorProfile::default());
+    let layer_id = store.alloc_node_id();
+    store
+        .commit(
+            "main",
+            "Create",
+            AuthorKind::Human,
+            KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                id: layer_id,
+                parent: NodeId(0),
+                index: None,
+                name: "Layer".to_owned(),
+                kind: NodeKind::Raster,
+                semantic: SemanticMeta::default(),
+            }),
+        )
+        .unwrap();
+    {
+        let staging_dir = saier_storage::StagedProjectDir::create().unwrap();
+        let staging_db = staging_dir.db_path();
+        let mut db = SaierProjectDb::open(&staging_db).unwrap();
+        db.save_store(&store).unwrap();
+        db.checkpoint_and_close().unwrap();
+        SaierProjectDb::replace_project_file_atomically_checked(&staging_db, &proj_path, None)
+            .unwrap();
+    }
+
+    let original_perms = std::fs::metadata(&tmp_dir).unwrap().permissions();
+    let mut ro_perms = original_perms.clone();
+    ro_perms.set_mode(0o555);
+    std::fs::set_permissions(&tmp_dir, ro_perms).unwrap();
+
+    let _lock = saier_storage::ProjectWriteLock::try_acquire_lock_only(&proj_path).unwrap();
+    let ro_db = SaierProjectDb::open_readonly(&proj_path).unwrap();
+    assert!(ro_db.source_fingerprint().is_some());
+    let loaded = ro_db.load_store().unwrap();
+    assert_eq!(loaded.snapshot("main").unwrap().canvas_size, (64, 64));
+    drop(ro_db);
+    drop(_lock);
+
+    assert_eq!(sorted_dir_entries(&tmp_dir), vec!["shared_ro.saier"]);
+
+    std::fs::set_permissions(&tmp_dir, original_perms).unwrap();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn open_readonly_binds_source_fingerprint_for_direct_and_legacy_wal() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("saier-storage-fp-bind-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let mut store = DocumentStore::new(64, 64, ColorProfile::default());
+    let layer_id = store.alloc_node_id();
+    store
+        .commit(
+            "main",
+            "Create",
+            AuthorKind::Human,
+            KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                id: layer_id,
+                parent: NodeId(0),
+                index: None,
+                name: "Layer".to_owned(),
+                kind: NodeKind::Raster,
+                semantic: SemanticMeta::default(),
+            }),
+        )
+        .unwrap();
+
+    // 1. Clean DELETE-mode bundle.
+    let clean_path = tmp_dir.join("clean.saier");
+    {
+        let mut db = SaierProjectDb::open(&clean_path).unwrap();
+        db.save_store(&store).unwrap();
+        db.checkpoint_and_close().unwrap();
+    }
+    let clean_expected = saier_storage::project_file_fingerprint(&clean_path).unwrap();
+    {
+        let ro = SaierProjectDb::open_readonly(&clean_path).unwrap();
+        assert_eq!(ro.source_fingerprint(), clean_expected);
+    }
+
+    // 2. Legacy uncheckpointed WAL bundle.
+    let wal_path = tmp_dir.join("legacy_wal.saier");
+    {
+        let mut db = SaierProjectDb::open(&wal_path).unwrap();
+        db.save_store(&store).unwrap();
+        // Drop without checkpoint_and_close so -wal sidecar remains if SQLite left frames in WAL,
+        // and explicitly force an active -wal sidecar via raw rusqlite connection.
+    }
+    let conn = rusqlite::Connection::open(&wal_path).unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         INSERT OR REPLACE INTO meta (key, value) VALUES ('legacy_wal_marker', '1');",
+    )
+    .unwrap();
+    let wal_sidecar = std::path::PathBuf::from(format!("{}-wal", wal_path.display()));
+    assert!(wal_sidecar.exists(), "expected active -wal sidecar");
+    let wal_expected = saier_storage::project_file_fingerprint(&wal_path).unwrap();
+    {
+        let ro = SaierProjectDb::open_readonly(&wal_path).unwrap();
+        assert_eq!(ro.source_fingerprint(), wal_expected);
+        let _ = ro.load_store().unwrap();
+    }
+    drop(conn);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn cross_volume_copy_swap_revalidates_fingerprint_and_cleans_up_on_conflict() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "saier-storage-copy-swap-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let dest_path = tmp_dir.join("project.saier");
+    let mut store = DocumentStore::new(64, 64, ColorProfile::default());
+    let layer_id = store.alloc_node_id();
+    store
+        .commit(
+            "main",
+            "Initial",
+            AuthorKind::Human,
+            KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                id: layer_id,
+                parent: NodeId(0),
+                index: None,
+                name: "Layer".to_owned(),
+                kind: NodeKind::Raster,
+                semantic: SemanticMeta::default(),
+            }),
+        )
+        .unwrap();
+    paint_dot(&mut store, layer_id, 16.0, 16.0, [0.1, 0.2, 0.9, 1.0]);
+
+    // Happy-path forced copy-swap onto existing destination preserves permissions & removes staging.
+    {
+        let staging_dir = saier_storage::StagedProjectDir::create().unwrap();
+        let staging_db = staging_dir.db_path();
+        let mut db = SaierProjectDb::open(&staging_db).unwrap();
+        db.save_store(&store).unwrap();
+        db.checkpoint_and_close().unwrap();
+        SaierProjectDb::replace_project_file_atomically_with_test_hook(
+            &staging_db,
+            &dest_path,
+            Some(None),
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(
+            !staging_db.exists(),
+            "copy-swap should remove consumed staging file"
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut p = std::fs::metadata(&dest_path).unwrap().permissions();
+        p.set_mode(0o640);
+        std::fs::set_permissions(&dest_path, p).unwrap();
+    }
+
+    let v1_fp = saier_storage::project_file_fingerprint(&dest_path).unwrap();
+    let v1_bytes = std::fs::read(&dest_path).unwrap();
+
+    // Update store to v2 and stage via forced copy-swap, injecting an external mutation after copy
+    // before final commit. Must reject, leave v1 intact, and clean up sibling swap temp file.
+    paint_dot(&mut store, layer_id, 40.0, 40.0, [0.9, 0.2, 0.1, 1.0]);
+    let mut external_v1b = store.clone();
+    paint_dot(
+        &mut external_v1b,
+        layer_id,
+        50.0,
+        50.0,
+        [0.0, 0.9, 0.2, 1.0],
+    );
+
+    let staging_dir = saier_storage::StagedProjectDir::create().unwrap();
+    let staging_db = staging_dir.db_path();
+    {
+        let mut db = SaierProjectDb::open(&staging_db).unwrap();
+        db.save_store(&store).unwrap();
+        db.checkpoint_and_close().unwrap();
+    }
+
+    let hook = || {
+        let mut ext_db = SaierProjectDb::open(&dest_path).unwrap();
+        ext_db.save_store(&external_v1b).unwrap();
+        ext_db.checkpoint_and_close().unwrap();
+    };
+    let conflict_err = SaierProjectDb::replace_project_file_atomically_with_test_hook(
+        &staging_db,
+        &dest_path,
+        Some(v1_fp),
+        true,
+        Some(&hook),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            conflict_err,
+            saier_storage::StorageError::ExternalConflict { .. }
+        ),
+        "expected ExternalConflict on mid-copy conflict, got {conflict_err:?}"
+    );
+    assert_eq!(sorted_dir_entries(&tmp_dir), vec!["project.saier"]);
+
+    // Verify v1b from the external writer was NOT overwritten by the aborted save.
+    let ro = SaierProjectDb::open_readonly(&dest_path).unwrap();
+    let loaded = ro.load_store().unwrap();
+    assert_ne!(std::fs::read(&dest_path).unwrap(), v1_bytes);
+    assert_eq!(
+        loaded.all_commits().count(),
+        external_v1b.all_commits().count()
+    );
+    drop(ro);
+
+    // Now test happy-path forced copy-swap overwriting dest_path preserves Unix permissions (0o640).
+    let ext_fp = saier_storage::project_file_fingerprint(&dest_path).unwrap();
+    SaierProjectDb::replace_project_file_atomically_with_test_hook(
+        &staging_db,
+        &dest_path,
+        Some(ext_fp),
+        true,
+        None,
+    )
+    .unwrap();
+    assert_eq!(sorted_dir_entries(&tmp_dir), vec!["project.saier"]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(&dest_path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn atomic_no_clobber_rejects_existing_when_expected_absent() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "saier-storage-no-clobber-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let dest_path = tmp_dir.join("new.saier");
+    let store = DocumentStore::new(64, 64, ColorProfile::default());
+    let staging_dir = saier_storage::StagedProjectDir::create().unwrap();
+    let staging_db = staging_dir.db_path();
+    {
+        let mut db = SaierProjectDb::open(&staging_db).unwrap();
+        db.save_store(&store).unwrap();
+        db.checkpoint_and_close().unwrap();
+    }
+
+    // Destination does not exist -> Some(None) succeeds.
+    SaierProjectDb::replace_project_file_atomically_checked(&staging_db, &dest_path, Some(None))
+        .unwrap();
+    let original = std::fs::read(&dest_path).unwrap();
+
+    // Re-stage and attempt Some(None) again -> must fail without clobbering existing file.
+    let staging_dir2 = saier_storage::StagedProjectDir::create().unwrap();
+    let staging_db2 = staging_dir2.db_path();
+    {
+        let mut db = SaierProjectDb::open(&staging_db2).unwrap();
+        db.save_store(&store).unwrap();
+        db.checkpoint_and_close().unwrap();
+    }
+    let err = SaierProjectDb::replace_project_file_atomically_checked(
+        &staging_db2,
+        &dest_path,
+        Some(None),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, saier_storage::StorageError::Io(ref io) if io.kind() == std::io::ErrorKind::AlreadyExists)
+    );
+    assert_eq!(std::fs::read(&dest_path).unwrap(), original);
+    assert_eq!(sorted_dir_entries(&tmp_dir), vec!["new.saier"]);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn replace_with_identity_rejects_swapped_empty_file() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "saier-storage-empty-identity-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let dest_path = tmp_dir.join("reserved.saier");
+    let f1 = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dest_path)
+        .unwrap();
+    let original_id = saier_storage::file_identity_from_handle(&f1).unwrap();
+    drop(f1);
+
+    // Swap `dest_path` with a DIFFERENT 0-byte file (different inode/file-index, identical empty FNV-1a).
+    std::fs::remove_file(&dest_path).unwrap();
+    let f2 = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dest_path)
+        .unwrap();
+    drop(f2);
+
+    let store = DocumentStore::new(64, 64, ColorProfile::default());
+    let staging_dir = saier_storage::StagedProjectDir::create().unwrap();
+    let staging_db = staging_dir.db_path();
+    {
+        let mut db = SaierProjectDb::open(&staging_db).unwrap();
+        db.save_store(&store).unwrap();
+        db.checkpoint_and_close().unwrap();
+    }
+
+    let err = SaierProjectDb::replace_project_file_atomically_checked_with_identity(
+        &staging_db,
+        &dest_path,
+        Some(Some((0, 0xcbf2_9ce4_8422_2325))),
+        Some(&original_id),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, saier_storage::StorageError::ExternalConflict { .. }),
+        "expected ExternalConflict when empty reservation inode changed, got {err:?}"
+    );
+    assert_eq!(std::fs::metadata(&dest_path).unwrap().len(), 0);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

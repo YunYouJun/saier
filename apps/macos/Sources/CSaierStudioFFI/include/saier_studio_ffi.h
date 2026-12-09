@@ -143,6 +143,14 @@ bool saier_studio_copy_split_preview_rgba(
     uint32_t *out_w,
     uint32_t *out_h);
 
+char *saier_studio_prepare_coordinated_save_json(
+    SaierStudioHandle *handle,
+    const char *req_json);
+char *saier_studio_publish_staged_project_json(const char *req_json);
+bool saier_studio_finalize_coordinated_save_json(
+    SaierStudioHandle *handle,
+    const char *req_json);
+
 void saier_studio_free_string(char *ptr);
 
 #ifdef __cplusplus

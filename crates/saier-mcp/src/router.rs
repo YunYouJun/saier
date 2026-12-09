@@ -23,7 +23,7 @@ use saier_scene::{
     TILE_SIZE,
 };
 use saier_storage::{
-    project_file_fingerprint, resolve_canonical_project_path, ProjectWriteLock, SaierProjectDb,
+    resolve_canonical_project_path, ProjectWriteLock, SaierProjectDb, StagedProjectDir,
     StorageError, StoredTimelapseFrame,
 };
 use saier_timelapse::{
@@ -2512,8 +2512,8 @@ impl McpToolRouter {
         expected_fingerprint: Option<Option<(u64, u64)>>,
     ) -> Result<SavedProjectOutcome, McpError> {
         ensure_parent_dir(canonical_project_path)?;
-        let staging_path = temp_sibling_path(canonical_project_path);
-        remove_sqlite_bundle(&staging_path);
+        let staging_dir = StagedProjectDir::create()?;
+        let staging_path = staging_dir.db_path();
 
         let save_outcome = (|| -> Result<SavedProjectOutcome, McpError> {
             let mut db = SaierProjectDb::open(&staging_path)?;
@@ -2570,7 +2570,6 @@ impl McpToolRouter {
             }
 
             db.checkpoint_and_close()?;
-            remove_sqlite_sidecars(&staging_path);
             let new_fp = saier_storage::SaierProjectDb::replace_project_file_atomically_checked(
                 &staging_path,
                 canonical_project_path,
@@ -2601,10 +2600,7 @@ impl McpToolRouter {
                 }
                 Ok(out)
             }
-            Err(e) => {
-                remove_sqlite_bundle(&staging_path);
-                Err(e)
-            }
+            Err(e) => Err(e),
         }
     }
 
@@ -2763,8 +2759,8 @@ impl McpToolRouter {
                     rec.replace_strokes(strokes);
                     decoded_staged.insert(branch, rec);
                 }
+                let loaded_fp = db.source_fingerprint();
                 drop(db);
-                let loaded_fp = project_file_fingerprint(&canonical_project_path)?;
                 drop(_read_lock);
 
                 // All reads & decodes succeeded: commit atomically to live router state.
@@ -3400,35 +3396,6 @@ fn ensure_parent_dir(path: &Path) -> Result<(), McpError> {
         }
     }
     Ok(())
-}
-
-fn temp_sibling_path(path: &Path) -> std::path::PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("project.saier");
-    let tmp_name = format!(".{file_name}.tmp-{}-{nanos}", std::process::id());
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
-        _ => std::path::PathBuf::from(tmp_name),
-    }
-}
-
-fn remove_sqlite_sidecars(path: &Path) {
-    let mut wal = path.as_os_str().to_os_string();
-    wal.push("-wal");
-    let _ = std::fs::remove_file(std::path::PathBuf::from(wal));
-    let mut shm = path.as_os_str().to_os_string();
-    shm.push("-shm");
-    let _ = std::fs::remove_file(std::path::PathBuf::from(shm));
-}
-
-fn remove_sqlite_bundle(path: &Path) {
-    let _ = std::fs::remove_file(path);
-    remove_sqlite_sidecars(path);
 }
 
 fn require_non_empty_path<'a>(path: Option<&'a str>, kind: &str) -> Result<&'a str, McpError> {

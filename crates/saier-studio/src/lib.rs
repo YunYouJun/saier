@@ -27,6 +27,7 @@ pub mod pointer_filter;
 pub mod prefs;
 pub mod rulers;
 pub mod scratchpad;
+pub mod sync_library;
 pub mod text_render;
 pub mod theme;
 pub mod updater;

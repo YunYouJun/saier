@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use saier_scene::{
     compute_tile_bounds, ColorProfile, DocumentSnapshot, NodeContent, NodeId, Rect, RevisionId,
-    SceneNode, SemanticMeta, TileCoord, TileId, TilePool, VectorStroke,
+    SceneNode, SemanticMeta, TileCoord, TileEvictionReport, TileId, TilePool, TilePoolBudget,
+    TilePoolStats, VectorStroke,
 };
 
 use crate::command::{
@@ -292,6 +293,7 @@ impl DocumentStore {
                 observer.on_commit(branch, commit_id, &author, &next_snapshot, &self.pool);
             }
         }
+        self.enforce_tile_budget_if_needed();
         Ok(commit_id)
     }
 
@@ -375,6 +377,7 @@ impl DocumentStore {
             }
         }
         self.gc_unreferenced_pool_tiles();
+        self.enforce_tile_budget_if_needed();
         Ok(Some((squashed_id, replaced_ids)))
     }
 
@@ -419,6 +422,7 @@ impl DocumentStore {
             }
         }
         self.gc_unreferenced_pool_tiles();
+        self.enforce_tile_budget_if_needed();
         Ok(())
     }
 
@@ -458,6 +462,7 @@ impl DocumentStore {
             .or_default()
             .push(head);
         self.branches.insert(branch.to_owned(), parent);
+        self.enforce_tile_budget_if_needed();
         Ok(parent)
     }
 
@@ -495,7 +500,37 @@ impl DocumentStore {
             .and_then(Vec::pop)
             .ok_or_else(|| CommandError::NothingToRedo(branch.to_owned()))?;
         self.branches.insert(branch.to_owned(), next);
+        self.enforce_tile_budget_if_needed();
         Ok(next)
+    }
+
+    /// Updates the memory and disk spill budget for the underlying [`TilePool`] and enforces it.
+    pub fn set_tile_pool_budget(&mut self, budget: TilePoolBudget) -> TileEvictionReport {
+        self.pool.set_budget(budget);
+        self.enforce_tile_budget()
+    }
+
+    /// Returns live residency/compression/spill telemetry for the underlying [`TilePool`].
+    #[must_use]
+    pub fn tile_pool_stats(&self) -> TilePoolStats {
+        self.pool.stats()
+    }
+
+    /// Compresses and/or spills cold historical tiles while pinning all active branch heads in RAM.
+    pub fn enforce_tile_budget(&self) -> TileEvictionReport {
+        let mut pinned = HashSet::new();
+        for &head_id in self.branches.values() {
+            if let Some(node) = self.commits.get(&head_id) {
+                node.snapshot.collect_live_tile_ids(&mut pinned);
+            }
+        }
+        self.pool.enforce_budget(&pinned)
+    }
+
+    fn enforce_tile_budget_if_needed(&self) {
+        if self.pool.needs_budget_enforcement() {
+            let _ = self.enforce_tile_budget();
+        }
     }
 
     /// Performs a tile-granularity 3-way merge from `proposal_branch` into `target_branch`.

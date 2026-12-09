@@ -528,17 +528,20 @@ impl SaierProjectDb {
             )?;
 
             for tile_id in sorted_live_tiles {
-                let entry = store.pool().entry(tile_id).ok_or_else(|| {
+                let (hash, _) = store.pool().entry_meta(tile_id).ok_or_else(|| {
                     StorageError::CorruptData(format!("missing live tile {}", tile_id.0))
                 })?;
-                if existing_tile_hashes.get(&tile_id.0) == Some(&(entry.hash as i64)) {
+                if existing_tile_hashes.get(&tile_id.0) == Some(&(hash as i64)) {
                     stats.skipped_existing_tiles += 1;
                     continue;
                 }
-                let raw = encode_tile_bytes(&entry.data);
+                let data = store.pool().get_unpromoted(tile_id).ok_or_else(|| {
+                    StorageError::CorruptData(format!("missing live tile {}", tile_id.0))
+                })?;
+                let raw = encode_tile_bytes(&data);
                 let compressed = zstd::encode_all(raw.as_slice(), 6)?;
                 stats.compressed_bytes += compressed.len();
-                insert_tile.execute(params![tile_id.0 as i64, entry.hash as i64, compressed])?;
+                insert_tile.execute(params![tile_id.0 as i64, hash as i64, compressed])?;
                 stats.written_tiles += 1;
             }
         }

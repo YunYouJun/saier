@@ -1749,7 +1749,22 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
         let mut dirty_rects_uploaded: Vec<(u32, u32, u32, u32)> = Vec::new();
         let committed_flushed =
             canvas_textures_ready && (ctrl.committed_dirty || ctrl.has_live_dirty());
-        if canvas_textures_ready && ctrl.committed_dirty {
+        if canvas_textures_ready && frame.is_tiled_atlas_mode() {
+            let was_committed_dirty = ctrl.committed_dirty;
+            let pre_uniforms = ctrl.present_uniforms(vw, vh);
+            let remaining = ctrl.sync_tiled_present_frame(&mut frame, &gpu.queue, &pre_uniforms);
+            if remaining > 0 {
+                pacer.request_redraw();
+            }
+            if was_committed_dirty {
+                ctrl.refresh_layer_thumbnails();
+                ctrl.refresh_navigator_thumbnail();
+                ctrl.refresh_bridge_export_cache_if_needed();
+                sync_ui_textures(&egui_ctx, &mut ui_state, &ctrl);
+                ctrl.thumbnails_dirty = false;
+                last_thumb_refresh = Instant::now();
+            }
+        } else if canvas_textures_ready && ctrl.committed_dirty {
             if let Some(rgba) = ctrl.sync_committed_cache_full() {
                 frame.upload_committed(&gpu.queue, rgba);
                 dirty_rects_uploaded.push((0, 0, cw, ch));
@@ -2106,6 +2121,7 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
             || ctrl.needs_gpu_live_clear()
             || ctrl.overlay_dirty
             || ctrl.proposal_dirty
+            || ctrl.tiled_streaming_pending
         {
             pacer.request_redraw();
         }

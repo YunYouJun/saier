@@ -263,8 +263,8 @@ impl McpStdioOptions {
                     let w: u32 = val
                         .parse()
                         .map_err(|_| format!("Invalid --width '{val}'. {USAGE}"))?;
-                    if !(16..=16384).contains(&w) {
-                        return Err(format!("--width must be in 16..=16384, got {w}. {USAGE}"));
+                    if !(16..=65536).contains(&w) {
+                        return Err(format!("--width must be in 16..=65536, got {w}. {USAGE}"));
                     }
                     opts.width = w;
                     i += 2;
@@ -276,8 +276,8 @@ impl McpStdioOptions {
                     let h: u32 = val
                         .parse()
                         .map_err(|_| format!("Invalid --height '{val}'. {USAGE}"))?;
-                    if !(16..=16384).contains(&h) {
-                        return Err(format!("--height must be in 16..=16384, got {h}. {USAGE}"));
+                    if !(16..=65536).contains(&h) {
+                        return Err(format!("--height must be in 16..=65536, got {h}. {USAGE}"));
                     }
                     opts.height = h;
                     i += 2;

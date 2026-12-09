@@ -7,9 +7,14 @@ pub mod tile_atlas;
 
 pub use engine::{
     coalesce_overlapping_rects, effective_physical_zoom, mip_dimensions, mip_level_count_for_size,
-    propagate_dirty_mip_rect, viewport_samples_nonzero_mip, GpuEngine, GpuError, GpuLiveDab,
-    PresentFrame, PresentRenderer, PresentUniforms, MIP_LOD_BIAS,
+    propagate_dirty_mip_rect, viewport_samples_nonzero_mip, visible_tile_range, GpuEngine,
+    GpuError, GpuLiveDab, PresentFrame, PresentRenderer, PresentUniforms, MIP_LOD_BIAS,
 };
 pub use pipeline::{GpuConfig, SurfaceDescriptor, SwapchainLatencyMode};
 pub use telemetry::{FrameTelemetry, TelemetrySummary};
-pub use tile_atlas::{TileAtlasManager, TileUploadBatch, TileUploadOp};
+pub use tile_atlas::{
+    compute_overview_dimensions, compute_visible_tile_range, PhysicalTileAtlas,
+    PhysicalTileAtlasStats, TileAtlasBudget, TileAtlasManager, TileUploadBatch, TileUploadOp,
+    ATLAS_TILE_SIZE, DEFAULT_ATLAS_SLOTS, MAX_TILED_CANVAS_DIM, OVERVIEW_MAX_DIM,
+    PAGE_TABLE_UNMAPPED, TILED_CANVAS_THRESHOLD,
+};

@@ -127,7 +127,7 @@ impl DocumentSnapshot {
                 for &tid in tile_map.values() {
                     if let std::collections::hash_map::Entry::Vacant(entry) = out.entry(tid) {
                         if let Some(arc) = pool.get_tile(tid) {
-                            entry.insert(Arc::clone(arc));
+                            entry.insert(arc);
                         }
                     }
                 }

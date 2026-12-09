@@ -96,6 +96,8 @@ title: Studio Pro Roadmap (M5–M8)
 
 #### `M6-01` 真正 GPU Tile Atlas 分块合成 + 瓦片 LZ4 压缩与磁盘换出
 
+- **状态**：✅ 已完成（2026-12-09：完成 `saier-scene` 纯 Rust LZ4 块编解码与 `TilePool` 三级 LRU 驻留状态机 `CpuResident -> CompressedLz4 -> Evicted` + `DocumentStore` 自动预算回收，落地 `saier-gpu` 物理显存 `texture_2d_array` Tile Atlas + GPU 页表缓冲 + `canvas_present.wgsl` 视口间接寻址与低分辨率概览回退 + `saier-studio` / `saier-studio-ffi` 视口可见瓦片流式上传与 `10000×10000` 免全图密集缓存）
+
 - **现状基线**：`crates/saier-gpu/src/engine.rs` 的 `committed_tex` / `overlay_tex` / `live_stroke_tex` 仍为整张画布的单一 2D 纹理，受 GPU `max_texture_dimension_2d` 限制；`crates/saier-gpu/src/tile_atlas.rs` 仅用于脏瓦片计数与 LRU 遥测；`crates/saier-scene/src/tile.rs` 虽声明了 `TileResidency::{CompressedLz4, GpuResident, Evicted}`，实际仍常驻 `CpuResident`。
 - **目标范围**：
   - 用真正的物理显存 `TileAtlas` 页表纹理 + 逻辑索引缓冲替换全图单体纹理，`canvas_present.wgsl` 通过视口可见瓦片间接寻址合成，突破单纹理尺寸限制。

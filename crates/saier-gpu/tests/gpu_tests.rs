@@ -172,12 +172,22 @@ fn present_renderer_live_stroke_pipeline_builds_and_tracks_state() {
         assert!(renderer.exercise_live_stroke_for_test(&engine.device, &engine.queue, &[packed]));
 
         let limit = engine.max_texture_dimension_2d();
+        let mut tiled_renderer = engine.create_present_renderer(fmt, limit + 1, 512).unwrap();
+        assert!(tiled_renderer.is_tiled_atlas_mode());
+        assert!(tiled_renderer
+            .resize_canvas_for_test(&engine.device, &engine.queue, limit + 1024, 512)
+            .unwrap());
         assert!(matches!(
-            engine.create_present_renderer(fmt, limit + 1, 512),
+            engine.create_present_renderer(fmt, saier_gpu::MAX_TILED_CANVAS_DIM + 1, 512),
             Err(GpuError::CanvasDimensionsExceedDeviceLimit { .. })
         ));
         assert!(matches!(
-            renderer.resize_canvas_for_test(&engine.device, &engine.queue, limit + 1, 512),
+            renderer.resize_canvas_for_test(
+                &engine.device,
+                &engine.queue,
+                saier_gpu::MAX_TILED_CANVAS_DIM + 1,
+                512,
+            ),
             Err(GpuError::CanvasDimensionsExceedDeviceLimit { .. })
         ));
         assert!(renderer.mip_level_count() >= 10);
@@ -925,4 +935,187 @@ fn dirty_subrect_mipmap_update_4k_smoke() {
     );
     println!("[perf] 4K amortized incremental 128x128 mipmap: {amortized_mip_ms:.3} ms");
     println!("[perf] 4K incremental 128x128 mipmap+present+readback: {elapsed_ms:.2} ms");
+}
+
+#[test]
+fn visible_tile_range_handles_pan_zoom_rotation_flip() {
+    let cw = 10_000;
+    let ch = 10_000;
+    // Zoomed 1:1 onto top-left tile corner.
+    let top_left = PresentUniforms {
+        viewport_size: [512.0, 512.0],
+        canvas_size: [cw as f32, ch as f32],
+        pan: [0.0, 0.0],
+        zoom: 1.0,
+        proposal_opacity: 0.0,
+        split_x: -1.0,
+        show_proposal: 0,
+        dark_theme: 1,
+        rotation_rad: 0.0,
+        flip_h: 0,
+        show_grid: 0,
+        surface_is_srgb: 1,
+        _pad1: 0,
+    };
+    assert_eq!(
+        saier_gpu::visible_tile_range(&top_left, cw, ch, 0),
+        Some((0, 0, 1, 1))
+    );
+
+    // Horizontally flipped + 45 deg rotated around canvas center includes center tile (19, 19).
+    let rotated = PresentUniforms {
+        pan: [512.0 * 0.5 - 5000.0, 512.0 * 0.5 - 5000.0],
+        rotation_rad: std::f32::consts::FRAC_PI_4,
+        flip_h: 1,
+        ..top_left
+    };
+    let (x0, y0, x1, y1) = saier_gpu::visible_tile_range(&rotated, cw, ch, 0).unwrap();
+    assert!((x0..=x1).contains(&19) && (y0..=y1).contains(&19));
+
+    // Completely offscreen viewport returns None.
+    let offscreen = PresentUniforms {
+        pan: [-20_000.0, -20_000.0],
+        ..top_left
+    };
+    assert_eq!(saier_gpu::visible_tile_range(&offscreen, cw, ch, 0), None);
+}
+
+#[test]
+fn tiled_atlas_10000x10000_exceeds_device_limit_and_renders_readback() {
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => e,
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+
+    let cw = 10_000u32;
+    let ch = 10_000u32;
+    let mut renderer = engine
+        .create_tiled_present_renderer(
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            cw,
+            ch,
+            saier_gpu::TileAtlasBudget { max_slots: 16 },
+        )
+        .unwrap();
+    assert!(renderer.is_tiled_atlas_mode());
+    assert_eq!(renderer.overview_size(), (2048, 2048));
+
+    // Upload more tiles than slot budget (16) across interior + right/bottom partial edge tile (39, 39) of size 16x16.
+    renderer.begin_tile_frame_for_test(0, 0, 4, 4);
+    for i in 0..18u32 {
+        let tx = i % 5;
+        let ty = i / 5;
+        let rgba = [200u8, 40, 40, 255].repeat(256 * 256);
+        renderer.upload_committed_tile_for_test(&engine.queue, tx, ty, 256, 256, &rgba);
+    }
+    let stats_mid = renderer.physical_atlas_stats();
+    assert_eq!(stats_mid.slot_count, 16);
+    assert_eq!(stats_mid.resident_slots, 16);
+    assert!(stats_mid.evictions >= 2);
+    assert_eq!(stats_mid.tiles_x, 40);
+    assert_eq!(stats_mid.tiles_y, 40);
+
+    // Paint distinct blue tile at (10, 10) and distinct green edge tile at (39, 39) [16x16].
+    let blue_tile = [20u8, 80, 240, 255].repeat(256 * 256);
+    let green_edge = [30u8, 220, 60, 255].repeat(16 * 16);
+    renderer.begin_tile_frame_for_test(10, 10, 39, 39);
+    renderer.upload_committed_tile_for_test(&engine.queue, 10, 10, 256, 256, &blue_tile);
+    renderer.upload_committed_tile_for_test(&engine.queue, 39, 39, 16, 16, &green_edge);
+
+    // Pan viewport 1:1 over tile (10, 10) at doc (2560..2816, 2560..2816).
+    let view_tile_10 = PresentUniforms {
+        viewport_size: [256.0, 256.0],
+        canvas_size: [cw as f32, ch as f32],
+        pan: [-2560.0, -2560.0],
+        zoom: 1.0,
+        proposal_opacity: 0.0,
+        split_x: -1.0,
+        show_proposal: 0,
+        dark_theme: 1,
+        rotation_rad: 0.0,
+        flip_h: 0,
+        show_grid: 0,
+        surface_is_srgb: 1,
+        _pad1: 0,
+    };
+    let (out_blue, _) = renderer.render_existing_offscreen_for_test(
+        &engine.device,
+        &engine.queue,
+        &view_tile_10,
+        256,
+        256,
+    );
+    let mid_blue = ((128 * 256 + 128) * 4) as usize;
+    assert!(
+        out_blue[mid_blue + 2] > 200 && out_blue[mid_blue] < 50,
+        "expected blue interior tile readback, got {:?}",
+        &out_blue[mid_blue..mid_blue + 4]
+    );
+
+    // Pan viewport over partial edge tile (39, 39) at doc (9984..10000, 9984..10000).
+    let view_edge = PresentUniforms {
+        viewport_size: [64.0, 64.0],
+        pan: [-9984.0, -9984.0],
+        ..view_tile_10
+    };
+    let (out_edge, _) = renderer.render_existing_offscreen_for_test(
+        &engine.device,
+        &engine.queue,
+        &view_edge,
+        64,
+        64,
+    );
+    let edge_px = ((8 * 64 + 8) * 4) as usize;
+    assert!(
+        out_edge[edge_px + 1] > 180 && out_edge[edge_px] < 60,
+        "expected green 16x16 edge tile readback, got {:?}",
+        &out_edge[edge_px..edge_px + 4]
+    );
+
+    // Also verify zoomed-out overview fallback renders the coarse overview cleanly at zoom=0.05.
+    let zoomed_out = centered_uniforms(cw, ch, 512, 512, 0.05, 0.0);
+    let (out_ov, _) = renderer.render_existing_offscreen_for_test(
+        &engine.device,
+        &engine.queue,
+        &zoomed_out,
+        512,
+        512,
+    );
+    assert_eq!(out_ov.len(), 512 * 512 * 4);
+
+    // Cross-tile fractional zoom (1.5x) across (0,0)/(1,0) boundary blends adjacent tiles smoothly.
+    let left_red = [240u8, 20, 20, 255].repeat(256 * 256);
+    let right_blue = [20u8, 20, 240, 255].repeat(256 * 256);
+    renderer.begin_tile_frame_for_test(0, 0, 1, 0);
+    renderer.upload_committed_tile_for_test(&engine.queue, 0, 0, 256, 256, &left_red);
+    renderer.upload_committed_tile_for_test(&engine.queue, 1, 0, 256, 256, &right_blue);
+    let frac_boundary = PresentUniforms {
+        viewport_size: [64.0, 64.0],
+        canvas_size: [cw as f32, ch as f32],
+        pan: [32.0 - 256.0 * 1.5, 32.0 - 128.0 * 1.5],
+        zoom: 1.5,
+        proposal_opacity: 0.0,
+        split_x: -1.0,
+        show_proposal: 0,
+        dark_theme: 1,
+        rotation_rad: 0.0,
+        flip_h: 0,
+        show_grid: 0,
+        surface_is_srgb: 1,
+        _pad1: 0,
+    };
+    let (out_frac, _) = renderer.render_existing_offscreen_for_test(
+        &engine.device,
+        &engine.queue,
+        &frac_boundary,
+        64,
+        64,
+    );
+    let border_px = ((32 * 64 + 32) * 4) as usize;
+    assert!(
+        out_frac[border_px] > 80 && out_frac[border_px + 2] > 80,
+        "expected cross-tile bilinear blend across boundary at 1.5x zoom, got {:?}",
+        &out_frac[border_px..border_px + 4]
+    );
 }

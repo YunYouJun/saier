@@ -17,7 +17,10 @@ use saier_command::{
     AuthorKind, CommitId, DocumentStore, KernelCommand, LiveStrokeSession, NodeKind,
     NodePropsPatch, TileDelta, TreeOp, VectorOp,
 };
-use saier_gpu::{FrameTelemetry, GpuEngine, GpuLiveDab, PresentUniforms};
+use saier_gpu::{
+    compute_overview_dimensions, visible_tile_range, FrameTelemetry, GpuEngine, GpuLiveDab,
+    PresentFrame, PresentUniforms, MAX_TILED_CANVAS_DIM, OVERVIEW_MAX_DIM, TILED_CANVAS_THRESHOLD,
+};
 use saier_mcp::McpToolRouter;
 use saier_scene::{
     blend_premul_pixel, composite_roi, composite_roi_with_layer_override,
@@ -26,8 +29,9 @@ use saier_scene::{
     ActiveLayerCompositeCache, AdjustmentSpec, BlendMode, ColorGamut, ColorProfile,
     DocumentSnapshot, FillSpreadField, FloodFillParams, LayerPaperTexture, NodeContent, NodeId,
     RectU32, RulerLayerKind, RulerLayerSpec, SelectionMask, SelectionOp, SemanticMeta,
-    SemanticRole, TextLayerSpec, TextOrientation, TileBuffer, TileCoord, TileId, TileSource,
-    VectorPoint, VectorStroke, TILE_SIZE,
+    SemanticRole, TextLayerSpec, TextOrientation, TileBuffer, TileCoord, TileId, TilePool,
+    TilePoolBudget, TilePoolStats, TileSource, UnpromotedTileSource, VectorPoint, VectorStroke,
+    TILE_SIZE,
 };
 use saier_storage::{
     canonical_file_identity, decode_image_file_to_rgba8, export_psd_to_path,
@@ -2025,18 +2029,43 @@ fn invert_3x3(m: [f32; 9]) -> Option<[f32; 9]> {
     ])
 }
 
-struct OverrideTileSource<'a> {
-    base: &'a (dyn TileSource + Sync),
-    overrides: HashMap<TileId, Arc<TileBuffer>>,
+enum PreparedTileSource<'a> {
+    Promoted(&'a TilePool),
+    Unpromoted(UnpromotedTileSource<'a>),
+    Override {
+        promote: bool,
+        pool: &'a TilePool,
+        overrides: HashMap<TileId, Arc<TileBuffer>>,
+    },
 }
 
-impl TileSource for OverrideTileSource<'_> {
-    fn get_tile(&self, id: TileId) -> Option<&Arc<TileBuffer>> {
-        if let Some(buf) = self.overrides.get(&id) {
-            return Some(buf);
+impl TileSource for PreparedTileSource<'_> {
+    fn get_tile(&self, id: TileId) -> Option<Arc<TileBuffer>> {
+        match self {
+            Self::Promoted(pool) => pool.get_tile(id),
+            Self::Unpromoted(src) => src.get_tile(id),
+            Self::Override {
+                promote,
+                pool,
+                overrides,
+            } => {
+                if let Some(buf) = overrides.get(&id) {
+                    return Some(Arc::clone(buf));
+                }
+                if *promote {
+                    pool.get_tile(id)
+                } else {
+                    pool.get_unpromoted(id)
+                }
+            }
         }
-        self.base.get_tile(id)
     }
+}
+
+struct PreparedComposite<'a> {
+    snap: DocumentSnapshot,
+    source: PreparedTileSource<'a>,
+    filter_preview_valid: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2532,6 +2561,9 @@ pub struct StudioController {
     committed_rgba_cache: Vec<u8>,
     active_layer_cache: ActiveLayerCompositeCache,
     live_dirty_tiles: HashMap<TileCoord, RectU32>,
+    tiled_dirty_coords: HashSet<TileCoord>,
+    tiled_all_dirty: bool,
+    pub tiled_streaming_pending: bool,
     active_fill_spread: Option<ActiveFillSpread>,
     pending_fill_spread_rect: Option<(RectU32, Vec<u8>)>,
     overlay_rgba: Vec<u8>,
@@ -2919,6 +2951,9 @@ impl StudioController {
             committed_rgba_cache: Vec::new(),
             active_layer_cache: ActiveLayerCompositeCache::new(),
             live_dirty_tiles: HashMap::new(),
+            tiled_dirty_coords: HashSet::new(),
+            tiled_all_dirty: true,
+            tiled_streaming_pending: false,
             active_fill_spread: None,
             pending_fill_spread_rect: None,
             overlay_rgba: vec![0u8; (CANVAS_W * CANVAS_H * 4) as usize],
@@ -2996,7 +3031,7 @@ impl StudioController {
             pending_close_tab_id: None,
             quit_approved: false,
             filter_preview: None,
-            max_gpu_canvas_dim: 8192,
+            max_gpu_canvas_dim: MAX_TILED_CANVAS_DIM,
             autosave_session_path: next_autosave_session_path(),
             custom_autosave_dir: None,
             restored_recovery_path: None,
@@ -3071,7 +3106,8 @@ impl StudioController {
             self.clear_fill_spread();
             self.canvas_w = nw;
             self.canvas_h = nh;
-            self.overlay_rgba = vec![0u8; (nw as usize) * (nh as usize) * 4];
+            let (ow, oh) = self.overlay_dimensions();
+            self.overlay_rgba = vec![0u8; (ow as usize) * (oh as usize) * 4];
             self.overlay_prev_bounds = None;
             self.overlay_dirty_rect = None;
             self.committed_rgba_cache.clear();
@@ -3084,15 +3120,46 @@ impl StudioController {
             self.free_transform = None;
             self.active_layer_cache.invalidate();
             self.live_dirty_tiles.clear();
+            self.tiled_dirty_coords.clear();
+            self.tiled_all_dirty = true;
+            self.tiled_streaming_pending = false;
             self.reset_gpu_live_stroke();
             self.overlay_dirty = true;
             self.committed_dirty = true;
         }
     }
 
-    /// Sets the maximum 2D texture side length supported by the active GPU device.
+    /// Sets the maximum canvas side length allowed before user resize/new operations clamp.
     pub fn set_max_gpu_canvas_dim(&mut self, max_dim: u32) {
-        self.max_gpu_canvas_dim = max_dim.clamp(1024, 16_384);
+        self.max_gpu_canvas_dim = max_dim.clamp(1024, MAX_TILED_CANVAS_DIM);
+    }
+
+    /// Returns `true` when this document exceeds monolithic single-texture thresholds and
+    /// presents via bounded physical GPU [`saier_gpu::PhysicalTileAtlas`] streaming.
+    #[must_use]
+    pub const fn is_tiled_canvas(&self) -> bool {
+        self.canvas_w > TILED_CANVAS_THRESHOLD || self.canvas_h > TILED_CANVAS_THRESHOLD
+    }
+
+    /// Returns the CPU staging dimensions for overlay textures (bounded on giant canvases).
+    #[must_use]
+    pub fn overlay_dimensions(&self) -> (u32, u32) {
+        if self.is_tiled_canvas() {
+            compute_overview_dimensions(self.canvas_w, self.canvas_h, OVERVIEW_MAX_DIM)
+        } else {
+            (self.canvas_w.max(1), self.canvas_h.max(1))
+        }
+    }
+
+    /// Returns live residency, LZ4 compression, and disk spill statistics for the tile pool.
+    #[must_use]
+    pub fn tile_pool_stats(&self) -> TilePoolStats {
+        self.router.store().tile_pool_stats()
+    }
+
+    /// Configures memory & disk spill limits for historical tile eviction.
+    pub fn set_tile_pool_budget(&mut self, budget: TilePoolBudget) {
+        let _ = self.router.store_mut().set_tile_pool_budget(budget);
     }
 
     /// Returns whether the most recent save command persisted successfully.
@@ -3183,7 +3250,7 @@ impl StudioController {
         let avail_h = (viewport_h - top_inset - bottom_inset - 40.0).max(200.0);
         let fit = (avail_w / (self.canvas_w as f32))
             .min(avail_h / (self.canvas_h as f32))
-            .clamp(0.08, 1.5);
+            .clamp(0.01, 1.5);
         let center_x = left_inset + (viewport_w - left_inset - right_inset) * 0.5;
         let center_y = top_inset + (viewport_h - top_inset - bottom_inset) * 0.5;
 
@@ -3585,9 +3652,23 @@ impl StudioController {
     }
 
     /// Re-composites the full document into the CPU RGBA cache and clears dirty flags.
+    ///
+    /// On tiled canvases (`> 4096px`), full-canvas dense CPU buffers are intentionally skipped.
     pub fn sync_committed_cache_full(&mut self) -> Option<&[u8]> {
         self.active_fill_spread = None;
         self.pending_fill_spread_rect = None;
+        if self.is_tiled_canvas() {
+            self.committed_rgba_cache.clear();
+            self.live_dirty_tiles.clear();
+            self.tiled_dirty_coords.clear();
+            self.tiled_all_dirty = true;
+            self.tiled_streaming_pending = false;
+            self.committed_dirty = false;
+            self.navigator_dirty_rects.clear();
+            self.navigator_needs_full_rebuild = true;
+            self.active_layer_cache.invalidate();
+            return None;
+        }
         let rgba = self.composite_committed_rgba()?;
         self.committed_rgba_cache = rgba;
         self.live_dirty_tiles.clear();
@@ -3599,6 +3680,10 @@ impl StudioController {
     }
 
     fn ensure_committed_cache_size(&mut self) {
+        if self.is_tiled_canvas() {
+            self.committed_rgba_cache.clear();
+            return;
+        }
         let cache_len = (self.canvas_w as usize) * (self.canvas_h as usize) * 4;
         if self.committed_rgba_cache.len() != cache_len {
             if let Some(full) = self.composite_committed_rgba() {
@@ -3644,7 +3729,11 @@ impl StudioController {
         let Ok(snap) = self.router.store().snapshot("main") else {
             return Vec::new();
         };
-        if self.free_transform.is_none() && !self.replay_mode && self.filter_preview.is_none() {
+        if !self.is_tiled_canvas()
+            && self.free_transform.is_none()
+            && !self.replay_mode
+            && self.filter_preview.is_none()
+        {
             self.active_layer_cache.ensure_valid(
                 &snap,
                 self.router.store().pool(),
@@ -3752,7 +3841,11 @@ impl StudioController {
         }
         let rect = union_rect?;
         let snap = self.router.store().snapshot("main").ok()?;
-        if self.free_transform.is_none() && !self.replay_mode && self.filter_preview.is_none() {
+        if !self.is_tiled_canvas()
+            && self.free_transform.is_none()
+            && !self.replay_mode
+            && self.filter_preview.is_none()
+        {
             self.active_layer_cache.ensure_valid(
                 &snap,
                 self.router.store().pool(),
@@ -3817,6 +3910,258 @@ impl StudioController {
         self.patch_committed_cache_rect(rect, &roi_rgba);
         self.navigator_dirty_rects.push(rect);
         Some((rect, roi_rgba))
+    }
+
+    fn composite_tile_with_prepared(
+        &self,
+        prepared: &PreparedComposite<'_>,
+        tx: u32,
+        ty: u32,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let x0 = tx.saturating_mul(TILE_SIZE);
+        let y0 = ty.saturating_mul(TILE_SIZE);
+        if x0 >= self.canvas_w || y0 >= self.canvas_h {
+            return None;
+        }
+        let vw = (self.canvas_w - x0).min(TILE_SIZE);
+        let vh = (self.canvas_h - y0).min(TILE_SIZE);
+        let rect = RectU32::new(x0, y0, vw, vh);
+        let rgba = self.composite_prepared_roi(prepared, rect)?;
+        let expected = (vw as usize) * (vh as usize) * 4;
+        (rgba.len() == expected).then_some((vw, vh, rgba))
+    }
+
+    /// Composites a single `(tx, ty)` `256x256` tile in document space, returning `(valid_w, valid_h, rgba)`.
+    pub fn composite_tile_rgba(&mut self, tx: u32, ty: u32) -> Option<(u32, u32, Vec<u8>)> {
+        let prepared = self.prepare_composite(true)?;
+        self.composite_tile_with_prepared(&prepared, tx, ty)
+    }
+
+    fn composite_sampled_grid_rgba(&self, grid_w: u32, grid_h: u32) -> Option<Vec<u8>> {
+        let gw = grid_w.max(1);
+        let gh = grid_h.max(1);
+        if self.replay_mode && self.replay_source == ReplaySource::TimelapseFrames {
+            if let Some(frame_rgba) =
+                self.timelapse
+                    .render_frame_at_progress(self.replay_progress, gw, gh)
+            {
+                if frame_rgba.len() == (gw as usize) * (gh as usize) * 4 {
+                    return Some(frame_rgba);
+                }
+            }
+        }
+        let prepared = self.prepare_composite(false)?;
+        let mut out = vec![0u8; (gw as usize) * (gh as usize) * 4];
+        for gy in 0..gh {
+            let py =
+                ((((gy as f64) + 0.5) / f64::from(gh)) * f64::from(self.canvas_h)).floor() as u32;
+            let py = py.min(self.canvas_h.saturating_sub(1));
+            for gx in 0..gw {
+                let px = ((((gx as f64) + 0.5) / f64::from(gw)) * f64::from(self.canvas_w)).floor()
+                    as u32;
+                let px = px.min(self.canvas_w.saturating_sub(1));
+                let sample = self.composite_prepared_roi(&prepared, RectU32::new(px, py, 1, 1))?;
+                if sample.len() >= 4 {
+                    let dst_idx = ((gy as usize) * (gw as usize) + (gx as usize)) * 4;
+                    out[dst_idx..dst_idx + 4].copy_from_slice(&sample[..4]);
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// Synchronizes visible and dirty document tiles into `frame` for tiled GPU atlas mode.
+    ///
+    /// Caps the active high-res working set to the physical atlas slot capacity closest to viewport
+    /// center so zooming far out converges in finite frames without eviction/re-stream thrash.
+    pub fn sync_tiled_present_frame(
+        &mut self,
+        frame: &mut PresentFrame<'_>,
+        queue: &wgpu::Queue,
+        uniforms: &PresentUniforms,
+    ) -> usize {
+        const MAX_STREAM_TILES_PER_FRAME: usize = 32;
+
+        if !frame.is_tiled_atlas_mode() {
+            self.tiled_streaming_pending = false;
+            return 0;
+        }
+
+        if self.replay_mode {
+            if self.committed_dirty || self.tiled_all_dirty {
+                frame.invalidate_all_tiles(queue);
+                self.committed_rgba_cache.clear();
+                self.active_layer_cache.invalidate();
+                self.live_dirty_tiles.clear();
+                self.tiled_dirty_coords.clear();
+                self.committed_dirty = false;
+                self.tiled_all_dirty = false;
+                if let Some(coarse) = self.composite_sampled_grid_rgba(128, 128) {
+                    frame.upload_committed_overview_coarse(queue, 128, 128, &coarse);
+                }
+            }
+            self.tiled_streaming_pending = false;
+            return 0;
+        }
+
+        let visible = visible_tile_range(uniforms, self.canvas_w, self.canvas_h, 1);
+
+        if self.committed_dirty || self.tiled_all_dirty {
+            frame.invalidate_all_tiles(queue);
+            self.committed_rgba_cache.clear();
+            self.active_layer_cache.invalidate();
+            self.live_dirty_tiles.clear();
+            self.tiled_dirty_coords.clear();
+            self.active_fill_spread = None;
+            self.pending_fill_spread_rect = None;
+            self.committed_dirty = false;
+            self.tiled_all_dirty = false;
+            self.navigator_dirty_rects.clear();
+            self.navigator_needs_full_rebuild = true;
+            if let Some(coarse) = self.composite_sampled_grid_rgba(128, 128) {
+                frame.upload_committed_overview_coarse(queue, 128, 128, &coarse);
+            }
+        }
+
+        let mut dirty_coords: HashSet<(u32, u32)> = HashSet::new();
+        for (coord, _) in self.live_dirty_tiles.drain() {
+            if coord.x >= 0 && coord.y >= 0 {
+                dirty_coords.insert((coord.x as u32, coord.y as u32));
+            }
+        }
+        for coord in self.tiled_dirty_coords.drain() {
+            if coord.x >= 0 && coord.y >= 0 {
+                dirty_coords.insert((coord.x as u32, coord.y as u32));
+            }
+        }
+        let non_fill_dirty = dirty_coords.clone();
+        let pending_fill = self.pending_fill_spread_rect.take();
+        if let Some((fill_rect, _)) = &pending_fill {
+            if fill_rect.width > 0 && fill_rect.height > 0 {
+                let min_tx = fill_rect.x / TILE_SIZE;
+                let min_ty = fill_rect.y / TILE_SIZE;
+                let max_tx = (fill_rect.x + fill_rect.width - 1) / TILE_SIZE;
+                let max_ty = (fill_rect.y + fill_rect.height - 1) / TILE_SIZE;
+                for ty in min_ty..=max_ty {
+                    for tx in min_tx..=max_tx {
+                        dirty_coords.insert((tx, ty));
+                    }
+                }
+            }
+        }
+
+        let Some((min_tx, min_ty, max_tx, max_ty)) = visible else {
+            for (tx, ty) in dirty_coords {
+                frame.invalidate_tile(tx, ty);
+            }
+            self.tiled_streaming_pending = false;
+            return 0;
+        };
+
+        let slot_cap = (frame.physical_atlas_stats().slot_count as usize).max(1);
+        let center_tx = ((min_tx + max_tx) / 2) as i32;
+        let center_ty = ((min_ty + max_ty) / 2) as i32;
+        let mut sorted_visible = Vec::with_capacity(
+            ((max_tx - min_tx + 1) as usize).saturating_mul((max_ty - min_ty + 1) as usize),
+        );
+        for ty in min_ty..=max_ty {
+            for tx in min_tx..=max_tx {
+                let dx = (tx as i32) - center_tx;
+                let dy = (ty as i32) - center_ty;
+                sorted_visible.push((dx * dx + dy * dy, tx, ty));
+            }
+        }
+        sorted_visible.sort_unstable_by_key(|(dist2, tx, ty)| (*dist2, *ty, *tx));
+        if sorted_visible.len() > slot_cap {
+            sorted_visible.truncate(slot_cap);
+        }
+        let target_coords: Vec<(u32, u32)> =
+            sorted_visible.iter().map(|&(_, tx, ty)| (tx, ty)).collect();
+        let target_set: HashSet<(u32, u32)> = target_coords.iter().copied().collect();
+
+        frame.begin_tile_frame_coords(&target_coords);
+
+        if let Some((fill_rect, fill_rgba)) = &pending_fill {
+            frame.upload_committed_subrect(
+                queue,
+                fill_rect.x,
+                fill_rect.y,
+                fill_rect.width,
+                fill_rect.height,
+                fill_rgba,
+            );
+        }
+
+        let mut visible_dirty = Vec::new();
+        let mut overview_dirty = Vec::new();
+        for (tx, ty) in dirty_coords {
+            if target_set.contains(&(tx, ty)) {
+                visible_dirty.push((tx, ty));
+            } else {
+                frame.invalidate_tile(tx, ty);
+                if tx >= min_tx
+                    && tx <= max_tx
+                    && ty >= min_ty
+                    && ty <= max_ty
+                    && non_fill_dirty.contains(&(tx, ty))
+                {
+                    overview_dirty.push((tx, ty));
+                }
+            }
+        }
+        visible_dirty.sort_unstable();
+        overview_dirty.sort_unstable();
+
+        let prepared = self.prepare_composite(true);
+        if let Some(prepared) = &prepared {
+            for &(tx, ty) in &visible_dirty {
+                if let Some((vw, vh, mut rgba)) =
+                    self.composite_tile_with_prepared(prepared, tx, ty)
+                {
+                    if let Some((fill_rect, fill_rgba)) = &pending_fill {
+                        patch_fill_rect_into_tile(tx, ty, vw, vh, &mut rgba, *fill_rect, fill_rgba);
+                    }
+                    frame.upload_committed_tile(queue, tx, ty, vw, vh, &rgba);
+                }
+            }
+            for &(tx, ty) in &overview_dirty {
+                if let Some((vw, vh, mut rgba)) =
+                    self.composite_tile_with_prepared(prepared, tx, ty)
+                {
+                    if let Some((fill_rect, fill_rgba)) = &pending_fill {
+                        patch_fill_rect_into_tile(tx, ty, vw, vh, &mut rgba, *fill_rect, fill_rgba);
+                    }
+                    frame.upload_committed_tile_overview_only(queue, tx, ty, vw, vh, &rgba);
+                }
+            }
+
+            let mut streamed = 0usize;
+            for &(tx, ty) in &target_coords {
+                if streamed >= MAX_STREAM_TILES_PER_FRAME {
+                    break;
+                }
+                if !frame.is_tile_resident(tx, ty) {
+                    if let Some((vw, vh, mut rgba)) =
+                        self.composite_tile_with_prepared(prepared, tx, ty)
+                    {
+                        if let Some((fill_rect, fill_rgba)) = &pending_fill {
+                            patch_fill_rect_into_tile(
+                                tx, ty, vw, vh, &mut rgba, *fill_rect, fill_rgba,
+                            );
+                        }
+                        frame.upload_committed_tile(queue, tx, ty, vw, vh, &rgba);
+                    }
+                    streamed += 1;
+                }
+            }
+        }
+
+        let remaining = target_coords
+            .iter()
+            .filter(|&&(tx, ty)| !frame.is_tile_resident(tx, ty))
+            .count();
+        self.tiled_streaming_pending = remaining > 0;
+        remaining
     }
 
     pub fn set_pen_pressure(&mut self, pressure: f32) {
@@ -3884,7 +4229,7 @@ impl StudioController {
 
     pub fn zoom_at(&mut self, screen_x: f32, screen_y: f32, factor: f32) {
         let [doc_x, doc_y] = self.screen_to_doc(screen_x, screen_y);
-        let new_zoom = (self.zoom * factor).clamp(0.10, 32.0);
+        let new_zoom = (self.zoom * factor).clamp(0.01, 32.0);
         let cx = (self.canvas_w as f32) * 0.5;
         let cy = (self.canvas_h as f32) * 0.5;
         let mut fx = doc_x - cx;
@@ -3980,7 +4325,7 @@ impl StudioController {
                     if let Some(tile) = pool.get(tid) {
                         let contrib = saier_scene::compute_tile_thumbnail_contrib(
                             coord,
-                            tile,
+                            &tile,
                             self.canvas_w,
                             self.canvas_h,
                             THUMB_SIZE,
@@ -4132,6 +4477,45 @@ impl StudioController {
             return;
         }
 
+        if self.is_tiled_canvas() {
+            const GRID_DIM: u32 = 128;
+            let Some(coarse) = self.composite_sampled_grid_rgba(GRID_DIM, GRID_DIM) else {
+                return;
+            };
+            let mut nav = vec![0u8; nav_expected_len];
+            for ny in 0..NAV_SIZE {
+                let sy = ((ny * GRID_DIM) / NAV_SIZE).min(GRID_DIM - 1);
+                for nx in 0..NAV_SIZE {
+                    let sx = ((nx * GRID_DIM) / NAV_SIZE).min(GRID_DIM - 1);
+                    let src_idx = ((sy as usize) * (GRID_DIM as usize) + (sx as usize)) * 4;
+                    let dst_idx = ((ny as usize) * (NAV_SIZE as usize) + (nx as usize)) * 4;
+                    nav[dst_idx..dst_idx + 4].copy_from_slice(&coarse[src_idx..src_idx + 4]);
+                }
+            }
+            self.navigator_rgba = nav;
+            self.navigator_needs_full_rebuild = false;
+            self.navigator_dirty_rects.clear();
+            self.navigator_revision = self.navigator_revision.wrapping_add(1);
+            if matches!(
+                self.workspace_layout.split_view,
+                SplitViewMode::CanvasPreview | SplitViewMode::CanvasMirror
+            ) {
+                if let Some((sw, sh, buf)) = build_split_preview_rgba(
+                    GRID_DIM,
+                    GRID_DIM,
+                    self.workspace_layout.split_grayscale,
+                    &coarse,
+                ) {
+                    self.split_preview_w = sw;
+                    self.split_preview_h = sh;
+                    self.split_preview_grayscale = self.workspace_layout.split_grayscale;
+                    self.split_preview_rgba = buf;
+                    self.split_preview_revision = self.split_preview_revision.wrapping_add(1);
+                }
+            }
+            return;
+        }
+
         let fallback;
         let full: &[u8] =
             if self.committed_rgba_cache.len() == expected_len && !self.committed_dirty {
@@ -4210,6 +4594,9 @@ impl StudioController {
     /// Takes the tight dirty sub-rect of `overlay_rgba` for incremental GPU upload if smaller than full canvas.
     pub fn take_overlay_dirty_subrect(&mut self) -> Option<(RectU32, Vec<u8>)> {
         let rect = self.overlay_dirty_rect.take()?;
+        if self.is_tiled_canvas() {
+            return None;
+        }
         if rect.width == 0
             || rect.height == 0
             || (rect.x == 0
@@ -4463,33 +4850,10 @@ impl StudioController {
         }
     }
 
-    /// Renders committed pixels for `"main"` (or active timelapse / trajectory replay frame) if dirty.
-    #[must_use]
-    pub fn composite_committed_rgba(&self) -> Option<Vec<u8>> {
-        if self.replay_mode {
-            if self.replay_source == ReplaySource::TimelapseFrames {
-                if let Some(frame_rgba) = self.timelapse.render_frame_at_progress(
-                    self.replay_progress,
-                    self.canvas_w,
-                    self.canvas_h,
-                ) {
-                    return Some(frame_rgba);
-                }
-            }
-            return Some(self.trajectory.render_replay_rgba_with_options(
-                self.canvas_w,
-                self.canvas_h,
-                self.replay_progress,
-                TrajectoryReplayOptions {
-                    paper_rgba: [251, 250, 247, 255],
-                    show_cursor: self.replay_show_cursor,
-                    include_hover: self.hover_trajectory_enabled,
-                    animate_fills: true,
-                },
-            ));
-        }
-        let snap = self.router.store().snapshot("main").ok()?;
-        if let Some(ft) = &self.free_transform {
+    fn prepare_composite(&self, promote_tiles: bool) -> Option<PreparedComposite<'_>> {
+        let mut snap = self.router.store().snapshot("main").ok()?;
+        let pool = self.router.store().pool();
+        let source = if let Some(ft) = &self.free_transform {
             let mut nodes = (*snap.nodes).clone();
             let mut overrides = HashMap::new();
             let mut next_override_id = 0xFFFF_0000_0000_0000_u64;
@@ -4550,7 +4914,7 @@ impl StudioController {
                     }
                 }
             }
-            let masked_snap = DocumentSnapshot {
+            snap = DocumentSnapshot {
                 revision_id: snap.revision_id,
                 root_id: snap.root_id,
                 nodes: Arc::new(nodes),
@@ -4558,54 +4922,118 @@ impl StudioController {
                 color_profile: snap.color_profile,
                 dpi: snap.dpi,
             };
-            let source = OverrideTileSource {
-                base: self.router.store().pool(),
+            PreparedTileSource::Override {
+                promote: promote_tiles,
+                pool,
                 overrides,
-            };
-            return Some(composite_roi(
-                &masked_snap,
-                &source,
-                RectU32::new(0, 0, self.canvas_w, self.canvas_h),
-            ));
+            }
+        } else if promote_tiles {
+            PreparedTileSource::Promoted(pool)
+        } else {
+            PreparedTileSource::Unpromoted(pool.as_unpromoted_source())
+        };
+        let filter_preview_valid = self.filter_preview.as_ref().is_some_and(|fp| {
+            fp.base_commit_id == self.router.store().head_commit_id("main").ok()
+                && fp.layer_id == self.active_layer
+        });
+        Some(PreparedComposite {
+            snap,
+            source,
+            filter_preview_valid,
+        })
+    }
+
+    fn composite_prepared_roi(
+        &self,
+        prepared: &PreparedComposite<'_>,
+        rect: RectU32,
+    ) -> Option<Vec<u8>> {
+        if rect.width == 0 || rect.height == 0 {
+            return Some(Vec::new());
+        }
+        if matches!(prepared.source, PreparedTileSource::Override { .. }) {
+            return Some(composite_roi(&prepared.snap, &prepared.source, rect));
         }
         if let Some(session) = &self.live_session {
             if session.is_mask_mode() {
                 return Some(composite_roi_with_overrides(
-                    &snap,
-                    self.router.store().pool(),
-                    RectU32::new(0, 0, self.canvas_w, self.canvas_h),
+                    &prepared.snap,
+                    &prepared.source,
+                    rect,
                     None,
                     Some((session.layer_id, session.scratch_tiles())),
                 ));
             }
+            return Some(composite_roi_with_layer_override(
+                &prepared.snap,
+                &prepared.source,
+                rect,
+                Some((session.layer_id, session.scratch_tiles())),
+            ));
         }
-        if let Some(fp) = &self.filter_preview {
-            if fp.base_commit_id == self.router.store().head_commit_id("main").ok()
-                && fp.layer_id == self.active_layer
-            {
-                let mut rgba = composite_roi_with_layer_override(
-                    &snap,
-                    self.router.store().pool(),
-                    RectU32::new(0, 0, self.canvas_w, self.canvas_h),
+        if self.smudge_dirty {
+            return Some(composite_roi_with_layer_override(
+                &prepared.snap,
+                &prepared.source,
+                rect,
+                Some((self.active_layer, &self.smudge_tiles)),
+            ));
+        }
+        let mut rgba = if prepared.filter_preview_valid {
+            if let Some(fp) = &self.filter_preview {
+                composite_roi_with_layer_override(
+                    &prepared.snap,
+                    &prepared.source,
+                    rect,
                     Some((fp.layer_id, &fp.override_tiles)),
-                );
-                if self.animation.enabled && self.animation.onion_skin_enabled {
-                    self.blend_onion_skin_overlay(&snap, &mut rgba);
-                }
-                return Some(rgba);
+                )
+            } else {
+                composite_roi(&prepared.snap, &prepared.source, rect)
             }
+        } else {
+            composite_roi(&prepared.snap, &prepared.source, rect)
+        };
+        if self.animation.enabled && self.animation.onion_skin_enabled {
+            self.blend_onion_skin_overlay_roi(&prepared.snap, rect, &mut rgba);
         }
-        Some(composite_roi(
-            &snap,
-            self.router.store().pool(),
-            RectU32::new(0, 0, self.canvas_w, self.canvas_h),
-        ))
-        .map(|mut rgba| {
-            if self.animation.enabled && self.animation.onion_skin_enabled {
-                self.blend_onion_skin_overlay(&snap, &mut rgba);
+        Some(rgba)
+    }
+
+    /// Composites any document ROI honoring active Free Transform, live session, smudge, filter preview, and onion skin.
+    fn composite_doc_roi(&self, rect: RectU32) -> Option<Vec<u8>> {
+        if rect.width == 0 || rect.height == 0 {
+            return Some(Vec::new());
+        }
+        let prepared = self.prepare_composite(true)?;
+        self.composite_prepared_roi(&prepared, rect)
+    }
+
+    /// Renders committed pixels for `"main"` (or active timelapse / trajectory replay frame) if dirty.
+    #[must_use]
+    pub fn composite_committed_rgba(&self) -> Option<Vec<u8>> {
+        if self.replay_mode {
+            if self.replay_source == ReplaySource::TimelapseFrames {
+                if let Some(frame_rgba) = self.timelapse.render_frame_at_progress(
+                    self.replay_progress,
+                    self.canvas_w,
+                    self.canvas_h,
+                ) {
+                    return Some(frame_rgba);
+                }
             }
-            rgba
-        })
+            return Some(self.trajectory.render_replay_rgba_with_options(
+                self.canvas_w,
+                self.canvas_h,
+                self.replay_progress,
+                TrajectoryReplayOptions {
+                    paper_rgba: [251, 250, 247, 255],
+                    show_cursor: self.replay_show_cursor,
+                    include_hover: self.hover_trajectory_enabled,
+                    animate_fills: true,
+                },
+            ));
+        }
+        self.composite_doc_roi(RectU32::new(0, 0, self.canvas_w, self.canvas_h))
     }
 
     #[must_use]
@@ -9820,7 +10248,7 @@ impl StudioController {
                     continue;
                 };
                 let (ox, oy) = coord.pixel_origin();
-                let mut next = (**orig).clone();
+                let mut next = (*orig).clone();
                 let mut changed = false;
                 for ly in 0..TILE_SIZE {
                     let dy = oy + ly as i32;
@@ -9966,7 +10394,7 @@ impl StudioController {
                 let before = below_tiles.get(&coord).copied();
                 let below_buf = before
                     .and_then(|tid| pool.get(tid))
-                    .map(|b| (**b).clone())
+                    .map(|b| (*b).clone())
                     .unwrap_or_else(TileBuffer::new_empty);
                 let Some(upper_tid) = upper_tiles.get(&coord) else {
                     continue;
@@ -11967,7 +12395,7 @@ impl StudioController {
                     base_tiles
                         .get(&coord)
                         .and_then(|tid| pool.get(*tid))
-                        .map(|arc_buf| (**arc_buf).clone())
+                        .map(|arc_buf| (*arc_buf).clone())
                         .unwrap_or_default()
                 });
             }
@@ -12128,20 +12556,28 @@ impl StudioController {
     }
 
     fn clear_overlay_rect_bytes(&mut self, rect: RectU32) {
-        let x0 = rect.x.min(self.canvas_w);
-        let y0 = rect.y.min(self.canvas_h);
-        let x1 = rect.x.saturating_add(rect.width).min(self.canvas_w);
-        let y1 = rect.y.saturating_add(rect.height).min(self.canvas_h);
-        if x0 >= x1 || y0 >= y1 {
+        let (ow, oh) = self.overlay_dimensions();
+        let expected = (ow as usize) * (oh as usize) * 4;
+        if self.overlay_rgba.len() < expected {
             return;
         }
-        let expected = (self.canvas_w as usize) * (self.canvas_h as usize) * 4;
-        if self.overlay_rgba.len() < expected {
+        let cw = u64::from(self.canvas_w.max(1));
+        let ch = u64::from(self.canvas_h.max(1));
+        let x0 = ((u64::from(rect.x.min(self.canvas_w)) * u64::from(ow)) / cw) as u32;
+        let y0 = ((u64::from(rect.y.min(self.canvas_h)) * u64::from(oh)) / ch) as u32;
+        let x1 = ((u64::from(rect.x.saturating_add(rect.width).min(self.canvas_w)) * u64::from(ow))
+            .div_ceil(cw) as u32)
+            .min(ow);
+        let y1 =
+            ((u64::from(rect.y.saturating_add(rect.height).min(self.canvas_h)) * u64::from(oh))
+                .div_ceil(ch) as u32)
+                .min(oh);
+        if x0 >= x1 || y0 >= y1 {
             return;
         }
         let row_bytes = ((x1 - x0) as usize) * 4;
         for y in y0..y1 {
-            let start = ((y as usize) * (self.canvas_w as usize) + (x0 as usize)) * 4;
+            let start = ((y as usize) * (ow as usize) + (x0 as usize)) * 4;
             self.overlay_rgba[start..start + row_bytes].fill(0);
         }
     }
@@ -12229,7 +12665,7 @@ impl StudioController {
     ) {
         let orig = before_id
             .and_then(|tid| pool.get_tile(tid))
-            .map(|a| (**a).clone())
+            .map(|a| (*a).clone())
             .unwrap_or_default();
         let (ox, oy) = coord.pixel_origin();
         for ly in 0..TILE_SIZE {
@@ -12497,7 +12933,7 @@ impl StudioController {
             let mut base_tiles: HashMap<TileCoord, TileBuffer> = HashMap::new();
             for (&coord, &tid) in tiles.iter() {
                 if let Some(buf) = pool.get(tid) {
-                    base_tiles.insert(coord, (**buf).clone());
+                    base_tiles.insert(coord, (*buf).clone());
                 }
             }
 
@@ -12688,7 +13124,7 @@ impl StudioController {
                         let mut base_tiles: HashMap<TileCoord, TileBuffer> = HashMap::new();
                         for (&coord, &tile_id) in tiles.iter() {
                             if let Some(buf) = pool.get(tile_id) {
-                                base_tiles.insert(coord, (**buf).clone());
+                                base_tiles.insert(coord, (*buf).clone());
                             }
                         }
                         let tbw = tb.width as usize;
@@ -12966,10 +13402,23 @@ impl StudioController {
             return;
         };
         let (x0, y0, x1, y1) = ft.transformed_bounds_doc();
-        for py in y0..=y1 {
-            let row = (py as usize) * (self.canvas_w as usize);
-            for px in x0..=x1 {
-                let [u, v] = ft.doc_to_source_uv(px as f32 + 0.5, py as f32 + 0.5);
+        let (ow, oh) = self.overlay_dimensions();
+        let expected_overlay = (ow as usize) * (oh as usize) * 4;
+        if self.overlay_rgba.len() < expected_overlay {
+            self.overlay_rgba.resize(expected_overlay, 0);
+        }
+        let sx = (self.canvas_w.max(1) as f32) / (ow.max(1) as f32);
+        let sy = (self.canvas_h.max(1) as f32) / (oh.max(1) as f32);
+        let ox0 = ((x0 as f32 / sx).floor() as i32).clamp(0, ow as i32 - 1);
+        let oy0 = ((y0 as f32 / sy).floor() as i32).clamp(0, oh as i32 - 1);
+        let ox1 = ((x1 as f32 / sx).ceil() as i32).clamp(0, ow as i32 - 1);
+        let oy1 = ((y1 as f32 / sy).ceil() as i32).clamp(0, oh as i32 - 1);
+        for py in oy0..=oy1 {
+            let row = (py as usize) * (ow as usize);
+            let doc_y = (py as f32 + 0.5) * sy;
+            for px in ox0..=ox1 {
+                let doc_x = (px as f32 + 0.5) * sx;
+                let [u, v] = ft.doc_to_source_uv(doc_x, doc_y);
                 let lin = if ft.targets.is_empty() {
                     ft.sample_bilinear_linear(u, v)
                 } else {
@@ -15393,7 +15842,7 @@ impl StudioController {
             &self.autosave_session_path,
             &mut self.restored_recovery_path,
         );
-        let max_dim = self.max_gpu_canvas_dim.clamp(16, 16384);
+        let max_dim = self.max_gpu_canvas_dim.clamp(16, MAX_TILED_CANVAS_DIM);
         let w = width.clamp(16, max_dim);
         let h = height.clamp(16, max_dim);
         let loc = self.locale;
@@ -15529,8 +15978,9 @@ impl StudioController {
         };
         let old_w = self.canvas_w;
         let old_h = self.canvas_h;
-        let nw = new_w.clamp(16, 16384);
-        let nh = new_h.clamp(16, 16384);
+        let max_dim = self.max_gpu_canvas_dim.clamp(16, MAX_TILED_CANVAS_DIM);
+        let nw = new_w.clamp(16, max_dim);
+        let nh = new_h.clamp(16, max_dim);
 
         let mut layer_raster_updates = Vec::new();
         let mut layer_vector_updates = Vec::new();
@@ -15826,7 +16276,7 @@ impl StudioController {
     }
 
     fn resize_canvas_document(&mut self, width: u32, height: u32, anchor_center: bool) {
-        let max_dim = self.max_gpu_canvas_dim.clamp(16, 16384);
+        let max_dim = self.max_gpu_canvas_dim.clamp(16, MAX_TILED_CANVAS_DIM);
         let nw = width.clamp(16, max_dim);
         let nh = height.clamp(16, max_dim);
         let dx = if anchor_center {
@@ -15869,7 +16319,7 @@ impl StudioController {
                 .to_owned();
             return;
         };
-        let max_dim = self.max_gpu_canvas_dim.clamp(16, 16384);
+        let max_dim = self.max_gpu_canvas_dim.clamp(16, MAX_TILED_CANVAS_DIM);
         let nw = bounds.width.clamp(16, max_dim);
         let nh = bounds.height.clamp(16, max_dim);
         let dx = -(bounds.x as i32);
@@ -15896,7 +16346,7 @@ impl StudioController {
     }
 
     fn rescale_image_document(&mut self, width: u32, height: u32) {
-        let max_dim = self.max_gpu_canvas_dim.clamp(16, 16384);
+        let max_dim = self.max_gpu_canvas_dim.clamp(16, MAX_TILED_CANVAS_DIM);
         let nw = width.clamp(16, max_dim);
         let nh = height.clamp(16, max_dim);
         let sx = (nw as f32) / (self.canvas_w.max(1) as f32);
@@ -17070,7 +17520,7 @@ impl StudioController {
                     existing
                         .get(&coord)
                         .and_then(|tid| self.router.store().pool().get(*tid))
-                        .map(|t| (**t).clone())
+                        .map(|t| (*t).clone())
                         .unwrap_or_default()
                 });
                 let (ox, oy) = coord.pixel_origin();
@@ -17245,7 +17695,7 @@ impl StudioController {
                 existing
                     .get(&coord)
                     .and_then(|tid| self.router.store().pool().get(*tid))
-                    .map(|t| (**t).clone())
+                    .map(|t| (*t).clone())
                     .unwrap_or_default()
             });
             let (ox, oy) = coord.pixel_origin();
@@ -17503,7 +17953,7 @@ impl StudioController {
                     existing
                         .get(&coord)
                         .and_then(|tid| pool.get(*tid))
-                        .map(|arc| (**arc).clone())
+                        .map(|arc| (*arc).clone())
                         .unwrap_or_default()
                 });
                 let (ox, oy) = coord.pixel_origin();
@@ -17592,7 +18042,7 @@ impl StudioController {
         for delta in deltas {
             let buf = delta
                 .after
-                .and_then(|tid| scratch_pool.get_tile(tid).map(|arc| (**arc).clone()))
+                .and_then(|tid| scratch_pool.get_tile(tid).map(|arc| (*arc).clone()))
                 .unwrap_or_else(TileBuffer::new_empty);
             override_tiles.insert(delta.coord, buf);
         }
@@ -19287,6 +19737,15 @@ impl StudioController {
     }
 
     fn capture_current_canvas_thumbnail(&mut self) -> Option<(u32, u32, Vec<u8>, Vec<u8>)> {
+        if self.is_tiled_canvas() {
+            let max_edge = self.canvas_w.max(self.canvas_h).max(1);
+            let scale = (256.0_f64 / f64::from(max_edge)).min(1.0);
+            let tw = ((f64::from(self.canvas_w) * scale).round() as u32).clamp(1, 256);
+            let th = ((f64::from(self.canvas_h) * scale).round() as u32).clamp(1, 256);
+            let rgba = self.composite_sampled_grid_rgba(tw, th)?;
+            let png_bytes = encode_rgba_to_png_bytes(tw, th, &rgba)?;
+            return Some((tw, th, rgba, png_bytes));
+        }
         let expected_len = (self.canvas_w as usize) * (self.canvas_h as usize) * 4;
         let fallback;
         let full: &[u8] =
@@ -19541,7 +20000,7 @@ impl StudioController {
                 let Some(orig_buf) = self.router.store().pool().get(before_tid) else {
                     continue;
                 };
-                let mut edited = (**orig_buf).clone();
+                let mut edited = (*orig_buf).clone();
                 let mut touched = false;
                 for ly in 0..TILE_SIZE {
                     let py = ty * TILE_SIZE as i32 + ly as i32;
@@ -19858,7 +20317,7 @@ impl StudioController {
 
     /// Attaches the desktop `wgpu` engine so large round brush strokes can use compute acceleration.
     pub fn set_gpu_engine(&mut self, gpu: Arc<GpuEngine>) {
-        self.set_max_gpu_canvas_dim(gpu.max_texture_dimension_2d());
+        self.set_max_gpu_canvas_dim(MAX_TILED_CANVAS_DIM.max(gpu.max_texture_dimension_2d()));
         self.gpu_engine = Some(gpu);
     }
 
@@ -20038,7 +20497,8 @@ impl StudioController {
         self.drawing_active = false;
         self.stroke_start_doc = None;
         self.hovered_ruler_handle = None;
-        let len = (self.canvas_w as usize) * (self.canvas_h as usize) * 4;
+        let (ow, oh) = self.overlay_dimensions();
+        let len = (ow as usize) * (oh as usize) * 4;
         if self.overlay_rgba.len() != len {
             self.overlay_rgba = vec![0u8; len];
         } else {
@@ -20061,6 +20521,9 @@ impl StudioController {
         self.clear_fill_spread();
         self.active_layer_cache.invalidate();
         self.live_dirty_tiles.clear();
+        self.tiled_dirty_coords.clear();
+        self.tiled_all_dirty = true;
+        self.tiled_streaming_pending = false;
         self.pending_hover_points.clear();
         self.last_hover_doc_pos = None;
         self.reset_gpu_live_stroke();
@@ -20208,7 +20671,7 @@ impl StudioController {
                     base_tiles
                         .get(&coord)
                         .and_then(|id| pool.get(*id))
-                        .map(|arc| (**arc).clone())
+                        .map(|arc| (*arc).clone())
                         .unwrap_or_default()
                 });
             }
@@ -20430,6 +20893,22 @@ impl StudioController {
     }
 
     fn blend_onion_skin_overlay(&self, snap: &DocumentSnapshot, rgba: &mut [u8]) {
+        self.blend_onion_skin_overlay_roi(
+            snap,
+            RectU32::new(0, 0, self.canvas_w, self.canvas_h),
+            rgba,
+        );
+    }
+
+    fn blend_onion_skin_overlay_roi(
+        &self,
+        snap: &DocumentSnapshot,
+        rect: RectU32,
+        rgba: &mut [u8],
+    ) {
+        if rect.width == 0 || rect.height == 0 {
+            return;
+        }
         let frame_ids = self.collect_animation_frame_ids();
         if frame_ids.len() <= 1 {
             return;
@@ -20437,6 +20916,10 @@ impl StudioController {
         let cur = self.animation.current_frame.min(frame_ids.len() - 1);
         let tint_alpha = (self.animation.onion_skin_opacity * 0.45).clamp(0.02, 0.45);
         let pool = self.router.store().pool();
+        let rx0 = rect.x as i32;
+        let ry0 = rect.y as i32;
+        let rx1 = rect.x.saturating_add(rect.width).min(self.canvas_w) as i32;
+        let ry1 = rect.y.saturating_add(rect.height).min(self.canvas_h) as i32;
 
         let neighbors = [
             (cur.checked_sub(1).map(|i| frame_ids[i]), [235u8, 72, 72]),
@@ -20454,20 +20937,23 @@ impl StudioController {
                 continue;
             };
             for (&coord, &tid) in tiles.iter() {
+                let (ox, oy) = coord.pixel_origin();
+                let x0 = ox.max(rx0);
+                let y0 = oy.max(ry0);
+                let x1 = (ox + TILE_SIZE as i32).min(rx1);
+                let y1 = (oy + TILE_SIZE as i32).min(ry1);
+                if x0 >= x1 || y0 >= y1 {
+                    continue;
+                }
                 let Some(tile) = pool.get(tid) else {
                     continue;
                 };
                 if tile.is_empty() {
                     continue;
                 }
-                let (ox, oy) = coord.pixel_origin();
-                let x0 = ox.max(0);
-                let y0 = oy.max(0);
-                let x1 = (ox + TILE_SIZE as i32).min(self.canvas_w as i32);
-                let y1 = (oy + TILE_SIZE as i32).min(self.canvas_h as i32);
                 for py in y0..y1 {
                     let ly = (py - oy) as u32;
-                    let row = (py as usize) * (self.canvas_w as usize);
+                    let row = ((py - ry0) as usize) * (rect.width as usize);
                     for px in x0..x1 {
                         let lx = (px - ox) as u32;
                         let a = u16_to_f32(tile.get_pixel(lx, ly)[3]);
@@ -20475,7 +20961,7 @@ impl StudioController {
                             continue;
                         }
                         let w = (a * tint_alpha).clamp(0.0, 0.45);
-                        let i = (row + (px as usize)) * 4;
+                        let i = (row + ((px - rx0) as usize)) * 4;
                         rgba[i] = ((f32::from(rgba[i]) * (1.0 - w)) + f32::from(tint[0]) * w)
                             .round() as u8;
                         rgba[i + 1] = ((f32::from(rgba[i + 1]) * (1.0 - w))
@@ -20488,6 +20974,42 @@ impl StudioController {
                 }
             }
         }
+    }
+}
+
+fn patch_fill_rect_into_tile(
+    tx: u32,
+    ty: u32,
+    valid_w: u32,
+    valid_h: u32,
+    tile_rgba: &mut [u8],
+    fill_rect: RectU32,
+    fill_rgba: &[u8],
+) {
+    if fill_rect.width == 0
+        || fill_rect.height == 0
+        || fill_rgba.len() != (fill_rect.width as usize) * (fill_rect.height as usize) * 4
+    {
+        return;
+    }
+    let tile_x0 = tx * TILE_SIZE;
+    let tile_y0 = ty * TILE_SIZE;
+    let ix0 = tile_x0.max(fill_rect.x);
+    let iy0 = tile_y0.max(fill_rect.y);
+    let ix1 = (tile_x0 + valid_w).min(fill_rect.x.saturating_add(fill_rect.width));
+    let iy1 = (tile_y0 + valid_h).min(fill_rect.y.saturating_add(fill_rect.height));
+    if ix0 >= ix1 || iy0 >= iy1 {
+        return;
+    }
+    let span_bytes = ((ix1 - ix0) as usize) * 4;
+    for y in iy0..iy1 {
+        let src_start = (((y - fill_rect.y) as usize) * (fill_rect.width as usize)
+            + ((ix0 - fill_rect.x) as usize))
+            * 4;
+        let dst_start =
+            (((y - tile_y0) as usize) * (valid_w as usize) + ((ix0 - tile_x0) as usize)) * 4;
+        tile_rgba[dst_start..dst_start + span_bytes]
+            .copy_from_slice(&fill_rgba[src_start..src_start + span_bytes]);
     }
 }
 

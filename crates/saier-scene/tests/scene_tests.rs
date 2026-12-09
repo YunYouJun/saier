@@ -1279,3 +1279,186 @@ fn area_downsampler_preserves_offset_thin_lineart_and_is_halo_free() {
     let full_dst = downsample_rgba8_area(&patched, cw, ch, 256, 256);
     assert_eq!(sub_dst, full_dst);
 }
+
+#[test]
+fn lz4_roundtrip_and_tile_buffer_compression_exact() {
+    use saier_scene::{
+        compress_block, compress_tile_buffer, decompress_block, decompress_tile_buffer, Lz4Error,
+    };
+
+    assert!(compress_block(&[]).is_empty());
+    assert_eq!(decompress_block(&[], 0).unwrap(), Vec::<u8>::new());
+
+    // Short, repetitive (overlapping RLE match), and pseudo-random inputs all round-trip exactly.
+    let short = b"saier!";
+    assert_eq!(
+        decompress_block(&compress_block(short), short.len()).unwrap(),
+        short
+    );
+
+    let mut repetitive = Vec::with_capacity(8192);
+    for i in 0..8192 {
+        repetitive.push(((i % 7) as u8).wrapping_mul(19));
+    }
+    let comp_rep = compress_block(&repetitive);
+    assert!(comp_rep.len() < repetitive.len() / 4);
+    assert_eq!(
+        decompress_block(&comp_rep, repetitive.len()).unwrap(),
+        repetitive
+    );
+
+    let mut state = 0x1234_5678_9abc_def0_u64;
+    let mut noisy = vec![0u8; 4096];
+    for b in &mut noisy {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        *b = (state >> 24) as u8;
+    }
+    let comp_noisy = compress_block(&noisy);
+    assert_eq!(decompress_block(&comp_noisy, noisy.len()).unwrap(), noisy);
+
+    // Corrupted inputs return explicit errors instead of panicking.
+    assert_eq!(decompress_block(&[0x10], 4), Err(Lz4Error::UnexpectedEof));
+    assert_eq!(
+        decompress_block(&[0x40, 1, 2, 3, 4, 0, 0], 10),
+        Err(Lz4Error::InvalidOffset)
+    );
+
+    // Smoothly painted 256x256 RGBA16 tile compresses well and round-trips bit-for-bit.
+    let mut tile = TileBuffer::new_empty();
+    for y in 32..192u32 {
+        for x in 32..192u32 {
+            let shade = ((x + y) & 255) as f32 / 255.0;
+            tile.set_pixel(
+                x,
+                y,
+                [
+                    f32_to_u16(shade),
+                    f32_to_u16(0.45),
+                    f32_to_u16(0.85),
+                    u16::MAX,
+                ],
+            );
+        }
+    }
+    let compressed_tile = compress_tile_buffer(&tile);
+    assert!(
+        compressed_tile.len() < saier_scene::TILE_CPU_BYTES / 4,
+        "expected >=4x tile compression, got {} bytes",
+        compressed_tile.len()
+    );
+    let restored = decompress_tile_buffer(&compressed_tile).unwrap();
+    assert_eq!(restored, tile);
+}
+
+#[test]
+fn tile_pool_three_tier_compression_disk_spill_and_clone_safe_gc() {
+    use saier_scene::{TilePoolBudget, TileResidency, TILE_CPU_BYTES};
+
+    let spill_root = std::env::temp_dir().join(format!(
+        "saier-scene-spill-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+
+    let make_tile = |seed: u16| -> TileBuffer {
+        let mut buf = TileBuffer::new_empty();
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                buf.set_pixel(
+                    x,
+                    y,
+                    [
+                        seed.wrapping_add(x as u16 * 17),
+                        y as u16 * 31,
+                        seed,
+                        u16::MAX,
+                    ],
+                );
+            }
+        }
+        buf
+    };
+
+    let mut pool = TilePool::with_budget(TilePoolBudget {
+        max_cpu_resident_bytes: TILE_CPU_BYTES * 2,
+        max_compressed_bytes: 1,
+        enable_disk_spill: true,
+    })
+    .with_spill_dir(spill_root.clone());
+
+    let id1 = pool.insert(make_tile(101)).unwrap();
+    let id2 = pool.insert(make_tile(202)).unwrap();
+    let _id3 = pool.insert(make_tile(303)).unwrap();
+    let id4 = pool.insert(make_tile(404)).unwrap();
+
+    // Touch id1 so it is newer in LRU than id2, and pin id4.
+    let _ = pool.get(id1).unwrap();
+    let mut pinned = HashSet::new();
+    pinned.insert(id4);
+
+    let report = pool.enforce_budget(&pinned);
+    assert!(report.compressed_tiles >= 2);
+    assert!(report.evicted_tiles >= 1);
+
+    let stats = pool.stats();
+    assert!(stats.cpu_resident_bytes <= TILE_CPU_BYTES * 2);
+    assert_eq!(pool.residency(id4), Some(TileResidency::CpuResident));
+    assert_eq!(pool.residency(id2), Some(TileResidency::Evicted));
+
+    // entry_meta and get_unpromoted read Evicted tiles without waking them back to CpuResident.
+    let (h2, r2) = pool.entry_meta(id2).unwrap();
+    assert_eq!(r2, TileResidency::Evicted);
+    assert_eq!(h2, make_tile(202).content_hash());
+    assert_eq!(*pool.get_unpromoted(id2).unwrap(), make_tile(202));
+    assert_eq!(pool.residency(id2), Some(TileResidency::Evicted));
+
+    // Even when all tiles are pinned, hard RAM cap is strictly enforced (Phase 1b).
+    let mut all_pinned = HashSet::new();
+    all_pinned.insert(id1);
+    all_pinned.insert(id2);
+    all_pinned.insert(_id3);
+    all_pinned.insert(id4);
+    let _ = pool.get(id1).unwrap();
+    let _ = pool.get(_id3).unwrap();
+    let _ = pool.enforce_budget(&all_pinned);
+    assert!(pool.stats().cpu_resident_bytes <= TILE_CPU_BYTES * 2);
+
+    // Clone the pool while id2 is still Evicted on disk; GC on clone must not break original.
+    let mut cloned = pool.clone();
+    let mut only_id4 = HashSet::new();
+    only_id4.insert(id4);
+    assert_eq!(cloned.gc(&only_id4), 3);
+    assert!(!cloned.contains(id2));
+
+    // Transparent demand page-in on original pool returns exact pixels from disk.
+    let restored2 = pool.get(id2).unwrap();
+    assert_eq!(*restored2, make_tile(202));
+    assert_eq!(pool.residency(id2), Some(TileResidency::CpuResident));
+    assert!(pool.stats().page_in_from_disk_count >= 1);
+
+    drop(cloned);
+    drop(pool);
+    let _ = std::fs::remove_dir_all(&spill_root);
+}
+
+#[test]
+fn giant_empty_selection_mask_avoids_dense_allocation() {
+    let mut sel = SelectionMask::new_empty(65_536, 65_536);
+    assert!(sel.is_empty());
+    assert_eq!(sel.bounds(), None);
+    assert_eq!(sel.selected_pixel_count(), 0);
+    assert_eq!(sel.alpha_at(10, 10), 0.0);
+    assert!(!sel.is_selected(10, 10));
+
+    // Subtracting or clearing on an already-empty giant selection remains zero-allocation.
+    sel.apply_rect(
+        RectU32::new(0, 0, 128, 128),
+        saier_scene::SelectionOp::Subtract,
+    );
+    assert!(sel.is_empty());
+    sel.clear();
+    assert!(sel.is_empty());
+}

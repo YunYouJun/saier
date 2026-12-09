@@ -212,7 +212,8 @@ impl SaierStudioHandle {
                     || self.ctrl.has_live_dirty()
                     || self.ctrl.has_active_fill_spread()
                     || self.ctrl.is_replay_playing()
-                    || self.ctrl.is_animation_playing();
+                    || self.ctrl.is_animation_playing()
+                    || self.ctrl.tiled_streaming_pending;
             }
             wgpu::CurrentSurfaceTexture::Outdated
             | wgpu::CurrentSurfaceTexture::Lost
@@ -249,7 +250,23 @@ impl SaierStudioHandle {
         self.ctrl.tick_fill_spread(dt_secs);
 
         let mut rev_bumped = self.ctrl.tick_animation(dt_secs);
-        if canvas_textures_ready && self.ctrl.committed_dirty {
+        if canvas_textures_ready && frame.is_tiled_atlas_mode() {
+            let was_committed_dirty = self.ctrl.committed_dirty;
+            let pre_uniforms = self.ctrl.present_uniforms(self.logical_w, self.logical_h);
+            let remaining =
+                self.ctrl
+                    .sync_tiled_present_frame(&mut frame, &gs.gpu.queue, &pre_uniforms);
+            if remaining > 0 {
+                rev_bumped = true;
+            }
+            if was_committed_dirty {
+                self.ctrl.refresh_layer_thumbnails();
+                self.ctrl.refresh_navigator_thumbnail();
+                self.ctrl.thumbnails_dirty = false;
+                self.last_thumb_refresh = now;
+                rev_bumped = true;
+            }
+        } else if canvas_textures_ready && self.ctrl.committed_dirty {
             if let Some(rgba) = self.ctrl.sync_committed_cache_full() {
                 frame.upload_committed(&gs.gpu.queue, rgba);
             }
@@ -348,6 +365,7 @@ impl SaierStudioHandle {
             || self.ctrl.needs_gpu_live_clear()
             || self.ctrl.overlay_dirty
             || self.ctrl.proposal_dirty
+            || self.ctrl.tiled_streaming_pending
             || more_work
     }
 }

@@ -1747,3 +1747,111 @@ fn codex2_paper_texture_patch_json_roundtrip_distinguishes_omit_and_clear() {
         None
     );
 }
+
+#[test]
+fn giant_10000x10000_52_layers_105_step_undo_stays_within_tile_budget() {
+    use saier_scene::{TilePoolBudget, TILE_CPU_BYTES};
+
+    let mut store = DocumentStore::new(10_000, 10_000, ColorProfile::default());
+    store.set_tile_pool_budget(TilePoolBudget {
+        max_cpu_resident_bytes: TILE_CPU_BYTES * 24, // 12 MiB hot cap
+        max_compressed_bytes: 512 * 1024,            // 512 KiB LZ4 RAM cap -> disk spill
+        enable_disk_spill: true,
+    });
+
+    let mut layer_ids = Vec::with_capacity(52);
+    for idx in 0..52usize {
+        let lid = store.alloc_node_id();
+        store
+            .commit(
+                "main",
+                format!("Layer {idx}"),
+                AuthorKind::Human,
+                KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                    id: lid,
+                    parent: NodeId(0),
+                    index: None,
+                    name: format!("Layer {idx}"),
+                    kind: NodeKind::Raster,
+                    semantic: SemanticMeta::default(),
+                }),
+            )
+            .unwrap();
+        layer_ids.push(lid);
+    }
+
+    // Paint 105 steps across 12 tile slots while creating all 52 layers: head stays within the 12 MiB
+    // pinned budget while ~93 superseded historical undo tiles compress (LZ4) and spill to disk.
+    let mut checkpoints = Vec::with_capacity(105);
+    for step in 0..105usize {
+        let slot = step % 12;
+        let layer_id = layer_ids[slot];
+        let tx = ((slot * 3) % 39) as f32;
+        let ty = ((slot * 5) % 39) as f32;
+        let px = tx * 256.0 + 32.0 + ((step % 4) as f32) * 2.0;
+        let py = ty * 256.0 + 32.0;
+        let c = 0.2 + ((step % 5) as f32) * 0.15;
+        paint_dot(
+            &mut store,
+            "main",
+            layer_id,
+            dot(px, py, 12.0, [c, 0.35, 0.75, 1.0]),
+            false,
+        );
+        checkpoints.push((step, layer_id, px as u32, py as u32));
+    }
+
+    let stats_mid = store.tile_pool_stats();
+    assert!(
+        stats_mid.cpu_resident_bytes <= TILE_CPU_BYTES * 24,
+        "cpu_resident_bytes={} exceeded 12 MiB cap",
+        stats_mid.cpu_resident_bytes
+    );
+    assert!(
+        stats_mid.compressed_bytes <= 512 * 1024,
+        "compressed_bytes={} exceeded 512 KiB cap",
+        stats_mid.compressed_bytes
+    );
+    assert!(stats_mid.compress_count > 0);
+
+    // Undo 50 steps and read pixels from earlier historical tiles -> forces transparent page-in.
+    for _ in 0..50 {
+        store.undo("main").unwrap();
+    }
+    let snap_after_undo = store.snapshot("main").unwrap();
+    let (sample_step, sample_layer, sample_px, sample_py) = checkpoints[40];
+    let _ = sample_step;
+    let rgba_undo = saier_scene::composite_roi(
+        &snap_after_undo,
+        store.pool(),
+        saier_scene::RectU32::new(sample_px, sample_py, 1, 1),
+    );
+    assert!(
+        rgba_undo[3] > 200,
+        "step 40 pixel on layer {} at ({sample_px},{sample_py}) must restore intact after undo",
+        sample_layer.0
+    );
+
+    // Redo 25 steps and ensure all tiles stay intact and bounded.
+    for _ in 0..25 {
+        store.redo("main").unwrap();
+    }
+    let snap_after_redo = store.snapshot("main").unwrap();
+    let (_, redo_layer, redo_px, redo_py) = checkpoints[70];
+    let rgba_redo = saier_scene::composite_roi(
+        &snap_after_redo,
+        store.pool(),
+        saier_scene::RectU32::new(redo_px, redo_py, 1, 1),
+    );
+    assert!(
+        rgba_redo[3] > 200,
+        "step 70 pixel on layer {} must restore intact after redo",
+        redo_layer.0
+    );
+
+    let final_stats = store.tile_pool_stats();
+    assert!(
+        final_stats.page_in_from_lz4_count + final_stats.page_in_from_disk_count > 0,
+        "expected transparent demand page-in during undo/redo"
+    );
+}

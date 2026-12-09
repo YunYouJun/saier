@@ -113,6 +113,10 @@ pub struct BrushPackagePresetV1 {
     pub persistence: Option<f32>,
     #[serde(default)]
     pub wet_edge: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blending: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_opacity: Option<bool>,
     #[serde(default)]
     pub paper_texture_id: Option<String>,
     #[serde(default)]
@@ -286,6 +290,8 @@ pub fn parse_brush_package_json(json: &str) -> Result<DecodedBrushPackage, Brush
             dilution: p.dilution.unwrap_or(0.0).clamp(0.0, 1.0),
             persistence: p.persistence.unwrap_or(0.0).clamp(0.0, 1.0),
             wet_edge: p.wet_edge.unwrap_or(0.0).clamp(0.0, 1.0),
+            blending: p.blending.or(p.smudge).unwrap_or(0.0).clamp(0.0, 1.0),
+            keep_opacity: p.keep_opacity.unwrap_or(false),
             author: p.author.clone().or_else(|| pkg.author.clone()),
             license: p.license.clone().or_else(|| Some(pkg.license.clone())),
         })
@@ -335,7 +341,7 @@ pub fn export_single_preset_package(
             name: preset.name.clone(),
             icon: preset.icon.clone(),
             group: Some("Custom".to_owned()),
-            engine: if preset.smudge > 0.05 {
+            engine: if preset.smudge > 0.05 || preset.blending > 0.05 {
                 "smudge".to_owned()
             } else {
                 "simple".to_owned()
@@ -358,6 +364,8 @@ pub fn export_single_preset_package(
             dilution: (preset.dilution > 0.0).then_some(preset.dilution),
             persistence: (preset.persistence > 0.0).then_some(preset.persistence),
             wet_edge: (preset.wet_edge > 0.0).then_some(preset.wet_edge),
+            blending: (preset.blending > 0.0).then_some(preset.blending),
+            keep_opacity: preset.keep_opacity.then_some(true),
             paper_texture_id: (preset.texture_kind != BrushTextureKind::None)
                 .then(|| preset.texture_kind.id().to_owned()),
             paper_texture_strength: (preset.texture_strength > 0.0)

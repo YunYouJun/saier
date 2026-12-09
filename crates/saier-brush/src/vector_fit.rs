@@ -90,6 +90,7 @@ pub fn sample_catmull_rom_with_pressures(
             pressure: pressure_at(0),
             tilt_x: 0.0,
             tilt_y: 0.0,
+            corner: false,
         }];
     }
 
@@ -119,6 +120,7 @@ pub fn sample_catmull_rom_with_pressures(
                     pressure,
                     tilt_x: 0.0,
                     tilt_y: 0.0,
+                    corner: false,
                 });
             }
         }
@@ -155,6 +157,7 @@ pub fn sample_catmull_rom_with_pressures(
                     pressure,
                     tilt_x: 0.0,
                     tilt_y: 0.0,
+                    corner: false,
                 });
             }
         }
@@ -181,6 +184,7 @@ pub fn sample_catmull_rom_with_closed(
             pressure: envelope.evaluate(0.5),
             tilt_x: 0.0,
             tilt_y: 0.0,
+            corner: false,
         }];
     }
 
@@ -243,6 +247,7 @@ pub fn sample_catmull_rom_with_closed(
                 pressure: envelope.evaluate(u),
                 tilt_x: 0.0,
                 tilt_y: 0.0,
+                corner: false,
             }
         })
         .collect()
@@ -279,6 +284,7 @@ pub fn sample_polyline_with_pressures(
             },
             tilt_x: 0.0,
             tilt_y: 0.0,
+            corner: false,
         }];
     }
 
@@ -314,6 +320,7 @@ pub fn sample_polyline_with_pressures(
                 pressure,
                 tilt_x: 0.0,
                 tilt_y: 0.0,
+                corner: false,
             });
         }
     }
@@ -416,6 +423,7 @@ pub fn sample_path_with_corners(
                 pressure,
                 tilt_x: 0.0,
                 tilt_y: 0.0,
+                corner: false,
             });
         }
     }

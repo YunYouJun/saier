@@ -55,6 +55,7 @@ pub struct DocumentSnapshot {
     pub nodes: Arc<BTreeMap<NodeId, Arc<SceneNode>>>,
     pub canvas_size: (u32, u32),
     pub color_profile: ColorProfile,
+    pub dpi: f32,
 }
 
 impl DocumentSnapshot {
@@ -77,6 +78,9 @@ impl DocumentSnapshot {
             mask_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
+            locked: false,
+            selection_source: false,
+            paper_texture: None,
             semantic: SemanticMeta::default(),
             content: NodeContent::Group,
         });
@@ -89,6 +93,7 @@ impl DocumentSnapshot {
             nodes: Arc::new(nodes),
             canvas_size: (width, height),
             color_profile,
+            dpi: 300.0,
         }
     }
 
@@ -155,6 +160,8 @@ impl DocumentSnapshot {
                 cached_tiles,
             } => ("vector", cached_tiles.len(), strokes.len()),
             NodeContent::Adjustment(_) => ("adjustment", 0, 0),
+            NodeContent::Text { cached_tiles, .. } => ("text", cached_tiles.len(), 0),
+            NodeContent::Ruler(_) => ("ruler", 0, 0),
         };
         let children = node
             .children

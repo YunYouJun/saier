@@ -11,7 +11,7 @@ pub mod types;
 pub use compositor::{
     blend_premul_pixel, build_curve_lut, composite_roi, composite_roi_with_grid,
     composite_roi_with_layer_override, composite_roi_with_overrides, sample_curve_lut,
-    ActiveLayerCompositeCache,
+    sample_layer_paper_texture_factor, ActiveLayerCompositeCache,
 };
 pub use flood_fill::{
     compute_fill_spread_field, compute_flood_fill_mask_rgba, eval_fill_spread_alpha,
@@ -19,7 +19,8 @@ pub use flood_fill::{
     FloodFillMaskResult, FloodFillOutput, FloodFillParams,
 };
 pub use node::{
-    compute_tile_bounds, AdjustmentSpec, NodeContent, SceneNode, VectorPoint, VectorStroke,
+    compute_tile_bounds, AdjustmentSpec, LayerPaperTexture, NodeContent, RulerLayerKind,
+    RulerLayerSpec, SceneNode, TextLayerSpec, TextOrientation, VectorPoint, VectorStroke,
     VectorStrokeStyle,
 };
 pub use selection::{SelectionMask, SelectionOp};

@@ -2,14 +2,17 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use saier_brush::{BrushTextureKind, GlobalPressureCurve, PressureCurvePreset};
-use saier_scene::{AdjustmentSpec, BlendMode, NodeId};
+use saier_scene::{
+    AdjustmentSpec, BlendMode, LayerPaperTexture, NodeContent, NodeId, RulerLayerKind,
+    TextLayerSpec, TextOrientation,
+};
 use saier_studio::controller::{
     ActiveTool, ReplaySource, StudioAction, StudioController, StudioViewModel, TransformMode,
 };
 use saier_studio::filters::poster_gradient_map_spec;
 use saier_studio::i18n::Locale;
 use saier_studio::keymap::{KeyChord, KeyCodeName, KeymapPreset};
-use saier_studio::prefs::SplitViewMode;
+use saier_studio::prefs::{SplitViewMode, StylusBackendPref};
 use saier_studio::rulers::{RulerMode, SymmetryMode};
 use serde::{Deserialize, Serialize};
 
@@ -23,13 +26,19 @@ pub struct MacLayerItem {
     pub id: u64,
     pub parent_id: Option<u64>,
     pub name: String,
+    pub kind_id: String,
     pub kind: String,
     pub visible: bool,
     pub opacity: f32,
     pub blend_mode: String,
     pub clipping_mask: bool,
     pub lock_alpha: bool,
+    pub locked: bool,
+    pub selection_source: bool,
+    pub paper_texture_kind: Option<String>,
+    pub paper_texture_strength: f32,
     pub is_active: bool,
+    pub is_selected: bool,
     pub is_group: bool,
     pub is_adjustment: bool,
     pub depth: usize,
@@ -37,6 +46,31 @@ pub struct MacLayerItem {
     pub mask_enabled: bool,
     pub editing_mask: bool,
     pub collapsed: bool,
+    pub text_content: Option<String>,
+    pub text_font_family: Option<String>,
+    pub text_font_size: Option<f32>,
+    pub text_vertical: bool,
+    pub text_outline_width: f32,
+    pub ruler_kind: Option<String>,
+    pub ruler_snap_enabled: bool,
+    pub ruler_snap_vertical: bool,
+}
+
+/// Screen-space geometry of an independent [`NodeContent::Ruler`] layer overlay.
+#[derive(Clone, Debug, Serialize)]
+pub struct MacRulerLayerOverlay {
+    pub id: u64,
+    pub visible: bool,
+    pub is_active: bool,
+    pub kind: String,
+    pub angle_rad: f32,
+    pub origin_screen: [f32; 2],
+    pub radii_screen: [f32; 2],
+    pub vp_a_screen: [f32; 2],
+    pub vp_b_screen: [f32; 2],
+    pub vp_c_screen: [f32; 2],
+    pub guide_color: [f32; 4],
+    pub guide_opacity: f32,
 }
 
 /// Recent artwork entry projected for macOS Open Recent menus.
@@ -129,6 +163,7 @@ pub struct MacStudioSnapshot {
     pub locale: String,
     pub canvas_width: u32,
     pub canvas_height: u32,
+    pub canvas_dpi: f32,
     pub has_unsaved_changes: bool,
     pub current_project_path: Option<String>,
     pub external_conflict_path: Option<String>,
@@ -150,6 +185,11 @@ pub struct MacStudioSnapshot {
     pub brush_scatter: f32,
     pub brush_size_jitter: f32,
     pub brush_angle_jitter: f32,
+    pub brush_min_size: f32,
+    pub brush_min_density: f32,
+    pub brush_blending: f32,
+    pub brush_keep_opacity: bool,
+    pub active_tip_id: String,
     pub watercolor_dilution: f32,
     pub watercolor_persistence: f32,
     pub watercolor_wet_edge: f32,
@@ -226,8 +266,19 @@ pub struct MacStudioSnapshot {
     pub eyedropper_compare_color: Option<[f32; 4]>,
     pub vector_control_points_screen: Vec<[f32; 4]>,
     pub vector_curve_preview_screen: Vec<[f32; 2]>,
+    pub selected_vector_stroke_ids: Vec<u64>,
+    pub selected_vector_anchor: Option<[u64; 2]>,
+    pub selected_vector_anchor_corner: Option<bool>,
+    pub wand_close_gap_px: u32,
+    pub wand_contiguous: bool,
+    pub transform_mesh_cols: usize,
+    pub transform_mesh_rows: usize,
+    pub selected_layer_ids: Vec<u64>,
     pub animation: MacAnimationView,
     pub split_preview: MacSplitPreviewView,
+    pub stylus_backend: String,
+    pub system_fonts: Vec<String>,
+    pub ruler_layers: Vec<MacRulerLayerOverlay>,
 }
 
 /// JSON-deserializable commands dispatched from the macOS SwiftUI thin shell.
@@ -269,6 +320,21 @@ pub enum MacStudioCommand {
     },
     SetBrushAngleJitter {
         value: f32,
+    },
+    SetBrushMinSize {
+        value: f32,
+    },
+    SetBrushMinDensity {
+        value: f32,
+    },
+    SetBrushBlending {
+        value: f32,
+    },
+    SetBrushKeepOpacity {
+        enabled: bool,
+    },
+    SelectBuiltinBrushTip {
+        tip_id: String,
     },
     SetWatercolorDilution {
         value: f32,
@@ -727,6 +793,115 @@ pub enum MacStudioCommand {
         #[serde(default)]
         alt: bool,
     },
+    CommitActiveVectorCurve,
+    CancelActiveVectorCurve,
+    RasterizeVectorLayer {
+        id: u64,
+    },
+    RecolorActiveVectorLayer {
+        color: [f32; 4],
+    },
+    SelectVectorStroke {
+        stroke_id: u64,
+        #[serde(default)]
+        additive: bool,
+    },
+    ClearVectorStrokeSelection,
+    SetSelectedVectorStrokesWidth {
+        width: f32,
+    },
+    SetSelectedVectorStrokesColor {
+        color: [f32; 4],
+    },
+    SetSelectedVectorStrokesBrushPreset {
+        preset_id: String,
+    },
+    ToggleSelectedVectorAnchorCorner,
+    SplitSelectedVectorStroke,
+    JoinSelectedVectorStrokes,
+    TransformSelectedVectorStrokes {
+        dx: f32,
+        dy: f32,
+        scale_x: f32,
+        scale_y: f32,
+        rotation_rad: f32,
+    },
+    SetWandCloseGap {
+        px: u32,
+    },
+    SetWandContiguous {
+        contiguous: bool,
+    },
+    FillSelection,
+    StrokeSelection {
+        width_px: f32,
+    },
+    SetCanvasDpi {
+        dpi: f32,
+    },
+    SetTransformMeshGrid {
+        cols: usize,
+        rows: usize,
+    },
+    SelectLayerMulti {
+        id: u64,
+        #[serde(default)]
+        additive: bool,
+        #[serde(default)]
+        range: bool,
+    },
+    SetSelectedLayersVisible {
+        visible: bool,
+    },
+    SetSelectedLayersLocked {
+        locked: bool,
+    },
+    DeleteSelectedLayers,
+    GroupSelectedLayers,
+    SetLayerLocked {
+        id: u64,
+        locked: bool,
+    },
+    SetLayerSelectionSource {
+        id: u64,
+        selection_source: bool,
+    },
+    SetLayerPaperTexture {
+        id: u64,
+        kind: Option<String>,
+        #[serde(default)]
+        scale: Option<f32>,
+        #[serde(default)]
+        strength: Option<f32>,
+    },
+    AddTextLayer {
+        text: String,
+        #[serde(default)]
+        font_size: Option<f32>,
+    },
+    UpdateTextLayer {
+        id: u64,
+        text: String,
+        font_family: String,
+        font_size: f32,
+        vertical: bool,
+        outline_width: f32,
+    },
+    RasterizeTextLayer {
+        id: u64,
+    },
+    AddRulerLayer {
+        kind: String,
+    },
+    UpdateRulerLayer {
+        id: u64,
+        kind: String,
+        snap_enabled: bool,
+        snap_vertical: bool,
+    },
+    SetStylusBackend {
+        backend: String,
+    },
 }
 
 /// Projects [`StudioViewModel`] and controller state into a [`MacStudioSnapshot`].
@@ -755,13 +930,19 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
             id: l.id.0,
             parent_id: l.parent_id.map(|p| p.0),
             name: l.name.clone(),
+            kind_id: l.kind_id.to_owned(),
             kind: l.kind_label.to_owned(),
             visible: l.visible,
             opacity: l.opacity,
             blend_mode: blend_mode_to_str(l.blend_mode).to_owned(),
             clipping_mask: l.clipping_mask,
             lock_alpha: l.lock_alpha,
+            locked: l.locked,
+            selection_source: l.selection_source,
+            paper_texture_kind: l.paper_texture.as_ref().map(|t| t.kind.clone()),
+            paper_texture_strength: l.paper_texture.as_ref().map_or(0.0, |t| t.strength),
             is_active: l.is_active,
+            is_selected: l.is_selected,
             is_group: l.is_group,
             is_adjustment: l.is_adjustment,
             depth: l.depth,
@@ -769,6 +950,20 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
             mask_enabled: l.mask_enabled,
             editing_mask: l.editing_mask,
             collapsed: l.collapsed,
+            text_content: l.text_spec.as_ref().map(|t| t.text.clone()),
+            text_font_family: l.text_spec.as_ref().map(|t| t.font_family.clone()),
+            text_font_size: l.text_spec.as_ref().map(|t| t.font_size),
+            text_vertical: l
+                .text_spec
+                .as_ref()
+                .is_some_and(|t| t.orientation == TextOrientation::Vertical),
+            text_outline_width: l.text_spec.as_ref().map_or(0.0, |t| t.outline_width),
+            ruler_kind: l
+                .ruler_spec
+                .as_ref()
+                .map(|r| ruler_layer_kind_to_str(r.kind).to_owned()),
+            ruler_snap_enabled: l.ruler_spec.as_ref().is_some_and(|r| r.snap_enabled),
+            ruler_snap_vertical: l.ruler_spec.as_ref().is_some_and(|r| r.snap_vertical),
         })
         .collect();
 
@@ -885,11 +1080,31 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
         .map(|&(pt, r, sel)| [pt[0], pt[1], r, if sel { 1.0 } else { 0.0 }])
         .collect();
 
+    let ruler_layers: Vec<MacRulerLayerOverlay> = vm
+        .ruler_layers
+        .into_iter()
+        .map(|r| MacRulerLayerOverlay {
+            id: r.id.0,
+            visible: r.visible,
+            is_active: r.is_active,
+            kind: ruler_layer_kind_to_str(r.spec.kind).to_owned(),
+            angle_rad: r.spec.angle_rad,
+            origin_screen: r.origin_screen,
+            radii_screen: r.radii_screen,
+            vp_a_screen: r.vp_a_screen,
+            vp_b_screen: r.vp_b_screen,
+            vp_c_screen: r.vp_c_screen,
+            guide_color: r.spec.guide_color,
+            guide_opacity: r.spec.guide_opacity,
+        })
+        .collect();
+
     MacStudioSnapshot {
         revision,
         locale: vm.locale.code().to_owned(),
         canvas_width: vm.canvas_width,
         canvas_height: vm.canvas_height,
+        canvas_dpi: vm.canvas_dpi,
         has_unsaved_changes: vm.has_unsaved_changes,
         current_project_path: vm.current_project_path,
         external_conflict_path: vm.external_conflict_path,
@@ -911,6 +1126,11 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
         brush_scatter: vm.brush_scatter,
         brush_size_jitter: vm.brush_size_jitter,
         brush_angle_jitter: vm.brush_angle_jitter,
+        brush_min_size: vm.brush_min_size,
+        brush_min_density: vm.brush_min_density,
+        brush_blending: vm.brush_blending,
+        brush_keep_opacity: vm.brush_keep_opacity,
+        active_tip_id: vm.active_tip_id,
         watercolor_dilution: vm.watercolor_dilution,
         watercolor_persistence: vm.watercolor_persistence,
         watercolor_wet_edge: vm.watercolor_wet_edge,
@@ -991,8 +1211,21 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
         eyedropper_compare_color: vm.eyedropper_compare_color,
         vector_control_points_screen,
         vector_curve_preview_screen: vm.vector_curve_preview_screen,
+        selected_vector_stroke_ids: vm.selected_vector_stroke_ids,
+        selected_vector_anchor: vm
+            .selected_vector_anchor
+            .map(|(sid, idx)| [sid, idx as u64]),
+        selected_vector_anchor_corner: vm.selected_vector_anchor_corner,
+        wand_close_gap_px: vm.wand_close_gap_px,
+        wand_contiguous: vm.wand_contiguous,
+        transform_mesh_cols: vm.transform_mesh_cols,
+        transform_mesh_rows: vm.transform_mesh_rows,
+        selected_layer_ids: vm.selected_layer_ids.into_iter().map(|n| n.0).collect(),
         animation,
         split_preview,
+        stylus_backend: stylus_backend_to_str(vm.stylus_backend).to_owned(),
+        system_fonts: vm.system_fonts,
+        ruler_layers,
     }
 }
 
@@ -1033,6 +1266,15 @@ pub fn apply_mac_command(
         MacStudioCommand::SetBrushScatter { value } => StudioAction::SetBrushScatter(value),
         MacStudioCommand::SetBrushSizeJitter { value } => StudioAction::SetBrushSizeJitter(value),
         MacStudioCommand::SetBrushAngleJitter { value } => StudioAction::SetBrushAngleJitter(value),
+        MacStudioCommand::SetBrushMinSize { value } => StudioAction::SetBrushMinSize(value),
+        MacStudioCommand::SetBrushMinDensity { value } => StudioAction::SetBrushMinDensity(value),
+        MacStudioCommand::SetBrushBlending { value } => StudioAction::SetBrushBlending(value),
+        MacStudioCommand::SetBrushKeepOpacity { enabled } => {
+            StudioAction::SetBrushKeepOpacity(enabled)
+        }
+        MacStudioCommand::SelectBuiltinBrushTip { tip_id } => {
+            StudioAction::SelectBuiltinBrushTip(tip_id)
+        }
         MacStudioCommand::SetWatercolorDilution { value } => {
             StudioAction::SetWatercolorDilution(value)
         }
@@ -1552,6 +1794,193 @@ pub fn apply_mac_command(
             };
             return ctrl.handle_key_chord(chord, vw, vh);
         }
+        MacStudioCommand::CommitActiveVectorCurve => StudioAction::CommitActiveVectorCurve,
+        MacStudioCommand::CancelActiveVectorCurve => StudioAction::CancelActiveVectorCurve,
+        MacStudioCommand::RasterizeVectorLayer { id } => {
+            StudioAction::RasterizeVectorLayer(NodeId(id))
+        }
+        MacStudioCommand::RecolorActiveVectorLayer { color } => {
+            StudioAction::RecolorActiveVectorLayer(color)
+        }
+        MacStudioCommand::SelectVectorStroke {
+            stroke_id,
+            additive,
+        } => StudioAction::SelectVectorStroke {
+            stroke_id,
+            additive,
+        },
+        MacStudioCommand::ClearVectorStrokeSelection => StudioAction::ClearVectorStrokeSelection,
+        MacStudioCommand::SetSelectedVectorStrokesWidth { width } => {
+            StudioAction::SetSelectedVectorStrokesWidth(width)
+        }
+        MacStudioCommand::SetSelectedVectorStrokesColor { color } => {
+            StudioAction::SetSelectedVectorStrokesColor(color)
+        }
+        MacStudioCommand::SetSelectedVectorStrokesBrushPreset { preset_id } => {
+            StudioAction::SetSelectedVectorStrokesBrushPreset(preset_id)
+        }
+        MacStudioCommand::ToggleSelectedVectorAnchorCorner => {
+            StudioAction::ToggleSelectedVectorAnchorCorner
+        }
+        MacStudioCommand::SplitSelectedVectorStroke => StudioAction::SplitSelectedVectorStroke,
+        MacStudioCommand::JoinSelectedVectorStrokes => StudioAction::JoinSelectedVectorStrokes,
+        MacStudioCommand::TransformSelectedVectorStrokes {
+            dx,
+            dy,
+            scale_x,
+            scale_y,
+            rotation_rad,
+        } => StudioAction::TransformSelectedVectorStrokes {
+            dx,
+            dy,
+            scale_x,
+            scale_y,
+            rotation_rad,
+        },
+        MacStudioCommand::SetWandCloseGap { px } => StudioAction::SetWandCloseGap(px),
+        MacStudioCommand::SetWandContiguous { contiguous } => {
+            StudioAction::SetWandContiguous(contiguous)
+        }
+        MacStudioCommand::FillSelection => StudioAction::FillSelection,
+        MacStudioCommand::StrokeSelection { width_px } => {
+            StudioAction::StrokeSelection { width_px }
+        }
+        MacStudioCommand::SetCanvasDpi { dpi } => StudioAction::SetCanvasDpi(dpi),
+        MacStudioCommand::SetTransformMeshGrid { cols, rows } => {
+            StudioAction::SetTransformMeshGrid { cols, rows }
+        }
+        MacStudioCommand::SelectLayerMulti {
+            id,
+            additive,
+            range,
+        } => StudioAction::SelectLayerMulti {
+            id: NodeId(id),
+            additive,
+            range,
+        },
+        MacStudioCommand::SetSelectedLayersVisible { visible } => {
+            StudioAction::SetSelectedLayersVisible(visible)
+        }
+        MacStudioCommand::SetSelectedLayersLocked { locked } => {
+            StudioAction::SetSelectedLayersLocked(locked)
+        }
+        MacStudioCommand::DeleteSelectedLayers => StudioAction::DeleteSelectedLayers,
+        MacStudioCommand::GroupSelectedLayers => StudioAction::GroupSelectedLayers,
+        MacStudioCommand::SetLayerLocked { id, locked } => {
+            StudioAction::SetLayerLocked(NodeId(id), locked)
+        }
+        MacStudioCommand::SetLayerSelectionSource {
+            id,
+            selection_source,
+        } => StudioAction::SetLayerSelectionSource(NodeId(id), selection_source),
+        MacStudioCommand::SetLayerPaperTexture {
+            id,
+            kind,
+            scale,
+            strength,
+        } => {
+            let tex = kind.and_then(|k| {
+                if k == "none" || k.is_empty() {
+                    None
+                } else {
+                    Some(LayerPaperTexture {
+                        kind: k,
+                        scale: scale.unwrap_or(1.0),
+                        strength: strength.unwrap_or(0.35),
+                    })
+                }
+            });
+            StudioAction::SetLayerPaperTexture {
+                id: NodeId(id),
+                texture: tex,
+            }
+        }
+        MacStudioCommand::AddTextLayer { text, font_size } => {
+            let (cw_u, ch_u) = ctrl
+                .store()
+                .snapshot("main")
+                .map(|s| s.canvas_size)
+                .unwrap_or((1024, 1024));
+            let cw = cw_u as f32;
+            let ch = ch_u as f32;
+            let font_family = saier_studio::text_render::list_system_fonts()
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "Default".to_owned());
+            StudioAction::AddTextLayer(TextLayerSpec {
+                text: if text.is_empty() {
+                    "Saier".to_owned()
+                } else {
+                    text
+                },
+                font_family,
+                font_size: font_size.unwrap_or(42.0).clamp(8.0, 240.0),
+                x: (cw * 0.25).max(32.0),
+                y: (ch * 0.25).max(32.0),
+                ..TextLayerSpec::default()
+            })
+        }
+        MacStudioCommand::UpdateTextLayer {
+            id,
+            text,
+            font_family,
+            font_size,
+            vertical,
+            outline_width,
+        } => {
+            let mut spec = ctrl
+                .store()
+                .snapshot("main")
+                .ok()
+                .and_then(|s| match s.node(NodeId(id)).map(|n| &n.content) {
+                    Some(NodeContent::Text { spec, .. }) => Some(spec.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            spec.text = text;
+            spec.font_family = font_family;
+            spec.font_size = font_size.clamp(8.0, 240.0);
+            spec.orientation = if vertical {
+                TextOrientation::Vertical
+            } else {
+                TextOrientation::Horizontal
+            };
+            spec.outline_width = outline_width.clamp(0.0, 24.0);
+            StudioAction::UpdateTextLayer {
+                id: NodeId(id),
+                spec,
+            }
+        }
+        MacStudioCommand::RasterizeTextLayer { id } => StudioAction::RasterizeTextLayer(NodeId(id)),
+        MacStudioCommand::AddRulerLayer { kind } => {
+            StudioAction::AddRulerLayer(str_to_ruler_layer_kind(&kind))
+        }
+        MacStudioCommand::UpdateRulerLayer {
+            id,
+            kind,
+            snap_enabled,
+            snap_vertical,
+        } => {
+            let mut spec = ctrl
+                .store()
+                .snapshot("main")
+                .ok()
+                .and_then(|s| match s.node(NodeId(id)).map(|n| &n.content) {
+                    Some(NodeContent::Ruler(spec)) => Some(spec.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            spec.kind = str_to_ruler_layer_kind(&kind);
+            spec.snap_enabled = snap_enabled;
+            spec.snap_vertical = snap_vertical;
+            StudioAction::UpdateRulerLayer {
+                id: NodeId(id),
+                spec,
+            }
+        }
+        MacStudioCommand::SetStylusBackend { backend } => {
+            StudioAction::SetStylusBackend(str_to_stylus_backend(&backend))
+        }
     };
     ctrl.apply_action(action, vw, vh);
     true
@@ -1567,17 +1996,20 @@ pub const fn tool_to_str(tool: ActiveTool) -> &'static str {
         ActiveTool::Watercolor => "watercolor",
         ActiveTool::Airbrush => "airbrush",
         ActiveTool::Smudge => "smudge",
+        ActiveTool::Blur => "blur",
         ActiveTool::Liquify => "liquify",
         ActiveTool::Eraser => "eraser",
         ActiveTool::FloodFill => "flood_fill",
         ActiveTool::VectorIntersectionEraser => "vector_eraser",
         ActiveTool::VectorCurve => "vector_curve",
+        ActiveTool::VectorLine => "vector_line",
         ActiveTool::VectorEdit => "vector_edit",
         ActiveTool::VectorPressure => "vector_pressure",
         ActiveTool::Gradient => "gradient",
         ActiveTool::Text => "text",
         ActiveTool::Eyedropper => "eyedropper",
         ActiveTool::SelectRect => "select_rect",
+        ActiveTool::SelectEllipse => "select_ellipse",
         ActiveTool::SelectLasso => "select_lasso",
         ActiveTool::MagicWand => "magic_wand",
         ActiveTool::SelectionPen => "selection_pen",
@@ -1595,17 +2027,20 @@ pub fn str_to_tool(name: &str) -> Option<ActiveTool> {
         "watercolor" => Some(ActiveTool::Watercolor),
         "airbrush" => Some(ActiveTool::Airbrush),
         "smudge" => Some(ActiveTool::Smudge),
+        "blur" => Some(ActiveTool::Blur),
         "liquify" => Some(ActiveTool::Liquify),
         "eraser" => Some(ActiveTool::Eraser),
         "flood_fill" => Some(ActiveTool::FloodFill),
         "vector_eraser" => Some(ActiveTool::VectorIntersectionEraser),
         "vector_curve" => Some(ActiveTool::VectorCurve),
+        "vector_line" => Some(ActiveTool::VectorLine),
         "vector_edit" => Some(ActiveTool::VectorEdit),
         "vector_pressure" => Some(ActiveTool::VectorPressure),
         "gradient" => Some(ActiveTool::Gradient),
         "text" => Some(ActiveTool::Text),
         "eyedropper" => Some(ActiveTool::Eyedropper),
         "select_rect" => Some(ActiveTool::SelectRect),
+        "select_ellipse" => Some(ActiveTool::SelectEllipse),
         "select_lasso" => Some(ActiveTool::SelectLasso),
         "magic_wand" => Some(ActiveTool::MagicWand),
         "selection_pen" => Some(ActiveTool::SelectionPen),
@@ -1631,6 +2066,9 @@ pub const fn blend_mode_to_str(mode: BlendMode) -> &'static str {
         BlendMode::SoftLight => "soft_light",
         BlendMode::HardLight => "hard_light",
         BlendMode::ShadeShine => "shade_shine",
+        BlendMode::Shade => "shade",
+        BlendMode::Shine => "shine",
+        BlendMode::BinaryColor => "binary_color",
         BlendMode::PassThrough => "pass_through",
         BlendMode::Hue => "hue",
         BlendMode::Saturation => "saturation",
@@ -1656,6 +2094,9 @@ pub fn str_to_blend_mode(name: &str) -> Option<BlendMode> {
         "soft_light" => Some(BlendMode::SoftLight),
         "hard_light" => Some(BlendMode::HardLight),
         "shade_shine" => Some(BlendMode::ShadeShine),
+        "shade" => Some(BlendMode::Shade),
+        "shine" => Some(BlendMode::Shine),
+        "binary_color" => Some(BlendMode::BinaryColor),
         "pass_through" => Some(BlendMode::PassThrough),
         "hue" => Some(BlendMode::Hue),
         "saturation" => Some(BlendMode::Saturation),
@@ -1876,5 +2317,49 @@ pub fn str_to_key_code_name(code: &str) -> Option<KeyCodeName> {
         "delete" => Some(KeyCodeName::Delete),
         "space" => Some(KeyCodeName::Space),
         _ => None,
+    }
+}
+
+#[must_use]
+pub const fn ruler_layer_kind_to_str(kind: RulerLayerKind) -> &'static str {
+    match kind {
+        RulerLayerKind::Parallel => "parallel",
+        RulerLayerKind::Ellipse => "ellipse",
+        RulerLayerKind::Concentric => "concentric",
+        RulerLayerKind::Radial => "radial",
+        RulerLayerKind::Perspective1P => "perspective_1p",
+        RulerLayerKind::Perspective2P => "perspective_2p",
+        RulerLayerKind::Perspective3P => "perspective_3p",
+    }
+}
+
+#[must_use]
+pub fn str_to_ruler_layer_kind(name: &str) -> RulerLayerKind {
+    match name {
+        "parallel" => RulerLayerKind::Parallel,
+        "ellipse" => RulerLayerKind::Ellipse,
+        "concentric" => RulerLayerKind::Concentric,
+        "radial" => RulerLayerKind::Radial,
+        "perspective_1p" => RulerLayerKind::Perspective1P,
+        "perspective_3p" => RulerLayerKind::Perspective3P,
+        _ => RulerLayerKind::Perspective2P,
+    }
+}
+
+#[must_use]
+pub const fn stylus_backend_to_str(pref: StylusBackendPref) -> &'static str {
+    match pref {
+        StylusBackendPref::Auto => "auto",
+        StylusBackendPref::WindowsInk => "windows_ink",
+        StylusBackendPref::Wintab => "wintab",
+    }
+}
+
+#[must_use]
+pub fn str_to_stylus_backend(name: &str) -> StylusBackendPref {
+    match name {
+        "windows_ink" => StylusBackendPref::WindowsInk,
+        "wintab" => StylusBackendPref::Wintab,
+        _ => StylusBackendPref::Auto,
     }
 }

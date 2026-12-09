@@ -71,8 +71,21 @@ pub fn encode_psd_bytes<T: TileSource + Sync>(
     // 2. Color Mode Data Section
     push_u32(&mut out, 0);
 
-    // 3. Image Resources Section
-    push_u32(&mut out, 0);
+    // 3. Image Resources Section (0x03ED ResolutionInfo)
+    let mut res_block = Vec::with_capacity(28);
+    let dpi_fixed = (snapshot.dpi.clamp(1.0, 2400.0) * 65536.0).round() as u32;
+    res_block.extend_from_slice(b"8BIM");
+    push_u16(&mut res_block, 0x03ED);
+    res_block.extend_from_slice(&[0u8, 0u8]); // empty Pascal name (even)
+    push_u32(&mut res_block, 16);
+    push_u32(&mut res_block, dpi_fixed); // hRes (16.16)
+    push_u16(&mut res_block, 1); // hResUnit = px/inch
+    push_u16(&mut res_block, 2); // widthUnit = cm
+    push_u32(&mut res_block, dpi_fixed); // vRes (16.16)
+    push_u16(&mut res_block, 1); // vResUnit = px/inch
+    push_u16(&mut res_block, 2); // heightUnit = cm
+    push_u32(&mut out, res_block.len() as u32);
+    out.extend_from_slice(&res_block);
 
     // 4. Layer and Mask Information Section
     let mut layer_info = Vec::new();
@@ -332,7 +345,32 @@ pub fn decode_psd_bytes(bytes: &[u8]) -> Result<DocumentStore, StorageError> {
     r.skip(color_mode_len)?;
 
     let resources_len = r.read_u32()? as usize;
-    r.skip(resources_len)?;
+    let resources_end = (r.pos + resources_len).min(bytes.len());
+    let mut parsed_dpi: Option<f32> = None;
+    while r.pos + 12 <= resources_end {
+        let sig = r.read_bytes(4)?;
+        if sig != b"8BIM" {
+            break;
+        }
+        let res_id = r.read_u16()?;
+        let name_len = usize::from(r.read_bytes(1)?[0]);
+        r.skip(name_len)?;
+        if (1 + name_len) % 2 != 0 && r.pos < resources_end {
+            r.skip(1)?;
+        }
+        let data_len = r.read_u32()? as usize;
+        let data_start = r.pos;
+        if res_id == 0x03ED && data_len >= 16 && r.pos + 16 <= resources_end {
+            let h_res_fixed = r.read_u32()?;
+            let _h_res_unit = r.read_u16()?;
+            let dpi = (h_res_fixed as f32) / 65536.0;
+            if dpi.is_finite() && dpi >= 1.0 {
+                parsed_dpi = Some(dpi.clamp(1.0, 2400.0));
+            }
+        }
+        r.pos = (data_start + data_len + (data_len % 2)).min(resources_end);
+    }
+    r.pos = resources_end;
 
     let layer_section_len = r.read_u32()? as usize;
     let layer_section_end = r.pos + layer_section_len;
@@ -563,6 +601,9 @@ pub fn decode_psd_bytes(bytes: &[u8]) -> Result<DocumentStore, StorageError> {
                 source_meta: None,
             });
         }
+        if let Some(dpi) = parsed_dpi {
+            cmds.push(KernelCommand::SetCanvasDpi { dpi });
+        }
         let _ = store.commit(
             "main",
             "导入 PSD 合并图像",
@@ -629,6 +670,9 @@ pub fn decode_psd_bytes(bytes: &[u8]) -> Result<DocumentStore, StorageError> {
         &mut tx_cmds,
     );
 
+    if let Some(dpi) = parsed_dpi {
+        tx_cmds.push(KernelCommand::SetCanvasDpi { dpi });
+    }
     if !tx_cmds.is_empty() {
         let _ = store.commit(
             "main",
@@ -852,10 +896,10 @@ fn collect_psd_items(snapshot: &DocumentSnapshot) -> Vec<PsdExportItem<'_>> {
                 }
                 out.push(PsdExportItem::GroupHeader(node));
             }
-            NodeContent::Raster { .. } | NodeContent::Vector { .. } => {
+            NodeContent::Raster { .. } | NodeContent::Vector { .. } | NodeContent::Text { .. } => {
                 out.push(PsdExportItem::Leaf(node));
             }
-            NodeContent::Adjustment(_) => {}
+            NodeContent::Adjustment(_) | NodeContent::Ruler(_) => {}
         }
     }
     let mut out = Vec::new();
@@ -970,7 +1014,14 @@ fn extract_layer_argb_planes<T: TileSource>(
                     continue;
                 }
                 let idx = row + (doc_x as usize);
-                a_plane[idx] = (alpha * 255.0).round() as u8;
+                let out_alpha =
+                    if let Some(tex) = node.paper_texture.as_ref().filter(|t| t.is_active()) {
+                        (alpha * saier_scene::sample_layer_paper_texture_factor(doc_x, doc_y, tex))
+                            .clamp(0.0, 1.0)
+                    } else {
+                        alpha
+                    };
+                a_plane[idx] = (out_alpha * 255.0).round() as u8;
                 r_plane[idx] = linear_to_srgb_u8(u16_to_f32(px[0]) / alpha);
                 g_plane[idx] = linear_to_srgb_u8(u16_to_f32(px[1]) / alpha);
                 b_plane[idx] = linear_to_srgb_u8(u16_to_f32(px[2]) / alpha);
@@ -1230,6 +1281,9 @@ const fn blend_mode_to_psd(mode: BlendMode) -> [u8; 4] {
         BlendMode::SoftLight => *b"sLit",
         BlendMode::HardLight => *b"hLit",
         BlendMode::ShadeShine => *b"vLit",
+        BlendMode::Shade => *b"mul ",
+        BlendMode::Shine => *b"scrn",
+        BlendMode::BinaryColor => *b"norm",
         BlendMode::PassThrough => *b"pass",
         BlendMode::Hue => *b"hue ",
         BlendMode::Saturation => *b"sat ",

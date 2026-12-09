@@ -151,6 +151,28 @@ private struct BrushInspectorView: View {
                 }
 
                 ScrubbableSliderRow(
+                    title: L10n.pick(isZh, "最小直径", "Min Size"),
+                    value: Double(snap.brushMinSize * 100.0),
+                    range: 0...100,
+                    unit: "%",
+                    decimals: 0,
+                    isZh: isZh
+                ) { next in
+                    model.setBrushMinSize(Float(next / 100.0))
+                }
+
+                ScrubbableSliderRow(
+                    title: L10n.pick(isZh, "最小浓度", "Min Density"),
+                    value: Double(snap.brushMinDensity * 100.0),
+                    range: 0...100,
+                    unit: "%",
+                    decimals: 0,
+                    isZh: isZh
+                ) { next in
+                    model.setBrushMinDensity(Float(next / 100.0))
+                }
+
+                ScrubbableSliderRow(
                     title: L10n.pick(isZh, "手抖修正", "Stabilizer"),
                     value: Double(snap.stabilizerLevel),
                     range: 0...22,
@@ -245,6 +267,19 @@ private struct BrushInspectorView: View {
             DisclosureGroup(L10n.pick(isZh, "高级笔刷与水彩", "Brush Dynamics & Wet")) {
                 VStack(alignment: .leading, spacing: MacSpacing.sm) {
                     Picker(
+                        L10n.pick(isZh, "笔尖形状", "Tip"),
+                        selection: Binding(
+                            get: { snap.activeTipId },
+                            set: { model.selectBuiltinBrushTip($0) }
+                        )
+                    ) {
+                        Text(L10n.pick(isZh, "圆头", "Round")).tag("round-hard")
+                        Text(L10n.pick(isZh, "鬃毛", "Bristle")).tag("bristle")
+                        Text(L10n.pick(isZh, "扁平鬃毛", "Flat Bristle")).tag("flat_bristle")
+                    }
+                    .controlSize(.small)
+
+                    Picker(
                         L10n.pick(isZh, "纸张纹理", "Texture"),
                         selection: Binding(
                             get: { snap.brushTexture },
@@ -304,8 +339,17 @@ private struct BrushInspectorView: View {
                     .controlSize(.small)
                     .font(MacTypography.caption)
 
-                    if snap.tool == "watercolor" {
+                    if ["pen", "pencil", "marker", "watercolor", "airbrush", "smudge"].contains(snap.tool) {
                         Divider()
+                        if snap.tool != "smudge" {
+                            ScrubbableSliderRow(
+                                title: L10n.pick(isZh, "混色", "Blending"),
+                                value: Double(snap.brushBlending * 100.0),
+                                range: 0...100,
+                                unit: "%",
+                                isZh: isZh
+                            ) { model.setBrushBlending(Float($0 / 100.0)) }
+                        }
                         ScrubbableSliderRow(
                             title: L10n.pick(isZh, "水分稀释", "Dilution"),
                             value: Double(snap.watercolorDilution * 100.0),
@@ -322,18 +366,29 @@ private struct BrushInspectorView: View {
                             isZh: isZh
                         ) { model.setWatercolorPersistence(Float($0 / 100.0)) }
 
-                        ScrubbableSliderRow(
-                            title: L10n.pick(isZh, "湿边沉淀", "Wet Edge"),
-                            value: Double(snap.watercolorWetEdge * 100.0),
-                            range: 0...100,
-                            unit: "%",
-                            isZh: isZh
-                        ) { model.setWatercolorWetEdge(Float($0 / 100.0)) }
-                    }
+                        if snap.tool == "watercolor" {
+                            ScrubbableSliderRow(
+                                title: L10n.pick(isZh, "湿边沉淀", "Wet Edge"),
+                                value: Double(snap.watercolorWetEdge * 100.0),
+                                range: 0...100,
+                                unit: "%",
+                                isZh: isZh
+                            ) { model.setWatercolorWetEdge(Float($0 / 100.0)) }
+                        }
 
-                    if snap.tool == "smudge" {
                         Toggle(
-                            L10n.pick(isZh, "涂抹采样所有可见图层", "Sample all visible layers"),
+                            L10n.pick(isZh, "保持不透明度", "Keep Opacity"),
+                            isOn: Binding(
+                                get: { snap.brushKeepOpacity },
+                                set: { model.setBrushKeepOpacity($0) }
+                            )
+                        )
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .font(MacTypography.caption)
+
+                        Toggle(
+                            L10n.pick(isZh, "混色采样所有可见图层", "Sample all visible layers"),
                             isOn: Binding(
                                 get: { snap.smudgeSampleAllLayers },
                                 set: { model.setSmudgeSampleAllLayers($0) }
@@ -1013,6 +1068,28 @@ private struct LayersInspectorView: View {
                 .accessibilityLabel(L10n.pick(isZh, "新建矢量图层", "New Vector Layer"))
 
                 Button {
+                    model.addTextLayer()
+                } label: {
+                    Image(systemName: "textformat")
+                        .font(.system(size: 11))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help(L10n.pick(isZh, "新建文字图层", "New Text Layer"))
+                .accessibilityLabel(L10n.pick(isZh, "新建文字图层", "New Text Layer"))
+
+                Button {
+                    model.addRulerLayer(kind: "perspective_2p")
+                } label: {
+                    Image(systemName: "ruler")
+                        .font(.system(size: 11))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help(L10n.pick(isZh, "新建透视尺规图层", "New Ruler Layer"))
+                .accessibilityLabel(L10n.pick(isZh, "新建透视尺规图层", "New Ruler Layer"))
+
+                Button {
                     model.addGroupLayer()
                 } label: {
                     Image(systemName: "folder.badge.plus")
@@ -1081,6 +1158,52 @@ private struct LayersInspectorView: View {
                         .toggleStyle(.checkbox)
                         .controlSize(.small)
                         .font(MacTypography.caption)
+
+                        Toggle(
+                            L10n.pick(isZh, "锁定", "Lock"),
+                            isOn: Binding(
+                                get: { layer.locked },
+                                set: { model.setLayerLocked(layer.id, locked: $0) }
+                            )
+                        )
+                        .toggleStyle(.checkbox)
+                        .controlSize(.small)
+                        .font(MacTypography.caption)
+
+                        Toggle(
+                            L10n.pick(isZh, "选区源", "SelSrc"),
+                            isOn: Binding(
+                                get: { layer.selectionSource },
+                                set: { model.setLayerSelectionSource(layer.id, selectionSource: $0) }
+                            )
+                        )
+                        .toggleStyle(.checkbox)
+                        .controlSize(.small)
+                        .font(MacTypography.caption)
+                    }
+
+                    HStack(spacing: MacSpacing.xs) {
+                        Text(L10n.pick(isZh, "画纸", "Paper"))
+                            .font(MacTypography.caption)
+                            .foregroundStyle(.secondary)
+                        Picker(
+                            "",
+                            selection: Binding(
+                                get: { layer.paperTextureKind ?? "none" },
+                                set: {
+                                    let next = $0 == "none" ? nil : $0
+                                    model.setLayerPaperTexture(layer.id, kind: next, strength: max(layer.paperTextureStrength, 0.3))
+                                }
+                            )
+                        ) {
+                            Text(L10n.pick(isZh, "无", "None")).tag("none")
+                            Text(L10n.pick(isZh, "画布", "Canvas")).tag("canvas")
+                            Text(L10n.pick(isZh, "水彩纸", "Watercolor")).tag("watercolor")
+                            Text(L10n.pick(isZh, "和纸", "Paper")).tag("paper")
+                            Text(L10n.pick(isZh, "细砂", "Grain")).tag("noise")
+                        }
+                        .labelsHidden()
+                        .controlSize(.small)
                     }
 
                     HStack(spacing: MacSpacing.xs) {
@@ -1119,6 +1242,253 @@ private struct LayersInspectorView: View {
                             .controlSize(.small)
                             .help(L10n.pick(isZh, "删除蒙版", "Delete Mask"))
                             .accessibilityLabel(L10n.pick(isZh, "删除图层蒙版", "Delete Layer Mask"))
+                        }
+                    }
+
+                    if layer.kindId == "vector" {
+                        HStack(spacing: MacSpacing.xs) {
+                            Button(L10n.pick(isZh, "改线色", "Recolor")) {
+                                model.recolorActiveVectorLayer(color: snap.color)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            Button(L10n.pick(isZh, "栅格化", "Rasterize")) {
+                                model.rasterizeVectorLayer(layer.id)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            if !snap.vectorCurvePreviewScreen.isEmpty {
+                                Button(L10n.pick(isZh, "确认路径", "Commit")) {
+                                    model.commitActiveVectorCurve()
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            }
+                        }
+
+                        if !snap.selectedVectorStrokeIds.isEmpty || snap.selectedVectorAnchor != nil {
+                            HStack(spacing: MacSpacing.xs) {
+                                Button(L10n.pick(isZh, "改选色", "Color Sel")) {
+                                    model.setSelectedVectorStrokesColor(snap.color)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+
+                                Button(L10n.pick(isZh, "应用笔宽", "Set Width")) {
+                                    model.setSelectedVectorStrokesWidth(snap.brushRadius * 2.0)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+
+                                if snap.selectedVectorAnchor != nil {
+                                    Button(snap.selectedVectorAnchorCorner == true ? L10n.pick(isZh, "平滑", "Smooth") : L10n.pick(isZh, "尖角", "Corner")) {
+                                        model.toggleSelectedVectorAnchorCorner()
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+
+                                    Button(L10n.pick(isZh, "拆分", "Split")) {
+                                        model.splitSelectedVectorStroke()
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
+
+                                if snap.selectedVectorStrokeIds.count >= 2 {
+                                    Button(L10n.pick(isZh, "合并", "Join")) {
+                                        model.joinSelectedVectorStrokes()
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
+                            }
+                        }
+                    }
+
+                    if let textVal = layer.textContent {
+                        let fontVal = layer.textFontFamily ?? (snap.systemFonts.first ?? "Default")
+                        let sizeVal = layer.textFontSize ?? 42.0
+                        let vertVal = layer.textVertical
+                        let outlineVal = layer.textOutlineWidth
+                        VStack(alignment: .leading, spacing: MacSpacing.xs) {
+                            TextField(
+                                L10n.pick(isZh, "文字内容", "Text"),
+                                text: Binding(
+                                    get: { textVal },
+                                    set: {
+                                        model.updateTextLayer(
+                                            layer.id,
+                                            text: $0,
+                                            fontFamily: fontVal,
+                                            fontSize: sizeVal,
+                                            vertical: vertVal,
+                                            outlineWidth: outlineVal
+                                        )
+                                    }
+                                )
+                            )
+                            .textFieldStyle(.roundedBorder)
+                            .controlSize(.small)
+
+                            HStack(spacing: MacSpacing.xs) {
+                                Picker(
+                                    "",
+                                    selection: Binding(
+                                        get: { fontVal },
+                                        set: {
+                                            model.updateTextLayer(
+                                                layer.id,
+                                                text: textVal,
+                                                fontFamily: $0,
+                                                fontSize: sizeVal,
+                                                vertical: vertVal,
+                                                outlineWidth: outlineVal
+                                            )
+                                        }
+                                    )
+                                ) {
+                                    ForEach(snap.systemFonts.isEmpty ? ["Default"] : snap.systemFonts, id: \.self) { font in
+                                        Text(font).tag(font)
+                                    }
+                                }
+                                .labelsHidden()
+                                .controlSize(.small)
+
+                                Toggle(
+                                    L10n.pick(isZh, "竖排", "Vert"),
+                                    isOn: Binding(
+                                        get: { vertVal },
+                                        set: {
+                                            model.updateTextLayer(
+                                                layer.id,
+                                                text: textVal,
+                                                fontFamily: fontVal,
+                                                fontSize: sizeVal,
+                                                vertical: $0,
+                                                outlineWidth: outlineVal
+                                            )
+                                        }
+                                    )
+                                )
+                                .toggleStyle(.checkbox)
+                                .controlSize(.small)
+                                .font(MacTypography.caption)
+
+                                Button(L10n.pick(isZh, "栅格化", "Rasterize")) {
+                                    model.rasterizeTextLayer(layer.id)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+
+                            ScrubbableSliderRow(
+                                title: L10n.pick(isZh, "字号", "Font Size"),
+                                value: Double(sizeVal),
+                                range: 8...200,
+                                unit: "pt",
+                                decimals: 0,
+                                isZh: isZh
+                            ) { next in
+                                model.updateTextLayer(
+                                    layer.id,
+                                    text: textVal,
+                                    fontFamily: fontVal,
+                                    fontSize: Float(next),
+                                    vertical: vertVal,
+                                    outlineWidth: outlineVal
+                                )
+                            }
+
+                            ScrubbableSliderRow(
+                                title: L10n.pick(isZh, "描边", "Outline"),
+                                value: Double(outlineVal),
+                                range: 0...16,
+                                unit: "px",
+                                decimals: 1,
+                                isZh: isZh
+                            ) { next in
+                                model.updateTextLayer(
+                                    layer.id,
+                                    text: textVal,
+                                    fontFamily: fontVal,
+                                    fontSize: sizeVal,
+                                    vertical: vertVal,
+                                    outlineWidth: Float(next)
+                                )
+                            }
+                        }
+                    }
+
+                    if let rKind = layer.rulerKind {
+                        VStack(alignment: .leading, spacing: MacSpacing.xs) {
+                            HStack(spacing: MacSpacing.xs) {
+                                Text(L10n.pick(isZh, "尺规", "Ruler"))
+                                    .font(MacTypography.caption)
+                                    .foregroundStyle(.secondary)
+                                Picker(
+                                    "",
+                                    selection: Binding(
+                                        get: { rKind },
+                                        set: {
+                                            model.updateRulerLayer(
+                                                layer.id,
+                                                kind: $0,
+                                                snapEnabled: layer.rulerSnapEnabled,
+                                                snapVertical: layer.rulerSnapVertical
+                                            )
+                                        }
+                                    )
+                                ) {
+                                    Text(L10n.pick(isZh, "平行线", "Parallel")).tag("parallel")
+                                    Text(L10n.pick(isZh, "椭圆", "Ellipse")).tag("ellipse")
+                                    Text(L10n.pick(isZh, "同心圆", "Concentric")).tag("concentric")
+                                    Text(L10n.pick(isZh, "放射线", "Radial")).tag("radial")
+                                    Text(L10n.pick(isZh, "一点透视", "1P")).tag("perspective_1p")
+                                    Text(L10n.pick(isZh, "两点透视", "2P")).tag("perspective_2p")
+                                    Text(L10n.pick(isZh, "三点透视", "3P")).tag("perspective_3p")
+                                }
+                                .labelsHidden()
+                                .controlSize(.small)
+                            }
+                            HStack(spacing: MacSpacing.sm) {
+                                Toggle(
+                                    L10n.pick(isZh, "吸附笔画", "Snap"),
+                                    isOn: Binding(
+                                        get: { layer.rulerSnapEnabled },
+                                        set: {
+                                            model.updateRulerLayer(
+                                                layer.id,
+                                                kind: rKind,
+                                                snapEnabled: $0,
+                                                snapVertical: layer.rulerSnapVertical
+                                            )
+                                        }
+                                    )
+                                )
+                                .toggleStyle(.checkbox)
+                                .controlSize(.small)
+                                .font(MacTypography.caption)
+
+                                Toggle(
+                                    L10n.pick(isZh, "垂直吸附", "Vert Snap"),
+                                    isOn: Binding(
+                                        get: { layer.rulerSnapVertical },
+                                        set: {
+                                            model.updateRulerLayer(
+                                                layer.id,
+                                                kind: rKind,
+                                                snapEnabled: layer.rulerSnapEnabled,
+                                                snapVertical: $0
+                                            )
+                                        }
+                                    )
+                                )
+                                .toggleStyle(.checkbox)
+                                .controlSize(.small)
+                                .font(MacTypography.caption)
+                            }
                         }
                     }
                 }

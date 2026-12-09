@@ -271,6 +271,10 @@ impl ActiveLayerCompositeCache {
             || active_node.tiles().is_none()
             || active_node.mask_tiles.is_some()
             || active_node.watercolor_fringe > 0.001
+            || active_node
+                .paper_texture
+                .as_ref()
+                .is_some_and(|t| t.is_active())
             || !active_node.transform.is_identity()
         {
             return;
@@ -461,10 +465,13 @@ fn composite_child_slice<T: TileSource>(
         let Some(child) = snapshot.node(child_id) else {
             continue;
         };
+        if matches!(child.content, NodeContent::Ruler(_)) {
+            continue;
+        }
         let next_is_clipping = child_ids[(idx + 1)..]
             .iter()
             .filter_map(|id| snapshot.node(*id))
-            .next()
+            .find(|n| !matches!(n.content, NodeContent::Ruler(_)))
             .is_some_and(|n| n.clipping_mask);
 
         if let NodeContent::Adjustment(spec) = &child.content {
@@ -505,6 +512,7 @@ fn composite_child_slice<T: TileSource>(
             && child.transform.is_identity()
             && !has_active_mask
             && child.watercolor_fringe <= 0.001
+            && !child.paper_texture.as_ref().is_some_and(|t| t.is_active())
         {
             if child.visible && child.opacity > 0.0 {
                 composite_children(
@@ -535,6 +543,7 @@ fn composite_child_slice<T: TileSource>(
                 && child.transform.is_identity()
                 && !has_active_mask
                 && child.watercolor_fringe <= 0.001
+                && !child.paper_texture.as_ref().is_some_and(|t| t.is_active())
             {
                 if let Some(tiles) = child.tiles() {
                     let override_tiles =
@@ -714,6 +723,12 @@ fn render_node_linear<T: TileSource>(
         );
     }
 
+    if let Some(tex) = &node.paper_texture {
+        if tex.is_active() {
+            apply_layer_paper_texture(&mut buf, roi, tex);
+        }
+    }
+
     if node.mask_enabled {
         if let Some(mask_alpha) = sample_node_mask(node, pool, roi, mask_override) {
             for (px, &ma) in buf.iter_mut().zip(mask_alpha.iter()) {
@@ -856,6 +871,94 @@ fn sample_tiles_transformed_into_roi<T: TileSource>(
                 let bot = p01[ch] + (p11[ch] - p01[ch]) * tx;
                 out[idx][ch] = (top + (bot - top) * ty) * opacity;
             }
+        }
+    }
+}
+
+/// Evaluates the deterministic grain multiplier `[0.15, 1.0]` for [`LayerPaperTexture`]
+/// at document pixel `(doc_x, doc_y)`.
+#[must_use]
+pub fn sample_layer_paper_texture_factor(
+    doc_x: i32,
+    doc_y: i32,
+    tex: &crate::node::LayerPaperTexture,
+) -> f32 {
+    if !tex.is_active() {
+        return 1.0;
+    }
+    let scale = tex.scale.clamp(0.1, 16.0);
+    let strength = tex.strength.clamp(0.0, 1.0);
+    let hash2 = |x: i32, y: i32, seed: u32| -> f32 {
+        let mut v = (x as u32).wrapping_mul(374_761_393)
+            ^ (y as u32).wrapping_mul(668_265_263)
+            ^ seed.wrapping_mul(2_246_822_519);
+        v = (v ^ (v >> 13)).wrapping_mul(1_274_126_177);
+        v ^= v >> 16;
+        (v & 0xffff) as f32 / 65535.0
+    };
+    let smooth_noise = |gx: f32, gy: f32, seed: u32| -> f32 {
+        let ix = gx.floor() as i32;
+        let iy = gy.floor() as i32;
+        let fx = gx - ix as f32;
+        let fy = gy - iy as f32;
+        let ux = fx * fx * (3.0 - 2.0 * fx);
+        let uy = fy * fy * (3.0 - 2.0 * fy);
+        let n00 = hash2(ix, iy, seed);
+        let n10 = hash2(ix + 1, iy, seed);
+        let n01 = hash2(ix, iy + 1, seed);
+        let n11 = hash2(ix + 1, iy + 1, seed);
+        let a = n00 + (n10 - n00) * ux;
+        let b = n01 + (n11 - n01) * ux;
+        a + (b - a) * uy
+    };
+
+    let seed = match tex.kind.as_str() {
+        "canvas" => 17,
+        "watercolor" | "cold_press" => 53,
+        "paper" | "rough" => 97,
+        _ => 131,
+    };
+    let gx = (doc_x as f32) / (6.0 * scale);
+    let gy = (doc_y as f32) / (6.0 * scale);
+    let grain = match tex.kind.as_str() {
+        "canvas" => {
+            let weave_x =
+                ((doc_x as f32) / (3.0 * scale) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+            let weave_y =
+                ((doc_y as f32) / (3.0 * scale) * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+            let weave = 0.5 * weave_x + 0.5 * weave_y;
+            0.6 * weave + 0.4 * smooth_noise(gx, gy, seed)
+        }
+        "noise" => hash2(doc_x, doc_y, seed),
+        _ => 0.65 * smooth_noise(gx, gy, seed) + 0.35 * smooth_noise(gx * 2.2, gy * 2.2, seed + 19),
+    };
+    (1.0 - strength * 0.55 * (1.0 - grain)).clamp(0.15, 1.0)
+}
+
+fn apply_layer_paper_texture(
+    buf: &mut [[f32; 4]],
+    roi: RectU32,
+    tex: &crate::node::LayerPaperTexture,
+) {
+    let w = roi.width as usize;
+    let h = roi.height as usize;
+    if w == 0 || h == 0 || !tex.is_active() {
+        return;
+    }
+
+    for ly in 0..h {
+        let dy = roi.y as i32 + ly as i32;
+        for lx in 0..w {
+            let idx = ly * w + lx;
+            if buf[idx][3] <= 1e-4 {
+                continue;
+            }
+            let dx = roi.x as i32 + lx as i32;
+            let mod_factor = sample_layer_paper_texture_factor(dx, dy, tex);
+            buf[idx][0] *= mod_factor;
+            buf[idx][1] *= mod_factor;
+            buf[idx][2] *= mod_factor;
+            buf[idx][3] *= mod_factor;
         }
     }
 }
@@ -1326,6 +1429,21 @@ pub fn blend_premul_pixel(dst: [f32; 4], src: [f32; 4], mode: BlendMode) -> [f32
             (dst[2] + src[2]).min(1.0),
             (da + sa * (1.0 - da)).min(1.0),
         ],
+        BlendMode::BinaryColor => {
+            if sa < 0.5 {
+                dst
+            } else {
+                let sr = (src[0] / sa).clamp(0.0, 1.0);
+                let sg = (src[1] / sa).clamp(0.0, 1.0);
+                let sb = (src[2] / sa).clamp(0.0, 1.0);
+                [
+                    if sr >= 0.5 { 1.0 } else { 0.0 },
+                    if sg >= 0.5 { 1.0 } else { 0.0 },
+                    if sb >= 0.5 { 1.0 } else { 0.0 },
+                    1.0,
+                ]
+            }
+        }
         BlendMode::Hue | BlendMode::Saturation | BlendMode::Color | BlendMode::Luminosity => {
             let sr = (src[0] / sa).clamp(0.0, 1.0);
             let sg = (src[1] / sa).clamp(0.0, 1.0);
@@ -1370,7 +1488,9 @@ pub fn blend_premul_pixel(dst: [f32; 4], src: [f32; 4], mode: BlendMode) -> [f32
         | BlendMode::LinearBurn
         | BlendMode::SoftLight
         | BlendMode::HardLight
-        | BlendMode::ShadeShine => {
+        | BlendMode::ShadeShine
+        | BlendMode::Shade
+        | BlendMode::Shine => {
             // Unpremultiply for separable blend math, then re-composite with Porter-Duff.
             let sr = (src[0] / sa).clamp(0.0, 1.0);
             let sg = (src[1] / sa).clamp(0.0, 1.0);
@@ -1429,6 +1549,11 @@ pub fn blend_premul_pixel(dst: [f32; 4], src: [f32; 4], mode: BlendMode) -> [f32
                             (b * (2.0 * s)).max(0.0)
                         }
                     }
+                    BlendMode::Shade => {
+                        let tone = b * s;
+                        (tone * 0.75 + (b - (1.0 - s) * 0.25) * 0.25).clamp(0.0, 1.0)
+                    }
+                    BlendMode::Shine => (b + s * 0.85 * (1.0 - b * 0.65)).clamp(0.0, 1.0),
                     _ => s,
                 }
             };

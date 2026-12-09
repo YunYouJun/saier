@@ -26,8 +26,9 @@ pub use predictor::StrokePredictor;
 pub use ring_buffer::{RingConsumer, RingProducer, SpscRingBuffer};
 pub use rng::SplitMix64;
 pub use smudge::{
-    apply_smudge_dab, apply_smudge_dab_masked, apply_smudge_dab_with_source,
-    sample_tile_disk_color, touched_tile_range_for_disk, SmudgeConfig, SmudgeState,
+    apply_blur_dab, apply_mixing_dab, apply_smudge_dab, apply_smudge_dab_masked,
+    apply_smudge_dab_with_source, sample_tile_disk_color, touched_tile_range_for_disk,
+    SmudgeConfig, SmudgeState,
 };
 pub use stroke::{
     effective_texture_strength, rasterize_dab_into_tile, rasterize_dab_into_tile_with_options,
@@ -37,7 +38,8 @@ pub use stroke::{
 pub use texture::{sample_brush_texture, BrushTextureKind, CustomBrushTexture, CustomBrushTip};
 pub use vector_edit::{
     evaluate_vector_stroke_samples, find_nearest_control_point, find_nearest_stroke_segment,
-    preset_for_vector_stroke, rasterize_vector_strokes_to_tiles, simplify_polyline_rdp,
+    join_vector_strokes, preset_for_vector_stroke, rasterize_vector_strokes_to_tiles,
+    simplify_polyline_rdp, split_vector_stroke_at_anchor, transform_vector_stroke,
 };
 pub use vector_eraser::{erase_vector_strokes_at, VectorEraseMode};
 pub use vector_fit::{

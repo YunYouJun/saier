@@ -140,6 +140,112 @@ impl CustomBrushTip {
         let bot = a01 + (a11 - a01) * fx;
         (top + (bot - top) * fy).clamp(0.0, 1.0)
     }
+
+    /// Generates a deterministic 64x64 clustered multi-fiber circular bristle brush tip.
+    #[must_use]
+    pub fn builtin_bristle() -> Self {
+        const SIZE: u32 = 64;
+        let mut alpha = vec![0u8; (SIZE * SIZE) as usize];
+        // Deterministic multi-filament cluster centers + radii in normalized [-1, 1] space
+        let mut filaments: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(28);
+        for i in 0..28u32 {
+            let angle = (i as f32) * 2.399_963_2; // golden angle
+            let radial = ((i as f32 + 0.5) / 28.0).sqrt() * 0.72;
+            let cx = angle.cos() * radial;
+            let cy = angle.sin() * radial;
+            let h = hash_grid(i as i32, 71, 901);
+            let r = 0.14 + 0.12 * h;
+            let w = 0.65 + 0.35 * hash_grid(i as i32, 113, 907);
+            filaments.push((cx, cy, r, w));
+        }
+
+        let denom = (SIZE - 1) as f32;
+        for py in 0..SIZE {
+            let ny = (py as f32 / denom) * 2.0 - 1.0;
+            for px in 0..SIZE {
+                let nx = (px as f32 / denom) * 2.0 - 1.0;
+                let dist_center = nx.hypot(ny);
+                if dist_center > 1.0 {
+                    continue;
+                }
+                let mut cov = 0.0_f32;
+                for &(cx, cy, fr, fw) in &filaments {
+                    let d = (nx - cx).hypot(ny - cy) / fr;
+                    if d < 1.0 {
+                        let t = d * d;
+                        let dot = (1.0 - t) * fw;
+                        cov = cov.max(dot);
+                    }
+                }
+                // Soft outer envelope so outer fibers taper organically
+                let env = (1.0 - ((dist_center - 0.75) / 0.25).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                let val = (cov * env * 255.0).round().clamp(0.0, 255.0) as u8;
+                alpha[(py * SIZE + px) as usize] = val;
+            }
+        }
+        Self {
+            id: "bristle".to_owned(),
+            name: "Bristle".to_owned(),
+            width: SIZE,
+            height: SIZE,
+            alpha,
+        }
+    }
+
+    /// Generates a deterministic 64x64 wide flat multi-filament bristle rake tip.
+    #[must_use]
+    pub fn builtin_flat_bristle() -> Self {
+        const SIZE: u32 = 64;
+        let mut alpha = vec![0u8; (SIZE * SIZE) as usize];
+        let denom = (SIZE - 1) as f32;
+        for py in 0..SIZE {
+            let ny = (py as f32 / denom) * 2.0 - 1.0;
+            // Flat brush shape: narrower along Y, wide along X
+            let y_env = (1.0 - (ny.abs() / 0.58).powi(4)).clamp(0.0, 1.0);
+            if y_env <= 1e-4 {
+                continue;
+            }
+            for px in 0..SIZE {
+                let nx = (px as f32 / denom) * 2.0 - 1.0;
+                let x_env = (1.0 - (nx.abs() / 0.94).powi(6)).clamp(0.0, 1.0);
+                if x_env <= 1e-4 {
+                    continue;
+                }
+                // Multi-tooth comb striations along X + fine fiber variation along Y
+                let comb = ((nx * 14.0 * std::f32::consts::PI).cos() * 0.5 + 0.5).powf(0.75);
+                let tooth_var = 0.55 + 0.45 * value_noise(nx * 9.0, ny * 2.5, 613);
+                let cov = y_env * x_env * (0.28 + 0.72 * comb * tooth_var);
+                alpha[(py * SIZE + px) as usize] = (cov * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        Self {
+            id: "flat_bristle".to_owned(),
+            name: "Flat Bristle".to_owned(),
+            width: SIZE,
+            height: SIZE,
+            alpha,
+        }
+    }
+
+    /// Resolves a cached reference to a built-in procedural brush tip (`"bristle"` or `"flat_bristle"`).
+    #[must_use]
+    pub fn builtin_by_id_cached(id: &str) -> Option<&'static Self> {
+        static BRISTLE: std::sync::OnceLock<CustomBrushTip> = std::sync::OnceLock::new();
+        static FLAT_BRISTLE: std::sync::OnceLock<CustomBrushTip> = std::sync::OnceLock::new();
+        match id {
+            "bristle" => Some(BRISTLE.get_or_init(Self::builtin_bristle)),
+            "flat_bristle" | "flat-bristle" => {
+                Some(FLAT_BRISTLE.get_or_init(Self::builtin_flat_bristle))
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolves a built-in procedural brush tip (`"bristle"` or `"flat_bristle"`).
+    #[must_use]
+    pub fn builtin_by_id(id: &str) -> Option<Self> {
+        Self::builtin_by_id_cached(id).cloned()
+    }
 }
 
 /// Custom user-supplied grayscale tileable brush texture (`0` = valley, `255` = peak ink pickup).

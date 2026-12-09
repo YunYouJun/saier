@@ -48,6 +48,108 @@ struct CanvasOverlayView: View {
                 }
             }
 
+            // 1b. Independent Ruler Layer Guides
+            for ruler in snap.rulerLayers where ruler.visible {
+                guard ruler.originScreen.count == 2,
+                      ruler.radiiScreen.count == 2,
+                      ruler.vpAScreen.count == 2,
+                      ruler.vpBScreen.count == 2,
+                      ruler.vpCScreen.count == 2 else { continue }
+                let ox = CGFloat(ruler.originScreen[0])
+                let oy = CGFloat(ruler.originScreen[1])
+                let cR = ruler.guideColor.count >= 3 ? Double(ruler.guideColor[0]) : 0.24
+                let cG = ruler.guideColor.count >= 3 ? Double(ruler.guideColor[1]) : 0.56
+                let cB = ruler.guideColor.count >= 3 ? Double(ruler.guideColor[2]) : 0.96
+                let alpha = min(max(Double(ruler.guideOpacity), 0.1), 1.0) * 0.8
+                let gColor = Color(red: cR, green: cG, blue: cB, opacity: alpha)
+                let lineW: CGFloat = ruler.isActive ? 1.5 : 1.0
+                let span = hypot(size.width, size.height)
+
+                switch ruler.kind {
+                case "parallel":
+                    let ang = Double(ruler.angleRad) + Double(snap.rotationDeg) * .pi / 180.0
+                    let s = CGFloat(sin(ang))
+                    let c = CGFloat(cos(ang))
+                    let nx = -s
+                    let ny = c
+                    var p = Path()
+                    for off in [-160.0, -80.0, 0.0, 80.0, 160.0] {
+                        let px = ox + nx * CGFloat(off)
+                        let py = oy + ny * CGFloat(off)
+                        p.move(to: CGPoint(x: px - c * span, y: py - s * span))
+                        p.addLine(to: CGPoint(x: px + c * span, y: py + s * span))
+                    }
+                    context.stroke(p, with: .color(gColor), lineWidth: lineW)
+
+                case "ellipse":
+                    let rx = max(8.0, CGFloat(ruler.radiiScreen[0]))
+                    let ry = max(8.0, CGFloat(ruler.radiiScreen[1]))
+                    let ang = Double(ruler.angleRad) + Double(snap.rotationDeg) * .pi / 180.0
+                    let rs = CGFloat(sin(ang))
+                    let rc = CGFloat(cos(ang))
+                    var p = Path()
+                    for i in 0...64 {
+                        let t = (Double(i) / 64.0) * 2.0 * .pi
+                        let ex = rx * CGFloat(cos(t))
+                        let ey = ry * CGFloat(sin(t))
+                        let pt = CGPoint(x: ox + ex * rc - ey * rs, y: oy + ex * rs + ey * rc)
+                        if i == 0 { p.move(to: pt) } else { p.addLine(to: pt) }
+                    }
+                    context.stroke(p, with: .color(gColor), lineWidth: lineW)
+
+                case "concentric":
+                    let baseR = max(32.0, CGFloat(ruler.radiiScreen[0]))
+                    for k in 1...3 {
+                        let r = baseR * CGFloat(k) * 0.5
+                        let circle = Path(ellipseIn: CGRect(x: ox - r, y: oy - r, width: r * 2, height: r * 2))
+                        context.stroke(circle, with: .color(gColor), lineWidth: lineW)
+                    }
+
+                case "radial":
+                    let origin = CGPoint(x: ox, y: oy)
+                    var p = Path()
+                    for k in 0..<12 {
+                        let ang = (Double(k) / 12.0) * 2.0 * .pi
+                        p.move(to: origin)
+                        p.addLine(to: CGPoint(x: ox + CGFloat(cos(ang)) * span, y: oy + CGFloat(sin(ang)) * span))
+                    }
+                    context.stroke(p, with: .color(gColor), lineWidth: lineW)
+                    context.fill(Path(ellipseIn: CGRect(x: ox - 4, y: oy - 4, width: 8, height: 8)), with: .color(gColor))
+
+                case "perspective_1p":
+                    let va = CGPoint(x: CGFloat(ruler.vpAScreen[0]), y: CGFloat(ruler.vpAScreen[1]))
+                    var p = Path()
+                    for k in 0..<8 {
+                        let ang = (Double(k) / 8.0) * 2.0 * .pi
+                        p.move(to: va)
+                        p.addLine(to: CGPoint(x: va.x + CGFloat(cos(ang)) * span, y: va.y + CGFloat(sin(ang)) * span))
+                    }
+                    context.stroke(p, with: .color(gColor), lineWidth: lineW)
+                    context.fill(Path(ellipseIn: CGRect(x: va.x - 5, y: va.y - 5, width: 10, height: 10)), with: .color(gColor))
+
+                case "perspective_2p", "perspective_3p":
+                    let va = CGPoint(x: CGFloat(ruler.vpAScreen[0]), y: CGFloat(ruler.vpAScreen[1]))
+                    let vb = CGPoint(x: CGFloat(ruler.vpBScreen[0]), y: CGFloat(ruler.vpBScreen[1]))
+                    var p = Path()
+                    p.move(to: va)
+                    p.addLine(to: vb)
+                    if ruler.kind == "perspective_3p" {
+                        let vc = CGPoint(x: CGFloat(ruler.vpCScreen[0]), y: CGFloat(ruler.vpCScreen[1]))
+                        p.move(to: va)
+                        p.addLine(to: vc)
+                        p.move(to: vb)
+                        p.addLine(to: vc)
+                        context.fill(Path(ellipseIn: CGRect(x: vc.x - 4.5, y: vc.y - 4.5, width: 9, height: 9)), with: .color(gColor))
+                    }
+                    context.stroke(p, with: .color(gColor), lineWidth: lineW)
+                    context.fill(Path(ellipseIn: CGRect(x: va.x - 4.5, y: va.y - 4.5, width: 9, height: 9)), with: .color(gColor))
+                    context.fill(Path(ellipseIn: CGRect(x: vb.x - 4.5, y: vb.y - 4.5, width: 9, height: 9)), with: .color(gColor))
+
+                default:
+                    break
+                }
+            }
+
             // 2. Selection segments & active rect preview
             if !snap.selectionSegmentsScreen.isEmpty {
                 var path = Path()

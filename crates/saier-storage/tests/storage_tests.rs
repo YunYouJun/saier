@@ -1420,3 +1420,181 @@ fn replace_with_identity_rejects_swapped_empty_file() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn canvas_dpi_and_layer_props_roundtrip_across_saier_png_jpeg_and_psd() {
+    use saier_command::NodePropsPatch;
+    use saier_scene::LayerPaperTexture;
+    use saier_storage::{
+        decode_psd_bytes, encode_psd_bytes, encode_rgba8_to_jpeg_with_dpi,
+        encode_rgba8_to_png_with_dpi,
+    };
+
+    let mut store = DocumentStore::new(64, 64, ColorProfile::default());
+    let lid = store.alloc_node_id();
+    store
+        .commit(
+            "main",
+            "Create + Set Props + DPI",
+            AuthorKind::Human,
+            KernelCommand::Transaction {
+                label: "setup".to_owned(),
+                author: AuthorKind::Human,
+                commands: vec![
+                    KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                        id: lid,
+                        parent: NodeId(0),
+                        index: None,
+                        name: "Paper".to_owned(),
+                        kind: NodeKind::Raster,
+                        semantic: SemanticMeta::default(),
+                    }),
+                    KernelCommand::MutateSceneTree(TreeOp::SetNodeProps {
+                        node_id: lid,
+                        patch: NodePropsPatch {
+                            locked: Some(true),
+                            selection_source: Some(true),
+                            paper_texture: Some(Some(LayerPaperTexture {
+                                kind: "watercolor".to_owned(),
+                                scale: 1.5,
+                                strength: 0.6,
+                            })),
+                            ..Default::default()
+                        },
+                    }),
+                    KernelCommand::SetCanvasDpi { dpi: 600.0 },
+                ],
+            },
+        )
+        .unwrap();
+
+    // 1. .saier persistence roundtrip
+    let tmp =
+        std::env::temp_dir().join(format!("saier-dpi-roundtrip-{}.saier", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    {
+        let mut db = SaierProjectDb::open(&tmp).unwrap();
+        db.save_store(&store).unwrap();
+        db.checkpoint_and_close().unwrap();
+    }
+    let loaded = SaierProjectDb::open_readonly(&tmp)
+        .unwrap()
+        .load_store()
+        .unwrap();
+    let _ = std::fs::remove_file(&tmp);
+    let snap_loaded = loaded.snapshot("main").unwrap();
+    assert!((snap_loaded.dpi - 600.0).abs() < 1e-3);
+    let node_loaded = snap_loaded.node(lid).unwrap();
+    assert!(node_loaded.locked);
+    assert!(node_loaded.selection_source);
+    assert_eq!(
+        node_loaded.paper_texture.as_ref().map(|t| t.kind.as_str()),
+        Some("watercolor")
+    );
+
+    // 2. PSD 0x03ED DPI roundtrip
+    let psd_bytes = encode_psd_bytes(&snap_loaded, loaded.pool()).unwrap();
+    let psd_store = decode_psd_bytes(&psd_bytes).unwrap();
+    assert!((psd_store.snapshot("main").unwrap().dpi - 600.0).abs() < 0.1);
+
+    // 3. PNG pHYs chunk + JPEG JFIF APP0 DPI check
+    let rgba = vec![255u8; 8 * 8 * 4];
+    let png_bytes = encode_rgba8_to_png_with_dpi(&rgba, 8, 8, false, false, 600.0).unwrap();
+    assert!(png_bytes.windows(4).any(|w| w == b"pHYs"));
+    let jpeg_bytes = encode_rgba8_to_jpeg_with_dpi(&rgba, 8, 8, 90, 600.0).unwrap();
+    assert_eq!(jpeg_bytes[13], 1); // units = dots per inch
+    assert_eq!(u16::from_be_bytes([jpeg_bytes[14], jpeg_bytes[15]]), 600);
+}
+
+#[test]
+fn codex_psd_metric_unit_dpi_and_paper_texture_bake() {
+    use saier_scene::{f32_to_u16, LayerPaperTexture, TileBuffer};
+    use saier_storage::{decode_psd_bytes, encode_psd_bytes};
+
+    let mut store = DocumentStore::new(16, 16, ColorProfile::default());
+    let lid = store.alloc_node_id();
+    let mut tile = TileBuffer::new_empty();
+    for y in 0..16 {
+        for x in 0..16 {
+            tile.set_pixel(x, y, [f32_to_u16(0.8), 0, 0, f32_to_u16(1.0)]);
+        }
+    }
+    let tid = store.pool_mut().insert(tile).unwrap();
+    store
+        .commit(
+            "main",
+            "setup",
+            AuthorKind::Human,
+            KernelCommand::Transaction {
+                label: "setup".to_owned(),
+                author: AuthorKind::Human,
+                commands: vec![
+                    KernelCommand::SetCanvasDpi { dpi: 300.0 },
+                    KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                        id: lid,
+                        parent: NodeId(0),
+                        index: None,
+                        name: "Textured".to_owned(),
+                        kind: NodeKind::Raster,
+                        semantic: SemanticMeta::default(),
+                    }),
+                    KernelCommand::PatchRasterTiles {
+                        layer_id: lid,
+                        deltas: vec![saier_command::TileDelta {
+                            coord: TileCoord { x: 0, y: 0 },
+                            before: None,
+                            after: Some(tid),
+                        }],
+                        source_meta: None,
+                    },
+                    KernelCommand::MutateSceneTree(TreeOp::SetNodeProps {
+                        node_id: lid,
+                        patch: NodePropsPatch {
+                            paper_texture: Some(Some(LayerPaperTexture {
+                                kind: "watercolor".to_owned(),
+                                scale: 1.0,
+                                strength: 1.0,
+                            })),
+                            ..Default::default()
+                        },
+                    }),
+                ],
+            },
+        )
+        .unwrap();
+
+    let mut psd_bytes = encode_psd_bytes(&store.snapshot("main").unwrap(), store.pool()).unwrap();
+    // Flip h_res_unit inside 8BIM 0x03ED resource from 1 (inch) to 2 (cm display unit) while keeping fixed PPI = 300.0
+    if let Some(pos) = psd_bytes.windows(6).position(|w| w == b"8BIM\x03\xed") {
+        // 8BIM(4) + 0x03ED(2) + pascal name "\0\0"(2) + size(4) + h_res_fixed(4) + h_res_unit(2)
+        let unit_off = pos + 4 + 2 + 2 + 4 + 4;
+        psd_bytes[unit_off] = 0;
+        psd_bytes[unit_off + 1] = 2;
+    }
+    let decoded = decode_psd_bytes(&psd_bytes).unwrap();
+    let d_snap = decoded.snapshot("main").unwrap();
+    assert!(
+        (d_snap.dpi - 300.0).abs() < 0.2,
+        "metric display unit must not multiply fixed PPI by 2.54, got {}",
+        d_snap.dpi
+    );
+    // Paper texture must be baked into layer alpha across the 16x16 region
+    let layer_id = d_snap.node(d_snap.root_id).unwrap().children[0];
+    let tiles = d_snap.node(layer_id).unwrap().tiles().unwrap();
+    let t0 = decoded
+        .pool()
+        .get(*tiles.get(&TileCoord { x: 0, y: 0 }).unwrap())
+        .unwrap();
+    let mut alphas = Vec::new();
+    for y in 0..16 {
+        for x in 0..16 {
+            alphas.push(t0.get_pixel(x, y)[3]);
+        }
+    }
+    let min_a = *alphas.iter().min().unwrap();
+    let max_a = *alphas.iter().max().unwrap();
+    assert!(
+        max_a > min_a + 1000,
+        "expected baked paper texture variation in PSD layer alpha, min={min_a}, max={max_a}"
+    );
+}

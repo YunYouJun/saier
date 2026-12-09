@@ -48,6 +48,9 @@ fn reference_layer_smart_flood_fill_closes_gaps_without_leaking() {
             mask_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
+            locked: false,
+            selection_source: false,
+            paper_texture: None,
             semantic: SemanticMeta {
                 role: SemanticRole::BaseColor,
                 ..Default::default()
@@ -74,6 +77,9 @@ fn reference_layer_smart_flood_fill_closes_gaps_without_leaking() {
             mask_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
+            locked: false,
+            selection_source: false,
+            paper_texture: None,
             semantic: SemanticMeta {
                 role: SemanticRole::LineArt,
                 ..Default::default()
@@ -178,6 +184,9 @@ fn smart_flood_fill_fills_90_degree_and_acute_corners_without_leaking_gaps() {
             mask_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
+            locked: false,
+            selection_source: false,
+            paper_texture: None,
             semantic: SemanticMeta {
                 role: SemanticRole::BaseColor,
                 ..Default::default()
@@ -204,6 +213,9 @@ fn smart_flood_fill_fills_90_degree_and_acute_corners_without_leaking_gaps() {
             mask_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
+            locked: false,
+            selection_source: false,
+            paper_texture: None,
             semantic: SemanticMeta {
                 role: SemanticRole::LineArt,
                 ..Default::default()
@@ -301,6 +313,9 @@ fn fill_spread_field_propagates_monotonically_around_obstacles() {
             mask_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
+            locked: false,
+            selection_source: false,
+            paper_texture: None,
             semantic: SemanticMeta::default(),
             content: NodeContent::Raster {
                 tiles: Arc::new(BTreeMap::new()),
@@ -324,6 +339,9 @@ fn fill_spread_field_propagates_monotonically_around_obstacles() {
             mask_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
+            locked: false,
+            selection_source: false,
+            paper_texture: None,
             semantic: SemanticMeta::default(),
             content: NodeContent::Raster {
                 tiles: Arc::new(line_tiles),
@@ -413,6 +431,9 @@ fn multi_seed_stray_lineart_seed_does_not_breach_reference_barrier() {
             mask_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
+            locked: false,
+            selection_source: false,
+            paper_texture: None,
             semantic: SemanticMeta::default(),
             content: NodeContent::Raster {
                 tiles: Arc::new(BTreeMap::new()),
@@ -436,6 +457,9 @@ fn multi_seed_stray_lineart_seed_does_not_breach_reference_barrier() {
             mask_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
+            locked: false,
+            selection_source: false,
+            paper_texture: None,
             semantic: SemanticMeta::default(),
             content: NodeContent::Raster {
                 tiles: Arc::new(line_tiles),
@@ -508,6 +532,9 @@ fn multi_seed_distinct_colors_fill_independently_without_crossing_separator() {
             mask_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
+            locked: false,
+            selection_source: false,
+            paper_texture: None,
             semantic: SemanticMeta::default(),
             content: NodeContent::Raster {
                 tiles: Arc::new(tiles),
@@ -568,6 +595,9 @@ fn rasterize_filled_polygon_fills_concave_shape_with_aa_and_spread() {
             mask_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
+            locked: false,
+            selection_source: false,
+            paper_texture: None,
             semantic: SemanticMeta::default(),
             content: NodeContent::Raster {
                 tiles: Arc::new(BTreeMap::new()),

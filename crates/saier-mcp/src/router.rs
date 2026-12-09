@@ -1037,6 +1037,7 @@ impl McpToolRouter {
                     lock_alpha,
                     transform: None,
                     watercolor_fringe: None,
+                    ..Default::default()
                 };
                 if patch != NodePropsPatch::default() {
                     cmds.push(KernelCommand::MutateSceneTree(TreeOp::SetNodeProps {
@@ -1156,7 +1157,10 @@ impl McpToolRouter {
                             tile_deltas,
                         }
                     }
-                    NodeContent::Group | NodeContent::Adjustment(_) => {
+                    NodeContent::Group
+                    | NodeContent::Adjustment(_)
+                    | NodeContent::Text { .. }
+                    | NodeContent::Ruler(_) => {
                         return Err(CommandError::InvalidNodeKind {
                             id: node_id,
                             expected: "Raster or Vector",

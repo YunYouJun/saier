@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, VecDeque};
 use serde::{Deserialize, Serialize};
 
 use crate::compositor::composite_roi;
-use crate::flood_fill::sample_reference_rgba;
+use crate::flood_fill::{compute_flood_fill_mask_rgba, sample_reference_rgba};
 use crate::snapshot::DocumentSnapshot;
 use crate::tile::{u16_to_f32, TileSource};
 use crate::types::{NodeId, RectU32, TileCoord, TileId, TILE_SIZE};
@@ -217,6 +217,41 @@ impl SelectionMask {
         self.recompute_bounds();
     }
 
+    /// Applies an axis-aligned ellipse centered at `(cx, cy)` with radii `(rx, ry)`.
+    pub fn apply_ellipse(&mut self, cx: f32, cy: f32, rx: f32, ry: f32, op: SelectionOp) {
+        if op == SelectionOp::Replace {
+            self.mask.fill(0);
+        }
+        if rx <= 0.0 || ry <= 0.0 || self.width == 0 || self.height == 0 {
+            self.recompute_bounds();
+            return;
+        }
+        let x0 = ((cx - rx).floor() as i32).clamp(0, self.width as i32 - 1);
+        let x1 = ((cx + rx).ceil() as i32).clamp(0, self.width as i32 - 1);
+        let y0 = ((cy - ry).floor() as i32).clamp(0, self.height as i32 - 1);
+        let y1 = ((cy + ry).ceil() as i32).clamp(0, self.height as i32 - 1);
+        let w = self.width as usize;
+        let inv_rx2 = 1.0 / (rx * rx);
+        let inv_ry2 = 1.0 / (ry * ry);
+
+        for py in y0..=y1 {
+            let dy = (py as f32 + 0.5) - cy;
+            let dy2 = dy * dy * inv_ry2;
+            let row = (py as usize) * w;
+            for px in x0..=x1 {
+                let dx = (px as f32 + 0.5) - cx;
+                if dx * dx * inv_rx2 + dy2 <= 1.0 {
+                    let idx = row + (px as usize);
+                    self.mask[idx] = match op {
+                        SelectionOp::Replace | SelectionOp::Add => 255,
+                        SelectionOp::Subtract => 0,
+                    };
+                }
+            }
+        }
+        self.recompute_bounds();
+    }
+
     /// Runs a deterministic 4-connected magic wand region fill starting from `seed`.
     ///
     /// Samples `reference_layers` when non-empty (great for lineart + color separation),
@@ -228,6 +263,31 @@ impl SelectionMask {
         seed: (u32, u32),
         reference_layers: &[NodeId],
         tolerance: f32,
+        op: SelectionOp,
+    ) -> usize {
+        self.apply_magic_wand_with_options(
+            snapshot,
+            pool,
+            seed,
+            reference_layers,
+            tolerance,
+            0,
+            true,
+            op,
+        )
+    }
+
+    /// Magic wand with optional line-gap closing (`close_gap > 0`) and global (`!contiguous`) matching.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_magic_wand_with_options<T: TileSource + Sync>(
+        &mut self,
+        snapshot: &DocumentSnapshot,
+        pool: &T,
+        seed: (u32, u32),
+        reference_layers: &[NodeId],
+        tolerance: f32,
+        close_gap: u32,
+        contiguous: bool,
         op: SelectionOp,
     ) -> usize {
         if op == SelectionOp::Replace {
@@ -257,13 +317,57 @@ impl SelectionMask {
 
         let seed_idx = (sy as usize) * w + (sx as usize);
         let seed_px = rgba_pixels[seed_idx];
-        let tol = (tolerance.clamp(0.0, 1.0) * 255.0).round() as i32;
+        let tol_u8 = (tolerance.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let tol = i32::from(tol_u8);
+        let mut matched = 0usize;
+
+        if !contiguous {
+            for (idx, &px) in rgba_pixels.iter().enumerate() {
+                let diff = (i32::from(px[0]) - i32::from(seed_px[0]))
+                    .abs()
+                    .max((i32::from(px[1]) - i32::from(seed_px[1])).abs())
+                    .max((i32::from(px[2]) - i32::from(seed_px[2])).abs())
+                    .max((i32::from(px[3]) - i32::from(seed_px[3])).abs());
+                if diff <= tol {
+                    matched += 1;
+                    self.mask[idx] = match op {
+                        SelectionOp::Replace | SelectionOp::Add => 255,
+                        SelectionOp::Subtract => 0,
+                    };
+                }
+            }
+            self.recompute_bounds();
+            return matched;
+        }
+
+        if close_gap > 0 {
+            let res = compute_flood_fill_mask_rgba(
+                &rgba_pixels,
+                w,
+                h,
+                &[(sx as usize, sy as usize)],
+                tol_u8,
+                close_gap,
+                0,
+                !reference_layers.is_empty(),
+            );
+            for (idx, &hit) in res.filled.iter().enumerate() {
+                if hit {
+                    matched += 1;
+                    self.mask[idx] = match op {
+                        SelectionOp::Replace | SelectionOp::Add => 255,
+                        SelectionOp::Subtract => 0,
+                    };
+                }
+            }
+            self.recompute_bounds();
+            return matched;
+        }
 
         let mut visited = vec![false; w * h];
         let mut queue = VecDeque::new();
         visited[seed_idx] = true;
         queue.push_back((sx as usize, sy as usize));
-        let mut matched = 0usize;
 
         while let Some((x, y)) = queue.pop_front() {
             let idx = y * w + x;

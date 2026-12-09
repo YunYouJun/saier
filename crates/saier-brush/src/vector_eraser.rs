@@ -284,6 +284,7 @@ fn sample_at_arc(pts: &[VectorPoint], cum_arc: &[f32], target_s: f32) -> VectorP
                 pressure: a.pressure + (b.pressure - a.pressure) * t,
                 tilt_x: a.tilt_x + (b.tilt_x - a.tilt_x) * t,
                 tilt_y: a.tilt_y + (b.tilt_y - a.tilt_y) * t,
+                corner: false,
             };
         }
     }

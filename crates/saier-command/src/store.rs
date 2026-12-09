@@ -565,9 +565,17 @@ impl DocumentStore {
     ) -> Result<(), CommandError> {
         let mut nodes = (*snapshot.nodes).clone();
         let mut canvas_size = snapshot.canvas_size;
-        self.apply_command_to_map(&mut nodes, snapshot.root_id, &mut canvas_size, command)?;
+        let mut dpi = snapshot.dpi;
+        self.apply_command_to_map(
+            &mut nodes,
+            snapshot.root_id,
+            &mut canvas_size,
+            &mut dpi,
+            command,
+        )?;
         snapshot.nodes = Arc::new(nodes);
         snapshot.canvas_size = canvas_size;
+        snapshot.dpi = dpi;
         Ok(())
     }
 
@@ -576,6 +584,7 @@ impl DocumentStore {
         nodes: &mut BTreeMap<NodeId, Arc<SceneNode>>,
         root_id: NodeId,
         canvas_size: &mut (u32, u32),
+        dpi: &mut f32,
         command: &KernelCommand,
     ) -> Result<(), CommandError> {
         match command {
@@ -700,9 +709,16 @@ impl DocumentStore {
             KernelCommand::SetCanvasSize { width, height } => {
                 *canvas_size = ((*width).max(1), (*height).max(1));
             }
+            KernelCommand::SetCanvasDpi { dpi: next_dpi } => {
+                *dpi = if next_dpi.is_finite() {
+                    next_dpi.clamp(1.0, 2400.0)
+                } else {
+                    300.0
+                };
+            }
             KernelCommand::Transaction { commands, .. } => {
                 for cmd in commands {
-                    self.apply_command_to_map(nodes, root_id, canvas_size, cmd)?;
+                    self.apply_command_to_map(nodes, root_id, canvas_size, dpi, cmd)?;
                 }
             }
         }
@@ -755,6 +771,11 @@ impl DocumentStore {
                         cached_tiles: Arc::new(BTreeMap::new()),
                     },
                     NodeKind::Adjustment(spec) => NodeContent::Adjustment(spec.clone()),
+                    NodeKind::Text(spec) => NodeContent::Text {
+                        spec: spec.clone(),
+                        cached_tiles: Arc::new(BTreeMap::new()),
+                    },
+                    NodeKind::Ruler(spec) => NodeContent::Ruler(spec.clone()),
                 };
 
                 let new_node = SceneNode {
@@ -772,6 +793,9 @@ impl DocumentStore {
                     mask_tiles: None,
                     mask_enabled: true,
                     watercolor_fringe: 0.0,
+                    locked: false,
+                    selection_source: false,
+                    paper_texture: None,
                     semantic: semantic.clone(),
                     content,
                 };
@@ -896,6 +920,62 @@ impl DocumentStore {
                 }
                 nodes.insert(*node_id, Arc::new(updated));
             }
+            TreeOp::SetTextSpec {
+                node_id,
+                spec,
+                tile_deltas,
+            } => {
+                let existing = nodes
+                    .get(node_id)
+                    .ok_or(CommandError::NodeNotFound(*node_id))?;
+                let mut updated = (**existing).clone();
+                match &mut updated.content {
+                    NodeContent::Text {
+                        spec: existing_spec,
+                        cached_tiles,
+                    } => {
+                        *existing_spec = spec.clone();
+                        let mut tile_map = (**cached_tiles).clone();
+                        for delta in tile_deltas {
+                            match delta.after {
+                                Some(tid) => {
+                                    tile_map.insert(delta.coord, tid);
+                                }
+                                None => {
+                                    tile_map.remove(&delta.coord);
+                                }
+                            }
+                        }
+                        updated.bounds = compute_tile_bounds(&tile_map);
+                        *cached_tiles = Arc::new(tile_map);
+                    }
+                    _ => {
+                        return Err(CommandError::InvalidNodeKind {
+                            id: *node_id,
+                            expected: "Text",
+                        });
+                    }
+                }
+                nodes.insert(*node_id, Arc::new(updated));
+            }
+            TreeOp::SetRulerSpec { node_id, spec } => {
+                let existing = nodes
+                    .get(node_id)
+                    .ok_or(CommandError::NodeNotFound(*node_id))?;
+                let mut updated = (**existing).clone();
+                match &mut updated.content {
+                    NodeContent::Ruler(existing_spec) => {
+                        *existing_spec = spec.clone();
+                    }
+                    _ => {
+                        return Err(CommandError::InvalidNodeKind {
+                            id: *node_id,
+                            expected: "Ruler",
+                        });
+                    }
+                }
+                nodes.insert(*node_id, Arc::new(updated));
+            }
         }
         Ok(())
     }
@@ -934,6 +1014,15 @@ fn apply_props_patch(node: &mut SceneNode, patch: &NodePropsPatch) {
     if let Some(watercolor_fringe) = patch.watercolor_fringe {
         node.watercolor_fringe = watercolor_fringe.clamp(0.0, 1.0);
     }
+    if let Some(locked) = patch.locked {
+        node.locked = locked;
+    }
+    if let Some(selection_source) = patch.selection_source {
+        node.selection_source = selection_source;
+    }
+    if let Some(paper_texture) = &patch.paper_texture {
+        node.paper_texture = paper_texture.clone();
+    }
 }
 
 fn compute_vector_bounds(strokes: &[VectorStroke], tiles: &BTreeMap<TileCoord, TileId>) -> Rect {
@@ -965,6 +1054,11 @@ pub(crate) fn diff_node_props(before: &SceneNode, after: &SceneNode) -> Option<N
         watercolor_fringe: ((before.watercolor_fringe - after.watercolor_fringe).abs()
             > f32::EPSILON)
             .then_some(after.watercolor_fringe),
+        locked: (before.locked != after.locked).then_some(after.locked),
+        selection_source: (before.selection_source != after.selection_source)
+            .then_some(after.selection_source),
+        paper_texture: (before.paper_texture != after.paper_texture)
+            .then(|| after.paper_texture.clone()),
     };
     if patch == NodePropsPatch::default() {
         None

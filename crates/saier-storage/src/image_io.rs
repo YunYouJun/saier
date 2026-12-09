@@ -309,6 +309,17 @@ pub fn encode_rgba8_to_jpeg(
     height: u32,
     quality: u8,
 ) -> Result<Vec<u8>, StorageError> {
+    encode_rgba8_to_jpeg_with_dpi(rgba, width, height, quality, 300.0)
+}
+
+/// Encodes straight RGBA8 pixels into a JFIF Baseline 4:4:4 JPEG byte buffer with `dpi`.
+pub fn encode_rgba8_to_jpeg_with_dpi(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    quality: u8,
+    dpi: f32,
+) -> Result<Vec<u8>, StorageError> {
     if width == 0 || height == 0 || width > 65535 || height > 65535 {
         return Err(StorageError::InvalidFormat(
             "invalid image dimensions for JPEG export".to_owned(),
@@ -328,11 +339,19 @@ pub fn encode_rgba8_to_jpeg(
     let dc_chr = HuffTable::from_spec(&DC_CHR_BITS, &DC_CHR_VALS);
     let ac_chr = HuffTable::from_spec(&AC_CHR_BITS, &AC_CHR_VALS);
 
+    let dpi_u16 = if dpi.is_finite() {
+        dpi.round().clamp(1.0, 65535.0) as u16
+    } else {
+        300
+    };
+    let [dx_hi, dx_lo] = dpi_u16.to_be_bytes();
+
     let mut out = Vec::with_capacity((width as usize) * (height as usize) / 2 + 1024);
-    // SOI + APP0 (JFIF 1.1)
+    // SOI + APP0 (JFIF 1.1 with units=1 DPI)
     out.extend_from_slice(&[0xFF, 0xD8]);
     out.extend_from_slice(&[
-        0xFF, 0xE0, 0x00, 16, b'J', b'F', b'I', b'F', 0x00, 1, 1, 0, 0, 1, 0, 1, 0, 0,
+        0xFF, 0xE0, 0x00, 16, b'J', b'F', b'I', b'F', 0x00, 1, 1, 1, dx_hi, dx_lo, dx_hi, dx_lo, 0,
+        0,
     ]);
     push_dqt(&mut out, 0, &lum_q);
     push_dqt(&mut out, 1, &chr_q);
@@ -399,10 +418,22 @@ pub fn export_rgba8_to_jpeg_path(
     quality: u8,
     path: &Path,
 ) -> Result<(), StorageError> {
+    export_rgba8_to_jpeg_path_with_dpi(rgba, width, height, quality, 300.0, path)
+}
+
+/// Exports straight RGBA8 pixels to a JPEG file on disk with explicit `dpi`.
+pub fn export_rgba8_to_jpeg_path_with_dpi(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    quality: u8,
+    dpi: f32,
+    path: &Path,
+) -> Result<(), StorageError> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
-    let bytes = encode_rgba8_to_jpeg(rgba, width, height, quality)?;
+    let bytes = encode_rgba8_to_jpeg_with_dpi(rgba, width, height, quality, dpi)?;
     std::fs::write(path, bytes)?;
     Ok(())
 }
@@ -551,6 +582,25 @@ pub fn encode_rgba8_to_png(
     strip_opaque_alpha: bool,
     high_compression: bool,
 ) -> Result<Vec<u8>, StorageError> {
+    encode_rgba8_to_png_with_dpi(
+        rgba,
+        width,
+        height,
+        strip_opaque_alpha,
+        high_compression,
+        300.0,
+    )
+}
+
+/// Encodes straight RGBA8 pixels to PNG with a `pHYs` chunk matching `dpi`.
+pub fn encode_rgba8_to_png_with_dpi(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    strip_opaque_alpha: bool,
+    high_compression: bool,
+    dpi: f32,
+) -> Result<Vec<u8>, StorageError> {
     if width == 0 || height == 0 {
         return Err(StorageError::InvalidFormat(
             "png dimensions must be non-zero".to_owned(),
@@ -565,10 +615,20 @@ pub fn encode_rgba8_to_png(
         )));
     }
     let use_rgb = strip_opaque_alpha && rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255);
+    let ppm = if dpi.is_finite() {
+        (dpi.clamp(1.0, 2400.0) / 0.0254).round() as u32
+    } else {
+        11811
+    };
     let mut out = Vec::new();
     {
         let mut encoder = png::Encoder::new(&mut out, width, height);
         encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_pixel_dims(Some(png::PixelDimensions {
+            xppu: ppm,
+            yppu: ppm,
+            unit: png::Unit::Meter,
+        }));
         if high_compression {
             encoder.set_compression(png::Compression::High);
             encoder.set_filter(png::Filter::Adaptive);

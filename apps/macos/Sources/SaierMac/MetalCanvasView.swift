@@ -43,8 +43,10 @@ final class MetalCanvasNSView: NSView {
     private var resizeStartPoint: CGPoint = .zero
     private var resizeStartRadius: Float = 8.0
     private var lastPanPoint: CGPoint = .zero
+    private var isTabletEraserInProximity = false
     private var lastCursorRadiusKey: Int = -1
     private var cachedBrushCursor: NSCursor?
+    private var eraserEndOverridePrevTool: String?
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
@@ -251,6 +253,8 @@ final class MetalCanvasNSView: NSView {
         if event.subtype == .tabletPoint {
             let tilt = event.tilt
             saier_studio_set_pen_tilt(handle, Float(tilt.x * 60.0), Float(tilt.y * 60.0))
+        } else {
+            saier_studio_set_pen_tilt(handle, 0.0, 0.0)
         }
     }
 
@@ -266,9 +270,42 @@ final class MetalCanvasNSView: NSView {
         )
     }
 
+    private func applyStylusEraserState(isEraserEnd: Bool) {
+        if isEraserEnd {
+            if eraserEndOverridePrevTool == nil && model.snapshot.tool != "eraser" {
+                eraserEndOverridePrevTool = model.snapshot.tool
+                model.selectTool("eraser")
+            }
+        } else if let prev = eraserEndOverridePrevTool {
+            eraserEndOverridePrevTool = nil
+            if model.snapshot.tool == "eraser" {
+                model.selectTool(prev)
+            }
+        }
+    }
+
+    override func tabletProximity(with event: NSEvent) {
+        if event.isEnteringProximity {
+            isTabletEraserInProximity = (event.pointingDeviceType == .eraser)
+            applyStylusEraserState(isEraserEnd: isTabletEraserInProximity)
+        } else {
+            isTabletEraserInProximity = false
+            applyStylusEraserState(isEraserEnd: false)
+            if let handle = model.activeHandle {
+                saier_studio_set_pen_tilt(handle, 0.0, 0.0)
+            }
+        }
+        super.tabletProximity(with: event)
+    }
+
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
         guard let handle = model.activeHandle else { return }
+        if event.subtype == .tabletPoint {
+            applyStylusEraserState(isEraserEnd: isTabletEraserInProximity)
+        } else if event.subtype != .tabletProximity {
+            applyStylusEraserState(isEraserEnd: false)
+        }
         let pt = localPoint(from: event)
         syncModifiers(event.modifierFlags)
 

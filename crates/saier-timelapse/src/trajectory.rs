@@ -5,11 +5,15 @@ use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 
-use saier_brush::{BrushDab, BrushPreset, BrushTextureKind, DabGenerator, StrokePoint};
+use saier_brush::{
+    apply_blur_dab, apply_mixing_dab, touched_tile_range_for_disk, BrushDab, BrushPreset,
+    BrushTextureKind, DabGenerator, SmudgeConfig, SmudgeState, StrokePoint,
+};
 use saier_scene::{
     blend_premul_pixel, compute_fill_spread_field, compute_flood_fill_mask_rgba,
-    eval_fill_spread_alpha, linear_to_srgb_u8, srgb_u8_to_linear, BlendMode, DocumentSnapshot,
-    FillSpreadField, NodeContent, NodeId, RectU32, TILE_SIZE,
+    eval_fill_spread_alpha, f32_to_u16, linear_to_srgb_u8, srgb_u8_to_linear, u16_to_f32,
+    BlendMode, DocumentSnapshot, FillSpreadField, NodeContent, NodeId, RectU32, TileBuffer,
+    TileCoord, TILE_SIZE,
 };
 
 use saier_storage::encode_rgba8_to_jpeg;
@@ -48,6 +52,10 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+fn is_zero_i8(v: &i8) -> bool {
+    *v == 0
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_subdivided_delta(
     deltas: &mut Vec<TrajectoryPointDelta>,
@@ -57,6 +65,8 @@ fn push_subdivided_delta(
     target_x_q: i32,
     target_y_q: i32,
     target_p_u8: u8,
+    tilt_x_i8: i8,
+    tilt_y_i8: i8,
     dt_ms: u16,
 ) {
     const MAX_HOP_Q: i32 = 16_384;
@@ -88,6 +98,8 @@ fn push_subdivided_delta(
             dx_q: (nx_q - *cur_x_q).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
             dy_q: (ny_q - *cur_y_q).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
             pressure_u8: np_u8,
+            tilt_x_i8,
+            tilt_y_i8,
             dt_ms: step_dt,
             continuation: step < steps,
         });
@@ -187,6 +199,9 @@ fn collect_clip_group_children(
         let Some(child) = snap.node(child_id) else {
             continue;
         };
+        if matches!(child.content, NodeContent::Ruler(_)) {
+            continue;
+        }
         if !child.visible || child.opacity <= 1e-6 {
             if !child.clipping_mask {
                 children.push(ClipGroupChild::EmptyBase);
@@ -199,6 +214,7 @@ fn collect_clip_group_children(
                     children.push(ClipGroupChild::EmptyBase);
                 }
             }
+            NodeContent::Ruler(_) => {}
             NodeContent::Group => {
                 if !visited.insert(child.id) {
                     if !child.clipping_mask {
@@ -213,7 +229,7 @@ fn collect_clip_group_children(
                     children: sub,
                 });
             }
-            NodeContent::Raster { .. } | NodeContent::Vector { .. } => {
+            NodeContent::Raster { .. } | NodeContent::Vector { .. } | NodeContent::Text { .. } => {
                 children.push(ClipGroupChild::Layer {
                     id: child.id.0,
                     clipping_mask: child.clipping_mask,
@@ -244,6 +260,9 @@ fn resolve_direct_clip_base_ref(snap: &DocumentSnapshot, layer_id: NodeId) -> Cl
         let Some(sib) = snap.node(sib_id) else {
             continue;
         };
+        if matches!(sib.content, NodeContent::Ruler(_)) {
+            continue;
+        }
         if !sib.clipping_mask {
             if matches!(sib.content, NodeContent::Group) {
                 if !node_chain_visible(snap, sib.id) || sib.opacity <= 1e-6 {
@@ -486,12 +505,38 @@ pub fn encode_fill_mask_rle(spread: &FillSpreadField) -> ([u32; 4], Vec<u32>) {
     )
 }
 
+/// Mixing / blur algorithm recorded for faithful semantic trajectory replay.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordedMixKind {
+    Blur,
+    Smudge,
+    Watercolor,
+}
+
+/// Parameters captured for replaying a blur, smudge, or wet-watercolor mixing stroke.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordedMixOp {
+    pub kind: RecordedMixKind,
+    pub strength_u8: u8,
+    pub hardness_u8: u8,
+    pub persistence_u8: u8,
+    pub blending_u8: u8,
+    pub dilution_u8: u8,
+    #[serde(default)]
+    pub keep_opacity: bool,
+}
+
 /// Single delta-quantized stroke point (`0.25 px` spatial resolution).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrajectoryPointDelta {
     pub dx_q: i16,
     pub dy_q: i16,
     pub pressure_u8: u8,
+    #[serde(default, skip_serializing_if = "is_zero_i8")]
+    pub tilt_x_i8: i8,
+    #[serde(default, skip_serializing_if = "is_zero_i8")]
+    pub tilt_y_i8: i8,
     pub dt_ms: u16,
     #[serde(default, skip_serializing_if = "is_false")]
     pub continuation: bool,
@@ -513,6 +558,8 @@ pub struct RecordedStroke {
     pub hover: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill: Option<RecordedFillOp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mix_op: Option<RecordedMixOp>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub clear_layer: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -530,6 +577,10 @@ pub struct RecordedStroke {
     pub start_x_q: i32,
     pub start_y_q: i32,
     pub start_pressure_u8: u8,
+    #[serde(default, skip_serializing_if = "is_zero_i8")]
+    pub start_tilt_x_i8: i8,
+    #[serde(default, skip_serializing_if = "is_zero_i8")]
+    pub start_tilt_y_i8: i8,
     pub deltas: Vec<TrajectoryPointDelta>,
 }
 
@@ -579,8 +630,8 @@ impl RecordedStroke {
             x: (x_q as f32) * 0.25,
             y: (y_q as f32) * 0.25,
             pressure: f32::from(self.start_pressure_u8) / 255.0,
-            tilt_x: 0.0,
-            tilt_y: 0.0,
+            tilt_x: f32::from(self.start_tilt_x_i8) / 127.0,
+            tilt_y: f32::from(self.start_tilt_y_i8) / 127.0,
             time_ms,
         });
         for d in &self.deltas {
@@ -594,8 +645,8 @@ impl RecordedStroke {
                 x: (x_q as f32) * 0.25,
                 y: (y_q as f32) * 0.25,
                 pressure: f32::from(d.pressure_u8) / 255.0,
-                tilt_x: 0.0,
-                tilt_y: 0.0,
+                tilt_x: f32::from(d.tilt_x_i8) / 127.0,
+                tilt_y: f32::from(d.tilt_y_i8) / 127.0,
                 time_ms,
             });
         }
@@ -776,21 +827,33 @@ impl TrajectoryRecorder {
         let mut prev_x_q = (first.x * 4.0).round() as i32;
         let mut prev_y_q = (first.y * 4.0).round() as i32;
         let mut prev_p_u8 = (first.pressure.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let mut prev_tx_i8 = (first.tilt_x.clamp(-1.0, 1.0) * 127.0).round() as i8;
+        let mut prev_ty_i8 = (first.tilt_y.clamp(-1.0, 1.0) * 127.0).round() as i8;
         let mut prev_t = first.time_ms;
 
         let start_x_q = prev_x_q;
         let start_y_q = prev_y_q;
         let start_pressure_u8 = prev_p_u8;
+        let start_tilt_x_i8 = prev_tx_i8;
+        let start_tilt_y_i8 = prev_ty_i8;
 
         let mut deltas = Vec::with_capacity(points.len().saturating_sub(1));
         for (idx, pt) in points.iter().enumerate().skip(1) {
             let x_q = (pt.x * 4.0).round() as i32;
             let y_q = (pt.y * 4.0).round() as i32;
             let p_u8 = (pt.pressure.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let tx_i8 = (pt.tilt_x.clamp(-1.0, 1.0) * 127.0).round() as i8;
+            let ty_i8 = (pt.tilt_y.clamp(-1.0, 1.0) * 127.0).round() as i8;
             let dx = x_q - prev_x_q;
             let dy = y_q - prev_y_q;
             let is_last = idx + 1 == points.len();
-            if !is_last && dx == 0 && dy == 0 && p_u8.abs_diff(prev_p_u8) <= 1 {
+            if !is_last
+                && dx == 0
+                && dy == 0
+                && p_u8.abs_diff(prev_p_u8) <= 1
+                && tx_i8.abs_diff(prev_tx_i8) <= 1
+                && ty_i8.abs_diff(prev_ty_i8) <= 1
+            {
                 continue;
             }
             let dt_ms = (pt.time_ms - prev_t)
@@ -804,8 +867,12 @@ impl TrajectoryRecorder {
                 x_q,
                 y_q,
                 p_u8,
+                tx_i8,
+                ty_i8,
                 dt_ms,
             );
+            prev_tx_i8 = tx_i8;
+            prev_ty_i8 = ty_i8;
             prev_t = pt.time_ms;
         }
 
@@ -826,6 +893,7 @@ impl TrajectoryRecorder {
             erase,
             hover: false,
             fill: None,
+            mix_op: None,
             clear_layer: false,
             delete_layer: false,
             layer_z,
@@ -836,6 +904,8 @@ impl TrajectoryRecorder {
             start_x_q,
             start_y_q,
             start_pressure_u8,
+            start_tilt_x_i8,
+            start_tilt_y_i8,
             deltas,
         });
         self.recompute_sizes();
@@ -870,6 +940,7 @@ impl TrajectoryRecorder {
             erase: false,
             hover: false,
             fill: Some(fill),
+            mix_op: None,
             clear_layer: false,
             delete_layer: false,
             layer_z,
@@ -880,6 +951,8 @@ impl TrajectoryRecorder {
             start_x_q: (sx as i32) * 4,
             start_y_q: (sy as i32) * 4,
             start_pressure_u8: 255,
+            start_tilt_x_i8: 0,
+            start_tilt_y_i8: 0,
             deltas: Vec::new(),
         });
         self.recompute_sizes();
@@ -904,6 +977,7 @@ impl TrajectoryRecorder {
             erase: false,
             hover: false,
             fill: None,
+            mix_op: None,
             clear_layer: true,
             delete_layer: false,
             layer_z,
@@ -914,6 +988,8 @@ impl TrajectoryRecorder {
             start_x_q: 0,
             start_y_q: 0,
             start_pressure_u8: 0,
+            start_tilt_x_i8: 0,
+            start_tilt_y_i8: 0,
             deltas: Vec::new(),
         });
         self.recompute_sizes();
@@ -933,6 +1009,7 @@ impl TrajectoryRecorder {
             erase: false,
             hover: false,
             fill: None,
+            mix_op: None,
             clear_layer: false,
             delete_layer: true,
             layer_z: None,
@@ -943,6 +1020,8 @@ impl TrajectoryRecorder {
             start_x_q: 0,
             start_y_q: 0,
             start_pressure_u8: 0,
+            start_tilt_x_i8: 0,
+            start_tilt_y_i8: 0,
             deltas: Vec::new(),
         });
         self.recompute_sizes();
@@ -1015,6 +1094,19 @@ impl TrajectoryRecorder {
             .find(|s| !s.hover && s.fill.is_none() && !s.clear_layer && !s.delete_layer)
         {
             last.brush_overrides = Some(overrides);
+            self.recompute_sizes();
+        }
+    }
+
+    /// Attaches [`RecordedMixOp`] to the most recently recorded non-hover brush stroke.
+    pub fn set_last_mix_op(&mut self, mix_op: RecordedMixOp) {
+        if let Some(last) = self
+            .strokes
+            .iter_mut()
+            .rev()
+            .find(|s| !s.hover && s.fill.is_none() && !s.clear_layer && !s.delete_layer)
+        {
+            last.mix_op = Some(mix_op);
             self.recompute_sizes();
         }
     }
@@ -1176,6 +1268,8 @@ impl TrajectoryRecorder {
                 x_q,
                 y_q,
                 0,
+                0,
+                0,
                 dt_ms,
             );
             prev_t = pt.time_ms;
@@ -1198,6 +1292,7 @@ impl TrajectoryRecorder {
             erase: false,
             hover: true,
             fill: None,
+            mix_op: None,
             clear_layer: false,
             delete_layer: false,
             layer_z: None,
@@ -1208,6 +1303,8 @@ impl TrajectoryRecorder {
             start_x_q,
             start_y_q,
             start_pressure_u8: 0,
+            start_tilt_x_i8: 0,
+            start_tilt_y_i8: 0,
             deltas,
         });
         self.recompute_sizes();
@@ -1464,16 +1561,29 @@ impl TrajectoryRecorder {
                 let color = stroke.color_f32();
                 let mut dg = DabGenerator::new();
                 dg.begin_stroke();
+                let mut mix_state = SmudgeState::default();
                 for &pt in &pts[..take_n] {
                     for dab in dg.add_point(&preset, color, pt) {
-                        canvas.stamp_dab(
-                            stroke.layer_id,
-                            stroke.layer_z,
-                            stroke.layer_meta.as_ref(),
-                            &dab,
-                            stroke.erase,
-                            &stroke.excluded_tiles,
-                        );
+                        if let Some(mix_op) = &stroke.mix_op {
+                            canvas.apply_mix_dab(
+                                stroke.layer_id,
+                                stroke.layer_z,
+                                stroke.layer_meta.as_ref(),
+                                mix_op,
+                                &mut mix_state,
+                                &dab,
+                                &stroke.excluded_tiles,
+                            );
+                        } else {
+                            canvas.stamp_dab(
+                                stroke.layer_id,
+                                stroke.layer_z,
+                                stroke.layer_meta.as_ref(),
+                                &dab,
+                                stroke.erase,
+                                &stroke.excluded_tiles,
+                            );
+                        }
                     }
                     push_trail(&mut trail, [pt.x, pt.y], true);
                     cursor_state = Some(CursorOverlayState {
@@ -1486,14 +1596,26 @@ impl TrajectoryRecorder {
                 }
                 if take_n == pts.len() {
                     for dab in dg.finish_stroke(&preset, color) {
-                        canvas.stamp_dab(
-                            stroke.layer_id,
-                            stroke.layer_z,
-                            stroke.layer_meta.as_ref(),
-                            &dab,
-                            stroke.erase,
-                            &stroke.excluded_tiles,
-                        );
+                        if let Some(mix_op) = &stroke.mix_op {
+                            canvas.apply_mix_dab(
+                                stroke.layer_id,
+                                stroke.layer_z,
+                                stroke.layer_meta.as_ref(),
+                                mix_op,
+                                &mut mix_state,
+                                &dab,
+                                &stroke.excluded_tiles,
+                            );
+                        } else {
+                            canvas.stamp_dab(
+                                stroke.layer_id,
+                                stroke.layer_z,
+                                stroke.layer_meta.as_ref(),
+                                &dab,
+                                stroke.erase,
+                                &stroke.excluded_tiles,
+                            );
+                        }
                     }
                 }
             }
@@ -1796,17 +1918,30 @@ impl TrajectoryRecorder {
             let color = stroke.color_f32();
             let mut dg = DabGenerator::new();
             dg.begin_stroke();
+            let mut mix_state = SmudgeState::default();
 
             for &pt in &pts {
                 for dab in dg.add_point(&preset, color, pt) {
-                    canvas.stamp_dab(
-                        stroke.layer_id,
-                        stroke.layer_z,
-                        stroke.layer_meta.as_ref(),
-                        &dab,
-                        stroke.erase,
-                        &stroke.excluded_tiles,
-                    );
+                    if let Some(mix_op) = &stroke.mix_op {
+                        canvas.apply_mix_dab(
+                            stroke.layer_id,
+                            stroke.layer_z,
+                            stroke.layer_meta.as_ref(),
+                            mix_op,
+                            &mut mix_state,
+                            &dab,
+                            &stroke.excluded_tiles,
+                        );
+                    } else {
+                        canvas.stamp_dab(
+                            stroke.layer_id,
+                            stroke.layer_z,
+                            stroke.layer_meta.as_ref(),
+                            &dab,
+                            stroke.erase,
+                            &stroke.excluded_tiles,
+                        );
+                    }
                 }
                 push_trail(&mut trail, [pt.x, pt.y], true);
                 current_unit += 1;
@@ -1836,14 +1971,26 @@ impl TrajectoryRecorder {
                 }
             }
             for dab in dg.finish_stroke(&preset, color) {
-                canvas.stamp_dab(
-                    stroke.layer_id,
-                    stroke.layer_z,
-                    stroke.layer_meta.as_ref(),
-                    &dab,
-                    stroke.erase,
-                    &stroke.excluded_tiles,
-                );
+                if let Some(mix_op) = &stroke.mix_op {
+                    canvas.apply_mix_dab(
+                        stroke.layer_id,
+                        stroke.layer_z,
+                        stroke.layer_meta.as_ref(),
+                        mix_op,
+                        &mut mix_state,
+                        &dab,
+                        &stroke.excluded_tiles,
+                    );
+                } else {
+                    canvas.stamp_dab(
+                        stroke.layer_id,
+                        stroke.layer_z,
+                        stroke.layer_meta.as_ref(),
+                        &dab,
+                        stroke.erase,
+                        &stroke.excluded_tiles,
+                    );
+                }
             }
         }
 
@@ -2080,17 +2227,30 @@ impl TrajectoryRecorder {
             let color = stroke.color_f32();
             let mut dg = DabGenerator::new();
             dg.begin_stroke();
+            let mut mix_state = SmudgeState::default();
 
             for &pt in &pts {
                 for dab in dg.add_point(&preset, color, pt) {
-                    canvas.stamp_dab(
-                        stroke.layer_id,
-                        stroke.layer_z,
-                        stroke.layer_meta.as_ref(),
-                        &dab,
-                        stroke.erase,
-                        &stroke.excluded_tiles,
-                    );
+                    if let Some(mix_op) = &stroke.mix_op {
+                        canvas.apply_mix_dab(
+                            stroke.layer_id,
+                            stroke.layer_z,
+                            stroke.layer_meta.as_ref(),
+                            mix_op,
+                            &mut mix_state,
+                            &dab,
+                            &stroke.excluded_tiles,
+                        );
+                    } else {
+                        canvas.stamp_dab(
+                            stroke.layer_id,
+                            stroke.layer_z,
+                            stroke.layer_meta.as_ref(),
+                            &dab,
+                            stroke.erase,
+                            &stroke.excluded_tiles,
+                        );
+                    }
                 }
                 push_trail(&mut trail, [pt.x, pt.y], true);
                 current_unit += 1;
@@ -2119,14 +2279,26 @@ impl TrajectoryRecorder {
                 }
             }
             for dab in dg.finish_stroke(&preset, color) {
-                canvas.stamp_dab(
-                    stroke.layer_id,
-                    stroke.layer_z,
-                    stroke.layer_meta.as_ref(),
-                    &dab,
-                    stroke.erase,
-                    &stroke.excluded_tiles,
-                );
+                if let Some(mix_op) = &stroke.mix_op {
+                    canvas.apply_mix_dab(
+                        stroke.layer_id,
+                        stroke.layer_z,
+                        stroke.layer_meta.as_ref(),
+                        mix_op,
+                        &mut mix_state,
+                        &dab,
+                        &stroke.excluded_tiles,
+                    );
+                } else {
+                    canvas.stamp_dab(
+                        stroke.layer_id,
+                        stroke.layer_z,
+                        stroke.layer_meta.as_ref(),
+                        &dab,
+                        stroke.erase,
+                        &stroke.excluded_tiles,
+                    );
+                }
             }
         }
 
@@ -2306,6 +2478,138 @@ impl ReplayCanvas {
             lock_alpha,
             excluded_tiles,
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_mix_dab(
+        &mut self,
+        layer_id: u64,
+        layer_z: Option<i32>,
+        layer_meta: Option<&RecordedLayerMeta>,
+        mix_op: &RecordedMixOp,
+        mix_state: &mut SmudgeState,
+        dab: &BrushDab,
+        excluded_tiles: &[[i32; 2]],
+    ) {
+        let w = self.width;
+        let h = self.height;
+        if w == 0 || h == 0 || dab.radius <= 0.0 {
+            return;
+        }
+        let lock_alpha = layer_meta.is_some_and(|m| m.lock_alpha);
+        let layer = self.ensure_layer_mut(layer_id, layer_z, layer_meta);
+        let (min_tx, max_tx, min_ty, max_ty) =
+            touched_tile_range_for_disk(dab.x, dab.y, dab.radius);
+        let max_canvas_tx = ((w as i32) - 1).div_euclid(TILE_SIZE as i32);
+        let max_canvas_ty = ((h as i32) - 1).div_euclid(TILE_SIZE as i32);
+        let mut tiles: HashMap<TileCoord, TileBuffer> = HashMap::new();
+        for ty in min_ty.max(0)..=max_ty.min(max_canvas_ty) {
+            for tx in min_tx.max(0)..=max_tx.min(max_canvas_tx) {
+                let coord = TileCoord { x: tx, y: ty };
+                let (ox, oy) = coord.pixel_origin();
+                let mut buf = TileBuffer::new_empty();
+                for ly in 0..TILE_SIZE {
+                    let py = oy + ly as i32;
+                    if py < 0 || py >= h as i32 {
+                        continue;
+                    }
+                    for lx in 0..TILE_SIZE {
+                        let px = ox + lx as i32;
+                        if px < 0 || px >= w as i32 {
+                            continue;
+                        }
+                        let idx = ((py as u32 * w + px as u32) as usize) * 4;
+                        let a = f32::from(layer.rgba[idx + 3]) / 255.0;
+                        if a > 1e-4 {
+                            buf.set_pixel(
+                                lx,
+                                ly,
+                                [
+                                    f32_to_u16((f32::from(layer.rgba[idx]) / 255.0) * a),
+                                    f32_to_u16((f32::from(layer.rgba[idx + 1]) / 255.0) * a),
+                                    f32_to_u16((f32::from(layer.rgba[idx + 2]) / 255.0) * a),
+                                    f32_to_u16(a),
+                                ],
+                            );
+                        }
+                    }
+                }
+                tiles.insert(coord, buf);
+            }
+        }
+        match mix_op.kind {
+            RecordedMixKind::Blur => {
+                apply_blur_dab(
+                    &mut tiles,
+                    dab.x,
+                    dab.y,
+                    dab.radius,
+                    (f32::from(mix_op.strength_u8) / 255.0).clamp(0.1, 1.0),
+                    f32::from(mix_op.hardness_u8) / 255.0,
+                    lock_alpha,
+                    None,
+                );
+            }
+            RecordedMixKind::Smudge | RecordedMixKind::Watercolor => {
+                let cfg = SmudgeConfig {
+                    persistence: f32::from(mix_op.persistence_u8) / 255.0,
+                    hardness: if mix_op.kind == RecordedMixKind::Smudge {
+                        (f32::from(mix_op.hardness_u8) / 255.0).min(0.65)
+                    } else {
+                        f32::from(mix_op.hardness_u8) / 255.0
+                    },
+                    strength: (f32::from(mix_op.strength_u8) / 255.0).clamp(0.15, 1.0),
+                    blending: f32::from(mix_op.blending_u8) / 255.0,
+                    dilution: f32::from(mix_op.dilution_u8) / 255.0,
+                    keep_opacity: mix_op.keep_opacity,
+                    paint_load: if mix_op.kind == RecordedMixKind::Smudge {
+                        [0.0, 0.0, 0.0, 0.0]
+                    } else {
+                        [
+                            dab.color[0],
+                            dab.color[1],
+                            dab.color[2],
+                            dab.color[3].clamp(0.15, 1.0),
+                        ]
+                    },
+                };
+                apply_mixing_dab(
+                    &mut tiles, None, mix_state, &cfg, dab, lock_alpha, None, None, None,
+                );
+            }
+        }
+        for (coord, buf) in tiles {
+            if excluded_tiles.contains(&[coord.x, coord.y]) {
+                continue;
+            }
+            let (ox, oy) = coord.pixel_origin();
+            for ly in 0..TILE_SIZE {
+                let py = oy + ly as i32;
+                if py < 0 || py >= h as i32 {
+                    continue;
+                }
+                for lx in 0..TILE_SIZE {
+                    let px = ox + lx as i32;
+                    if px < 0 || px >= w as i32 {
+                        continue;
+                    }
+                    let raw = buf.get_pixel(lx, ly);
+                    let idx = ((py as u32 * w + px as u32) as usize) * 4;
+                    let a = u16_to_f32(raw[3]);
+                    if a <= 1e-4 {
+                        layer.rgba[idx..idx + 4].fill(0);
+                    } else {
+                        layer.rgba[idx] =
+                            ((u16_to_f32(raw[0]) / a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                        layer.rgba[idx + 1] =
+                            ((u16_to_f32(raw[1]) / a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                        layer.rgba[idx + 2] =
+                            ((u16_to_f32(raw[2]) / a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                        layer.rgba[idx + 3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        }
     }
 
     fn clear_layer(

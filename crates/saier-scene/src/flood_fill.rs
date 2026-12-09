@@ -183,9 +183,69 @@ pub fn compute_flood_fill_mask_rgba(
         let mut queue = VecDeque::new();
         for &(sx, sy) in &group_seeds {
             let idx = sy * width + sx;
-            if !closed_barrier[idx] && !group_filled[idx] {
-                group_filled[idx] = true;
-                queue.push_back((sx, sy));
+            if !closed_barrier[idx] {
+                if !group_filled[idx] {
+                    group_filled[idx] = true;
+                    queue.push_back((sx, sy));
+                }
+            } else if close_gap_px > 0 && !raw_barrier[idx] {
+                // Seed lies on a valid matching pixel adjacent to a wall swallowed by Chebyshev dilation.
+                // Step along !raw_barrier (honoring diagonal barrier rules) up to close_gap_px to reach open interior.
+                let mut pocket_visited = vec![false; len];
+                let mut pocket_q = VecDeque::new();
+                pocket_visited[idx] = true;
+                pocket_q.push_back((sx, sy, 0u32));
+                let mut resolved_interior = None;
+                while let Some((px, py, dist)) = pocket_q.pop_front() {
+                    let pidx = py * width + px;
+                    if !closed_barrier[pidx] {
+                        resolved_interior = Some((px, py));
+                        break;
+                    }
+                    if dist >= close_gap_px {
+                        continue;
+                    }
+                    for dy in -1_isize..=1 {
+                        for dx in -1_isize..=1 {
+                            if dx == 0 && dy == 0 {
+                                continue;
+                            }
+                            let nx_i = px as isize + dx;
+                            let ny_i = py as isize + dy;
+                            if nx_i < 0
+                                || ny_i < 0
+                                || nx_i >= width as isize
+                                || ny_i >= height as isize
+                            {
+                                continue;
+                            }
+                            let nx = nx_i as usize;
+                            let ny = ny_i as usize;
+                            let nidx = ny * width + nx;
+                            if raw_barrier[nidx] || pocket_visited[nidx] {
+                                continue;
+                            }
+                            if dx != 0
+                                && dy != 0
+                                && raw_barrier[py * width + nx]
+                                && raw_barrier[ny * width + px]
+                            {
+                                continue;
+                            }
+                            pocket_visited[nidx] = true;
+                            pocket_q.push_back((nx, ny, dist + 1));
+                        }
+                    }
+                }
+                if let Some((rx, ry)) = resolved_interior {
+                    let ridx = ry * width + rx;
+                    if !group_filled[ridx] {
+                        group_filled[ridx] = true;
+                        queue.push_back((rx, ry));
+                    }
+                } else {
+                    group_filled[idx] = true;
+                }
             }
         }
 

@@ -306,6 +306,7 @@ fn vector_rdp_simplification_and_stroke_rasterization_work_deterministically() {
             pressure: 1.0,
             tilt_x: 0.0,
             tilt_y: 0.0,
+            corner: false,
         },
         VectorPoint {
             x: 30.0,
@@ -313,6 +314,7 @@ fn vector_rdp_simplification_and_stroke_rasterization_work_deterministically() {
             pressure: 1.0,
             tilt_x: 0.0,
             tilt_y: 0.0,
+            corner: false,
         },
         VectorPoint {
             x: 50.0,
@@ -320,6 +322,7 @@ fn vector_rdp_simplification_and_stroke_rasterization_work_deterministically() {
             pressure: 1.0,
             tilt_x: 0.0,
             tilt_y: 0.0,
+            corner: false,
         },
         VectorPoint {
             x: 70.0,
@@ -327,6 +330,7 @@ fn vector_rdp_simplification_and_stroke_rasterization_work_deterministically() {
             pressure: 0.6,
             tilt_x: 0.0,
             tilt_y: 0.0,
+            corner: false,
         },
     ];
     let simp = simplify_polyline_rdp(&pts, 1.0);
@@ -723,4 +727,348 @@ fn watercolor_preset_and_texture_edge_only_preserve_solid_center() {
             .any(|(x, y)| solid_core_tile.get_pixel(x, y)[3] < 65000),
         "expected grainy outer rim on texture_edge_only=1.0"
     );
+}
+
+#[test]
+fn mixing_dab_preserves_texture_wet_edge_tip_and_keep_opacity() {
+    use saier_brush::{
+        apply_mixing_dab, BrushDab, BrushTextureKind, CustomBrushTip, SmudgeConfig, SmudgeState,
+    };
+    use saier_scene::u16_to_f32;
+    use std::collections::HashMap;
+
+    let mut tiles: HashMap<TileCoord, TileBuffer> = HashMap::new();
+    let mut base_tile = TileBuffer::new_empty();
+    for y in 40..88 {
+        for x in 40..88 {
+            base_tile.blend_pixel_over(x, y, [0.1, 0.2, 0.9, 0.6], false);
+        }
+    }
+    tiles.insert(TileCoord { x: 0, y: 0 }, base_tile);
+
+    let tip = CustomBrushTip::builtin_flat_bristle();
+    let dab = BrushDab {
+        x: 64.0,
+        y: 64.0,
+        radius: 14.0,
+        opacity: 0.85,
+        hardness: 0.5,
+        color: [0.9, 0.1, 0.1, 1.0],
+        texture_kind: BrushTextureKind::WatercolorColdPress,
+        texture_strength: 0.55,
+        roundness: 0.55,
+        rotation: 0.4,
+        wet_edge: 0.6,
+        ..BrushDab::default()
+    };
+
+    let mut tiles_keep = tiles.clone();
+    let mut state_keep = SmudgeState::new();
+    let cfg_keep = SmudgeConfig {
+        persistence: 0.7,
+        strength: 0.85,
+        hardness: 0.5,
+        paint_load: [0.9, 0.1, 0.1, 0.85],
+        blending: 0.65,
+        dilution: 0.2,
+        keep_opacity: true,
+    };
+    apply_mixing_dab(
+        &mut tiles_keep,
+        None,
+        &mut state_keep,
+        &cfg_keep,
+        &dab,
+        false,
+        None,
+        None,
+        Some(&tip),
+    );
+
+    let t = tiles_keep.get(&TileCoord { x: 0, y: 0 }).unwrap();
+    // Outside painted region (20, 20), keep_opacity prevents expanding alpha onto transparent pixels.
+    assert_eq!(t.get_pixel(20, 20)[3], 0);
+    // Inside painted region (64, 64), alpha stays ~0.6 (not increased) while red increases.
+    let inside = t.get_pixel(64, 64);
+    let inside_a = u16_to_f32(inside[3]);
+    assert!(
+        (inside_a - 0.6).abs() < 0.05,
+        "expected keep_opacity to preserve alpha ~0.6, got {inside_a}"
+    );
+    assert!(u16_to_f32(inside[0]) > 0.15);
+
+    // Without keep_opacity, mixing paints into transparent area (30, 64) if overlapping, and
+    // bristle tip + texture produce non-uniform alpha modulation across the dab footprint.
+    let mut tiles_open: HashMap<TileCoord, TileBuffer> = HashMap::new();
+    let mut state_open = SmudgeState::new();
+    let cfg_open = SmudgeConfig {
+        keep_opacity: false,
+        ..cfg_keep
+    };
+    apply_mixing_dab(
+        &mut tiles_open,
+        None,
+        &mut state_open,
+        &cfg_open,
+        &dab,
+        false,
+        None,
+        None,
+        Some(&tip),
+    );
+    let open_tile = tiles_open.get(&TileCoord { x: 0, y: 0 }).unwrap();
+    let mut distinct_alphas = std::collections::BTreeSet::new();
+    for x in 56..=72 {
+        distinct_alphas.insert(open_tile.get_pixel(x, 64)[3]);
+    }
+    assert!(
+        distinct_alphas.len() > 3,
+        "expected bristle tip + cold press texture to modulate mixing dab alpha"
+    );
+}
+
+#[test]
+fn blur_dab_softens_sharp_edge_without_dragging_pigment() {
+    use saier_brush::apply_blur_dab;
+    use saier_scene::u16_to_f32;
+    use std::collections::HashMap;
+
+    let mut tiles: HashMap<TileCoord, TileBuffer> = HashMap::new();
+    let mut tile = TileBuffer::new_empty();
+    for y in 40..88 {
+        for x in 40..64 {
+            tile.blend_pixel_over(x, y, [1.0, 0.0, 0.0, 1.0], false);
+        }
+    }
+    tiles.insert(TileCoord { x: 0, y: 0 }, tile);
+
+    // Repeated blur passes directly at (64, 64) soften the step boundary into transparent (65, 64)
+    // without moving the peak to (80, 64) like smudge would.
+    for _ in 0..3 {
+        apply_blur_dab(&mut tiles, 64.0, 64.0, 10.0, 0.9, 0.4, false, None);
+    }
+    let t = tiles.get(&TileCoord { x: 0, y: 0 }).unwrap();
+    let blurred_edge_a = u16_to_f32(t.get_pixel(64, 64)[3]);
+    let blurred_inside_a = u16_to_f32(t.get_pixel(63, 64)[3]);
+    assert!(
+        blurred_edge_a > 0.05 && blurred_inside_a < 0.98,
+        "expected blur to soften sharp step edge: inside={blurred_inside_a}, outside={blurred_edge_a}"
+    );
+    assert_eq!(t.get_pixel(80, 64)[3], 0);
+}
+
+#[test]
+fn tilt_dynamics_and_builtin_bristle_tips_are_deterministic() {
+    use saier_brush::{
+        rasterize_dab_into_tile_with_tip, BrushPreset, CustomBrushTip, DabGenerator, StrokePoint,
+    };
+
+    let preset = BrushPreset::default_bristle(10.0);
+    let mut gen_zero = DabGenerator::new();
+    gen_zero.begin_stroke();
+    let p_zero = StrokePoint {
+        x: 50.0,
+        y: 50.0,
+        pressure: 0.8,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        time_ms: 0.0,
+    };
+    let dabs_zero = gen_zero.add_point(&preset, [0.0, 0.0, 0.0, 1.0], p_zero);
+
+    let mut gen_tilt = DabGenerator::new();
+    gen_tilt.begin_stroke();
+    let p_tilt = StrokePoint {
+        x: 50.0,
+        y: 50.0,
+        pressure: 0.8,
+        tilt_x: 0.75,
+        tilt_y: 0.2,
+        time_ms: 0.0,
+    };
+    let dabs_tilt = gen_tilt.add_point(&preset, [0.0, 0.0, 0.0, 1.0], p_tilt);
+
+    assert!(
+        dabs_tilt[0].roundness < dabs_zero[0].roundness,
+        "expected tilt to flatten brush footprint roundness"
+    );
+    assert!(
+        dabs_tilt[0].radius > dabs_zero[0].radius,
+        "expected tilt to widen effective brush radius"
+    );
+
+    let bristle = CustomBrushTip::builtin_by_id("bristle").unwrap();
+    let flat_bristle = CustomBrushTip::builtin_by_id("flat_bristle").unwrap();
+    let mut t1 = TileBuffer::new_empty();
+    let mut t2 = TileBuffer::new_empty();
+    rasterize_dab_into_tile_with_tip(
+        &mut t1,
+        TileCoord { x: 0, y: 0 },
+        &dabs_zero[0],
+        false,
+        false,
+        None,
+        None,
+        Some(&bristle),
+    );
+    rasterize_dab_into_tile_with_tip(
+        &mut t2,
+        TileCoord { x: 0, y: 0 },
+        &dabs_zero[0],
+        false,
+        false,
+        None,
+        None,
+        Some(&flat_bristle),
+    );
+    assert_ne!(t1.content_hash(), 0);
+    assert_ne!(t1.content_hash(), t2.content_hash());
+}
+
+#[test]
+fn vector_corner_points_produce_sharp_segments() {
+    use saier_brush::evaluate_vector_stroke_samples;
+    use saier_scene::VectorPoint;
+
+    let sharp = vec![
+        VectorPoint {
+            x: 0.0,
+            y: 0.0,
+            pressure: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            corner: true,
+        },
+        VectorPoint {
+            x: 100.0,
+            y: 0.0,
+            pressure: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            corner: true,
+        },
+        VectorPoint {
+            x: 100.0,
+            y: 100.0,
+            pressure: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            corner: true,
+        },
+    ];
+    let samples = evaluate_vector_stroke_samples(&sharp, 4);
+    assert_eq!(samples.len(), 9);
+    // First 4 segments lie strictly on y == 0 (no Catmull-Rom overshoot!).
+    for s in &samples[..=4] {
+        assert!(
+            s.y.abs() < 1e-4,
+            "expected linear segment y==0, got {}",
+            s.y
+        );
+    }
+    // Last 4 segments lie strictly on x == 100.
+    for s in &samples[4..] {
+        assert!(
+            (s.x - 100.0).abs() < 1e-4,
+            "expected linear segment x==100, got {}",
+            s.x
+        );
+    }
+
+    // All-smooth stroke remains smooth (non-zero overshoot around vertex vs sharp corner).
+    let smooth: Vec<VectorPoint> = sharp
+        .iter()
+        .map(|p| VectorPoint {
+            corner: false,
+            ..*p
+        })
+        .collect();
+    let smooth_samples = evaluate_vector_stroke_samples(&smooth, 4);
+    assert!(smooth_samples[2].y.abs() > 1.0);
+}
+
+#[test]
+fn split_and_join_vector_strokes_roundtrip() {
+    use saier_brush::{join_vector_strokes, split_vector_stroke_at_anchor};
+    use saier_scene::{VectorPoint, VectorStroke};
+    use std::sync::Arc;
+
+    let pt = |x: f32, y: f32| VectorPoint {
+        x,
+        y,
+        pressure: 1.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        corner: false,
+    };
+    let orig = VectorStroke {
+        id: 10,
+        brush_preset_id: "pen".to_owned(),
+        color: [0.2, 0.4, 0.8, 1.0],
+        width: 6.0,
+        opacity: None,
+        style: None,
+        points: Arc::new(vec![pt(0.0, 0.0), pt(50.0, 20.0), pt(100.0, 0.0)]),
+    };
+
+    assert!(split_vector_stroke_at_anchor(&orig, 0, 11).is_none());
+    let (a, b) = split_vector_stroke_at_anchor(&orig, 1, 11).expect("interior split succeeds");
+    assert_eq!(a.id, 10);
+    assert_eq!(b.id, 11);
+    assert_eq!(a.points.len(), 2);
+    assert_eq!(b.points.len(), 2);
+
+    let rejoined = join_vector_strokes(&a, true, &b, false);
+    assert_eq!(rejoined.id, 10);
+    assert_eq!(rejoined.points.len(), 3);
+    assert!((rejoined.points[2].x - 100.0).abs() < 1e-4);
+}
+
+#[test]
+fn transform_vector_stroke_scales_and_translates() {
+    use saier_brush::transform_vector_stroke;
+    use saier_scene::{VectorPoint, VectorStroke};
+    use std::sync::Arc;
+
+    let pt = |x: f32, y: f32| VectorPoint {
+        x,
+        y,
+        pressure: 0.8,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        corner: true,
+    };
+    let stroke = VectorStroke {
+        id: 7,
+        brush_preset_id: "pen".to_owned(),
+        color: [0.0, 0.0, 0.0, 1.0],
+        width: 4.0,
+        opacity: None,
+        style: None,
+        points: Arc::new(vec![pt(10.0, 20.0), pt(30.0, 20.0)]),
+    };
+
+    let out = transform_vector_stroke(&stroke, [20.0, 20.0], 5.0, -3.0, 2.0, 1.0, 0.0);
+    assert!((out.points[0].x - 5.0).abs() < 1e-4);
+    assert!((out.points[0].y - 17.0).abs() < 1e-4);
+    assert!((out.points[1].x - 45.0).abs() < 1e-4);
+    assert!(out.points[0].corner);
+}
+
+#[test]
+fn codex_brush_package_preserves_blending_and_keep_opacity() {
+    use saier_brush::{export_single_preset_package, parse_brush_package_json, BrushPreset};
+
+    let mut preset = BrushPreset::default_watercolor(8.0);
+    preset.id = "custom_wet_ink".to_owned();
+    preset.smudge = 0.0;
+    preset.blending = 0.72;
+    preset.keep_opacity = true;
+
+    let json = export_single_preset_package(&preset, None).unwrap();
+    let decoded = parse_brush_package_json(&json).unwrap();
+    assert_eq!(decoded.presets.len(), 1);
+    let imp = &decoded.presets[0];
+    assert!((imp.blending - 0.72).abs() < 1e-4);
+    assert!(imp.keep_opacity);
 }

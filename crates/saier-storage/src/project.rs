@@ -11,9 +11,9 @@ use saier_command::{
     AuthorKind, CommitId, CommitNode, DocumentStore, KernelCommand, StoreCounters,
 };
 use saier_scene::{
-    AdjustmentSpec, Affine2D, BlendMode, ColorProfile, DocumentSnapshot, NodeContent, NodeId, Rect,
-    RevisionId, SceneNode, SemanticMeta, TileBuffer, TileCoord, TileEntry, TileId, TilePool,
-    TileResidency, VectorStroke, TILE_SIZE,
+    AdjustmentSpec, Affine2D, BlendMode, ColorProfile, DocumentSnapshot, LayerPaperTexture,
+    NodeContent, NodeId, Rect, RevisionId, RulerLayerSpec, SceneNode, SemanticMeta, TextLayerSpec,
+    TileBuffer, TileCoord, TileEntry, TileId, TilePool, TileResidency, VectorStroke, TILE_SIZE,
 };
 
 use crate::error::StorageError;
@@ -80,7 +80,13 @@ struct PersistedSnapshot {
     root_id: NodeId,
     canvas_size: (u32, u32),
     color_profile: ColorProfile,
+    #[serde(default = "default_canvas_dpi")]
+    dpi: f32,
     nodes: Vec<PersistedNode>,
+}
+
+const fn default_canvas_dpi() -> f32 {
+    300.0
 }
 
 #[derive(Serialize)]
@@ -89,6 +95,7 @@ struct PersistedSnapshotRef<'a> {
     root_id: NodeId,
     canvas_size: (u32, u32),
     color_profile: ColorProfile,
+    dpi: f32,
     nodes: Vec<PersistedNodeRef<'a>>,
 }
 
@@ -111,6 +118,12 @@ struct PersistedNode {
     mask_enabled: bool,
     #[serde(default)]
     watercolor_fringe: f32,
+    #[serde(default)]
+    locked: bool,
+    #[serde(default)]
+    selection_source: bool,
+    #[serde(default)]
+    paper_texture: Option<LayerPaperTexture>,
     semantic: SemanticMeta,
     content: PersistedContent,
 }
@@ -131,6 +144,9 @@ struct PersistedNodeRef<'a> {
     mask_tiles: Option<Vec<(TileCoord, TileId)>>,
     mask_enabled: bool,
     watercolor_fringe: f32,
+    locked: bool,
+    selection_source: bool,
+    paper_texture: &'a Option<LayerPaperTexture>,
     semantic: &'a SemanticMeta,
     content: PersistedContentRef<'a>,
 }
@@ -150,6 +166,11 @@ enum PersistedContent {
         cached_tiles: Vec<(TileCoord, TileId)>,
     },
     Adjustment(AdjustmentSpec),
+    Text {
+        spec: TextLayerSpec,
+        cached_tiles: Vec<(TileCoord, TileId)>,
+    },
+    Ruler(RulerLayerSpec),
 }
 
 #[derive(Serialize)]
@@ -163,6 +184,11 @@ enum PersistedContentRef<'a> {
         cached_tiles: Vec<(TileCoord, TileId)>,
     },
     Adjustment(&'a AdjustmentSpec),
+    Text {
+        spec: &'a TextLayerSpec,
+        cached_tiles: Vec<(TileCoord, TileId)>,
+    },
+    Ruler(&'a RulerLayerSpec),
 }
 
 struct ReadonlyTempDir(PathBuf);
@@ -1234,6 +1260,9 @@ fn to_persisted_snapshot_ref(snap: &DocumentSnapshot) -> PersistedSnapshotRef<'_
                 .map(|m| m.iter().map(|(&k, &v)| (k, v)).collect()),
             mask_enabled: node.mask_enabled,
             watercolor_fringe: node.watercolor_fringe,
+            locked: node.locked,
+            selection_source: node.selection_source,
+            paper_texture: &node.paper_texture,
             semantic: &node.semantic,
             content: match &node.content {
                 NodeContent::Group => PersistedContentRef::Group,
@@ -1248,6 +1277,11 @@ fn to_persisted_snapshot_ref(snap: &DocumentSnapshot) -> PersistedSnapshotRef<'_
                     cached_tiles: cached_tiles.iter().map(|(&k, &v)| (k, v)).collect(),
                 },
                 NodeContent::Adjustment(spec) => PersistedContentRef::Adjustment(spec),
+                NodeContent::Text { spec, cached_tiles } => PersistedContentRef::Text {
+                    spec,
+                    cached_tiles: cached_tiles.iter().map(|(&k, &v)| (k, v)).collect(),
+                },
+                NodeContent::Ruler(spec) => PersistedContentRef::Ruler(spec),
             },
         })
         .collect();
@@ -1257,6 +1291,7 @@ fn to_persisted_snapshot_ref(snap: &DocumentSnapshot) -> PersistedSnapshotRef<'_
         root_id: snap.root_id,
         canvas_size: snap.canvas_size,
         color_profile: snap.color_profile,
+        dpi: snap.dpi,
         nodes,
     }
 }
@@ -1277,6 +1312,11 @@ fn from_persisted_snapshot(dto: PersistedSnapshot) -> DocumentSnapshot {
                 cached_tiles: Arc::new(cached_tiles.into_iter().collect()),
             },
             PersistedContent::Adjustment(spec) => NodeContent::Adjustment(spec),
+            PersistedContent::Text { spec, cached_tiles } => NodeContent::Text {
+                spec,
+                cached_tiles: Arc::new(cached_tiles.into_iter().collect()),
+            },
+            PersistedContent::Ruler(spec) => NodeContent::Ruler(spec),
         };
         nodes.insert(
             pn.id,
@@ -1295,6 +1335,9 @@ fn from_persisted_snapshot(dto: PersistedSnapshot) -> DocumentSnapshot {
                 mask_tiles: pn.mask_tiles.map(|v| Arc::new(v.into_iter().collect())),
                 mask_enabled: pn.mask_enabled,
                 watercolor_fringe: pn.watercolor_fringe,
+                locked: pn.locked,
+                selection_source: pn.selection_source,
+                paper_texture: pn.paper_texture,
                 semantic: pn.semantic,
                 content,
             }),
@@ -1307,6 +1350,7 @@ fn from_persisted_snapshot(dto: PersistedSnapshot) -> DocumentSnapshot {
         nodes: Arc::new(nodes),
         canvas_size: dto.canvas_size,
         color_profile: dto.color_profile,
+        dpi: dto.dpi,
     }
 }
 

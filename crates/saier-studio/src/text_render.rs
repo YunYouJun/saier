@@ -1,21 +1,44 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use saier_scene::{f32_to_u16, u16_to_f32, TileBuffer, TileCoord};
+use saier_scene::{f32_to_u16, u16_to_f32, TextLayerSpec, TextOrientation, TileBuffer, TileCoord};
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, MetadataProvider};
 
 struct CachedFontBytes {
+    family: String,
     bytes: Vec<u8>,
     ttc_faces: u32,
 }
 
 static SYSTEM_FONT_CACHE: OnceLock<Vec<CachedFontBytes>> = OnceLock::new();
+static SYSTEM_FONT_NAMES: OnceLock<Vec<String>> = OnceLock::new();
+
+fn scan_font_dir(dir: &std::path::Path, depth: u8, out: &mut Vec<PathBuf>) {
+    if depth == 0 || !dir.is_dir() {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            scan_font_dir(&p, depth - 1, out);
+        } else if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+            let ext_lo = ext.to_ascii_lowercase();
+            if matches!(ext_lo.as_str(), "ttf" | "otf" | "ttc") {
+                out.push(p);
+            }
+        }
+    }
+}
 
 fn load_system_fonts() -> &'static [CachedFontBytes] {
     SYSTEM_FONT_CACHE.get_or_init(|| {
-        let candidates = [
+        let mut candidate_paths: Vec<PathBuf> = [
             "/System/Library/Fonts/Hiragino Sans GB.ttc",
             "/System/Library/Fonts/PingFang.ttc",
             "/System/Library/Fonts/STHeiti Light.ttc",
@@ -26,20 +49,64 @@ fn load_system_fonts() -> &'static [CachedFontBytes] {
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
             "C:\\Windows\\Fonts\\msyh.ttc",
             "C:\\Windows\\Fonts\\arial.ttf",
-        ];
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+
+        let mut scanned = Vec::new();
+        for dir in [
+            std::path::Path::new("/System/Library/Fonts"),
+            std::path::Path::new("/Library/Fonts"),
+            std::path::Path::new("/usr/share/fonts"),
+            std::path::Path::new("C:\\Windows\\Fonts"),
+        ] {
+            scan_font_dir(dir, 2, &mut scanned);
+        }
+        scanned.sort();
+        scanned.truncate(24);
+        for p in scanned {
+            if !candidate_paths.contains(&p) {
+                candidate_paths.push(p);
+            }
+        }
+
         let mut loaded = Vec::new();
-        for path in candidates {
-            if let Ok(bytes) = std::fs::read(path) {
+        for path in candidate_paths {
+            let family = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("System")
+                .to_owned();
+            if let Ok(bytes) = std::fs::read(&path) {
                 let mut ttc_faces = 0u32;
                 while ttc_faces < 8 && FontRef::from_index(&bytes, ttc_faces).is_ok() {
                     ttc_faces += 1;
                 }
                 if ttc_faces > 0 {
-                    loaded.push(CachedFontBytes { bytes, ttc_faces });
+                    loaded.push(CachedFontBytes {
+                        family,
+                        bytes,
+                        ttc_faces,
+                    });
                 }
             }
         }
         loaded
+    })
+}
+
+/// Returns deduplicated cached OS font family names (always starting with `"Default"`).
+#[must_use]
+pub fn list_system_fonts() -> &'static [String] {
+    SYSTEM_FONT_NAMES.get_or_init(|| {
+        let mut names = BTreeMap::<String, ()>::new();
+        for f in load_system_fonts() {
+            names.insert(f.family.clone(), ());
+        }
+        let mut out = vec!["Default".to_owned()];
+        out.extend(names.into_keys());
+        out
     })
 }
 
@@ -184,6 +251,7 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
 type EdgeList = Vec<([f32; 2], [f32; 2])>;
 
 fn find_glyph_edges(
+    font_family: &str,
     ch: char,
     offset_x: f32,
     baseline_y: f32,
@@ -191,7 +259,8 @@ fn find_glyph_edges(
 ) -> Option<(EdgeList, f32)> {
     let size = Size::new(size_px);
     let loc = LocationRef::default();
-    for font_data in load_system_fonts() {
+    let fonts = load_system_fonts();
+    let try_font = |font_data: &CachedFontBytes| -> Option<(EdgeList, f32)> {
         for face in 0..font_data.ttc_faces {
             let Ok(font) = FontRef::from_index(&font_data.bytes, face) else {
                 continue;
@@ -217,6 +286,22 @@ fn find_glyph_edges(
             {
                 return Some((collector.edges, adv));
             }
+        }
+        None
+    };
+
+    if !font_family.is_empty() && font_family != "Default" {
+        for font_data in fonts {
+            if font_data.family.eq_ignore_ascii_case(font_family) {
+                if let Some(hit) = try_font(font_data) {
+                    return Some(hit);
+                }
+            }
+        }
+    }
+    for font_data in fonts {
+        if let Some(hit) = try_font(font_data) {
+            return Some(hit);
         }
     }
     None
@@ -314,6 +399,48 @@ fn scanline_fill_edges(
     }
 }
 
+#[inline]
+fn transform_text_pt(
+    p: [f32; 2],
+    origin: [f32; 2],
+    rotation_deg: f32,
+    flip_x: bool,
+    flip_y: bool,
+) -> [f32; 2] {
+    let mut lx = p[0] - origin[0];
+    let mut ly = p[1] - origin[1];
+    if flip_x {
+        lx = -lx;
+    }
+    if flip_y {
+        ly = -ly;
+    }
+    let (s, c) = rotation_deg.to_radians().sin_cos();
+    [origin[0] + lx * c - ly * s, origin[1] + lx * s + ly * c]
+}
+
+#[inline]
+fn inv_transform_text_pt(
+    p: [f32; 2],
+    origin: [f32; 2],
+    rotation_deg: f32,
+    flip_x: bool,
+    flip_y: bool,
+) -> [f32; 2] {
+    let dx = p[0] - origin[0];
+    let dy = p[1] - origin[1];
+    let (s, c) = (-rotation_deg).to_radians().sin_cos();
+    let mut lx = dx * c - dy * s;
+    let mut ly = dx * s + dy * c;
+    if flip_x {
+        lx = -lx;
+    }
+    if flip_y {
+        ly = -ly;
+    }
+    [origin[0] + lx, origin[1] + ly]
+}
+
 /// Stamps `text` in linear premultiplied `color` at `(origin_x, origin_y)` into sparse tiles.
 ///
 /// Automatically uses loaded OS TrueType/OpenType CJK & Latin fonts via `skrifa`, falling back
@@ -328,61 +455,174 @@ pub fn rasterize_text_to_tiles(
     canvas_w: u32,
     canvas_h: u32,
 ) -> HashMap<TileCoord, TileBuffer> {
-    let mut tiles: HashMap<TileCoord, TileBuffer> = HashMap::new();
-    let size = size_px.clamp(8.0, 256.0);
+    rasterize_text_layer_to_tiles(
+        &TextLayerSpec {
+            text: text.to_owned(),
+            font_family: "Default".to_owned(),
+            font_size: size_px,
+            color,
+            x: origin_x,
+            y: origin_y,
+            line_height: 1.25,
+            letter_spacing: 0.0,
+            orientation: TextOrientation::Horizontal,
+            outline_width: 0.0,
+            outline_color: [1.0, 1.0, 1.0, 1.0],
+            ..TextLayerSpec::default()
+        },
+        canvas_w,
+        canvas_h,
+    )
+}
+
+/// Rasterizes a full [`TextLayerSpec`] (horizontal/vertical layout, font family, spacing, and
+/// optional outline stroke) deterministically into sparse `256x256` tiles.
+#[must_use]
+pub fn rasterize_text_layer_to_tiles(
+    spec: &TextLayerSpec,
+    canvas_w: u32,
+    canvas_h: u32,
+) -> HashMap<TileCoord, TileBuffer> {
+    let mut fill_tiles: HashMap<TileCoord, TileBuffer> = HashMap::new();
+    let size = spec.font_size.clamp(8.0, 256.0);
     let scale = (size / 7.0).clamp(1.0, 48.0);
     let glyph_w = 5.0 * scale;
     let glyph_h = 7.0 * scale;
     let advance_fallback = 6.0 * scale;
-    let line_h = size * 1.25;
+    let line_h = size * spec.line_height.clamp(0.8, 3.0);
+    let spacing = spec.letter_spacing.clamp(-size * 0.4, size * 2.0);
+    let color = spec.color;
     let ca = color[3].clamp(0.0, 1.0);
-    if ca <= 1e-4 || text.trim().is_empty() || canvas_w == 0 || canvas_h == 0 {
-        return tiles;
+    if ca <= 1e-4 || spec.text.trim().is_empty() || canvas_w == 0 || canvas_h == 0 {
+        return fill_tiles;
     }
 
-    let mut cur_x = origin_x;
-    let mut cur_y = origin_y;
+    let origin = [spec.x, spec.y];
+    let norm_rot = spec.rotation_deg.rem_euclid(360.0);
+    let has_xform = spec.flip_x || spec.flip_y || norm_rot.min(360.0 - norm_rot) > 1e-4;
+    let mut cur_x = spec.x;
+    let mut cur_y = spec.y;
 
-    for ch in text.chars() {
+    for ch in spec.text.chars() {
         if ch == '\n' {
-            cur_x = origin_x;
-            cur_y += line_h;
+            match spec.orientation {
+                TextOrientation::Horizontal => {
+                    cur_x = spec.x;
+                    cur_y += line_h;
+                }
+                TextOrientation::Vertical => {
+                    cur_x -= line_h;
+                    cur_y = spec.y;
+                }
+            }
             continue;
         }
         if ch.is_whitespace() {
-            cur_x += size * 0.35;
+            match spec.orientation {
+                TextOrientation::Horizontal => cur_x += size * 0.35 + spacing,
+                TextOrientation::Vertical => cur_y += size * 0.55 + spacing,
+            }
             continue;
         }
-        if let Some((edges, adv)) = find_glyph_edges(ch, cur_x, cur_y + size * 0.85, size) {
-            scanline_fill_edges(&edges, color, canvas_w, canvas_h, &mut tiles);
-            cur_x += adv.max(size * 0.25);
+        if let Some((mut edges, adv)) =
+            find_glyph_edges(&spec.font_family, ch, cur_x, cur_y + size * 0.85, size)
+        {
+            if has_xform {
+                for (a, b) in &mut edges {
+                    *a = transform_text_pt(*a, origin, spec.rotation_deg, spec.flip_x, spec.flip_y);
+                    *b = transform_text_pt(*b, origin, spec.rotation_deg, spec.flip_x, spec.flip_y);
+                }
+            }
+            scanline_fill_edges(&edges, color, canvas_w, canvas_h, &mut fill_tiles);
+            match spec.orientation {
+                TextOrientation::Horizontal => cur_x += adv.max(size * 0.25) + spacing,
+                TextOrientation::Vertical => cur_y += size * 1.05 + spacing,
+            }
             continue;
         }
 
         let rows = glyph_5x7(ch);
-        let x0 = (cur_x.floor() as i32).max(0);
-        let y0 = (cur_y.floor() as i32).max(0);
-        let x1 = ((cur_x + glyph_w).ceil() as i32).min(canvas_w as i32 - 1);
-        let y1 = ((cur_y + glyph_h).ceil() as i32).min(canvas_h as i32 - 1);
+        let (x0, y0, x1, y1) = if has_xform {
+            let corners = [
+                transform_text_pt(
+                    [cur_x, cur_y],
+                    origin,
+                    spec.rotation_deg,
+                    spec.flip_x,
+                    spec.flip_y,
+                ),
+                transform_text_pt(
+                    [cur_x + glyph_w, cur_y],
+                    origin,
+                    spec.rotation_deg,
+                    spec.flip_x,
+                    spec.flip_y,
+                ),
+                transform_text_pt(
+                    [cur_x + glyph_w, cur_y + glyph_h],
+                    origin,
+                    spec.rotation_deg,
+                    spec.flip_x,
+                    spec.flip_y,
+                ),
+                transform_text_pt(
+                    [cur_x, cur_y + glyph_h],
+                    origin,
+                    spec.rotation_deg,
+                    spec.flip_x,
+                    spec.flip_y,
+                ),
+            ];
+            let mut min_cx = f32::INFINITY;
+            let mut min_cy = f32::INFINITY;
+            let mut max_cx = f32::NEG_INFINITY;
+            let mut max_cy = f32::NEG_INFINITY;
+            for c in corners {
+                min_cx = min_cx.min(c[0]);
+                min_cy = min_cy.min(c[1]);
+                max_cx = max_cx.max(c[0]);
+                max_cy = max_cy.max(c[1]);
+            }
+            (
+                (min_cx.floor() as i32 - 1).max(0),
+                (min_cy.floor() as i32 - 1).max(0),
+                (max_cx.ceil() as i32 + 1).min(canvas_w as i32 - 1),
+                (max_cy.ceil() as i32 + 1).min(canvas_h as i32 - 1),
+            )
+        } else {
+            (
+                (cur_x.floor() as i32).max(0),
+                (cur_y.floor() as i32).max(0),
+                ((cur_x + glyph_w).ceil() as i32).min(canvas_w as i32 - 1),
+                ((cur_y + glyph_h).ceil() as i32).min(canvas_h as i32 - 1),
+            )
+        };
 
         for py in y0..=y1 {
-            let gy = (((py as f32 + 0.5) - cur_y) / scale).floor() as i32;
-            if !(0..7).contains(&gy) {
-                continue;
-            }
-            let row_bits = rows[gy as usize];
             for px in x0..=x1 {
-                let gx = (((px as f32 + 0.5) - cur_x) / scale).floor() as i32;
-                if !(0..5).contains(&gx) {
+                let [sx, sy] = if has_xform {
+                    inv_transform_text_pt(
+                        [px as f32 + 0.5, py as f32 + 0.5],
+                        origin,
+                        spec.rotation_deg,
+                        spec.flip_x,
+                        spec.flip_y,
+                    )
+                } else {
+                    [px as f32 + 0.5, py as f32 + 0.5]
+                };
+                let gx = ((sx - cur_x) / scale).floor() as i32;
+                let gy = ((sy - cur_y) / scale).floor() as i32;
+                if !(0..7).contains(&gy) || !(0..5).contains(&gx) {
                     continue;
                 }
-                let bit = (row_bits >> (4 - gx)) & 1;
+                let bit = (rows[gy as usize] >> (4 - gx)) & 1;
                 if bit == 0 {
                     continue;
                 }
                 let coord = TileCoord::from_pixel(px, py);
                 let (ox, oy) = coord.pixel_origin();
-                let buf = tiles.entry(coord).or_default();
+                let buf = fill_tiles.entry(coord).or_default();
                 buf.set_pixel(
                     (px - ox) as u32,
                     (py - oy) as u32,
@@ -395,7 +635,125 @@ pub fn rasterize_text_to_tiles(
                 );
             }
         }
-        cur_x += advance_fallback;
+        match spec.orientation {
+            TextOrientation::Horizontal => cur_x += advance_fallback + spacing,
+            TextOrientation::Vertical => cur_y += glyph_h + size * 0.25 + spacing,
+        }
     }
-    tiles
+
+    let outline_w = spec.outline_width.clamp(0.0, 24.0);
+    let oa = spec.outline_color[3].clamp(0.0, 1.0);
+    if outline_w <= 0.1 || oa <= 1e-4 || fill_tiles.is_empty() {
+        return fill_tiles;
+    }
+
+    let rad = outline_w.ceil() as i32;
+    let r2 = outline_w * outline_w;
+    let mut min_px = i32::MAX;
+    let mut min_py = i32::MAX;
+    let mut max_px = i32::MIN;
+    let mut max_py = i32::MIN;
+    for (&coord, buf) in &fill_tiles {
+        let (ox, oy) = coord.pixel_origin();
+        for ly in 0..saier_scene::TILE_SIZE {
+            for lx in 0..saier_scene::TILE_SIZE {
+                if buf.get_pixel(lx, ly)[3] > 0 {
+                    let px = ox + lx as i32;
+                    let py = oy + ly as i32;
+                    min_px = min_px.min(px);
+                    min_py = min_py.min(py);
+                    max_px = max_px.max(px);
+                    max_py = max_py.max(py);
+                }
+            }
+        }
+    }
+    if min_px > max_px {
+        return fill_tiles;
+    }
+    let rx0 = (min_px - rad).max(0);
+    let ry0 = (min_py - rad).max(0);
+    let rx1 = (max_px + rad).min(canvas_w as i32 - 1);
+    let ry1 = (max_py + rad).min(canvas_h as i32 - 1);
+    let rw = (rx1 - rx0 + 1) as usize;
+    let rh = (ry1 - ry0 + 1) as usize;
+    let mut out_cov = vec![0.0_f32; rw * rh];
+    for (&coord, buf) in &fill_tiles {
+        let (ox, oy) = coord.pixel_origin();
+        for ly in 0..saier_scene::TILE_SIZE {
+            let sy = oy + ly as i32;
+            if sy < min_py || sy > max_py {
+                continue;
+            }
+            for lx in 0..saier_scene::TILE_SIZE {
+                let a = u16_to_f32(buf.get_pixel(lx, ly)[3]);
+                if a <= 1e-3 {
+                    continue;
+                }
+                let sx = ox + lx as i32;
+                for dy in -rad..=rad {
+                    let py = sy + dy;
+                    if py < ry0 || py > ry1 {
+                        continue;
+                    }
+                    let dy2 = (dy * dy) as f32;
+                    for dx in -rad..=rad {
+                        let px = sx + dx;
+                        if px < rx0 || px > rx1 {
+                            continue;
+                        }
+                        let d2 = (dx * dx) as f32 + dy2;
+                        if d2 <= r2 {
+                            let idx = ((py - ry0) as usize) * rw + ((px - rx0) as usize);
+                            if a > out_cov[idx] {
+                                out_cov[idx] = a;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out_tiles: HashMap<TileCoord, TileBuffer> = HashMap::new();
+    let oc = spec.outline_color;
+    for py in ry0..=ry1 {
+        for px in rx0..=rx1 {
+            let cov = out_cov[((py - ry0) as usize) * rw + ((px - rx0) as usize)];
+            if cov <= 1e-3 {
+                continue;
+            }
+            let bg_a = (cov * oa).clamp(0.0, 1.0);
+            let mut bg = [oc[0] * bg_a, oc[1] * bg_a, oc[2] * bg_a, bg_a];
+            let coord = TileCoord::from_pixel(px, py);
+            let (ox, oy) = coord.pixel_origin();
+            let lx = (px - ox) as u32;
+            let ly = (py - oy) as u32;
+            if let Some(fg_buf) = fill_tiles.get(&coord) {
+                let fg_raw = fg_buf.get_pixel(lx, ly);
+                let fa = u16_to_f32(fg_raw[3]);
+                if fa > 1e-4 {
+                    let inv = 1.0 - fa;
+                    bg = [
+                        (u16_to_f32(fg_raw[0]) + bg[0] * inv).clamp(0.0, 1.0),
+                        (u16_to_f32(fg_raw[1]) + bg[1] * inv).clamp(0.0, 1.0),
+                        (u16_to_f32(fg_raw[2]) + bg[2] * inv).clamp(0.0, 1.0),
+                        (fa + bg[3] * inv).clamp(0.0, 1.0),
+                    ];
+                }
+            }
+            let dst = out_tiles.entry(coord).or_default();
+            dst.set_pixel(
+                lx,
+                ly,
+                [
+                    f32_to_u16(bg[0]),
+                    f32_to_u16(bg[1]),
+                    f32_to_u16(bg[2]),
+                    f32_to_u16(bg[3]),
+                ],
+            );
+        }
+    }
+    out_tiles
 }

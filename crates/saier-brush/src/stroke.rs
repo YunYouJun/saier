@@ -81,6 +81,10 @@ pub struct BrushPreset {
     pub persistence: f32,
     #[serde(default)]
     pub wet_edge: f32,
+    #[serde(default)]
+    pub blending: f32,
+    #[serde(default)]
+    pub keep_opacity: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<BrushAuthor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -127,6 +131,8 @@ impl BrushPreset {
             dilution: 0.0,
             persistence: 0.0,
             wet_edge: 0.0,
+            blending: 0.0,
+            keep_opacity: false,
             author: None,
             license: None,
         }
@@ -308,8 +314,47 @@ impl BrushPreset {
             texture_edge_only: 0.0,
             wet_edge: 0.55,
             dilution: 0.25,
+            blending: 0.65,
             size_jitter: 0.04,
             tip_id: "watercolor-wet".to_owned(),
+            ..Self::default_pen(radius)
+        }
+    }
+
+    /// Natural clustered bristle brush preset.
+    #[must_use]
+    pub fn default_bristle(radius: f32) -> Self {
+        Self {
+            id: "bristle".to_owned(),
+            name: "Bristle".to_owned(),
+            base_radius: radius.max(1.0),
+            spacing: 0.10,
+            hardness: 0.72,
+            opacity: 0.90,
+            tip_id: "bristle".to_owned(),
+            roundness: 0.85,
+            angle_follow: true,
+            blending: 0.35,
+            persistence: 0.65,
+            ..Self::default_pen(radius)
+        }
+    }
+
+    /// Wide flat multi-filament bristle rake brush preset.
+    #[must_use]
+    pub fn default_flat_bristle(radius: f32) -> Self {
+        Self {
+            id: "flat_bristle".to_owned(),
+            name: "Flat Bristle".to_owned(),
+            base_radius: radius.max(1.5),
+            spacing: 0.09,
+            hardness: 0.80,
+            opacity: 0.92,
+            tip_id: "flat_bristle".to_owned(),
+            roundness: 0.65,
+            angle_follow: true,
+            blending: 0.40,
+            persistence: 0.70,
             ..Self::default_pen(radius)
         }
     }
@@ -324,6 +369,8 @@ impl BrushPreset {
             "crayon" | "rough_pen" | "rough" => Self::default_crayon(radius),
             "marker" => Self::default_marker(radius),
             "watercolor" | "wash" => Self::default_watercolor(radius),
+            "bristle" => Self::default_bristle(radius),
+            "flat_bristle" | "flat-bristle" => Self::default_flat_bristle(radius),
             _ => {
                 let mut pen = Self::default_pen(radius);
                 if !id.is_empty() {
@@ -684,12 +731,30 @@ fn make_dab(
     let mut opacity =
         (preset.opacity * preset.pressure_opacity.evaluate(point.pressure) * color[3])
             .clamp(0.0, 1.0);
+    let mut roundness = preset.roundness.clamp(0.05, 1.0);
     let mut rotation = preset.rotation
         + if preset.angle_follow {
             stroke_angle
         } else {
             0.0
         };
+
+    // Stylus tilt dynamics: flatten & orient brush footprint when tilted past deadzone (0.05).
+    // Zero tilt leaves radius/roundness/rotation bit-identical for deterministic golden baselines.
+    let tilt_mag = point.tilt_x.hypot(point.tilt_y).clamp(0.0, 1.0);
+    if tilt_mag > 0.05 {
+        roundness = (roundness * (1.0 - tilt_mag * 0.55)).clamp(0.12, 1.0);
+        radius *= 1.0 + tilt_mag * 0.65;
+        let tilt_angle = point.tilt_y.atan2(point.tilt_x);
+        if preset.angle_follow {
+            let delta = (tilt_angle - rotation + std::f32::consts::PI)
+                .rem_euclid(std::f32::consts::TAU)
+                - std::f32::consts::PI;
+            rotation += delta * (tilt_mag * 0.5);
+        } else {
+            rotation = preset.rotation + tilt_angle;
+        }
+    }
 
     if preset.size_jitter > 0.0 {
         let j = preset.size_jitter.clamp(0.0, 1.0);
@@ -724,7 +789,7 @@ fn make_dab(
         texture_strength: preset.texture_strength,
         texture_scale: preset.texture_scale,
         texture_edge_only: preset.texture_edge_only.clamp(0.0, 1.0),
-        roundness: preset.roundness.clamp(0.05, 1.0),
+        roundness,
         rotation,
         wet_edge: preset.wet_edge.clamp(0.0, 1.0),
         dilution: preset.dilution.clamp(0.0, 1.0),

@@ -1,0 +1,781 @@
+{
+  "benchmark": "saier-painting-benchmark",
+  "task": "avatar-chibi-v1",
+  "protocol_tier": "pilot-n1-showcase",
+  "effective_date": "2026-12-09",
+  "usd_to_cny": 7,
+  "runs": [
+    {
+      "id": "gpt-6.2-sol",
+      "label": "GPT-6.2-Sol (xhigh)",
+      "effort": "xhigh",
+      "cohort": "round1-legacy",
+      "runner": "codex",
+      "cli_model": "codex/gpt-6.2-sol",
+      "elapsed_secs": 535.46,
+      "batches": 11,
+      "fills": 191,
+      "strokes": 160,
+      "ops": 351,
+      "total_points": 27654,
+      "layers": 15,
+      "usage": {
+        "total_tokens": 72459,
+        "source": "codex-task-2259.log"
+      },
+      "cost": {
+        "pricing_key": "codex/gpt-6.2-sol",
+        "pricing_date": "2026-12-09",
+        "fx_rate": 7,
+        "est_cost_usd": null,
+        "est_cost_cny": null,
+        "cost_basis": "partial_total_only",
+        "missing_reason": "missing_token_breakdown"
+      },
+      "audit": {
+        "passed": true,
+        "fair_play_ok": true,
+        "violations": [],
+        "missing_files": [],
+        "dropped_frames": 0,
+        "parity": {
+          "live_vs_replay_mae": 0.7232,
+          "live_vs_replay_fg_mae": 0.8,
+          "foreground_ratio": 0.8542
+        },
+        "fair_play_scope": "static_heuristic",
+        "scanned_scripts": [],
+        "artifact_errors": []
+      },
+      "timed_out": false
+    },
+    {
+      "id": "gpt-6.2-astra",
+      "label": "GPT-6.2-Astra (xhigh)",
+      "effort": "xhigh",
+      "cohort": "round1-legacy",
+      "runner": "codex",
+      "cli_model": "codex/gpt-6.2-astra",
+      "elapsed_secs": 688.28,
+      "batches": 10,
+      "fills": 304,
+      "strokes": 239,
+      "ops": 543,
+      "total_points": 18000,
+      "layers": 15,
+      "usage": {
+        "total_tokens": 64241,
+        "source": "codex-task-2260.log"
+      },
+      "cost": {
+        "pricing_key": "codex/gpt-6.2-astra",
+        "pricing_date": "2026-12-09",
+        "fx_rate": 7,
+        "est_cost_usd": null,
+        "est_cost_cny": null,
+        "cost_basis": "partial_total_only",
+        "missing_reason": "missing_token_breakdown"
+      },
+      "audit": {
+        "passed": true,
+        "fair_play_ok": true,
+        "violations": [],
+        "missing_files": [],
+        "dropped_frames": 0,
+        "parity": {
+          "live_vs_replay_mae": 0.6627,
+          "live_vs_replay_fg_mae": 0.7455,
+          "foreground_ratio": 0.8589
+        },
+        "fair_play_scope": "static_heuristic",
+        "scanned_scripts": [],
+        "artifact_errors": []
+      },
+      "timed_out": false
+    },
+    {
+      "id": "claude-opus-5-5",
+      "label": "Claude Opus 5.5 (high)",
+      "effort": "high",
+      "cohort": "round1-legacy",
+      "runner": "agy",
+      "cli_model": "claude/claude-opus-5-5",
+      "elapsed_secs": 328.4,
+      "batches": 16,
+      "fills": 78,
+      "strokes": 105,
+      "ops": 183,
+      "total_points": 4402,
+      "layers": 15,
+      "usage": null,
+      "cost": {
+        "pricing_key": "claude/claude-opus-5-5",
+        "pricing_date": "2026-12-09",
+        "fx_rate": 7,
+        "est_cost_usd": null,
+        "est_cost_cny": null,
+        "cost_basis": "unavailable",
+        "missing_reason": "usage_not_recorded"
+      },
+      "audit": {
+        "passed": true,
+        "fair_play_ok": true,
+        "violations": [],
+        "missing_files": [],
+        "dropped_frames": 0,
+        "parity": {
+          "live_vs_replay_mae": 0.6592,
+          "live_vs_replay_fg_mae": 0.7927,
+          "foreground_ratio": 0.7938
+        },
+        "fair_play_scope": "static_heuristic",
+        "scanned_scripts": [],
+        "artifact_errors": []
+      },
+      "timed_out": false
+    },
+    {
+      "id": "deepseek-v4.1-flash",
+      "label": "DeepSeek-V4.1-Flash (max)",
+      "effort": "max",
+      "cohort": "pilot-dsh",
+      "runner": "dsh",
+      "cli_model": "workbuddy/deepseek-v4.1-flash",
+      "elapsed_secs": 393.97,
+      "batches": 17,
+      "fills": 98,
+      "strokes": 137,
+      "ops": 235,
+      "total_points": 5172,
+      "layers": 16,
+      "usage": {
+        "steps": 33,
+        "input_tokens": 38536,
+        "cache_read_tokens": 2039936,
+        "cache_write_tokens": 0,
+        "output_tokens": 63758,
+        "reasoning_tokens": 32179,
+        "total_tokens": 2240662,
+        "source": "dsh-events.jsonl"
+      },
+      "cost": {
+        "pricing_key": "workbuddy/deepseek-v4.1-flash",
+        "pricing_date": "2026-12-09",
+        "fx_rate": 7,
+        "est_cost_usd": 0.050155007999999994,
+        "est_cost_cny": 0.35108505599999995,
+        "cost_basis": "estimated_public_api",
+        "missing_reason": null
+      },
+      "audit": {
+        "passed": true,
+        "fair_play_ok": true,
+        "violations": [],
+        "missing_files": [],
+        "dropped_frames": 0,
+        "parity": {
+          "live_vs_replay_mae": 0.6726,
+          "live_vs_replay_fg_mae": 0.8465,
+          "foreground_ratio": 0.7576
+        },
+        "fair_play_scope": "static_heuristic",
+        "scanned_scripts": [],
+        "artifact_errors": []
+      },
+      "timed_out": false
+    },
+    {
+      "id": "hy4",
+      "label": "Hy4 (high)",
+      "effort": "high",
+      "cohort": "pilot-dsh",
+      "runner": "dsh",
+      "cli_model": "workbuddy/hy4std",
+      "elapsed_secs": 303.56,
+      "batches": 17,
+      "fills": 120,
+      "strokes": 146,
+      "ops": 266,
+      "total_points": 6952,
+      "layers": 15,
+      "usage": {
+        "steps": 25,
+        "input_tokens": 75141,
+        "cache_read_tokens": 1224768,
+        "cache_write_tokens": 0,
+        "output_tokens": 32927,
+        "reasoning_tokens": 13495,
+        "total_tokens": 1332836,
+        "source": "dsh-events.jsonl"
+      },
+      "cost": {
+        "pricing_key": "workbuddy/hy4std",
+        "pricing_date": "2026-12-09",
+        "fx_rate": 7,
+        "est_cost_usd": null,
+        "est_cost_cny": null,
+        "cost_basis": "pricing_unavailable",
+        "missing_reason": "pricing_unavailable"
+      },
+      "audit": {
+        "passed": true,
+        "fair_play_ok": true,
+        "violations": [],
+        "missing_files": [],
+        "dropped_frames": 0,
+        "parity": {
+          "live_vs_replay_mae": 0.6613,
+          "live_vs_replay_fg_mae": 0.9216,
+          "foreground_ratio": 0.6921
+        },
+        "fair_play_scope": "static_heuristic",
+        "scanned_scripts": [],
+        "artifact_errors": []
+      },
+      "timed_out": false
+    },
+    {
+      "id": "hy4-flash",
+      "label": "Hy4 Flash (high)",
+      "effort": "high",
+      "cohort": "pilot-dsh",
+      "runner": "dsh",
+      "cli_model": "workbuddy/hy4flash",
+      "elapsed_secs": 333.43,
+      "batches": 18,
+      "fills": 87,
+      "strokes": 97,
+      "ops": 184,
+      "total_points": 4063,
+      "layers": 17,
+      "usage": {
+        "steps": 44,
+        "input_tokens": 87761,
+        "cache_read_tokens": 2618496,
+        "cache_write_tokens": 0,
+        "output_tokens": 37734,
+        "reasoning_tokens": 16884,
+        "total_tokens": 2743991,
+        "source": "dsh-events.jsonl"
+      },
+      "cost": {
+        "pricing_key": "workbuddy/hy4flash",
+        "pricing_date": "2026-12-09",
+        "fx_rate": 7,
+        "est_cost_usd": null,
+        "est_cost_cny": null,
+        "cost_basis": "pricing_unavailable",
+        "missing_reason": "pricing_unavailable"
+      },
+      "audit": {
+        "passed": true,
+        "fair_play_ok": true,
+        "violations": [],
+        "missing_files": [],
+        "dropped_frames": 0,
+        "parity": {
+          "live_vs_replay_mae": 0.6593,
+          "live_vs_replay_fg_mae": 0.7943,
+          "foreground_ratio": 0.8065
+        },
+        "fair_play_scope": "static_heuristic",
+        "scanned_scripts": [],
+        "artifact_errors": []
+      },
+      "timed_out": false
+    },
+    {
+      "id": "gemini-4-hydrogen",
+      "label": "Gemini 4 Hydrogen (xhigh)",
+      "effort": "xhigh",
+      "cohort": "round1-legacy",
+      "runner": "agy",
+      "cli_model": "google/models/gemini-4-hydrogen",
+      "elapsed_secs": 562.43,
+      "batches": 10,
+      "fills": 84,
+      "strokes": 144,
+      "ops": 228,
+      "total_points": 6445,
+      "layers": 16,
+      "usage": null,
+      "cost": {
+        "pricing_key": "google/models/gemini-4-hydrogen",
+        "pricing_date": "2026-12-09",
+        "fx_rate": 7,
+        "est_cost_usd": null,
+        "est_cost_cny": null,
+        "cost_basis": "unavailable",
+        "missing_reason": "usage_not_recorded"
+      },
+      "audit": {
+        "passed": true,
+        "fair_play_ok": true,
+        "violations": [],
+        "missing_files": [],
+        "dropped_frames": 0,
+        "parity": {
+          "live_vs_replay_mae": 1.2348,
+          "live_vs_replay_fg_mae": 1.6145,
+          "foreground_ratio": 0.7599
+        },
+        "fair_play_scope": "static_heuristic",
+        "scanned_scripts": [],
+        "artifact_errors": []
+      },
+      "timed_out": false
+    },
+    {
+      "id": "gemini-4-carbon",
+      "label": "Gemini 4 Carbon (high)",
+      "effort": "high",
+      "cohort": "round1-legacy",
+      "runner": "agy",
+      "cli_model": "google/models/gemini-4-carbon",
+      "elapsed_secs": 727.51,
+      "batches": 10,
+      "fills": 69,
+      "strokes": 140,
+      "ops": 209,
+      "total_points": 5999,
+      "layers": 15,
+      "usage": null,
+      "cost": {
+        "pricing_key": "google/models/gemini-4-carbon",
+        "pricing_date": "2026-12-09",
+        "fx_rate": 7,
+        "est_cost_usd": null,
+        "est_cost_cny": null,
+        "cost_basis": "unavailable",
+        "missing_reason": "usage_not_recorded"
+      },
+      "audit": {
+        "passed": true,
+        "fair_play_ok": true,
+        "violations": [],
+        "missing_files": [],
+        "dropped_frames": 0,
+        "parity": {
+          "live_vs_replay_mae": 1.5756,
+          "live_vs_replay_fg_mae": 1.8901,
+          "foreground_ratio": 0.8115
+        },
+        "fair_play_scope": "static_heuristic",
+        "scanned_scripts": [],
+        "artifact_errors": []
+      },
+      "timed_out": true
+    },
+    {
+      "id": "gemini-4-neon",
+      "label": "Gemini 4 Neon (xhigh)",
+      "effort": "xhigh",
+      "cohort": "round1-legacy",
+      "runner": "agy",
+      "cli_model": "google/models/gemini-4-neon",
+      "elapsed_secs": 653.93,
+      "batches": 9,
+      "fills": 96,
+      "strokes": 164,
+      "ops": 260,
+      "total_points": 6338,
+      "layers": 15,
+      "usage": null,
+      "cost": {
+        "pricing_key": "google/models/gemini-4-neon",
+        "pricing_date": "2026-12-09",
+        "fx_rate": 7,
+        "est_cost_usd": null,
+        "est_cost_cny": null,
+        "cost_basis": "unavailable",
+        "missing_reason": "usage_not_recorded"
+      },
+      "audit": {
+        "passed": true,
+        "fair_play_ok": true,
+        "violations": [],
+        "missing_files": [],
+        "dropped_frames": 0,
+        "parity": {
+          "live_vs_replay_mae": 1.1314,
+          "live_vs_replay_fg_mae": 1.4056,
+          "foreground_ratio": 0.7665
+        },
+        "fair_play_scope": "static_heuristic",
+        "scanned_scripts": [],
+        "artifact_errors": []
+      },
+      "timed_out": false
+    },
+    {
+      "id": "kimi-k3.1-pro",
+      "label": "Kimi-K3.1-Pro (max)",
+      "effort": "max",
+      "cohort": "round2-cn-dsh",
+      "runner": "dsh",
+      "cli_model": "workbuddy/kimi-k3.1-pro",
+      "elapsed_secs": 720.24,
+      "batches": 10,
+      "fills": 72,
+      "strokes": 91,
+      "ops": 163,
+      "total_points": 5665,
+      "layers": 15,
+      "usage": {
+        "steps": 21,
+        "input_tokens": 62943,
+        "cache_read_tokens": 903424,
+        "cache_write_tokens": 0,
+        "output_tokens": 22698,
+        "reasoning_tokens": 5835,
+        "total_tokens": 989065,
+        "source": "dsh-events.jsonl"
+      },
+      "cost": {
+        "pricing_key": "workbuddy/kimi-k3.1-pro",
+        "pricing_date": "2026-12-09",
+        "fx_rate": 7,
+        "est_cost_usd": 0.5335508,
+        "est_cost_cny": 3.7348556,
+        "cost_basis": "estimated_public_api",
+        "missing_reason": null
+      },
+      "audit": {
+        "passed": true,
+        "fair_play_ok": true,
+        "violations": [],
+        "missing_files": [],
+        "dropped_frames": 0,
+        "parity": {
+          "live_vs_replay_mae": 1.129,
+          "live_vs_replay_fg_mae": 1.3034,
+          "foreground_ratio": 0.8483
+        },
+        "fair_play_scope": "static_heuristic",
+        "scanned_scripts": [],
+        "artifact_errors": []
+      },
+      "timed_out": true
+    },
+    {
+      "id": "minimax-m4",
+      "label": "MiniMax-M4 (max)",
+      "effort": "max",
+      "cohort": "round2-cn-dsh",
+      "runner": "dsh",
+      "cli_model": "workbuddy/minimax-m4",
+      "elapsed_secs": 470.03,
+      "batches": 10,
+      "fills": 100,
+      "strokes": 119,
+      "ops": 219,
+      "total_points": 5971,
+      "layers": 15,
+      "usage": {
+        "steps": 37,
+        "input_tokens": 112055,
+        "cache_read_tokens": 2500608,
+        "cache_write_tokens": 0,
+        "output_tokens": 59320,
+        "reasoning_tokens": 34542,
+        "total_tokens": 2671983,
+        "source": "dsh-events.jsonl"
+      },
+      "cost": {
+        "pricing_key": "workbuddy/minimax-m4",
+        "pricing_date": "2026-12-09",
+        "fx_rate": 7,
+        "est_cost_usd": 0.39856640000000004,
+        "est_cost_cny": 2.7899648000000004,
+        "cost_basis": "estimated_public_api",
+        "missing_reason": null
+      },
+      "audit": {
+        "passed": true,
+        "fair_play_ok": true,
+        "violations": [],
+        "missing_files": [],
+        "dropped_frames": 0,
+        "parity": {
+          "live_vs_replay_mae": 0.5815,
+          "live_vs_replay_fg_mae": 0.645,
+          "foreground_ratio": 0.8727
+        },
+        "fair_play_scope": "static_heuristic",
+        "scanned_scripts": [],
+        "artifact_errors": []
+      },
+      "timed_out": false
+    },
+    {
+      "id": "deepseek-v4-pro",
+      "label": "DeepSeek-V4-Pro (xhigh)",
+      "effort": "xhigh",
+      "cohort": "round2-cn-dsh",
+      "runner": "dsh",
+      "cli_model": "workbuddy/deepseek-v4-pro-ioa",
+      "elapsed_secs": 435.77,
+      "batches": 9,
+      "fills": 39,
+      "strokes": 87,
+      "ops": 126,
+      "total_points": 3443,
+      "layers": 14,
+      "usage": {
+        "steps": 35,
+        "input_tokens": 105341,
+        "cache_read_tokens": 1399616,
+        "cache_write_tokens": 0,
+        "output_tokens": 22609,
+        "reasoning_tokens": 7130,
+        "total_tokens": 1527566,
+        "source": "dsh-events.jsonl"
+      },
+      "cost": {
+        "pricing_key": "workbuddy/deepseek-v4-pro-ioa",
+        "pricing_date": "2026-12-09",
+        "fx_rate": 7,
+        "est_cost_usd": null,
+        "est_cost_cny": null,
+        "cost_basis": "pricing_unavailable",
+        "missing_reason": "pricing_unavailable"
+      },
+      "audit": {
+        "passed": true,
+        "fair_play_ok": true,
+        "violations": [],
+        "missing_files": [],
+        "dropped_frames": 0,
+        "parity": {
+          "live_vs_replay_mae": 0.5174,
+          "live_vs_replay_fg_mae": 0.7018,
+          "foreground_ratio": 0.6973
+        },
+        "fair_play_scope": "static_heuristic",
+        "scanned_scripts": [],
+        "artifact_errors": []
+      },
+      "timed_out": false
+    },
+    {
+      "id": "glm-5.4",
+      "label": "GLM-5.4 (max)",
+      "effort": "max",
+      "cohort": "round2-cn-dsh",
+      "runner": "dsh",
+      "cli_model": "workbuddy/glm-5.4",
+      "elapsed_secs": 587.76,
+      "batches": 0,
+      "fills": 0,
+      "strokes": 0,
+      "ops": 0,
+      "total_points": 0,
+      "layers": 0,
+      "usage": {
+        "steps": 15,
+        "input_tokens": 87198,
+        "cache_read_tokens": 802944,
+        "cache_write_tokens": 0,
+        "output_tokens": 46572,
+        "reasoning_tokens": 41485,
+        "total_tokens": 936714,
+        "source": "dsh-events.jsonl"
+      },
+      "cost": {
+        "pricing_key": "workbuddy/glm-5.4",
+        "pricing_date": "2026-12-09",
+        "fx_rate": 7,
+        "est_cost_usd": 0.53894066976,
+        "est_cost_cny": 3.77258468832,
+        "cost_basis": "estimated_public_api",
+        "missing_reason": null
+      },
+      "audit": {
+        "passed": false,
+        "fair_play_ok": false,
+        "violations": [
+          "missing paint script"
+        ],
+        "missing_files": [
+          "paint.ts|paint.py",
+          "study.saier",
+          "final-canvas.png",
+          "replay-100.png",
+          "trajectory-replay.mp4",
+          "timelapse.mp4",
+          "recording-status.json"
+        ],
+        "dropped_frames": null,
+        "parity": null,
+        "fair_play_scope": "static_heuristic",
+        "scanned_scripts": [],
+        "artifact_errors": []
+      },
+      "timed_out": false
+    },
+    {
+      "id": "mimo-v2.6-pro",
+      "label": "MiMo-V2.6-Pro (max)",
+      "effort": "max",
+      "cohort": "round2-cn-dsh",
+      "runner": "dsh",
+      "cli_model": "workbuddy/mimo-v2.6-pro",
+      "elapsed_secs": 720.16,
+      "batches": 0,
+      "fills": 0,
+      "strokes": 0,
+      "ops": 0,
+      "total_points": 0,
+      "layers": 0,
+      "usage": {
+        "steps": 15,
+        "input_tokens": 115806,
+        "cache_read_tokens": 354688,
+        "cache_write_tokens": 0,
+        "output_tokens": 28365,
+        "reasoning_tokens": 26009,
+        "total_tokens": 498859,
+        "source": "dsh-events.jsonl"
+      },
+      "cost": {
+        "pricing_key": "workbuddy/mimo-v2.6-pro",
+        "pricing_date": "2026-12-09",
+        "fx_rate": 7,
+        "est_cost_usd": 0.0763300368,
+        "est_cost_cny": 0.5343102576000001,
+        "cost_basis": "estimated_public_api",
+        "missing_reason": null
+      },
+      "audit": {
+        "passed": false,
+        "fair_play_ok": false,
+        "violations": [
+          "missing paint script"
+        ],
+        "missing_files": [
+          "paint.ts|paint.py",
+          "study.saier",
+          "final-canvas.png",
+          "replay-100.png",
+          "trajectory-replay.mp4",
+          "timelapse.mp4",
+          "recording-status.json"
+        ],
+        "dropped_frames": null,
+        "parity": null,
+        "fair_play_scope": "static_heuristic",
+        "scanned_scripts": [],
+        "artifact_errors": []
+      },
+      "timed_out": true
+    },
+    {
+      "id": "glm-5.4-high",
+      "label": "GLM-5.4 (high)",
+      "effort": "high",
+      "cohort": "round2-cn-dsh",
+      "runner": "dsh",
+      "cli_model": "workbuddy/glm-5.4",
+      "elapsed_secs": 672.43,
+      "batches": 5,
+      "fills": 68,
+      "strokes": 156,
+      "ops": 224,
+      "total_points": 7021,
+      "layers": 17,
+      "usage": {
+        "steps": 18,
+        "input_tokens": 107726,
+        "cache_read_tokens": 1026688,
+        "cache_write_tokens": 0,
+        "output_tokens": 51932,
+        "reasoning_tokens": 30654,
+        "total_tokens": 1186346,
+        "source": "dsh-events.jsonl"
+      },
+      "cost": {
+        "pricing_key": "workbuddy/glm-5.4",
+        "pricing_date": "2026-12-09",
+        "fx_rate": 7,
+        "est_cost_usd": 0.6527485856,
+        "est_cost_cny": 4.5692400992,
+        "cost_basis": "estimated_public_api",
+        "missing_reason": null
+      },
+      "audit": {
+        "passed": true,
+        "fair_play_ok": true,
+        "violations": [],
+        "missing_files": [],
+        "dropped_frames": 0,
+        "parity": {
+          "live_vs_replay_mae": 0.4391,
+          "live_vs_replay_fg_mae": 0.5112,
+          "foreground_ratio": 0.847
+        },
+        "fair_play_scope": "static_heuristic",
+        "scanned_scripts": [],
+        "artifact_errors": []
+      },
+      "timed_out": false
+    },
+    {
+      "id": "mimo-v2.6-pro-high",
+      "label": "MiMo-V2.6-Pro (high)",
+      "effort": "high",
+      "cohort": "round2-cn-dsh",
+      "runner": "dsh",
+      "cli_model": "workbuddy/mimo-v2.6-pro",
+      "elapsed_secs": 720.16,
+      "batches": 0,
+      "fills": 0,
+      "strokes": 0,
+      "ops": 0,
+      "total_points": 0,
+      "layers": 0,
+      "usage": {
+        "steps": 13,
+        "input_tokens": 67913,
+        "cache_read_tokens": 352256,
+        "cache_write_tokens": 0,
+        "output_tokens": 29731,
+        "reasoning_tokens": 27623,
+        "total_tokens": 449900,
+        "source": "dsh-events.jsonl"
+      },
+      "cost": {
+        "pricing_key": "workbuddy/mimo-v2.6-pro",
+        "pricing_date": "2026-12-09",
+        "fx_rate": 7,
+        "est_cost_usd": 0.0566762466,
+        "est_cost_cny": 0.3967337262,
+        "cost_basis": "estimated_public_api",
+        "missing_reason": null
+      },
+      "audit": {
+        "passed": false,
+        "fair_play_ok": false,
+        "violations": [
+          "missing paint script"
+        ],
+        "missing_files": [
+          "paint.ts|paint.py",
+          "study.saier",
+          "final-canvas.png",
+          "replay-100.png",
+          "trajectory-replay.mp4",
+          "timelapse.mp4",
+          "recording-status.json"
+        ],
+        "dropped_frames": null,
+        "parity": null,
+        "fair_play_scope": "static_heuristic",
+        "scanned_scripts": [],
+        "artifact_errors": []
+      },
+      "timed_out": true
+    }
+  ],
+  "audit_schema": "historical_v1_snapshot",
+  "audit_note": "Round 1 and Round 2 artifacts reside in local scratch directories outside Git; historical parity/script checks are preserved and timeout-capped (720s) runs are explicitly flagged with timed_out."
+}

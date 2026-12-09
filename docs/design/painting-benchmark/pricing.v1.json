@@ -1,0 +1,138 @@
+{
+  "version": "1",
+  "effective_date": "2026-12-09",
+  "currency": "USD",
+  "usd_to_cny": 7.0,
+  "unit": "usd_per_1m_tokens",
+  "notes": "Public list prices normalized from Magpie gateway catalog (per 1M tokens). Non-overlapping billing buckets: input (cache miss), cache_read, cache_write, output (including reasoning). Models without verified public SKU rates use null so est_cost_usd stays null.",
+  "models": {
+    "workbuddy/deepseek-v4.1-flash": {
+      "display_name": "DeepSeek-V4.1-Flash",
+      "source": "magpie-catalog/workbuddy",
+      "rates": {
+        "input": 0.15,
+        "cache_read": 0.003,
+        "cache_write": 0.0,
+        "output": 0.60
+      }
+    },
+    "workbuddy/deepseek-v4-pro-ioa": {
+      "display_name": "DeepSeek-V4-Pro",
+      "source": "magpie-catalog/workbuddy",
+      "rates": null,
+      "missing_reason": "pricing_unavailable"
+    },
+    "workbuddy/hy4std": {
+      "display_name": "Hy4",
+      "source": "magpie-catalog/workbuddy",
+      "rates": null,
+      "missing_reason": "pricing_unavailable"
+    },
+    "workbuddy/hy4flash": {
+      "display_name": "Hy4 Flash",
+      "source": "magpie-catalog/workbuddy",
+      "rates": null,
+      "missing_reason": "pricing_unavailable"
+    },
+    "workbuddy/glm-5.4": {
+      "display_name": "GLM-5.4",
+      "source": "magpie-catalog/workbuddy",
+      "rates": {
+        "input": 1.19516,
+        "cache_read": 0.29879,
+        "cache_write": 0.0,
+        "output": 4.18306
+      }
+    },
+    "workbuddy/kimi-k3.1-pro": {
+      "display_name": "Kimi-K3.1-Pro",
+      "source": "magpie-catalog/workbuddy",
+      "rates": {
+        "input": 2.00,
+        "cache_read": 0.20,
+        "cache_write": 2.00,
+        "output": 10.00
+      }
+    },
+    "workbuddy/minimax-m4": {
+      "display_name": "MiniMax-M4",
+      "source": "magpie-catalog/workbuddy",
+      "rates": {
+        "input": 0.80,
+        "cache_read": 0.05,
+        "cache_write": 0.0,
+        "output": 3.10
+      }
+    },
+    "workbuddy/mimo-v2.6-pro": {
+      "display_name": "Xiaomi MiMo-V2.6-Pro",
+      "source": "magpie-catalog/workbuddy",
+      "rates": {
+        "input": 0.435,
+        "cache_read": 0.0036,
+        "cache_write": 0.0,
+        "output": 0.87
+      }
+    },
+    "codex/gpt-6.2-sol": {
+      "display_name": "GPT-6.2-Sol",
+      "source": "magpie-catalog/openai",
+      "rates": {
+        "input": 2.00,
+        "cache_read": 0.10,
+        "cache_write": 2.50,
+        "output": 10.00
+      }
+    },
+    "codex/gpt-6.2-astra": {
+      "display_name": "GPT-6.2-Astra",
+      "source": "magpie-catalog/openai",
+      "rates": {
+        "input": 8.00,
+        "cache_read": 0.40,
+        "cache_write": 10.00,
+        "output": 40.00
+      }
+    },
+    "claude/claude-opus-5-5": {
+      "display_name": "Claude Opus 5.5",
+      "source": "magpie-catalog/claude",
+      "rates": {
+        "input": 4.00,
+        "cache_read": 0.20,
+        "cache_write": 5.00,
+        "output": 20.00
+      }
+    },
+    "google/models/gemini-4-hydrogen": {
+      "display_name": "Gemini 4 Hydrogen",
+      "source": "magpie-catalog/google",
+      "rates": {
+        "input": 1.50,
+        "cache_read": 0.075,
+        "cache_write": 0.0,
+        "output": 7.50
+      }
+    },
+    "google/models/gemini-4-carbon": {
+      "display_name": "Gemini 4 Carbon",
+      "source": "magpie-catalog/google",
+      "rates": {
+        "input": 4.00,
+        "cache_read": 0.20,
+        "cache_write": 0.0,
+        "output": 20.00
+      }
+    },
+    "google/models/gemini-4-neon": {
+      "display_name": "Gemini 4 Neon",
+      "source": "magpie-catalog/google",
+      "rates": {
+        "input": 3.00,
+        "cache_read": 0.15,
+        "cache_write": 0.0,
+        "output": 15.00
+      }
+    }
+  }
+}

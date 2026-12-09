@@ -1275,7 +1275,7 @@ struct DocumentTabSnapshot {
     perspective_source_label: String,
     perspective_guide: Option<PerspectiveGuide>,
     focused_ruler_layer: Option<NodeId>,
-    focus_before_commit: HashMap<CommitId, Option<NodeId>>,
+    focus_transitions: HashMap<CommitId, (Option<NodeId>, Option<NodeId>)>,
 }
 
 #[derive(Clone)]
@@ -1334,7 +1334,7 @@ impl DocumentTabSnapshot {
             perspective_source_label: String::new(),
             perspective_guide: None,
             focused_ruler_layer: None,
-            focus_before_commit: HashMap::new(),
+            focus_transitions: HashMap::new(),
         }
     }
 }
@@ -2500,7 +2500,7 @@ pub struct StudioController {
     perspective_source_label: String,
     perspective_guide: Option<PerspectiveGuide>,
     focused_ruler_layer: Option<NodeId>,
-    focus_before_commit: HashMap<CommitId, Option<NodeId>>,
+    focus_transitions: HashMap<CommitId, (Option<NodeId>, Option<NodeId>)>,
     active_ruler_drag: Option<RulerDragState>,
     ruler_preview: Option<(NodeId, RulerLayerSpec)>,
     hovered_ruler_handle: Option<(NodeId, RulerHandleKind)>,
@@ -2889,7 +2889,7 @@ impl StudioController {
             perspective_source_label: String::new(),
             perspective_guide: None,
             focused_ruler_layer: None,
-            focus_before_commit: HashMap::new(),
+            focus_transitions: HashMap::new(),
             active_ruler_drag: None,
             ruler_preview: None,
             hovered_ruler_handle: None,
@@ -3023,7 +3023,7 @@ impl StudioController {
         self.perspective_source_label.clear();
         self.perspective_guide = None;
         self.focused_ruler_layer = None;
-        self.focus_before_commit.clear();
+        self.focus_transitions.clear();
         self.active_ruler_drag = None;
         self.ruler_preview = None;
         self.hovered_ruler_handle = None;
@@ -6234,6 +6234,12 @@ impl StudioController {
                     self.hovered_ruler_handle = None;
                 }
                 let undone_head = self.router.store().head_commit_id("main").ok();
+                let leader_before = self
+                    .router
+                    .store()
+                    .snapshot("main")
+                    .ok()
+                    .and_then(|s| Self::doc_focus_seq_leader(&s));
                 if self.router.store_mut().undo("main").is_ok() {
                     if let Ok(snap) = self.router.store().snapshot("main") {
                         if !self.validate_canvas_dimensions_for_gpu(
@@ -6244,9 +6250,19 @@ impl StudioController {
                             return;
                         }
                     }
-                    self.focused_ruler_layer = undone_head
-                        .and_then(|c| self.focus_before_commit.get(&c).copied())
-                        .flatten();
+                    let leader_after = self
+                        .router
+                        .store()
+                        .snapshot("main")
+                        .ok()
+                        .and_then(|s| Self::doc_focus_seq_leader(&s));
+                    if let Some(&(before, _)) =
+                        undone_head.and_then(|c| self.focus_transitions.get(&c))
+                    {
+                        self.focused_ruler_layer = before;
+                    } else if leader_before != leader_after {
+                        self.focused_ruler_layer = None;
+                    }
                     self.hovered_ruler_handle = None;
                     self.reset_gpu_live_stroke();
                     self.sync_canvas_dimensions_from_store();
@@ -6265,6 +6281,12 @@ impl StudioController {
                     self.stroke_start_doc = None;
                     self.hovered_ruler_handle = None;
                 }
+                let leader_before = self
+                    .router
+                    .store()
+                    .snapshot("main")
+                    .ok()
+                    .and_then(|s| Self::doc_focus_seq_leader(&s));
                 if self.router.store_mut().redo("main").is_ok() {
                     if let Ok(snap) = self.router.store().snapshot("main") {
                         if !self.validate_canvas_dimensions_for_gpu(
@@ -6275,7 +6297,19 @@ impl StudioController {
                             return;
                         }
                     }
-                    self.focused_ruler_layer = None;
+                    let new_head = self.router.store().head_commit_id("main").ok();
+                    let leader_after = self
+                        .router
+                        .store()
+                        .snapshot("main")
+                        .ok()
+                        .and_then(|s| Self::doc_focus_seq_leader(&s));
+                    if let Some(&(_, after)) = new_head.and_then(|c| self.focus_transitions.get(&c))
+                    {
+                        self.focused_ruler_layer = after;
+                    } else if leader_before != leader_after {
+                        self.focused_ruler_layer = None;
+                    }
                     self.hovered_ruler_handle = None;
                     self.reset_gpu_live_stroke();
                     self.sync_canvas_dimensions_from_store();
@@ -8867,6 +8901,7 @@ impl StudioController {
         let focused_id = self.effective_focused_ruler_id_from_entries(&entries);
         let mut occupied = self.collect_occupied_focused_handle_screens(&entries, focused_id);
 
+        let mut horizon_hit: Option<(NodeId, RulerHandleKind, RulerLayerSpec, [f32; 2])> = None;
         if let Some(fid) = focused_id {
             if let Some((_, _, locked, spec)) =
                 entries.iter().find(|(id, vis, _, _)| *vis && *id == fid)
@@ -8895,7 +8930,7 @@ impl StudioController {
                             let (dist, _) = point_to_segment_distance([sx, sy], sa, sb);
                             if dist <= 8.0 {
                                 let mid_doc = [(ha[0] + hb[0]) * 0.5, (ha[1] + hb[1]) * 0.5];
-                                return Some((
+                                horizon_hit = Some((
                                     fid,
                                     RulerHandleKind::HorizonMove,
                                     spec.clone(),
@@ -8927,7 +8962,9 @@ impl StudioController {
                 }
             }
         }
-        best_primary.map(|(_, id, kind, spec, pivot_doc)| (id, kind, spec, pivot_doc))
+        best_primary
+            .map(|(_, id, kind, spec, pivot_doc)| (id, kind, spec, pivot_doc))
+            .or(horizon_hit)
     }
 
     fn collect_ruler_overlays(
@@ -17647,6 +17684,17 @@ impl StudioController {
         }
     }
 
+    fn doc_focus_seq_leader(snap: &DocumentSnapshot) -> Option<NodeId> {
+        snap.nodes
+            .iter()
+            .filter_map(|(id, node)| match &node.content {
+                NodeContent::Ruler(spec) if spec.focus_seq > 0 => Some((*id, spec.focus_seq)),
+                _ => None,
+            })
+            .max_by_key(|(_, seq)| *seq)
+            .map(|(id, _)| id)
+    }
+
     fn next_ruler_focus_seq(snap: &DocumentSnapshot) -> u64 {
         snap.nodes
             .values()
@@ -17675,14 +17723,16 @@ impl StudioController {
                         .count();
                     (count, Self::next_ruler_focus_seq(&s))
                 });
-        let stagger = (existing_count % 4) as f32 * 28.0;
+        let raw_stagger = (existing_count % 4) as f32 * 28.0;
+        let stagger_x = raw_stagger.min(cw * 0.20);
+        let stagger_y = raw_stagger.min(ch * 0.20);
         let spec = RulerLayerSpec {
             kind,
-            origin: [cw * 0.5 + stagger, ch * 0.5 + stagger],
+            origin: [cw * 0.5 + stagger_x, ch * 0.5 + stagger_y],
             radii: [cw * 0.30, ch * 0.20],
-            vp_a: [cw * 0.15 + stagger, ch * 0.35 + stagger],
-            vp_b: [cw * 0.85 - stagger, ch * 0.35 + stagger],
-            vp_c: [cw * 0.50 + stagger, ch * 1.35],
+            vp_a: [cw * 0.15 + stagger_x, ch * 0.35 + stagger_y],
+            vp_b: [cw * 0.85 - stagger_x, ch * 0.35 + stagger_y],
+            vp_c: [cw * 0.50 + stagger_x, ch * 1.35],
             focus_seq: next_seq,
             ..RulerLayerSpec::default()
         };
@@ -17711,7 +17761,7 @@ impl StudioController {
                 semantic: SemanticMeta::default(),
             }),
         ) {
-            self.focus_before_commit.insert(new_head, prev_focus);
+            self.focus_transitions.insert(new_head, (prev_focus, None));
             self.active_layer = id;
             self.focused_ruler_layer = None;
             self.selected_layers.clear();
@@ -17743,7 +17793,7 @@ impl StudioController {
                 spec: next_spec,
             }),
         ) {
-            self.focus_before_commit.insert(new_head, prev_focus);
+            self.focus_transitions.insert(new_head, (prev_focus, None));
             self.focused_ruler_layer = None;
             self.committed_dirty = true;
         }
@@ -17754,7 +17804,7 @@ impl StudioController {
         id: NodeId,
         spec: RulerLayerSpec,
         prev_focus: Option<NodeId>,
-        clear_override: bool,
+        record_focus_transition: bool,
     ) {
         let Ok(snap) = self.router.store().snapshot("main") else {
             return;
@@ -17766,14 +17816,17 @@ impl StudioController {
             self.status_message = self.locale.pick("图层已锁定", "Layer is locked").to_owned();
             return;
         }
+        if matches!(&node.content, NodeContent::Ruler(existing) if existing == &spec) {
+            return;
+        }
         if let Ok(new_head) = self.router.store_mut().commit(
             "main",
             self.locale.pick("更新尺规图层", "Update Ruler Layer"),
             AuthorKind::Human,
             KernelCommand::MutateSceneTree(TreeOp::SetRulerSpec { node_id: id, spec }),
         ) {
-            self.focus_before_commit.insert(new_head, prev_focus);
-            if clear_override {
+            if record_focus_transition {
+                self.focus_transitions.insert(new_head, (prev_focus, None));
                 self.focused_ruler_layer = None;
             }
             self.committed_dirty = true;
@@ -19765,7 +19818,7 @@ impl StudioController {
         );
         std::mem::swap(&mut self.perspective_guide, &mut tab.perspective_guide);
         std::mem::swap(&mut self.focused_ruler_layer, &mut tab.focused_ruler_layer);
-        std::mem::swap(&mut self.focus_before_commit, &mut tab.focus_before_commit);
+        std::mem::swap(&mut self.focus_transitions, &mut tab.focus_transitions);
     }
 
     fn refresh_after_tab_switch(&mut self) {

@@ -24,7 +24,7 @@ use saier_studio::platform_ux::{clamp_modal_height, DialogButtonOrder, TopMenuMn
 use saier_studio::prefs::{
     DockSide, PenButtonAction, SplitViewMode, StudioPanelId, StylusBackendPref,
 };
-use saier_studio::rulers::{RulerHandleKind, RulerMode, SymmetryMode};
+use saier_studio::rulers::{level_ruler_horizon, RulerHandleKind, RulerMode, SymmetryMode};
 use saier_studio::theme::ThemeSpec;
 
 use crate::ui_color_wheel::{render_color_popover, ColorWheelCache};
@@ -4340,15 +4340,7 @@ fn render_layers_section(
                 .small_button(loc.pick("水平归零", "Level Horizon"))
                 .clicked()
             {
-                next.angle_rad = 0.0;
-                if matches!(
-                    next.kind,
-                    RulerLayerKind::Perspective2P | RulerLayerKind::Perspective3P
-                ) {
-                    let mid_y = (next.vp_a[1] + next.vp_b[1]) * 0.5;
-                    next.vp_a[1] = mid_y;
-                    next.vp_b[1] = mid_y;
-                }
+                level_ruler_horizon(&mut next);
                 changed = true;
             }
             if vm.ruler_layers.len() > 1 {
@@ -4361,10 +4353,17 @@ fn render_layers_section(
                 }
             }
             if changed {
-                actions.push(StudioAction::UpdateRulerLayer {
-                    id: active.id,
-                    spec: next,
-                });
+                if &next != spec {
+                    actions.push(StudioAction::UpdateRulerLayer {
+                        id: active.id,
+                        spec: next,
+                    });
+                } else {
+                    actions.push(StudioAction::PreviewRulerLayer {
+                        id: active.id,
+                        spec: spec.clone(),
+                    });
+                }
             } else if preview_changed {
                 actions.push(StudioAction::PreviewRulerLayer {
                     id: active.id,

@@ -7,11 +7,11 @@ use saier_brush::{
     apply_blur_dab, apply_liquify_dab, apply_mixing_dab, erase_vector_strokes_at,
     export_single_preset_package, find_nearest_control_point, find_nearest_stroke_segment,
     join_vector_strokes, parse_brush_package_json, rasterize_vector_strokes_to_tiles,
-    simplify_polyline_rdp, split_vector_stroke_at_anchor, touched_tile_range_for_disk,
-    transform_tilt_to_doc, transform_vector_stroke, BrushDab, BrushPreset, BrushTextureKind,
-    CustomBrushTip, DabGenerator, GlobalPressureCurve, LiquifyMode, LiquifyParams,
-    PressureCurvePreset, SmudgeConfig, SmudgeState, Stabilizer, StrokePoint, StrokePredictor,
-    VectorEraseMode,
+    simplify_polyline_rdp, split_vector_stroke_at_anchor, touched_tile_range_for_dab,
+    touched_tile_range_for_disk, transform_tilt_to_doc, transform_vector_stroke, BrushDab,
+    BrushPreset, BrushTextureKind, CustomBrushTip, DabGenerator, GlobalPressureCurve, LiquifyMode,
+    LiquifyParams, PressureCurvePreset, SmudgeConfig, SmudgeState, Stabilizer, StrokePoint,
+    StrokePredictor, VectorEraseMode,
 };
 use saier_command::{
     AuthorKind, CommitId, DocumentStore, KernelCommand, LiveStrokeSession, NodeKind,
@@ -19,7 +19,8 @@ use saier_command::{
 };
 use saier_gpu::{
     compute_overview_dimensions, visible_tile_range, FrameTelemetry, GpuEngine, GpuLiveDab,
-    PresentFrame, PresentUniforms, MAX_TILED_CANVAS_DIM, OVERVIEW_MAX_DIM, TILED_CANVAS_THRESHOLD,
+    GpuWetMixSession, PendingWetMixTile, PresentFrame, PresentRenderer, PresentUniforms,
+    MAX_TILED_CANVAS_DIM, OVERVIEW_MAX_DIM, TILED_CANVAS_THRESHOLD,
 };
 use saier_mcp::McpToolRouter;
 use saier_scene::{
@@ -759,6 +760,7 @@ pub enum StudioAction {
     SetBrushMinSize(f32),
     SetBrushMinDensity(f32),
     SetBrushBlending(f32),
+    SetBrushColorAmount(f32),
     SetBrushKeepOpacity(bool),
     SetBrushTiltSize(f32),
     SetBrushTiltRoundness(f32),
@@ -2126,6 +2128,7 @@ struct ToolBrushProfile {
     min_size: f32,
     min_density: f32,
     blending: f32,
+    color_amount: f32,
     keep_opacity: bool,
     tilt_size: f32,
     tilt_roundness: f32,
@@ -2159,6 +2162,7 @@ impl ToolBrushProfile {
                     min_size: 0.35,
                     min_density: 0.15,
                     blending: 0.0,
+                    color_amount: 1.0,
                     keep_opacity: false,
                     tilt_size: p.tilt_size,
                     tilt_roundness: p.tilt_roundness,
@@ -2189,6 +2193,7 @@ impl ToolBrushProfile {
                     min_size: 0.65,
                     min_density: 0.45,
                     blending: 0.0,
+                    color_amount: 1.0,
                     keep_opacity: false,
                     tilt_size: p.tilt_size,
                     tilt_roundness: p.tilt_roundness,
@@ -2219,6 +2224,7 @@ impl ToolBrushProfile {
                     min_size: 0.45,
                     min_density: 0.15,
                     blending: 0.65,
+                    color_amount: 1.0,
                     keep_opacity: false,
                     tilt_size: p.tilt_size,
                     tilt_roundness: p.tilt_roundness,
@@ -2249,6 +2255,7 @@ impl ToolBrushProfile {
                     min_size: 0.50,
                     min_density: 0.05,
                     blending: 0.0,
+                    color_amount: 1.0,
                     keep_opacity: false,
                     tilt_size: p.tilt_size,
                     tilt_roundness: p.tilt_roundness,
@@ -2277,6 +2284,7 @@ impl ToolBrushProfile {
                 min_size: 0.25,
                 min_density: 0.35,
                 blending: 1.0,
+                color_amount: 1.0,
                 keep_opacity: false,
                 tilt_size: 0.0,
                 tilt_roundness: 0.0,
@@ -2304,6 +2312,7 @@ impl ToolBrushProfile {
                 min_size: 0.30,
                 min_density: 0.30,
                 blending: 0.0,
+                color_amount: 1.0,
                 keep_opacity: false,
                 tilt_size: 0.0,
                 tilt_roundness: 0.0,
@@ -2331,6 +2340,7 @@ impl ToolBrushProfile {
                 min_size: 0.20,
                 min_density: 0.65,
                 blending: 0.0,
+                color_amount: 1.0,
                 keep_opacity: false,
                 tilt_size: 0.0,
                 tilt_roundness: 0.0,
@@ -2358,6 +2368,7 @@ impl ToolBrushProfile {
                 min_size: 0.05,
                 min_density: 0.65,
                 blending: 0.0,
+                color_amount: 1.0,
                 keep_opacity: false,
                 tilt_size: 0.0,
                 tilt_roundness: 0.0,
@@ -2385,6 +2396,7 @@ impl ToolBrushProfile {
                 min_size: 0.05,
                 min_density: 0.65,
                 blending: 0.0,
+                color_amount: 1.0,
                 keep_opacity: false,
                 tilt_size: 0.0,
                 tilt_roundness: 0.0,
@@ -2471,6 +2483,7 @@ pub struct StudioController {
     brush_min_size: f32,
     brush_min_density: f32,
     brush_blending: f32,
+    brush_color_amount: f32,
     brush_keep_opacity: bool,
     brush_tilt_size: f32,
     brush_tilt_roundness: f32,
@@ -2666,6 +2679,14 @@ pub struct StudioController {
     gpu_live_stroke_clear_pending: bool,
     gpu_live_stroke_dabs: Vec<BrushDab>,
     gpu_live_pending_dabs: Vec<GpuLiveDab>,
+    gpu_wet_mix_session: Option<GpuWetMixSession>,
+    gpu_wet_mix_pending_dabs: Vec<BrushDab>,
+    gpu_wet_mix_touched: HashSet<TileCoord>,
+    gpu_wet_mix_layer: Option<NodeId>,
+    gpu_wet_mix_seed_snapshot: Option<DocumentSnapshot>,
+    gpu_wet_mix_baseline: HashMap<TileCoord, Option<TileId>>,
+    gpu_wet_mix_sample_all: bool,
+    gpu_wet_mix_config: SmudgeConfig,
     liquify_mode: LiquifyMode,
     liquify_strength: f32,
     ref_image: ReferenceImageState,
@@ -2846,6 +2867,7 @@ impl StudioController {
             brush_min_size: 0.05,
             brush_min_density: 0.65,
             brush_blending: 0.0,
+            brush_color_amount: 1.0,
             brush_keep_opacity: false,
             brush_tilt_size: 0.0,
             brush_tilt_roundness: 0.0,
@@ -3069,6 +3091,14 @@ impl StudioController {
             gpu_live_stroke_clear_pending: false,
             gpu_live_stroke_dabs: Vec::new(),
             gpu_live_pending_dabs: Vec::new(),
+            gpu_wet_mix_session: None,
+            gpu_wet_mix_pending_dabs: Vec::new(),
+            gpu_wet_mix_touched: HashSet::new(),
+            gpu_wet_mix_layer: None,
+            gpu_wet_mix_seed_snapshot: None,
+            gpu_wet_mix_baseline: HashMap::new(),
+            gpu_wet_mix_sample_all: false,
+            gpu_wet_mix_config: SmudgeConfig::default(),
             liquify_mode: LiquifyMode::Push,
             liquify_strength: 0.55,
             ref_image: ReferenceImageState {
@@ -3540,6 +3570,7 @@ impl StudioController {
                 min_size: self.brush_min_size,
                 min_density: self.brush_min_density,
                 blending: self.brush_blending,
+                color_amount: self.brush_color_amount,
                 keep_opacity: self.brush_keep_opacity,
                 tilt_size: self.brush_tilt_size,
                 tilt_roundness: self.brush_tilt_roundness,
@@ -3572,6 +3603,7 @@ impl StudioController {
             self.brush_min_size = prof.min_size;
             self.brush_min_density = prof.min_density;
             self.brush_blending = prof.blending;
+            self.brush_color_amount = prof.color_amount;
             self.brush_keep_opacity = prof.keep_opacity;
             self.brush_tilt_size = prof.tilt_size;
             self.brush_tilt_roundness = prof.tilt_roundness;
@@ -3649,6 +3681,15 @@ impl StudioController {
                 (y1 - y0) as u32,
             ));
         }
+    }
+
+    fn accumulate_dab_dirty_for_dab(&mut self, dab: &BrushDab) {
+        let eff_r = if dab.rotation.abs() > 1e-4 {
+            dab.radius * 1.45
+        } else {
+            dab.radius
+        };
+        self.accumulate_dab_dirty(dab.x, dab.y, eff_r);
     }
 
     /// Re-composites the full document into the CPU RGBA cache and clears dirty flags.
@@ -5089,7 +5130,7 @@ impl StudioController {
     #[must_use]
     pub const fn is_in_raster_stroke(&self) -> bool {
         self.drawing_active
-            && self.live_session.is_some()
+            && (self.live_session.is_some() || self.gpu_wet_mix_session.is_some())
             && self.free_transform.is_none()
             && self.active_selection_drag.is_none()
             && self.active_gradient_drag.is_none()
@@ -6215,6 +6256,9 @@ impl StudioController {
         match action {
             StudioAction::SelectTool(t) => {
                 if t != self.tool {
+                    if self.drawing_active {
+                        self.end_pointer();
+                    }
                     self.save_active_tool_profile();
                     self.tool = t;
                     self.load_tool_profile(t);
@@ -6231,7 +6275,7 @@ impl StudioController {
                 );
             }
             StudioAction::SetRadius(r) => {
-                self.brush_radius = r.clamp(1.0, 120.0);
+                self.brush_radius = r.clamp(1.0, 256.0);
                 self.save_active_tool_profile();
             }
             StudioAction::SetOpacity(o) => {
@@ -6292,6 +6336,10 @@ impl StudioController {
             }
             StudioAction::SetBrushBlending(v) => {
                 self.brush_blending = v.clamp(0.0, 1.0);
+                self.save_active_tool_profile();
+            }
+            StudioAction::SetBrushColorAmount(v) => {
+                self.brush_color_amount = v.clamp(0.0, 1.0);
                 self.save_active_tool_profile();
             }
             StudioAction::SetBrushKeepOpacity(on) => {
@@ -6380,7 +6428,7 @@ impl StudioController {
             StudioAction::SelectCustomBrushPreset(id) => {
                 if let Some(preset) = self.custom_presets.iter().find(|p| p.id == id).cloned() {
                     self.active_custom_preset_id = Some(preset.id.clone());
-                    self.brush_radius = preset.base_radius.clamp(1.0, 120.0);
+                    self.brush_radius = preset.base_radius.clamp(1.0, 256.0);
                     self.brush_opacity = preset.opacity.clamp(0.05, 1.0);
                     self.brush_hardness = preset.hardness.clamp(0.0, 1.0);
                     self.brush_texture = preset.texture_kind;
@@ -6394,6 +6442,7 @@ impl StudioController {
                     self.brush_min_size = preset.pressure_size.min.clamp(0.0, 1.0);
                     self.brush_min_density = preset.pressure_opacity.min.clamp(0.0, 1.0);
                     self.brush_blending = preset.blending.clamp(0.0, 1.0);
+                    self.brush_color_amount = preset.color_amount.clamp(0.0, 1.0);
                     self.brush_keep_opacity = preset.keep_opacity;
                     self.brush_tilt_size = preset.tilt_size.clamp(0.0, 2.0);
                     self.brush_tilt_roundness = preset.tilt_roundness.clamp(0.0, 1.0);
@@ -6589,7 +6638,7 @@ impl StudioController {
                             self.custom_tips.insert(tip.id.clone(), tip);
                         }
                         if let Some(first) = decoded.presets.first().cloned() {
-                            self.brush_radius = first.base_radius.clamp(1.0, 120.0);
+                            self.brush_radius = first.base_radius.clamp(1.0, 256.0);
                             self.brush_opacity = first.opacity.clamp(0.05, 1.0);
                             self.brush_hardness = first.hardness.clamp(0.0, 1.0);
                             self.brush_texture = first.texture_kind;
@@ -6603,6 +6652,7 @@ impl StudioController {
                             self.brush_min_size = first.pressure_size.min.clamp(0.0, 1.0);
                             self.brush_min_density = first.pressure_opacity.min.clamp(0.0, 1.0);
                             self.brush_blending = first.blending.clamp(0.0, 1.0);
+                            self.brush_color_amount = first.color_amount.clamp(0.0, 1.0);
                             self.brush_keep_opacity = first.keep_opacity;
                             self.brush_tilt_size = first.tilt_size.clamp(0.0, 2.0);
                             self.brush_tilt_roundness = first.tilt_roundness.clamp(0.0, 1.0);
@@ -10903,20 +10953,16 @@ impl StudioController {
                 if let Ok(snap) = self.router.store().snapshot("main") {
                     if let Some(node) = snap.node(self.active_layer) {
                         if node.tiles().is_some() {
-                            self.smudge_tiles.clear();
-                            self.smudge_sample_tiles.clear();
-                            self.smudge_touched.clear();
-                            self.smudge_state = SmudgeState::new();
-                            self.smudge_dirty = true;
-                            self.drawing_active = true;
-                            self.stabilizer = Stabilizer::from_sai2_level(self.stabilizer_level);
-                            self.dab_gen.begin_stroke();
-                            self.stroke_points_count = 0;
-                            self.active_stroke_points.clear();
-                            self.last_doc_pos = Some([dx, dy]);
-                            if self.tool != ActiveTool::Liquify {
-                                self.move_pointer(sx, sy, pressure, timestamp_ms);
-                            }
+                            self.start_wet_mix_or_smudge_stroke(
+                                &snap,
+                                dx,
+                                dy,
+                                sx,
+                                sy,
+                                pressure,
+                                timestamp_ms,
+                                self.tool != ActiveTool::Liquify,
+                            );
                         }
                     }
                 }
@@ -11155,18 +11201,16 @@ impl StudioController {
                             .node(self.active_layer)
                             .is_some_and(|n| n.tiles().is_some())
                     {
-                        self.smudge_tiles.clear();
-                        self.smudge_sample_tiles.clear();
-                        self.smudge_touched.clear();
-                        self.smudge_state = SmudgeState::new();
-                        self.smudge_dirty = true;
-                        self.drawing_active = true;
-                        self.stabilizer = Stabilizer::from_sai2_level(self.stabilizer_level);
-                        self.dab_gen.begin_stroke();
-                        self.stroke_points_count = 0;
-                        self.active_stroke_points.clear();
-                        self.last_doc_pos = Some([dx, dy]);
-                        self.move_pointer(sx, sy, pressure, timestamp_ms);
+                        self.start_wet_mix_or_smudge_stroke(
+                            &snap,
+                            dx,
+                            dy,
+                            sx,
+                            sy,
+                            pressure,
+                            timestamp_ms,
+                            true,
+                        );
                         return;
                     }
                     if let Ok(session) = LiveStrokeSession::begin(&snap, self.active_layer, erase) {
@@ -11450,6 +11494,25 @@ impl StudioController {
         let [sdx, sdy] = self.snap_point_with_active_rulers([dx, dy]);
         self.last_doc_pos = Some([sdx, sdy]);
 
+        if self.gpu_wet_mix_session.is_some() {
+            let (tilt_x, tilt_y) = self.doc_tilt();
+            let sp = self.stabilizer.push(StrokePoint {
+                x: sdx,
+                y: sdy,
+                pressure,
+                tilt_x,
+                tilt_y,
+                time_ms: timestamp_ms,
+            });
+            self.stroke_points_count += 1;
+            self.active_stroke_points.push(sp);
+            let preset = self.current_preset();
+            let dabs = self.dab_gen.add_point(&preset, self.color, sp);
+            let sym_dabs = expand_symmetry_dabs(&dabs, &self.symmetry);
+            self.gpu_wet_mix_pending_dabs.extend(sym_dabs);
+            return;
+        }
+
         if self.smudge_dirty {
             let (tilt_x, tilt_y) = self.doc_tilt();
             let sp = self.stabilizer.push(StrokePoint {
@@ -11500,41 +11563,12 @@ impl StudioController {
         }
         let dabs = expand_symmetry_dabs(&raw_dabs, &self.symmetry);
         if self.gpu_live_stroke_active {
-            if dabs
-                .iter()
-                .any(|d| (d.roundness - 1.0).abs() > 0.01 || d.texture_strength > 1e-4)
-            {
-                self.gpu_live_stroke_active = false;
-                self.gpu_live_pending_dabs.clear();
-                self.gpu_live_stroke_clear_pending = true;
-                let mut combined = std::mem::take(&mut self.gpu_live_stroke_dabs);
-                combined.extend(dabs.iter().cloned());
-                let resolved_tip = self.resolve_active_tip();
-                if let (Ok(snap), Some(session)) =
-                    (self.router.store().snapshot("main"), &mut self.live_session)
-                {
-                    let sel_ref = (!self.selection.is_empty()).then_some(&self.selection);
-                    session.paint_dabs_masked_with_assets(
-                        &snap,
-                        self.router.store().pool(),
-                        &combined,
-                        sel_ref,
-                        None,
-                        resolved_tip.as_ref(),
-                    );
-                }
-                for dab in &combined {
-                    self.accumulate_dab_dirty(dab.x, dab.y, dab.radius);
-                }
-                return;
-            } else {
-                if !dabs.is_empty() {
-                    self.gpu_live_pending_dabs
-                        .extend(dabs.iter().map(GpuLiveDab::from_brush_dab));
-                    self.gpu_live_stroke_dabs.extend(dabs);
-                }
-                return;
+            if !dabs.is_empty() {
+                self.gpu_live_pending_dabs
+                    .extend(dabs.iter().map(GpuLiveDab::from_brush_dab));
+                self.gpu_live_stroke_dabs.extend(dabs);
             }
+            return;
         }
         let resolved_tip = self.resolve_active_tip();
         let custom_tip = resolved_tip.as_ref();
@@ -11578,7 +11612,7 @@ impl StudioController {
             }
         }
         for dab in &dabs {
-            self.accumulate_dab_dirty(dab.x, dab.y, dab.radius);
+            self.accumulate_dab_dirty_for_dab(dab);
         }
     }
 
@@ -11796,7 +11830,12 @@ impl StudioController {
             return;
         }
 
-        if self.tool == ActiveTool::Eyedropper {
+        if self.tool == ActiveTool::Eyedropper
+            && self.gpu_wet_mix_session.is_none()
+            && !self.smudge_dirty
+            && self.live_session.is_none()
+            && !self.gpu_live_stroke_active
+        {
             self.eyedropper_loupe = None;
             self.eyedropper_compare_color = None;
             return;
@@ -11808,6 +11847,203 @@ impl StudioController {
             } else {
                 self.last_stroke_end_doc = None;
             }
+        }
+
+        if self.gpu_wet_mix_session.is_some() {
+            let preset = self.current_preset();
+            let tail = self.stabilizer.flush_tail();
+            let mut dabs = Vec::new();
+            for pt in tail {
+                self.stroke_points_count += 1;
+                self.active_stroke_points.push(pt);
+                dabs.extend(self.dab_gen.add_point(&preset, self.color, pt));
+            }
+            dabs.extend(self.dab_gen.finish_stroke(&preset, self.color));
+            if !dabs.is_empty() {
+                let sym_dabs = expand_symmetry_dabs(&dabs, &self.symmetry);
+                self.gpu_wet_mix_pending_dabs.extend(sym_dabs);
+            }
+            let pending = std::mem::take(&mut self.gpu_wet_mix_pending_dabs);
+            let pending_tiles = self.collect_pending_gpu_wet_mix_tiles(&pending);
+            self.dab_gen.end_stroke();
+            self.predictor.reset();
+            let recorded_pts = std::mem::take(&mut self.active_stroke_points);
+            let cfg = self.gpu_wet_mix_config;
+            let touched = std::mem::take(&mut self.gpu_wet_mix_touched);
+            let target_layer = self.gpu_wet_mix_layer.take().unwrap_or(self.active_layer);
+            let _seed_snap = self.gpu_wet_mix_seed_snapshot.take();
+            let baseline = std::mem::take(&mut self.gpu_wet_mix_baseline);
+
+            if let Some(session) = self.gpu_wet_mix_session.take() {
+                let loc = self.locale;
+                match session.finish_with_tail_readback(pending_tiles, &pending) {
+                    Ok((tiles, final_state)) => {
+                        let Ok(snap) = self.router.store().snapshot("main") else {
+                            self.committed_dirty = true;
+                            self.status_message = loc
+                                .pick(
+                                    "混色提交失败：画布快照不可用",
+                                    "Wet-mix commit failed: snapshot unavailable",
+                                )
+                                .to_owned();
+                            return;
+                        };
+                        let Some(target_node) = snap.node(target_layer) else {
+                            self.committed_dirty = true;
+                            self.status_message = loc
+                                .pick(
+                                    "混色提交取消：目标图层已移除",
+                                    "Wet-mix commit canceled: target layer removed",
+                                )
+                                .to_owned();
+                            return;
+                        };
+                        if target_node.locked || target_node.tiles().is_none() {
+                            self.committed_dirty = true;
+                            self.status_message = loc
+                                .pick(
+                                    "混色提交取消：目标图层已锁定或不可编辑",
+                                    "Wet-mix commit canceled: layer locked or non-raster",
+                                )
+                                .to_owned();
+                            return;
+                        }
+                        let existing = target_node.tiles().cloned().unwrap_or_default();
+                        let conflict = tiles.iter().any(|(coord, _)| {
+                            baseline
+                                .get(coord)
+                                .copied()
+                                .unwrap_or_else(|| existing.get(coord).copied())
+                                != existing.get(coord).copied()
+                        });
+                        if conflict {
+                            self.committed_dirty = true;
+                            self.status_message = loc
+                                .pick(
+                                    "混色提交冲突：绘制期间图层瓦片已变更",
+                                    "Wet-mix commit conflict: tiles changed mid-stroke",
+                                )
+                                .to_owned();
+                            return;
+                        }
+
+                        self.smudge_state = final_state;
+                        let mut deltas = Vec::new();
+                        for (coord, buf) in tiles {
+                            let before = baseline
+                                .get(&coord)
+                                .copied()
+                                .unwrap_or_else(|| existing.get(&coord).copied());
+                            let after = self.router.store_mut().pool_mut().insert(buf);
+                            if before != after {
+                                deltas.push(TileDelta {
+                                    coord,
+                                    before,
+                                    after,
+                                });
+                            }
+                        }
+                        if !deltas.is_empty() {
+                            let label = match self.tool {
+                                ActiveTool::Watercolor => "水彩混色笔迹",
+                                ActiveTool::Smudge => "涂抹笔迹",
+                                _ => "混色笔迹",
+                            };
+                            match self.router.store_mut().commit(
+                                "main",
+                                label,
+                                AuthorKind::Human,
+                                KernelCommand::PatchRasterTiles {
+                                    layer_id: target_layer,
+                                    deltas,
+                                    source_meta: None,
+                                },
+                            ) {
+                                Ok(_) => {
+                                    if !recorded_pts.is_empty() {
+                                        let (preset_id, mix_kind) = match self.tool {
+                                            ActiveTool::Smudge => {
+                                                ("smudge", saier_timelapse::RecordedMixKind::Smudge)
+                                            }
+                                            _ => (
+                                                "watercolor",
+                                                saier_timelapse::RecordedMixKind::Watercolor,
+                                            ),
+                                        };
+                                        self.record_completed_stroke_trajectory(
+                                            target_layer.0,
+                                            preset_id,
+                                            self.brush_radius,
+                                            self.brush_opacity,
+                                            self.brush_hardness,
+                                            false,
+                                            &recorded_pts,
+                                        );
+                                        self.trajectory.set_last_mix_op(
+                                            saier_timelapse::RecordedMixOp {
+                                                kind: mix_kind,
+                                                strength_u8: (cfg.strength.clamp(0.0, 1.0) * 255.0)
+                                                    .round()
+                                                    as u8,
+                                                hardness_u8: (cfg.hardness.clamp(0.0, 1.0) * 255.0)
+                                                    .round()
+                                                    as u8,
+                                                persistence_u8: (cfg.persistence.clamp(0.0, 1.0)
+                                                    * 255.0)
+                                                    .round()
+                                                    as u8,
+                                                blending_u8: (cfg.blending.clamp(0.0, 1.0) * 255.0)
+                                                    .round()
+                                                    as u8,
+                                                dilution_u8: (cfg.dilution.clamp(0.0, 1.0) * 255.0)
+                                                    .round()
+                                                    as u8,
+                                                keep_opacity: cfg.keep_opacity,
+                                                color_amount_u8: (self
+                                                    .brush_color_amount
+                                                    .clamp(0.0, 1.0)
+                                                    * 255.0)
+                                                    .round()
+                                                    as u8,
+                                            },
+                                        );
+                                    }
+                                    for coord in &touched {
+                                        let (ox, oy) = coord.pixel_origin();
+                                        let x0 = ox.max(0) as u32;
+                                        let y0 = oy.max(0) as u32;
+                                        let x1 = (ox + TILE_SIZE as i32).min(self.canvas_w as i32)
+                                            as u32;
+                                        let y1 = (oy + TILE_SIZE as i32).min(self.canvas_h as i32)
+                                            as u32;
+                                        if x1 > x0 && y1 > y0 {
+                                            let rect = RectU32::new(x0, y0, x1 - x0, y1 - y0);
+                                            self.accumulate_live_dirty(rect);
+                                            self.navigator_dirty_rects.push(rect);
+                                        }
+                                    }
+                                    self.thumbnails_dirty = true;
+                                }
+                                Err(err) => {
+                                    self.committed_dirty = true;
+                                    self.status_message = format!(
+                                        "{}: {err}",
+                                        loc.pick("混色提交失败", "Wet-mix commit failed")
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.committed_dirty = true;
+                        self.status_message = format!(
+                            "{}: {err}",
+                            loc.pick("GPU 混色回读失败", "GPU wet-mix readback failed")
+                        );
+                    }
+                }
+            }
+            return;
         }
 
         if self.smudge_dirty {
@@ -11916,6 +12152,8 @@ impl StudioController {
                                 blending_u8: (cfg.blending.clamp(0.0, 1.0) * 255.0).round() as u8,
                                 dilution_u8: (cfg.dilution.clamp(0.0, 1.0) * 255.0).round() as u8,
                                 keep_opacity: cfg.keep_opacity,
+                                color_amount_u8: (self.brush_color_amount.clamp(0.0, 1.0) * 255.0)
+                                    .round() as u8,
                             });
                     }
                     if self.selection.is_empty() {
@@ -11975,7 +12213,7 @@ impl StudioController {
                         }
                     }
                     for dab in &dabs {
-                        self.accumulate_dab_dirty(dab.x, dab.y, dab.radius);
+                        self.accumulate_dab_dirty_for_dab(dab);
                     }
                 }
             }
@@ -11992,17 +12230,42 @@ impl StudioController {
                     (self.router.store().snapshot("main"), &mut self.live_session)
                 {
                     let sel_ref = (!self.selection.is_empty()).then_some(&self.selection);
-                    session.paint_dabs_masked_with_assets(
-                        &snap,
-                        self.router.store().pool(),
-                        &all_dabs,
-                        sel_ref,
-                        None,
-                        custom_tip.as_ref(),
-                    );
+                    let used_gpu_batch = if let Some(gpu) = self.gpu_engine.as_ref().filter(|_| {
+                        self.selection.is_empty()
+                            && (self.brush_radius >= 24.0 || all_dabs.len() >= 24)
+                    }) {
+                        session.paint_dabs_with_batch_accelerator(
+                            &snap,
+                            self.router.store().pool(),
+                            &all_dabs,
+                            |tiles, batch_dabs, erase, lock_alpha| {
+                                gpu.dispatch_brush_dabs_on_tiles_batch(
+                                    tiles,
+                                    batch_dabs,
+                                    erase,
+                                    lock_alpha,
+                                    None,
+                                    custom_tip.as_ref(),
+                                )
+                                .ok()
+                            },
+                        )
+                    } else {
+                        false
+                    };
+                    if !used_gpu_batch {
+                        session.paint_dabs_masked_with_assets(
+                            &snap,
+                            self.router.store().pool(),
+                            &all_dabs,
+                            sel_ref,
+                            None,
+                            custom_tip.as_ref(),
+                        );
+                    }
                 }
                 for dab in &all_dabs {
-                    self.accumulate_dab_dirty(dab.x, dab.y, dab.radius);
+                    self.accumulate_dab_dirty_for_dab(dab);
                 }
             }
         }
@@ -12377,16 +12640,14 @@ impl StudioController {
         self.tool as u8 == ActiveTool::Eraser as u8 || self.transparent_erase_mode
     }
 
-    fn ensure_smudge_tiles_for_disk_in(
+    fn ensure_smudge_tiles_for_dab_in(
         smudge_tiles: &mut HashMap<TileCoord, TileBuffer>,
         smudge_touched: &mut HashSet<TileCoord>,
         base_tiles: &BTreeMap<TileCoord, TileId>,
         pool: &saier_scene::TilePool,
-        dx: f32,
-        dy: f32,
-        radius: f32,
+        dab: &BrushDab,
     ) {
-        let (min_tx, max_tx, min_ty, max_ty) = touched_tile_range_for_disk(dx, dy, radius);
+        let (min_tx, max_tx, min_ty, max_ty) = touched_tile_range_for_dab(dab);
         for ty in min_ty..=max_ty {
             for tx in min_tx..=max_tx {
                 let coord = TileCoord { x: tx, y: ty };
@@ -12422,6 +12683,12 @@ impl StudioController {
             }
         } else {
             let blending = self.brush_blending.clamp(0.0, 1.0);
+            let amt = self.brush_color_amount.clamp(0.0, 1.0);
+            let load_a = if amt <= 1e-4 {
+                0.0
+            } else {
+                (self.color[3].clamp(0.15, 1.0) * amt).clamp(0.0, 1.0)
+            };
             SmudgeConfig {
                 persistence: self.watercolor_persistence,
                 strength: self.brush_opacity.clamp(0.15, 1.0),
@@ -12429,12 +12696,7 @@ impl StudioController {
                 blending,
                 dilution: self.watercolor_dilution,
                 keep_opacity: self.brush_keep_opacity,
-                paint_load: [
-                    self.color[0],
-                    self.color[1],
-                    self.color[2],
-                    self.color[3].clamp(0.15, 1.0),
-                ],
+                paint_load: [self.color[0], self.color[1], self.color[2], load_a],
             }
         }
     }
@@ -12480,6 +12742,7 @@ impl StudioController {
             preset.wet_edge = self.watercolor_wet_edge;
         }
         preset.blending = self.brush_blending;
+        preset.color_amount = self.brush_color_amount;
         preset.keep_opacity = self.brush_keep_opacity;
         if self.tool == ActiveTool::Watercolor || self.brush_blending > 0.001 {
             preset.dilution = self.watercolor_dilution;
@@ -12766,7 +13029,7 @@ impl StudioController {
                 } else {
                     10.0
                 };
-                StudioAction::SetRadius((r + step).min(120.0))
+                StudioAction::SetRadius((r + step).min(256.0))
             }
             KeyCommand::ToggleImmersive => StudioAction::ToggleImmersive,
             KeyCommand::ToggleLeftDock => StudioAction::ToggleLeftDock,
@@ -17789,18 +18052,15 @@ impl StudioController {
 
         let cached_custom_tip = self.resolve_active_tip();
         for dab in dabs {
-            Self::ensure_smudge_tiles_for_disk_in(
+            Self::ensure_smudge_tiles_for_dab_in(
                 &mut self.smudge_tiles,
                 &mut self.smudge_touched,
                 tiles,
                 self.router.store().pool(),
-                dab.x,
-                dab.y,
-                dab.radius,
+                dab,
             );
             if sample_all {
-                let (min_tx, max_tx, min_ty, max_ty) =
-                    touched_tile_range_for_disk(dab.x, dab.y, dab.radius);
+                let (min_tx, max_tx, min_ty, max_ty) = touched_tile_range_for_dab(dab);
                 for ty in min_ty..=max_ty {
                     for tx in min_tx..=max_tx {
                         let coord = TileCoord { x: tx, y: ty };
@@ -17867,7 +18127,7 @@ impl StudioController {
                     cached_custom_tip.as_ref(),
                 );
             }
-            self.accumulate_dab_dirty(dab.x, dab.y, dab.radius);
+            self.accumulate_dab_dirty_for_dab(dab);
         }
         if let Some(last) = dabs.last() {
             self.last_doc_pos = Some([last.x, last.y]);
@@ -20335,6 +20595,29 @@ impl StudioController {
     }
 
     #[must_use]
+    pub const fn is_gpu_wet_mix_active(&self) -> bool {
+        self.gpu_wet_mix_session.is_some()
+    }
+
+    #[must_use]
+    pub fn has_pending_gpu_wet_mix_dabs(&self) -> bool {
+        !self.gpu_wet_mix_pending_dabs.is_empty()
+    }
+
+    /// Returns the active custom bitmap brush tip when GPU live-stroke overlay needs asset binding.
+    #[must_use]
+    pub fn gpu_live_brush_tip(&self) -> Option<CustomBrushTip> {
+        if self.gpu_live_stroke_active
+            || !self.gpu_live_pending_dabs.is_empty()
+            || self.gpu_live_stroke_clear_pending
+        {
+            self.resolve_active_tip()
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
     pub fn has_pending_gpu_live_dabs(&self) -> bool {
         !self.gpu_live_pending_dabs.is_empty()
     }
@@ -20351,31 +20634,90 @@ impl StudioController {
         (clear, dabs)
     }
 
+    /// Uploads any newly touched GPU wet-mix tiles and records compute mixing + blit into `encoder`.
+    ///
+    /// Callers MUST invoke this only after a frame is acquired via [`saier_gpu::PresentRenderer::begin_frame`].
+    pub fn record_gpu_wet_mix_frame(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &mut PresentFrame<'_>,
+    ) -> bool {
+        if self.gpu_wet_mix_pending_dabs.is_empty() {
+            return false;
+        }
+        let dabs = std::mem::take(&mut self.gpu_wet_mix_pending_dabs);
+        let pending_tiles = self.collect_pending_gpu_wet_mix_tiles(&dabs);
+        if let Some(session) = &mut self.gpu_wet_mix_session {
+            for tile in pending_tiles {
+                if session.ensure_tile_uploaded_with_encoder(
+                    Some(encoder),
+                    tile.coord,
+                    tile.active_tile.as_ref(),
+                    tile.sample_tile.as_ref(),
+                    tile.below_rgba8.as_deref(),
+                ) {
+                    self.gpu_wet_mix_touched.insert(tile.coord);
+                }
+            }
+            frame.apply_gpu_wet_mix(encoder, session, &dabs);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Headless test helper driving GPU wet-mix tile upload + blit without a swapchain surface.
+    #[doc(hidden)]
+    pub fn record_gpu_wet_mix_offscreen_for_test(
+        &mut self,
+        renderer: &mut PresentRenderer,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> bool {
+        if self.gpu_wet_mix_pending_dabs.is_empty() {
+            return false;
+        }
+        let dabs = std::mem::take(&mut self.gpu_wet_mix_pending_dabs);
+        let pending_tiles = self.collect_pending_gpu_wet_mix_tiles(&dabs);
+        if let Some(session) = &mut self.gpu_wet_mix_session {
+            for tile in pending_tiles {
+                if session.ensure_tile_uploaded(
+                    tile.coord,
+                    tile.active_tile.as_ref(),
+                    tile.sample_tile.as_ref(),
+                    tile.below_rgba8.as_deref(),
+                ) {
+                    self.gpu_wet_mix_touched.insert(tile.coord);
+                }
+            }
+            renderer.apply_wet_mix_for_test(device, queue, session, &dabs);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn register_custom_tip_for_test(&mut self, tip: CustomBrushTip) {
+        self.active_tip_id = tip.id.clone();
+        self.custom_tips.insert(tip.id.clone(), tip);
+        self.save_active_tool_profile();
+    }
+
     fn reset_gpu_live_stroke(&mut self) {
         self.gpu_live_stroke_active = false;
         self.gpu_live_stroke_dabs.clear();
         self.gpu_live_pending_dabs.clear();
         self.gpu_live_stroke_clear_pending = true;
+        self.gpu_wet_mix_session = None;
+        self.gpu_wet_mix_pending_dabs.clear();
+        self.gpu_wet_mix_touched.clear();
+        self.gpu_wet_mix_layer = None;
+        self.gpu_wet_mix_seed_snapshot = None;
+        self.gpu_wet_mix_baseline.clear();
     }
 
-    fn can_start_gpu_live_stroke(&self, snap: &DocumentSnapshot, erase: bool) -> bool {
-        if !self.gpu_live_stroke_enabled
-            || erase
-            || !self.selection.is_empty()
-            || self.editing_mask_layer.is_some()
-            || self.pen_tilt_x.hypot(self.pen_tilt_y) > 0.05
-            || !matches!(
-                self.tool,
-                ActiveTool::Pen | ActiveTool::Marker | ActiveTool::Airbrush
-            )
-            || self.brush_texture != BrushTextureKind::None
-            || self.brush_blending > 0.001
-            || self.resolve_active_tip().is_some()
-            || self.brush_roundness < 0.99
-            || self.brush_radius < 16.0
-        {
-            return false;
-        }
+    fn is_top_normal_raster_layer(&self, snap: &DocumentSnapshot, allow_lock_alpha: bool) -> bool {
         let Some(root) = snap.node(snap.root_id) else {
             return false;
         };
@@ -20389,7 +20731,7 @@ impl StudioController {
             || active_node.opacity < 0.999
             || active_node.blend_mode != BlendMode::Normal
             || active_node.clipping_mask
-            || active_node.lock_alpha
+            || (!allow_lock_alpha && active_node.lock_alpha)
             || active_node.locked
             || active_node.mask_tiles.is_some()
             || active_node.watercolor_fringe > 0.001
@@ -20402,11 +20744,238 @@ impl StudioController {
         {
             return false;
         }
-        // Only use top-of-stack GPU overlay when no visible layer renders above the active layer.
         !root.children[(active_idx + 1)..]
             .iter()
             .filter_map(|id| snap.node(*id))
             .any(|n| n.visible && n.opacity > 0.0)
+    }
+
+    fn can_start_gpu_live_stroke(&self, snap: &DocumentSnapshot, erase: bool) -> bool {
+        if !self.gpu_live_stroke_enabled
+            || erase
+            || !self.selection.is_empty()
+            || self.editing_mask_layer.is_some()
+            || !matches!(
+                self.tool,
+                ActiveTool::Pen
+                    | ActiveTool::BinaryPen
+                    | ActiveTool::Pencil
+                    | ActiveTool::Marker
+                    | ActiveTool::Airbrush
+            )
+            || self.brush_blending > 0.001
+            || self.brush_radius < 16.0
+        {
+            return false;
+        }
+        self.is_top_normal_raster_layer(snap, false)
+    }
+
+    fn can_start_gpu_wet_mix(&self, snap: &DocumentSnapshot) -> bool {
+        if !self.gpu_live_stroke_enabled
+            || self.gpu_engine.is_none()
+            || self.is_tiled_canvas()
+            || matches!(self.tool, ActiveTool::Blur | ActiveTool::Liquify)
+            || !self.selection.is_empty()
+            || self.editing_mask_layer.is_some()
+        {
+            return false;
+        }
+        self.is_top_normal_raster_layer(snap, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_wet_mix_or_smudge_stroke(
+        &mut self,
+        snap: &DocumentSnapshot,
+        dx: f32,
+        dy: f32,
+        sx: f32,
+        sy: f32,
+        pressure: f32,
+        timestamp_ms: f64,
+        trigger_move: bool,
+    ) {
+        self.smudge_tiles.clear();
+        self.smudge_sample_tiles.clear();
+        self.smudge_touched.clear();
+        self.smudge_state = SmudgeState::new();
+        self.gpu_wet_mix_pending_dabs.clear();
+        self.gpu_wet_mix_touched.clear();
+        self.gpu_wet_mix_layer = None;
+        self.gpu_wet_mix_seed_snapshot = None;
+        self.gpu_wet_mix_baseline.clear();
+
+        if self.can_start_gpu_wet_mix(snap) {
+            if let Some(gpu) = &self.gpu_engine {
+                let lock_alpha = snap.node(self.active_layer).is_some_and(|n| n.lock_alpha);
+                let cfg = self.active_smudge_config();
+                let sample_all = self.smudge_sample_all_layers;
+                let tip = self.resolve_active_tip();
+                let session = gpu.begin_wet_mix_session(
+                    self.canvas_w,
+                    self.canvas_h,
+                    cfg,
+                    lock_alpha,
+                    sample_all,
+                    None,
+                    tip.as_ref(),
+                );
+                self.gpu_wet_mix_config = cfg;
+                self.gpu_wet_mix_sample_all = sample_all;
+                self.gpu_wet_mix_layer = Some(self.active_layer);
+                self.gpu_wet_mix_seed_snapshot = Some(snap.clone());
+                self.gpu_wet_mix_session = Some(session);
+                self.smudge_dirty = false;
+                self.drawing_active = true;
+                self.stabilizer = Stabilizer::from_sai2_level(self.stabilizer_level);
+                self.dab_gen.begin_stroke();
+                self.stroke_points_count = 0;
+                self.active_stroke_points.clear();
+                self.last_doc_pos = Some([dx, dy]);
+                if trigger_move {
+                    self.move_pointer(sx, sy, pressure, timestamp_ms);
+                }
+                return;
+            }
+        }
+
+        self.gpu_wet_mix_session = None;
+        self.smudge_dirty = true;
+        self.drawing_active = true;
+        self.stabilizer = Stabilizer::from_sai2_level(self.stabilizer_level);
+        self.dab_gen.begin_stroke();
+        self.stroke_points_count = 0;
+        self.active_stroke_points.clear();
+        self.last_doc_pos = Some([dx, dy]);
+        if trigger_move {
+            self.move_pointer(sx, sy, pressure, timestamp_ms);
+        }
+    }
+
+    fn collect_pending_gpu_wet_mix_tiles(&mut self, dabs: &[BrushDab]) -> Vec<PendingWetMixTile> {
+        let Some(session) = &self.gpu_wet_mix_session else {
+            return Vec::new();
+        };
+        let target_layer = self.gpu_wet_mix_layer.unwrap_or(self.active_layer);
+        let grid_w = self.canvas_w.div_ceil(TILE_SIZE) as i32;
+        let grid_h = self.canvas_h.div_ceil(TILE_SIZE) as i32;
+        let mut missing = Vec::new();
+        let mut seen = HashSet::new();
+        for dab in dabs {
+            let (min_tx, max_tx, min_ty, max_ty) = touched_tile_range_for_dab(dab);
+            for ty in min_ty.max(0)..=max_ty.min(grid_h - 1) {
+                for tx in min_tx.max(0)..=max_tx.min(grid_w - 1) {
+                    let coord = TileCoord { x: tx, y: ty };
+                    if seen.insert(coord) && !session.has_tile(coord) {
+                        missing.push(coord);
+                    }
+                }
+            }
+        }
+        if missing.is_empty() {
+            return Vec::new();
+        }
+        let Some(snap) = self
+            .gpu_wet_mix_seed_snapshot
+            .clone()
+            .or_else(|| self.router.store().snapshot("main").ok())
+        else {
+            return Vec::new();
+        };
+        let active_tiles = snap
+            .node(target_layer)
+            .and_then(|n| n.tiles())
+            .cloned()
+            .unwrap_or_default();
+        let has_layers_below = snap
+            .node(snap.root_id)
+            .map(|root| {
+                root.children
+                    .iter()
+                    .take_while(|&&id| id != target_layer)
+                    .filter_map(|id| snap.node(*id))
+                    .any(|n| n.visible && n.opacity > 0.0)
+            })
+            .unwrap_or(false);
+        let pool = self.router.store().pool();
+        let sample_all = self.gpu_wet_mix_sample_all;
+
+        let mut out = Vec::with_capacity(missing.len());
+        for coord in missing {
+            let (ox, oy) = coord.pixel_origin();
+            let rx0 = ox.max(0) as u32;
+            let ry0 = oy.max(0) as u32;
+            let rx1 = (ox + TILE_SIZE as i32).min(self.canvas_w as i32) as u32;
+            let ry1 = (oy + TILE_SIZE as i32).min(self.canvas_h as i32) as u32;
+            let roi = if rx1 > rx0 && ry1 > ry0 {
+                Some(RectU32::new(rx0, ry0, rx1 - rx0, ry1 - ry0))
+            } else {
+                None
+            };
+
+            let before_tid = active_tiles.get(&coord).copied();
+            self.gpu_wet_mix_baseline.entry(coord).or_insert(before_tid);
+            let active_tile = before_tid
+                .and_then(|tid| pool.get(tid))
+                .map(|arc_buf| (*arc_buf).clone());
+
+            let sample_tile = if sample_all {
+                let mut buf = TileBuffer::new_empty();
+                if let Some(roi) = roi {
+                    let flat = composite_roi(&snap, pool, roi);
+                    for py in 0..roi.height {
+                        let ly = (roi.y + py) as i32 - oy;
+                        for px in 0..roi.width {
+                            let lx = (roi.x + px) as i32 - ox;
+                            let i = ((py * roi.width + px) as usize) * 4;
+                            let a = f32::from(flat[i + 3]) / 255.0;
+                            if a > 1e-4 {
+                                buf.set_pixel(
+                                    lx as u32,
+                                    ly as u32,
+                                    [
+                                        f32_to_u16(srgb_u8_to_linear(flat[i]) * a),
+                                        f32_to_u16(srgb_u8_to_linear(flat[i + 1]) * a),
+                                        f32_to_u16(srgb_u8_to_linear(flat[i + 2]) * a),
+                                        f32_to_u16(a),
+                                    ],
+                                );
+                            }
+                        }
+                    }
+                }
+                Some(buf)
+            } else {
+                None
+            };
+
+            // Explicitly mask target_layer's own tile to empty so compositor does NOT fall back to
+            // the active layer and double-composite translucent strokes during GPU preview.
+            let below_rgba8 = if has_layers_below {
+                roi.map(|roi| {
+                    let mut mask_override = HashMap::with_capacity(1);
+                    mask_override.insert(coord, TileBuffer::new_empty());
+                    composite_roi_with_layer_override(
+                        &snap,
+                        pool,
+                        roi,
+                        Some((target_layer, &mask_override)),
+                    )
+                })
+            } else {
+                None
+            };
+
+            self.gpu_wet_mix_touched.insert(coord);
+            out.push(PendingWetMixTile {
+                coord,
+                active_tile,
+                sample_tile,
+                below_rgba8,
+            });
+        }
+        out
     }
 
     fn can_use_gpu_brush(

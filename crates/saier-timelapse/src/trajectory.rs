@@ -530,6 +530,10 @@ pub enum RecordedMixKind {
 }
 
 /// Parameters captured for replaying a blur, smudge, or wet-watercolor mixing stroke.
+fn default_color_amount_u8() -> u8 {
+    255
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordedMixOp {
     pub kind: RecordedMixKind,
@@ -540,6 +544,8 @@ pub struct RecordedMixOp {
     pub dilution_u8: u8,
     #[serde(default)]
     pub keep_opacity: bool,
+    #[serde(default = "default_color_amount_u8")]
+    pub color_amount_u8: u8,
 }
 
 /// Single delta-quantized stroke point (`0.25 px` spatial resolution).
@@ -2634,14 +2640,17 @@ impl ReplayCanvas {
                     blending: f32::from(mix_op.blending_u8) / 255.0,
                     dilution: f32::from(mix_op.dilution_u8) / 255.0,
                     keep_opacity: mix_op.keep_opacity,
-                    paint_load: if mix_op.kind == RecordedMixKind::Smudge {
+                    paint_load: if mix_op.kind == RecordedMixKind::Smudge
+                        || mix_op.color_amount_u8 == 0
+                    {
                         [0.0, 0.0, 0.0, 0.0]
                     } else {
+                        let color_amount = f32::from(mix_op.color_amount_u8) / 255.0;
                         [
                             dab.color[0],
                             dab.color[1],
                             dab.color[2],
-                            dab.color[3].clamp(0.15, 1.0),
+                            dab.color[3].clamp(0.15, 1.0) * color_amount,
                         ]
                     },
                 };

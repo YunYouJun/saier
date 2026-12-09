@@ -363,8 +363,7 @@ pub fn apply_mixing_dab(
     mixed_dab.dilution = 0.0;
 
     let effective_lock_alpha = lock_alpha || config.keep_opacity;
-    let (min_tx, max_tx, min_ty, max_ty) =
-        touched_tile_range_for_disk(mixed_dab.x, mixed_dab.y, mixed_dab.radius);
+    let (min_tx, max_tx, min_ty, max_ty) = crate::stroke::touched_tile_range_for_dab(&mixed_dab);
     for ty in min_ty..=max_ty {
         for tx in min_tx..=max_tx {
             let coord = TileCoord { x: tx, y: ty };

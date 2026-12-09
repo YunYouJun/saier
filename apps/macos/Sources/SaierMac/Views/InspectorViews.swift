@@ -120,7 +120,7 @@ private struct BrushInspectorView: View {
                 ScrubbableSliderRow(
                     title: L10n.pick(isZh, "尺寸", "Size"),
                     value: Double(snap.brushRadius * 2.0),
-                    range: 1...300,
+                    range: 1...512,
                     unit: " px",
                     decimals: 0,
                     isZh: isZh

@@ -4,6 +4,7 @@ pub mod engine;
 pub mod pipeline;
 pub mod telemetry;
 pub mod tile_atlas;
+pub mod wet_mix;
 
 pub use engine::{
     coalesce_overlapping_rects, effective_physical_zoom, mip_dimensions, mip_level_count_for_size,
@@ -18,3 +19,4 @@ pub use tile_atlas::{
     ATLAS_TILE_SIZE, DEFAULT_ATLAS_SLOTS, MAX_TILED_CANVAS_DIM, OVERVIEW_MAX_DIM,
     PAGE_TABLE_UNMAPPED, TILED_CANVAS_THRESHOLD,
 };
+pub use wet_mix::{GpuWetMixSession, PendingWetMixTile};

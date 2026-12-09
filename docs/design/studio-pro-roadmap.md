@@ -37,8 +37,8 @@ title: Studio Pro Roadmap (M5–M8)
 | `M5-01` | M5 · 视图与画布交互       | 画布缩小与旋转高质量抗锯齿（Mipmap + 高质量下采样）              | M2 `PresentRenderer` | ✅ 已完成 |
 | `M5-02` | M5 · 视图与画布交互       | 独立透视尺 / 椭圆尺的画布直接交互手柄                            | M4 尺规内核          | ✅ 已完成 |
 | `M5-03` | M5 · 视图与画布交互       | 笔锋倾斜角（Tilt / Azimuth）笔刷动力学闭环                       | M2 输入采集          | ✅ 已完成 |
-| `M6-01` | M6 · GPU 瓦片与大画布性能 | 真正 GPU Tile Atlas 分块合成 + 瓦片 LZ4 压缩与磁盘换出           | M5-01                | ⬜ 待开始 |
-| `M6-02` | M6 · GPU 瓦片与大画布性能 | 纹理 / 自定义位图笔尖与大尺寸湿画混色（200px+）GPU Compute 化    | M6-01                | ⬜ 待开始 |
+| `M6-01` | M6 · GPU 瓦片与大画布性能 | 真正 GPU Tile Atlas 分块合成 + 瓦片 LZ4 压缩与磁盘换出           | M5-01                | ✅ 已完成 |
+| `M6-02` | M6 · GPU 瓦片与大画布性能 | 纹理 / 自定义位图笔尖与大尺寸湿画混色（200px+）GPU Compute 化    | M6-01                | ✅ 已完成 |
 | `M6-03` | M6 · GPU 瓦片与大画布性能 | 重型滤镜与液化 / 网格变形实时 GPU 预览                           | M6-01                | ⬜ 待开始 |
 | `M7-01` | M7 · 硬件驱动、排版与色彩 | 真正的 Windows 原生 Wintab（`wintab32.dll`）对接与多设备回归     | M2 输入线程          | ⬜ 待开始 |
 | `M7-02` | M7 · 硬件驱动、排版与色彩 | 画布内直接编辑文字体验（光标/选区/IME/旋转缩放框/富排版）        | M4 `TextLayerSpec`   | ⬜ 待开始 |
@@ -108,6 +108,8 @@ title: Studio Pro Roadmap (M5–M8)
 - **明确不做**：不将云端协作房间（Web 版 `P13`）迁移到原生 GPU Tile Atlas。
 
 #### `M6-02` 纹理 / 自定义位图笔尖与大尺寸湿画混色（200px+）GPU Compute 化
+
+- **状态**：✅ 已完成（2026-12-10：统一 64 字节 `GpuLiveDab` 并升级 `brush_stamp.wgsl` / `live_dab.wgsl`，落地旋转椭圆、自定义位图笔尖、自定义纸纹、4 种程序化纹理、湿边、`dilution` 与二值笔及多瓦片一次提交批处理；新增 `shaders/wet_mix.wgsl` + `GpuWetMixSession` 持久稀疏 GPU 瓦片槽位池与 `sample_and_mix_bucket` / `stamp_mixed_dab` / `blit_wet_mix_to_committed` 三段式零停顿混色管线，并在 `StudioController` / SDL3 / macOS FFI 与 `4096×4096` 250px 基准测试中完成接入与容差校验）
 
 - **现状基线**：`crates/saier-gpu/src/engine.rs` 中的 WGSL Compute 热路径仅加速「圆形、无纹理、非二值」dab；凡开启 `smudge`/水彩混色、纸纹或自定义位图笔尖（`.saierbrush` / `.abr`），均回退至 CPU 瓦片光栅化路径，在 200px–500px 大笔刷下帧率压力显著高于 SAI2。
 - **目标范围**：

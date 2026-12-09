@@ -1,0 +1,1669 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use bytemuck::{Pod, Zeroable};
+use wgpu::util::DeviceExt;
+
+use saier_brush::{
+    touched_tile_range_for_dab, BrushDab, CustomBrushTexture, CustomBrushTip, SmudgeConfig,
+    SmudgeState,
+};
+use saier_scene::{TileBuffer, TileCoord, TILE_SIZE};
+
+use crate::engine::{GpuError, GpuLiveDab};
+use crate::tile_atlas::PAGE_TABLE_UNMAPPED;
+
+const INITIAL_WET_MIX_SLOTS: u32 = 64;
+const MAX_WET_MIX_SLOTS: u32 = 512;
+const TILE_PIXELS: usize = (TILE_SIZE as usize) * (TILE_SIZE as usize);
+const WORKING_TILE_BYTES: usize = TILE_PIXELS * 8;
+const BELOW_TILE_BYTES: usize = TILE_PIXELS * 4;
+
+/// CPU tile data staged for lazy upload into a [`GpuWetMixSession`].
+#[derive(Clone, Debug)]
+pub struct PendingWetMixTile {
+    pub coord: TileCoord,
+    pub active_tile: Option<TileBuffer>,
+    pub sample_tile: Option<TileBuffer>,
+    pub below_rgba8: Option<Vec<u8>>,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+struct WetMixParamsGpu {
+    canvas_size: [u32; 2],
+    grid_size: [u32; 2],
+    tip_size: [u32; 2],
+    paper_size: [u32; 2],
+    has_tip: u32,
+    has_paper: u32,
+    lock_alpha: u32,
+    keep_opacity: u32,
+    sample_all: u32,
+    persistence: f32,
+    strength: f32,
+    blending: f32,
+    dilution: f32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+    paint_load: [f32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<WetMixParamsGpu>() == 96);
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+struct WetMixStepUniform {
+    dab_index: u32,
+    sample_min_x: i32,
+    sample_min_y: i32,
+    sample_w: u32,
+    sample_h: u32,
+    stamp_x0: i32,
+    stamp_y0: i32,
+    stamp_x1: i32,
+    stamp_y1: i32,
+    blit_count: u32,
+    blit_base: u32,
+    _pad1: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<WetMixStepUniform>() == 48);
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+struct WetMixStateGpu {
+    bucket_rgba: [f32; 4],
+    mixed_dab_rgba: [f32; 4],
+    initialized: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<WetMixStateGpu>() == 48);
+
+pub(crate) struct WetMixPipelines {
+    bgl_common: wgpu::BindGroupLayout,
+    bgl_sample: wgpu::BindGroupLayout,
+    bgl_stamp: wgpu::BindGroupLayout,
+    bgl_blit: wgpu::BindGroupLayout,
+    sample_pipeline: wgpu::ComputePipeline,
+    stamp_pipeline: wgpu::ComputePipeline,
+    blit_pipeline: wgpu::ComputePipeline,
+    step_stride: usize,
+    dummy_tex_view: wgpu::TextureView,
+}
+
+impl WetMixPipelines {
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("saier-wet-mix-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/wet_mix.wgsl").into()),
+        });
+
+        let step_align = device.limits().min_uniform_buffer_offset_alignment.max(1) as usize;
+        let step_size = std::mem::size_of::<WetMixStepUniform>();
+        let step_stride = step_size.div_ceil(step_align) * step_align;
+
+        let bgl_common = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("saier-wet-mix-common-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: std::num::NonZeroU64::new(step_size as u64),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let bgl_sample = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("saier-wet-mix-sample-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let bgl_stamp = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("saier-wet-mix-stamp-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let bgl_blit = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("saier-wet-mix-blit-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let sample_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("saier-wet-mix-sample-layout"),
+            bind_group_layouts: &[Some(&bgl_common), Some(&bgl_sample)],
+            immediate_size: 0,
+        });
+        let stamp_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("saier-wet-mix-stamp-layout"),
+            bind_group_layouts: &[Some(&bgl_common), Some(&bgl_stamp)],
+            immediate_size: 0,
+        });
+        let blit_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("saier-wet-mix-blit-layout"),
+            bind_group_layouts: &[Some(&bgl_common), Some(&bgl_blit)],
+            immediate_size: 0,
+        });
+
+        let sample_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("saier-wet-mix-sample-pipeline"),
+            layout: Some(&sample_layout),
+            module: &shader,
+            entry_point: Some("sample_and_mix_bucket"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        let stamp_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("saier-wet-mix-stamp-pipeline"),
+            layout: Some(&stamp_layout),
+            module: &shader,
+            entry_point: Some("stamp_mixed_dab"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        let blit_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("saier-wet-mix-blit-pipeline"),
+            layout: Some(&blit_layout),
+            module: &shader,
+            entry_point: Some("blit_wet_mix_to_committed"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+
+        let dummy_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("saier-wet-mix-dummy-r8"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let dummy_tex_view = dummy_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        Self {
+            bgl_common,
+            bgl_sample,
+            bgl_stamp,
+            bgl_blit,
+            sample_pipeline,
+            stamp_pipeline,
+            blit_pipeline,
+            step_stride,
+            dummy_tex_view,
+        }
+    }
+}
+
+pub(crate) fn create_r8_texture(
+    device: &wgpu::Device,
+    label: &str,
+    w: u32,
+    h: u32,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: w.max(1),
+            height: h.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
+}
+
+pub(crate) fn write_r8_texture(
+    queue: &wgpu::Queue,
+    tex: &wgpu::Texture,
+    w: u32,
+    h: u32,
+    alpha: &[u8],
+) {
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        alpha,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(w),
+            rows_per_image: Some(h),
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
+}
+
+/// Uploads `alpha` (`w * h` bytes) into `tex` via a mapped staging buffer and `encoder.copy_buffer_to_texture`
+/// so compute-only paths never emit unsubmitted `queue.write_*` transfers outside `PresentFrame::begin_frame()`.
+pub(crate) fn stage_r8_texture_copy(
+    device: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    tex: &wgpu::Texture,
+    w: u32,
+    h: u32,
+    alpha: &[u8],
+) -> wgpu::Buffer {
+    let w_usize = w.max(1) as usize;
+    let h_usize = h.max(1) as usize;
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+    let padded_row = w_usize.div_ceil(align) * align;
+    let mut padded = vec![0u8; padded_row * h_usize];
+    for row in 0..h_usize {
+        let src_start = row * w_usize;
+        let src_end = (src_start + w_usize).min(alpha.len());
+        if src_start < src_end {
+            let len = src_end - src_start;
+            padded[row * padded_row..row * padded_row + len]
+                .copy_from_slice(&alpha[src_start..src_end]);
+        }
+    }
+    let staging = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("saier-r8-staging"),
+        contents: &padded,
+        usage: wgpu::BufferUsages::COPY_SRC,
+    });
+    encoder.copy_buffer_to_texture(
+        wgpu::TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_row as u32),
+                rows_per_image: Some(h.max(1)),
+            },
+        },
+        wgpu::TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::Extent3d {
+            width: w.max(1),
+            height: h.max(1),
+            depth_or_array_layers: 1,
+        },
+    );
+    staging
+}
+
+fn device_max_wet_mix_slots(device: &wgpu::Device) -> u32 {
+    let limits = device.limits();
+    let max_binding = limits.max_storage_buffer_binding_size as usize;
+    let max_buf = limits.max_buffer_size as usize;
+    let allowed = (max_binding / WORKING_TILE_BYTES)
+        .min(max_buf / WORKING_TILE_BYTES)
+        .min(MAX_WET_MIX_SLOTS as usize);
+    (allowed as u32).max(INITIAL_WET_MIX_SLOTS)
+}
+
+/// Persistent GPU compute session for high-speed 200px+ smudge and watercolor mixing strokes.
+///
+/// Keeps touched working tiles resident in GPU storage buffers throughout the stroke without
+/// intermediate CPU-GPU readback stalls, blitting dirty regions directly into `committed_tex`
+/// per frame and reading modified tiles back once on pen-up.
+pub struct GpuWetMixSession {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    pipelines: Arc<WetMixPipelines>,
+    canvas_w: u32,
+    canvas_h: u32,
+    grid_w: u32,
+    grid_h: u32,
+    max_slots: u32,
+    sample_all: bool,
+    config: SmudgeConfig,
+    lock_alpha: bool,
+    params: WetMixParamsGpu,
+    params_buf: wgpu::Buffer,
+    step_buf: wgpu::Buffer,
+    step_cap: usize,
+    step_used: usize,
+    dab_buf: wgpu::Buffer,
+    dab_cap: usize,
+    dab_used: usize,
+    page_table_cpu: Vec<u32>,
+    page_table_buf: wgpu::Buffer,
+    wet_state_buf: wgpu::Buffer,
+    working_buf: wgpu::Buffer,
+    below_buf: wgpu::Buffer,
+    sample_buf: Option<wgpu::Buffer>,
+    blit_list_buf: wgpu::Buffer,
+    blit_list_cap: usize,
+    blit_list_used: usize,
+    slot_map: HashMap<TileCoord, u32>,
+    slot_coords: Vec<TileCoord>,
+    cap_slots: u32,
+    capacity_exceeded: bool,
+    tip_tex: Option<(wgpu::Texture, wgpu::TextureView)>,
+    paper_tex: Option<(wgpu::Texture, wgpu::TextureView)>,
+    pending_tip_upload: Option<(u32, u32, Vec<u8>)>,
+    pending_paper_upload: Option<(u32, u32, Vec<u8>)>,
+    bg_common: wgpu::BindGroup,
+    bg_sample: wgpu::BindGroup,
+    bg_stamp: wgpu::BindGroup,
+}
+
+impl GpuWetMixSession {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn begin(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        pipelines: Arc<WetMixPipelines>,
+        canvas_w: u32,
+        canvas_h: u32,
+        config: SmudgeConfig,
+        lock_alpha: bool,
+        sample_all: bool,
+        custom_texture: Option<&CustomBrushTexture>,
+        custom_tip: Option<&CustomBrushTip>,
+    ) -> Self {
+        let cw = canvas_w.max(1);
+        let ch = canvas_h.max(1);
+        let grid_w = cw.div_ceil(TILE_SIZE).max(1);
+        let grid_h = ch.div_ceil(TILE_SIZE).max(1);
+        let pt_len = (grid_w as usize).saturating_mul(grid_h as usize).max(1);
+        let max_slots = device_max_wet_mix_slots(&device);
+
+        let (tip_tex, pending_tip_upload, tip_size, has_tip) = if let Some(tip) = custom_tip {
+            let pair = create_r8_texture(&device, "saier-wet-mix-tip", tip.width, tip.height);
+            (
+                Some(pair),
+                Some((tip.width, tip.height, tip.alpha.clone())),
+                [tip.width, tip.height],
+                1u32,
+            )
+        } else {
+            (None, None, [1, 1], 0u32)
+        };
+
+        let (paper_tex, pending_paper_upload, paper_size, has_paper) =
+            if let Some(tex) = custom_texture {
+                let pair = create_r8_texture(&device, "saier-wet-mix-paper", tex.width, tex.height);
+                (
+                    Some(pair),
+                    Some((tex.width, tex.height, tex.alpha.clone())),
+                    [tex.width, tex.height],
+                    1u32,
+                )
+            } else {
+                (None, None, [1, 1], 0u32)
+            };
+
+        let params = WetMixParamsGpu {
+            canvas_size: [cw, ch],
+            grid_size: [grid_w, grid_h],
+            tip_size,
+            paper_size,
+            has_tip,
+            has_paper,
+            lock_alpha: u32::from(lock_alpha),
+            keep_opacity: u32::from(config.keep_opacity),
+            sample_all: u32::from(sample_all),
+            persistence: config.persistence,
+            strength: config.strength,
+            blending: config.blending,
+            dilution: config.dilution,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+            paint_load: config.paint_load,
+        };
+        let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("saier-wet-mix-params"),
+            contents: bytemuck::bytes_of(&params),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+
+        let step_cap = 256usize;
+        let step_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("saier-wet-mix-steps"),
+            size: (step_cap * pipelines.step_stride) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let dab_cap = 256usize;
+        let dab_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("saier-wet-mix-dabs"),
+            size: (dab_cap * std::mem::size_of::<GpuLiveDab>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let page_table_cpu = vec![PAGE_TABLE_UNMAPPED; pt_len];
+        let page_table_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("saier-wet-mix-page-table"),
+            contents: bytemuck::cast_slice(&page_table_cpu),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let init_state = WetMixStateGpu {
+            bucket_rgba: [0.0; 4],
+            mixed_dab_rgba: [0.0; 4],
+            initialized: 0,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        let wet_state_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("saier-wet-mix-state"),
+            contents: bytemuck::bytes_of(&init_state),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        });
+
+        let cap_slots = INITIAL_WET_MIX_SLOTS.min(max_slots);
+        let working_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("saier-wet-mix-working-tiles"),
+            size: (cap_slots as usize * WORKING_TILE_BYTES) as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let below_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("saier-wet-mix-below-tiles"),
+            size: (cap_slots as usize * BELOW_TILE_BYTES) as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let sample_buf = sample_all.then(|| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("saier-wet-mix-sample-tiles"),
+                size: (cap_slots as usize * WORKING_TILE_BYTES) as u64,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            })
+        });
+
+        let blit_list_cap = MAX_WET_MIX_SLOTS as usize;
+        let blit_list_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("saier-wet-mix-blit-list"),
+            size: (blit_list_cap * 16) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let bg_common = Self::build_common_bg(
+            &device,
+            &pipelines,
+            &params_buf,
+            &step_buf,
+            &dab_buf,
+            &page_table_buf,
+            tip_tex.as_ref().map(|(_, v)| v),
+            paper_tex.as_ref().map(|(_, v)| v),
+        );
+        let bg_sample = Self::build_sample_bg(
+            &device,
+            &pipelines,
+            sample_buf.as_ref().unwrap_or(&working_buf),
+            &wet_state_buf,
+        );
+        let bg_stamp = Self::build_stamp_bg(&device, &pipelines, &wet_state_buf, &working_buf);
+
+        Self {
+            device,
+            queue,
+            pipelines,
+            canvas_w: cw,
+            canvas_h: ch,
+            grid_w,
+            grid_h,
+            max_slots,
+            sample_all,
+            config,
+            lock_alpha,
+            params,
+            params_buf,
+            step_buf,
+            step_cap,
+            step_used: 0,
+            dab_buf,
+            dab_cap,
+            dab_used: 0,
+            page_table_cpu,
+            page_table_buf,
+            wet_state_buf,
+            working_buf,
+            below_buf,
+            sample_buf,
+            blit_list_buf,
+            blit_list_cap,
+            blit_list_used: 0,
+            slot_map: HashMap::new(),
+            slot_coords: Vec::new(),
+            cap_slots,
+            capacity_exceeded: false,
+            tip_tex,
+            paper_tex,
+            pending_tip_upload,
+            pending_paper_upload,
+            bg_common,
+            bg_sample,
+            bg_stamp,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_common_bg(
+        device: &wgpu::Device,
+        pipelines: &WetMixPipelines,
+        params_buf: &wgpu::Buffer,
+        step_buf: &wgpu::Buffer,
+        dab_buf: &wgpu::Buffer,
+        page_table_buf: &wgpu::Buffer,
+        tip_view: Option<&wgpu::TextureView>,
+        paper_view: Option<&wgpu::TextureView>,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("saier-wet-mix-common-bg"),
+            layout: &pipelines.bgl_common,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: step_buf,
+                        offset: 0,
+                        size: std::num::NonZeroU64::new(
+                            std::mem::size_of::<WetMixStepUniform>() as u64
+                        ),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: dab_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: page_table_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(
+                        tip_view.unwrap_or(&pipelines.dummy_tex_view),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(
+                        paper_view.unwrap_or(&pipelines.dummy_tex_view),
+                    ),
+                },
+            ],
+        })
+    }
+
+    fn build_sample_bg(
+        device: &wgpu::Device,
+        pipelines: &WetMixPipelines,
+        sample_src_buf: &wgpu::Buffer,
+        wet_state_buf: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("saier-wet-mix-sample-bg"),
+            layout: &pipelines.bgl_sample,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: sample_src_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wet_state_buf.as_entire_binding(),
+                },
+            ],
+        })
+    }
+
+    fn build_stamp_bg(
+        device: &wgpu::Device,
+        pipelines: &WetMixPipelines,
+        wet_state_buf: &wgpu::Buffer,
+        working_buf: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("saier-wet-mix-stamp-bg"),
+            layout: &pipelines.bgl_stamp,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wet_state_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: working_buf.as_entire_binding(),
+                },
+            ],
+        })
+    }
+
+    fn rebuild_common_bg(&mut self) {
+        self.bg_common = Self::build_common_bg(
+            &self.device,
+            &self.pipelines,
+            &self.params_buf,
+            &self.step_buf,
+            &self.dab_buf,
+            &self.page_table_buf,
+            self.tip_tex.as_ref().map(|(_, v)| v),
+            self.paper_tex.as_ref().map(|(_, v)| v),
+        );
+    }
+
+    /// Returns active brush smudge configuration for trajectory metadata.
+    #[must_use]
+    pub const fn config(&self) -> SmudgeConfig {
+        self.config
+    }
+
+    #[must_use]
+    pub const fn sample_all(&self) -> bool {
+        self.sample_all
+    }
+
+    #[must_use]
+    pub const fn lock_alpha(&self) -> bool {
+        self.lock_alpha
+    }
+
+    /// Maximum number of resident GPU tile slots permitted by the active device limits.
+    #[must_use]
+    pub const fn max_slots(&self) -> u32 {
+        self.max_slots
+    }
+
+    /// Returns `true` if `coord` already resides in the GPU tile pool.
+    #[must_use]
+    pub fn has_tile(&self, coord: TileCoord) -> bool {
+        self.slot_map.contains_key(&coord)
+    }
+
+    /// Returns every tile coordinate currently allocated in this session.
+    #[must_use]
+    pub fn resident_coords(&self) -> &[TileCoord] {
+        &self.slot_coords
+    }
+
+    fn pad_below_tile(&self, coord: TileCoord, below_rgba8: Option<&[u8]>) -> Vec<u8> {
+        let Some(below) = below_rgba8 else {
+            return vec![0u8; BELOW_TILE_BYTES];
+        };
+        let ox = (coord.x as u32) * TILE_SIZE;
+        let oy = (coord.y as u32) * TILE_SIZE;
+        let vw = (self.canvas_w.saturating_sub(ox)).min(TILE_SIZE) as usize;
+        let vh = (self.canvas_h.saturating_sub(oy)).min(TILE_SIZE) as usize;
+        let expected = vw * vh * 4;
+        if below.len() != expected {
+            return vec![0u8; BELOW_TILE_BYTES];
+        }
+        if vw == TILE_SIZE as usize && vh == TILE_SIZE as usize {
+            return below.to_vec();
+        }
+        let mut padded = vec![0u8; BELOW_TILE_BYTES];
+        for row in 0..vh {
+            let src = &below[row * vw * 4..(row + 1) * vw * 4];
+            let dst_off = row * (TILE_SIZE as usize) * 4;
+            padded[dst_off..dst_off + vw * 4].copy_from_slice(src);
+        }
+        padded
+    }
+
+    fn allocate_slot_and_grow(
+        &mut self,
+        coord: TileCoord,
+        encoder: Option<&mut wgpu::CommandEncoder>,
+    ) -> Option<u32> {
+        if coord.x < 0
+            || coord.y < 0
+            || (coord.x as u32) >= self.grid_w
+            || (coord.y as u32) >= self.grid_h
+        {
+            return None;
+        }
+        if let Some(&slot) = self.slot_map.get(&coord) {
+            return Some(slot);
+        }
+        let next_slot = self.slot_coords.len() as u32;
+        if next_slot >= self.max_slots {
+            self.capacity_exceeded = true;
+            return None;
+        }
+        if next_slot >= self.cap_slots {
+            let new_cap = (self.cap_slots * 2).min(self.max_slots);
+            self.grow_tile_buffers(new_cap, encoder);
+        }
+        self.slot_map.insert(coord, next_slot);
+        self.slot_coords.push(coord);
+        let pt_idx = (coord.y as usize) * (self.grid_w as usize) + (coord.x as usize);
+        self.page_table_cpu[pt_idx] = next_slot;
+        Some(next_slot)
+    }
+
+    /// Ensures the tile at `coord` is uploaded to its GPU slot.
+    ///
+    /// Callers in desktop/macOS interactive loops MUST invoke this only after a
+    /// swapchain frame is acquired via `begin_frame()`.
+    pub fn ensure_tile_uploaded(
+        &mut self,
+        coord: TileCoord,
+        active_tile: Option<&TileBuffer>,
+        sample_tile: Option<&TileBuffer>,
+        below_rgba8: Option<&[u8]>,
+    ) -> bool {
+        self.ensure_tile_uploaded_with_encoder(None, coord, active_tile, sample_tile, below_rgba8)
+    }
+
+    /// Ensures the tile at `coord` is uploaded, encoding any pool-growth copies directly into
+    /// `encoder` so callers chaining multiple batches on a single encoder stay stream-ordered.
+    pub fn ensure_tile_uploaded_with_encoder(
+        &mut self,
+        mut encoder: Option<&mut wgpu::CommandEncoder>,
+        coord: TileCoord,
+        active_tile: Option<&TileBuffer>,
+        sample_tile: Option<&TileBuffer>,
+        below_rgba8: Option<&[u8]>,
+    ) -> bool {
+        if self.slot_map.contains_key(&coord) {
+            return true;
+        }
+        let use_encoder_copy = encoder.is_some();
+        let Some(next_slot) = self.allocate_slot_and_grow(coord, encoder.as_deref_mut()) else {
+            return false;
+        };
+
+        let work_offset = (next_slot as u64) * (WORKING_TILE_BYTES as u64);
+        let below_offset = (next_slot as u64) * (BELOW_TILE_BYTES as u64);
+        let pt_idx = (coord.y as usize) * (self.grid_w as usize) + (coord.x as usize);
+
+        if let Some(enc) = encoder {
+            let work_staging = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("saier-wet-mix-work-stage"),
+                    contents: &active_tile.map_or_else(
+                        || vec![0u8; WORKING_TILE_BYTES],
+                        |t| bytemuck::cast_slice(t.as_pixels()).to_vec(),
+                    ),
+                    usage: wgpu::BufferUsages::COPY_SRC,
+                });
+            enc.copy_buffer_to_buffer(
+                &work_staging,
+                0,
+                &self.working_buf,
+                work_offset,
+                WORKING_TILE_BYTES as u64,
+            );
+
+            if let Some(sample_buf) = &self.sample_buf {
+                let sample_staging =
+                    self.device
+                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("saier-wet-mix-sample-stage"),
+                            contents: &sample_tile.map_or_else(
+                                || vec![0u8; WORKING_TILE_BYTES],
+                                |t| bytemuck::cast_slice(t.as_pixels()).to_vec(),
+                            ),
+                            usage: wgpu::BufferUsages::COPY_SRC,
+                        });
+                enc.copy_buffer_to_buffer(
+                    &sample_staging,
+                    0,
+                    sample_buf,
+                    work_offset,
+                    WORKING_TILE_BYTES as u64,
+                );
+            }
+
+            let below_bytes = self.pad_below_tile(coord, below_rgba8);
+            let below_staging = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("saier-wet-mix-below-stage"),
+                    contents: &below_bytes,
+                    usage: wgpu::BufferUsages::COPY_SRC,
+                });
+            enc.copy_buffer_to_buffer(
+                &below_staging,
+                0,
+                &self.below_buf,
+                below_offset,
+                BELOW_TILE_BYTES as u64,
+            );
+
+            let pt_staging = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("saier-wet-mix-pt-stage"),
+                    contents: bytemuck::bytes_of(&next_slot),
+                    usage: wgpu::BufferUsages::COPY_SRC,
+                });
+            enc.copy_buffer_to_buffer(&pt_staging, 0, &self.page_table_buf, (pt_idx * 4) as u64, 4);
+        } else {
+            let _ = use_encoder_copy;
+            if let Some(tile) = active_tile {
+                self.queue.write_buffer(
+                    &self.working_buf,
+                    work_offset,
+                    bytemuck::cast_slice(tile.as_pixels()),
+                );
+            } else {
+                let zero_work = vec![0u8; WORKING_TILE_BYTES];
+                self.queue
+                    .write_buffer(&self.working_buf, work_offset, &zero_work);
+            }
+
+            if let Some(sample_buf) = &self.sample_buf {
+                if let Some(st) = sample_tile {
+                    self.queue.write_buffer(
+                        sample_buf,
+                        work_offset,
+                        bytemuck::cast_slice(st.as_pixels()),
+                    );
+                } else {
+                    let zero_work = vec![0u8; WORKING_TILE_BYTES];
+                    self.queue.write_buffer(sample_buf, work_offset, &zero_work);
+                }
+            }
+
+            let below_bytes = self.pad_below_tile(coord, below_rgba8);
+            self.queue
+                .write_buffer(&self.below_buf, below_offset, &below_bytes);
+
+            self.queue.write_buffer(
+                &self.page_table_buf,
+                (pt_idx * 4) as u64,
+                bytemuck::bytes_of(&next_slot),
+            );
+        }
+
+        true
+    }
+
+    fn grow_tile_buffers(&mut self, new_cap: u32, encoder: Option<&mut wgpu::CommandEncoder>) {
+        if new_cap <= self.cap_slots {
+            return;
+        }
+        let old_work_bytes = (self.cap_slots as u64) * (WORKING_TILE_BYTES as u64);
+        let new_work_bytes = (new_cap as u64) * (WORKING_TILE_BYTES as u64);
+        let new_working = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("saier-wet-mix-working-tiles"),
+            size: new_work_bytes,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+
+        let old_below_bytes = (self.cap_slots as u64) * (BELOW_TILE_BYTES as u64);
+        let new_below_bytes = (new_cap as u64) * (BELOW_TILE_BYTES as u64);
+        let new_below = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("saier-wet-mix-below-tiles"),
+            size: new_below_bytes,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+
+        let new_sample = self.sample_all.then(|| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("saier-wet-mix-sample-tiles"),
+                size: new_work_bytes,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            })
+        });
+
+        if let Some(ext_enc) = encoder {
+            ext_enc.copy_buffer_to_buffer(&self.working_buf, 0, &new_working, 0, old_work_bytes);
+            ext_enc.copy_buffer_to_buffer(&self.below_buf, 0, &new_below, 0, old_below_bytes);
+            if let (Some(old_s), Some(new_s)) = (&self.sample_buf, &new_sample) {
+                ext_enc.copy_buffer_to_buffer(old_s, 0, new_s, 0, old_work_bytes);
+            }
+        } else {
+            let mut enc = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("saier-wet-mix-grow-tiles"),
+                });
+            enc.copy_buffer_to_buffer(&self.working_buf, 0, &new_working, 0, old_work_bytes);
+            enc.copy_buffer_to_buffer(&self.below_buf, 0, &new_below, 0, old_below_bytes);
+            if let (Some(old_s), Some(new_s)) = (&self.sample_buf, &new_sample) {
+                enc.copy_buffer_to_buffer(old_s, 0, new_s, 0, old_work_bytes);
+            }
+            self.queue.submit(Some(enc.finish()));
+        }
+
+        self.working_buf = new_working;
+        self.below_buf = new_below;
+        self.sample_buf = new_sample;
+        self.cap_slots = new_cap;
+        self.bg_sample = Self::build_sample_bg(
+            &self.device,
+            &self.pipelines,
+            self.sample_buf.as_ref().unwrap_or(&self.working_buf),
+            &self.wet_state_buf,
+        );
+        self.bg_stamp = Self::build_stamp_bg(
+            &self.device,
+            &self.pipelines,
+            &self.wet_state_buf,
+            &self.working_buf,
+        );
+    }
+
+    fn flush_asset_uploads(&mut self, encoder: &mut wgpu::CommandEncoder) -> Vec<wgpu::Buffer> {
+        let mut staged = Vec::new();
+        if let Some((w, h, alpha)) = self.pending_tip_upload.take() {
+            if let Some((tex, _)) = &self.tip_tex {
+                staged.push(stage_r8_texture_copy(
+                    &self.device,
+                    encoder,
+                    tex,
+                    w,
+                    h,
+                    &alpha,
+                ));
+            }
+        }
+        if let Some((w, h, alpha)) = self.pending_paper_upload.take() {
+            if let Some((tex, _)) = &self.paper_tex {
+                staged.push(stage_r8_texture_copy(
+                    &self.device,
+                    encoder,
+                    tex,
+                    w,
+                    h,
+                    &alpha,
+                ));
+            }
+        }
+        staged
+    }
+
+    /// Updates custom brush tip / paper texture assets by allocating versioned uniform/texture
+    /// state so prior unsubmitted passes retain their bindings safely.
+    pub fn set_assets(
+        &mut self,
+        custom_texture: Option<&CustomBrushTexture>,
+        custom_tip: Option<&CustomBrushTip>,
+    ) {
+        let mut changed = false;
+        match custom_tip {
+            Some(tip) => {
+                self.tip_tex = Some(create_r8_texture(
+                    &self.device,
+                    "saier-wet-mix-tip",
+                    tip.width,
+                    tip.height,
+                ));
+                self.pending_tip_upload = Some((tip.width, tip.height, tip.alpha.clone()));
+                self.params.tip_size = [tip.width, tip.height];
+                self.params.has_tip = 1;
+                changed = true;
+            }
+            None if self.params.has_tip != 0 => {
+                self.tip_tex = None;
+                self.pending_tip_upload = None;
+                self.params.tip_size = [1, 1];
+                self.params.has_tip = 0;
+                changed = true;
+            }
+            None => {}
+        }
+        match custom_texture {
+            Some(tex) => {
+                self.paper_tex = Some(create_r8_texture(
+                    &self.device,
+                    "saier-wet-mix-paper",
+                    tex.width,
+                    tex.height,
+                ));
+                self.pending_paper_upload = Some((tex.width, tex.height, tex.alpha.clone()));
+                self.params.paper_size = [tex.width, tex.height];
+                self.params.has_paper = 1;
+                changed = true;
+            }
+            None if self.params.has_paper != 0 => {
+                self.paper_tex = None;
+                self.pending_paper_upload = None;
+                self.params.paper_size = [1, 1];
+                self.params.has_paper = 0;
+                changed = true;
+            }
+            None => {}
+        }
+        if changed {
+            self.params_buf = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("saier-wet-mix-params"),
+                    contents: bytemuck::bytes_of(&self.params),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+            self.rebuild_common_bg();
+        }
+    }
+
+    /// Records GPU wet-mixing passes for `dabs` into `encoder` without blitting to swapchain textures.
+    ///
+    /// Returns touched document-space dirty rects `[x, y, width, height]` rounded to tile boundaries.
+    pub fn record_dabs(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        dabs: &[BrushDab],
+    ) -> Vec<[u32; 4]> {
+        self.record_dabs_internal(encoder, None, dabs, false)
+    }
+
+    /// Records GPU wet-mixing passes for `dabs` AND composites the dirty tiles into
+    /// `committed_storage_view` (`Rgba8Unorm` `STORAGE_BINDING`) in the same encoder.
+    ///
+    /// Returns touched document-space dirty rects `[x, y, width, height]` for mipmap updates.
+    pub fn record_dabs_and_blit(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        committed_storage_view: &wgpu::TextureView,
+        dabs: &[BrushDab],
+    ) -> Vec<[u32; 4]> {
+        self.record_dabs_internal(encoder, Some(committed_storage_view), dabs, false)
+    }
+
+    fn write_or_stage(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        stage_on_encoder: bool,
+        target: &wgpu::Buffer,
+        offset: u64,
+        data: &[u8],
+    ) {
+        if stage_on_encoder {
+            let staging = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("saier-wet-mix-copy-stage"),
+                    contents: data,
+                    usage: wgpu::BufferUsages::COPY_SRC,
+                });
+            encoder.copy_buffer_to_buffer(&staging, 0, target, offset, data.len() as u64);
+        } else {
+            self.queue.write_buffer(target, offset, data);
+        }
+    }
+
+    fn record_dabs_internal(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        committed_storage_view: Option<&wgpu::TextureView>,
+        dabs: &[BrushDab],
+        stage_on_encoder: bool,
+    ) -> Vec<[u32; 4]> {
+        if dabs.is_empty() {
+            return Vec::new();
+        }
+        let _asset_staging = self.flush_asset_uploads(encoder);
+
+        let needs_blit_step = committed_storage_view.is_some();
+        let total_steps = dabs.len() + usize::from(needs_blit_step);
+
+        let mut rebuild_common = false;
+        if self.dab_used + dabs.len() > self.dab_cap {
+            let new_cap = (self.dab_used + dabs.len()).next_power_of_two().max(256);
+            self.dab_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("saier-wet-mix-dabs"),
+                size: (new_cap * std::mem::size_of::<GpuLiveDab>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.dab_cap = new_cap;
+            self.dab_used = 0;
+            rebuild_common = true;
+        }
+        if self.step_used + total_steps > self.step_cap {
+            let new_cap = (self.step_used + total_steps).next_power_of_two().max(256);
+            self.step_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("saier-wet-mix-steps"),
+                size: (new_cap * self.pipelines.step_stride) as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.step_cap = new_cap;
+            self.step_used = 0;
+            rebuild_common = true;
+        }
+        if rebuild_common {
+            self.rebuild_common_bg();
+        }
+
+        let dab_base = self.dab_used;
+        let gpu_dabs: Vec<GpuLiveDab> = dabs.iter().map(GpuLiveDab::from_brush_dab).collect();
+        self.write_or_stage(
+            encoder,
+            stage_on_encoder,
+            &self.dab_buf,
+            (dab_base * std::mem::size_of::<GpuLiveDab>()) as u64,
+            bytemuck::cast_slice(&gpu_dabs),
+        );
+        self.dab_used += dabs.len();
+
+        let step_base = self.step_used;
+        let mut step_bytes = vec![0u8; dabs.len() * self.pipelines.step_stride];
+        let mut stamp_dispatches = Vec::with_capacity(dabs.len());
+        let mut touched_coords: HashSet<TileCoord> = HashSet::new();
+        let grid_max_x = (self.grid_w * TILE_SIZE) as i32 - 1;
+        let grid_max_y = (self.grid_h * TILE_SIZE) as i32 - 1;
+
+        for (i, dab) in dabs.iter().enumerate() {
+            let sample_r = (dab.radius * 0.75).max(1.0);
+            let smin_x = (dab.x - sample_r).floor() as i32;
+            let smax_x = (dab.x + sample_r).ceil() as i32;
+            let smin_y = (dab.y - sample_r).floor() as i32;
+            let smax_y = (dab.y + sample_r).ceil() as i32;
+            let sw = (smax_x - smin_x + 1).max(1) as u32;
+            let sh = (smax_y - smin_y + 1).max(1) as u32;
+
+            let rot_pad = if self.params.has_tip != 0 && dab.rotation.abs() > 1e-4 {
+                (dab.radius * 1.45).ceil() as i32 + 1
+            } else {
+                dab.radius.ceil() as i32 + 1
+            };
+            let sx0 = (dab.x.floor() as i32 - rot_pad).clamp(0, grid_max_x);
+            let sx1 = (dab.x.ceil() as i32 + rot_pad).clamp(0, grid_max_x);
+            let sy0 = (dab.y.floor() as i32 - rot_pad).clamp(0, grid_max_y);
+            let sy1 = (dab.y.ceil() as i32 + rot_pad).clamp(0, grid_max_y);
+
+            let wg_x = if sx1 >= sx0 && dab.radius > 0.0 {
+                ((sx1 - sx0 + 1) as u32).div_ceil(16)
+            } else {
+                0
+            };
+            let wg_y = if sy1 >= sy0 && dab.radius > 0.0 {
+                ((sy1 - sy0 + 1) as u32).div_ceil(16)
+            } else {
+                0
+            };
+            stamp_dispatches.push((wg_x, wg_y));
+
+            let u = WetMixStepUniform {
+                dab_index: (dab_base + i) as u32,
+                sample_min_x: smin_x,
+                sample_min_y: smin_y,
+                sample_w: sw,
+                sample_h: sh,
+                stamp_x0: sx0,
+                stamp_y0: sy0,
+                stamp_x1: sx1,
+                stamp_y1: sy1,
+                blit_count: 0,
+                blit_base: 0,
+                _pad1: 0,
+            };
+            let off = i * self.pipelines.step_stride;
+            step_bytes[off..off + std::mem::size_of::<WetMixStepUniform>()]
+                .copy_from_slice(bytemuck::bytes_of(&u));
+
+            let (min_tx, max_tx, min_ty, max_ty) = touched_tile_range_for_dab(dab);
+            for ty in min_ty.max(0)..=max_ty.min(self.grid_h as i32 - 1) {
+                for tx in min_tx.max(0)..=max_tx.min(self.grid_w as i32 - 1) {
+                    let coord = TileCoord { x: tx, y: ty };
+                    if self.slot_map.contains_key(&coord) {
+                        touched_coords.insert(coord);
+                    }
+                }
+            }
+        }
+
+        self.write_or_stage(
+            encoder,
+            stage_on_encoder,
+            &self.step_buf,
+            (step_base * self.pipelines.step_stride) as u64,
+            &step_bytes,
+        );
+        self.step_used += dabs.len();
+
+        for (i, &(wg_x, wg_y)) in stamp_dispatches.iter().enumerate() {
+            let dyn_offset = ((step_base + i) * self.pipelines.step_stride) as u32;
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("saier-wet-mix-sample-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipelines.sample_pipeline);
+                pass.set_bind_group(0, &self.bg_common, &[dyn_offset]);
+                pass.set_bind_group(1, &self.bg_sample, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+            if wg_x > 0 && wg_y > 0 {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("saier-wet-mix-stamp-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipelines.stamp_pipeline);
+                pass.set_bind_group(0, &self.bg_common, &[dyn_offset]);
+                pass.set_bind_group(1, &self.bg_stamp, &[]);
+                pass.dispatch_workgroups(wg_x, wg_y, 1);
+            }
+        }
+
+        let mut dirty_rects = Vec::with_capacity(touched_coords.len());
+        let mut blit_entries = Vec::with_capacity(touched_coords.len());
+        let mut sorted_coords: Vec<TileCoord> = touched_coords.into_iter().collect();
+        sorted_coords.sort_unstable_by_key(|c| (c.y, c.x));
+        for coord in sorted_coords {
+            let ox = (coord.x as u32) * TILE_SIZE;
+            let oy = (coord.y as u32) * TILE_SIZE;
+            let vw = (self.canvas_w.saturating_sub(ox)).min(TILE_SIZE);
+            let vh = (self.canvas_h.saturating_sub(oy)).min(TILE_SIZE);
+            if vw > 0 && vh > 0 {
+                dirty_rects.push([ox, oy, vw, vh]);
+                if let Some(&slot) = self.slot_map.get(&coord) {
+                    blit_entries.push([coord.x as u32, coord.y as u32, slot, 0]);
+                }
+            }
+        }
+
+        if let Some(target_view) = committed_storage_view {
+            if !blit_entries.is_empty() {
+                if self.blit_list_used + blit_entries.len() > self.blit_list_cap {
+                    let new_cap = (self.blit_list_used + blit_entries.len())
+                        .next_power_of_two()
+                        .max(512);
+                    self.blit_list_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("saier-wet-mix-blit-list"),
+                        size: (new_cap * 16) as u64,
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    self.blit_list_cap = new_cap;
+                    self.blit_list_used = 0;
+                }
+                let blit_base = self.blit_list_used;
+                self.write_or_stage(
+                    encoder,
+                    stage_on_encoder,
+                    &self.blit_list_buf,
+                    (blit_base * 16) as u64,
+                    bytemuck::cast_slice(&blit_entries),
+                );
+                self.blit_list_used += blit_entries.len();
+
+                let blit_step_idx = self.step_used;
+                self.step_used += 1;
+                let blit_uniform = WetMixStepUniform {
+                    dab_index: 0,
+                    sample_min_x: 0,
+                    sample_min_y: 0,
+                    sample_w: 0,
+                    sample_h: 0,
+                    stamp_x0: 0,
+                    stamp_y0: 0,
+                    stamp_x1: 0,
+                    stamp_y1: 0,
+                    blit_count: blit_entries.len() as u32,
+                    blit_base: blit_base as u32,
+                    _pad1: 0,
+                };
+                self.write_or_stage(
+                    encoder,
+                    stage_on_encoder,
+                    &self.step_buf,
+                    (blit_step_idx * self.pipelines.step_stride) as u64,
+                    bytemuck::bytes_of(&blit_uniform),
+                );
+                let bg_blit = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("saier-wet-mix-blit-bg"),
+                    layout: &self.pipelines.bgl_blit,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: self.blit_list_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: self.working_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: self.below_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 7,
+                            resource: wgpu::BindingResource::TextureView(target_view),
+                        },
+                    ],
+                });
+                let dyn_offset = (blit_step_idx * self.pipelines.step_stride) as u32;
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("saier-wet-mix-blit-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipelines.blit_pipeline);
+                pass.set_bind_group(0, &self.bg_common, &[dyn_offset]);
+                pass.set_bind_group(1, &bg_blit, &[]);
+                let wg_tile = TILE_SIZE / 16;
+                pass.dispatch_workgroups(wg_tile, wg_tile, blit_entries.len() as u32);
+            }
+        }
+
+        dirty_rects
+    }
+
+    /// Submits `dabs` immediately on the GPU queue via mapped staging copies (zero `queue.write_*`).
+    pub fn submit_dabs(&mut self, dabs: &[BrushDab]) {
+        if dabs.is_empty() {
+            return;
+        }
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("saier-wet-mix-submit-dabs"),
+            });
+        let _ = self.record_dabs_internal(&mut encoder, None, dabs, true);
+        self.queue.submit(Some(encoder.finish()));
+    }
+
+    /// Stages any un-uploaded `pending_tiles`, executes trailing `dabs`, and reads back all
+    /// modified tiles + final [`SmudgeState`] in a single standalone submission with zero `queue.write_*`.
+    pub fn finish_with_tail_readback(
+        mut self,
+        pending_tiles: Vec<PendingWetMixTile>,
+        tail_dabs: &[BrushDab],
+    ) -> Result<(Vec<(TileCoord, TileBuffer)>, SmudgeState), GpuError> {
+        if self.capacity_exceeded {
+            return Err(GpuError::BufferMap(format!(
+                "GPU wet-mix tile capacity ({}) exceeded",
+                self.max_slots
+            )));
+        }
+
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("saier-wet-mix-finish-readback"),
+            });
+
+        for pt in pending_tiles {
+            let _ = self.ensure_tile_uploaded_with_encoder(
+                Some(&mut enc),
+                pt.coord,
+                pt.active_tile.as_ref(),
+                pt.sample_tile.as_ref(),
+                pt.below_rgba8.as_deref(),
+            );
+        }
+
+        if !tail_dabs.is_empty() {
+            let _ = self.record_dabs_internal(&mut enc, None, tail_dabs, true);
+        }
+
+        if self.capacity_exceeded {
+            drop(enc);
+            return Err(GpuError::BufferMap(format!(
+                "GPU wet-mix tile capacity ({}) exceeded",
+                self.max_slots
+            )));
+        }
+
+        let state_bytes = std::mem::size_of::<WetMixStateGpu>() as u64;
+        let state_readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("saier-wet-mix-state-readback"),
+            size: state_bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let tile_count = self.slot_coords.len();
+        let tiles_bytes = (tile_count * WORKING_TILE_BYTES) as u64;
+        let tiles_readback = (tile_count > 0).then(|| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("saier-wet-mix-tiles-readback"),
+                size: tiles_bytes,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+
+        enc.copy_buffer_to_buffer(&self.wet_state_buf, 0, &state_readback, 0, state_bytes);
+        if let Some(trb) = &tiles_readback {
+            enc.copy_buffer_to_buffer(&self.working_buf, 0, trb, 0, tiles_bytes);
+        }
+        self.queue.submit(Some(enc.finish()));
+
+        let state_slice = state_readback.slice(..);
+        let (stx, srx) = std::sync::mpsc::channel();
+        state_slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = stx.send(res);
+        });
+
+        let tiles_rx = tiles_readback.as_ref().map(|trb| {
+            let slice = trb.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+            rx
+        });
+
+        let _ = self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+
+        srx.recv()
+            .map_err(|e| GpuError::BufferMap(e.to_string()))?
+            .map_err(|e| GpuError::BufferMap(format!("{e:?}")))?;
+        let state_mapped = state_slice
+            .get_mapped_range()
+            .map_err(|e| GpuError::BufferMap(format!("{e:?}")))?;
+        let gpu_state: &WetMixStateGpu =
+            bytemuck::from_bytes(&state_mapped[..state_bytes as usize]);
+        let final_state = SmudgeState {
+            bucket_rgba: gpu_state.bucket_rgba,
+            initialized: gpu_state.initialized != 0,
+        };
+        drop(state_mapped);
+        state_readback.unmap();
+
+        let mut out_tiles = Vec::with_capacity(tile_count);
+        if let (Some(trb), Some(rx)) = (&tiles_readback, tiles_rx) {
+            rx.recv()
+                .map_err(|e| GpuError::BufferMap(e.to_string()))?
+                .map_err(|e| GpuError::BufferMap(format!("{e:?}")))?;
+            let mapped = trb
+                .slice(..)
+                .get_mapped_range()
+                .map_err(|e| GpuError::BufferMap(format!("{e:?}")))?;
+            let all_pixels: &[[u16; 4]] = bytemuck::cast_slice(&mapped);
+            for (slot, &coord) in self.slot_coords.iter().enumerate() {
+                let start = slot * TILE_PIXELS;
+                let tile_slice = &all_pixels[start..start + TILE_PIXELS];
+                let buf =
+                    TileBuffer::from_raw_pixels(tile_slice.to_vec()).expect("tile pixel count");
+                out_tiles.push((coord, buf));
+            }
+            drop(mapped);
+            trb.unmap();
+        }
+
+        Ok((out_tiles, final_state))
+    }
+
+    /// Performs a single batched pen-up readback of all GPU working tiles and the final [`SmudgeState`].
+    pub fn finish_and_readback(
+        self,
+    ) -> Result<(Vec<(TileCoord, TileBuffer)>, SmudgeState), GpuError> {
+        self.finish_with_tail_readback(Vec::new(), &[])
+    }
+}

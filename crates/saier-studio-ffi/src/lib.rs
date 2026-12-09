@@ -324,6 +324,7 @@ impl SaierStudioHandle {
         let uniforms = self.ctrl.present_uniforms(self.logical_w, self.logical_h);
         frame.update_uniforms(&gs.gpu.queue, &uniforms);
 
+        let live_tip = self.ctrl.gpu_live_brush_tip();
         let (clear_live, live_dabs) = self.ctrl.take_gpu_live_frame_ops();
         let view = frame.create_view();
         let mut encoder = gs
@@ -334,6 +335,7 @@ impl SaierStudioHandle {
             });
 
         if !live_dabs.is_empty() {
+            frame.set_live_brush_assets(&gs.gpu.device, &gs.gpu.queue, live_tip.as_ref(), None);
             frame.stamp_live_dabs(
                 &gs.gpu.device,
                 &gs.gpu.queue,
@@ -344,6 +346,7 @@ impl SaierStudioHandle {
         } else if clear_live {
             frame.clear_live_stroke(&mut encoder);
         }
+        self.ctrl.record_gpu_wet_mix_frame(&mut encoder, &mut frame);
 
         frame.render(&gs.gpu.device, &gs.gpu.queue, &mut encoder, &view);
         gs.gpu.queue.submit(Some(encoder.finish()));
@@ -362,6 +365,7 @@ impl SaierStudioHandle {
             || self.ctrl.committed_dirty
             || self.ctrl.has_live_dirty()
             || self.ctrl.has_pending_gpu_live_dabs()
+            || self.ctrl.has_pending_gpu_wet_mix_dabs()
             || self.ctrl.needs_gpu_live_clear()
             || self.ctrl.overlay_dirty
             || self.ctrl.proposal_dirty

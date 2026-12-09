@@ -368,6 +368,87 @@ impl LiveStrokeSession {
         }
     }
 
+    /// Applies `dabs` using a single batched tile accelerator across all touched tiles.
+    ///
+    /// Returns `true` if the batch accelerator handled all touched tiles; returns `false`
+    /// without mutating session state if the caller should fall back to CPU rasterization.
+    pub fn paint_dabs_with_batch_accelerator(
+        &mut self,
+        base_snapshot: &DocumentSnapshot,
+        pool: &TilePool,
+        dabs: &[BrushDab],
+        accelerate_batch: impl FnOnce(
+            &[(TileCoord, TileBuffer)],
+            &[BrushDab],
+            bool,
+            bool,
+        ) -> Option<Vec<(TileCoord, TileBuffer)>>,
+    ) -> bool {
+        if dabs.is_empty() {
+            return true;
+        }
+        let base_tiles = base_snapshot.node(self.layer_id).and_then(|n| {
+            if self.mask_mode {
+                n.mask_tiles.as_ref().map(std::sync::Arc::as_ref)
+            } else {
+                n.tiles().map(std::sync::Arc::as_ref)
+            }
+        });
+
+        let mut coords: Vec<TileCoord> = Vec::new();
+        let mut seen: HashSet<TileCoord> = HashSet::new();
+        for dab in dabs {
+            let (min_tx, max_tx, min_ty, max_ty) = touched_tile_range_for_dab(dab);
+            for ty in min_ty..=max_ty {
+                for tx in min_tx..=max_tx {
+                    let coord = TileCoord { x: tx, y: ty };
+                    if seen.insert(coord) {
+                        coords.push(coord);
+                    }
+                }
+            }
+        }
+
+        let input_tiles: Vec<(TileCoord, TileBuffer)> = coords
+            .iter()
+            .map(|&coord| {
+                let buf = self
+                    .scratch_tiles
+                    .get(&coord)
+                    .cloned()
+                    .or_else(|| {
+                        base_tiles
+                            .and_then(|tiles| tiles.get(&coord))
+                            .and_then(|tile_id| pool.get(*tile_id))
+                            .map(|arc_buf| (*arc_buf).clone())
+                    })
+                    .unwrap_or_default();
+                (coord, buf)
+            })
+            .collect();
+
+        let Some(updated) = accelerate_batch(&input_tiles, dabs, self.erase, self.lock_alpha)
+        else {
+            return false;
+        };
+
+        for (coord, buf) in updated {
+            self.dirty_coords.insert(coord);
+            self.scratch_tiles.insert(coord, buf);
+        }
+        for dab in dabs {
+            self.dab_count += 1;
+            let pad = dab.radius + 1.0;
+            self.bounds = self.bounds.union(Rect {
+                x: dab.x - pad,
+                y: dab.y - pad,
+                width: pad * 2.0,
+                height: pad * 2.0,
+            });
+        }
+        true
+    }
+
     /// Number of dabs stamped during this live session.
     #[must_use]
     pub const fn dab_count(&self) -> usize {

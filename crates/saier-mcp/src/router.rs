@@ -1323,7 +1323,9 @@ impl McpToolRouter {
             scatter: params.scatter.map(|_| preset.scatter),
             roundness: params.roundness.map(|_| preset.roundness),
             rotation: params.rotation.map(|_| preset.rotation),
+            tilt_dynamics_v2: true,
             lock_alpha,
+            ..Default::default()
         };
         let stored_style = (!stroke_style.is_default()).then_some(stroke_style);
         let stroke_id = self.store.alloc_stroke_id();

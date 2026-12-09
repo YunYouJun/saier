@@ -111,7 +111,7 @@ export class SmudgeEngine implements SmudgeBrushEngine {
       dilution: this.options.dilution,
       wetEdge: this.options.wetEdge,
       paperTextureId: this.options.paperTextureId,
-      paperTextureStrength: this.options.paperTextureStrength,
+      paperTextureStrength: dab.paperTextureStrength ?? this.options.paperTextureStrength,
       ...(Math.abs(this.options.paperTextureScale - 1) > 1e-4 ? { paperTextureScale: this.options.paperTextureScale } : {}),
       blendMode: 'source-over',
     }

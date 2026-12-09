@@ -2864,6 +2864,61 @@ fn render_brush_properties_section(
             |v| actions.push(StudioAction::SetBrushAngleJitter(v)),
         );
 
+        let mut tilt_sz = vm.brush_tilt_size;
+        slider_row(
+            ui,
+            p,
+            loc.pick("倾斜铺宽", "Tilt Size"),
+            &format!("{:.0}%", tilt_sz * 100.0),
+            &mut tilt_sz,
+            0.0..=2.0,
+            |v| actions.push(StudioAction::SetBrushTiltSize(v)),
+        );
+
+        let mut tilt_rnd = vm.brush_tilt_roundness;
+        slider_row(
+            ui,
+            p,
+            loc.pick("侧锋扁率", "Tilt Flatten"),
+            &format!("{:.0}%", tilt_rnd * 100.0),
+            &mut tilt_rnd,
+            0.0..=1.0,
+            |v| actions.push(StudioAction::SetBrushTiltRoundness(v)),
+        );
+
+        let mut tilt_az = vm.brush_tilt_angle_follow;
+        slider_row(
+            ui,
+            p,
+            loc.pick("方位角跟随", "Tilt Azimuth"),
+            &format!("{:.0}%", tilt_az * 100.0),
+            &mut tilt_az,
+            0.0..=1.0,
+            |v| actions.push(StudioAction::SetBrushTiltAngleFollow(v)),
+        );
+
+        let mut tilt_sc = vm.brush_tilt_scatter;
+        slider_row(
+            ui,
+            p,
+            loc.pick("倾斜散布", "Tilt Scatter"),
+            &format!("{:.0}%", tilt_sc * 100.0),
+            &mut tilt_sc,
+            0.0..=2.0,
+            |v| actions.push(StudioAction::SetBrushTiltScatter(v)),
+        );
+
+        let mut tilt_tex = vm.brush_tilt_texture_density;
+        slider_row(
+            ui,
+            p,
+            loc.pick("倾斜纸纹浓度", "Tilt Texture"),
+            &format!("{:.0}%", tilt_tex * 100.0),
+            &mut tilt_tex,
+            0.0..=1.0,
+            |v| actions.push(StudioAction::SetBrushTiltTextureDensity(v)),
+        );
+
         let mut p_gamma = vm.pressure_gamma;
         slider_row(
             ui,

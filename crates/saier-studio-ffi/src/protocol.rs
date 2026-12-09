@@ -208,6 +208,11 @@ pub struct MacStudioSnapshot {
     pub brush_min_density: f32,
     pub brush_blending: f32,
     pub brush_keep_opacity: bool,
+    pub brush_tilt_size: f32,
+    pub brush_tilt_roundness: f32,
+    pub brush_tilt_angle_follow: f32,
+    pub brush_tilt_scatter: f32,
+    pub brush_tilt_texture_density: f32,
     pub active_tip_id: String,
     pub watercolor_dilution: f32,
     pub watercolor_persistence: f32,
@@ -354,6 +359,21 @@ pub enum MacStudioCommand {
     },
     SetBrushKeepOpacity {
         enabled: bool,
+    },
+    SetBrushTiltSize {
+        value: f32,
+    },
+    SetBrushTiltRoundness {
+        value: f32,
+    },
+    SetBrushTiltAngleFollow {
+        value: f32,
+    },
+    SetBrushTiltScatter {
+        value: f32,
+    },
+    SetBrushTiltTextureDensity {
+        value: f32,
     },
     SelectBuiltinBrushTip {
         tip_id: String,
@@ -1189,6 +1209,11 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
         brush_min_density: vm.brush_min_density,
         brush_blending: vm.brush_blending,
         brush_keep_opacity: vm.brush_keep_opacity,
+        brush_tilt_size: vm.brush_tilt_size,
+        brush_tilt_roundness: vm.brush_tilt_roundness,
+        brush_tilt_angle_follow: vm.brush_tilt_angle_follow,
+        brush_tilt_scatter: vm.brush_tilt_scatter,
+        brush_tilt_texture_density: vm.brush_tilt_texture_density,
         active_tip_id: vm.active_tip_id,
         watercolor_dilution: vm.watercolor_dilution,
         watercolor_persistence: vm.watercolor_persistence,
@@ -1333,6 +1358,17 @@ pub fn apply_mac_command(
         MacStudioCommand::SetBrushBlending { value } => StudioAction::SetBrushBlending(value),
         MacStudioCommand::SetBrushKeepOpacity { enabled } => {
             StudioAction::SetBrushKeepOpacity(enabled)
+        }
+        MacStudioCommand::SetBrushTiltSize { value } => StudioAction::SetBrushTiltSize(value),
+        MacStudioCommand::SetBrushTiltRoundness { value } => {
+            StudioAction::SetBrushTiltRoundness(value)
+        }
+        MacStudioCommand::SetBrushTiltAngleFollow { value } => {
+            StudioAction::SetBrushTiltAngleFollow(value)
+        }
+        MacStudioCommand::SetBrushTiltScatter { value } => StudioAction::SetBrushTiltScatter(value),
+        MacStudioCommand::SetBrushTiltTextureDensity { value } => {
+            StudioAction::SetBrushTiltTextureDensity(value)
         }
         MacStudioCommand::SelectBuiltinBrushTip { tip_id } => {
             StudioAction::SelectBuiltinBrushTip(tip_id)

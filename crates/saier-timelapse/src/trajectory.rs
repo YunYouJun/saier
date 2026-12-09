@@ -396,6 +396,16 @@ pub struct RecordedBrushOverrides {
     pub roundness_u8: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotation_deg: Option<i16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tilt_size_u8: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tilt_roundness_u8: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tilt_angle_follow_u8: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tilt_scatter_u8: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tilt_texture_density_u8: Option<u8>,
 }
 
 impl RecordedBrushOverrides {
@@ -412,6 +422,11 @@ impl RecordedBrushOverrides {
             && self.scatter_u8.is_none()
             && self.roundness_u8.is_none()
             && self.rotation_deg.is_none()
+            && self.tilt_size_u8.is_none()
+            && self.tilt_roundness_u8.is_none()
+            && self.tilt_angle_follow_u8.is_none()
+            && self.tilt_scatter_u8.is_none()
+            && self.tilt_texture_density_u8.is_none()
     }
 }
 
@@ -570,6 +585,8 @@ pub struct RecordedStroke {
     pub layer_meta: Option<RecordedLayerMeta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brush_overrides: Option<RecordedBrushOverrides>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tilt_dynamics_v2: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -658,6 +675,17 @@ impl RecordedStroke {
         let mut preset = BrushPreset::from_id(&self.preset_id, radius);
         preset.opacity = (f32::from(self.opacity_u8) / 255.0).clamp(0.05, 1.0);
         preset.hardness = (f32::from(self.hardness_u8) / 255.0).clamp(0.0, 1.0);
+        let has_explicit_tilt_override = self.brush_overrides.as_ref().is_some_and(|ov| {
+            ov.tilt_size_u8.is_some()
+                || ov.tilt_roundness_u8.is_some()
+                || ov.tilt_angle_follow_u8.is_some()
+                || ov.tilt_scatter_u8.is_some()
+                || ov.tilt_texture_density_u8.is_some()
+        });
+        // Preserve pre-M5-03 legacy tilt evaluator for archived trajectories without v2 metadata.
+        if !self.tilt_dynamics_v2 && !has_explicit_tilt_override {
+            preset.legacy_tilt = true;
+        }
         if let Some(ov) = self.brush_overrides {
             if let Some(kind) = ov.texture_kind {
                 preset.texture_kind = kind;
@@ -689,6 +717,21 @@ impl RecordedStroke {
             if let Some(deg) = ov.rotation_deg {
                 preset.rotation = f32::from(deg).to_radians();
                 preset.angle_follow = false;
+            }
+            if let Some(v) = ov.tilt_size_u8 {
+                preset.tilt_size = (f32::from(v) / 255.0 * 2.0).clamp(0.0, 2.0);
+            }
+            if let Some(v) = ov.tilt_roundness_u8 {
+                preset.tilt_roundness = (f32::from(v) / 255.0).clamp(0.0, 1.0);
+            }
+            if let Some(v) = ov.tilt_angle_follow_u8 {
+                preset.tilt_angle_follow = (f32::from(v) / 255.0).clamp(0.0, 1.0);
+            }
+            if let Some(v) = ov.tilt_scatter_u8 {
+                preset.tilt_scatter = (f32::from(v) / 255.0 * 2.0).clamp(0.0, 2.0);
+            }
+            if let Some(v) = ov.tilt_texture_density_u8 {
+                preset.tilt_texture_density = (f32::from(v) / 255.0).clamp(0.0, 1.0);
             }
         }
         preset
@@ -821,6 +864,30 @@ impl TrajectoryRecorder {
         erase: bool,
         points: &[StrokePoint],
     ) {
+        self.record_stroke_complete(
+            layer_id, layer_z, commit_id, preset_id, color_srgb, radius, opacity, hardness, erase,
+            points, None, None,
+        );
+    }
+
+    /// Quantizes and appends a completed stroke along with optional layer and brush metadata,
+    /// triggering only a single compressed-footprint recomputation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_stroke_complete(
+        &mut self,
+        layer_id: u64,
+        layer_z: Option<i32>,
+        commit_id: Option<u64>,
+        preset_id: &str,
+        color_srgb: [f32; 4],
+        radius: f32,
+        opacity: f32,
+        hardness: f32,
+        erase: bool,
+        points: &[StrokePoint],
+        layer_meta: Option<RecordedLayerMeta>,
+        brush_overrides: Option<RecordedBrushOverrides>,
+    ) {
         let Some(&first) = points.first() else {
             return;
         };
@@ -897,8 +964,9 @@ impl TrajectoryRecorder {
             clear_layer: false,
             delete_layer: false,
             layer_z,
-            layer_meta: None,
-            brush_overrides: None,
+            layer_meta,
+            brush_overrides: brush_overrides.filter(|ov| !ov.is_empty()),
+            tilt_dynamics_v2: true,
             commit_id,
             excluded_tiles: Vec::new(),
             start_x_q,
@@ -946,6 +1014,7 @@ impl TrajectoryRecorder {
             layer_z,
             layer_meta: None,
             brush_overrides: None,
+            tilt_dynamics_v2: false,
             commit_id,
             excluded_tiles: Vec::new(),
             start_x_q: (sx as i32) * 4,
@@ -983,6 +1052,7 @@ impl TrajectoryRecorder {
             layer_z,
             layer_meta: None,
             brush_overrides: None,
+            tilt_dynamics_v2: false,
             commit_id,
             excluded_tiles: Vec::new(),
             start_x_q: 0,
@@ -1015,6 +1085,7 @@ impl TrajectoryRecorder {
             layer_z: None,
             layer_meta: None,
             brush_overrides: None,
+            tilt_dynamics_v2: false,
             commit_id,
             excluded_tiles: Vec::new(),
             start_x_q: 0,
@@ -1298,6 +1369,7 @@ impl TrajectoryRecorder {
             layer_z: None,
             layer_meta: None,
             brush_overrides: None,
+            tilt_dynamics_v2: false,
             commit_id: None,
             excluded_tiles: Vec::new(),
             start_x_q,

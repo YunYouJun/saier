@@ -149,6 +149,17 @@ pub fn preset_for_vector_stroke(stroke: &VectorStroke) -> BrushPreset {
     if let Some(op) = stroke.opacity {
         preset.opacity = op.clamp(0.0, 1.0);
     }
+    let has_v2_tilt = stroke.style.as_ref().is_some_and(|s| {
+        s.tilt_dynamics_v2
+            || s.tilt_size.is_some()
+            || s.tilt_roundness.is_some()
+            || s.tilt_angle_follow.is_some()
+            || s.tilt_scatter.is_some()
+            || s.tilt_texture_density.is_some()
+    });
+    if !has_v2_tilt {
+        preset.legacy_tilt = true;
+    }
     if let Some(style) = &stroke.style {
         if let Some(hardness) = style.hardness.filter(|v| v.is_finite()) {
             preset.hardness = hardness.clamp(0.0, 1.0);
@@ -187,6 +198,21 @@ pub fn preset_for_vector_stroke(stroke: &VectorStroke) -> BrushPreset {
         if let Some(rotation) = style.rotation.filter(|v| v.is_finite()) {
             preset.rotation = rotation;
             preset.angle_follow = false;
+        }
+        if let Some(v) = style.tilt_size.filter(|v| v.is_finite()) {
+            preset.tilt_size = v.clamp(0.0, 2.0);
+        }
+        if let Some(v) = style.tilt_roundness.filter(|v| v.is_finite()) {
+            preset.tilt_roundness = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = style.tilt_angle_follow.filter(|v| v.is_finite()) {
+            preset.tilt_angle_follow = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = style.tilt_scatter.filter(|v| v.is_finite()) {
+            preset.tilt_scatter = v.clamp(0.0, 2.0);
+        }
+        if let Some(v) = style.tilt_texture_density.filter(|v| v.is_finite()) {
+            preset.tilt_texture_density = v.clamp(0.0, 1.0);
         }
     }
     preset

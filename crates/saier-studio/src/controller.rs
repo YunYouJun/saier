@@ -6,12 +6,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 use saier_brush::{
     apply_blur_dab, apply_liquify_dab, apply_mixing_dab, erase_vector_strokes_at,
     export_single_preset_package, find_nearest_control_point, find_nearest_stroke_segment,
-    join_vector_strokes, parse_brush_package_json, rasterize_dab_into_tile,
-    rasterize_vector_strokes_to_tiles, simplify_polyline_rdp, split_vector_stroke_at_anchor,
-    touched_tile_range_for_disk, touched_tiles_for_dab, transform_vector_stroke, BrushDab,
-    BrushPreset, BrushTextureKind, CustomBrushTip, DabGenerator, GlobalPressureCurve, LiquifyMode,
-    LiquifyParams, PressureCurvePreset, SmudgeConfig, SmudgeState, Stabilizer, StrokePoint,
-    StrokePredictor, VectorEraseMode,
+    join_vector_strokes, parse_brush_package_json, rasterize_vector_strokes_to_tiles,
+    simplify_polyline_rdp, split_vector_stroke_at_anchor, touched_tile_range_for_disk,
+    transform_tilt_to_doc, transform_vector_stroke, BrushDab, BrushPreset, BrushTextureKind,
+    CustomBrushTip, DabGenerator, GlobalPressureCurve, LiquifyMode, LiquifyParams,
+    PressureCurvePreset, SmudgeConfig, SmudgeState, Stabilizer, StrokePoint, StrokePredictor,
+    VectorEraseMode,
 };
 use saier_command::{
     AuthorKind, CommitId, DocumentStore, KernelCommand, LiveStrokeSession, NodeKind,
@@ -479,6 +479,11 @@ pub struct StudioViewModel {
     pub brush_min_density: f32,
     pub brush_blending: f32,
     pub brush_keep_opacity: bool,
+    pub brush_tilt_size: f32,
+    pub brush_tilt_roundness: f32,
+    pub brush_tilt_angle_follow: f32,
+    pub brush_tilt_scatter: f32,
+    pub brush_tilt_texture_density: f32,
     pub active_tip_id: String,
     pub custom_presets: Vec<CustomBrushPresetView>,
     pub active_custom_preset_id: Option<String>,
@@ -751,6 +756,11 @@ pub enum StudioAction {
     SetBrushMinDensity(f32),
     SetBrushBlending(f32),
     SetBrushKeepOpacity(bool),
+    SetBrushTiltSize(f32),
+    SetBrushTiltRoundness(f32),
+    SetBrushTiltAngleFollow(f32),
+    SetBrushTiltScatter(f32),
+    SetBrushTiltTextureDensity(f32),
     SelectBuiltinBrushTip(String),
     SaveCustomBrushPreset,
     SelectCustomBrushPreset(String),
@@ -2088,95 +2098,137 @@ struct ToolBrushProfile {
     min_density: f32,
     blending: f32,
     keep_opacity: bool,
+    tilt_size: f32,
+    tilt_roundness: f32,
+    tilt_angle_follow: f32,
+    tilt_scatter: f32,
+    tilt_texture_density: f32,
+    tilt_overridden: bool,
 }
 
 impl ToolBrushProfile {
     fn default_for(tool: ActiveTool) -> Self {
         match tool {
-            ActiveTool::Pencil => Self {
-                radius: 4.0,
-                opacity: 0.72,
-                hardness: 0.62,
-                texture: BrushTextureKind::PaperGrain,
-                texture_strength: 0.45,
-                roundness: 1.0,
-                rotation: 0.0,
-                angle_follow: false,
-                scatter: 0.0,
-                size_jitter: 0.0,
-                angle_jitter: 0.0,
-                stabilizer_level: 3,
-                tip_id: "pencil-grain".to_owned(),
-                watercolor_dilution: 0.35,
-                watercolor_persistence: 0.78,
-                min_size: 0.35,
-                min_density: 0.15,
-                blending: 0.0,
-                keep_opacity: false,
-            },
-            ActiveTool::Marker => Self {
-                radius: 14.0,
-                opacity: 0.85,
-                hardness: 0.78,
-                texture: BrushTextureKind::None,
-                texture_strength: 0.0,
-                roundness: 0.45,
-                rotation: -0.45,
-                angle_follow: false,
-                scatter: 0.0,
-                size_jitter: 0.0,
-                angle_jitter: 0.0,
-                stabilizer_level: 3,
-                tip_id: "marker-chisel".to_owned(),
-                watercolor_dilution: 0.35,
-                watercolor_persistence: 0.78,
-                min_size: 0.65,
-                min_density: 0.45,
-                blending: 0.0,
-                keep_opacity: false,
-            },
-            ActiveTool::Watercolor => Self {
-                radius: 18.0,
-                opacity: 0.78,
-                hardness: 0.45,
-                texture: BrushTextureKind::WatercolorColdPress,
-                texture_strength: 0.35,
-                roundness: 1.0,
-                rotation: 0.0,
-                angle_follow: false,
-                scatter: 0.0,
-                size_jitter: 0.0,
-                angle_jitter: 0.0,
-                stabilizer_level: 3,
-                tip_id: "round-soft".to_owned(),
-                watercolor_dilution: 0.35,
-                watercolor_persistence: 0.78,
-                min_size: 0.45,
-                min_density: 0.15,
-                blending: 0.65,
-                keep_opacity: false,
-            },
-            ActiveTool::Airbrush => Self {
-                radius: 28.0,
-                opacity: 0.35,
-                hardness: 0.15,
-                texture: BrushTextureKind::None,
-                texture_strength: 0.0,
-                roundness: 1.0,
-                rotation: 0.0,
-                angle_follow: false,
-                scatter: 0.0,
-                size_jitter: 0.0,
-                angle_jitter: 0.0,
-                stabilizer_level: 2,
-                tip_id: "airbrush-soft".to_owned(),
-                watercolor_dilution: 0.35,
-                watercolor_persistence: 0.78,
-                min_size: 0.50,
-                min_density: 0.05,
-                blending: 0.0,
-                keep_opacity: false,
-            },
+            ActiveTool::Pencil => {
+                let p = BrushPreset::default_pencil(4.0);
+                Self {
+                    radius: 4.0,
+                    opacity: 0.72,
+                    hardness: 0.62,
+                    texture: BrushTextureKind::PaperGrain,
+                    texture_strength: 0.45,
+                    roundness: 1.0,
+                    rotation: 0.0,
+                    angle_follow: false,
+                    scatter: 0.0,
+                    size_jitter: 0.0,
+                    angle_jitter: 0.0,
+                    stabilizer_level: 3,
+                    tip_id: "pencil-grain".to_owned(),
+                    watercolor_dilution: 0.35,
+                    watercolor_persistence: 0.78,
+                    min_size: 0.35,
+                    min_density: 0.15,
+                    blending: 0.0,
+                    keep_opacity: false,
+                    tilt_size: p.tilt_size,
+                    tilt_roundness: p.tilt_roundness,
+                    tilt_angle_follow: p.tilt_angle_follow,
+                    tilt_scatter: p.tilt_scatter,
+                    tilt_texture_density: p.tilt_texture_density,
+                    tilt_overridden: false,
+                }
+            }
+            ActiveTool::Marker => {
+                let p = BrushPreset::default_marker(14.0);
+                Self {
+                    radius: 14.0,
+                    opacity: 0.85,
+                    hardness: 0.78,
+                    texture: BrushTextureKind::None,
+                    texture_strength: 0.0,
+                    roundness: 0.45,
+                    rotation: -0.45,
+                    angle_follow: false,
+                    scatter: 0.0,
+                    size_jitter: 0.0,
+                    angle_jitter: 0.0,
+                    stabilizer_level: 3,
+                    tip_id: "marker-chisel".to_owned(),
+                    watercolor_dilution: 0.35,
+                    watercolor_persistence: 0.78,
+                    min_size: 0.65,
+                    min_density: 0.45,
+                    blending: 0.0,
+                    keep_opacity: false,
+                    tilt_size: p.tilt_size,
+                    tilt_roundness: p.tilt_roundness,
+                    tilt_angle_follow: p.tilt_angle_follow,
+                    tilt_scatter: p.tilt_scatter,
+                    tilt_texture_density: p.tilt_texture_density,
+                    tilt_overridden: false,
+                }
+            }
+            ActiveTool::Watercolor => {
+                let p = BrushPreset::default_watercolor(18.0);
+                Self {
+                    radius: 18.0,
+                    opacity: 0.78,
+                    hardness: 0.45,
+                    texture: BrushTextureKind::WatercolorColdPress,
+                    texture_strength: 0.35,
+                    roundness: 1.0,
+                    rotation: 0.0,
+                    angle_follow: false,
+                    scatter: 0.0,
+                    size_jitter: 0.0,
+                    angle_jitter: 0.0,
+                    stabilizer_level: 3,
+                    tip_id: "round-soft".to_owned(),
+                    watercolor_dilution: 0.35,
+                    watercolor_persistence: 0.78,
+                    min_size: 0.45,
+                    min_density: 0.15,
+                    blending: 0.65,
+                    keep_opacity: false,
+                    tilt_size: p.tilt_size,
+                    tilt_roundness: p.tilt_roundness,
+                    tilt_angle_follow: p.tilt_angle_follow,
+                    tilt_scatter: p.tilt_scatter,
+                    tilt_texture_density: p.tilt_texture_density,
+                    tilt_overridden: false,
+                }
+            }
+            ActiveTool::Airbrush => {
+                let p = BrushPreset::default_airbrush(28.0);
+                Self {
+                    radius: 28.0,
+                    opacity: 0.35,
+                    hardness: 0.15,
+                    texture: BrushTextureKind::None,
+                    texture_strength: 0.0,
+                    roundness: 1.0,
+                    rotation: 0.0,
+                    angle_follow: false,
+                    scatter: 0.0,
+                    size_jitter: 0.0,
+                    angle_jitter: 0.0,
+                    stabilizer_level: 2,
+                    tip_id: "airbrush-soft".to_owned(),
+                    watercolor_dilution: 0.35,
+                    watercolor_persistence: 0.78,
+                    min_size: 0.50,
+                    min_density: 0.05,
+                    blending: 0.0,
+                    keep_opacity: false,
+                    tilt_size: p.tilt_size,
+                    tilt_roundness: p.tilt_roundness,
+                    tilt_angle_follow: p.tilt_angle_follow,
+                    tilt_scatter: p.tilt_scatter,
+                    tilt_texture_density: p.tilt_texture_density,
+                    tilt_overridden: false,
+                }
+            }
             ActiveTool::Smudge => Self {
                 radius: 16.0,
                 opacity: 0.75,
@@ -2197,6 +2249,12 @@ impl ToolBrushProfile {
                 min_density: 0.35,
                 blending: 1.0,
                 keep_opacity: false,
+                tilt_size: 0.0,
+                tilt_roundness: 0.0,
+                tilt_angle_follow: 0.0,
+                tilt_scatter: 0.0,
+                tilt_texture_density: 0.0,
+                tilt_overridden: false,
             },
             ActiveTool::Blur => Self {
                 radius: 18.0,
@@ -2218,6 +2276,12 @@ impl ToolBrushProfile {
                 min_density: 0.30,
                 blending: 0.0,
                 keep_opacity: false,
+                tilt_size: 0.0,
+                tilt_roundness: 0.0,
+                tilt_angle_follow: 0.0,
+                tilt_scatter: 0.0,
+                tilt_texture_density: 0.0,
+                tilt_overridden: false,
             },
             ActiveTool::Liquify => Self {
                 radius: 32.0,
@@ -2239,6 +2303,12 @@ impl ToolBrushProfile {
                 min_density: 0.65,
                 blending: 0.0,
                 keep_opacity: false,
+                tilt_size: 0.0,
+                tilt_roundness: 0.0,
+                tilt_angle_follow: 0.0,
+                tilt_scatter: 0.0,
+                tilt_texture_density: 0.0,
+                tilt_overridden: false,
             },
             ActiveTool::Eraser => Self {
                 radius: 20.0,
@@ -2260,6 +2330,12 @@ impl ToolBrushProfile {
                 min_density: 0.65,
                 blending: 0.0,
                 keep_opacity: false,
+                tilt_size: 0.0,
+                tilt_roundness: 0.0,
+                tilt_angle_follow: 0.0,
+                tilt_scatter: 0.0,
+                tilt_texture_density: 0.0,
+                tilt_overridden: false,
             },
             _ => Self {
                 radius: 6.0,
@@ -2281,6 +2357,12 @@ impl ToolBrushProfile {
                 min_density: 0.65,
                 blending: 0.0,
                 keep_opacity: false,
+                tilt_size: 0.0,
+                tilt_roundness: 0.0,
+                tilt_angle_follow: 0.0,
+                tilt_scatter: 0.0,
+                tilt_texture_density: 0.0,
+                tilt_overridden: false,
             },
         }
     }
@@ -2361,6 +2443,12 @@ pub struct StudioController {
     brush_min_density: f32,
     brush_blending: f32,
     brush_keep_opacity: bool,
+    brush_tilt_size: f32,
+    brush_tilt_roundness: f32,
+    brush_tilt_angle_follow: f32,
+    brush_tilt_scatter: f32,
+    brush_tilt_texture_density: f32,
+    brush_tilt_overridden: bool,
     active_tip_id: String,
     custom_presets: Vec<BrushPreset>,
     custom_tips: HashMap<String, CustomBrushTip>,
@@ -2727,6 +2815,12 @@ impl StudioController {
             brush_min_density: 0.65,
             brush_blending: 0.0,
             brush_keep_opacity: false,
+            brush_tilt_size: 0.0,
+            brush_tilt_roundness: 0.0,
+            brush_tilt_angle_follow: 0.0,
+            brush_tilt_scatter: 0.0,
+            brush_tilt_texture_density: 0.0,
+            brush_tilt_overridden: false,
             active_tip_id: "round-hard".to_owned(),
             custom_presets: Vec::new(),
             custom_tips: HashMap::new(),
@@ -3380,6 +3474,12 @@ impl StudioController {
                 min_density: self.brush_min_density,
                 blending: self.brush_blending,
                 keep_opacity: self.brush_keep_opacity,
+                tilt_size: self.brush_tilt_size,
+                tilt_roundness: self.brush_tilt_roundness,
+                tilt_angle_follow: self.brush_tilt_angle_follow,
+                tilt_scatter: self.brush_tilt_scatter,
+                tilt_texture_density: self.brush_tilt_texture_density,
+                tilt_overridden: self.brush_tilt_overridden,
             },
         );
     }
@@ -3406,6 +3506,12 @@ impl StudioController {
             self.brush_min_density = prof.min_density;
             self.brush_blending = prof.blending;
             self.brush_keep_opacity = prof.keep_opacity;
+            self.brush_tilt_size = prof.tilt_size;
+            self.brush_tilt_roundness = prof.tilt_roundness;
+            self.brush_tilt_angle_follow = prof.tilt_angle_follow;
+            self.brush_tilt_scatter = prof.tilt_scatter;
+            self.brush_tilt_texture_density = prof.tilt_texture_density;
+            self.brush_tilt_overridden = prof.tilt_overridden;
         }
     }
 
@@ -3718,8 +3824,18 @@ impl StudioController {
     }
 
     pub fn set_pen_tilt(&mut self, x_deg: f32, y_deg: f32) {
-        self.pen_tilt_x = (x_deg / 90.0).clamp(-1.0, 1.0);
-        self.pen_tilt_y = (y_deg / 90.0).clamp(-1.0, 1.0);
+        let tx = if x_deg.is_finite() {
+            (x_deg / 90.0).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let ty = if y_deg.is_finite() {
+            (y_deg / 90.0).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        self.pen_tilt_x = tx;
+        self.pen_tilt_y = ty;
     }
 
     #[must_use]
@@ -5263,6 +5379,11 @@ impl StudioController {
             brush_min_density: self.brush_min_density,
             brush_blending: self.brush_blending,
             brush_keep_opacity: self.brush_keep_opacity,
+            brush_tilt_size: self.brush_tilt_size,
+            brush_tilt_roundness: self.brush_tilt_roundness,
+            brush_tilt_angle_follow: self.brush_tilt_angle_follow,
+            brush_tilt_scatter: self.brush_tilt_scatter,
+            brush_tilt_texture_density: self.brush_tilt_texture_density,
             active_tip_id: self.active_tip_id.clone(),
             custom_presets: self
                 .custom_presets
@@ -5749,6 +5870,31 @@ impl StudioController {
                 self.brush_keep_opacity = on;
                 self.save_active_tool_profile();
             }
+            StudioAction::SetBrushTiltSize(v) => {
+                self.brush_tilt_size = v.clamp(0.0, 2.0);
+                self.brush_tilt_overridden = true;
+                self.save_active_tool_profile();
+            }
+            StudioAction::SetBrushTiltRoundness(v) => {
+                self.brush_tilt_roundness = v.clamp(0.0, 1.0);
+                self.brush_tilt_overridden = true;
+                self.save_active_tool_profile();
+            }
+            StudioAction::SetBrushTiltAngleFollow(v) => {
+                self.brush_tilt_angle_follow = v.clamp(0.0, 1.0);
+                self.brush_tilt_overridden = true;
+                self.save_active_tool_profile();
+            }
+            StudioAction::SetBrushTiltScatter(v) => {
+                self.brush_tilt_scatter = v.clamp(0.0, 2.0);
+                self.brush_tilt_overridden = true;
+                self.save_active_tool_profile();
+            }
+            StudioAction::SetBrushTiltTextureDensity(v) => {
+                self.brush_tilt_texture_density = v.clamp(0.0, 1.0);
+                self.brush_tilt_overridden = true;
+                self.save_active_tool_profile();
+            }
             StudioAction::SelectBuiltinBrushTip(tip_id) => {
                 let normalized = match tip_id.as_str() {
                     "bristle" => "bristle",
@@ -5758,6 +5904,23 @@ impl StudioController {
                 self.active_tip_id = normalized.to_owned();
                 if normalized == "flat_bristle" {
                     self.brush_angle_follow = true;
+                }
+                if !self.brush_tilt_overridden {
+                    if normalized == "bristle" || normalized == "flat_bristle" {
+                        let def = BrushPreset::from_id(normalized, self.brush_radius);
+                        self.brush_tilt_size = def.tilt_size;
+                        self.brush_tilt_roundness = def.tilt_roundness;
+                        self.brush_tilt_angle_follow = def.tilt_angle_follow;
+                        self.brush_tilt_scatter = def.tilt_scatter;
+                        self.brush_tilt_texture_density = def.tilt_texture_density;
+                    } else {
+                        let base = ToolBrushProfile::default_for(self.tool);
+                        self.brush_tilt_size = base.tilt_size;
+                        self.brush_tilt_roundness = base.tilt_roundness;
+                        self.brush_tilt_angle_follow = base.tilt_angle_follow;
+                        self.brush_tilt_scatter = base.tilt_scatter;
+                        self.brush_tilt_texture_density = base.tilt_texture_density;
+                    }
                 }
                 self.save_active_tool_profile();
             }
@@ -5804,6 +5967,12 @@ impl StudioController {
                     self.brush_min_density = preset.pressure_opacity.min.clamp(0.0, 1.0);
                     self.brush_blending = preset.blending.clamp(0.0, 1.0);
                     self.brush_keep_opacity = preset.keep_opacity;
+                    self.brush_tilt_size = preset.tilt_size.clamp(0.0, 2.0);
+                    self.brush_tilt_roundness = preset.tilt_roundness.clamp(0.0, 1.0);
+                    self.brush_tilt_angle_follow = preset.tilt_angle_follow.clamp(0.0, 1.0);
+                    self.brush_tilt_scatter = preset.tilt_scatter.clamp(0.0, 2.0);
+                    self.brush_tilt_texture_density = preset.tilt_texture_density.clamp(0.0, 1.0);
+                    self.brush_tilt_overridden = true;
                     self.active_tip_id = preset.tip_id.clone();
                     self.save_active_tool_profile();
                     self.status_message = format!(
@@ -6007,6 +6176,13 @@ impl StudioController {
                             self.brush_min_density = first.pressure_opacity.min.clamp(0.0, 1.0);
                             self.brush_blending = first.blending.clamp(0.0, 1.0);
                             self.brush_keep_opacity = first.keep_opacity;
+                            self.brush_tilt_size = first.tilt_size.clamp(0.0, 2.0);
+                            self.brush_tilt_roundness = first.tilt_roundness.clamp(0.0, 1.0);
+                            self.brush_tilt_angle_follow = first.tilt_angle_follow.clamp(0.0, 1.0);
+                            self.brush_tilt_scatter = first.tilt_scatter.clamp(0.0, 2.0);
+                            self.brush_tilt_texture_density =
+                                first.tilt_texture_density.clamp(0.0, 1.0);
+                            self.brush_tilt_overridden = true;
                             self.active_tip_id = first.tip_id.clone();
                             self.active_custom_preset_id = Some(first.id.clone());
                             self.custom_presets.retain(|p| p.id != first.id);
@@ -10896,7 +11072,10 @@ impl StudioController {
         }
         let dabs = expand_symmetry_dabs(&raw_dabs, &self.symmetry);
         if self.gpu_live_stroke_active {
-            if dabs.iter().any(|d| (d.roundness - 1.0).abs() > 0.01) {
+            if dabs
+                .iter()
+                .any(|d| (d.roundness - 1.0).abs() > 0.01 || d.texture_strength > 1e-4)
+            {
                 self.gpu_live_stroke_active = false;
                 self.gpu_live_pending_dabs.clear();
                 self.gpu_live_stroke_clear_pending = true;
@@ -11079,18 +11258,22 @@ impl StudioController {
                 }
                 let simplified = simplify_polyline_rdp(&raw_pts, 1.5);
                 if self.symmetry.mode == SymmetryMode::None {
+                    let preset_id = self.current_preset().id;
+                    let style = self.active_vector_stroke_style(&preset_id);
                     let sid = self.router.store_mut().alloc_stroke_id();
                     let stroke = VectorStroke {
                         id: sid,
-                        brush_preset_id: self.current_preset().id,
+                        brush_preset_id: preset_id,
                         color: self.color,
                         width: self.brush_radius * 2.0,
                         opacity: None,
-                        style: None,
+                        style,
                         points: Arc::new(simplified),
                     };
                     self.commit_vector_stroke_add(stroke, "矢量手绘笔迹");
                 } else {
+                    let preset_id = self.current_preset().id;
+                    let style = self.active_vector_stroke_style(&preset_id);
                     let count = expand_symmetry_point([0.0, 0.0], &self.symmetry)
                         .len()
                         .max(1);
@@ -11111,11 +11294,11 @@ impl StudioController {
                         let sid = self.router.store_mut().alloc_stroke_id();
                         let stroke = VectorStroke {
                             id: sid,
-                            brush_preset_id: self.current_preset().id,
+                            brush_preset_id: preset_id.clone(),
                             color: self.color,
                             width: self.brush_radius * 2.0,
                             opacity: None,
-                            style: None,
+                            style: style.clone(),
                             points: Arc::new(pts),
                         };
                         self.commit_vector_stroke_add(stroke, "矢量对称手绘");
@@ -11569,22 +11752,32 @@ impl StudioController {
                     .record_travel_bridge(prev, [first.x, first.y]);
             }
         }
-        self.trajectory.record_stroke(
-            layer_id, preset_id, self.color, radius, opacity, hardness, erase, points,
+        let layer_meta = self.router.store().snapshot("main").ok().and_then(|snap| {
+            snap.node(NodeId(layer_id)).map(|node| RecordedLayerMeta {
+                blend_mode: node.blend_mode,
+                clipping_mask: node.clipping_mask,
+                opacity_u8: (node.opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
+                lock_alpha: node.lock_alpha,
+                visible: desktop_node_effective_visible(&snap, NodeId(layer_id)),
+                clip_base: resolve_clip_base_ref(&snap, NodeId(layer_id)),
+                ancestor_clip_groups: resolve_ancestor_clip_groups(&snap, NodeId(layer_id)),
+            })
+        });
+        let overrides = self.build_tilt_brush_overrides(preset_id, radius);
+        self.trajectory.record_stroke_complete(
+            layer_id,
+            None,
+            None,
+            preset_id,
+            self.color,
+            radius,
+            opacity,
+            hardness,
+            erase,
+            points,
+            layer_meta,
+            (!overrides.is_empty()).then_some(overrides),
         );
-        if let Ok(snap) = self.router.store().snapshot("main") {
-            if let Some(node) = snap.node(NodeId(layer_id)) {
-                self.trajectory.set_last_layer_meta(RecordedLayerMeta {
-                    blend_mode: node.blend_mode,
-                    clipping_mask: node.clipping_mask,
-                    opacity_u8: (node.opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
-                    lock_alpha: node.lock_alpha,
-                    visible: desktop_node_effective_visible(&snap, NodeId(layer_id)),
-                    clip_base: resolve_clip_base_ref(&snap, NodeId(layer_id)),
-                    ancestor_clip_groups: resolve_ancestor_clip_groups(&snap, NodeId(layer_id)),
-                });
-            }
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -11725,15 +11918,12 @@ impl StudioController {
     #[inline]
     #[must_use]
     fn doc_tilt(&self) -> (f32, f32) {
-        let tx = self.pen_tilt_x;
-        let ty = self.pen_tilt_y;
-        let (s, c) = self.rotation_rad.sin_cos();
-        let mut ux = tx * c + ty * s;
-        let uy = -tx * s + ty * c;
-        if self.flip_h {
-            ux = -ux;
-        }
-        (ux.clamp(-1.0, 1.0), uy.clamp(-1.0, 1.0))
+        transform_tilt_to_doc(
+            self.pen_tilt_x,
+            self.pen_tilt_y,
+            self.rotation_rad,
+            self.flip_h,
+        )
     }
 
     #[must_use]
@@ -11876,8 +12066,65 @@ impl StudioController {
         preset.scatter = self.brush_scatter;
         preset.size_jitter = self.brush_size_jitter;
         preset.angle_jitter = self.brush_angle_jitter;
+        preset.tilt_size = self.brush_tilt_size;
+        preset.tilt_roundness = self.brush_tilt_roundness;
+        preset.tilt_angle_follow = self.brush_tilt_angle_follow;
+        preset.tilt_scatter = self.brush_tilt_scatter;
+        preset.tilt_texture_density = self.brush_tilt_texture_density;
         preset.icon = Some(self.active_brush_icon_id());
         preset
+    }
+
+    fn active_vector_stroke_style(
+        &self,
+        preset_id: &str,
+    ) -> Option<saier_scene::VectorStrokeStyle> {
+        let base = BrushPreset::from_id(preset_id, self.brush_radius);
+        let style = saier_scene::VectorStrokeStyle {
+            tilt_size: ((self.brush_tilt_size - base.tilt_size).abs() > 1e-3)
+                .then_some(self.brush_tilt_size),
+            tilt_roundness: ((self.brush_tilt_roundness - base.tilt_roundness).abs() > 1e-3)
+                .then_some(self.brush_tilt_roundness),
+            tilt_angle_follow: ((self.brush_tilt_angle_follow - base.tilt_angle_follow).abs()
+                > 1e-3)
+                .then_some(self.brush_tilt_angle_follow),
+            tilt_scatter: ((self.brush_tilt_scatter - base.tilt_scatter).abs() > 1e-3)
+                .then_some(self.brush_tilt_scatter),
+            tilt_texture_density: ((self.brush_tilt_texture_density - base.tilt_texture_density)
+                .abs()
+                > 1e-3)
+                .then_some(self.brush_tilt_texture_density),
+            tilt_dynamics_v2: true,
+            ..Default::default()
+        };
+        (!style.is_default()).then_some(style)
+    }
+
+    fn build_tilt_brush_overrides(
+        &self,
+        preset_id: &str,
+        radius: f32,
+    ) -> saier_timelapse::RecordedBrushOverrides {
+        let base = BrushPreset::from_id(preset_id, radius);
+        let encode_u8_unit = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let encode_u8_two = |v: f32| ((v.clamp(0.0, 2.0) * 0.5) * 255.0).round() as u8;
+        saier_timelapse::RecordedBrushOverrides {
+            tilt_size_u8: ((self.brush_tilt_size - base.tilt_size).abs() > 1e-3)
+                .then(|| encode_u8_two(self.brush_tilt_size)),
+            tilt_roundness_u8: ((self.brush_tilt_roundness - base.tilt_roundness).abs() > 1e-3)
+                .then(|| encode_u8_unit(self.brush_tilt_roundness)),
+            tilt_angle_follow_u8: ((self.brush_tilt_angle_follow - base.tilt_angle_follow).abs()
+                > 1e-3)
+                .then(|| encode_u8_unit(self.brush_tilt_angle_follow)),
+            tilt_scatter_u8: ((self.brush_tilt_scatter - base.tilt_scatter).abs() > 1e-3)
+                .then(|| encode_u8_two(self.brush_tilt_scatter)),
+            tilt_texture_density_u8: ((self.brush_tilt_texture_density
+                - base.tilt_texture_density)
+                .abs()
+                > 1e-3)
+                .then(|| encode_u8_unit(self.brush_tilt_texture_density)),
+            ..Default::default()
+        }
     }
 
     fn clear_overlay_rect_bytes(&mut self, rect: RectU32) {
@@ -15428,52 +15675,14 @@ impl StudioController {
         }
 
         for (nid, old_strokes, new_strokes, old_cached) in layer_vector_updates {
-            let mut scratch: HashMap<TileCoord, TileBuffer> = HashMap::new();
-            for stroke in &new_strokes {
-                let preset =
-                    BrushPreset::from_id(&stroke.brush_preset_id, (stroke.width * 0.5).max(0.5));
-                let mut dg = DabGenerator::new();
-                dg.begin_stroke();
-                for (i, pt) in stroke.points.iter().enumerate() {
-                    let sp = StrokePoint {
-                        x: pt.x,
-                        y: pt.y,
-                        pressure: pt.pressure,
-                        tilt_x: pt.tilt_x,
-                        tilt_y: pt.tilt_y,
-                        time_ms: (i as f64) * 4.0,
-                    };
-                    for dab in dg.add_point(&preset, stroke.color, sp) {
-                        for coord in touched_tiles_for_dab(&dab) {
-                            if let Some((ox, oy)) = Some(coord.pixel_origin()) {
-                                if ox >= nw as i32
-                                    || oy >= nh as i32
-                                    || ox + TILE_SIZE as i32 <= 0
-                                    || oy + TILE_SIZE as i32 <= 0
-                                {
-                                    continue;
-                                }
-                            }
-                            let buf = scratch.entry(coord).or_default();
-                            rasterize_dab_into_tile(buf, coord, &dab, false, false);
-                        }
-                    }
-                }
-                for dab in dg.finish_stroke(&preset, stroke.color) {
-                    for coord in touched_tiles_for_dab(&dab) {
-                        let (ox, oy) = coord.pixel_origin();
-                        if ox >= nw as i32
-                            || oy >= nh as i32
-                            || ox + TILE_SIZE as i32 <= 0
-                            || oy + TILE_SIZE as i32 <= 0
-                        {
-                            continue;
-                        }
-                        let buf = scratch.entry(coord).or_default();
-                        rasterize_dab_into_tile(buf, coord, &dab, false, false);
-                    }
-                }
-            }
+            let mut scratch = rasterize_vector_strokes_to_tiles(&new_strokes, false);
+            scratch.retain(|coord, _| {
+                let (ox, oy) = coord.pixel_origin();
+                ox < nw as i32
+                    && oy < nh as i32
+                    && ox + TILE_SIZE as i32 > 0
+                    && oy + TILE_SIZE as i32 > 0
+            });
             let mut ops: Vec<VectorOp> = old_strokes
                 .iter()
                 .map(|s| VectorOp::RemoveStroke { stroke_id: s.id })
@@ -15908,13 +16117,15 @@ impl StudioController {
         let pts = std::mem::take(&mut self.active_vector_curve);
         let sid = self.router.store_mut().alloc_stroke_id();
         let is_line = self.tool == ActiveTool::VectorLine || pts.iter().all(|p| p.corner);
+        let preset_id = self.current_preset().id;
+        let style = self.active_vector_stroke_style(&preset_id);
         let stroke = VectorStroke {
             id: sid,
-            brush_preset_id: self.current_preset().id,
+            brush_preset_id: preset_id,
             color: self.color,
             width: self.brush_radius * 2.0,
             opacity: None,
-            style: None,
+            style,
             points: Arc::new(pts),
         };
         let label = if is_line {

@@ -36,7 +36,7 @@ title: Studio Pro Roadmap (M5–M8)
 | :------ | :------------------------ | :--------------------------------------------------------------- | :------------------- | :-------- |
 | `M5-01` | M5 · 视图与画布交互       | 画布缩小与旋转高质量抗锯齿（Mipmap + 高质量下采样）              | M2 `PresentRenderer` | ✅ 已完成 |
 | `M5-02` | M5 · 视图与画布交互       | 独立透视尺 / 椭圆尺的画布直接交互手柄                            | M4 尺规内核          | ✅ 已完成 |
-| `M5-03` | M5 · 视图与画布交互       | 笔锋倾斜角（Tilt / Azimuth）笔刷动力学闭环                       | M2 输入采集          | ⬜ 待开始 |
+| `M5-03` | M5 · 视图与画布交互       | 笔锋倾斜角（Tilt / Azimuth）笔刷动力学闭环                       | M2 输入采集          | ✅ 已完成 |
 | `M6-01` | M6 · GPU 瓦片与大画布性能 | 真正 GPU Tile Atlas 分块合成 + 瓦片 LZ4 压缩与磁盘换出           | M5-01                | ⬜ 待开始 |
 | `M6-02` | M6 · GPU 瓦片与大画布性能 | 纹理 / 自定义位图笔尖与大尺寸湿画混色（200px+）GPU Compute 化    | M6-01                | ⬜ 待开始 |
 | `M6-03` | M6 · GPU 瓦片与大画布性能 | 重型滤镜与液化 / 网格变形实时 GPU 预览                           | M6-01                | ⬜ 待开始 |
@@ -78,7 +78,7 @@ title: Studio Pro Roadmap (M5–M8)
   - 补齐 `controller_tests` 状态机单测，验证 macOS SwiftUI 壳与 SDL3 壳共用同一份命中测试与手柄几何。
 - **明确不做**：不重构现有的 3D Blender Bridge 相机同步协议。
 
-#### `M5-03` 笔锋倾斜角（Tilt / Azimuth）笔刷动力学闭环
+#### `M5-03` 笔锋倾斜角（Tilt / Azimuth）笔刷动力学闭环 `✅ 已完成`
 
 - **现状基线**：`crates/saier-studio/src/desktop.rs` 与 `crates/saier-brush/src/input.rs` 已完整采集、平滑并插值 `tilt_x` / `tilt_y` 字段，但 `crates/saier-brush/src/stroke.rs` 光栅化 dab 时尚未将倾斜角接入笔刷动力学映射。
 - **目标范围**：

@@ -196,14 +196,7 @@ export class PainterEraser {
       return
 
     if (this.lastDrawnPoint) {
-      const localPos = this.eventToCanvasLocal(event)
-      this.paintLocalPoint(
-        localPos.x,
-        localPos.y,
-        this.getPressure(event),
-        event.timeStamp,
-        getPointerType(event),
-      )
+      this.paintPoint(event)
 
       this.lastDrawnPoint = null
     }
@@ -213,15 +206,17 @@ export class PainterEraser {
 
   paintPoint(event: PIXI.FederatedPointerEvent) {
     const localPos = this.eventToCanvasLocal(event)
-    this.paintLocalPoint(localPos.x, localPos.y, this.getPressure(event), event.timeStamp, getPointerType(event))
+    const tiltX = Number.isFinite(event.tiltX) ? event.tiltX : undefined
+    const tiltY = Number.isFinite(event.tiltY) ? event.tiltY : undefined
+    this.paintLocalPoint(localPos.x, localPos.y, this.getPressure(event), event.timeStamp, getPointerType(event), tiltX, tiltY)
   }
 
-  paintLocalPoint(x: number, y: number, pressure: number, time = 0, pointerType = 'pen') {
+  paintLocalPoint(x: number, y: number, pressure: number, time = 0, pointerType = 'pen', tiltX?: number, tiltY?: number) {
     const layerId = this.strokeLayerId
     if (!layerId)
       return
 
-    const point = this.toDocumentPoint(x, y, pressure, time, pointerType)
+    const point = this.toDocumentPoint(x, y, pressure, time, pointerType, tiltX, tiltY)
     this.paintDocumentPoint(point)
 
     this.lastDrawnPoint = this.lastDrawnPoint || new Point()
@@ -245,11 +240,15 @@ export class PainterEraser {
     pressure: number,
     time: number,
     pointerType = 'pen',
+    tiltX?: number,
+    tiltY?: number,
   ): BrushInputPoint {
     return {
       x: x + this.painter.surface.width / 2,
       y: y + this.painter.surface.height / 2,
       pressure,
+      ...(tiltX !== undefined ? { tiltX } : {}),
+      ...(tiltY !== undefined ? { tiltY } : {}),
       hasPressure: PainterEraser.enablePressure && pointerType !== 'mouse' && pressure > 0,
       pointerType,
       time,

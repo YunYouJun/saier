@@ -1072,3 +1072,300 @@ fn codex_brush_package_preserves_blending_and_keep_opacity() {
     assert!((imp.blending - 0.72).abs() < 1e-4);
     assert!(imp.keep_opacity);
 }
+
+#[test]
+fn tilt_azimuth_side_shading_and_zero_tilt_compatibility() {
+    use saier_brush::{
+        evaluate_tilt, export_single_preset_package, parse_brush_package_json, TILT_DEADZONE,
+    };
+
+    // 1. `evaluate_tilt`: deadzone, altitude, azimuth, and non-finite input safety.
+    let dead = evaluate_tilt(0.03, 0.02);
+    assert_eq!(dead.effective, 0.0);
+    assert_eq!(dead.azimuth_rad, 0.0);
+    assert!(dead.altitude_rad < std::f32::consts::FRAC_PI_2);
+
+    let nan_tilt = evaluate_tilt(f32::NAN, f32::INFINITY);
+    assert_eq!(nan_tilt.effective, 0.0);
+    assert_eq!(nan_tilt.magnitude, 0.0);
+
+    let horiz = evaluate_tilt(0.8, 0.0);
+    assert!(horiz.effective > 0.75);
+    assert!(horiz.azimuth_rad.abs() < 1e-5);
+    let vert = evaluate_tilt(0.0, 0.8);
+    assert!((vert.azimuth_rad - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+    let diag = evaluate_tilt(-0.6, 0.6);
+    assert!(TILT_DEADZONE < diag.magnitude);
+    assert!((diag.azimuth_rad - 3.0 * std::f32::consts::FRAC_PI_4).abs() < 1e-4);
+
+    // Helper: rasterize a short stroke at fixed tilt & measure inked alpha bounding box (w, h, hash).
+    let render_tilt_stroke = |preset: &BrushPreset, tx: f32, ty: f32, pressure: f32| {
+        let mut gen_a = DabGenerator::new();
+        gen_a.begin_stroke();
+        let p0 = StrokePoint {
+            x: 64.0,
+            y: 64.0,
+            pressure,
+            tilt_x: tx,
+            tilt_y: ty,
+            time_ms: 0.0,
+        };
+        let p1 = StrokePoint {
+            x: 68.0,
+            y: 64.0,
+            pressure,
+            tilt_x: tx,
+            tilt_y: ty,
+            time_ms: 8.0,
+        };
+        let mut dabs = gen_a.add_point(preset, [0.0, 0.0, 0.0, 1.0], p0);
+        dabs.extend(gen_a.add_point(preset, [0.0, 0.0, 0.0, 1.0], p1));
+        dabs.extend(gen_a.finish_stroke(preset, [0.0, 0.0, 0.0, 1.0]));
+
+        let mut tile = TileBuffer::new_empty();
+        for dab in &dabs {
+            rasterize_dab_into_tile(&mut tile, TileCoord { x: 0, y: 0 }, dab, false, false);
+        }
+        let mut min_x = 128_u32;
+        let mut max_x = 0_u32;
+        let mut min_y = 128_u32;
+        let mut max_y = 0_u32;
+        for y in 0..128_u32 {
+            for x in 0..128_u32 {
+                if tile.get_pixel(x, y)[3] > 256 {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        (
+            dabs,
+            max_x.saturating_sub(min_x) + 1,
+            max_y.saturating_sub(min_y) + 1,
+            tile.content_hash(),
+        )
+    };
+
+    // 2. Deterministic azimuth orientation & side-shading widening on pencil preset.
+    let pencil = BrushPreset::default_pencil(10.0);
+    let (_, hx_w, hx_h, hx_hash1) = render_tilt_stroke(&pencil, 0.85, 0.0, 0.6);
+    let (_, _, _, hx_hash2) = render_tilt_stroke(&pencil, 0.85, 0.0, 0.6);
+    assert_eq!(
+        hx_hash1, hx_hash2,
+        "tilt rasterization must be deterministic"
+    );
+    assert!(
+        hx_w > hx_h + 4,
+        "horizontal tilt should widen X span ({hx_w} > {hx_h})"
+    );
+
+    let (_, vy_w, vy_h, vy_hash) = render_tilt_stroke(&pencil, 0.0, 0.85, 0.6);
+    assert!(
+        vy_h > vy_w + 4,
+        "vertical tilt should widen Y span ({vy_h} > {vy_w})"
+    );
+    assert_ne!(hx_hash1, vy_hash);
+
+    // 3. Tilt + pressure coupling for paper tooth & scatter: lighter pressure increases grain & scatter.
+    let mut no_jitter_charcoal = BrushPreset::default_charcoal(12.0);
+    no_jitter_charcoal.size_jitter = 0.0;
+    no_jitter_charcoal.opacity_jitter = 0.0;
+    no_jitter_charcoal.angle_jitter = 0.0;
+    let light_pt = StrokePoint {
+        x: 64.0,
+        y: 64.0,
+        pressure: 0.25,
+        tilt_x: 0.75,
+        tilt_y: 0.0,
+        time_ms: 0.0,
+    };
+    let heavy_pt = StrokePoint {
+        pressure: 0.95,
+        ..light_pt
+    };
+    let mut gen_light = DabGenerator::new();
+    gen_light.begin_stroke();
+    let d_light = gen_light.add_point(&no_jitter_charcoal, [0.0, 0.0, 0.0, 1.0], light_pt);
+    let mut gen_heavy = DabGenerator::new();
+    gen_heavy.begin_stroke();
+    let d_heavy = gen_heavy.add_point(&no_jitter_charcoal, [0.0, 0.0, 0.0, 1.0], heavy_pt);
+    assert!(d_light[0].texture_strength >= d_heavy[0].texture_strength);
+    assert!(d_light[0].opacity < d_heavy[0].opacity);
+
+    // 4. Zero-tilt (tilt = 0) produces bit-identical output across legacy vs tilt-enabled presets.
+    for preset in [
+        BrushPreset::default_pencil(10.0),
+        BrushPreset::default_charcoal(10.0),
+        BrushPreset::default_flat_bristle(10.0),
+    ] {
+        let mut legacy = preset.clone();
+        legacy.tilt_size = 0.0;
+        legacy.tilt_roundness = 0.0;
+        legacy.tilt_angle_follow = 0.0;
+        legacy.tilt_scatter = 0.0;
+        legacy.tilt_texture_density = 0.0;
+
+        let (d1, _, _, h1) = render_tilt_stroke(&preset, 0.0, 0.0, 0.75);
+        let (d2, _, _, h2) = render_tilt_stroke(&legacy, 0.0, 0.0, 0.75);
+        assert_eq!(
+            d1, d2,
+            "zero tilt must emit bit-identical dabs for {}",
+            preset.id
+        );
+        assert_eq!(
+            h1, h2,
+            "zero tilt must render bit-identical tile for {}",
+            preset.id
+        );
+    }
+
+    // 5. .saierbrush package serialization roundtrip preserves all 5 tilt dynamics fields.
+    let json = export_single_preset_package(&pencil, None).unwrap();
+    let decoded = parse_brush_package_json(&json).unwrap();
+    let imp = &decoded.presets[0];
+    assert!((imp.tilt_size - pencil.tilt_size).abs() < 1e-4);
+    assert!((imp.tilt_roundness - pencil.tilt_roundness).abs() < 1e-4);
+    assert!((imp.tilt_angle_follow - pencil.tilt_angle_follow).abs() < 1e-4);
+    assert!((imp.tilt_scatter - pencil.tilt_scatter).abs() < 1e-4);
+    assert!((imp.tilt_texture_density - pencil.tilt_texture_density).abs() < 1e-4);
+
+    // 6. Spherical planar projection matches 3D stylus direction (70 deg, 30 deg -> ~11.87 deg).
+    let tilted_70_30 = evaluate_tilt(70.0 / 90.0, 30.0 / 90.0);
+    assert!(
+        (tilted_70_30.azimuth_rad.to_degrees() - 11.87).abs() < 0.2,
+        "expected spherical azimuth ~11.87 deg, got {:.3}",
+        tilted_70_30.azimuth_rad.to_degrees()
+    );
+
+    // 7. Continuous partial azimuth follow across the +/-pi boundary (no 36 deg jump).
+    let marker = BrushPreset::default_marker(8.0);
+    let mut marker_gen = DabGenerator::new();
+    marker_gen.begin_stroke();
+    let mut marker_dabs = marker_gen.add_point(
+        &marker,
+        [0.0, 0.0, 0.0, 1.0],
+        StrokePoint {
+            x: 20.0,
+            y: 50.0,
+            pressure: 0.8,
+            tilt_x: -0.8,
+            tilt_y: 0.02,
+            time_ms: 0.0,
+        },
+    );
+    marker_dabs.extend(marker_gen.add_point(
+        &marker,
+        [0.0, 0.0, 0.0, 1.0],
+        StrokePoint {
+            x: 30.0,
+            y: 50.0,
+            pressure: 0.8,
+            tilt_x: -0.8,
+            tilt_y: 0.005,
+            time_ms: 8.0,
+        },
+    ));
+    marker_dabs.extend(marker_gen.add_point(
+        &marker,
+        [0.0, 0.0, 0.0, 1.0],
+        StrokePoint {
+            x: 40.0,
+            y: 50.0,
+            pressure: 0.8,
+            tilt_x: -0.8,
+            tilt_y: -0.02,
+            time_ms: 16.0,
+        },
+    ));
+    marker_dabs.extend(marker_gen.finish_stroke(&marker, [0.0, 0.0, 0.0, 1.0]));
+    assert!(marker_dabs.len() >= 3);
+    let wrap_pi = |a: f32| {
+        (a + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
+    };
+    for w in marker_dabs.windows(2) {
+        let diff = wrap_pi(w[1].rotation - w[0].rotation).abs();
+        assert!(
+            diff < 0.15,
+            "azimuth wrap jump too large across -pi/+pi: {diff}"
+        );
+    }
+
+    // 8. Flattening never thickens a narrow roundness=0.05 brush tip.
+    let mut narrow = pencil.clone();
+    narrow.roundness = 0.05;
+    let mut narrow_gen = DabGenerator::new();
+    narrow_gen.begin_stroke();
+    let narrow_dab = narrow_gen.add_point(&narrow, [0.0, 0.0, 0.0, 1.0], light_pt);
+    assert!(
+        narrow_dab[0].roundness <= 0.05 + 1e-5,
+        "tilt flattening must not thicken roundness=0.05 tip, got {}",
+        narrow_dab[0].roundness
+    );
+
+    // 9. Drawing a full 360-degree loop at fixed tilt never accumulates an extra turn.
+    let mut loop_preset = BrushPreset::default_pencil(8.0);
+    loop_preset.angle_follow = true;
+    loop_preset.tilt_angle_follow = 0.5;
+    let mut loop_gen = DabGenerator::new();
+    loop_gen.begin_stroke();
+    let mut loop_dabs = Vec::new();
+    for i in 0..=24 {
+        let theta = (i as f32 / 24.0) * std::f32::consts::TAU;
+        let pt = StrokePoint {
+            x: 100.0 + theta.cos() * 40.0,
+            y: 100.0 + theta.sin() * 40.0,
+            pressure: 0.7,
+            tilt_x: 0.6,
+            tilt_y: 0.0,
+            time_ms: (i as f64) * 8.0,
+        };
+        loop_dabs.extend(loop_gen.add_point(&loop_preset, [0.0, 0.0, 0.0, 1.0], pt));
+    }
+    loop_dabs.extend(loop_gen.finish_stroke(&loop_preset, [0.0, 0.0, 0.0, 1.0]));
+    let start_rot = loop_dabs[1].rotation;
+    let end_rot = loop_dabs.last().unwrap().rotation;
+    assert!(
+        wrap_pi(end_rot - start_rot).abs() < 0.25,
+        "full loop must not wind up azimuth blend (start={start_rot}, end={end_rot})"
+    );
+
+    // 10. Projected 3D tilt vector transform preserves altitude & rotates azimuth accurately.
+    let (doc_tx, doc_ty) = saier_brush::transform_tilt_to_doc(
+        70.0 / 90.0,
+        30.0 / 90.0,
+        std::f32::consts::FRAC_PI_4,
+        false,
+    );
+    let rot_sample = evaluate_tilt(doc_tx, doc_ty);
+    assert!(
+        (rot_sample.azimuth_rad.to_degrees() - (11.87 - 45.0)).abs() < 0.35,
+        "expected rotated azimuth ~-33.13 deg, got {:.3}",
+        rot_sample.azimuth_rad.to_degrees()
+    );
+    assert!(
+        (rot_sample.altitude_rad - tilted_70_30.altitude_rad).abs() < 1e-3,
+        "view rotation must preserve stylus altitude"
+    );
+
+    // 11. `legacy_tilt = true` reproduces pre-M5-03 axial radius & roundness formulas exactly.
+    let mut legacy_preset = BrushPreset::default_pen(10.0);
+    legacy_preset.legacy_tilt = true;
+    let mut legacy_gen = DabGenerator::new();
+    legacy_gen.begin_stroke();
+    let legacy_dabs = legacy_gen.add_point(
+        &legacy_preset,
+        [0.0, 0.0, 0.0, 1.0],
+        StrokePoint {
+            x: 50.0,
+            y: 50.0,
+            pressure: 1.0,
+            tilt_x: 0.5,
+            tilt_y: 0.0,
+            time_ms: 0.0,
+        },
+    );
+    assert!((legacy_dabs[0].radius - 13.25).abs() < 1e-4);
+    assert!((legacy_dabs[0].roundness - 0.725).abs() < 1e-4);
+}

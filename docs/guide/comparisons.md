@@ -1,13 +1,13 @@
 ---
-title: 与 SAI / Procreate / Krita 对比
+title: 主流绘画软件对比
 ---
 
-# 云绘 Saier vs. SAI / Procreate / Krita
+# 云绘 Saier vs. SAI / CSP / Photoshop / Krita / Procreate
 
 **云绘 Saier** 的初衷并不是去简单复刻某一款既有软件，而是吸收 **SAI 的轻快与防抖手感**、**Procreate 的直觉画感与纯净延时** 以及 **Krita 的开源与开放生态** 之所长，并在以下四个核心方向走出自己的差异化路线：
 
 1. **真跨平台覆盖（Web + macOS + Windows + Linux CLI）** —— 既能在浏览器零安装即开即画，也能离线运行原生桌面客户端；
-2. **约 9 MB 极致体积与 Rust + `wgpu` 原生性能** —— 告别动辄数百 MB 的 Electron / 大型框架运行时；
+2. **约 9 MB 极致体积与 Rust + `wgpu` 原生性能** —— 告别动辄数百 MB 至数 GB 的 Electron / 商业套件运行时；
 3. **macOS 原生桌面 UI 深度适配** —— 同时提供预构建 Metal GPU 桌面版（`Saier.app`）与基于 SwiftUI + AppKit + `CAMetalLayer` 的原生 macOS 桌面壳（`SaierNative.app`）；
 4. **原生 21 工具 MCP AI 协绘 + 0.25px 轨迹录制** —— 无需外接插件即可让 AI 在影子分支作画，并支持零 FFmpeg 捆绑的极小体积纯净延时视频导出。
 
@@ -15,15 +15,16 @@ title: 与 SAI / Procreate / Krita 对比
 
 ## 全景对比表（核心维度一览）
 
-| 维度                       | 云绘 Saier (`Web + Saier Studio`)                                                                                                                                   | Easy Paint Tool SAI / SAI2                                      | Procreate                                       | Krita                                                             |
-| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- | ----------------------------------------------- | ----------------------------------------------------------------- |
-| **平台覆盖**               | **Web（任意浏览器）+ macOS (`arm64`) + Windows (`x64`) + Linux Headless CLI**                                                                                       | 仅 Windows（macOS 需 Wine / 虚拟机）                            | 仅 iPadOS（无 macOS / Windows / Web 桌面端）    | Windows / macOS / Linux / Android（无浏览器 Web 版）              |
-| **安装包体积与冷启动**     | **macOS `.dmg` 约 9.6 MB / Windows `.zip` 约 8.7 MB / MCP CLI 约 4 MB**（零 Electron、零静态 FFmpeg 打包，毫秒级冷启动）                                            | 数 MB 级，同样以极快启动著称                                    | 百 MB 级 App Store 发行（依赖 iPadOS 封闭生态） | 数百 MB 级 Qt + C++ 安装包与依赖树，冷启动相对更重                |
-| **macOS 原生 UI 适配**     | **双形态**：预构建自包含 `wgpu` Metal `Saier.app`，以及源码可构建的原生 **SwiftUI + AppKit (`NSApp.mainMenu` / 悬浮 `NSPanel`) + `CAMetalLayer`** `SaierNative.app` | 无原生 macOS 版本                                               | 无 macOS 版本                                   | 基于跨平台 Qt 框架，界面以通用桌面组件为主                        |
-| **核心渲染与画意手感**     | Rust + `wgpu`（16-bit 线性稀疏瓦片）+ Web PixiJS v8；内置 **SAI2 双模防抖（`S-1..S-7` 牵引绳）**、水彩湿混色、纸纹与 4 套快捷键预设                                 | 轻量化 CPU 线条与经典的防抖/混色笔感，但缺少跨平台 GPU 计算管线 | 极流畅的 Metal 触控手绘与直观笔刷库             | 极其丰富的 C++ 笔刷引擎与 CMYK/HDR 等专业影视印刷管线             |
-| **轨迹录制与视频导出**     | **Commit 驱动纯净后台录制 + `0.25px` 增量轨迹 + `zstd` 压缩**；三级极简导出（FFmpeg → macOS `avconvert` → 内置纯 Rust `.mov`），Web 端支持 `stroke-log.v1` 语义回放 | 无原生延时录像与轨迹导出                                        | 内置无遮挡纯净延时（30s / 完整版）              | 内置 Recorder Docker（导出帧序列，合成视频通常需外部配置 FFmpeg） |
-| **原生 AI 协同与 3D 桥接** | **内置无头 `saier-studio mcp-stdio`（21 个原生工具）** + MVCC `proposal/*` 影子分支分屏验收 + 单步 `Cmd/Ctrl+Z` 撤回 + **10 KB Blender 5.2 Bridge**                 | 无原生 AI 协议与 3D 相机桥接                                    | 无原生 MCP 与外部桌面 Agent 协同协议            | 依赖第三方 Python 插件调用外部生成模型，无引擎级 MVCC 影子分支    |
-| **开源协议与 Web 嵌入**    | **MPL-2.0 开源**，直接提供 `saier` / `@saier/*` npm SDK 可嵌入任意 Web/Vue/React 应用                                                                               | 闭源商业授权（买断制，核心作者独立维护）                        | 闭源商业 App（一次性买断）                      | GPL-3.0 开源桌面应用（未提供浏览器端独立 JS/TS 运行时 SDK）       |
+| 维度                         | 云绘 Saier (`Web + Saier Studio`)                                                                                                                                   | Easy Paint Tool SAI / SAI2                     | Clip Studio Paint (CSP)                                  | Adobe Photoshop                                                   | Krita                                                             | Procreate                                                        |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------- | -------------------------------------------------------- | ----------------------------------------------------------------- | ----------------------------------------------------------------- | ---------------------------------------------------------------- |
+| **平台覆盖**                 | **Web（任意浏览器）+ macOS (`arm64`) + Windows (`x64`) + Linux Headless CLI**                                                                                       | 仅 Windows（macOS 需 Wine / 虚拟机）           | Windows / macOS / iPadOS / Android（无浏览器端完整引擎） | Windows / macOS / iPadOS（Photoshop Web 功能裁剪较多）            | Windows / macOS / Linux / Android（无浏览器 Web 版）              | 仅 iPadOS（无 macOS / Windows / Web 桌面端）                     |
+| **安装包体积与冷启动**       | **macOS `.dmg` 约 9.6 MB / Windows `.zip` 约 8.7 MB / MCP CLI 约 4 MB**（零 Electron、零静态 FFmpeg 打包，毫秒级冷启动）                                            | 数 MB 级，同样以极快启动著称                   | ~400–600 MB（含素材库与多模块运行时）                    | ~2–4 GB（叠加 Creative Cloud 后台服务），冷启动较重               | 数百 MB 级 Qt + C++ 安装包与依赖树，冷启动相对更重                | ~300–500 MB App Store 发行（依赖 iPadOS）                        |
+| **内存占用参考（社区量级）** | Web `@saier/core` 4K 引擎实测 **52.0 MiB**（含 25 步撤销上限）；桌面端待实测（[见下方 Benchmark](#内存占用参考与可复现-benchmark)）                                 | 约 30–80 MiB（空白 4K）/ 150–450 MiB（多图层） | 约 250–500 MiB（空白 4K）/ 600–1800 MiB（多图层）        | 约 800–1800 MiB（空白 4K）/ 1500–4500+ MiB（多图层与历史缓存）    | 约 350–700 MiB（空白 4K）/ 800–2500 MiB（多图层）                 | 约 100–250 MiB（空白 4K）/ 200–700 MiB（受 iPadOS 内存上限约束） |
+| **macOS 原生 UI 适配**       | **双形态**：预构建自包含 `wgpu` Metal `Saier.app`，以及源码可构建的原生 **SwiftUI + AppKit (`NSApp.mainMenu` / 悬浮 `NSPanel`) + `CAMetalLayer`** `SaierNative.app` | 无原生 macOS 版本                              | 原生桌面适配成熟，但多窗口面板与素材管理偏重             | 成熟桌面 UI，包含大量 UXP / CEF Web 面板组件                      | 基于跨平台 Qt 框架，界面以通用桌面组件为主                        | 无 macOS 版本                                                    |
+| **核心渲染与画意手感**       | Rust + `wgpu`（16-bit 线性稀疏瓦片）+ Web PixiJS v8；内置 **SAI2 双模防抖（`S-1..S-7` 牵引绳）**、水彩湿混色、纸纹与 4 套快捷键预设                                 | 轻量化 CPU 线条与经典的防抖/混色笔感           | 漫画网点、矢量图层擦除、3D 人偶与庞大笔刷/素材市场       | 行业标准的商业影像后期、智能对象、CMYK 印前与海量非破坏性滤镜     | 极其丰富的 C++ 笔刷引擎与 CMYK/HDR 等专业影视印刷管线             | 极流畅的 Metal 触控手绘与直观笔刷库                              |
+| **轨迹录制与视频导出**       | **Commit 驱动纯净后台录制 + `0.25px` 增量轨迹 + `zstd` 压缩**；三级极简导出（FFmpeg → macOS `avconvert` → 内置纯 Rust `.mov`），Web 端支持 `stroke-log.v1` 语义回放 | 无原生延时录像与轨迹导出                       | 内置缩时摄影（文件体积随长会话显著增大）                 | 依赖外部录屏或时间轴视频帧导出，无轻量级画师延时                  | 内置 Recorder Docker（导出帧序列，合成视频通常需外部配置 FFmpeg） | 内置无遮挡纯净延时（30s / 完整版）                               |
+| **原生 AI 协同与 3D 桥接**   | **内置无头 `saier-studio mcp-stdio`（21 个原生工具）** + MVCC `proposal/*` 影子分支分屏验收 + 单步 `Cmd/Ctrl+Z` 撤回 + **10 KB Blender 5.2 Bridge**                 | 无原生 AI 协议与 3D 相机桥接                   | 内置 3D 人偶/场景素材库，无引擎级原生 MCP 协议           | 集成云端 Firefly 生成式填充，无面向本地 Agent 的开放 MCP 影子分支 | 依赖第三方 Python 插件调用外部生成模型，无引擎级 MVCC 影子分支    | 无原生 MCP 与外部桌面 Agent 协同协议                             |
+| **授权与 Web 嵌入**          | **MPL-2.0 开源**，直接提供 `saier` / `@saier/*` npm SDK 可嵌入任意 Web/Vue/React 应用                                                                               | 闭源商业授权（买断制，核心作者独立维护）       | 闭源商业授权（买断版与订阅制并行，大版本升级需付费）     | 闭源订阅制商业软件（Creative Cloud 持续订阅）                     | GPL-3.0 开源桌面应用（未提供浏览器端独立 JS/TS 运行时 SDK）       | 闭源商业 App（一次性买断）                                       |
 
 ---
 
@@ -59,13 +60,72 @@ title: 与 SAI / Procreate / Krita 对比
 - **Web 在线运行时与 SDK**：如果需要在网页、设计社区或在线白板里直接嵌入绘画引擎，Krita 无法直接运行在浏览器中，而云绘的 `saier` / `@saier/*` 本就是为 Web（PixiJS v8 + 瓦片光栅引擎）与原生桌面双轨设计的。
 - **引擎原生级 AI MVCC 分支**：云绘把 MCP 协议与 MVCC 影子分支（`proposal/*`）做进了底层指令栈，AI 作画不会锁定你的鼠标，也无需在第三方插件界面里“整图重绘后再手动抠图”。
 
+### 4. 对比 Clip Studio Paint (CSP)：不做重型漫画素材套件，专注轻快画布与开放生态
+
+**Clip Studio Paint (CSP)** 是商业漫画与日式插画工业流程中的绝对主力，在 **矢量线稿橡皮、网点纸/分镜框、内置 3D 素体人偶以及海量的官方 Assets 素材库** 上积累了难以替代的壁垒。
+
+- **何时继续留在 CSP**：如果你每天高度依赖商业漫画排版（对页管理、网点纸、对话框）、现成 3D 人偶摆姿或官方商店购买的海量笔刷与材质包，CSP 依然是更成熟的一站式选择。
+- **云绘的差异化定位**：
+  1. **极致轻量化与零订阅开放协议**：`Saier Studio` 只有约 **9 MB** 体量，采用 **MPL-2.0 开源协议**，没有版本升级买断/订阅门槛；
+  2. **低阻力日常迁徙**：桌面端内置 **CSP 快捷键预设**、`.abr` / `.myb` 笔刷导入以及 **多图层 PSD 往返** —— 你可以用云绘快速完成草图、线稿或纯净延时录制，再无缝导入 CSP 贴网点或排版；
+  3. **轻巧开放的 3D 辅助**：云绘不把庞大的 3D 引擎硬塞进绘画安装包，而是用 **~10 KB 的 Blender 5.2 实时桥接插件**直接把专业 3D 相机、地平线与深度图同步到画布；
+  4. **浏览器可嵌入 + 原生 MCP**：提供零安装 Web 端与开源 npm SDK，并在底层内置不抢鼠标的 21 工具 MCP AI 协绘。
+
+### 5. 对比 Adobe Photoshop：剥离印前与影像后期包袱，回归纯粹手绘与 AI 原生协绘
+
+**Adobe Photoshop** 是数字影像处理、平面设计与商业印前修图的行业基石，在 **照片精修、复杂智能对象、CMYK 分色印前、通道/液化与丰富商业滤镜** 上无可替代。但对纯绘画创作者来说，它也带来了明显的体量与订阅负担。
+
+- **云绘剥离了什么包袱**：
+  1. **从 GB 级套件回到 ~9 MB 纯手绘引擎**：没有 Creative Cloud 常驻后台、没有庞大的 UXP/CEF 面板运行时，打开即画，空闲与轻量绘画场景的内存占用更克制；
+  2. **无需持续订阅**：个人画师、开源社区和前端团队都能自由使用、自编译或嵌入自有工作流。
+- **云绘保留了哪些衔接**：
+  1. 内置 **Photoshop 快捷键预设**、`.abr` 笔刷导入与 **多图层 PSD 读写互通** —— 需要印刷分色、文字排版或商业后期合成时，导出 PSD 交给 Photoshop 即可；
+  2. 在 AI 协作方式上，不同于云端闭源生成式填充，云绘将 **MCP + MVCC `proposal/*` 影子分支**开放给本地或自选的 AI Agent（如 Claude Desktop / Cursor / Codex CLI），所有改动都支持分屏对比验收与单步撤回。
+
+---
+
+## 内存占用参考与可复现 Benchmark
+
+许多画师非常关心多软件在 4K 画布下的内存开销。需要**坦诚说明**的是：下方第三方软件的数值均为**社区公开反馈的典型参考量级（`community-estimate`）**，而非在同一台机器上的精确同场跑分 —— 实际内存会受操作系统（macOS 统一内存 vs. Windows Working Set）、色彩位深（8-bit vs. 16-bit）、历史记录步数、开启的扩展面板以及是否启用延时录制影响。
+
+<SaierMemoryPlayground />
+
+| 软件 / 引擎                           | 平台                    | 安装包体量            | 场景 S1：空白 4K（4096²）待机                                | 场景 S2：4K 多图层绘制（10 层 / 25 步撤销）                                                                      | 场景 S3：高负载 4K（20 层 + 录制）     | 数据来源类型                                                             |
+| ------------------------------------- | ----------------------- | --------------------- | ------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------- | -------------------------------------- | ------------------------------------------------------------------------ |
+| **云绘 Web (`@saier/core` 瓦片引擎)** | 浏览器 (Chromium)       | 零安装（按需加载）    | 稀疏瓦片按落笔分配（未触碰瓦片不占位）                       | **引擎缓冲 52.0 MiB**（Surface `2.00 MiB` + 25 步撤销上限 `50.0 MiB`，`0 B` 泄漏；浏览器外壳另计约 `87.45 MiB`） | 随活跃脏瓦片与 Undo 上限线性封顶       | [`latest.json`](/design/performance-baseline/latest) 实测（engine-only） |
+| **Saier Studio (`Rust + wgpu`)**      | macOS / Windows         | **~9.6 MB / ~8.7 MB** | 稀疏 `256×256` RGBA16F（每脏瓦片 `512 KiB`）· **待本机实测** | **待实测**（可通过下方 `pnpm perf:memory` 采集）                                                                 | **待实测**                             | 架构设计与可复现工具已就绪                                               |
+| **Easy Paint Tool SAI / SAI2**        | Windows                 | ~3–10 MB              | ~30–80 MiB                                                   | ~150–450 MiB                                                                                                     | ~250–600 MiB                           | 社区参考量级（非同机精确跑分）                                           |
+| **Procreate**                         | iPadOS                  | ~300–500 MB           | ~100–250 MiB                                                 | ~200–700 MiB                                                                                                     | ~350–900 MiB（受 iPadOS 图层上限约束） | 社区参考量级（非同机精确跑分）                                           |
+| **Clip Studio Paint (CSP)**           | macOS / Windows         | ~400–600 MB           | ~250–500 MiB                                                 | ~600–1800 MiB                                                                                                    | ~900–2400+ MiB（含 3D/缩时）           | 社区参考量级（非同机精确跑分）                                           |
+| **Krita**                             | macOS / Windows / Linux | ~250–450 MB           | ~350–700 MiB                                                 | ~800–2500 MiB                                                                                                    | ~1200–3200+ MiB                        | 社区参考量级（非同机精确跑分）                                           |
+| **Adobe Photoshop**                   | macOS / Windows         | ~2–4 GB (+ CC)        | ~800–1800 MiB                                                | ~1500–4500+ MiB                                                                                                  | ~2500–6000+ MiB（含历史与暂存）        | 社区参考量级（非同机精确跑分）                                           |
+
+### 如何在本机跑同机对比 Benchmark
+
+仓库已内置零外部依赖的内存对比脚本 [`scripts/memory-benchmark.mjs`](https://github.com/YunYouJun/saier/blob/main/scripts/memory-benchmark.mjs)，可在你的本机按统一场景采集任意在运行绘画软件的进程 RSS / Working Set，并自动生成报告：
+
+```bash
+# 1. 根据结构化数据生成内存对比报告（docs/design/performance-baseline/memory-report.md）
+pnpm perf:memory --report
+
+# 2. 对在运行的软件进程采样 10 秒 RSS 并写入对比报告
+pnpm perf:memory --sample-process saier-studio --app "Saier Studio" --scenario S1-idle-4k --duration 10 --save
+pnpm perf:memory --sample-process "Clip Studio Paint" --app "CSP" --scenario S2-active-4k-10layers --duration 10 --save
+
+# 3. 测量 Saier Studio 无头 self-check 峰值 RSS（macOS / Linux）
+pnpm perf:memory --run-saier-self-check --save
+```
+
+详细测试基线与结构化记录见 [性能基线说明](/design/performance-baseline/README) 与 [内存对比 Benchmark 报告](/design/performance-baseline/memory-report)。
+
 ---
 
 ::: tip 如何理性选择？
 
-- 如果你需要 **成熟的印刷级 CMYK 管线、海量的现成专业特效滤镜或多年打磨的出版级工作流**，**Krita** 与 **CSP / Photoshop** 依然是当前更稳妥的选择；
+- 如果你需要 **成熟的商业漫画网点、分镜框与海量官方 Assets 素材库**，**Clip Studio Paint (CSP)** 依然是当前最省心的主力；
+- 如果你需要 **照片精修、复杂智能对象、印刷级 CMYK 分色与影视级滤镜生态**，**Adobe Photoshop** 或 **Krita** 仍是更稳妥的终点站；
 - 如果你重度依赖 **iPad 便携移动手绘**，**Procreate** 依旧无可替代；
-- 如果你希望拥有一款 **不到 10 MB、纯 Rust 高刷低延迟、兼容 SAI2 牵引绳与快捷键习惯、支持浏览器随开随画、自带纯净轨迹录像、深度适配 macOS 原生界面，并且能直接通过 MCP 与 AI 安全协同创作** 的现代工作台 —— 欢迎体验 **云绘 Saier**：
+- 如果你希望拥有一款 **不到 10 MB、纯 Rust 高刷低延迟、兼容 SAI2 牵引绳与 SAI2/CSP/PS 快捷键、支持浏览器随开随画、自带纯净轨迹录像、深度适配 macOS 原生界面，并且能直接通过 MCP 与 AI 安全协同创作** 的现代工作台（并通过多图层 PSD 与 CSP/PS 互补衔接）—— 欢迎体验 **云绘 Saier**：
   - [客户端下载 (Saier Studio)](/guide/download)
   - [打开 Web 在线预览工作台](https://saier.yunle.fun)
   - [SaierNative.app (SwiftUI + Metal) 源码运行指南](/guide/studio-guide)

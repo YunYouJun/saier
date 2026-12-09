@@ -3,7 +3,9 @@ import { useData } from 'vitepress'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { appIcon } from '../../../../site/app/constants/brand'
 
-type SizeTab = 'desktop' | 'cli'
+import SaierMemoryPlayground from './SaierMemoryPlayground.vue'
+
+type SizeTab = 'desktop' | 'cli' | 'memory'
 type BlenderPreset = 'low' | 'eye' | 'top'
 type CopyState = 'idle' | 'copied' | 'unavailable'
 
@@ -225,15 +227,19 @@ const copy = computed(() => {
           desc: 'Full-LTO pure Rust + wgpu + bundled SDL3. Zero Electron/Chromium runtime and zero bundled static FFmpeg.',
           desktopTab: 'Desktop App',
           cliTab: 'Headless CLI / MCP',
+          memoryTab: '4K RAM',
           heroMetric: {
             desktop: '~9.6 MB',
             cli: '~4.1 MB',
+            memory: '52.0 MiB',
           },
           heroRatio: {
             desktop: '~1/40 vs traditional desktop suites',
             cli: 'Single self-contained MCP binary',
+            memory: '@saier/core 4K engine cap (0 B drift)',
           },
           footnote: 'Reference bars illustrate typical Electron-wrapped or multi-hundred-MB traditional painting suites.',
+          memoryFootnote: 'Third-party RAM bands show community estimates; @saier/core is measured on 4096² with 25-step undo.',
           bars: {
             desktop: [
               { name: 'Saier Studio (macOS .dmg)', size: '~9.6 MB', pct: 8, highlight: true },
@@ -293,8 +299,8 @@ const copy = computed(() => {
             linkHref: '/design/native-engine',
           },
           {
-            title: 'SAI, Procreate & Krita Comparison',
-            desc: 'Clear architectural breakdown of cross-platform support, ~9 MB efficiency, macOS native UI & MVCC MCP collaboration.',
+            title: 'Compare with Mainstream Apps',
+            desc: 'Honest architectural trade-offs vs. SAI2, CSP, Photoshop, Krita & Procreate — footprint, memory, native macOS UI & MCP.',
             linkText: 'Read Comparison →',
             linkHref: '/en/guide/comparisons',
           },
@@ -370,15 +376,19 @@ const copy = computed(() => {
         desc: '全量纯 Rust LTO 编译，内置最小 SDL3，既不打包百兆 Electron/Chromium，也不捆绑静态 FFmpeg。',
         desktopTab: '桌面安装包',
         cliTab: '无头 CLI / MCP',
+        memoryTab: '4K 内存',
         heroMetric: {
           desktop: '~9.6 MB',
           cli: '~4.1 MB',
+          memory: '52.0 MiB',
         },
         heroRatio: {
           desktop: '约 1/40 传统商业套件体积',
           cli: '单文件开箱即连 MCP',
+          memory: '@saier/core 4K 引擎实测封顶（0 B 漂移）',
         },
         footnote: '参考值仅作量级对照，对应常见 Electron 桌面套壳与传统数百 MB 级商业绘画软件。',
+        memoryFootnote: '第三方数值为社区参考量级（非同机跑分）；@saier/core 为 4096² 实测引擎缓冲，浏览器外壳另计。',
         bars: {
           desktop: [
             { name: 'Saier Studio (macOS .dmg)', size: '~9.6 MB', pct: 8, highlight: true },
@@ -438,8 +448,8 @@ const copy = computed(() => {
           linkHref: '/design/native-engine',
         },
         {
-          title: '对比 SAI / Procreate / Krita',
-          desc: '坦诚对照跨平台能力、~9 MB 极轻体积、macOS 原生适配与引擎级 MCP 的差异取舍。',
+          title: '对比主流绘画软件',
+          desc: '坦诚对照 SAI2、CSP、Photoshop、Krita 与 Procreate 在跨平台、体积、内存占用与 AI 协绘上的取舍。',
           linkText: '查看全景对比 →',
           linkHref: '/guide/comparisons',
         },
@@ -498,17 +508,21 @@ const sizeBars = computed(() =>
     : copy.value.bento.size.bars.cli,
 )
 
-const activeSizeMetric = computed(() =>
-  sizeTab.value === 'desktop'
-    ? copy.value.bento.size.heroMetric.desktop
-    : copy.value.bento.size.heroMetric.cli,
-)
+const activeSizeMetric = computed(() => {
+  if (sizeTab.value === 'desktop')
+    return copy.value.bento.size.heroMetric.desktop
+  if (sizeTab.value === 'cli')
+    return copy.value.bento.size.heroMetric.cli
+  return copy.value.bento.size.heroMetric.memory
+})
 
-const activeSizeRatio = computed(() =>
-  sizeTab.value === 'desktop'
-    ? copy.value.bento.size.heroRatio.desktop
-    : copy.value.bento.size.heroRatio.cli,
-)
+const activeSizeRatio = computed(() => {
+  if (sizeTab.value === 'desktop')
+    return copy.value.bento.size.heroRatio.desktop
+  if (sizeTab.value === 'cli')
+    return copy.value.bento.size.heroRatio.cli
+  return copy.value.bento.size.heroRatio.memory
+})
 
 const sdkCopyLabel = computed(() => {
   if (sdkCopyState.value === 'copied')
@@ -557,7 +571,7 @@ function nextTabIndex(key: string, current: number, count: number): number | nul
 }
 
 function handleSizeTabKeydown(event: KeyboardEvent): void {
-  const tabs: SizeTab[] = ['desktop', 'cli']
+  const tabs: SizeTab[] = ['desktop', 'cli', 'memory']
   const current = tabs.indexOf(sizeTab.value)
   const target = nextTabIndex(event.key, current, tabs.length)
   if (target === null)
@@ -1075,6 +1089,20 @@ onBeforeUnmount(() => {
                 >
                   {{ copy.bento.size.cliTab }}
                 </button>
+                <button
+                  id="saier-size-tab-memory"
+                  type="button"
+                  role="tab"
+                  aria-controls="saier-size-panel"
+                  :tabindex="sizeTab === 'memory' ? 0 : -1"
+                  class="saier-lp__seg-btn"
+                  :class="{ 'is-active': sizeTab === 'memory' }"
+                  :aria-selected="sizeTab === 'memory'"
+                  @click="sizeTab = 'memory'"
+                  @keydown="handleSizeTabKeydown"
+                >
+                  {{ copy.bento.size.memoryTab }}
+                </button>
               </div>
             </div>
 
@@ -1088,29 +1116,36 @@ onBeforeUnmount(() => {
                 <span class="saier-lp__hero-ratio">{{ activeSizeRatio }}</span>
               </div>
 
-              <p class="saier-lp__card-desc">
-                {{ copy.bento.size.desc }}
-              </p>
+              <template v-if="sizeTab === 'memory'">
+                <div class="saier-lp__memory-wrap">
+                  <SaierMemoryPlayground mode="compact" />
+                </div>
+              </template>
+              <template v-else>
+                <p class="saier-lp__card-desc">
+                  {{ copy.bento.size.desc }}
+                </p>
 
-              <div class="saier-lp__bars">
-                <div v-for="bar in sizeBars" :key="bar.name" class="saier-lp__bar-row">
-                  <div class="saier-lp__bar-meta">
-                    <span :class="{ 'is-highlight': bar.highlight }">{{ bar.name }}</span>
-                    <code :class="{ 'is-highlight': bar.highlight }">{{ bar.size }}</code>
-                  </div>
-                  <div class="saier-lp__bar-track">
-                    <div
-                      class="saier-lp__bar-fill"
-                      :class="{ 'is-brand': bar.highlight }"
-                      :style="{ width: barsReady ? `${bar.pct}%` : '0%' }"
-                    />
+                <div class="saier-lp__bars">
+                  <div v-for="bar in sizeBars" :key="bar.name" class="saier-lp__bar-row">
+                    <div class="saier-lp__bar-meta">
+                      <span :class="{ 'is-highlight': bar.highlight }">{{ bar.name }}</span>
+                      <code :class="{ 'is-highlight': bar.highlight }">{{ bar.size }}</code>
+                    </div>
+                    <div class="saier-lp__bar-track">
+                      <div
+                        class="saier-lp__bar-fill"
+                        :class="{ 'is-brand': bar.highlight }"
+                        :style="{ width: barsReady ? `${bar.pct}%` : '0%' }"
+                      />
+                    </div>
                   </div>
                 </div>
-              </div>
+              </template>
             </div>
 
             <p class="saier-lp__card-footnote">
-              {{ copy.bento.size.footnote }}
+              {{ sizeTab === 'memory' ? copy.bento.size.memoryFootnote : copy.bento.size.footnote }}
             </p>
           </article>
 
@@ -1910,6 +1945,10 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   align-items: baseline;
   gap: 12px;
+  margin-top: 14px;
+}
+
+.saier-lp__memory-wrap {
   margin-top: 14px;
 }
 

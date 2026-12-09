@@ -2,8 +2,6 @@
 
 **云绘**是云乐坊旗下绘画产品的中文名，英文名与开源项目名仍为 **Saier**。这一命名不改变 `saier` npm 包、`@saier/*` scope、API 或既有工程文件格式。
 
-**云绘**是云乐坊旗下绘画产品的中文名，英文名与开源项目名仍为 **Saier**。这一命名不改变 `saier` npm 包、`@saier/*` scope、API 或既有工程文件格式。
-
 Saier 采用 **桌面主力旗舰 + 独立 Web 引擎** 清晰分工的双路线架构：
 
 1. **Saier Studio 原生桌面旗舰（`crates/*` + `apps/macos`）**：面向专业插画、低延迟数位板手绘与 AI 原生协同的纯 Rust + `wgpu` 引擎。提供约 **9 MB 级** 预构建跨平台桌面端（`Saier.app` / `saier-studio.exe`）与源码可构建的 macOS 原生 SwiftUI + Metal 壳（`apps/macos`），内置 60 秒 `.saier` 自动保存、`0.25px` 增量轨迹录制与纯画布视频导出、21 工具无头 MCP stdio Server，以及 ~10 KB Blender 5.2 LTS 实时桥接。
@@ -39,7 +37,7 @@ Saier 采用 **桌面主力旗舰 + 独立 Web 引擎** 清晰分工的双路线
 
 ## 下一步
 
-- [与 SAI / Procreate / Krita 对比](/guide/comparisons) — 跨平台、~9 MB 极轻体积、macOS 原生适配与 MCP 差异分析
+- [主流绘画软件对比](/guide/comparisons) — 对比 SAI2 / CSP / Photoshop / Krita / Procreate 的架构取舍与内存 Benchmark
 - [客户端下载 (Saier Studio)](/guide/download) — 下载 macOS / Windows 安装包与校验摘要
 - [Saier Studio 桌面端指南](/guide/studio-guide) — 快捷键方案、`.saier` 自动保存、PSD 与延时导出
 - [MCP AI 协绘接入指南](/guide/mcp-agent) — 在 Claude Desktop / Cursor / Codex CLI 中直控画布

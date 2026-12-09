@@ -1,0 +1,116 @@
+{
+  "schemaVersion": 1,
+  "methodology": {
+    "description": "Standardized scenarios for comparing painting app memory usage across launches, blank 4K canvases, and multi-layer active drawing sessions.",
+    "metricDefinition": "Resident Set Size (RSS) on macOS/Linux or Working Set on Windows, plus engine-reported tile/undo allocation where available.",
+    "caveats": [
+      "Community reference values are rough typical ranges reported across OS versions, hardware, and brush/undo configurations — not same-machine benchmarks.",
+      "Sparse tile engines (Saier, Krita) allocate only touched 256x256 tiles on blank canvases, whereas dense raster buffers allocate full-canvas memory upfront.",
+      "Web runtime memory depends on host browser process overhead in addition to @saier/core engine buffers."
+    ],
+    "scenarios": [
+      {
+        "id": "S1-idle-4k",
+        "label": "Blank 4K Idle",
+        "canvas": "4096 x 4096",
+        "layers": 1,
+        "description": "Cold launch, create a blank 4096x4096 canvas, wait 5s to settle before sampling."
+      },
+      {
+        "id": "S2-active-4k-10layers",
+        "label": "Active 4K (10 Layers)",
+        "canvas": "4096 x 4096",
+        "layers": 10,
+        "description": "4096x4096 canvas with 10 layers, 50 brush strokes painted across layers, and 25 undo history steps retained."
+      },
+      {
+        "id": "S3-sustained-4k-20layers",
+        "label": "Sustained 4K (20 Layers + Recording)",
+        "canvas": "4096 x 4096",
+        "layers": 20,
+        "description": "4096x4096 canvas with 20 layers, mixed blending modes/masks, and timelapse/trajectory recording enabled."
+      }
+    ]
+  },
+  "communityReference": [
+    {
+      "app": "Easy Paint Tool SAI / SAI2",
+      "platform": "Windows",
+      "sourceType": "community-estimate",
+      "installerSize": "~3–10 MB",
+      "s1Idle4kMiB": "30–80 MiB",
+      "s2Active4kMiB": "150–450 MiB",
+      "s3Sustained4kMiB": "250–600 MiB",
+      "notes": "Ultra-light CPU raster architecture; no built-in timelapse recorder or browser runtime."
+    },
+    {
+      "app": "Procreate",
+      "platform": "iPadOS",
+      "sourceType": "community-estimate",
+      "installerSize": "~300–500 MB",
+      "s1Idle4kMiB": "100–250 MiB",
+      "s2Active4kMiB": "200–700 MiB",
+      "s3Sustained4kMiB": "350–900 MiB",
+      "notes": "Bounded by iPadOS app jetsam memory limits, which cap maximum layer count per canvas resolution."
+    },
+    {
+      "app": "Clip Studio Paint (CSP)",
+      "platform": "macOS / Windows",
+      "sourceType": "community-estimate",
+      "installerSize": "~400–600 MB",
+      "s1Idle4kMiB": "250–500 MiB",
+      "s2Active4kMiB": "600–1800 MiB",
+      "s3Sustained4kMiB": "900–2400+ MiB",
+      "notes": "Increases noticeably when 3D poseable models, screentones, Assets, or timelapse recording are active."
+    },
+    {
+      "app": "Krita",
+      "platform": "macOS / Windows / Linux",
+      "sourceType": "community-estimate",
+      "installerSize": "~250–450 MB",
+      "s1Idle4kMiB": "350–700 MiB",
+      "s2Active4kMiB": "800–2500 MiB",
+      "s3Sustained4kMiB": "1200–3200+ MiB",
+      "notes": "Qt framework runtime plus 16-bit tile and undo cache tuned for rich desktop workflows."
+    },
+    {
+      "app": "Adobe Photoshop",
+      "platform": "macOS / Windows",
+      "sourceType": "community-estimate",
+      "installerSize": "~2–4 GB (+ Creative Cloud)",
+      "s1Idle4kMiB": "800–1800 MiB",
+      "s2Active4kMiB": "1500–4500+ MiB",
+      "s3Sustained4kMiB": "2500–6000+ MiB",
+      "notes": "Includes UXP/CEF UI panels, background Creative Cloud helpers, and aggressive history/scratch cache."
+    }
+  ],
+  "saierReference": {
+    "studioDesktop": {
+      "app": "Saier Studio (Rust + wgpu)",
+      "installerSize": "~9.6 MB macOS .dmg / ~8.7 MB Windows .zip / ~4.1 MB CLI",
+      "tileFormat": "Sparse 256x256 RGBA16F (512 KiB/tile allocated on touch)",
+      "status": "TBD — run `pnpm perf:memory --sample-process <pid|name> --save` or `pnpm perf:memory --run-saier-self-check --save` to record local RSS."
+    },
+    "webCore": {
+      "app": "Saier Web (@saier/core + PixiJS v8)",
+      "tileFormat": "Sparse 256x256 RGBA8 (256 KiB/tile) + capped 25-step tile undo",
+      "baselineRef": "docs/design/performance-baseline/latest.json"
+    }
+  },
+  "measured": [
+    {
+      "id": "web-4096-baseline-2026-07-06",
+      "app": "Saier Web (@saier/core tiled engine)",
+      "scenario": "S2-active-4k-10layers",
+      "sourceType": "measured-engine-only",
+      "capturedAt": "2026-07-06T08:29:40.721Z",
+      "platform": "Windows NT 10.0 x64 (Chromium 149)",
+      "engineSurfaceMiB": 2.0,
+      "engineUndoMiB": 50.0,
+      "engineTotalMiB": 52.0,
+      "browserBytesMiB": 87.45,
+      "driftAfterCapBytes": 0,
+      "notes": "Extracted from latest.json (4096x4096, 32 strokes, 13140 dabs, 4 allocated tiles, 25-step undo cap). Engine buffers stay capped at 52.0 MiB with 0 B drift; browser shell overhead is measured separately via browserBytes (~87.45 MiB)."
+    }
+  ]
+}

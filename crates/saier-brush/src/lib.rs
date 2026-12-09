@@ -31,8 +31,8 @@ pub use smudge::{
 };
 pub use stroke::{
     effective_texture_strength, rasterize_dab_into_tile, rasterize_dab_into_tile_with_options,
-    rasterize_dab_into_tile_with_tip, touched_tile_range_for_dab, touched_tiles_for_dab,
-    BrushAuthor, BrushDab, BrushPreset, DabGenerator,
+    rasterize_dab_into_tile_with_tip, subdivide_catmull_rom_segment, touched_tile_range_for_dab,
+    touched_tiles_for_dab, BrushAuthor, BrushDab, BrushPreset, DabGenerator,
 };
 pub use texture::{sample_brush_texture, BrushTextureKind, CustomBrushTexture, CustomBrushTip};
 pub use vector_edit::{

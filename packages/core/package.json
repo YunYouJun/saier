@@ -21,6 +21,26 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.mjs",
       "require": "./dist/index.cjs"
+    },
+    "./input": {
+      "import": {
+        "types": "./dist/input.d.mts",
+        "default": "./dist/input.mjs"
+      },
+      "require": {
+        "types": "./dist/input.d.cts",
+        "default": "./dist/input.cjs"
+      }
+    },
+    "./brush": {
+      "import": {
+        "types": "./dist/brush.d.mts",
+        "default": "./dist/brush.mjs"
+      },
+      "require": {
+        "types": "./dist/brush.d.cts",
+        "default": "./dist/brush.cjs"
+      }
     }
   },
   "main": "./dist/index.mjs",

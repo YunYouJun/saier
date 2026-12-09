@@ -6,6 +6,8 @@ import { defineConfig } from 'vitest/config'
 
 const rootDir = dirname(fileURLToPath(import.meta.url))
 const alias = {
+  '@saier/core/input': resolve(rootDir, 'packages/core/src/input/index.ts'),
+  '@saier/core/brush': resolve(rootDir, 'packages/core/src/brush/index.ts'),
   '@saier/core': resolve(rootDir, 'packages/core/src/index.ts'),
   '@saier/pixi': resolve(rootDir, 'packages/pixi/src/index.ts'),
   '@saier/vue': resolve(rootDir, 'packages/vue'),

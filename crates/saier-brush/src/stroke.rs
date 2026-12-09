@@ -596,7 +596,10 @@ fn reflect_stroke_point(anchor: StrokePoint, other: StrokePoint) -> StrokePoint 
     }
 }
 
-fn subdivide_catmull_rom_segment(
+/// Subdivides `q1 -> q2` along a C1-continuous centripetal Catmull-Rom spline segment
+/// bounded by Wang's flatness criterion, returning points excluding `q1` and ending at `q2`.
+#[must_use]
+pub fn subdivide_catmull_rom_segment(
     q0: StrokePoint,
     q1: StrokePoint,
     q2: StrokePoint,
@@ -631,8 +634,10 @@ fn subdivide_catmull_rom_segment(
     let b3x = q2.x;
     let b3y = q2.y;
 
-    let dd1 = (b0x - 2.0 * b1x + b2x).hypot(b0y - 2.0 * b1y + b2y);
-    let dd2 = (b1x - 2.0 * b2x + b3x).hypot(b1y - 2.0 * b2y + b3y);
+    let span_x = q2.x - q1.x;
+    let span_y = q2.y - q1.y;
+    let dd1 = (span_x - (2.0 * t1x + t2x) / 3.0).hypot(span_y - (2.0 * t1y + t2y) / 3.0);
+    let dd2 = ((t1x + 2.0 * t2x) / 3.0 - span_x).hypot((t1y + 2.0 * t2y) / 3.0 - span_y);
     let max_dd = dd1.max(dd2);
 
     if max_dd <= 1e-5 {

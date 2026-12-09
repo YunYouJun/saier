@@ -1,10 +1,14 @@
 import type { DefaultTheme } from 'vitepress'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { transformerTwoslash } from '@shikijs/vitepress-twoslash'
 import { getVitepressConfig } from '@yunyoujun/docs'
 import { defineConfig } from 'vitepress'
 import { groupIconMdPlugin } from 'vitepress-plugin-group-icons'
 import { version } from '../../../package.json'
 import { appIcon } from '../../../site/app/constants/brand'
+
+const here = dirname(fileURLToPath(import.meta.url))
 
 const GUIDES_ZH: DefaultTheme.NavItemWithLink[] = [
   { text: '什么是云绘 / Saier？', link: '/guide/what-is' },
@@ -160,6 +164,19 @@ const vpConfig = getVitepressConfig({
 
 export default defineConfig({
   ...vpConfig,
+  vite: {
+    ...vpConfig.vite,
+    resolve: {
+      ...vpConfig.vite?.resolve,
+      alias: {
+        ...(typeof vpConfig.vite?.resolve?.alias === 'object' && !Array.isArray(vpConfig.vite.resolve.alias)
+          ? vpConfig.vite.resolve.alias
+          : {}),
+        '@saier/core/input': resolve(here, '../../../packages/core/src/input/index.ts'),
+        '@saier/core/brush': resolve(here, '../../../packages/core/src/brush/index.ts'),
+      },
+    },
+  },
 
   title: '云绘 Saier',
   description: '云绘（Saier）—— 云乐坊旗下 Web 与原生桌面（Rust + wgpu）绘画工作台',

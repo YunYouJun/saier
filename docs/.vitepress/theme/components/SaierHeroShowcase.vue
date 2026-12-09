@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import type { BrushDab, BrushEngine } from '../../../../packages/core/src/types'
+import type { Stabilizer } from '../utils/brushCore'
 import { useData } from 'vitepress'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
@@ -10,14 +12,15 @@ type TimelapseSpeed = 1 | 3 | 6
 type ExportPreset = 'mp4-30s' | 'mp4-trajectory' | 'mov-builtin'
 type TimelapseSource = 'demo' | 'user'
 
-interface StrokeSegment {
-  x0: number
-  y0: number
-  x1: number
-  y1: number
-  width: number
+interface ShowcaseDab {
+  x: number
+  y: number
+  radius: number
   color: string
   alpha: number
+  hardness: number
+  rotation: number
+  roundness: number
   kind: BrushKind
 }
 
@@ -25,7 +28,10 @@ interface DemoSample {
   x: number
   y: number
   pressure: number
+  time: number
 }
+
+type BrushCoreModule = typeof import('../utils/brushCore')
 
 const SPECTRUM = [
   '#2563eb',
@@ -53,6 +59,8 @@ const copy = computed(() => {
         mcp: 'saier-studio mcp-stdio · 21 tools · MVCC',
         timelapse: '0.25px Δ + zstd · Compact MP4 / MOV',
       },
+      brushLoading: 'Loading brush engine...',
+      brushError: 'Brush engine failed to load — click Replay to retry',
       brushKinds: {
         spectrum: 'Spectrum',
         ink: 'Ink Pen',
@@ -134,6 +142,8 @@ const copy = computed(() => {
       mcp: 'saier-studio mcp-stdio · 21 原生工具 · MVCC',
       timelapse: '0.25px Δ + zstd · 极小体积 MP4 / MOV',
     },
+    brushLoading: '正在加载笔刷引擎…',
+    brushError: '笔刷引擎加载失败，点击「重播演示」重试',
     brushKinds: {
       spectrum: '彩虹笔刷',
       ink: '勾线墨笔',
@@ -219,6 +229,17 @@ const exportProgress = ref(0)
 const userStrokeCount = ref(0)
 const userPointCount = ref(0)
 const pointerCoords = ref({ x: 420, y: 180 })
+const brushCoreStatus = ref<'loading' | 'ready' | 'error'>('loading')
+
+const statusText = computed(() => {
+  if (mode.value === 'brush') {
+    if (brushCoreStatus.value === 'loading')
+      return copy.value.brushLoading
+    if (brushCoreStatus.value === 'error')
+      return copy.value.brushError
+  }
+  return copy.value.status[mode.value]
+})
 
 const stageRef = ref<HTMLDivElement | null>(null)
 const canvasRef = ref<HTMLCanvasElement | null>(null)
@@ -228,15 +249,26 @@ const LOGICAL_HEIGHT = 420
 
 let rafId: number | null = null
 let resizeObserver: ResizeObserver | null = null
+let isUnmounted = false
 let isDrawing = false
 let isDraggingSplit = false
-let segments: StrokeSegment[] = []
-let userRecordedStrokes: StrokeSegment[][] = []
-let activeUserStroke: StrokeSegment[] | null = null
+let activePointerId: number | null = null
+let brushCanvasEpoch = 0
+let dabs: ShowcaseDab[] = []
+let userRecordedStrokes: ShowcaseDab[][] = []
+let activeUserStroke: ShowcaseDab[] | null = null
 let strokeDistance = 0
-let lastPointer: { x: number, y: number } | null = null
-let nibPos: { x: number, y: number } | null = null
+let lastDabPos: { x: number, y: number } | null = null
+let lastEffectivePressure: number | null = null
 let livePointer: { x: number, y: number } | null = null
+let activePointerType = 'mouse'
+let activeBrushKind: BrushKind = 'spectrum'
+let activeStabilizer: Stabilizer | null = null
+let activeEngine: BrushEngine | null = null
+let brushCore: BrushCoreModule | null = null
+let brushCorePromise: Promise<BrushCoreModule | null> | null = null
+let committedBrushCanvas: HTMLCanvasElement | null = null
+let committedBrushDpr = 0
 let demoIndex = 0
 let demoPath: DemoSample[] = []
 let demoActive = false
@@ -249,13 +281,33 @@ let mcpBaseCanvas: HTMLCanvasElement | null = null
 let mcpProposalCanvas: HTMLCanvasElement | null = null
 let reducedMotion = false
 
-const stabilizerFactor = computed(() => {
-  if (stabilizer.value === 's0')
-    return 1
-  if (stabilizer.value === 's4')
-    return 0.42
-  return 0.2
-})
+async function loadBrushCore(): Promise<BrushCoreModule | null> {
+  if (brushCore)
+    return brushCore
+  if (!brushCorePromise) {
+    brushCoreStatus.value = 'loading'
+    brushCorePromise = import('../utils/brushCore')
+      .then((mod) => {
+        brushCore = mod
+        brushCoreStatus.value = 'ready'
+        return mod
+      })
+      .catch(() => {
+        brushCorePromise = null
+        brushCoreStatus.value = 'error'
+        return null
+      })
+  }
+  return brushCorePromise
+}
+
+function sai2LevelForPreset(preset: StabilizerPreset): number {
+  if (preset === 's0')
+    return 0
+  if (preset === 's4')
+    return 19
+  return 22
+}
 
 const activeExportPreset = computed(() =>
   copy.value.exportPresets.find(preset => preset.id === exportPreset.value) ?? copy.value.exportPresets[0]!,
@@ -563,7 +615,7 @@ function buildDemoPath(): DemoSample[] {
     const loop = Math.sin(t * Math.PI * 4.3) * 24 * Math.sin(t * Math.PI)
     const y = 212 - wave + loop
     const pressure = 0.25 + 0.75 * Math.sin(t * Math.PI)
-    pts.push({ x, y, pressure })
+    pts.push({ x, y, pressure, time: i * 10 })
   }
   return pts
 }
@@ -587,16 +639,63 @@ function sampleSpectrumColor(dist: number): string {
   return `rgb(${r}, ${g}, ${b})`
 }
 
-function colorForKind(kind: BrushKind, dist: number): { color: string, alpha: number, baseWidth: number } {
+function colorForKind(kind: BrushKind, dist: number): { color: string, alpha: number, baseSize: number } {
   switch (kind) {
     case 'spectrum':
-      return { color: sampleSpectrumColor(dist), alpha: 0.94, baseWidth: 18 }
+      return { color: sampleSpectrumColor(dist), alpha: 0.94, baseSize: 18 }
     case 'ink':
-      return { color: '#18181b', alpha: 0.96, baseWidth: 8 }
+      return { color: '#18181b', alpha: 0.96, baseSize: 9 }
     case 'watercolor':
-      return { color: sampleSpectrumColor(dist * 0.65), alpha: 0.38, baseWidth: 28 }
+      return { color: sampleSpectrumColor(dist * 0.65), alpha: 0.24, baseSize: 28 }
     case 'calligraphy':
-      return { color: '#1e293b', alpha: 0.95, baseWidth: 22 }
+      return { color: '#1e293b', alpha: 0.95, baseSize: 22 }
+  }
+}
+
+function createShowcaseEngine(core: BrushCoreModule, kind: BrushKind): BrushEngine {
+  const { SimpleBrushEngine, CalligraphyEngine } = core
+  switch (kind) {
+    case 'spectrum':
+      return new SimpleBrushEngine({
+        spacingRatio: 0.22,
+        minSizeRatio: 0.22,
+        maxSizeRatio: 1,
+        hardness: 0.08,
+        taperIn: 14,
+        taperOut: 0,
+        taperMinFactor: 0.12,
+      })
+    case 'ink':
+      return new SimpleBrushEngine({
+        spacingRatio: 0.18,
+        minSizeRatio: 0.15,
+        maxSizeRatio: 1,
+        hardness: 0.05,
+        sizeCurve: 'ease-in',
+        taperIn: 10,
+        taperOut: 0,
+        taperMinFactor: 0.1,
+      })
+    case 'watercolor':
+      return new SimpleBrushEngine({
+        spacingRatio: 0.28,
+        minSizeRatio: 0.42,
+        maxSizeRatio: 1,
+        hardness: 0.72,
+        taperIn: 10,
+        taperOut: 0,
+        taperMinFactor: 0.25,
+      })
+    case 'calligraphy':
+      return new CalligraphyEngine({
+        bufferSize: 3,
+        spacingRatio: 0.22,
+        minSizeRatio: 0.14,
+        maxSizeRatio: 1,
+        taperOutSteps: 6,
+        taperMinFactor: 0.08,
+        hardness: 0.15,
+      })
   }
 }
 
@@ -614,60 +713,72 @@ function drawPaperBackdrop(ctx: CanvasRenderingContext2D): void {
   ctx.restore()
 }
 
-function drawSegment(ctx: CanvasRenderingContext2D, seg: StrokeSegment): void {
+function drawDab(ctx: CanvasRenderingContext2D, dab: ShowcaseDab): void {
+  const radius = Math.max(0.5, dab.radius)
   ctx.save()
-  ctx.globalAlpha = seg.alpha
-  ctx.strokeStyle = seg.color
-  ctx.fillStyle = seg.color
-  ctx.lineCap = seg.kind === 'calligraphy' ? 'butt' : 'round'
-  ctx.lineJoin = 'round'
+  ctx.globalAlpha = dab.alpha
 
-  if (seg.kind === 'calligraphy') {
-    const angle = Math.atan2(seg.y1 - seg.y0, seg.x1 - seg.x0)
-    const directional = 0.45 + 0.55 * Math.abs(Math.sin(angle - Math.PI / 5))
-    ctx.lineWidth = Math.max(2, seg.width * directional)
+  if (dab.hardness > 0.15) {
+    const innerR = radius * Math.max(0, 1 - dab.hardness)
+    const grad = ctx.createRadialGradient(dab.x, dab.y, innerR, dab.x, dab.y, radius)
+    grad.addColorStop(0, dab.color)
+    grad.addColorStop(1, 'rgba(255, 255, 255, 0)')
+    ctx.fillStyle = grad
+    ctx.beginPath()
+    ctx.arc(dab.x, dab.y, radius, 0, Math.PI * 2)
+    ctx.fill()
   }
   else {
-    ctx.lineWidth = seg.width
+    ctx.fillStyle = dab.color
+    ctx.beginPath()
+    if (dab.kind === 'calligraphy') {
+      const rx = radius
+      const ry = Math.max(0.6, radius * dab.roundness)
+      ctx.ellipse(dab.x, dab.y, rx, ry, dab.rotation, 0, Math.PI * 2)
+    }
+    else {
+      ctx.arc(dab.x, dab.y, radius, 0, Math.PI * 2)
+    }
+    ctx.fill()
   }
 
-  ctx.beginPath()
-  ctx.moveTo(seg.x0, seg.y0)
-  ctx.lineTo(seg.x1, seg.y1)
-  ctx.stroke()
   ctx.restore()
 }
 
 function drawStabilizerOverlay(ctx: CanvasRenderingContext2D): void {
-  if (!livePointer || !nibPos)
+  const guide = activeStabilizer?.guideSegment()
+  const nib = guide?.[0] ?? livePointer
+  if (!nib && !livePointer)
     return
 
-  const dist = Math.hypot(livePointer.x - nibPos.x, livePointer.y - nibPos.y)
   ctx.save()
 
-  if (dist > 3) {
+  if (guide) {
     ctx.strokeStyle = '#2563eb'
     ctx.lineWidth = 1.5
     ctx.setLineDash([4, 3])
     ctx.beginPath()
-    ctx.moveTo(nibPos.x, nibPos.y)
-    ctx.lineTo(livePointer.x, livePointer.y)
+    ctx.moveTo(guide[0].x, guide[0].y)
+    ctx.lineTo(guide[1].x, guide[1].y)
     ctx.stroke()
   }
 
   ctx.setLineDash([])
-  // Nib ring
-  ctx.strokeStyle = 'rgba(15, 23, 42, 0.72)'
-  ctx.lineWidth = 1.25
-  ctx.beginPath()
-  ctx.arc(nibPos.x, nibPos.y, 7, 0, Math.PI * 2)
-  ctx.stroke()
+  if (nib) {
+    ctx.strokeStyle = 'rgba(15, 23, 42, 0.72)'
+    ctx.lineWidth = 1.25
+    ctx.beginPath()
+    ctx.arc(nib.x, nib.y, 7, 0, Math.PI * 2)
+    ctx.stroke()
+  }
 
-  // Live pointer dot
-  ctx.fillStyle = '#2563eb'
-  ctx.beginPath()
-  ctx.arc(livePointer.x, livePointer.y, 3.5, 0, Math.PI * 2)
-  ctx.fill()
+  if (livePointer) {
+    ctx.fillStyle = '#2563eb'
+    ctx.beginPath()
+    ctx.arc(livePointer.x, livePointer.y, 3.5, 0, Math.PI * 2)
+    ctx.fill()
+  }
+
   ctx.restore()
 }
 
@@ -971,19 +1082,86 @@ function renderDemoTrajectoryAt(ctx: CanvasRenderingContext2D, progress: number)
 
 function renderUserTrajectoryAt(ctx: CanvasRenderingContext2D, progress: number): TrajectoryPoint2D | null {
   drawPaperBackdrop(ctx)
-  const allSegments = userRecordedStrokes.flat()
-  if (allSegments.length === 0)
+  const allDabs = userRecordedStrokes.flat()
+  if (allDabs.length === 0)
     return null
 
-  const visibleCount = Math.max(0, Math.min(allSegments.length, Math.round((progress / 100) * allSegments.length)))
+  const visibleCount = Math.max(0, Math.min(allDabs.length, Math.round((progress / 100) * allDabs.length)))
   for (let i = 0; i < visibleCount; i++)
-    drawSegment(ctx, allSegments[i]!)
+    drawDab(ctx, allDabs[i]!)
 
-  if (visibleCount > 0 && visibleCount < allSegments.length) {
-    const seg = allSegments[visibleCount - 1]!
-    return { x: seg.x1, y: seg.y1 }
+  if (visibleCount > 0 && visibleCount < allDabs.length) {
+    const dab = allDabs[visibleCount - 1]!
+    return { x: dab.x, y: dab.y }
   }
   return null
+}
+
+function currentDisplayDpr(): number {
+  return typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1
+}
+
+function ensureCommittedBrushCanvas(dpr: number, replayExisting: boolean): CanvasRenderingContext2D | null {
+  if (typeof document === 'undefined')
+    return null
+  if (!committedBrushCanvas)
+    committedBrushCanvas = document.createElement('canvas')
+
+  const targetW = Math.round(LOGICAL_WIDTH * dpr)
+  const targetH = Math.round(LOGICAL_HEIGHT * dpr)
+  const needsResize = committedBrushCanvas.width !== targetW
+    || committedBrushCanvas.height !== targetH
+    || committedBrushDpr !== dpr
+
+  if (needsResize) {
+    committedBrushCanvas.width = targetW
+    committedBrushCanvas.height = targetH
+    committedBrushDpr = dpr
+  }
+
+  const cCtx = committedBrushCanvas.getContext('2d')
+  if (!cCtx)
+    return null
+
+  if (needsResize || !replayExisting) {
+    cCtx.save()
+    cCtx.setTransform(dpr, 0, 0, dpr, 0, 0)
+    drawPaperBackdrop(cCtx)
+    if (replayExisting) {
+      for (const dab of dabs)
+        drawDab(cCtx, dab)
+    }
+    cCtx.restore()
+  }
+  return cCtx
+}
+
+function resetCommittedBrushCanvas(): void {
+  const dpr = currentDisplayDpr()
+  ensureCommittedBrushCanvas(dpr, false)
+}
+
+function effectivePressureForDab(kind: BrushKind, radius: number): number | null {
+  if (kind !== 'spectrum' && kind !== 'ink')
+    return null
+  const { baseSize } = colorForKind(kind, 0)
+  const maxRadius = baseSize / 2
+  const minRatio = kind === 'spectrum' ? 0.22 : 0.15
+  const minRadius = minRatio * maxRadius
+  const span = Math.max(1e-4, maxRadius - minRadius)
+  const factor = Math.max(0, Math.min(1, (radius - minRadius) / span))
+  return kind === 'ink' ? Math.sqrt(factor) : factor
+}
+
+function stampDabOnCommittedCanvas(dab: ShowcaseDab): void {
+  const dpr = currentDisplayDpr()
+  const cCtx = ensureCommittedBrushCanvas(dpr, true)
+  if (!cCtx)
+    return
+  cCtx.save()
+  cCtx.setTransform(dpr, 0, 0, dpr, 0, 0)
+  drawDab(cCtx, dab)
+  cCtx.restore()
 }
 
 function drawFrame(): void {
@@ -994,7 +1172,7 @@ function drawFrame(): void {
   if (!ctx)
     return
 
-  const dpr = typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1
+  const dpr = currentDisplayDpr()
   const targetW = Math.round(LOGICAL_WIDTH * dpr)
   const targetH = Math.round(LOGICAL_HEIGHT * dpr)
   if (canvas.width !== targetW || canvas.height !== targetH) {
@@ -1006,9 +1184,11 @@ function drawFrame(): void {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
 
   if (mode.value === 'brush') {
-    drawPaperBackdrop(ctx)
-    for (const seg of segments)
-      drawSegment(ctx, seg)
+    ensureCommittedBrushCanvas(dpr, true)
+    if (committedBrushCanvas)
+      ctx.drawImage(committedBrushCanvas, 0, 0, LOGICAL_WIDTH, LOGICAL_HEIGHT)
+    else
+      drawPaperBackdrop(ctx)
     drawStabilizerOverlay(ctx)
   }
   else if (mode.value === 'mcp') {
@@ -1067,92 +1247,125 @@ function drawFrame(): void {
   ctx.restore()
 }
 
-function appendStabilizedSample(targetX: number, targetY: number, pressure: number): void {
-  livePointer = { x: targetX, y: targetY }
-  pointerCoords.value = { x: Math.round(targetX), y: Math.round(targetY) }
+function emitDabs(engineDabs: BrushDab[], kind: BrushKind): void {
+  for (const dab of engineDabs) {
+    if (lastDabPos)
+      strokeDistance += Math.hypot(dab.x - lastDabPos.x, dab.y - lastDabPos.y)
+    lastDabPos = { x: dab.x, y: dab.y }
+    const effP = effectivePressureForDab(kind, dab.radius)
+    if (effP !== null)
+      lastEffectivePressure = effP
 
-  if (!nibPos || !lastPointer) {
-    nibPos = { x: targetX, y: targetY }
-    lastPointer = { x: targetX, y: targetY }
-    return
-  }
-
-  const alpha = stabilizerFactor.value
-  const nextX = nibPos.x + (targetX - nibPos.x) * alpha
-  const nextY = nibPos.y + (targetY - nibPos.y) * alpha
-  const dist = Math.hypot(nextX - nibPos.x, nextY - nibPos.y)
-
-  if (dist >= 0.6) {
-    strokeDistance += dist
-    const { color, alpha: strokeAlpha, baseWidth } = colorForKind(brushKind.value, strokeDistance)
-    const width = Math.max(1.5, baseWidth * (0.28 + 0.72 * pressure))
-    const seg: StrokeSegment = {
-      x0: nibPos.x,
-      y0: nibPos.y,
-      x1: nextX,
-      y1: nextY,
-      width,
+    const { color, alpha } = colorForKind(kind, strokeDistance)
+    const out: ShowcaseDab = {
+      x: dab.x,
+      y: dab.y,
+      radius: dab.radius,
       color,
-      alpha: strokeAlpha,
-      kind: brushKind.value,
+      alpha: Math.max(0.04, Math.min(1, dab.opacity * alpha)),
+      hardness: dab.hardness ?? 0,
+      rotation: dab.rotation ?? -Math.PI / 5,
+      roundness: dab.roundness ?? (kind === 'calligraphy' ? 0.55 : 1),
+      kind,
     }
-    segments.push(seg)
+    // Ensure backing canvas is up-to-date before pushing `out` so a DPR rebuild
+    // never replays `out` and then stamps it a second time.
+    const dpr = currentDisplayDpr()
+    ensureCommittedBrushCanvas(dpr, true)
+    dabs.push(out)
+    stampDabOnCommittedCanvas(out)
     if (isDrawing && activeUserStroke) {
-      activeUserStroke.push(seg)
+      activeUserStroke.push(out)
       userPointCount.value += 1
     }
-    nibPos = { x: nextX, y: nextY }
   }
-  lastPointer = { x: targetX, y: targetY }
 }
 
-function finishStrokeTail(): void {
-  if (!livePointer || !nibPos)
+function beginStrokeSession(core: BrushCoreModule, kind: BrushKind, pointerType: string): void {
+  strokeDistance = 0
+  lastDabPos = null
+  lastEffectivePressure = null
+  activePointerType = pointerType
+  activeBrushKind = kind
+  activeStabilizer = core.Stabilizer.fromSai2Level(sai2LevelForPreset(stabilizer.value))
+  activeEngine = createShowcaseEngine(core, kind)
+  const { baseSize } = colorForKind(kind, 0)
+  activeEngine.beginStroke({
+    color: { r: 0, g: 0, b: 0, a: 1 },
+    baseSize,
+  })
+}
+
+function pushStrokeSample(x: number, y: number, pressure: number, time: number, hasPressure: boolean): void {
+  livePointer = { x, y }
+  pointerCoords.value = { x: Math.round(x), y: Math.round(y) }
+  if (!activeStabilizer || !activeEngine)
     return
-  for (let i = 0; i < 6; i++) {
-    const t = (i + 1) / 6
-    const x = nibPos.x + (livePointer.x - nibPos.x) * 0.45
-    const y = nibPos.y + (livePointer.y - nibPos.y) * 0.45
-    const dist = Math.hypot(x - nibPos.x, y - nibPos.y)
-    if (dist > 0.3) {
-      strokeDistance += dist
-      const { color, alpha: strokeAlpha, baseWidth } = colorForKind(brushKind.value, strokeDistance)
-      const seg: StrokeSegment = {
-        x0: nibPos.x,
-        y0: nibPos.y,
-        x1: x,
-        y1: y,
-        width: Math.max(1.2, baseWidth * 0.25 * (1 - t * 0.7)),
-        color,
-        alpha: strokeAlpha,
-        kind: brushKind.value,
-      }
-      segments.push(seg)
-      if (isDrawing && activeUserStroke) {
-        activeUserStroke.push(seg)
-        userPointCount.value += 1
-      }
-      nibPos = { x, y }
-    }
+
+  for (const pt of activeStabilizer.push({ x, y, pressure, time, hasPressure }))
+    emitDabs(activeEngine.addPoint(pt), activeBrushKind)
+}
+
+function finishStrokeSession(): void {
+  if (!activeStabilizer || !activeEngine) {
+    livePointer = null
+    return
   }
+
+  const flushed = activeStabilizer.flush()
+  const shouldTaperMouse = activePointerType === 'mouse'
+    && (activeBrushKind === 'spectrum' || activeBrushKind === 'ink')
+  const startP = lastEffectivePressure ?? flushed[0]?.pressure ?? 0.5
+  const minP = Math.min(startP, 0.08)
+  const count = flushed.length
+  for (let i = 0; i < count; i++) {
+    const pt = flushed[i]!
+    const t = (i + 1) / count
+    const inputPt = shouldTaperMouse
+      ? {
+          ...pt,
+          pressure: startP + (minP - startP) * t,
+          hasPressure: true,
+        }
+      : pt
+    emitDabs(activeEngine.addPoint(inputPt), activeBrushKind)
+  }
+
+  emitDabs(activeEngine.endStroke(), activeBrushKind)
+  activeStabilizer = null
+  activeEngine = null
   livePointer = null
-  nibPos = null
-  lastPointer = null
+  lastDabPos = null
+  lastEffectivePressure = null
 }
 
 function startDemoStroke(): void {
-  segments = []
+  const epoch = ++brushCanvasEpoch
+  dabs = []
+  resetCommittedBrushCanvas()
   strokeDistance = 0
-  lastPointer = null
-  nibPos = null
+  lastDabPos = null
   livePointer = null
+  activeStabilizer = null
+  activeEngine = null
   demoPath = buildDemoPath()
   demoIndex = 0
 
+  if (!brushCore) {
+    drawFrame()
+    void loadBrushCore().then((core) => {
+      if (core && !isUnmounted && epoch === brushCanvasEpoch && mode.value === 'brush' && !isDrawing)
+        startDemoStroke()
+    })
+    return
+  }
+
+  beginStrokeSession(brushCore, brushKind.value, 'pen')
+
   if (reducedMotion) {
     for (const pt of demoPath)
-      appendStabilizedSample(pt.x, pt.y, pt.pressure)
-    finishStrokeTail()
+      pushStrokeSample(pt.x, pt.y, pt.pressure, pt.time, true)
+    finishStrokeSession()
     demoActive = false
     drawFrame()
     return
@@ -1164,17 +1377,22 @@ function startDemoStroke(): void {
 }
 
 function clearBrushCanvas(): void {
+  brushCanvasEpoch += 1
   demoActive = false
-  segments = []
+  isDrawing = false
+  activePointerId = null
+  dabs = []
+  resetCommittedBrushCanvas()
   userRecordedStrokes = []
   activeUserStroke = null
   userStrokeCount.value = 0
   userPointCount.value = 0
   timelapseSource.value = 'demo'
   strokeDistance = 0
-  lastPointer = null
-  nibPos = null
+  lastDabPos = null
   livePointer = null
+  activeStabilizer = null
+  activeEngine = null
   drawFrame()
 }
 
@@ -1196,6 +1414,9 @@ function handlePointerDown(event: PointerEvent): void {
   pointerCoords.value = { x: Math.round(pt.x), y: Math.round(pt.y) }
 
   if (mode.value === 'mcp') {
+    if (activePointerId !== null && activePointerId !== event.pointerId)
+      return
+    activePointerId = event.pointerId
     isDraggingSplit = true
     splitAnimTarget = null
     proposalOutcome.value = 'pending'
@@ -1208,20 +1429,33 @@ function handlePointerDown(event: PointerEvent): void {
   if (mode.value !== 'brush')
     return
 
+  if (activePointerId !== null && activePointerId !== event.pointerId)
+    return
+
+  if (!brushCore) {
+    void loadBrushCore()
+    return
+  }
+
+  brushCanvasEpoch += 1
   demoActive = false
+  activePointerId = event.pointerId
   isDrawing = true
-  lastPointer = null
-  nibPos = null
   activeUserStroke = []
   userRecordedStrokes.push(activeUserStroke)
   userStrokeCount.value = userRecordedStrokes.length
-  const pressure = event.pointerType === 'mouse' ? 0.8 : Math.max(0.2, event.pressure || 0.75)
-  appendStabilizedSample(pt.x, pt.y, pressure)
+  beginStrokeSession(brushCore, brushKind.value, event.pointerType || 'mouse')
+  const hasPressure = event.pointerType !== 'mouse' && event.pressure > 0
+  const pressure = hasPressure ? Math.max(0.15, event.pressure) : 0.8
+  pushStrokeSample(pt.x, pt.y, pressure, event.timeStamp, hasPressure)
   canvasRef.value?.setPointerCapture?.(event.pointerId)
   drawFrame()
 }
 
 function handlePointerMove(event: PointerEvent): void {
+  if ((isDraggingSplit || isDrawing) && activePointerId !== null && event.pointerId !== activePointerId)
+    return
+
   const pt = toLogicalPoint(event)
   pointerCoords.value = { x: Math.round(pt.x), y: Math.round(pt.y) }
 
@@ -1234,23 +1468,44 @@ function handlePointerMove(event: PointerEvent): void {
   if (mode.value !== 'brush' || !isDrawing)
     return
 
-  const pressure = event.pointerType === 'mouse' ? 0.82 : Math.max(0.2, event.pressure || 0.75)
-  appendStabilizedSample(pt.x, pt.y, pressure)
+  const hasPressure = event.pointerType !== 'mouse' && event.pressure > 0
+  const pressure = hasPressure ? Math.max(0.15, event.pressure) : 0.8
+  pushStrokeSample(pt.x, pt.y, pressure, event.timeStamp, hasPressure)
   drawFrame()
 }
 
+function releaseCanvasCapture(pointerId: number): void {
+  const canvas = canvasRef.value
+  if (!canvas)
+    return
+  try {
+    if (canvas.hasPointerCapture?.(pointerId))
+      canvas.releasePointerCapture(pointerId)
+  }
+  catch {
+    // Capture may already be released on pointercancel / lostpointercapture.
+  }
+}
+
 function handlePointerUp(event: PointerEvent): void {
+  if (activePointerId !== null && event.pointerId !== activePointerId)
+    return
+
   if (isDraggingSplit) {
     isDraggingSplit = false
-    canvasRef.value?.releasePointerCapture?.(event.pointerId)
+    activePointerId = null
+    releaseCanvasCapture(event.pointerId)
     return
   }
-  if (!isDrawing)
+  if (!isDrawing) {
+    activePointerId = null
     return
+  }
+  finishStrokeSession()
   isDrawing = false
-  finishStrokeTail()
+  activePointerId = null
   activeUserStroke = null
-  canvasRef.value?.releasePointerCapture?.(event.pointerId)
+  releaseCanvasCapture(event.pointerId)
   drawFrame()
 }
 
@@ -1310,10 +1565,10 @@ function tick(now: number): void {
     const stepCount = Math.max(1, Math.round(dt / 10))
     for (let i = 0; i < stepCount && demoIndex < demoPath.length; i++) {
       const pt = demoPath[demoIndex++]!
-      appendStabilizedSample(pt.x, pt.y, pt.pressure)
+      pushStrokeSample(pt.x, pt.y, pt.pressure, pt.time, true)
     }
     if (demoIndex >= demoPath.length) {
-      finishStrokeTail()
+      finishStrokeSession()
       demoActive = false
     }
     else {
@@ -1363,7 +1618,7 @@ watch(mode, (next) => {
   demoActive = false
   timelapsePlaying.value = false
   splitAnimTarget = null
-  if (next === 'brush' && segments.length === 0) {
+  if (next === 'brush' && dabs.length === 0) {
     startDemoStroke()
     return
   }
@@ -1415,6 +1670,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  isUnmounted = true
   if (rafId !== null && typeof window !== 'undefined')
     window.cancelAnimationFrame(rafId)
   resizeObserver?.disconnect()
@@ -1438,7 +1694,7 @@ onBeforeUnmount(() => {
           {{ copy.modes[tab] }}
         </button>
       </div>
-      <span class="saier-showcase__status">{{ copy.status[mode] }}</span>
+      <span class="saier-showcase__status">{{ statusText }}</span>
     </header>
 
     <div class="saier-showcase__toolbar">
@@ -1569,6 +1825,7 @@ onBeforeUnmount(() => {
           @pointermove="handlePointerMove"
           @pointerup="handlePointerUp"
           @pointercancel="handlePointerUp"
+          @lostpointercapture="handlePointerUp"
         />
 
         <div

@@ -471,7 +471,7 @@ pub unsafe extern "C" fn saier_studio_pointer_move(
     if let Some(studio) = unsafe { handle.as_mut() } {
         studio.ctrl.set_cursor_pos(Some([sx, sy]));
         studio.ctrl.move_pointer(sx, sy, pressure, timestamp_ms);
-        if studio.ctrl.free_transform_active() {
+        if studio.ctrl.free_transform_active() || studio.ctrl.ruler_drag_active() {
             studio.bump_revision();
         }
     }
@@ -505,8 +505,27 @@ pub unsafe extern "C" fn saier_studio_pointer_hover(
     sy: f32,
 ) {
     if let Some(studio) = unsafe { handle.as_mut() } {
+        let prev_hover = studio.ctrl.hovered_ruler_handle();
         studio.ctrl.set_cursor_pos(Some([sx, sy]));
+        if studio.ctrl.hovered_ruler_handle() != prev_hover || studio.ctrl.shift_held() {
+            studio.bump_revision();
+        }
     }
+}
+
+/// Returns `true` if logical screen coordinates `(sx, sy)` currently hit an interactive ruler handle.
+///
+/// # Safety
+///
+/// `handle` must either be null or a valid pointer from [`saier_studio_create`].
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_hit_test_ruler_handle(
+    handle: *const SaierStudioHandle,
+    sx: f32,
+    sy: f32,
+) -> bool {
+    unsafe { handle.as_ref() }
+        .is_some_and(|studio| studio.ctrl.hit_test_ruler_handle_screen(sx, sy).is_some())
 }
 
 /// Clears hover cursor coordinates when the pointer exits the canvas view.
@@ -517,7 +536,11 @@ pub unsafe extern "C" fn saier_studio_pointer_hover(
 #[no_mangle]
 pub unsafe extern "C" fn saier_studio_pointer_leave(handle: *mut SaierStudioHandle) {
     if let Some(studio) = unsafe { handle.as_mut() } {
+        let prev_hover = studio.ctrl.hovered_ruler_handle();
         studio.ctrl.set_cursor_pos(None);
+        if prev_hover.is_some() {
+            studio.bump_revision();
+        }
     }
 }
 
@@ -1838,5 +1861,98 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn ffi_ruler_handles_rays_hover_and_drag_undo_roundtrip() {
+        let _env_guard = FFI_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _data_guard = IsolatedAppDataDirGuard::enter("ruler_handles");
+        std::env::set_var("SAIER_DISABLE_PREFS", "1");
+
+        let handle = saier_studio_create();
+        assert!(!handle.is_null());
+
+        unsafe {
+            unsafe fn run_cmd(h: *mut SaierStudioHandle, json: &str) {
+                let c = CString::new(json).unwrap();
+                assert!(unsafe { saier_studio_dispatch_command_json(h, c.as_ptr()) });
+            }
+            unsafe fn read_snapshot(h: *const SaierStudioHandle) -> serde_json::Value {
+                let ptr = unsafe { saier_studio_copy_state_json(h) };
+                assert!(!ptr.is_null());
+                let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+                unsafe { saier_studio_free_string(ptr) };
+                serde_json::from_str(&s).unwrap()
+            }
+
+            run_cmd(
+                handle,
+                r#"{"type":"add_ruler_layer","kind":"perspective_2p"}"#,
+            );
+            let snap0 = read_snapshot(handle);
+            let rulers0 = snap0["ruler_layers"].as_array().unwrap();
+            assert_eq!(rulers0.len(), 1);
+            let handles0 = rulers0[0]["handles"].as_array().unwrap();
+            assert!(handles0.len() >= 4);
+            assert!(rulers0[0]["horizon_screen"].is_array());
+            assert!(!rulers0[0]["rays_screen"].as_array().unwrap().is_empty());
+
+            let vp_a = handles0
+                .iter()
+                .find(|h| h["kind"] == "vp_a")
+                .expect("vp_a handle");
+            let ax = vp_a["pos_screen"][0].as_f64().unwrap() as f32;
+            let ay = vp_a["pos_screen"][1].as_f64().unwrap() as f32;
+
+            let rev_before_hover = saier_studio_get_state_revision(handle);
+            saier_studio_pointer_hover(handle, ax, ay);
+            assert!(saier_studio_get_state_revision(handle) > rev_before_hover);
+            let snap_hover = read_snapshot(handle);
+            assert_eq!(snap_hover["ruler_handle_hovered"], true);
+
+            saier_studio_pointer_begin(handle, ax, ay, 1.0, 10.0);
+            let rev_before_drag = saier_studio_get_state_revision(handle);
+            saier_studio_pointer_move(handle, ax + 40.0, ay + 24.0, 1.0, 20.0);
+            assert!(saier_studio_get_state_revision(handle) > rev_before_drag);
+            let snap_drag = read_snapshot(handle);
+            assert_eq!(snap_drag["ruler_drag_active"], true);
+            saier_studio_pointer_end(handle);
+
+            let snap_done = read_snapshot(handle);
+            assert_eq!(snap_done["ruler_drag_active"], false);
+            let new_ax = snap_done["ruler_layers"][0]["handles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|h| h["kind"] == "vp_a")
+                .unwrap()["pos_screen"][0]
+                .as_f64()
+                .unwrap() as f32;
+            assert!((new_ax - (ax + 40.0)).abs() < 1.5);
+
+            run_cmd(handle, r#"{"type":"undo"}"#);
+            let snap_undo = read_snapshot(handle);
+            let restored_ax = snap_undo["ruler_layers"][0]["handles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|h| h["kind"] == "vp_a")
+                .unwrap()["pos_screen"][0]
+                .as_f64()
+                .unwrap() as f32;
+            assert!((restored_ax - ax).abs() < 1.0);
+
+            assert!(saier_studio_hit_test_ruler_handle(handle, ax, ay));
+            saier_studio_pan_by(handle, 120.0, 0.0);
+            assert!(!saier_studio_hit_test_ruler_handle(handle, ax, ay));
+
+            saier_studio_set_modifiers(handle, true, false, false, false, false);
+            let rev_before_shift_hover = saier_studio_get_state_revision(handle);
+            saier_studio_pointer_hover(handle, 400.0, 300.0);
+            assert!(saier_studio_get_state_revision(handle) > rev_before_shift_hover);
+
+            run_cmd(handle, r#"{"type":"discard_owned_autosaves"}"#);
+            saier_studio_destroy(handle);
+        }
     }
 }

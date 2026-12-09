@@ -329,7 +329,9 @@ final class MetalCanvasNSView: NSView {
             return
         }
 
-        if event.modifierFlags.contains(.shift) && !model.snapshot.freeTransformActive {
+        if event.modifierFlags.contains(.shift)
+            && !model.snapshot.freeTransformActive
+            && !saier_studio_hit_test_ruler_handle(handle, Float(pt.x), Float(pt.y)) {
             let ts = event.timestamp * 1000.0
             saier_studio_draw_straight_line_to(
                 handle,
@@ -348,7 +350,10 @@ final class MetalCanvasNSView: NSView {
         saier_studio_pointer_begin(handle, Float(pt.x), Float(pt.y), effectivePressure(from: event), ts)
         if model.snapshot.freeTransformActive {
             model.syncFromEngine(force: true)
+        } else if !model.snapshot.rulerLayers.isEmpty {
+            model.syncFromEngine(force: false)
         }
+        updateCanvasCursor(at: pt)
         requestRender()
     }
 
@@ -378,10 +383,13 @@ final class MetalCanvasNSView: NSView {
         }
 
         updateTiltIfTablet(event)
+        syncModifiers(event.modifierFlags)
         let ts = event.timestamp * 1000.0
         saier_studio_pointer_move(handle, Float(pt.x), Float(pt.y), effectivePressure(from: event), ts)
         if model.snapshot.freeTransformActive {
             model.syncFromEngine(force: true)
+        } else if model.snapshot.rulerDragActive {
+            model.syncFromEngine(force: false)
         }
         requestRender()
     }
@@ -468,9 +476,10 @@ final class MetalCanvasNSView: NSView {
     override func mouseMoved(with event: NSEvent) {
         guard let handle = model.activeHandle else { return }
         let pt = localPoint(from: event)
+        syncModifiers(event.modifierFlags)
         saier_studio_pointer_hover(handle, Float(pt.x), Float(pt.y))
-        if event.modifierFlags.contains(.shift) {
-            model.syncFromEngine(force: true)
+        if event.modifierFlags.contains(.shift) || !model.snapshot.rulerLayers.isEmpty {
+            model.syncFromEngine(force: false)
         }
         updateCanvasCursor(at: pt)
     }
@@ -643,6 +652,14 @@ final class MetalCanvasNSView: NSView {
     private func updateCanvasCursor(at _: CGPoint) {
         if spacePressed {
             (isPanning ? NSCursor.closedHand : NSCursor.openHand).set()
+            return
+        }
+        if model.snapshot.rulerDragActive {
+            NSCursor.closedHand.set()
+            return
+        }
+        if model.snapshot.rulerHandleHovered {
+            NSCursor.openHand.set()
             return
         }
         let tool = model.snapshot.tool

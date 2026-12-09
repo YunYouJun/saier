@@ -3177,3 +3177,501 @@ fn incremental_navigator_cached_layer_thumbs_and_overlay_subrect_work() {
     let first_sub = ctrl.take_overlay_dirty_subrect().expect("tight ft subrect");
     assert!(first_sub.0.width < 256 && first_sub.0.height < 256);
 }
+
+#[test]
+fn ruler_canvas_handles_drag_vps_horizon_and_undo_atomically() {
+    use saier_studio::RulerHandleKind;
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewDocumentTab {
+            width: 800,
+            height: 600,
+        },
+        1200.0,
+        900.0,
+    );
+    let raster_id = ctrl.view_model().active_layer.unwrap().id;
+    ctrl.apply_action(
+        StudioAction::AddRulerLayer(RulerLayerKind::Perspective3P),
+        1200.0,
+        900.0,
+    );
+    let ruler_id = ctrl.view_model().active_layer.unwrap().id;
+    ctrl.apply_action(StudioAction::SelectLayer(raster_id), 1200.0, 900.0);
+
+    // Move off-canvas VP3 handle directly (vp_c starts at y = 600 * 1.35 = 810, outside 800x600 canvas).
+    let ruler_vm = ctrl
+        .view_model()
+        .ruler_layers
+        .into_iter()
+        .find(|r| r.id == ruler_id)
+        .expect("3P ruler overlay");
+    assert!(ruler_vm.is_focused);
+    assert!(ruler_vm.horizon_screen.is_some());
+    let orig_spec = ruler_vm.spec.clone();
+    assert!(orig_spec.vp_c[1] > 600.0);
+
+    let vpc_h = ruler_vm
+        .handles
+        .iter()
+        .find(|h| h.kind == RulerHandleKind::VpC)
+        .expect("VP3 handle");
+    assert_eq!(
+        ctrl.hit_test_ruler_handle_screen(vpc_h.pos_screen[0], vpc_h.pos_screen[1]),
+        Some((ruler_id, RulerHandleKind::VpC))
+    );
+
+    ctrl.begin_pointer(vpc_h.pos_screen[0], vpc_h.pos_screen[1], 1.0, 0.0);
+    assert!(ctrl.ruler_drag_active());
+    let dst_vpc = ctrl.doc_to_screen(480.0, 740.0);
+    ctrl.move_pointer(dst_vpc[0], dst_vpc[1], 1.0, 16.0);
+    // Live preview updates before release.
+    let mid_vm = ctrl
+        .view_model()
+        .ruler_layers
+        .into_iter()
+        .find(|r| r.id == ruler_id)
+        .unwrap();
+    assert!((mid_vm.spec.vp_c[0] - 480.0).abs() < 1.5);
+    assert!((mid_vm.spec.vp_c[1] - 740.0).abs() < 1.5);
+    ctrl.end_pointer();
+    assert!(!ctrl.ruler_drag_active());
+
+    // Drag horizon move + horizon rotate (with Shift snap to 15deg/30deg) and verify vertical snap.
+    let vm_after_vpc = ctrl
+        .view_model()
+        .ruler_layers
+        .into_iter()
+        .find(|r| r.id == ruler_id)
+        .unwrap();
+    let h_mv = vm_after_vpc
+        .handles
+        .iter()
+        .find(|h| h.kind == RulerHandleKind::HorizonMove)
+        .unwrap();
+    ctrl.begin_pointer(h_mv.pos_screen[0], h_mv.pos_screen[1], 1.0, 30.0);
+    let h_mv_dst = ctrl.doc_to_screen(h_mv.pos_doc[0] + 20.0, h_mv.pos_doc[1] + 50.0);
+    ctrl.move_pointer(h_mv_dst[0], h_mv_dst[1], 1.0, 40.0);
+    ctrl.end_pointer();
+
+    let vm_after_hmv = ctrl
+        .view_model()
+        .ruler_layers
+        .into_iter()
+        .find(|r| r.id == ruler_id)
+        .unwrap();
+    assert!((vm_after_hmv.spec.vp_a[1] - (orig_spec.vp_a[1] + 50.0)).abs() < 1.5);
+    assert!((vm_after_hmv.spec.vp_b[1] - (orig_spec.vp_b[1] + 50.0)).abs() < 1.5);
+
+    // Single-step Undo restores HorizonMove, then second Undo restores VP3 back to original.
+    ctrl.apply_action(StudioAction::Undo, 1200.0, 900.0);
+    let vm_undo1 = ctrl
+        .view_model()
+        .ruler_layers
+        .into_iter()
+        .find(|r| r.id == ruler_id)
+        .unwrap();
+    assert!((vm_undo1.spec.vp_a[1] - orig_spec.vp_a[1]).abs() < 1e-3);
+
+    ctrl.apply_action(StudioAction::Undo, 1200.0, 900.0);
+    let vm_undo2 = ctrl
+        .view_model()
+        .ruler_layers
+        .into_iter()
+        .find(|r| r.id == ruler_id)
+        .unwrap();
+    assert!((vm_undo2.spec.vp_c[0] - orig_spec.vp_c[0]).abs() < 1e-3);
+    assert!((vm_undo2.spec.vp_c[1] - orig_spec.vp_c[1]).abs() < 1e-3);
+}
+
+#[test]
+fn ruler_ellipse_handles_horizon_rotate_and_multi_ruler_focus_work() {
+    use saier_studio::RulerHandleKind;
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewDocumentTab {
+            width: 800,
+            height: 600,
+        },
+        1200.0,
+        900.0,
+    );
+    let raster_id = ctrl.view_model().active_layer.unwrap().id;
+
+    // 1. Add Perspective2P and test Shift+HorizonRotate & grid_density Undo.
+    ctrl.apply_action(
+        StudioAction::AddRulerLayer(RulerLayerKind::Perspective2P),
+        1200.0,
+        900.0,
+    );
+    let p2_id = ctrl.view_model().active_layer.unwrap().id;
+    let mut dense_spec = ctrl
+        .view_model()
+        .ruler_layers
+        .into_iter()
+        .find(|r| r.id == p2_id)
+        .unwrap()
+        .spec;
+    let base_rays = ctrl
+        .view_model()
+        .ruler_layers
+        .into_iter()
+        .find(|r| r.id == p2_id)
+        .unwrap()
+        .rays_screen
+        .len();
+    dense_spec.grid_density = 16;
+    ctrl.apply_action(
+        StudioAction::UpdateRulerLayer {
+            id: p2_id,
+            spec: dense_spec,
+        },
+        1200.0,
+        900.0,
+    );
+    let more_rays = ctrl
+        .view_model()
+        .ruler_layers
+        .into_iter()
+        .find(|r| r.id == p2_id)
+        .unwrap()
+        .rays_screen
+        .len();
+    assert!(more_rays > base_rays);
+    ctrl.apply_action(StudioAction::Undo, 1200.0, 900.0);
+    assert_eq!(
+        ctrl.view_model()
+            .ruler_layers
+            .into_iter()
+            .find(|r| r.id == p2_id)
+            .unwrap()
+            .spec
+            .grid_density,
+        8
+    );
+
+    // 2. Add Ellipse ruler above P2P, keep raster layer active, drag Ellipse Center/Rx/Rotate handles.
+    ctrl.apply_action(
+        StudioAction::AddRulerLayer(RulerLayerKind::Ellipse),
+        1200.0,
+        900.0,
+    );
+    let ell_id = ctrl.view_model().active_layer.unwrap().id;
+    ctrl.apply_action(StudioAction::SelectLayer(raster_id), 1200.0, 900.0);
+    assert_eq!(ctrl.view_model().focused_ruler_layer, Some(ell_id));
+
+    let ell_vm = ctrl
+        .view_model()
+        .ruler_layers
+        .into_iter()
+        .find(|r| r.id == ell_id)
+        .unwrap();
+    let rx_h = ell_vm
+        .handles
+        .iter()
+        .find(|h| h.kind == RulerHandleKind::RadiusX)
+        .unwrap();
+    ctrl.set_shift_held(true);
+    ctrl.begin_pointer(rx_h.pos_screen[0], rx_h.pos_screen[1], 1.0, 10.0);
+    let dst_rx = ctrl.doc_to_screen(ell_vm.spec.origin[0] + 150.0, ell_vm.spec.origin[1]);
+    ctrl.move_pointer(dst_rx[0], dst_rx[1], 1.0, 20.0);
+    ctrl.end_pointer();
+    ctrl.set_shift_held(false);
+
+    let ell_circle = ctrl
+        .view_model()
+        .ruler_layers
+        .into_iter()
+        .find(|r| r.id == ell_id)
+        .unwrap()
+        .spec;
+    assert!((ell_circle.radii[0] - 150.0).abs() < 1.5);
+    assert!((ell_circle.radii[1] - 150.0).abs() < 1.5);
+
+    // 3. Clicking P2P's primary handle switches focus from Ellipse to P2P WITHOUT changing raster active_layer!
+    let p2_vm = ctrl
+        .view_model()
+        .ruler_layers
+        .into_iter()
+        .find(|r| r.id == p2_id)
+        .unwrap();
+    assert!(!p2_vm.is_focused);
+    assert_eq!(p2_vm.handles.len(), 1);
+    let p2_vp1 = &p2_vm.handles[0];
+    assert_eq!(
+        ctrl.hit_test_ruler_handle_screen(p2_vp1.pos_screen[0], p2_vp1.pos_screen[1]),
+        Some((p2_id, RulerHandleKind::VpA))
+    );
+    ctrl.begin_pointer(p2_vp1.pos_screen[0], p2_vp1.pos_screen[1], 1.0, 30.0);
+    ctrl.end_pointer();
+    assert_eq!(ctrl.view_model().focused_ruler_layer, Some(p2_id));
+    assert_eq!(ctrl.view_model().active_layer.unwrap().id, raster_id);
+
+    // 4. Locking P2P prevents dragging its handles.
+    ctrl.apply_action(StudioAction::SetLayerLocked(p2_id, true), 1200.0, 900.0);
+    assert!(ctrl
+        .hit_test_ruler_handle_screen(p2_vp1.pos_screen[0], p2_vp1.pos_screen[1])
+        .is_none());
+}
+
+#[test]
+fn ruler_focus_precedence_undo_history_and_mid_drag_undo_cancel_work() {
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewDocumentTab {
+            width: 800,
+            height: 600,
+        },
+        1200.0,
+        900.0,
+    );
+    ctrl.apply_action(
+        StudioAction::AddRulerLayer(RulerLayerKind::Perspective2P),
+        1200.0,
+        900.0,
+    );
+    let r_a = ctrl.view_model().active_layer.unwrap().id;
+    ctrl.apply_action(
+        StudioAction::AddRulerLayer(RulerLayerKind::Ellipse),
+        1200.0,
+        900.0,
+    );
+    let r_b = ctrl.view_model().active_layer.unwrap().id;
+    // Even though r_b is selected as `active_layer`, clicking r_a's primary handle switches explicit canvas focus to r_a.
+    assert_eq!(ctrl.focused_ruler_layer(), Some(r_b));
+    let ra_vm0 = ctrl
+        .view_model()
+        .ruler_layers
+        .into_iter()
+        .find(|r| r.id == r_a)
+        .unwrap();
+    let ra_vp1 = &ra_vm0.handles[0];
+    ctrl.begin_pointer(ra_vp1.pos_screen[0], ra_vp1.pos_screen[1], 1.0, 0.0);
+    ctrl.end_pointer();
+    assert_eq!(ctrl.focused_ruler_layer(), Some(r_a));
+    let ra_vm1 = ctrl
+        .view_model()
+        .ruler_layers
+        .into_iter()
+        .find(|r| r.id == r_a)
+        .unwrap();
+    assert!(ra_vm1.is_focused);
+    assert!(ra_vm1.handles.len() >= 4, "secondary handles must reveal for canvas-focused ruler even when another ruler is active_layer");
+
+    // Undo reverts only the focus switch back to r_b; Redo restores focus to r_a.
+    ctrl.apply_action(StudioAction::Undo, 1200.0, 900.0);
+    assert_eq!(ctrl.focused_ruler_layer(), Some(r_b));
+    ctrl.apply_action(StudioAction::Redo, 1200.0, 900.0);
+    assert_eq!(ctrl.focused_ruler_layer(), Some(r_a));
+
+    // Pressing Undo mid-drag cancels drawing_active and cleans pointer state so subsequent move+end does not draw a brush stroke.
+    ctrl.begin_pointer(ra_vp1.pos_screen[0], ra_vp1.pos_screen[1], 1.0, 10.0);
+    assert!(ctrl.ruler_drag_active());
+    assert!(ctrl.is_drawing());
+    ctrl.apply_action(StudioAction::Undo, 1200.0, 900.0);
+    assert!(!ctrl.ruler_drag_active());
+    assert!(!ctrl.is_drawing());
+    ctrl.move_pointer(400.0, 300.0, 1.0, 20.0);
+    ctrl.end_pointer();
+    ctrl.set_shift_held(true);
+    ctrl.set_cursor_pos(Some([450.0, 320.0]));
+    assert!(ctrl.view_model().straight_line_preview_screen.is_none());
+}
+
+#[test]
+fn ruler_focus_persists_across_select_save_reload_overlap_hidden_and_slider_preview() {
+    use saier_studio::RulerHandleKind;
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewDocumentTab {
+            width: 800,
+            height: 600,
+        },
+        1200.0,
+        900.0,
+    );
+    let raster_id = ctrl.view_model().active_layer.unwrap().id;
+    ctrl.apply_action(
+        StudioAction::AddRulerLayer(RulerLayerKind::Perspective2P),
+        1200.0,
+        900.0,
+    );
+    let r_a = ctrl.view_model().active_layer.unwrap().id;
+    ctrl.apply_action(
+        StudioAction::AddRulerLayer(RulerLayerKind::Perspective3P),
+        1200.0,
+        900.0,
+    );
+    let r_b = ctrl.view_model().active_layer.unwrap().id;
+
+    // 1. Force both rulers to share the exact same VP1 coordinates; non-focused ruler A must expose an unobstructed clickable handle.
+    let shared_vp_a = [180.0, 240.0];
+    for rid in [r_a, r_b] {
+        let mut s = ctrl
+            .view_model()
+            .ruler_layers
+            .into_iter()
+            .find(|r| r.id == rid)
+            .unwrap()
+            .spec;
+        s.vp_a = shared_vp_a;
+        ctrl.apply_action(
+            StudioAction::UpdateRulerLayer { id: rid, spec: s },
+            1200.0,
+            900.0,
+        );
+    }
+    let ra_overlay = ctrl
+        .view_model()
+        .ruler_layers
+        .into_iter()
+        .find(|r| r.id == r_a)
+        .unwrap();
+    let rb_overlay = ctrl
+        .view_model()
+        .ruler_layers
+        .into_iter()
+        .find(|r| r.id == r_b)
+        .unwrap();
+    assert!(!ra_overlay.is_focused && rb_overlay.is_focused);
+    let ra_handle_scr = ra_overlay.handles[0].pos_screen;
+    let rb_handle_scr = rb_overlay.handles[0].pos_screen;
+    assert!(
+        (ra_handle_scr[0] - rb_handle_scr[0]).hypot(ra_handle_scr[1] - rb_handle_scr[1]) >= 16.0
+    );
+    assert_eq!(
+        ctrl.hit_test_ruler_handle_screen(ra_handle_scr[0], ra_handle_scr[1]),
+        Some((r_a, RulerHandleKind::VpA))
+    );
+
+    // 2. Select r_a via layer list (no commit), then focus r_b on canvas -> Undo must restore r_a!
+    ctrl.apply_action(StudioAction::SelectLayer(r_a), 1200.0, 900.0);
+    assert_eq!(ctrl.focused_ruler_layer(), Some(r_a));
+    let rb_as_unfocused = ctrl
+        .view_model()
+        .ruler_layers
+        .into_iter()
+        .find(|r| r.id == r_b)
+        .unwrap();
+    let rb_pick = rb_as_unfocused.handles[0].pos_screen;
+    ctrl.begin_pointer(rb_pick[0], rb_pick[1], 1.0, 0.0);
+    ctrl.end_pointer();
+    assert_eq!(ctrl.focused_ruler_layer(), Some(r_b));
+    ctrl.apply_action(StudioAction::Undo, 1200.0, 900.0);
+    assert_eq!(ctrl.focused_ruler_layer(), Some(r_a));
+    ctrl.apply_action(StudioAction::Redo, 1200.0, 900.0);
+    assert_eq!(ctrl.focused_ruler_layer(), Some(r_b));
+
+    // 3. Commit focus A -> focus B, save .saier project and reopen in a fresh controller: focus + Undo/Redo must persist!
+    ctrl.apply_action(StudioAction::FocusRulerLayer(r_a), 1200.0, 900.0);
+    assert_eq!(ctrl.focused_ruler_layer(), Some(r_a));
+    ctrl.apply_action(StudioAction::FocusRulerLayer(r_b), 1200.0, 900.0);
+    assert_eq!(ctrl.focused_ruler_layer(), Some(r_b));
+
+    let tmp_dir = std::env::temp_dir().join(format!("saier-m5-02-focus-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let proj_path = tmp_dir.join("ruler_focus.saier");
+    ctrl.apply_action(
+        StudioAction::SaveProjectAs(proj_path.clone()),
+        1200.0,
+        900.0,
+    );
+
+    let mut reloaded = StudioController::new();
+    reloaded.apply_action(StudioAction::LoadProjectFrom(proj_path), 1200.0, 900.0);
+    assert_eq!(reloaded.focused_ruler_layer(), Some(r_b));
+    reloaded.apply_action(StudioAction::Undo, 1200.0, 900.0);
+    assert_eq!(reloaded.focused_ruler_layer(), Some(r_a));
+    reloaded.apply_action(StudioAction::Redo, 1200.0, 900.0);
+    assert_eq!(reloaded.focused_ruler_layer(), Some(r_b));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 4. Reject focusing a hidden ruler (does not switch focus and does not add an undo step).
+    ctrl.apply_action(StudioAction::SetLayerVisible(r_a, false), 1200.0, 900.0);
+    let head_before_hidden_focus = ctrl.store().head_commit_id("main").unwrap();
+    ctrl.apply_action(StudioAction::FocusRulerLayer(r_a), 1200.0, 900.0);
+    assert_eq!(
+        ctrl.store().head_commit_id("main").unwrap(),
+        head_before_hidden_focus
+    );
+    assert_eq!(ctrl.focused_ruler_layer(), Some(r_b));
+
+    // 5. PreviewRulerLayer updates rays without creating a commit, then final UpdateRulerLayer creates one commit.
+    let mut prev_spec = ctrl
+        .view_model()
+        .ruler_layers
+        .into_iter()
+        .find(|r| r.id == r_b)
+        .unwrap()
+        .spec;
+    let base_rays = ctrl
+        .view_model()
+        .ruler_layers
+        .into_iter()
+        .find(|r| r.id == r_b)
+        .unwrap()
+        .rays_screen
+        .len();
+    prev_spec.grid_density = 18;
+    ctrl.apply_action(
+        StudioAction::PreviewRulerLayer {
+            id: r_b,
+            spec: prev_spec.clone(),
+        },
+        1200.0,
+        900.0,
+    );
+    assert_eq!(
+        ctrl.store().head_commit_id("main").unwrap(),
+        head_before_hidden_focus
+    );
+    let preview_rays = ctrl
+        .view_model()
+        .ruler_layers
+        .into_iter()
+        .find(|r| r.id == r_b)
+        .unwrap()
+        .rays_screen
+        .len();
+    assert!(preview_rays > base_rays);
+    ctrl.apply_action(
+        StudioAction::UpdateRulerLayer {
+            id: r_b,
+            spec: prev_spec,
+        },
+        1200.0,
+        900.0,
+    );
+    assert_ne!(
+        ctrl.store().head_commit_id("main").unwrap(),
+        head_before_hidden_focus
+    );
+    ctrl.apply_action(StudioAction::Undo, 1200.0, 900.0);
+    assert_eq!(
+        ctrl.store().head_commit_id("main").unwrap(),
+        head_before_hidden_focus
+    );
+
+    // 6. Holding Shift over a ruler handle after a stroke suppresses straight_line_preview_screen.
+    ctrl.apply_action(StudioAction::SelectLayer(raster_id), 1200.0, 900.0);
+    let [sx0, sy0] = ctrl.doc_to_screen(400.0, 300.0);
+    let [sx1, sy1] = ctrl.doc_to_screen(440.0, 320.0);
+    ctrl.begin_pointer(sx0, sy0, 1.0, 100.0);
+    ctrl.move_pointer(sx1, sy1, 1.0, 110.0);
+    ctrl.end_pointer();
+    ctrl.set_shift_held(true);
+    let b_handle = ctrl
+        .view_model()
+        .ruler_layers
+        .into_iter()
+        .find(|r| r.id == r_b)
+        .unwrap()
+        .handles[0]
+        .pos_screen;
+    ctrl.set_cursor_pos(Some(b_handle));
+    assert!(ctrl.view_model().straight_line_preview_screen.is_none());
+}

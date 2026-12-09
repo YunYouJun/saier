@@ -55,6 +55,10 @@ void saier_studio_pointer_move(
     double timestamp_ms);
 void saier_studio_pointer_end(SaierStudioHandle *handle);
 void saier_studio_pointer_hover(SaierStudioHandle *handle, float sx, float sy);
+bool saier_studio_hit_test_ruler_handle(
+    const SaierStudioHandle *handle,
+    float sx,
+    float sy);
 void saier_studio_pointer_leave(SaierStudioHandle *handle);
 void saier_studio_set_pen_tilt(
     SaierStudioHandle *handle,

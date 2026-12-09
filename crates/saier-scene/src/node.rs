@@ -278,6 +278,10 @@ pub struct RulerLayerSpec {
     pub guide_color: [f32; 4],
     #[serde(default = "default_ruler_opacity")]
     pub guide_opacity: f32,
+    #[serde(default = "default_ruler_grid_density")]
+    pub grid_density: u8,
+    #[serde(default)]
+    pub focus_seq: u64,
 }
 
 const fn default_ruler_origin() -> [f32; 2] {
@@ -304,6 +308,9 @@ const fn default_ruler_color() -> [f32; 4] {
 const fn default_ruler_opacity() -> f32 {
     0.75
 }
+const fn default_ruler_grid_density() -> u8 {
+    8
+}
 
 impl Default for RulerLayerSpec {
     fn default() -> Self {
@@ -319,6 +326,8 @@ impl Default for RulerLayerSpec {
             snap_enabled: true,
             guide_color: default_ruler_color(),
             guide_opacity: default_ruler_opacity(),
+            grid_density: default_ruler_grid_density(),
+            focus_seq: 0,
         }
     }
 }

@@ -78,8 +78,10 @@ use crate::prefs::{
     WindowGeometryPrefs, WorkspaceLayout, WorkspacePreset,
 };
 use crate::rulers::{
+    apply_ruler_handle_drag, build_ruler_guide_rays_doc, compute_ruler_handles_doc,
     expand_symmetry_dabs, expand_symmetry_point, snap_stroke_point,
-    snap_stroke_point_to_ruler_layer, RulerMode, RulerState, SymmetryMode, SymmetryState,
+    snap_stroke_point_to_ruler_layer, RulerHandleKind, RulerMode, RulerState, SymmetryMode,
+    SymmetryState,
 };
 use crate::sync_library::{
     decode_icon_base64_to_rgba, detect_cloud_drive_suggestion, encode_icon_rgba_to_base64,
@@ -403,18 +405,34 @@ pub struct LayerItemView {
     pub tile_count: usize,
 }
 
+/// Screen-space UI projection of a single interactive ruler handle.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RulerHandleOverlay {
+    pub kind: RulerHandleKind,
+    pub pos_screen: [f32; 2],
+    pub pos_doc: [f32; 2],
+    pub label: String,
+    pub hovered: bool,
+    pub active: bool,
+}
+
 /// Pure UI projection of an independent [`NodeContent::Ruler`] layer overlay.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RulerLayerOverlayView {
     pub id: NodeId,
     pub visible: bool,
     pub is_active: bool,
+    pub is_focused: bool,
+    pub locked: bool,
     pub spec: RulerLayerSpec,
     pub origin_screen: [f32; 2],
     pub radii_screen: [f32; 2],
     pub vp_a_screen: [f32; 2],
     pub vp_b_screen: [f32; 2],
     pub vp_c_screen: [f32; 2],
+    pub horizon_screen: Option<([f32; 2], [f32; 2])>,
+    pub rays_screen: Vec<(u8, [f32; 2], [f32; 2])>,
+    pub handles: Vec<RulerHandleOverlay>,
 }
 
 /// Pure UI projection of a saved custom brush preset.
@@ -608,6 +626,9 @@ pub struct StudioViewModel {
     pub suggested_cloud_library_dir: Option<String>,
     pub sync_library_status: String,
     pub ruler_layers: Vec<RulerLayerOverlayView>,
+    pub ruler_drag_active: bool,
+    pub hovered_ruler_handle: Option<(NodeId, RulerHandleKind)>,
+    pub focused_ruler_layer: Option<NodeId>,
 }
 
 /// Minimal per-frame overlay data needed while actively painting on the canvas,
@@ -1023,6 +1044,11 @@ pub enum StudioAction {
     },
     RasterizeTextLayer(NodeId),
     AddRulerLayer(RulerLayerKind),
+    FocusRulerLayer(NodeId),
+    PreviewRulerLayer {
+        id: NodeId,
+        spec: RulerLayerSpec,
+    },
     UpdateRulerLayer {
         id: NodeId,
         spec: RulerLayerSpec,
@@ -1248,6 +1274,8 @@ struct DocumentTabSnapshot {
     perspective_enabled: bool,
     perspective_source_label: String,
     perspective_guide: Option<PerspectiveGuide>,
+    focused_ruler_layer: Option<NodeId>,
+    focus_before_commit: HashMap<CommitId, Option<NodeId>>,
 }
 
 #[derive(Clone)]
@@ -1305,6 +1333,8 @@ impl DocumentTabSnapshot {
             perspective_enabled: true,
             perspective_source_label: String::new(),
             perspective_guide: None,
+            focused_ruler_layer: None,
+            focus_before_commit: HashMap::new(),
         }
     }
 }
@@ -1361,6 +1391,18 @@ struct TransformDragState {
     start_mesh_points: Vec<[f32; 2]>,
     start_pointer_angle: f32,
     start_pointer_dist: f32,
+}
+
+#[derive(Clone, Debug)]
+struct RulerDragState {
+    node_id: NodeId,
+    handle: RulerHandleKind,
+    start_spec: RulerLayerSpec,
+    preview_spec: RulerLayerSpec,
+    start_focused_ruler: Option<NodeId>,
+    start_doc: [f32; 2],
+    pivot_doc: [f32; 2],
+    start_pointer_angle: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -2457,6 +2499,11 @@ pub struct StudioController {
     perspective_opacity: f32,
     perspective_source_label: String,
     perspective_guide: Option<PerspectiveGuide>,
+    focused_ruler_layer: Option<NodeId>,
+    focus_before_commit: HashMap<CommitId, Option<NodeId>>,
+    active_ruler_drag: Option<RulerDragState>,
+    ruler_preview: Option<(NodeId, RulerLayerSpec)>,
+    hovered_ruler_handle: Option<(NodeId, RulerHandleKind)>,
     blender_install: Option<BlenderInstallation>,
     blender_extension_installed: bool,
     blender_custom_path: Option<String>,
@@ -2841,6 +2888,11 @@ impl StudioController {
             perspective_opacity: 0.55,
             perspective_source_label: String::new(),
             perspective_guide: None,
+            focused_ruler_layer: None,
+            focus_before_commit: HashMap::new(),
+            active_ruler_drag: None,
+            ruler_preview: None,
+            hovered_ruler_handle: None,
             blender_install: detected_blender,
             blender_extension_installed: extension_installed,
             blender_custom_path: None,
@@ -2970,6 +3022,11 @@ impl StudioController {
         self.perspective_enabled = true;
         self.perspective_source_label.clear();
         self.perspective_guide = None;
+        self.focused_ruler_layer = None;
+        self.focus_before_commit.clear();
+        self.active_ruler_drag = None;
+        self.ruler_preview = None;
+        self.hovered_ruler_handle = None;
     }
 
     /// Maximum canvas side length supported cleanly without exceeding GPU texture limits.
@@ -3043,6 +3100,11 @@ impl StudioController {
 
     pub fn set_cursor_pos(&mut self, pos: Option<[f32; 2]>) {
         self.cursor_screen_pos = pos;
+        self.hovered_ruler_handle = if let Some(drag) = &self.active_ruler_drag {
+            Some((drag.node_id, drag.handle))
+        } else {
+            pos.and_then(|[sx, sy]| self.hit_test_ruler_handle_screen(sx, sy))
+        };
         match pos {
             Some([sx, sy])
                 if !self.drawing_active
@@ -3093,6 +3155,11 @@ impl StudioController {
         self.shift_held = held;
     }
 
+    #[must_use]
+    pub const fn shift_held(&self) -> bool {
+        self.shift_held
+    }
+
     pub fn set_alt_held(&mut self, held: bool) {
         self.alt_held = held;
     }
@@ -3105,6 +3172,40 @@ impl StudioController {
     #[must_use]
     pub fn active_layer_editable(&self) -> bool {
         self.active_layer_is_visible()
+    }
+
+    /// Returns `true` when the user is currently dragging an interactive ruler handle on canvas.
+    #[must_use]
+    pub fn ruler_drag_active(&self) -> bool {
+        self.active_ruler_drag.is_some()
+    }
+
+    /// Returns the hovered (or actively dragged) ruler handle `(node_id, handle_kind)`.
+    #[must_use]
+    pub fn hovered_ruler_handle(&self) -> Option<(NodeId, RulerHandleKind)> {
+        if let Some(drag) = &self.active_ruler_drag {
+            Some((drag.node_id, drag.handle))
+        } else {
+            self.hovered_ruler_handle
+        }
+    }
+
+    /// Returns the effective focused ruler layer id, if any visible ruler layer exists.
+    #[must_use]
+    pub fn focused_ruler_layer(&self) -> Option<NodeId> {
+        let snap = self.router.store().snapshot("main").ok()?;
+        self.effective_focused_ruler_id(&snap)
+    }
+
+    /// Hit-tests interactive canvas ruler handles at logical screen coordinates `(sx, sy)`.
+    #[must_use]
+    pub fn hit_test_ruler_handle_screen(
+        &self,
+        sx: f32,
+        sy: f32,
+    ) -> Option<(NodeId, RulerHandleKind)> {
+        self.hit_test_ruler_handle_detailed(sx, sy)
+            .map(|(id, kind, _, _)| (id, kind))
     }
 
     /// Returns the hovered (or currently dragged) Free Transform handle zone at screen `(sx, sy)`.
@@ -4967,6 +5068,8 @@ impl StudioController {
         custom_icon_ids.sort();
         let straight_line_preview_screen = if self.shift_held
             && !self.drawing_active
+            && self.hovered_ruler_handle().is_none()
+            && self.active_ruler_drag.is_none()
             && !self.nav_state.space_held
             && !self.nav_state.alt_held
             && !self.nav_state.ctrl_or_gui_held
@@ -5457,7 +5560,15 @@ impl StudioController {
                 .as_ref()
                 .map(|s| s.suggested_dir.to_string_lossy().into_owned()),
             sync_library_status: self.sync_library_status.clone(),
+            focused_ruler_layer: self
+                .router
+                .store()
+                .snapshot("main")
+                .ok()
+                .and_then(|s| self.effective_focused_ruler_id(&s)),
             ruler_layers,
+            ruler_drag_active: self.active_ruler_drag.is_some(),
+            hovered_ruler_handle: self.hovered_ruler_handle(),
         }
     }
 
@@ -6116,6 +6227,13 @@ impl StudioController {
             }
             StudioAction::Undo => {
                 self.clear_filter_preview();
+                self.ruler_preview = None;
+                if self.active_ruler_drag.take().is_some() {
+                    self.drawing_active = false;
+                    self.stroke_start_doc = None;
+                    self.hovered_ruler_handle = None;
+                }
+                let undone_head = self.router.store().head_commit_id("main").ok();
                 if self.router.store_mut().undo("main").is_ok() {
                     if let Ok(snap) = self.router.store().snapshot("main") {
                         if !self.validate_canvas_dimensions_for_gpu(
@@ -6126,6 +6244,10 @@ impl StudioController {
                             return;
                         }
                     }
+                    self.focused_ruler_layer = undone_head
+                        .and_then(|c| self.focus_before_commit.get(&c).copied())
+                        .flatten();
+                    self.hovered_ruler_handle = None;
                     self.reset_gpu_live_stroke();
                     self.sync_canvas_dimensions_from_store();
                     self.reconcile_layer_selection_with_store();
@@ -6137,6 +6259,12 @@ impl StudioController {
             }
             StudioAction::Redo => {
                 self.clear_filter_preview();
+                self.ruler_preview = None;
+                if self.active_ruler_drag.take().is_some() {
+                    self.drawing_active = false;
+                    self.stroke_start_doc = None;
+                    self.hovered_ruler_handle = None;
+                }
                 if self.router.store_mut().redo("main").is_ok() {
                     if let Ok(snap) = self.router.store().snapshot("main") {
                         if !self.validate_canvas_dimensions_for_gpu(
@@ -6147,6 +6275,8 @@ impl StudioController {
                             return;
                         }
                     }
+                    self.focused_ruler_layer = None;
+                    self.hovered_ruler_handle = None;
                     self.reset_gpu_live_stroke();
                     self.sync_canvas_dimensions_from_store();
                     self.reconcile_layer_selection_with_store();
@@ -7333,6 +7463,14 @@ impl StudioController {
                     }),
                 );
                 self.active_layer = id;
+                if let Ok(snap) = self.router.store().snapshot("main") {
+                    if snap
+                        .node(id)
+                        .is_some_and(|n| matches!(n.content, NodeContent::Ruler(_)))
+                    {
+                        self.focused_ruler_layer = Some(id);
+                    }
+                }
                 self.selected_layers.clear();
                 self.selected_layers.insert(id);
                 self.sync_desktop_trajectory_meta();
@@ -7356,6 +7494,14 @@ impl StudioController {
                     }),
                 );
                 self.active_layer = id;
+                if let Ok(snap) = self.router.store().snapshot("main") {
+                    if snap
+                        .node(id)
+                        .is_some_and(|n| matches!(n.content, NodeContent::Ruler(_)))
+                    {
+                        self.focused_ruler_layer = Some(id);
+                    }
+                }
                 self.selected_layers.clear();
                 self.selected_layers.insert(id);
                 self.sync_desktop_trajectory_meta();
@@ -7431,6 +7577,14 @@ impl StudioController {
                     }),
                 );
                 self.active_layer = id;
+                if let Ok(snap) = self.router.store().snapshot("main") {
+                    if snap
+                        .node(id)
+                        .is_some_and(|n| matches!(n.content, NodeContent::Ruler(_)))
+                    {
+                        self.focused_ruler_layer = Some(id);
+                    }
+                }
                 self.selected_layers.clear();
                 self.selected_layers.insert(id);
                 self.sync_desktop_trajectory_meta();
@@ -7490,7 +7644,37 @@ impl StudioController {
             StudioAction::AddRulerLayer(kind) => {
                 self.add_ruler_layer(kind);
             }
+            StudioAction::FocusRulerLayer(id) => {
+                let prev_focus = self.focused_ruler_layer();
+                if let Ok(snap) = self.router.store().snapshot("main") {
+                    let mut entries = Vec::new();
+                    self.collect_visible_ruler_entries(&snap, snap.root_id, true, &mut entries);
+                    if !entries.iter().any(|(eid, vis, _, _)| *eid == id && *vis) {
+                        self.status_message = loc
+                            .pick("尺规图层已隐藏", "Ruler layer is hidden")
+                            .to_owned();
+                    } else if let Some(node) = snap.node(id) {
+                        let name = node.name.clone();
+                        if prev_focus != Some(id) {
+                            self.commit_ruler_focus_only(prev_focus, id);
+                        }
+                        self.status_message =
+                            format!("{}: {}", loc.pick("已聚焦尺规", "Focused ruler"), name);
+                    }
+                }
+            }
+            StudioAction::PreviewRulerLayer { id, spec } => {
+                if let Ok(snap) = self.router.store().snapshot("main") {
+                    if snap
+                        .node(id)
+                        .is_some_and(|n| !n.locked && matches!(n.content, NodeContent::Ruler(_)))
+                    {
+                        self.ruler_preview = Some((id, spec));
+                    }
+                }
+            }
             StudioAction::UpdateRulerLayer { id, spec } => {
+                self.ruler_preview = None;
                 self.update_ruler_layer(id, spec);
             }
             StudioAction::SetStylusBackend(pref) => {
@@ -7589,6 +7773,14 @@ impl StudioController {
                     self.selected_vector_anchor = None;
                 }
                 self.active_layer = id;
+                if let Ok(snap) = self.router.store().snapshot("main") {
+                    if snap
+                        .node(id)
+                        .is_some_and(|n| matches!(n.content, NodeContent::Ruler(_)))
+                    {
+                        self.focused_ruler_layer = Some(id);
+                    }
+                }
                 self.selected_layers.clear();
                 self.selected_layers.insert(id);
             }
@@ -8536,14 +8728,28 @@ impl StudioController {
                 self.editing_mask_layer = None;
             }
         }
+        if let Some(rid) = self.focused_ruler_layer {
+            if snap
+                .node(rid)
+                .is_none_or(|n| !matches!(n.content, NodeContent::Ruler(_)))
+            {
+                self.focused_ruler_layer = None;
+            }
+        }
+        if let Some(drag) = &self.active_ruler_drag {
+            if snap.node(drag.node_id).is_none() {
+                self.active_ruler_drag = None;
+                self.hovered_ruler_handle = None;
+            }
+        }
     }
 
-    fn collect_ruler_overlays(
+    fn collect_visible_ruler_entries(
         &self,
         snap: &DocumentSnapshot,
         parent_id: NodeId,
         ancestor_visible: bool,
-        out: &mut Vec<RulerLayerOverlayView>,
+        out: &mut Vec<(NodeId, bool, bool, RulerLayerSpec)>,
     ) {
         let Some(parent) = snap.node(parent_id) else {
             return;
@@ -8555,23 +8761,254 @@ impl StudioController {
             let eff_visible = ancestor_visible && node.visible;
             match &node.content {
                 NodeContent::Ruler(spec) => {
-                    out.push(RulerLayerOverlayView {
-                        id: cid,
-                        visible: eff_visible,
-                        is_active: cid == self.active_layer,
-                        spec: spec.clone(),
-                        origin_screen: self.doc_to_screen(spec.origin[0], spec.origin[1]),
-                        radii_screen: [spec.radii[0] * self.zoom, spec.radii[1] * self.zoom],
-                        vp_a_screen: self.doc_to_screen(spec.vp_a[0], spec.vp_a[1]),
-                        vp_b_screen: self.doc_to_screen(spec.vp_b[0], spec.vp_b[1]),
-                        vp_c_screen: self.doc_to_screen(spec.vp_c[0], spec.vp_c[1]),
-                    });
+                    let effective_spec = self
+                        .active_ruler_drag
+                        .as_ref()
+                        .filter(|d| d.node_id == cid)
+                        .map(|d| d.preview_spec.clone())
+                        .or_else(|| {
+                            self.ruler_preview
+                                .as_ref()
+                                .filter(|(pid, _)| *pid == cid)
+                                .map(|(_, pspec)| pspec.clone())
+                        })
+                        .unwrap_or_else(|| spec.clone());
+                    out.push((cid, eff_visible, node.locked, effective_spec));
                 }
                 NodeContent::Group => {
-                    self.collect_ruler_overlays(snap, cid, eff_visible, out);
+                    self.collect_visible_ruler_entries(snap, cid, eff_visible, out);
                 }
                 _ => {}
             }
+        }
+    }
+
+    fn effective_focused_ruler_id_from_entries(
+        &self,
+        entries: &[(NodeId, bool, bool, RulerLayerSpec)],
+    ) -> Option<NodeId> {
+        if let Some(fid) = self.focused_ruler_layer {
+            if entries.iter().any(|(id, vis, _, _)| *vis && *id == fid) {
+                return Some(fid);
+            }
+        }
+        if let Some((id, _, _, _)) = entries
+            .iter()
+            .filter(|(_, vis, _, spec)| *vis && spec.focus_seq > 0)
+            .max_by_key(|(_, _, _, spec)| spec.focus_seq)
+        {
+            return Some(*id);
+        }
+        if entries
+            .iter()
+            .any(|(id, vis, _, _)| *vis && *id == self.active_layer)
+        {
+            return Some(self.active_layer);
+        }
+        entries
+            .iter()
+            .find_map(|(id, vis, _, _)| (*vis).then_some(*id))
+    }
+
+    fn effective_focused_ruler_id(&self, snap: &DocumentSnapshot) -> Option<NodeId> {
+        let mut entries = Vec::new();
+        self.collect_visible_ruler_entries(snap, snap.root_id, true, &mut entries);
+        self.effective_focused_ruler_id_from_entries(&entries)
+    }
+
+    fn non_focused_ruler_handle_screen(
+        primary_screen: [f32; 2],
+        occupied_screen: &[[f32; 2]],
+    ) -> [f32; 2] {
+        let mut pos = primary_screen;
+        let dirs = [[24.0, -24.0], [-24.0, -24.0], [24.0, 24.0], [-24.0, 24.0]];
+        for step in 0..8 {
+            let collides = occupied_screen
+                .iter()
+                .any(|p| (pos[0] - p[0]).hypot(pos[1] - p[1]) < 16.0);
+            if !collides {
+                return pos;
+            }
+            let ring = f32::from((step / 4) as u8 + 1);
+            let [ox, oy] = dirs[step % 4];
+            pos = [primary_screen[0] + ox * ring, primary_screen[1] + oy * ring];
+        }
+        pos
+    }
+
+    fn collect_occupied_focused_handle_screens(
+        &self,
+        entries: &[(NodeId, bool, bool, RulerLayerSpec)],
+        focused_id: Option<NodeId>,
+    ) -> Vec<[f32; 2]> {
+        let mut occupied = Vec::new();
+        if let Some(fid) = focused_id {
+            if let Some((_, _, _, spec)) = entries.iter().find(|(id, vis, _, _)| *vis && *id == fid)
+            {
+                for h in compute_ruler_handles_doc(spec, self.canvas_w, self.canvas_h, self.zoom) {
+                    occupied.push(self.doc_to_screen(h.pos_doc[0], h.pos_doc[1]));
+                }
+            }
+        }
+        occupied
+    }
+
+    fn hit_test_ruler_handle_detailed(
+        &self,
+        sx: f32,
+        sy: f32,
+    ) -> Option<(NodeId, RulerHandleKind, RulerLayerSpec, [f32; 2])> {
+        if self.free_transform.is_some() {
+            return None;
+        }
+        let snap = self.router.store().snapshot("main").ok()?;
+        let mut entries = Vec::new();
+        self.collect_visible_ruler_entries(&snap, snap.root_id, true, &mut entries);
+        let focused_id = self.effective_focused_ruler_id_from_entries(&entries);
+        let mut occupied = self.collect_occupied_focused_handle_screens(&entries, focused_id);
+
+        if let Some(fid) = focused_id {
+            if let Some((_, _, locked, spec)) =
+                entries.iter().find(|(id, vis, _, _)| *vis && *id == fid)
+            {
+                if !*locked {
+                    let handles =
+                        compute_ruler_handles_doc(spec, self.canvas_w, self.canvas_h, self.zoom);
+                    let mut best: Option<(f32, RulerHandleKind, [f32; 2])> = None;
+                    for h in handles {
+                        let hs = self.doc_to_screen(h.pos_doc[0], h.pos_doc[1]);
+                        let dist = (sx - hs[0]).hypot(sy - hs[1]);
+                        if dist <= 12.0 && best.as_ref().is_none_or(|b| dist < b.0) {
+                            best = Some((dist, h.kind, h.pivot_doc));
+                        }
+                    }
+                    if let Some((_, kind, pivot_doc)) = best {
+                        return Some((fid, kind, spec.clone(), pivot_doc));
+                    }
+
+                    if fid == self.active_layer {
+                        let (horizon_doc, _) =
+                            build_ruler_guide_rays_doc(spec, self.canvas_w, self.canvas_h);
+                        if let Some((ha, hb)) = horizon_doc {
+                            let sa = self.doc_to_screen(ha[0], ha[1]);
+                            let sb = self.doc_to_screen(hb[0], hb[1]);
+                            let (dist, _) = point_to_segment_distance([sx, sy], sa, sb);
+                            if dist <= 8.0 {
+                                let mid_doc = [(ha[0] + hb[0]) * 0.5, (ha[1] + hb[1]) * 0.5];
+                                return Some((
+                                    fid,
+                                    RulerHandleKind::HorizonMove,
+                                    spec.clone(),
+                                    mid_doc,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut best_primary: Option<(f32, NodeId, RulerHandleKind, RulerLayerSpec, [f32; 2])> =
+            None;
+        for (id, vis, locked, spec) in entries {
+            if !vis || locked || Some(id) == focused_id {
+                continue;
+            }
+            for h in compute_ruler_handles_doc(&spec, self.canvas_w, self.canvas_h, self.zoom) {
+                if !h.is_primary {
+                    continue;
+                }
+                let raw_hs = self.doc_to_screen(h.pos_doc[0], h.pos_doc[1]);
+                let hs = Self::non_focused_ruler_handle_screen(raw_hs, &occupied);
+                occupied.push(hs);
+                let dist = (sx - hs[0]).hypot(sy - hs[1]);
+                if dist <= 12.0 && best_primary.as_ref().is_none_or(|b| dist < b.0) {
+                    best_primary = Some((dist, id, h.kind, spec.clone(), h.pivot_doc));
+                }
+            }
+        }
+        best_primary.map(|(_, id, kind, spec, pivot_doc)| (id, kind, spec, pivot_doc))
+    }
+
+    fn collect_ruler_overlays(
+        &self,
+        snap: &DocumentSnapshot,
+        parent_id: NodeId,
+        ancestor_visible: bool,
+        out: &mut Vec<RulerLayerOverlayView>,
+    ) {
+        let mut entries = Vec::new();
+        self.collect_visible_ruler_entries(snap, parent_id, ancestor_visible, &mut entries);
+        let focused_id = self.effective_focused_ruler_id_from_entries(&entries);
+        let hovered = self.hovered_ruler_handle();
+        let mut occupied = self.collect_occupied_focused_handle_screens(&entries, focused_id);
+
+        for (cid, eff_visible, locked, spec) in entries {
+            let is_focused = Some(cid) == focused_id;
+            let (horizon_doc, rays_doc) =
+                build_ruler_guide_rays_doc(&spec, self.canvas_w, self.canvas_h);
+            let horizon_screen = horizon_doc.map(|(a, b)| {
+                (
+                    self.doc_to_screen(a[0], a[1]),
+                    self.doc_to_screen(b[0], b[1]),
+                )
+            });
+            let rays_screen = rays_doc
+                .into_iter()
+                .map(|(axis, a, b)| {
+                    (
+                        axis,
+                        self.doc_to_screen(a[0], a[1]),
+                        self.doc_to_screen(b[0], b[1]),
+                    )
+                })
+                .collect();
+            let handles = if !eff_visible || locked {
+                Vec::new()
+            } else {
+                compute_ruler_handles_doc(&spec, self.canvas_w, self.canvas_h, self.zoom)
+                    .into_iter()
+                    .filter(|h| is_focused || h.is_primary)
+                    .map(|h| {
+                        let raw_screen = self.doc_to_screen(h.pos_doc[0], h.pos_doc[1]);
+                        let pos_screen = if is_focused {
+                            raw_screen
+                        } else {
+                            let placed =
+                                Self::non_focused_ruler_handle_screen(raw_screen, &occupied);
+                            occupied.push(placed);
+                            placed
+                        };
+                        RulerHandleOverlay {
+                            kind: h.kind,
+                            pos_screen,
+                            pos_doc: h.pos_doc,
+                            label: h.label.to_owned(),
+                            hovered: hovered == Some((cid, h.kind)),
+                            active: self
+                                .active_ruler_drag
+                                .as_ref()
+                                .is_some_and(|d| d.node_id == cid && d.handle == h.kind),
+                        }
+                    })
+                    .collect()
+            };
+            out.push(RulerLayerOverlayView {
+                id: cid,
+                visible: eff_visible,
+                is_active: cid == self.active_layer,
+                is_focused,
+                locked,
+                spec: spec.clone(),
+                origin_screen: self.doc_to_screen(spec.origin[0], spec.origin[1]),
+                radii_screen: [spec.radii[0] * self.zoom, spec.radii[1] * self.zoom],
+                vp_a_screen: self.doc_to_screen(spec.vp_a[0], spec.vp_a[1]),
+                vp_b_screen: self.doc_to_screen(spec.vp_b[0], spec.vp_b[1]),
+                vp_c_screen: self.doc_to_screen(spec.vp_c[0], spec.vp_c[1]),
+                horizon_screen,
+                rays_screen,
+                handles,
+            });
         }
     }
 
@@ -8627,6 +9064,26 @@ impl StudioController {
             }
             if self.editing_mask_layer == Some(id) {
                 self.editing_mask_layer = None;
+            }
+            if self.focused_ruler_layer == Some(id) {
+                self.focused_ruler_layer = None;
+            }
+            if self
+                .active_ruler_drag
+                .as_ref()
+                .is_some_and(|d| d.node_id == id)
+            {
+                self.active_ruler_drag = None;
+                self.drawing_active = false;
+                self.stroke_start_doc = None;
+                self.hovered_ruler_handle = None;
+            }
+            if self
+                .ruler_preview
+                .as_ref()
+                .is_some_and(|(pid, _)| *pid == id)
+            {
+                self.ruler_preview = None;
             }
             if self.active_layer == id {
                 if let Some(next_id) = next_active {
@@ -8927,6 +9384,26 @@ impl StudioController {
             if self.editing_mask_layer == Some(id) {
                 self.editing_mask_layer = None;
             }
+            if self.focused_ruler_layer == Some(id) {
+                self.focused_ruler_layer = None;
+            }
+            if self
+                .active_ruler_drag
+                .as_ref()
+                .is_some_and(|d| d.node_id == id)
+            {
+                self.active_ruler_drag = None;
+                self.drawing_active = false;
+                self.stroke_start_doc = None;
+                self.hovered_ruler_handle = None;
+            }
+            if self
+                .ruler_preview
+                .as_ref()
+                .is_some_and(|(pid, _)| *pid == id)
+            {
+                self.ruler_preview = None;
+            }
             self.committed_dirty = true;
         }
     }
@@ -9044,7 +9521,12 @@ impl StudioController {
                     false,
                     None,
                     None,
-                    Some(spec.clone()),
+                    Some(
+                        self.ruler_preview
+                            .as_ref()
+                            .filter(|(pid, _)| *pid == cid)
+                            .map_or_else(|| spec.clone(), |(_, pspec)| pspec.clone()),
+                    ),
                     0,
                 ),
             };
@@ -9423,6 +9905,27 @@ impl StudioController {
                 start_pointer_angle: ptr_vec[1].atan2(ptr_vec[0]),
                 start_pointer_dist: ptr_vec[0].hypot(ptr_vec[1]).max(4.0),
             });
+            self.drawing_active = true;
+            return;
+        }
+
+        if let Some((node_id, kind, start_spec, pivot_doc)) =
+            self.hit_test_ruler_handle_detailed(sx, sy)
+        {
+            let start_focused_ruler = self.focused_ruler_layer();
+            self.focused_ruler_layer = Some(node_id);
+            let start_pointer_angle = (dy - pivot_doc[1]).atan2(dx - pivot_doc[0]);
+            self.active_ruler_drag = Some(RulerDragState {
+                node_id,
+                handle: kind,
+                preview_spec: start_spec.clone(),
+                start_spec,
+                start_focused_ruler,
+                start_doc: [dx, dy],
+                pivot_doc,
+                start_pointer_angle,
+            });
+            self.hovered_ruler_handle = Some((node_id, kind));
             self.drawing_active = true;
             return;
         }
@@ -10124,6 +10627,50 @@ impl StudioController {
             self.sync_free_transform_overlay();
             return;
         }
+        if let Some(drag) = &mut self.active_ruler_drag {
+            let next_spec = apply_ruler_handle_drag(
+                &drag.start_spec,
+                drag.handle,
+                drag.start_doc,
+                [dx, dy],
+                drag.pivot_doc,
+                drag.start_pointer_angle,
+                self.shift_held,
+            );
+            drag.preview_spec = next_spec;
+            let s = &drag.preview_spec;
+            self.status_message = match drag.handle {
+                RulerHandleKind::Origin => format!(
+                    "{} ({:.0}, {:.0})",
+                    self.locale.pick("尺规中心", "Ruler Origin"),
+                    s.origin[0],
+                    s.origin[1]
+                ),
+                RulerHandleKind::Angle
+                | RulerHandleKind::Rotate
+                | RulerHandleKind::HorizonRotate => {
+                    format!(
+                        "{} {:.1}°",
+                        self.locale.pick("尺规角度", "Ruler Angle"),
+                        s.angle_rad.to_degrees()
+                    )
+                }
+                RulerHandleKind::RadiusX | RulerHandleKind::RadiusY => {
+                    format!(
+                        "{} {:.0}×{:.0}",
+                        self.locale.pick("椭圆轴", "Ellipse Radii"),
+                        s.radii[0],
+                        s.radii[1]
+                    )
+                }
+                RulerHandleKind::VpA | RulerHandleKind::HorizonMove => {
+                    format!("VP1 ({:.0}, {:.0})", s.vp_a[0], s.vp_a[1])
+                }
+                RulerHandleKind::VpB => format!("VP2 ({:.0}, {:.0})", s.vp_b[0], s.vp_b[1]),
+                RulerHandleKind::VpC => format!("VP3 ({:.0}, {:.0})", s.vp_c[0], s.vp_c[1]),
+            };
+            return;
+        }
         if let Some(drag) = &mut self.active_vector_edit_drag {
             match drag {
                 VectorEditDragState::MoveAnchor {
@@ -10400,6 +10947,30 @@ impl StudioController {
 
         if let Some(ft) = &mut self.free_transform {
             ft.drag = None;
+            return;
+        }
+
+        if let Some(drag) = self.active_ruler_drag.take() {
+            if drag.preview_spec != drag.start_spec {
+                let next_seq = self
+                    .router
+                    .store()
+                    .snapshot("main")
+                    .map_or(1, |s| Self::next_ruler_focus_seq(&s));
+                let mut committed = drag.preview_spec;
+                committed.focus_seq = next_seq;
+                self.update_ruler_layer_with_focus(
+                    drag.node_id,
+                    committed,
+                    drag.start_focused_ruler,
+                    true,
+                );
+            } else if drag.start_focused_ruler != Some(drag.node_id) {
+                self.commit_ruler_focus_only(drag.start_focused_ruler, drag.node_id);
+            }
+            self.hovered_ruler_handle = self
+                .cursor_screen_pos
+                .and_then(|[cx, cy]| self.hit_test_ruler_handle_screen(cx, cy));
             return;
         }
 
@@ -10824,6 +11395,27 @@ impl StudioController {
     /// Commits a straight line stroke from the previous stroke end point to `(sx, sy)` (`Shift`+Click).
     pub fn draw_straight_line_to(&mut self, sx: f32, sy: f32, pressure: f32, timestamp_ms: f64) {
         let [dx, dy] = self.screen_to_doc(sx, sy);
+        if let Some((node_id, kind, start_spec, pivot_doc)) =
+            self.hit_test_ruler_handle_detailed(sx, sy)
+        {
+            let start_focused_ruler = self.focused_ruler_layer();
+            self.focused_ruler_layer = Some(node_id);
+            let start_pointer_angle = (dy - pivot_doc[1]).atan2(dx - pivot_doc[0]);
+            self.active_ruler_drag = Some(RulerDragState {
+                node_id,
+                handle: kind,
+                preview_spec: start_spec.clone(),
+                start_spec,
+                start_focused_ruler,
+                start_doc: [dx, dy],
+                pivot_doc,
+                start_pointer_angle,
+            });
+            self.hovered_ruler_handle = Some((node_id, kind));
+            self.drawing_active = true;
+            return;
+        }
+
         if dx < 0.0 || dy < 0.0 || dx >= self.canvas_w as f32 || dy >= self.canvas_h as f32 {
             return;
         }
@@ -17055,16 +17647,43 @@ impl StudioController {
         }
     }
 
+    fn next_ruler_focus_seq(snap: &DocumentSnapshot) -> u64 {
+        snap.nodes
+            .values()
+            .filter_map(|node| match &node.content {
+                NodeContent::Ruler(spec) => Some(spec.focus_seq),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+            .max(1)
+    }
+
     fn add_ruler_layer(&mut self, kind: RulerLayerKind) {
         let cw = self.canvas_w as f32;
         let ch = self.canvas_h as f32;
+        let (existing_count, next_seq) =
+            self.router
+                .store()
+                .snapshot("main")
+                .map_or((0usize, 1u64), |s| {
+                    let count = s
+                        .nodes
+                        .values()
+                        .filter(|n| matches!(n.content, NodeContent::Ruler(_)))
+                        .count();
+                    (count, Self::next_ruler_focus_seq(&s))
+                });
+        let stagger = (existing_count % 4) as f32 * 28.0;
         let spec = RulerLayerSpec {
             kind,
-            origin: [cw * 0.5, ch * 0.5],
+            origin: [cw * 0.5 + stagger, ch * 0.5 + stagger],
             radii: [cw * 0.30, ch * 0.20],
-            vp_a: [cw * 0.15, ch * 0.35],
-            vp_b: [cw * 0.85, ch * 0.35],
-            vp_c: [cw * 0.50, ch * 1.35],
+            vp_a: [cw * 0.15 + stagger, ch * 0.35 + stagger],
+            vp_b: [cw * 0.85 - stagger, ch * 0.35 + stagger],
+            vp_c: [cw * 0.50 + stagger, ch * 1.35],
+            focus_seq: next_seq,
             ..RulerLayerSpec::default()
         };
         let id = self.router.store_mut().alloc_node_id();
@@ -17078,25 +17697,23 @@ impl StudioController {
             RulerLayerKind::Perspective3P => self.locale.pick("三点透视", "3P Perspective"),
         };
         let name = format!("{} · {kind_name}", self.locale.pick("尺规", "Ruler"));
-        if self
-            .router
-            .store_mut()
-            .commit(
-                "main",
-                self.locale.pick("新建尺规图层", "New Ruler Layer"),
-                AuthorKind::Human,
-                KernelCommand::MutateSceneTree(TreeOp::CreateNode {
-                    id,
-                    parent: NodeId(0),
-                    index: None,
-                    name: name.clone(),
-                    kind: NodeKind::Ruler(spec),
-                    semantic: SemanticMeta::default(),
-                }),
-            )
-            .is_ok()
-        {
+        let prev_focus = self.focused_ruler_layer();
+        if let Ok(new_head) = self.router.store_mut().commit(
+            "main",
+            self.locale.pick("新建尺规图层", "New Ruler Layer"),
+            AuthorKind::Human,
+            KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                id,
+                parent: NodeId(0),
+                index: None,
+                name: name.clone(),
+                kind: NodeKind::Ruler(spec),
+                semantic: SemanticMeta::default(),
+            }),
+        ) {
+            self.focus_before_commit.insert(new_head, prev_focus);
             self.active_layer = id;
+            self.focused_ruler_layer = None;
             self.selected_layers.clear();
             self.selected_layers.insert(id);
             self.committed_dirty = true;
@@ -17105,7 +17722,40 @@ impl StudioController {
         }
     }
 
-    fn update_ruler_layer(&mut self, id: NodeId, spec: RulerLayerSpec) {
+    fn commit_ruler_focus_only(&mut self, prev_focus: Option<NodeId>, next_id: NodeId) {
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return;
+        };
+        let Some(node) = snap.node(next_id) else {
+            return;
+        };
+        let NodeContent::Ruler(existing) = &node.content else {
+            return;
+        };
+        let mut next_spec = existing.clone();
+        next_spec.focus_seq = Self::next_ruler_focus_seq(&snap);
+        if let Ok(new_head) = self.router.store_mut().commit(
+            "main",
+            self.locale.pick("切换尺规焦点", "Focus Ruler"),
+            AuthorKind::Human,
+            KernelCommand::MutateSceneTree(TreeOp::SetRulerSpec {
+                node_id: next_id,
+                spec: next_spec,
+            }),
+        ) {
+            self.focus_before_commit.insert(new_head, prev_focus);
+            self.focused_ruler_layer = None;
+            self.committed_dirty = true;
+        }
+    }
+
+    fn update_ruler_layer_with_focus(
+        &mut self,
+        id: NodeId,
+        spec: RulerLayerSpec,
+        prev_focus: Option<NodeId>,
+        clear_override: bool,
+    ) {
         let Ok(snap) = self.router.store().snapshot("main") else {
             return;
         };
@@ -17116,49 +17766,40 @@ impl StudioController {
             self.status_message = self.locale.pick("图层已锁定", "Layer is locked").to_owned();
             return;
         }
-        if self
-            .router
-            .store_mut()
-            .commit(
-                "main",
-                self.locale.pick("更新尺规图层", "Update Ruler Layer"),
-                AuthorKind::Human,
-                KernelCommand::MutateSceneTree(TreeOp::SetRulerSpec { node_id: id, spec }),
-            )
-            .is_ok()
-        {
+        if let Ok(new_head) = self.router.store_mut().commit(
+            "main",
+            self.locale.pick("更新尺规图层", "Update Ruler Layer"),
+            AuthorKind::Human,
+            KernelCommand::MutateSceneTree(TreeOp::SetRulerSpec { node_id: id, spec }),
+        ) {
+            self.focus_before_commit.insert(new_head, prev_focus);
+            if clear_override {
+                self.focused_ruler_layer = None;
+            }
             self.committed_dirty = true;
         }
     }
 
+    fn update_ruler_layer(&mut self, id: NodeId, spec: RulerLayerSpec) {
+        let prev_focus = self.focused_ruler_layer();
+        self.update_ruler_layer_with_focus(id, spec, prev_focus, false);
+    }
+
     fn snap_point_with_active_rulers(&self, pt: [f32; 2]) -> [f32; 2] {
-        fn find_topmost_ruler(
-            snap: &DocumentSnapshot,
-            parent_id: NodeId,
-        ) -> Option<&RulerLayerSpec> {
-            let parent = snap.node(parent_id)?;
-            for &cid in parent.children.iter().rev() {
-                let Some(node) = snap.node(cid) else {
-                    continue;
-                };
-                if !node.visible {
-                    continue;
-                }
-                match &node.content {
-                    NodeContent::Ruler(spec) if spec.snap_enabled => return Some(spec),
-                    NodeContent::Group => {
-                        if let Some(found) = find_topmost_ruler(snap, cid) {
-                            return Some(found);
-                        }
+        if let Ok(snap) = self.router.store().snapshot("main") {
+            let mut entries = Vec::new();
+            self.collect_visible_ruler_entries(&snap, snap.root_id, true, &mut entries);
+            if let Some(fid) = self.effective_focused_ruler_id_from_entries(&entries) {
+                if let Some((_, vis, _, spec)) = entries.iter().find(|(id, _, _, _)| *id == fid) {
+                    if *vis && spec.snap_enabled {
+                        return snap_stroke_point_to_ruler_layer(spec, self.stroke_start_doc, pt);
                     }
-                    _ => {}
                 }
             }
-            None
-        }
-
-        if let Ok(snap) = self.router.store().snapshot("main") {
-            if let Some(spec) = find_topmost_ruler(&snap, snap.root_id) {
+            if let Some((_, _, _, spec)) = entries
+                .iter()
+                .find(|(_, vis, _, spec)| *vis && spec.snap_enabled)
+            {
                 return snap_stroke_point_to_ruler_layer(spec, self.stroke_start_doc, pt);
             }
         }
@@ -19123,9 +19764,16 @@ impl StudioController {
             &mut tab.perspective_source_label,
         );
         std::mem::swap(&mut self.perspective_guide, &mut tab.perspective_guide);
+        std::mem::swap(&mut self.focused_ruler_layer, &mut tab.focused_ruler_layer);
+        std::mem::swap(&mut self.focus_before_commit, &mut tab.focus_before_commit);
     }
 
     fn refresh_after_tab_switch(&mut self) {
+        self.active_ruler_drag = None;
+        self.ruler_preview = None;
+        self.drawing_active = false;
+        self.stroke_start_doc = None;
+        self.hovered_ruler_handle = None;
         let len = (self.canvas_w as usize) * (self.canvas_h as usize) * 4;
         if self.overlay_rgba.len() != len {
             self.overlay_rgba = vec![0u8; len];
@@ -19577,6 +20225,18 @@ impl StudioController {
             }
         }
     }
+}
+
+fn point_to_segment_distance(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> (f32, [f32; 2]) {
+    let abx = b[0] - a[0];
+    let aby = b[1] - a[1];
+    let len_sq = abx * abx + aby * aby;
+    if len_sq <= 1e-6 {
+        return ((p[0] - a[0]).hypot(p[1] - a[1]), a);
+    }
+    let t = (((p[0] - a[0]) * abx + (p[1] - a[1]) * aby) / len_sq).clamp(0.0, 1.0);
+    let proj = [a[0] + abx * t, a[1] + aby * t];
+    ((p[0] - proj[0]).hypot(p[1] - proj[1]), proj)
 }
 
 fn rect_u32_union(a: RectU32, b: RectU32) -> RectU32 {

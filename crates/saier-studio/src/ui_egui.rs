@@ -24,7 +24,7 @@ use saier_studio::platform_ux::{clamp_modal_height, DialogButtonOrder, TopMenuMn
 use saier_studio::prefs::{
     DockSide, PenButtonAction, SplitViewMode, StudioPanelId, StylusBackendPref,
 };
-use saier_studio::rulers::{RulerMode, SymmetryMode};
+use saier_studio::rulers::{RulerHandleKind, RulerMode, SymmetryMode};
 use saier_studio::theme::ThemeSpec;
 
 use crate::ui_color_wheel::{render_color_popover, ColorWheelCache};
@@ -4291,24 +4291,82 @@ fn render_layers_section(
                     loc.pick("透视垂直线吸附", "Vertical Snap"),
                 )
                 .changed();
+            let mut preview_changed = false;
             if matches!(
                 next.kind,
-                RulerLayerKind::Parallel | RulerLayerKind::Ellipse
+                RulerLayerKind::Parallel | RulerLayerKind::Ellipse | RulerLayerKind::Perspective1P
             ) {
                 let mut deg = next.angle_rad.to_degrees();
-                if ui
-                    .add(
-                        egui::Slider::new(&mut deg, -180.0..=180.0)
-                            .text(loc.pick("角度°", "Angle°")),
-                    )
-                    .changed()
-                {
+                let resp = ui.add(
+                    egui::Slider::new(&mut deg, -180.0..=180.0).text(loc.pick("角度°", "Angle°")),
+                );
+                if resp.changed() || resp.drag_stopped() {
                     next.angle_rad = deg.to_radians();
-                    changed = true;
+                    if resp.drag_stopped() || !resp.dragged() {
+                        changed = true;
+                    } else {
+                        preview_changed = true;
+                    }
+                }
+            }
+            if matches!(
+                next.kind,
+                RulerLayerKind::Parallel
+                    | RulerLayerKind::Radial
+                    | RulerLayerKind::Perspective1P
+                    | RulerLayerKind::Perspective2P
+                    | RulerLayerKind::Perspective3P
+            ) {
+                let mut density = i32::from(next.grid_density.clamp(2, 32));
+                let resp = ui.add(
+                    egui::Slider::new(&mut density, 2..=32)
+                        .text(loc.pick("网格密度", "Grid Density")),
+                );
+                if resp.changed() || resp.drag_stopped() {
+                    next.grid_density = density as u8;
+                    if resp.drag_stopped() || !resp.dragged() {
+                        changed = true;
+                    } else {
+                        preview_changed = true;
+                    }
+                }
+            }
+            if matches!(
+                next.kind,
+                RulerLayerKind::Perspective1P
+                    | RulerLayerKind::Perspective2P
+                    | RulerLayerKind::Perspective3P
+            ) && ui
+                .small_button(loc.pick("水平归零", "Level Horizon"))
+                .clicked()
+            {
+                next.angle_rad = 0.0;
+                if matches!(
+                    next.kind,
+                    RulerLayerKind::Perspective2P | RulerLayerKind::Perspective3P
+                ) {
+                    let mid_y = (next.vp_a[1] + next.vp_b[1]) * 0.5;
+                    next.vp_a[1] = mid_y;
+                    next.vp_b[1] = mid_y;
+                }
+                changed = true;
+            }
+            if vm.ruler_layers.len() > 1 {
+                let focused_now = vm.focused_ruler_layer == Some(active.id);
+                if ui
+                    .selectable_label(focused_now, loc.pick("画布当前焦点尺规", "Canvas Focus"))
+                    .clicked()
+                {
+                    actions.push(StudioAction::FocusRulerLayer(active.id));
                 }
             }
             if changed {
                 actions.push(StudioAction::UpdateRulerLayer {
+                    id: active.id,
+                    spec: next,
+                });
+            } else if preview_changed {
+                actions.push(StudioAction::PreviewRulerLayer {
                     id: active.id,
                     spec: next,
                 });
@@ -6312,83 +6370,176 @@ fn draw_ruler_and_symmetry_overlay(
     }
 
     for ruler_layer in vm.ruler_layers.iter().filter(|r| r.visible) {
-        let alpha = (ruler_layer.spec.guide_opacity.clamp(0.1, 1.0) * 200.0) as u8;
-        let gc = Color32::from_rgba_unmultiplied(
-            (ruler_layer.spec.guide_color[0].clamp(0.0, 1.0) * 255.0) as u8,
-            (ruler_layer.spec.guide_color[1].clamp(0.0, 1.0) * 255.0) as u8,
-            (ruler_layer.spec.guide_color[2].clamp(0.0, 1.0) * 255.0) as u8,
-            alpha,
-        );
-        let stroke = Stroke::new(if ruler_layer.is_active { 1.5 } else { 1.0 }, gc);
+        let base_alpha = if ruler_layer.is_focused {
+            ruler_layer.spec.guide_opacity.clamp(0.1, 1.0) * 210.0
+        } else {
+            ruler_layer.spec.guide_opacity.clamp(0.1, 1.0) * 115.0
+        };
+        let alpha = base_alpha as u8;
+        let ray_alpha = ((base_alpha * 0.72) as u8).max(24);
+        let r_u8 = (ruler_layer.spec.guide_color[0].clamp(0.0, 1.0) * 255.0) as u8;
+        let g_u8 = (ruler_layer.spec.guide_color[1].clamp(0.0, 1.0) * 255.0) as u8;
+        let b_u8 = (ruler_layer.spec.guide_color[2].clamp(0.0, 1.0) * 255.0) as u8;
+        let gc = Color32::from_rgba_unmultiplied(r_u8, g_u8, b_u8, alpha);
+        let stroke = Stroke::new(if ruler_layer.is_focused { 1.5 } else { 1.0 }, gc);
         let [ox, oy] = ruler_layer.origin_screen;
-        let span = canvas_rect.width().hypot(canvas_rect.height());
+
+        for &(axis, p0, p1) in &ruler_layer.rays_screen {
+            let ray_col = match axis {
+                1 => Color32::from_rgba_unmultiplied(0x06, 0xb6, 0xd4, ray_alpha),
+                2 => Color32::from_rgba_unmultiplied(0xa8, 0x55, 0xf7, ray_alpha),
+                _ => Color32::from_rgba_unmultiplied(r_u8, g_u8, b_u8, ray_alpha),
+            };
+            painter.line_segment(
+                [Pos2::new(p0[0], p0[1]), Pos2::new(p1[0], p1[1])],
+                Stroke::new(1.0, ray_col),
+            );
+        }
+
+        if let Some((ha, hb)) = ruler_layer.horizon_screen {
+            let h_halo = Color32::from_rgba_unmultiplied(0, 0, 0, (alpha / 2).max(40));
+            let h_col = Color32::from_rgba_unmultiplied(0xf5, 0x9e, 0x0b, alpha);
+            painter.line_segment(
+                [Pos2::new(ha[0], ha[1]), Pos2::new(hb[0], hb[1])],
+                Stroke::new(3.0, h_halo),
+            );
+            painter.line_segment(
+                [Pos2::new(ha[0], ha[1]), Pos2::new(hb[0], hb[1])],
+                Stroke::new(if ruler_layer.is_focused { 1.75 } else { 1.1 }, h_col),
+            );
+        }
+
         match ruler_layer.spec.kind {
-            RulerLayerKind::Parallel => {
-                let ang = ruler_layer.spec.angle_rad + vm.rotation_rad;
-                let (s, c) = ang.sin_cos();
-                let (nx, ny) = (-s, c);
-                for offset in [-160.0_f32, -80.0, 0.0, 80.0, 160.0] {
-                    let px = ox + nx * offset;
-                    let py = oy + ny * offset;
-                    painter.line_segment(
-                        [
-                            Pos2::new(px - c * span, py - s * span),
-                            Pos2::new(px + c * span, py + s * span),
-                        ],
-                        stroke,
-                    );
-                }
-            }
+            RulerLayerKind::Parallel
+            | RulerLayerKind::Radial
+            | RulerLayerKind::Perspective1P
+            | RulerLayerKind::Perspective2P
+            | RulerLayerKind::Perspective3P => {}
             RulerLayerKind::Ellipse => {
-                let [rx, ry] = ruler_layer.radii_screen;
-                let (rs, rc) = (ruler_layer.spec.angle_rad + vm.rotation_rad).sin_cos();
+                let rx = ruler_layer.radii_screen[0].max(0.5);
+                let ry = ruler_layer.radii_screen[1].max(0.5);
+                let (as_, ac) = ruler_layer.spec.angle_rad.sin_cos();
+                let (rs, rc) = vm.rotation_rad.sin_cos();
+                let fx = if vm.flip_h { -1.0_f32 } else { 1.0_f32 };
+                let xform = |vx: f32, vy: f32| -> [f32; 2] {
+                    let mvx = vx * fx;
+                    [mvx * rc - vy * rs, mvx * rs + vy * rc]
+                };
+                let ux = xform(rx * ac, rx * as_);
+                let uy = xform(-ry * as_, ry * ac);
                 let pts: Vec<Pos2> = (0..=64)
                     .map(|i| {
                         let t = (i as f32 / 64.0) * std::f32::consts::TAU;
-                        let ex = rx * t.cos();
-                        let ey = ry * t.sin();
-                        Pos2::new(ox + ex * rc - ey * rs, oy + ex * rs + ey * rc)
+                        let ct = t.cos();
+                        let st = t.sin();
+                        Pos2::new(ox + ux[0] * ct + uy[0] * st, oy + ux[1] * ct + uy[1] * st)
                     })
                     .collect();
                 painter.add(Shape::line(pts, stroke));
+                if ruler_layer.is_focused {
+                    let axis_col =
+                        Color32::from_rgba_unmultiplied(r_u8, g_u8, b_u8, (alpha / 2).max(40));
+                    painter.line_segment(
+                        [
+                            Pos2::new(ox - ux[0], oy - ux[1]),
+                            Pos2::new(ox + ux[0], oy + ux[1]),
+                        ],
+                        Stroke::new(1.0, axis_col),
+                    );
+                    painter.line_segment(
+                        [
+                            Pos2::new(ox - uy[0], oy - uy[1]),
+                            Pos2::new(ox + uy[0], oy + uy[1]),
+                        ],
+                        Stroke::new(1.0, axis_col),
+                    );
+                    if let Some(rot_h) = ruler_layer
+                        .handles
+                        .iter()
+                        .find(|h| h.kind == RulerHandleKind::Rotate)
+                    {
+                        painter.line_segment(
+                            [
+                                Pos2::new(ox - uy[0], oy - uy[1]),
+                                Pos2::new(rot_h.pos_screen[0], rot_h.pos_screen[1]),
+                            ],
+                            Stroke::new(1.2, gc),
+                        );
+                    }
+                }
             }
             RulerLayerKind::Concentric => {
-                let base_r = ruler_layer.radii_screen[0].max(32.0);
+                let base_r = ruler_layer.radii_screen[0].max(16.0);
                 for k in 1..=3 {
                     let r = base_r * (k as f32 * 0.5);
                     painter.circle_stroke(Pos2::new(ox, oy), r, stroke);
                 }
             }
-            RulerLayerKind::Radial => {
-                let origin = Pos2::new(ox, oy);
-                for k in 0..12 {
-                    let ang = (k as f32 / 12.0) * std::f32::consts::TAU;
-                    let (s, c) = ang.sin_cos();
-                    painter.line_segment([origin, Pos2::new(ox + c * span, oy + s * span)], stroke);
-                }
-                painter.circle_filled(origin, 4.5, gc);
+        }
+
+        if let (Some(h_mv), Some(h_rot)) = (
+            ruler_layer
+                .handles
+                .iter()
+                .find(|h| h.kind == RulerHandleKind::HorizonMove),
+            ruler_layer
+                .handles
+                .iter()
+                .find(|h| h.kind == RulerHandleKind::HorizonRotate),
+        ) {
+            painter.line_segment(
+                [
+                    Pos2::new(h_mv.pos_screen[0], h_mv.pos_screen[1]),
+                    Pos2::new(h_rot.pos_screen[0], h_rot.pos_screen[1]),
+                ],
+                Stroke::new(
+                    1.25,
+                    Color32::from_rgba_unmultiplied(0xf5, 0x9e, 0x0b, alpha),
+                ),
+            );
+        }
+
+        for h in &ruler_layer.handles {
+            let hp = Pos2::new(h.pos_screen[0], h.pos_screen[1]);
+            let r = if h.active || h.hovered { 6.5 } else { 5.0 };
+            let fill = if h.active {
+                p.accent
+            } else if h.hovered {
+                Color32::from_rgb(0xf5, 0x9e, 0x0b)
+            } else if matches!(
+                h.kind,
+                RulerHandleKind::HorizonMove | RulerHandleKind::HorizonRotate
+            ) {
+                Color32::from_rgb(0xf5, 0x9e, 0x0b)
+            } else {
+                Color32::from_rgb(r_u8, g_u8, b_u8)
+            };
+            if matches!(
+                h.kind,
+                RulerHandleKind::HorizonMove | RulerHandleKind::HorizonRotate
+            ) {
+                let diamond = vec![
+                    Pos2::new(hp.x, hp.y - r),
+                    Pos2::new(hp.x + r, hp.y),
+                    Pos2::new(hp.x, hp.y + r),
+                    Pos2::new(hp.x - r, hp.y),
+                ];
+                painter.add(Shape::convex_polygon(
+                    diamond,
+                    fill,
+                    Stroke::new(1.4, Color32::WHITE),
+                ));
+            } else {
+                painter.circle(hp, r, fill, Stroke::new(1.4, Color32::WHITE));
             }
-            RulerLayerKind::Perspective1P => {
-                let va = Pos2::new(ruler_layer.vp_a_screen[0], ruler_layer.vp_a_screen[1]);
-                for k in 0..8 {
-                    let ang = (k as f32 / 8.0) * std::f32::consts::TAU;
-                    let (s, c) = ang.sin_cos();
-                    painter.line_segment([va, Pos2::new(va.x + c * span, va.y + s * span)], stroke);
-                }
-                painter.circle_filled(va, 5.5, gc);
-            }
-            RulerLayerKind::Perspective2P | RulerLayerKind::Perspective3P => {
-                let va = Pos2::new(ruler_layer.vp_a_screen[0], ruler_layer.vp_a_screen[1]);
-                let vb = Pos2::new(ruler_layer.vp_b_screen[0], ruler_layer.vp_b_screen[1]);
-                painter.line_segment([va, vb], stroke);
-                painter.circle_filled(va, 5.0, gc);
-                painter.circle_filled(vb, 5.0, gc);
-                if ruler_layer.spec.kind == RulerLayerKind::Perspective3P {
-                    let vc = Pos2::new(ruler_layer.vp_c_screen[0], ruler_layer.vp_c_screen[1]);
-                    painter.line_segment([va, vc], stroke);
-                    painter.line_segment([vb, vc], stroke);
-                    painter.circle_filled(vc, 5.0, gc);
-                }
+            if ruler_layer.is_focused && !h.label.is_empty() {
+                painter.text(
+                    Pos2::new(hp.x + 8.0, hp.y - 8.0),
+                    Align2::LEFT_BOTTOM,
+                    &h.label,
+                    egui::FontId::proportional(10.0),
+                    Color32::WHITE,
+                );
             }
         }
     }

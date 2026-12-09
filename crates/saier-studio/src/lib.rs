@@ -26,6 +26,7 @@ pub mod plugin;
 pub mod pointer_filter;
 pub mod prefs;
 pub mod rulers;
+pub use rulers::RulerHandleKind;
 pub mod scratchpad;
 pub mod stylus_backend;
 pub mod sync_library;

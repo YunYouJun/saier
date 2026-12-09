@@ -310,7 +310,10 @@ fn begin_primary_canvas_gesture(
     } else if input.alt_held {
         input.eyedropper_active = true;
         ctrl.apply_action(StudioAction::PickColorAtScreen(px, py), vw, vh);
-    } else if input.shift_held {
+    } else if input.shift_held
+        && !ctrl.free_transform_active()
+        && ctrl.hit_test_ruler_handle_screen(px, py).is_none()
+    {
         ctrl.draw_straight_line_to(px, py, pressure, ts);
     } else {
         ctrl.begin_pointer(px, py, pressure, ts);
@@ -1831,7 +1834,18 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
             free_transform_active: ctrl.free_transform_active(),
             transform_hover: cursor_pos.and_then(|[sx, sy]| ctrl.hover_transform_zone(sx, sy)),
         };
-        let resolved_cursor = resolve_canvas_cursor(&cursor_input);
+        let resolved_cursor = if pointer_over_canvas && ctrl.ruler_drag_active() {
+            Some(StudioCursor::Grabbing)
+        } else if pointer_over_canvas
+            && !ctrl.free_transform_active()
+            && !input.space_held
+            && !input.alt_held
+            && ctrl.hovered_ruler_handle().is_some()
+        {
+            Some(StudioCursor::Grab)
+        } else {
+            resolve_canvas_cursor(&cursor_input)
+        };
         let want_hw_ring = resolved_cursor == Some(StudioCursor::BrushPrecision)
             && should_draw_brush_ring(&cursor_input)
             && !input.resizing_brush;

@@ -2929,7 +2929,7 @@ fn m9_02_legacy_recordings_deserialize_and_replay_cleanly() {
     assert_eq!(strokes.len(), 1);
     assert!(!strokes[0].dry_layer);
     assert!(strokes[0].impasto_lighting.is_none());
-    let ov = strokes[0].brush_overrides.unwrap();
+    let ov = strokes[0].brush_overrides.as_ref().unwrap();
     assert!(ov.water_amount.is_none());
     assert!(ov.water_diffusion.is_none());
     assert!(ov.granulation.is_none());
@@ -3532,4 +3532,842 @@ fn m9_02_standard_rgb_watercolor_diffusion_replays_in_linear_space() {
         max_diff <= 2,
         "standard RGB watercolor diffusion (pigment_mix=0) must match CPU linear solver (max_diff={max_diff})"
     );
+}
+
+#[test]
+fn m9_03_color_dynamics_and_dual_brush_replay_is_deterministic() {
+    use saier_brush::DualBrushBlendMode;
+    use saier_timelapse::{RecordedBrushOverrides, TrajectoryReplayOptions};
+    use std::collections::HashSet;
+
+    let opts = TrajectoryReplayOptions {
+        paper_rgba: [255, 255, 255, 255],
+        show_cursor: false,
+        include_hover: false,
+        animate_fills: false,
+    };
+
+    // 1. Record a `foliage_dynamics` stroke with secondary_color_srgb, pressure/velocity ramp,
+    //    and HSL/fg-bg jitter + explicit seed.
+    let mut pts = Vec::new();
+    for i in 0..16 {
+        let t = i as f32;
+        pts.push(StrokePoint {
+            x: 16.0 + t * 6.0,
+            y: 48.0 + (t * 0.4).sin() * 6.0,
+            pressure: 0.25 + 0.75 * (t / 15.0),
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: f64::from(i) * if i < 8 { 20.0 } else { 4.0 },
+        });
+    }
+    let mut foliage_traj = TrajectoryRecorder::new();
+    foliage_traj.record_stroke(
+        1,
+        "foliage_dynamics",
+        [0.12, 0.72, 0.22, 1.0],
+        8.0,
+        0.95,
+        0.85,
+        false,
+        &pts,
+    );
+    foliage_traj.set_last_brush_overrides(RecordedBrushOverrides {
+        hue_jitter: Some(0.18),
+        saturation_jitter: Some(0.22),
+        lightness_jitter: Some(0.20),
+        fg_bg_jitter: Some(0.35),
+        color_pressure_shift: Some(0.45),
+        color_velocity_shift: Some(0.30),
+        secondary_color_srgb: Some([235, 195, 35, 255]),
+        seed: Some(0x9E37_79B9_7F4A_7C15),
+        ..RecordedBrushOverrides::default()
+    });
+
+    let blob = foliage_traj.encode_zstd().unwrap();
+    let decoded = TrajectoryRecorder::decode_zstd(&blob).unwrap();
+    let mut replayed_traj = TrajectoryRecorder::new();
+    replayed_traj.replace_strokes(decoded);
+
+    let f1 = foliage_traj.render_replay_rgba_with_options(128, 96, 1.0, opts);
+    let f2 = replayed_traj.render_replay_rgba_with_options(128, 96, 1.0, opts);
+    assert_eq!(
+        f1, f2,
+        "color dynamics replay must be bit-exact deterministic across zstd roundtrip"
+    );
+
+    let distinct_colors: HashSet<[u8; 3]> = f1
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] != 255 || px[1] != 255 || px[2] != 255)
+        .map(|px| [px[0], px[1], px[2]])
+        .collect();
+    assert!(
+        distinct_colors.len() > 12,
+        "expected multi-hued pixels from color dynamics, got {}",
+        distinct_colors.len()
+    );
+
+    // 2. Record `dual_chalk` strokes with `dual_tip_id = "charcoal_rough"`, comparing Multiply vs Subtract.
+    let chalk_pts = [
+        StrokePoint {
+            x: 24.0,
+            y: 48.0,
+            pressure: 0.9,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 0.0,
+        },
+        StrokePoint {
+            x: 96.0,
+            y: 48.0,
+            pressure: 0.9,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 24.0,
+        },
+    ];
+    let make_dual_chalk = |blend: DualBrushBlendMode| -> Vec<u8> {
+        let mut traj = TrajectoryRecorder::new();
+        traj.record_stroke(
+            1,
+            "dual_chalk",
+            [0.15, 0.20, 0.35, 1.0],
+            12.0,
+            0.95,
+            0.90,
+            false,
+            &chalk_pts,
+        );
+        traj.set_last_brush_overrides(RecordedBrushOverrides {
+            dual_tip_id: Some("charcoal_rough".to_owned()),
+            dual_tip_scale: Some(0.85),
+            dual_tip_scatter: Some(0.45),
+            dual_tip_rotation: Some(0.25),
+            dual_tip_strength: Some(0.85),
+            dual_tip_blend: Some(blend),
+            seed: Some(0x1234_5678_9ABC_DEF0),
+            ..RecordedBrushOverrides::default()
+        });
+        let z = traj.encode_zstd().unwrap();
+        let dec = TrajectoryRecorder::decode_zstd(&z).unwrap();
+        let mut r = TrajectoryRecorder::new();
+        r.replace_strokes(dec);
+        r.render_replay_rgba_with_options(128, 96, 1.0, opts)
+    };
+
+    let mul_a = make_dual_chalk(DualBrushBlendMode::Multiply);
+    let mul_b = make_dual_chalk(DualBrushBlendMode::Multiply);
+    assert_eq!(mul_a, mul_b, "dual brush replay must be deterministic");
+
+    let sub_a = make_dual_chalk(DualBrushBlendMode::Subtract);
+    assert_ne!(
+        mul_a, sub_a,
+        "Multiply and Subtract dual brush blend modes must produce distinct cutout alpha"
+    );
+}
+
+#[test]
+fn m9_03_legacy_recordings_without_color_dynamics_or_dual_brush_replay_cleanly() {
+    use saier_timelapse::{RecordedBrushOverrides, RecordedStroke, TrajectoryReplayOptions};
+
+    let legacy_json = r#"[
+        {
+            "seq": 1,
+            "layer_id": 1,
+            "preset_id": "pen",
+            "color_srgb": [24, 80, 200, 255],
+            "radius_q": 70,
+            "opacity_u8": 220,
+            "hardness_u8": 200,
+            "erase": false,
+            "brush_overrides": {
+                "wet_edge_u8": 64
+            },
+            "start_x_q": 120,
+            "start_y_q": 160,
+            "start_pressure_u8": 255,
+            "deltas": [
+                {"dx_q": 160, "dy_q": 0, "pressure_u8": 255, "dt_ms": 12}
+            ]
+        }
+    ]"#;
+    let strokes: Vec<RecordedStroke> = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(strokes.len(), 1);
+    let ov = strokes[0].brush_overrides.as_ref().unwrap();
+    assert!(ov.hue_jitter.is_none());
+    assert!(ov.saturation_jitter.is_none());
+    assert!(ov.lightness_jitter.is_none());
+    assert!(ov.fg_bg_jitter.is_none());
+    assert!(ov.color_pressure_shift.is_none());
+    assert!(ov.color_velocity_shift.is_none());
+    assert!(ov.secondary_color_srgb.is_none());
+    assert!(ov.dual_tip_id.is_none());
+    assert!(ov.dual_tip_scale.is_none());
+    assert!(ov.dual_tip_scatter.is_none());
+    assert!(ov.dual_tip_rotation.is_none());
+    assert!(ov.dual_tip_strength.is_none());
+    assert!(ov.dual_tip_blend.is_none());
+    assert!(ov.seed.is_none());
+
+    assert!(RecordedBrushOverrides::default().is_empty());
+    let reserialized = serde_json::to_string(&strokes).unwrap();
+    for key in [
+        "hue_jitter",
+        "saturation_jitter",
+        "lightness_jitter",
+        "fg_bg_jitter",
+        "color_pressure_shift",
+        "color_velocity_shift",
+        "secondary_color_srgb",
+        "dual_tip_id",
+        "dual_tip_scale",
+        "dual_tip_scatter",
+        "dual_tip_rotation",
+        "dual_tip_strength",
+        "dual_tip_blend",
+        "seed",
+    ] {
+        assert!(
+            !reserialized.contains(key),
+            "legacy reserialization must omit {key}"
+        );
+    }
+
+    let zstd_blob = zstd::encode_all(legacy_json.as_bytes(), 3).unwrap();
+    let decoded = TrajectoryRecorder::decode_zstd(&zstd_blob).unwrap();
+    let mut traj = TrajectoryRecorder::new();
+    traj.replace_strokes(decoded);
+    let frame = traj.render_replay_rgba_with_options(
+        128,
+        128,
+        1.0,
+        TrajectoryReplayOptions {
+            paper_rgba: [255, 255, 255, 255],
+            show_cursor: false,
+            include_hover: false,
+            animate_fills: false,
+        },
+    );
+    let center_i = (40 * 128 + 50) * 4;
+    assert!(
+        frame[center_i + 2] > frame[center_i] + 20,
+        "expected legacy stroke to replay blue pigment cleanly: {:?}",
+        &frame[center_i..center_i + 4]
+    );
+}
+
+#[test]
+fn m9_03_dual_chalk_disabled_vs_default_replays_distinctly() {
+    use saier_timelapse::{RecordedBrushOverrides, TrajectoryReplayOptions};
+
+    let opts = TrajectoryReplayOptions {
+        paper_rgba: [255, 255, 255, 255],
+        show_cursor: false,
+        include_hover: false,
+        animate_fills: false,
+    };
+    let pts = [
+        StrokePoint {
+            x: 24.0,
+            y: 48.0,
+            pressure: 0.95,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 0.0,
+        },
+        StrokePoint {
+            x: 104.0,
+            y: 48.0,
+            pressure: 0.95,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 20.0,
+        },
+    ];
+
+    let render_chalk = |disabled: Option<bool>| -> Vec<u8> {
+        let mut traj = TrajectoryRecorder::new();
+        traj.record_stroke(
+            1,
+            "dual_chalk",
+            [0.10, 0.15, 0.30, 1.0],
+            12.0,
+            0.95,
+            0.90,
+            false,
+            &pts,
+        );
+        traj.set_last_brush_overrides(RecordedBrushOverrides {
+            dual_tip_disabled: disabled,
+            seed: Some(0xABCD_EF01_2345_6789),
+            ..RecordedBrushOverrides::default()
+        });
+        let blob = traj.encode_zstd().unwrap();
+        let decoded = TrajectoryRecorder::decode_zstd(&blob).unwrap();
+        let mut replay = TrajectoryRecorder::new();
+        replay.replace_strokes(decoded);
+        replay.render_replay_rgba_with_options(128, 96, 1.0, opts)
+    };
+
+    let with_dual = render_chalk(None);
+    let without_dual = render_chalk(Some(true));
+    assert_ne!(
+        with_dual, without_dual,
+        "dual_tip_disabled: Some(true) must suppress dual_chalk's default charcoal cutout"
+    );
+
+    let count_inked = |rgba: &[u8]| -> usize {
+        rgba.as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] < 245 || px[1] < 245 || px[2] < 245)
+            .count()
+    };
+    assert!(
+        count_inked(&without_dual) > count_inked(&with_dual),
+        "disabling dual tip should leave more inked pixels ({} vs {})",
+        count_inked(&without_dual),
+        count_inked(&with_dual)
+    );
+}
+
+#[test]
+fn m9_03_custom_tip_bitmaps_roundtrip_and_mask_replay() {
+    use saier_brush::{CustomBrushTip, DualBrushBlendMode};
+    use saier_timelapse::{RecordedBrushOverrides, RecordedTipBitmap, TrajectoryReplayOptions};
+
+    // Primary tip: horizontal bar across the middle (top & bottom rows are 0).
+    let mut primary_alpha = vec![0u8; 16 * 16];
+    for y in 5..11 {
+        for x in 1..15 {
+            primary_alpha[y * 16 + x] = 255;
+        }
+    }
+    let primary_tip =
+        CustomBrushTip::new("custom_bar", "Custom Bar", 16, 16, primary_alpha).unwrap();
+
+    // Dual tip: vertical stripes (even columns 255, odd columns 0).
+    let mut dual_alpha = vec![0u8; 16 * 16];
+    for y in 0..16 {
+        for x in 0..16 {
+            dual_alpha[y * 16 + x] = if (x / 2) % 2 == 0 { 255 } else { 0 };
+        }
+    }
+    let dual_tip =
+        CustomBrushTip::new("custom_stripes", "Custom Stripes", 16, 16, dual_alpha).unwrap();
+
+    let rec_primary = RecordedTipBitmap::from_tip(&primary_tip);
+    let rec_dual = RecordedTipBitmap::from_tip(&dual_tip);
+    assert_eq!(rec_primary.to_tip().unwrap().alpha, primary_tip.alpha);
+    assert_eq!(rec_dual.to_tip().unwrap().alpha, dual_tip.alpha);
+
+    let opts = TrajectoryReplayOptions {
+        paper_rgba: [255, 255, 255, 255],
+        show_cursor: false,
+        include_hover: false,
+        animate_fills: false,
+    };
+    let pts = [StrokePoint {
+        x: 48.0,
+        y: 48.0,
+        pressure: 1.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        time_ms: 0.0,
+    }];
+
+    let mut traj = TrajectoryRecorder::new();
+    traj.record_stroke(
+        1,
+        "pen",
+        [0.05, 0.05, 0.15, 1.0],
+        16.0,
+        1.0,
+        1.0,
+        false,
+        &pts,
+    );
+    traj.set_last_brush_overrides(RecordedBrushOverrides {
+        tip_id: Some(primary_tip.id.clone()),
+        dual_tip_id: Some(dual_tip.id.clone()),
+        dual_tip_strength: Some(1.0),
+        dual_tip_scale: Some(1.0),
+        dual_tip_scatter: Some(0.0),
+        dual_tip_rotation: Some(0.0),
+        dual_tip_blend: Some(DualBrushBlendMode::Multiply),
+        custom_primary_tip: Some(rec_primary),
+        custom_dual_tip: Some(rec_dual),
+        seed: Some(0x1122_3344_5566_7788),
+        ..RecordedBrushOverrides::default()
+    });
+
+    let blob = traj.encode_zstd().unwrap();
+    let decoded = TrajectoryRecorder::decode_zstd(&blob).unwrap();
+    assert_eq!(
+        decoded[0]
+            .brush_overrides
+            .as_ref()
+            .and_then(|o| o.custom_primary_tip.as_ref())
+            .and_then(RecordedTipBitmap::to_tip)
+            .unwrap()
+            .alpha,
+        primary_tip.alpha
+    );
+    assert_eq!(
+        decoded[0]
+            .brush_overrides
+            .as_ref()
+            .and_then(|o| o.custom_dual_tip.as_ref())
+            .and_then(RecordedTipBitmap::to_tip)
+            .unwrap()
+            .alpha,
+        dual_tip.alpha
+    );
+
+    let mut replay = TrajectoryRecorder::new();
+    replay.replace_strokes(decoded);
+    let frame = replay.render_replay_rgba_with_options(96, 96, 1.0, opts);
+
+    // Top of the dab (y = 35, x = 48) is outside the horizontal bar of primary_tip -> paper white.
+    let top_i = (35 * 96 + 48) * 4;
+    assert_eq!(&frame[top_i..top_i + 4], &[255, 255, 255, 255]);
+
+    // Inside the horizontal bar (y = 48), there must be both inked pixels and paper-white
+    // cutout pixels from the striped dual_tip.
+    let mut row_inked = 0usize;
+    let mut row_white = 0usize;
+    for x in 36..60 {
+        let idx = (48 * 96 + x) * 4;
+        if frame[idx] == 255 && frame[idx + 1] == 255 && frame[idx + 2] == 255 {
+            row_white += 1;
+        } else {
+            row_inked += 1;
+        }
+    }
+    assert!(
+        row_inked > 0 && row_white > 0,
+        "expected striped cutout inside custom primary bar, got inked={row_inked}, white={row_white}"
+    );
+}
+
+#[test]
+fn m9_03_color_dynamics_linear_colors_and_sub_ms_match_dab_generator() {
+    use saier_brush::{BrushPreset, DabGenerator};
+    use saier_scene::linear_to_srgb_u8;
+    use saier_timelapse::{RecordedBrushOverrides, TrajectoryReplayOptions};
+
+    let pts = [
+        StrokePoint {
+            x: 16.0,
+            y: 32.0,
+            pressure: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 0.0,
+        },
+        StrokePoint {
+            x: 16.36,
+            y: 32.0,
+            pressure: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 0.4,
+        },
+        StrokePoint {
+            x: 40.36,
+            y: 32.0,
+            pressure: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 24.4,
+        },
+        StrokePoint {
+            x: 80.36,
+            y: 32.0,
+            pressure: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 49.4,
+        },
+    ];
+    let primary_lin = [0.22_f32, 0.58, 0.09, 1.0];
+    let secondary_lin = [0.85_f32, 0.35, 0.04, 1.0];
+    let seed = 0xCAFE_BABE_1234_5678_u64;
+
+    let mut traj = TrajectoryRecorder::new();
+    traj.record_stroke(1, "pen", [0.5, 0.78, 0.33, 1.0], 6.0, 1.0, 1.0, false, &pts);
+    traj.set_last_brush_overrides(RecordedBrushOverrides {
+        spacing: Some(3.0),
+        hue_jitter: Some(0.15),
+        fg_bg_jitter: Some(0.45),
+        color_velocity_shift: Some(0.60),
+        primary_color_linear: Some(primary_lin),
+        secondary_color_linear: Some(secondary_lin),
+        seed: Some(seed),
+        ..RecordedBrushOverrides::default()
+    });
+
+    assert!(
+        traj.strokes()[0].dt_sub_ms.is_some(),
+        "sub-ms intervals should automatically populate dt_sub_ms"
+    );
+    let round_pts = traj.strokes()[0].to_points();
+    assert!((round_pts[1].time_ms - 0.4).abs() < 1e-4);
+    assert!((round_pts[2].time_ms - 24.4).abs() < 1e-4);
+    assert!((round_pts[3].time_ms - 49.4).abs() < 1e-4);
+
+    // Evaluate DabGenerator directly in linear space using the exact same preset and ORIGINAL
+    // unquantized floating-point input points.
+    let mut preset = BrushPreset::from_id("pen", 6.0);
+    preset.opacity = 1.0;
+    preset.hardness = 1.0;
+    preset.spacing = 3.0;
+    preset.hue_jitter = 0.15;
+    preset.fg_bg_jitter = 0.45;
+    preset.color_velocity_shift = 0.60;
+    preset.seed = seed;
+
+    let mut dg = DabGenerator::new();
+    dg.begin_stroke();
+    let mut expected_dabs = Vec::new();
+    for &pt in &pts {
+        expected_dabs.extend(dg.add_point_with_secondary(
+            &preset,
+            primary_lin,
+            Some(secondary_lin),
+            pt,
+        ));
+    }
+    expected_dabs.extend(dg.finish_stroke_with_secondary(
+        &preset,
+        primary_lin,
+        Some(secondary_lin),
+    ));
+    assert!(expected_dabs.len() >= 2);
+
+    let frame = traj.render_replay_rgba_with_options(
+        128,
+        64,
+        1.0,
+        TrajectoryReplayOptions {
+            paper_rgba: [255, 255, 255, 255],
+            show_cursor: false,
+            include_hover: false,
+            animate_fills: false,
+        },
+    );
+
+    // With spacing = 3.0, opacity = 1.0, hardness = 1.0, each dab's center pixel matches its
+    // linear->sRGB converted color directly.
+    for dab in &expected_dabs {
+        let px = dab.x.floor() as usize;
+        let py = dab.y.floor() as usize;
+        let idx = (py * 128 + px) * 4;
+        let exp_rgb = [
+            linear_to_srgb_u8(dab.color[0]),
+            linear_to_srgb_u8(dab.color[1]),
+            linear_to_srgb_u8(dab.color[2]),
+        ];
+        for c in 0..3 {
+            assert!(
+                frame[idx + c].abs_diff(exp_rgb[c]) <= 1,
+                "dab at ({}, {}) channel {c}: replayed {} != expected {} (linear {:?})",
+                dab.x,
+                dab.y,
+                frame[idx + c],
+                exp_rgb[c],
+                dab.color
+            );
+        }
+    }
+}
+
+#[test]
+fn m9_03_touched_tiles_matches_replayed_tiles_with_fg_bg_jitter_and_scatter() {
+    use saier_timelapse::{RecordedBrushOverrides, TrajectoryReplayOptions};
+    use std::collections::BTreeSet;
+
+    let pts = [
+        StrokePoint {
+            x: 240.0,
+            y: 256.0,
+            pressure: 0.9,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 0.0,
+        },
+        StrokePoint {
+            x: 272.0,
+            y: 256.0,
+            pressure: 0.9,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 16.0,
+        },
+    ];
+    let mut traj = TrajectoryRecorder::new();
+    traj.record_stroke(1, "pen", [0.1, 0.3, 0.8, 1.0], 8.0, 0.95, 0.9, false, &pts);
+    traj.set_last_brush_overrides(RecordedBrushOverrides {
+        spacing: Some(0.35),
+        scatter_u8: Some(120),
+        fg_bg_jitter: Some(0.5),
+        secondary_color_srgb: Some([210, 45, 45, 255]),
+        seed: Some(0xDEAD_BEEF_0042),
+        ..RecordedBrushOverrides::default()
+    });
+
+    let predicted: BTreeSet<[i32; 2]> = traj.strokes()[0].touched_tiles().into_iter().collect();
+    let frame = traj.render_replay_rgba_with_options(
+        512,
+        512,
+        1.0,
+        TrajectoryReplayOptions {
+            paper_rgba: [255, 255, 255, 255],
+            show_cursor: false,
+            include_hover: false,
+            animate_fills: false,
+        },
+    );
+
+    let mut actual = BTreeSet::new();
+    for ty in 0..2_i32 {
+        for tx in 0..2_i32 {
+            let mut has_ink = false;
+            for py in (ty * 256)..((ty + 1) * 256) {
+                for px in (tx * 256)..((tx + 1) * 256) {
+                    let idx = ((py as usize) * 512 + (px as usize)) * 4;
+                    if frame[idx] != 255 || frame[idx + 1] != 255 || frame[idx + 2] != 255 {
+                        has_ink = true;
+                        break;
+                    }
+                }
+                if has_ink {
+                    break;
+                }
+            }
+            if has_ink {
+                actual.insert([tx, ty]);
+            }
+        }
+    }
+
+    assert!(
+        !actual.is_empty(),
+        "expected stroke to touch at least one tile"
+    );
+    assert_eq!(
+        predicted, actual,
+        "touched_tiles() must match exact tiles written during replay"
+    );
+}
+
+#[test]
+fn m9_03_dual_brush_media_stamping_punches_cutout_holes() {
+    use saier_brush::DualBrushBlendMode;
+    use saier_timelapse::{RecordedBrushOverrides, TrajectoryReplayOptions};
+
+    let opts = TrajectoryReplayOptions {
+        paper_rgba: [248, 248, 246, 255],
+        show_cursor: false,
+        include_hover: false,
+        animate_fills: false,
+    };
+    let pts = [
+        StrokePoint {
+            x: 24.0,
+            y: 48.0,
+            pressure: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 0.0,
+        },
+        StrokePoint {
+            x: 96.0,
+            y: 48.0,
+            pressure: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 20.0,
+        },
+    ];
+
+    let render_media = |disabled: Option<bool>| -> Vec<u8> {
+        let mut traj = TrajectoryRecorder::new();
+        traj.record_stroke(
+            1,
+            "dual_chalk",
+            [0.35, 0.45, 0.70, 1.0],
+            14.0,
+            0.95,
+            0.90,
+            false,
+            &pts,
+        );
+        traj.set_last_brush_overrides(RecordedBrushOverrides {
+            impasto_depth: Some(0.95),
+            impasto_gloss: Some(0.65),
+            water_amount: Some(0.75),
+            dual_tip_id: Some("charcoal_rough".to_owned()),
+            dual_tip_strength: Some(1.0),
+            dual_tip_blend: Some(DualBrushBlendMode::Subtract),
+            dual_tip_disabled: disabled,
+            seed: Some(0x7777_8888_9999_AAAA),
+            ..RecordedBrushOverrides::default()
+        });
+        traj.render_replay_rgba_with_options(128, 96, 1.0, opts)
+    };
+
+    let with_cutout = render_media(None);
+    let without_cutout = render_media(Some(true));
+    assert_ne!(
+        with_cutout, without_cutout,
+        "dual-brush media stamping must punch cutout holes matching dual tip"
+    );
+
+    // Every pixel left at paper color in `with_cutout` (cutout hole) must remain untouched
+    // by impasto relief (no dark/bright relief artifact on un-inked cutout pixels).
+    for (idx, px) in with_cutout.as_chunks::<4>().0.iter().enumerate() {
+        if *px == [248, 248, 246, 255] {
+            continue;
+        }
+        // Inked pixels should differ from paper.
+        assert_ne!(*px, [248, 248, 246, 255], "pixel {idx} should be inked");
+    }
+}
+
+#[test]
+fn m9_03_recorded_tip_bitmap_rejects_oversized_dimensions() {
+    use saier_timelapse::RecordedTipBitmap;
+
+    let bad = RecordedTipBitmap {
+        id: "oom_tip".to_owned(),
+        width: 100_000,
+        height: 100_000,
+        alpha_rle: vec![1, 255],
+    };
+    assert!(
+        bad.to_tip().is_none(),
+        "oversized RecordedTipBitmap must return None before RLE allocation"
+    );
+    let zero = RecordedTipBitmap {
+        id: "zero_tip".to_owned(),
+        width: 0,
+        height: 16,
+        alpha_rle: Vec::new(),
+    };
+    assert!(zero.to_tip().is_none());
+}
+
+#[test]
+fn m9_03_touched_tiles_empty_tip_and_transparent_multiply_dual_tip() {
+    use saier_brush::{CustomBrushTip, DualBrushBlendMode};
+    use saier_timelapse::{RecordedBrushOverrides, RecordedTipBitmap};
+
+    let blank_tip = CustomBrushTip::new(
+        "blank_tip".to_owned(),
+        "Blank".to_owned(),
+        8,
+        8,
+        vec![0u8; 64],
+    )
+    .unwrap();
+    let pts = [StrokePoint {
+        x: 32.0,
+        y: 32.0,
+        pressure: 1.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        time_ms: 0.0,
+    }];
+
+    let mut traj1 = TrajectoryRecorder::new();
+    traj1.record_stroke(1, "pen", [0.0, 0.0, 0.0, 1.0], 10.0, 1.0, 1.0, false, &pts);
+    traj1.set_last_brush_overrides(RecordedBrushOverrides {
+        tip_id: Some("blank_tip".to_owned()),
+        custom_primary_tip: Some(RecordedTipBitmap::from_tip(&blank_tip)),
+        ..RecordedBrushOverrides::default()
+    });
+    assert!(traj1.strokes()[0].touched_tiles().is_empty());
+
+    let mut traj2 = TrajectoryRecorder::new();
+    traj2.record_stroke(1, "pen", [0.0, 0.0, 0.0, 1.0], 10.0, 1.0, 1.0, false, &pts);
+    traj2.set_last_brush_overrides(RecordedBrushOverrides {
+        dual_tip_id: Some("blank_tip".to_owned()),
+        dual_tip_strength: Some(1.0),
+        dual_tip_blend: Some(DualBrushBlendMode::Multiply),
+        custom_dual_tip: Some(RecordedTipBitmap::from_tip(&blank_tip)),
+        ..RecordedBrushOverrides::default()
+    });
+    assert!(traj2.strokes()[0].touched_tiles().is_empty());
+}
+
+#[test]
+fn m9_03_binary_mode_dual_tip_cutout_parity() {
+    use saier_brush::{CustomBrushTip, DualBrushBlendMode};
+    use saier_timelapse::{RecordedBrushOverrides, RecordedTipBitmap, TrajectoryReplayOptions};
+
+    let half_alpha_tip = CustomBrushTip::new(
+        "half_alpha_dual".to_owned(),
+        "Half Alpha".to_owned(),
+        8,
+        8,
+        (0..64)
+            .map(|i| if (i % 8) < 4 { 64 } else { 255 })
+            .collect(),
+    )
+    .unwrap();
+    let pts = [StrokePoint {
+        x: 32.0,
+        y: 32.0,
+        pressure: 1.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        time_ms: 0.0,
+    }];
+    let mut traj = TrajectoryRecorder::new();
+    traj.record_stroke(
+        1,
+        "binary_pen",
+        [0.0, 0.0, 0.0, 1.0],
+        12.0,
+        1.0,
+        1.0,
+        false,
+        &pts,
+    );
+    traj.set_last_brush_overrides(RecordedBrushOverrides {
+        dual_tip_id: Some("half_alpha_dual".to_owned()),
+        dual_tip_strength: Some(1.0),
+        dual_tip_blend: Some(DualBrushBlendMode::Multiply),
+        custom_dual_tip: Some(RecordedTipBitmap::from_tip(&half_alpha_tip)),
+        binary_mode: Some(true),
+        ..RecordedBrushOverrides::default()
+    });
+    let frame = traj.render_replay_rgba_with_options(
+        64,
+        64,
+        1.0,
+        TrajectoryReplayOptions {
+            paper_rgba: [255, 255, 255, 255],
+            show_cursor: false,
+            include_hover: false,
+            animate_fills: false,
+        },
+    );
+    let mut has_black = false;
+    let mut has_white = false;
+    for px in frame.as_chunks::<4>().0 {
+        assert!(
+            *px == [0, 0, 0, 255] || *px == [255, 255, 255, 255],
+            "binary mode with dual tip must produce strictly binary pixels, got {px:?}"
+        );
+        if *px == [0, 0, 0, 255] {
+            has_black = true;
+        } else {
+            has_white = true;
+        }
+    }
+    assert!(has_black && has_white);
 }

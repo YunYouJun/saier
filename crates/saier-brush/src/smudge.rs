@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use saier_scene::{f32_to_u16, u16_to_f32, SelectionMask, TileBuffer, TileCoord, TILE_SIZE};
 
 use crate::pigment::{mix_linear_rgb_with_pigment, DEFAULT_PIGMENT_LUMINANCE_PRESERVE};
-use crate::stroke::{rasterize_dab_into_tile_with_tip, BrushDab};
+use crate::stroke::{rasterize_dab_into_tile_with_tips, BrushDab};
 use crate::texture::{CustomBrushTexture, CustomBrushTip};
 
 const fn default_blending() -> f32 {
@@ -238,7 +238,12 @@ pub fn apply_smudge_dab_with_source(
         radius,
         opacity: config.strength.clamp(0.0, 1.0),
         hardness: config.hardness,
-        color: [0.0, 0.0, 0.0, 1.0],
+        color: [
+            config.paint_load[0],
+            config.paint_load[1],
+            config.paint_load[2],
+            1.0,
+        ],
         ..BrushDab::default()
     };
     apply_mixing_dab(
@@ -268,6 +273,35 @@ pub fn apply_mixing_dab(
     custom_texture: Option<&CustomBrushTexture>,
     custom_tip: Option<&CustomBrushTip>,
 ) {
+    apply_mixing_dab_with_dual_tip(
+        tiles,
+        sample_source,
+        state,
+        config,
+        dab,
+        lock_alpha,
+        selection,
+        custom_texture,
+        custom_tip,
+        None,
+    );
+}
+
+/// Executes a unified SAI2-style sequential pigment-mixing dab with optional primary and
+/// secondary (dual-brush) [`CustomBrushTip`] masks.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_mixing_dab_with_dual_tip(
+    tiles: &mut HashMap<TileCoord, TileBuffer>,
+    sample_source: Option<&HashMap<TileCoord, TileBuffer>>,
+    state: &mut SmudgeState,
+    config: &SmudgeConfig,
+    dab: &BrushDab,
+    lock_alpha: bool,
+    selection: Option<&SelectionMask>,
+    custom_texture: Option<&CustomBrushTexture>,
+    custom_tip: Option<&CustomBrushTip>,
+    dual_tip: Option<&CustomBrushTip>,
+) {
     let sampled = sample_tile_disk_color(
         sample_source.unwrap_or(tiles),
         dab.x,
@@ -278,6 +312,15 @@ pub fn apply_mixing_dab(
     let blending = config.blending.clamp(0.0, 1.0);
     let dilution = config.dilution.clamp(0.0, 1.0);
     let load_alpha = config.paint_load[3].clamp(0.0, 1.0) * (1.0 - dilution * 0.65);
+    let load_rgb = if config.paint_load[3] > 1e-4 {
+        [dab.color[0], dab.color[1], dab.color[2]]
+    } else {
+        [
+            config.paint_load[0],
+            config.paint_load[1],
+            config.paint_load[2],
+        ]
+    };
 
     if !state.initialized {
         if load_alpha > 0.0 {
@@ -285,14 +328,11 @@ pub fn apply_mixing_dab(
             let total_w = (load_alpha + pickup_w * sampled[3]).max(1e-6);
             if config.pigment_mix <= 1e-4 {
                 state.bucket_rgba = [
-                    ((config.paint_load[0] * load_alpha + sampled[0] * sampled[3] * pickup_w)
-                        / total_w)
+                    ((load_rgb[0] * load_alpha + sampled[0] * sampled[3] * pickup_w) / total_w)
                         .clamp(0.0, 1.0),
-                    ((config.paint_load[1] * load_alpha + sampled[1] * sampled[3] * pickup_w)
-                        / total_w)
+                    ((load_rgb[1] * load_alpha + sampled[1] * sampled[3] * pickup_w) / total_w)
                         .clamp(0.0, 1.0),
-                    ((config.paint_load[2] * load_alpha + sampled[2] * sampled[3] * pickup_w)
-                        / total_w)
+                    ((load_rgb[2] * load_alpha + sampled[2] * sampled[3] * pickup_w) / total_w)
                         .clamp(0.0, 1.0),
                     (load_alpha + sampled[3] * pickup_w).clamp(0.0, 1.0),
                 ];
@@ -300,11 +340,7 @@ pub fn apply_mixing_dab(
                 let w_b = pickup_w * sampled[3];
                 let t = (w_b / total_w).clamp(0.0, 1.0);
                 let rgb = mix_linear_rgb_with_pigment(
-                    [
-                        config.paint_load[0],
-                        config.paint_load[1],
-                        config.paint_load[2],
-                    ],
+                    load_rgb,
                     [sampled[0], sampled[1], sampled[2]],
                     t,
                     config.pigment_mix,
@@ -384,16 +420,13 @@ pub fn apply_mixing_dab(
             let denom = (cur_a * (1.0 - inject_w) + load_alpha * inject_w).max(1e-6);
             if config.pigment_mix <= 1e-4 {
                 state.bucket_rgba = [
-                    ((cur[0] * cur_a * (1.0 - inject_w)
-                        + config.paint_load[0] * load_alpha * inject_w)
+                    ((cur[0] * cur_a * (1.0 - inject_w) + load_rgb[0] * load_alpha * inject_w)
                         / denom)
                         .clamp(0.0, 1.0),
-                    ((cur[1] * cur_a * (1.0 - inject_w)
-                        + config.paint_load[1] * load_alpha * inject_w)
+                    ((cur[1] * cur_a * (1.0 - inject_w) + load_rgb[1] * load_alpha * inject_w)
                         / denom)
                         .clamp(0.0, 1.0),
-                    ((cur[2] * cur_a * (1.0 - inject_w)
-                        + config.paint_load[2] * load_alpha * inject_w)
+                    ((cur[2] * cur_a * (1.0 - inject_w) + load_rgb[2] * load_alpha * inject_w)
                         / denom)
                         .clamp(0.0, 1.0),
                     out_a,
@@ -403,11 +436,7 @@ pub fn apply_mixing_dab(
                 let t = (w_b / denom).clamp(0.0, 1.0);
                 let rgb = mix_linear_rgb_with_pigment(
                     [cur[0], cur[1], cur[2]],
-                    [
-                        config.paint_load[0],
-                        config.paint_load[1],
-                        config.paint_load[2],
-                    ],
+                    load_rgb,
                     t,
                     config.pigment_mix,
                     config.pigment_luminance_preserve,
@@ -451,7 +480,7 @@ pub fn apply_mixing_dab(
         for tx in min_tx..=max_tx {
             let coord = TileCoord { x: tx, y: ty };
             let buf = tiles.entry(coord).or_default();
-            rasterize_dab_into_tile_with_tip(
+            rasterize_dab_into_tile_with_tips(
                 buf,
                 coord,
                 &mixed_dab,
@@ -460,6 +489,7 @@ pub fn apply_mixing_dab(
                 selection,
                 custom_texture,
                 custom_tip,
+                dual_tip,
             );
         }
     }

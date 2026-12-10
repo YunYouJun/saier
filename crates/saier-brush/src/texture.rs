@@ -141,6 +141,62 @@ impl CustomBrushTip {
         (top + (bot - top) * fy).clamp(0.0, 1.0)
     }
 
+    /// Seamless wrap-around bilinear sample at normalized UV coordinates `(u, v)`.
+    #[inline]
+    #[must_use]
+    pub fn sample_uv_wrapped(&self, u: f32, v: f32) -> f32 {
+        const INV_255: f32 = 1.0 / 255.0;
+        let w = self.width as usize;
+        let h = self.height as usize;
+        if w == 0 || h == 0 || self.alpha.len() < w * h {
+            return 0.0;
+        }
+        if w == 1 && h == 1 {
+            return f32::from(self.alpha[0]) * INV_255;
+        }
+        let fu = u.rem_euclid(1.0) * (w as f32) - 0.5;
+        let fv = v.rem_euclid(1.0) * (h as f32) - 0.5;
+        let ix0 = fu.floor() as isize;
+        let iy0 = fv.floor() as isize;
+        let fx = (fu - ix0 as f32).clamp(0.0, 1.0);
+        let fy = (fv - iy0 as f32).clamp(0.0, 1.0);
+        let x0 = ix0.rem_euclid(w as isize) as usize;
+        let y0 = iy0.rem_euclid(h as isize) as usize;
+        let x1 = (x0 + 1) % w;
+        let y1 = (y0 + 1) % h;
+
+        let a00 = f32::from(self.alpha[y0 * w + x0]) * INV_255;
+        let a10 = f32::from(self.alpha[y0 * w + x1]) * INV_255;
+        let a01 = f32::from(self.alpha[y1 * w + x0]) * INV_255;
+        let a11 = f32::from(self.alpha[y1 * w + x1]) * INV_255;
+        let top = a00 + (a10 - a00) * fx;
+        let bot = a01 + (a11 - a01) * fx;
+        (top + (bot - top) * fy).clamp(0.0, 1.0)
+    }
+
+    /// Evaluates this tip as a tiled dual-brush mask in the primary dab's local coordinates `(lx, ly)`.
+    /// `radius` is the primary dab radius (> 0), `scale` in `[0.1, 4.0]`, `rotation` in radians,
+    /// `offset` is normalized `[0, 1]` UV phase jitter computed deterministically per dab.
+    #[inline]
+    #[must_use]
+    pub fn sample_dual_tiled(
+        &self,
+        lx: f32,
+        ly: f32,
+        radius: f32,
+        scale: f32,
+        rotation: f32,
+        offset: [f32; 2],
+    ) -> f32 {
+        let period = (2.0 * radius * scale.clamp(0.1, 4.0)).max(1.0);
+        let (sin_r, cos_r) = rotation.sin_cos();
+        let rx = lx * cos_r + ly * sin_r;
+        let ry = -lx * sin_r + ly * cos_r;
+        let u = (rx / period + 0.5 + offset[0]).rem_euclid(1.0);
+        let v = (ry / period + 0.5 + offset[1]).rem_euclid(1.0);
+        self.sample_uv_wrapped(u, v)
+    }
+
     /// Generates a deterministic 64x64 clustered multi-fiber circular bristle brush tip.
     #[must_use]
     pub fn builtin_bristle() -> Self {
@@ -227,15 +283,108 @@ impl CustomBrushTip {
         }
     }
 
-    /// Resolves a cached reference to a built-in procedural brush tip (`"bristle"` or `"flat_bristle"`).
+    /// Generates a deterministic 64x64 organic multi-scale speckle / foliage cluster mask.
+    #[must_use]
+    pub fn builtin_speckle() -> Self {
+        const SIZE: u32 = 64;
+        let mut alpha = vec![0u8; (SIZE * SIZE) as usize];
+        let mut clusters: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(42);
+        for i in 0..42u32 {
+            let angle = (i as f32) * 2.399_963_2 + 0.37 * hash_grid(i as i32, 19, 1301);
+            let radial = ((i as f32 + 0.35) / 42.0).sqrt() * 0.86;
+            let cx = angle.cos() * radial;
+            let cy = angle.sin() * radial;
+            let r = 0.08 + 0.14 * hash_grid(i as i32, 43, 1307);
+            let w = 0.55 + 0.45 * hash_grid(i as i32, 89, 1319);
+            clusters.push((cx, cy, r, w));
+        }
+
+        let denom = (SIZE - 1) as f32;
+        for py in 0..SIZE {
+            let ny = (py as f32 / denom) * 2.0 - 1.0;
+            for px in 0..SIZE {
+                let nx = (px as f32 / denom) * 2.0 - 1.0;
+                let mut cov = 0.0_f32;
+                for &(cx, cy, cr, cw) in &clusters {
+                    let dx = nx - cx;
+                    let dy = ny - cy;
+                    // Organic lobe distortion via deterministic value noise
+                    let warp =
+                        0.80 + 0.40 * value_noise(nx * 6.0 + cx * 3.0, ny * 6.0 + cy * 3.0, 1327);
+                    let d = dx.hypot(dy) / (cr * warp);
+                    if d < 1.0 {
+                        let t = d * d;
+                        let dot = (1.0 - t * t) * cw;
+                        cov = cov.max(dot);
+                    }
+                }
+                // Fine micro-spatter dots
+                let micro = hash_grid(px as i32, py as i32, 1361);
+                if micro > 0.90 {
+                    cov = cov.max((micro - 0.90) * 6.5);
+                }
+                let val = (cov.clamp(0.0, 1.0) * 255.0).round() as u8;
+                alpha[(py * SIZE + px) as usize] = val;
+            }
+        }
+        Self {
+            id: "speckle".to_owned(),
+            name: "Speckle".to_owned(),
+            width: SIZE,
+            height: SIZE,
+            alpha,
+        }
+    }
+
+    /// Generates a deterministic 64x64 rough dry-media chalk/charcoal grain tip mask.
+    #[must_use]
+    pub fn builtin_charcoal_rough() -> Self {
+        const SIZE: u32 = 64;
+        let mut alpha = vec![0u8; (SIZE * SIZE) as usize];
+        let denom = (SIZE - 1) as f32;
+        for py in 0..SIZE {
+            let ny = (py as f32 / denom) * 2.0 - 1.0;
+            for px in 0..SIZE {
+                let nx = (px as f32 / denom) * 2.0 - 1.0;
+                let n0 = value_noise(nx * 4.5, ny * 4.5, 1409);
+                let n1 = value_noise(nx * 11.0, ny * 11.0, 1423);
+                let stipple = hash_grid(px as i32, py as i32, 1433);
+                let ridge = n0 * 0.50 + n1 * 0.30 + stipple * 0.20;
+                // High-contrast dry-media tooth with sharp crevices
+                let grain = ((ridge - 0.28) * 1.85).clamp(0.0, 1.0);
+                let dist = nx.hypot(ny);
+                let env = (1.0 - ((dist - 0.78) / 0.28).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                let val = ((grain * (0.35 + 0.65 * env)) * 255.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                alpha[(py * SIZE + px) as usize] = val;
+            }
+        }
+        Self {
+            id: "charcoal_rough".to_owned(),
+            name: "Charcoal Rough".to_owned(),
+            width: SIZE,
+            height: SIZE,
+            alpha,
+        }
+    }
+
+    /// Resolves a cached reference to a built-in procedural brush tip
+    /// (`"bristle"`, `"flat_bristle"`, `"speckle"`, or `"charcoal_rough"`).
     #[must_use]
     pub fn builtin_by_id_cached(id: &str) -> Option<&'static Self> {
         static BRISTLE: std::sync::OnceLock<CustomBrushTip> = std::sync::OnceLock::new();
         static FLAT_BRISTLE: std::sync::OnceLock<CustomBrushTip> = std::sync::OnceLock::new();
+        static SPECKLE: std::sync::OnceLock<CustomBrushTip> = std::sync::OnceLock::new();
+        static CHARCOAL_ROUGH: std::sync::OnceLock<CustomBrushTip> = std::sync::OnceLock::new();
         match id {
             "bristle" => Some(BRISTLE.get_or_init(Self::builtin_bristle)),
             "flat_bristle" | "flat-bristle" => {
                 Some(FLAT_BRISTLE.get_or_init(Self::builtin_flat_bristle))
+            }
+            "speckle" | "speckle-scatter" => Some(SPECKLE.get_or_init(Self::builtin_speckle)),
+            "charcoal_rough" | "chalk-grain" | "chalk_grain" => {
+                Some(CHARCOAL_ROUGH.get_or_init(Self::builtin_charcoal_rough))
             }
             _ => None,
         }

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::input::PressureCurve;
 use crate::pigment::DEFAULT_PIGMENT_LUMINANCE_PRESERVE;
-use crate::stroke::{BrushAuthor, BrushPreset};
+use crate::stroke::{BrushAuthor, BrushPreset, DualBrushBlendMode};
 use crate::texture::{BrushTextureKind, CustomBrushTexture, CustomBrushTip};
 
 pub const SAIER_BRUSH_PACKAGE_FORMAT: &str = "saier.brush-package.v1";
@@ -104,6 +104,8 @@ pub struct BrushPackagePresetV1 {
     pub angle_jitter: f32,
     #[serde(default)]
     pub seed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_hex: Option<String>,
     #[serde(default)]
     pub smudge: Option<f32>,
     #[serde(default)]
@@ -144,6 +146,30 @@ pub struct BrushPackagePresetV1 {
     pub tilt_scatter: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tilt_texture_density: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hue_jitter: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saturation_jitter: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lightness_jitter: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fg_bg_jitter: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_pressure_shift: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_velocity_shift: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dual_tip_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dual_tip_scale: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dual_tip_scatter: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dual_tip_rotation: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dual_tip_strength: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dual_tip_blend: Option<DualBrushBlendMode>,
     #[serde(default)]
     pub paper_texture_id: Option<String>,
     #[serde(default)]
@@ -311,7 +337,12 @@ pub fn parse_brush_package_json(json: &str) -> Result<DecodedBrushPackage, Brush
             size_jitter: p.size_jitter.clamp(0.0, 1.0),
             opacity_jitter: p.opacity_jitter.clamp(0.0, 1.0),
             angle_jitter: p.angle_jitter.clamp(0.0, 1.0),
-            seed: p.seed.unwrap_or(0x9e37_79b9_7f4a_7c15),
+            seed: p
+                .seed_hex
+                .as_deref()
+                .and_then(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())
+                .or(p.seed)
+                .unwrap_or(0x9e37_79b9_7f4a_7c15),
             smudge: p.smudge.unwrap_or(0.0).clamp(0.0, 1.0),
             color_amount: p.color_amount.unwrap_or(1.0).clamp(0.0, 1.0),
             dilution: p.dilution.unwrap_or(0.0).clamp(0.0, 1.0),
@@ -335,6 +366,18 @@ pub fn parse_brush_package_json(json: &str) -> Result<DecodedBrushPackage, Brush
             tilt_angle_follow: p.tilt_angle_follow.unwrap_or(0.0).clamp(0.0, 1.0),
             tilt_scatter: p.tilt_scatter.unwrap_or(0.0).clamp(0.0, 2.0),
             tilt_texture_density: p.tilt_texture_density.unwrap_or(0.0).clamp(0.0, 1.0),
+            hue_jitter: p.hue_jitter.unwrap_or(0.0).clamp(0.0, 1.0),
+            saturation_jitter: p.saturation_jitter.unwrap_or(0.0).clamp(0.0, 1.0),
+            lightness_jitter: p.lightness_jitter.unwrap_or(0.0).clamp(0.0, 1.0),
+            fg_bg_jitter: p.fg_bg_jitter.unwrap_or(0.0).clamp(0.0, 1.0),
+            color_pressure_shift: p.color_pressure_shift.unwrap_or(0.0).clamp(-1.0, 1.0),
+            color_velocity_shift: p.color_velocity_shift.unwrap_or(0.0).clamp(-1.0, 1.0),
+            dual_tip_id: p.dual_tip_id.clone().filter(|s| !s.is_empty()),
+            dual_tip_scale: p.dual_tip_scale.unwrap_or(1.0).clamp(0.1, 4.0),
+            dual_tip_scatter: p.dual_tip_scatter.unwrap_or(0.0).clamp(0.0, 2.0),
+            dual_tip_rotation: p.dual_tip_rotation.unwrap_or(0.0),
+            dual_tip_strength: p.dual_tip_strength.unwrap_or(0.0).clamp(0.0, 1.0),
+            dual_tip_blend: p.dual_tip_blend.unwrap_or(DualBrushBlendMode::Multiply),
             legacy_tilt: false,
             author: p.author.clone().or_else(|| pkg.author.clone()),
             license: p.license.clone().or_else(|| Some(pkg.license.clone())),
@@ -354,20 +397,32 @@ pub fn export_single_preset_package(
     preset: &BrushPreset,
     tip: Option<&CustomBrushTip>,
 ) -> Result<String, BrushPackageError> {
-    let tip_assets = tip
-        .map(|t| {
-            vec![BrushBitmapAssetV1 {
-                id: t.id.clone(),
-                name: t.name.clone(),
-                kind: "tip".to_owned(),
-                width: t.width,
-                height: t.height,
-                sha256: fnv1a_hex(&t.alpha),
-                encoding: "raw-gray8-base64".to_owned(),
-                data: BASE64_STANDARD.encode(&t.alpha),
-            }]
-        })
-        .unwrap_or_default();
+    export_single_preset_package_with_tips(preset, tip, None)
+}
+
+/// Serializes a Rust [`BrushPreset`] (plus optional primary and secondary dual-brush custom tips)
+/// into a cross-platform `.saierbrush` JSON package.
+pub fn export_single_preset_package_with_tips(
+    preset: &BrushPreset,
+    tip: Option<&CustomBrushTip>,
+    dual_tip: Option<&CustomBrushTip>,
+) -> Result<String, BrushPackageError> {
+    let mut tip_assets = Vec::new();
+    for t in [tip, dual_tip].into_iter().flatten() {
+        if tip_assets.iter().any(|a: &BrushBitmapAssetV1| a.id == t.id) {
+            continue;
+        }
+        tip_assets.push(BrushBitmapAssetV1 {
+            id: t.id.clone(),
+            name: t.name.clone(),
+            kind: "tip".to_owned(),
+            width: t.width,
+            height: t.height,
+            sha256: fnv1a_hex(&t.alpha),
+            encoding: "raw-gray8-base64".to_owned(),
+            data: BASE64_STANDARD.encode(&t.alpha),
+        });
+    }
 
     let pkg = BrushPackageV1 {
         format: SAIER_BRUSH_PACKAGE_FORMAT.to_owned(),
@@ -402,7 +457,8 @@ pub fn export_single_preset_package(
             size_jitter: preset.size_jitter,
             opacity_jitter: preset.opacity_jitter,
             angle_jitter: preset.angle_jitter,
-            seed: Some(preset.seed),
+            seed: Some(preset.seed & 0xffff_ffff),
+            seed_hex: Some(format!("{:016x}", preset.seed)),
             smudge: (preset.smudge > 0.0).then_some(preset.smudge),
             color_amount: Some(preset.color_amount),
             dilution: (preset.dilution > 0.0).then_some(preset.dilution),
@@ -432,6 +488,30 @@ pub fn export_single_preset_package(
             tilt_scatter: (preset.tilt_scatter > 0.0).then_some(preset.tilt_scatter),
             tilt_texture_density: (preset.tilt_texture_density > 0.0)
                 .then_some(preset.tilt_texture_density),
+            hue_jitter: (preset.hue_jitter > 1e-4).then_some(preset.hue_jitter.clamp(0.0, 1.0)),
+            saturation_jitter: (preset.saturation_jitter > 1e-4)
+                .then_some(preset.saturation_jitter.clamp(0.0, 1.0)),
+            lightness_jitter: (preset.lightness_jitter > 1e-4)
+                .then_some(preset.lightness_jitter.clamp(0.0, 1.0)),
+            fg_bg_jitter: (preset.fg_bg_jitter > 1e-4)
+                .then_some(preset.fg_bg_jitter.clamp(0.0, 1.0)),
+            color_pressure_shift: (preset.color_pressure_shift.abs() > 1e-4)
+                .then_some(preset.color_pressure_shift.clamp(-1.0, 1.0)),
+            color_velocity_shift: (preset.color_velocity_shift.abs() > 1e-4)
+                .then_some(preset.color_velocity_shift.clamp(-1.0, 1.0)),
+            dual_tip_id: preset.dual_tip_id.clone().filter(|s| !s.is_empty()),
+            dual_tip_scale: ((preset.dual_tip_scale - 1.0).abs() > 1e-4
+                || preset.dual_tip_strength > 1e-4)
+                .then_some(preset.dual_tip_scale.clamp(0.1, 4.0)),
+            dual_tip_scatter: (preset.dual_tip_scatter > 1e-4)
+                .then_some(preset.dual_tip_scatter.clamp(0.0, 2.0)),
+            dual_tip_rotation: (preset.dual_tip_rotation.abs() > 1e-4)
+                .then_some(preset.dual_tip_rotation),
+            dual_tip_strength: (preset.dual_tip_strength > 1e-4)
+                .then_some(preset.dual_tip_strength.clamp(0.0, 1.0)),
+            dual_tip_blend: (preset.dual_tip_strength > 1e-4
+                || preset.dual_tip_blend != DualBrushBlendMode::Multiply)
+                .then_some(preset.dual_tip_blend),
             paper_texture_id: (preset.texture_kind != BrushTextureKind::None)
                 .then(|| preset.texture_kind.id().to_owned()),
             paper_texture_strength: (preset.texture_strength > 0.0)

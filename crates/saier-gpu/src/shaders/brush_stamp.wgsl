@@ -9,6 +9,9 @@ struct TileDispatchParams {
     has_paper: u32,
     tile_count: u32,
     _pad: u32,
+    dual_tip_size: vec2<u32>,
+    has_dual_tip: u32,
+    _pad2: u32,
 };
 
 struct GpuDab {
@@ -28,6 +31,10 @@ struct GpuDab {
     texture_scale: f32,
     texture_edge_only: f32,
     flags: u32,
+    dual_scale: f32,
+    dual_rotation: f32,
+    dual_offset_x: f32,
+    dual_offset_y: f32,
 };
 
 @group(0) @binding(0) var<uniform> params: TileDispatchParams;
@@ -36,6 +43,73 @@ struct GpuDab {
 @group(0) @binding(3) var tip_tex: texture_2d<f32>;
 @group(0) @binding(4) var paper_tex: texture_2d<f32>;
 @group(0) @binding(5) var<storage, read> tile_origins: array<vec4<i32>>;
+@group(0) @binding(6) var dual_tip_tex: texture_2d<f32>;
+
+fn sample_dual_tip(
+    dx: f32,
+    dy: f32,
+    radius: f32,
+    dual_scale: f32,
+    dual_rotation: f32,
+    dual_offset: vec2<f32>,
+    dual_tip_size: vec2<u32>,
+) -> f32 {
+    let w = i32(dual_tip_size.x);
+    let h = i32(dual_tip_size.y);
+    if (w <= 0 || h <= 0) {
+        return 0.0;
+    }
+    if (w == 1 && h == 1) {
+        return textureLoad(dual_tip_tex, vec2<i32>(0, 0), 0).r;
+    }
+    let period = max(2.0 * radius * clamp(dual_scale, 0.1, 4.0), 1.0);
+    let sin_r = sin(dual_rotation);
+    let cos_r = cos(dual_rotation);
+    let rx = dx * cos_r + dy * sin_r;
+    let ry = -dx * sin_r + dy * cos_r;
+    let u = fract(rx / period + 0.5 + dual_offset.x);
+    let v = fract(ry / period + 0.5 + dual_offset.y);
+    let fu = u * f32(w) - 0.5;
+    let fv = v * f32(h) - 0.5;
+    let ix0 = i32(floor(fu));
+    let iy0 = i32(floor(fv));
+    let fx = clamp(fu - f32(ix0), 0.0, 1.0);
+    let fy = clamp(fv - f32(iy0), 0.0, 1.0);
+    let x0 = ((ix0 % w) + w) % w;
+    let y0 = ((iy0 % h) + h) % h;
+    let x1 = (x0 + 1) % w;
+    let y1 = (y0 + 1) % h;
+
+    let a00 = textureLoad(dual_tip_tex, vec2<i32>(x0, y0), 0).r;
+    let a10 = textureLoad(dual_tip_tex, vec2<i32>(x1, y0), 0).r;
+    let a01 = textureLoad(dual_tip_tex, vec2<i32>(x0, y1), 0).r;
+    let a11 = textureLoad(dual_tip_tex, vec2<i32>(x1, y1), 0).r;
+    let top = a00 + (a10 - a00) * fx;
+    let bot = a01 + (a11 - a01) * fx;
+    return clamp(top + (bot - top) * fy, 0.0, 1.0);
+}
+
+fn combine_dual_brush_alpha(primary: f32, secondary: f32, strength: f32, mode: u32) -> f32 {
+    let s = clamp(strength, 0.0, 1.0);
+    if (s <= 1e-4) {
+        return primary;
+    }
+    if (mode == 0u) {
+        return primary * (1.0 - s + s * secondary);
+    } else if (mode == 1u) {
+        return clamp(primary - secondary * s, 0.0, 1.0);
+    } else if (mode == 2u) {
+        return primary + (min(primary, secondary) - primary) * s;
+    } else {
+        var ov: f32;
+        if (primary < 0.5) {
+            ov = 2.0 * primary * secondary;
+        } else {
+            ov = 1.0 - 2.0 * (1.0 - primary) * (1.0 - secondary);
+        }
+        return clamp(primary + (ov - primary) * s, 0.0, 1.0);
+    }
+}
 
 @compute @workgroup_size(16, 16, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -111,6 +185,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         if (falloff <= 0.0) {
             continue;
+        }
+
+        let dual_strength = f32((dab.flags >> 24u) & 0xffu) / 255.0;
+        if (params.has_dual_tip != 0u && dual_strength > 1e-4) {
+            let dual_blend = (dab.flags >> 5u) & 0x3u;
+            let sec_a = sample_dual_tip(
+                dx,
+                dy,
+                r,
+                dab.dual_scale,
+                dab.dual_rotation,
+                vec2<f32>(dab.dual_offset_x, dab.dual_offset_y),
+                params.dual_tip_size,
+            );
+            falloff = combine_dual_brush_alpha(falloff, sec_a, dual_strength, dual_blend);
+            if (falloff <= 0.0) {
+                continue;
+            }
         }
 
         let wet_edge = clamp(dab.wet_edge, 0.0, 1.0);

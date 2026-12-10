@@ -6,7 +6,7 @@ use saier_scene::{
 };
 
 use crate::pigment::{mix_linear_rgb_with_pigment, DEFAULT_PIGMENT_LUMINANCE_PRESERVE};
-use crate::stroke::BrushDab;
+use crate::stroke::{combine_dual_brush_alpha, BrushDab};
 use crate::texture::{sample_brush_texture, BrushTextureKind, CustomBrushTexture, CustomBrushTip};
 
 /// Paper valley/peak flow resistance factor during watercolor diffusion.
@@ -188,6 +188,44 @@ pub fn stamp_media_dab_with_alpha_lock<F, FC>(
     F: Fn(TileCoord) -> Option<TileBuffer>,
     FC: Fn(TileCoord) -> Option<TileBuffer>,
 {
+    stamp_media_dab_with_tips_and_alpha_lock(
+        media_tiles,
+        base_media,
+        dab,
+        params,
+        erase,
+        lock_alpha,
+        color_tiles,
+        base_color,
+        custom_tip,
+        None,
+        custom_tex,
+        selection,
+        touched,
+    );
+}
+
+/// Stamps wetness and/or impasto height + gloss into sparse `media_tiles`, respecting `lock_alpha`
+/// and optional primary + secondary (dual-brush) [`CustomBrushTip`] masks.
+#[allow(clippy::too_many_arguments)]
+pub fn stamp_media_dab_with_tips_and_alpha_lock<F, FC>(
+    media_tiles: &mut HashMap<TileCoord, TileBuffer>,
+    base_media: &F,
+    dab: &BrushDab,
+    params: &MediaPhysicsParams,
+    erase: bool,
+    lock_alpha: bool,
+    color_tiles: Option<&HashMap<TileCoord, TileBuffer>>,
+    base_color: Option<&FC>,
+    custom_tip: Option<&CustomBrushTip>,
+    dual_tip: Option<&CustomBrushTip>,
+    custom_tex: Option<&CustomBrushTexture>,
+    selection: Option<&SelectionMask>,
+    touched: &mut HashSet<TileCoord>,
+) where
+    F: Fn(TileCoord) -> Option<TileBuffer>,
+    FC: Fn(TileCoord) -> Option<TileBuffer>,
+{
     if dab.opacity <= 0.0 || dab.radius <= 0.0 {
         return;
     }
@@ -241,7 +279,7 @@ pub fn stamp_media_dab_with_alpha_lock<F, FC>(
         let ny = ry * inv_roundness;
         let d2 = rx * rx + ny * ny;
 
-        let falloff = if let Some(tip) = custom_tip {
+        let mut falloff = if let Some(tip) = custom_tip {
             tip.sample_normalized(rx, ny)
         } else {
             if d2 >= outer_sq {
@@ -258,6 +296,41 @@ pub fn stamp_media_dab_with_alpha_lock<F, FC>(
             return None;
         }
 
+        if dab.dual_tip_strength > 1e-4 {
+            if let Some(dt) = dual_tip {
+                let sec_a = dt.sample_dual_tiled(
+                    dx,
+                    dy,
+                    r,
+                    dab.dual_tip_scale,
+                    dab.dual_tip_rotation,
+                    dab.dual_tip_offset,
+                );
+                falloff = combine_dual_brush_alpha(
+                    falloff,
+                    sec_a,
+                    dab.dual_tip_strength,
+                    dab.dual_tip_blend,
+                );
+                if falloff <= 1e-4 {
+                    return None;
+                }
+            }
+        }
+
+        let falloff = if dab.binary_mode {
+            if falloff >= 0.5 {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            falloff
+        };
+        if falloff <= 1e-4 {
+            return None;
+        }
+
         let sel_alpha = match selection {
             Some(m) => m.alpha_at(doc_x, doc_y),
             None => 1.0,
@@ -267,7 +340,7 @@ pub fn stamp_media_dab_with_alpha_lock<F, FC>(
         }
 
         let alpha = (dab_opacity * falloff * sel_alpha).clamp(0.0, 1.0);
-        if alpha <= 0.0 {
+        if alpha <= 1e-4 {
             return None;
         }
         let r_norm = d2.sqrt().clamp(0.0, 1.0);

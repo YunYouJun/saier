@@ -3619,3 +3619,608 @@ fn m9_02_gpu_media_physics_rejects_oversized_buffers_cleanly() {
         "expected CanvasDimensionsExceedDeviceLimit for oversized impasto dispatch, got {imp_res:?}"
     );
 }
+
+#[test]
+fn m9_03_gpu_brush_stamp_dual_brush_all_modes_match_cpu() {
+    use saier_brush::{rasterize_dab_into_tile_with_tips, DualBrushBlendMode};
+
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => e,
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+
+    let primary_tip = CustomBrushTip::builtin_flat_bristle();
+    let dual_tips = [
+        ("charcoal_rough", CustomBrushTip::builtin_charcoal_rough()),
+        ("speckle", CustomBrushTip::builtin_speckle()),
+    ];
+    let modes = [
+        DualBrushBlendMode::Multiply,
+        DualBrushBlendMode::Subtract,
+        DualBrushBlendMode::Min,
+        DualBrushBlendMode::Overlay,
+    ];
+    let coord = TileCoord { x: 0, y: 0 };
+
+    for (dt_name, dual_tip) in &dual_tips {
+        for mode in modes {
+            let dab = BrushDab {
+                x: 128.0,
+                y: 128.0,
+                radius: 38.0,
+                opacity: 0.85,
+                hardness: 0.55,
+                color: [0.78, 0.28, 0.42, 1.0],
+                roundness: 0.72,
+                rotation: 0.45,
+                wet_edge: 0.25,
+                dilution: 0.1,
+                dual_tip_strength: 0.82,
+                dual_tip_scale: 0.85,
+                dual_tip_rotation: 0.63,
+                dual_tip_offset: [0.31, 0.67],
+                dual_tip_blend: mode,
+                ..BrushDab::default()
+            };
+
+            let mut cpu_tile = TileBuffer::new_empty();
+            rasterize_dab_into_tile_with_tips(
+                &mut cpu_tile,
+                coord,
+                &dab,
+                false,
+                false,
+                None,
+                None,
+                Some(&primary_tip),
+                Some(dual_tip),
+            );
+
+            let gpu_tile = engine
+                .dispatch_brush_dabs_on_tile_with_dual_tip(
+                    &TileBuffer::new_empty(),
+                    coord,
+                    &[dab],
+                    false,
+                    false,
+                    None,
+                    Some(&primary_tip),
+                    Some(dual_tip),
+                )
+                .expect("GPU dual-brush stamp dispatch");
+
+            assert_tile_parity(
+                &cpu_tile,
+                &gpu_tile,
+                514,
+                &format!("m9_03_dual_{dt_name}_{mode:?}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn m9_03_gpu_wet_mix_dual_brush_and_color_dynamics_match_cpu() {
+    use saier_brush::{
+        apply_mixing_dab_with_dual_tip, BrushPreset, DabGenerator, DualBrushBlendMode, StrokePoint,
+    };
+
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => e,
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+
+    let mut preset = BrushPreset::default_foliage_dynamics(28.0);
+    preset.seed = 42_007;
+    preset.dual_tip_id = Some("charcoal_rough".to_owned());
+    preset.dual_tip_scale = 0.90;
+    preset.dual_tip_scatter = 0.35;
+    preset.dual_tip_strength = 0.75;
+    preset.dual_tip_blend = DualBrushBlendMode::Multiply;
+
+    let primary_tip = CustomBrushTip::builtin_speckle();
+    let dual_tip = CustomBrushTip::builtin_charcoal_rough();
+
+    let fg = [0.18, 0.62, 0.24, 1.0];
+    let bg = [0.85, 0.58, 0.14, 1.0];
+    let points = [
+        StrokePoint {
+            x: 80.0,
+            y: 120.0,
+            pressure: 0.35,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 0.0,
+        },
+        StrokePoint {
+            x: 115.0,
+            y: 125.0,
+            pressure: 0.72,
+            tilt_x: 0.1,
+            tilt_y: 0.0,
+            time_ms: 16.0,
+        },
+        StrokePoint {
+            x: 155.0,
+            y: 132.0,
+            pressure: 0.95,
+            tilt_x: 0.0,
+            tilt_y: -0.1,
+            time_ms: 32.0,
+        },
+        StrokePoint {
+            x: 190.0,
+            y: 128.0,
+            pressure: 0.55,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 48.0,
+        },
+    ];
+
+    let mut gen = DabGenerator::new();
+    let mut dabs = Vec::new();
+    for pt in points {
+        dabs.extend(gen.add_point_with_secondary(&preset, fg, Some(bg), pt));
+    }
+    dabs.extend(gen.finish_stroke_with_secondary(&preset, fg, Some(bg)));
+    assert!(
+        dabs.len() >= 4,
+        "expected multi-dab stroke from foliage dynamics, got {}",
+        dabs.len()
+    );
+
+    let mut seed0 = TileBuffer::new_empty();
+    rasterize_dab_into_tile(
+        &mut seed0,
+        TileCoord { x: 0, y: 0 },
+        &BrushDab {
+            x: 140.0,
+            y: 128.0,
+            radius: 100.0,
+            opacity: 1.0,
+            hardness: 0.85,
+            color: [0.85, 0.25, 0.2, 1.0],
+            ..BrushDab::default()
+        },
+        false,
+        false,
+    );
+
+    let wc_config = SmudgeConfig {
+        persistence: 0.70,
+        strength: 0.88,
+        hardness: 0.5,
+        paint_load: [0.22, 0.65, 0.28, 0.85],
+        blending: 0.60,
+        dilution: 0.15,
+        keep_opacity: false,
+        ..SmudgeConfig::default()
+    };
+
+    let mut cpu_tiles = HashMap::new();
+    cpu_tiles.insert(TileCoord { x: 0, y: 0 }, seed0.clone());
+    let mut cpu_state = SmudgeState::new();
+    for dab in &dabs {
+        apply_mixing_dab_with_dual_tip(
+            &mut cpu_tiles,
+            None,
+            &mut cpu_state,
+            &wc_config,
+            dab,
+            false,
+            None,
+            None,
+            Some(&primary_tip),
+            Some(&dual_tip),
+        );
+    }
+
+    let mut gpu_session = engine.begin_wet_mix_session_with_dual_tip(
+        256,
+        256,
+        wc_config,
+        false,
+        false,
+        None,
+        Some(&primary_tip),
+        Some(&dual_tip),
+    );
+    assert!(gpu_session.ensure_tile_uploaded(TileCoord { x: 0, y: 0 }, Some(&seed0), None, None));
+    gpu_session.submit_dabs(&dabs);
+    let (gpu_tiles_vec, gpu_state) = gpu_session.finish_and_readback().unwrap();
+    let gpu_tiles: HashMap<TileCoord, TileBuffer> = gpu_tiles_vec.into_iter().collect();
+
+    assert!(gpu_state.initialized && cpu_state.initialized);
+    assert_tile_parity(
+        &cpu_tiles[&TileCoord { x: 0, y: 0 }],
+        &gpu_tiles[&TileCoord { x: 0, y: 0 }],
+        514,
+        "m9_03_wet_mix_dual_brush",
+    );
+}
+
+#[test]
+fn m9_03_gpu_live_dab_dual_brush_and_inactive_fast_path() {
+    use saier_brush::DualBrushBlendMode;
+
+    assert_eq!(std::mem::size_of::<GpuLiveDab>(), 80);
+
+    // Verify bit packing preserves existing bits and packs dual-tip blend & strength cleanly.
+    let dab = BrushDab {
+        x: 128.0,
+        y: 128.0,
+        radius: 36.0,
+        opacity: 0.92,
+        hardness: 0.5,
+        color: [0.15, 0.35, 0.85, 1.0],
+        texture_kind: BrushTextureKind::CharcoalGrain,
+        binary_mode: true,
+        pigment_mix: 0.4,
+        pigment_luminance_preserve: 0.7,
+        dual_tip_strength: 0.78,
+        dual_tip_scale: 0.85,
+        dual_tip_rotation: 0.42,
+        dual_tip_offset: [0.25, 0.62],
+        dual_tip_blend: DualBrushBlendMode::Overlay,
+        ..BrushDab::default()
+    };
+    let packed = GpuLiveDab::from_brush_dab(&dab);
+    assert_eq!(packed.flags & 0x0f, 4); // CharcoalGrain
+    assert_ne!(packed.flags & 0x10, 0); // binary_mode
+    assert_eq!(
+        (packed.flags >> 5) & 0x3,
+        DualBrushBlendMode::Overlay.to_u32()
+    );
+    assert_eq!((packed.flags >> 24) & 0xff, (0.78_f32 * 255.0 + 0.5) as u32);
+    assert!((packed.dual_scale - 0.85).abs() < 1e-6);
+    assert!((packed.dual_rotation - 0.42).abs() < 1e-6);
+    assert!((packed.dual_offset_x - 0.25).abs() < 1e-6);
+    assert!((packed.dual_offset_y - 0.62).abs() < 1e-6);
+
+    // Inactive dual tip packs strength == 0.
+    let inactive_packed = GpuLiveDab::from_brush_dab(&BrushDab::default());
+    assert_eq!((inactive_packed.flags >> 24) & 0xff, 0);
+
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => e,
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+
+    let cw = 256u32;
+    let ch = 256u32;
+    let primary_tip = CustomBrushTip::builtin_flat_bristle();
+    let dual_tip = CustomBrushTip::builtin_charcoal_rough();
+    let mut renderer = engine
+        .create_present_renderer(wgpu::TextureFormat::Bgra8UnormSrgb, cw, ch)
+        .unwrap();
+    renderer.set_live_brush_assets_with_dual_tip_for_test(
+        &engine.device,
+        &engine.queue,
+        Some(&primary_tip),
+        None,
+        Some(&dual_tip),
+    );
+
+    let canvas = vec![255u8; (cw * ch * 4) as usize];
+    let live_dab = GpuLiveDab::from_brush_dab(&BrushDab {
+        x: 128.0,
+        y: 128.0,
+        radius: 40.0,
+        opacity: 0.95,
+        hardness: 0.5,
+        color: [0.1, 0.25, 0.9, 1.0],
+        roundness: 0.7,
+        rotation: 0.3,
+        dual_tip_strength: 0.85,
+        dual_tip_scale: 0.75,
+        dual_tip_rotation: 0.55,
+        dual_tip_offset: [0.2, 0.4],
+        dual_tip_blend: DualBrushBlendMode::Multiply,
+        ..BrushDab::default()
+    });
+    let live_out = renderer.render_live_dab_offscreen_for_test(
+        &engine.device,
+        &engine.queue,
+        &canvas,
+        &[live_dab],
+        &centered_uniforms(cw, ch, cw, ch, 1.0, 0.0),
+        cw,
+        ch,
+    );
+    let mut min_blue_delta = i32::MAX;
+    let mut max_blue_delta = 0i32;
+    for y in 110..=146u32 {
+        for x in 110..=146u32 {
+            let idx = ((y * cw + x) * 4) as usize;
+            let delta = i32::from(live_out[idx + 2]) - i32::from(live_out[idx]);
+            min_blue_delta = min_blue_delta.min(delta);
+            max_blue_delta = max_blue_delta.max(delta);
+        }
+    }
+    assert!(
+        max_blue_delta >= 40 && min_blue_delta < max_blue_delta,
+        "expected dual-tip modulated blue live dab, got min={min_blue_delta} max={max_blue_delta}"
+    );
+
+    // Compare against primary-only render of the same dab to prove dual-tip actually cuts out.
+    renderer.set_live_brush_assets_with_dual_tip_for_test(
+        &engine.device,
+        &engine.queue,
+        Some(&primary_tip),
+        None,
+        None,
+    );
+    let primary_only_dab = GpuLiveDab::from_brush_dab(&BrushDab {
+        x: 128.0,
+        y: 128.0,
+        radius: 40.0,
+        opacity: 0.95,
+        hardness: 0.5,
+        color: [0.1, 0.25, 0.9, 1.0],
+        roundness: 0.7,
+        rotation: 0.3,
+        ..BrushDab::default()
+    });
+    let primary_out = renderer.render_live_dab_offscreen_for_test(
+        &engine.device,
+        &engine.queue,
+        &canvas,
+        &[primary_only_dab],
+        &centered_uniforms(cw, ch, cw, ch, 1.0, 0.0),
+        cw,
+        ch,
+    );
+    let mut cutout_diff_pixels = 0usize;
+    for y in 96..=160u32 {
+        for x in 96..=160u32 {
+            let idx = ((y * cw + x) * 4) as usize;
+            if i32::from(live_out[idx]) > i32::from(primary_out[idx]) + 8 {
+                cutout_diff_pixels += 1;
+            }
+        }
+    }
+    assert!(
+        cutout_diff_pixels >= 100,
+        "expected dual-tip to visibly cut out primary live dab, diff_pixels={cutout_diff_pixels}"
+    );
+}
+
+#[test]
+fn m9_03_gpu_wet_mix_color_dynamics_uses_per_dab_rgb() {
+    use saier_brush::{apply_mixing_dab_with_dual_tip, SmudgeConfig, SmudgeState};
+
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => e,
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+
+    let cfg = SmudgeConfig {
+        persistence: 0.65,
+        strength: 0.92,
+        hardness: 0.85,
+        paint_load: [0.0, 0.0, 0.0, 0.85],
+        blending: 0.45,
+        dilution: 0.0,
+        keep_opacity: false,
+        ..SmudgeConfig::default()
+    };
+
+    let dabs = vec![
+        BrushDab {
+            x: 64.0,
+            y: 128.0,
+            radius: 20.0,
+            opacity: 0.95,
+            hardness: 0.85,
+            color: [0.95, 0.08, 0.08, 1.0],
+            ..BrushDab::default()
+        },
+        BrushDab {
+            x: 128.0,
+            y: 128.0,
+            radius: 20.0,
+            opacity: 0.95,
+            hardness: 0.85,
+            color: [0.08, 0.9, 0.15, 1.0],
+            ..BrushDab::default()
+        },
+        BrushDab {
+            x: 192.0,
+            y: 128.0,
+            radius: 20.0,
+            opacity: 0.95,
+            hardness: 0.85,
+            color: [0.08, 0.15, 0.95, 1.0],
+            ..BrushDab::default()
+        },
+    ];
+
+    let coord = TileCoord { x: 0, y: 0 };
+    let mut cpu_tiles = HashMap::new();
+    let mut cpu_state = SmudgeState::new();
+    for dab in &dabs {
+        apply_mixing_dab_with_dual_tip(
+            &mut cpu_tiles,
+            None,
+            &mut cpu_state,
+            &cfg,
+            dab,
+            false,
+            None,
+            None,
+            None,
+            None,
+        );
+    }
+
+    let mut gpu_session =
+        engine.begin_wet_mix_session_with_dual_tip(256, 256, cfg, false, false, None, None, None);
+    assert!(gpu_session.ensure_tile_uploaded(coord, None, None, None));
+    gpu_session.submit_dabs(&dabs);
+    let (gpu_tiles_vec, gpu_state) = gpu_session.finish_and_readback().unwrap();
+    let gpu_tiles: HashMap<TileCoord, TileBuffer> = gpu_tiles_vec.into_iter().collect();
+
+    assert!(gpu_state.initialized && cpu_state.initialized);
+    assert_tile_parity(
+        &cpu_tiles[&coord],
+        &gpu_tiles[&coord],
+        514,
+        "wet_mix_color_dynamics",
+    );
+
+    // Verify all 3 hue regions are distinct on the empty layer.
+    let t = &gpu_tiles[&coord];
+    let p_red = t.get_pixel(64, 128);
+    let p_green = t.get_pixel(128, 128);
+    let p_blue = t.get_pixel(192, 128);
+    assert!(p_red[0] > p_red[1] && p_red[0] > p_red[2]);
+    assert!(p_green[1] > p_green[0] && p_green[1] > p_green[2]);
+    assert!(p_blue[2] > p_blue[0] && p_blue[2] > p_blue[1]);
+}
+
+#[test]
+fn m9_03_binary_mode_half_strength_dual_brush_matches_across_cpu_and_gpu() {
+    use saier_brush::{
+        apply_mixing_dab_with_dual_tip, rasterize_dab_into_tile_with_tips, DualBrushBlendMode,
+        SmudgeConfig, SmudgeState,
+    };
+
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => e,
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+
+    let primary_tip = CustomBrushTip::new("solid1", "Solid", 1, 1, vec![255]).unwrap();
+    let black_dual = CustomBrushTip::new("black1", "Black", 1, 1, vec![0]).unwrap();
+
+    let dab = BrushDab {
+        x: 128.0,
+        y: 128.0,
+        radius: 16.0,
+        opacity: 1.0,
+        hardness: 1.0,
+        color: [0.9, 0.1, 0.1, 1.0],
+        binary_mode: true,
+        dual_tip_strength: 0.5,
+        dual_tip_scale: 1.0,
+        dual_tip_blend: DualBrushBlendMode::Multiply,
+        ..BrushDab::default()
+    };
+
+    let coord = TileCoord { x: 0, y: 0 };
+
+    // 1. CPU tile rasterize
+    let mut cpu_tile = TileBuffer::new_empty();
+    rasterize_dab_into_tile_with_tips(
+        &mut cpu_tile,
+        coord,
+        &dab,
+        false,
+        false,
+        None,
+        None,
+        Some(&primary_tip),
+        Some(&black_dual),
+    );
+    assert_eq!(
+        cpu_tile.get_pixel(128, 128)[3],
+        0,
+        "canonical strength=0.5 (128/255) with black secondary should fall below 0.5"
+    );
+
+    // 2. GPU tile compute
+    let gpu_tile = engine
+        .dispatch_brush_dabs_on_tile_with_dual_tip(
+            &TileBuffer::new_empty(),
+            coord,
+            &[dab],
+            false,
+            false,
+            None,
+            Some(&primary_tip),
+            Some(&black_dual),
+        )
+        .unwrap();
+    assert_eq!(gpu_tile.get_pixel(128, 128)[3], 0);
+
+    // 3. GPU live overlay
+    let cw = 256u32;
+    let ch = 256u32;
+    let mut renderer = engine
+        .create_present_renderer(wgpu::TextureFormat::Bgra8UnormSrgb, cw, ch)
+        .unwrap();
+    renderer.set_live_brush_assets_with_dual_tip_for_test(
+        &engine.device,
+        &engine.queue,
+        Some(&primary_tip),
+        None,
+        Some(&black_dual),
+    );
+    let canvas = vec![255u8; (cw * ch * 4) as usize];
+    let live_out = renderer.render_live_dab_offscreen_for_test(
+        &engine.device,
+        &engine.queue,
+        &canvas,
+        &[GpuLiveDab::from_brush_dab(&dab)],
+        &centered_uniforms(cw, ch, cw, ch, 1.0, 0.0),
+        cw,
+        ch,
+    );
+    let center_idx = ((128 * cw + 128) * 4) as usize;
+    assert_eq!(
+        live_out[center_idx], 255,
+        "live dab should also discard binary pixel at strength=0.5"
+    );
+
+    // 4. CPU vs GPU wet mix
+    let cfg = SmudgeConfig {
+        paint_load: [0.9, 0.1, 0.1, 1.0],
+        strength: 1.0,
+        ..SmudgeConfig::default()
+    };
+    let mut cpu_wet = HashMap::new();
+    let mut cpu_state = SmudgeState::new();
+    apply_mixing_dab_with_dual_tip(
+        &mut cpu_wet,
+        None,
+        &mut cpu_state,
+        &cfg,
+        &dab,
+        false,
+        None,
+        None,
+        Some(&primary_tip),
+        Some(&black_dual),
+    );
+    assert_eq!(
+        cpu_wet.get(&coord).map_or(0, |t| t.get_pixel(128, 128)[3]),
+        0
+    );
+
+    let mut gpu_wet = engine.begin_wet_mix_session_with_dual_tip(
+        256,
+        256,
+        cfg,
+        false,
+        false,
+        None,
+        Some(&primary_tip),
+        Some(&black_dual),
+    );
+    assert!(gpu_wet.ensure_tile_uploaded(coord, None, None, None));
+    gpu_wet.submit_dabs(&[dab]);
+    let (gpu_wet_vec, _) = gpu_wet.finish_and_readback().unwrap();
+    let gpu_wet_map: HashMap<TileCoord, TileBuffer> = gpu_wet_vec.into_iter().collect();
+    assert_eq!(
+        gpu_wet_map
+            .get(&coord)
+            .map_or(0, |t| t.get_pixel(128, 128)[3]),
+        0
+    );
+}

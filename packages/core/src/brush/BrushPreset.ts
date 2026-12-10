@@ -48,6 +48,7 @@ export type BrushCapability
     | 'angle-follow'
     | 'scatter'
     | 'color-jitter'
+    | 'dual-brush'
     | 'smudge'
     | 'wet-edge'
     | 'pressure-curves'
@@ -56,6 +57,8 @@ export type BrushCapability
     | 'tilt-dynamics'
     | 'water-diffusion'
     | 'impasto'
+
+export type DualBrushBlendMode = 'multiply' | 'subtract' | 'min' | 'overlay'
 
 export type BuiltinBrushPresetEngine = 'simple' | 'airbrush' | 'calligraphy' | 'smudge'
 
@@ -133,8 +136,28 @@ export interface BrushPreset {
   saturationJitter?: number
   /** Deterministic per-dab lightness jitter `0..1`. */
   lightnessJitter?: number
+  /** Deterministic per-dab foreground/background color mix jitter `0..1`. */
+  fgBgJitter?: number
+  /** Pressure-driven foreground/background or hue/value color shift `-1..1`. */
+  colorPressureShift?: number
+  /** Velocity-driven foreground/background or hue/value color shift `-1..1`. */
+  colorVelocityShift?: number
+  /** Secondary dual-brush tip id. */
+  dualTipId?: string
+  /** Secondary dual-brush tip scale relative to primary dab size `0.1..4`. */
+  dualTipScale?: number
+  /** Secondary dual-brush tip scatter multiplier `0..2`. */
+  dualTipScatter?: number
+  /** Secondary dual-brush tip rotation in radians. */
+  dualTipRotation?: number
+  /** Secondary dual-brush modulation strength `0..1`. */
+  dualTipStrength?: number
+  /** Secondary dual-brush alpha blend mode. */
+  dualTipBlend?: DualBrushBlendMode
   /** Deterministic PRNG seed for jitter & scatter. */
   seed?: number
+  /** Lossless 64-bit unsigned PRNG seed as 1-16 hex digits (without `0x` prefix). */
+  seedHex?: string
   /** Canvas pickup amount for future smudge / color-mixing engines, `0..1`. */
   smudge?: number
   /** Brush's own color contribution when mixing sampled color, `0..1`. */
@@ -231,6 +254,24 @@ export interface BrushPresetSummary {
   impastoDepth?: number
   /** Impasto specular glossiness for directional relief shading, `0..1`. */
   impastoGloss?: number
+  /** Deterministic per-dab foreground/background color mix jitter `0..1`. */
+  fgBgJitter?: number
+  /** Pressure-driven color shift `-1..1`. */
+  colorPressureShift?: number
+  /** Velocity-driven color shift `-1..1`. */
+  colorVelocityShift?: number
+  /** Secondary dual-brush tip id. */
+  dualTipId?: string
+  /** Secondary dual-brush tip scale relative to primary dab size `0.1..4`. */
+  dualTipScale?: number
+  /** Secondary dual-brush tip scatter multiplier `0..2`. */
+  dualTipScatter?: number
+  /** Secondary dual-brush tip rotation in radians. */
+  dualTipRotation?: number
+  /** Secondary dual-brush modulation strength `0..1`. */
+  dualTipStrength?: number
+  /** Secondary dual-brush alpha blend mode. */
+  dualTipBlend?: DualBrushBlendMode
   author?: BrushAuthor
   license?: BrushLicense
   description?: string
@@ -655,8 +696,18 @@ export function inferBrushCapabilities(preset: BrushPreset): BrushCapability[] {
     caps.add('scatter')
   if ((preset.sizeJitter ?? 0) > 0 || (preset.opacityJitter ?? 0) > 0 || (preset.angleJitter ?? 0) > 0)
     caps.add('dynamics-jitter')
-  if ((preset.hueJitter ?? 0) > 0 || (preset.saturationJitter ?? 0) > 0 || (preset.lightnessJitter ?? 0) > 0)
+  if (
+    (preset.hueJitter ?? 0) > 0
+    || (preset.saturationJitter ?? 0) > 0
+    || (preset.lightnessJitter ?? 0) > 0
+    || (preset.fgBgJitter ?? 0) > 0
+    || Math.abs(preset.colorPressureShift ?? 0) > 0
+    || Math.abs(preset.colorVelocityShift ?? 0) > 0
+  ) {
     caps.add('color-jitter')
+  }
+  if (Boolean(preset.dualTipId) && (preset.dualTipStrength ?? 0) > 0)
+    caps.add('dual-brush')
   if (preset.sizeCurve || preset.opacityCurve || preset.pressureCurve)
     caps.add('pressure-curves')
   if (preset.paperTextureId && (preset.paperTextureStrength ?? 0) > 0)
@@ -712,6 +763,15 @@ export function toBrushPresetSummary(
     ...(preset.backrunStrength !== undefined ? { backrunStrength: preset.backrunStrength } : {}),
     ...(preset.impastoDepth !== undefined ? { impastoDepth: preset.impastoDepth } : {}),
     ...(preset.impastoGloss !== undefined ? { impastoGloss: preset.impastoGloss } : {}),
+    ...(preset.fgBgJitter !== undefined ? { fgBgJitter: preset.fgBgJitter } : {}),
+    ...(preset.colorPressureShift !== undefined ? { colorPressureShift: preset.colorPressureShift } : {}),
+    ...(preset.colorVelocityShift !== undefined ? { colorVelocityShift: preset.colorVelocityShift } : {}),
+    ...(preset.dualTipId !== undefined ? { dualTipId: preset.dualTipId } : {}),
+    ...(preset.dualTipScale !== undefined ? { dualTipScale: preset.dualTipScale } : {}),
+    ...(preset.dualTipScatter !== undefined ? { dualTipScatter: preset.dualTipScatter } : {}),
+    ...(preset.dualTipRotation !== undefined ? { dualTipRotation: preset.dualTipRotation } : {}),
+    ...(preset.dualTipStrength !== undefined ? { dualTipStrength: preset.dualTipStrength } : {}),
+    ...(preset.dualTipBlend !== undefined ? { dualTipBlend: preset.dualTipBlend } : {}),
     ...(preset.author ? { author: { ...preset.author } } : {}),
     ...(preset.license ? { license: preset.license } : {}),
     ...(preset.description ? { description: preset.description } : {}),

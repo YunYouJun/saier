@@ -151,6 +151,8 @@ pub struct BrushSyncEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tip: Option<CustomBrushTip>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dual_tip: Option<CustomBrushTip>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon_png_base64: Option<String>,
@@ -240,6 +242,18 @@ impl ArtistLibraryState {
         icon_id: Option<String>,
         icon_png_base64: Option<String>,
     ) {
+        self.record_brush_upsert_with_tips(stamp, preset, tip, None, icon_id, icon_png_base64);
+    }
+
+    pub fn record_brush_upsert_with_tips(
+        &mut self,
+        stamp: LwwStamp,
+        preset: BrushPreset,
+        tip: Option<CustomBrushTip>,
+        dual_tip: Option<CustomBrushTip>,
+        icon_id: Option<String>,
+        icon_png_base64: Option<String>,
+    ) {
         self.brushes.insert(
             preset.id.clone(),
             BrushSyncEntry {
@@ -247,6 +261,7 @@ impl ArtistLibraryState {
                 deleted: false,
                 preset: Some(preset),
                 tip,
+                dual_tip,
                 icon_id,
                 icon_png_base64,
             },
@@ -261,6 +276,7 @@ impl ArtistLibraryState {
                 deleted: true,
                 preset: None,
                 tip: None,
+                dual_tip: None,
                 icon_id: None,
                 icon_png_base64: None,
             },

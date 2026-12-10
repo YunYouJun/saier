@@ -35,6 +35,7 @@ export {
   createDefaultBrushPresetRegistry,
   DEFAULT_BRUSH_PRESET_ID,
   DEFAULT_BRUSH_PRESETS,
+  type DualBrushBlendMode,
   inferBrushCapabilities,
   isSyncableBrushPreset,
   toBrushPresetSummary,

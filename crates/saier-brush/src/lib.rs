@@ -23,13 +23,14 @@ pub use liquify::{apply_liquify_dab, LiquifyMode, LiquifyParams};
 pub use media_physics::{
     diffuse_watercolor_buffers, diffuse_watercolor_tiles, diffuse_watercolor_tiles_with_solver,
     diffusion_step_count, dry_media_tile_buffer, sample_paper_height, stamp_media_dab,
-    stamp_media_dab_with_alpha_lock, MediaPhysicsParams, BACKRUN_CENTER_DILUTE,
-    BACKRUN_EDGE_STRENGTH, DIFFUSION_BASE_RATE, DIFFUSION_PAPER_RESISTANCE,
+    stamp_media_dab_with_alpha_lock, stamp_media_dab_with_tips_and_alpha_lock, MediaPhysicsParams,
+    BACKRUN_CENTER_DILUTE, BACKRUN_EDGE_STRENGTH, DIFFUSION_BASE_RATE, DIFFUSION_PAPER_RESISTANCE,
     GRANULATION_MOD_STRENGTH, IMPASTO_RIDGE_BOOST, MAX_DIFFUSION_CHUNK_DIM,
 };
 pub use package::{
-    export_single_preset_package, parse_brush_package_json, BrushBitmapAssetV1, BrushPackageError,
-    BrushPackagePresetV1, BrushPackageV1, DecodedBrushPackage, SAIER_BRUSH_PACKAGE_FORMAT,
+    export_single_preset_package, export_single_preset_package_with_tips, parse_brush_package_json,
+    BrushBitmapAssetV1, BrushPackageError, BrushPackagePresetV1, BrushPackageV1,
+    DecodedBrushPackage, SAIER_BRUSH_PACKAGE_FORMAT,
 };
 pub use pigment::{
     composite_pigment_over_premul, mix_linear_rgb_with_pigment, mix_pigment_linear_rgb,
@@ -39,16 +40,17 @@ pub use predictor::StrokePredictor;
 pub use ring_buffer::{RingConsumer, RingProducer, SpscRingBuffer};
 pub use rng::SplitMix64;
 pub use smudge::{
-    apply_blur_dab, apply_mixing_dab, apply_smudge_dab, apply_smudge_dab_masked,
-    apply_smudge_dab_with_source, sample_tile_disk_color, touched_tile_range_for_disk,
-    SmudgeConfig, SmudgeState,
+    apply_blur_dab, apply_mixing_dab, apply_mixing_dab_with_dual_tip, apply_smudge_dab,
+    apply_smudge_dab_masked, apply_smudge_dab_with_source, sample_tile_disk_color,
+    touched_tile_range_for_disk, SmudgeConfig, SmudgeState,
 };
 pub use stroke::{
+    apply_color_dynamics, canonical_dual_tip_strength, combine_dual_brush_alpha,
     effective_texture_strength, evaluate_tilt, rasterize_dab_into_tile,
     rasterize_dab_into_tile_with_options, rasterize_dab_into_tile_with_tip,
-    subdivide_catmull_rom_segment, touched_tile_range_for_dab, touched_tiles_for_dab,
-    transform_tilt_to_doc, BrushAuthor, BrushDab, BrushPreset, DabGenerator, TiltSample,
-    TILT_DEADZONE,
+    rasterize_dab_into_tile_with_tips, subdivide_catmull_rom_segment, touched_tile_range_for_dab,
+    touched_tiles_for_dab, transform_tilt_to_doc, BrushAuthor, BrushDab, BrushPreset, DabGenerator,
+    DualBrushBlendMode, TiltSample, TILT_DEADZONE,
 };
 pub use texture::{sample_brush_texture, BrushTextureKind, CustomBrushTexture, CustomBrushTip};
 pub use vector_edit::{

@@ -197,9 +197,7 @@ private struct WorkspaceCommands: Commands {
             .disabled(!(model?.snapshot.canRedo ?? false))
         }
 
-        CommandGroup(after: .undoRedo) {
-            Divider()
-
+        CommandGroup(replacing: .pasteboard) {
             Button(L10n.pick(isZh, "剪切选区", "Cut")) {
                 model?.cutSelection()
             }
@@ -216,8 +214,17 @@ private struct WorkspaceCommands: Commands {
                 model?.pasteClipboard()
             }
             .keyboardShortcut("v", modifiers: [.command])
-            .disabled(!(model?.snapshot.hasClipboard ?? false))
+            .disabled(model == nil)
 
+            if let activeId = snap.activeLayerId {
+                Button(L10n.pick(isZh, snap.hasSelection ? "清除选区内容" : "清空当前图层", snap.hasSelection ? "Clear Selection" : "Clear Layer")) {
+                    model?.clearLayer(activeId)
+                }
+                .disabled(model == nil)
+            }
+        }
+
+        CommandGroup(after: .pasteboard) {
             Divider()
 
             Button(L10n.pick(isZh, "自由变换", "Free Transform")) {

@@ -504,6 +504,20 @@ pub struct CustomBrushIconAsset {
     pub rgba: Vec<u8>,
 }
 
+/// Lightweight screen-space selection overlay snapshot for high-frequency interactive rendering
+/// without rebuilding full studio view models (layers, fonts, themes, keymaps, thumbnails).
+#[derive(Clone, Debug, Default)]
+pub struct SelectionOverlayView {
+    pub has_selection: bool,
+    pub selection_drag_active: bool,
+    pub selection_loops_screen: Vec<Vec<[f32; 2]>>,
+    pub active_rect_preview_screen: Option<[[f32; 2]; 4]>,
+    pub active_lasso_preview_screen: Vec<[f32; 2]>,
+    pub active_selection_preview_closed: bool,
+    pub active_selection_drag_op: Option<SelectionOp>,
+    pub active_selection_size_doc: Option<[u32; 2]>,
+}
+
 /// Pure read-only UI ViewModel consumed by any thin frontend skin (`egui`, `GPUI`, etc.).
 #[derive(Clone, Debug)]
 pub struct StudioViewModel {
@@ -4705,12 +4719,133 @@ impl StudioController {
         self.flip_h
     }
 
-    /// Returns `true` when any screen-space canvas overlay currently needs reprojection on viewport moves.
+    /// Returns `true` when either a committed selection contour or an active selection drag preview
+    /// is visible on canvas.
     #[must_use]
-    pub fn has_viewport_overlays(&self) -> bool {
+    pub fn has_selection_overlay(&self) -> bool {
+        !self.selection_loops_doc.is_empty() || self.active_selection_drag.is_some()
+    }
+
+    /// Projects ONLY the selection contours and active drag preview into screen space without
+    /// scanning layers, fonts, themes, or keymaps (designed for 120Hz native overlay updates).
+    #[must_use]
+    pub fn selection_overlay_view(&self) -> SelectionOverlayView {
+        let selection_loops_screen: Vec<Vec<[f32; 2]>> = self
+            .selection_loops_doc
+            .iter()
+            .map(|loop_pts| {
+                loop_pts
+                    .iter()
+                    .map(|&[dx, dy]| self.doc_to_screen(dx, dy))
+                    .collect()
+            })
+            .collect();
+
+        let (
+            active_rect_preview_screen,
+            active_lasso_preview_screen,
+            active_selection_preview_closed,
+            active_selection_drag_op,
+            active_selection_size_doc,
+        ) = match &self.active_selection_drag {
+            Some(drag @ SelectionDragState::Rect { .. }) => {
+                let [x0, y0, x1, y1] = drag
+                    .resolved_clamped_box(
+                        self.shift_held,
+                        self.alt_held,
+                        self.canvas_w as f32,
+                        self.canvas_h as f32,
+                    )
+                    .unwrap_or([0.0; 4]);
+                let w = (x1.ceil() - x0.floor()).max(0.0) as u32;
+                let h = (y1.ceil() - y0.floor()).max(0.0) as u32;
+                (
+                    Some([
+                        self.doc_to_screen(x0, y0),
+                        self.doc_to_screen(x1, y0),
+                        self.doc_to_screen(x1, y1),
+                        self.doc_to_screen(x0, y1),
+                    ]),
+                    Vec::new(),
+                    true,
+                    Some(drag.op()),
+                    Some([w, h]),
+                )
+            }
+            Some(drag @ SelectionDragState::Ellipse { .. }) => {
+                // Keep unclamped ellipse geometry so 1:1 circles near canvas edges stay circular
+                // rather than squashing; rasterization clips pixels cleanly to the document bounds.
+                let [x0, y0, x1, y1] = drag
+                    .resolved_raw_box(self.shift_held, self.alt_held)
+                    .unwrap_or([0.0; 4]);
+                let cx = (x0 + x1) * 0.5;
+                let cy = (y0 + y1) * 0.5;
+                let rx = (x1 - x0) * 0.5;
+                let ry = (y1 - y0) * 0.5;
+                let w = (x1 - x0).max(0.0).round() as u32;
+                let h = (y1 - y0).max(0.0).round() as u32;
+                let pts = (0..64)
+                    .map(|i| {
+                        let a = (i as f32) * std::f32::consts::TAU / 64.0;
+                        self.doc_to_screen(cx + a.cos() * rx, cy + a.sin() * ry)
+                    })
+                    .collect();
+                (None, pts, true, Some(drag.op()), Some([w, h]))
+            }
+            Some(SelectionDragState::Lasso { points, op }) => {
+                let size_doc = if points.len() >= 2 {
+                    let mut min_x = f32::INFINITY;
+                    let mut min_y = f32::INFINITY;
+                    let mut max_x = f32::NEG_INFINITY;
+                    let mut max_y = f32::NEG_INFINITY;
+                    for &[px, py] in points {
+                        min_x = min_x.min(px);
+                        min_y = min_y.min(py);
+                        max_x = max_x.max(px);
+                        max_y = max_y.max(py);
+                    }
+                    let cx0 = min_x.clamp(0.0, self.canvas_w as f32);
+                    let cy0 = min_y.clamp(0.0, self.canvas_h as f32);
+                    let cx1 = max_x.clamp(0.0, self.canvas_w as f32);
+                    let cy1 = max_y.clamp(0.0, self.canvas_h as f32);
+                    Some([
+                        (cx1.ceil() - cx0.floor()).max(0.0) as u32,
+                        (cy1.ceil() - cy0.floor()).max(0.0) as u32,
+                    ])
+                } else {
+                    None
+                };
+                (
+                    None,
+                    points
+                        .iter()
+                        .map(|&[dx, dy]| self.doc_to_screen(dx, dy))
+                        .collect(),
+                    false,
+                    Some(*op),
+                    size_doc,
+                )
+            }
+            None => (None, Vec::new(), false, None, None),
+        };
+
+        SelectionOverlayView {
+            has_selection: !self.selection.is_empty(),
+            selection_drag_active: self.active_selection_drag.is_some(),
+            selection_loops_screen,
+            active_rect_preview_screen,
+            active_lasso_preview_screen,
+            active_selection_preview_closed,
+            active_selection_drag_op,
+            active_selection_size_doc,
+        }
+    }
+
+    /// Returns `true` when any non-selection screen-space canvas overlay currently needs
+    /// reprojection on viewport moves (selection overlays have their own lightweight sync path).
+    #[must_use]
+    pub fn has_non_selection_viewport_overlays(&self) -> bool {
         if self.symmetry.mode != SymmetryMode::None
-            || !self.selection_loops_doc.is_empty()
-            || self.active_selection_drag.is_some()
             || self.free_transform.is_some()
             || self.eyedropper_loupe.is_some()
             || self.text_edit.is_some()
@@ -4778,6 +4913,12 @@ impl StudioController {
         }
 
         false
+    }
+
+    /// Returns `true` when any screen-space canvas overlay currently needs reprojection on viewport moves.
+    #[must_use]
+    pub fn has_viewport_overlays(&self) -> bool {
+        self.has_selection_overlay() || self.has_non_selection_viewport_overlays()
     }
 
     fn has_visible_ruler_in_tree(
@@ -6012,19 +6153,9 @@ impl StudioController {
             valid_selected_ids.sort_by_key(|n| n.0);
         }
 
-        let selection_loops_screen: Vec<Vec<[f32; 2]>> = self
-            .selection_loops_doc
-            .iter()
-            .map(|loop_pts| {
-                loop_pts
-                    .iter()
-                    .map(|&[dx, dy]| self.doc_to_screen(dx, dy))
-                    .collect()
-            })
-            .collect();
-
+        let sel_overlay = self.selection_overlay_view();
         let mut selection_segments_screen = Vec::new();
-        for loop_pts in &selection_loops_screen {
+        for loop_pts in &sel_overlay.selection_loops_screen {
             if loop_pts.len() >= 2 {
                 for i in 0..loop_pts.len() {
                     selection_segments_screen
@@ -6032,94 +6163,12 @@ impl StudioController {
                 }
             }
         }
-
-        let (
-            active_rect_preview_screen,
-            active_lasso_preview_screen,
-            active_selection_preview_closed,
-            active_selection_drag_op,
-            active_selection_size_doc,
-        ) = match &self.active_selection_drag {
-            Some(drag @ SelectionDragState::Rect { .. }) => {
-                let [x0, y0, x1, y1] = drag
-                    .resolved_clamped_box(
-                        self.shift_held,
-                        self.alt_held,
-                        self.canvas_w as f32,
-                        self.canvas_h as f32,
-                    )
-                    .unwrap_or([0.0; 4]);
-                let w = (x1.ceil() - x0.floor()).max(0.0) as u32;
-                let h = (y1.ceil() - y0.floor()).max(0.0) as u32;
-                (
-                    Some([
-                        self.doc_to_screen(x0, y0),
-                        self.doc_to_screen(x1, y0),
-                        self.doc_to_screen(x1, y1),
-                        self.doc_to_screen(x0, y1),
-                    ]),
-                    Vec::new(),
-                    true,
-                    Some(drag.op()),
-                    Some([w, h]),
-                )
-            }
-            Some(drag @ SelectionDragState::Ellipse { .. }) => {
-                // Keep unclamped ellipse geometry so 1:1 circles near canvas edges stay circular
-                // rather than squashing; rasterization clips pixels cleanly to the document bounds.
-                let [x0, y0, x1, y1] = drag
-                    .resolved_raw_box(self.shift_held, self.alt_held)
-                    .unwrap_or([0.0; 4]);
-                let cx = (x0 + x1) * 0.5;
-                let cy = (y0 + y1) * 0.5;
-                let rx = (x1 - x0) * 0.5;
-                let ry = (y1 - y0) * 0.5;
-                let w = (x1 - x0).max(0.0).round() as u32;
-                let h = (y1 - y0).max(0.0).round() as u32;
-                let pts = (0..64)
-                    .map(|i| {
-                        let a = (i as f32) * std::f32::consts::TAU / 64.0;
-                        self.doc_to_screen(cx + a.cos() * rx, cy + a.sin() * ry)
-                    })
-                    .collect();
-                (None, pts, true, Some(drag.op()), Some([w, h]))
-            }
-            Some(SelectionDragState::Lasso { points, op }) => {
-                let size_doc = if points.len() >= 2 {
-                    let mut min_x = f32::INFINITY;
-                    let mut min_y = f32::INFINITY;
-                    let mut max_x = f32::NEG_INFINITY;
-                    let mut max_y = f32::NEG_INFINITY;
-                    for &[px, py] in points {
-                        min_x = min_x.min(px);
-                        min_y = min_y.min(py);
-                        max_x = max_x.max(px);
-                        max_y = max_y.max(py);
-                    }
-                    let cx0 = min_x.clamp(0.0, self.canvas_w as f32);
-                    let cy0 = min_y.clamp(0.0, self.canvas_h as f32);
-                    let cx1 = max_x.clamp(0.0, self.canvas_w as f32);
-                    let cy1 = max_y.clamp(0.0, self.canvas_h as f32);
-                    Some([
-                        (cx1.ceil() - cx0.floor()).max(0.0) as u32,
-                        (cy1.ceil() - cy0.floor()).max(0.0) as u32,
-                    ])
-                } else {
-                    None
-                };
-                (
-                    None,
-                    points
-                        .iter()
-                        .map(|&[dx, dy]| self.doc_to_screen(dx, dy))
-                        .collect(),
-                    false,
-                    Some(*op),
-                    size_doc,
-                )
-            }
-            None => (None, Vec::new(), false, None, None),
-        };
+        let selection_loops_screen = sel_overlay.selection_loops_screen;
+        let active_rect_preview_screen = sel_overlay.active_rect_preview_screen;
+        let active_lasso_preview_screen = sel_overlay.active_lasso_preview_screen;
+        let active_selection_preview_closed = sel_overlay.active_selection_preview_closed;
+        let active_selection_drag_op = sel_overlay.active_selection_drag_op;
+        let active_selection_size_doc = sel_overlay.active_selection_size_doc;
 
         let (
             free_transform_active,
@@ -9759,7 +9808,9 @@ impl StudioController {
             StudioAction::OpenExternalFile(path) => {
                 self.handle_open_external_file(&path, viewport_w, viewport_h);
             }
-            StudioAction::CopySelection => self.copy_selection(),
+            StudioAction::CopySelection => {
+                let _ = self.copy_selection();
+            }
             StudioAction::CutSelection => self.cut_selection(),
             StudioAction::PasteClipboard => self.paste_clipboard(),
             StudioAction::DuplicateLayer(id) => self.duplicate_layer(id),
@@ -12252,6 +12303,18 @@ impl StudioController {
                         return;
                     }
                     if let Ok(session) = LiveStrokeSession::begin(&snap, self.active_layer, erase) {
+                        if !self.selection.is_empty()
+                            && self.selection.alpha_at(dx as i32, dy as i32) <= 0.0
+                        {
+                            self.status_message = self
+                                .locale
+                                .pick(
+                                    "当前存在选区，仅选区内可绘制（按 ⌘D 或 Esc 取消选区）",
+                                    "Active selection clips painting to inside (press ⌘D or Esc to deselect)",
+                                )
+                                .to_owned();
+                        }
+                        self.clear_live_media_state();
                         self.gpu_live_stroke_active = self.can_start_gpu_live_stroke(&snap, erase);
                         if self.gpu_live_stroke_active {
                             self.gpu_live_stroke_dabs.clear();
@@ -22698,23 +22761,23 @@ impl StudioController {
         })
     }
 
-    fn copy_selection(&mut self) {
+    fn copy_selection(&mut self) -> bool {
         let loc = self.locale;
         let Ok(snap) = self.router.store().snapshot("main") else {
-            return;
+            return false;
         };
         let Some(node) = snap.node(self.active_layer) else {
-            return;
+            return false;
         };
         let Some(tiles) = node.tiles() else {
             self.status_message = loc
                 .pick("当前图层不支持复制像素", "Copy requires a raster layer")
                 .to_owned();
-            return;
+            return false;
         };
         let Some(bounds) = self.selection_or_layer_bounds(tiles) else {
             self.status_message = loc.pick("当前选区或图层为空", "Nothing to copy").to_owned();
-            return;
+            return false;
         };
         let pool = self.router.store().pool();
         let has_sel = !self.selection.is_empty();
@@ -22759,7 +22822,7 @@ impl StudioController {
             self.status_message = loc
                 .pick("选区内没有像素", "No pixels inside selection")
                 .to_owned();
-            return;
+            return false;
         }
         self.clipboard = Some(ClipboardBuffer {
             width: bounds.width,
@@ -22791,10 +22854,13 @@ impl StudioController {
             bounds.width,
             bounds.height
         );
+        true
     }
 
     fn cut_selection(&mut self) {
-        self.copy_selection();
+        if !self.copy_selection() {
+            return;
+        }
         let Some(clip) = self.clipboard.clone() else {
             return;
         };

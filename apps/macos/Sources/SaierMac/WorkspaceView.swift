@@ -31,6 +31,10 @@ struct WorkspaceView: View {
 
                         CanvasOverlayView(model: model)
 
+                        SelectionOverlayCanvas(overlay: model.selectionOverlay)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+
                         if model.isImmersive {
                             VStack {
                                 HStack {
@@ -135,7 +139,7 @@ struct WorkspaceView: View {
                             .padding(14)
                         }
 
-                        if snap.freeTransformActive || snap.textEditOverlay != nil || snap.activeProposalId != nil || snap.replayMode || snap.animation.enabled {
+                        if snap.freeTransformActive || snap.textEditOverlay != nil || snap.hasSelection || snap.activeProposalId != nil || snap.replayMode || snap.animation.enabled {
                             VStack(spacing: MacSpacing.sm) {
                                 Spacer()
                                 if snap.freeTransformActive {
@@ -143,6 +147,9 @@ struct WorkspaceView: View {
                                 }
                                 if snap.textEditOverlay != nil {
                                     TextEditFloatingBar(model: model)
+                                }
+                                if snap.hasSelection && !snap.freeTransformActive && snap.textEditOverlay == nil {
+                                    SelectionFloatingBar(model: model)
                                 }
                                 if snap.activeProposalId != nil {
                                     AiProposalFloatingBar(model: model)

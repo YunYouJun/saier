@@ -110,6 +110,26 @@ private struct BrushInspectorView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
 
+                    if snap.hasSelection {
+                        HStack(spacing: MacSpacing.xs) {
+                            Button(L10n.pick(isZh, "剪切", "Cut")) { model.cutSelection() }
+                            Button(L10n.pick(isZh, "复制", "Copy")) { model.copySelection() }
+                            Button(L10n.pick(isZh, "粘贴", "Paste")) { model.pasteClipboard() }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        HStack(spacing: MacSpacing.xs) {
+                            Button(L10n.pick(isZh, "填充", "Fill")) { model.fillSelection() }
+                            Button(L10n.pick(isZh, "描边", "Stroke")) { model.strokeSelection() }
+                            Button(L10n.pick(isZh, "变换", "Transform")) {
+                                model.beginFreeTransform()
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
                     let selectionHint: String? = switch snap.tool {
                     case "select_rect", "select_ellipse":
                         L10n.pick(isZh, "拖拽：⇧ 加选/等比 · ⌥ 减选/中心 · 空格 平移选框 · Esc 取消", "Drag: ⇧ Add/1:1 · ⌥ Subtract/Center · Space Move · Esc Cancel")

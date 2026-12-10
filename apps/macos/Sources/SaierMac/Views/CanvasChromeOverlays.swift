@@ -1,3 +1,5 @@
+import AppKit
+import QuartzCore
 import SwiftUI
 
 struct CanvasOverlayView: View {
@@ -5,9 +7,8 @@ struct CanvasOverlayView: View {
 
     var body: some View {
         let snap = model.snapshot
-        ZStack {
-            Canvas { context, size in
-                // 1. Symmetry guide lines
+        Canvas { context, size in
+            // 1. Symmetry guide lines
             if snap.symmetryMode != "none" && snap.symmetryAxisScreen.count == 2 {
                 let ax = CGFloat(snap.symmetryAxisScreen[0])
                 let ay = CGFloat(snap.symmetryAxisScreen[1])
@@ -415,237 +416,364 @@ struct CanvasOverlayView: View {
                     context.stroke(caretPath, with: .color(Color.accentColor), lineWidth: 1.8)
                 }
             }
-            }
-
-            SelectionOverlayCanvas(snap: snap)
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
 }
 
-private struct SelectionOverlayCanvas: View {
-    let snap: MacStudioSnapshot
+/// Native AppKit click-through overlay (`hitTest` always returns `nil`) rendering committed
+/// marching-ants selection contours and 120Hz real-time drag previews via CoreGraphics without
+/// SwiftUI `TimelineView` hit-testing interference over `MetalCanvasView`.
+struct SelectionOverlayCanvas: NSViewRepresentable {
+    var overlay: SelectionOverlayState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var hasCommittedSelection: Bool {
-        !snap.resolvedSelectionLoopsScreen.isEmpty || !snap.selectionSegmentsScreen.isEmpty
+    func makeNSView(context: Context) -> SelectionOverlayNSView {
+        SelectionOverlayNSView()
     }
 
-    private var hasActivePreview: Bool {
-        snap.activeRectPreviewScreen != nil || snap.resolvedActiveLassoPreviewScreen.count >= 2
+    func updateNSView(_ nsView: SelectionOverlayNSView, context: Context) {
+        // Track lightweight SelectionOverlayState updates directly (never touches StudioModel.snapshot).
+        let _ = overlay.geometryTick
+        nsView.update(overlay: overlay, reduceMotion: reduceMotion)
     }
 
-    private static func buildCommittedPath(from snap: MacStudioSnapshot) -> Path {
-        var path = Path()
-        let loops = snap.resolvedSelectionLoopsScreen
-        if !loops.isEmpty {
-            for loop in loops where loop.count >= 3 {
-                var started = false
-                for pt in loop where pt.count == 2 {
-                    let cgPt = CGPoint(x: CGFloat(pt[0]), y: CGFloat(pt[1]))
-                    if !started {
-                        path.move(to: cgPt)
-                        started = true
-                    } else {
-                        path.addLine(to: cgPt)
+    static func dismantleNSView(_ nsView: SelectionOverlayNSView, coordinator: ()) {
+        nsView.stopAnimation()
+    }
+}
+
+@MainActor
+final class SelectionOverlayNSView: NSView {
+    private var committedPath: CGPath = CGMutablePath()
+    private var rectQuad: [[Float]]? = nil
+    private var lassoPts: [[Float]] = []
+    private var isClosedPreview: Bool = false
+    private var dragOp: String? = nil
+    private var sizeDoc: [UInt32]? = nil
+    private var selectionDragActive: Bool = false
+    private var reduceMotion: Bool = false
+    private var antsTimer: Timer?
+
+    override var isFlipped: Bool { true }
+    override var isOpaque: Bool { false }
+
+    // 100% AppKit-guaranteed click-through: never intercepts mouse, tablet, or scroll events.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.clear.cgColor
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func update(overlay: SelectionOverlayState, reduceMotion: Bool) {
+        committedPath = overlay.committedCGPath
+        rectQuad = overlay.activeRectPreviewScreen
+        lassoPts = overlay.activeLassoPreviewScreen
+        isClosedPreview = overlay.activeSelectionPreviewClosed
+        dragOp = overlay.activeSelectionDragOp
+        sizeDoc = overlay.activeSelectionSizeDoc
+        selectionDragActive = overlay.selectionDragActive
+        self.reduceMotion = reduceMotion
+
+        let shouldAnimateAnts = !committedPath.isEmpty && !selectionDragActive && !reduceMotion
+        if shouldAnimateAnts {
+            if antsTimer == nil {
+                let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        self?.needsDisplay = true
                     }
                 }
-                if started {
-                    path.closeSubpath()
-                }
+                RunLoop.main.add(timer, forMode: .common)
+                antsTimer = timer
             }
-        } else if !snap.selectionSegmentsScreen.isEmpty {
-            for seg in snap.selectionSegmentsScreen where seg.count == 4 {
-                path.move(to: CGPoint(x: CGFloat(seg[0]), y: CGFloat(seg[1])))
-                path.addLine(to: CGPoint(x: CGFloat(seg[2]), y: CGFloat(seg[3])))
+        } else {
+            stopAnimation()
+        }
+
+        needsDisplay = true
+    }
+
+    func stopAnimation() {
+        antsTimer?.invalidate()
+        antsTimer = nil
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            stopAnimation()
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let hasCommitted = !committedPath.isEmpty
+        let hasRect = rectQuad != nil
+        let hasLasso = lassoPts.count >= 2
+        guard hasCommitted || hasRect || hasLasso else { return }
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+
+        let now = reduceMotion ? 0.0 : CACurrentMediaTime()
+        let committedPhase = CGFloat(-((now * 16.0).truncatingRemainder(dividingBy: 10.0)))
+        let previewPhase = CGFloat(-((now * 18.0).truncatingRemainder(dividingBy: 9.0)))
+
+        // 1. Committed selection marching ants (pre-built continuous closed contour loops)
+        if hasCommitted {
+            ctx.saveGState()
+            ctx.addPath(committedPath)
+            ctx.setStrokeColor(NSColor.black.withAlphaComponent(0.76).cgColor)
+            ctx.setLineWidth(1.15)
+            ctx.strokePath()
+
+            ctx.addPath(committedPath)
+            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.96).cgColor)
+            ctx.setLineWidth(1.0)
+            ctx.setLineDash(phase: committedPhase, lengths: [5.0, 5.0])
+            ctx.strokePath()
+            ctx.restoreGState()
+        }
+
+        // 2. Real-time drag preview (Rect, Ellipse, Lasso) with dual-contrast dashed outline
+        let isSubtract = dragOp == "subtract"
+        let accentCG = NSColor.controlAccentColor.usingColorSpace(.sRGB) ?? NSColor.systemBlue
+        let fillColor: CGColor = isSubtract
+            ? NSColor(srgbRed: 0.94, green: 0.32, blue: 0.28, alpha: 0.10).cgColor
+            : accentCG.withAlphaComponent(0.08).cgColor
+        var hudAnchor: CGPoint?
+
+        if let quad = rectQuad, quad.count == 4 {
+            let cgPts = quad.compactMap { pt -> CGPoint? in
+                guard pt.count == 2 else { return nil }
+                return CGPoint(x: CGFloat(pt[0]), y: CGFloat(pt[1]))
+            }
+            if cgPts.count == 4 {
+                let path = CGMutablePath()
+                path.move(to: cgPts[0])
+                path.addLine(to: cgPts[1])
+                path.addLine(to: cgPts[2])
+                path.addLine(to: cgPts[3])
+                path.closeSubpath()
+
+                ctx.saveGState()
+                ctx.addPath(path)
+                ctx.setFillColor(fillColor)
+                ctx.fillPath()
+
+                ctx.addPath(path)
+                ctx.setStrokeColor(NSColor.black.withAlphaComponent(0.72).cgColor)
+                ctx.setLineWidth(1.2)
+                ctx.strokePath()
+
+                ctx.addPath(path)
+                ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.96).cgColor)
+                ctx.setLineWidth(1.0)
+                ctx.setLineDash(phase: previewPhase, lengths: [5.0, 4.0])
+                ctx.strokePath()
+                ctx.restoreGState()
+                hudAnchor = cgPts[2]
             }
         }
-        return path
+
+        if hasLasso {
+            let cgPts = lassoPts.compactMap { pt -> CGPoint? in
+                guard pt.count == 2 else { return nil }
+                return CGPoint(x: CGFloat(pt[0]), y: CGFloat(pt[1]))
+            }
+            if cgPts.count >= 2 {
+                if isClosedPreview {
+                    let path = CGMutablePath()
+                    path.move(to: cgPts[0])
+                    for pt in cgPts.dropFirst() {
+                        path.addLine(to: pt)
+                    }
+                    path.closeSubpath()
+
+                    ctx.saveGState()
+                    ctx.addPath(path)
+                    ctx.setFillColor(fillColor)
+                    ctx.fillPath()
+
+                    ctx.addPath(path)
+                    ctx.setStrokeColor(NSColor.black.withAlphaComponent(0.72).cgColor)
+                    ctx.setLineWidth(1.2)
+                    ctx.strokePath()
+
+                    ctx.addPath(path)
+                    ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.96).cgColor)
+                    ctx.setLineWidth(1.0)
+                    ctx.setLineDash(phase: previewPhase, lengths: [5.0, 4.0])
+                    ctx.strokePath()
+                    ctx.restoreGState()
+
+                    if let maxX = cgPts.map(\.x).max(), let maxY = cgPts.map(\.y).max() {
+                        hudAnchor = CGPoint(x: maxX, y: maxY)
+                    }
+                } else {
+                    ctx.saveGState()
+                    if cgPts.count >= 3 {
+                        let closedFill = CGMutablePath()
+                        closedFill.move(to: cgPts[0])
+                        for pt in cgPts.dropFirst() {
+                            closedFill.addLine(to: pt)
+                        }
+                        closedFill.closeSubpath()
+                        ctx.addPath(closedFill)
+                        ctx.setFillColor(
+                            isSubtract
+                                ? NSColor(srgbRed: 0.94, green: 0.32, blue: 0.28, alpha: 0.08).cgColor
+                                : accentCG.withAlphaComponent(0.07).cgColor
+                        )
+                        ctx.fillPath(using: .evenOdd)
+                    }
+
+                    // Subtle dashed closing chord
+                    ctx.move(to: cgPts[cgPts.count - 1])
+                    ctx.addLine(to: cgPts[0])
+                    ctx.setStrokeColor(NSColor.black.withAlphaComponent(0.38).cgColor)
+                    ctx.setLineWidth(1.0)
+                    ctx.setLineDash(phase: 0.0, lengths: [3.0, 4.0])
+                    ctx.strokePath()
+
+                    ctx.move(to: cgPts[cgPts.count - 1])
+                    ctx.addLine(to: cgPts[0])
+                    ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.65).cgColor)
+                    ctx.setLineWidth(1.0)
+                    ctx.setLineDash(phase: 1.5, lengths: [3.0, 4.0])
+                    ctx.strokePath()
+
+                    // Active drawn lasso path
+                    let openPath = CGMutablePath()
+                    openPath.move(to: cgPts[0])
+                    for pt in cgPts.dropFirst() {
+                        openPath.addLine(to: pt)
+                    }
+                    ctx.setLineDash(phase: 0.0, lengths: [])
+                    ctx.addPath(openPath)
+                    ctx.setStrokeColor(NSColor.black.withAlphaComponent(0.72).cgColor)
+                    ctx.setLineWidth(1.2)
+                    ctx.strokePath()
+
+                    ctx.addPath(openPath)
+                    ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.96).cgColor)
+                    ctx.setLineWidth(1.0)
+                    ctx.setLineDash(phase: previewPhase, lengths: [5.0, 4.0])
+                    ctx.strokePath()
+
+                    // Origin anchor dot
+                    let start = cgPts[0]
+                    let dotRect = CGRect(x: start.x - 3, y: start.y - 3, width: 6, height: 6)
+                    ctx.setLineDash(phase: 0.0, lengths: [])
+                    ctx.setFillColor(NSColor.white.withAlphaComponent(0.95).cgColor)
+                    ctx.fillEllipse(in: dotRect)
+                    ctx.setStrokeColor(NSColor.black.withAlphaComponent(0.78).cgColor)
+                    ctx.setLineWidth(1.2)
+                    ctx.strokeEllipse(in: dotRect)
+                    ctx.restoreGState()
+
+                    hudAnchor = cgPts[cgPts.count - 1]
+                }
+            }
+        }
+
+        // 3. Compact live dimensions / operation HUD pill while dragging
+        if let dim = sizeDoc,
+           dim.count == 2,
+           (dim[0] > 0 || dim[1] > 0),
+           let anchor = hudAnchor {
+            let prefix: String = switch dragOp {
+            case "add": "+ "
+            case "subtract": "− "
+            default: ""
+            }
+            let text = "\(prefix)\(dim[0]) × \(dim[1]) px" as NSString
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .medium),
+                .foregroundColor: NSColor.white.withAlphaComponent(0.96),
+            ]
+            let textSize = text.size(withAttributes: attrs)
+            let padX: CGFloat = 7
+            let padY: CGFloat = 3.5
+            let pillW = textSize.width + padX * 2
+            let pillH = textSize.height + padY * 2
+            let minX: CGFloat = 8
+            let minY: CGFloat = 8
+            let maxX = max(minX, bounds.width - pillW - 8)
+            let maxY = max(minY, bounds.height - pillH - 8)
+            let px = min(max(anchor.x + 12, minX), maxX)
+            let py = min(max(anchor.y + 12, minY), maxY)
+            let pillRect = CGRect(x: px, y: py, width: pillW, height: pillH)
+            let pillPath = CGPath(roundedRect: pillRect, cornerWidth: 6, cornerHeight: 6, transform: nil)
+
+            ctx.saveGState()
+            ctx.addPath(pillPath)
+            ctx.setFillColor(NSColor.black.withAlphaComponent(0.76).cgColor)
+            ctx.fillPath()
+            ctx.addPath(pillPath)
+            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.20).cgColor)
+            ctx.setLineWidth(1.0)
+            ctx.strokePath()
+            ctx.restoreGState()
+
+            text.draw(at: CGPoint(x: px + padX, y: py + padY), withAttributes: attrs)
+        }
     }
+}
+
+struct SelectionFloatingBar: View {
+    var model: StudioModel
 
     var body: some View {
-        if hasCommittedSelection || hasActivePreview {
-            // Pre-build committed Path once per snapshot change so 10Hz marching-ants ticks
-            // only re-stroke the cached Path with an updated dashPhase.
-            let committedPath = hasCommittedSelection ? Self.buildCommittedPath(from: snap) : nil
-            if reduceMotion {
-                selectionCanvas(time: 0, committedPath: committedPath)
-            } else {
-                TimelineView(.periodic(from: .now, by: 0.1)) { timeline in
-                    selectionCanvas(
-                        time: timeline.date.timeIntervalSinceReferenceDate,
-                        committedPath: committedPath
-                    )
-                }
+        let isZh = model.isZh
+        HStack(spacing: 6) {
+            Label(
+                L10n.pick(isZh, "选区中", "Selection"),
+                systemImage: "selection.pin.in.out"
+            )
+            .font(MacTypography.captionMedium)
+            .foregroundStyle(.secondary)
+            .padding(.trailing, 2)
+
+            Button(L10n.pick(isZh, "剪切", "Cut")) {
+                model.cutSelection()
             }
+            .help(L10n.pick(isZh, "剪切选区 (⌘X)", "Cut Selection (⌘X)"))
+
+            Button(L10n.pick(isZh, "复制", "Copy")) {
+                model.copySelection()
+            }
+            .help(L10n.pick(isZh, "拷贝选区 (⌘C)", "Copy Selection (⌘C)"))
+
+            Button(L10n.pick(isZh, "填充", "Fill")) {
+                model.fillSelection()
+            }
+
+            Button(L10n.pick(isZh, "变换", "Transform")) {
+                model.beginFreeTransform()
+            }
+            .help(L10n.pick(isZh, "自由变换 (⇧⌘T)", "Free Transform (⇧⌘T)"))
+
+            Divider()
+                .frame(height: 14)
+
+            Button(L10n.pick(isZh, "取消选区", "Deselect")) {
+                model.deselect()
+            }
+            .help(L10n.pick(isZh, "取消选区 (⌘D / Esc)", "Deselect (⌘D / Esc)"))
         }
-    }
-
-    private func selectionCanvas(time: TimeInterval, committedPath: Path?) -> some View {
-        Canvas { context, size in
-            let committedPhase = CGFloat(-((time * 16.0).truncatingRemainder(dividingBy: 10.0)))
-            let previewPhase = CGFloat(-((time * 18.0).truncatingRemainder(dividingBy: 9.0)))
-
-            // 1. Committed selection marching ants (pre-built continuous closed contour loops)
-            if let path = committedPath, !path.isEmpty {
-                context.stroke(path, with: .color(.black.opacity(0.76)), lineWidth: 1.15)
-                context.stroke(
-                    path,
-                    with: .color(.white.opacity(0.96)),
-                    style: StrokeStyle(lineWidth: 1.0, dash: [5, 5], dashPhase: committedPhase)
-                )
-            }
-
-            // 2. Real-time drag preview (Rect, Ellipse, Lasso) with dual-contrast dashed outline
-            let isSubtract = snap.activeSelectionDragOp == "subtract"
-            let fillTint: Color = isSubtract
-                ? Color(red: 0.94, green: 0.32, blue: 0.28).opacity(0.10)
-                : Color.accentColor.opacity(0.08)
-            var hudAnchor: CGPoint?
-
-            if let quad = snap.activeRectPreviewScreen, quad.count == 4 {
-                let cgPts = quad.compactMap { pt -> CGPoint? in
-                    guard pt.count == 2 else { return nil }
-                    return CGPoint(x: CGFloat(pt[0]), y: CGFloat(pt[1]))
-                }
-                if cgPts.count == 4 {
-                    var path = Path()
-                    path.move(to: cgPts[0])
-                    path.addLine(to: cgPts[1])
-                    path.addLine(to: cgPts[2])
-                    path.addLine(to: cgPts[3])
-                    path.closeSubpath()
-
-                    context.fill(path, with: .color(fillTint))
-                    context.stroke(path, with: .color(.black.opacity(0.72)), lineWidth: 1.2)
-                    context.stroke(
-                        path,
-                        with: .color(.white.opacity(0.96)),
-                        style: StrokeStyle(lineWidth: 1.0, dash: [5, 4], dashPhase: previewPhase)
-                    )
-                    hudAnchor = cgPts[2]
-                }
-            }
-
-            let lassoPts = snap.resolvedActiveLassoPreviewScreen
-            if lassoPts.count >= 2 {
-                let cgPts = lassoPts.compactMap { pt -> CGPoint? in
-                    guard pt.count == 2 else { return nil }
-                    return CGPoint(x: CGFloat(pt[0]), y: CGFloat(pt[1]))
-                }
-                if cgPts.count >= 2 {
-                    if snap.isActiveSelectionPreviewClosed {
-                        var path = Path()
-                        path.move(to: cgPts[0])
-                        for pt in cgPts.dropFirst() {
-                            path.addLine(to: pt)
-                        }
-                        path.closeSubpath()
-
-                        context.fill(path, with: .color(fillTint))
-                        context.stroke(path, with: .color(.black.opacity(0.72)), lineWidth: 1.2)
-                        context.stroke(
-                            path,
-                            with: .color(.white.opacity(0.96)),
-                            style: StrokeStyle(lineWidth: 1.0, dash: [5, 4], dashPhase: previewPhase)
-                        )
-                        if let maxX = cgPts.map(\.x).max(), let maxY = cgPts.map(\.y).max() {
-                            hudAnchor = CGPoint(x: maxX, y: maxY)
-                        }
-                    } else {
-                        // Even-odd translucent fill preview matching SelectionMask::apply_lasso_polygon
-                        if cgPts.count >= 3 {
-                            var closedFill = Path()
-                            closedFill.move(to: cgPts[0])
-                            for pt in cgPts.dropFirst() {
-                                closedFill.addLine(to: pt)
-                            }
-                            closedFill.closeSubpath()
-                            context.fill(
-                                closedFill,
-                                with: .color(isSubtract
-                                    ? Color(red: 0.94, green: 0.32, blue: 0.28).opacity(0.08)
-                                    : Color.accentColor.opacity(0.07)),
-                                style: FillStyle(eoFill: true)
-                            )
-                        }
-
-                        // Subtle dashed closing chord from current point back to start point
-                        var chord = Path()
-                        chord.move(to: cgPts[cgPts.count - 1])
-                        chord.addLine(to: cgPts[0])
-                        context.stroke(
-                            chord,
-                            with: .color(.black.opacity(0.38)),
-                            style: StrokeStyle(lineWidth: 1.0, dash: [3, 4])
-                        )
-                        context.stroke(
-                            chord,
-                            with: .color(.white.opacity(0.65)),
-                            style: StrokeStyle(lineWidth: 1.0, dash: [3, 4], dashPhase: 1.5)
-                        )
-
-                        // Active drawn lasso path
-                        var openPath = Path()
-                        openPath.move(to: cgPts[0])
-                        for pt in cgPts.dropFirst() {
-                            openPath.addLine(to: pt)
-                        }
-                        context.stroke(openPath, with: .color(.black.opacity(0.72)), lineWidth: 1.2)
-                        context.stroke(
-                            openPath,
-                            with: .color(.white.opacity(0.96)),
-                            style: StrokeStyle(lineWidth: 1.0, dash: [5, 4], dashPhase: previewPhase)
-                        )
-
-                        // Origin anchor dot
-                        let start = cgPts[0]
-                        let dot = Path(ellipseIn: CGRect(x: start.x - 3, y: start.y - 3, width: 6, height: 6))
-                        context.fill(dot, with: .color(.white.opacity(0.95)))
-                        context.stroke(dot, with: .color(.black.opacity(0.78)), lineWidth: 1.2)
-
-                        hudAnchor = cgPts[cgPts.count - 1]
-                    }
-                }
-            }
-
-            // 3. Compact live dimensions / operation HUD pill while dragging
-            if let dim = snap.activeSelectionSizeDoc,
-               dim.count == 2,
-               (dim[0] > 0 || dim[1] > 0),
-               let anchor = hudAnchor {
-                let prefix: String = switch snap.activeSelectionDragOp {
-                case "add": "+ "
-                case "subtract": "− "
-                default: ""
-                }
-                let labelText = Text("\(prefix)\(dim[0]) × \(dim[1]) px")
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.96))
-                let resolved = context.resolve(labelText)
-                let textSize = resolved.measure(in: size)
-                let padX: CGFloat = 7
-                let padY: CGFloat = 3.5
-                let pillW = textSize.width + padX * 2
-                let pillH = textSize.height + padY * 2
-                let minX: CGFloat = 8
-                let minY: CGFloat = 8
-                let maxX = max(minX, size.width - pillW - 8)
-                let maxY = max(minY, size.height - pillH - 8)
-                let px = min(max(anchor.x + 12, minX), maxX)
-                let py = min(max(anchor.y + 12, minY), maxY)
-                let pillRect = CGRect(x: px, y: py, width: pillW, height: pillH)
-                let pillPath = Path(roundedRect: pillRect, cornerRadius: 6)
-                context.fill(pillPath, with: .color(.black.opacity(0.76)))
-                context.stroke(pillPath, with: .color(.white.opacity(0.20)), lineWidth: 1.0)
-                context.draw(
-                    resolved,
-                    at: CGPoint(x: pillRect.midX, y: pillRect.midY),
-                    anchor: .center
-                )
-            }
-        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .macFloatingSurface(in: Capsule())
     }
 }
 

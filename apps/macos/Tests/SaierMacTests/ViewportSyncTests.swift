@@ -182,4 +182,37 @@ final class ViewportSyncTests: XCTestCase {
             XCTAssertFalse(decoded.isActiveSelectionPreviewClosed)
         }
     }
+
+    func testSelectionDragUpdatesLightweightOverlayWithoutFullSnapshotDecode() throws {
+        try withIsolatedEnvironment {
+            let model = StudioModel()
+            defer { model.shutdown() }
+            guard let handle = model.activeHandle else {
+                XCTFail("Expected active studio handle")
+                return
+            }
+            saier_studio_resize_viewport(handle, 1280, 800, 1280, 800)
+            model.selectTool("select_rect")
+
+            let decodesBefore = model.debugSnapshotDecodeCount
+            saier_studio_pointer_begin(handle, 300, 220, 1.0, 10)
+            XCTAssertTrue(model.syncSelectionOverlayFromEngine(force: false))
+            XCTAssertTrue(model.selectionOverlay.selectionDragActive)
+
+            saier_studio_pointer_move(handle, 480, 340, 1.0, 26)
+            XCTAssertTrue(model.syncSelectionOverlayFromEngine(force: false))
+            XCTAssertNotNil(model.selectionOverlay.activeRectPreviewScreen)
+            XCTAssertEqual(
+                model.debugSnapshotDecodeCount,
+                decodesBefore,
+                "Interactive selection drag must NOT decode full MacStudioSnapshot"
+            )
+
+            saier_studio_pointer_end(handle)
+            model.syncFromEngine(force: true)
+            XCTAssertTrue(model.selectionOverlay.hasSelection)
+            XCTAssertTrue(model.selectionOverlay.hasCommittedPath)
+            XCTAssertFalse(model.selectionOverlay.selectionDragActive)
+        }
+    }
 }

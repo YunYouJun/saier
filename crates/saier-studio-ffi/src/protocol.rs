@@ -205,6 +205,43 @@ pub struct MacTextEditOverlay {
     pub flip_y: bool,
 }
 
+/// Ultra-lightweight screen-space selection overlay payload serialized at 120Hz during
+/// marquee/ellipse/lasso drags and viewport pans without rebuilding full [`MacStudioSnapshot`].
+#[derive(Clone, Debug, Serialize)]
+pub struct MacSelectionOverlay {
+    pub overlay_revision: u64,
+    pub has_selection: bool,
+    pub selection_drag_active: bool,
+    pub selection_loops_screen: Vec<Vec<[f32; 2]>>,
+    pub active_rect_preview_screen: Option<[[f32; 2]; 4]>,
+    pub active_lasso_preview_screen: Vec<[f32; 2]>,
+    pub active_selection_preview_closed: bool,
+    pub active_selection_drag_op: Option<String>,
+    pub active_selection_size_doc: Option<[u32; 2]>,
+}
+
+/// Projects ONLY the selection contours and active drag preview from [`StudioController`].
+#[must_use]
+pub fn build_selection_overlay(
+    ctrl: &StudioController,
+    overlay_revision: u64,
+) -> MacSelectionOverlay {
+    let ov = ctrl.selection_overlay_view();
+    MacSelectionOverlay {
+        overlay_revision,
+        has_selection: ov.has_selection,
+        selection_drag_active: ov.selection_drag_active,
+        selection_loops_screen: ov.selection_loops_screen,
+        active_rect_preview_screen: ov.active_rect_preview_screen,
+        active_lasso_preview_screen: ov.active_lasso_preview_screen,
+        active_selection_preview_closed: ov.active_selection_preview_closed,
+        active_selection_drag_op: ov
+            .active_selection_drag_op
+            .map(|op| selection_op_to_str(op).to_owned()),
+        active_selection_size_doc: ov.active_selection_size_doc,
+    }
+}
+
 /// JSON-serializable state snapshot consumed by the macOS SwiftUI thin shell.
 #[derive(Clone, Debug, Serialize)]
 pub struct MacStudioSnapshot {

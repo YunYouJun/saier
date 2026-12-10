@@ -375,9 +375,146 @@ struct CanvasOverlayView: View {
                 let innerBorder = Path(ellipseIn: CGRect(x: cx - innerR, y: cy - innerR, width: innerR * 2, height: innerR * 2))
                 context.stroke(innerBorder, with: .color(.black.opacity(0.35)), lineWidth: 1.0)
             }
+
+            // 7. On-Canvas Text Edit Overlay (box, handles, selection, IME preedit, caret)
+            if let textOv = snap.textEditOverlay, textOv.boxCornersScreen.count == 4 {
+                for quad in textOv.selectionQuadsScreen where quad.count == 4 {
+                    var q = Path()
+                    for (i, pt) in quad.enumerated() where pt.count == 2 {
+                        let p = CGPoint(x: CGFloat(pt[0]), y: CGFloat(pt[1]))
+                        if i == 0 { q.move(to: p) } else { q.addLine(to: p) }
+                    }
+                    q.closeSubpath()
+                    context.fill(q, with: .color(Color.accentColor.opacity(0.28)))
+                }
+
+                for quad in textOv.preeditQuadsScreen where quad.count == 4 {
+                    let pts = quad.compactMap { pt -> CGPoint? in
+                        guard pt.count == 2 else { return nil }
+                        return CGPoint(x: CGFloat(pt[0]), y: CGFloat(pt[1]))
+                    }
+                    if pts.count == 4 {
+                        var q = Path()
+                        q.move(to: pts[0]); q.addLine(to: pts[1]); q.addLine(to: pts[2]); q.addLine(to: pts[3])
+                        q.closeSubpath()
+                        context.fill(q, with: .color(Color.accentColor.opacity(0.14)))
+                        var ul = Path()
+                        ul.move(to: pts[3]); ul.addLine(to: pts[2])
+                        context.stroke(ul, with: .color(Color.accentColor), lineWidth: 2.0)
+                    }
+                }
+
+                let cgCorners = textOv.boxCornersScreen.compactMap { pt -> CGPoint? in
+                    guard pt.count == 2 else { return nil }
+                    return CGPoint(x: CGFloat(pt[0]), y: CGFloat(pt[1]))
+                }
+                if cgCorners.count == 4 {
+                    var box = Path()
+                    box.move(to: cgCorners[0]); box.addLine(to: cgCorners[1]); box.addLine(to: cgCorners[2]); box.addLine(to: cgCorners[3])
+                    box.closeSubpath()
+                    context.stroke(box, with: .color(Color.accentColor), lineWidth: 1.5)
+
+                    if textOv.rotateKnobScreen.count == 2 {
+                        let topMid = CGPoint(x: (cgCorners[0].x + cgCorners[1].x) * 0.5, y: (cgCorners[0].y + cgCorners[1].y) * 0.5)
+                        let knob = CGPoint(x: CGFloat(textOv.rotateKnobScreen[0]), y: CGFloat(textOv.rotateKnobScreen[1]))
+                        var stem = Path()
+                        stem.move(to: topMid); stem.addLine(to: knob)
+                        context.stroke(stem, with: .color(Color.accentColor), lineWidth: 1.4)
+                        let kc = Path(ellipseIn: CGRect(x: knob.x - 5, y: knob.y - 5, width: 10, height: 10))
+                        context.fill(kc, with: .color(.white))
+                        context.stroke(kc, with: .color(Color.accentColor), lineWidth: 1.6)
+                    }
+                    for c in cgCorners {
+                        let hr = Path(roundedRect: CGRect(x: c.x - 4, y: c.y - 4, width: 8, height: 8), cornerRadius: 2)
+                        context.fill(hr, with: .color(.white))
+                        context.stroke(hr, with: .color(Color.accentColor), lineWidth: 1.5)
+                    }
+                }
+
+                if textOv.caretScreen.count == 2,
+                   textOv.caretScreen[0].count == 2,
+                   textOv.caretScreen[1].count == 2 {
+                    var caretPath = Path()
+                    caretPath.move(to: CGPoint(x: CGFloat(textOv.caretScreen[0][0]), y: CGFloat(textOv.caretScreen[0][1])))
+                    caretPath.addLine(to: CGPoint(x: CGFloat(textOv.caretScreen[1][0]), y: CGFloat(textOv.caretScreen[1][1])))
+                    context.stroke(caretPath, with: .color(.white.opacity(0.8)), lineWidth: 3.0)
+                    context.stroke(caretPath, with: .color(Color.accentColor), lineWidth: 1.8)
+                }
+            }
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+    }
+}
+
+struct TextEditFloatingBar: View {
+    var model: StudioModel
+
+    var body: some View {
+        let isZh = model.isZh
+        if let ov = model.snapshot.textEditOverlay {
+            HStack(spacing: 8) {
+                Button {
+                    model.updateActiveTextEditSpec(fontWeight: ov.fontWeight >= 600 ? 400 : 700)
+                } label: {
+                    Text("B").font(.system(size: 12, weight: .bold))
+                }
+                .buttonStyle(.bordered)
+                .tint(ov.fontWeight >= 600 ? .accentColor : .secondary)
+                .controlSize(.small)
+
+                Button {
+                    model.updateActiveTextEditSpec(italic: !ov.italic)
+                } label: {
+                    Text("I").font(.system(size: 12).italic())
+                }
+                .buttonStyle(.bordered)
+                .tint(ov.italic ? .accentColor : .secondary)
+                .controlSize(.small)
+
+                Picker(
+                    "",
+                    selection: Binding(
+                        get: { ov.align },
+                        set: { model.updateActiveTextEditSpec(align: $0) }
+                    )
+                ) {
+                    Text(L10n.pick(isZh, "左", "L")).tag("left")
+                    Text(L10n.pick(isZh, "中", "C")).tag("center")
+                    Text(L10n.pick(isZh, "右", "R")).tag("right")
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .controlSize(.small)
+                .frame(width: 112)
+
+                Button {
+                    model.updateActiveTextEditSpec(vertical: !ov.vertical)
+                } label: {
+                    Text(ov.vertical ? L10n.pick(isZh, "竖", "V") : L10n.pick(isZh, "横", "H"))
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Divider().frame(height: 16)
+
+                Button(L10n.pick(isZh, "取消", "Cancel")) {
+                    model.cancelTextEdit()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button(L10n.pick(isZh, "完成", "Done")) {
+                    model.commitTextEdit()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+            .padding(.horizontal, MacSpacing.md)
+            .padding(.vertical, MacSpacing.sm)
+            .macFloatingSurface(in: Capsule())
+        }
     }
 }
 

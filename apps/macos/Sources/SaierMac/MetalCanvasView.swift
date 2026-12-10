@@ -28,13 +28,17 @@ struct MetalCanvasView: NSViewRepresentable {
 }
 
 @MainActor
-final class MetalCanvasNSView: NSView {
+final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
     private var model: StudioModel
     private var metalLayer: CAMetalLayer?
     private var displayLink: CADisplayLink?
     private var attached = false
     private var trackingArea: NSTrackingArea?
     private var occlusionObserver: NSObjectProtocol?
+
+    private var markedTextLen: Int = 0
+    private var markedRangeInternal: NSRange = NSRange(location: NSNotFound, length: 0)
+    private var selectedRangeInternal: NSRange = NSRange(location: 0, length: 0)
 
     private var spacePressed = false
     private var isPanning = false
@@ -87,7 +91,6 @@ final class MetalCanvasNSView: NSView {
         let layer = CAMetalLayer()
         layer.device = MTLCreateSystemDefaultDevice()
         layer.pixelFormat = .bgra8Unorm
-        layer.colorspace = CGColorSpace(name: CGColorSpace.displayP3)
         layer.framebufferOnly = true
         layer.isOpaque = true
         layer.maximumDrawableCount = 2
@@ -171,11 +174,6 @@ final class MetalCanvasNSView: NSView {
         guard let window else { return }
         guard let metalLayer = self.metalLayer ?? (self.layer as? CAMetalLayer) else { return }
         self.metalLayer = metalLayer
-        let supportsP3 = window.screen?.canRepresent(.displayP3) ?? true
-        let targetCSName = supportsP3 ? CGColorSpace.displayP3 : CGColorSpace.sRGB
-        if let targetCS = CGColorSpace(name: targetCSName) {
-            metalLayer.colorspace = targetCS
-        }
 
         let boundsSize = bounds.size
         guard boundsSize.width > 1, boundsSize.height > 1 else { return }
@@ -337,6 +335,7 @@ final class MetalCanvasNSView: NSView {
 
         if event.modifierFlags.contains(.shift)
             && !model.snapshot.freeTransformActive
+            && model.snapshot.textEditOverlay == nil
             && !saier_studio_hit_test_ruler_handle(handle, Float(pt.x), Float(pt.y)) {
             let ts = event.timestamp * 1000.0
             saier_studio_draw_straight_line_to(
@@ -570,6 +569,96 @@ final class MetalCanvasNSView: NSView {
     }
 
     override func keyDown(with event: NSEvent) {
+        let shift = event.modifierFlags.contains(.shift)
+        let cmd = event.modifierFlags.contains(.command)
+        let ctrl = event.modifierFlags.contains(.control)
+
+        if let textOverlay = model.snapshot.textEditOverlay {
+            if !hasMarkedText() {
+                if event.keyCode == 53 || (cmd && (event.keyCode == 36 || event.keyCode == 76)) {
+                    model.commitTextEdit()
+                    requestRender()
+                    return
+                }
+                if cmd && !ctrl {
+                    switch event.charactersIgnoringModifiers?.lowercased() {
+                    case "a":
+                        model.textEditKey("select_all")
+                        requestRender()
+                        return
+                    case "c":
+                        if let sel = textOverlay.selectedText, !sel.isEmpty {
+                            let pb = NSPasteboard.general
+                            pb.clearContents()
+                            pb.setString(sel, forType: .string)
+                        }
+                        return
+                    case "x":
+                        if let sel = textOverlay.selectedText, !sel.isEmpty {
+                            let pb = NSPasteboard.general
+                            pb.clearContents()
+                            pb.setString(sel, forType: .string)
+                            model.textEditKey("backspace")
+                            requestRender()
+                        }
+                        return
+                    case "v":
+                        if let clip = NSPasteboard.general.string(forType: .string), !clip.isEmpty {
+                            model.textEditInsert(clip)
+                            requestRender()
+                        }
+                        return
+                    default:
+                        super.keyDown(with: event)
+                        return
+                    }
+                }
+                switch event.keyCode {
+                case 51:
+                    model.textEditKey("backspace")
+                    requestRender()
+                    return
+                case 117:
+                    model.textEditKey("delete")
+                    requestRender()
+                    return
+                case 36, 76:
+                    model.textEditKey("enter")
+                    requestRender()
+                    return
+                case 123:
+                    model.textEditKey("left", extend: shift)
+                    requestRender()
+                    return
+                case 124:
+                    model.textEditKey("right", extend: shift)
+                    requestRender()
+                    return
+                case 125:
+                    model.textEditKey("down", extend: shift)
+                    requestRender()
+                    return
+                case 126:
+                    model.textEditKey("up", extend: shift)
+                    requestRender()
+                    return
+                case 115:
+                    model.textEditKey("home", extend: shift)
+                    requestRender()
+                    return
+                case 119:
+                    model.textEditKey("end", extend: shift)
+                    requestRender()
+                    return
+                default:
+                    break
+                }
+            }
+            interpretKeyEvents([event])
+            requestRender()
+            return
+        }
+
         if event.keyCode == 53 { // Escape
             if model.snapshot.freeTransformActive {
                 model.cancelFreeTransform()
@@ -596,13 +685,11 @@ final class MetalCanvasNSView: NSView {
             model.toggleImmersive()
             return
         }
-        guard !event.modifierFlags.contains(.command),
-              !event.modifierFlags.contains(.control) else {
+        guard !cmd, !ctrl else {
             super.keyDown(with: event)
             return
         }
 
-        let shift = event.modifierFlags.contains(.shift)
         let alt = event.modifierFlags.contains(.option)
 
         if let code = Self.keyCodeName(from: event) {
@@ -614,6 +701,96 @@ final class MetalCanvasNSView: NSView {
         }
 
         super.keyDown(with: event)
+    }
+
+    // MARK: - NSTextInputClient (On-Canvas IME & Text Entry)
+
+    func insertText(_ string: Any, replacementRange: NSRange) {
+        let plain: String = if let attr = string as? NSAttributedString {
+            attr.string
+        } else if let s = string as? String {
+            s
+        } else {
+            ""
+        }
+        markedTextLen = 0
+        markedRangeInternal = NSRange(location: NSNotFound, length: 0)
+        if model.snapshot.textEditOverlay != nil && !plain.isEmpty {
+            model.textEditInsert(plain)
+            requestRender()
+        }
+    }
+
+    func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        let plain: String = if let attr = string as? NSAttributedString {
+            attr.string
+        } else if let s = string as? String {
+            s
+        } else {
+            ""
+        }
+        markedTextLen = plain.count
+        if plain.isEmpty {
+            markedRangeInternal = NSRange(location: NSNotFound, length: 0)
+        } else {
+            markedRangeInternal = NSRange(location: 0, length: (plain as NSString).length)
+            selectedRangeInternal = selectedRange
+        }
+        if model.snapshot.textEditOverlay != nil {
+            let start = max(0, selectedRange.location == NSNotFound ? markedTextLen : selectedRange.location)
+            let len = selectedRange.location == NSNotFound ? 0 : selectedRange.length
+            model.textEditPreedit(plain, start: start, length: len)
+            requestRender()
+        }
+    }
+
+    func unmarkText() {
+        markedTextLen = 0
+        markedRangeInternal = NSRange(location: NSNotFound, length: 0)
+        if model.snapshot.textEditOverlay?.hasPreedit == true {
+            model.textEditPreedit("", start: 0, length: 0)
+            requestRender()
+        }
+    }
+
+    func selectedRange() -> NSRange {
+        selectedRangeInternal
+    }
+
+    func markedRange() -> NSRange {
+        markedRangeInternal
+    }
+
+    func hasMarkedText() -> Bool {
+        markedRangeInternal.location != NSNotFound && markedRangeInternal.length > 0
+    }
+
+    func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? {
+        nil
+    }
+
+    func validAttributesForMarkedText() -> [NSAttributedString.Key] {
+        []
+    }
+
+    func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
+        guard let win = window,
+              let rect = model.snapshot.textEditOverlay?.imeRectScreen,
+              rect.count == 4 else {
+            return .zero
+        }
+        let localRect = NSRect(
+            x: CGFloat(rect[0]),
+            y: CGFloat(rect[1]),
+            width: max(CGFloat(rect[2]), 4.0),
+            height: max(CGFloat(rect[3]), 16.0)
+        )
+        let winRect = convert(localRect, to: nil)
+        return win.convertToScreen(winRect)
+    }
+
+    func characterIndex(for point: NSPoint) -> Int {
+        NSNotFound
     }
 
     private static func keyCodeName(from event: NSEvent) -> String? {

@@ -11,10 +11,11 @@ pub mod tile;
 pub mod types;
 
 pub use color::{
-    build_icc_profile_bytes, composite_roi_encoded_for_gamut, encoded_to_linear_gamut,
-    encoded_u8_to_linear_gamut, gamut_to_gamut_matrix, linear_to_encoded_gamut,
-    linear_to_encoded_u8_gamut, mul_mat3, reencode_srgb_rgba8_to_gamut, soft_proof_linear_rgb,
-    working_to_output_matrix, IccCurve, ParsedIccProfile,
+    build_icc_profile_bytes, classify_chromaticities, composite_roi_encoded_for_gamut,
+    encoded_to_linear_gamut, encoded_u8_to_linear_gamut, gamut_to_gamut_matrix,
+    linear_to_encoded_gamut, linear_to_encoded_u8_gamut, mul_mat3, reencode_srgb_rgba8_to_gamut,
+    soft_proof_linear_rgb, working_to_output_matrix, IccCurve, ParsedIccProfile,
+    PreparedIccTransform,
 };
 pub use compositor::{
     blend_premul_pixel, build_curve_lut, composite_roi, composite_roi_split_around_layer,

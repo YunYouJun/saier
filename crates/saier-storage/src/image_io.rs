@@ -681,19 +681,23 @@ fn decode_png_file_with_icc(path: &Path) -> Result<DecodedImage, StorageError> {
         .and_then(ParsedIccProfile::parse)
         .and_then(|p| p.classify_gamut())
         .unwrap_or_else(|| {
-            info.source_chromaticities
-                .as_ref()
+            info.chromaticities()
+                .or(info.source_chromaticities)
                 .map_or(ColorGamut::Srgb, |chrm| {
-                    let gx = chrm.green.0.into_value();
-                    let gy = chrm.green.1.into_value();
-                    let rx = chrm.red.0.into_value();
-                    if gy > 0.67 && gx < 0.23 {
-                        ColorGamut::AdobeRgb
-                    } else if rx > 0.66 && gy > 0.67 {
-                        ColorGamut::DisplayP3
-                    } else {
-                        ColorGamut::Srgb
-                    }
+                    saier_scene::classify_chromaticities(
+                        [
+                            f64::from(chrm.red.0.into_value()),
+                            f64::from(chrm.red.1.into_value()),
+                        ],
+                        [
+                            f64::from(chrm.green.0.into_value()),
+                            f64::from(chrm.green.1.into_value()),
+                        ],
+                        [
+                            f64::from(chrm.blue.0.into_value()),
+                            f64::from(chrm.blue.1.into_value()),
+                        ],
+                    )
                 })
         });
     let mut raw = vec![0u8; reader.output_buffer_size().unwrap_or(0)];

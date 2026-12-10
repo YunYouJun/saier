@@ -1707,3 +1707,155 @@ fn png_jpeg_and_psd_embed_and_extract_icc_profiles_accurately() {
         "unexpected px={px:?}"
     );
 }
+
+#[test]
+fn legacy_saier_without_color_managed_flag_migrates_display_p3_to_srgb_across_dag() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("saier-legacy-p3-migration-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let legacy_path = tmp_dir.join("legacy.saier");
+    let managed_path = tmp_dir.join("managed.saier");
+
+    let mut store = DocumentStore::new(
+        32,
+        32,
+        ColorProfile::LinearRgba16 {
+            gamut: ColorGamut::DisplayP3,
+        },
+    );
+    let lid = store.alloc_node_id();
+    store
+        .commit(
+            "main",
+            "Create Layer",
+            AuthorKind::Human,
+            KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                id: lid,
+                parent: NodeId(0),
+                index: None,
+                name: "Layer".to_owned(),
+                kind: NodeKind::Raster,
+                semantic: SemanticMeta::default(),
+            }),
+        )
+        .unwrap();
+    paint_dot(&mut store, lid, 16.0, 16.0, [1.0, 0.0, 0.0, 1.0]);
+
+    // Save a modern color-managed DisplayP3 file and verify it stays DisplayP3.
+    {
+        let mut db = SaierProjectDb::open(&managed_path).unwrap();
+        db.save_store(&store).unwrap();
+        db.checkpoint_and_close().unwrap();
+    }
+    let managed_reloaded = SaierProjectDb::open(&managed_path)
+        .unwrap()
+        .load_store()
+        .unwrap();
+    assert_eq!(
+        managed_reloaded
+            .snapshot("main")
+            .unwrap()
+            .color_profile
+            .gamut(),
+        ColorGamut::DisplayP3
+    );
+
+    // Strip `color_managed` from `project_meta` to simulate a pre-M7-03 `.saier` file.
+    std::fs::copy(&managed_path, &legacy_path).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&legacy_path).unwrap();
+        let meta_json: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'project_meta'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let stripped = meta_json.replace(",\"color_managed\":true", "");
+        conn.execute(
+            "UPDATE meta SET value = ?1 WHERE key = 'project_meta'",
+            [stripped],
+        )
+        .unwrap();
+    }
+
+    let mut migrated = SaierProjectDb::open(&legacy_path)
+        .unwrap()
+        .load_store()
+        .unwrap();
+    assert_eq!(
+        migrated.snapshot("main").unwrap().color_profile.gamut(),
+        ColorGamut::Srgb,
+        "legacy DisplayP3 project must load as Srgb so existing artwork does not shift"
+    );
+    migrated.undo("main").unwrap();
+    assert_eq!(
+        migrated.snapshot("main").unwrap().color_profile.gamut(),
+        ColorGamut::Srgb,
+        "earlier commits in legacy undo DAG must also migrate to Srgb"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn png_chrm_distinguishes_rec2020_from_adobe_rgb_and_display_p3() {
+    use saier_storage::decode_image_file_with_icc;
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("saier-png-chrm-classify-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let encode_chrm_png = |path: &std::path::Path, r: [f32; 2], g: [f32; 2], b: [f32; 2]| {
+        let mut raw = Vec::new();
+        {
+            let mut enc2 = png::Encoder::new(&mut raw, 2, 2);
+            enc2.set_color(png::ColorType::Rgba);
+            enc2.set_depth(png::BitDepth::Eight);
+            enc2.set_source_chromaticities(png::SourceChromaticities::new(
+                (0.3127, 0.3290),
+                (r[0], r[1]),
+                (g[0], g[1]),
+                (b[0], b[1]),
+            ));
+            let mut writer = enc2.write_header().unwrap();
+            writer.write_image_data(&[255u8; 16]).unwrap();
+        }
+        std::fs::write(path, raw).unwrap();
+    };
+
+    let rec2020_path = tmp_dir.join("rec2020.png");
+    let adobe_path = tmp_dir.join("adobe.png");
+    let p3_path = tmp_dir.join("p3.png");
+    let srgb_path = tmp_dir.join("srgb.png");
+    encode_chrm_png(
+        &rec2020_path,
+        [0.708, 0.292],
+        [0.170, 0.797],
+        [0.131, 0.046],
+    );
+    encode_chrm_png(&adobe_path, [0.640, 0.330], [0.210, 0.710], [0.150, 0.060]);
+    encode_chrm_png(&p3_path, [0.680, 0.320], [0.265, 0.690], [0.150, 0.060]);
+    encode_chrm_png(&srgb_path, [0.640, 0.330], [0.300, 0.600], [0.150, 0.060]);
+
+    assert_eq!(
+        decode_image_file_with_icc(&rec2020_path).unwrap().gamut,
+        ColorGamut::Rec2020
+    );
+    assert_eq!(
+        decode_image_file_with_icc(&adobe_path).unwrap().gamut,
+        ColorGamut::AdobeRgb
+    );
+    assert_eq!(
+        decode_image_file_with_icc(&p3_path).unwrap().gamut,
+        ColorGamut::DisplayP3
+    );
+    assert_eq!(
+        decode_image_file_with_icc(&srgb_path).unwrap().gamut,
+        ColorGamut::Srgb
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

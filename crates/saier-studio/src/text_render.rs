@@ -863,15 +863,41 @@ pub fn text_point_in_box(
     lp[0] >= x0 - pad_doc && lp[0] <= x1 + pad_doc && lp[1] >= y0 - pad_doc && lp[1] <= y1 + pad_doc
 }
 
-/// Hit-tests `doc_pt` against `layout` and returns the nearest valid UTF-8 byte boundary in `spec.text`.
+/// Returns the visual line index matching `clamped_byte`, honoring `prefer_downstream` at soft-wrap boundaries.
 #[must_use]
-pub fn text_hit_test_byte_index(
+pub fn find_caret_line_index(
+    layout: &TextLayout,
+    clamped_byte: usize,
+    prefer_downstream: bool,
+) -> usize {
+    if layout.lines.is_empty() {
+        return 0;
+    }
+    let mut matched = 0usize;
+    let mut found_range = false;
+    for (idx, line) in layout.lines.iter().enumerate() {
+        if clamped_byte >= line.byte_start && clamped_byte <= line.byte_end {
+            matched = idx;
+            found_range = true;
+            if !prefer_downstream {
+                return idx;
+            }
+        } else if !found_range && clamped_byte > line.byte_end {
+            matched = idx;
+        }
+    }
+    matched
+}
+
+/// Hit-tests `doc_pt` against `layout`, returning `(byte_idx, prefer_downstream)` to preserve visual line at soft wraps.
+#[must_use]
+pub fn text_hit_test_caret(
     spec: &TextLayerSpec,
     layout: &TextLayout,
     doc_pt: [f32; 2],
-) -> usize {
+) -> (usize, bool) {
     if spec.text.is_empty() || layout.lines.is_empty() {
-        return 0;
+        return (0, false);
     }
     let lp = inv_transform_text_pt(
         doc_pt,
@@ -909,6 +935,7 @@ pub fn text_hit_test_byte_index(
         }
     }
 
+    let mut byte_idx = best_line.byte_end.min(spec.text.len());
     for g in &layout.glyphs[best_line.glyph_range.clone()] {
         let mid = match spec.orientation {
             TextOrientation::Horizontal => g.local_x + g.advance * 0.5,
@@ -919,34 +946,43 @@ pub fn text_hit_test_byte_index(
             TextOrientation::Vertical => lp[1],
         };
         if coord <= mid {
-            return g.byte_start.min(spec.text.len());
+            byte_idx = g.byte_start.min(spec.text.len());
+            break;
         }
     }
-    best_line.byte_end.min(spec.text.len())
+    let prefer_downstream = best_line.line_idx > 0
+        && byte_idx == best_line.byte_start
+        && best_line.byte_start == layout.lines[best_line.line_idx - 1].byte_end;
+    (byte_idx, prefer_downstream)
 }
 
-/// Computes the two document-space endpoints of the caret bar at `byte_idx`.
+/// Hit-tests `doc_pt` against `layout` and returns the nearest valid UTF-8 byte boundary in `spec.text`.
 #[must_use]
-pub fn text_caret_segment_doc(
+pub fn text_hit_test_byte_index(
+    spec: &TextLayerSpec,
+    layout: &TextLayout,
+    doc_pt: [f32; 2],
+) -> usize {
+    text_hit_test_caret(spec, layout, doc_pt).0
+}
+
+/// Computes the two document-space endpoints of the caret bar at `byte_idx`, honoring soft-wrap line affinity.
+#[must_use]
+pub fn text_caret_segment_doc_with_affinity(
     spec: &TextLayerSpec,
     layout: &TextLayout,
     byte_idx: usize,
+    prefer_downstream: bool,
 ) -> ([f32; 2], [f32; 2]) {
     let mut clamped = byte_idx.min(spec.text.len());
     while clamped > 0 && !spec.text.is_char_boundary(clamped) {
         clamped -= 1;
     }
     let size = layout.font_size_px;
-    let mut target_line = layout.lines.first();
-    for line in &layout.lines {
-        if clamped >= line.byte_start && clamped <= line.byte_end {
-            target_line = Some(line);
-            break;
-        }
-        if clamped > line.byte_end {
-            target_line = Some(line);
-        }
-    }
+    let target_line = (!layout.lines.is_empty()).then(|| {
+        let idx = find_caret_line_index(layout, clamped, prefer_downstream);
+        &layout.lines[idx]
+    });
 
     let (lx, ly) = if let Some(line) = target_line {
         if let Some(g) = layout.glyphs[line.glyph_range.clone()]
@@ -984,6 +1020,16 @@ pub fn text_caret_segment_doc(
             spec.flip_y,
         ),
     )
+}
+
+/// Computes the two document-space endpoints of the caret bar at `byte_idx`.
+#[must_use]
+pub fn text_caret_segment_doc(
+    spec: &TextLayerSpec,
+    layout: &TextLayout,
+    byte_idx: usize,
+) -> ([f32; 2], [f32; 2]) {
+    text_caret_segment_doc_with_affinity(spec, layout, byte_idx, false)
 }
 
 /// Computes rotated document-space highlight quads `[TL, TR, BR, BL]` for `range`.

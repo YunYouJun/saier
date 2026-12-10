@@ -1090,6 +1090,7 @@ fn planes_to_tile_map(
         return map;
     }
 
+    let prepared_icc = parsed_icc.map(|icc| icc.prepare_transform(dst_gamut));
     let x0 = left.max(0);
     let y0 = top.max(0);
     let x1 = left.saturating_add(lw as i32).min(canvas_w as i32);
@@ -1109,8 +1110,8 @@ fn planes_to_tile_map(
             let g_u8 = ch_g.and_then(|p| p.get(idx).copied()).unwrap_or(0);
             let b_u8 = ch_b.and_then(|p| p.get(idx).copied()).unwrap_or(0);
             let a = f32::from(a_u8) / 255.0;
-            let lin = if let Some(icc) = parsed_icc {
-                icc.rgb_u8_to_linear_gamut([r_u8, g_u8, b_u8], dst_gamut)
+            let lin = if let Some(ref icc_xf) = prepared_icc {
+                icc_xf.transform_u8([r_u8, g_u8, b_u8])
             } else {
                 [
                     encoded_u8_to_linear_gamut(r_u8, dst_gamut),

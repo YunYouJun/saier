@@ -2850,9 +2850,6 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
         let mut waited_for_idle = false;
         let first_event =
             if let Some(mut wait) = pacer.event_wait_timeout(Instant::now(), continuously_active) {
-                if ctrl.is_text_editing() && !pacer.is_occluded() && !pacer.is_minimized() {
-                    wait = wait.min(Duration::from_millis(250));
-                }
                 if (ctrl.is_bridge_running() || ctrl.has_pending_update_job())
                     && !pacer.is_occluded()
                     && !pacer.is_minimized()

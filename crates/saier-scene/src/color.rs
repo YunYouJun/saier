@@ -135,6 +135,56 @@ fn gamut_rgb_to_xyz_d50(gamut: ColorGamut) -> Mat3f64 {
     mul_mat3_mat3_f64(&d65_to_d50_matrix(), &m65)
 }
 
+/// Classifies a PNG `cHRM` primary triplet `(R, G, B)` in CIE xy into the nearest supported gamut.
+#[must_use]
+pub fn classify_chromaticities(red: [f64; 2], green: [f64; 2], blue: [f64; 2]) -> ColorGamut {
+    let mut best = (ColorGamut::Srgb, f64::INFINITY);
+    for (gamut, ref_xy) in [
+        (ColorGamut::Srgb, SRGB_XY),
+        (ColorGamut::DisplayP3, P3_XY),
+        (ColorGamut::AdobeRgb, ADOBE_XY),
+        (ColorGamut::Rec2020, REC2020_XY),
+    ] {
+        let d2 = (red[0] - ref_xy[0][0]).powi(2)
+            + (red[1] - ref_xy[0][1]).powi(2)
+            + (green[0] - ref_xy[1][0]).powi(2)
+            + (green[1] - ref_xy[1][1]).powi(2)
+            + (blue[0] - ref_xy[2][0]).powi(2)
+            + (blue[1] - ref_xy[2][1]).powi(2);
+        if d2 < best.1 {
+            best = (gamut, d2);
+        }
+    }
+    if best.1 < 0.01 {
+        best.0
+    } else {
+        ColorGamut::Srgb
+    }
+}
+
+/// Precomputed 8-bit TRC LUTs + 3x3 chromatic adaptation/gamut matrix for fast per-image pixel conversion.
+#[derive(Clone, Debug)]
+pub struct PreparedIccTransform {
+    r_lut: [f32; 256],
+    g_lut: [f32; 256],
+    b_lut: [f32; 256],
+    mat: [[f32; 3]; 3],
+}
+
+impl PreparedIccTransform {
+    /// Converts an 8-bit encoded RGB triplet into linear working-gamut RGB using precomputed LUTs and matrix.
+    #[inline]
+    #[must_use]
+    pub fn transform_u8(&self, rgb: [u8; 3]) -> [f32; 3] {
+        let lin = [
+            self.r_lut[usize::from(rgb[0])],
+            self.g_lut[usize::from(rgb[1])],
+            self.b_lut[usize::from(rgb[2])],
+        ];
+        mul_mat3(&self.mat, lin)
+    }
+}
+
 /// Multiplies a row-major `3x3` float matrix by a 3D color vector.
 #[inline]
 #[must_use]
@@ -612,38 +662,87 @@ impl ParsedIccProfile {
         }
     }
 
+    /// Precomputes channel TRC LUTs and the adapted 3x3 conversion matrix into linear `dst_gamut`.
+    #[must_use]
+    pub fn prepare_transform(&self, dst_gamut: ColorGamut) -> PreparedIccTransform {
+        let fallback_gamut = self.classify_gamut().unwrap_or(ColorGamut::Srgb);
+        let mut r_lut = [0.0_f32; 256];
+        let mut g_lut = [0.0_f32; 256];
+        let mut b_lut = [0.0_f32; 256];
+        for i in 0..256 {
+            let u = i as u8;
+            let norm = f32::from(u) / 255.0;
+            r_lut[i] = self.r_trc.as_ref().map_or_else(
+                || encoded_u8_to_linear_gamut(u, fallback_gamut),
+                |c| c.eval(norm),
+            );
+            g_lut[i] = self.g_trc.as_ref().map_or_else(
+                || encoded_u8_to_linear_gamut(u, fallback_gamut),
+                |c| c.eval(norm),
+            );
+            b_lut[i] = self.b_trc.as_ref().map_or_else(
+                || encoded_u8_to_linear_gamut(u, fallback_gamut),
+                |c| c.eval(norm),
+            );
+        }
+
+        let mat = if let Some(m_d50) = self.rgb_to_xyz_d50 {
+            let m_d50_64 = [
+                [
+                    f64::from(m_d50[0][0]),
+                    f64::from(m_d50[0][1]),
+                    f64::from(m_d50[0][2]),
+                ],
+                [
+                    f64::from(m_d50[1][0]),
+                    f64::from(m_d50[1][1]),
+                    f64::from(m_d50[1][2]),
+                ],
+                [
+                    f64::from(m_d50[2][0]),
+                    f64::from(m_d50[2][1]),
+                    f64::from(m_d50[2][2]),
+                ],
+            ];
+            let xyz_to_dst =
+                invert_mat3_f64(&gamut_rgb_to_xyz_d65(dst_gamut)).expect("gamut matrix invertible");
+            let combined = mul_mat3_mat3_f64(
+                &xyz_to_dst,
+                &mul_mat3_mat3_f64(&d50_to_d65_matrix(), &m_d50_64),
+            );
+            [
+                [
+                    combined[0][0] as f32,
+                    combined[0][1] as f32,
+                    combined[0][2] as f32,
+                ],
+                [
+                    combined[1][0] as f32,
+                    combined[1][1] as f32,
+                    combined[1][2] as f32,
+                ],
+                [
+                    combined[2][0] as f32,
+                    combined[2][1] as f32,
+                    combined[2][2] as f32,
+                ],
+            ]
+        } else {
+            gamut_to_gamut_matrix(fallback_gamut, dst_gamut)
+        };
+
+        PreparedIccTransform {
+            r_lut,
+            g_lut,
+            b_lut,
+            mat,
+        }
+    }
+
     /// Converts an 8-bit encoded RGB triplet in this ICC profile into linear `dst_gamut` RGB.
     #[must_use]
     pub fn rgb_u8_to_linear_gamut(&self, rgb: [u8; 3], dst_gamut: ColorGamut) -> [f32; 3] {
-        let fallback_gamut = self.classify_gamut().unwrap_or(ColorGamut::Srgb);
-        let lr = self.r_trc.as_ref().map_or_else(
-            || encoded_u8_to_linear_gamut(rgb[0], fallback_gamut),
-            |c| c.eval(f32::from(rgb[0]) / 255.0),
-        );
-        let lg = self.g_trc.as_ref().map_or_else(
-            || encoded_u8_to_linear_gamut(rgb[1], fallback_gamut),
-            |c| c.eval(f32::from(rgb[1]) / 255.0),
-        );
-        let lb = self.b_trc.as_ref().map_or_else(
-            || encoded_u8_to_linear_gamut(rgb[2], fallback_gamut),
-            |c| c.eval(f32::from(rgb[2]) / 255.0),
-        );
-
-        let Some(m_d50) = self.rgb_to_xyz_d50 else {
-            let m = gamut_to_gamut_matrix(fallback_gamut, dst_gamut);
-            return mul_mat3(&m, [lr, lg, lb]);
-        };
-
-        let xyz_d50 = [
-            f64::from(m_d50[0][0] * lr + m_d50[0][1] * lg + m_d50[0][2] * lb),
-            f64::from(m_d50[1][0] * lr + m_d50[1][1] * lg + m_d50[1][2] * lb),
-            f64::from(m_d50[2][0] * lr + m_d50[2][1] * lg + m_d50[2][2] * lb),
-        ];
-        let xyz_d65 = mul_mat3_f64(&d50_to_d65_matrix(), xyz_d50);
-        let xyz_to_dst =
-            invert_mat3_f64(&gamut_rgb_to_xyz_d65(dst_gamut)).expect("gamut matrix invertible");
-        let out = mul_mat3_f64(&xyz_to_dst, xyz_d65);
-        [out[0] as f32, out[1] as f32, out[2] as f32]
+        self.prepare_transform(dst_gamut).transform_u8(rgb)
     }
 }
 
@@ -1057,5 +1156,49 @@ mod tests {
         assert!(!oog_gray, "neutral mid-gray must stay inside CMYK gamut");
         assert!((proof_gray[0] - proof_gray[1]).abs() < 0.05);
         assert!((proof_gray[1] - proof_gray[2]).abs() < 0.05);
+    }
+
+    #[test]
+    fn prepared_icc_transform_and_chromaticity_classification_work() {
+        assert_eq!(
+            classify_chromaticities(SRGB_XY[0], SRGB_XY[1], SRGB_XY[2]),
+            ColorGamut::Srgb
+        );
+        assert_eq!(
+            classify_chromaticities(P3_XY[0], P3_XY[1], P3_XY[2]),
+            ColorGamut::DisplayP3
+        );
+        assert_eq!(
+            classify_chromaticities(ADOBE_XY[0], ADOBE_XY[1], ADOBE_XY[2]),
+            ColorGamut::AdobeRgb
+        );
+        assert_eq!(
+            classify_chromaticities(REC2020_XY[0], REC2020_XY[1], REC2020_XY[2]),
+            ColorGamut::Rec2020
+        );
+
+        for src in [
+            ColorGamut::Srgb,
+            ColorGamut::DisplayP3,
+            ColorGamut::AdobeRgb,
+            ColorGamut::Rec2020,
+        ] {
+            let icc = build_icc_profile_bytes(src);
+            let parsed = ParsedIccProfile::parse(&icc).unwrap();
+            for dst in [
+                ColorGamut::Srgb,
+                ColorGamut::DisplayP3,
+                ColorGamut::AdobeRgb,
+            ] {
+                let prepared = parsed.prepare_transform(dst);
+                for rgb in [[0, 0, 0], [255, 0, 0], [32, 180, 95], [255, 255, 255]] {
+                    let a = prepared.transform_u8(rgb);
+                    let b = parsed.rgb_u8_to_linear_gamut(rgb, dst);
+                    for i in 0..3 {
+                        assert!((a[i] - b[i]).abs() < 1e-6);
+                    }
+                }
+            }
+        }
     }
 }

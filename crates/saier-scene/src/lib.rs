@@ -24,8 +24,8 @@ pub use lz4::{
 };
 pub use node::{
     compute_tile_bounds, AdjustmentSpec, LayerPaperTexture, NodeContent, RulerLayerKind,
-    RulerLayerSpec, SceneNode, TextLayerSpec, TextOrientation, VectorPoint, VectorStroke,
-    VectorStrokeStyle,
+    RulerLayerSpec, SceneNode, TextAlign, TextLayerSpec, TextOrientation, VectorPoint,
+    VectorStroke, VectorStrokeStyle,
 };
 pub use selection::{SelectionMask, SelectionOp};
 pub use snapshot::{DocumentSnapshot, OutlineNode, PointHit, SceneOutline};

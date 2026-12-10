@@ -98,6 +98,14 @@ use crate::sync_library::{
     publish_device_brushes, publish_device_keymap, publish_device_stylus, publish_device_swatches,
     swatch_rgba_key, ArtistLibraryState, CloudDriveSuggestion, LwwClock,
 };
+use crate::text_edit::{
+    TextBoxHandle, TextEditDrag, TextEditKeyAction, TextEditOverlayView, TextEditSession,
+};
+use crate::text_render::{
+    layout_text_layer, rasterize_text_layer_to_tiles, text_box_doc_corners,
+    text_box_rotate_handle_doc, text_caret_segment_doc, text_hit_test_byte_index,
+    text_point_in_box, text_selection_quads_doc,
+};
 use crate::theme::{ThemeRegistry, ThemeSpec};
 use crate::updater::{self, TargetPlatform, UpdateInfo, UpdateJobEvent, UpdateState};
 
@@ -647,6 +655,7 @@ pub struct StudioViewModel {
     pub hovered_ruler_handle: Option<(NodeId, RulerHandleKind)>,
     pub focused_ruler_layer: Option<NodeId>,
     pub last_sai2_import_diagnostics: Vec<String>,
+    pub text_edit_overlay: Option<TextEditOverlayView>,
 }
 
 /// Minimal per-frame overlay data needed while actively painting on the canvas,
@@ -1070,6 +1079,17 @@ pub enum StudioAction {
         spec: TextLayerSpec,
     },
     RasterizeTextLayer(NodeId),
+    BeginTextEdit(NodeId),
+    CommitTextEdit,
+    CancelTextEdit,
+    TextEditInsert(String),
+    TextEditPreedit {
+        text: String,
+        start: i32,
+        length: i32,
+    },
+    TextEditKey(TextEditKeyAction),
+    UpdateActiveTextEditSpec(TextLayerSpec),
     AddRulerLayer(RulerLayerKind),
     FocusRulerLayer(NodeId),
     PreviewRulerLayer {
@@ -2694,6 +2714,8 @@ pub struct StudioController {
     pending_close_tab_id: Option<u64>,
     quit_approved: bool,
     filter_preview: Option<FilterPreviewState>,
+    text_edit: Option<TextEditSession>,
+    text_edit_created_commit: Option<CommitId>,
     max_gpu_canvas_dim: u32,
     autosave_session_path: PathBuf,
     custom_autosave_dir: Option<PathBuf>,
@@ -3132,6 +3154,8 @@ impl StudioController {
             pending_close_tab_id: None,
             quit_approved: false,
             filter_preview: None,
+            text_edit: None,
+            text_edit_created_commit: None,
             max_gpu_canvas_dim: MAX_TILED_CANVAS_DIM,
             autosave_session_path: next_autosave_session_path(),
             custom_autosave_dir: None,
@@ -3312,6 +3336,8 @@ impl StudioController {
         self.active_ruler_drag = None;
         self.ruler_preview = None;
         self.hovered_ruler_handle = None;
+        self.text_edit = None;
+        self.text_edit_created_commit = None;
         self.gpu_filter_preview_spec = None;
         self.gpu_filter_preview_session = None;
         self.gpu_filter_preview_dirty = false;
@@ -3892,6 +3918,7 @@ impl StudioController {
             && self.free_transform.is_none()
             && !self.replay_mode
             && self.filter_preview.is_none()
+            && self.text_edit.is_none()
         {
             self.active_layer_cache.ensure_valid(
                 &snap,
@@ -4004,6 +4031,7 @@ impl StudioController {
             && self.free_transform.is_none()
             && !self.replay_mode
             && self.filter_preview.is_none()
+            && self.text_edit.is_none()
         {
             self.active_layer_cache.ensure_valid(
                 &snap,
@@ -5182,6 +5210,18 @@ impl StudioController {
                 Some((self.active_layer, &self.smudge_tiles)),
             ));
         }
+        if let Some(te) = &self.text_edit {
+            let mut rgba = composite_roi_with_layer_override(
+                &prepared.snap,
+                &prepared.source,
+                rect,
+                Some((te.layer_id, &te.preview_tiles)),
+            );
+            if self.animation.enabled && self.animation.onion_skin_enabled {
+                self.blend_onion_skin_overlay_roi(&prepared.snap, rect, &mut rgba);
+            }
+            return Some(rgba);
+        }
         let mut rgba = if prepared.filter_preview_valid {
             if let Some(fp) = &self.filter_preview {
                 composite_roi_with_layer_override(
@@ -5435,6 +5475,18 @@ impl StudioController {
                     Some((session.layer_id, session.scratch_tiles())),
                 ));
             }
+        }
+        if let Some(te) = &self.text_edit {
+            let mut rgba = composite_roi_with_layer_override(
+                &snap,
+                self.router.store().pool(),
+                RectU32::new(0, 0, self.canvas_w, self.canvas_h),
+                Some((te.layer_id, &te.preview_tiles)),
+            );
+            if self.animation.enabled && self.animation.onion_skin_enabled {
+                self.blend_onion_skin_overlay(&snap, &mut rgba);
+            }
+            return Some(rgba);
         }
         if let Some(fp) = &self.filter_preview {
             if fp.base_commit_id == self.router.store().head_commit_id("main").ok()
@@ -6329,6 +6381,7 @@ impl StudioController {
                 .last_sai2_import_report
                 .as_ref()
                 .map_or_else(Vec::new, Sai2ImportReport::detail_lines),
+            text_edit_overlay: self.build_text_edit_overlay_view(),
         }
     }
 
@@ -6429,6 +6482,9 @@ impl StudioController {
                 if t != self.tool {
                     if self.drawing_active {
                         self.end_pointer();
+                    }
+                    if t != ActiveTool::Text && self.text_edit.is_some() {
+                        self.commit_text_edit();
                     }
                     self.save_active_tool_profile();
                     self.tool = t;
@@ -7011,6 +7067,7 @@ impl StudioController {
                 }
             }
             StudioAction::Undo => {
+                self.commit_text_edit();
                 self.cancel_free_transform();
                 self.clear_filter_preview();
                 self.ruler_preview = None;
@@ -7060,6 +7117,7 @@ impl StudioController {
                 }
             }
             StudioAction::Redo => {
+                self.commit_text_edit();
                 self.cancel_free_transform();
                 self.clear_filter_preview();
                 self.ruler_preview = None;
@@ -7463,7 +7521,10 @@ impl StudioController {
                 self.rebuild_selection_contours();
                 self.status_message = loc.pick("已反选区域", "Selection inverted").to_owned();
             }
-            StudioAction::BeginFreeTransform => self.begin_free_transform(),
+            StudioAction::BeginFreeTransform => {
+                self.commit_text_edit();
+                self.begin_free_transform();
+            }
             StudioAction::CommitFreeTransform => self.commit_free_transform(),
             StudioAction::CancelFreeTransform => self.cancel_free_transform(),
             StudioAction::TransformNudge { dx, dy } => {
@@ -8511,13 +8572,61 @@ impl StudioController {
                 }
             }
             StudioAction::AddTextLayer(spec) => {
-                self.add_text_layer(spec);
+                let _ = self.add_text_layer(spec);
             }
             StudioAction::UpdateTextLayer { id, spec } => {
                 self.update_text_layer(id, spec);
             }
             StudioAction::RasterizeTextLayer(id) => {
+                if self.text_edit.as_ref().is_some_and(|te| te.layer_id == id) {
+                    self.commit_text_edit();
+                }
                 self.rasterize_text_layer(id);
+            }
+            StudioAction::BeginTextEdit(id) => {
+                self.begin_text_edit(id, false, false, None);
+            }
+            StudioAction::CommitTextEdit => {
+                self.commit_text_edit();
+            }
+            StudioAction::CancelTextEdit => {
+                self.cancel_text_edit();
+            }
+            StudioAction::TextEditInsert(text) => {
+                if let Some(te) = &mut self.text_edit {
+                    te.insert_text(&text);
+                    self.rebuild_text_edit_preview();
+                }
+            }
+            StudioAction::TextEditPreedit {
+                text,
+                start,
+                length,
+            } => {
+                if let Some(te) = &mut self.text_edit {
+                    te.set_preedit(text, start, length);
+                    self.rebuild_text_edit_preview();
+                }
+            }
+            StudioAction::TextEditKey(key_action) => {
+                if let Some(mut te) = self.text_edit.take() {
+                    let (_, _, _, layout) = te.display_layout();
+                    let changed = te.handle_key(key_action, &layout);
+                    self.text_edit = Some(te);
+                    if changed {
+                        self.rebuild_text_edit_preview();
+                    }
+                }
+            }
+            StudioAction::UpdateActiveTextEditSpec(spec) => {
+                if let Some(te) = &mut self.text_edit {
+                    let len = spec.text.len();
+                    te.working_spec = spec;
+                    te.caret = te.caret.min(len);
+                    te.anchor = te.anchor.min(len);
+                    te.preedit = None;
+                    self.rebuild_text_edit_preview();
+                }
             }
             StudioAction::AddRulerLayer(kind) => {
                 self.add_ruler_layer(kind);
@@ -9959,6 +10068,11 @@ impl StudioController {
             }
             for did in deleted_ids {
                 self.selected_layers.remove(&did);
+                if self.text_edit.as_ref().is_some_and(|te| te.layer_id == did) {
+                    self.text_edit = None;
+                    self.text_edit_created_commit = None;
+                    self.committed_dirty = true;
+                }
             }
             if self.editing_mask_layer == Some(id) {
                 self.editing_mask_layer = None;
@@ -10828,6 +10942,96 @@ impl StudioController {
             return;
         }
 
+        if let Some(handle) = self.hit_test_text_edit_handle(dx, dy) {
+            if let Some(te) = &mut self.text_edit {
+                let (disp_spec, _, _, layout) = te.display_layout();
+                let corners = text_box_doc_corners(&disp_spec, &layout);
+                match handle {
+                    TextBoxHandle::Rotate => {
+                        let center = [
+                            (corners[0][0] + corners[2][0]) * 0.5,
+                            (corners[0][1] + corners[2][1]) * 0.5,
+                        ];
+                        let start_angle_rad = (dy - center[1]).atan2(dx - center[0]);
+                        let orig_rot_deg = te.working_spec.rotation_deg;
+                        te.active_drag = Some(TextEditDrag::RotateBox {
+                            pivot_doc: center,
+                            start_angle_rad,
+                            orig_rot_deg,
+                        });
+                    }
+                    TextBoxHandle::TopLeft
+                    | TextBoxHandle::TopRight
+                    | TextBoxHandle::BottomRight
+                    | TextBoxHandle::BottomLeft => {
+                        te.active_drag = Some(TextEditDrag::ResizeCorner {
+                            handle,
+                            start_doc: [dx, dy],
+                            orig_x: te.working_spec.x,
+                            orig_y: te.working_spec.y,
+                            orig_font_size: te.working_spec.font_size,
+                            orig_box_w: (layout.local_bounds[2] - layout.local_bounds[0]).max(24.0),
+                            orig_box_h: (layout.local_bounds[3] - layout.local_bounds[1]).max(24.0),
+                        });
+                    }
+                    TextBoxHandle::Body => {
+                        let zoom = self.zoom.max(0.05);
+                        if !text_point_in_box(&disp_spec, &layout, [dx, dy], 0.0) {
+                            te.active_drag = Some(TextEditDrag::MoveBox {
+                                start_doc: [dx, dy],
+                                orig_x: te.working_spec.x,
+                                orig_y: te.working_spec.y,
+                            });
+                        } else {
+                            te.preedit = None;
+                            let byte_idx = text_hit_test_byte_index(&disp_spec, &layout, [dx, dy]);
+                            let dist = (dx - te.last_click_pos[0]).hypot(dy - te.last_click_pos[1]);
+                            let is_rapid = timestamp_ms >= te.last_click_ms
+                                && (timestamp_ms - te.last_click_ms) <= 450.0
+                                && dist <= 8.0 / zoom;
+                            te.click_streak = if is_rapid {
+                                (te.click_streak % 3) + 1
+                            } else {
+                                1
+                            };
+                            te.last_click_ms = timestamp_ms;
+                            te.last_click_pos = [dx, dy];
+                            match te.click_streak {
+                                2 => te.select_word_at(byte_idx),
+                                3 => {
+                                    te.anchor = 0;
+                                    te.caret = te.working_spec.text.len();
+                                    te.active_drag = None;
+                                }
+                                _ => {
+                                    te.caret = byte_idx;
+                                    te.anchor = byte_idx;
+                                    te.active_drag = Some(TextEditDrag::SelectChars);
+                                }
+                            }
+                        }
+                    }
+                }
+                self.drawing_active = true;
+                return;
+            }
+        } else if self.text_edit.is_some() {
+            self.commit_text_edit();
+            if self.tool == ActiveTool::Text {
+                if let Some((hit_id, _)) = self.find_text_layer_at_doc(dx, dy) {
+                    self.begin_text_edit(hit_id, false, false, Some([dx, dy]));
+                    if let Some(te) = &mut self.text_edit {
+                        te.last_click_ms = timestamp_ms;
+                        te.last_click_pos = [dx, dy];
+                        te.click_streak = 1;
+                        te.active_drag = Some(TextEditDrag::SelectChars);
+                    }
+                    self.drawing_active = true;
+                }
+            }
+            return;
+        }
+
         if dx < 0.0 || dy < 0.0 || dx >= self.canvas_w as f32 || dy >= self.canvas_h as f32 {
             return;
         }
@@ -10889,7 +11093,7 @@ impl StudioController {
                 self.drawing_active = true;
             }
             ActiveTool::Text => {
-                self.stamp_text_at(dx, dy);
+                self.begin_or_hit_text_at(dx, dy, timestamp_ms);
             }
             ActiveTool::Eyedropper => {
                 if let Some(sampled) = self.sample_color_at_screen(sx, sy) {
@@ -11576,6 +11780,122 @@ impl StudioController {
             };
             return;
         }
+        if let Some(mut te) = self.text_edit.take() {
+            let mut needs_preview_rebuild = false;
+            if let Some(drag) = &te.active_drag {
+                match drag.clone() {
+                    TextEditDrag::SelectChars => {
+                        te.preedit = None;
+                        let (disp_spec, _, _, layout) = te.display_layout();
+                        te.caret = text_hit_test_byte_index(&disp_spec, &layout, [dx, dy]);
+                    }
+                    TextEditDrag::MoveBox {
+                        start_doc,
+                        orig_x,
+                        orig_y,
+                    } => {
+                        te.working_spec.x = orig_x + (dx - start_doc[0]);
+                        te.working_spec.y = orig_y + (dy - start_doc[1]);
+                        needs_preview_rebuild = true;
+                    }
+                    TextEditDrag::ResizeCorner {
+                        handle,
+                        start_doc,
+                        orig_x,
+                        orig_y,
+                        orig_font_size,
+                        orig_box_w,
+                        orig_box_h,
+                    } => {
+                        let v = [dx - start_doc[0], dy - start_doc[1]];
+                        let (s, c) = te.working_spec.rotation_deg.to_radians().sin_cos();
+                        let rx = v[0] * c + v[1] * s;
+                        let ry = -v[0] * s + v[1] * c;
+                        let lx = if te.working_spec.flip_x { -rx } else { rx };
+                        let ly = if te.working_spec.flip_y { -ry } else { ry };
+                        let sign_x = match handle {
+                            TextBoxHandle::TopRight | TextBoxHandle::BottomRight => 1.0,
+                            _ => -1.0,
+                        };
+                        let sign_y = match handle {
+                            TextBoxHandle::BottomLeft | TextBoxHandle::BottomRight => 1.0,
+                            _ => -1.0,
+                        };
+                        if self.shift_held {
+                            let scale =
+                                ((orig_box_w + sign_x * lx) / orig_box_w.max(16.0)).clamp(0.2, 8.0);
+                            te.working_spec.font_size = (orig_font_size * scale).clamp(8.0, 480.0);
+                            if te.working_spec.box_width.is_some() {
+                                te.working_spec.box_width =
+                                    Some((orig_box_w * scale).clamp(24.0, 4096.0));
+                            }
+                            if te.working_spec.box_height.is_some() {
+                                te.working_spec.box_height =
+                                    Some((orig_box_h * scale).clamp(24.0, 4096.0));
+                            }
+                        } else {
+                            let new_w = (orig_box_w + sign_x * lx).clamp(24.0, 4096.0);
+                            let new_h = (orig_box_h + sign_y * ly).clamp(24.0, 4096.0);
+                            let shift_lx = if matches!(
+                                handle,
+                                TextBoxHandle::TopLeft | TextBoxHandle::BottomLeft
+                            ) {
+                                orig_box_w - new_w
+                            } else {
+                                0.0
+                            };
+                            let shift_ly = if matches!(
+                                handle,
+                                TextBoxHandle::TopLeft | TextBoxHandle::TopRight
+                            ) {
+                                orig_box_h - new_h
+                            } else {
+                                0.0
+                            };
+                            let sx = if te.working_spec.flip_x {
+                                -shift_lx
+                            } else {
+                                shift_lx
+                            };
+                            let sy_local = if te.working_spec.flip_y {
+                                -shift_ly
+                            } else {
+                                shift_ly
+                            };
+                            te.working_spec.x = orig_x + (sx * c - sy_local * s);
+                            te.working_spec.y = orig_y + (sx * s + sy_local * c);
+                            te.working_spec.box_width = Some(new_w);
+                            te.working_spec.box_height = Some(new_h);
+                        }
+                        needs_preview_rebuild = true;
+                    }
+                    TextEditDrag::RotateBox {
+                        pivot_doc,
+                        start_angle_rad,
+                        orig_rot_deg,
+                    } => {
+                        let angle_now = (dy - pivot_doc[1]).atan2(dx - pivot_doc[0]);
+                        let mut deg = orig_rot_deg + (angle_now - start_angle_rad).to_degrees();
+                        if self.shift_held {
+                            deg = (deg / 15.0).round() * 15.0;
+                        }
+                        while deg > 180.0 {
+                            deg -= 360.0;
+                        }
+                        while deg < -180.0 {
+                            deg += 360.0;
+                        }
+                        te.working_spec.rotation_deg = deg;
+                        needs_preview_rebuild = true;
+                    }
+                }
+            }
+            self.text_edit = Some(te);
+            if needs_preview_rebuild {
+                self.rebuild_text_edit_preview();
+            }
+            return;
+        }
         if let Some(drag) = &mut self.active_vector_edit_drag {
             match drag {
                 VectorEditDragState::MoveAnchor {
@@ -11859,6 +12179,10 @@ impl StudioController {
 
         if let Some(ft) = &mut self.free_transform {
             ft.drag = None;
+            return;
+        }
+        if let Some(te) = &mut self.text_edit {
+            te.active_drag = None;
             return;
         }
 
@@ -19075,7 +19399,7 @@ impl StudioController {
         }
     }
 
-    fn stamp_text_at(&mut self, dx: f32, dy: f32) {
+    fn stamp_text_at(&mut self, dx: f32, dy: f32) -> Option<NodeId> {
         let default_font = crate::text_render::list_system_fonts()
             .first()
             .cloned()
@@ -19090,10 +19414,10 @@ impl StudioController {
             orientation: TextOrientation::Horizontal,
             ..TextLayerSpec::default()
         };
-        self.add_text_layer(spec);
+        self.add_text_layer(spec)
     }
 
-    fn add_text_layer(&mut self, spec: TextLayerSpec) {
+    fn add_text_layer(&mut self, spec: TextLayerSpec) -> Option<NodeId> {
         let tiles =
             crate::text_render::rasterize_text_layer_to_tiles(&spec, self.canvas_w, self.canvas_h);
         let lid = self.router.store_mut().alloc_node_id();
@@ -19152,10 +19476,23 @@ impl StudioController {
                 .locale
                 .pick("已创建文字图层", "Created text layer")
                 .to_owned();
+            Some(lid)
+        } else {
+            None
         }
     }
 
     fn update_text_layer(&mut self, id: NodeId, spec: TextLayerSpec) {
+        if let Some(te) = &mut self.text_edit {
+            if te.layer_id == id {
+                let len = spec.text.len();
+                te.working_spec = spec.clone();
+                te.original_spec = spec.clone();
+                te.caret = te.caret.min(len);
+                te.anchor = te.anchor.min(len);
+                te.preedit = None;
+            }
+        }
         let Ok(snap) = self.router.store().snapshot("main") else {
             return;
         };
@@ -19208,6 +19545,15 @@ impl StudioController {
             .is_ok()
         {
             self.committed_dirty = true;
+            if let Some(te) = &mut self.text_edit {
+                if te.layer_id == id {
+                    te.preview_tiles = rasterize_text_layer_to_tiles(
+                        &te.working_spec,
+                        self.canvas_w,
+                        self.canvas_h,
+                    );
+                }
+            }
             self.refresh_layer_thumbnails();
             self.refresh_navigator_thumbnail();
         }
@@ -19315,6 +19661,344 @@ impl StudioController {
                 .pick("已栅格化文字图层", "Rasterized text layer")
                 .to_owned();
         }
+    }
+
+    /// Returns `true` when an interactive on-canvas text editing session is open.
+    #[must_use]
+    pub const fn is_text_editing(&self) -> bool {
+        self.text_edit.is_some()
+    }
+
+    /// Returns the layer id currently being edited on canvas, if any.
+    #[must_use]
+    pub fn text_edit_layer_id(&self) -> Option<NodeId> {
+        self.text_edit.as_ref().map(|te| te.layer_id)
+    }
+
+    /// Returns the currently selected substring in the active on-canvas text editor.
+    #[must_use]
+    pub fn text_edit_selected_text(&self) -> Option<String> {
+        let te = self.text_edit.as_ref()?;
+        let range = te.selection_range()?;
+        Some(te.working_spec.text[range].to_owned())
+    }
+
+    /// Cuts the currently selected substring from the active on-canvas text editor and refreshes tiles.
+    pub fn text_edit_cut_selected_text(&mut self) -> Option<String> {
+        let text = self.text_edit_selected_text()?;
+        if let Some(te) = &mut self.text_edit {
+            te.preedit = None;
+            let _ = te.delete_selection();
+        }
+        self.rebuild_text_edit_preview();
+        Some(text)
+    }
+
+    /// Returns the screen-space IME candidate anchor rectangle `[x, y, w, h]` in logical UI points.
+    #[must_use]
+    pub fn text_edit_ime_rect_screen(&self) -> Option<[f32; 4]> {
+        self.build_text_edit_overlay_view()
+            .map(|o| o.ime_rect_screen)
+    }
+
+    fn rebuild_text_edit_preview(&mut self) {
+        let Some(te) = &mut self.text_edit else {
+            return;
+        };
+        let (disp_spec, _, _) = te.display_spec_and_preedit();
+        te.preview_tiles = rasterize_text_layer_to_tiles(&disp_spec, self.canvas_w, self.canvas_h);
+        self.committed_dirty = true;
+    }
+
+    fn build_text_edit_overlay_view(&self) -> Option<TextEditOverlayView> {
+        let te = self.text_edit.as_ref()?;
+        let (spec, pre_range, eff_caret, layout) = te.display_layout();
+        let corners_doc = text_box_doc_corners(&spec, &layout);
+        let box_corners_screen = [
+            self.doc_to_screen(corners_doc[0][0], corners_doc[0][1]),
+            self.doc_to_screen(corners_doc[1][0], corners_doc[1][1]),
+            self.doc_to_screen(corners_doc[2][0], corners_doc[2][1]),
+            self.doc_to_screen(corners_doc[3][0], corners_doc[3][1]),
+        ];
+        let rot_doc = text_box_rotate_handle_doc(&spec, &layout, 24.0 / self.zoom.max(0.05));
+        let rotate_knob_screen = self.doc_to_screen(rot_doc[0], rot_doc[1]);
+        let (c0_doc, c1_doc) = text_caret_segment_doc(&spec, &layout, eff_caret);
+        let c0 = self.doc_to_screen(c0_doc[0], c0_doc[1]);
+        let c1 = self.doc_to_screen(c1_doc[0], c1_doc[1]);
+
+        let project_quads = |quads: Vec<[[f32; 2]; 4]>| -> Vec<[[f32; 2]; 4]> {
+            quads
+                .into_iter()
+                .map(|q| {
+                    [
+                        self.doc_to_screen(q[0][0], q[0][1]),
+                        self.doc_to_screen(q[1][0], q[1][1]),
+                        self.doc_to_screen(q[2][0], q[2][1]),
+                        self.doc_to_screen(q[3][0], q[3][1]),
+                    ]
+                })
+                .collect()
+        };
+
+        let selection_quads_screen = if pre_range.is_none() {
+            te.selection_range()
+                .map(|r| project_quads(text_selection_quads_doc(&spec, &layout, r)))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let preedit_quads_screen = pre_range
+            .clone()
+            .map(|r| project_quads(text_selection_quads_doc(&spec, &layout, r)))
+            .unwrap_or_default();
+
+        let ime_rect_screen = if !preedit_quads_screen.is_empty() {
+            let mut min_x = f32::INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for q in &preedit_quads_screen {
+                for p in q {
+                    min_x = min_x.min(p[0]);
+                    min_y = min_y.min(p[1]);
+                    max_x = max_x.max(p[0]);
+                    max_y = max_y.max(p[1]);
+                }
+            }
+            [
+                min_x,
+                min_y,
+                (max_x - min_x).max(8.0),
+                (max_y - min_y).max(16.0),
+            ]
+        } else {
+            let min_x = c0[0].min(c1[0]);
+            let min_y = c0[1].min(c1[1]);
+            let max_x = c0[0].max(c1[0]);
+            let max_y = c0[1].max(c1[1]);
+            [
+                min_x,
+                min_y,
+                (max_x - min_x).max(4.0),
+                (max_y - min_y).max(16.0),
+            ]
+        };
+
+        Some(TextEditOverlayView {
+            layer_id: te.layer_id,
+            box_corners_screen,
+            rotate_knob_screen,
+            caret_screen: (c0, c1),
+            selection_quads_screen,
+            preedit_quads_screen,
+            ime_rect_screen,
+            spec: te.working_spec.clone(),
+            has_preedit: pre_range.is_some(),
+            has_selection: te.selection_range().is_some(),
+        })
+    }
+
+    fn hit_test_text_edit_handle(&self, dx: f32, dy: f32) -> Option<TextBoxHandle> {
+        let te = self.text_edit.as_ref()?;
+        let (spec, _, _, layout) = te.display_layout();
+        let zoom = self.zoom.max(0.05);
+        let rot_doc = text_box_rotate_handle_doc(&spec, &layout, 24.0 / zoom);
+        if (dx - rot_doc[0]).hypot(dy - rot_doc[1]) <= 14.0 / zoom {
+            return Some(TextBoxHandle::Rotate);
+        }
+        let corners = text_box_doc_corners(&spec, &layout);
+        let corner_handles = [
+            TextBoxHandle::TopLeft,
+            TextBoxHandle::TopRight,
+            TextBoxHandle::BottomRight,
+            TextBoxHandle::BottomLeft,
+        ];
+        for (corner, handle) in corners.iter().zip(corner_handles) {
+            if (dx - corner[0]).hypot(dy - corner[1]) <= 12.0 / zoom {
+                return Some(handle);
+            }
+        }
+        if text_point_in_box(&spec, &layout, [dx, dy], 12.0 / zoom) {
+            Some(TextBoxHandle::Body)
+        } else {
+            None
+        }
+    }
+
+    fn find_text_layer_at_doc(&self, dx: f32, dy: f32) -> Option<(NodeId, TextLayerSpec)> {
+        let snap = self.router.store().snapshot("main").ok()?;
+        let zoom = self.zoom.max(0.05);
+        let mut ordered = Vec::new();
+        Self::collect_visible_text_nodes_top_down(&snap, snap.root_id, true, &mut ordered);
+        for (id, spec) in ordered {
+            let layout = layout_text_layer(&spec);
+            if text_point_in_box(&spec, &layout, [dx, dy], 8.0 / zoom) {
+                return Some((id, spec));
+            }
+        }
+        None
+    }
+
+    fn collect_visible_text_nodes_top_down(
+        snap: &DocumentSnapshot,
+        node_id: NodeId,
+        parent_visible: bool,
+        out: &mut Vec<(NodeId, TextLayerSpec)>,
+    ) {
+        let Some(node) = snap.node(node_id) else {
+            return;
+        };
+        let eff_visible = parent_visible && node.visible;
+        if !eff_visible {
+            return;
+        }
+        for &child in node.children.iter().rev() {
+            Self::collect_visible_text_nodes_top_down(snap, child, eff_visible, out);
+        }
+        if !node.locked {
+            if let NodeContent::Text { spec, .. } = &node.content {
+                out.push((node_id, spec.clone()));
+            }
+        }
+    }
+
+    fn begin_text_edit(
+        &mut self,
+        id: NodeId,
+        created_new: bool,
+        select_all: bool,
+        click_doc: Option<[f32; 2]>,
+    ) {
+        if self.text_edit.as_ref().is_some_and(|te| te.layer_id == id) {
+            if let Some(pt) = click_doc {
+                if let Some(te) = &mut self.text_edit {
+                    let (disp_spec, _, _, layout) = te.display_layout();
+                    let idx = text_hit_test_byte_index(&disp_spec, &layout, pt);
+                    te.preedit = None;
+                    te.caret = idx;
+                    te.anchor = idx;
+                }
+            }
+            return;
+        }
+        self.commit_text_edit();
+        self.cancel_free_transform();
+        self.clear_filter_preview();
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return;
+        };
+        let Some(node) = snap.node(id) else {
+            return;
+        };
+        if node.locked {
+            self.status_message = self.locale.pick("图层已锁定", "Layer is locked").to_owned();
+            return;
+        }
+        let NodeContent::Text { spec, .. } = &node.content else {
+            return;
+        };
+        self.active_layer = id;
+        self.selected_layers.clear();
+        self.selected_layers.insert(id);
+        let preview_tiles = rasterize_text_layer_to_tiles(spec, self.canvas_w, self.canvas_h);
+        let mut session = TextEditSession::new(id, spec.clone(), created_new, preview_tiles);
+        if select_all {
+            session.anchor = 0;
+            session.caret = session.working_spec.text.len();
+        } else if let Some(pt) = click_doc {
+            let (disp_spec, _, _, layout) = session.display_layout();
+            let idx = text_hit_test_byte_index(&disp_spec, &layout, pt);
+            session.anchor = idx;
+            session.caret = idx;
+        }
+        if !created_new {
+            self.text_edit_created_commit = None;
+        }
+        self.text_edit = Some(session);
+        self.tool = ActiveTool::Text;
+        self.committed_dirty = true;
+        self.status_message = self
+            .locale
+            .pick(
+                "画布文字编辑中 (Esc / Ctrl+Enter 完成)",
+                "Editing text on canvas (Esc / Ctrl+Enter to finish)",
+            )
+            .to_owned();
+    }
+
+    fn begin_or_hit_text_at(&mut self, dx: f32, dy: f32, timestamp_ms: f64) {
+        if let Some((hit_id, _)) = self.find_text_layer_at_doc(dx, dy) {
+            self.begin_text_edit(hit_id, false, false, Some([dx, dy]));
+            if let Some(te) = &mut self.text_edit {
+                te.last_click_ms = timestamp_ms;
+                te.last_click_pos = [dx, dy];
+                te.click_streak = 1;
+                te.active_drag = Some(TextEditDrag::SelectChars);
+            }
+            self.drawing_active = true;
+            return;
+        }
+        if let Some(new_id) = self.stamp_text_at(dx, dy) {
+            self.text_edit_created_commit = self.router.store().head_commit_id("main").ok();
+            self.begin_text_edit(new_id, true, true, None);
+        }
+    }
+
+    fn remove_empty_created_text_layer(&mut self, layer_id: NodeId) {
+        let head = self.router.store().head_commit_id("main").ok();
+        if self.text_edit_created_commit.is_some() && head == self.text_edit_created_commit {
+            let _ = self.router.store_mut().undo("main");
+        } else {
+            let _ = self.router.store_mut().commit(
+                "main",
+                self.locale
+                    .pick("清理空文字图层", "Remove Empty Text Layer"),
+                AuthorKind::Human,
+                KernelCommand::MutateSceneTree(TreeOp::DeleteNode { node_id: layer_id }),
+            );
+        }
+        self.text_edit_created_commit = None;
+        self.reconcile_layer_selection_with_store();
+        self.refresh_layer_thumbnails();
+        self.refresh_navigator_thumbnail();
+    }
+
+    fn commit_text_edit(&mut self) {
+        let Some(te) = self.text_edit.take() else {
+            return;
+        };
+        let created_commit = self.text_edit_created_commit.take();
+        self.committed_dirty = true;
+        if te.created_new && te.working_spec.text.trim().is_empty() {
+            self.text_edit_created_commit = created_commit;
+            self.remove_empty_created_text_layer(te.layer_id);
+            return;
+        }
+        if te.working_spec != te.original_spec {
+            self.text_tool_content = te.working_spec.text.clone();
+            self.text_tool_size = te.working_spec.font_size;
+            self.update_text_layer(te.layer_id, te.working_spec);
+        }
+        self.status_message = self
+            .locale
+            .pick("已完成文字编辑", "Finished text editing")
+            .to_owned();
+    }
+
+    fn cancel_text_edit(&mut self) {
+        let Some(te) = self.text_edit.take() else {
+            return;
+        };
+        let created_commit = self.text_edit_created_commit.take();
+        self.committed_dirty = true;
+        if te.created_new && te.working_spec.text.trim().is_empty() {
+            self.text_edit_created_commit = created_commit;
+            self.remove_empty_created_text_layer(te.layer_id);
+        }
+        self.status_message = self
+            .locale
+            .pick("已取消文字编辑", "Canceled text editing")
+            .to_owned();
     }
 
     fn doc_focus_seq_leader(snap: &DocumentSnapshot) -> Option<NodeId> {
@@ -23132,6 +23816,7 @@ impl StudioController {
         if idx >= self.tabs.len() || idx == self.active_tab_index {
             return;
         }
+        self.commit_text_edit();
         self.swap_active_with_tab(self.active_tab_index);
         self.swap_active_with_tab(idx);
         self.active_tab_index = idx;

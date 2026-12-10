@@ -41,7 +41,7 @@ title: Studio Pro Roadmap (M5–M8)
 | `M6-02` | M6 · GPU 瓦片与大画布性能 | 纹理 / 自定义位图笔尖与大尺寸湿画混色（200px+）GPU Compute 化    | M6-01                | ✅ 已完成 |
 | `M6-03` | M6 · GPU 瓦片与大画布性能 | 重型滤镜与液化 / 网格变形实时 GPU 预览                           | M6-01                | ✅ 已完成 |
 | `M7-01` | M7 · 硬件驱动、排版与色彩 | 真正的 Windows 原生 Wintab（`wintab32.dll`）对接与多设备回归     | M2 输入线程          | ✅ 已完成 |
-| `M7-02` | M7 · 硬件驱动、排版与色彩 | 画布内直接编辑文字体验（光标/选区/IME/旋转缩放框/富排版）        | M4 `TextLayerSpec`   | ⬜ 待开始 |
+| `M7-02` | M7 · 硬件驱动、排版与色彩 | 画布内直接编辑文字体验（光标/选区/IME/旋转缩放框/富排版）        | M4 `TextLayerSpec`   | ✅ 已完成 |
 | `M7-03` | M7 · 硬件驱动、排版与色彩 | 全链路色彩管理（ICC Profile / Display P3 真渲染 / CMYK 软打样）  | M6-01                | ⬜ 待开始 |
 | `M7-04` | M7 · 硬件驱动、排版与色彩 | Windows / Linux 零依赖原生视频编码（MediaFoundation）            | M4 `saier-timelapse` | ✅ 已完成 |
 | `M7-05` | M7 · 硬件驱动、排版与色彩 | Windows 原生系统体验收口（COM 对话框、透明剪贴板、单实例与发版） | M4 / M7-01           | ✅ 已完成 |
@@ -164,6 +164,11 @@ title: Studio Pro Roadmap (M5–M8)
   - 中文/日文/英文 IME 在画布直接输入、选区替换、旋转文本框后实时光栅化对齐，支持单步 Undo/Redo 与 `.saier`/PSD 导出；
   - 命中测试与编辑态状态机下沉 Rust 内核，macOS 壳与 SDL3 壳均可用。
 - **明确不做**：不做复杂的多样式富文本混排（单图层内逐字不同字体/颜色）或路径文字排版。
+- **已落地实现与验证（`M7-02` ✅）**：
+  - 在 `crates/saier-scene/src/node.rs` 扩展 `TextLayerSpec`（后向兼容 `#[serde(default)]`）：新增 `TextAlign`（`Left` / `Center` / `Right`）、`font_weight`、`italic`、`align`、`box_width`、`box_height`。
+  - 在 `crates/saier-studio/src/text_render.rs` 实现多行换行、`TextAlign` 对齐、字距/行距、`skrifa` 可变 `wght` 字重轴与合成加粗/斜体错切、文档空间命中测试、`text_hit_test_byte_index`、光标线段/选区高亮 Quad 几何与旋转角/包围框计算。
+  - 在 `crates/saier-studio/src/text_edit.rs` 与 `controller.rs` 实现内核级 `TextEditSession` 状态机：支持画布直接点击进入编辑、拖拽选区、双击选词、三击全选、方向键/Home/End/换行退格、角点缩放框（Shift 等比缩放字号）/旋转手柄（Shift 15° 吸附）、单步 Undo/Redo 与空层自动清理。
+  - 在 `crates/saier-studio/src/desktop.rs` 接入 SDL3 `SDL_StartTextInput` / `SDL_SetTextInputArea`、`Event::TextEditing` Preedit 组合预览、`Event::TextInput` 上屏及 `Cmd/Ctrl+A/C/X/V/Z/Y` 剪贴板快捷键屏蔽画布单键工具误触；在 `crates/saier-studio/src/ui_egui.rs` 渲染闪烁光标、选区/Preedit 下划线、控制手柄、底部浮动排版条与右侧多行富排版面板。
 
 #### `M7-03` 全链路色彩管理（ICC Profile / Display P3 真渲染 / CMYK 软打样）
 

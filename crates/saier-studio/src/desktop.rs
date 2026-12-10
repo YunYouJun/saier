@@ -57,6 +57,7 @@ use saier_studio::stylus_backend::{
     PendingWintabMouseDown, TabletButtonTracker, TipSuppressionMode, WindowsTabletEvent,
     WintabMouseButton,
 };
+use saier_studio::text_edit::TextEditKeyAction;
 use saier_studio::APP_IDENTIFIER;
 
 #[cfg(target_os = "windows")]
@@ -1214,7 +1215,7 @@ fn handle_sdl_event(
                 input.gui_held,
             );
             let wants_kb = egui_ctx.egui_wants_keyboard_input();
-            if kc == Keycode::Space && !wants_kb {
+            if kc == Keycode::Space && !wants_kb && !ctrl.is_text_editing() {
                 input.space_held = true;
             }
             input.alt_held = keymod.intersects(Mod::LALTMOD | Mod::RALTMOD)
@@ -1307,20 +1308,157 @@ fn handle_sdl_event(
                 input.ctrl_held,
                 input.gui_held,
             );
-            if let Some(egui_key) = sdl_keycode_to_egui_key(kc) {
-                input.raw_egui_events.push(egui::Event::Key {
-                    key: egui_key,
-                    physical_key: None,
-                    pressed: true,
-                    repeat,
-                    modifiers,
-                });
+            if !ctrl.is_text_editing() || wants_kb {
+                if let Some(egui_key) = sdl_keycode_to_egui_key(kc) {
+                    input.raw_egui_events.push(egui::Event::Key {
+                        key: egui_key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat,
+                        modifiers,
+                    });
+                }
             }
 
             if ctrl.has_blocking_modal() {
                 if kc == Keycode::Escape && !cmd_or_ctrl && !shift && !alt && !repeat {
                     ctrl.apply_action(StudioAction::CancelQuit, vw, vh);
                     ctrl.apply_action(StudioAction::CancelCloseTab, vw, vh);
+                    pacer.request_redraw();
+                }
+            } else if ctrl.is_text_editing() && !wants_kb {
+                let mut handled = false;
+                if kc == Keycode::Escape && !cmd_or_ctrl && !shift && !alt && !repeat {
+                    ctrl.apply_action(StudioAction::CommitTextEdit, vw, vh);
+                    handled = true;
+                } else if matches!(kc, Keycode::Return | Keycode::KpEnter) && !alt {
+                    if cmd_or_ctrl {
+                        if !repeat {
+                            ctrl.apply_action(StudioAction::CommitTextEdit, vw, vh);
+                        }
+                    } else {
+                        ctrl.apply_action(
+                            StudioAction::TextEditKey(TextEditKeyAction::Enter),
+                            vw,
+                            vh,
+                        );
+                    }
+                    handled = true;
+                } else if kc == Keycode::Backspace && !cmd_or_ctrl && !alt {
+                    ctrl.apply_action(
+                        StudioAction::TextEditKey(TextEditKeyAction::Backspace),
+                        vw,
+                        vh,
+                    );
+                    handled = true;
+                } else if kc == Keycode::Delete && !cmd_or_ctrl && !alt {
+                    ctrl.apply_action(StudioAction::TextEditKey(TextEditKeyAction::Delete), vw, vh);
+                    handled = true;
+                } else if kc == Keycode::Left && !cmd_or_ctrl && !alt {
+                    ctrl.apply_action(
+                        StudioAction::TextEditKey(TextEditKeyAction::Left { extend: shift }),
+                        vw,
+                        vh,
+                    );
+                    handled = true;
+                } else if kc == Keycode::Right && !cmd_or_ctrl && !alt {
+                    ctrl.apply_action(
+                        StudioAction::TextEditKey(TextEditKeyAction::Right { extend: shift }),
+                        vw,
+                        vh,
+                    );
+                    handled = true;
+                } else if kc == Keycode::Up && !cmd_or_ctrl && !alt {
+                    ctrl.apply_action(
+                        StudioAction::TextEditKey(TextEditKeyAction::Up { extend: shift }),
+                        vw,
+                        vh,
+                    );
+                    handled = true;
+                } else if kc == Keycode::Down && !cmd_or_ctrl && !alt {
+                    ctrl.apply_action(
+                        StudioAction::TextEditKey(TextEditKeyAction::Down { extend: shift }),
+                        vw,
+                        vh,
+                    );
+                    handled = true;
+                } else if kc == Keycode::Home && !cmd_or_ctrl && !alt {
+                    ctrl.apply_action(
+                        StudioAction::TextEditKey(TextEditKeyAction::Home { extend: shift }),
+                        vw,
+                        vh,
+                    );
+                    handled = true;
+                } else if kc == Keycode::End && !cmd_or_ctrl && !alt {
+                    ctrl.apply_action(
+                        StudioAction::TextEditKey(TextEditKeyAction::End { extend: shift }),
+                        vw,
+                        vh,
+                    );
+                    handled = true;
+                } else if cmd_or_ctrl && !alt {
+                    match kc {
+                        Keycode::A => {
+                            ctrl.apply_action(
+                                StudioAction::TextEditKey(TextEditKeyAction::SelectAll),
+                                vw,
+                                vh,
+                            );
+                            handled = true;
+                        }
+                        Keycode::C => {
+                            if let Some(sel) = ctrl.text_edit_selected_text() {
+                                if let Ok(video) = sdl.video() {
+                                    let _ = video.clipboard().set_clipboard_text(&sel);
+                                }
+                            }
+                            handled = true;
+                        }
+                        Keycode::X => {
+                            if let Some(sel) = ctrl.text_edit_cut_selected_text() {
+                                if let Ok(video) = sdl.video() {
+                                    let _ = video.clipboard().set_clipboard_text(&sel);
+                                }
+                            }
+                            handled = true;
+                        }
+                        Keycode::V => {
+                            if let Ok(video) = sdl.video() {
+                                if let Ok(clip) = video.clipboard().clipboard_text() {
+                                    if !clip.is_empty() {
+                                        ctrl.apply_action(
+                                            StudioAction::TextEditInsert(clip),
+                                            vw,
+                                            vh,
+                                        );
+                                    }
+                                }
+                            }
+                            handled = true;
+                        }
+                        Keycode::Z => {
+                            if !repeat {
+                                ctrl.apply_action(StudioAction::CommitTextEdit, vw, vh);
+                                let act = if shift {
+                                    StudioAction::Redo
+                                } else {
+                                    StudioAction::Undo
+                                };
+                                ctrl.apply_action(act, vw, vh);
+                            }
+                            handled = true;
+                        }
+                        Keycode::Y => {
+                            if !repeat {
+                                ctrl.apply_action(StudioAction::CommitTextEdit, vw, vh);
+                                ctrl.apply_action(StudioAction::Redo, vw, vh);
+                            }
+                            handled = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if handled {
                     pacer.request_redraw();
                 }
             } else if !wants_kb {
@@ -1470,9 +1608,33 @@ fn handle_sdl_event(
                 pacer.request_redraw();
             }
         }
+        Event::TextEditing {
+            text,
+            start,
+            length,
+            ..
+        } => {
+            if ctrl.is_text_editing() && !egui_ctx.egui_wants_keyboard_input() {
+                ctrl.apply_action(
+                    StudioAction::TextEditPreedit {
+                        text,
+                        start,
+                        length,
+                    },
+                    vw,
+                    vh,
+                );
+                pacer.request_redraw();
+            }
+        }
         Event::TextInput { text, .. } => {
             if !text.is_empty() {
-                input.raw_egui_events.push(egui::Event::Text(text));
+                if ctrl.is_text_editing() && !egui_ctx.egui_wants_keyboard_input() {
+                    ctrl.apply_action(StudioAction::TextEditInsert(text), vw, vh);
+                    pacer.request_redraw();
+                } else {
+                    input.raw_egui_events.push(egui::Event::Text(text));
+                }
             }
         }
         Event::PenAxis { .. }
@@ -2597,6 +2759,8 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
     let mut last_has_selection = false;
     let mut last_replay_playing = false;
     let mut last_anim_playing = false;
+    let mut sdl_text_input_active = false;
+    let mut last_ime_rect: Option<[i32; 4]> = None;
     let mut prev_frame_was_continuous = false;
     let start_instant = Instant::now();
     let mut prev_frame_instant = start_instant;
@@ -2643,10 +2807,51 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
             || ctrl.overlay_dirty
             || ctrl.proposal_dirty;
 
+        let want_text_input = egui_ctx.egui_wants_keyboard_input() || ctrl.is_text_editing();
+        if want_text_input != sdl_text_input_active {
+            sdl_text_input_active = want_text_input;
+            unsafe {
+                if want_text_input {
+                    let _ = sdl3::sys::keyboard::SDL_StartTextInput(window.raw());
+                } else {
+                    let _ = sdl3::sys::keyboard::SDL_StopTextInput(window.raw());
+                }
+            }
+            if !want_text_input {
+                last_ime_rect = None;
+            }
+        }
+        if ctrl.is_text_editing() && !egui_ctx.egui_wants_keyboard_input() {
+            if let Some([ix, iy, iw, ih]) = ctrl.text_edit_ime_rect_screen() {
+                let rect_arr = [
+                    ix.round() as i32,
+                    iy.round() as i32,
+                    iw.round().max(4.0) as i32,
+                    ih.round().max(16.0) as i32,
+                ];
+                if last_ime_rect != Some(rect_arr) {
+                    last_ime_rect = Some(rect_arr);
+                    let sdl_rect = sdl3::sys::rect::SDL_Rect {
+                        x: rect_arr[0],
+                        y: rect_arr[1],
+                        w: rect_arr[2],
+                        h: rect_arr[3],
+                    };
+                    unsafe {
+                        let _ =
+                            sdl3::sys::keyboard::SDL_SetTextInputArea(window.raw(), &sdl_rect, 0);
+                    }
+                }
+            }
+        }
+
         let mut had_events = false;
         let mut waited_for_idle = false;
         let first_event =
             if let Some(mut wait) = pacer.event_wait_timeout(Instant::now(), continuously_active) {
+                if ctrl.is_text_editing() && !pacer.is_occluded() && !pacer.is_minimized() {
+                    wait = wait.min(Duration::from_millis(250));
+                }
                 if (ctrl.is_bridge_running() || ctrl.has_pending_update_job())
                     && !pacer.is_occluded()
                     && !pacer.is_minimized()
@@ -3321,7 +3526,7 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
                 ctrl.apply_action(act, vw, vh);
             }
             native_menu.set_shortcut_suppression(
-                egui_ctx.egui_wants_keyboard_input(),
+                egui_ctx.egui_wants_keyboard_input() || ctrl.is_text_editing(),
                 ui_state.capturing_shortcut.is_some(),
             );
             if ctrl.should_quit() {
@@ -3336,6 +3541,7 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
                 && vm.straight_line_preview_screen.is_none()
                 && !vm.has_selection
                 && !vm.free_transform_active
+                && vm.text_edit_overlay.is_none()
                 && !vm.replay_mode
                 && vm.active_popover == ActivePopover::None;
             if can_cache_ui {

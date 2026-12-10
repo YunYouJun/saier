@@ -2,10 +2,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use saier_scene::{f32_to_u16, u16_to_f32, TextLayerSpec, TextOrientation, TileBuffer, TileCoord};
+use saier_scene::{
+    f32_to_u16, u16_to_f32, TextAlign, TextLayerSpec, TextOrientation, TileBuffer, TileCoord,
+};
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
-use skrifa::{FontRef, MetadataProvider};
+use skrifa::{FontRef, MetadataProvider, Tag};
 
 struct CachedFontBytes {
     family: String,
@@ -117,12 +119,16 @@ struct PolygonEdgeCollector {
     cur: [f32; 2],
     baseline_y: f32,
     offset_x: f32,
+    italic_shear: f32,
 }
 
 impl PolygonEdgeCollector {
     #[inline]
     fn to_doc(&self, x: f32, y: f32) -> [f32; 2] {
-        [self.offset_x + x, self.baseline_y - y]
+        [
+            self.offset_x + x + y * self.italic_shear,
+            self.baseline_y - y,
+        ]
     }
 }
 
@@ -250,45 +256,23 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
 
 type EdgeList = Vec<([f32; 2], [f32; 2])>;
 
-fn find_glyph_edges(
+fn find_glyph_font_match<'a>(
     font_family: &str,
     ch: char,
-    offset_x: f32,
-    baseline_y: f32,
-    size_px: f32,
-) -> Option<(EdgeList, f32)> {
-    let size = Size::new(size_px);
-    let loc = LocationRef::default();
-    let fonts = load_system_fonts();
-    let try_font = |font_data: &CachedFontBytes| -> Option<(EdgeList, f32)> {
-        for face in 0..font_data.ttc_faces {
-            let Ok(font) = FontRef::from_index(&font_data.bytes, face) else {
-                continue;
-            };
-            let Some(gid) = font.charmap().map(ch) else {
-                continue;
-            };
-            let Some(outline) = font.outline_glyphs().get(gid) else {
-                continue;
-            };
-            let adv = font
-                .glyph_metrics(size, loc)
-                .advance_width(gid)
-                .unwrap_or(size_px * 0.6);
-            let mut collector = PolygonEdgeCollector {
-                offset_x,
-                baseline_y,
-                ..Default::default()
-            };
-            if outline
-                .draw(DrawSettings::unhinted(size, loc), &mut collector)
-                .is_ok()
-            {
-                return Some((collector.edges, adv));
+    fonts: &'a [CachedFontBytes],
+) -> Option<(&'a CachedFontBytes, u32, skrifa::GlyphId)> {
+    let try_font =
+        |font_data: &'a CachedFontBytes| -> Option<(&'a CachedFontBytes, u32, skrifa::GlyphId)> {
+            for face in 0..font_data.ttc_faces {
+                let Ok(font) = FontRef::from_index(&font_data.bytes, face) else {
+                    continue;
+                };
+                if let Some(gid) = font.charmap().map(ch) {
+                    return Some((font_data, face, gid));
+                }
             }
-        }
-        None
-    };
+            None
+        };
 
     if !font_family.is_empty() && font_family != "Default" {
         for font_data in fonts {
@@ -307,9 +291,77 @@ fn find_glyph_edges(
     None
 }
 
+fn measure_glyph_advance(
+    font_family: &str,
+    ch: char,
+    size_px: f32,
+    font_weight: u16,
+) -> Option<f32> {
+    let size = Size::new(size_px);
+    let fonts = load_system_fonts();
+    let (font_data, face, gid) = find_glyph_font_match(font_family, ch, fonts)?;
+    let font = FontRef::from_index(&font_data.bytes, face).ok()?;
+    let wght_tag = Tag::new(b"wght");
+    let var_loc = font.axes().get_by_tag(wght_tag).is_some().then(|| {
+        font.axes()
+            .location([(wght_tag, f32::from(font_weight.clamp(100, 900)))])
+    });
+    let loc = var_loc
+        .as_ref()
+        .map_or_else(LocationRef::default, LocationRef::from);
+    let adv = font
+        .glyph_metrics(size, loc)
+        .advance_width(gid)
+        .unwrap_or(size_px * 0.6);
+    Some(adv)
+}
+
+fn find_glyph_edges(
+    font_family: &str,
+    ch: char,
+    offset_x: f32,
+    baseline_y: f32,
+    size_px: f32,
+    font_weight: u16,
+    italic_shear: f32,
+) -> Option<(EdgeList, f32, bool)> {
+    let size = Size::new(size_px);
+    let fonts = load_system_fonts();
+    let (font_data, face, gid) = find_glyph_font_match(font_family, ch, fonts)?;
+    let font = FontRef::from_index(&font_data.bytes, face).ok()?;
+    let outline = font.outline_glyphs().get(gid)?;
+    let wght_tag = Tag::new(b"wght");
+    let has_var_wght = font.axes().get_by_tag(wght_tag).is_some();
+    let var_loc = has_var_wght.then(|| {
+        font.axes()
+            .location([(wght_tag, f32::from(font_weight.clamp(100, 900)))])
+    });
+    let loc = var_loc
+        .as_ref()
+        .map_or_else(LocationRef::default, LocationRef::from);
+    let adv = font
+        .glyph_metrics(size, loc)
+        .advance_width(gid)
+        .unwrap_or(size_px * 0.6);
+    let mut collector = PolygonEdgeCollector {
+        offset_x,
+        baseline_y,
+        italic_shear,
+        ..Default::default()
+    };
+    if outline
+        .draw(DrawSettings::unhinted(size, loc), &mut collector)
+        .is_ok()
+    {
+        return Some((collector.edges, adv, has_var_wght));
+    }
+    None
+}
+
 fn scanline_fill_edges(
     edges: &[([f32; 2], [f32; 2])],
     color: [f32; 4],
+    embolden_px: f32,
     canvas_w: u32,
     canvas_h: u32,
     tiles: &mut HashMap<TileCoord, TileBuffer>,
@@ -317,6 +369,7 @@ fn scanline_fill_edges(
     if edges.is_empty() {
         return;
     }
+    let embolden = embolden_px.clamp(0.0, 4.0);
     let mut min_x = f32::INFINITY;
     let mut min_y = f32::INFINITY;
     let mut max_x = f32::NEG_INFINITY;
@@ -329,7 +382,7 @@ fn scanline_fill_edges(
     }
     let x0 = (min_x.floor() as i32 - 1).clamp(0, canvas_w as i32 - 1);
     let y0 = (min_y.floor() as i32 - 1).clamp(0, canvas_h as i32 - 1);
-    let x1 = (max_x.ceil() as i32 + 1).clamp(0, canvas_w as i32 - 1);
+    let x1 = ((max_x + embolden).ceil() as i32 + 1).clamp(0, canvas_w as i32 - 1);
     let y1 = (max_y.ceil() as i32 + 1).clamp(0, canvas_h as i32 - 1);
     if x1 < x0 || y1 < y0 {
         return;
@@ -363,14 +416,39 @@ fn scanline_fill_edges(
 
             let mut winding = 0i32;
             let mut hit_idx = 0usize;
-            for (lx, cov_slot) in row_cov.iter_mut().enumerate() {
-                let px_c = (x0 + lx as i32) as f32 + 0.5;
-                while hit_idx < hits.len() && hits[hit_idx].0 <= px_c {
+            let mut span_start: Option<f32> = None;
+            if embolden <= 0.02 {
+                for (lx, cov_slot) in row_cov.iter_mut().enumerate() {
+                    let px_c = (x0 + lx as i32) as f32 + 0.5;
+                    while hit_idx < hits.len() && hits[hit_idx].0 <= px_c {
+                        winding += hits[hit_idx].1;
+                        hit_idx += 1;
+                    }
+                    if winding != 0 {
+                        *cov_slot += 0.25;
+                    }
+                }
+            } else {
+                // Synthetic bold expands each filled horizontal span rightward by `embolden`.
+                while hit_idx < hits.len() {
+                    let prev_w = winding;
+                    let hx = hits[hit_idx].0;
                     winding += hits[hit_idx].1;
                     hit_idx += 1;
-                }
-                if winding != 0 {
-                    *cov_slot += 0.25;
+                    if prev_w == 0 && winding != 0 {
+                        span_start = Some(hx);
+                    } else if prev_w != 0 && winding == 0 {
+                        if let Some(sx) = span_start.take() {
+                            let s0 = ((sx - 0.5).ceil() as i32 - x0).max(0) as usize;
+                            let s1 = (((hx + embolden - 0.5).floor() as i32) - x0)
+                                .clamp(-1, row_w as i32 - 1);
+                            if s1 >= s0 as i32 {
+                                for cov_slot in &mut row_cov[s0..=(s1 as usize)] {
+                                    *cov_slot = (*cov_slot + 0.25).min(1.0);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -475,8 +553,574 @@ pub fn rasterize_text_to_tiles(
     )
 }
 
-/// Rasterizes a full [`TextLayerSpec`] (horizontal/vertical layout, font family, spacing, and
-/// optional outline stroke) deterministically into sparse `256x256` tiles.
+/// Single laid-out glyph positioned in unrotated document space.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LaidOutGlyph {
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub ch: char,
+    pub line_idx: usize,
+    pub local_x: f32,
+    pub local_y: f32,
+    pub advance: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// One laid-out horizontal line or vertical column in unrotated document space.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LaidOutLine {
+    pub line_idx: usize,
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub origin_x: f32,
+    pub origin_y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub glyph_range: std::ops::Range<usize>,
+}
+
+/// Complete deterministic text layout used identically by rasterization, hit-testing, and IME placement.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextLayout {
+    pub glyphs: Vec<LaidOutGlyph>,
+    pub lines: Vec<LaidOutLine>,
+    /// Unrotated `[min_x, min_y, max_x, max_y]` bounding box in document coordinates.
+    pub local_bounds: [f32; 4],
+    pub pivot_doc: [f32; 2],
+    pub line_height_px: f32,
+    pub font_size_px: f32,
+}
+
+/// Computes unified multi-line/aligned/wrapped layout geometry for `spec` in unrotated document space.
+#[must_use]
+pub fn layout_text_layer(spec: &TextLayerSpec) -> TextLayout {
+    let size = spec.font_size.clamp(8.0, 256.0);
+    let scale = (size / 7.0).clamp(1.0, 48.0);
+    let fallback_w = 5.0 * scale;
+    let fallback_h = 7.0 * scale;
+    let fallback_adv = 6.0 * scale;
+    let line_h = size * spec.line_height.clamp(0.8, 3.0);
+    let spacing = spec.letter_spacing.clamp(-size * 0.4, size * 2.0);
+    let wrap_limit = match spec.orientation {
+        TextOrientation::Horizontal => spec.box_width.map(|w| w.max(size)),
+        TextOrientation::Vertical => spec.box_height.map(|h| h.max(size)),
+    };
+
+    let mut glyphs: Vec<LaidOutGlyph> = Vec::new();
+    let mut lines: Vec<LaidOutLine> = Vec::new();
+
+    let mut cur_line_glyph_start = 0usize;
+    let mut cur_line_byte_start = 0usize;
+    let mut cur_extent = 0.0_f32;
+
+    let push_line = |lines: &mut Vec<LaidOutLine>,
+                     byte_start: usize,
+                     byte_end: usize,
+                     glyph_start: usize,
+                     glyph_end: usize,
+                     extent: f32| {
+        let line_idx = lines.len();
+        let (origin_x, origin_y, width, height) = match spec.orientation {
+            TextOrientation::Horizontal => (
+                spec.x,
+                spec.y + (line_idx as f32) * line_h,
+                extent.max(0.0),
+                line_h,
+            ),
+            TextOrientation::Vertical => (
+                spec.x - (line_idx as f32) * line_h,
+                spec.y,
+                line_h,
+                extent.max(0.0),
+            ),
+        };
+        lines.push(LaidOutLine {
+            line_idx,
+            byte_start,
+            byte_end,
+            origin_x,
+            origin_y,
+            width,
+            height,
+            glyph_range: glyph_start..glyph_end,
+        });
+    };
+
+    let mut last_byte_end = 0usize;
+    for (byte_idx, ch) in spec.text.char_indices() {
+        let ch_end = byte_idx + ch.len_utf8();
+        last_byte_end = ch_end;
+        if ch == '\r' {
+            continue;
+        }
+        if ch == '\n' {
+            push_line(
+                &mut lines,
+                cur_line_byte_start,
+                byte_idx,
+                cur_line_glyph_start,
+                glyphs.len(),
+                cur_extent,
+            );
+            cur_line_glyph_start = glyphs.len();
+            cur_line_byte_start = ch_end;
+            cur_extent = 0.0;
+            continue;
+        }
+
+        let adv = if ch.is_whitespace() {
+            match spec.orientation {
+                TextOrientation::Horizontal => (size * 0.35 + spacing).max(1.0),
+                TextOrientation::Vertical => (size * 0.55 + spacing).max(1.0),
+            }
+        } else {
+            let measured = measure_glyph_advance(&spec.font_family, ch, size, spec.font_weight)
+                .map(|a| a.max(size * 0.25))
+                .unwrap_or(fallback_adv);
+            match spec.orientation {
+                TextOrientation::Horizontal => (measured + spacing).max(1.0),
+                TextOrientation::Vertical => (size * 1.05 + spacing).max(1.0),
+            }
+        };
+
+        if let Some(limit) = wrap_limit {
+            if glyphs.len() > cur_line_glyph_start && cur_extent + adv > limit {
+                push_line(
+                    &mut lines,
+                    cur_line_byte_start,
+                    byte_idx,
+                    cur_line_glyph_start,
+                    glyphs.len(),
+                    cur_extent,
+                );
+                cur_line_glyph_start = glyphs.len();
+                cur_line_byte_start = byte_idx;
+                cur_extent = 0.0;
+            }
+        }
+
+        let line_idx = lines.len();
+        let (local_x, local_y, width, height) = match spec.orientation {
+            TextOrientation::Horizontal => (
+                spec.x + cur_extent,
+                spec.y + (line_idx as f32) * line_h,
+                adv,
+                size,
+            ),
+            TextOrientation::Vertical => (
+                spec.x - (line_idx as f32) * line_h,
+                spec.y + cur_extent,
+                size.max(fallback_w),
+                adv.max(fallback_h * 0.8),
+            ),
+        };
+        glyphs.push(LaidOutGlyph {
+            byte_start: byte_idx,
+            byte_end: ch_end,
+            ch,
+            line_idx,
+            local_x,
+            local_y,
+            advance: adv,
+            width,
+            height,
+        });
+        cur_extent += adv;
+    }
+
+    push_line(
+        &mut lines,
+        cur_line_byte_start,
+        last_byte_end.min(spec.text.len()),
+        cur_line_glyph_start,
+        glyphs.len(),
+        cur_extent,
+    );
+
+    let local_bounds = match spec.orientation {
+        TextOrientation::Horizontal => {
+            let max_line_w = lines.iter().map(|l| l.width).fold(0.0_f32, f32::max);
+            let box_w = spec.box_width.unwrap_or(max_line_w).max(size * 1.5);
+            let total_h = ((lines.len() as f32) * line_h)
+                .max(spec.box_height.unwrap_or(0.0))
+                .max(line_h);
+            for line in &mut lines {
+                let shift_x = match spec.align {
+                    TextAlign::Left => 0.0,
+                    TextAlign::Center => (box_w - line.width) * 0.5,
+                    TextAlign::Right => box_w - line.width,
+                };
+                line.origin_x += shift_x;
+                for g in &mut glyphs[line.glyph_range.clone()] {
+                    g.local_x += shift_x;
+                }
+            }
+            [spec.x, spec.y, spec.x + box_w, spec.y + total_h]
+        }
+        TextOrientation::Vertical => {
+            let max_col_h = lines.iter().map(|l| l.height).fold(0.0_f32, f32::max);
+            let box_h = spec.box_height.unwrap_or(max_col_h).max(line_h);
+            let total_w = ((lines.len() as f32) * line_h)
+                .max(spec.box_width.unwrap_or(0.0))
+                .max(line_h);
+            for line in &mut lines {
+                let shift_y = match spec.align {
+                    TextAlign::Left => 0.0,
+                    TextAlign::Center => (box_h - line.height) * 0.5,
+                    TextAlign::Right => box_h - line.height,
+                };
+                line.origin_y += shift_y;
+                for g in &mut glyphs[line.glyph_range.clone()] {
+                    g.local_y += shift_y;
+                }
+            }
+            let min_x = spec.x - (total_w - line_h).max(0.0);
+            [min_x, spec.y, spec.x + line_h, spec.y + box_h]
+        }
+    };
+
+    TextLayout {
+        glyphs,
+        lines,
+        local_bounds,
+        pivot_doc: [spec.x, spec.y],
+        line_height_px: line_h,
+        font_size_px: size,
+    }
+}
+
+/// Returns the 4 document-space corners `[TL, TR, BR, BL]` of the laid-out text box.
+#[must_use]
+pub fn text_box_doc_corners(spec: &TextLayerSpec, layout: &TextLayout) -> [[f32; 2]; 4] {
+    let [x0, y0, x1, y1] = layout.local_bounds;
+    let origin = layout.pivot_doc;
+    [
+        transform_text_pt(
+            [x0, y0],
+            origin,
+            spec.rotation_deg,
+            spec.flip_x,
+            spec.flip_y,
+        ),
+        transform_text_pt(
+            [x1, y0],
+            origin,
+            spec.rotation_deg,
+            spec.flip_x,
+            spec.flip_y,
+        ),
+        transform_text_pt(
+            [x1, y1],
+            origin,
+            spec.rotation_deg,
+            spec.flip_x,
+            spec.flip_y,
+        ),
+        transform_text_pt(
+            [x0, y1],
+            origin,
+            spec.rotation_deg,
+            spec.flip_x,
+            spec.flip_y,
+        ),
+    ]
+}
+
+/// Returns the document-space position of the rotation handle centered above the text box.
+#[must_use]
+pub fn text_box_rotate_handle_doc(
+    spec: &TextLayerSpec,
+    layout: &TextLayout,
+    offset_doc: f32,
+) -> [f32; 2] {
+    let [x0, y0, x1, _] = layout.local_bounds;
+    transform_text_pt(
+        [(x0 + x1) * 0.5, y0 - offset_doc],
+        layout.pivot_doc,
+        spec.rotation_deg,
+        spec.flip_x,
+        spec.flip_y,
+    )
+}
+
+/// Returns `true` when `doc_pt` lies inside the rotated/flipped text box (with `pad_doc` margin).
+#[must_use]
+pub fn text_point_in_box(
+    spec: &TextLayerSpec,
+    layout: &TextLayout,
+    doc_pt: [f32; 2],
+    pad_doc: f32,
+) -> bool {
+    let lp = inv_transform_text_pt(
+        doc_pt,
+        layout.pivot_doc,
+        spec.rotation_deg,
+        spec.flip_x,
+        spec.flip_y,
+    );
+    let [x0, y0, x1, y1] = layout.local_bounds;
+    lp[0] >= x0 - pad_doc && lp[0] <= x1 + pad_doc && lp[1] >= y0 - pad_doc && lp[1] <= y1 + pad_doc
+}
+
+/// Hit-tests `doc_pt` against `layout` and returns the nearest valid UTF-8 byte boundary in `spec.text`.
+#[must_use]
+pub fn text_hit_test_byte_index(
+    spec: &TextLayerSpec,
+    layout: &TextLayout,
+    doc_pt: [f32; 2],
+) -> usize {
+    if spec.text.is_empty() || layout.lines.is_empty() {
+        return 0;
+    }
+    let lp = inv_transform_text_pt(
+        doc_pt,
+        layout.pivot_doc,
+        spec.rotation_deg,
+        spec.flip_x,
+        spec.flip_y,
+    );
+    let mut best_line = &layout.lines[0];
+    let mut best_dist = f32::INFINITY;
+    for line in &layout.lines {
+        let dist = match spec.orientation {
+            TextOrientation::Horizontal => {
+                if lp[1] < line.origin_y {
+                    line.origin_y - lp[1]
+                } else if lp[1] > line.origin_y + line.height {
+                    lp[1] - (line.origin_y + line.height)
+                } else {
+                    0.0
+                }
+            }
+            TextOrientation::Vertical => {
+                if lp[0] < line.origin_x {
+                    line.origin_x - lp[0]
+                } else if lp[0] > line.origin_x + line.width {
+                    lp[0] - (line.origin_x + line.width)
+                } else {
+                    0.0
+                }
+            }
+        };
+        if dist < best_dist {
+            best_dist = dist;
+            best_line = line;
+        }
+    }
+
+    for g in &layout.glyphs[best_line.glyph_range.clone()] {
+        let mid = match spec.orientation {
+            TextOrientation::Horizontal => g.local_x + g.advance * 0.5,
+            TextOrientation::Vertical => g.local_y + g.advance * 0.5,
+        };
+        let coord = match spec.orientation {
+            TextOrientation::Horizontal => lp[0],
+            TextOrientation::Vertical => lp[1],
+        };
+        if coord <= mid {
+            return g.byte_start.min(spec.text.len());
+        }
+    }
+    best_line.byte_end.min(spec.text.len())
+}
+
+/// Computes the two document-space endpoints of the caret bar at `byte_idx`.
+#[must_use]
+pub fn text_caret_segment_doc(
+    spec: &TextLayerSpec,
+    layout: &TextLayout,
+    byte_idx: usize,
+) -> ([f32; 2], [f32; 2]) {
+    let mut clamped = byte_idx.min(spec.text.len());
+    while clamped > 0 && !spec.text.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    let size = layout.font_size_px;
+    let mut target_line = layout.lines.first();
+    for line in &layout.lines {
+        if clamped >= line.byte_start && clamped <= line.byte_end {
+            target_line = Some(line);
+            break;
+        }
+        if clamped > line.byte_end {
+            target_line = Some(line);
+        }
+    }
+
+    let (lx, ly) = if let Some(line) = target_line {
+        if let Some(g) = layout.glyphs[line.glyph_range.clone()]
+            .iter()
+            .find(|g| clamped <= g.byte_start)
+        {
+            (g.local_x, g.local_y)
+        } else {
+            match spec.orientation {
+                TextOrientation::Horizontal => (line.origin_x + line.width, line.origin_y),
+                TextOrientation::Vertical => (line.origin_x, line.origin_y + line.height),
+            }
+        }
+    } else {
+        (spec.x, spec.y)
+    };
+
+    let (p0, p1) = match spec.orientation {
+        TextOrientation::Horizontal => ([lx, ly], [lx, ly + size]),
+        TextOrientation::Vertical => ([lx, ly], [lx + size, ly]),
+    };
+    (
+        transform_text_pt(
+            p0,
+            layout.pivot_doc,
+            spec.rotation_deg,
+            spec.flip_x,
+            spec.flip_y,
+        ),
+        transform_text_pt(
+            p1,
+            layout.pivot_doc,
+            spec.rotation_deg,
+            spec.flip_x,
+            spec.flip_y,
+        ),
+    )
+}
+
+/// Computes rotated document-space highlight quads `[TL, TR, BR, BL]` for `range`.
+#[must_use]
+pub fn text_selection_quads_doc(
+    spec: &TextLayerSpec,
+    layout: &TextLayout,
+    range: std::ops::Range<usize>,
+) -> Vec<[[f32; 2]; 4]> {
+    if range.start >= range.end || spec.text.is_empty() {
+        return Vec::new();
+    }
+    let size = layout.font_size_px;
+    let mut quads = Vec::new();
+    for line in &layout.lines {
+        let ol_start = range.start.max(line.byte_start);
+        let ol_end = range.end.min(line.byte_end);
+        let spans_newline = range.start <= line.byte_end
+            && range.end > line.byte_end
+            && line.byte_start <= line.byte_end;
+        if ol_start >= ol_end && !spans_newline {
+            continue;
+        }
+        let line_glyphs = &layout.glyphs[line.glyph_range.clone()];
+        let (x0, y0, x1, y1) = match spec.orientation {
+            TextOrientation::Horizontal => {
+                let mut gx0 = line.origin_x + line.width;
+                let mut gx1 = gx0;
+                let mut any = false;
+                for g in line_glyphs {
+                    if g.byte_end > ol_start && g.byte_start < ol_end {
+                        if !any {
+                            gx0 = g.local_x;
+                            any = true;
+                        }
+                        gx1 = g.local_x + g.advance;
+                    }
+                }
+                if !any {
+                    gx0 = line.origin_x + line.width;
+                    gx1 = gx0 + size * 0.35;
+                } else if spans_newline {
+                    gx1 += size * 0.25;
+                }
+                (gx0, line.origin_y, gx1, line.origin_y + size)
+            }
+            TextOrientation::Vertical => {
+                let mut gy0 = line.origin_y + line.height;
+                let mut gy1 = gy0;
+                let mut any = false;
+                for g in line_glyphs {
+                    if g.byte_end > ol_start && g.byte_start < ol_end {
+                        if !any {
+                            gy0 = g.local_y;
+                            any = true;
+                        }
+                        gy1 = g.local_y + g.advance;
+                    }
+                }
+                if !any {
+                    gy0 = line.origin_y + line.height;
+                    gy1 = gy0 + size * 0.35;
+                } else if spans_newline {
+                    gy1 += size * 0.25;
+                }
+                (line.origin_x, gy0, line.origin_x + size, gy1)
+            }
+        };
+        let o = layout.pivot_doc;
+        quads.push([
+            transform_text_pt([x0, y0], o, spec.rotation_deg, spec.flip_x, spec.flip_y),
+            transform_text_pt([x1, y0], o, spec.rotation_deg, spec.flip_x, spec.flip_y),
+            transform_text_pt([x1, y1], o, spec.rotation_deg, spec.flip_x, spec.flip_y),
+            transform_text_pt([x0, y1], o, spec.rotation_deg, spec.flip_x, spec.flip_y),
+        ]);
+    }
+    quads
+}
+
+/// Returns the byte range of the word or CJK/whitespace cluster around `byte_idx`.
+#[must_use]
+pub fn text_word_range_at(text: &str, byte_idx: usize) -> std::ops::Range<usize> {
+    if text.is_empty() {
+        return 0..0;
+    }
+    let mut clamped = byte_idx.min(text.len());
+    while clamped > 0 && !text.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    if clamped == text.len() {
+        if let Some((last_idx, _)) = text.char_indices().next_back() {
+            clamped = last_idx;
+        }
+    }
+    let ch = text[clamped..].chars().next().unwrap_or(' ');
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    enum Class {
+        AsciiWord,
+        Whitespace,
+        Other,
+    }
+    let classify = |c: char| -> Class {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            Class::AsciiWord
+        } else if c.is_whitespace() {
+            Class::Whitespace
+        } else {
+            Class::Other
+        }
+    };
+    let cls = classify(ch);
+    if cls == Class::Other && !ch.is_ascii_punctuation() {
+        // Individual CJK / symbol selection for double-click precision.
+        return clamped..(clamped + ch.len_utf8());
+    }
+    let mut start = clamped;
+    for (i, c) in text[..clamped].char_indices().rev() {
+        if classify(c) == cls {
+            start = i;
+        } else {
+            break;
+        }
+    }
+    let tail_base = clamped + ch.len_utf8();
+    let mut end = tail_base;
+    for (rel, c) in text[tail_base..].char_indices() {
+        if classify(c) == cls {
+            end = tail_base + rel + c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    start..end
+}
+
+/// Rasterizes a full [`TextLayerSpec`] (horizontal/vertical layout, font family, weight, italic,
+/// alignment, wrapping, spacing, and optional outline stroke) deterministically into sparse `256x256` tiles.
 #[must_use]
 pub fn rasterize_text_layer_to_tiles(
     spec: &TextLayerSpec,
@@ -484,89 +1128,90 @@ pub fn rasterize_text_layer_to_tiles(
     canvas_h: u32,
 ) -> HashMap<TileCoord, TileBuffer> {
     let mut fill_tiles: HashMap<TileCoord, TileBuffer> = HashMap::new();
-    let size = spec.font_size.clamp(8.0, 256.0);
-    let scale = (size / 7.0).clamp(1.0, 48.0);
-    let glyph_w = 5.0 * scale;
-    let glyph_h = 7.0 * scale;
-    let advance_fallback = 6.0 * scale;
-    let line_h = size * spec.line_height.clamp(0.8, 3.0);
-    let spacing = spec.letter_spacing.clamp(-size * 0.4, size * 2.0);
     let color = spec.color;
     let ca = color[3].clamp(0.0, 1.0);
     if ca <= 1e-4 || spec.text.trim().is_empty() || canvas_w == 0 || canvas_h == 0 {
         return fill_tiles;
     }
 
-    let origin = [spec.x, spec.y];
+    let layout = layout_text_layer(spec);
+    let size = layout.font_size_px;
+    let scale = (size / 7.0).clamp(1.0, 48.0);
+    let glyph_w = 5.0 * scale;
+    let glyph_h = 7.0 * scale;
+    let weight = spec.font_weight.clamp(100, 900);
+    let synthetic_embolden_px = if weight >= 550 {
+        ((f32::from(weight) - 400.0) / 500.0) * size * 0.055
+    } else {
+        0.0
+    };
+    let italic_shear = if spec.italic { 0.2125 } else { 0.0 };
+
+    let origin = layout.pivot_doc;
     let norm_rot = spec.rotation_deg.rem_euclid(360.0);
     let has_xform = spec.flip_x || spec.flip_y || norm_rot.min(360.0 - norm_rot) > 1e-4;
-    let mut cur_x = spec.x;
-    let mut cur_y = spec.y;
 
-    for ch in spec.text.chars() {
-        if ch == '\n' {
-            match spec.orientation {
-                TextOrientation::Horizontal => {
-                    cur_x = spec.x;
-                    cur_y += line_h;
-                }
-                TextOrientation::Vertical => {
-                    cur_x -= line_h;
-                    cur_y = spec.y;
-                }
-            }
+    for glyph in &layout.glyphs {
+        if glyph.ch.is_whitespace() {
             continue;
         }
-        if ch.is_whitespace() {
-            match spec.orientation {
-                TextOrientation::Horizontal => cur_x += size * 0.35 + spacing,
-                TextOrientation::Vertical => cur_y += size * 0.55 + spacing,
-            }
-            continue;
-        }
-        if let Some((mut edges, adv)) =
-            find_glyph_edges(&spec.font_family, ch, cur_x, cur_y + size * 0.85, size)
-        {
+        let cur_x = glyph.local_x;
+        let cur_y = glyph.local_y;
+        if let Some((mut edges, _adv, has_var_wght)) = find_glyph_edges(
+            &spec.font_family,
+            glyph.ch,
+            cur_x,
+            cur_y + size * 0.85,
+            size,
+            weight,
+            italic_shear,
+        ) {
             if has_xform {
                 for (a, b) in &mut edges {
                     *a = transform_text_pt(*a, origin, spec.rotation_deg, spec.flip_x, spec.flip_y);
                     *b = transform_text_pt(*b, origin, spec.rotation_deg, spec.flip_x, spec.flip_y);
                 }
             }
-            scanline_fill_edges(&edges, color, canvas_w, canvas_h, &mut fill_tiles);
-            match spec.orientation {
-                TextOrientation::Horizontal => cur_x += adv.max(size * 0.25) + spacing,
-                TextOrientation::Vertical => cur_y += size * 1.05 + spacing,
-            }
+            let embolden = if has_var_wght {
+                0.0
+            } else {
+                synthetic_embolden_px
+            };
+            scanline_fill_edges(&edges, color, embolden, canvas_w, canvas_h, &mut fill_tiles);
             continue;
         }
 
-        let rows = glyph_5x7(ch);
+        let rows = glyph_5x7(glyph.ch);
+        let extra_italic_w = glyph_h * italic_shear;
+        let extra_bold_w = synthetic_embolden_px;
         let (x0, y0, x1, y1) = if has_xform {
             let corners = [
                 transform_text_pt(
-                    [cur_x, cur_y],
+                    [cur_x - 1.0, cur_y],
                     origin,
                     spec.rotation_deg,
                     spec.flip_x,
                     spec.flip_y,
                 ),
                 transform_text_pt(
-                    [cur_x + glyph_w, cur_y],
+                    [cur_x + glyph_w + extra_italic_w + extra_bold_w, cur_y],
                     origin,
                     spec.rotation_deg,
                     spec.flip_x,
                     spec.flip_y,
                 ),
                 transform_text_pt(
-                    [cur_x + glyph_w, cur_y + glyph_h],
+                    [
+                        cur_x + glyph_w + extra_italic_w + extra_bold_w,
+                        cur_y + glyph_h,
+                    ],
                     origin,
                     spec.rotation_deg,
                     spec.flip_x,
                     spec.flip_y,
                 ),
                 transform_text_pt(
-                    [cur_x, cur_y + glyph_h],
+                    [cur_x - 1.0, cur_y + glyph_h],
                     origin,
                     spec.rotation_deg,
                     spec.flip_x,
@@ -591,9 +1236,10 @@ pub fn rasterize_text_layer_to_tiles(
             )
         } else {
             (
-                (cur_x.floor() as i32).max(0),
+                (cur_x.floor() as i32 - 1).max(0),
                 (cur_y.floor() as i32).max(0),
-                ((cur_x + glyph_w).ceil() as i32).min(canvas_w as i32 - 1),
+                ((cur_x + glyph_w + extra_italic_w + extra_bold_w).ceil() as i32)
+                    .min(canvas_w as i32 - 1),
                 ((cur_y + glyph_h).ceil() as i32).min(canvas_h as i32 - 1),
             )
         };
@@ -611,13 +1257,16 @@ pub fn rasterize_text_layer_to_tiles(
                 } else {
                     [px as f32 + 0.5, py as f32 + 0.5]
                 };
-                let gx = ((sx - cur_x) / scale).floor() as i32;
+                let shear_dx = (cur_y + glyph_h - sy) * italic_shear;
                 let gy = ((sy - cur_y) / scale).floor() as i32;
-                if !(0..7).contains(&gy) || !(0..5).contains(&gx) {
+                if !(0..7).contains(&gy) {
                     continue;
                 }
-                let bit = (rows[gy as usize] >> (4 - gx)) & 1;
-                if bit == 0 {
+                let sample_hit = |qx: f32| -> bool {
+                    let gx = ((qx - shear_dx - cur_x) / scale).floor() as i32;
+                    (0..5).contains(&gx) && ((rows[gy as usize] >> (4 - gx)) & 1) != 0
+                };
+                if !(sample_hit(sx) || extra_bold_w > 0.2 && sample_hit(sx - extra_bold_w)) {
                     continue;
                 }
                 let coord = TileCoord::from_pixel(px, py);
@@ -634,10 +1283,6 @@ pub fn rasterize_text_layer_to_tiles(
                     ],
                 );
             }
-        }
-        match spec.orientation {
-            TextOrientation::Horizontal => cur_x += advance_fallback + spacing,
-            TextOrientation::Vertical => cur_y += glyph_h + size * 0.25 + spacing,
         }
     }
 
@@ -756,4 +1401,124 @@ pub fn rasterize_text_layer_to_tiles(
         }
     }
     out_tiles
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sum_non_empty_pixels(tiles: &HashMap<TileCoord, TileBuffer>) -> usize {
+        let mut n = 0usize;
+        for buf in tiles.values() {
+            for ly in 0..saier_scene::TILE_SIZE {
+                for lx in 0..saier_scene::TILE_SIZE {
+                    if buf.get_pixel(lx, ly)[3] > 0 {
+                        n += 1;
+                    }
+                }
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn text_layout_alignment_wrapping_and_rotated_hit_test_work() {
+        let spec = TextLayerSpec {
+            text: "Hello\nSaierStudio".to_owned(),
+            font_size: 28.0,
+            x: 100.0,
+            y: 80.0,
+            align: TextAlign::Center,
+            box_width: Some(320.0),
+            rotation_deg: 25.0,
+            ..TextLayerSpec::default()
+        };
+        let layout = layout_text_layer(&spec);
+        assert_eq!(layout.lines.len(), 2);
+        assert!((layout.lines[0].origin_x - spec.x).abs() > 1.0);
+        assert!(layout.lines[0].width < layout.lines[1].width);
+
+        let corners = text_box_doc_corners(&spec, &layout);
+        let center = [
+            (corners[0][0] + corners[2][0]) * 0.5,
+            (corners[0][1] + corners[2][1]) * 0.5,
+        ];
+        assert!(text_point_in_box(&spec, &layout, center, 0.0));
+        assert!(!text_point_in_box(
+            &spec,
+            &layout,
+            [center[0] + 600.0, center[1]],
+            0.0
+        ));
+
+        let g_mid = &layout.glyphs[layout.lines[1].glyph_range.start + 3];
+        let pt_doc = transform_text_pt(
+            [g_mid.local_x + 1.0, g_mid.local_y + 10.0],
+            layout.pivot_doc,
+            spec.rotation_deg,
+            spec.flip_x,
+            spec.flip_y,
+        );
+        let hit = text_hit_test_byte_index(&spec, &layout, pt_doc);
+        assert!(spec.text.is_char_boundary(hit));
+        assert_eq!(hit, g_mid.byte_start);
+
+        let (c0, c1) = text_caret_segment_doc(&spec, &layout, hit);
+        let caret_len = ((c1[0] - c0[0]).powi(2) + (c1[1] - c0[1]).powi(2)).sqrt();
+        assert!((caret_len - layout.font_size_px).abs() < 1e-2);
+
+        let quads = text_selection_quads_doc(&spec, &layout, 0..spec.text.len());
+        assert_eq!(quads.len(), 2);
+    }
+
+    #[test]
+    fn text_word_selection_handles_ascii_and_cjk() {
+        let s = "Hello 云绘 World";
+        assert_eq!(text_word_range_at(s, 2), 0..5);
+        let cjk_idx = s.find('云').unwrap();
+        assert_eq!(
+            text_word_range_at(s, cjk_idx),
+            cjk_idx..cjk_idx + '云'.len_utf8()
+        );
+    }
+
+    #[test]
+    fn bold_and_italic_produce_distinct_rasterized_pixels() {
+        let regular = TextLayerSpec {
+            text: "Test".to_owned(),
+            font_size: 40.0,
+            x: 64.0,
+            y: 64.0,
+            color: [1.0, 1.0, 1.0, 1.0],
+            ..TextLayerSpec::default()
+        };
+        let bold = TextLayerSpec {
+            font_weight: 700,
+            ..regular.clone()
+        };
+        let italic = TextLayerSpec {
+            italic: true,
+            ..regular.clone()
+        };
+
+        let reg_tiles = rasterize_text_layer_to_tiles(&regular, 512, 256);
+        let bold_tiles = rasterize_text_layer_to_tiles(&bold, 512, 256);
+        let italic_tiles = rasterize_text_layer_to_tiles(&italic, 512, 256);
+
+        let reg_cnt = sum_non_empty_pixels(&reg_tiles);
+        let bold_cnt = sum_non_empty_pixels(&bold_tiles);
+        assert!(reg_cnt > 100);
+        assert!(
+            bold_cnt > reg_cnt,
+            "bold_cnt={bold_cnt} vs reg_cnt={reg_cnt}"
+        );
+        assert_ne!(
+            reg_tiles
+                .get(&TileCoord { x: 0, y: 0 })
+                .map(|b| b.content_hash()),
+            italic_tiles
+                .get(&TileCoord { x: 0, y: 0 })
+                .map(|b| b.content_hash())
+        );
+    }
 }

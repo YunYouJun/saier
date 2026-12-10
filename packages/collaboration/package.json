@@ -1,8 +1,9 @@
 {
   "name": "@saier/collaboration",
   "type": "module",
-  "version": "0.1.0",
+  "version": "0.1.6-beta.1",
   "private": true,
+  "license": "MPL-2.0",
   "sideEffects": false,
   "exports": {
     ".": {
@@ -19,9 +20,10 @@
   ],
   "scripts": {
     "build": "unbuild",
-    "dev": "unbuild --stub"
+    "dev": "unbuild --stub",
+    "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
-    "unbuild": "^3.6.1"
+    "unbuild": "catalog:"
   }
 }

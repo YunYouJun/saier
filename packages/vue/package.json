@@ -20,6 +20,10 @@
       "types": "./index.ts",
       "import": "./index.ts"
     },
+    "./composables/usePainter": {
+      "types": "./composables/usePainter.ts",
+      "import": "./composables/usePainter.ts"
+    },
     "./components/*": "./components/*",
     "./styles/*": "./styles/*",
     "./composables/*": "./composables/*"
@@ -32,6 +36,7 @@
     "types"
   ],
   "scripts": {
+    "typecheck": "vue-tsc --noEmit",
     "publish:beta": "pnpm publish --access public --tag beta"
   },
   "peerDependencies": {
@@ -39,10 +44,12 @@
   },
   "dependencies": {
     "@saier/core": "workspace:*",
-    "reka-ui": "^2.10.1",
+    "reka-ui": "catalog:",
     "saier": "workspace:*"
   },
   "devDependencies": {
-    "@iconify-json/ph": "^1.2.2"
+    "@iconify-json/ph": "catalog:",
+    "vue": "catalog:",
+    "vue-tsc": "catalog:"
   }
 }

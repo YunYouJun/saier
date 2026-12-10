@@ -7,6 +7,7 @@ export default defineConfig({
     'package.json',
     'packages/*/package.json',
     'examples/*/package.json',
+    'apps/mobile/package.json',
     'site/package.json',
   ],
 })

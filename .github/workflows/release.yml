@@ -9,9 +9,14 @@ on:
     tags:
       - 'v*'
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   release:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
         with:
@@ -30,12 +35,71 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      # https://docs.github.com/en/actions/publishing-packages/publishing-nodejs-packages
-      - run: cd packages/saier && npm publish
+      - name: Validate release tag and package versions
+        id: release_meta
+        shell: bash
         env:
-          NODE_AUTH_TOKEN: ${{secrets.NPM_TOKEN}}
-          NPM_CONFIG_PROVENANCE: true
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          DIST_TAG="$(node -e '
+            const fs = require("node:fs");
+            const tag = process.env.RELEASE_TAG || "";
+            const match = /^v(\d+\.\d+\.\d+(?:-([a-zA-Z]+)(?:\.\d+)*)?)$/.exec(tag);
+            if (!match) {
+              console.error(`Invalid release tag "${tag}". Expected vX.Y.Z or vX.Y.Z-<channel>[.N].`);
+              process.exit(1);
+            }
+            const expectedVersion = match[1];
+            const channel = match[2] || "";
+            const allowedChannels = new Set(["alpha", "beta", "rc", "next", "canary"]);
+            if (channel && !allowedChannels.has(channel)) {
+              console.error(`Unsupported prerelease channel "${channel}" in tag "${tag}". Allowed: ${[...allowedChannels].join(", ")}.`);
+              process.exit(1);
+            }
+            const pkgPaths = [
+              "packages/core/package.json",
+              "packages/pixi/package.json",
+              "packages/saier/package.json",
+              "packages/vue/package.json",
+            ];
+            for (const p of pkgPaths) {
+              const pkg = JSON.parse(fs.readFileSync(p, "utf8"));
+              if (pkg.version !== expectedVersion) {
+                console.error(`Version mismatch: ${p} has "${pkg.version}", expected "${expectedVersion}" for tag "${tag}".`);
+                process.exit(1);
+              }
+            }
+            process.stdout.write(channel);
+          ')"
+          echo "dist_tag=$DIST_TAG" >> "$GITHUB_OUTPUT"
 
-      - run: npx changelogithub
+      - name: Build packages
+        run: pnpm build:lib
+
+      - name: Verify package tarballs
+        run: pnpm pack:check
+
+      # Publish workspace packages in topological order so `workspace:*` is rewritten to exact versions.
+      # https://docs.github.com/en/actions/publishing-packages/publishing-nodejs-packages
+      - name: Publish packages with pnpm
+        shell: bash
         env:
-          GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_CONFIG_PROVENANCE: true
+          DIST_TAG: ${{ steps.release_meta.outputs.dist_tag }}
+        run: |
+          TAG_ARGS=()
+          if [[ -n "$DIST_TAG" ]]; then
+            TAG_ARGS=(--tag "$DIST_TAG")
+          fi
+          pnpm -r \
+            --filter @saier/core \
+            --filter @saier/pixi \
+            --filter saier \
+            --filter @saier/vue \
+            publish --access public --provenance --no-git-checks "${TAG_ARGS[@]}"
+
+      - name: Generate GitHub release notes
+        run: pnpm dlx changelogithub
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

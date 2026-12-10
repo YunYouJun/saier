@@ -18,7 +18,7 @@ title: P6-05 · 带 transform 图层的绘画（逆变换落点）
 
 ## Context
 
-[interfaces.md · 坐标与变换正确性](../interfaces#坐标与变换正确性) 第 3 点明确把「带 transform 图层的绘画」推迟到 P6。这是公认的硬骨头：pointer 已在 P1 收口为 **document space**，但当目标图层自身带 transform（导入图片、自由变换过的层），落点还要再经**图层逆变换 → 图层局部像素坐标**，否则缩放 / 旋转后笔迹错位。
+[interfaces.md · 坐标与变换正确性](../interfaces#坐标与变换正确性) 第 3 点明确把「带 transform 图层的绘画」推迟到 P6（交互式图片导入与自由变换工作流规范见 [Image Transform Workflow](../image-transform-workflow)）。这是公认的硬骨头：pointer 已在 P1 收口为 **document space**，但当目标图层自身带 transform（导入图片、自由变换过的层），落点还要再经**图层逆变换 → 图层局部像素坐标**，否则缩放 / 旋转后笔迹错位。
 
 P6-01 已提供 `documentToLayer` / `layerToDocument` 与 `LayerTransform`，本卡把它接进绘画热路径与显示。
 

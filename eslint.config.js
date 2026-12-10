@@ -16,10 +16,9 @@ export default antfu(
   },
   {
     rules: {
-      // The monorepo isn't fully on pnpm catalogs yet (only `docs` is).
-      // Don't force every plain version into a catalog — that would block
-      // commits mid-migration. `json-valid-catalog` still validates the
-      // catalog refs that do exist. Re-enable after a deliberate migration.
+      // Shared cross-workspace dependencies live in `pnpm-workspace.yaml` catalog,
+      // while single-package dependencies stay declared locally in their own manifest.
+      // `json-valid-catalog` still validates every `catalog:` reference.
       'pnpm/json-enforce-catalog': 'off',
     },
   },

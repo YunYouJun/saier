@@ -1,10 +1,37 @@
 {
-  "extends": "./site/.nuxt/tsconfig.json",
+  "extends": "./tsconfig.base.json",
   "compilerOptions": {
+    "paths": {
+      "@saier/collaboration": ["./packages/collaboration/src/index.ts"],
+      "@saier/core": ["./packages/core/src/index.ts"],
+      "@saier/core/brush": ["./packages/core/src/brush/index.ts"],
+      "@saier/core/input": ["./packages/core/src/input/index.ts"],
+      "@saier/pixi": ["./packages/pixi/src/index.ts"],
+      "@saier/vue": ["./packages/vue/index.ts"],
+      "@saier/vue/*": ["./packages/vue/*"],
+      "saier": ["./packages/saier/src/index.ts"],
+      "~/*": ["./site/app/*"]
+    },
     "types": [
       "node",
       "wicg-file-system-access"
     ],
     "allowImportingTsExtensions": true
-  }
+  },
+  "include": [
+    "*.ts",
+    "test/**/*.ts",
+    "e2e/**/*.ts",
+    "scripts/**/*.ts"
+  ],
+  "exclude": [
+    "node_modules",
+    "dist",
+    "target",
+    "site",
+    "docs",
+    "apps",
+    "examples",
+    "packages"
+  ]
 }

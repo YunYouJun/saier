@@ -7,7 +7,7 @@
     "name": "YunYouJun",
     "email": "me@yunyoujun.cn"
   },
-  "license": "MIT",
+  "license": "MPL-2.0",
   "homepage": "https://saier.yunle.fun",
   "repository": {
     "type": "git",
@@ -18,9 +18,14 @@
   "sideEffects": false,
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.mjs",
-      "require": "./dist/index.cjs"
+      "import": {
+        "types": "./dist/index.d.mts",
+        "default": "./dist/index.mjs"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
     }
   },
   "main": "./dist/index.mjs",
@@ -32,7 +37,8 @@
   "scripts": {
     "build": "unbuild",
     "dev": "unbuild --stub",
-    "prepublishOnly": "npm run build"
+    "typecheck": "tsc --noEmit",
+    "prepublishOnly": "pnpm run build"
   },
   "peerDependencies": {
     "pixi.js": "^8.19.0"
@@ -41,7 +47,7 @@
     "@saier/core": "workspace:*"
   },
   "devDependencies": {
-    "pixi.js": "^8.19.0",
-    "unbuild": "^3.6.1"
+    "pixi.js": "catalog:",
+    "unbuild": "catalog:"
   }
 }

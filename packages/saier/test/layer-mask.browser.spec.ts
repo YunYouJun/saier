@@ -314,7 +314,7 @@ describe.each(['rendertexture', 'tiled'] as const)('layer mask (P6-04, luminance
     p.setPaintTarget('content')
     expect(displayPixel(p, id, 12, 32)[3], 'hidden while masked').toBeLessThan(60)
 
-    const surface = p.surface as DisplayMaskCapableBackend
+    const surface = p.surface as unknown as DisplayMaskCapableBackend
     expect(surface.hasLayer(maskId), 'mask surface exists while attached').toBe(true)
 
     p.controller.layer.removeMask(id)

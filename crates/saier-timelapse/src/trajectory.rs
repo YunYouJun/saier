@@ -2456,7 +2456,8 @@ impl TrajectoryRecorder {
         opts: TrajectoryReplayOptions,
         end_hold_ms: u32,
     ) -> Result<ExportVideoReport, TimelapseError> {
-        let mut child = Command::new(ffmpeg_path)
+        let mut cmd = Command::new(ffmpeg_path);
+        let mut child = crate::video_io::configure_silent_command(&mut cmd)
             .args([
                 "-y",
                 "-f",

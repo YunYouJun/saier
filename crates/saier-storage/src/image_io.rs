@@ -618,6 +618,16 @@ pub fn decode_image_file_with_icc(path: &Path) -> Result<DecodedImage, StorageEr
     result
 }
 
+fn configure_silent_command(cmd: &mut Command) -> &mut Command {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 fn transcode_to_temp_png(src: &Path, dst_png: &Path) -> bool {
     if cfg!(target_os = "macos")
         && Command::new("/usr/bin/sips")
@@ -631,40 +641,37 @@ fn transcode_to_temp_png(src: &Path, dst_png: &Path) -> bool {
         return true;
     }
 
-    if Command::new("magick")
+    let mut magick_cmd = Command::new("magick");
+    configure_silent_command(&mut magick_cmd)
         .arg(src)
-        .arg(dst_png)
-        .output()
-        .is_ok_and(|out| out.status.success())
-    {
+        .arg(dst_png);
+    if magick_cmd.output().is_ok_and(|out| out.status.success()) {
         return true;
     }
 
     #[cfg(target_os = "windows")]
     {
-        let ps = format!(
-            "Add-Type -AssemblyName System.Drawing; \
-             $bmp = [System.Drawing.Bitmap]::FromFile('{}'); \
-             $bmp.Save('{}', [System.Drawing.Imaging.ImageFormat]::Png); \
-             $bmp.Dispose()",
-            src.display().to_string().replace('\'', "''"),
-            dst_png.display().to_string().replace('\'', "''"),
-        );
-        if Command::new("powershell")
-            .args(["-NoProfile", "-Command", &ps])
-            .output()
-            .is_ok_and(|out| out.status.success())
-        {
+        let ps = "$ErrorActionPreference = 'Stop'; \
+                  Add-Type -AssemblyName System.Drawing; \
+                  $bmp = [System.Drawing.Bitmap]::FromFile($env:SAIER_IMG_SRC); \
+                  try { $bmp.Save($env:SAIER_IMG_DST, [System.Drawing.Imaging.ImageFormat]::Png) } \
+                  finally { $bmp.Dispose() }";
+        let mut ps_cmd = Command::new("powershell");
+        configure_silent_command(&mut ps_cmd)
+            .env("SAIER_IMG_SRC", src)
+            .env("SAIER_IMG_DST", dst_png)
+            .args(["-NoProfile", "-Command", ps]);
+        if ps_cmd.output().is_ok_and(|out| out.status.success()) {
             return true;
         }
     }
 
-    Command::new("ffmpeg")
+    let mut ffmpeg_cmd = Command::new("ffmpeg");
+    configure_silent_command(&mut ffmpeg_cmd)
         .args(["-y", "-loglevel", "error", "-i"])
         .arg(src)
-        .arg(dst_png)
-        .output()
-        .is_ok_and(|out| out.status.success())
+        .arg(dst_png);
+    ffmpeg_cmd.output().is_ok_and(|out| out.status.success())
 }
 
 fn decode_png_file_with_icc(path: &Path) -> Result<DecodedImage, StorageError> {

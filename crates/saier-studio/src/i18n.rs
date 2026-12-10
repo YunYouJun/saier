@@ -59,6 +59,13 @@ impl Locale {
             }
         }
 
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(loc) = detect_windows_locale() {
+                return loc;
+            }
+        }
+
         Self::En
     }
 
@@ -142,6 +149,49 @@ fn detect_macos_locale() -> Option<Locale> {
             }
         }
     }
+    None
+}
+
+#[cfg(any(target_os = "windows", test))]
+const fn locale_from_windows_lang_id(lang_id: u16) -> Option<Locale> {
+    if lang_id == 0 {
+        return None;
+    }
+    // Primary language ID occupies the low 10 bits; LANG_CHINESE = 0x04.
+    if (lang_id & 0x03FF) == 0x04 {
+        Some(Locale::ZhCn)
+    } else {
+        Some(Locale::En)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn detect_windows_locale() -> Option<Locale> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetUserDefaultUILanguage() -> u16;
+        fn GetUserDefaultLocaleName(lp_locale_name: *mut u16, cch_locale_name: i32) -> i32;
+    }
+
+    // Prioritize Windows Display/UI Language so a regional date/number format
+    // does not override the user's chosen UI language.
+    let lang_id = unsafe { GetUserDefaultUILanguage() };
+    if let Some(loc) = locale_from_windows_lang_id(lang_id) {
+        return Some(loc);
+    }
+
+    let mut buf = [0u16; 85];
+    let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+    if let Ok(len_usize) = usize::try_from(len) {
+        if len_usize > 1 && len_usize <= buf.len() {
+            let tag = String::from_utf16_lossy(&buf[..len_usize]);
+            let tag = tag.trim_end_matches('\0');
+            if let Some(loc) = Locale::from_tag(tag) {
+                return Some(loc);
+            }
+        }
+    }
+
     None
 }
 
@@ -359,5 +409,19 @@ pub fn plugin_action_description(
             "Selects Pencil + Charcoal Grain texture (72%)".to_owned()
         }
         _ => fallback.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_lang_id_maps_chinese_and_fallbacks() {
+        assert_eq!(locale_from_windows_lang_id(0x0804), Some(Locale::ZhCn));
+        assert_eq!(locale_from_windows_lang_id(0x0404), Some(Locale::ZhCn));
+        assert_eq!(locale_from_windows_lang_id(0x0409), Some(Locale::En));
+        assert_eq!(locale_from_windows_lang_id(0x0411), Some(Locale::En));
+        assert_eq!(locale_from_windows_lang_id(0), None);
     }
 }

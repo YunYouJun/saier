@@ -345,6 +345,8 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
     var brushMinDensity: Float = 0.65
     var brushBlending: Float = 0.0
     var brushKeepOpacity: Bool = false
+    var brushPigmentMix: Float = 0
+    var brushPigmentLuminancePreserve: Float = 0.85
     var brushTiltSize: Float = 0.0
     var brushTiltRoundness: Float = 0.0
     var brushTiltAngleFollow: Float = 0.0
@@ -445,6 +447,11 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
     var rulerHandleHovered: Bool = false
     var focusedRulerLayerId: UInt64? = nil
     var textEditOverlay: MacTextEditOverlay? = nil
+    var documentGamut: String = "srgb"
+    var softProofProfile: String = "off"
+    var softProofGamutWarning: Bool = false
+    var softProofSimulatePaperWhite: Bool = false
+    var softProofRenderingIntent: String = "relative_colorimetric"
 
     enum CodingKeys: String, CodingKey {
         case revision
@@ -477,6 +484,8 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
         case brushMinDensity = "brush_min_density"
         case brushBlending = "brush_blending"
         case brushKeepOpacity = "brush_keep_opacity"
+        case brushPigmentMix = "brush_pigment_mix"
+        case brushPigmentLuminancePreserve = "brush_pigment_luminance_preserve"
         case brushTiltSize = "brush_tilt_size"
         case brushTiltRoundness = "brush_tilt_roundness"
         case brushTiltAngleFollow = "brush_tilt_angle_follow"
@@ -577,6 +586,11 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
         case rulerHandleHovered = "ruler_handle_hovered"
         case focusedRulerLayerId = "focused_ruler_layer_id"
         case textEditOverlay = "text_edit_overlay"
+        case documentGamut = "document_gamut"
+        case softProofProfile = "soft_proof_profile"
+        case softProofGamutWarning = "soft_proof_gamut_warning"
+        case softProofSimulatePaperWhite = "soft_proof_simulate_paper_white"
+        case softProofRenderingIntent = "soft_proof_rendering_intent"
     }
 }
 
@@ -720,9 +734,56 @@ private final class CloudWatcherBox {
 
 @MainActor
 @Observable
+final class ViewportHudState {
+    var zoom: Float = 1.0
+    var rotationDeg: Float = 0.0
+    var panX: Float = 0.0
+    var panY: Float = 0.0
+    var flipH: Bool = false
+
+    var zoomPercent: Int {
+        guard zoom.isFinite else { return 100 }
+        return max(1, Int((zoom * 100.0).rounded()))
+    }
+
+    var rotationWholeDeg: Int {
+        guard rotationDeg.isFinite else { return 0 }
+        return Int(rotationDeg.rounded())
+    }
+
+    func update(zoom: Float, rotationDeg: Float, panX: Float, panY: Float, flipH: Bool) {
+        let safeZoom = zoom.isFinite && zoom > 0 ? zoom : 1.0
+        let safeRot = rotationDeg.isFinite ? rotationDeg : 0.0
+        let safePanX = panX.isFinite ? panX : 0.0
+        let safePanY = panY.isFinite ? panY : 0.0
+        if self.zoom != safeZoom { self.zoom = safeZoom }
+        if self.rotationDeg != safeRot { self.rotationDeg = safeRot }
+        if self.panX != safePanX { self.panX = safePanX }
+        if self.panY != safePanY { self.panY = safePanY }
+        if self.flipH != flipH { self.flipH = flipH }
+    }
+}
+
+@MainActor
+@Observable
 final class StudioModel {
+    private struct DocumentImageCacheKey: Equatable {
+        let tabId: UInt64
+        let generation: UInt64
+    }
+
+    private struct PanelSyncSignature: Equatable {
+        let isImmersive: Bool
+        let isZh: Bool
+        let themeMode: String
+        let refVisible: Bool
+        let splitMode: String
+        let showFilterPanel: Bool
+    }
+
     private let handleBox = StudioHandleBox()
     var snapshot = MacStudioSnapshot()
+    let viewportHud = ViewportHudState()
     var layerThumbnails: [UInt64: CGImage] = [:]
     var navigatorImage: CGImage? = nil
     var referenceImage: CGImage? = nil
@@ -731,9 +792,11 @@ final class StudioModel {
     var cloudTransferError: String? = nil
     var isInspectorPresented: Bool = true
     var inspectorTab: InspectorTab = .layers
-    var isImmersive: Bool = false
+    var isImmersive: Bool = false {
+        didSet { notifyPanelSyncIfNeeded() }
+    }
     var showFilterPanel: Bool = false {
-        didSet { onStateChanged?() }
+        didSet { notifyPanelSyncIfNeeded() }
     }
     var showResizeSheet: Bool = false
     var showBlenderPopover: Bool = false
@@ -741,15 +804,22 @@ final class StudioModel {
     @ObservationIgnored weak var hostWindow: NSWindow?
     @ObservationIgnored var cloudCoordinator: any CloudDocumentCoordinating = LiveCloudDocumentCoordinator()
     @ObservationIgnored private let cloudWatcherBox = CloudWatcherBox()
+    @ObservationIgnored private let snapshotDecoder = JSONDecoder()
     @ObservationIgnored var panelPresenter: ((NSSavePanel, @escaping @MainActor () -> Void, @escaping @MainActor (URL) -> Void) -> Void)?
     @ObservationIgnored var onRequestRender: (() -> Void)?
     @ObservationIgnored var onStateChanged: (() -> Void)?
     @ObservationIgnored var onBeforeShutdown: (() -> Void)?
     @ObservationIgnored private var syncedRevision: UInt64 = 0
-    @ObservationIgnored private var syncedThumbsRev: UInt64 = 0
-    @ObservationIgnored private var syncedNavRev: UInt64 = 0
-    @ObservationIgnored private var syncedRefImgRev: UInt64 = 0
-    @ObservationIgnored private var syncedSplitRev: UInt64 = 0
+    @ObservationIgnored private var syncedViewportRevision: UInt64 = 0
+    @ObservationIgnored private var syncedImageDocKey: DocumentImageCacheKey? = nil
+    @ObservationIgnored private var syncedThumbsRev: UInt64? = nil
+    @ObservationIgnored private var syncedNavRev: UInt64? = nil
+    @ObservationIgnored private var syncedRefImgRev: UInt64? = nil
+    @ObservationIgnored private var syncedSplitRev: UInt64? = nil
+    @ObservationIgnored private var lastPanelSyncSignature: PanelSyncSignature? = nil
+    @ObservationIgnored var hadViewportOverlays: Bool = false
+    @ObservationIgnored var debugSnapshotDecodeCount: Int = 0
+    @ObservationIgnored var debugImageRefreshCount: Int = 0
     @ObservationIgnored private var appearanceObserver: NSKeyValueObservation?
     @ObservationIgnored private var bgPollTimer: Timer?
     @ObservationIgnored private var autosaveTimer: Timer?
@@ -877,49 +947,170 @@ final class StudioModel {
         dispatch(["type": "set_system_appearance", "prefers_light": prefersLight])
     }
 
-    func syncFromEngine(force: Bool = false) {
-        guard let handle = activeHandle else { return }
-        let rev = saier_studio_get_state_revision(handle)
-        if !force && rev == syncedRevision {
-            return
+    private func notifyPanelSyncIfNeeded(force: Bool = false) {
+        let sig = PanelSyncSignature(
+            isImmersive: isImmersive,
+            isZh: isZh,
+            themeMode: snapshot.themeMode,
+            refVisible: snapshot.refImage.visible,
+            splitMode: snapshot.splitPreview.mode,
+            showFilterPanel: showFilterPanel
+        )
+        if force || sig != lastPanelSyncSignature {
+            lastPanelSyncSignature = sig
+            onStateChanged?()
         }
-        guard let cStr = saier_studio_copy_state_json(handle) else { return }
+    }
+
+    @discardableResult
+    func syncViewportFromEngine(force: Bool = false) -> (changed: Bool, hasOverlays: Bool) {
+        guard let handle = activeHandle else { return (false, false) }
+        var state = SaierViewportState()
+        guard saier_studio_get_viewport_state(handle, &state) else { return (false, false) }
+        let changed = force || state.viewport_revision != syncedViewportRevision
+        if changed {
+            syncedViewportRevision = state.viewport_revision
+            viewportHud.update(
+                zoom: state.zoom,
+                rotationDeg: state.rotation_deg,
+                panX: state.pan_x,
+                panY: state.pan_y,
+                flipH: state.flip_h
+            )
+        }
+        return (changed, state.has_viewport_overlays)
+    }
+
+    private func hasPendingImageRefreshes(for snap: MacStudioSnapshot) -> Bool {
+        let docKey = activeDocumentImageCacheKey(for: snap)
+        if docKey != syncedImageDocKey {
+            return true
+        }
+        return syncedThumbsRev != snap.thumbnailsRev
+            || syncedNavRev != snap.navigatorRev
+            || syncedRefImgRev != snap.refImage.rev
+            || syncedSplitRev != snap.splitPreview.rev
+    }
+
+    private func activeDocumentImageCacheKey(for snap: MacStudioSnapshot) -> DocumentImageCacheKey? {
+        snap.tabs.first(where: { $0.active }).map {
+            DocumentImageCacheKey(tabId: $0.id, generation: $0.documentGeneration)
+        }
+    }
+
+    private func invalidateDocumentImageCaches(for docKey: DocumentImageCacheKey?) {
+        syncedImageDocKey = docKey
+        syncedThumbsRev = nil
+        syncedNavRev = nil
+        syncedSplitRev = nil
+        layerThumbnails = [:]
+        navigatorImage = nil
+        splitPreviewImage = nil
+    }
+
+    private func syncImagesIfNeeded(for snap: MacStudioSnapshot) {
+        let docKey = activeDocumentImageCacheKey(for: snap)
+        if docKey != syncedImageDocKey {
+            invalidateDocumentImageCaches(for: docKey)
+        }
+
+        if syncedThumbsRev != snap.thumbnailsRev {
+            if refreshLayerThumbnails(for: snap.layers) {
+                syncedThumbsRev = snap.thumbnailsRev
+                debugImageRefreshCount += 1
+            }
+        }
+        if syncedNavRev != snap.navigatorRev {
+            if refreshNavigatorImage() {
+                syncedNavRev = snap.navigatorRev
+                debugImageRefreshCount += 1
+            }
+        }
+        if !snap.refImage.loaded {
+            if referenceImage != nil {
+                referenceImage = nil
+            }
+            syncedRefImgRev = snap.refImage.rev
+        } else if syncedRefImgRev != snap.refImage.rev {
+            if refreshReferenceImage() {
+                syncedRefImgRev = snap.refImage.rev
+                debugImageRefreshCount += 1
+            }
+        }
+        if snap.splitPreview.mode == "off" {
+            if splitPreviewImage != nil {
+                splitPreviewImage = nil
+            }
+            syncedSplitRev = snap.splitPreview.rev
+        } else if syncedSplitRev != snap.splitPreview.rev {
+            if refreshSplitPreviewImage() {
+                syncedSplitRev = snap.splitPreview.rev
+                debugImageRefreshCount += 1
+            }
+        }
+    }
+
+    @discardableResult
+    func syncFromEngine(force: Bool = false, refreshImages: Bool = true) -> Bool {
+        guard let handle = activeHandle else { return false }
+        let rev = saier_studio_get_state_revision(handle)
+        let pendingImages = refreshImages && hasPendingImageRefreshes(for: snapshot)
+        if !force && rev == syncedRevision {
+            if pendingImages {
+                syncImagesIfNeeded(for: snapshot)
+            }
+            return false
+        }
+        guard let cStr = saier_studio_copy_state_json(handle) else { return false }
         defer { saier_studio_free_string(cStr) }
         let jsonString = String(cString: cStr)
         guard let data = jsonString.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode(MacStudioSnapshot.self, from: data) else {
-            return
+              let decoded = try? snapshotDecoder.decode(MacStudioSnapshot.self, from: data) else {
+            return false
         }
         snapshot = decoded
         syncedRevision = rev
+        debugSnapshotDecodeCount += 1
 
-        if force || decoded.thumbnailsRev != syncedThumbsRev {
-            refreshLayerThumbnails(for: decoded.layers)
-            syncedThumbsRev = decoded.thumbnailsRev
+        var vpState = SaierViewportState()
+        if saier_studio_get_viewport_state(handle, &vpState) {
+            syncedViewportRevision = vpState.viewport_revision
+            hadViewportOverlays = vpState.has_viewport_overlays
+            viewportHud.update(
+                zoom: vpState.zoom,
+                rotationDeg: vpState.rotation_deg,
+                panX: vpState.pan_x,
+                panY: vpState.pan_y,
+                flipH: vpState.flip_h
+            )
+        } else {
+            viewportHud.update(
+                zoom: decoded.zoom,
+                rotationDeg: decoded.rotationDeg,
+                panX: viewportHud.panX,
+                panY: viewportHud.panY,
+                flipH: decoded.flipH
+            )
         }
-        if force || decoded.navigatorRev != syncedNavRev {
-            refreshNavigatorImage()
-            syncedNavRev = decoded.navigatorRev
-        }
-        if force || decoded.refImage.rev != syncedRefImgRev {
-            refreshReferenceImage()
-            syncedRefImgRev = decoded.refImage.rev
-        }
-        if force || decoded.splitPreview.rev != syncedSplitRev {
-            refreshSplitPreviewImage()
-            syncedSplitRev = decoded.splitPreview.rev
+
+        if refreshImages {
+            syncImagesIfNeeded(for: decoded)
+        } else if activeDocumentImageCacheKey(for: decoded) != syncedImageDocKey {
+            invalidateDocumentImageCaches(for: activeDocumentImageCacheKey(for: decoded))
         }
         syncCloudWatchers(for: decoded)
-        onStateChanged?()
+        notifyPanelSyncIfNeeded()
+        return true
     }
 
-    private func refreshSplitPreviewImage() {
-        guard let handle = activeHandle else { return }
+    @discardableResult
+    private func refreshSplitPreviewImage() -> Bool {
+        guard let handle = activeHandle else { return false }
         var w: UInt32 = 0
         var h: UInt32 = 0
         guard saier_studio_get_split_preview_size(handle, &w, &h), w > 0, h > 0 else {
             splitPreviewImage = nil
-            return
+            return snapshot.splitPreview.mode == "off"
         }
         var buffer = [UInt8](repeating: 0, count: Int(w) * Int(h) * 4)
         var outW: UInt32 = 0
@@ -928,18 +1119,21 @@ final class StudioModel {
             guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
             return saier_studio_copy_split_preview_rgba(handle, base, raw.count, &outW, &outH)
         }
-        if ok, outW > 0, outH > 0 {
-            splitPreviewImage = Self.makeCGImage(rgba: buffer, width: Int(outW), height: Int(outH))
+        if ok, outW > 0, outH > 0, let img = Self.makeCGImage(rgba: buffer, width: Int(outW), height: Int(outH)) {
+            splitPreviewImage = img
+            return true
         }
+        return false
     }
 
-    private func refreshReferenceImage() {
-        guard let handle = activeHandle else { return }
+    @discardableResult
+    private func refreshReferenceImage() -> Bool {
+        guard let handle = activeHandle else { return false }
         var w: UInt32 = 0
         var h: UInt32 = 0
         guard saier_studio_get_reference_image_size(handle, &w, &h), w > 0, h > 0 else {
             referenceImage = nil
-            return
+            return !snapshot.refImage.loaded
         }
         var buffer = [UInt8](repeating: 0, count: Int(w) * Int(h) * 4)
         var outW: UInt32 = 0
@@ -948,32 +1142,42 @@ final class StudioModel {
             guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
             return saier_studio_copy_reference_image_rgba(handle, base, raw.count, &outW, &outH)
         }
-        if ok, outW > 0, outH > 0 {
-            referenceImage = Self.makeCGImage(rgba: buffer, width: Int(outW), height: Int(outH))
+        if ok, outW > 0, outH > 0, let img = Self.makeCGImage(rgba: buffer, width: Int(outW), height: Int(outH)) {
+            referenceImage = img
+            return true
         }
+        return false
     }
 
-    private func refreshLayerThumbnails(for layers: [MacLayerItem]) {
-        guard let handle = activeHandle else { return }
+    @discardableResult
+    private func refreshLayerThumbnails(for layers: [MacLayerItem]) -> Bool {
+        guard let handle = activeHandle else { return false }
         let side = 48
         var buffer = [UInt8](repeating: 0, count: side * side * 4)
         var next: [UInt64: CGImage] = [:]
         var outW: UInt32 = 0
         var outH: UInt32 = 0
+        var allExpectedSucceeded = true
         for layer in layers {
+            let expectsThumbnail = !layer.isGroup && !layer.isAdjustment && layer.kindId != "ruler"
+            guard expectsThumbnail else { continue }
             let ok = buffer.withUnsafeMutableBytes { raw in
                 guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
                 return saier_studio_copy_layer_thumbnail_rgba(handle, layer.id, base, raw.count, &outW, &outH)
             }
             if ok, outW > 0, outH > 0, let img = Self.makeCGImage(rgba: buffer, width: Int(outW), height: Int(outH)) {
                 next[layer.id] = img
+            } else {
+                allExpectedSucceeded = false
             }
         }
         layerThumbnails = next
+        return allExpectedSucceeded
     }
 
-    private func refreshNavigatorImage() {
-        guard let handle = activeHandle else { return }
+    @discardableResult
+    private func refreshNavigatorImage() -> Bool {
+        guard let handle = activeHandle else { return false }
         let side = 256
         var buffer = [UInt8](repeating: 0, count: side * side * 4)
         var outW: UInt32 = 0
@@ -982,9 +1186,11 @@ final class StudioModel {
             guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
             return saier_studio_copy_navigator_rgba(handle, base, raw.count, &outW, &outH)
         }
-        if ok, outW > 0, outH > 0 {
-            navigatorImage = Self.makeCGImage(rgba: buffer, width: Int(outW), height: Int(outH))
+        if ok, outW > 0, outH > 0, let img = Self.makeCGImage(rgba: buffer, width: Int(outW), height: Int(outH)) {
+            navigatorImage = img
+            return true
         }
+        return false
     }
 
     private static func makeCGImage(rgba: [UInt8], width: Int, height: Int) -> CGImage? {
@@ -1067,7 +1273,6 @@ final class StudioModel {
     }
     func toggleImmersive() {
         isImmersive.toggle()
-        onStateChanged?()
     }
     func setShowFilterPanel(_ show: Bool) {
         showFilterPanel = show
@@ -1177,6 +1382,30 @@ final class StudioModel {
     }
     func setStylusBackend(_ backend: String) {
         dispatch(["type": "set_stylus_backend", "backend": backend])
+    }
+
+    func setDocumentColorGamut(_ gamut: String, convertPixels: Bool) {
+        dispatch(["type": "set_document_color_gamut", "gamut": gamut, "convert_pixels": convertPixels])
+    }
+
+    func setSoftProofProfile(_ profile: String) {
+        dispatch(["type": "set_soft_proof_profile", "profile": profile])
+    }
+
+    func toggleSoftProof() {
+        dispatch(["type": "toggle_soft_proof"])
+    }
+
+    func toggleGamutWarning() {
+        dispatch(["type": "toggle_gamut_warning"])
+    }
+
+    func toggleSimulatePaperWhite() {
+        dispatch(["type": "toggle_simulate_paper_white"])
+    }
+
+    func setProofRenderingIntent(_ intent: String) {
+        dispatch(["type": "set_proof_rendering_intent", "intent": intent])
     }
 
     // MARK: - Native File Panels (Non-Blocking Sheet Modals)
@@ -2562,6 +2791,8 @@ final class StudioModel {
     func setBrushMinDensity(_ value: Float) { dispatch(["type": "set_brush_min_density", "value": value]) }
     func setBrushBlending(_ value: Float) { dispatch(["type": "set_brush_blending", "value": value]) }
     func setBrushKeepOpacity(_ enabled: Bool) { dispatch(["type": "set_brush_keep_opacity", "enabled": enabled]) }
+    func setBrushPigmentMix(_ value: Float) { dispatch(["type": "set_brush_pigment_mix", "value": value]) }
+    func setBrushPigmentLuminancePreserve(_ value: Float) { dispatch(["type": "set_brush_pigment_luminance_preserve", "value": value]) }
     func setBrushTiltSize(_ value: Float) { dispatch(["type": "set_brush_tilt_size", "value": value]) }
     func setBrushTiltRoundness(_ value: Float) { dispatch(["type": "set_brush_tilt_roundness", "value": value]) }
     func setBrushTiltAngleFollow(_ value: Float) { dispatch(["type": "set_brush_tilt_angle_follow", "value": value]) }

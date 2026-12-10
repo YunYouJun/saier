@@ -1,4 +1,4 @@
-export type SitePlatformKind = 'capacitor' | 'electron' | 'web'
+export type SitePlatformKind = 'capacitor' | 'web'
 
 export interface SitePlatformCapabilities {
   beforeUnload: boolean

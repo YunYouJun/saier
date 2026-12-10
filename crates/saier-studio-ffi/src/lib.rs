@@ -31,6 +31,19 @@ struct GpuSurfaceState {
     needs_reconfigure: bool,
 }
 
+/// Lightweight C-ABI snapshot of the current canvas viewport transform and overlay presence.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SaierViewportState {
+    pub viewport_revision: u64,
+    pub zoom: f32,
+    pub rotation_deg: f32,
+    pub pan_x: f32,
+    pub pan_y: f32,
+    pub flip_h: bool,
+    pub has_viewport_overlays: bool,
+}
+
 /// Opaque engine handle owned by the native host shell.
 ///
 /// # Threading & Lifetime Contract
@@ -46,6 +59,8 @@ pub struct SaierStudioHandle {
     logical_w: f32,
     logical_h: f32,
     state_revision: u64,
+    viewport_revision: u64,
+    viewport_dirty: bool,
     has_centered: bool,
     last_frame_instant: Instant,
     last_thumb_refresh: Instant,
@@ -64,6 +79,8 @@ impl SaierStudioHandle {
             logical_w: 1200.0,
             logical_h: 800.0,
             state_revision: 1,
+            viewport_revision: 1,
+            viewport_dirty: false,
             has_centered: false,
             last_frame_instant: now,
             last_thumb_refresh: now,
@@ -72,6 +89,12 @@ impl SaierStudioHandle {
 
     fn bump_revision(&mut self) {
         self.state_revision = self.state_revision.wrapping_add(1);
+        self.viewport_revision = self.viewport_revision.wrapping_add(1);
+    }
+
+    fn bump_viewport_revision(&mut self) {
+        self.viewport_revision = self.viewport_revision.wrapping_add(1);
+        self.viewport_dirty = true;
     }
 
     #[cfg(target_os = "macos")]
@@ -134,6 +157,7 @@ impl SaierStudioHandle {
             pixel_h,
             needs_reconfigure: false,
         });
+        self.viewport_dirty = true;
         self.bump_revision();
         true
     }
@@ -156,6 +180,9 @@ impl SaierStudioHandle {
     }
 
     fn resize_viewport(&mut self, pixel_w: u32, pixel_h: u32, logical_w: f32, logical_h: f32) {
+        if !logical_w.is_finite() || !logical_h.is_finite() {
+            return;
+        }
         let next_lw = logical_w.max(1.0);
         let next_lh = logical_h.max(1.0);
         let old_lw = self.logical_w;
@@ -163,7 +190,8 @@ impl SaierStudioHandle {
         self.logical_w = next_lw;
         self.logical_h = next_lh;
 
-        if self.has_centered && ((next_lw - old_lw).abs() > 0.5 || (next_lh - old_lh).abs() > 0.5) {
+        let mut changed = (next_lw - old_lw).abs() > 0.5 || (next_lh - old_lh).abs() > 0.5;
+        if self.has_centered && changed {
             self.ctrl
                 .pan_by((next_lw - old_lw) * 0.5, (next_lh - old_lh) * 0.5);
         }
@@ -181,7 +209,12 @@ impl SaierStudioHandle {
                 gs.surface_config.width = clamped_w;
                 gs.surface_config.height = clamped_h;
                 gs.needs_reconfigure = true;
+                changed = true;
             }
+        }
+
+        if changed {
+            self.bump_viewport_revision();
         }
     }
 
@@ -210,7 +243,8 @@ impl SaierStudioHandle {
             }
             wgpu::CurrentSurfaceTexture::Timeout => {
                 let _ = gs.gpu.device.poll(wgpu::PollType::Poll);
-                return self.ctrl.committed_dirty
+                return self.viewport_dirty
+                    || self.ctrl.committed_dirty
                     || self.ctrl.has_live_dirty()
                     || self.ctrl.has_pending_gpu_live_dabs()
                     || self.ctrl.has_pending_gpu_wet_mix_dabs()
@@ -261,12 +295,9 @@ impl SaierStudioHandle {
         if canvas_textures_ready && frame.is_tiled_atlas_mode() {
             let was_committed_dirty = self.ctrl.committed_dirty;
             let pre_uniforms = self.ctrl.present_uniforms(self.logical_w, self.logical_h);
-            let remaining =
+            let _remaining =
                 self.ctrl
                     .sync_tiled_present_frame(&mut frame, &gs.gpu.queue, &pre_uniforms);
-            if remaining > 0 {
-                rev_bumped = true;
-            }
             if was_committed_dirty {
                 self.ctrl.refresh_layer_thumbnails();
                 self.ctrl.refresh_navigator_thumbnail();
@@ -362,6 +393,7 @@ impl SaierStudioHandle {
         frame.render(&gs.gpu.device, &gs.gpu.queue, &mut encoder, &view);
         gs.gpu.queue.submit(Some(encoder.finish()));
         frame.present(&gs.gpu.queue);
+        self.viewport_dirty = false;
 
         let more_work = gs.needs_reconfigure;
 
@@ -571,8 +603,9 @@ pub unsafe extern "C" fn saier_studio_hit_test_ruler_handle(
 pub unsafe extern "C" fn saier_studio_pointer_leave(handle: *mut SaierStudioHandle) {
     if let Some(studio) = unsafe { handle.as_mut() } {
         let prev_hover = studio.ctrl.hovered_ruler_handle();
+        let had_overlays = studio.ctrl.has_viewport_overlays();
         studio.ctrl.set_cursor_pos(None);
-        if prev_hover.is_some() {
+        if prev_hover.is_some() || had_overlays != studio.ctrl.has_viewport_overlays() {
             studio.bump_revision();
         }
     }
@@ -622,18 +655,30 @@ pub unsafe extern "C" fn saier_studio_set_modifiers(
 
 /// Pans the canvas viewport by `(dx, dy)` logical points.
 ///
+/// Advances only the lightweight viewport revision (`viewport_revision`) so continuous trackpad
+/// panning does not force a full JSON snapshot rebuild.
+///
 /// # Safety
 ///
 /// `handle` must either be null or a valid pointer from [`saier_studio_create`].
 #[no_mangle]
 pub unsafe extern "C" fn saier_studio_pan_by(handle: *mut SaierStudioHandle, dx: f32, dy: f32) {
+    if !dx.is_finite() || !dy.is_finite() {
+        return;
+    }
     if let Some(studio) = unsafe { handle.as_mut() } {
+        let prev_pan = studio.ctrl.pan();
         studio.ctrl.pan_by(dx, dy);
-        studio.bump_revision();
+        if studio.ctrl.pan() != prev_pan {
+            studio.bump_viewport_revision();
+        }
     }
 }
 
 /// Zooms the canvas around view-local logical point `(sx, sy)` by multiplicative `factor`.
+///
+/// Advances only the lightweight viewport revision (`viewport_revision`) so continuous pinch or
+/// scroll zooming does not force a full JSON snapshot rebuild.
 ///
 /// # Safety
 ///
@@ -645,26 +690,38 @@ pub unsafe extern "C" fn saier_studio_zoom_at(
     sy: f32,
     factor: f32,
 ) {
+    if !sx.is_finite() || !sy.is_finite() || !factor.is_finite() || factor <= 0.0 {
+        return;
+    }
     if let Some(studio) = unsafe { handle.as_mut() } {
+        let prev = (studio.ctrl.zoom(), studio.ctrl.pan());
         studio.ctrl.zoom_at(sx, sy, factor);
-        studio.bump_revision();
+        if (studio.ctrl.zoom(), studio.ctrl.pan()) != prev {
+            studio.bump_viewport_revision();
+        }
     }
 }
 
 /// Rotates the canvas viewport by `delta_rad` radians.
+///
+/// Advances only the lightweight viewport revision (`viewport_revision`) so continuous trackpad
+/// rotation does not force a full JSON snapshot rebuild.
 ///
 /// # Safety
 ///
 /// `handle` must either be null or a valid pointer from [`saier_studio_create`].
 #[no_mangle]
 pub unsafe extern "C" fn saier_studio_rotate_by(handle: *mut SaierStudioHandle, delta_rad: f32) {
+    if !delta_rad.is_finite() {
+        return;
+    }
     if let Some(studio) = unsafe { handle.as_mut() } {
         studio.ctrl.apply_action(
             StudioAction::RotateBy(delta_rad),
             studio.logical_w,
             studio.logical_h,
         );
-        studio.bump_revision();
+        studio.bump_viewport_revision();
     }
 }
 
@@ -680,6 +737,7 @@ pub unsafe extern "C" fn saier_studio_center_canvas(handle: *mut SaierStudioHand
             .ctrl
             .apply_action(StudioAction::ResetView, studio.logical_w, studio.logical_h);
         studio.has_centered = true;
+        studio.viewport_dirty = true;
         studio.bump_revision();
     }
 }
@@ -719,6 +777,9 @@ pub unsafe extern "C" fn saier_studio_sample_color_at(
 
 /// Returns the monotonically increasing UI state revision counter.
 ///
+/// Pure interactive viewport navigation (`saier_studio_pan_by`, `saier_studio_zoom_at`,
+/// `saier_studio_rotate_by`) advances `viewport_revision` without incrementing `state_revision`.
+///
 /// # Safety
 ///
 /// `handle` must either be null or a valid pointer from [`saier_studio_create`].
@@ -728,6 +789,47 @@ pub unsafe extern "C" fn saier_studio_get_state_revision(handle: *const SaierStu
         return 0;
     };
     studio.state_revision
+}
+
+/// Copies the lightweight canvas viewport transform and overlay presence flag into `out_state`.
+///
+/// Returns `false` if `handle` or `out_state` is null.
+///
+/// # Safety
+///
+/// - `handle` must either be null or a valid pointer from [`saier_studio_create`].
+/// - `out_state` must either be null or point to writable memory for a [`SaierViewportState`].
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_get_viewport_state(
+    handle: *const SaierStudioHandle,
+    out_state: *mut SaierViewportState,
+) -> bool {
+    let Some(studio) = (unsafe { handle.as_ref() }) else {
+        return false;
+    };
+    if out_state.is_null() {
+        return false;
+    }
+    let zoom = studio.ctrl.zoom();
+    let rotation_deg = studio.ctrl.rotation_rad().to_degrees();
+    let [pan_x, pan_y] = studio.ctrl.pan();
+    let state = SaierViewportState {
+        viewport_revision: studio.viewport_revision,
+        zoom: if zoom.is_finite() { zoom } else { 1.0 },
+        rotation_deg: if rotation_deg.is_finite() {
+            rotation_deg
+        } else {
+            0.0
+        },
+        pan_x: if pan_x.is_finite() { pan_x } else { 0.0 },
+        pan_y: if pan_y.is_finite() { pan_y } else { 0.0 },
+        flip_h: studio.ctrl.flip_h(),
+        has_viewport_overlays: studio.ctrl.has_viewport_overlays(),
+    };
+    unsafe {
+        out_state.write(state);
+    }
+    true
 }
 
 /// Returns the active brush cursor screen radius in logical points (`>= 3.0`).
@@ -791,6 +893,9 @@ pub unsafe extern "C" fn saier_studio_dispatch_command_json(
         return false;
     };
     let ok = apply_mac_command(&mut studio.ctrl, cmd, studio.logical_w, studio.logical_h);
+    if ok {
+        studio.viewport_dirty = true;
+    }
     studio.bump_revision();
     ok
 }
@@ -2066,6 +2171,192 @@ mod tests {
                 .find(|l| l["id"].as_u64() == Some(text_id))
                 .unwrap();
             assert_eq!(active_layer["text_content"], "Hello世界");
+
+            run_cmd(handle, r#"{"type":"discard_owned_autosaves"}"#);
+            saier_studio_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn ffi_viewport_state_revision_split_and_overlays() {
+        let _env_guard = FFI_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _data_guard = IsolatedAppDataDirGuard::enter("viewport_revision_split");
+        std::env::set_var("SAIER_DISABLE_PREFS", "1");
+
+        let handle = saier_studio_create();
+        assert!(!handle.is_null());
+
+        unsafe {
+            unsafe fn run_cmd(h: *mut SaierStudioHandle, json: &str) -> bool {
+                let c = CString::new(json).unwrap();
+                unsafe { saier_studio_dispatch_command_json(h, c.as_ptr()) }
+            }
+
+            // Null safety checks.
+            let mut vp = SaierViewportState {
+                viewport_revision: 0,
+                zoom: 0.0,
+                rotation_deg: 0.0,
+                pan_x: 0.0,
+                pan_y: 0.0,
+                flip_h: false,
+                has_viewport_overlays: false,
+            };
+            assert!(!saier_studio_get_viewport_state(std::ptr::null(), &mut vp));
+            assert!(!saier_studio_get_viewport_state(
+                handle,
+                std::ptr::null_mut()
+            ));
+
+            saier_studio_resize_viewport(handle, 1600, 1000, 800.0, 500.0);
+            assert!(saier_studio_get_viewport_state(handle, &mut vp));
+            assert!(!vp.has_viewport_overlays);
+
+            let state_rev_0 = saier_studio_get_state_revision(handle);
+            let vp_rev_0 = vp.viewport_revision;
+
+            // Non-finite inputs and overflow must be rejected without poisoning stored transform.
+            saier_studio_zoom_at(handle, f32::NAN, 250.0, 1.5);
+            saier_studio_zoom_at(handle, 400.0, 250.0, -1.0);
+            saier_studio_zoom_at(handle, 400.0, 250.0, f32::INFINITY);
+            saier_studio_pan_by(handle, f32::NAN, 10.0);
+            saier_studio_rotate_by(handle, f32::NEG_INFINITY);
+            assert!(saier_studio_get_viewport_state(handle, &mut vp));
+            assert_eq!(vp.viewport_revision, vp_rev_0);
+            assert_eq!(saier_studio_get_state_revision(handle), state_rev_0);
+
+            // Repeated finite FLT_MAX pans must not overflow stored pan to infinity.
+            saier_studio_pan_by(handle, f32::MAX, 0.0);
+            saier_studio_pan_by(handle, f32::MAX, 0.0);
+            assert!((*handle).ctrl.pan()[0].is_finite());
+            saier_studio_center_canvas(handle);
+            assert!(saier_studio_get_viewport_state(handle, &mut vp));
+            let state_rev_0 = saier_studio_get_state_revision(handle);
+            let vp_rev_0 = vp.viewport_revision;
+            let zoom_0 = vp.zoom;
+            let pan_x_0 = vp.pan_x;
+
+            // Interactive zoom/pan/rotate advance viewport_revision + viewport_dirty, NOT state_revision.
+            saier_studio_zoom_at(handle, 400.0, 250.0, 1.5);
+            assert!(saier_studio_get_viewport_state(handle, &mut vp));
+            assert_eq!(saier_studio_get_state_revision(handle), state_rev_0);
+            assert!(vp.viewport_revision > vp_rev_0);
+            assert!((vp.zoom - zoom_0 * 1.5).abs() < 1e-3);
+            assert!((*handle).viewport_dirty);
+
+            let vp_rev_1 = vp.viewport_revision;
+            saier_studio_pan_by(handle, 42.0, -18.0);
+            assert!(saier_studio_get_viewport_state(handle, &mut vp));
+            assert_eq!(saier_studio_get_state_revision(handle), state_rev_0);
+            assert!(vp.viewport_revision > vp_rev_1);
+            assert!((vp.pan_x - pan_x_0).abs() > 1.0);
+
+            let vp_rev_2 = vp.viewport_revision;
+            saier_studio_rotate_by(handle, 0.25);
+            assert!(saier_studio_get_viewport_state(handle, &mut vp));
+            assert_eq!(saier_studio_get_state_revision(handle), state_rev_0);
+            assert!(vp.viewport_revision > vp_rev_2);
+            assert!(vp.rotation_deg.abs() > 10.0);
+
+            // Structural commands / center_canvas bump both state_revision and viewport_revision.
+            let vp_rev_3 = vp.viewport_revision;
+            saier_studio_center_canvas(handle);
+            assert!(saier_studio_get_viewport_state(handle, &mut vp));
+            assert!(saier_studio_get_state_revision(handle) > state_rev_0);
+            assert!(vp.viewport_revision > vp_rev_3);
+
+            // Overlay presence detection (symmetry on -> true, symmetry off -> false).
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"set_symmetry_mode","mode":"vertical"}"#
+            ));
+            assert!(saier_studio_get_viewport_state(handle, &mut vp));
+            assert!(vp.has_viewport_overlays);
+
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"set_symmetry_mode","mode":"none"}"#
+            ));
+            assert!(saier_studio_get_viewport_state(handle, &mut vp));
+            assert!(!vp.has_viewport_overlays);
+
+            // Shift-line preview appearance under a stationary pointer after pan moves canvas underneath.
+            saier_studio_pointer_begin(handle, 400.0, 250.0, 0.8, 10.0);
+            saier_studio_pointer_end(handle);
+            saier_studio_set_modifiers(handle, true, false, false, false, false);
+            // Pan canvas far away while pointer stays stationary at (400, 250) -> no preview.
+            saier_studio_pointer_hover(handle, 400.0, 250.0);
+            saier_studio_pan_by(handle, 10_000.0, 0.0);
+            assert!(saier_studio_get_viewport_state(handle, &mut vp));
+            assert!(!vp.has_viewport_overlays);
+            // Pan canvas back under the same stationary pointer -> straight-line preview becomes active.
+            saier_studio_pan_by(handle, -10_000.0, 0.0);
+            assert!(saier_studio_get_viewport_state(handle, &mut vp));
+            assert!(vp.has_viewport_overlays);
+            saier_studio_set_modifiers(handle, false, false, false, false, false);
+
+            // Split preview cache invalidation after editing while split view is off.
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"set_split_view_mode","mode":"canvas_preview"}"#
+            ));
+            let mut sw0: u32 = 0;
+            let mut sh0: u32 = 0;
+            assert!(saier_studio_get_split_preview_size(
+                handle, &mut sw0, &mut sh0
+            ));
+            assert!(sw0 > 0 && sh0 > 0);
+            let mut buf0 = vec![0u8; (sw0 * sh0 * 4) as usize];
+            let mut ow0: u32 = 0;
+            let mut oh0: u32 = 0;
+            assert!(saier_studio_copy_split_preview_rgba(
+                handle,
+                buf0.as_mut_ptr(),
+                buf0.len(),
+                &mut ow0,
+                &mut oh0
+            ));
+
+            // Turn split preview off, paint a dark stroke (draining navigator_dirty_rects), then reopen.
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"set_split_view_mode","mode":"off"}"#
+            ));
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"set_color","rgba":[0.0,0.0,0.0,1.0]}"#
+            ));
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"set_brush_radius","value":80.0}"#
+            ));
+            saier_studio_pointer_begin(handle, 400.0, 250.0, 1.0, 50.0);
+            saier_studio_pointer_move(handle, 480.0, 320.0, 1.0, 66.0);
+            saier_studio_pointer_end(handle);
+
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"set_split_view_mode","mode":"canvas_preview"}"#
+            ));
+            let mut sw1: u32 = 0;
+            let mut sh1: u32 = 0;
+            assert!(saier_studio_get_split_preview_size(
+                handle, &mut sw1, &mut sh1
+            ));
+            let mut buf1 = vec![0u8; (sw1 * sh1 * 4) as usize];
+            let mut ow1: u32 = 0;
+            let mut oh1: u32 = 0;
+            assert!(saier_studio_copy_split_preview_rgba(
+                handle,
+                buf1.as_mut_ptr(),
+                buf1.len(),
+                &mut ow1,
+                &mut oh1
+            ));
+            assert_ne!(
+                buf0, buf1,
+                "reopened split preview must reflect edits made while off"
+            );
 
             run_cmd(handle, r#"{"type":"discard_owned_autosaves"}"#);
             saier_studio_destroy(handle);

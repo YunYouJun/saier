@@ -40,7 +40,7 @@ saier/
 │   └── saier-wasm/             # 远期: 给 Web 版 @saier/core 复用的 WASM 桥
 ├── schemas/                    # TS 与 Rust 共享的 JSON Schema（MCP 工具契约 / BrushPreset / Project）
 ├── packages/                   # 现有 TS SDK：@saier/core, @saier/pixi, saier, @saier/vue, @saier/shodo
-├── apps/                       # 桌面与移动壳（macos 原生 SwiftUI+AppKit / electron / mobile）
+├── apps/                       # 原生桌面与移动壳（macos 原生 SwiftUI+AppKit / mobile）
 ├── site/                       # 现有 Nuxt 在线工作台
 └── docs/                       # VitePress 设计文档与任务卡
 ```

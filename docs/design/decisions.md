@@ -184,6 +184,7 @@ export function usePainter(painter: Painter) {
 ## D12 — 平台感知 UI shell 与 native packaging 边界 {#d12}
 
 > ✅ **已定（2026-07-07）**。涉及 [P11-00](./tasks/P11-00-platform-shell-contract) / [P11-01](./tasks/P11-01-desktop-shell-split) / [P11-02](./tasks/P11-02-mobile-shell-skeleton) / [P12-00](./tasks/P12-00-platform-adapter-contract) / [P12-01](./tasks/P12-01-electron-packaging-spike)，后续 Capacitor 打包继续进入 P12 spike。
+> ℹ️ **2026-12 更新**：PC 桌面端已由 [D17](./decisions#d17) 纯 Rust + `wgpu` 原生引擎（`crates/saier-studio`、`apps/macos`）承接，原 P12-01 的 `apps/electron` 实验壳已清理移除；本决策的 UI shell 与 `SitePlatformAdapter` 边界继续服务 Web 与 Capacitor 移动端。
 
 **背景**：站点入口 `/` 已是完整绘画工作台，后续要支持移动端 app-like UI、Electron 桌面客户端和 Capacitor/Ionic 移动端 app。如果直接在现有桌面浮动面板上做响应式，移动端会被桌面布局牵制；如果先做 native packaging，又会过早引入文件系统、生命周期、构建产物路径等复杂度。
 

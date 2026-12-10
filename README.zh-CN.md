@@ -42,11 +42,13 @@
 
 ### 原生端核心特性
 
-- **约 9 MB 极致轻量体积（零 Electron / 零内置 FFmpeg）**：基于纯 Rust LTO 编译（`macOS .dmg` 约 **9.6 MB** / `Windows .zip` 约 **8.7 MB** / 无头 MCP CLI 约 **4.0–4.1 MB** / Blender 桥接仅 **10 KB**），内置 `SDL3` 而不打包 Electron/Chromium（立省百兆级体积）或静态 FFmpeg（延时导出采用 `FFmpeg → macOS avconvert / Windows MediaFoundation 原生硬件 H.264 MP4 → 内置 QuickTime .mov` 三级回退），冷启动极快、分发零负担。
+- **约 9 MB 极致轻量体积（零 Electron / 零内置 FFmpeg）**：基于纯 Rust LTO 编译（`macOS .dmg` 约 **9.6 MB** / `Windows .zip` 约 **8.7 MB** / NSIS `setup.exe` 约 **4.5 MB** / 无头 MCP CLI 约 **4.0–4.1 MB** / Blender 桥接仅 **10 KB**），内置 `SDL3` 而不打包 Electron/Chromium 或静态 FFmpeg（延时导出采用 `FFmpeg → macOS avconvert / Windows MediaFoundation 原生硬件 H.264 MP4 → 内置 QuickTime .mov` 三级回退），冷启动极快。
 - **原生 MCP 协议 · 21 个工具直控画布**：内置无头 JSON-RPC 2.0 MCP Server（`saier-studio mcp-stdio`），无需第三方插件即可直连 Claude Desktop / Cursor / Codex CLI；AI 始终在 MVCC `proposal/*` 影子分支作画，不锁人类 `main` 主画布，配合**分屏卷帘 / 叠加对比**、**单步 `Cmd/Ctrl+Z` 整包撤回**与纯净延时过滤，协同安全可控。
-- **高性能引擎与画意手感**：Linear 16-bit `256×256` CoW 稀疏瓦片池、`wgpu` WGSL Compute 笔刷、SAI2 双模防抖（`0–15` 加权平滑 + `S-1..S-7` 牵引绳）与 Centripetal Catmull-Rom 曲线平滑、水彩湿混色、涂抹（Smudge）、纸纹材质与 `.myb` / `.abr` / `.saierbrush` 笔刷生态。
-- **专业绘画工具链**：液化、4×4 网格变形、色调曲线、参考图浮窗、逐帧动画与洋葱皮、透视尺、参考线稿封闭填色、矢量交点擦除。
-- **工程、纯净录制与 3D 桥接**：SQLite WAL 增量 `.saier` 工程与 60 秒后台自动保存/崩溃恢复、多标签文档、多图层 PSD（含图层组与蒙版）导入导出；Commit 驱动纯净画布后台延时录制与一键导出 MP4/MOV；Blender 5.2 LTS 实时相机与渲染通道桥接（[`addons/blender-saier-bridge`](./addons/blender-saier-bridge/README.md)）；内置基于 `studio-latest.json` 的 SHA-256 校验自动更新与手动关闭开关。
+- **GPU Tile Atlas、Mipmap 抗锯齿与三级 LZ4 换出**：Linear 16-bit `256×256` CoW 稀疏瓦片池配合 GPU Tile Atlas 与 `CpuResident → CompressedLz4 → Evicted` 三级内存分页（支持 10,000×10,000+ 多图层画布突破单纹理上限），并内置增量 Mipmap 金字塔抗锯齿，缩小或旋转画布时细线稿依然锐利无摩尔纹。
+- **光学颜料混色与 GPU 加速笔刷**：CPU 与 GPU 同构的 **6 波段光谱 Kubelka-Munk 光学颜料混色**（零专有 LUT，黄+蓝自然混绿），完整笔锋倾斜角（Tilt / Azimuth）动力学、SAI2 双模防抖（`0–15` + `S-1..S-7` 牵引绳）与 Centripetal Catmull-Rom 曲线平滑、GPU Compute 加速的纹理/200px+ 湿画混色笔刷、纸纹材质及 `.myb` / `.abr` / `.saierbrush` 生态。
+- **专业绘画工具链与画布直编**：11 种滤镜与液化 / 透视 / 4×4 网格变形实时 GPU 预览；透视尺 / 椭圆尺画布直接拖拽手柄；画布内直接编辑文字（系统 IME Preedit、可变字重、旋转缩放手柄）；参考图浮窗、逐帧动画洋葱皮、封闭填色与矢量交点擦除。
+- **全链路色彩管理与 CMYK 软打样**：支持 PNG / JPEG / PSD 的 ICC v2/v4 Profile 导入读取与导出嵌入，支持 `sRGB` / `Display P3` / `Adobe RGB` / `Rec.2020` 工作色域、原生 Display P3 渲染与实时 CMYK 软打样（`Japan Color 2001`、`FOGRA39`、`SWOP v2`、`Uncoated Newsprint`，含色域溢出警告与纸白模拟）。
+- **`.sai2` 原生只读导入、工程管理与 3D 桥接**：支持 `.sai2` 原生工程**只读导入**（栅格层、分组、蒙版、21 种混合模式、`liwk` 矢量钢笔线稿与 `pers` 透视尺及兼容性诊断报告；后续保存为 `.saier` 或导出 `.psd`），SQLite WAL 增量 `.saier` 60 秒后台自动保存/崩溃恢复、多图层 PSD 读写互通、Commit 驱动纯净延时导出、Blender 5.2 LTS 实时桥接（[`addons/blender-saier-bridge`](./addons/blender-saier-bridge/README.md)）及 `studio-latest.json` 自动更新。
 
 ### 下载安装（Downloads）
 
@@ -55,12 +57,12 @@
 - **所有历史版本与安装包**：<https://github.com/YunYouJun/saier/releases>
 - **Release Manifest (`app-release-manifest.v1`)**：<https://dl.yunle.fun/saier/studio-latest.json>
 
-| 平台 / 组件                       | 产物格式                                                      | 参考体积           | 说明                                                                                                                                                  |
-| --------------------------------- | ------------------------------------------------------------- | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **macOS (Apple Silicon `arm64`)** | `Saier-Studio-macos-arm64.dmg` / `.zip`                       | 约 9.6 MB / 9.4 MB | 预构建自包含 `Saier.app`（Rust + `wgpu` Metal + 内置 `SDL3` + `egui`）；原生 SwiftUI 壳（`apps/macos`）支持通过 `pnpm studio:macos:native` 从源码构建 |
-| **Windows (`x86_64`)**            | `Saier-Studio-windows-x86_64.zip`                             | 约 8.7 MB          | 解压即用（包含 `saier-studio.exe` 与同目录 `SDL3.dll`）                                                                                               |
-| **Headless CLI / MCP Server**     | `saier-studio-cli-linux-x86_64.tar.gz` / `windows-x86_64.zip` | 约 4.1 MB / 4.0 MB | 无头 MCP stdio 服务（`saier-studio mcp-stdio`，21 个原生工具）                                                                                        |
-| **Blender 5.2 LTS Bridge**        | `saier-studio-blender-bridge.zip`                             | 约 10 KB           | 纯 Python 标准库扩展插件，配合桌面端实时同步白模相机与深度/遮罩通道                                                                                   |
+| 平台 / 组件                       | 产物格式                                                                     | 参考体积           | 说明                                                                                                                                                  |
+| --------------------------------- | ---------------------------------------------------------------------------- | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **macOS (Apple Silicon `arm64`)** | `Saier-Studio-macos-arm64.dmg` / `.zip`                                      | 约 9.6 MB / 9.4 MB | 预构建自包含 `Saier.app`（Rust + `wgpu` Metal + 内置 `SDL3` + `egui`）；原生 SwiftUI 壳（`apps/macos`）支持通过 `pnpm studio:macos:native` 从源码构建 |
+| **Windows (`x86_64`)**            | `Saier-Studio-windows-x86_64-setup.exe`<br>`Saier-Studio-windows-x86_64.zip` | 约 4.5 MB / 8.7 MB | NSIS `setup.exe` 自动注册 `.saier` / `.saierbrush` / `.psd` 关联并支持单实例多标签；`.zip` 为便携版（需保持 `saier-studio.exe` 与 `SDL3.dll` 同目录） |
+| **Headless CLI / MCP Server**     | `saier-studio-cli-linux-x86_64.tar.gz` / `windows-x86_64.zip`                | 约 4.1 MB / 4.0 MB | 无头 MCP stdio 服务（`saier-studio mcp-stdio`，21 个原生工具）                                                                                        |
+| **Blender 5.2 LTS Bridge**        | `saier-studio-blender-bridge.zip`                                            | 约 10 KB           | 纯 Python 标准库扩展插件，配合桌面端实时同步白模相机与深度/遮罩通道                                                                                   |
 
 > **首次启动说明（未签名 MVP 构建）**：
 >

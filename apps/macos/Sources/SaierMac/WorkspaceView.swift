@@ -241,16 +241,11 @@ struct WorkspaceView: View {
                     .help(L10n.pick(isZh, "缩小 (⌘-)", "Zoom Out (⌘-)"))
                     .accessibilityLabel(L10n.pick(isZh, "缩小画布", "Zoom Out"))
 
-                    Button {
-                        model.resetView()
-                    } label: {
-                        Text("\(Int((snap.zoom * 100.0).rounded()))%")
-                            .font(MacTypography.monoValue)
-                            .frame(minWidth: 42)
-                    }
-                    .help(L10n.pick(isZh, "重置视图居中 (⌘1)", "Fit to Window (⌘1)"))
-                    .accessibilityLabel(L10n.pick(isZh, "画布缩放比例，点击重置居中", "Canvas Zoom, click to fit window"))
-                    .accessibilityValue("\(Int((snap.zoom * 100.0).rounded()))%")
+                    ToolbarZoomResetButton(
+                        model: model,
+                        viewportHud: model.viewportHud,
+                        isZh: isZh
+                    )
 
                     Button {
                         model.zoomBy(1.25)
@@ -541,6 +536,21 @@ private struct StatusFooterBar: View {
         let isZh = model.isZh
         let snap = model.snapshot
         let activeToolLabel = ToolDescriptor.byId(snap.tool)?.label(isZh: isZh) ?? snap.tool
+        let gamutShort: String = switch snap.documentGamut {
+        case "display_p3": "P3"
+        case "adobe_rgb": "AdobeRGB"
+        case "rec2020": "Rec.2020"
+        default: "sRGB"
+        }
+        let proofActive = snap.softProofProfile != "off"
+        let warningActive = snap.softProofGamutWarning
+        let proofLabel: String = if proofActive {
+            warningActive ? "\(gamutShort) · CMYK ⚠" : "\(gamutShort) · CMYK"
+        } else if warningActive {
+            "\(gamutShort) · ⚠"
+        } else {
+            gamutShort
+        }
 
         HStack(spacing: MacSpacing.md) {
             if !snap.statusMessage.isEmpty {
@@ -602,13 +612,30 @@ private struct StatusFooterBar: View {
                     Text("·")
                         .foregroundStyle(.quaternary)
                 }
+                Button {
+                    model.toggleSoftProof()
+                } label: {
+                    Text(proofLabel)
+                        .foregroundStyle((proofActive || warningActive) ? Color.accentColor : Color.secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(
+                            (proofActive || warningActive) ? Color.accentColor.opacity(0.12) : Color.clear,
+                            in: Capsule()
+                        )
+                }
+                .buttonStyle(.plain)
+                .help(L10n.pick(
+                    isZh,
+                    "点击开关 CMYK 软打样（完整配置请见 视图 → 色彩管理与校样）",
+                    "Click to toggle CMYK Soft Proofing (View -> Color Management)"
+                ))
+                Text("·")
+                    .foregroundStyle(.quaternary)
                 Text("\(snap.canvasWidth)×\(snap.canvasHeight)")
                 Text("·")
                     .foregroundStyle(.quaternary)
-                Text("\(Int((snap.zoom * 100.0).rounded()))%")
-                Text("·")
-                    .foregroundStyle(.quaternary)
-                Text("\(Int(snap.rotationDeg.rounded()))°")
+                StatusFooterViewportReadout(viewportHud: model.viewportHud)
                 Text("·")
                     .foregroundStyle(.quaternary)
                 Text(activeToolLabel)
@@ -623,9 +650,42 @@ private struct StatusFooterBar: View {
         .accessibilityLabel(
             L10n.pick(
                 isZh,
-                "状态栏：\(snap.canvasWidth)×\(snap.canvasHeight)，缩放 \(Int((snap.zoom * 100.0).rounded()))%，当前工具 \(activeToolLabel)",
-                "Status: \(snap.canvasWidth)×\(snap.canvasHeight), Zoom \(Int((snap.zoom * 100.0).rounded()))%, Tool \(activeToolLabel)"
+                "状态栏：\(snap.canvasWidth)×\(snap.canvasHeight)，缩放 \(model.viewportHud.zoomPercent)%，当前工具 \(activeToolLabel)",
+                "Status: \(snap.canvasWidth)×\(snap.canvasHeight), Zoom \(model.viewportHud.zoomPercent)%, Tool \(activeToolLabel)"
             )
         )
+    }
+}
+
+private struct ToolbarZoomResetButton: View {
+    var model: StudioModel
+    var viewportHud: ViewportHudState
+    let isZh: Bool
+
+    var body: some View {
+        let pct = viewportHud.zoomPercent
+        Button {
+            model.resetView()
+        } label: {
+            Text("\(pct)%")
+                .font(MacTypography.monoValue)
+                .frame(minWidth: 42)
+        }
+        .help(L10n.pick(isZh, "重置视图居中 (⌘1)", "Fit to Window (⌘1)"))
+        .accessibilityLabel(L10n.pick(isZh, "画布缩放比例，点击重置居中", "Canvas Zoom, click to fit window"))
+        .accessibilityValue("\(pct)%")
+    }
+}
+
+private struct StatusFooterViewportReadout: View {
+    var viewportHud: ViewportHudState
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text("\(viewportHud.zoomPercent)%")
+            Text("·")
+                .foregroundStyle(.quaternary)
+            Text("\(viewportHud.rotationWholeDeg)°")
+        }
     }
 }

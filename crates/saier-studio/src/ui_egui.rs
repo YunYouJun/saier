@@ -2629,6 +2629,28 @@ fn render_brush_properties_section(
                 |v| actions.push(StudioAction::SetWatercolorWetEdge(v)),
             );
         }
+        let mut pigment_mix = vm.brush_pigment_mix;
+        slider_row(
+            ui,
+            p,
+            loc.pick("光学颜料混色 (KM)", "Optical Pigment Mix (KM)"),
+            &format!("{:.0}%", pigment_mix * 100.0),
+            &mut pigment_mix,
+            0.0..=1.0,
+            |v| actions.push(StudioAction::SetBrushPigmentMix(v)),
+        );
+        if vm.brush_pigment_mix > 1e-4 {
+            let mut lum_preserve = vm.brush_pigment_luminance_preserve;
+            slider_row(
+                ui,
+                p,
+                loc.pick("光学亮度保持", "Pigment Luminance"),
+                &format!("{:.0}%", lum_preserve * 100.0),
+                &mut lum_preserve,
+                0.0..=1.0,
+                |v| actions.push(StudioAction::SetBrushPigmentLuminancePreserve(v)),
+            );
+        }
         let mut keep_op = vm.brush_keep_opacity;
         if ui
             .checkbox(

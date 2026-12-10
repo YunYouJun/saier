@@ -41,11 +41,32 @@ Saier Studio lets you switch between **4 built-in shortcut presets** (`KeymapPre
 
 ---
 
-## Incremental `.saier` Projects, 60s Autosave & PSD I/O
+## Incremental `.saier` Projects, 60s Autosave, PSD & `.sai2` Read-Only Import
 
-- **Content-Addressed `.saier` Projects**: Pressing `⌘S` / `Ctrl+S` saves incrementally via SQLite WAL + `zstd` compression — only modified `256×256` tiles are compressed and written alongside full history commits and stroke trajectories.
+- **Content-Addressed `.saier` Projects**: Pressing `⌘S` / `Ctrl+S` saves incrementally via SQLite WAL + `zstd` compression — only modified `256×256` tiles are compressed and written alongside full history commits and stroke trajectories. Backed by a GPU Tile Atlas and 3-tier LZ4 memory paging (`CpuResident → CompressedLz4 → Evicted`), canvases of `10000×10000`+ with deep layer stacks and undo histories stay within budget.
 - **60-Second Background Autosave & Crash Recovery**: Recovery snapshots are written every 60 seconds per document tab into the app data directory and offered safely on relaunch after an unexpected exit.
 - **Multi-Layer PSD Import & Export**: Preserves CJK layer names, layer groups (folders), clipping masks, opacity, and common blend modes (`Normal`, `Multiply`, `Screen`, `Overlay`, `AddGlow`) for round-trip work with SAI2, CSP, and Photoshop.
+- **Native `.sai2` Read-Only Import**: Drag-and-drop a `.sai2` file or use **File → Import PaintTool SAI 2 (.sai2)...** / Open to import canvas dimensions/DPI, raster layers, layer groups, masks/clipping masks, opacity, lock alpha, watercolor fringe, 21 blend modes, vector pen (`liwk`) lineart (editable via vector anchor tools and the intersection eraser), and `pers` perspective/ellipse/parallel rulers alongside a structured compatibility report (`Sai2ImportReport`) so nothing fails silently. **Note**: `.sai2` is strictly **read-only import** (original `.sai2` files are never overwritten); save continuing work as `.saier` or export to `.psd`.
+
+---
+
+## Color Management & CMYK Soft Proofing
+
+Both the cross-platform desktop shell (`Saier Studio`) and the native macOS shell (`SaierNative.app`) include end-to-end linear color management and non-destructive print proofing:
+
+- **Working Color Profiles**: Under **View → Color Management**, switch between **Convert Working Profile** and **Assign Profile (No Convert)** across `sRGB IEC61966-2.1`, `Display P3`, `Adobe RGB (1998)`, and `ITU-R BT.2020`.
+- **ICC v2/v4 I/O & Native Display P3 Rendering**: PNG (`iCCP`), JPEG (`APP2`), and PSD (`0x040F`) import/export automatically read and embed ICC profiles with accurate pixel conversion, while wide-gamut displays render directly in native `Display P3`.
+- **Real-Time CMYK Soft Proofing**: Toggle proofing from **View → Color Management** or the status-bar quick switch to preview print output without altering underlying RGB pixels or exported masters:
+  - Profiles: `Japan Color 2001 Coated`, `FOGRA39 (ISO Coated v2)`, `US Web Coated (SWOP v2)`, and `Uncoated Newsprint`;
+  - Controls: **Gamut Warning** overlay for out-of-gamut colors, **Simulate Paper White**, and **Rendering Intent** (`Relative Colorimetric` / `Perceptual`).
+
+---
+
+## On-Canvas Text Editing, Interactive Rulers & Optical Pigment Mixing
+
+- **On-Canvas Direct Text Editing**: Click any text layer on the canvas to enter inline editing with a blinking cursor, drag/double-click/triple-click selection, live system IME preedit composition, `Left` / `Center` / `Right` alignment, variable font weights, tracking/leading controls, and on-canvas corner resize (`Shift` scales font size proportionally) and rotation handles (`Shift` snaps in 15° steps) with single-step Undo/Redo.
+- **Interactive Perspective & Ellipse Ruler Handles**: Drag **VP1 / VP2 / VP3 vanishing points** (`Shift` constrains angles), drag or rotate horizon lines, and adjust ellipse ruler center, major/minor axes, and tilt directly on the canvas with full Undo/Redo support.
+- **6-Band Spectral Kubelka-Munk Optical Pigment Mixing & Tilt/Azimuth**: Adjust **Optical Pigment Mix (KM)** and **Pigment Luminance** in the brush mixing panel (or pick the built-in `pigment_watercolor` / `pigment_oil` presets) for natural optical color mixing such as yellow + blue → green across both CPU and GPU pipelines with zero proprietary LUTs. Combine with **Tilt / Azimuth** pen dynamics for broad chisel-edge shading and directional bristle rotation, incremental Mipmap pyramid AA for crisp downscaled/rotated lineart, GPU-accelerated 200px+ wet/textured brushes, and real-time GPU previews for 11 filters, Liquify, Perspective, and 4×4 Mesh Warp.
 
 ---
 

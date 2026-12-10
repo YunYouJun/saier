@@ -3,8 +3,8 @@ use std::path::PathBuf;
 
 use saier_brush::{BrushTextureKind, GlobalPressureCurve, PressureCurvePreset};
 use saier_scene::{
-    AdjustmentSpec, BlendMode, LayerPaperTexture, NodeContent, NodeId, RulerLayerKind, TextAlign,
-    TextLayerSpec, TextOrientation,
+    AdjustmentSpec, BlendMode, ColorGamut, LayerPaperTexture, NodeContent, NodeId, RenderingIntent,
+    RulerLayerKind, SoftProofProfile, TextAlign, TextLayerSpec, TextOrientation,
 };
 use saier_studio::controller::{
     ActiveTool, ReplaySource, StudioAction, StudioController, StudioViewModel, TransformMode,
@@ -237,6 +237,8 @@ pub struct MacStudioSnapshot {
     pub brush_min_density: f32,
     pub brush_blending: f32,
     pub brush_keep_opacity: bool,
+    pub brush_pigment_mix: f32,
+    pub brush_pigment_luminance_preserve: f32,
     pub brush_tilt_size: f32,
     pub brush_tilt_roundness: f32,
     pub brush_tilt_angle_follow: f32,
@@ -337,6 +339,11 @@ pub struct MacStudioSnapshot {
     pub ruler_handle_hovered: bool,
     pub focused_ruler_layer_id: Option<u64>,
     pub text_edit_overlay: Option<MacTextEditOverlay>,
+    pub document_gamut: String,
+    pub soft_proof_profile: String,
+    pub soft_proof_gamut_warning: bool,
+    pub soft_proof_simulate_paper_white: bool,
+    pub soft_proof_rendering_intent: String,
 }
 
 /// JSON-deserializable commands dispatched from the macOS SwiftUI thin shell.
@@ -390,6 +397,12 @@ pub enum MacStudioCommand {
     },
     SetBrushKeepOpacity {
         enabled: bool,
+    },
+    SetBrushPigmentMix {
+        value: f32,
+    },
+    SetBrushPigmentLuminancePreserve {
+        value: f32,
     },
     SetBrushTiltSize {
         value: f32,
@@ -1034,6 +1047,19 @@ pub enum MacStudioCommand {
     SetStylusBackend {
         backend: String,
     },
+    SetDocumentColorGamut {
+        gamut: String,
+        convert_pixels: bool,
+    },
+    SetSoftProofProfile {
+        profile: String,
+    },
+    ToggleSoftProof,
+    ToggleGamutWarning,
+    ToggleSimulatePaperWhite,
+    SetProofRenderingIntent {
+        intent: String,
+    },
 }
 
 /// Projects [`StudioViewModel`] and controller state into a [`MacStudioSnapshot`].
@@ -1288,6 +1314,8 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
         brush_min_density: vm.brush_min_density,
         brush_blending: vm.brush_blending,
         brush_keep_opacity: vm.brush_keep_opacity,
+        brush_pigment_mix: vm.brush_pigment_mix,
+        brush_pigment_luminance_preserve: vm.brush_pigment_luminance_preserve,
         brush_tilt_size: vm.brush_tilt_size,
         brush_tilt_roundness: vm.brush_tilt_roundness,
         brush_tilt_angle_follow: vm.brush_tilt_angle_follow,
@@ -1423,6 +1451,12 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
             flip_x: ov.spec.flip_x,
             flip_y: ov.spec.flip_y,
         }),
+        document_gamut: color_gamut_to_str(vm.document_gamut).to_owned(),
+        soft_proof_profile: soft_proof_profile_to_str(vm.soft_proof.profile).to_owned(),
+        soft_proof_gamut_warning: vm.soft_proof.gamut_warning,
+        soft_proof_simulate_paper_white: vm.soft_proof.simulate_paper_white,
+        soft_proof_rendering_intent: rendering_intent_to_str(vm.soft_proof.rendering_intent)
+            .to_owned(),
     }
 }
 
@@ -1468,6 +1502,10 @@ pub fn apply_mac_command(
         MacStudioCommand::SetBrushBlending { value } => StudioAction::SetBrushBlending(value),
         MacStudioCommand::SetBrushKeepOpacity { enabled } => {
             StudioAction::SetBrushKeepOpacity(enabled)
+        }
+        MacStudioCommand::SetBrushPigmentMix { value } => StudioAction::SetBrushPigmentMix(value),
+        MacStudioCommand::SetBrushPigmentLuminancePreserve { value } => {
+            StudioAction::SetBrushPigmentLuminancePreserve(value)
         }
         MacStudioCommand::SetBrushTiltSize { value } => StudioAction::SetBrushTiltSize(value),
         MacStudioCommand::SetBrushTiltRoundness { value } => {
@@ -2307,6 +2345,33 @@ pub fn apply_mac_command(
         MacStudioCommand::SetStylusBackend { backend } => {
             StudioAction::SetStylusBackend(str_to_stylus_backend(&backend))
         }
+        MacStudioCommand::SetDocumentColorGamut {
+            gamut,
+            convert_pixels,
+        } => {
+            let Some(g) = str_to_color_gamut(&gamut) else {
+                return false;
+            };
+            StudioAction::SetDocumentColorGamut {
+                gamut: g,
+                convert_pixels,
+            }
+        }
+        MacStudioCommand::SetSoftProofProfile { profile } => {
+            let Some(p) = str_to_soft_proof_profile(&profile) else {
+                return false;
+            };
+            StudioAction::SetSoftProofProfile(p)
+        }
+        MacStudioCommand::ToggleSoftProof => StudioAction::ToggleSoftProof,
+        MacStudioCommand::ToggleGamutWarning => StudioAction::ToggleGamutWarning,
+        MacStudioCommand::ToggleSimulatePaperWhite => StudioAction::ToggleSimulatePaperWhite,
+        MacStudioCommand::SetProofRenderingIntent { intent } => {
+            let Some(i) = str_to_rendering_intent(&intent) else {
+                return false;
+            };
+            StudioAction::SetProofRenderingIntent(i)
+        }
     };
     ctrl.apply_action(action, vw, vh);
     true
@@ -2687,5 +2752,198 @@ pub fn str_to_stylus_backend(name: &str) -> StylusBackendPref {
         "windows_ink" => StylusBackendPref::WindowsInk,
         "wintab" => StylusBackendPref::Wintab,
         _ => StylusBackendPref::Auto,
+    }
+}
+
+#[must_use]
+pub const fn color_gamut_to_str(gamut: ColorGamut) -> &'static str {
+    match gamut {
+        ColorGamut::Srgb => "srgb",
+        ColorGamut::DisplayP3 => "display_p3",
+        ColorGamut::AdobeRgb => "adobe_rgb",
+        ColorGamut::Rec2020 => "rec2020",
+    }
+}
+
+#[must_use]
+pub fn str_to_color_gamut(name: &str) -> Option<ColorGamut> {
+    match name {
+        "srgb" => Some(ColorGamut::Srgb),
+        "display_p3" => Some(ColorGamut::DisplayP3),
+        "adobe_rgb" => Some(ColorGamut::AdobeRgb),
+        "rec2020" => Some(ColorGamut::Rec2020),
+        _ => None,
+    }
+}
+
+#[must_use]
+pub const fn soft_proof_profile_to_str(profile: SoftProofProfile) -> &'static str {
+    match profile {
+        SoftProofProfile::Off => "off",
+        SoftProofProfile::JapanColor2001Coated => "japan_color_2001",
+        SoftProofProfile::Fogra39Coated => "fogra39",
+        SoftProofProfile::SwopV2Coated => "swop_v2",
+        SoftProofProfile::UncoatedNewsprint => "uncoated_newsprint",
+    }
+}
+
+#[must_use]
+pub fn str_to_soft_proof_profile(name: &str) -> Option<SoftProofProfile> {
+    match name {
+        "off" => Some(SoftProofProfile::Off),
+        "japan_color_2001" => Some(SoftProofProfile::JapanColor2001Coated),
+        "fogra39" => Some(SoftProofProfile::Fogra39Coated),
+        "swop_v2" => Some(SoftProofProfile::SwopV2Coated),
+        "uncoated_newsprint" => Some(SoftProofProfile::UncoatedNewsprint),
+        _ => None,
+    }
+}
+
+#[must_use]
+pub const fn rendering_intent_to_str(intent: RenderingIntent) -> &'static str {
+    match intent {
+        RenderingIntent::RelativeColorimetric => "relative_colorimetric",
+        RenderingIntent::Perceptual => "perceptual",
+    }
+}
+
+#[must_use]
+pub fn str_to_rendering_intent(name: &str) -> Option<RenderingIntent> {
+    match name {
+        "relative_colorimetric" => Some(RenderingIntent::RelativeColorimetric),
+        "perceptual" => Some(RenderingIntent::Perceptual),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_controller() -> StudioController {
+        StudioController::new_with_locale(Locale::En)
+    }
+
+    #[test]
+    fn snapshot_projects_pigment_mix_and_color_management_defaults() {
+        let ctrl = test_controller();
+        let snap = build_snapshot(&ctrl, 1);
+        assert_eq!(snap.brush_pigment_mix, 0.0);
+        assert!(
+            (snap.brush_pigment_luminance_preserve
+                - saier_brush::DEFAULT_PIGMENT_LUMINANCE_PRESERVE)
+                .abs()
+                < 1e-4
+        );
+        assert_eq!(snap.document_gamut, "srgb");
+        assert_eq!(snap.soft_proof_profile, "off");
+        assert!(!snap.soft_proof_gamut_warning);
+        assert!(!snap.soft_proof_simulate_paper_white);
+        assert_eq!(snap.soft_proof_rendering_intent, "relative_colorimetric");
+
+        let json = serde_json::to_value(&snap).unwrap();
+        assert_eq!(json["brush_pigment_mix"], 0.0);
+        assert_eq!(json["document_gamut"], "srgb");
+        assert_eq!(json["soft_proof_profile"], "off");
+        assert_eq!(json["soft_proof_gamut_warning"], false);
+        assert_eq!(json["soft_proof_simulate_paper_white"], false);
+        assert_eq!(json["soft_proof_rendering_intent"], "relative_colorimetric");
+    }
+
+    #[test]
+    fn command_dispatch_updates_pigment_mix_and_clamps() {
+        let mut ctrl = test_controller();
+
+        let cmd1: MacStudioCommand =
+            serde_json::from_str(r#"{"type":"set_brush_pigment_mix","value":0.62}"#).unwrap();
+        assert!(apply_mac_command(&mut ctrl, cmd1, 800.0, 600.0));
+
+        let cmd2: MacStudioCommand =
+            serde_json::from_str(r#"{"type":"set_brush_pigment_luminance_preserve","value":0.4}"#)
+                .unwrap();
+        assert!(apply_mac_command(&mut ctrl, cmd2, 800.0, 600.0));
+
+        let snap = build_snapshot(&ctrl, 2);
+        assert!((snap.brush_pigment_mix - 0.62).abs() < 1e-5);
+        assert!((snap.brush_pigment_luminance_preserve - 0.4).abs() < 1e-5);
+
+        let clamp_cmd: MacStudioCommand =
+            serde_json::from_str(r#"{"type":"set_brush_pigment_mix","value":2.5}"#).unwrap();
+        assert!(apply_mac_command(&mut ctrl, clamp_cmd, 800.0, 600.0));
+        assert!((build_snapshot(&ctrl, 3).brush_pigment_mix - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn command_dispatch_updates_color_management_and_soft_proofing() {
+        let mut ctrl = test_controller();
+
+        let gamut_cmd: MacStudioCommand = serde_json::from_str(
+            r#"{"type":"set_document_color_gamut","gamut":"adobe_rgb","convert_pixels":true}"#,
+        )
+        .unwrap();
+        assert!(apply_mac_command(&mut ctrl, gamut_cmd, 800.0, 600.0));
+        assert_eq!(build_snapshot(&ctrl, 2).document_gamut, "adobe_rgb");
+
+        let assign_cmd: MacStudioCommand = serde_json::from_str(
+            r#"{"type":"set_document_color_gamut","gamut":"rec2020","convert_pixels":false}"#,
+        )
+        .unwrap();
+        assert!(apply_mac_command(&mut ctrl, assign_cmd, 800.0, 600.0));
+        assert_eq!(build_snapshot(&ctrl, 3).document_gamut, "rec2020");
+
+        let proof_cmd: MacStudioCommand =
+            serde_json::from_str(r#"{"type":"set_soft_proof_profile","profile":"fogra39"}"#)
+                .unwrap();
+        assert!(apply_mac_command(&mut ctrl, proof_cmd, 800.0, 600.0));
+        assert_eq!(build_snapshot(&ctrl, 4).soft_proof_profile, "fogra39");
+
+        // Toggle off, then back on remembers last active profile.
+        let toggle_cmd: MacStudioCommand =
+            serde_json::from_str(r#"{"type":"toggle_soft_proof"}"#).unwrap();
+        assert!(apply_mac_command(
+            &mut ctrl,
+            toggle_cmd.clone(),
+            800.0,
+            600.0
+        ));
+        assert_eq!(build_snapshot(&ctrl, 5).soft_proof_profile, "off");
+        assert!(apply_mac_command(&mut ctrl, toggle_cmd, 800.0, 600.0));
+        assert_eq!(build_snapshot(&ctrl, 6).soft_proof_profile, "fogra39");
+
+        let warn_cmd: MacStudioCommand =
+            serde_json::from_str(r#"{"type":"toggle_gamut_warning"}"#).unwrap();
+        assert!(apply_mac_command(&mut ctrl, warn_cmd, 800.0, 600.0));
+        assert!(build_snapshot(&ctrl, 7).soft_proof_gamut_warning);
+
+        let paper_cmd: MacStudioCommand =
+            serde_json::from_str(r#"{"type":"toggle_simulate_paper_white"}"#).unwrap();
+        assert!(apply_mac_command(&mut ctrl, paper_cmd, 800.0, 600.0));
+        assert!(build_snapshot(&ctrl, 8).soft_proof_simulate_paper_white);
+
+        let intent_cmd: MacStudioCommand =
+            serde_json::from_str(r#"{"type":"set_proof_rendering_intent","intent":"perceptual"}"#)
+                .unwrap();
+        assert!(apply_mac_command(&mut ctrl, intent_cmd, 800.0, 600.0));
+        assert_eq!(
+            build_snapshot(&ctrl, 9).soft_proof_rendering_intent,
+            "perceptual"
+        );
+
+        // Invalid enum strings return false cleanly.
+        let bad_gamut: MacStudioCommand = serde_json::from_str(
+            r#"{"type":"set_document_color_gamut","gamut":"unknown","convert_pixels":false}"#,
+        )
+        .unwrap();
+        assert!(!apply_mac_command(&mut ctrl, bad_gamut, 800.0, 600.0));
+
+        let bad_profile: MacStudioCommand =
+            serde_json::from_str(r#"{"type":"set_soft_proof_profile","profile":"unknown"}"#)
+                .unwrap();
+        assert!(!apply_mac_command(&mut ctrl, bad_profile, 800.0, 600.0));
+
+        let bad_intent: MacStudioCommand =
+            serde_json::from_str(r#"{"type":"set_proof_rendering_intent","intent":"unknown"}"#)
+                .unwrap();
+        assert!(!apply_mac_command(&mut ctrl, bad_intent, 800.0, 600.0));
     }
 }

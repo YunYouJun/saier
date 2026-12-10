@@ -88,7 +88,7 @@ saier/
 │   ├── vue/               # @saier/vue — Vue 3 UI 组件库
 │   └── shodo/             # @saier/shodo — 实验性书法笔迹引擎
 ├── crates/                # Rust 原生引擎（saier-{scene,brush,command,gpu,mcp,storage,timelapse,studio,studio-ffi}）
-├── apps/                  # 原生/桌面/移动壳（macos SwiftUI+Metal、electron、mobile）
+├── apps/                  # 原生/移动壳（macos SwiftUI+Metal、mobile）
 ├── addons/                # blender-saier-bridge（Blender 5.2 LTS 实时桥接扩展）
 ├── schemas/               # TS 与 Rust 共享的 JSON Schema（MCP、笔刷、工程、发布清单）
 ├── examples/              # Vue / React 集成示例

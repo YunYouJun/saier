@@ -97,14 +97,26 @@ try {
         $env:RUSTFLAGS = "$($env:RUSTFLAGS) $nativeFlag"
     }
 
+    $buildScriptOutDir = $null
     if (-not $NoBuild) {
         $env:SAIER_STUDIO_VERSION = $Version
-        $cargoArgs = @('build', '-p', 'saier-studio', '--features', 'desktop', '--bin', 'saier-studio')
+        $cargoArgs = @('build', '-p', 'saier-studio', '--features', 'desktop', '--bin', 'saier-studio', '--message-format=json-render-diagnostics')
         if ($Release) {
             $cargoArgs += '--release'
         }
         Write-Host "Building saier-studio ($Profile)..."
-        & cargo @cargoArgs
+        & cargo @cargoArgs | ForEach-Object {
+            if ($_ -and $_.StartsWith('{')) {
+                try {
+                    $msg = $_ | ConvertFrom-Json -ErrorAction Stop
+                    if ($msg.reason -eq 'build-script-executed' -and $msg.package_id -match '(?:^|[/#])saier-studio(?:[@# ]|$)' -and $msg.out_dir) {
+                        $buildScriptOutDir = $msg.out_dir
+                    }
+                } catch {
+                    # Ignore non-JSON lines if any
+                }
+            }
+        }
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build failed with exit code $LASTEXITCODE"
         }
@@ -131,13 +143,29 @@ try {
         Copy-Item -Path $sdlDll -Destination (Join-Path $stageDir 'SDL3.dll') -Force
 
         $icoOut = Join-Path $stageDir 'AppIcon.ico'
-        $icoSrc = Get-ChildItem -Path (Join-Path $RepoRoot "target\$Profile\build\saier-studio-*\out\AppIcon.ico") -ErrorAction SilentlyContinue |
-            Sort-Object LastWriteTime -Descending |
-            Select-Object -First 1
-        if (-not $icoSrc) {
-            throw "AppIcon.ico not found under target\$Profile\build\saier-studio-*\out\. Re-run without -NoBuild to generate it."
+        $icoSrcPath = $null
+        if ($buildScriptOutDir) {
+            $candidate = Join-Path $buildScriptOutDir 'AppIcon.ico'
+            if (Test-Path $candidate) {
+                $icoSrcPath = $candidate
+            }
         }
-        Copy-Item -Path $icoSrc.FullName -Destination $icoOut -Force
+        if (-not $icoSrcPath) {
+            $buildRoot = Join-Path $RepoRoot "target\$Profile\build"
+            if (Test-Path $buildRoot) {
+                $icoSrc = Get-ChildItem -Path $buildRoot -Recurse -Filter 'AppIcon.ico' -File -ErrorAction SilentlyContinue |
+                    Where-Object { $_.FullName -match '[/\\]saier-studio[-/\\]' } |
+                    Sort-Object LastWriteTime -Descending |
+                    Select-Object -First 1
+                if ($icoSrc) {
+                    $icoSrcPath = $icoSrc.FullName
+                }
+            }
+        }
+        if (-not $icoSrcPath) {
+            throw "AppIcon.ico not found from cargo OUT_DIR or under target\$Profile\build\. Re-run without -NoBuild to generate it."
+        }
+        Copy-Item -Path $icoSrcPath -Destination $icoOut -Force
 
         $readmeContent = @(
             '云绘 · Saier Studio (Windows x64 Desktop Client)'

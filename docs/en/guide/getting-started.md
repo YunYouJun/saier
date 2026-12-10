@@ -88,7 +88,7 @@ saier/
 │   ├── vue/               # @saier/vue — Vue 3 UI controls
 │   └── shodo/             # @saier/shodo — calligraphy stroke engine
 ├── crates/                # Rust native engine (saier-{scene,brush,command,gpu,mcp,storage,timelapse,studio,studio-ffi})
-├── apps/                  # macos (SwiftUI+Metal), electron, mobile shells
+├── apps/                  # macos (SwiftUI+Metal) and mobile shells
 ├── addons/                # blender-saier-bridge (Blender 5.2 LTS extension)
 ├── schemas/               # Shared TS <-> Rust JSON schemas (MCP, presets, release manifest)
 ├── examples/              # Vue / React integration examples

@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use saier_scene::AdjustmentSpec;
+use saier_scene::{AdjustmentSpec, ColorGamut, RenderingIntent, SoftProofConfig, SoftProofProfile};
 use saier_studio::controller::{ActivePopover, StudioAction, StudioViewModel};
 use saier_studio::i18n::Locale;
 use saier_studio::keymap::{KeyChord, KeyCodeName, KeyCommand};
@@ -114,6 +114,14 @@ pub enum NativeMenuCommand {
     ToggleGrid,
     TogglePerspectiveGuide,
     SetRulerMode(RulerMode),
+    SetDocumentColorGamut {
+        gamut: ColorGamut,
+        convert_pixels: bool,
+    },
+    SetSoftProofProfile(SoftProofProfile),
+    ToggleGamutWarning,
+    ToggleSimulatePaperWhite,
+    SetProofRenderingIntent(RenderingIntent),
     SetSymmetryMode(SymmetryMode),
     ToggleImmersive,
 
@@ -298,6 +306,8 @@ pub struct NativeMenuSyncKey {
     show_grid: bool,
     perspective_active: bool,
     ruler_mode: RulerMode,
+    document_gamut: ColorGamut,
+    soft_proof: SoftProofConfig,
     symmetry_mode: SymmetryMode,
     immersive_mode: bool,
     show_left_dock: bool,
@@ -356,6 +366,8 @@ impl NativeMenuSyncKey {
             show_grid: vm.show_grid,
             perspective_active: vm.perspective_overlay.enabled && vm.perspective_overlay.available,
             ruler_mode: vm.ruler_mode,
+            document_gamut: vm.document_gamut,
+            soft_proof: vm.soft_proof,
             symmetry_mode: vm.symmetry_mode,
             immersive_mode: vm.immersive_mode,
             show_left_dock: vm.show_left_dock,
@@ -612,6 +624,21 @@ pub fn resolve_menu_command(
         NativeMenuCommand::ToggleGrid => Some(StudioAction::ToggleGrid),
         NativeMenuCommand::TogglePerspectiveGuide => Some(StudioAction::TogglePerspectiveGuide),
         NativeMenuCommand::SetRulerMode(mode) => Some(StudioAction::SetRulerMode(mode)),
+        NativeMenuCommand::SetDocumentColorGamut {
+            gamut,
+            convert_pixels,
+        } => Some(StudioAction::SetDocumentColorGamut {
+            gamut,
+            convert_pixels,
+        }),
+        NativeMenuCommand::SetSoftProofProfile(profile) => {
+            Some(StudioAction::SetSoftProofProfile(profile))
+        }
+        NativeMenuCommand::ToggleGamutWarning => Some(StudioAction::ToggleGamutWarning),
+        NativeMenuCommand::ToggleSimulatePaperWhite => Some(StudioAction::ToggleSimulatePaperWhite),
+        NativeMenuCommand::SetProofRenderingIntent(intent) => {
+            Some(StudioAction::SetProofRenderingIntent(intent))
+        }
         NativeMenuCommand::SetSymmetryMode(mode) => Some(StudioAction::SetSymmetryMode(mode)),
         NativeMenuCommand::ToggleImmersive => Some(StudioAction::ToggleImmersive),
 
@@ -733,6 +760,7 @@ mod macos_impl {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Mutex, Once};
 
+    use saier_scene::{ColorGamut, RenderingIntent, SoftProofProfile};
     use saier_studio::controller::{ActivePopover, StudioViewModel};
     use saier_studio::i18n::Locale;
     use saier_studio::keymap::KeyCommand;
@@ -2058,6 +2086,113 @@ mod macos_impl {
                 vm.ruler_mode == mode,
             );
         }
+        let color_menu =
+            b.add_submenu_to_parent(view_menu, loc.pick("色彩管理与校样", "Color Management"));
+        let convert_profile_menu = b.add_submenu_to_parent(
+            color_menu,
+            loc.pick("转换工作色域...", "Convert Working Profile"),
+        );
+        for (g, lbl) in [
+            (ColorGamut::Srgb, "sRGB IEC61966-2.1"),
+            (ColorGamut::DisplayP3, "Display P3"),
+            (ColorGamut::AdobeRgb, "Adobe RGB (1998)"),
+            (ColorGamut::Rec2020, "ITU-R BT.2020"),
+        ] {
+            b.add_action_item(
+                convert_profile_menu,
+                lbl,
+                NativeMenuCommand::SetDocumentColorGamut {
+                    gamut: g,
+                    convert_pixels: true,
+                },
+                None,
+                true,
+                vm.document_gamut == g,
+            );
+        }
+        let assign_profile_menu = b.add_submenu_to_parent(
+            color_menu,
+            loc.pick("指定配置文件 (不改像素)", "Assign Profile (No Convert)"),
+        );
+        for (g, lbl) in [
+            (ColorGamut::Srgb, "sRGB IEC61966-2.1"),
+            (ColorGamut::DisplayP3, "Display P3"),
+            (ColorGamut::AdobeRgb, "Adobe RGB (1998)"),
+            (ColorGamut::Rec2020, "ITU-R BT.2020"),
+        ] {
+            b.add_action_item(
+                assign_profile_menu,
+                lbl,
+                NativeMenuCommand::SetDocumentColorGamut {
+                    gamut: g,
+                    convert_pixels: false,
+                },
+                None,
+                true,
+                vm.document_gamut == g,
+            );
+        }
+        b.add_separator(color_menu);
+        let proof_menu = b.add_submenu_to_parent(
+            color_menu,
+            loc.pick("CMYK 软打样配置", "CMYK Soft Proofing"),
+        );
+        for (prof, lbl) in [
+            (SoftProofProfile::Off, loc.pick("关闭", "Off")),
+            (
+                SoftProofProfile::JapanColor2001Coated,
+                "Japan Color 2001 Coated",
+            ),
+            (SoftProofProfile::Fogra39Coated, "FOGRA39 (ISO Coated v2)"),
+            (SoftProofProfile::SwopV2Coated, "US Web Coated (SWOP v2)"),
+            (
+                SoftProofProfile::UncoatedNewsprint,
+                loc.pick("未涂布新闻纸", "Uncoated Newsprint"),
+            ),
+        ] {
+            b.add_action_item(
+                proof_menu,
+                lbl,
+                NativeMenuCommand::SetSoftProofProfile(prof),
+                None,
+                true,
+                vm.soft_proof.profile == prof,
+            );
+        }
+        b.add_action_item(
+            color_menu,
+            loc.pick("色域溢出警告", "Gamut Warning"),
+            NativeMenuCommand::ToggleGamutWarning,
+            None,
+            true,
+            vm.soft_proof.gamut_warning,
+        );
+        b.add_action_item(
+            color_menu,
+            loc.pick("模拟纸白", "Simulate Paper White"),
+            NativeMenuCommand::ToggleSimulatePaperWhite,
+            None,
+            true,
+            vm.soft_proof.simulate_paper_white,
+        );
+        let intent_menu =
+            b.add_submenu_to_parent(color_menu, loc.pick("渲染意图", "Rendering Intent"));
+        b.add_action_item(
+            intent_menu,
+            loc.pick("相对比色", "Relative Colorimetric"),
+            NativeMenuCommand::SetProofRenderingIntent(RenderingIntent::RelativeColorimetric),
+            None,
+            true,
+            vm.soft_proof.rendering_intent == RenderingIntent::RelativeColorimetric,
+        );
+        b.add_action_item(
+            intent_menu,
+            loc.pick("感知 (Perceptual)", "Perceptual"),
+            NativeMenuCommand::SetProofRenderingIntent(RenderingIntent::Perceptual),
+            None,
+            true,
+            vm.soft_proof.rendering_intent == RenderingIntent::Perceptual,
+        );
         let sym_menu = b.add_submenu_to_parent(view_menu, loc.pick("对称绘画", "Symmetry Guide"));
         for (mode, label) in [
             (SymmetryMode::None, loc.pick("无对称", "No Symmetry")),
@@ -2345,12 +2480,15 @@ mod macos_impl {
 
 #[cfg(test)]
 mod tests {
-    use saier_studio::controller::StudioController;
+    use saier_scene::{ColorGamut, RenderingIntent, SoftProofProfile};
+    use saier_studio::controller::{StudioAction, StudioController};
     use saier_studio::keymap::{KeyChord, KeyCodeName};
 
+    use crate::ui_egui::UiRuntimeState;
+
     use super::{
-        key_chord_to_macos_equiv, NativeMenuSyncKey, NSEVENT_MODIFIER_COMMAND,
-        NSEVENT_MODIFIER_OPTION, NSEVENT_MODIFIER_SHIFT,
+        key_chord_to_macos_equiv, resolve_menu_command, NativeMenuCommand, NativeMenuSyncKey,
+        NSEVENT_MODIFIER_COMMAND, NSEVENT_MODIFIER_OPTION, NSEVENT_MODIFIER_SHIFT,
     };
 
     #[test]
@@ -2405,5 +2543,110 @@ mod tests {
         );
         let key2 = NativeMenuSyncKey::from_view_model(&ctrl.view_model_for_frame(false));
         assert_ne!(key1, key2);
+    }
+
+    #[test]
+    fn native_menu_sync_key_tracks_color_management_and_soft_proof() {
+        let mut ctrl = StudioController::new();
+        let key0 = NativeMenuSyncKey::from_view_model(&ctrl.view_model_for_frame(false));
+
+        ctrl.apply_action(
+            StudioAction::SetDocumentColorGamut {
+                gamut: ColorGamut::DisplayP3,
+                convert_pixels: false,
+            },
+            1280.0,
+            800.0,
+        );
+        let key_gamut = NativeMenuSyncKey::from_view_model(&ctrl.view_model_for_frame(false));
+        assert_ne!(key0, key_gamut);
+
+        ctrl.apply_action(
+            StudioAction::SetSoftProofProfile(SoftProofProfile::Fogra39Coated),
+            1280.0,
+            800.0,
+        );
+        let key_profile = NativeMenuSyncKey::from_view_model(&ctrl.view_model_for_frame(false));
+        assert_ne!(key_gamut, key_profile);
+
+        ctrl.apply_action(StudioAction::ToggleGamutWarning, 1280.0, 800.0);
+        let key_warning = NativeMenuSyncKey::from_view_model(&ctrl.view_model_for_frame(false));
+        assert_ne!(key_profile, key_warning);
+
+        ctrl.apply_action(StudioAction::ToggleSimulatePaperWhite, 1280.0, 800.0);
+        let key_paper = NativeMenuSyncKey::from_view_model(&ctrl.view_model_for_frame(false));
+        assert_ne!(key_warning, key_paper);
+
+        ctrl.apply_action(
+            StudioAction::SetProofRenderingIntent(RenderingIntent::Perceptual),
+            1280.0,
+            800.0,
+        );
+        let key_intent = NativeMenuSyncKey::from_view_model(&ctrl.view_model_for_frame(false));
+        assert_ne!(key_paper, key_intent);
+    }
+
+    #[test]
+    fn resolve_menu_command_maps_color_management_variants() {
+        let ctrl = StudioController::new();
+        let vm = ctrl.view_model_for_frame(false);
+        let state = UiRuntimeState::default();
+
+        assert!(matches!(
+            resolve_menu_command(
+                NativeMenuCommand::SetDocumentColorGamut {
+                    gamut: ColorGamut::DisplayP3,
+                    convert_pixels: true,
+                },
+                &vm,
+                &state,
+            ),
+            Some(StudioAction::SetDocumentColorGamut {
+                gamut: ColorGamut::DisplayP3,
+                convert_pixels: true,
+            })
+        ));
+        assert!(matches!(
+            resolve_menu_command(
+                NativeMenuCommand::SetDocumentColorGamut {
+                    gamut: ColorGamut::Rec2020,
+                    convert_pixels: false,
+                },
+                &vm,
+                &state,
+            ),
+            Some(StudioAction::SetDocumentColorGamut {
+                gamut: ColorGamut::Rec2020,
+                convert_pixels: false,
+            })
+        ));
+        assert!(matches!(
+            resolve_menu_command(
+                NativeMenuCommand::SetSoftProofProfile(SoftProofProfile::JapanColor2001Coated),
+                &vm,
+                &state,
+            ),
+            Some(StudioAction::SetSoftProofProfile(
+                SoftProofProfile::JapanColor2001Coated
+            ))
+        ));
+        assert!(matches!(
+            resolve_menu_command(NativeMenuCommand::ToggleGamutWarning, &vm, &state),
+            Some(StudioAction::ToggleGamutWarning)
+        ));
+        assert!(matches!(
+            resolve_menu_command(NativeMenuCommand::ToggleSimulatePaperWhite, &vm, &state),
+            Some(StudioAction::ToggleSimulatePaperWhite)
+        ));
+        assert!(matches!(
+            resolve_menu_command(
+                NativeMenuCommand::SetProofRenderingIntent(RenderingIntent::Perceptual),
+                &vm,
+                &state,
+            ),
+            Some(StudioAction::SetProofRenderingIntent(
+                RenderingIntent::Perceptual
+            ))
+        ));
     }
 }

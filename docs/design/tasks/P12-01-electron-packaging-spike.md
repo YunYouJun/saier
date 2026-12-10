@@ -4,6 +4,8 @@ title: P12-01 · Electron packaging spike
 
 # P12-01 · Electron packaging spike
 
+> **已归档移除（2026-12）**：桌面端现已全面转向纯 Rust + `wgpu` 原生桌面引擎（参见 [native-engine](../native-engine) / D17），`apps/electron` 及其依赖已从仓库移除，本文件仅作历史 spike 归档保留。
+
 - **Phase / ID**: P12-01
 - **Depends on**: P12-00 platform adapter contract
 - **Files**: `apps/electron/`、`site/`、`docs/design/roadmap.md`、`package.json`、`pnpm-workspace.yaml`

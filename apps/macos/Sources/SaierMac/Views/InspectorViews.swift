@@ -416,6 +416,24 @@ private struct BrushInspectorView: View {
                             ) { model.setWatercolorWetEdge(Float($0 / 100.0)) }
                         }
 
+                        ScrubbableSliderRow(
+                            title: L10n.pick(isZh, "光学颜料混色 (KM)", "Optical Pigment Mix (KM)"),
+                            value: Double(snap.brushPigmentMix * 100.0),
+                            range: 0...100,
+                            unit: "%",
+                            isZh: isZh
+                        ) { model.setBrushPigmentMix(Float($0 / 100.0)) }
+
+                        if snap.brushPigmentMix > 0.0001 {
+                            ScrubbableSliderRow(
+                                title: L10n.pick(isZh, "光学亮度保持", "Pigment Luminance"),
+                                value: Double(snap.brushPigmentLuminancePreserve * 100.0),
+                                range: 0...100,
+                                unit: "%",
+                                isZh: isZh
+                            ) { model.setBrushPigmentLuminancePreserve(Float($0 / 100.0)) }
+                        }
+
                         Toggle(
                             L10n.pick(isZh, "保持不透明度", "Keep Opacity"),
                             isOn: Binding(
@@ -1032,9 +1050,7 @@ private struct LayersInspectorView: View {
                         .buttonStyle(.borderless)
                         .accessibilityLabel(L10n.pick(isZh, "缩小", "Zoom Out"))
 
-                        Text("\(Int((snap.zoom * 100.0).rounded()))%")
-                            .font(MacTypography.monoValue)
-                            .frame(minWidth: 40)
+                        NavigatorZoomReadout(viewportHud: model.viewportHud)
 
                         Button {
                             model.zoomBy(1.25)
@@ -1962,5 +1978,15 @@ private struct LayerRowView: View {
         .accessibilityAction(named: L10n.pick(isZh, "重命名", "Rename"), onBeginRename)
         .accessibilityAction(named: L10n.pick(isZh, "复制图层", "Duplicate Layer"), onDuplicate)
         .accessibilityAction(named: L10n.pick(isZh, "删除图层", "Delete Layer"), onDelete)
+    }
+}
+
+private struct NavigatorZoomReadout: View {
+    var viewportHud: ViewportHudState
+
+    var body: some View {
+        Text("\(viewportHud.zoomPercent)%")
+            .font(MacTypography.monoValue)
+            .frame(minWidth: 40)
     }
 }

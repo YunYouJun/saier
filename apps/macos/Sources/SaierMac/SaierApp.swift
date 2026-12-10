@@ -470,6 +470,108 @@ private struct WorkspaceCommands: Commands {
 
             Divider()
 
+            Menu(L10n.pick(isZh, "色彩管理与校样", "Color Management")) {
+                let gamutOptions: [(id: String, label: String)] = [
+                    ("srgb", "sRGB IEC61966-2.1"),
+                    ("display_p3", "Display P3"),
+                    ("adobe_rgb", "Adobe RGB (1998)"),
+                    ("rec2020", "ITU-R BT.2020"),
+                ]
+                Menu(L10n.pick(isZh, "转换工作色域...", "Convert Working Profile")) {
+                    ForEach(gamutOptions, id: \.id) { option in
+                        Button {
+                            model?.setDocumentColorGamut(option.id, convertPixels: true)
+                        } label: {
+                            if snap.documentGamut == option.id {
+                                Label(option.label, systemImage: "checkmark")
+                            } else {
+                                Text(option.label)
+                            }
+                        }
+                    }
+                }
+
+                Menu(L10n.pick(isZh, "指定配置文件 (不改像素)", "Assign Profile (No Convert)")) {
+                    ForEach(gamutOptions, id: \.id) { option in
+                        Button {
+                            model?.setDocumentColorGamut(option.id, convertPixels: false)
+                        } label: {
+                            if snap.documentGamut == option.id {
+                                Label(option.label, systemImage: "checkmark")
+                            } else {
+                                Text(option.label)
+                            }
+                        }
+                    }
+                }
+
+                Divider()
+
+                let proofOptions: [(id: String, label: String)] = [
+                    ("off", L10n.pick(isZh, "关闭", "Off")),
+                    ("japan_color_2001", "Japan Color 2001 Coated"),
+                    ("fogra39", "FOGRA39 (ISO Coated v2)"),
+                    ("swop_v2", "US Web Coated (SWOP v2)"),
+                    ("uncoated_newsprint", L10n.pick(isZh, "未涂布新闻纸", "Uncoated Newsprint")),
+                ]
+                Menu(L10n.pick(isZh, "CMYK 软打样配置", "CMYK Soft Proofing")) {
+                    ForEach(proofOptions, id: \.id) { option in
+                        Button {
+                            model?.setSoftProofProfile(option.id)
+                        } label: {
+                            if snap.softProofProfile == option.id {
+                                Label(option.label, systemImage: "checkmark")
+                            } else {
+                                Text(option.label)
+                            }
+                        }
+                    }
+                }
+
+                Button {
+                    model?.toggleGamutWarning()
+                } label: {
+                    let title = L10n.pick(isZh, "色域溢出警告", "Gamut Warning")
+                    if snap.softProofGamutWarning {
+                        Label(title, systemImage: "checkmark")
+                    } else {
+                        Text(title)
+                    }
+                }
+
+                Button {
+                    model?.toggleSimulatePaperWhite()
+                } label: {
+                    let title = L10n.pick(isZh, "模拟纸白", "Simulate Paper White")
+                    if snap.softProofSimulatePaperWhite {
+                        Label(title, systemImage: "checkmark")
+                    } else {
+                        Text(title)
+                    }
+                }
+
+                let intentOptions: [(id: String, label: String)] = [
+                    ("relative_colorimetric", L10n.pick(isZh, "相对比色", "Relative Colorimetric")),
+                    ("perceptual", L10n.pick(isZh, "感知 (Perceptual)", "Perceptual")),
+                ]
+                Menu(L10n.pick(isZh, "渲染意图", "Rendering Intent")) {
+                    ForEach(intentOptions, id: \.id) { option in
+                        Button {
+                            model?.setProofRenderingIntent(option.id)
+                        } label: {
+                            if snap.softProofRenderingIntent == option.id {
+                                Label(option.label, systemImage: "checkmark")
+                            } else {
+                                Text(option.label)
+                            }
+                        }
+                    }
+                }
+            }
+            .disabled(model == nil)
+
+            Divider()
+
             Button(L10n.pick(isZh, "显示/隐藏右侧检查器", "Toggle Inspector")) {
                 model?.isInspectorPresented.toggle()
             }

@@ -72,6 +72,21 @@ void saier_studio_set_modifiers(
     bool cmd,
     bool space);
 
+typedef struct SaierViewportState {
+    uint64_t viewport_revision;
+    float zoom;
+    float rotation_deg;
+    float pan_x;
+    float pan_y;
+    bool flip_h;
+    bool has_viewport_overlays;
+} SaierViewportState;
+
+/*
+ * Interactive viewport navigation (pan_by, zoom_at, rotate_by) advances
+ * SaierViewportState.viewport_revision without bumping state_revision, so
+ * continuous trackpad gestures do not trigger full JSON snapshot rebuilds.
+ */
 void saier_studio_pan_by(SaierStudioHandle *handle, float dx, float dy);
 void saier_studio_zoom_at(
     SaierStudioHandle *handle,
@@ -88,6 +103,9 @@ bool saier_studio_sample_color_at(
     float *out_rgba4);
 
 uint64_t saier_studio_get_state_revision(const SaierStudioHandle *handle);
+bool saier_studio_get_viewport_state(
+    const SaierStudioHandle *handle,
+    SaierViewportState *out_state);
 float saier_studio_get_brush_cursor_radius_px(const SaierStudioHandle *handle);
 char *saier_studio_copy_state_json(const SaierStudioHandle *handle);
 bool saier_studio_dispatch_command_json(

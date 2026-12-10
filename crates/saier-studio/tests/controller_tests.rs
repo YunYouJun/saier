@@ -6202,3 +6202,121 @@ fn review_m703_picker_gamut_parity_and_text_vector_conversion_work() {
     };
     assert!((text_undone_r - text_before_r).abs() < 1e-5);
 }
+
+#[test]
+fn set_document_color_gamut_commits_active_free_transform_before_conversion() {
+    use saier_scene::ColorGamut;
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(StudioAction::AddRasterLayer, 1280.0, 800.0);
+    ctrl.apply_action(StudioAction::SetColor([1.0, 0.0, 0.0, 1.0]), 1280.0, 800.0);
+    ctrl.apply_action(StudioAction::SetRadius(24.0), 1280.0, 800.0);
+    ctrl.apply_action(StudioAction::SetOpacity(1.0), 1280.0, 800.0);
+    let [sx0, sy0] = ctrl.doc_to_screen(400.0, 300.0);
+    let [sx1, sy1] = ctrl.doc_to_screen(420.0, 300.0);
+    ctrl.begin_pointer(sx0, sy0, 1.0, 10.0);
+    ctrl.move_pointer(sx1, sy1, 1.0, 20.0);
+    ctrl.end_pointer();
+
+    let layer_id = ctrl.view_model().active_layer.expect("active layer").id;
+    let sample_doc = |c: &StudioController| -> [u16; 4] {
+        let snap = c.store().snapshot("main").unwrap();
+        let node = snap.node(layer_id).unwrap();
+        let tiles = node.tiles().unwrap();
+        for (&_coord, &tid) in tiles.iter() {
+            if let Some(buf) = c.store().pool().get(tid) {
+                for py in 0..saier_scene::TILE_SIZE {
+                    for px in 0..saier_scene::TILE_SIZE {
+                        let px_val = buf.get_pixel(px, py);
+                        if px_val[3] > 60_000 {
+                            return px_val;
+                        }
+                    }
+                }
+            }
+        }
+        panic!("expected opaque stroke pixel");
+    };
+
+    let before_px = sample_doc(&ctrl);
+    assert!(before_px[0] > 60_000 && before_px[1] < 1000);
+
+    // Start Free Transform, then convert sRGB -> Display P3 while transform is active.
+    ctrl.apply_action(StudioAction::BeginFreeTransform, 1280.0, 800.0);
+    assert!(ctrl.view_model_for_frame(false).free_transform_active);
+
+    ctrl.apply_action(
+        StudioAction::SetDocumentColorGamut {
+            gamut: ColorGamut::DisplayP3,
+            convert_pixels: true,
+        },
+        1280.0,
+        800.0,
+    );
+    assert!(
+        !ctrl.view_model_for_frame(false).free_transform_active,
+        "converting working profile must resolve active free transform first"
+    );
+
+    // Applying a subsequent CommitFreeTransform must be a no-op and preserve converted P3 red.
+    ctrl.apply_action(StudioAction::CommitFreeTransform, 1280.0, 800.0);
+    let after_px = sample_doc(&ctrl);
+    // Pure sRGB red converted into Display P3 loses red intensity (~0.8225) and gains green (~0.0332).
+    assert!(
+        after_px[0] < 58_000 && after_px[1] > 1000,
+        "expected converted Display P3 red, got {after_px:?}"
+    );
+}
+
+#[test]
+fn set_document_color_gamut_deduplicates_shared_raster_tiles() {
+    use saier_scene::ColorGamut;
+
+    let mut ctrl = StudioController::new();
+    let snap = ctrl.store().snapshot("main").unwrap();
+    let paper_id = snap
+        .node(snap.root_id)
+        .unwrap()
+        .children
+        .first()
+        .copied()
+        .expect("paper layer");
+
+    let before_unique: std::collections::HashSet<_> = snap
+        .node(paper_id)
+        .unwrap()
+        .tiles()
+        .unwrap()
+        .values()
+        .copied()
+        .collect();
+    let tile_count = snap.node(paper_id).unwrap().tiles().unwrap().len();
+    assert!(tile_count > 1, "expected multi-tile paper layer");
+    assert_eq!(before_unique.len(), 1, "paper tiles should start shared");
+
+    ctrl.apply_action(
+        StudioAction::SetDocumentColorGamut {
+            gamut: ColorGamut::DisplayP3,
+            convert_pixels: true,
+        },
+        1280.0,
+        800.0,
+    );
+
+    let after_unique: std::collections::HashSet<_> = ctrl
+        .store()
+        .snapshot("main")
+        .unwrap()
+        .node(paper_id)
+        .unwrap()
+        .tiles()
+        .unwrap()
+        .values()
+        .copied()
+        .collect();
+    assert_eq!(
+        after_unique.len(),
+        1,
+        "converting shared raster tiles must reuse a single converted TileId per source TileId"
+    );
+}

@@ -35,6 +35,14 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
     private var attached = false
     private var trackingArea: NSTrackingArea?
     private var occlusionObserver: NSObjectProtocol?
+    private var lastMetrics: (pixelW: UInt32, pixelH: UInt32, logicalW: Float, logicalH: Float)?
+    private var lastObservedTabKey: (UInt64, UInt64)?
+    private var viewportSettleTimer: Timer?
+    private var viewportSettleToken: UInt64 = 0
+    private var lastPublishedImeRect: [Float]?
+    private var isPointerInsideCanvas = false
+    private var isScrollZoomActive = false
+    private var lastCursorPoint: CGPoint = .zero
 
     private var markedTextLen: Int = 0
     private var markedRangeInternal: NSRange = NSRange(location: NSNotFound, length: 0)
@@ -68,7 +76,8 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
     }
 
     func updateModel(_ next: StudioModel) {
-        if self.model !== next {
+        let modelChanged = (self.model !== next)
+        if modelChanged {
             detach()
             self.model.onRequestRender = nil
             self.model.onBeforeShutdown = nil
@@ -80,11 +89,20 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
         next.onBeforeShutdown = { [weak self] in
             self?.detach()
         }
+        let currentTabKey = next.snapshot.tabs.first(where: { $0.active }).map { ($0.id, $0.documentGeneration) }
+        if let currentTabKey, let prevTabKey = lastObservedTabKey, currentTabKey != prevTabKey {
+            cancelPendingViewportWork()
+        }
+        lastObservedTabKey = currentTabKey
+        if window != nil {
+            ensureOcclusionObserver()
+        }
         if window != nil && !attached {
             syncLayerMetricsAndAttach(renderImmediately: true)
-        } else {
+        } else if modelChanged {
             requestRender()
         }
+        syncImeCoordinatesIfNeeded()
     }
 
     override func makeBackingLayer() -> CALayer {
@@ -99,25 +117,31 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
         return layer
     }
 
+    private func ensureOcclusionObserver() {
+        guard occlusionObserver == nil, let window else { return }
+        occlusionObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didChangeOcclusionStateNotification,
+            object: window,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, let win = self.window else { return }
+                if win.occlusionState.contains(.visible) {
+                    self.requestRender()
+                }
+            }
+        }
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        cancelPendingViewportWork()
         if let existing = occlusionObserver {
             NotificationCenter.default.removeObserver(existing)
             occlusionObserver = nil
         }
-        if let window {
-            occlusionObserver = NotificationCenter.default.addObserver(
-                forName: NSWindow.didChangeOcclusionStateNotification,
-                object: window,
-                queue: .main
-            ) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    guard let self, let win = self.window else { return }
-                    if win.occlusionState.contains(.visible) {
-                        self.requestRender()
-                    }
-                }
-            }
+        if window != nil {
+            ensureOcclusionObserver()
             ensureDisplayLink()
             syncLayerMetricsAndAttach(renderImmediately: true)
         } else {
@@ -132,7 +156,7 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
 
     override func layout() {
         super.layout()
-        syncLayerMetricsAndAttach(renderImmediately: true)
+        syncLayerMetricsAndAttach(renderImmediately: false)
     }
 
     override func updateTrackingAreas() {
@@ -159,6 +183,7 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
     }
 
     func requestRender() {
+        guard attached, window != nil else { return }
         ensureDisplayLink()
         displayLink?.isPaused = false
     }
@@ -191,6 +216,16 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
         let logicalH = Float(boundsSize.height)
 
         guard let handle = model.activeHandle else { return }
+        let nextMetrics = (pixelW: pixelW, pixelH: pixelH, logicalW: logicalW, logicalH: logicalH)
+        if attached,
+           let prev = lastMetrics,
+           prev.pixelW == nextMetrics.pixelW,
+           prev.pixelH == nextMetrics.pixelH,
+           abs(prev.logicalW - nextMetrics.logicalW) < 0.01,
+           abs(prev.logicalH - nextMetrics.logicalH) < 0.01 {
+            return
+        }
+
         if !attached {
             let ptr = Unmanaged.passUnretained(metalLayer).toOpaque()
             attached = saier_studio_attach_metal_layer(
@@ -202,15 +237,29 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
                 logicalH
             )
             if attached {
+                lastMetrics = nextMetrics
                 model.syncFromEngine(force: true)
             }
         } else {
+            lastMetrics = nextMetrics
             saier_studio_resize_viewport(handle, pixelW, pixelH, logicalW, logicalH)
         }
 
         if renderImmediately {
             if renderNow() {
                 requestRender()
+            }
+        } else {
+            requestRender()
+        }
+    }
+
+    private func syncImeCoordinatesIfNeeded() {
+        let nextRect = model.snapshot.textEditOverlay?.imeRectScreen
+        if nextRect != lastPublishedImeRect {
+            lastPublishedImeRect = nextRect
+            if nextRect != nil {
+                inputContext?.invalidateCharacterCoordinates()
             }
         }
     }
@@ -219,13 +268,54 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
     private func renderNow() -> Bool {
         guard attached, let handle = model.activeHandle else { return false }
         let more = saier_studio_render_frame(handle)
-        if !model.snapshot.isDrawing {
-            model.syncFromEngine(force: false)
+        let vp = model.syncViewportFromEngine(force: false)
+        let overlayNeedsSync = vp.changed && (vp.hasOverlays || model.hadViewportOverlays)
+        let syncedNormal = !model.snapshot.isDrawing && model.syncFromEngine(force: false)
+        if overlayNeedsSync && !syncedNormal {
+            model.syncFromEngine(force: true, refreshImages: false)
         }
+        model.hadViewportOverlays = vp.hasOverlays
+        syncImeCoordinatesIfNeeded()
         return more
     }
 
+    private func cancelPendingViewportWork() {
+        viewportSettleToken &+= 1
+        viewportSettleTimer?.invalidate()
+        viewportSettleTimer = nil
+        isScrollZoomActive = false
+    }
+
+    private func scheduleViewportSettle(delay: TimeInterval = 0.14) {
+        viewportSettleToken &+= 1
+        let token = viewportSettleToken
+        viewportSettleTimer?.invalidate()
+        viewportSettleTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.attached, self.viewportSettleToken == token else { return }
+                self.finishViewportSettle()
+            }
+        }
+    }
+
+    private func finishViewportSettle() {
+        cancelPendingViewportWork()
+        guard attached, let handle = model.activeHandle else { return }
+        if isPointerInsideCanvas {
+            saier_studio_pointer_hover(handle, Float(lastCursorPoint.x), Float(lastCursorPoint.y))
+        }
+        model.syncFromEngine(force: true, refreshImages: false)
+        syncImeCoordinatesIfNeeded()
+        if isPointerInsideCanvas {
+            updateCanvasCursor(at: lastCursorPoint)
+        }
+    }
+
     func detach() {
+        cancelPendingViewportWork()
+        lastMetrics = nil
+        lastPublishedImeRect = nil
+        isPointerInsideCanvas = false
         if let existing = occlusionObserver {
             NotificationCenter.default.removeObserver(existing)
             occlusionObserver = nil
@@ -478,9 +568,18 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
         updateCanvasCursor(at: localPoint(from: event))
     }
 
+    override func mouseEntered(with event: NSEvent) {
+        isPointerInsideCanvas = true
+        let pt = localPoint(from: event)
+        lastCursorPoint = pt
+        updateCanvasCursor(at: pt)
+    }
+
     override func mouseMoved(with event: NSEvent) {
         guard let handle = model.activeHandle else { return }
+        isPointerInsideCanvas = true
         let pt = localPoint(from: event)
+        lastCursorPoint = pt
         syncModifiers(event.modifierFlags)
         saier_studio_pointer_hover(handle, Float(pt.x), Float(pt.y))
         if event.modifierFlags.contains(.shift) || !model.snapshot.rulerLayers.isEmpty {
@@ -511,8 +610,10 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
     }
 
     override func mouseExited(with event: NSEvent) {
+        isPointerInsideCanvas = false
         if let handle = model.activeHandle {
             saier_studio_pointer_leave(handle)
+            model.syncFromEngine(force: false)
         }
         NSCursor.arrow.set()
     }
@@ -522,31 +623,54 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
     override func magnify(with event: NSEvent) {
         guard let handle = model.activeHandle else { return }
         let pt = localPoint(from: event)
+        lastCursorPoint = pt
         let factor = max(0.5, min(1.8, Float(1.0 + event.magnification)))
         saier_studio_zoom_at(handle, Float(pt.x), Float(pt.y), factor)
-        model.syncFromEngine(force: true)
-        updateCanvasCursor(at: pt)
         requestRender()
+        if event.phase == .ended || event.phase == .cancelled {
+            finishViewportSettle()
+        } else if event.phase.isEmpty {
+            scheduleViewportSettle()
+        } else {
+            viewportSettleTimer?.invalidate()
+            viewportSettleTimer = nil
+        }
     }
 
     override func rotate(with event: NSEvent) {
         guard let handle = model.activeHandle else { return }
         let deltaRad = Float(-event.rotation * .pi / 180.0)
         saier_studio_rotate_by(handle, deltaRad)
-        model.syncFromEngine(force: true)
         requestRender()
+        if event.phase == .ended || event.phase == .cancelled {
+            finishViewportSettle()
+        } else if event.phase.isEmpty {
+            scheduleViewportSettle()
+        } else {
+            viewportSettleTimer?.invalidate()
+            viewportSettleTimer = nil
+        }
     }
 
     override func scrollWheel(with event: NSEvent) {
         guard let handle = model.activeHandle else { return }
         let pt = localPoint(from: event)
+        lastCursorPoint = pt
         if event.modifierFlags.contains(.option) || event.modifierFlags.contains(.command) {
+            isScrollZoomActive = true
             let delta = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY * 0.008 : event.scrollingDeltaY * 0.08
             let factor = Float(exp(delta))
             saier_studio_zoom_at(handle, Float(pt.x), Float(pt.y), factor)
-            model.syncFromEngine(force: true)
-            updateCanvasCursor(at: pt)
             requestRender()
+            if event.phase == .ended || event.phase == .cancelled
+                || event.momentumPhase == .ended || event.momentumPhase == .cancelled {
+                finishViewportSettle()
+            } else if event.phase.isEmpty && event.momentumPhase.isEmpty {
+                scheduleViewportSettle()
+            } else {
+                viewportSettleTimer?.invalidate()
+                viewportSettleTimer = nil
+            }
         } else {
             let mul: CGFloat = event.hasPreciseScrollingDeltas ? 1.0 : 14.0
             saier_studio_pan_by(
@@ -555,6 +679,10 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
                 Float(event.scrollingDeltaY * mul)
             )
             requestRender()
+            if isScrollZoomActive {
+                isScrollZoomActive = false
+                scheduleViewportSettle()
+            }
         }
     }
 
@@ -833,6 +961,7 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
     }
 
     private func updateCanvasCursor(at _: CGPoint) {
+        guard isPointerInsideCanvas || isPanning else { return }
         if spacePressed {
             (isPanning ? NSCursor.closedHand : NSCursor.openHand).set()
             return
@@ -920,8 +1049,8 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
         let layerName = snap.layers.first(where: { $0.isActive })?.name ?? ""
         return L10n.pick(
             isZh,
-            "画布 \(snap.canvasWidth)×\(snap.canvasHeight)，缩放 \(Int((snap.zoom * 100.0).rounded()))%，当前工具 \(toolName)，当前图层 \(layerName)",
-            "Canvas \(snap.canvasWidth)×\(snap.canvasHeight), Zoom \(Int((snap.zoom * 100.0).rounded()))%, Tool \(toolName), Layer \(layerName)"
+            "画布 \(snap.canvasWidth)×\(snap.canvasHeight)，缩放 \(model.viewportHud.zoomPercent)%，当前工具 \(toolName)，当前图层 \(layerName)",
+            "Canvas \(snap.canvasWidth)×\(snap.canvasHeight), Zoom \(model.viewportHud.zoomPercent)%, Tool \(toolName), Layer \(layerName)"
         )
     }
 }

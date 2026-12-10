@@ -1,6 +1,5 @@
 minimumReleaseAgeExclude:
   - '@vue/language-core@3.3.7'
-  - electron@43.1.0
   - vue-tsc@3.3.7
   - '@yunlefun/auth@0.2.0'
 shellEmulator: true

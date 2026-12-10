@@ -20,7 +20,6 @@
   "keywords": [],
   "scripts": {
     "build": "pnpm build:lib && pnpm build:site",
-    "build:electron": "pnpm build:site && pnpm -C apps/electron run check",
     "build:mobile": "pnpm generate:site && pnpm -C apps/mobile run prepare:web && pnpm -C apps/mobile run check",
     "generate": "pnpm generate:site",
     "build:react": "pnpm -C examples/react run build",
@@ -30,7 +29,6 @@
     "generate:site": "pnpm build:lib && pnpm -C site run generate",
     "dev": "pnpm -C site run dev",
     "dev:ai-remix": "node scripts/ai-remix-bridge.mjs",
-    "dev:electron": "pnpm -C apps/electron run dev",
     "dev:mobile": "pnpm -C apps/mobile run dev",
     "dev:site": "pnpm -C site run dev",
     "dev:site:sso": "node scripts/dev-site-sso.mjs",

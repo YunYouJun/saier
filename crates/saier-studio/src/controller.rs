@@ -4491,12 +4491,151 @@ impl StudioController {
         self.drawing_active
     }
 
+    /// Returns the current canvas zoom factor (`1.0` = 100%).
+    #[must_use]
+    pub const fn zoom(&self) -> f32 {
+        self.zoom
+    }
+
+    /// Returns the current canvas view rotation in radians.
+    #[must_use]
+    pub const fn rotation_rad(&self) -> f32 {
+        self.rotation_rad
+    }
+
+    /// Returns the current canvas view pan offset `[x, y]` in logical points.
+    #[must_use]
+    pub const fn pan(&self) -> [f32; 2] {
+        self.pan
+    }
+
+    /// Returns whether the canvas view is currently horizontally flipped.
+    #[must_use]
+    pub const fn flip_h(&self) -> bool {
+        self.flip_h
+    }
+
+    /// Returns `true` when any screen-space canvas overlay currently needs reprojection on viewport moves.
+    #[must_use]
+    pub fn has_viewport_overlays(&self) -> bool {
+        if self.symmetry.mode != SymmetryMode::None
+            || !self.selection_contours_doc.is_empty()
+            || self.active_selection_drag.is_some()
+            || self.free_transform.is_some()
+            || self.eyedropper_loupe.is_some()
+            || self.text_edit.is_some()
+            || self.active_gradient_drag.is_some()
+            || !self.active_vector_curve.is_empty()
+            || self.active_vector_freehand.is_some()
+            || (self.drawing_active && self.stabilizer.guide_segment().is_some())
+        {
+            return true;
+        }
+
+        if self.shift_held
+            && !self.drawing_active
+            && self.hovered_ruler_handle().is_none()
+            && self.active_ruler_drag.is_none()
+            && !self.nav_state.space_held
+            && !self.nav_state.alt_held
+            && !self.nav_state.ctrl_or_gui_held
+            && !self.nav_state.panning
+            && !self.nav_state.rotating
+            && !self.nav_state.scrub_zooming
+            && matches!(
+                self.tool,
+                ActiveTool::Pen
+                    | ActiveTool::BinaryPen
+                    | ActiveTool::Pencil
+                    | ActiveTool::Marker
+                    | ActiveTool::Airbrush
+                    | ActiveTool::Eraser
+            )
+        {
+            if let (Some([dx0, dy0]), Some([sx1, sy1])) =
+                (self.last_stroke_end_doc, self.cursor_screen_pos)
+            {
+                let [dx1, dy1] = self.screen_to_doc(sx1, sy1);
+                if self.is_doc_point_in_bounds([dx0, dy0])
+                    && self.is_doc_point_in_bounds([dx1, dy1])
+                {
+                    return true;
+                }
+            }
+        }
+
+        if let Ok(snap) = self.router.store().snapshot("main") {
+            let show_vector_anchors = matches!(
+                self.tool,
+                ActiveTool::VectorEdit
+                    | ActiveTool::VectorPressure
+                    | ActiveTool::VectorCurve
+                    | ActiveTool::VectorLine
+                    | ActiveTool::VectorIntersectionEraser
+            );
+            if show_vector_anchors {
+                if let Some(node) = snap.node(self.active_layer) {
+                    if let NodeContent::Vector { strokes, .. } = &node.content {
+                        if !strokes.is_empty() {
+                            return true;
+                        }
+                    }
+                }
+            }
+            if Self::has_visible_ruler_in_tree(&snap, snap.root_id, true) {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    fn has_visible_ruler_in_tree(
+        snap: &DocumentSnapshot,
+        parent_id: NodeId,
+        ancestor_visible: bool,
+    ) -> bool {
+        if !ancestor_visible {
+            return false;
+        }
+        let Some(parent) = snap.node(parent_id) else {
+            return false;
+        };
+        for &cid in &parent.children {
+            let Some(child) = snap.node(cid) else {
+                continue;
+            };
+            let eff_visible = ancestor_visible && child.visible;
+            if !eff_visible {
+                continue;
+            }
+            match &child.content {
+                NodeContent::Ruler(_) => return true,
+                NodeContent::Group if Self::has_visible_ruler_in_tree(snap, cid, eff_visible) => {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     pub fn pan_by(&mut self, dx: f32, dy: f32) {
-        self.pan[0] += dx;
-        self.pan[1] += dy;
+        if !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
+        let next_x = self.pan[0] + dx;
+        let next_y = self.pan[1] + dy;
+        if next_x.is_finite() && next_y.is_finite() {
+            self.pan[0] = next_x;
+            self.pan[1] = next_y;
+        }
     }
 
     pub fn zoom_at(&mut self, screen_x: f32, screen_y: f32, factor: f32) {
+        if !screen_x.is_finite() || !screen_y.is_finite() || !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
         let [doc_x, doc_y] = self.screen_to_doc(screen_x, screen_y);
         let new_zoom = (self.zoom * factor).clamp(0.01, 32.0);
         let cx = (self.canvas_w as f32) * 0.5;
@@ -4509,9 +4648,13 @@ impl StudioController {
         let (s, c) = self.rotation_rad.sin_cos();
         let rx = fx * c - fy * s;
         let ry = fx * s + fy * c;
-        self.zoom = new_zoom;
-        self.pan[0] = screen_x - (cx + rx) * new_zoom;
-        self.pan[1] = screen_y - (cy + ry) * new_zoom;
+        let next_pan_x = screen_x - (cx + rx) * new_zoom;
+        let next_pan_y = screen_y - (cy + ry) * new_zoom;
+        if new_zoom.is_finite() && next_pan_x.is_finite() && next_pan_y.is_finite() {
+            self.zoom = new_zoom;
+            self.pan[0] = next_pan_x;
+            self.pan[1] = next_pan_y;
+        }
     }
 
     pub fn set_eyedropper_loupe(&mut self, loupe: Option<([f32; 2], [f32; 4])>) {
@@ -4758,6 +4901,10 @@ impl StudioController {
                     self.split_preview_rgba = buf;
                     self.split_preview_revision = self.split_preview_revision.wrapping_add(1);
                 }
+            } else if !rects.is_empty() && !self.split_preview_rgba.is_empty() {
+                self.split_preview_rgba.clear();
+                self.split_preview_w = 0;
+                self.split_preview_h = 0;
             }
             return;
         }
@@ -4797,6 +4944,10 @@ impl StudioController {
                     self.split_preview_rgba = buf;
                     self.split_preview_revision = self.split_preview_revision.wrapping_add(1);
                 }
+            } else if !self.split_preview_rgba.is_empty() {
+                self.split_preview_rgba.clear();
+                self.split_preview_w = 0;
+                self.split_preview_h = 0;
             }
             return;
         }
@@ -4838,6 +4989,10 @@ impl StudioController {
                 self.split_preview_rgba = buf;
                 self.split_preview_revision = self.split_preview_revision.wrapping_add(1);
             }
+        } else if !self.split_preview_rgba.is_empty() {
+            self.split_preview_rgba.clear();
+            self.split_preview_w = 0;
+            self.split_preview_h = 0;
         }
     }
 
@@ -9672,6 +9827,12 @@ impl StudioController {
                 ) && prev != mode
                 {
                     self.refresh_navigator_thumbnail();
+                } else if matches!(mode, SplitViewMode::Off) && !self.split_preview_rgba.is_empty()
+                {
+                    self.split_preview_rgba.clear();
+                    self.split_preview_w = 0;
+                    self.split_preview_h = 0;
+                    self.split_preview_revision = self.split_preview_revision.wrapping_add(1);
                 }
                 self.center_canvas(viewport_w, viewport_h);
                 self.save_user_preferences_if_loaded();
@@ -20309,58 +20470,70 @@ impl StudioController {
     }
 
     fn set_document_color_gamut(&mut self, next_gamut: ColorGamut, convert_pixels: bool) {
-        self.commit_text_edit();
         let loc = self.locale;
-        let Ok(snap) = self.router.store().snapshot("main") else {
+        let Ok(initial_snap) = self.router.store().snapshot("main") else {
             return;
         };
-        let old_gamut = snap.color_profile.gamut();
+        let old_gamut = initial_snap.color_profile.gamut();
         if old_gamut == next_gamut {
             return;
         }
+        self.commit_text_edit();
+        self.commit_free_transform();
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return;
+        };
         let mut cmds = vec![KernelCommand::SetColorProfile {
             color_profile: ColorProfile::LinearRgba16 { gamut: next_gamut },
         }];
         if convert_pixels {
             let m = gamut_to_gamut_matrix(old_gamut, next_gamut);
+            let mut converted_tiles: HashMap<TileId, Option<TileId>> = HashMap::new();
             for (&nid, node) in snap.nodes.iter() {
                 match &node.content {
                     NodeContent::Raster { tiles } => {
                         let mut deltas = Vec::new();
                         for (&coord, &before_tid) in tiles.iter() {
-                            let Some(src_tile) = self.router.store().pool().get(before_tid) else {
-                                continue;
-                            };
-                            let mut dst_tile = TileBuffer::new_empty();
-                            for py in 0..TILE_SIZE {
-                                for px in 0..TILE_SIZE {
-                                    let p = src_tile.get_pixel(px, py);
-                                    let a = u16_to_f32(p[3]);
-                                    if a <= 1e-6 {
-                                        continue;
-                                    }
-                                    let inv_a = 1.0 / a;
-                                    let rgb_lin = [
-                                        u16_to_f32(p[0]) * inv_a,
-                                        u16_to_f32(p[1]) * inv_a,
-                                        u16_to_f32(p[2]) * inv_a,
-                                    ];
-                                    let conv = mul_mat3(&m, rgb_lin);
-                                    dst_tile.set_pixel(
-                                        px,
-                                        py,
-                                        [
-                                            f32_to_u16(conv[0].clamp(0.0, 1.0) * a),
-                                            f32_to_u16(conv[1].clamp(0.0, 1.0) * a),
-                                            f32_to_u16(conv[2].clamp(0.0, 1.0) * a),
-                                            p[3],
-                                        ],
-                                    );
-                                }
-                            }
-                            if let Some(after_tid) =
-                                self.router.store_mut().pool_mut().insert(dst_tile)
+                            let after_opt = if let Some(&cached) = converted_tiles.get(&before_tid)
                             {
+                                cached
+                            } else {
+                                let Some(src_tile) = self.router.store().pool().get(before_tid)
+                                else {
+                                    continue;
+                                };
+                                let mut dst_tile = TileBuffer::new_empty();
+                                for py in 0..TILE_SIZE {
+                                    for px in 0..TILE_SIZE {
+                                        let p = src_tile.get_pixel(px, py);
+                                        let a = u16_to_f32(p[3]);
+                                        if a <= 1e-6 {
+                                            continue;
+                                        }
+                                        let inv_a = 1.0 / a;
+                                        let rgb_lin = [
+                                            u16_to_f32(p[0]) * inv_a,
+                                            u16_to_f32(p[1]) * inv_a,
+                                            u16_to_f32(p[2]) * inv_a,
+                                        ];
+                                        let conv = mul_mat3(&m, rgb_lin);
+                                        dst_tile.set_pixel(
+                                            px,
+                                            py,
+                                            [
+                                                f32_to_u16(conv[0].clamp(0.0, 1.0) * a),
+                                                f32_to_u16(conv[1].clamp(0.0, 1.0) * a),
+                                                f32_to_u16(conv[2].clamp(0.0, 1.0) * a),
+                                                p[3],
+                                            ],
+                                        );
+                                    }
+                                }
+                                let inserted = self.router.store_mut().pool_mut().insert(dst_tile);
+                                converted_tiles.insert(before_tid, inserted);
+                                inserted
+                            };
+                            if let Some(after_tid) = after_opt {
                                 deltas.push(TileDelta {
                                     coord,
                                     before: Some(before_tid),

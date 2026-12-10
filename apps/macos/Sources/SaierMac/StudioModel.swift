@@ -752,6 +752,122 @@ private final class CloudWatcherBox {
     }
 }
 
+struct MacSelectionOverlayPayload: Codable, Equatable, Sendable {
+    var overlayRevision: UInt64 = 0
+    var hasSelection: Bool = false
+    var selectionDragActive: Bool = false
+    var selectionLoopsScreen: [[[Float]]] = []
+    var activeRectPreviewScreen: [[Float]]? = nil
+    var activeLassoPreviewScreen: [[Float]] = []
+    var activeSelectionPreviewClosed: Bool = false
+    var activeSelectionDragOp: String? = nil
+    var activeSelectionSizeDoc: [UInt32]? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case overlayRevision = "overlay_revision"
+        case hasSelection = "has_selection"
+        case selectionDragActive = "selection_drag_active"
+        case selectionLoopsScreen = "selection_loops_screen"
+        case activeRectPreviewScreen = "active_rect_preview_screen"
+        case activeLassoPreviewScreen = "active_lasso_preview_screen"
+        case activeSelectionPreviewClosed = "active_selection_preview_closed"
+        case activeSelectionDragOp = "active_selection_drag_op"
+        case activeSelectionSizeDoc = "active_selection_size_doc"
+    }
+}
+
+@MainActor
+@Observable
+final class SelectionOverlayState {
+    var hasSelection: Bool = false
+    var selectionDragActive: Bool = false
+    var committedCGPath: CGPath = CGMutablePath()
+    var activeRectPreviewScreen: [[Float]]? = nil
+    var activeLassoPreviewScreen: [[Float]] = []
+    var activeSelectionPreviewClosed: Bool = false
+    var activeSelectionDragOp: String? = nil
+    var activeSelectionSizeDoc: [UInt32]? = nil
+    /// Monotonic counter incremented on every geometry update so the overlay redraws immediately.
+    var geometryTick: UInt64 = 0
+
+    @ObservationIgnored private var lastLoopsKey: [[[Float]]] = []
+    @ObservationIgnored private var lastSegmentsKey: [[Float]] = []
+
+    var hasCommittedPath: Bool { !committedCGPath.isEmpty }
+    var hasActivePreview: Bool {
+        activeRectPreviewScreen != nil || activeLassoPreviewScreen.count >= 2
+    }
+
+    func apply(payload: MacSelectionOverlayPayload) {
+        if hasSelection != payload.hasSelection {
+            hasSelection = payload.hasSelection
+        }
+        if selectionDragActive != payload.selectionDragActive {
+            selectionDragActive = payload.selectionDragActive
+        }
+        if payload.selectionLoopsScreen != lastLoopsKey || !lastSegmentsKey.isEmpty {
+            lastLoopsKey = payload.selectionLoopsScreen
+            lastSegmentsKey = []
+            committedCGPath = Self.buildCGPath(loops: payload.selectionLoopsScreen, segments: [])
+        }
+        activeRectPreviewScreen = payload.activeRectPreviewScreen
+        activeLassoPreviewScreen = payload.activeLassoPreviewScreen
+        activeSelectionPreviewClosed = payload.activeSelectionPreviewClosed
+        activeSelectionDragOp = payload.activeSelectionDragOp
+        activeSelectionSizeDoc = payload.activeSelectionSizeDoc
+        geometryTick &+= 1
+    }
+
+    func apply(snapshot snap: MacStudioSnapshot) {
+        let loops = snap.resolvedSelectionLoopsScreen
+        let segments = loops.isEmpty ? snap.selectionSegmentsScreen : []
+        if hasSelection != snap.hasSelection {
+            hasSelection = snap.hasSelection
+        }
+        if selectionDragActive != snap.isSelectionDragActive {
+            selectionDragActive = snap.isSelectionDragActive
+        }
+        if loops != lastLoopsKey || segments != lastSegmentsKey {
+            lastLoopsKey = loops
+            lastSegmentsKey = segments
+            committedCGPath = Self.buildCGPath(loops: loops, segments: segments)
+        }
+        activeRectPreviewScreen = snap.activeRectPreviewScreen
+        activeLassoPreviewScreen = snap.resolvedActiveLassoPreviewScreen
+        activeSelectionPreviewClosed = snap.isActiveSelectionPreviewClosed
+        activeSelectionDragOp = snap.activeSelectionDragOp
+        activeSelectionSizeDoc = snap.activeSelectionSizeDoc
+        geometryTick &+= 1
+    }
+
+    private static func buildCGPath(loops: [[[Float]]], segments: [[Float]]) -> CGPath {
+        let path = CGMutablePath()
+        if !loops.isEmpty {
+            for loop in loops where loop.count >= 3 {
+                var started = false
+                for pt in loop where pt.count == 2 {
+                    let cgPt = CGPoint(x: CGFloat(pt[0]), y: CGFloat(pt[1]))
+                    if !started {
+                        path.move(to: cgPt)
+                        started = true
+                    } else {
+                        path.addLine(to: cgPt)
+                    }
+                }
+                if started {
+                    path.closeSubpath()
+                }
+            }
+        } else if !segments.isEmpty {
+            for seg in segments where seg.count == 4 {
+                path.move(to: CGPoint(x: CGFloat(seg[0]), y: CGFloat(seg[1])))
+                path.addLine(to: CGPoint(x: CGFloat(seg[2]), y: CGFloat(seg[3])))
+            }
+        }
+        return path
+    }
+}
+
 @MainActor
 @Observable
 final class ViewportHudState {
@@ -804,6 +920,7 @@ final class StudioModel {
     private let handleBox = StudioHandleBox()
     var snapshot = MacStudioSnapshot()
     let viewportHud = ViewportHudState()
+    let selectionOverlay = SelectionOverlayState()
     var layerThumbnails: [UInt64: CGImage] = [:]
     var navigatorImage: CGImage? = nil
     var referenceImage: CGImage? = nil
@@ -831,6 +948,7 @@ final class StudioModel {
     @ObservationIgnored var onBeforeShutdown: (() -> Void)?
     @ObservationIgnored private var syncedRevision: UInt64 = 0
     @ObservationIgnored private var syncedViewportRevision: UInt64 = 0
+    @ObservationIgnored private var syncedSelectionOverlayRevision: UInt64 = 0
     @ObservationIgnored private var syncedImageDocKey: DocumentImageCacheKey? = nil
     @ObservationIgnored private var syncedThumbsRev: UInt64? = nil
     @ObservationIgnored private var syncedNavRev: UInt64? = nil
@@ -983,6 +1101,24 @@ final class StudioModel {
     }
 
     @discardableResult
+    func syncSelectionOverlayFromEngine(force: Bool = false) -> Bool {
+        guard let handle = activeHandle else { return false }
+        let rev = saier_studio_get_selection_overlay_revision(handle)
+        if !force && rev == syncedSelectionOverlayRevision {
+            return false
+        }
+        guard let cStr = saier_studio_copy_selection_overlay_json(handle) else { return false }
+        defer { saier_studio_free_string(cStr) }
+        let data = Data(String(cString: cStr).utf8)
+        guard let decoded = try? snapshotDecoder.decode(MacSelectionOverlayPayload.self, from: data) else {
+            return false
+        }
+        syncedSelectionOverlayRevision = decoded.overlayRevision
+        selectionOverlay.apply(payload: decoded)
+        return true
+    }
+
+    @discardableResult
     func syncViewportFromEngine(force: Bool = false) -> (changed: Bool, hasOverlays: Bool) {
         guard let handle = activeHandle else { return (false, false) }
         var state = SaierViewportState()
@@ -1091,6 +1227,8 @@ final class StudioModel {
         snapshot = decoded
         syncedRevision = rev
         debugSnapshotDecodeCount += 1
+        syncedSelectionOverlayRevision = saier_studio_get_selection_overlay_revision(handle)
+        selectionOverlay.apply(snapshot: decoded)
 
         var vpState = SaierViewportState()
         if saier_studio_get_viewport_state(handle, &vpState) {

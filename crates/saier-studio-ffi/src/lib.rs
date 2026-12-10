@@ -18,7 +18,9 @@ use saier_studio::controller::{
 use saier_studio::cursor::CanvasNavState;
 use saier_studio::i18n::Locale;
 
-use crate::protocol::{apply_mac_command, build_snapshot, MacStudioCommand};
+use crate::protocol::{
+    apply_mac_command, build_selection_overlay, build_snapshot, MacStudioCommand,
+};
 
 struct GpuSurfaceState {
     _instance: wgpu::Instance,
@@ -60,6 +62,7 @@ pub struct SaierStudioHandle {
     logical_h: f32,
     state_revision: u64,
     viewport_revision: u64,
+    selection_overlay_revision: u64,
     viewport_dirty: bool,
     has_centered: bool,
     last_frame_instant: Instant,
@@ -80,6 +83,7 @@ impl SaierStudioHandle {
             logical_h: 800.0,
             state_revision: 1,
             viewport_revision: 1,
+            selection_overlay_revision: 1,
             viewport_dirty: false,
             has_centered: false,
             last_frame_instant: now,
@@ -87,13 +91,21 @@ impl SaierStudioHandle {
         }
     }
 
+    fn bump_selection_overlay_revision(&mut self) {
+        self.selection_overlay_revision = self.selection_overlay_revision.wrapping_add(1);
+    }
+
     fn bump_revision(&mut self) {
         self.state_revision = self.state_revision.wrapping_add(1);
         self.viewport_revision = self.viewport_revision.wrapping_add(1);
+        self.selection_overlay_revision = self.selection_overlay_revision.wrapping_add(1);
     }
 
     fn bump_viewport_revision(&mut self) {
         self.viewport_revision = self.viewport_revision.wrapping_add(1);
+        if self.ctrl.has_selection_overlay() {
+            self.selection_overlay_revision = self.selection_overlay_revision.wrapping_add(1);
+        }
         self.viewport_dirty = true;
     }
 
@@ -484,6 +496,9 @@ pub unsafe extern "C" fn saier_studio_resize_viewport(
 ) {
     if let Some(studio) = unsafe { handle.as_mut() } {
         studio.resize_viewport(pixel_w, pixel_h, logical_w, logical_h);
+        if studio.ctrl.has_selection_overlay() {
+            studio.bump_selection_overlay_revision();
+        }
     }
 }
 
@@ -517,7 +532,11 @@ pub unsafe extern "C" fn saier_studio_pointer_begin(
     if let Some(studio) = unsafe { handle.as_mut() } {
         studio.ctrl.set_cursor_pos(Some([sx, sy]));
         studio.ctrl.begin_pointer(sx, sy, pressure, timestamp_ms);
-        studio.bump_revision();
+        if studio.ctrl.selection_drag_active() {
+            studio.bump_selection_overlay_revision();
+        } else {
+            studio.bump_revision();
+        }
     }
 }
 
@@ -537,15 +556,17 @@ pub unsafe extern "C" fn saier_studio_pointer_move(
     if let Some(studio) = unsafe { handle.as_mut() } {
         studio.ctrl.set_cursor_pos(Some([sx, sy]));
         studio.ctrl.move_pointer(sx, sy, pressure, timestamp_ms);
-        if studio.ctrl.free_transform_active()
-            || studio.ctrl.ruler_drag_active()
-            || studio.ctrl.selection_drag_active()
+        if studio.ctrl.free_transform_active() || studio.ctrl.ruler_drag_active() {
+            studio.bump_revision();
+        } else if studio.ctrl.selection_drag_active()
             || matches!(
                 studio.ctrl.active_tool(),
                 ActiveTool::SelectionPen | ActiveTool::SelectionEraser
             )
         {
-            studio.bump_revision();
+            // Advance ONLY the ultra-lightweight selection overlay revision so 120Hz drags do not
+            // rebuild full studio snapshots, inspector views, or macOS menus.
+            studio.bump_selection_overlay_revision();
         }
     }
 }
@@ -658,7 +679,7 @@ pub unsafe extern "C" fn saier_studio_set_modifiers(
             ..CanvasNavState::default()
         });
         if studio.ctrl.selection_drag_active() {
-            studio.bump_revision();
+            studio.bump_selection_overlay_revision();
         }
     }
 }
@@ -834,7 +855,7 @@ pub unsafe extern "C" fn saier_studio_get_viewport_state(
         pan_x: if pan_x.is_finite() { pan_x } else { 0.0 },
         pan_y: if pan_y.is_finite() { pan_y } else { 0.0 },
         flip_h: studio.ctrl.flip_h(),
-        has_viewport_overlays: studio.ctrl.has_viewport_overlays(),
+        has_viewport_overlays: studio.ctrl.has_non_selection_viewport_overlays(),
     };
     unsafe {
         out_state.write(state);
@@ -855,6 +876,47 @@ pub unsafe extern "C" fn saier_studio_get_brush_cursor_radius_px(
         return 6.0;
     };
     f32::from(studio.ctrl.brush_cursor_spec().radius_px)
+}
+
+/// Returns the monotonically increasing revision counter for the lightweight selection overlay.
+///
+/// Advances during interactive selection drags, modifier changes, and viewport pan/zoom/rotate
+/// without bumping `state_revision` so native shells can redraw selection overlays at 120Hz with
+/// zero full-snapshot JSON overhead.
+///
+/// # Safety
+///
+/// `handle` must either be null or a valid pointer from [`saier_studio_create`].
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_get_selection_overlay_revision(
+    handle: *const SaierStudioHandle,
+) -> u64 {
+    let Some(studio) = (unsafe { handle.as_ref() }) else {
+        return 0;
+    };
+    studio.selection_overlay_revision
+}
+
+/// Serializes ONLY the lightweight screen-space selection overlay ([`protocol::MacSelectionOverlay`])
+/// as a NUL-terminated UTF-8 JSON string. Release with [`saier_studio_free_string`].
+///
+/// # Safety
+///
+/// `handle` must either be null or a valid pointer from [`saier_studio_create`].
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_copy_selection_overlay_json(
+    handle: *const SaierStudioHandle,
+) -> *mut c_char {
+    let Some(studio) = (unsafe { handle.as_ref() }) else {
+        return std::ptr::null_mut();
+    };
+    let overlay = build_selection_overlay(&studio.ctrl, studio.selection_overlay_revision);
+    let Ok(json) = serde_json::to_string(&overlay) else {
+        return std::ptr::null_mut();
+    };
+    CString::new(json)
+        .map(CString::into_raw)
+        .unwrap_or(std::ptr::null_mut())
 }
 
 /// Serializes the current [`protocol::MacStudioSnapshot`] as a NUL-terminated UTF-8 JSON string.
@@ -2394,31 +2456,54 @@ mod tests {
                 saier_studio_free_string(ptr);
                 serde_json::from_str(&s).unwrap()
             };
+            let overlay_json = |h: *mut SaierStudioHandle| -> serde_json::Value {
+                let ptr = saier_studio_copy_selection_overlay_json(h);
+                assert!(!ptr.is_null());
+                let s = CStr::from_ptr(ptr).to_str().unwrap().to_owned();
+                saier_studio_free_string(ptr);
+                serde_json::from_str(&s).unwrap()
+            };
 
-            // 1. Rect selection: pointer_move must bump revision & stream live rect preview + size.
+            // 1. Rect selection: pointer_move bumps ONLY lightweight selection_overlay_revision
+            // (keeping full state_revision quiet so 120Hz drags don't rebuild menus/inspectors!).
             assert!(run_cmd(
                 handle,
                 r#"{"type":"select_tool","tool":"select_rect"}"#
             ));
+            let state_rev_before_drag = saier_studio_get_state_revision(handle);
             saier_studio_pointer_begin(handle, 400.0, 260.0, 1.0, 10.0);
-            let rev_begin = saier_studio_get_state_revision(handle);
-            saier_studio_pointer_move(handle, 580.0, 350.0, 1.0, 26.0);
-            let rev_move = saier_studio_get_state_revision(handle);
-            assert!(
-                rev_move > rev_begin,
-                "pointer_move during selection drag must bump state_revision for live overlay sync"
+            assert_eq!(
+                saier_studio_get_state_revision(handle),
+                state_rev_before_drag,
+                "marquee pointer_begin should not force a full snapshot rebuild"
             );
-            let drag_snap = snap_json(handle);
-            assert_eq!(drag_snap["selection_drag_active"], true);
-            assert!(drag_snap["active_rect_preview_screen"].is_array());
-            let rect_size = drag_snap["active_selection_size_doc"].as_array().unwrap();
+            let ov_rev_begin = saier_studio_get_selection_overlay_revision(handle);
+            saier_studio_pointer_move(handle, 580.0, 350.0, 1.0, 26.0);
+            let ov_rev_move = saier_studio_get_selection_overlay_revision(handle);
+            assert!(
+                ov_rev_move > ov_rev_begin,
+                "pointer_move during selection drag must bump selection_overlay_revision"
+            );
+            assert_eq!(
+                saier_studio_get_state_revision(handle),
+                state_rev_before_drag,
+                "pointer_move during selection drag must NOT bump full state_revision"
+            );
+            let drag_ov = overlay_json(handle);
+            assert_eq!(drag_ov["selection_drag_active"], true);
+            assert!(drag_ov["active_rect_preview_screen"].is_array());
+            let rect_size = drag_ov["active_selection_size_doc"].as_array().unwrap();
             assert_ne!(rect_size[0], rect_size[1]);
 
-            // Modifiers during selection drag must bump revision AND update emitted geometry to 1:1.
+            // Modifiers during selection drag bump selection_overlay_revision AND update geometry.
             saier_studio_set_modifiers(handle, true, false, false, false, false);
-            assert!(saier_studio_get_state_revision(handle) > rev_move);
-            let sq_snap = snap_json(handle);
-            let sq_size = sq_snap["active_selection_size_doc"].as_array().unwrap();
+            assert!(saier_studio_get_selection_overlay_revision(handle) > ov_rev_move);
+            assert_eq!(
+                saier_studio_get_state_revision(handle),
+                state_rev_before_drag
+            );
+            let sq_ov = overlay_json(handle);
+            let sq_size = sq_ov["active_selection_size_doc"].as_array().unwrap();
             assert_eq!(
                 sq_size[0], sq_size[1],
                 "Shift mid-drag must update emitted active_selection_size_doc to 1:1"
@@ -2426,6 +2511,7 @@ mod tests {
             saier_studio_set_modifiers(handle, false, false, false, false, false);
 
             saier_studio_pointer_end(handle);
+            assert!(saier_studio_get_state_revision(handle) > state_rev_before_drag);
             let committed_snap = snap_json(handle);
             assert_eq!(committed_snap["has_selection"], true);
             assert_eq!(committed_snap["selection_drag_active"], false);
@@ -2433,19 +2519,30 @@ mod tests {
             assert_eq!(loops.len(), 1);
             assert_eq!(loops[0].as_array().unwrap().len(), 4);
 
+            // Panning with a committed selection advances selection_overlay_revision without
+            // bumping state_revision or forcing has_viewport_overlays full snapshot rebuilds.
+            let state_rev_after_commit = saier_studio_get_state_revision(handle);
+            let ov_rev_before_pan = saier_studio_get_selection_overlay_revision(handle);
+            saier_studio_pan_by(handle, 24.0, -12.0);
+            assert_eq!(
+                saier_studio_get_state_revision(handle),
+                state_rev_after_commit
+            );
+            assert!(saier_studio_get_selection_overlay_revision(handle) > ov_rev_before_pan);
+
             // 2. Ellipse selection streams closed active_lasso_preview_screen while dragging.
             assert!(run_cmd(
                 handle,
                 r#"{"type":"select_tool","tool":"select_ellipse"}"#
             ));
             saier_studio_pointer_begin(handle, 420.0, 280.0, 1.0, 40.0);
-            let rev_eb = saier_studio_get_state_revision(handle);
+            let ov_rev_eb = saier_studio_get_selection_overlay_revision(handle);
             saier_studio_pointer_move(handle, 540.0, 360.0, 1.0, 56.0);
-            assert!(saier_studio_get_state_revision(handle) > rev_eb);
-            let ellipse_snap = snap_json(handle);
-            assert_eq!(ellipse_snap["active_selection_preview_closed"], true);
+            assert!(saier_studio_get_selection_overlay_revision(handle) > ov_rev_eb);
+            let ellipse_ov = overlay_json(handle);
+            assert_eq!(ellipse_ov["active_selection_preview_closed"], true);
             assert_eq!(
-                ellipse_snap["active_lasso_preview_screen"]
+                ellipse_ov["active_lasso_preview_screen"]
                     .as_array()
                     .unwrap()
                     .len(),
@@ -2464,10 +2561,10 @@ mod tests {
             saier_studio_pointer_begin(handle, 400.0, 260.0, 1.0, 70.0);
             saier_studio_pointer_move(handle, 480.0, 260.0, 1.0, 86.0);
             saier_studio_pointer_move(handle, 440.0, 340.0, 1.0, 102.0);
-            let lasso_snap = snap_json(handle);
-            assert_eq!(lasso_snap["active_selection_preview_closed"], false);
+            let lasso_ov = overlay_json(handle);
+            assert_eq!(lasso_ov["active_selection_preview_closed"], false);
             assert!(
-                lasso_snap["active_lasso_preview_screen"]
+                lasso_ov["active_lasso_preview_screen"]
                     .as_array()
                     .unwrap()
                     .len()
@@ -2475,15 +2572,15 @@ mod tests {
             );
             saier_studio_pointer_end(handle);
 
-            // 4. SelectionPen live painting bumps revision and updates loops on pointer_move.
+            // 4. SelectionPen live painting bumps selection_overlay_revision on pointer_move.
             assert!(run_cmd(
                 handle,
                 r#"{"type":"select_tool","tool":"selection_pen"}"#
             ));
             saier_studio_pointer_begin(handle, 500.0, 300.0, 1.0, 120.0);
-            let rev_sp = saier_studio_get_state_revision(handle);
+            let ov_rev_sp = saier_studio_get_selection_overlay_revision(handle);
             saier_studio_pointer_move(handle, 530.0, 310.0, 1.0, 136.0);
-            assert!(saier_studio_get_state_revision(handle) > rev_sp);
+            assert!(saier_studio_get_selection_overlay_revision(handle) > ov_rev_sp);
             saier_studio_pointer_end(handle);
 
             run_cmd(handle, r#"{"type":"discard_owned_autosaves"}"#);

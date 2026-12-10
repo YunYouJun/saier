@@ -269,19 +269,11 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
         guard attached, let handle = model.activeHandle else { return false }
         let more = saier_studio_render_frame(handle)
         let vp = model.syncViewportFromEngine(force: false)
+        // Always keep the ultra-lightweight selection overlay (~0.05ms) locked to pan/zoom/rotate
+        // without rebuilding MacStudioSnapshot or triggering WorkspaceView/NSMenu updates.
+        model.syncSelectionOverlayFromEngine(force: false)
         let overlayNeedsSync = vp.changed && (vp.hasOverlays || model.hadViewportOverlays)
-        let selectionOverlayLive =
-            model.snapshot.isSelectionDragActive || isInteractiveSelectionTool(model.snapshot.tool)
-        let syncedNormal: Bool
-        if !model.snapshot.isDrawing {
-            syncedNormal = model.syncFromEngine(force: false)
-        } else if selectionOverlayLive {
-            // Coalesce high-frequency pointer_move selection previews to display refresh cadence
-            // without triggering expensive layer/navigator thumbnail copies.
-            syncedNormal = model.syncFromEngine(force: false, refreshImages: false)
-        } else {
-            syncedNormal = false
-        }
+        let syncedNormal = !model.snapshot.isDrawing && model.syncFromEngine(force: false)
         if overlayNeedsSync && !syncedNormal {
             model.syncFromEngine(force: true, refreshImages: false)
         }
@@ -411,9 +403,22 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
         super.tabletProximity(with: event)
     }
 
+    override func resignFirstResponder() -> Bool {
+        if spacePressed {
+            spacePressed = false
+            isPanning = false
+            syncModifiers(NSEvent.modifierFlags)
+        }
+        return super.resignFirstResponder()
+    }
+
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
         guard let handle = model.activeHandle else { return }
+        if spacePressed && !CGEventSource.keyState(.combinedSessionState, key: 49) {
+            spacePressed = false
+            isPanning = false
+        }
         if event.subtype == .tabletPoint {
             applyStylusEraserState(isEraserEnd: isTabletEraserInProximity)
         } else if event.subtype != .tabletProximity {
@@ -467,13 +472,21 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
         saier_studio_pointer_begin(handle, Float(pt.x), Float(pt.y), effectivePressure(from: event), ts)
         if model.snapshot.freeTransformActive {
             model.syncFromEngine(force: true)
+            requestRender()
         } else if isInteractiveSelectionTool(model.snapshot.tool) {
-            model.syncFromEngine(force: false, refreshImages: false)
-        } else if !model.snapshot.rulerLayers.isEmpty {
-            model.syncFromEngine(force: false)
+            // Fast path: update ONLY the lightweight SelectionOverlayState (~0.1ms) without
+            // rebuilding full MacStudioSnapshot or triggering Metal re-render on marquee start.
+            model.syncSelectionOverlayFromEngine(force: false)
+            if model.snapshot.tool == "magic_wand" {
+                model.syncFromEngine(force: false, refreshImages: false)
+            }
+        } else {
+            if !model.snapshot.rulerLayers.isEmpty {
+                model.syncFromEngine(force: false)
+            }
+            requestRender()
         }
         updateCanvasCursor(at: pt)
-        requestRender()
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -507,12 +520,17 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
         saier_studio_pointer_move(handle, Float(pt.x), Float(pt.y), effectivePressure(from: event), ts)
         if model.snapshot.freeTransformActive {
             model.syncFromEngine(force: true)
-        } else if model.snapshot.rulerDragActive {
-            model.syncFromEngine(force: false)
+            requestRender()
+        } else if model.selectionOverlay.selectionDragActive || isInteractiveSelectionTool(model.snapshot.tool) {
+            // Ultra-fast 120Hz selection drag path: only updates SelectionOverlayCanvas with
+            // zero MacStudioSnapshot decode, zero NSMenu rebuild, and zero Metal re-render!
+            model.syncSelectionOverlayFromEngine(force: false)
+        } else {
+            if model.snapshot.rulerDragActive {
+                model.syncFromEngine(force: false)
+            }
+            requestRender()
         }
-        // Selection drag and SelectionPen/SelectionEraser previews are coalesced in renderNow()
-        // on the display link tick (revision was bumped by saier_studio_pointer_move).
-        requestRender()
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -716,9 +734,8 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
 
     override func flagsChanged(with event: NSEvent) {
         syncModifiers(event.modifierFlags)
-        if model.snapshot.isSelectionDragActive {
-            model.syncFromEngine(force: false, refreshImages: false)
-            requestRender()
+        if model.selectionOverlay.selectionDragActive {
+            model.syncSelectionOverlayFromEngine(force: false)
         } else if event.modifierFlags.contains(.shift) || model.snapshot.straightLinePreviewScreen != nil {
             model.syncFromEngine(force: true)
         }
@@ -817,12 +834,12 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
         }
 
         if event.keyCode == 53 { // Escape
-            if model.snapshot.isSelectionDragActive {
+            if model.selectionOverlay.selectionDragActive {
                 model.cancelSelectionDrag()
-                requestRender()
+                model.syncSelectionOverlayFromEngine(force: true)
             } else if model.snapshot.freeTransformActive {
                 model.cancelFreeTransform()
-            } else if model.snapshot.hasSelection {
+            } else if model.snapshot.hasSelection || model.selectionOverlay.hasSelection {
                 model.deselect()
             }
             return
@@ -1058,6 +1075,47 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
         }
         image.unlockFocus()
         return NSCursor(image: image, hotSpot: NSPoint(x: side * 0.5, y: side * 0.5))
+    }
+
+    // MARK: - Standard AppKit Responder Pasteboard Actions
+
+    @objc func cut(_ sender: Any?) {
+        if let textOverlay = model.snapshot.textEditOverlay {
+            if let sel = textOverlay.selectedText, !sel.isEmpty {
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                pb.setString(sel, forType: .string)
+                model.textEditKey("backspace")
+                requestRender()
+            }
+            return
+        }
+        model.cutSelection()
+        requestRender()
+    }
+
+    @objc func copy(_ sender: Any?) {
+        if let textOverlay = model.snapshot.textEditOverlay {
+            if let sel = textOverlay.selectedText, !sel.isEmpty {
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                pb.setString(sel, forType: .string)
+            }
+            return
+        }
+        model.copySelection()
+    }
+
+    @objc func paste(_ sender: Any?) {
+        if model.snapshot.textEditOverlay != nil {
+            if let clip = NSPasteboard.general.string(forType: .string), !clip.isEmpty {
+                model.textEditInsert(clip)
+                requestRender()
+            }
+            return
+        }
+        model.pasteClipboard()
+        requestRender()
     }
 
     // MARK: - Accessibility

@@ -3360,6 +3360,74 @@ fn selection_drag_realtime_preview_modifiers_pasteboard_and_contour_loops() {
         "brush stroke interrupted by Deselect failed to commit pixels: {:?}",
         &painted[mid_idx..mid_idx + 4]
     );
+
+    // 8. End-to-end: SelectRect -> switch back to Pen -> paint INSIDE selection succeeds,
+    // paint OUTSIDE selection stays clipped & shows hint, Deselect -> paint anywhere succeeds.
+    ctrl.apply_action(StudioAction::ResetView, 1280.0, 800.0);
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::SelectRect),
+        1280.0,
+        800.0,
+    );
+    let [r0x, r0y] = ctrl.doc_to_screen(20.0, 20.0);
+    let [r1x, r1y] = ctrl.doc_to_screen(80.0, 80.0);
+    ctrl.begin_pointer(r0x, r0y, 1.0, 300.0);
+    ctrl.move_pointer(r1x, r1y, 1.0, 316.0);
+    ctrl.end_pointer();
+    assert!(ctrl.view_model().has_selection);
+
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1280.0, 800.0);
+    ctrl.apply_action(
+        StudioAction::SetColor([0.05, 0.15, 0.95, 1.0]),
+        1280.0,
+        800.0,
+    );
+    // Paint INSIDE selection [20..80, 20..80]: must deposit blue pixels.
+    let [i0x, i0y] = ctrl.doc_to_screen(30.0, 50.0);
+    let [i1x, i1y] = ctrl.doc_to_screen(70.0, 50.0);
+    ctrl.begin_pointer(i0x, i0y, 1.0, 330.0);
+    ctrl.move_pointer(i1x, i1y, 1.0, 346.0);
+    assert!(ctrl.has_live_dirty());
+    ctrl.end_pointer();
+    let after_in = ctrl.composite_committed_rgba().unwrap();
+    let in_idx = (50 * 200 + 50) * 4;
+    assert!(
+        after_in[in_idx + 2] > 180 && after_in[in_idx] < 120,
+        "Pen stroke inside active selection must paint pixels: {:?}",
+        &after_in[in_idx..in_idx + 4]
+    );
+
+    // Paint OUTSIDE selection at (150, 50): must stay clipped and warn user in status_message.
+    let before_out = ctrl.composite_committed_rgba().unwrap();
+    let [o0x, o0y] = ctrl.doc_to_screen(140.0, 50.0);
+    let [o1x, o1y] = ctrl.doc_to_screen(170.0, 50.0);
+    ctrl.begin_pointer(o0x, o0y, 1.0, 360.0);
+    assert!(
+        ctrl.view_model().status_message.contains("选区")
+            || ctrl.view_model().status_message.contains("selection"),
+        "starting a brush stroke outside selection should hint why painting is clipped"
+    );
+    ctrl.move_pointer(o1x, o1y, 1.0, 376.0);
+    ctrl.end_pointer();
+    let after_out = ctrl.composite_committed_rgba().unwrap();
+    let out_idx = (50 * 200 + 155) * 4;
+    assert_eq!(
+        &after_out[out_idx..out_idx + 4],
+        &before_out[out_idx..out_idx + 4],
+        "Pen stroke outside active selection must remain clipped"
+    );
+
+    // After Deselect, painting at (155, 50) succeeds cleanly.
+    ctrl.apply_action(StudioAction::Deselect, 1280.0, 800.0);
+    ctrl.begin_pointer(o0x, o0y, 1.0, 390.0);
+    ctrl.move_pointer(o1x, o1y, 1.0, 406.0);
+    ctrl.end_pointer();
+    let after_desel = ctrl.composite_committed_rgba().unwrap();
+    assert!(
+        after_desel[out_idx + 2] > 180 && after_desel[out_idx] < 120,
+        "Pen stroke after Deselect must paint normally: {:?}",
+        &after_desel[out_idx..out_idx + 4]
+    );
 }
 
 #[test]

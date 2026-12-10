@@ -53,7 +53,7 @@ Built with Rust + `wgpu` (Metal / Vulkan / DX12) for low-latency pen sessions, l
 - **Web Download Portal**: <https://saier.yunle.fun/download> (auto-detects your OS and shows sizes + SHA-256 digests)
 - **App Homepage**: <https://www.yunle.fun/apps/saier>
 - **All Releases & Assets**: <https://github.com/YunYouJun/saier/releases>
-- **Release Manifest (`app-release-manifest.v1`)**: <https://cdn.jsdelivr.net/gh/YunYouJun/saier@release-meta/studio-latest.json>
+- **Release Manifest (`app-release-manifest.v1`)**: <https://dl.yunle.fun/saier/studio-latest.json>
 
 | Platform / Component              | Artifact                                                      | Approx. Size      | Notes                                                                                                                                                                            |
 | --------------------------------- | ------------------------------------------------------------- | ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

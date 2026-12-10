@@ -8,12 +8,12 @@ title: Download Saier Studio
 
 ## Official Download Channels
 
-| Channel                   | URL                                                                           | Notes                                                                                                      |
-| ------------------------- | ----------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| **Web Download Portal**   | <https://saier.yunle.fun/download>                                            | Auto-detects your OS and shows live version sizes & SHA-256 checksums                                      |
-| **YunLeFun App Homepage** | <https://www.yunle.fun/apps/saier>                                            | Product overview, highlights, and recommended download links                                               |
-| **GitHub Releases**       | <https://github.com/YunYouJun/saier/releases>                                 | All `studio-v*` releases, release notes, and full artifact archive                                         |
-| **Release Manifest JSON** | `https://cdn.jsdelivr.net/gh/YunYouJun/saier@release-meta/studio-latest.json` | Standard `app-release-manifest.v1` metadata (with `raw.githubusercontent.com` fallback & `SHA256SUMS.txt`) |
+| Channel                   | URL                                             | Notes                                                                                                                    |
+| ------------------------- | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| **Web Download Portal**   | <https://saier.yunle.fun/download>              | Auto-detects your OS and shows live version sizes & SHA-256 checksums                                                    |
+| **YunLeFun App Homepage** | <https://www.yunle.fun/apps/saier>              | Product overview, highlights, and recommended download links                                                             |
+| **Release Manifest JSON** | `https://dl.yunle.fun/saier/studio-latest.json` | Primary `app-release-manifest.v1` metadata on Cloudflare R2 CDN (with per-tag `SHA256SUMS.txt` & GitHub mirror fallback) |
+| **GitHub Releases**       | <https://github.com/YunYouJun/saier/releases>   | All `studio-v*` releases, release notes, and full fallback artifact archive                                              |
 
 ::: tip Note on Release Tags
 This repository publishes both npm packages (`v*` tags) and native desktop releases (`studio-v*` tags). Always download desktop binaries from the Web Download Portal, Release Manifest, or `studio-v*` release tags rather than `/releases/latest` (which switches to npm tags whenever an npm package is published).

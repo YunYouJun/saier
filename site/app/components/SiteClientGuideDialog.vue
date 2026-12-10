@@ -4,6 +4,7 @@ import { useAppRelease } from '~/composables/useAppRelease'
 import {
   formatAssetSize,
   listReleaseDownloads,
+  SAIER_RELEASE_BASE_URL,
   SAIER_RELEASE_FILE,
   SAIER_RELEASE_REPO,
 } from '~/utils/appReleaseManifest'
@@ -74,6 +75,7 @@ const {
   recommendedAsset,
   versionLabel,
 } = useAppRelease({
+  baseUrl: SAIER_RELEASE_BASE_URL,
   repo: SAIER_RELEASE_REPO,
   file: SAIER_RELEASE_FILE,
   fetchImpl: props.fetchImpl,

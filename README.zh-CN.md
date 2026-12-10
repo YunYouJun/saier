@@ -53,7 +53,7 @@
 - **网页直链下载页**：<https://saier.yunle.fun/download>（自动识别当前系统并展示版本与 SHA-256 摘要）
 - **应用介绍与下载入口**：<https://www.yunle.fun/apps/saier>
 - **所有历史版本与安装包**：<https://github.com/YunYouJun/saier/releases>
-- **Release Manifest (`app-release-manifest.v1`)**：<https://cdn.jsdelivr.net/gh/YunYouJun/saier@release-meta/studio-latest.json>
+- **Release Manifest (`app-release-manifest.v1`)**：<https://dl.yunle.fun/saier/studio-latest.json>
 
 | 平台 / 组件                       | 产物格式                                                      | 参考体积           | 说明                                                                                                                                                  |
 | --------------------------------- | ------------------------------------------------------------- | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- |

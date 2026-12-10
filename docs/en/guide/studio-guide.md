@@ -64,7 +64,7 @@ Desktop recording (`saier-timelapse`) is **commit-driven** and zero-overhead on 
 
 ## Auto-Updater & Opt-Out Control
 
-On launch, Saier Studio silently checks `studio-latest.json` (jsDelivr CDN first, `raw.githubusercontent.com` fallback) and verifies downloads via pure-Rust SHA-256 hashing before prompting to install.
+On launch, Saier Studio silently checks `https://dl.yunle.fun/saier/studio-latest.json` (primary CDN with transitional jsDelivr / `raw.githubusercontent.com` mirror fallback) and verifies downloads via pure-Rust SHA-256 hashing before prompting to install.
 
 To disable automatic startup update checks:
 

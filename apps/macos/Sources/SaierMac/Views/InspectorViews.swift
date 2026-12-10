@@ -75,6 +75,66 @@ private struct BrushInspectorView: View {
                 }
             }
 
+            let honorsSelectionOp = ["select_rect", "select_ellipse", "select_lasso", "magic_wand"].contains(snap.tool)
+            let isSelectionContext = honorsSelectionOp || snap.tool == "selection_pen" || snap.tool == "selection_eraser" || snap.hasSelection
+            if isSelectionContext {
+                VStack(alignment: .leading, spacing: MacSpacing.sm) {
+                    Text(L10n.pick(isZh, "选区操作", "Selection"))
+                        .font(MacTypography.sectionHeader)
+                        .foregroundStyle(.secondary)
+
+                    if honorsSelectionOp {
+                        Picker(
+                            "",
+                            selection: Binding(
+                                get: { snap.resolvedSelectionOp },
+                                set: { model.setSelectionOp($0) }
+                            )
+                        ) {
+                            Text(L10n.pick(isZh, "替换", "Replace")).tag("replace")
+                            Text(L10n.pick(isZh, "加选", "Add")).tag("add")
+                            Text(L10n.pick(isZh, "减选", "Subtract")).tag("subtract")
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .controlSize(.small)
+                    }
+
+                    HStack(spacing: MacSpacing.xs) {
+                        Button(L10n.pick(isZh, "全选", "All")) { model.selectAll() }
+                        Button(L10n.pick(isZh, "反选", "Invert")) { model.invertSelection() }
+                            .disabled(!snap.hasSelection)
+                        Button(L10n.pick(isZh, "取消", "Clear")) { model.deselect() }
+                            .disabled(!snap.hasSelection)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    let selectionHint: String? = switch snap.tool {
+                    case "select_rect", "select_ellipse":
+                        L10n.pick(isZh, "拖拽：⇧ 加选/等比 · ⌥ 减选/中心 · 空格 平移选框 · Esc 取消", "Drag: ⇧ Add/1:1 · ⌥ Subtract/Center · Space Move · Esc Cancel")
+                    case "select_lasso":
+                        L10n.pick(isZh, "拖拽：⇧ 加选 · ⌥ 减选 · Esc 取消", "Drag: ⇧ Add · ⌥ Subtract · Esc Cancel")
+                    case "magic_wand":
+                        L10n.pick(isZh, "点击：⇧ 加选 · ⌥ 减选", "Click: ⇧ Add · ⌥ Subtract")
+                    case "selection_pen":
+                        L10n.pick(isZh, "直接涂抹增加选区区域", "Paint directly to add to the selection")
+                    case "selection_eraser":
+                        L10n.pick(isZh, "直接涂抹擦除选区区域", "Paint directly to erase from the selection")
+                    default:
+                        nil
+                    }
+                    if let selectionHint {
+                        Text(selectionHint)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                Divider()
+            }
+
             LazyVGrid(columns: columns, spacing: MacSpacing.xs) {
                 ForEach(ToolDescriptor.brushFamilyTools) { tool in
                     let active = snap.tool == tool.id

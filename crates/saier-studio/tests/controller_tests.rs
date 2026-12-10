@@ -3138,6 +3138,231 @@ fn codex_cycle2_regression_suite() {
 }
 
 #[test]
+fn selection_drag_realtime_preview_modifiers_pasteboard_and_contour_loops() {
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 200,
+            height: 200,
+        },
+        1280.0,
+        800.0,
+    );
+
+    // 1. Rect marquee started from pasteboard outside canvas clamps cleanly & updates live preview.
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::SelectRect),
+        1280.0,
+        800.0,
+    );
+    let [sx0, sy0] = ctrl.doc_to_screen(-20.0, -15.0);
+    let [sx1, sy1] = ctrl.doc_to_screen(80.0, 50.0);
+    ctrl.begin_pointer(sx0, sy0, 1.0, 0.0);
+    assert!(ctrl.selection_drag_active());
+    ctrl.move_pointer(sx1, sy1, 1.0, 16.0);
+    let vm_drag = ctrl.view_model();
+    assert!(vm_drag.selection_drag_active);
+    assert!(vm_drag.active_rect_preview_screen.is_some());
+    assert_eq!(vm_drag.active_selection_size_doc, Some([80, 50]));
+    assert_eq!(vm_drag.active_selection_drag_op, Some(SelectionOp::Replace));
+
+    // Holding Shift mid-drag constrains raw box to 1:1 (dx=100, dy=65 -> [-20..80] x [-15..85]),
+    // clamped to document -> [0..80] x [0..85].
+    ctrl.set_shift_held(true);
+    let vm_sq = ctrl.view_model();
+    assert_eq!(vm_sq.active_selection_size_doc, Some([80, 85]));
+    ctrl.set_shift_held(false);
+
+    // Commit rect -> produces a single minimal 4-corner closed contour loop!
+    ctrl.end_pointer();
+    assert!(!ctrl.selection_drag_active());
+    let vm_committed = ctrl.view_model();
+    assert!(vm_committed.has_selection);
+    assert_eq!(vm_committed.selection_loops_screen.len(), 1);
+    assert_eq!(vm_committed.selection_loops_screen[0].len(), 4);
+    assert!(vm_committed.active_rect_preview_screen.is_none());
+
+    // 2. Holding Shift at drag start with an existing selection acts as Add, and KeyCommand::CancelModal
+    // cancels the active drag without wiping the committed selection.
+    ctrl.set_shift_held(true);
+    let [ax0, ay0] = ctrl.doc_to_screen(100.0, 100.0);
+    let [ax1, ay1] = ctrl.doc_to_screen(140.0, 130.0);
+    ctrl.begin_pointer(ax0, ay0, 1.0, 32.0);
+    ctrl.move_pointer(ax1, ay1, 1.0, 48.0);
+    assert_eq!(
+        ctrl.view_model().active_selection_drag_op,
+        Some(SelectionOp::Add)
+    );
+    ctrl.apply_action(
+        StudioAction::ExecuteKeyCommand(saier_studio::keymap::KeyCommand::CancelModal),
+        1280.0,
+        800.0,
+    );
+    assert!(!ctrl.selection_drag_active());
+    assert!(
+        ctrl.view_model().has_selection,
+        "cancelling an in-progress drag must preserve the committed selection"
+    );
+    ctrl.set_shift_held(false);
+
+    // 2b. Pre-held Shift when inspector op is ALREADY Add does not select the op, so it constrains 1:1!
+    ctrl.apply_action(
+        StudioAction::SetSelectionOp(SelectionOp::Add),
+        1280.0,
+        800.0,
+    );
+    ctrl.set_shift_held(true);
+    let [q0x, q0y] = ctrl.doc_to_screen(100.0, 100.0);
+    let [q1x, q1y] = ctrl.doc_to_screen(140.0, 115.0);
+    ctrl.begin_pointer(q0x, q0y, 1.0, 50.0);
+    ctrl.move_pointer(q1x, q1y, 1.0, 58.0);
+    assert_eq!(ctrl.view_model().active_selection_size_doc, Some([40, 40]));
+    ctrl.cancel_selection_drag();
+    ctrl.set_shift_held(false);
+    ctrl.apply_action(
+        StudioAction::SetSelectionOp(SelectionOp::Replace),
+        1280.0,
+        800.0,
+    );
+
+    // 2c. Pre-held Shift+Alt together in Replace leaves op=Replace and honors BOTH 1:1 and center-origin.
+    ctrl.set_shift_held(true);
+    ctrl.set_alt_held(true);
+    let [c0x, c0y] = ctrl.doc_to_screen(100.0, 100.0);
+    let [c1x, c1y] = ctrl.doc_to_screen(120.0, 108.0);
+    ctrl.begin_pointer(c0x, c0y, 1.0, 60.0);
+    ctrl.move_pointer(c1x, c1y, 1.0, 62.0);
+    assert_eq!(
+        ctrl.view_model().active_selection_drag_op,
+        Some(SelectionOp::Replace)
+    );
+    assert_eq!(ctrl.view_model().active_selection_size_doc, Some([40, 40]));
+    ctrl.cancel_selection_drag();
+    ctrl.set_shift_held(false);
+    ctrl.set_alt_held(false);
+
+    // 3. Holding Alt at drag start subtracts an inner hole -> produces 2 closed loops of 4 corners.
+    ctrl.set_alt_held(true);
+    let [hx0, hy0] = ctrl.doc_to_screen(20.0, 10.0);
+    let [hx1, hy1] = ctrl.doc_to_screen(60.0, 40.0);
+    ctrl.begin_pointer(hx0, hy0, 1.0, 64.0);
+    ctrl.move_pointer(hx1, hy1, 1.0, 80.0);
+    assert_eq!(
+        ctrl.view_model().active_selection_drag_op,
+        Some(SelectionOp::Subtract)
+    );
+    ctrl.end_pointer();
+    ctrl.set_alt_held(false);
+    let vm_hollow = ctrl.view_model();
+    assert_eq!(vm_hollow.selection_loops_screen.len(), 2);
+    assert_eq!(vm_hollow.selection_loops_screen[0].len(), 4);
+    assert_eq!(vm_hollow.selection_loops_screen[1].len(), 4);
+
+    // 4. Centered 1:1 ellipse near left canvas edge keeps circular geometry (not squashed).
+    ctrl.apply_action(StudioAction::Deselect, 1280.0, 800.0);
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::SelectEllipse),
+        1280.0,
+        800.0,
+    );
+    ctrl.set_shift_held(true);
+    ctrl.set_alt_held(true);
+    let [ex0, ey0] = ctrl.doc_to_screen(10.0, 50.0);
+    let [ex1, ey1] = ctrl.doc_to_screen(40.0, 60.0);
+    ctrl.begin_pointer(ex0, ey0, 1.0, 96.0);
+    ctrl.move_pointer(ex1, ey1, 1.0, 112.0);
+    let vm_ellipse = ctrl.view_model();
+    assert!(vm_ellipse.active_selection_preview_closed);
+    assert_eq!(vm_ellipse.active_lasso_preview_screen.len(), 64);
+    assert_eq!(vm_ellipse.active_selection_size_doc, Some([60, 60]));
+    ctrl.end_pointer();
+    ctrl.set_shift_held(false);
+    ctrl.set_alt_held(false);
+    let eb = ctrl.view_model().selection_bounds.unwrap();
+    // Circle centered at (10, 50) radius 30 extends right to x=40 and vertically [20..80].
+    assert_eq!(eb.x, 0);
+    assert_eq!(eb.width, 40);
+    assert_eq!(eb.y, 20);
+    assert_eq!(eb.height, 60);
+
+    // 5. Concave lasso exiting outside canvas preserves exact edge crossing (not bent by clamping).
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::SelectLasso),
+        1280.0,
+        800.0,
+    );
+    let [lx0, ly0] = ctrl.doc_to_screen(150.0, 50.0);
+    let [lx1, ly1] = ctrl.doc_to_screen(250.0, 25.0);
+    let [lx2, ly2] = ctrl.doc_to_screen(250.0, 75.0);
+    ctrl.begin_pointer(lx0, ly0, 1.0, 128.0);
+    ctrl.move_pointer(lx1, ly1, 1.0, 144.0);
+    ctrl.move_pointer(lx2, ly2, 1.0, 160.0);
+    let vm_lasso = ctrl.view_model();
+    assert!(!vm_lasso.active_selection_preview_closed);
+    assert!(vm_lasso.active_lasso_preview_screen.len() >= 3);
+    ctrl.end_pointer();
+    let lb = ctrl.view_model().selection_bounds.unwrap();
+    // Segment (150,50)->(250,25) crosses right canvas edge x=200 at y=37.5 (not bent to y=25!).
+    assert!(
+        lb.y >= 36,
+        "clamping lasso vertex bent edge crossing above y=36: bounds={lb:?}"
+    );
+
+    // 6. Mid-drag Space repositioning under zoom + rotation + flip + mid-drag pan does not leak pan.
+    ctrl.apply_action(StudioAction::Deselect, 1280.0, 800.0);
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::SelectRect),
+        1280.0,
+        800.0,
+    );
+    ctrl.apply_action(StudioAction::ZoomBy(1.5), 1280.0, 800.0);
+    ctrl.apply_action(StudioAction::ToggleFlipHorizontal, 1280.0, 800.0);
+    ctrl.apply_action(StudioAction::RotateBy(0.35), 1280.0, 800.0);
+    let [sp0x, sp0y] = ctrl.doc_to_screen(60.0, 60.0);
+    let [sp1x, sp1y] = ctrl.doc_to_screen(100.0, 90.0);
+    ctrl.begin_pointer(sp0x, sp0y, 1.0, 180.0);
+    ctrl.move_pointer(sp1x, sp1y, 1.0, 190.0);
+    // Pan viewport while pointer stays at same screen position, then engage Space and move 0 px.
+    ctrl.pan_by(45.0, -30.0);
+    ctrl.set_canvas_nav_state(saier_studio::cursor::CanvasNavState {
+        space_held: true,
+        ..saier_studio::cursor::CanvasNavState::default()
+    });
+    ctrl.move_pointer(sp1x, sp1y, 1.0, 200.0);
+    ctrl.set_canvas_nav_state(saier_studio::cursor::CanvasNavState::default());
+    ctrl.end_pointer();
+    let sb = ctrl.view_model().selection_bounds.unwrap();
+    assert!(
+        (sb.x as i32 - 60).abs() <= 1 && (sb.y as i32 - 60).abs() <= 1,
+        "viewport pan leaked into Space marquee reposition: bounds={sb:?}"
+    );
+
+    // 7. Deselect during an active brush stroke must NOT strand the brush stroke.
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1280.0, 800.0);
+    ctrl.apply_action(StudioAction::SetColor([0.9, 0.1, 0.1, 1.0]), 1280.0, 800.0);
+    let [bx0, by0] = ctrl.doc_to_screen(30.0, 150.0);
+    let [bx1, by1] = ctrl.doc_to_screen(90.0, 150.0);
+    ctrl.begin_pointer(bx0, by0, 1.0, 210.0);
+    assert!(ctrl.is_drawing());
+    ctrl.apply_action(StudioAction::Deselect, 1280.0, 800.0);
+    assert!(
+        ctrl.is_drawing(),
+        "Deselect during a brush stroke must keep drawing_active true"
+    );
+    ctrl.move_pointer(bx1, by1, 1.0, 226.0);
+    ctrl.end_pointer();
+    assert!(!ctrl.is_drawing());
+    assert!(!ctrl.view_model().has_selection);
+    let painted = ctrl.composite_committed_rgba().unwrap();
+    let mid_idx = (150 * 200 + 60) * 4;
+    assert!(
+        painted[mid_idx] > 180 && painted[mid_idx + 1] < 120 && painted[mid_idx + 2] < 120,
+        "brush stroke interrupted by Deselect failed to commit pixels: {:?}",
+        &painted[mid_idx..mid_idx + 4]
+    );
+}
+
+#[test]
 fn incremental_navigator_cached_layer_thumbs_and_overlay_subrect_work() {
     let mut ctrl = StudioController::new();
     ctrl.apply_action(

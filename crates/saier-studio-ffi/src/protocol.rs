@@ -3,8 +3,9 @@ use std::path::PathBuf;
 
 use saier_brush::{BrushTextureKind, GlobalPressureCurve, PressureCurvePreset};
 use saier_scene::{
-    AdjustmentSpec, BlendMode, ColorGamut, LayerPaperTexture, NodeContent, NodeId, RenderingIntent,
-    RulerLayerKind, SoftProofProfile, TextAlign, TextLayerSpec, TextOrientation,
+    AdjustmentSpec, BlendMode, ColorGamut, LayerPaperTexture, NodeContent, NodeId,
+    RenderingIntent, RulerLayerKind, SelectionOp, SoftProofProfile, TextAlign, TextLayerSpec,
+    TextOrientation,
 };
 use saier_studio::controller::{
     ActiveTool, ReplaySource, StudioAction, StudioController, StudioViewModel, TransformMode,
@@ -307,8 +308,15 @@ pub struct MacStudioSnapshot {
     pub symmetry_axis_screen: [f32; 2],
     pub ruler_mode: String,
     pub has_selection: bool,
+    pub selection_op: String,
+    pub selection_drag_active: bool,
+    pub selection_loops_screen: Vec<Vec<[f32; 2]>>,
     pub selection_segments_screen: Vec<[f32; 4]>,
     pub active_rect_preview_screen: Option<[[f32; 2]; 4]>,
+    pub active_lasso_preview_screen: Vec<[f32; 2]>,
+    pub active_selection_preview_closed: bool,
+    pub active_selection_drag_op: Option<String>,
+    pub active_selection_size_doc: Option<[u32; 2]>,
     pub free_transform_active: bool,
     pub transform_mode: String,
     pub transform_corners_screen: Option<[[f32; 2]; 4]>,
@@ -700,8 +708,12 @@ pub enum MacStudioCommand {
     SetRulerMode {
         mode: String,
     },
+    SetSelectionOp {
+        op: String,
+    },
     SelectAll,
     Deselect,
+    CancelSelectionDrag,
     InvertSelection,
     AddLayerMask {
         id: u64,
@@ -1208,7 +1220,7 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
     let selection_segments_screen: Vec<[f32; 4]> = vm
         .selection_segments_screen
         .iter()
-        .take(512)
+        .take(4096)
         .map(|&(a, b)| [a[0], a[1], b[0], b[1]])
         .collect();
 
@@ -1388,8 +1400,17 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
         symmetry_axis_screen: vm.symmetry_axis_screen,
         ruler_mode: ruler_mode_to_str(vm.ruler_mode).to_owned(),
         has_selection: vm.has_selection,
+        selection_op: selection_op_to_str(vm.selection_op).to_owned(),
+        selection_drag_active: vm.selection_drag_active,
+        selection_loops_screen: vm.selection_loops_screen,
         selection_segments_screen,
         active_rect_preview_screen: vm.active_rect_preview_screen,
+        active_lasso_preview_screen: vm.active_lasso_preview_screen,
+        active_selection_preview_closed: vm.active_selection_preview_closed,
+        active_selection_drag_op: vm
+            .active_selection_drag_op
+            .map(|op| selection_op_to_str(op).to_owned()),
+        active_selection_size_doc: vm.active_selection_size_doc,
         free_transform_active: vm.free_transform_active,
         transform_mode: transform_mode_to_str(vm.transform_mode).to_owned(),
         transform_corners_screen: vm.transform_corners_screen,
@@ -1801,8 +1822,15 @@ pub fn apply_mac_command(
             };
             StudioAction::SetRulerMode(m)
         }
+        MacStudioCommand::SetSelectionOp { op } => {
+            let Some(parsed) = str_to_selection_op(&op) else {
+                return false;
+            };
+            StudioAction::SetSelectionOp(parsed)
+        }
         MacStudioCommand::SelectAll => StudioAction::SelectAll,
         MacStudioCommand::Deselect => StudioAction::Deselect,
+        MacStudioCommand::CancelSelectionDrag => StudioAction::CancelSelectionDrag,
         MacStudioCommand::InvertSelection => StudioAction::InvertSelection,
         MacStudioCommand::AddLayerMask { id } => StudioAction::AddLayerMask(NodeId(id)),
         MacStudioCommand::DeleteLayerMask { id } => StudioAction::DeleteLayerMask(NodeId(id)),
@@ -2465,6 +2493,25 @@ pub const fn blend_mode_to_str(mode: BlendMode) -> &'static str {
         BlendMode::Saturation => "saturation",
         BlendMode::Color => "color",
         BlendMode::Luminosity => "luminosity",
+    }
+}
+
+#[must_use]
+pub const fn selection_op_to_str(op: SelectionOp) -> &'static str {
+    match op {
+        SelectionOp::Replace => "replace",
+        SelectionOp::Add => "add",
+        SelectionOp::Subtract => "subtract",
+    }
+}
+
+#[must_use]
+pub fn str_to_selection_op(name: &str) -> Option<SelectionOp> {
+    match name {
+        "replace" => Some(SelectionOp::Replace),
+        "add" => Some(SelectionOp::Add),
+        "subtract" => Some(SelectionOp::Subtract),
+        _ => None,
     }
 }
 

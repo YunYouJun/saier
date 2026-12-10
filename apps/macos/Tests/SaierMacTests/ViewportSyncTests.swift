@@ -142,4 +142,44 @@ final class ViewportSyncTests: XCTestCase {
         XCTAssertEqual(hud.panY, 0.0)
         XCTAssertTrue(hud.flipH)
     }
+
+    func testLegacySnapshotWithoutAdditiveSelectionFieldsDecodesCleanly() throws {
+        try withIsolatedEnvironment {
+            let model = StudioModel()
+            defer { model.shutdown() }
+            guard let handle = model.activeHandle else {
+                XCTFail("Expected active studio handle")
+                return
+            }
+            guard let cStr = saier_studio_copy_state_json(handle) else {
+                XCTFail("Expected non-null snapshot JSON")
+                return
+            }
+            defer { saier_studio_free_string(cStr) }
+            let rawData = Data(String(cString: cStr).utf8)
+            var dict = try XCTUnwrap(
+                JSONSerialization.jsonObject(with: rawData) as? [String: Any]
+            )
+            // Simulate an older FFI snapshot missing the new additive selection keys.
+            dict.removeValue(forKey: "selection_op")
+            dict.removeValue(forKey: "selection_drag_active")
+            dict.removeValue(forKey: "selection_loops_screen")
+            dict.removeValue(forKey: "active_lasso_preview_screen")
+            dict.removeValue(forKey: "active_selection_preview_closed")
+            dict.removeValue(forKey: "active_selection_drag_op")
+            dict.removeValue(forKey: "active_selection_size_doc")
+            dict["has_selection"] = true
+            dict["selection_segments_screen"] = [[10.0, 10.0, 50.0, 10.0]]
+
+            let legacyData = try JSONSerialization.data(withJSONObject: dict)
+            let decoded = try JSONDecoder().decode(MacStudioSnapshot.self, from: legacyData)
+            XCTAssertTrue(decoded.hasSelection)
+            XCTAssertEqual(decoded.resolvedSelectionOp, "replace")
+            XCTAssertFalse(decoded.isSelectionDragActive)
+            XCTAssertTrue(decoded.resolvedSelectionLoopsScreen.isEmpty)
+            XCTAssertEqual(decoded.selectionSegmentsScreen.count, 1)
+            XCTAssertTrue(decoded.resolvedActiveLassoPreviewScreen.isEmpty)
+            XCTAssertFalse(decoded.isActiveSelectionPreviewClosed)
+        }
+    }
 }

@@ -270,7 +270,18 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
         let more = saier_studio_render_frame(handle)
         let vp = model.syncViewportFromEngine(force: false)
         let overlayNeedsSync = vp.changed && (vp.hasOverlays || model.hadViewportOverlays)
-        let syncedNormal = !model.snapshot.isDrawing && model.syncFromEngine(force: false)
+        let selectionOverlayLive =
+            model.snapshot.isSelectionDragActive || isInteractiveSelectionTool(model.snapshot.tool)
+        let syncedNormal: Bool
+        if !model.snapshot.isDrawing {
+            syncedNormal = model.syncFromEngine(force: false)
+        } else if selectionOverlayLive {
+            // Coalesce high-frequency pointer_move selection previews to display refresh cadence
+            // without triggering expensive layer/navigator thumbnail copies.
+            syncedNormal = model.syncFromEngine(force: false, refreshImages: false)
+        } else {
+            syncedNormal = false
+        }
         if overlayNeedsSync && !syncedNormal {
             model.syncFromEngine(force: true, refreshImages: false)
         }
@@ -352,6 +363,14 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
         }
     }
 
+    private func isMarqueeSelectionTool(_ tool: String) -> Bool {
+        tool == "select_rect" || tool == "select_ellipse" || tool == "select_lasso" || tool == "magic_wand"
+    }
+
+    private func isInteractiveSelectionTool(_ tool: String) -> Bool {
+        isMarqueeSelectionTool(tool) || tool == "selection_pen" || tool == "selection_eraser"
+    }
+
     private func syncModifiers(_ flags: NSEvent.ModifierFlags) {
         guard let handle = model.activeHandle else { return }
         saier_studio_set_modifiers(
@@ -417,13 +436,16 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
             return
         }
 
-        if event.modifierFlags.contains(.option) || model.snapshot.tool == "eyedropper" {
+        let marqueeSelectionTool = isMarqueeSelectionTool(model.snapshot.tool)
+
+        if (!marqueeSelectionTool && event.modifierFlags.contains(.option)) || model.snapshot.tool == "eyedropper" {
             isEyedropperSampling = true
             sampleEyedropper(at: pt)
             return
         }
 
         if event.modifierFlags.contains(.shift)
+            && !marqueeSelectionTool
             && !model.snapshot.freeTransformActive
             && model.snapshot.textEditOverlay == nil
             && !saier_studio_hit_test_ruler_handle(handle, Float(pt.x), Float(pt.y)) {
@@ -445,6 +467,8 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
         saier_studio_pointer_begin(handle, Float(pt.x), Float(pt.y), effectivePressure(from: event), ts)
         if model.snapshot.freeTransformActive {
             model.syncFromEngine(force: true)
+        } else if isInteractiveSelectionTool(model.snapshot.tool) {
+            model.syncFromEngine(force: false, refreshImages: false)
         } else if !model.snapshot.rulerLayers.isEmpty {
             model.syncFromEngine(force: false)
         }
@@ -486,6 +510,8 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
         } else if model.snapshot.rulerDragActive {
             model.syncFromEngine(force: false)
         }
+        // Selection drag and SelectionPen/SelectionEraser previews are coalesced in renderNow()
+        // on the display link tick (revision was bumped by saier_studio_pointer_move).
         requestRender()
     }
 
@@ -690,7 +716,10 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
 
     override func flagsChanged(with event: NSEvent) {
         syncModifiers(event.modifierFlags)
-        if event.modifierFlags.contains(.shift) || model.snapshot.straightLinePreviewScreen != nil {
+        if model.snapshot.isSelectionDragActive {
+            model.syncFromEngine(force: false, refreshImages: false)
+            requestRender()
+        } else if event.modifierFlags.contains(.shift) || model.snapshot.straightLinePreviewScreen != nil {
             model.syncFromEngine(force: true)
         }
         updateCanvasCursor(at: .zero)
@@ -788,7 +817,10 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
         }
 
         if event.keyCode == 53 { // Escape
-            if model.snapshot.freeTransformActive {
+            if model.snapshot.isSelectionDragActive {
+                model.cancelSelectionDrag()
+                requestRender()
+            } else if model.snapshot.freeTransformActive {
                 model.cancelFreeTransform()
             } else if model.snapshot.hasSelection {
                 model.deselect()
@@ -975,11 +1007,11 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
             return
         }
         let tool = model.snapshot.tool
-        if tool == "eyedropper" || NSEvent.modifierFlags.contains(.option) {
+        if isMarqueeSelectionTool(tool) || tool == "flood_fill" {
             NSCursor.crosshair.set()
             return
         }
-        if tool == "select_rect" || tool == "select_lasso" || tool == "flood_fill" {
+        if tool == "eyedropper" || NSEvent.modifierFlags.contains(.option) {
             NSCursor.crosshair.set()
             return
         }

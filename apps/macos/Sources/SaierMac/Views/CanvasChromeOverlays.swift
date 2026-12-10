@@ -5,8 +5,9 @@ struct CanvasOverlayView: View {
 
     var body: some View {
         let snap = model.snapshot
-        Canvas { context, size in
-            // 1. Symmetry guide lines
+        ZStack {
+            Canvas { context, size in
+                // 1. Symmetry guide lines
             if snap.symmetryMode != "none" && snap.symmetryAxisScreen.count == 2 {
                 let ax = CGFloat(snap.symmetryAxisScreen[0])
                 let ay = CGFloat(snap.symmetryAxisScreen[1])
@@ -204,34 +205,7 @@ struct CanvasOverlayView: View {
                 }
             }
 
-            // 2. Selection segments & active rect preview
-            if !snap.selectionSegmentsScreen.isEmpty {
-                var path = Path()
-                for seg in snap.selectionSegmentsScreen where seg.count == 4 {
-                    path.move(to: CGPoint(x: CGFloat(seg[0]), y: CGFloat(seg[1])))
-                    path.addLine(to: CGPoint(x: CGFloat(seg[2]), y: CGFloat(seg[3])))
-                }
-                context.stroke(path, with: .color(.black.opacity(0.65)), lineWidth: 1.5)
-                context.stroke(
-                    path,
-                    with: .color(.white.opacity(0.95)),
-                    style: StrokeStyle(lineWidth: 1, dash: [4, 4])
-                )
-            }
-
-            if let quad = snap.activeRectPreviewScreen, quad.count == 4 {
-                var path = Path()
-                for (i, pt) in quad.enumerated() where pt.count == 2 {
-                    let cgPt = CGPoint(x: CGFloat(pt[0]), y: CGFloat(pt[1]))
-                    if i == 0 {
-                        path.move(to: cgPt)
-                    } else {
-                        path.addLine(to: cgPt)
-                    }
-                }
-                path.closeSubpath()
-                context.stroke(path, with: .color(Color.accentColor), style: StrokeStyle(lineWidth: 1.25, dash: [4, 3]))
-            }
+            // 2. Selection segments & active previews are rendered by SelectionOverlayCanvas below.
 
             // 3. Shift straight-line preview & stabilizer guide
             if let line = snap.straightLinePreviewScreen, line.count == 2,
@@ -441,9 +415,237 @@ struct CanvasOverlayView: View {
                     context.stroke(caretPath, with: .color(Color.accentColor), lineWidth: 1.8)
                 }
             }
+            }
+
+            SelectionOverlayCanvas(snap: snap)
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+    }
+}
+
+private struct SelectionOverlayCanvas: View {
+    let snap: MacStudioSnapshot
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var hasCommittedSelection: Bool {
+        !snap.resolvedSelectionLoopsScreen.isEmpty || !snap.selectionSegmentsScreen.isEmpty
+    }
+
+    private var hasActivePreview: Bool {
+        snap.activeRectPreviewScreen != nil || snap.resolvedActiveLassoPreviewScreen.count >= 2
+    }
+
+    private static func buildCommittedPath(from snap: MacStudioSnapshot) -> Path {
+        var path = Path()
+        let loops = snap.resolvedSelectionLoopsScreen
+        if !loops.isEmpty {
+            for loop in loops where loop.count >= 3 {
+                var started = false
+                for pt in loop where pt.count == 2 {
+                    let cgPt = CGPoint(x: CGFloat(pt[0]), y: CGFloat(pt[1]))
+                    if !started {
+                        path.move(to: cgPt)
+                        started = true
+                    } else {
+                        path.addLine(to: cgPt)
+                    }
+                }
+                if started {
+                    path.closeSubpath()
+                }
+            }
+        } else if !snap.selectionSegmentsScreen.isEmpty {
+            for seg in snap.selectionSegmentsScreen where seg.count == 4 {
+                path.move(to: CGPoint(x: CGFloat(seg[0]), y: CGFloat(seg[1])))
+                path.addLine(to: CGPoint(x: CGFloat(seg[2]), y: CGFloat(seg[3])))
+            }
+        }
+        return path
+    }
+
+    var body: some View {
+        if hasCommittedSelection || hasActivePreview {
+            // Pre-build committed Path once per snapshot change so 10Hz marching-ants ticks
+            // only re-stroke the cached Path with an updated dashPhase.
+            let committedPath = hasCommittedSelection ? Self.buildCommittedPath(from: snap) : nil
+            if reduceMotion {
+                selectionCanvas(time: 0, committedPath: committedPath)
+            } else {
+                TimelineView(.periodic(from: .now, by: 0.1)) { timeline in
+                    selectionCanvas(
+                        time: timeline.date.timeIntervalSinceReferenceDate,
+                        committedPath: committedPath
+                    )
+                }
+            }
+        }
+    }
+
+    private func selectionCanvas(time: TimeInterval, committedPath: Path?) -> some View {
+        Canvas { context, size in
+            let committedPhase = CGFloat(-((time * 16.0).truncatingRemainder(dividingBy: 10.0)))
+            let previewPhase = CGFloat(-((time * 18.0).truncatingRemainder(dividingBy: 9.0)))
+
+            // 1. Committed selection marching ants (pre-built continuous closed contour loops)
+            if let path = committedPath, !path.isEmpty {
+                context.stroke(path, with: .color(.black.opacity(0.76)), lineWidth: 1.15)
+                context.stroke(
+                    path,
+                    with: .color(.white.opacity(0.96)),
+                    style: StrokeStyle(lineWidth: 1.0, dash: [5, 5], dashPhase: committedPhase)
+                )
+            }
+
+            // 2. Real-time drag preview (Rect, Ellipse, Lasso) with dual-contrast dashed outline
+            let isSubtract = snap.activeSelectionDragOp == "subtract"
+            let fillTint: Color = isSubtract
+                ? Color(red: 0.94, green: 0.32, blue: 0.28).opacity(0.10)
+                : Color.accentColor.opacity(0.08)
+            var hudAnchor: CGPoint?
+
+            if let quad = snap.activeRectPreviewScreen, quad.count == 4 {
+                let cgPts = quad.compactMap { pt -> CGPoint? in
+                    guard pt.count == 2 else { return nil }
+                    return CGPoint(x: CGFloat(pt[0]), y: CGFloat(pt[1]))
+                }
+                if cgPts.count == 4 {
+                    var path = Path()
+                    path.move(to: cgPts[0])
+                    path.addLine(to: cgPts[1])
+                    path.addLine(to: cgPts[2])
+                    path.addLine(to: cgPts[3])
+                    path.closeSubpath()
+
+                    context.fill(path, with: .color(fillTint))
+                    context.stroke(path, with: .color(.black.opacity(0.72)), lineWidth: 1.2)
+                    context.stroke(
+                        path,
+                        with: .color(.white.opacity(0.96)),
+                        style: StrokeStyle(lineWidth: 1.0, dash: [5, 4], dashPhase: previewPhase)
+                    )
+                    hudAnchor = cgPts[2]
+                }
+            }
+
+            let lassoPts = snap.resolvedActiveLassoPreviewScreen
+            if lassoPts.count >= 2 {
+                let cgPts = lassoPts.compactMap { pt -> CGPoint? in
+                    guard pt.count == 2 else { return nil }
+                    return CGPoint(x: CGFloat(pt[0]), y: CGFloat(pt[1]))
+                }
+                if cgPts.count >= 2 {
+                    if snap.isActiveSelectionPreviewClosed {
+                        var path = Path()
+                        path.move(to: cgPts[0])
+                        for pt in cgPts.dropFirst() {
+                            path.addLine(to: pt)
+                        }
+                        path.closeSubpath()
+
+                        context.fill(path, with: .color(fillTint))
+                        context.stroke(path, with: .color(.black.opacity(0.72)), lineWidth: 1.2)
+                        context.stroke(
+                            path,
+                            with: .color(.white.opacity(0.96)),
+                            style: StrokeStyle(lineWidth: 1.0, dash: [5, 4], dashPhase: previewPhase)
+                        )
+                        if let maxX = cgPts.map(\.x).max(), let maxY = cgPts.map(\.y).max() {
+                            hudAnchor = CGPoint(x: maxX, y: maxY)
+                        }
+                    } else {
+                        // Even-odd translucent fill preview matching SelectionMask::apply_lasso_polygon
+                        if cgPts.count >= 3 {
+                            var closedFill = Path()
+                            closedFill.move(to: cgPts[0])
+                            for pt in cgPts.dropFirst() {
+                                closedFill.addLine(to: pt)
+                            }
+                            closedFill.closeSubpath()
+                            context.fill(
+                                closedFill,
+                                with: .color(isSubtract
+                                    ? Color(red: 0.94, green: 0.32, blue: 0.28).opacity(0.08)
+                                    : Color.accentColor.opacity(0.07)),
+                                style: FillStyle(eoFill: true)
+                            )
+                        }
+
+                        // Subtle dashed closing chord from current point back to start point
+                        var chord = Path()
+                        chord.move(to: cgPts[cgPts.count - 1])
+                        chord.addLine(to: cgPts[0])
+                        context.stroke(
+                            chord,
+                            with: .color(.black.opacity(0.38)),
+                            style: StrokeStyle(lineWidth: 1.0, dash: [3, 4])
+                        )
+                        context.stroke(
+                            chord,
+                            with: .color(.white.opacity(0.65)),
+                            style: StrokeStyle(lineWidth: 1.0, dash: [3, 4], dashPhase: 1.5)
+                        )
+
+                        // Active drawn lasso path
+                        var openPath = Path()
+                        openPath.move(to: cgPts[0])
+                        for pt in cgPts.dropFirst() {
+                            openPath.addLine(to: pt)
+                        }
+                        context.stroke(openPath, with: .color(.black.opacity(0.72)), lineWidth: 1.2)
+                        context.stroke(
+                            openPath,
+                            with: .color(.white.opacity(0.96)),
+                            style: StrokeStyle(lineWidth: 1.0, dash: [5, 4], dashPhase: previewPhase)
+                        )
+
+                        // Origin anchor dot
+                        let start = cgPts[0]
+                        let dot = Path(ellipseIn: CGRect(x: start.x - 3, y: start.y - 3, width: 6, height: 6))
+                        context.fill(dot, with: .color(.white.opacity(0.95)))
+                        context.stroke(dot, with: .color(.black.opacity(0.78)), lineWidth: 1.2)
+
+                        hudAnchor = cgPts[cgPts.count - 1]
+                    }
+                }
+            }
+
+            // 3. Compact live dimensions / operation HUD pill while dragging
+            if let dim = snap.activeSelectionSizeDoc,
+               dim.count == 2,
+               (dim[0] > 0 || dim[1] > 0),
+               let anchor = hudAnchor {
+                let prefix: String = switch snap.activeSelectionDragOp {
+                case "add": "+ "
+                case "subtract": "− "
+                default: ""
+                }
+                let labelText = Text("\(prefix)\(dim[0]) × \(dim[1]) px")
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.96))
+                let resolved = context.resolve(labelText)
+                let textSize = resolved.measure(in: size)
+                let padX: CGFloat = 7
+                let padY: CGFloat = 3.5
+                let pillW = textSize.width + padX * 2
+                let pillH = textSize.height + padY * 2
+                let minX: CGFloat = 8
+                let minY: CGFloat = 8
+                let maxX = max(minX, size.width - pillW - 8)
+                let maxY = max(minY, size.height - pillH - 8)
+                let px = min(max(anchor.x + 12, minX), maxX)
+                let py = min(max(anchor.y + 12, minY), maxY)
+                let pillRect = CGRect(x: px, y: py, width: pillW, height: pillH)
+                let pillPath = Path(roundedRect: pillRect, cornerRadius: 6)
+                context.fill(pillPath, with: .color(.black.opacity(0.76)))
+                context.stroke(pillPath, with: .color(.white.opacity(0.20)), lineWidth: 1.0)
+                context.draw(
+                    resolved,
+                    at: CGPoint(x: pillRect.midX, y: pillRect.midY),
+                    anchor: .center
+                )
+            }
+        }
     }
 }
 

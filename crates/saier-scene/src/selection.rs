@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -492,6 +492,290 @@ impl SelectionMask {
             y += step;
         }
         segs
+    }
+
+    /// Extracts continuous, strictly simple, collinear-merged closed contour loops in document
+    /// coordinates.
+    ///
+    /// Unlike [`Self::boundary_segments`], each returned polyline is an ordered simple closed
+    /// polygon (outer boundary or interior hole, with no repeated vertices) with minimal corners so
+    /// marching-ants dash patterns animate smoothly at constant screen-space dash length without
+    /// fragmentation. Coarse fallback steps use block-OR sampling so thin 1px masks never vanish,
+    /// and vertex count remains strictly bounded even on adversarial checkerboard masks.
+    #[must_use]
+    pub fn boundary_loops(&self) -> Vec<Vec<[f32; 2]>> {
+        const MAX_RAW_EDGES: usize = 32_768;
+        for step in [1u32, 2, 4, 8, 16, 32, 64, 128] {
+            if let Some(loops) = self.try_boundary_loops_with_step(step, MAX_RAW_EDGES) {
+                return loops;
+            }
+        }
+        // Final guaranteed-bounded fallback: tight axis-aligned bounding box if any pixel >= 128.
+        if let Some(bounds) = self.bounds {
+            let x0 = bounds.x as f32;
+            let y0 = bounds.y as f32;
+            let x1 = (bounds.x + bounds.width).min(self.width) as f32;
+            let y1 = (bounds.y + bounds.height).min(self.height) as f32;
+            if x1 > x0 && y1 > y0 && self.selected_pixel_count() > 0 {
+                return vec![vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]];
+            }
+        }
+        Vec::new()
+    }
+
+    /// Extracts continuous closed contour loops at an explicit grid `step` (`>= 1`).
+    #[must_use]
+    pub fn boundary_loops_with_step(&self, step: u32) -> Vec<Vec<[f32; 2]>> {
+        self.try_boundary_loops_with_step(step.max(1), usize::MAX)
+            .unwrap_or_default()
+    }
+
+    fn try_boundary_loops_with_step(
+        &self,
+        step: u32,
+        max_raw_edges: usize,
+    ) -> Option<Vec<Vec<[f32; 2]>>> {
+        let Some(bounds) = self.bounds else {
+            return Some(Vec::new());
+        };
+        if self.mask.is_empty() || self.width == 0 || self.height == 0 {
+            return Some(Vec::new());
+        }
+
+        let step = step.max(1);
+        let gx0 = bounds.x / step;
+        let gy0 = bounds.y / step;
+        let gx1 = (bounds.x + bounds.width).min(self.width).div_ceil(step);
+        let gy1 = (bounds.y + bounds.height).min(self.height).div_ceil(step);
+        let grid_w = self.width.div_ceil(step);
+        let grid_h = self.height.div_ceil(step);
+        let w = self.width as usize;
+
+        // Precompute a compact cell occupancy grid inside `[gx0..gx1) x [gy0..gy1)` when
+        // `step > 1` using block-OR so any 1px-thin selected stripe inside a coarse cell stays
+        // visible instead of vanishing between sample points.
+        let sub_w = (gx1 - gx0) as usize;
+        let sub_h = (gy1 - gy0) as usize;
+        let coarse_cells: Vec<bool> = if step == 1 {
+            Vec::new()
+        } else {
+            let mut cells = vec![false; sub_w * sub_h];
+            for gy in gy0..gy1 {
+                let py0 = gy * step;
+                let py1 = (py0 + step).min(self.height);
+                let row_off = ((gy - gy0) as usize) * sub_w;
+                for gx in gx0..gx1 {
+                    let px0 = gx * step;
+                    let px1 = (px0 + step).min(self.width);
+                    let mut hit = false;
+                    'block: for py in py0..py1 {
+                        let row = &self.mask[(py as usize) * w + (px0 as usize)
+                            ..(py as usize) * w + (px1 as usize)];
+                        if row.iter().any(|&v| v >= 128) {
+                            hit = true;
+                            break 'block;
+                        }
+                    }
+                    cells[row_off + (gx - gx0) as usize] = hit;
+                }
+            }
+            cells
+        };
+
+        let cell_selected = |gx: u32, gy: u32| -> bool {
+            if gx >= grid_w || gy >= grid_h || gx < gx0 || gx >= gx1 || gy < gy0 || gy >= gy1 {
+                return false;
+            }
+            if step == 1 {
+                self.mask[(gy as usize) * w + (gx as usize)] >= 128
+            } else {
+                coarse_cells[((gy - gy0) as usize) * sub_w + (gx - gx0) as usize]
+            }
+        };
+
+        // Each grid vertex has at most 2 outgoing directed boundary edges (2 only at diagonal
+        // checkerboard saddles). Directions: 0=East(+x), 1=South(+y), 2=West(-x), 3=North(-y).
+        #[derive(Copy, Clone, Default)]
+        struct OutEdges {
+            slots: [Option<u8>; 2],
+            len: u8,
+        }
+        impl OutEdges {
+            fn push(&mut self, dir: u8) {
+                let idx = usize::from(self.len);
+                if idx < 2 {
+                    self.slots[idx] = Some(dir);
+                    self.len += 1;
+                }
+            }
+        }
+
+        let mut outgoing: HashMap<(u32, u32), OutEdges> = HashMap::new();
+        let mut raw_edge_count = 0usize;
+
+        for gy in gy0..gy1 {
+            for gx in gx0..gx1 {
+                if !cell_selected(gx, gy) {
+                    continue;
+                }
+                // Keep selected interior to the right of every directed edge (Y-down coords).
+                if gy == 0 || !cell_selected(gx, gy - 1) {
+                    outgoing.entry((gx, gy)).or_default().push(0); // East
+                    raw_edge_count += 1;
+                }
+                if !cell_selected(gx + 1, gy) {
+                    outgoing.entry((gx + 1, gy)).or_default().push(1); // South
+                    raw_edge_count += 1;
+                }
+                if !cell_selected(gx, gy + 1) {
+                    outgoing.entry((gx + 1, gy + 1)).or_default().push(2); // West
+                    raw_edge_count += 1;
+                }
+                if gx == 0 || !cell_selected(gx - 1, gy) {
+                    outgoing.entry((gx, gy + 1)).or_default().push(3); // North
+                    raw_edge_count += 1;
+                }
+                if raw_edge_count > max_raw_edges {
+                    return None;
+                }
+            }
+        }
+
+        if outgoing.is_empty() {
+            return Some(Vec::new());
+        }
+
+        let step_vertex = |(vx, vy): (u32, u32), dir: u8| -> (u32, u32) {
+            match dir {
+                0 => (vx + 1, vy),
+                1 => (vx, vy + 1),
+                2 => (vx - 1, vy),
+                _ => (vx, vy - 1),
+            }
+        };
+
+        let emit_simplified_loop = |raw_ring: &[(u32, u32)], out: &mut Vec<Vec<[f32; 2]>>| {
+            let n = raw_ring.len();
+            if n < 3 {
+                return;
+            }
+            let mut corners: Vec<(u32, u32)> = Vec::with_capacity(n);
+            for i in 0..n {
+                let prev = raw_ring[(i + n - 1) % n];
+                let curr = raw_ring[i];
+                let next = raw_ring[(i + 1) % n];
+                let dx1 = curr.0 as i64 - prev.0 as i64;
+                let dy1 = curr.1 as i64 - prev.1 as i64;
+                let dx2 = next.0 as i64 - curr.0 as i64;
+                let dy2 = next.1 as i64 - curr.1 as i64;
+                if dx1 * dy2 - dy1 * dx2 != 0 {
+                    corners.push(curr);
+                }
+            }
+            if corners.len() >= 3 {
+                if let Some((min_idx, _)) = corners
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|&(_, &(x, y))| (y, x))
+                {
+                    corners.rotate_left(min_idx);
+                }
+                let doc_pts: Vec<[f32; 2]> = corners
+                    .into_iter()
+                    .map(|(vx, vy)| {
+                        [
+                            vx.saturating_mul(step).min(self.width) as f32,
+                            vy.saturating_mul(step).min(self.height) as f32,
+                        ]
+                    })
+                    .collect();
+                out.push(doc_pts);
+            }
+        };
+
+        let mut start_keys: Vec<(u32, u32)> = outgoing.keys().copied().collect();
+        start_keys.sort_unstable();
+
+        let mut loops: Vec<Vec<[f32; 2]>> = Vec::new();
+        let mut guard_steps = raw_edge_count.saturating_add(4);
+
+        for start_v in start_keys {
+            loop {
+                let first_dir = {
+                    let Some(entry) = outgoing.get_mut(&start_v) else {
+                        break;
+                    };
+                    if let Some(d) = entry.slots[0].take() {
+                        d
+                    } else if let Some(d) = entry.slots[1].take() {
+                        d
+                    } else {
+                        break;
+                    }
+                };
+
+                // Trace Eulerian boundary walk and split any repeated saddle vertex on the fly
+                // into strictly simple closed sub-loops (no self-touching figure-8 polygons).
+                let mut stack: Vec<(u32, u32)> = vec![start_v];
+                let mut pos_in_stack: HashMap<(u32, u32), usize> = HashMap::new();
+                pos_in_stack.insert(start_v, 0);
+
+                let mut cur_dir = first_dir;
+                let mut cur_v = step_vertex(start_v, cur_dir);
+
+                while cur_v != start_v && guard_steps > 0 {
+                    guard_steps -= 1;
+                    if let Some(&pinch_idx) = pos_in_stack.get(&cur_v) {
+                        let sub_loop: Vec<(u32, u32)> = stack.drain(pinch_idx..).collect();
+                        for &v in &sub_loop {
+                            pos_in_stack.remove(&v);
+                        }
+                        emit_simplified_loop(&sub_loop, &mut loops);
+                        // Re-anchor the shared saddle vertex on top of the stack to continue.
+                        pos_in_stack.insert(cur_v, stack.len());
+                        stack.push(cur_v);
+                    } else {
+                        pos_in_stack.insert(cur_v, stack.len());
+                        stack.push(cur_v);
+                    }
+
+                    let next_dir = {
+                        let Some(entry) = outgoing.get_mut(&cur_v) else {
+                            break;
+                        };
+                        let pref_right = (cur_dir + 1) & 3;
+                        if entry.slots[0] == Some(pref_right) {
+                            entry.slots[0].take()
+                        } else if entry.slots[1] == Some(pref_right) {
+                            entry.slots[1].take()
+                        } else if entry.slots[0].is_some() {
+                            entry.slots[0].take()
+                        } else {
+                            entry.slots[1].take()
+                        }
+                    };
+                    let Some(nd) = next_dir else {
+                        break;
+                    };
+                    cur_dir = nd;
+                    cur_v = step_vertex(cur_v, cur_dir);
+                }
+
+                if cur_v == start_v {
+                    emit_simplified_loop(&stack, &mut loops);
+                }
+            }
+        }
+
+        loops.sort_by(|a, b| {
+            let pa = a.first().copied().unwrap_or([0.0, 0.0]);
+            let pb = b.first().copied().unwrap_or([0.0, 0.0]);
+            pa[1]
+                .total_cmp(&pb[1])
+                .then_with(|| pa[0].total_cmp(&pb[0]))
+        });
+
+        Some(loops)
     }
 
     /// Expands the selection mask outward by `radius_px` pixels using circular dilation.

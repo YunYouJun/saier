@@ -202,6 +202,16 @@ impl ActiveTool {
         )
     }
 
+    /// Selection tools whose `Shift` / `Alt` modifiers control selection boolean ops, 1:1 ratio,
+    /// or center-origin drag rather than straight-line brush strokes or eyedropper sampling.
+    #[must_use]
+    pub const fn is_marquee_selection_tool(self) -> bool {
+        matches!(
+            self,
+            Self::SelectRect | Self::SelectEllipse | Self::SelectLasso | Self::MagicWand
+        )
+    }
+
     #[must_use]
     pub const fn label_zh(self) -> &'static str {
         match self {
@@ -613,10 +623,15 @@ pub struct StudioViewModel {
     pub canvas_bounds_screen: [f32; 4],
     pub selection_op: SelectionOp,
     pub has_selection: bool,
+    pub selection_drag_active: bool,
     pub selection_bounds: Option<RectU32>,
+    pub selection_loops_screen: Vec<Vec<[f32; 2]>>,
     pub selection_segments_screen: Vec<([f32; 2], [f32; 2])>,
     pub active_rect_preview_screen: Option<[[f32; 2]; 4]>,
     pub active_lasso_preview_screen: Vec<[f32; 2]>,
+    pub active_selection_preview_closed: bool,
+    pub active_selection_drag_op: Option<SelectionOp>,
+    pub active_selection_size_doc: Option<[u32; 2]>,
     pub free_transform_active: bool,
     pub transform_corners_screen: Option<[[f32; 2]; 4]>,
     pub transform_rotate_knob_screen: Option<[f32; 2]>,
@@ -958,6 +973,7 @@ pub enum StudioAction {
     SetSelectionOp(SelectionOp),
     SelectAll,
     Deselect,
+    CancelSelectionDrag,
     InvertSelection,
     BeginFreeTransform,
     CommitFreeTransform,
@@ -1450,9 +1466,153 @@ fn make_fresh_timelapse(enabled: bool) -> Arc<TimelapseRecorder> {
 
 #[derive(Clone, Debug)]
 enum SelectionDragState {
-    Rect { start: [f32; 2], current: [f32; 2] },
-    Ellipse { start: [f32; 2], current: [f32; 2] },
-    Lasso { points: Vec<[f32; 2]> },
+    Rect {
+        start: [f32; 2],
+        current: [f32; 2],
+        last_screen: [f32; 2],
+        op: SelectionOp,
+        shift_selected_op: bool,
+        shift_released_since_start: bool,
+        alt_selected_op: bool,
+        alt_released_since_start: bool,
+    },
+    Ellipse {
+        start: [f32; 2],
+        current: [f32; 2],
+        last_screen: [f32; 2],
+        op: SelectionOp,
+        shift_selected_op: bool,
+        shift_released_since_start: bool,
+        alt_selected_op: bool,
+        alt_released_since_start: bool,
+    },
+    Lasso {
+        points: Vec<[f32; 2]>,
+        op: SelectionOp,
+    },
+}
+
+impl SelectionDragState {
+    const fn op(&self) -> SelectionOp {
+        match self {
+            Self::Rect { op, .. } | Self::Ellipse { op, .. } | Self::Lasso { op, .. } => *op,
+        }
+    }
+
+    fn sync_modifier_releases(&mut self, shift_held: bool, alt_held: bool) {
+        if let Self::Rect {
+            shift_selected_op,
+            shift_released_since_start,
+            alt_selected_op,
+            alt_released_since_start,
+            ..
+        }
+        | Self::Ellipse {
+            shift_selected_op,
+            shift_released_since_start,
+            alt_selected_op,
+            alt_released_since_start,
+            ..
+        } = self
+        {
+            if *shift_selected_op && !shift_held {
+                *shift_released_since_start = true;
+            }
+            if *alt_selected_op && !alt_held {
+                *alt_released_since_start = true;
+            }
+        }
+    }
+
+    /// Resolves the unclamped document-space box `[x0, y0, x1, y1]` for Rect/Ellipse drags,
+    /// applying Photoshop/CSP-style Shift (1:1 aspect ratio) and Alt/Option (from center)
+    /// modifiers only when the modifier did not select the drag's boolean op (or was released and
+    /// re-pressed mid-drag).
+    fn resolved_raw_box(&self, shift_held: bool, alt_held: bool) -> Option<[f32; 4]> {
+        let (
+            start,
+            current,
+            shift_selected_op,
+            shift_released_since_start,
+            alt_selected_op,
+            alt_released_since_start,
+        ) = match self {
+            Self::Rect {
+                start,
+                current,
+                shift_selected_op,
+                shift_released_since_start,
+                alt_selected_op,
+                alt_released_since_start,
+                ..
+            }
+            | Self::Ellipse {
+                start,
+                current,
+                shift_selected_op,
+                shift_released_since_start,
+                alt_selected_op,
+                alt_released_since_start,
+                ..
+            } => (
+                *start,
+                *current,
+                *shift_selected_op,
+                *shift_released_since_start,
+                *alt_selected_op,
+                *alt_released_since_start,
+            ),
+            Self::Lasso { .. } => return None,
+        };
+
+        let constrain_square = shift_held && (!shift_selected_op || shift_released_since_start);
+        let from_center = alt_held && (!alt_selected_op || alt_released_since_start);
+
+        let mut dx = current[0] - start[0];
+        let mut dy = current[1] - start[1];
+        if constrain_square {
+            let side = dx.abs().max(dy.abs());
+            dx = if dx < 0.0 { -side } else { side };
+            dy = if dy < 0.0 { -side } else { side };
+        }
+
+        let (raw_x0, raw_y0, raw_x1, raw_y1) = if from_center {
+            (
+                start[0] - dx.abs(),
+                start[1] - dy.abs(),
+                start[0] + dx.abs(),
+                start[1] + dy.abs(),
+            )
+        } else {
+            let ex = start[0] + dx;
+            let ey = start[1] + dy;
+            (
+                start[0].min(ex),
+                start[1].min(ey),
+                start[0].max(ex),
+                start[1].max(ey),
+            )
+        };
+
+        Some([raw_x0, raw_y0, raw_x1, raw_y1])
+    }
+
+    /// Clamps [`Self::resolved_raw_box`] to the document bounds `[0..canvas_w] x [0..canvas_h]`.
+    fn resolved_clamped_box(
+        &self,
+        shift_held: bool,
+        alt_held: bool,
+        canvas_w: f32,
+        canvas_h: f32,
+    ) -> Option<[f32; 4]> {
+        let [raw_x0, raw_y0, raw_x1, raw_y1] = self.resolved_raw_box(shift_held, alt_held)?;
+        Some([
+            raw_x0.clamp(0.0, canvas_w),
+            raw_y0.clamp(0.0, canvas_h),
+            raw_x1.clamp(0.0, canvas_w),
+            raw_y1.clamp(0.0, canvas_h),
+        ])
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -2707,7 +2867,7 @@ pub struct StudioController {
     proposal_split_x: f32,
     selection: SelectionMask,
     selection_op: SelectionOp,
-    selection_contours_doc: Vec<([f32; 2], [f32; 2])>,
+    selection_loops_doc: Vec<Vec<[f32; 2]>>,
     selection_revision: u64,
     active_selection_drag: Option<SelectionDragState>,
     free_transform: Option<FreeTransformSession>,
@@ -3141,7 +3301,7 @@ impl StudioController {
             proposal_split_x: 0.5,
             selection: SelectionMask::new_empty(CANVAS_W, CANVAS_H),
             selection_op: SelectionOp::Replace,
-            selection_contours_doc: Vec::new(),
+            selection_loops_doc: Vec::new(),
             selection_revision: 0,
             active_selection_drag: None,
             free_transform: None,
@@ -3522,6 +3682,9 @@ impl StudioController {
 
     pub fn set_shift_held(&mut self, held: bool) {
         self.shift_held = held;
+        if let Some(drag) = &mut self.active_selection_drag {
+            drag.sync_modifier_releases(self.shift_held, self.alt_held);
+        }
     }
 
     #[must_use]
@@ -3531,11 +3694,38 @@ impl StudioController {
 
     pub fn set_alt_held(&mut self, held: bool) {
         self.alt_held = held;
+        if let Some(drag) = &mut self.active_selection_drag {
+            drag.sync_modifier_releases(self.shift_held, self.alt_held);
+        }
     }
 
     pub fn set_canvas_nav_state(&mut self, nav: CanvasNavState) {
         self.nav_state = nav;
         self.alt_held = nav.alt_held;
+        if let Some(drag) = &mut self.active_selection_drag {
+            drag.sync_modifier_releases(self.shift_held, self.alt_held);
+        }
+    }
+
+    /// Returns the currently selected tool.
+    #[must_use]
+    pub const fn active_tool(&self) -> ActiveTool {
+        self.tool
+    }
+
+    /// Returns `true` while the user is actively dragging a marquee/ellipse/lasso selection.
+    #[must_use]
+    pub fn selection_drag_active(&self) -> bool {
+        self.active_selection_drag.is_some()
+    }
+
+    /// Cancels an in-progress selection drag without disturbing any committed selection mask.
+    pub fn cancel_selection_drag(&mut self) -> bool {
+        if self.active_selection_drag.take().is_some() {
+            self.drawing_active = false;
+            return true;
+        }
+        false
     }
 
     #[must_use]
@@ -4519,7 +4709,7 @@ impl StudioController {
     #[must_use]
     pub fn has_viewport_overlays(&self) -> bool {
         if self.symmetry.mode != SymmetryMode::None
-            || !self.selection_contours_doc.is_empty()
+            || !self.selection_loops_doc.is_empty()
             || self.active_selection_drag.is_some()
             || self.free_transform.is_some()
             || self.eyedropper_loupe.is_some()
@@ -5822,56 +6012,114 @@ impl StudioController {
             valid_selected_ids.sort_by_key(|n| n.0);
         }
 
-        let selection_segments_screen = self
-            .selection_contours_doc
+        let selection_loops_screen: Vec<Vec<[f32; 2]>> = self
+            .selection_loops_doc
             .iter()
-            .map(|&(a, b)| {
-                (
-                    self.doc_to_screen(a[0], a[1]),
-                    self.doc_to_screen(b[0], b[1]),
-                )
+            .map(|loop_pts| {
+                loop_pts
+                    .iter()
+                    .map(|&[dx, dy]| self.doc_to_screen(dx, dy))
+                    .collect()
             })
             .collect();
 
-        let (active_rect_preview_screen, active_lasso_preview_screen) =
-            match &self.active_selection_drag {
-                Some(SelectionDragState::Rect { start, current }) => {
-                    let x0 = start[0].min(current[0]);
-                    let y0 = start[1].min(current[1]);
-                    let x1 = start[0].max(current[0]);
-                    let y1 = start[1].max(current[1]);
-                    (
-                        Some([
-                            self.doc_to_screen(x0, y0),
-                            self.doc_to_screen(x1, y0),
-                            self.doc_to_screen(x1, y1),
-                            self.doc_to_screen(x0, y1),
-                        ]),
-                        Vec::new(),
+        let mut selection_segments_screen = Vec::new();
+        for loop_pts in &selection_loops_screen {
+            if loop_pts.len() >= 2 {
+                for i in 0..loop_pts.len() {
+                    selection_segments_screen
+                        .push((loop_pts[i], loop_pts[(i + 1) % loop_pts.len()]));
+                }
+            }
+        }
+
+        let (
+            active_rect_preview_screen,
+            active_lasso_preview_screen,
+            active_selection_preview_closed,
+            active_selection_drag_op,
+            active_selection_size_doc,
+        ) = match &self.active_selection_drag {
+            Some(drag @ SelectionDragState::Rect { .. }) => {
+                let [x0, y0, x1, y1] = drag
+                    .resolved_clamped_box(
+                        self.shift_held,
+                        self.alt_held,
+                        self.canvas_w as f32,
+                        self.canvas_h as f32,
                     )
-                }
-                Some(SelectionDragState::Ellipse { start, current }) => {
-                    let cx = (start[0] + current[0]) * 0.5;
-                    let cy = (start[1] + current[1]) * 0.5;
-                    let rx = (current[0] - start[0]).abs() * 0.5;
-                    let ry = (current[1] - start[1]).abs() * 0.5;
-                    let pts = (0..=32)
-                        .map(|i| {
-                            let a = (i as f32) * std::f32::consts::TAU / 32.0;
-                            self.doc_to_screen(cx + a.cos() * rx, cy + a.sin() * ry)
-                        })
-                        .collect();
-                    (None, pts)
-                }
-                Some(SelectionDragState::Lasso { points }) => (
+                    .unwrap_or([0.0; 4]);
+                let w = (x1.ceil() - x0.floor()).max(0.0) as u32;
+                let h = (y1.ceil() - y0.floor()).max(0.0) as u32;
+                (
+                    Some([
+                        self.doc_to_screen(x0, y0),
+                        self.doc_to_screen(x1, y0),
+                        self.doc_to_screen(x1, y1),
+                        self.doc_to_screen(x0, y1),
+                    ]),
+                    Vec::new(),
+                    true,
+                    Some(drag.op()),
+                    Some([w, h]),
+                )
+            }
+            Some(drag @ SelectionDragState::Ellipse { .. }) => {
+                // Keep unclamped ellipse geometry so 1:1 circles near canvas edges stay circular
+                // rather than squashing; rasterization clips pixels cleanly to the document bounds.
+                let [x0, y0, x1, y1] = drag
+                    .resolved_raw_box(self.shift_held, self.alt_held)
+                    .unwrap_or([0.0; 4]);
+                let cx = (x0 + x1) * 0.5;
+                let cy = (y0 + y1) * 0.5;
+                let rx = (x1 - x0) * 0.5;
+                let ry = (y1 - y0) * 0.5;
+                let w = (x1 - x0).max(0.0).round() as u32;
+                let h = (y1 - y0).max(0.0).round() as u32;
+                let pts = (0..64)
+                    .map(|i| {
+                        let a = (i as f32) * std::f32::consts::TAU / 64.0;
+                        self.doc_to_screen(cx + a.cos() * rx, cy + a.sin() * ry)
+                    })
+                    .collect();
+                (None, pts, true, Some(drag.op()), Some([w, h]))
+            }
+            Some(SelectionDragState::Lasso { points, op }) => {
+                let size_doc = if points.len() >= 2 {
+                    let mut min_x = f32::INFINITY;
+                    let mut min_y = f32::INFINITY;
+                    let mut max_x = f32::NEG_INFINITY;
+                    let mut max_y = f32::NEG_INFINITY;
+                    for &[px, py] in points {
+                        min_x = min_x.min(px);
+                        min_y = min_y.min(py);
+                        max_x = max_x.max(px);
+                        max_y = max_y.max(py);
+                    }
+                    let cx0 = min_x.clamp(0.0, self.canvas_w as f32);
+                    let cy0 = min_y.clamp(0.0, self.canvas_h as f32);
+                    let cx1 = max_x.clamp(0.0, self.canvas_w as f32);
+                    let cy1 = max_y.clamp(0.0, self.canvas_h as f32);
+                    Some([
+                        (cx1.ceil() - cx0.floor()).max(0.0) as u32,
+                        (cy1.ceil() - cy0.floor()).max(0.0) as u32,
+                    ])
+                } else {
+                    None
+                };
+                (
                     None,
                     points
                         .iter()
                         .map(|&[dx, dy]| self.doc_to_screen(dx, dy))
                         .collect(),
-                ),
-                None => (None, Vec::new()),
-            };
+                    false,
+                    Some(*op),
+                    size_doc,
+                )
+            }
+            None => (None, Vec::new(), false, None, None),
+        };
 
         let (
             free_transform_active,
@@ -6398,10 +6646,15 @@ impl StudioController {
             ],
             selection_op: self.selection_op,
             has_selection: !self.selection.is_empty(),
+            selection_drag_active: self.active_selection_drag.is_some(),
             selection_bounds: self.selection.bounds(),
+            selection_loops_screen,
             selection_segments_screen,
             active_rect_preview_screen,
             active_lasso_preview_screen,
+            active_selection_preview_closed,
+            active_selection_drag_op,
+            active_selection_size_doc,
             free_transform_active,
             transform_corners_screen,
             transform_rotate_knob_screen,
@@ -7795,9 +8048,17 @@ impl StudioController {
                 self.status_message = loc.pick("已全选画布", "Selected entire canvas").to_owned();
             }
             StudioAction::Deselect => {
+                self.cancel_selection_drag();
                 self.selection.clear();
                 self.rebuild_selection_contours();
                 self.status_message = loc.pick("已取消选区", "Selection cleared").to_owned();
+            }
+            StudioAction::CancelSelectionDrag => {
+                if self.cancel_selection_drag() {
+                    self.status_message = loc
+                        .pick("已取消选区拖拽", "Selection drag cancelled")
+                        .to_owned();
+                }
             }
             StudioAction::InvertSelection => {
                 self.selection.invert();
@@ -11339,35 +11600,80 @@ impl StudioController {
             return;
         }
 
+        if matches!(
+            self.tool,
+            ActiveTool::SelectRect | ActiveTool::SelectEllipse | ActiveTool::SelectLasso
+        ) {
+            let had_selection = !self.selection.is_empty();
+            let shift_selected_op = self.selection_op == SelectionOp::Replace
+                && had_selection
+                && self.shift_held
+                && !self.alt_held;
+            let alt_selected_op = self.selection_op == SelectionOp::Replace
+                && had_selection
+                && self.alt_held
+                && !self.shift_held;
+            let effective_op = if shift_selected_op {
+                SelectionOp::Add
+            } else if alt_selected_op {
+                SelectionOp::Subtract
+            } else {
+                self.selection_op
+            };
+            self.stroke_start_doc = Some([dx, dy]);
+            self.active_selection_drag = Some(match self.tool {
+                ActiveTool::SelectRect => SelectionDragState::Rect {
+                    start: [dx, dy],
+                    current: [dx, dy],
+                    last_screen: [sx, sy],
+                    op: effective_op,
+                    shift_selected_op,
+                    shift_released_since_start: false,
+                    alt_selected_op,
+                    alt_released_since_start: false,
+                },
+                ActiveTool::SelectEllipse => SelectionDragState::Ellipse {
+                    start: [dx, dy],
+                    current: [dx, dy],
+                    last_screen: [sx, sy],
+                    op: effective_op,
+                    shift_selected_op,
+                    shift_released_since_start: false,
+                    alt_selected_op,
+                    alt_released_since_start: false,
+                },
+                _ => SelectionDragState::Lasso {
+                    points: vec![[dx, dy]],
+                    op: effective_op,
+                },
+            });
+            self.drawing_active = true;
+            return;
+        }
+
         if dx < 0.0 || dy < 0.0 || dx >= self.canvas_w as f32 || dy >= self.canvas_h as f32 {
             return;
         }
         self.stroke_start_doc = Some([dx, dy]);
 
         match self.tool {
-            ActiveTool::SelectRect => {
-                self.active_selection_drag = Some(SelectionDragState::Rect {
-                    start: [dx, dy],
-                    current: [dx, dy],
-                });
-                self.drawing_active = true;
-            }
-            ActiveTool::SelectEllipse => {
-                self.active_selection_drag = Some(SelectionDragState::Ellipse {
-                    start: [dx, dy],
-                    current: [dx, dy],
-                });
-                self.drawing_active = true;
-            }
-            ActiveTool::SelectLasso => {
-                self.active_selection_drag = Some(SelectionDragState::Lasso {
-                    points: vec![[dx, dy]],
-                });
-                self.drawing_active = true;
-            }
+            ActiveTool::SelectRect | ActiveTool::SelectEllipse | ActiveTool::SelectLasso => {}
             ActiveTool::MagicWand => {
                 if let Ok(snap) = self.router.store().snapshot("main") {
                     let ref_layers = self.resolve_reference_layers(&snap, self.wand_sample_mode);
+                    let effective_op = if self.selection_op == SelectionOp::Replace
+                        && !self.selection.is_empty()
+                    {
+                        if self.shift_held && !self.alt_held {
+                            SelectionOp::Add
+                        } else if self.alt_held && !self.shift_held {
+                            SelectionOp::Subtract
+                        } else {
+                            self.selection_op
+                        }
+                    } else {
+                        self.selection_op
+                    };
                     let count = self.selection.apply_magic_wand_with_options(
                         &snap,
                         self.router.store().pool(),
@@ -11376,7 +11682,7 @@ impl StudioController {
                         self.wand_tolerance,
                         self.wand_close_gap_px,
                         self.wand_contiguous,
-                        self.selection_op,
+                        effective_op,
                     );
                     self.rebuild_selection_contours();
                     self.status_message = format!(
@@ -12316,21 +12622,58 @@ impl StudioController {
             self.last_doc_pos = Some([sdx, sdy]);
             return;
         }
-        if let Some(drag) = &mut self.active_selection_drag {
-            let clamped = [
-                dx.clamp(0.0, self.canvas_w as f32),
-                dy.clamp(0.0, self.canvas_h as f32),
-            ];
-            match drag {
-                SelectionDragState::Rect { current, .. }
-                | SelectionDragState::Ellipse { current, .. } => *current = clamped,
-                SelectionDragState::Lasso { points } => {
-                    if let Some(last) = points.last() {
-                        if (clamped[0] - last[0]).hypot(clamped[1] - last[1]) >= 2.5 {
-                            points.push(clamped);
+        if self.active_selection_drag.is_some() {
+            let space_reposition = self.nav_state.space_held;
+            let prev_screen = match &self.active_selection_drag {
+                Some(
+                    SelectionDragState::Rect { last_screen, .. }
+                    | SelectionDragState::Ellipse { last_screen, .. },
+                ) => Some(*last_screen),
+                _ => None,
+            };
+            // Reproject the previous screen point through the CURRENT viewport transform so a
+            // mid-drag pan/zoom/rotate never leaks viewport motion into Space repositioning.
+            let prev_doc = prev_screen.map(|[psx, psy]| self.screen_to_doc(psx, psy));
+            if let Some(drag) = &mut self.active_selection_drag {
+                drag.sync_modifier_releases(self.shift_held, self.alt_held);
+                match drag {
+                    SelectionDragState::Rect {
+                        start,
+                        current,
+                        last_screen,
+                        ..
+                    }
+                    | SelectionDragState::Ellipse {
+                        start,
+                        current,
+                        last_screen,
+                        ..
+                    } => {
+                        if space_reposition {
+                            if let Some([pdx, pdy]) = prev_doc {
+                                let ddx = dx - pdx;
+                                let ddy = dy - pdy;
+                                start[0] += ddx;
+                                start[1] += ddy;
+                                current[0] += ddx;
+                                current[1] += ddy;
+                            }
+                        } else {
+                            *current = [dx, dy];
                         }
-                    } else {
-                        points.push(clamped);
+                        *last_screen = [sx, sy];
+                    }
+                    SelectionDragState::Lasso { points, .. } => {
+                        // Preserve authored unclamped vertices so segments exiting and re-entering
+                        // the canvas keep exact edge intersections during scanline rasterization.
+                        let min_step = (2.0 / self.zoom.max(0.1)).clamp(0.75, 3.0);
+                        if let Some(last) = points.last() {
+                            if (dx - last[0]).hypot(dy - last[1]) >= min_step {
+                                points.push([dx, dy]);
+                            }
+                        } else {
+                            points.push([dx, dy]);
+                        }
                     }
                 }
             }
@@ -12650,46 +12993,52 @@ impl StudioController {
         }
 
         if let Some(drag) = self.active_selection_drag.take() {
-            match drag {
-                SelectionDragState::Rect { start, current } => {
-                    let x0 = start[0]
-                        .min(current[0])
-                        .floor()
-                        .clamp(0.0, self.canvas_w as f32) as u32;
-                    let y0 = start[1]
-                        .min(current[1])
-                        .floor()
-                        .clamp(0.0, self.canvas_h as f32) as u32;
-                    let x1 = start[0]
-                        .max(current[0])
-                        .ceil()
-                        .clamp(0.0, self.canvas_w as f32) as u32;
-                    let y1 = start[1]
-                        .max(current[1])
-                        .ceil()
-                        .clamp(0.0, self.canvas_h as f32) as u32;
+            let op = drag.op();
+            match &drag {
+                SelectionDragState::Rect { .. } => {
+                    let [bx0, by0, bx1, by1] = drag
+                        .resolved_clamped_box(
+                            self.shift_held,
+                            self.alt_held,
+                            self.canvas_w as f32,
+                            self.canvas_h as f32,
+                        )
+                        .unwrap_or([0.0; 4]);
+                    let x0 = bx0.floor().clamp(0.0, self.canvas_w as f32) as u32;
+                    let y0 = by0.floor().clamp(0.0, self.canvas_h as f32) as u32;
+                    let x1 = bx1.ceil().clamp(0.0, self.canvas_w as f32) as u32;
+                    let y1 = by1.ceil().clamp(0.0, self.canvas_h as f32) as u32;
                     if x1 > x0 && y1 > y0 {
                         self.selection
-                            .apply_rect(RectU32::new(x0, y0, x1 - x0, y1 - y0), self.selection_op);
-                    } else if self.selection_op == SelectionOp::Replace {
+                            .apply_rect(RectU32::new(x0, y0, x1 - x0, y1 - y0), op);
+                    } else if op == SelectionOp::Replace {
                         self.selection.clear();
                     }
                 }
-                SelectionDragState::Ellipse { start, current } => {
-                    let cx = (start[0] + current[0]) * 0.5;
-                    let cy = (start[1] + current[1]) * 0.5;
-                    let rx = (current[0] - start[0]).abs() * 0.5;
-                    let ry = (current[1] - start[1]).abs() * 0.5;
-                    if rx >= 0.5 && ry >= 0.5 {
-                        self.selection
-                            .apply_ellipse(cx, cy, rx, ry, self.selection_op);
-                    } else if self.selection_op == SelectionOp::Replace {
+                SelectionDragState::Ellipse { .. } => {
+                    let [bx0, by0, bx1, by1] = drag
+                        .resolved_raw_box(self.shift_held, self.alt_held)
+                        .unwrap_or([0.0; 4]);
+                    let cx = (bx0 + bx1) * 0.5;
+                    let cy = (by0 + by1) * 0.5;
+                    let rx = (bx1 - bx0) * 0.5;
+                    let ry = (by1 - by0) * 0.5;
+                    let overlaps_canvas = bx1 > 0.0
+                        && by1 > 0.0
+                        && bx0 < self.canvas_w as f32
+                        && by0 < self.canvas_h as f32;
+                    if rx >= 0.5 && ry >= 0.5 && overlaps_canvas {
+                        self.selection.apply_ellipse(cx, cy, rx, ry, op);
+                    } else if op == SelectionOp::Replace {
                         self.selection.clear();
                     }
                 }
-                SelectionDragState::Lasso { points } => {
-                    self.selection
-                        .apply_lasso_polygon(&points, self.selection_op);
+                SelectionDragState::Lasso { points, .. } => {
+                    if points.len() >= 3 {
+                        self.selection.apply_lasso_polygon(points, op);
+                    } else if op == SelectionOp::Replace {
+                        self.selection.clear();
+                    }
                 }
             }
             self.rebuild_selection_contours();
@@ -13932,7 +14281,7 @@ impl StudioController {
     }
 
     fn rebuild_selection_contours(&mut self) {
-        self.selection_contours_doc = self.selection.boundary_segments(2);
+        self.selection_loops_doc = self.selection.boundary_loops();
         self.selection_revision = self.selection_revision.wrapping_add(1);
         self.gpu_filter_preview_session = None;
         if self.gpu_filter_preview_spec.is_some() {
@@ -14073,7 +14422,9 @@ impl StudioController {
                 }
             }
             KeyCommand::CancelModal => {
-                if !self.active_vector_curve.is_empty() {
+                if self.active_selection_drag.is_some() {
+                    StudioAction::CancelSelectionDrag
+                } else if !self.active_vector_curve.is_empty() {
                     StudioAction::CancelActiveVectorCurve
                 } else if self.free_transform.is_some() {
                     StudioAction::CancelFreeTransform

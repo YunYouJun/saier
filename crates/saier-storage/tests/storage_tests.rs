@@ -1387,14 +1387,15 @@ fn replace_with_identity_rejects_swapped_empty_file() {
     let original_id = saier_storage::file_identity_from_handle(&f1).unwrap();
     drop(f1);
 
-    // Swap `dest_path` with a DIFFERENT 0-byte file (different inode/file-index, identical empty FNV-1a).
-    std::fs::remove_file(&dest_path).unwrap();
+    // Swap `dest_path` with a DIFFERENT 0-byte file (create before rename so ext4/NTFS cannot recycle the freed inode/file-index).
+    let replacement_path = tmp_dir.join("reserved-replacement.saier");
     let f2 = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&dest_path)
+        .open(&replacement_path)
         .unwrap();
     drop(f2);
+    std::fs::rename(&replacement_path, &dest_path).unwrap();
 
     let store = DocumentStore::new(64, 64, ColorProfile::default());
     let staging_dir = saier_storage::StagedProjectDir::create().unwrap();

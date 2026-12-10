@@ -693,6 +693,7 @@ fn begin_primary_canvas_gesture_with_modifiers(
         ctrl.apply_action(StudioAction::ClosePopovers, vw, vh);
         return;
     }
+    let marquee_selection = ctrl.active_tool().is_marquee_selection_tool();
     if (mods.ctrl || mods.gui) && mods.alt {
         let start_radius = ctrl.view_model().brush_radius;
         input.resizing_brush = true;
@@ -711,10 +712,11 @@ fn begin_primary_canvas_gesture_with_modifiers(
     } else if mods.space {
         input.panning = true;
         input.last_pan_pos = [px, py];
-    } else if mods.alt {
+    } else if mods.alt && !marquee_selection {
         input.eyedropper_active = true;
         ctrl.apply_action(StudioAction::PickColorAtScreen(px, py), vw, vh);
     } else if mods.shift
+        && !marquee_selection
         && !ctrl.free_transform_active()
         && ctrl.hit_test_ruler_handle_screen(px, py).is_none()
     {
@@ -835,6 +837,8 @@ fn replay_deferred_left_canvas_gesture(
     input.alt_held = pending.modifiers.alt;
     input.space_held = pending.modifiers.space;
     ctrl.set_shift_held(input.shift_held);
+    ctrl.set_alt_held(input.alt_held);
+    sync_nav_state(input, ctrl);
     begin_primary_canvas_gesture_with_modifiers(
         pending.x,
         pending.y,
@@ -870,6 +874,7 @@ fn replay_deferred_left_canvas_gesture(
     input.alt_held = saved_nav.1;
     input.space_held = saved_nav.2;
     ctrl.set_shift_held(input.shift_held);
+    ctrl.set_alt_held(input.alt_held);
     clear_nav_gestures_on_key_up(input, ctrl, !input.space_held);
     sync_nav_state(input, ctrl);
 }
@@ -1462,7 +1467,10 @@ fn handle_sdl_event(
                     pacer.request_redraw();
                 }
             } else if !wants_kb {
-                if let Some(code) = sdl_keycode_to_name(kc) {
+                if !repeat && kc == Keycode::Escape && ctrl.selection_drag_active() {
+                    ctrl.apply_action(StudioAction::CancelSelectionDrag, vw, vh);
+                    pacer.request_redraw();
+                } else if let Some(code) = sdl_keycode_to_name(kc) {
                     let chord = KeyChord {
                         code,
                         cmd_or_ctrl,

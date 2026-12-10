@@ -68,6 +68,7 @@ fn snapshot_clone_shares_arc_and_outline_strips_tiles() {
             transform: Affine2D::IDENTITY,
             bounds,
             mask_tiles: None,
+            media_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
             locked: false,
@@ -155,6 +156,7 @@ fn compositor_respects_clipping_mask_multiply_and_point_query() {
             transform: Affine2D::IDENTITY,
             bounds: compute_tile_bounds(&base_tiles),
             mask_tiles: None,
+            media_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
             locked: false,
@@ -185,6 +187,7 @@ fn compositor_respects_clipping_mask_multiply_and_point_query() {
             transform: Affine2D::IDENTITY,
             bounds: compute_tile_bounds(&clip_tiles),
             mask_tiles: None,
+            media_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
             locked: false,
@@ -274,6 +277,7 @@ fn sai2_blend_modes_shade_shine_linear_burn_darken_lighten() {
                 transform: Affine2D::IDENTITY,
                 bounds: compute_tile_bounds(&base_tiles),
                 mask_tiles: None,
+                media_tiles: None,
                 mask_enabled: true,
                 watercolor_fringe: 0.0,
                 locked: false,
@@ -300,6 +304,7 @@ fn sai2_blend_modes_shade_shine_linear_burn_darken_lighten() {
                 transform: Affine2D::IDENTITY,
                 bounds: compute_tile_bounds(&top_tiles),
                 mask_tiles: None,
+                media_tiles: None,
                 mask_enabled: true,
                 watercolor_fringe: 0.0,
                 locked: false,
@@ -407,6 +412,7 @@ fn selection_mask_rect_lasso_invert_and_magic_wand() {
             transform: Affine2D::IDENTITY,
             bounds: compute_tile_bounds(&tiles),
             mask_tiles: None,
+            media_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
             locked: false,
@@ -432,6 +438,82 @@ fn selection_mask_rect_lasso_invert_and_magic_wand() {
     assert_eq!(hit, 19 * 19);
     assert!(wand.is_selected(20, 20));
     assert!(!wand.is_selected(5, 5));
+}
+
+#[test]
+fn selection_boundary_loops_extracts_minimal_closed_polygons() {
+    // 1. Empty selection -> no loops
+    let mut sel = SelectionMask::new_empty(128, 128);
+    assert!(sel.boundary_loops().is_empty());
+
+    // 2. Rectangle -> exactly 1 closed loop of 4 exact corners (collinear runs merged)
+    sel.apply_rect(RectU32::new(10, 20, 50, 30), SelectionOp::Replace);
+    let loops = sel.boundary_loops();
+    assert_eq!(loops.len(), 1);
+    assert_eq!(
+        loops[0],
+        vec![[10.0, 20.0], [60.0, 20.0], [60.0, 50.0], [10.0, 50.0]]
+    );
+
+    // 3. Hollow rectangle (subtract inner box) -> 2 closed loops of 4 corners each
+    sel.apply_rect(RectU32::new(20, 25, 20, 10), SelectionOp::Subtract);
+    let hollow = sel.boundary_loops();
+    assert_eq!(hollow.len(), 2);
+    assert_eq!(hollow[0].len(), 4);
+    assert_eq!(hollow[1].len(), 4);
+
+    // 4. Diagonal checkerboard saddle -> 2 separate non-crossing 4-corner loops
+    let mut saddle = SelectionMask::new_empty(16, 16);
+    saddle.apply_rect(RectU32::new(4, 4, 2, 2), SelectionOp::Replace);
+    saddle.apply_rect(RectU32::new(6, 6, 2, 2), SelectionOp::Add);
+    let saddle_loops = saddle.boundary_loops();
+    assert_eq!(saddle_loops.len(), 2);
+    assert_eq!(saddle_loops[0].len(), 4);
+    assert_eq!(saddle_loops[1].len(), 4);
+
+    // 5. Full canvas selection -> 1 loop spanning exact canvas bounds
+    let full = SelectionMask::select_all(64, 48);
+    let full_loops = full.boundary_loops();
+    assert_eq!(full_loops.len(), 1);
+    assert_eq!(
+        full_loops[0],
+        vec![[0.0, 0.0], [64.0, 0.0], [64.0, 48.0], [0.0, 48.0]]
+    );
+
+    // 6. Pinched saddle (3x3 minus top-left (0,0) and center (1,1)): must split into 2 strictly
+    // simple loops with zero repeated vertices inside any loop.
+    let mut pinched = SelectionMask::new_empty(8, 8);
+    pinched.apply_rect(RectU32::new(0, 0, 3, 3), SelectionOp::Replace);
+    pinched.apply_rect(RectU32::new(0, 0, 1, 1), SelectionOp::Subtract);
+    pinched.apply_rect(RectU32::new(1, 1, 1, 1), SelectionOp::Subtract);
+    let pinched_loops = pinched.boundary_loops();
+    assert_eq!(pinched_loops.len(), 2);
+    for lp in &pinched_loops {
+        let mut uniq = lp
+            .iter()
+            .map(|&[x, y]| (x as i32, y as i32))
+            .collect::<Vec<_>>();
+        uniq.sort_unstable();
+        uniq.dedup();
+        assert_eq!(uniq.len(), lp.len(), "loop must not self-touch: {lp:?}");
+    }
+
+    // 7. Thin 1px horizontal stripes across 512x512 (every even row selected): step-1 exceeds
+    // edge budget, coarse fallback uses block-OR so contour stays visible and bounded.
+    let mut stripes = SelectionMask::new_empty(512, 512);
+    for y in (0..512).step_by(2) {
+        stripes.apply_rect(RectU32::new(0, y, 512, 1), SelectionOp::Add);
+    }
+    let stripe_loops = stripes.boundary_loops();
+    assert!(
+        !stripe_loops.is_empty(),
+        "thin stripe fallback must preserve a visible contour"
+    );
+    let total_verts: usize = stripe_loops.iter().map(Vec::len).sum();
+    assert!(
+        total_verts <= 32_768,
+        "fallback contour vertices must stay bounded, got {total_verts}"
+    );
 }
 
 #[test]
@@ -477,6 +559,7 @@ fn composite_roi_with_layer_override_matches_committed_snapshot() {
             transform: Affine2D::IDENTITY,
             bounds: compute_tile_bounds(&base_tiles),
             mask_tiles: None,
+            media_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
             locked: false,
@@ -503,6 +586,7 @@ fn composite_roi_with_layer_override_matches_committed_snapshot() {
             transform: Affine2D::IDENTITY,
             bounds: compute_tile_bounds(&top_tiles),
             mask_tiles: None,
+            media_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
             locked: false,
@@ -620,6 +704,7 @@ fn hsl_blends_passthrough_adjustment_mask_fringe_and_transform() {
             transform: Affine2D::IDENTITY,
             bounds: compute_tile_bounds(&base_tiles),
             mask_tiles: Some(Arc::new(mask_tiles)),
+            media_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.85,
             locked: false,
@@ -648,6 +733,7 @@ fn hsl_blends_passthrough_adjustment_mask_fringe_and_transform() {
             transform: Affine2D::IDENTITY,
             bounds: Rect::EMPTY,
             mask_tiles: None,
+            media_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
             locked: false,
@@ -672,6 +758,7 @@ fn hsl_blends_passthrough_adjustment_mask_fringe_and_transform() {
             transform: Affine2D::IDENTITY,
             bounds: Rect::EMPTY,
             mask_tiles: None,
+            media_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
             locked: false,
@@ -710,6 +797,7 @@ fn hsl_blends_passthrough_adjustment_mask_fringe_and_transform() {
             transform: Affine2D([1.0, 0.0, 0.0, 1.0, 20.0, 0.0]),
             bounds: compute_tile_bounds(&top_tiles),
             mask_tiles: None,
+            media_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
             locked: false,
@@ -797,6 +885,7 @@ fn tone_curves_lut_and_adjustment_layer_modify_midtones() {
             transform: Affine2D::IDENTITY,
             bounds: Rect::EMPTY,
             mask_tiles: None,
+            media_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
             locked: false,
@@ -821,6 +910,7 @@ fn tone_curves_lut_and_adjustment_layer_modify_midtones() {
             transform: Affine2D::IDENTITY,
             bounds: Rect::EMPTY,
             mask_tiles: None,
+            media_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
             locked: false,
@@ -847,6 +937,7 @@ fn tone_curves_lut_and_adjustment_layer_modify_midtones() {
             transform: Affine2D::IDENTITY,
             bounds: Rect::EMPTY,
             mask_tiles: None,
+            media_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
             locked: false,
@@ -929,6 +1020,7 @@ fn sai2_blend_modes_paper_texture_ellipse_and_magic_wand_options() {
             transform: Affine2D::IDENTITY,
             bounds: Rect::EMPTY,
             mask_tiles: None,
+            media_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
             locked: false,
@@ -1070,6 +1162,7 @@ fn codex_ruler_layer_does_not_break_clipping_stack_and_wand_seed_works() {
             transform: Affine2D::IDENTITY,
             bounds: Rect::EMPTY,
             mask_tiles: None,
+            media_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
             locked: false,
@@ -1096,6 +1189,7 @@ fn codex_ruler_layer_does_not_break_clipping_stack_and_wand_seed_works() {
             transform: Affine2D::IDENTITY,
             bounds: Rect::EMPTY,
             mask_tiles: None,
+            media_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
             locked: false,
@@ -1120,6 +1214,7 @@ fn codex_ruler_layer_does_not_break_clipping_stack_and_wand_seed_works() {
             transform: Affine2D::IDENTITY,
             bounds: Rect::EMPTY,
             mask_tiles: None,
+            media_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
             locked: false,
@@ -1171,6 +1266,7 @@ fn codex_ruler_layer_does_not_break_clipping_stack_and_wand_seed_works() {
             transform: Affine2D::IDENTITY,
             bounds: Rect::EMPTY,
             mask_tiles: None,
+            media_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
             locked: false,

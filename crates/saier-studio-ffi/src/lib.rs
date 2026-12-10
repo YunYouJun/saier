@@ -12,8 +12,8 @@ use saier_gpu::{GpuConfig, SwapchainLatencyMode};
 use saier_gpu::{GpuEngine, PresentRenderer};
 use saier_scene::NodeId;
 use saier_studio::controller::{
-    publish_staged_project_checked, SaveConflictPolicy, StudioAction, StudioController, NAV_SIZE,
-    THUMB_SIZE,
+    publish_staged_project_checked, ActiveTool, SaveConflictPolicy, StudioAction, StudioController,
+    NAV_SIZE, THUMB_SIZE,
 };
 use saier_studio::cursor::CanvasNavState;
 use saier_studio::i18n::Locale;
@@ -537,7 +537,14 @@ pub unsafe extern "C" fn saier_studio_pointer_move(
     if let Some(studio) = unsafe { handle.as_mut() } {
         studio.ctrl.set_cursor_pos(Some([sx, sy]));
         studio.ctrl.move_pointer(sx, sy, pressure, timestamp_ms);
-        if studio.ctrl.free_transform_active() || studio.ctrl.ruler_drag_active() {
+        if studio.ctrl.free_transform_active()
+            || studio.ctrl.ruler_drag_active()
+            || studio.ctrl.selection_drag_active()
+            || matches!(
+                studio.ctrl.active_tool(),
+                ActiveTool::SelectionPen | ActiveTool::SelectionEraser
+            )
+        {
             studio.bump_revision();
         }
     }
@@ -650,6 +657,9 @@ pub unsafe extern "C" fn saier_studio_set_modifiers(
             ctrl_or_gui_held: ctrl || cmd,
             ..CanvasNavState::default()
         });
+        if studio.ctrl.selection_drag_active() {
+            studio.bump_revision();
+        }
     }
 }
 
@@ -2357,6 +2367,124 @@ mod tests {
                 buf0, buf1,
                 "reopened split preview must reflect edits made while off"
             );
+
+            run_cmd(handle, r#"{"type":"discard_owned_autosaves"}"#);
+            saier_studio_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn ffi_selection_drag_bumps_revision_and_emits_live_previews_and_loops() {
+        let _env_guard = FFI_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _data_guard = IsolatedAppDataDirGuard::enter("selection_drag_live");
+        std::env::set_var("SAIER_DISABLE_PREFS", "1");
+
+        unsafe {
+            let handle = saier_studio_create();
+            saier_studio_resize_viewport(handle, 1280, 800, 1280.0, 800.0);
+
+            let run_cmd = |h: *mut SaierStudioHandle, json: &str| -> bool {
+                let c = CString::new(json).unwrap();
+                saier_studio_dispatch_command_json(h, c.as_ptr())
+            };
+            let snap_json = |h: *mut SaierStudioHandle| -> serde_json::Value {
+                let ptr = saier_studio_copy_state_json(h);
+                assert!(!ptr.is_null());
+                let s = CStr::from_ptr(ptr).to_str().unwrap().to_owned();
+                saier_studio_free_string(ptr);
+                serde_json::from_str(&s).unwrap()
+            };
+
+            // 1. Rect selection: pointer_move must bump revision & stream live rect preview + size.
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"select_tool","tool":"select_rect"}"#
+            ));
+            saier_studio_pointer_begin(handle, 400.0, 260.0, 1.0, 10.0);
+            let rev_begin = saier_studio_get_state_revision(handle);
+            saier_studio_pointer_move(handle, 580.0, 350.0, 1.0, 26.0);
+            let rev_move = saier_studio_get_state_revision(handle);
+            assert!(
+                rev_move > rev_begin,
+                "pointer_move during selection drag must bump state_revision for live overlay sync"
+            );
+            let drag_snap = snap_json(handle);
+            assert_eq!(drag_snap["selection_drag_active"], true);
+            assert!(drag_snap["active_rect_preview_screen"].is_array());
+            let rect_size = drag_snap["active_selection_size_doc"].as_array().unwrap();
+            assert_ne!(rect_size[0], rect_size[1]);
+
+            // Modifiers during selection drag must bump revision AND update emitted geometry to 1:1.
+            saier_studio_set_modifiers(handle, true, false, false, false, false);
+            assert!(saier_studio_get_state_revision(handle) > rev_move);
+            let sq_snap = snap_json(handle);
+            let sq_size = sq_snap["active_selection_size_doc"].as_array().unwrap();
+            assert_eq!(
+                sq_size[0], sq_size[1],
+                "Shift mid-drag must update emitted active_selection_size_doc to 1:1"
+            );
+            saier_studio_set_modifiers(handle, false, false, false, false, false);
+
+            saier_studio_pointer_end(handle);
+            let committed_snap = snap_json(handle);
+            assert_eq!(committed_snap["has_selection"], true);
+            assert_eq!(committed_snap["selection_drag_active"], false);
+            let loops = committed_snap["selection_loops_screen"].as_array().unwrap();
+            assert_eq!(loops.len(), 1);
+            assert_eq!(loops[0].as_array().unwrap().len(), 4);
+
+            // 2. Ellipse selection streams closed active_lasso_preview_screen while dragging.
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"select_tool","tool":"select_ellipse"}"#
+            ));
+            saier_studio_pointer_begin(handle, 420.0, 280.0, 1.0, 40.0);
+            let rev_eb = saier_studio_get_state_revision(handle);
+            saier_studio_pointer_move(handle, 540.0, 360.0, 1.0, 56.0);
+            assert!(saier_studio_get_state_revision(handle) > rev_eb);
+            let ellipse_snap = snap_json(handle);
+            assert_eq!(ellipse_snap["active_selection_preview_closed"], true);
+            assert_eq!(
+                ellipse_snap["active_lasso_preview_screen"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                64
+            );
+            assert!(run_cmd(handle, r#"{"type":"cancel_selection_drag"}"#));
+            let after_cancel = snap_json(handle);
+            assert_eq!(after_cancel["selection_drag_active"], false);
+            assert_eq!(after_cancel["has_selection"], true);
+
+            // 3. Lasso selection streams open polyline preview while dragging.
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"select_tool","tool":"select_lasso"}"#
+            ));
+            saier_studio_pointer_begin(handle, 400.0, 260.0, 1.0, 70.0);
+            saier_studio_pointer_move(handle, 480.0, 260.0, 1.0, 86.0);
+            saier_studio_pointer_move(handle, 440.0, 340.0, 1.0, 102.0);
+            let lasso_snap = snap_json(handle);
+            assert_eq!(lasso_snap["active_selection_preview_closed"], false);
+            assert!(
+                lasso_snap["active_lasso_preview_screen"]
+                    .as_array()
+                    .unwrap()
+                    .len()
+                    >= 3
+            );
+            saier_studio_pointer_end(handle);
+
+            // 4. SelectionPen live painting bumps revision and updates loops on pointer_move.
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"select_tool","tool":"selection_pen"}"#
+            ));
+            saier_studio_pointer_begin(handle, 500.0, 300.0, 1.0, 120.0);
+            let rev_sp = saier_studio_get_state_revision(handle);
+            saier_studio_pointer_move(handle, 530.0, 310.0, 1.0, 136.0);
+            assert!(saier_studio_get_state_revision(handle) > rev_sp);
+            saier_studio_pointer_end(handle);
 
             run_cmd(handle, r#"{"type":"discard_owned_autosaves"}"#);
             saier_studio_destroy(handle);

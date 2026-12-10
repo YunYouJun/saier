@@ -5723,12 +5723,107 @@ fn render_ai_proposal_bar(
         });
 }
 
+fn clip_segment_to_rect(a: Pos2, b: Pos2, rect: Rect) -> Option<(f32, f32)> {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let mut t0 = 0.0_f32;
+    let mut t1 = 1.0_f32;
+    let checks = [
+        (-dx, a.x - rect.min.x),
+        (dx, rect.max.x - a.x),
+        (-dy, a.y - rect.min.y),
+        (dy, rect.max.y - a.y),
+    ];
+    for (p, q) in checks {
+        if p.abs() <= 1e-6 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                t0 = t0.max(r);
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                t1 = t1.min(r);
+            }
+        }
+    }
+    (t0 < t1).then_some((t0, t1))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stroke_dashed_polyline(
+    painter: &egui::Painter,
+    pts: &[Pos2],
+    closed: bool,
+    dash_len: f32,
+    gap_len: f32,
+    phase: f32,
+    stroke: Stroke,
+    clip_rect: Rect,
+) {
+    let n = pts.len();
+    if n < 2 || dash_len <= 0.0 {
+        return;
+    }
+    let period = dash_len + gap_len.max(0.0);
+    if period <= 1e-4 {
+        return;
+    }
+    let padded_clip = clip_rect.expand(stroke.width.max(2.0));
+    let edge_count = if closed { n } else { n - 1 };
+    let mut total_dist = 0.0_f32;
+
+    for i in 0..edge_count {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        let edge_len = a.distance(b);
+        if edge_len <= 1e-4 {
+            continue;
+        }
+        if let Some((t_enter, t_exit)) = clip_segment_to_rect(a, b, padded_clip) {
+            let mut along = t_enter * edge_len;
+            let end_along = t_exit * edge_len;
+            let mut cursor = (total_dist + along + phase).rem_euclid(period);
+            while along < end_along - 1e-4 {
+                let rem_edge = end_along - along;
+                if cursor < dash_len {
+                    let step = rem_edge.min(dash_len - cursor);
+                    let t0 = along / edge_len;
+                    let t1 = (along + step) / edge_len;
+                    painter.line_segment([a.lerp(b, t0), a.lerp(b, t1)], stroke);
+                    along += step;
+                    cursor = (cursor + step).rem_euclid(period);
+                } else {
+                    let step = rem_edge.min(period - cursor);
+                    along += step;
+                    cursor = (cursor + step).rem_euclid(period);
+                }
+            }
+        }
+        total_dist += edge_len;
+    }
+}
+
 fn draw_selection_overlay(
     ctx: &egui::Context,
     p: &ThemePalette,
     vm: &StudioViewModel,
     canvas_rect: Rect,
 ) {
+    let has_committed = !vm.selection_loops_screen.is_empty();
+    let has_rect_preview = vm.active_rect_preview_screen.is_some();
+    let has_lasso_preview = vm.active_lasso_preview_screen.len() >= 2;
+    if !has_committed && !has_rect_preview && !has_lasso_preview {
+        return;
+    }
+
     let painter = ctx
         .layer_painter(LayerId::new(
             Order::Foreground,
@@ -5736,33 +5831,164 @@ fn draw_selection_overlay(
         ))
         .with_clip_rect(canvas_rect);
 
-    if !vm.selection_segments_screen.is_empty() {
-        let phase = (ctx.input(|i| i.time) * 8.0) as usize;
-        for (idx, &(a, b)) in vm.selection_segments_screen.iter().enumerate() {
-            let white = (idx + phase).is_multiple_of(2);
-            let col = if white {
-                Color32::from_white_alpha(235)
-            } else {
-                Color32::from_black_alpha(220)
-            };
-            painter.line_segment(
-                [Pos2::new(a[0], a[1]), Pos2::new(b[0], b[1])],
-                Stroke::new(1.4, col),
-            );
+    let ants_period = 10.0_f32;
+    let ants_phase = -((ctx.input(|i| i.time) * 16.0) as f32).rem_euclid(ants_period);
+    let dark_stroke = Stroke::new(1.2, Color32::from_black_alpha(205));
+    let light_stroke = Stroke::new(1.0, Color32::from_white_alpha(245));
+
+    // 1. Committed selection marching ants (continuous closed pixel-grid loops)
+    for loop_pts in &vm.selection_loops_screen {
+        if loop_pts.len() < 3 {
+            continue;
         }
+        let pts: Vec<Pos2> = loop_pts.iter().map(|&[x, y]| Pos2::new(x, y)).collect();
+        painter.add(Shape::closed_line(pts.clone(), dark_stroke));
+        stroke_dashed_polyline(
+            &painter,
+            &pts,
+            true,
+            5.0,
+            5.0,
+            ants_phase,
+            light_stroke,
+            canvas_rect,
+        );
     }
+
+    // 2. Real-time active drag preview (dashed dual-contrast outline + subtle fill tint + live HUD)
+    let is_subtract = vm.active_selection_drag_op == Some(SelectionOp::Subtract);
+    let preview_fill = if is_subtract {
+        Color32::from_rgba_unmultiplied(239, 68, 68, 26)
+    } else {
+        Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 22)
+    };
+    let mut hud_anchor: Option<Pos2> = None;
 
     if let Some(quad) = vm.active_rect_preview_screen {
         let pts: Vec<Pos2> = quad.iter().map(|&[x, y]| Pos2::new(x, y)).collect();
-        painter.add(Shape::closed_line(pts, Stroke::new(1.5, p.accent)));
+        painter.add(Shape::convex_polygon(
+            pts.clone(),
+            preview_fill,
+            Stroke::NONE,
+        ));
+        painter.add(Shape::closed_line(pts.clone(), dark_stroke));
+        stroke_dashed_polyline(
+            &painter,
+            &pts,
+            true,
+            5.0,
+            4.0,
+            ants_phase,
+            light_stroke,
+            canvas_rect,
+        );
+        hud_anchor = Some(pts[2]);
     }
-    if vm.active_lasso_preview_screen.len() >= 2 {
+
+    if has_lasso_preview {
         let pts: Vec<Pos2> = vm
             .active_lasso_preview_screen
             .iter()
             .map(|&[x, y]| Pos2::new(x, y))
             .collect();
-        painter.add(Shape::line(pts, Stroke::new(1.5, p.accent)));
+        if vm.active_selection_preview_closed {
+            painter.add(Shape::convex_polygon(
+                pts.clone(),
+                preview_fill,
+                Stroke::NONE,
+            ));
+            painter.add(Shape::closed_line(pts.clone(), dark_stroke));
+            stroke_dashed_polyline(
+                &painter,
+                &pts,
+                true,
+                5.0,
+                4.0,
+                ants_phase,
+                light_stroke,
+                canvas_rect,
+            );
+            let mut max_x = f32::NEG_INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for pt in &pts {
+                max_x = max_x.max(pt.x);
+                max_y = max_y.max(pt.y);
+            }
+            hud_anchor = Some(Pos2::new(max_x, max_y));
+        } else {
+            // Subtle closing chord so the user sees how the lasso polygon will close on release.
+            if let (Some(&first), Some(&last)) = (pts.first(), pts.last()) {
+                let chord = [last, first];
+                stroke_dashed_polyline(
+                    &painter,
+                    &chord,
+                    false,
+                    3.0,
+                    4.0,
+                    0.0,
+                    Stroke::new(1.0, Color32::from_black_alpha(110)),
+                    canvas_rect,
+                );
+                stroke_dashed_polyline(
+                    &painter,
+                    &chord,
+                    false,
+                    3.0,
+                    4.0,
+                    1.5,
+                    Stroke::new(1.0, Color32::from_white_alpha(165)),
+                    canvas_rect,
+                );
+                painter.circle(
+                    first,
+                    3.0,
+                    Color32::from_white_alpha(235),
+                    Stroke::new(1.2, Color32::from_black_alpha(200)),
+                );
+                hud_anchor = Some(last);
+            }
+            painter.add(Shape::line(pts.clone(), dark_stroke));
+            stroke_dashed_polyline(
+                &painter,
+                &pts,
+                false,
+                5.0,
+                4.0,
+                ants_phase,
+                light_stroke,
+                canvas_rect,
+            );
+        }
+    }
+
+    if let (Some([w, h]), Some(anchor)) = (vm.active_selection_size_doc, hud_anchor) {
+        if w > 0 || h > 0 {
+            let prefix = match vm.active_selection_drag_op {
+                Some(SelectionOp::Add) => "+ ",
+                Some(SelectionOp::Subtract) => "− ",
+                _ => "",
+            };
+            let label = format!("{prefix}{w} × {h} px");
+            let font_id = egui::FontId::new(11.0, FontFamily::Monospace);
+            let galley = painter.layout_no_wrap(label, font_id, Color32::from_white_alpha(245));
+            let pad = Vec2::new(7.0, 3.5);
+            let pill_size = galley.size() + pad * 2.0;
+            let raw_pos = Pos2::new(anchor.x + 12.0, anchor.y + 12.0);
+            let min_x = canvas_rect.min.x + 8.0;
+            let min_y = canvas_rect.min.y + 8.0;
+            let max_x = (canvas_rect.max.x - pill_size.x - 8.0).max(min_x);
+            let max_y = (canvas_rect.max.y - pill_size.y - 8.0).max(min_y);
+            let pill_min = Pos2::new(raw_pos.x.clamp(min_x, max_x), raw_pos.y.clamp(min_y, max_y));
+            let pill_rect = Rect::from_min_size(pill_min, pill_size);
+            painter.rect(
+                pill_rect,
+                CornerRadius::same(6),
+                Color32::from_black_alpha(190),
+                Stroke::new(1.0, Color32::from_white_alpha(48)),
+                egui::StrokeKind::Inside,
+            );
+            painter.galley(pill_min + pad, galley, Color32::WHITE);
+        }
     }
 }
 

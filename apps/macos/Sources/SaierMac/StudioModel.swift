@@ -415,8 +415,21 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
     var symmetryAxisScreen: [Float] = [0, 0]
     var rulerMode: String = "none"
     var hasSelection: Bool = false
+    var selectionOp: String? = nil
+    var selectionDragActive: Bool? = nil
+    var selectionLoopsScreen: [[[Float]]]? = nil
     var selectionSegmentsScreen: [[Float]] = []
     var activeRectPreviewScreen: [[Float]]? = nil
+    var activeLassoPreviewScreen: [[Float]]? = nil
+    var activeSelectionPreviewClosed: Bool? = nil
+    var activeSelectionDragOp: String? = nil
+    var activeSelectionSizeDoc: [UInt32]? = nil
+
+    var resolvedSelectionOp: String { selectionOp ?? "replace" }
+    var isSelectionDragActive: Bool { selectionDragActive ?? false }
+    var resolvedSelectionLoopsScreen: [[[Float]]] { selectionLoopsScreen ?? [] }
+    var resolvedActiveLassoPreviewScreen: [[Float]] { activeLassoPreviewScreen ?? [] }
+    var isActiveSelectionPreviewClosed: Bool { activeSelectionPreviewClosed ?? false }
     var freeTransformActive: Bool = false
     var transformMode: String = "scale_rotate"
     var transformCornersScreen: [[Float]]? = nil
@@ -554,8 +567,15 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
         case symmetryAxisScreen = "symmetry_axis_screen"
         case rulerMode = "ruler_mode"
         case hasSelection = "has_selection"
+        case selectionOp = "selection_op"
+        case selectionDragActive = "selection_drag_active"
+        case selectionLoopsScreen = "selection_loops_screen"
         case selectionSegmentsScreen = "selection_segments_screen"
         case activeRectPreviewScreen = "active_rect_preview_screen"
+        case activeLassoPreviewScreen = "active_lasso_preview_screen"
+        case activeSelectionPreviewClosed = "active_selection_preview_closed"
+        case activeSelectionDragOp = "active_selection_drag_op"
+        case activeSelectionSizeDoc = "active_selection_size_doc"
         case freeTransformActive = "free_transform_active"
         case transformMode = "transform_mode"
         case transformCornersScreen = "transform_corners_screen"
@@ -2554,8 +2574,10 @@ final class StudioModel {
     func setSymmetryRadialCount(_ count: UInt8) { dispatch(["type": "set_symmetry_radial_count", "count": Int(count)]) }
     func setRulerMode(_ mode: String) { dispatch(["type": "set_ruler_mode", "mode": mode]) }
 
+    func setSelectionOp(_ op: String) { dispatch(["type": "set_selection_op", "op": op]) }
     func selectAll() { dispatch(["type": "select_all"]) }
     func deselect() { dispatch(["type": "deselect"]) }
+    func cancelSelectionDrag() { dispatch(["type": "cancel_selection_drag"]) }
     func invertSelection() { dispatch(["type": "invert_selection"]) }
 
     func addLayerMask(_ id: UInt64) { dispatch(["type": "add_layer_mask", "id": id]) }

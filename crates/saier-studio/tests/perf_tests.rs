@@ -562,7 +562,9 @@ fn gpu_wet_mix_4096_250px_meets_realtime_budget() {
     let present_readback_ms = t_present.elapsed().as_secs_f64() * 1000.0;
     assert!(
         presented_rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|px| px[2] > px[0].saturating_add(10)),
         "presented viewport did not contain rendered blue wet-mix stroke"
     );

@@ -1847,7 +1847,9 @@ fn decode_sai2_name(val: &[u8]) -> String {
         let needed = char_count.saturating_mul(2);
         if char_count > 0 && 2 + needed <= val.len() {
             let units: Vec<u16> = val[2..2 + needed]
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .take_while(|&u| u != 0)
                 .collect();
@@ -1856,7 +1858,9 @@ fn decode_sai2_name(val: &[u8]) -> String {
     }
     if val.len().is_multiple_of(2) && val.len() >= 2 {
         let units: Vec<u16> = val
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .take_while(|&u| u != 0)
             .collect();

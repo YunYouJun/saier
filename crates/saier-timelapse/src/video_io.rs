@@ -223,7 +223,7 @@ fn patch_moov_chunk_offsets(
                 if payload.len() != expected {
                     return None;
                 }
-                for entry in payload[8..].chunks_exact_mut(4) {
+                for entry in payload[8..].as_chunks_mut::<4>().0 {
                     let old = u32::from_be_bytes([entry[0], entry[1], entry[2], entry[3]]);
                     let updated = u64::from(old).checked_add(delta)?;
                     let updated32 = u32::try_from(updated).ok()?;
@@ -241,7 +241,7 @@ fn patch_moov_chunk_offsets(
                 if payload.len() != expected {
                     return None;
                 }
-                for entry in payload[8..].chunks_exact_mut(8) {
+                for entry in payload[8..].as_chunks_mut::<8>().0 {
                     let old = u64::from_be_bytes([
                         entry[0], entry[1], entry[2], entry[3], entry[4], entry[5], entry[6],
                         entry[7],

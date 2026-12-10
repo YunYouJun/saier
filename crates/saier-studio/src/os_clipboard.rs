@@ -56,7 +56,7 @@ pub fn premul_linear_u16_to_straight_srgb_rgba8(pixels: &[[u16; 4]]) -> Vec<u8> 
 #[must_use]
 pub fn straight_srgb_rgba8_to_premul_linear_u16(rgba8: &[u8]) -> Vec<[u16; 4]> {
     let mut out = Vec::with_capacity(rgba8.len() / 4);
-    for px in rgba8.chunks_exact(4) {
+    for px in rgba8.as_chunks::<4>().0 {
         let a = f32::from(px[3]) / 255.0;
         if a <= 1e-4 {
             out.push([0, 0, 0, 0]);
@@ -116,7 +116,12 @@ pub fn encode_rgba8_to_dibv5(width: u32, height: u32, rgba8: &[u8]) -> Result<Ve
         let src_row = &rgba8[y * row_bytes..(y + 1) * row_bytes];
         let dst_y = (height as usize) - 1 - y;
         let dst_row = &mut pixels_out[dst_y * row_bytes..(dst_y + 1) * row_bytes];
-        for (src_px, dst_px) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+        for (src_px, dst_px) in src_row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+        {
             if src_px[3] == 0 {
                 dst_px.copy_from_slice(&[0, 0, 0, 0]);
             } else {
@@ -280,7 +285,12 @@ pub fn decode_dib_to_rgba8(bytes: &[u8]) -> Result<OsClipboardImage, String> {
             let src_row =
                 &pixel_data[src_y * row_stride..src_y * row_stride + (width as usize) * 3];
             let dst_row = &mut rgba8[dst_y * dst_row_bytes..(dst_y + 1) * dst_row_bytes];
-            for (bgr, dst) in src_row.chunks_exact(3).zip(dst_row.chunks_exact_mut(4)) {
+            for (bgr, dst) in src_row
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+            {
                 dst[0] = bgr[2];
                 dst[1] = bgr[1];
                 dst[2] = bgr[0];
@@ -311,7 +321,12 @@ pub fn decode_dib_to_rgba8(bytes: &[u8]) -> Result<OsClipboardImage, String> {
         };
         let src_row = &pixel_data[src_y * row_stride..src_y * row_stride + dst_row_bytes];
         let dst_row = &mut rgba8[dst_y * dst_row_bytes..(dst_y + 1) * dst_row_bytes];
-        for (src_px, dst_px) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+        for (src_px, dst_px) in src_row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+        {
             let word = u32::from_le_bytes([src_px[0], src_px[1], src_px[2], src_px[3]]);
             let r = extract_masked_u8(word, r_mask);
             let g = extract_masked_u8(word, g_mask);
@@ -333,7 +348,7 @@ pub fn decode_dib_to_rgba8(bytes: &[u8]) -> Result<OsClipboardImage, String> {
 
     // Standard 32-bit BI_RGB / BI_BITFIELDS without an explicit alpha mask often leaves byte 3 as 0x00.
     if a_mask == 0 && implicit_alpha_mask != 0 && !any_non_zero_alpha {
-        for dst_px in rgba8.chunks_exact_mut(4) {
+        for dst_px in rgba8.as_chunks_mut::<4>().0 {
             dst_px[3] = 255;
         }
     }
@@ -387,11 +402,15 @@ pub fn decode_clipboard_png_rgba8(bytes: &[u8]) -> Result<OsClipboardImage, Stri
     let rgba8: Vec<u8> = match frame.color_type {
         png::ColorType::Rgba => raw.to_vec(),
         png::ColorType::Rgb => raw
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .flat_map(|px| [px[0], px[1], px[2], 255])
             .collect(),
         png::ColorType::GrayscaleAlpha => raw
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .flat_map(|px| [px[0], px[0], px[0], px[1]])
             .collect(),
         png::ColorType::Grayscale => raw.iter().flat_map(|&v| [v, v, v, 255]).collect(),

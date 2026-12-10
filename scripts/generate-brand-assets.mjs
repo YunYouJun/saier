@@ -3,14 +3,16 @@ import { copyFile, readFile, writeFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { chromium } from '@playwright/test'
 
-// Legacy six-color S exports only. The selected app artwork is tracked in
-// site/app/constants/brand.ts and YunLeFun/icons; do not replace it with these.
+// Local vector fallback & favicon exports derived from the rainbow brush SVG.
+// The primary raster app artwork is tracked in site/app/constants/brand.ts and YunLeFun/icons.
 // Uses the existing Playwright dependency; no additional graphics tools needed.
 const sitePublic = new URL('../site/public/', import.meta.url)
 const docsPublic = new URL('../docs/public/', import.meta.url)
-const source = new URL('logo.svg', sitePublic)
+const source = new URL('favicon-brush-v1.svg', sitePublic)
 const svg = await readFile(source, 'utf8')
+await copyFile(source, new URL('logo.svg', sitePublic))
 await copyFile(source, new URL('favicon.svg', sitePublic))
+await copyFile(source, new URL('favicon-brush-v1.svg', docsPublic))
 await copyFile(source, new URL('logo.svg', docsPublic))
 await copyFile(source, new URL('favicon.svg', docsPublic))
 
@@ -21,9 +23,9 @@ try {
   async function render(size, { maskable = false, opaque = false } = {}) {
     await page.setViewportSize({ width: size, height: size })
     const artwork = maskable
-      ? `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><rect width="128" height="128" fill="#fff"/><svg viewBox="0 0 128 128" x="16" y="16" width="96" height="96">${svg.replace(/<svg[^>]*>|<\/svg>/g, '')}</svg></svg>`
+      ? `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="#fff9ee"/><svg viewBox="0 0 64 64" x="8" y="8" width="48" height="48">${svg.replace(/<svg[^>]*>|<\/svg>/g, '')}</svg></svg>`
       : svg
-    await page.setContent(`<style>html,body{margin:0;width:100%;height:100%;background:${opaque ? '#fff' : 'transparent'}}body>svg{display:block;width:100%;height:100%}</style>${artwork}`)
+    await page.setContent(`<style>html,body{margin:0;width:100%;height:100%;background:${opaque ? '#fff9ee' : 'transparent'}}body>svg{display:block;width:100%;height:100%}</style>${artwork}`)
     return page.screenshot({ omitBackground: !opaque })
   }
 

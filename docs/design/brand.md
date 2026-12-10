@@ -8,7 +8,7 @@ title: 品牌与色彩
 
 应用图标采用历史会话里生成的 **画笔与彩虹笔触**：真实画笔、缤纷颜料与浅色纸面更直观地表达绘画。使用当时选定的原图，不重新生成近似版本。该图原先使用 `pixi-painter` 资产名；现在作为云绘 Saier 的应用图标，项目、包名与文件格式标识保持不变。
 
-中文产品名为 **云绘**，英文产品名与开源项目名为 **Saier**。界面继续与 [YunLeFun Design](https://github.com/YunLeFun/design/blob/main/packages/guide/colors.md) 共用色板。原六色 S 矢量保留为旧版资产，以及远程图片不可用时的本地回退。
+中文产品名为 **云绘**，英文产品名与开源项目名为 **Saier**。界面继续与 [YunLeFun Design](https://github.com/YunLeFun/design/blob/main/packages/guide/colors.md) 共用色板。本地矢量回退与站点静态图标同样统一为彩虹画笔矢量图（`favicon-brush-v1.svg`），不再保留旧版六色 S 图标。
 
 ## 色板
 
@@ -36,9 +36,10 @@ title: 品牌与色彩
 ## 资产与维护
 
 - `site/app/constants/brand.ts`：网站、文档站的小尺寸 favicon 路径、安装图标的固定 COS 地址及母版 SHA-256；不接受运行时输入 URL。统一预览与采用状态维护于 `YunLeFun/icons` 的 `assets/catalog/app-assets.json`。
-- `site/public/favicon-brush-v1.svg`：浏览器标签页使用的小尺寸矢量伴随图，保留暖白纸面、深色斜画笔、金色笔箍和彩虹笔触；简化纹理、加粗轮廓，在 16 / 32px 下优先保证识别。文档站 `docs/public/favicon-brush-v1.svg` 保持相同内容；它不替换应用、Apple 或 PWA 图标的历史母版。
-- `site/app/components/Logos.vue`：展示同一应用图标；桌面、移动端与关于弹窗复用，加载失败时回退本地 `site/public/logo.svg`，尺寸保持不变。
-- `site/public/logo.svg` 与两站旧 favicon / 安装 PNG：保留的六色 S 旧版资产，不再是应用图标的活动来源。
+- `site/public/favicon-brush-v1.svg`：浏览器标签页使用的小尺寸矢量伴随图，保留暖白纸面、深色斜画笔、金色笔箍和彩虹笔触；简化纹理、加粗轮廓，在 16 / 32px 下优先保证识别。`site/public/{logo,favicon}.svg` 与 `docs/public/{favicon-brush-v1,logo,favicon}.svg` 保持相同内容；它不替换应用、Apple 或 PWA 图标的 COS 历史母版。
+- `assets/icon.png`：仓库根目录 `128×128` PNG 项目图标（≤ 32 KB，由 `crates/saier-studio/assets/app-icon-512.png` 缩放导出），供 Paseo 等支持项目图标自动发现的工具直接识别。
+- `site/app/components/Logos.vue`：展示同一应用图标；桌面、移动端与关于弹窗复用，加载失败时回退本地 `site/public/logo.svg`（彩虹画笔矢量图），尺寸保持不变。
+- `site/public/{favicon.ico,apple-touch-icon.png,pwa-192x192.png,pwa-512x512.png,maskable-icon.png}`：由彩虹画笔矢量图导出的本地静态兼容/回退资产；线上常规图标仍以 `brand.ts` 指向的 COS 母版导出为准。
 - `site/app/assets/brand.css`：六色基础变量和分段色条；兼容宿主提供的 `--ylf-palette-*`，独立使用时保留对应回退值。文档站直接复用此文件。
 - `site/app/assets/theme.css`：工作台明暗主题与状态色；文档站在自己的 VitePress 主题中映射相同品牌色。
 
@@ -50,14 +51,14 @@ title: 品牌与色彩
 
 本次仅有静态扁平图，不声称它是 Icon Composer 分层文件或已验证的 maskable 图标。PWA 使用 `purpose: any`；native Electron 打包尚未配置应用图标，Capacitor 的 iOS / Android 项目尚未生成，之后的原生导出使用同一母版单独验收。
 
-受 Service Worker 控制的联网访问后，网站仅缓存明确列出的固定图标地址。远程图标未缓存或 COS 不可用时，已加载的工作台使用本地旧 S 回退，尺寸和绘画功能保持不变。
+受 Service Worker 控制的联网访问后，网站仅缓存明确列出的固定图标地址。远程图标未缓存或 COS 不可用时，已加载的工作台使用本地彩虹画笔 `logo.svg` 回退，尺寸和绘画功能保持不变。
 
-只有维护六色 S 旧版资产时才运行：
+修改 `site/public/favicon-brush-v1.svg` 后，运行以下命令同步两站 SVG 与本地兼容 PNG / ICO：
 
 ```bash
 node scripts/generate-brand-assets.mjs
 ```
 
-该脚本仅导出旧版 S：文档 logo、两站旧 favicon、ICO、旧 PWA / Apple / maskable PNG。它不会覆盖 COS 上的画笔应用图标，也不改变 `brand.ts` 的活动来源。
+该脚本同步两站 `logo.svg` / `favicon.svg` / `favicon-brush-v1.svg` 并导出本地 `favicon.ico` 与 Apple / PWA / maskable PNG，不会覆盖 COS 上的画笔应用图标，也不改变 `brand.ts` 的活动来源。
 
 配色依据：YunLeFun Design `c26f50fb5db99bb62d77b8845b7c817254e4ae18` 中的 `packages/ui/styles/css-vars.scss`。本次采用配色与品牌语言；完整组件库的依赖接入另行管理。

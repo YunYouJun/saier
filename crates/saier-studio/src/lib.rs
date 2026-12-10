@@ -85,7 +85,7 @@ fn is_supported_initial_open_file(arg: &str) -> bool {
     p.extension().and_then(|s| s.to_str()).is_some_and(|ext| {
         matches!(
             ext.to_ascii_lowercase().as_str(),
-            "saier" | "saierbrush" | "png" | "jpg" | "jpeg" | "psd"
+            "saier" | "sai2" | "saierbrush" | "png" | "jpg" | "jpeg" | "webp" | "bmp" | "psd"
         )
     })
 }

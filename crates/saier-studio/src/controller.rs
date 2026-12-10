@@ -1177,6 +1177,7 @@ pub enum StudioAction {
     SyncLibraryNow,
     RevealSyncLibraryDir,
     DropFile(PathBuf),
+    OpenExternalFile(PathBuf),
     CopySelection,
     CutSelection,
     PasteClipboard,
@@ -2709,6 +2710,7 @@ pub struct StudioController {
     update_state: UpdateState,
     update_banner_dismissed: bool,
     update_job_rx: Option<std::sync::mpsc::Receiver<UpdateJobEvent>>,
+    pending_update_installer_on_quit: Option<PathBuf>,
     recent_files: Vec<String>,
     recent_artworks: Vec<RecentArtworkEntry>,
     onboarding_completed: bool,
@@ -3146,6 +3148,7 @@ impl StudioController {
             update_state: UpdateState::Idle,
             update_banner_dismissed: false,
             update_job_rx: None,
+            pending_update_installer_on_quit: None,
             recent_files: Vec::new(),
             recent_artworks: Vec::new(),
             onboarding_completed: false,
@@ -9041,6 +9044,7 @@ impl StudioController {
             }
             StudioAction::CancelQuit => {
                 self.quit_confirm_open = false;
+                self.pending_update_installer_on_quit = None;
             }
             StudioAction::RestoreAutosave => {
                 self.restore_autosave_session(viewport_w, viewport_h);
@@ -9096,6 +9100,9 @@ impl StudioController {
             }
             StudioAction::DropFile(path) => {
                 self.handle_drop_file(&path, viewport_w, viewport_h);
+            }
+            StudioAction::OpenExternalFile(path) => {
+                self.handle_open_external_file(&path, viewport_w, viewport_h);
             }
             StudioAction::CopySelection => self.copy_selection(),
             StudioAction::CutSelection => self.cut_selection(),
@@ -9223,29 +9230,33 @@ impl StudioController {
                     installer_path,
                 } = self.update_state.clone()
                 {
-                    match updater::launch_downloaded_update(&installer_path) {
-                        Ok(()) => {
-                            self.status_message = loc
-                                .pick("已启动更新安装程序", "Launched update installer")
-                                .to_owned();
-                            let is_exe = installer_path
-                                .extension()
-                                .and_then(|s| s.to_str())
-                                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
-                            if cfg!(target_os = "windows") && is_exe {
-                                self.apply_action(
-                                    StudioAction::RequestQuit,
-                                    viewport_w,
-                                    viewport_h,
-                                );
+                    let is_exe = installer_path
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+                    if cfg!(target_os = "windows") && is_exe {
+                        self.pending_update_installer_on_quit = Some(installer_path);
+                        self.status_message = loc
+                            .pick(
+                                "退出后将自动启动安装程序",
+                                "Update installer will launch on exit",
+                            )
+                            .to_owned();
+                        self.apply_action(StudioAction::RequestQuit, viewport_w, viewport_h);
+                    } else {
+                        match updater::launch_downloaded_update(&installer_path) {
+                            Ok(()) => {
+                                self.status_message = loc
+                                    .pick("已启动更新安装程序", "Launched update installer")
+                                    .to_owned();
                             }
-                        }
-                        Err(err) => {
-                            self.status_message = format!(
-                                "{}: {err}",
-                                loc.pick("启动安装程序失败", "Failed to launch installer")
-                            );
-                            self.update_state = UpdateState::Failed(err);
+                            Err(err) => {
+                                self.status_message = format!(
+                                    "{}: {err}",
+                                    loc.pick("启动安装程序失败", "Failed to launch installer")
+                                );
+                                self.update_state = UpdateState::Failed(err);
+                            }
                         }
                     }
                 }
@@ -16558,30 +16569,13 @@ impl StudioController {
         }
     }
 
-    fn import_image_as_layer(&mut self, path: &Path) {
-        let loc = self.locale;
-        let (src_w, src_h, rgba) = match decode_image_file_to_rgba8(path) {
-            Ok(decoded) => decoded,
-            Err(e) => {
-                self.status_message = format!(
-                    "{}: {e}",
-                    loc.pick("读取或解码图片失败", "Failed to decode image")
-                );
-                return;
-            }
-        };
-        if src_w == 0 || src_h == 0 {
-            return;
-        }
-        let layer_name = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Image")
-            .to_owned();
-        let lid = self.router.store_mut().alloc_node_id();
-        let copy_w = src_w.min(self.canvas_w);
-        let copy_h = src_h.min(self.canvas_h);
+    fn rgba8_to_tile_deltas(
+        store: &mut DocumentStore,
+        copy_w: u32,
+        copy_h: u32,
+        src_w: u32,
+        rgba: &[u8],
+    ) -> Vec<TileDelta> {
         let mut tiles: HashMap<TileCoord, TileBuffer> = HashMap::new();
         for py in 0..copy_h {
             for px in 0..copy_w {
@@ -16610,7 +16604,7 @@ impl StudioController {
         }
         let mut deltas = Vec::new();
         for (coord, buf) in tiles {
-            if let Some(after) = self.router.store_mut().pool_mut().insert(buf) {
+            if let Some(after) = store.pool_mut().insert(buf) {
                 deltas.push(TileDelta {
                     coord,
                     before: None,
@@ -16618,6 +16612,35 @@ impl StudioController {
                 });
             }
         }
+        deltas
+    }
+
+    fn import_image_as_layer(&mut self, path: &Path) {
+        let loc = self.locale;
+        let (src_w, src_h, rgba) = match decode_image_file_to_rgba8(path) {
+            Ok(decoded) => decoded,
+            Err(e) => {
+                self.status_message = format!(
+                    "{}: {e}",
+                    loc.pick("读取或解码图片失败", "Failed to decode image")
+                );
+                return;
+            }
+        };
+        if src_w == 0 || src_h == 0 {
+            return;
+        }
+        let layer_name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Image")
+            .to_owned();
+        let lid = self.router.store_mut().alloc_node_id();
+        let copy_w = src_w.min(self.canvas_w);
+        let copy_h = src_h.min(self.canvas_h);
+        let deltas =
+            Self::rgba8_to_tile_deltas(self.router.store_mut(), copy_w, copy_h, src_w, &rgba);
         let mut cmds = vec![KernelCommand::MutateSceneTree(TreeOp::CreateNode {
             id: lid,
             parent: NodeId(0),
@@ -16652,6 +16675,72 @@ impl StudioController {
             loc.pick("已导入图层", "Imported layer"),
             layer_name
         );
+    }
+
+    fn open_image_as_new_tab(&mut self, path: &Path, viewport_w: f32, viewport_h: f32) {
+        let loc = self.locale;
+        let (src_w, src_h, rgba) = match decode_image_file_to_rgba8(path) {
+            Ok(decoded) => decoded,
+            Err(e) => {
+                self.status_message = format!(
+                    "{}: {e}",
+                    loc.pick("读取或解码图片失败", "Failed to decode image")
+                );
+                return;
+            }
+        };
+        if !self.validate_canvas_dimensions_for_gpu(src_w, src_h) {
+            return;
+        }
+        let layer_name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Image")
+            .to_owned();
+        let mut store = DocumentStore::new(
+            src_w,
+            src_h,
+            ColorProfile::LinearRgba16 {
+                gamut: ColorGamut::DisplayP3,
+            },
+        );
+        let lid = store.alloc_node_id();
+        let deltas = Self::rgba8_to_tile_deltas(&mut store, src_w, src_h, src_w, &rgba);
+        let mut cmds = vec![KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+            id: lid,
+            parent: NodeId(0),
+            index: None,
+            name: layer_name,
+            kind: NodeKind::Raster,
+            semantic: SemanticMeta::default(),
+        })];
+        if !deltas.is_empty() {
+            cmds.push(KernelCommand::PatchRasterTiles {
+                layer_id: lid,
+                deltas,
+                source_meta: None,
+            });
+        }
+        let _ = store.commit(
+            "main",
+            loc.pick("打开图片", "Open Image"),
+            AuthorKind::Human,
+            KernelCommand::Transaction {
+                label: loc.pick("打开图片", "Open Image").to_owned(),
+                author: AuthorKind::Human,
+                commands: cmds,
+            },
+        );
+        let status = format!(
+            "{}: {} ({src_w}×{src_h})",
+            loc.pick("已打开图片", "Opened image"),
+            path.display()
+        );
+        if self.install_imported_document(store, path, status, None, true, [viewport_w, viewport_h])
+        {
+            self.last_sai2_import_report = None;
+        }
     }
 
     fn reset_to_new_canvas(&mut self, width: u32, height: u32, viewport_w: f32, viewport_h: f32) {
@@ -20328,6 +20417,22 @@ impl StudioController {
     }
 
     #[doc(hidden)]
+    pub fn set_ready_update_for_test(&mut self, installer_path: PathBuf) {
+        self.update_state = UpdateState::ReadyToInstall {
+            info: crate::updater::UpdateInfo {
+                current_version: "0.1.0".to_owned(),
+                latest_version: "0.2.0".to_owned(),
+                tag: "studio-v0.2.0".to_owned(),
+                published_at: "2026-12-10T00:00:00Z".to_owned(),
+                release_url: "https://github.com/YunYouJun/saier/releases".to_owned(),
+                homepage: "https://www.yunle.fun/apps/saier".to_owned(),
+                asset: None,
+            },
+            installer_path,
+        };
+    }
+
+    #[doc(hidden)]
     pub fn set_autosave_dir_for_test(&mut self, dir: PathBuf) {
         self.custom_autosave_dir = Some(dir.clone());
         self.autosave_session_path = next_autosave_session_path_in_dir(&dir);
@@ -20770,6 +20875,31 @@ impl StudioController {
         }
     }
 
+    fn handle_open_external_file(&mut self, path: &Path, viewport_w: f32, viewport_h: f32) {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        match ext.as_str() {
+            "saier" | "sqlite" | "db" | "psd" | "sai2" => {
+                self.open_recent_artwork_path(path, viewport_w, viewport_h);
+            }
+            "saierbrush" => self.import_brush_package_from_path(path),
+            "png" | "jpg" | "jpeg" | "webp" | "bmp" => {
+                self.open_image_as_new_tab(path, viewport_w, viewport_h);
+            }
+            _ => {
+                self.status_message = format!(
+                    "{}: .{}",
+                    self.locale
+                        .pick("不支持打开文件类型", "Unsupported file type"),
+                    ext
+                );
+            }
+        }
+    }
+
     fn handle_drop_file(&mut self, path: &Path, viewport_w: f32, viewport_h: f32) {
         let ext = path
             .extension()
@@ -20918,8 +21048,11 @@ impl StudioController {
                         &clip.pixels,
                     ),
                 };
-                if let Ok(seq) = crate::os_clipboard::write_clipboard_image(&os_img) {
-                    self.clipboard_os_seq = seq;
+                match crate::os_clipboard::write_clipboard_image(&os_img) {
+                    Ok(seq) => self.clipboard_os_seq = seq,
+                    Err(_) => {
+                        self.clipboard_os_seq = crate::os_clipboard::clipboard_sequence_number();
+                    }
                 }
             }
         }
@@ -21300,6 +21433,11 @@ impl StudioController {
                 self.locale.pick("图层已重命名", "Renamed layer")
             );
         }
+    }
+
+    /// Returns and clears any Windows update installer queued to launch after window exit.
+    pub fn take_pending_update_installer(&mut self) -> Option<PathBuf> {
+        self.pending_update_installer_on_quit.take()
     }
 
     /// Enables or disables synchronizing `Copy`/`Cut`/`Paste` with the OS image clipboard.

@@ -11,7 +11,6 @@ pub fn set_native_dialog_owner_hwnd(hwnd: usize) {
     DIALOG_OWNER_HWND.store(hwnd, Ordering::Relaxed);
 }
 
-#[cfg(any(target_os = "windows", test))]
 fn build_windows_filter_specs_inner(extensions: &[&str]) -> Vec<(String, String)> {
     let mut cleaned: Vec<String> = Vec::new();
     for raw in extensions {

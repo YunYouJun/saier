@@ -2356,6 +2356,7 @@ struct NativeDialogOwnerGuard;
 impl Drop for NativeDialogOwnerGuard {
     fn drop(&mut self) {
         saier_studio::native_dialog::set_native_dialog_owner_hwnd(0);
+        saier_studio::os_clipboard::set_clipboard_owner_hwnd(0);
     }
 }
 
@@ -2476,6 +2477,7 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
             .unwrap_or(0)
     };
     saier_studio::native_dialog::set_native_dialog_owner_hwnd(hwnd_usize);
+    saier_studio::os_clipboard::set_clipboard_owner_hwnd(hwnd_usize);
     let _native_dialog_owner_guard = NativeDialogOwnerGuard;
     let single_instance_wake_type: u32 = if let Some(ref host) = single_instance_host {
         let wake_type = unsafe { sdl3::sys::events::SDL_RegisterEvents(1) };
@@ -2565,7 +2567,7 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
     ctrl.center_canvas(init_metrics.logical_w, init_metrics.logical_h);
     if let Some(path) = initial_file {
         ctrl.apply_action(
-            StudioAction::DropFile(path),
+            StudioAction::OpenExternalFile(path),
             init_metrics.logical_w,
             init_metrics.logical_h,
         );
@@ -2759,7 +2761,7 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
             while let Some(msg) = host.try_recv() {
                 for path in msg.paths {
                     ctrl.apply_action(
-                        StudioAction::DropFile(path),
+                        StudioAction::OpenExternalFile(path),
                         metrics.logical_w,
                         metrics.logical_h,
                     );
@@ -3493,6 +3495,19 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
         maximized: window.is_maximized(),
     });
     ctrl.save_user_preferences();
+    let pending_installer = ctrl.take_pending_update_installer();
+
+    drop(egui_renderer);
+    drop(present);
+    drop(ctrl);
+    drop(gpu);
+    drop(surface);
+    drop(window);
+    drop(single_instance_host);
+
+    if let Some(installer_path) = pending_installer {
+        let _ = saier_studio::updater::launch_downloaded_update(&installer_path);
+    }
 
     Ok(())
 }

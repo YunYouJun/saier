@@ -44,8 +44,8 @@ title: Studio Pro Roadmap (M5–M8)
 | `M7-02` | M7 · 硬件驱动、排版与色彩 | 画布内直接编辑文字体验（光标/选区/IME/旋转缩放框/富排版）        | M4 `TextLayerSpec`   | ⬜ 待开始 |
 | `M7-03` | M7 · 硬件驱动、排版与色彩 | 全链路色彩管理（ICC Profile / Display P3 真渲染 / CMYK 软打样）  | M6-01                | ⬜ 待开始 |
 | `M7-04` | M7 · 硬件驱动、排版与色彩 | Windows / Linux 零依赖原生视频编码（MediaFoundation）            | M4 `saier-timelapse` | ⬜ 待开始 |
-| `M8-01` | M8 · 老用户迁移生态       | `.sai2` 原生工程只读导入（一阶段：栅格层、分组、蒙版与混合模式） | M4 PSD 互通          | ⬜ 待开始 |
-| `M8-02` | M8 · 老用户迁移生态       | `.sai2` 矢量线稿层与透视尺导入（及写回可行性评估）               | M8-01                | ⬜ 待开始 |
+| `M8-01` | M8 · 老用户迁移生态       | `.sai2` 原生工程只读导入（一阶段：栅格层、分组、蒙版与混合模式） | M4 PSD 互通          | ✅ 已完成 |
+| `M8-02` | M8 · 老用户迁移生态       | `.sai2` 矢量线稿层与透视尺导入（及写回可行性评估）               | M8-01                | ✅ 已完成 |
 
 ---
 
@@ -188,6 +188,8 @@ title: Studio Pro Roadmap (M5–M8)
 
 #### `M8-01` `.sai2` 原生工程只读导入（一阶段：栅格层、分组、蒙版与混合模式）
 
+- **状态**：✅ 已完成（2026-12-10：在 `crates/saier-storage/src/sai2.rs` 新增纯 Rust `.sai2`（`SAI-CANVAS-TYPE0`）只读解析器与 `Sai2ImportReport` 结构化兼容性诊断报告，支持画布尺寸/DPI、32×32 稀疏 `lpix` / `mpix` 14-bit DPCM 解码与严格 `intg` 256×256 合并图回退、独立 `mask` 选区解码、栅格层、迭代式深层目录校验、图层组、不透明度、锁透明、剪贴蒙版、水彩边缘与 21 种混合模式映射，落实文件大小与块/蒙版预算上限、导入缩略图缓存失效、未保存态标记及诊断面板透出，并在 `saier-studio`、`ui_menu`/`macos_menu`/`ui_egui`/`ui_welcome` 及 `apps/macos` 完成导入与拖放接线及回归单测；待后续补充实机 SAI2 真实工程样本交叉验证）
+
 - **现状基线**：`crates/saier-storage/src/psd.rs` 已具备与 SAI2 通过 `.psd` 互通的基础能力，但尚不能直接解析 `.sai2` 原生二进制源文件。
 - **目标范围**：
   - 在 `crates/saier-storage` 新增 `.sai2` 解析器（基于独立格式文档与样本工程回归测试）。
@@ -199,6 +201,14 @@ title: Studio Pro Roadmap (M5–M8)
 - **明确不做**：此阶段先不做 `.sai2` 文件写回覆盖导出。
 
 #### `M8-02` `.sai2` 矢量线稿层与透视尺导入（及写回可行性评估）
+
+- **状态**：✅ 已完成（2026-12-10：在 `crates/saier-storage/src/sai2.rs` 扩展 `liwk` 钢笔矢量线稿块解析（`strk`/`scol`/`inkd`/64 字节三次 Bezier 锚点与 24 字节附加笔压控制点），借助 `saier_brush::rasterize_vector_strokes_to_tiles` 预光栅化并映射为可继续进行锚点拖拽与交点矢量橡皮擦编辑的原生 `NodeContent::Vector` 图层；同步扩展 `pers` 透视尺 TLV 块解析（支持 1P/2P/3P 透视消失点、椭圆与平行标尺及网格密度/吸附映射至 `NodeContent::Ruler(RulerLayerSpec)`），对未公开变体记录 `perspective_ruler_unsupported_variant` 诊断告警且不阻断导入；已覆盖 `saier-storage` 与 `saier-studio` 回归单测，待后续补充 Windows 实机 `.sai2` 真实样本验证）
+- **`.sai2` 写回可行性与风险评估结论（只读导入决策）**：
+  - **结论**：**保持 `.sai2` 只读导入，不开放 `.sai2` 原文件写回或覆盖保存**；导入后统一以 Saier 原生 `.saier`（或 `.psd` 互通导出）承接后续编辑与持久保存。
+  - **风险与工程成本依据**：
+    1. `.sai2` 为闭源私有二进制格式且无官方公开规范，SAI2 不同 Preview 版本（2017–2025）在 `liwk` 笔刷扩展参数、`pers` 高级网格与 `tlyr`/散点笔刷/画纸纹理/私有校验字段上存在未公开差异；
+    2. 在未覆盖全量私有扩展块校验逻辑前强行写回或覆盖原文件，极易导致老用户在 SAI2 客户端重新打开工程时静默丢层、状态错乱或崩溃；
+    3. 构建并长期跟踪闭源格式写回器的逆向与回归成本极高，后续仅在收集 Windows 实机 SAI2 真实样本后持续补强**只读导入兼容覆盖率**。
 
 - **现状基线**：Saier 已有原生的 `VectorStroke`（锚点/笔压/尖角）与独立透视尺数据结构，具备承接 SAI2 钢笔层与透视尺数据的基础。
 - **目标范围**：

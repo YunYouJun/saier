@@ -324,6 +324,7 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
     var themeMode: String = "system"
     var activeThemeId: String = "saier_light"
     var statusMessage: String = ""
+    var lastSai2ImportDiagnostics: [String] = []
     var cursorDocPos: [Float]? = nil
     var fps: Double = 0
     var isDrawing: Bool = false
@@ -454,6 +455,7 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
         case themeMode = "theme_mode"
         case activeThemeId = "active_theme_id"
         case statusMessage = "status_message"
+        case lastSai2ImportDiagnostics = "last_sai2_import_diagnostics"
         case cursorDocPos = "cursor_doc_pos"
         case fps
         case isDrawing = "is_drawing"
@@ -1223,7 +1225,7 @@ final class StudioModel {
         }
     }
 
-    private static let documentReplacingExtensions: Set<String> = ["saier", "sqlite", "db", "psd"]
+    private static let documentReplacingExtensions: Set<String> = ["saier", "sqlite", "db", "psd", "sai2"]
 
     static func canonicalPathKey(_ path: String) -> String {
         let fm = FileManager.default
@@ -1271,20 +1273,15 @@ final class StudioModel {
 
     private func dispatchOpenDocument(displayPath: String, stagedPath: String?) {
         if let stagedPath {
-            let ext = URL(fileURLWithPath: displayPath).pathExtension.lowercased()
-            if ext == "psd" {
-                dispatch(["type": "drop_file", "path": stagedPath])
-            } else {
-                dispatch([
-                    "type": "load_project_from_staged",
-                    "display_path": displayPath,
-                    "staged_path": stagedPath,
-                ])
-            }
+            dispatch([
+                "type": "load_project_from_staged",
+                "display_path": displayPath,
+                "staged_path": stagedPath,
+            ])
             return
         }
         let ext = URL(fileURLWithPath: displayPath).pathExtension.lowercased()
-        if ext == "psd" {
+        if ext == "psd" || ext == "sai2" {
             dispatch(["type": "drop_file", "path": displayPath])
         } else {
             dispatch(["type": "load_project_from", "path": displayPath])
@@ -1549,6 +1546,7 @@ final class StudioModel {
         var types: [UTType] = [.png, .jpeg]
         if let saierType = UTType(filenameExtension: "saier") { types.insert(saierType, at: 0) }
         if let psdType = UTType(filenameExtension: "psd") { types.append(psdType) }
+        if let sai2Type = UTType(filenameExtension: "sai2") { types.append(sai2Type) }
         panel.allowedContentTypes = types
         presentPanel(panel) { [weak self] url in
             guard let self else { return }

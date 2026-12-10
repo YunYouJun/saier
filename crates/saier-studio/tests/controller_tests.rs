@@ -4441,3 +4441,472 @@ fn rotated_square_tip_cross_tile_stroke_has_no_clipped_corners() {
         "rotated wet-mix square corner extending beyond radius into tile x=0 was clipped"
     );
 }
+
+#[test]
+fn import_sai2_from_action_and_drop_file_updates_document_and_report() {
+    fn encode_dpcm_zero_tile(symbol_count: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut buf: u64 = 0;
+        let mut bits: u32 = 0;
+        let mut rem = symbol_count;
+        while rem > 0 {
+            let run = rem.min(135);
+            if run >= 8 {
+                buf |= (1u64 << 7) << bits;
+                bits += 8;
+                buf |= 1u64 << bits;
+                bits += 1;
+                buf |= ((run - 8) as u64) << bits;
+                bits += 7;
+                rem -= run;
+            } else {
+                buf |= 0b01u64 << bits;
+                bits += 2;
+                rem -= 1;
+            }
+            while bits >= 8 {
+                out.push((buf & 0xff) as u8);
+                buf >>= 8;
+                bits -= 8;
+            }
+        }
+        if bits > 0 {
+            out.push((buf & 0xff) as u8);
+        }
+        out
+    }
+
+    let mut layr = Vec::new();
+    layr.extend_from_slice(b"layr");
+    layr.extend_from_slice(&2u32.to_le_bytes()); // layer_id
+    layr.extend_from_slice(&0u32.to_le_bytes()); // parent_id
+    layr.extend_from_slice(&1u32.to_le_bytes());
+    layr.extend_from_slice(b"norm");
+    layr.extend_from_slice(&0i32.to_le_bytes());
+    layr.extend_from_slice(&0i32.to_le_bytes());
+    layr.extend_from_slice(&0i32.to_le_bytes());
+    layr.extend_from_slice(&0i32.to_le_bytes());
+    layr.extend_from_slice(&1u32.to_le_bytes());
+    layr.extend_from_slice(&1u32.to_le_bytes());
+    layr.extend_from_slice(b"mul ");
+    layr.extend_from_slice(&80u32.to_le_bytes());
+    layr.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+    let utf16: Vec<u16> = "線画".encode_utf16().collect();
+    let mut name_val = Vec::with_capacity(2 + utf16.len() * 2);
+    name_val.extend_from_slice(&(utf16.len() as u16).to_le_bytes());
+    for cu in utf16 {
+        name_val.extend_from_slice(&cu.to_le_bytes());
+    }
+    layr.extend_from_slice(b"name");
+    layr.extend_from_slice(&(name_val.len() as u32).to_le_bytes());
+    layr.extend_from_slice(&name_val);
+    layr.extend_from_slice(&0u32.to_le_bytes());
+
+    let subtile = encode_dpcm_zero_tile(4096);
+    let mut row = Vec::new();
+    row.push(0xff);
+    row.push(0xa0);
+    row.extend_from_slice(&(subtile.len() as u16).to_le_bytes());
+    row.extend_from_slice(&subtile);
+    row.push(0xff);
+    row.push(0xf1);
+    let mut lpix = Vec::new();
+    lpix.extend_from_slice(b"dpcm");
+    lpix.extend_from_slice(&(row.len() as u32).to_le_bytes());
+    lpix.extend_from_slice(&row);
+
+    let data_start = 64u64 + 32u64;
+    let mut sai2 = Vec::new();
+    sai2.extend_from_slice(b"SAI-CANVAS-TYPE0");
+    sai2.extend_from_slice(&[0x00, 0x01, 0x03, 0x00]);
+    sai2.extend_from_slice(&320u32.to_le_bytes());
+    sai2.extend_from_slice(&240u32.to_le_bytes());
+    sai2.extend_from_slice(&0u32.to_le_bytes());
+    sai2.extend_from_slice(&2u32.to_le_bytes());
+    sai2.extend_from_slice(&2u32.to_le_bytes());
+    sai2.extend_from_slice(&[0u8; 16]);
+    sai2.extend_from_slice(&0xff808080u32.to_le_bytes());
+    sai2.extend_from_slice(b"norm");
+    sai2.extend_from_slice(b"layr");
+    sai2.extend_from_slice(&2u32.to_le_bytes());
+    sai2.extend_from_slice(&data_start.to_le_bytes());
+    sai2.extend_from_slice(b"lpix");
+    sai2.extend_from_slice(&2u32.to_le_bytes());
+    sai2.extend_from_slice(&(data_start + layr.len() as u64).to_le_bytes());
+    sai2.extend_from_slice(&layr);
+    sai2.extend_from_slice(&lpix);
+
+    let tmp = std::env::temp_dir().join(format!("saier-m801-ctrl-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let sai2_path = tmp.join("sketch.sai2");
+    std::fs::write(&sai2_path, &sai2).unwrap();
+
+    // 1. Fresh controller import marks the imported SAI2 document as unsaved and preserves layer + bg.
+    let mut ctrl = StudioController::new();
+    assert!(!ctrl.has_unsaved_changes());
+    ctrl.apply_action(
+        StudioAction::ImportSai2From(sai2_path.clone()),
+        1440.0,
+        900.0,
+    );
+    assert_eq!(ctrl.canvas_size(), (320, 240));
+    assert!(
+        ctrl.has_unsaved_changes(),
+        "imported SAI2 document must require save prompt before closing"
+    );
+    let report = ctrl
+        .last_sai2_import_report
+        .as_ref()
+        .expect("SAI2 import report should be populated");
+    assert_eq!(report.imported_layer_count, 1);
+    assert!(ctrl.view_model().layers.iter().any(|l| l.name == "線画"));
+
+    // 2. Menu ImportSai2From while active tab has unsaved edits opens a new tab instead of overwriting.
+    let tabs_before = ctrl.view_model().tabs.len();
+    ctrl.apply_action(
+        StudioAction::ImportSai2From(sai2_path.clone()),
+        1440.0,
+        900.0,
+    );
+    assert_eq!(ctrl.view_model().tabs.len(), tabs_before + 1);
+
+    // 3. Staged macOS cloud import preserves original display_path title & recent artwork entry.
+    let staged_copy = tmp.join("project");
+    std::fs::copy(&sai2_path, &staged_copy).unwrap();
+    let cloud_display = tmp.join("CloudCharacter.sai2");
+    ctrl.apply_action(
+        StudioAction::LoadProjectFromStaged {
+            display_path: cloud_display.clone(),
+            staged_path: staged_copy,
+        },
+        1440.0,
+        900.0,
+    );
+    let active_tab = ctrl
+        .view_model()
+        .tabs
+        .into_iter()
+        .find(|t| t.active)
+        .unwrap();
+    assert_eq!(active_tab.title, "CloudCharacter");
+    assert!(ctrl
+        .view_model()
+        .recent_artworks
+        .iter()
+        .any(|r| r.path == cloud_display.to_string_lossy()));
+
+    // 4. Drag-and-drop path routes .sai2 into importer.
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 512,
+            height: 512,
+        },
+        1440.0,
+        900.0,
+    );
+    assert_eq!(ctrl.canvas_size(), (512, 512));
+    ctrl.apply_action(StudioAction::DropFile(sai2_path), 1440.0, 900.0);
+    assert_eq!(ctrl.canvas_size(), (320, 240));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn import_sai2_vector_ruler_selection_and_thumbnail_invalidation() {
+    fn make_layr(id: u32, kind: &[u8; 4], tile_w: u32, tile_h: u32, name: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"layr");
+        out.extend_from_slice(&id.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(&0i32.to_le_bytes());
+        out.extend_from_slice(&0i32.to_le_bytes());
+        out.extend_from_slice(&0i32.to_le_bytes());
+        out.extend_from_slice(&0i32.to_le_bytes());
+        out.extend_from_slice(&tile_w.to_le_bytes());
+        out.extend_from_slice(&tile_h.to_le_bytes());
+        out.extend_from_slice(b"norm");
+        out.extend_from_slice(&100u32.to_le_bytes());
+        out.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+        let utf16: Vec<u16> = name.encode_utf16().collect();
+        let mut name_val = Vec::with_capacity(2 + utf16.len() * 2);
+        name_val.extend_from_slice(&(utf16.len() as u16).to_le_bytes());
+        for cu in utf16 {
+            name_val.extend_from_slice(&cu.to_le_bytes());
+        }
+        out.extend_from_slice(b"name");
+        out.extend_from_slice(&(name_val.len() as u32).to_le_bytes());
+        out.extend_from_slice(&name_val);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out
+    }
+
+    fn make_solid_lpix_red() -> Vec<u8> {
+        let mut row = Vec::new();
+        row.push(0xff);
+        row.push(0x50);
+        row.extend_from_slice(&0x0000u16.to_le_bytes()); // B14
+        row.extend_from_slice(&0x0000u16.to_le_bytes()); // G14
+        row.extend_from_slice(&0x4000u16.to_le_bytes()); // R14
+        row.extend_from_slice(&0x4000u16.to_le_bytes()); // A14
+        row.push(0xff);
+        row.push(0xf1);
+        let mut lpix = Vec::new();
+        lpix.extend_from_slice(b"dpcm");
+        lpix.extend_from_slice(&(row.len() as u32).to_le_bytes());
+        lpix.extend_from_slice(&row);
+        lpix
+    }
+
+    fn make_solid_mask() -> Vec<u8> {
+        let mut row = Vec::new();
+        row.push(0xff);
+        row.push(0x50);
+        row.extend_from_slice(&0x4000u16.to_le_bytes());
+        row.push(0xff);
+        row.push(0xfe); // 0xf0 | (0 + 2 & 15) = 0xf2 -> wait: canvas 64x64 has 2x2 sub-tiles
+        let mut m = Vec::new();
+        m.extend_from_slice(b"dpcm");
+        // For canvas 64x64, mask grid is 2x2 sub-tiles; row0 solid + skip1, row1 skip2.
+        let mut r0 = Vec::new();
+        r0.push(0xff);
+        r0.push(0x50);
+        r0.extend_from_slice(&0x4000u16.to_le_bytes());
+        r0.push(0xff);
+        r0.push(0x01);
+        r0.extend_from_slice(&0u16.to_le_bytes()); // skip 1 sub-tile (tx=1)
+        r0.push(0xff);
+        r0.push(0xf2);
+        let r1 = vec![0xff, 0x00, 0x01, 0x00, 0xff, 0xf2]; // skip 2 sub-tiles
+        m.extend_from_slice(&(r0.len() as u32).to_le_bytes());
+        m.extend_from_slice(&(r1.len() as u32).to_le_bytes());
+        m.extend_from_slice(&r0);
+        m.extend_from_slice(&r1);
+        drop(row);
+        m
+    }
+
+    fn push_tlv(buf: &mut Vec<u8>, tag: &[u8; 4], val: &[u8]) {
+        buf.extend_from_slice(tag);
+        buf.extend_from_slice(&(val.len() as u32).to_le_bytes());
+        buf.extend_from_slice(val);
+    }
+
+    fn make_liwk() -> Vec<u8> {
+        let mut strk = Vec::new();
+        strk.extend_from_slice(&1u32.to_le_bytes());
+        strk.extend_from_slice(&0u32.to_le_bytes());
+        let mut scol = Vec::new();
+        scol.extend_from_slice(&0u16.to_le_bytes()); // B14
+        scol.extend_from_slice(&0x4000u16.to_le_bytes()); // G14
+        scol.extend_from_slice(&0u16.to_le_bytes()); // R14
+        scol.extend_from_slice(&0x4000u16.to_le_bytes()); // A14
+        push_tlv(&mut strk, b"scol", &scol);
+        let mut inkd = vec![0u8; 24];
+        inkd[0..4].copy_from_slice(&5.0f32.to_le_bytes());
+        inkd[4..8].copy_from_slice(&1.0f32.to_le_bytes());
+        inkd[20..24].copy_from_slice(&1u32.to_le_bytes());
+        push_tlv(&mut strk, b"inkd", &inkd);
+        strk.extend_from_slice(&0u32.to_le_bytes());
+        strk.extend_from_slice(&7u32.to_le_bytes());
+        let mut hdr = [0u8; 32];
+        hdr[0..4].copy_from_slice(&7u32.to_le_bytes());
+        strk.extend_from_slice(&hdr);
+        for (i, pos) in [[8.0f64, 16.0], [28.0, 24.0], [50.0, 44.0]]
+            .iter()
+            .enumerate()
+        {
+            strk.extend_from_slice(&((i + 1) as u32).to_le_bytes());
+            strk.extend_from_slice(&pos[0].to_le_bytes());
+            strk.extend_from_slice(&pos[1].to_le_bytes());
+            strk.extend_from_slice(&[0u8; 32]);
+            strk.extend_from_slice(&0.8f32.to_le_bytes());
+            strk.extend_from_slice(&1.0f32.to_le_bytes());
+            strk.extend_from_slice(&0u32.to_le_bytes());
+        }
+        strk.extend_from_slice(&0u32.to_le_bytes());
+        strk.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut out = Vec::new();
+        push_tlv(&mut out, b"strk", &strk);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out
+    }
+
+    fn make_pers() -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"pers");
+        push_tlv(&mut out, b"kind", &2u32.to_le_bytes());
+        let mut vp1 = Vec::new();
+        vp1.extend_from_slice(&(-40.0f32).to_le_bytes());
+        vp1.extend_from_slice(&32.0f32.to_le_bytes());
+        push_tlv(&mut out, b"vp1 ", &vp1);
+        let mut vp2 = Vec::new();
+        vp2.extend_from_slice(&140.0f32.to_le_bytes());
+        vp2.extend_from_slice(&32.0f32.to_le_bytes());
+        push_tlv(&mut out, b"vp2 ", &vp2);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out
+    }
+
+    let chunks: Vec<([u8; 4], u32, Vec<u8>)> = vec![
+        (*b"layr", 1, make_layr(1, b"norm", 1, 1, "RedFill")),
+        (*b"lpix", 1, make_solid_lpix_red()),
+        (*b"layr", 2, make_layr(2, b"liwk", 0, 0, "VectorInk")),
+        (*b"liwk", 2, make_liwk()),
+        (*b"layr", 3, make_layr(3, b"pers", 0, 0, "Horizon2P")),
+        (*b"pers", 3, make_pers()),
+        (*b"layr", 4, make_layr(4, b"pers", 0, 0, "FuturePers")),
+        (*b"pers", 4, b"persXXXX".to_vec()),
+        (*b"mask", 1, make_solid_mask()),
+    ];
+
+    let table_len = (chunks.len() * 16) as u64;
+    let mut data_off = 64u64 + table_len;
+    let mut sai2 = Vec::new();
+    sai2.extend_from_slice(b"SAI-CANVAS-TYPE0");
+    sai2.extend_from_slice(&[0x00, 0x01, 0x03, 0x00]);
+    sai2.extend_from_slice(&64u32.to_le_bytes());
+    sai2.extend_from_slice(&64u32.to_le_bytes());
+    sai2.extend_from_slice(&0u32.to_le_bytes());
+    sai2.extend_from_slice(&chunks.len().to_le_bytes()[0..4]);
+    sai2.extend_from_slice(&4u32.to_le_bytes());
+    sai2.extend_from_slice(&[0u8; 16]);
+    sai2.extend_from_slice(&0xffffffffu32.to_le_bytes());
+    sai2.extend_from_slice(b"norm");
+    for (tag, id, payload) in &chunks {
+        sai2.extend_from_slice(tag);
+        sai2.extend_from_slice(&id.to_le_bytes());
+        sai2.extend_from_slice(&data_off.to_le_bytes());
+        data_off += payload.len() as u64;
+    }
+    for (_, _, payload) in &chunks {
+        sai2.extend_from_slice(payload);
+    }
+
+    let tmp = std::env::temp_dir().join(format!("saier-m802-ctrl-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let sai2_path = tmp.join("m802_scene.sai2");
+    std::fs::write(&sai2_path, &sai2).unwrap();
+
+    // Start on a same-size 64x64 clean canvas and warm thumbnail cache first.
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 64,
+            height: 64,
+        },
+        1440.0,
+        900.0,
+    );
+    for layer in &ctrl.view_model().layers {
+        let _ = ctrl.layer_thumbnail_rgba(layer.id);
+    }
+
+    ctrl.apply_action(StudioAction::ImportSai2From(sai2_path), 1440.0, 900.0);
+    assert_eq!(ctrl.canvas_size(), (64, 64));
+    assert!(ctrl.has_unsaved_changes());
+
+    // 1. Thumbnail cache was invalidated: RedFill layer shows solid red thumbnail pixels.
+    let red_layer_id = ctrl
+        .view_model()
+        .layers
+        .iter()
+        .find(|l| l.name == "RedFill")
+        .expect("RedFill layer should exist")
+        .id;
+    let thumb = ctrl
+        .layer_thumbnail_rgba(red_layer_id)
+        .expect("RedFill thumbnail should render");
+    assert!(
+        thumb
+            .chunks_exact(4)
+            .any(|px| px[0] > 200 && px[1] < 25 && px[2] < 25 && px[3] > 200),
+        "thumbnail cache should be invalidated on same-size import"
+    );
+
+    // 2. Selection mask chunk was decoded and installed into controller.
+    let vm = ctrl.view_model();
+    assert!(vm.has_selection);
+    assert!(vm.selection_bounds.is_some());
+    assert!(
+        !vm.last_sai2_import_diagnostics.is_empty(),
+        "diagnostic notices should surface in StudioViewModel"
+    );
+    assert!(!vm.ruler_layers.is_empty());
+
+    // 3. Report + snapshot hold Vector node + Ruler node.
+    let report = ctrl.last_sai2_import_report.as_ref().unwrap();
+    assert_eq!(report.imported_vector_layer_count, 1);
+    assert_eq!(report.imported_ruler_count, 1);
+    let snap = ctrl.store().snapshot("main").unwrap();
+    let has_vector = snap.nodes.values().any(|n| {
+        matches!(
+            &n.content,
+            NodeContent::Vector {
+                strokes,
+                cached_tiles
+            } if n.name == "VectorInk" && !strokes.is_empty() && !cached_tiles.is_empty()
+        )
+    });
+    let has_ruler = snap.nodes.values().any(|n| {
+        matches!(
+            &n.content,
+            NodeContent::Ruler(spec)
+                if n.name == "Horizon2P" && spec.kind == RulerLayerKind::Perspective2P
+        )
+    });
+    assert!(
+        has_vector,
+        "controller snapshot must contain imported VectorInk node"
+    );
+    assert!(
+        has_ruler,
+        "controller snapshot must contain imported Horizon2P ruler node"
+    );
+
+    // 4. [P3] Diagnostics stay scoped per tab across NewDocumentTab / SwitchDocumentTab.
+    let imported_tab_idx = ctrl.view_model().active_tab_index;
+    let orig_diag_count = ctrl.view_model().last_sai2_import_diagnostics.len();
+    ctrl.apply_action(
+        StudioAction::NewDocumentTab {
+            width: 128,
+            height: 128,
+        },
+        1440.0,
+        900.0,
+    );
+    assert!(
+        ctrl.view_model().last_sai2_import_diagnostics.is_empty(),
+        "switching to a clean tab must clear SAI2 diagnostics from the footer"
+    );
+    ctrl.apply_action(
+        StudioAction::SwitchDocumentTab(imported_tab_idx),
+        1440.0,
+        900.0,
+    );
+    assert_eq!(
+        ctrl.view_model().last_sai2_import_diagnostics.len(),
+        orig_diag_count,
+        "switching back to the imported SAI2 tab must restore its diagnostics report"
+    );
+
+    // 5. [P3] Dropping a corrupt `.sai2` onto a modified tab leaves active tab & count unchanged.
+    let corrupt_path = tmp.join("corrupt.sai2");
+    std::fs::write(&corrupt_path, b"NOT_A_SAI2_FILE").unwrap();
+    let tabs_before_drop = ctrl.view_model().tabs.len();
+    let active_idx_before = ctrl.view_model().active_tab_index;
+    ctrl.apply_action(StudioAction::DropFile(corrupt_path), 1440.0, 900.0);
+    assert_eq!(ctrl.view_model().tabs.len(), tabs_before_drop);
+    assert_eq!(ctrl.view_model().active_tab_index, active_idx_before);
+    assert_eq!(
+        ctrl.view_model().last_sai2_import_diagnostics.len(),
+        orig_diag_count
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+

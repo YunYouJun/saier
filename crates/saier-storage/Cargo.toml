@@ -10,12 +10,10 @@ description = "SQLite WAL + zstd content-addressed incremental .saier project pe
 [dependencies]
 png.workspace = true
 rusqlite.workspace = true
+saier-brush.workspace = true
 saier-command.workspace = true
 saier-scene.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 zstd.workspace = true
-
-[dev-dependencies]
-saier-brush.workspace = true

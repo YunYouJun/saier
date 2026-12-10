@@ -532,6 +532,7 @@ private struct DocumentTabStrip: View {
 
 private struct StatusFooterBar: View {
     var model: StudioModel
+    @State private var showSai2DiagnosticsPopover = false
 
     var body: some View {
         let isZh = model.isZh
@@ -545,6 +546,44 @@ private struct StatusFooterBar: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.tail)
+            }
+            if !snap.lastSai2ImportDiagnostics.isEmpty {
+                Button {
+                    showSai2DiagnosticsPopover.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 10))
+                        Text("SAI2 (\(snap.lastSai2ImportDiagnostics.count))")
+                            .font(MacTypography.caption)
+                    }
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.orange.opacity(0.12), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help(L10n.pick(isZh, "查看 SAI2 导入兼容性明细", "View SAI2 import compatibility report"))
+                .popover(isPresented: $showSai2DiagnosticsPopover, arrowEdge: .top) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(L10n.pick(isZh, "SAI2 导入兼容性报告", "SAI2 Import Compatibility Report"))
+                            .font(.headline)
+                        Divider()
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(Array(snap.lastSai2ImportDiagnostics.enumerated()), id: \.offset) { _, line in
+                                    Text(line)
+                                        .font(.caption)
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
+                        }
+                        .frame(maxHeight: 240)
+                    }
+                    .padding(12)
+                    .frame(width: 380)
+                }
             }
 
             Spacer(minLength: MacSpacing.sm)

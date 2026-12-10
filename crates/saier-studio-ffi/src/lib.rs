@@ -1317,6 +1317,7 @@ mod tests {
             assert_eq!(val["canvas_width"], 1024);
             assert_eq!(val["canvas_height"], 1024);
             assert!(val["layers"].as_array().is_some_and(|l| !l.is_empty()));
+            assert!(val["last_sai2_import_diagnostics"].is_array());
 
             let first_layer_id = val["layers"][0]["id"].as_u64().unwrap();
             let mut thumb_buf = vec![0u8; (THUMB_SIZE as usize) * (THUMB_SIZE as usize) * 4];

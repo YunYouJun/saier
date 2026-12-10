@@ -56,6 +56,8 @@ pub struct VectorStrokeStyle {
     pub tilt_dynamics_v2: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lock_alpha: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure_size_max: Option<f32>,
 }
 
 impl VectorStrokeStyle {
@@ -79,6 +81,7 @@ impl VectorStrokeStyle {
             && self.tilt_texture_density.is_none()
             && !self.tilt_dynamics_v2
             && !self.lock_alpha
+            && self.pressure_size_max.is_none()
     }
 }
 

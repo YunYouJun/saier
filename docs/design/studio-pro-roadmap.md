@@ -39,7 +39,7 @@ title: Studio Pro Roadmap (M5–M8)
 | `M5-03` | M5 · 视图与画布交互       | 笔锋倾斜角（Tilt / Azimuth）笔刷动力学闭环                       | M2 输入采集          | ✅ 已完成 |
 | `M6-01` | M6 · GPU 瓦片与大画布性能 | 真正 GPU Tile Atlas 分块合成 + 瓦片 LZ4 压缩与磁盘换出           | M5-01                | ✅ 已完成 |
 | `M6-02` | M6 · GPU 瓦片与大画布性能 | 纹理 / 自定义位图笔尖与大尺寸湿画混色（200px+）GPU Compute 化    | M6-01                | ✅ 已完成 |
-| `M6-03` | M6 · GPU 瓦片与大画布性能 | 重型滤镜与液化 / 网格变形实时 GPU 预览                           | M6-01                | ⬜ 待开始 |
+| `M6-03` | M6 · GPU 瓦片与大画布性能 | 重型滤镜与液化 / 网格变形实时 GPU 预览                           | M6-01                | ✅ 已完成 |
 | `M7-01` | M7 · 硬件驱动、排版与色彩 | 真正的 Windows 原生 Wintab（`wintab32.dll`）对接与多设备回归     | M2 输入线程          | ⬜ 待开始 |
 | `M7-02` | M7 · 硬件驱动、排版与色彩 | 画布内直接编辑文字体验（光标/选区/IME/旋转缩放框/富排版）        | M4 `TextLayerSpec`   | ⬜ 待开始 |
 | `M7-03` | M7 · 硬件驱动、排版与色彩 | 全链路色彩管理（ICC Profile / Display P3 真渲染 / CMYK 软打样）  | M6-01                | ⬜ 待开始 |
@@ -122,6 +122,8 @@ title: Studio Pro Roadmap (M5–M8)
 - **明确不做**：不移除 CPU 确定性渲染路径（MCP 后台截图与无头 CI 测试仍依赖 CPU 路径）。
 
 #### `M6-03` 重型滤镜与液化 / 网格变形实时 GPU 预览
+
+- **状态**：✅ 已完成（2026-12-10：在 `saier-gpu` 新增 `filter_preview.wgsl`、`liquify.wgsl`、`transform_preview.wgsl` 与 `preview.rs`，支持全部 11 种滤镜的视口 ROI 复用 GPU 实时预览、`Liquify` 5 种模式持久稀疏瓦片变形与抬笔单步 Undo 回读、以及 `ScaleRotate` / `PerspectiveDeform` / `MeshWarp` 直写 `overlay_tex` 零 CPU 双线性光栅化预览；同步为 `filters.rs` CPU 空间滤镜落地瓦片对齐稀疏 ROI 优化；已接入 `StudioController`、SDL3 `desktop` 与 macOS `saier-studio-ffi` 并通过 8192×8192 性能基线：`Blur_warm=4.52ms/f`、`HueSat_warm=1.08ms/f`、`Liquify_steady=0.80ms/f`、`MeshWarp=0.40ms/f`）
 
 - **现状基线**：`crates/saier-studio/src/filters.rs`（高斯模糊、色调曲线、描边、阴影、色散、半调网点等）以及 `Liquify` / `PerspectiveDeform` / `MeshWarp` 均在 CPU 遍历瓦片计算，在 4K–8K 画布实时拖拽参数或大笔径液化时延迟较高。
 - **目标范围**：

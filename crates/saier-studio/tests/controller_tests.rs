@@ -4910,3 +4910,324 @@ fn import_sai2_vector_ruler_selection_and_thumbnail_invalidation() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+#[test]
+fn m6_03_gpu_filter_liquify_and_mesh_warp_preview_lifecycle_and_commit_parity() {
+    use saier_gpu::{GpuConfig, GpuEngine, GpuError};
+    use std::sync::Arc;
+
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => Arc::new(e),
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 512,
+            height: 512,
+        },
+        512.0,
+        512.0,
+    );
+    ctrl.set_gpu_engine(Arc::clone(&engine));
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 512.0, 512.0);
+    ctrl.apply_action(StudioAction::SetRadius(28.0), 512.0, 512.0);
+    ctrl.apply_action(
+        StudioAction::SetColor([0.90, 0.25, 0.20, 1.0]),
+        512.0,
+        512.0,
+    );
+    let p0 = ctrl.doc_to_screen(220.0, 256.0);
+    let p1 = ctrl.doc_to_screen(290.0, 256.0);
+    ctrl.begin_pointer(p0[0], p0[1], 1.0, 0.0);
+    ctrl.move_pointer(p1[0], p1[1], 1.0, 8.0);
+    ctrl.end_pointer();
+
+    let mut renderer = engine
+        .create_present_renderer(wgpu::TextureFormat::Bgra8UnormSrgb, 512, 512)
+        .unwrap();
+    let baseline = ctrl.sync_committed_cache_full().unwrap().to_vec();
+    let uniforms = ctrl.present_uniforms(512.0, 512.0);
+    let (base_screen, _) = renderer.render_committed_offscreen_for_test(
+        &engine.device,
+        &engine.queue,
+        &baseline,
+        None,
+        &uniforms,
+        512,
+        512,
+    );
+
+    // 1. Filter preview lifecycle (non-committing, dispatches on GPU, clears cleanly).
+    let head_before = ctrl.store().head_commit_id("main").unwrap();
+    ctrl.apply_action(StudioAction::PreviewGaussianBlur(8.0), 512.0, 512.0);
+    assert!(ctrl.has_pending_gpu_preview());
+    assert_eq!(ctrl.store().head_commit_id("main").unwrap(), head_before);
+    assert!(ctrl.record_gpu_preview_offscreen_for_test(
+        &mut renderer,
+        &engine.device,
+        &engine.queue,
+        &uniforms,
+    ));
+    let (blur_screen, _) = renderer.render_existing_offscreen_for_test(
+        &engine.device,
+        &engine.queue,
+        &uniforms,
+        512,
+        512,
+    );
+    assert_ne!(
+        blur_screen, base_screen,
+        "GPU GaussianBlur preview must visibly update"
+    );
+
+    ctrl.apply_action(
+        StudioAction::PreviewHueSaturation {
+            hue_deg: 120.0,
+            sat_delta: 0.2,
+            light_delta: 0.0,
+        },
+        512.0,
+        512.0,
+    );
+    assert!(ctrl.has_pending_gpu_preview());
+    assert!(ctrl.record_gpu_preview_offscreen_for_test(
+        &mut renderer,
+        &engine.device,
+        &engine.queue,
+        &uniforms,
+    ));
+    ctrl.apply_action(StudioAction::ClearFilterPreview, 512.0, 512.0);
+    assert!(ctrl.committed_dirty);
+    assert_eq!(ctrl.store().head_commit_id("main").unwrap(), head_before);
+
+    // Refresh baseline committed texture after ClearFilterPreview.
+    let restored = ctrl.sync_committed_cache_full().unwrap().to_vec();
+    assert_eq!(restored, baseline);
+    let _ = renderer.render_committed_offscreen_for_test(
+        &engine.device,
+        &engine.queue,
+        &restored,
+        None,
+        &uniforms,
+        512,
+        512,
+    );
+
+    // 2. GPU Liquify lifecycle & 1-step Undo.
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Liquify), 512.0, 512.0);
+    ctrl.apply_action(StudioAction::SetRadius(32.0), 512.0, 512.0);
+    let ls0 = ctrl.doc_to_screen(256.0, 256.0);
+    let ls1 = ctrl.doc_to_screen(256.0, 224.0);
+    let ls2 = ctrl.doc_to_screen(256.0, 200.0);
+    ctrl.begin_pointer(ls0[0], ls0[1], 1.0, 16.0);
+    ctrl.move_pointer(ls1[0], ls1[1], 1.0, 24.0);
+    ctrl.move_pointer(ls2[0], ls2[1], 1.0, 32.0);
+    assert!(ctrl.has_pending_gpu_preview());
+    assert!(ctrl.record_gpu_preview_offscreen_for_test(
+        &mut renderer,
+        &engine.device,
+        &engine.queue,
+        &uniforms,
+    ));
+    ctrl.end_pointer();
+    assert_ne!(ctrl.store().head_commit_id("main").unwrap(), head_before);
+    let after_liquify = ctrl.sync_committed_cache_full().unwrap().to_vec();
+    assert_ne!(
+        after_liquify, baseline,
+        "GPU Liquify commit must deform pixels"
+    );
+
+    ctrl.apply_action(StudioAction::Undo, 512.0, 512.0);
+    assert_eq!(ctrl.store().head_commit_id("main").unwrap(), head_before);
+    let after_undo = ctrl.sync_committed_cache_full().unwrap().to_vec();
+    assert_eq!(
+        after_undo, baseline,
+        "GPU Liquify must undo cleanly in 1 step"
+    );
+
+    // 3. GPU Free Transform + MeshWarp preview & cancel/commit lifecycle.
+    ctrl.apply_action(StudioAction::BeginFreeTransform, 512.0, 512.0);
+    assert!(ctrl.has_pending_gpu_preview());
+    assert!(ctrl.record_gpu_preview_offscreen_for_test(
+        &mut renderer,
+        &engine.device,
+        &engine.queue,
+        &uniforms,
+    ));
+    ctrl.apply_action(
+        StudioAction::SetTransformMeshPoint {
+            index: 5,
+            pos: [275.0, 210.0],
+        },
+        512.0,
+        512.0,
+    );
+    assert!(ctrl.has_pending_gpu_preview());
+    assert!(ctrl.record_gpu_preview_offscreen_for_test(
+        &mut renderer,
+        &engine.device,
+        &engine.queue,
+        &uniforms,
+    ));
+    let (warp_screen, _) = renderer.render_existing_offscreen_for_test(
+        &engine.device,
+        &engine.queue,
+        &uniforms,
+        512,
+        512,
+    );
+    assert_ne!(warp_screen, base_screen);
+
+    ctrl.apply_action(StudioAction::CancelFreeTransform, 512.0, 512.0);
+    assert!(ctrl.has_pending_gpu_preview());
+    assert!(ctrl.record_gpu_preview_offscreen_for_test(
+        &mut renderer,
+        &engine.device,
+        &engine.queue,
+        &uniforms,
+    ));
+    assert_eq!(ctrl.store().head_commit_id("main").unwrap(), head_before);
+
+    ctrl.apply_action(StudioAction::BeginFreeTransform, 512.0, 512.0);
+    ctrl.apply_action(
+        StudioAction::SetTransformMeshPoint {
+            index: 5,
+            pos: [270.0, 215.0],
+        },
+        512.0,
+        512.0,
+    );
+    ctrl.apply_action(StudioAction::CommitFreeTransform, 512.0, 512.0);
+    assert_ne!(ctrl.store().head_commit_id("main").unwrap(), head_before);
+}
+
+#[test]
+fn m6_03_filter_selection_invalidation_thin_stroke_downsample_undo_transform_and_liquify_bounds() {
+    use saier_gpu::{GpuConfig, GpuEngine, GpuError};
+    use std::sync::Arc;
+
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => Arc::new(e),
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU error: {err}"),
+    };
+
+    // 1. Thin 1px stroke on a 2560x2560 zoomed-out canvas (> 2048px downsample) remains visible
+    // under neutral GPU filter preview, and changing selection invalidates cached preview buffers.
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 2560,
+            height: 2560,
+        },
+        512.0,
+        512.0,
+    );
+    ctrl.set_gpu_engine(Arc::clone(&engine));
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 512.0, 512.0);
+    ctrl.apply_action(StudioAction::SetRadius(0.75), 512.0, 512.0);
+    ctrl.apply_action(StudioAction::SetColor([0.0, 0.0, 0.0, 1.0]), 512.0, 512.0);
+    let p0 = ctrl.doc_to_screen(200.0, 1280.0);
+    let p1 = ctrl.doc_to_screen(2360.0, 1280.0);
+    ctrl.begin_pointer(p0[0], p0[1], 1.0, 0.0);
+    ctrl.move_pointer(p1[0], p1[1], 1.0, 16.0);
+    ctrl.end_pointer();
+
+    let mut renderer = engine
+        .create_present_renderer(wgpu::TextureFormat::Bgra8UnormSrgb, 2560, 2560)
+        .unwrap();
+    let uniforms = ctrl.present_uniforms(512.0, 512.0);
+    let baseline = ctrl.sync_committed_cache_full().unwrap().to_vec();
+    let (base_screen, _) = renderer.render_committed_offscreen_for_test(
+        &engine.device,
+        &engine.queue,
+        &baseline,
+        None,
+        &uniforms,
+        512,
+        512,
+    );
+
+    ctrl.apply_action(
+        StudioAction::PreviewBrightnessContrast {
+            brightness: 0.0,
+            contrast: 0.0,
+        },
+        512.0,
+        512.0,
+    );
+    assert!(ctrl.record_gpu_preview_offscreen_for_test(
+        &mut renderer,
+        &engine.device,
+        &engine.queue,
+        &uniforms,
+    ));
+    let (thin_screen, _) = renderer.render_existing_offscreen_for_test(
+        &engine.device,
+        &engine.queue,
+        &uniforms,
+        512,
+        512,
+    );
+    let stroke_px_count = thin_screen
+        .chunks_exact(4)
+        .filter(|px| px[3] > 0 && px[0] < 245)
+        .count();
+    let base_dark_count = base_screen
+        .chunks_exact(4)
+        .filter(|px| px[3] > 0 && px[0] < 245)
+        .count();
+    assert!(
+        stroke_px_count > 50 && base_dark_count > 50,
+        "1px stroke must remain visible in downsampled GPU filter preview (base={base_dark_count}, preview={stroke_px_count})"
+    );
+
+    // Selection change while filter preview is active must invalidate cached session & trigger redraw.
+    ctrl.apply_action(
+        StudioAction::PreviewHueSaturation {
+            hue_deg: 120.0,
+            sat_delta: 100.0,
+            light_delta: 0.0,
+        },
+        512.0,
+        512.0,
+    );
+    assert!(ctrl.record_gpu_preview_offscreen_for_test(
+        &mut renderer,
+        &engine.device,
+        &engine.queue,
+        &uniforms,
+    ));
+    ctrl.apply_action(StudioAction::SelectAll, 512.0, 512.0);
+    assert!(ctrl.has_pending_gpu_preview());
+    ctrl.apply_action(StudioAction::Deselect, 512.0, 512.0);
+    assert!(ctrl.has_pending_gpu_preview());
+    ctrl.apply_action(StudioAction::ClearFilterPreview, 512.0, 512.0);
+
+    // 2. Undo during an active FreeTransform cancels transform & keeps state in sync.
+    ctrl.apply_action(StudioAction::BeginFreeTransform, 512.0, 512.0);
+    assert!(ctrl.free_transform_active());
+    ctrl.apply_action(StudioAction::Undo, 512.0, 512.0);
+    assert!(
+        !ctrl.free_transform_active(),
+        "Undo must cancel active free_transform rather than leaving orphaned overlay"
+    );
+
+    // 3. Huge pointer delta on Liquify Push derives halo from shader clamp without exploding tile budget.
+    ctrl.apply_action(StudioAction::Redo, 512.0, 512.0);
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Liquify), 512.0, 512.0);
+    ctrl.apply_action(StudioAction::SetRadius(24.0), 512.0, 512.0);
+    let ls0 = ctrl.doc_to_screen(1280.0, 1280.0);
+    let ls1 = ctrl.doc_to_screen(2200.0, 1280.0);
+    ctrl.begin_pointer(ls0[0], ls0[1], 1.0, 0.0);
+    ctrl.move_pointer(ls1[0], ls1[1], 1.0, 8.0);
+    assert!(ctrl.record_gpu_preview_offscreen_for_test(
+        &mut renderer,
+        &engine.device,
+        &engine.queue,
+        &uniforms,
+    ));
+    ctrl.end_pointer();
+}

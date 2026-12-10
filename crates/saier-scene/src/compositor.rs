@@ -63,6 +63,59 @@ fn composite_roi_inner<T: TileSource + Sync>(
     layer_override: Option<LayerTileOverride<'_>>,
     mask_override: Option<LayerTileOverride<'_>>,
 ) -> Vec<u8> {
+    let Some(root) = snapshot.node(snapshot.root_id) else {
+        let pixel_count = (roi.width as usize) * (roi.height as usize);
+        return vec![0u8; pixel_count * 4];
+    };
+    composite_child_slice_rgba8(
+        snapshot,
+        pool,
+        &root.children,
+        roi,
+        grid_step_px,
+        layer_override,
+        mask_override,
+    )
+}
+
+/// Composites the document layers below `target_layer` and (when visible Normal-blended layers
+/// exist above it) the layers above `target_layer` as straight sRGB RGBA8 buffers for `roi`.
+#[must_use]
+pub fn composite_roi_split_around_layer<T: TileSource + Sync>(
+    snapshot: &DocumentSnapshot,
+    pool: &T,
+    roi: RectU32,
+    target_layer: NodeId,
+) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    let root = snapshot.node(snapshot.root_id)?;
+    let idx = root.children.iter().position(|&id| id == target_layer)?;
+    let below_ids = &root.children[..idx];
+    let above_ids = &root.children[(idx + 1)..];
+    let has_visible_above = above_ids
+        .iter()
+        .filter_map(|id| snapshot.node(*id))
+        .any(|n| n.visible && n.opacity > 0.0 && !matches!(n.content, NodeContent::Ruler(_)));
+
+    let below_rgba8 = composite_child_slice_rgba8(snapshot, pool, below_ids, roi, None, None, None);
+    let above_rgba8 = if has_visible_above {
+        Some(composite_child_slice_rgba8(
+            snapshot, pool, above_ids, roi, None, None, None,
+        ))
+    } else {
+        None
+    };
+    Some((below_rgba8, above_rgba8))
+}
+
+fn composite_child_slice_rgba8<T: TileSource + Sync>(
+    snapshot: &DocumentSnapshot,
+    pool: &T,
+    child_ids: &[NodeId],
+    roi: RectU32,
+    grid_step_px: Option<u32>,
+    layer_override: Option<LayerTileOverride<'_>>,
+    mask_override: Option<LayerTileOverride<'_>>,
+) -> Vec<u8> {
     let pixel_count = (roi.width as usize) * (roi.height as usize);
     if pixel_count == 0 {
         return Vec::new();
@@ -89,10 +142,10 @@ fn composite_roi_inner<T: TileSource + Sync>(
                     s.spawn(move || {
                         let mut acc =
                             vec![[0.0_f32; 4]; (sub_roi.width as usize) * (band_h as usize)];
-                        composite_children(
+                        composite_child_slice(
                             snapshot,
                             pool,
-                            snapshot.root_id,
+                            child_ids,
                             sub_roi,
                             &mut acc,
                             layer_override,
@@ -107,10 +160,10 @@ fn composite_roi_inner<T: TileSource + Sync>(
     }
 
     let mut linear_acc = vec![[0.0_f32; 4]; pixel_count];
-    composite_children(
+    composite_child_slice(
         snapshot,
         pool,
-        snapshot.root_id,
+        child_ids,
         roi,
         &mut linear_acc,
         layer_override,

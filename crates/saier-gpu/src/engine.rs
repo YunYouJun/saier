@@ -14,6 +14,10 @@ use saier_scene::{
 };
 
 use crate::pipeline::{GpuConfig, SwapchainLatencyMode};
+use crate::preview::{
+    GpuFilterPreviewSession, GpuFilterSpec, GpuLiquifyDab, GpuLiquifySession, GpuPreviewPipelines,
+    GpuTransformPreviewSession, GpuTransformUniformData,
+};
 use crate::tile_atlas::{
     compute_overview_dimensions, compute_visible_tile_range, PhysicalTileAtlas,
     PhysicalTileAtlasStats, TileAtlasBudget, TileAtlasManager, ATLAS_TILE_SIZE,
@@ -205,6 +209,7 @@ pub struct GpuEngine {
     brush_pipeline: wgpu::ComputePipeline,
     brush_dummy_view: wgpu::TextureView,
     wet_mix_pipelines: Arc<WetMixPipelines>,
+    preview_pipelines: Arc<GpuPreviewPipelines>,
 }
 
 impl GpuEngine {
@@ -424,6 +429,7 @@ impl GpuEngine {
         let (_dummy_tex, brush_dummy_view) =
             create_r8_texture(&device, "saier-brush-dummy-r8", 1, 1);
         let wet_mix_pipelines = Arc::new(WetMixPipelines::new(&device));
+        let preview_pipelines = Arc::new(GpuPreviewPipelines::new(&device));
 
         Ok(Self {
             device,
@@ -434,7 +440,80 @@ impl GpuEngine {
             brush_pipeline,
             brush_dummy_view,
             wet_mix_pipelines,
+            preview_pipelines,
         })
+    }
+
+    /// Starts a live GPU compute filter preview session for the supplied ROI and layer stack.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn begin_filter_preview_session(
+        &self,
+        roi_doc: saier_scene::RectU32,
+        buf_size: (u32, u32),
+        canvas_size: (u32, u32),
+        src_roi_linear_u16: &[u16],
+        below_rgba8: &[u8],
+        above_rgba8: Option<&[u8]>,
+        selection_alpha: Option<&[u8]>,
+        blend_mode_id: u32,
+        layer_opacity: f32,
+    ) -> GpuFilterPreviewSession {
+        GpuFilterPreviewSession::new(
+            Arc::new(self.device.clone()),
+            Arc::new(self.queue.clone()),
+            Arc::clone(&self.preview_pipelines),
+            roi_doc,
+            buf_size,
+            canvas_size,
+            src_roi_linear_u16,
+            below_rgba8,
+            above_rgba8,
+            selection_alpha,
+            blend_mode_id,
+            layer_opacity,
+        )
+    }
+
+    /// Starts a persistent GPU compute Liquify deformation session for smooth drag & undo readback.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn begin_liquify_session(
+        &self,
+        canvas_size: (u32, u32),
+        overview_size: (u32, u32),
+        has_selection: bool,
+        lock_alpha: bool,
+        has_above: bool,
+        blend_mode_id: u32,
+        layer_opacity: f32,
+    ) -> GpuLiquifySession {
+        GpuLiquifySession::new(
+            Arc::new(self.device.clone()),
+            Arc::new(self.queue.clone()),
+            Arc::clone(&self.preview_pipelines),
+            canvas_size,
+            overview_size,
+            has_selection,
+            lock_alpha,
+            has_above,
+            blend_mode_id,
+            layer_opacity,
+        )
+    }
+
+    /// Starts a GPU compute Free Transform / Perspective / Mesh Warp preview session.
+    #[must_use]
+    pub fn begin_transform_preview_session(
+        &self,
+        source_linear_u16: &[u16],
+    ) -> GpuTransformPreviewSession {
+        GpuTransformPreviewSession::new(
+            Arc::new(self.device.clone()),
+            Arc::new(self.queue.clone()),
+            Arc::clone(&self.preview_pipelines),
+            source_linear_u16,
+        )
     }
 
     /// Starts a persistent GPU wet-mixing session for high-speed smudge / watercolor strokes.
@@ -1202,8 +1281,10 @@ impl MipmappedLayerTexture {
 
 struct PhysicalAtlasGpu {
     enabled: bool,
+    slot_count: u32,
     texture: wgpu::Texture,
     array_view: wgpu::TextureView,
+    mip0_array_write_view: wgpu::TextureView,
     mip_read_views: Vec<Vec<wgpu::TextureView>>,
     mip_write_views: Vec<Vec<wgpu::TextureView>>,
     slot_mip_bgs: Vec<Option<Vec<wgpu::BindGroup>>>,
@@ -1260,6 +1341,17 @@ impl PhysicalAtlasGpu {
             array_layer_count: Some(slot_count),
             ..Default::default()
         });
+        let mip0_array_write_view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("saier-physical-tile-atlas-mip0-write"),
+            format: Some(wgpu::TextureFormat::Rgba8Unorm),
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            usage: Some(wgpu::TextureUsages::STORAGE_BINDING),
+            base_mip_level: 0,
+            mip_level_count: Some(1),
+            base_array_layer: 0,
+            array_layer_count: Some(slot_count),
+            ..Default::default()
+        });
         let manager = if enabled {
             PhysicalTileAtlas::new(slot_count, canvas_w, canvas_h)
         } else {
@@ -1275,8 +1367,10 @@ impl PhysicalAtlasGpu {
         });
         Self {
             enabled,
+            slot_count,
             texture,
             array_view,
+            mip0_array_write_view,
             mip_read_views: vec![Vec::new(); slot_count as usize],
             mip_write_views: vec![Vec::new(); slot_count as usize],
             slot_mip_bgs: vec![None; slot_count as usize],
@@ -2833,6 +2927,256 @@ impl PresentRenderer {
         queue.submit(Some(encoder.finish()));
     }
 
+    fn apply_gpu_filter_preview_internal(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        queue: &wgpu::Queue,
+        session: &GpuFilterPreviewSession,
+        spec: &GpuFilterSpec,
+    ) {
+        let (gx, gy) = self.physical_atlas.manager.grid_size();
+        let atlas_slots = self.physical_atlas.slot_count;
+        let out_size = (self.layer_width, self.layer_height);
+        session.dispatch_filter(encoder, queue, spec, out_size, [gx, gy], atlas_slots);
+        let dirty =
+            session.record_blit_to_2d(encoder, &self.committed_tex.mip_write_views[0], out_size);
+        self.committed_tex.mark_dirty_rect(
+            dirty[0],
+            dirty[1],
+            dirty[2],
+            dirty[3],
+            self.layer_width,
+            self.layer_height,
+        );
+        if self.physical_atlas.enabled && gx > 0 && gy > 0 {
+            let roi = session.roi_doc();
+            let min_tx = (roi.x / TILE_SIZE).min(gx - 1);
+            let max_tx =
+                (roi.x.saturating_add(roi.width.saturating_sub(1)) / TILE_SIZE).min(gx - 1);
+            let min_ty = (roi.y / TILE_SIZE).min(gy - 1);
+            let max_ty =
+                (roi.y.saturating_add(roi.height.saturating_sub(1)) / TILE_SIZE).min(gy - 1);
+            let mut resident_tiles = Vec::new();
+            for ty in min_ty..=max_ty {
+                for tx in min_tx..=max_tx {
+                    if let Some(slot) = self.physical_atlas.manager.slot_for(tx, ty) {
+                        resident_tiles.push([tx, ty, slot, 0]);
+                        if !self.physical_atlas.dirty_slots.contains(&slot) {
+                            self.physical_atlas.dirty_slots.push(slot);
+                        }
+                    }
+                }
+            }
+            if !resident_tiles.is_empty() {
+                session.record_blit_to_atlas(
+                    encoder,
+                    &resident_tiles,
+                    &self.physical_atlas.mip0_array_write_view,
+                );
+            }
+        }
+    }
+
+    fn mark_liquify_blit_dirty_regions(&mut self, blit_entries: &[[u32; 4]]) {
+        for &[tx, ty, _, _] in blit_entries {
+            let doc_x0 = tx.saturating_mul(TILE_SIZE);
+            let doc_y0 = ty.saturating_mul(TILE_SIZE);
+            let ox0 = ((doc_x0 as f64) * f64::from(self.layer_width)
+                / f64::from(self.canvas_width.max(1)))
+            .floor() as u32;
+            let oy0 = ((doc_y0 as f64) * f64::from(self.layer_height)
+                / f64::from(self.canvas_height.max(1)))
+            .floor() as u32;
+            let ox1 = (((doc_x0 + TILE_SIZE) as f64) * f64::from(self.layer_width)
+                / f64::from(self.canvas_width.max(1)))
+            .ceil() as u32;
+            let oy1 = (((doc_y0 + TILE_SIZE) as f64) * f64::from(self.layer_height)
+                / f64::from(self.canvas_height.max(1)))
+            .ceil() as u32;
+            self.committed_tex.mark_dirty_rect(
+                ox0.min(self.layer_width.saturating_sub(1)),
+                oy0.min(self.layer_height.saturating_sub(1)),
+                ox1.saturating_sub(ox0).max(1),
+                oy1.saturating_sub(oy0).max(1),
+                self.layer_width,
+                self.layer_height,
+            );
+            if self.physical_atlas.enabled {
+                if let Some(slot) = self.physical_atlas.manager.slot_for(tx, ty) {
+                    if !self.physical_atlas.dirty_slots.contains(&slot) {
+                        self.physical_atlas.dirty_slots.push(slot);
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_gpu_liquify_internal(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        session: &mut GpuLiquifySession,
+        dabs: &[GpuLiquifyDab],
+    ) {
+        if dabs.is_empty() {
+            return;
+        }
+        let blit_entries = session.record_dabs(encoder, dabs);
+        if blit_entries.is_empty() {
+            return;
+        }
+        let atlas_target = self.physical_atlas.enabled.then_some((
+            &self.physical_atlas.page_table_buf,
+            &self.physical_atlas.mip0_array_write_view,
+            self.physical_atlas.slot_count,
+        ));
+        session.record_blit(
+            encoder,
+            &blit_entries,
+            &self.committed_tex.mip_write_views[0],
+            atlas_target,
+        );
+        self.mark_liquify_blit_dirty_regions(&blit_entries);
+    }
+
+    fn reblit_gpu_liquify_internal(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        session: &mut GpuLiquifySession,
+        coords: &[TileCoord],
+    ) {
+        let blit_entries = session.blit_entries_for_coords(coords);
+        if blit_entries.is_empty() {
+            return;
+        }
+        let atlas_target = self.physical_atlas.enabled.then_some((
+            &self.physical_atlas.page_table_buf,
+            &self.physical_atlas.mip0_array_write_view,
+            self.physical_atlas.slot_count,
+        ));
+        session.record_blit(
+            encoder,
+            &blit_entries,
+            &self.committed_tex.mip_write_views[0],
+            atlas_target,
+        );
+        self.mark_liquify_blit_dirty_regions(&blit_entries);
+    }
+
+    fn apply_gpu_transform_preview_internal(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        session: &mut GpuTransformPreviewSession,
+        uniforms: GpuTransformUniformData,
+    ) {
+        if let Some(rect) =
+            session.record_preview(encoder, uniforms, &self.overlay_tex.mip_write_views[0])
+        {
+            self.overlay_tex.mark_dirty_rect(
+                rect[0],
+                rect[1],
+                rect[2],
+                rect[3],
+                self.layer_width,
+                self.layer_height,
+            );
+        }
+    }
+
+    fn clear_gpu_transform_preview_internal(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        session: &mut GpuTransformPreviewSession,
+    ) {
+        if let Some(rect) = session.record_clear(
+            encoder,
+            (self.layer_width, self.layer_height),
+            &self.overlay_tex.mip_write_views[0],
+        ) {
+            self.overlay_tex.mark_dirty_rect(
+                rect[0],
+                rect[1],
+                rect[2],
+                rect[3],
+                self.layer_width,
+                self.layer_height,
+            );
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn apply_filter_preview_for_test(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        session: &GpuFilterPreviewSession,
+        spec: &GpuFilterSpec,
+    ) {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("saier-test-filter-preview"),
+        });
+        self.apply_gpu_filter_preview_internal(&mut encoder, queue, session, spec);
+        queue.submit(Some(encoder.finish()));
+    }
+
+    #[doc(hidden)]
+    pub fn apply_liquify_for_test(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        session: &mut GpuLiquifySession,
+        dabs: &[GpuLiquifyDab],
+    ) {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("saier-test-liquify-preview"),
+        });
+        self.apply_gpu_liquify_internal(&mut encoder, session, dabs);
+        queue.submit(Some(encoder.finish()));
+    }
+
+    #[doc(hidden)]
+    pub fn reblit_liquify_for_test(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        session: &mut GpuLiquifySession,
+        coords: &[TileCoord],
+    ) {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("saier-test-liquify-reblit"),
+        });
+        self.reblit_gpu_liquify_internal(&mut encoder, session, coords);
+        queue.submit(Some(encoder.finish()));
+    }
+
+    #[doc(hidden)]
+    pub fn apply_transform_preview_for_test(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        session: &mut GpuTransformPreviewSession,
+        uniforms: GpuTransformUniformData,
+    ) {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("saier-test-transform-preview"),
+        });
+        self.apply_gpu_transform_preview_internal(&mut encoder, session, uniforms);
+        queue.submit(Some(encoder.finish()));
+    }
+
+    #[doc(hidden)]
+    pub fn clear_transform_preview_for_test(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        session: &mut GpuTransformPreviewSession,
+    ) {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("saier-test-transform-clear"),
+        });
+        self.clear_gpu_transform_preview_internal(&mut encoder, session);
+        queue.submit(Some(encoder.finish()));
+    }
+
     /// Headless helper rendering `committed_rgba` (plus optional incremental `dirty_subrect`)
     /// through the mipmap + present pipeline into an offscreen RGBA8 readback buffer.
     #[doc(hidden)]
@@ -3663,6 +4007,61 @@ impl PresentFrame<'_> {
     ) {
         self.renderer
             .apply_gpu_wet_mix_internal(encoder, session, dabs);
+    }
+
+    /// Dispatches GPU filter preview compute passes and composites directly to `committed_tex` / `tile_atlas_tex`.
+    pub fn apply_gpu_filter_preview(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        queue: &wgpu::Queue,
+        session: &GpuFilterPreviewSession,
+        spec: &GpuFilterSpec,
+    ) {
+        self.renderer
+            .apply_gpu_filter_preview_internal(encoder, queue, session, spec);
+    }
+
+    /// Dispatches GPU Liquify warps and composites touched tiles directly to `committed_tex` / `tile_atlas_tex`.
+    pub fn apply_gpu_liquify(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        session: &mut GpuLiquifySession,
+        dabs: &[GpuLiquifyDab],
+    ) {
+        self.renderer
+            .apply_gpu_liquify_internal(encoder, session, dabs);
+    }
+
+    /// Re-blits resident GPU Liquify tiles after atlas tiles stream back in mid-stroke.
+    pub fn reblit_gpu_liquify_tiles(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        session: &mut GpuLiquifySession,
+        coords: &[TileCoord],
+    ) {
+        self.renderer
+            .reblit_gpu_liquify_internal(encoder, session, coords);
+    }
+
+    /// Dispatches GPU Free Transform / Perspective / Mesh Warp preview directly into `overlay_tex`.
+    pub fn apply_gpu_transform_preview(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        session: &mut GpuTransformPreviewSession,
+        uniforms: GpuTransformUniformData,
+    ) {
+        self.renderer
+            .apply_gpu_transform_preview_internal(encoder, session, uniforms);
+    }
+
+    /// Clears the GPU Free Transform preview region inside `overlay_tex`.
+    pub fn clear_gpu_transform_preview(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        session: &mut GpuTransformPreviewSession,
+    ) {
+        self.renderer
+            .clear_gpu_transform_preview_internal(encoder, session);
     }
 
     pub fn update_uniforms(&mut self, queue: &wgpu::Queue, uniforms: &PresentUniforms) {

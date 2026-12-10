@@ -2,6 +2,7 @@
 
 pub mod engine;
 pub mod pipeline;
+pub mod preview;
 pub mod telemetry;
 pub mod tile_atlas;
 pub mod wet_mix;
@@ -12,6 +13,11 @@ pub use engine::{
     GpuError, GpuLiveDab, PresentFrame, PresentRenderer, PresentUniforms, MIP_LOD_BIAS,
 };
 pub use pipeline::{GpuConfig, SurfaceDescriptor, SwapchainLatencyMode};
+pub use preview::{
+    gpu_blend_mode_id, GpuFilterKind, GpuFilterPreviewSession, GpuFilterSpec, GpuLiquifyDab,
+    GpuLiquifySession, GpuTransformPreviewSession, GpuTransformUniformData, PendingLiquifyTile,
+    MAX_FILTER_PREVIEW_DIM,
+};
 pub use telemetry::{FrameTelemetry, TelemetrySummary};
 pub use tile_atlas::{
     compute_overview_dimensions, compute_visible_tile_range, PhysicalTileAtlas,

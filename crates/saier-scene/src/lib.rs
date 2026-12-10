@@ -10,9 +10,9 @@ pub mod tile;
 pub mod types;
 
 pub use compositor::{
-    blend_premul_pixel, build_curve_lut, composite_roi, composite_roi_with_grid,
-    composite_roi_with_layer_override, composite_roi_with_overrides, sample_curve_lut,
-    sample_layer_paper_texture_factor, ActiveLayerCompositeCache,
+    blend_premul_pixel, build_curve_lut, composite_roi, composite_roi_split_around_layer,
+    composite_roi_with_grid, composite_roi_with_layer_override, composite_roi_with_overrides,
+    sample_curve_lut, sample_layer_paper_texture_factor, ActiveLayerCompositeCache,
 };
 pub use flood_fill::{
     compute_fill_spread_field, compute_flood_fill_mask_rgba, eval_fill_spread_alpha,

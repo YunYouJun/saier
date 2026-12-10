@@ -18,21 +18,23 @@ use saier_command::{
     NodePropsPatch, TileDelta, TreeOp, VectorOp,
 };
 use saier_gpu::{
-    compute_overview_dimensions, visible_tile_range, FrameTelemetry, GpuEngine, GpuLiveDab,
-    GpuWetMixSession, PendingWetMixTile, PresentFrame, PresentRenderer, PresentUniforms,
+    compute_overview_dimensions, gpu_blend_mode_id, visible_tile_range, FrameTelemetry, GpuEngine,
+    GpuFilterPreviewSession, GpuFilterSpec, GpuLiquifyDab, GpuLiquifySession, GpuLiveDab,
+    GpuTransformPreviewSession, GpuTransformUniformData, GpuWetMixSession, PendingLiquifyTile,
+    PendingWetMixTile, PresentFrame, PresentRenderer, PresentUniforms, MAX_FILTER_PREVIEW_DIM,
     MAX_TILED_CANVAS_DIM, OVERVIEW_MAX_DIM, TILED_CANVAS_THRESHOLD,
 };
 use saier_mcp::McpToolRouter;
 use saier_scene::{
-    blend_premul_pixel, composite_roi, composite_roi_with_layer_override,
-    composite_roi_with_overrides, compute_fill_spread_field, eval_fill_spread_alpha, f32_to_u16,
-    linear_to_srgb_f32, linear_to_srgb_u8, smart_flood_fill, srgb_u8_to_linear, u16_to_f32,
-    ActiveLayerCompositeCache, AdjustmentSpec, BlendMode, ColorGamut, ColorProfile,
-    DocumentSnapshot, FillSpreadField, FloodFillParams, LayerPaperTexture, NodeContent, NodeId,
-    RectU32, RulerLayerKind, RulerLayerSpec, SelectionMask, SelectionOp, SemanticMeta,
-    SemanticRole, TextLayerSpec, TextOrientation, TileBuffer, TileCoord, TileId, TilePool,
-    TilePoolBudget, TilePoolStats, TileSource, UnpromotedTileSource, VectorPoint, VectorStroke,
-    TILE_SIZE,
+    blend_premul_pixel, build_curve_lut, composite_roi, composite_roi_split_around_layer,
+    composite_roi_with_layer_override, composite_roi_with_overrides, compute_fill_spread_field,
+    eval_fill_spread_alpha, f32_to_u16, linear_to_srgb_f32, linear_to_srgb_u8, smart_flood_fill,
+    srgb_u8_to_linear, u16_to_f32, ActiveLayerCompositeCache, AdjustmentSpec, BlendMode,
+    ColorGamut, ColorProfile, DocumentSnapshot, FillSpreadField, FloodFillParams,
+    LayerPaperTexture, NodeContent, NodeId, RectU32, RulerLayerKind, RulerLayerSpec, SelectionMask,
+    SelectionOp, SemanticMeta, SemanticRole, TextLayerSpec, TextOrientation, TileBuffer, TileCoord,
+    TileId, TilePool, TilePoolBudget, TilePoolStats, TileSource, UnpromotedTileSource, VectorPoint,
+    VectorStroke, TILE_SIZE,
 };
 use saier_storage::{
     canonical_file_identity, decode_image_file_to_rgba8, export_psd_to_path,
@@ -1557,8 +1559,8 @@ impl FreeTransformSession {
         let rows = self.mesh_rows.clamp(2, 8);
         let cell_cols = cols - 1;
         let cell_rows = rows - 1;
-        let cell_w = (self.orig_bounds.width as f32 / cell_cols as f32).max(1.0);
-        let cell_h = (self.orig_bounds.height as f32 / cell_rows as f32).max(1.0);
+        let cell_w = ((self.orig_bounds.width as f32).max(1.0) / cell_cols as f32).max(1e-4);
+        let cell_h = ((self.orig_bounds.height as f32).max(1.0) / cell_rows as f32).max(1e-4);
         self.mesh_inv_homographies
             .resize(cell_cols * cell_rows, None);
         for cy in 0..cell_rows {
@@ -1580,8 +1582,8 @@ impl FreeTransformSession {
             let rows = self.mesh_rows.clamp(2, 8);
             let cell_cols = cols - 1;
             let cell_rows = rows - 1;
-            let cell_w = (self.orig_bounds.width as f32 / cell_cols as f32).max(1.0);
-            let cell_h = (self.orig_bounds.height as f32 / cell_rows as f32).max(1.0);
+            let cell_w = ((self.orig_bounds.width as f32).max(1.0) / cell_cols as f32).max(1e-4);
+            let cell_h = ((self.orig_bounds.height as f32).max(1.0) / cell_rows as f32).max(1e-4);
             for cy in 0..cell_rows {
                 for cx in 0..cell_cols {
                     let p00 = self.mesh_points[cy * cols + cx];
@@ -1748,8 +1750,8 @@ impl FreeTransformSession {
                 let cell_rows = rows - 1;
                 let total_w = (self.orig_bounds.width as f32).max(1.0);
                 let total_h = (self.orig_bounds.height as f32).max(1.0);
-                let cell_w = (total_w / cell_cols as f32).max(1.0);
-                let cell_h = (total_h / cell_rows as f32).max(1.0);
+                let cell_w = (total_w / cell_cols as f32).max(1e-4);
+                let cell_h = (total_h / cell_rows as f32).max(1e-4);
                 let u = (sx - self.orig_bounds.x as f32).clamp(0.0, total_w);
                 let v = (sy - self.orig_bounds.y as f32).clamp(0.0, total_h);
                 let cx = ((u / cell_w).floor() as usize).min(cell_cols - 1);
@@ -1947,8 +1949,8 @@ pub fn mm_to_px(mm: f32, dpi: f32) -> f32 {
 /// Solves a projective 3x3 homography mapping document `(dx, dy)` to source `[0..w, 0..h]`
 /// given the 4 transformed corners `[TL, TR, BR, BL]` in document space.
 fn solve_quad_to_src_homography(quad: &[[f32; 2]; 4], w: f32, h: f32) -> Option<[f32; 9]> {
-    let w = w.max(1.0);
-    let h = h.max(1.0);
+    let w = w.max(1e-4);
+    let h = h.max(1e-4);
     let src = [
         [0.0_f64, 0.0],
         [w as f64, 0.0],
@@ -2432,6 +2434,15 @@ type LayerThumbKey = (u32, u32, Arc<BTreeMap<TileCoord, TileId>>);
 type TileThumbCacheKey = (u32, u32, TileCoord, TileId);
 type TileThumbContrib = Vec<(u16, [f32; 4])>;
 
+type CachedGpuFilterPreviewSession = (
+    NodeId,
+    Option<CommitId>,
+    u64,
+    RectU32,
+    (u32, u32),
+    GpuFilterPreviewSession,
+);
+
 /// Framework-agnostic headless controller driving `Saier Studio`.
 pub struct StudioController {
     canvas_w: u32,
@@ -2611,6 +2622,7 @@ pub struct StudioController {
     selection: SelectionMask,
     selection_op: SelectionOp,
     selection_contours_doc: Vec<([f32; 2], [f32; 2])>,
+    selection_revision: u64,
     active_selection_drag: Option<SelectionDragState>,
     free_transform: Option<FreeTransformSession>,
     active_vector_freehand: Option<Vec<VectorPoint>>,
@@ -2692,6 +2704,17 @@ pub struct StudioController {
     gpu_wet_mix_baseline: HashMap<TileCoord, Option<TileId>>,
     gpu_wet_mix_sample_all: bool,
     gpu_wet_mix_config: SmudgeConfig,
+    gpu_filter_preview_spec: Option<(NodeId, Option<CommitId>, GpuFilterSpec)>,
+    gpu_filter_preview_session: Option<CachedGpuFilterPreviewSession>,
+    gpu_filter_preview_dirty: bool,
+    gpu_liquify_session: Option<GpuLiquifySession>,
+    gpu_liquify_layer: Option<NodeId>,
+    gpu_liquify_seed_snapshot: Option<DocumentSnapshot>,
+    gpu_liquify_pending_dabs: Vec<GpuLiquifyDab>,
+    gpu_liquify_reblit_coords: Vec<TileCoord>,
+    gpu_transform_preview_session: Option<GpuTransformPreviewSession>,
+    gpu_transform_preview_dirty: bool,
+    gpu_transform_clear_overlay_pending: Option<GpuTransformPreviewSession>,
     liquify_mode: LiquifyMode,
     liquify_strength: f32,
     ref_image: ReferenceImageState,
@@ -2704,6 +2727,17 @@ impl Default for StudioController {
     fn default() -> Self {
         Self::new()
     }
+}
+
+type SimpleRasterLayerRef<'a> = (&'a BTreeMap<TileCoord, TileId>, BlendMode, f32);
+
+struct FilterPreviewSampledBuffers {
+    src_u16: Vec<u16>,
+    below_rgba8: Vec<u8>,
+    above_rgba8: Option<Vec<u8>>,
+    sel_alpha: Option<Vec<u8>>,
+    blend_mode_id: u32,
+    layer_opacity: f32,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -3011,6 +3045,7 @@ impl StudioController {
             selection: SelectionMask::new_empty(CANVAS_W, CANVAS_H),
             selection_op: SelectionOp::Replace,
             selection_contours_doc: Vec::new(),
+            selection_revision: 0,
             active_selection_drag: None,
             free_transform: None,
             active_vector_freehand: None,
@@ -3105,6 +3140,17 @@ impl StudioController {
             gpu_wet_mix_baseline: HashMap::new(),
             gpu_wet_mix_sample_all: false,
             gpu_wet_mix_config: SmudgeConfig::default(),
+            gpu_filter_preview_spec: None,
+            gpu_filter_preview_session: None,
+            gpu_filter_preview_dirty: false,
+            gpu_liquify_session: None,
+            gpu_liquify_layer: None,
+            gpu_liquify_seed_snapshot: None,
+            gpu_liquify_pending_dabs: Vec::new(),
+            gpu_liquify_reblit_coords: Vec::new(),
+            gpu_transform_preview_session: None,
+            gpu_transform_preview_dirty: false,
+            gpu_transform_clear_overlay_pending: None,
             liquify_mode: LiquifyMode::Push,
             liquify_strength: 0.55,
             ref_image: ReferenceImageState {
@@ -3225,6 +3271,26 @@ impl StudioController {
         self.active_ruler_drag = None;
         self.ruler_preview = None;
         self.hovered_ruler_handle = None;
+        self.gpu_filter_preview_spec = None;
+        self.gpu_filter_preview_session = None;
+        self.gpu_filter_preview_dirty = false;
+        self.gpu_liquify_session = None;
+        self.gpu_liquify_layer = None;
+        self.gpu_liquify_seed_snapshot = None;
+        self.gpu_liquify_pending_dabs.clear();
+        self.gpu_liquify_reblit_coords.clear();
+        if let Some(old) = self.gpu_transform_preview_session.take() {
+            if self.free_transform.is_some() {
+                drop(old);
+                self.overlay_prev_bounds = None;
+                self.overlay_dirty_rect = None;
+                self.sync_free_transform_overlay();
+                self.committed_dirty = true;
+            } else {
+                self.gpu_transform_clear_overlay_pending = Some(old);
+            }
+        }
+        self.gpu_transform_preview_dirty = false;
     }
 
     /// Maximum canvas side length supported cleanly without exceeding GPU texture limits.
@@ -4160,6 +4226,8 @@ impl StudioController {
         visible_dirty.sort_unstable();
         overview_dirty.sort_unstable();
 
+        let mut liquify_reblit = Vec::new();
+        let mut filter_dirty = false;
         let prepared = self.prepare_composite(true);
         if let Some(prepared) = &prepared {
             for &(tx, ty) in &visible_dirty {
@@ -4170,6 +4238,17 @@ impl StudioController {
                         patch_fill_rect_into_tile(tx, ty, vw, vh, &mut rgba, *fill_rect, fill_rgba);
                     }
                     frame.upload_committed_tile(queue, tx, ty, vw, vh, &rgba);
+                    let coord = TileCoord {
+                        x: tx as i32,
+                        y: ty as i32,
+                    };
+                    if self
+                        .gpu_liquify_session
+                        .as_ref()
+                        .is_some_and(|s| s.has_tile(coord))
+                    {
+                        liquify_reblit.push(coord);
+                    }
                 }
             }
             for &(tx, ty) in &overview_dirty {
@@ -4198,10 +4277,32 @@ impl StudioController {
                             );
                         }
                         frame.upload_committed_tile(queue, tx, ty, vw, vh, &rgba);
+                        let coord = TileCoord {
+                            x: tx as i32,
+                            y: ty as i32,
+                        };
+                        if self
+                            .gpu_liquify_session
+                            .as_ref()
+                            .is_some_and(|s| s.has_tile(coord))
+                        {
+                            liquify_reblit.push(coord);
+                        }
                     }
                     streamed += 1;
                 }
             }
+            if (!visible_dirty.is_empty() || streamed > 0) && self.gpu_filter_preview_spec.is_some()
+            {
+                filter_dirty = true;
+            }
+        }
+        drop(prepared);
+        if filter_dirty {
+            self.gpu_filter_preview_dirty = true;
+        }
+        if !liquify_reblit.is_empty() {
+            self.gpu_liquify_reblit_coords.extend(liquify_reblit);
         }
 
         let remaining = target_coords
@@ -6891,6 +6992,7 @@ impl StudioController {
                 }
             }
             StudioAction::Undo => {
+                self.cancel_free_transform();
                 self.clear_filter_preview();
                 self.ruler_preview = None;
                 if self.active_ruler_drag.take().is_some() {
@@ -6939,6 +7041,7 @@ impl StudioController {
                 }
             }
             StudioAction::Redo => {
+                self.cancel_free_transform();
                 self.clear_filter_preview();
                 self.ruler_preview = None;
                 if self.active_ruler_drag.take().is_some() {
@@ -7444,6 +7547,13 @@ impl StudioController {
                 sat_delta,
                 light_delta,
             } => {
+                if self.try_queue_gpu_filter_preview(GpuFilterSpec::hue_saturation(
+                    hue_deg,
+                    sat_delta,
+                    light_delta,
+                )) {
+                    return;
+                }
                 let cw = self.canvas_w;
                 let ch = self.canvas_h;
                 let sel = (!self.selection.is_empty()).then(|| self.selection.clone());
@@ -7484,6 +7594,11 @@ impl StudioController {
                 brightness,
                 contrast,
             } => {
+                if self.try_queue_gpu_filter_preview(GpuFilterSpec::brightness_contrast(
+                    brightness, contrast,
+                )) {
+                    return;
+                }
                 let cw = self.canvas_w;
                 let ch = self.canvas_h;
                 let sel = (!self.selection.is_empty()).then(|| self.selection.clone());
@@ -7515,6 +7630,9 @@ impl StudioController {
                 gamma,
                 white,
             } => {
+                if self.try_queue_gpu_filter_preview(GpuFilterSpec::levels(black, gamma, white)) {
+                    return;
+                }
                 let cw = self.canvas_w;
                 let ch = self.canvas_h;
                 let sel = (!self.selection.is_empty()).then(|| self.selection.clone());
@@ -7534,6 +7652,9 @@ impl StudioController {
                 );
             }
             StudioAction::PreviewGaussianBlur(radius_px) => {
+                if self.try_queue_gpu_filter_preview(GpuFilterSpec::gaussian_blur(radius_px)) {
+                    return;
+                }
                 let cw = self.canvas_w;
                 let ch = self.canvas_h;
                 let sel = (!self.selection.is_empty()).then(|| self.selection.clone());
@@ -7550,6 +7671,10 @@ impl StudioController {
                 });
             }
             StudioAction::PreviewOutlineStroke { width_px, color } => {
+                if self.try_queue_gpu_filter_preview(GpuFilterSpec::outline_stroke(width_px, color))
+                {
+                    return;
+                }
                 let cw = self.canvas_w;
                 let ch = self.canvas_h;
                 let sel = (!self.selection.is_empty()).then(|| self.selection.clone());
@@ -7566,6 +7691,9 @@ impl StudioController {
                 });
             }
             StudioAction::PreviewInvertColors => {
+                if self.try_queue_gpu_filter_preview(GpuFilterSpec::invert_colors()) {
+                    return;
+                }
                 let cw = self.canvas_w;
                 let ch = self.canvas_h;
                 let sel = (!self.selection.is_empty()).then(|| self.selection.clone());
@@ -7601,6 +7729,14 @@ impl StudioController {
                 blur_radius,
                 color,
             } => {
+                if self.try_queue_gpu_filter_preview(GpuFilterSpec::drop_shadow(
+                    offset_x,
+                    offset_y,
+                    blur_radius,
+                    color,
+                )) {
+                    return;
+                }
                 let cw = self.canvas_w;
                 let ch = self.canvas_h;
                 let sel = (!self.selection.is_empty()).then(|| self.selection.clone());
@@ -7642,6 +7778,11 @@ impl StudioController {
                 monochrome,
                 seed,
             } => {
+                if self.try_queue_gpu_filter_preview(GpuFilterSpec::film_grain(
+                    amount, monochrome, seed,
+                )) {
+                    return;
+                }
                 let cw = self.canvas_w;
                 let ch = self.canvas_h;
                 let sel = (!self.selection.is_empty()).then(|| self.selection.clone());
@@ -7676,6 +7817,11 @@ impl StudioController {
                 );
             }
             StudioAction::PreviewChromaticAberration { shift_px, radial } => {
+                if self.try_queue_gpu_filter_preview(GpuFilterSpec::chromatic_aberration(
+                    shift_px, radial,
+                )) {
+                    return;
+                }
                 let cw = self.canvas_w;
                 let ch = self.canvas_h;
                 let sel = (!self.selection.is_empty()).then(|| self.selection.clone());
@@ -7718,6 +7864,11 @@ impl StudioController {
                 contrast,
                 angle_deg,
             } => {
+                if self.try_queue_gpu_filter_preview(GpuFilterSpec::halftone_dots(
+                    cell_size, contrast, angle_deg,
+                )) {
+                    return;
+                }
                 let cw = self.canvas_w;
                 let ch = self.canvas_h;
                 let sel = (!self.selection.is_empty()).then(|| self.selection.clone());
@@ -8959,6 +9110,14 @@ impl StudioController {
                 });
             }
             StudioAction::PreviewToneCurves { rgb, r, g, b } => {
+                let mut luts = Vec::with_capacity(4 * 256);
+                luts.extend(build_curve_lut(&rgb));
+                luts.extend(build_curve_lut(&r));
+                luts.extend(build_curve_lut(&g));
+                luts.extend(build_curve_lut(&b));
+                if self.try_queue_gpu_filter_preview(GpuFilterSpec::tone_curves(luts)) {
+                    return;
+                }
                 let cw = self.canvas_w;
                 let ch = self.canvas_h;
                 let sel = (!self.selection.is_empty()).then(|| self.selection.clone());
@@ -11518,6 +11677,20 @@ impl StudioController {
             }
             return;
         }
+        if self.tool == ActiveTool::Liquify && self.gpu_liquify_session.is_some() {
+            let prev = self.last_doc_pos.unwrap_or([dx, dy]);
+            self.last_doc_pos = Some([dx, dy]);
+            self.gpu_liquify_pending_dabs.push(GpuLiquifyDab {
+                center: [dx, dy],
+                delta: [dx - prev[0], dy - prev[1]],
+                params: LiquifyParams {
+                    mode: self.liquify_mode,
+                    radius: self.brush_radius.max(4.0),
+                    strength: self.liquify_strength,
+                },
+            });
+            return;
+        }
         if self.tool == ActiveTool::Liquify && self.smudge_dirty {
             let prev = self.last_doc_pos.unwrap_or([dx, dy]);
             self.last_doc_pos = Some([dx, dy]);
@@ -12079,6 +12252,118 @@ impl StudioController {
             return;
         }
 
+        let mut smudge_target_layer = self.active_layer;
+        if let Some(mut session) = self.gpu_liquify_session.take() {
+            let target_layer = self.gpu_liquify_layer.take().unwrap_or(self.active_layer);
+            let seed_snap = self.gpu_liquify_seed_snapshot.take();
+            let pending = std::mem::take(&mut self.gpu_liquify_pending_dabs);
+            self.gpu_liquify_reblit_coords.clear();
+            let loc = self.locale;
+            let mut overflowed = session.is_capacity_exceeded();
+            if !overflowed && !pending.is_empty() {
+                if let Some(pending_tiles) = self.collect_pending_gpu_liquify_tiles(
+                    &session,
+                    &pending,
+                    target_layer,
+                    seed_snap.as_ref(),
+                ) {
+                    if let Some(gpu) = &self.gpu_engine {
+                        let mut encoder =
+                            gpu.device
+                                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                    label: Some("saier-gpu-liquify-tail"),
+                                });
+                        for tile in pending_tiles {
+                            if !session.ensure_tile_uploaded_with_encoder(Some(&mut encoder), tile)
+                            {
+                                overflowed = true;
+                                break;
+                            }
+                        }
+                        if !overflowed && !session.is_capacity_exceeded() {
+                            session.reset_step_cursor();
+                            let _ = session.record_dabs_staged(&mut encoder, &pending);
+                            gpu.queue.submit(Some(encoder.finish()));
+                        } else {
+                            overflowed = true;
+                        }
+                    }
+                } else {
+                    overflowed = true;
+                }
+            }
+            if overflowed {
+                smudge_target_layer = target_layer;
+                self.spill_gpu_liquify_session_to_cpu(session, target_layer, &pending);
+            } else {
+                match session.finish_and_readback_tiles() {
+                    Ok(tiles) => {
+                        if let Ok(snap) = self.router.store().snapshot("main") {
+                            let Some(target_node) = snap.node(target_layer) else {
+                                self.committed_dirty = true;
+                                return;
+                            };
+                            if target_node.locked || target_node.tiles().is_none() {
+                                self.committed_dirty = true;
+                                self.status_message = loc
+                                    .pick(
+                                        "液化提交取消：目标图层已锁定或不可编辑",
+                                        "Liquify commit canceled: layer locked or non-raster",
+                                    )
+                                    .to_owned();
+                                return;
+                            }
+                            let existing = target_node.tiles().cloned().unwrap_or_default();
+                            let mut deltas = Vec::new();
+                            let mut changed_coords = Vec::new();
+                            for (coord, buf) in tiles {
+                                let before = existing.get(&coord).copied();
+                                let after = self.router.store_mut().pool_mut().insert(buf);
+                                if before != after {
+                                    changed_coords.push(coord);
+                                    deltas.push(TileDelta {
+                                        coord,
+                                        before,
+                                        after,
+                                    });
+                                }
+                            }
+                            if !deltas.is_empty() {
+                                let _ = self.router.store_mut().commit(
+                                    "main",
+                                    loc.pick("液化变形", "Liquify"),
+                                    AuthorKind::Human,
+                                    KernelCommand::PatchRasterTiles {
+                                        layer_id: target_layer,
+                                        deltas,
+                                        source_meta: None,
+                                    },
+                                );
+                                if self.is_tiled_canvas() {
+                                    for coord in changed_coords {
+                                        self.tiled_dirty_coords.insert(coord);
+                                    }
+                                } else {
+                                    self.committed_dirty = true;
+                                }
+                                self.refresh_layer_thumbnails();
+                            }
+                        } else {
+                            self.committed_dirty = true;
+                        }
+                    }
+                    Err(err) => {
+                        self.committed_dirty = true;
+                        self.status_message = format!(
+                            "{}: {err}",
+                            loc.pick("GPU 液化回读失败", "GPU liquify readback failed")
+                        );
+                    }
+                }
+                return;
+            }
+        }
+
         if self.smudge_dirty {
             if self.tool != ActiveTool::Liquify {
                 let preset = self.current_preset();
@@ -12104,7 +12389,7 @@ impl StudioController {
             let recorded_pts = std::mem::take(&mut self.active_stroke_points);
             if let Ok(snap) = self.router.store().snapshot("main") {
                 let existing = snap
-                    .node(self.active_layer)
+                    .node(smudge_target_layer)
                     .and_then(|n| n.tiles())
                     .cloned()
                     .unwrap_or_default();
@@ -12147,7 +12432,7 @@ impl StudioController {
                         label,
                         AuthorKind::Human,
                         KernelCommand::PatchRasterTiles {
-                            layer_id: self.active_layer,
+                            layer_id: smudge_target_layer,
                             deltas,
                             source_meta: None,
                         },
@@ -12167,7 +12452,7 @@ impl StudioController {
                             cfg.strength
                         };
                         self.record_completed_stroke_trajectory(
-                            self.active_layer.0,
+                            smudge_target_layer.0,
                             preset_id,
                             self.brush_radius,
                             self.brush_opacity,
@@ -12950,6 +13235,11 @@ impl StudioController {
 
     fn rebuild_selection_contours(&mut self) {
         self.selection_contours_doc = self.selection.boundary_segments(2);
+        self.selection_revision = self.selection_revision.wrapping_add(1);
+        self.gpu_filter_preview_session = None;
+        if self.gpu_filter_preview_spec.is_some() {
+            self.gpu_filter_preview_dirty = true;
+        }
     }
 
     fn mask_tile_with_selection(
@@ -13344,6 +13634,26 @@ impl StudioController {
                 drag: None,
             };
             ft_session.recompute_mesh_homographies();
+            if let Some(old) = self.gpu_transform_preview_session.take() {
+                self.gpu_transform_clear_overlay_pending = Some(old);
+            }
+            self.gpu_transform_preview_dirty = false;
+            if let Some(gpu) = &self.gpu_engine {
+                let source_bytes = ft_session
+                    .source_rgba
+                    .len()
+                    .saturating_mul(std::mem::size_of::<u16>())
+                    as u64;
+                let limits = gpu.device.limits();
+                if !ft_session.source_rgba.is_empty()
+                    && source_bytes <= limits.max_storage_buffer_binding_size
+                    && source_bytes <= limits.max_buffer_size
+                {
+                    self.gpu_transform_preview_session =
+                        Some(gpu.begin_transform_preview_session(&ft_session.source_rgba));
+                    self.gpu_transform_preview_dirty = true;
+                }
+            }
             self.free_transform = Some(ft_session);
         } else {
             // Multi-layer, Group, or Vector Free Transform with sparse per-target buffers
@@ -13661,6 +13971,10 @@ impl StudioController {
                 drag: None,
             };
             ft_session.recompute_mesh_homographies();
+            if let Some(old) = self.gpu_transform_preview_session.take() {
+                self.gpu_transform_clear_overlay_pending = Some(old);
+            }
+            self.gpu_transform_preview_dirty = false;
             self.free_transform = Some(ft_session);
         }
         self.committed_dirty = true;
@@ -13705,6 +14019,15 @@ impl StudioController {
     }
 
     fn sync_free_transform_overlay(&mut self) {
+        if self.gpu_transform_preview_session.is_some()
+            && self
+                .free_transform
+                .as_ref()
+                .is_some_and(|ft| ft.targets.is_empty())
+        {
+            self.gpu_transform_preview_dirty = true;
+            return;
+        }
         let prev_bounds = self.overlay_prev_bounds.take();
         if let Some(prev) = prev_bounds {
             self.clear_overlay_rect_bytes(prev);
@@ -14055,6 +14378,10 @@ impl StudioController {
                 self.refresh_layer_thumbnails();
             }
         }
+        if let Some(session) = self.gpu_transform_preview_session.take() {
+            self.gpu_transform_clear_overlay_pending = Some(session);
+        }
+        self.gpu_transform_preview_dirty = false;
         self.clear_overlay();
         self.selection.clear();
         self.rebuild_selection_contours();
@@ -14070,6 +14397,10 @@ impl StudioController {
 
     fn cancel_free_transform(&mut self) {
         if self.free_transform.take().is_some() {
+            if let Some(session) = self.gpu_transform_preview_session.take() {
+                self.gpu_transform_clear_overlay_pending = Some(session);
+            }
+            self.gpu_transform_preview_dirty = false;
             self.clear_overlay();
             self.committed_dirty = true;
             self.status_message = self
@@ -18510,7 +18841,10 @@ impl StudioController {
     }
 
     fn clear_filter_preview(&mut self) {
-        if self.filter_preview.take().is_some() {
+        let had_spec = self.gpu_filter_preview_spec.take().is_some();
+        let had_session = self.gpu_filter_preview_session.take().is_some();
+        self.gpu_filter_preview_dirty = false;
+        if self.filter_preview.take().is_some() || had_spec || had_session {
             self.committed_dirty = true;
         }
     }
@@ -20968,6 +21302,1049 @@ impl StudioController {
         self.gpu_wet_mix_layer = None;
         self.gpu_wet_mix_seed_snapshot = None;
         self.gpu_wet_mix_baseline.clear();
+        self.gpu_filter_preview_spec = None;
+        self.gpu_filter_preview_session = None;
+        self.gpu_filter_preview_dirty = false;
+        self.gpu_liquify_session = None;
+        self.gpu_liquify_layer = None;
+        self.gpu_liquify_seed_snapshot = None;
+        self.gpu_liquify_pending_dabs.clear();
+        self.gpu_liquify_reblit_coords.clear();
+        if let Some(old) = self.gpu_transform_preview_session.take() {
+            if self.free_transform.is_some() {
+                drop(old);
+                self.overlay_prev_bounds = None;
+                self.overlay_dirty_rect = None;
+                self.sync_free_transform_overlay();
+                self.committed_dirty = true;
+            } else {
+                self.gpu_transform_clear_overlay_pending = Some(old);
+            }
+        }
+        self.gpu_transform_preview_dirty = false;
+    }
+
+    /// Returns `true` if a GPU filter preview, liquify warp, or transform preview/clear awaits dispatch.
+    #[must_use]
+    pub fn has_pending_gpu_preview(&self) -> bool {
+        self.gpu_filter_preview_dirty
+            || !self.gpu_liquify_pending_dabs.is_empty()
+            || !self.gpu_liquify_reblit_coords.is_empty()
+            || self.gpu_transform_preview_dirty
+            || self.gpu_transform_clear_overlay_pending.is_some()
+    }
+
+    fn can_use_gpu_layer_preview(&self, snap: &DocumentSnapshot) -> bool {
+        if self.gpu_engine.is_none() || self.editing_mask_layer.is_some() {
+            return false;
+        }
+        let Some(root) = snap.node(snap.root_id) else {
+            return false;
+        };
+        let Some(active_idx) = root.children.iter().position(|&id| id == self.active_layer) else {
+            return false;
+        };
+        let Some(node) = snap.node(self.active_layer) else {
+            return false;
+        };
+        if !node.visible
+            || node.locked
+            || node.clipping_mask
+            || node.mask_tiles.is_some()
+            || node.watercolor_fringe > 0.001
+            || node.paper_texture.as_ref().is_some_and(|t| t.is_active())
+            || !node.transform.is_identity()
+            || !matches!(node.content, NodeContent::Raster { .. })
+            || gpu_blend_mode_id(node.blend_mode).is_none()
+        {
+            return false;
+        }
+        // Only offload when layers above active_layer can be represented cleanly as a single
+        // premultiplied Over pass without clipping or adjustment semantics.
+        !root.children[(active_idx + 1)..]
+            .iter()
+            .filter_map(|id| snap.node(*id))
+            .any(|n| {
+                n.visible
+                    && n.opacity > 0.0
+                    && (n.clipping_mask
+                        || n.blend_mode != BlendMode::Normal
+                        || matches!(n.content, NodeContent::Adjustment(_)))
+            })
+    }
+
+    fn try_queue_gpu_filter_preview(&mut self, spec: GpuFilterSpec) -> bool {
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return false;
+        };
+        if !self.can_use_gpu_layer_preview(&snap) {
+            return false;
+        }
+        let base_commit_id = self.router.store().head_commit_id("main").ok();
+        self.gpu_filter_preview_spec = Some((self.active_layer, base_commit_id, spec));
+        self.gpu_filter_preview_dirty = true;
+        self.filter_preview = None;
+        true
+    }
+
+    fn can_use_gpu_liquify(&self, snap: &DocumentSnapshot) -> bool {
+        self.tool == ActiveTool::Liquify && self.can_use_gpu_layer_preview(snap)
+    }
+
+    fn compute_filter_preview_roi_and_buf(
+        &self,
+        uniforms: &PresentUniforms,
+    ) -> (RectU32, (u32, u32)) {
+        let cw = self.canvas_w.max(1);
+        let ch = self.canvas_h.max(1);
+        let roi_doc = if cw <= MAX_FILTER_PREVIEW_DIM && ch <= MAX_FILTER_PREVIEW_DIM {
+            RectU32::new(0, 0, cw, ch)
+        } else if let Some((min_tx, min_ty, max_tx, max_ty)) =
+            visible_tile_range(uniforms, cw, ch, 1)
+        {
+            let x0 = (min_tx * TILE_SIZE).min(cw.saturating_sub(1));
+            let y0 = (min_ty * TILE_SIZE).min(ch.saturating_sub(1));
+            let x1 = ((max_tx + 1) * TILE_SIZE).min(cw);
+            let y1 = ((max_ty + 1) * TILE_SIZE).min(ch);
+            RectU32::new(
+                x0,
+                y0,
+                x1.saturating_sub(x0).max(1),
+                y1.saturating_sub(y0).max(1),
+            )
+        } else {
+            RectU32::new(0, 0, cw, ch)
+        };
+        let max_side = roi_doc.width.max(roi_doc.height);
+        let buf_size = if max_side <= MAX_FILTER_PREVIEW_DIM {
+            (roi_doc.width, roi_doc.height)
+        } else {
+            let scale = (MAX_FILTER_PREVIEW_DIM as f64) / (max_side as f64);
+            (
+                ((roi_doc.width as f64 * scale).round() as u32).clamp(1, MAX_FILTER_PREVIEW_DIM),
+                ((roi_doc.height as f64 * scale).round() as u32).clamp(1, MAX_FILTER_PREVIEW_DIM),
+            )
+        };
+        (roi_doc, buf_size)
+    }
+
+    fn sample_filter_preview_buffers(
+        &self,
+        snap: &DocumentSnapshot,
+        layer_id: NodeId,
+        roi_doc: RectU32,
+        buf_size: (u32, u32),
+    ) -> Option<FilterPreviewSampledBuffers> {
+        let node = snap.node(layer_id)?;
+        let active_tiles = node.tiles()?;
+        let blend_mode_id = gpu_blend_mode_id(node.blend_mode)?;
+        let layer_opacity = node.opacity;
+        let pool = self.router.store().pool();
+        let (bw, bh) = buf_size;
+        let px_count = (bw as usize) * (bh as usize);
+
+        if bw == roi_doc.width && bh == roi_doc.height {
+            let (below_rgba8, above_rgba8) =
+                composite_roi_split_around_layer(snap, pool, roi_doc, layer_id)?;
+            let mut src_u16 = vec![0u16; px_count * 4];
+            let min_tx = (roi_doc.x / TILE_SIZE) as i32;
+            let min_ty = (roi_doc.y / TILE_SIZE) as i32;
+            let max_tx = (roi_doc.x + roi_doc.width.saturating_sub(1)) as i32 / TILE_SIZE as i32;
+            let max_ty = (roi_doc.y + roi_doc.height.saturating_sub(1)) as i32 / TILE_SIZE as i32;
+            for ty in min_ty..=max_ty {
+                for tx in min_tx..=max_tx {
+                    let coord = TileCoord { x: tx, y: ty };
+                    let Some(tid) = active_tiles.get(&coord) else {
+                        continue;
+                    };
+                    let Some(tile) = pool.get(*tid) else {
+                        continue;
+                    };
+                    let (ox, oy) = coord.pixel_origin();
+                    let x0 = (ox.max(roi_doc.x as i32) - ox) as u32;
+                    let y0 = (oy.max(roi_doc.y as i32) - oy) as u32;
+                    let x1 = ((ox + TILE_SIZE as i32).min((roi_doc.x + roi_doc.width) as i32) - ox)
+                        as u32;
+                    let y1 = ((oy + TILE_SIZE as i32).min((roi_doc.y + roi_doc.height) as i32) - oy)
+                        as u32;
+                    let src_pixels = tile.as_pixels();
+                    for ly in y0..y1 {
+                        let dst_y = (oy + ly as i32 - roi_doc.y as i32) as usize;
+                        let dst_row = dst_y * (bw as usize) * 4;
+                        let src_row = (ly as usize) * (TILE_SIZE as usize);
+                        let lx0 = (ox + x0 as i32 - roi_doc.x as i32) as usize;
+                        let span = (x1 - x0) as usize;
+                        for dx in 0..span {
+                            let p = src_pixels[src_row + x0 as usize + dx];
+                            let di = dst_row + (lx0 + dx) * 4;
+                            src_u16[di..di + 4].copy_from_slice(&p);
+                        }
+                    }
+                }
+            }
+            let sel_alpha = (!self.selection.is_empty()).then(|| {
+                let mut sel = vec![0u8; px_count];
+                for by in 0..bh {
+                    let py = (roi_doc.y + by) as i32;
+                    let row = (by as usize) * (bw as usize);
+                    for bx in 0..bw {
+                        let px = (roi_doc.x + bx) as i32;
+                        sel[row + bx as usize] =
+                            (self.selection.alpha_at(px, py) * 255.0).round() as u8;
+                    }
+                }
+                sel
+            });
+            Some(FilterPreviewSampledBuffers {
+                src_u16,
+                below_rgba8,
+                above_rgba8,
+                sel_alpha,
+                blend_mode_id,
+                layer_opacity,
+            })
+        } else {
+            let root = snap.node(snap.root_id)?;
+            let active_idx = root.children.iter().position(|&id| id == layer_id)?;
+            let below_ids = &root.children[..active_idx];
+            let above_ids = &root.children[(active_idx + 1)..];
+            let is_simple_slice = |ids: &[NodeId]| -> Option<Vec<SimpleRasterLayerRef<'_>>> {
+                let mut out = Vec::new();
+                for &id in ids {
+                    let node = snap.node(id)?;
+                    if !node.visible
+                        || node.opacity <= 0.0
+                        || matches!(node.content, NodeContent::Ruler(_))
+                    {
+                        continue;
+                    }
+                    if node.clipping_mask
+                        || node.mask_tiles.is_some()
+                        || node.watercolor_fringe > 0.001
+                        || node.paper_texture.as_ref().is_some_and(|t| t.is_active())
+                        || !node.transform.is_identity()
+                    {
+                        return None;
+                    }
+                    let NodeContent::Raster { tiles } = &node.content else {
+                        return None;
+                    };
+                    out.push((tiles.as_ref(), node.blend_mode, node.opacity));
+                }
+                Some(out)
+            };
+            let below_simple = is_simple_slice(below_ids);
+            let above_simple = is_simple_slice(above_ids);
+            let has_above = above_ids.iter().filter_map(|id| snap.node(*id)).any(|n| {
+                n.visible && n.opacity > 0.0 && !matches!(n.content, NodeContent::Ruler(_))
+            });
+            let mut src_u16 = vec![0u16; px_count * 4];
+            let mut below_rgba8 = vec![0u8; px_count * 4];
+            let mut above_rgba8 = has_above.then(|| vec![0u8; px_count * 4]);
+            let mut sel_alpha = (!self.selection.is_empty()).then(|| vec![0u8; px_count]);
+
+            let sample_simple_stack_linear =
+                |layers: &[(&BTreeMap<TileCoord, TileId>, BlendMode, f32)],
+                 coord: TileCoord,
+                 lx: u32,
+                 ly: u32|
+                 -> [f32; 4] {
+                    let mut dst = [0.0_f32; 4];
+                    for &(tiles, mode, opacity) in layers {
+                        let Some(tid) = tiles.get(&coord) else {
+                            continue;
+                        };
+                        let Some(tile) = pool.get(*tid) else {
+                            continue;
+                        };
+                        let raw = tile.get_pixel(lx, ly);
+                        if raw[3] == 0 {
+                            continue;
+                        }
+                        let src = [
+                            u16_to_f32(raw[0]) * opacity,
+                            u16_to_f32(raw[1]) * opacity,
+                            u16_to_f32(raw[2]) * opacity,
+                            u16_to_f32(raw[3]) * opacity,
+                        ];
+                        dst = blend_premul_pixel(dst, src, mode);
+                    }
+                    dst
+                };
+            let finish_premul_to_srgb_u8 = |dst: [f32; 4]| -> [u8; 4] {
+                let da = dst[3].clamp(0.0, 1.0);
+                if da <= 1e-6 {
+                    return [0; 4];
+                }
+                let inv_da = 1.0 / da;
+                [
+                    linear_to_srgb_u8(dst[0] * inv_da),
+                    linear_to_srgb_u8(dst[1] * inv_da),
+                    linear_to_srgb_u8(dst[2] * inv_da),
+                    (da * 255.0).round() as u8,
+                ]
+            };
+            let cell_bounds = |bi: u32, out_len: u32, roi_origin: u32, roi_len: u32, limit: u32| {
+                let s0 =
+                    roi_origin + ((u64::from(bi) * u64::from(roi_len)) / u64::from(out_len)) as u32;
+                let s1 = (roi_origin
+                    + (((u64::from(bi) + 1) * u64::from(roi_len)) / u64::from(out_len)) as u32)
+                    .max(s0 + 1)
+                    .min(limit);
+                (s0, s1)
+            };
+            let roi_min_tx = (roi_doc.x / TILE_SIZE) as i32;
+            let roi_min_ty = (roi_doc.y / TILE_SIZE) as i32;
+            let roi_max_tx = ((roi_doc.x + roi_doc.width.saturating_sub(1)) / TILE_SIZE) as i32;
+            let roi_max_ty = ((roi_doc.y + roi_doc.height.saturating_sub(1)) / TILE_SIZE) as i32;
+            let coord_in_roi = |c: TileCoord| -> bool {
+                c.x >= roi_min_tx && c.x <= roi_max_tx && c.y >= roi_min_ty && c.y <= roi_max_ty
+            };
+
+            if let (Some(b_layers), Some(a_layers)) = (&below_simple, &above_simple) {
+                let mut populated: HashSet<TileCoord> = HashSet::new();
+                for &c in active_tiles.keys() {
+                    if coord_in_roi(c) {
+                        populated.insert(c);
+                    }
+                }
+                for &(tiles, _, _) in b_layers.iter().chain(a_layers.iter()) {
+                    for &c in tiles.keys() {
+                        if coord_in_roi(c) {
+                            populated.insert(c);
+                        }
+                    }
+                }
+                for by in 0..bh {
+                    let (y0, y1) = cell_bounds(by, bh, roi_doc.y, roi_doc.height, self.canvas_h);
+                    let step_y = ((y1 - y0).div_ceil(8)).max(1) as usize;
+                    let row = (by as usize) * (bw as usize);
+                    for bx in 0..bw {
+                        let (x0, x1) = cell_bounds(bx, bw, roi_doc.x, roi_doc.width, self.canvas_w);
+                        let step_x = ((x1 - x0).div_ceil(8)).max(1) as usize;
+                        let p_idx = row + bx as usize;
+
+                        let tx0 = (x0 / TILE_SIZE) as i32;
+                        let tx1 = ((x1 - 1) / TILE_SIZE) as i32;
+                        let ty0 = (y0 / TILE_SIZE) as i32;
+                        let ty1 = ((y1 - 1) / TILE_SIZE) as i32;
+                        let mut any_pop = false;
+                        'check_pop: for ty in ty0..=ty1 {
+                            for tx in tx0..=tx1 {
+                                if populated.contains(&TileCoord { x: tx, y: ty }) {
+                                    any_pop = true;
+                                    break 'check_pop;
+                                }
+                            }
+                        }
+
+                        if any_pop {
+                            let mut src_acc = [0u64; 4];
+                            let mut src_max_a = 0u16;
+                            let mut b_acc = [0.0_f64; 4];
+                            let mut a_acc = [0.0_f64; 4];
+                            let mut cnt = 0u32;
+                            for py in (y0..y1).step_by(step_y) {
+                                for px in (x0..x1).step_by(step_x) {
+                                    let coord = TileCoord::from_pixel(px as i32, py as i32);
+                                    let (ox, oy) = coord.pixel_origin();
+                                    let lx = (px as i32 - ox) as u32;
+                                    let ly = (py as i32 - oy) as u32;
+                                    if let Some(tid) = active_tiles.get(&coord) {
+                                        if let Some(tile) = pool.get(*tid) {
+                                            let p = tile.get_pixel(lx, ly);
+                                            src_acc[0] += u64::from(p[0]);
+                                            src_acc[1] += u64::from(p[1]);
+                                            src_acc[2] += u64::from(p[2]);
+                                            src_acc[3] += u64::from(p[3]);
+                                            src_max_a = src_max_a.max(p[3]);
+                                        }
+                                    }
+                                    let bp = sample_simple_stack_linear(b_layers, coord, lx, ly);
+                                    b_acc[0] += f64::from(bp[0]);
+                                    b_acc[1] += f64::from(bp[1]);
+                                    b_acc[2] += f64::from(bp[2]);
+                                    b_acc[3] += f64::from(bp[3]);
+                                    if above_rgba8.is_some() {
+                                        let ap =
+                                            sample_simple_stack_linear(a_layers, coord, lx, ly);
+                                        a_acc[0] += f64::from(ap[0]);
+                                        a_acc[1] += f64::from(ap[1]);
+                                        a_acc[2] += f64::from(ap[2]);
+                                        a_acc[3] += f64::from(ap[3]);
+                                    }
+                                    cnt += 1;
+                                }
+                            }
+                            if cnt > 0 {
+                                let cnt_u64 = u64::from(cnt);
+                                let mut avg_src = [
+                                    (src_acc[0] / cnt_u64) as u16,
+                                    (src_acc[1] / cnt_u64) as u16,
+                                    (src_acc[2] / cnt_u64) as u16,
+                                    (src_acc[3] / cnt_u64) as u16,
+                                ];
+                                if src_max_a > 0 && avg_src[3] == 0 {
+                                    avg_src[3] = 1;
+                                }
+                                src_u16[p_idx * 4..p_idx * 4 + 4].copy_from_slice(&avg_src);
+                                let inv = 1.0 / f64::from(cnt);
+                                let b_px = finish_premul_to_srgb_u8([
+                                    (b_acc[0] * inv) as f32,
+                                    (b_acc[1] * inv) as f32,
+                                    (b_acc[2] * inv) as f32,
+                                    (b_acc[3] * inv) as f32,
+                                ]);
+                                below_rgba8[p_idx * 4..p_idx * 4 + 4].copy_from_slice(&b_px);
+                                if let Some(dst_a) = above_rgba8.as_mut() {
+                                    let a_px = finish_premul_to_srgb_u8([
+                                        (a_acc[0] * inv) as f32,
+                                        (a_acc[1] * inv) as f32,
+                                        (a_acc[2] * inv) as f32,
+                                        (a_acc[3] * inv) as f32,
+                                    ]);
+                                    dst_a[p_idx * 4..p_idx * 4 + 4].copy_from_slice(&a_px);
+                                }
+                            }
+                        }
+
+                        if let Some(dst_sel) = sel_alpha.as_mut() {
+                            let mut max_sel = 0u8;
+                            for py in (y0..y1).step_by(step_y) {
+                                for px in (x0..x1).step_by(step_x) {
+                                    let s = (self.selection.alpha_at(px as i32, py as i32) * 255.0)
+                                        .round() as u8;
+                                    max_sel = max_sel.max(s);
+                                    if max_sel == 255 {
+                                        break;
+                                    }
+                                }
+                                if max_sel == 255 {
+                                    break;
+                                }
+                            }
+                            dst_sel[p_idx] = max_sel;
+                        }
+                    }
+                }
+            } else {
+                // Complex stack (folders, adjustments, masks): composite once per populated
+                // 256x256 tile intersecting ROI, then coverage-average across each preview cell.
+                let mut populated: HashSet<TileCoord> = HashSet::new();
+                for node in snap.nodes.values() {
+                    if let Some(tiles) = node.tiles() {
+                        for &c in tiles.keys() {
+                            if coord_in_roi(c) {
+                                populated.insert(c);
+                            }
+                        }
+                    }
+                    if let Some(mask) = &node.mask_tiles {
+                        for &c in mask.keys() {
+                            if coord_in_roi(c) {
+                                populated.insert(c);
+                            }
+                        }
+                    }
+                }
+                type SplitCompositedTile = (u32, Vec<u8>, Option<Vec<u8>>);
+                let mut composited_tiles: HashMap<TileCoord, SplitCompositedTile> = HashMap::new();
+                for &coord in &populated {
+                    let (ox, oy) = coord.pixel_origin();
+                    let ox_u = ox as u32;
+                    let oy_u = oy as u32;
+                    let tw = self.canvas_w.saturating_sub(ox_u).min(TILE_SIZE);
+                    let th = self.canvas_h.saturating_sub(oy_u).min(TILE_SIZE);
+                    if tw == 0 || th == 0 {
+                        continue;
+                    }
+                    if let Some((b_tile, a_opt)) = composite_roi_split_around_layer(
+                        snap,
+                        pool,
+                        RectU32::new(ox_u, oy_u, tw, th),
+                        layer_id,
+                    ) {
+                        composited_tiles.insert(coord, (tw, b_tile, a_opt));
+                    }
+                }
+                for by in 0..bh {
+                    let (y0, y1) = cell_bounds(by, bh, roi_doc.y, roi_doc.height, self.canvas_h);
+                    let step_y = ((y1 - y0).div_ceil(8)).max(1) as usize;
+                    let row = (by as usize) * (bw as usize);
+                    for bx in 0..bw {
+                        let (x0, x1) = cell_bounds(bx, bw, roi_doc.x, roi_doc.width, self.canvas_w);
+                        let step_x = ((x1 - x0).div_ceil(8)).max(1) as usize;
+                        let p_idx = row + bx as usize;
+
+                        let tx0 = (x0 / TILE_SIZE) as i32;
+                        let tx1 = ((x1 - 1) / TILE_SIZE) as i32;
+                        let ty0 = (y0 / TILE_SIZE) as i32;
+                        let ty1 = ((y1 - 1) / TILE_SIZE) as i32;
+                        let mut any_pop = false;
+                        'check_pop_c: for ty in ty0..=ty1 {
+                            for tx in tx0..=tx1 {
+                                if populated.contains(&TileCoord { x: tx, y: ty }) {
+                                    any_pop = true;
+                                    break 'check_pop_c;
+                                }
+                            }
+                        }
+
+                        if any_pop {
+                            let mut src_acc = [0u64; 4];
+                            let mut src_max_a = 0u16;
+                            let mut b_acc = [0.0_f64; 4];
+                            let mut a_acc = [0.0_f64; 4];
+                            let mut cnt = 0u32;
+                            for py in (y0..y1).step_by(step_y) {
+                                for px in (x0..x1).step_by(step_x) {
+                                    let coord = TileCoord::from_pixel(px as i32, py as i32);
+                                    let (ox, oy) = coord.pixel_origin();
+                                    let lx = (px as i32 - ox) as u32;
+                                    let ly = (py as i32 - oy) as u32;
+                                    if let Some(tid) = active_tiles.get(&coord) {
+                                        if let Some(tile) = pool.get(*tid) {
+                                            let p = tile.get_pixel(lx, ly);
+                                            src_acc[0] += u64::from(p[0]);
+                                            src_acc[1] += u64::from(p[1]);
+                                            src_acc[2] += u64::from(p[2]);
+                                            src_acc[3] += u64::from(p[3]);
+                                            src_max_a = src_max_a.max(p[3]);
+                                        }
+                                    }
+                                    if let Some((tw, b_tile, a_opt)) = composited_tiles.get(&coord)
+                                    {
+                                        let si =
+                                            ((ly as usize) * (*tw as usize) + (lx as usize)) * 4;
+                                        if si + 4 <= b_tile.len() {
+                                            let a = f32::from(b_tile[si + 3]) / 255.0;
+                                            if a > 0.0 {
+                                                b_acc[0] +=
+                                                    f64::from(srgb_u8_to_linear(b_tile[si]) * a);
+                                                b_acc[1] += f64::from(
+                                                    srgb_u8_to_linear(b_tile[si + 1]) * a,
+                                                );
+                                                b_acc[2] += f64::from(
+                                                    srgb_u8_to_linear(b_tile[si + 2]) * a,
+                                                );
+                                                b_acc[3] += f64::from(a);
+                                            }
+                                        }
+                                        if let Some(a_tile) = a_opt {
+                                            if si + 4 <= a_tile.len() {
+                                                let a = f32::from(a_tile[si + 3]) / 255.0;
+                                                if a > 0.0 {
+                                                    a_acc[0] += f64::from(
+                                                        srgb_u8_to_linear(a_tile[si]) * a,
+                                                    );
+                                                    a_acc[1] += f64::from(
+                                                        srgb_u8_to_linear(a_tile[si + 1]) * a,
+                                                    );
+                                                    a_acc[2] += f64::from(
+                                                        srgb_u8_to_linear(a_tile[si + 2]) * a,
+                                                    );
+                                                    a_acc[3] += f64::from(a);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    cnt += 1;
+                                }
+                            }
+                            if cnt > 0 {
+                                let cnt_u64 = u64::from(cnt);
+                                let mut avg_src = [
+                                    (src_acc[0] / cnt_u64) as u16,
+                                    (src_acc[1] / cnt_u64) as u16,
+                                    (src_acc[2] / cnt_u64) as u16,
+                                    (src_acc[3] / cnt_u64) as u16,
+                                ];
+                                if src_max_a > 0 && avg_src[3] == 0 {
+                                    avg_src[3] = 1;
+                                }
+                                src_u16[p_idx * 4..p_idx * 4 + 4].copy_from_slice(&avg_src);
+                                let inv = 1.0 / f64::from(cnt);
+                                let b_px = finish_premul_to_srgb_u8([
+                                    (b_acc[0] * inv) as f32,
+                                    (b_acc[1] * inv) as f32,
+                                    (b_acc[2] * inv) as f32,
+                                    (b_acc[3] * inv) as f32,
+                                ]);
+                                below_rgba8[p_idx * 4..p_idx * 4 + 4].copy_from_slice(&b_px);
+                                if let Some(dst_a) = above_rgba8.as_mut() {
+                                    let a_px = finish_premul_to_srgb_u8([
+                                        (a_acc[0] * inv) as f32,
+                                        (a_acc[1] * inv) as f32,
+                                        (a_acc[2] * inv) as f32,
+                                        (a_acc[3] * inv) as f32,
+                                    ]);
+                                    dst_a[p_idx * 4..p_idx * 4 + 4].copy_from_slice(&a_px);
+                                }
+                            }
+                        }
+
+                        if let Some(dst_sel) = sel_alpha.as_mut() {
+                            let mut max_sel = 0u8;
+                            for py in (y0..y1).step_by(step_y) {
+                                for px in (x0..x1).step_by(step_x) {
+                                    let s = (self.selection.alpha_at(px as i32, py as i32) * 255.0)
+                                        .round() as u8;
+                                    max_sel = max_sel.max(s);
+                                    if max_sel == 255 {
+                                        break;
+                                    }
+                                }
+                                if max_sel == 255 {
+                                    break;
+                                }
+                            }
+                            dst_sel[p_idx] = max_sel;
+                        }
+                    }
+                }
+            }
+            Some(FilterPreviewSampledBuffers {
+                src_u16,
+                below_rgba8,
+                above_rgba8,
+                sel_alpha,
+                blend_mode_id,
+                layer_opacity,
+            })
+        }
+    }
+
+    fn collect_pending_gpu_liquify_tiles(
+        &self,
+        session: &GpuLiquifySession,
+        dabs: &[GpuLiquifyDab],
+        target_layer: NodeId,
+        seed_snap: Option<&DocumentSnapshot>,
+    ) -> Option<Vec<PendingLiquifyTile>> {
+        let grid_w = self.canvas_w.div_ceil(TILE_SIZE) as i32;
+        let grid_h = self.canvas_h.div_ceil(TILE_SIZE) as i32;
+        let remaining_cap = session.remaining_slot_capacity();
+        let mut missing = Vec::new();
+        let mut seen = HashSet::new();
+        for dab in dabs {
+            // Shader Push clamps delta to `radius * 0.65`, Pinch scales up to `radius * 1.45`.
+            // Derive tile halo strictly from those shader sampling bounds.
+            let pad_r = dab.params.radius.max(2.0) * 1.65 + 4.0;
+            let (min_tx, max_tx, min_ty, max_ty) =
+                touched_tile_range_for_disk(dab.center[0], dab.center[1], pad_r);
+            for ty in min_ty.max(0)..=max_ty.min(grid_h - 1) {
+                for tx in min_tx.max(0)..=max_tx.min(grid_w - 1) {
+                    let coord = TileCoord { x: tx, y: ty };
+                    if seen.insert(coord) && !session.has_tile(coord) {
+                        if missing.len() >= remaining_cap {
+                            return None;
+                        }
+                        missing.push(coord);
+                    }
+                }
+            }
+        }
+        if missing.is_empty() {
+            return Some(Vec::new());
+        }
+        let Some(snap) = seed_snap
+            .cloned()
+            .or_else(|| self.gpu_liquify_seed_snapshot.as_ref().cloned())
+            .or_else(|| self.router.store().snapshot("main").ok())
+        else {
+            return Some(Vec::new());
+        };
+        let active_tiles = snap
+            .node(target_layer)
+            .and_then(|n| n.tiles())
+            .cloned()
+            .unwrap_or_default();
+        let pool = self.router.store().pool();
+        let has_selection = !self.selection.is_empty();
+
+        Some(
+            missing
+                .into_iter()
+                .map(|coord| {
+                    let active_tile = active_tiles
+                        .get(&coord)
+                        .and_then(|tid| pool.get(*tid))
+                        .map(|arc| (*arc).clone());
+                    let (ox, oy) = coord.pixel_origin();
+                    let ox_u = ox as u32;
+                    let oy_u = oy as u32;
+                    let tw = self.canvas_w.saturating_sub(ox_u).min(TILE_SIZE);
+                    let th = self.canvas_h.saturating_sub(oy_u).min(TILE_SIZE);
+                    let (below_rgba8, above_rgba8) = if tw > 0 && th > 0 {
+                        composite_roi_split_around_layer(
+                            &snap,
+                            pool,
+                            RectU32::new(ox_u, oy_u, tw, th),
+                            target_layer,
+                        )
+                        .map(|(b, a)| (Some(b), a))
+                        .unwrap_or((None, None))
+                    } else {
+                        (None, None)
+                    };
+                    let selection_tile = has_selection.then(|| {
+                        let mut st = vec![0u8; (TILE_SIZE as usize) * (TILE_SIZE as usize)];
+                        for ly in 0..th {
+                            let py = (oy_u + ly) as i32;
+                            for lx in 0..tw {
+                                let px = (ox_u + lx) as i32;
+                                st[(ly as usize) * (TILE_SIZE as usize) + (lx as usize)] =
+                                    (self.selection.alpha_at(px, py) * 255.0).round() as u8;
+                            }
+                        }
+                        st
+                    });
+                    PendingLiquifyTile {
+                        coord,
+                        active_tile,
+                        below_rgba8,
+                        above_rgba8,
+                        selection_tile,
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    fn build_gpu_transform_uniforms(&self, ft: &FreeTransformSession) -> GpuTransformUniformData {
+        let (ow, oh) = self.overlay_dimensions();
+        let (x0, y0, x1, y1) = ft.transformed_bounds_doc();
+        let sx = (self.canvas_w.max(1) as f32) / (ow.max(1) as f32);
+        let sy = (self.canvas_h.max(1) as f32) / (oh.max(1) as f32);
+        let ox0 = ((x0 as f32 / sx).floor() as i32).clamp(0, ow as i32 - 1) as u32;
+        let oy0 = ((y0 as f32 / sy).floor() as i32).clamp(0, oh as i32 - 1) as u32;
+        let ox1 = ((x1 as f32 / sx).ceil() as i32).clamp(0, ow as i32 - 1) as u32;
+        let oy1 = ((y1 as f32 / sy).ceil() as i32).clamp(0, oh as i32 - 1) as u32;
+        let (rot_s, rot_c) = ft.rotation_rad.sin_cos();
+        let inv_h = ft.inv_homography;
+        let mut mesh_points = [[0.0_f32; 4]; 64];
+        for (i, pt) in ft.mesh_points.iter().enumerate().take(64) {
+            mesh_points[i] = [pt[0], pt[1], 0.0, 0.0];
+        }
+        let mut mesh_inv_h = [[0.0_f32; 4]; 147];
+        for (cell_idx, maybe_h) in ft.mesh_inv_homographies.iter().enumerate().take(49) {
+            if let Some(h) = maybe_h {
+                let base = cell_idx * 3;
+                mesh_inv_h[base] = [h[0], h[1], h[2], 0.0];
+                mesh_inv_h[base + 1] = [h[3], h[4], h[5], 0.0];
+                mesh_inv_h[base + 2] = [h[6], h[7], h[8], 1.0];
+            }
+        }
+        GpuTransformUniformData {
+            mode: match ft.mode {
+                TransformMode::ScaleRotate => 0,
+                TransformMode::PerspectiveDeform => 1,
+                TransformMode::MeshWarp => 2,
+            },
+            mesh_cols: ft.mesh_cols.clamp(2, 8) as u32,
+            mesh_rows: ft.mesh_rows.clamp(2, 8) as u32,
+            _pad0: 0,
+            orig_bounds: [
+                ft.orig_bounds.x,
+                ft.orig_bounds.y,
+                ft.orig_bounds.width,
+                ft.orig_bounds.height,
+            ],
+            canvas_size: [self.canvas_w.max(1), self.canvas_h.max(1)],
+            overlay_size: [ow.max(1), oh.max(1)],
+            dirty_rect: [
+                ox0,
+                oy0,
+                ox1.saturating_sub(ox0) + 1,
+                oy1.saturating_sub(oy0) + 1,
+            ],
+            center: ft.current_center(),
+            scale: [ft.scale_x, ft.scale_y],
+            rot_sin_cos: [rot_s, rot_c],
+            _pad1: [0.0, 0.0],
+            inv_h0: inv_h.map_or([0.0; 4], |h| [h[0], h[1], h[2], 0.0]),
+            inv_h1: inv_h.map_or([0.0; 4], |h| [h[3], h[4], h[5], 0.0]),
+            inv_h2: inv_h.map_or([0.0; 4], |h| [h[6], h[7], h[8], 0.0]),
+            has_inv_h: u32::from(inv_h.is_some()),
+            _pad2a: 0,
+            _pad2b: 0,
+            _pad2c: 0,
+            mesh_points,
+            mesh_inv_h,
+        }
+    }
+
+    fn spill_gpu_liquify_session_to_cpu(
+        &mut self,
+        session: GpuLiquifySession,
+        target_layer: NodeId,
+        remaining_dabs: &[GpuLiquifyDab],
+    ) {
+        self.gpu_liquify_session = None;
+        self.gpu_liquify_layer = None;
+        self.gpu_liquify_seed_snapshot = None;
+        self.gpu_liquify_pending_dabs.clear();
+        self.gpu_liquify_reblit_coords.clear();
+        self.smudge_tiles.clear();
+        self.smudge_touched.clear();
+        if let Ok(tiles) = session.finish_and_readback_tiles() {
+            for (coord, buf) in tiles {
+                self.smudge_tiles.insert(coord, buf);
+                self.smudge_touched.insert(coord);
+            }
+        }
+        self.smudge_dirty = true;
+        let saved_layer = self.active_layer;
+        self.active_layer = target_layer;
+        for dab in remaining_dabs {
+            self.apply_liquify_step(dab.center, dab.delta);
+        }
+        self.active_layer = saved_layer;
+        self.committed_dirty = true;
+    }
+
+    fn prepare_gpu_filter_preview_session(&mut self, uniforms: &PresentUniforms) -> (bool, bool) {
+        let Some((layer_id, base_commit, _)) = &self.gpu_filter_preview_spec else {
+            return (false, false);
+        };
+        let layer_id = *layer_id;
+        let base_commit = *base_commit;
+        let current_head = self.router.store().head_commit_id("main").ok();
+        if current_head != base_commit {
+            self.gpu_filter_preview_spec = None;
+            self.gpu_filter_preview_session = None;
+            self.gpu_filter_preview_dirty = false;
+            return (false, false);
+        }
+        let (vis_roi, buf_size) = self.compute_filter_preview_roi_and_buf(uniforms);
+        let sel_rev = self.selection_revision;
+        let reuse = self.gpu_filter_preview_session.as_ref().is_some_and(
+            |(s_layer, s_commit, s_sel_rev, s_roi, s_buf, _)| {
+                let density_ok = u64::from(buf_size.0) * u64::from(s_roi.width)
+                    <= u64::from(s_buf.0) * u64::from(vis_roi.width)
+                    && u64::from(buf_size.1) * u64::from(s_roi.height)
+                        <= u64::from(s_buf.1) * u64::from(vis_roi.height);
+                *s_layer == layer_id
+                    && *s_commit == base_commit
+                    && *s_sel_rev == sel_rev
+                    && density_ok
+                    && vis_roi.x >= s_roi.x
+                    && vis_roi.y >= s_roi.y
+                    && vis_roi.x + vis_roi.width <= s_roi.x + s_roi.width
+                    && vis_roi.y + vis_roi.height <= s_roi.y + s_roi.height
+            },
+        );
+        if reuse {
+            return (true, false);
+        }
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return (false, false);
+        };
+        let Some(sampled) = self.sample_filter_preview_buffers(&snap, layer_id, vis_roi, buf_size)
+        else {
+            return (false, false);
+        };
+        let Some(gpu) = &self.gpu_engine else {
+            return (false, false);
+        };
+        let session = gpu.begin_filter_preview_session(
+            vis_roi,
+            buf_size,
+            (self.canvas_w, self.canvas_h),
+            &sampled.src_u16,
+            &sampled.below_rgba8,
+            sampled.above_rgba8.as_deref(),
+            sampled.sel_alpha.as_deref(),
+            sampled.blend_mode_id,
+            sampled.layer_opacity,
+        );
+        self.gpu_filter_preview_session =
+            Some((layer_id, base_commit, sel_rev, vis_roi, buf_size, session));
+        (true, true)
+    }
+
+    /// Dispatches pending GPU filter preview, Liquify warps, and Transform / Mesh Warp previews
+    /// directly inside an acquired present frame.
+    pub fn record_gpu_preview_frame(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &mut PresentFrame<'_>,
+        uniforms: &PresentUniforms,
+    ) -> bool {
+        let Some(gpu) = self.gpu_engine.clone() else {
+            return false;
+        };
+        let mut did_work = false;
+
+        if self.gpu_filter_preview_spec.is_some() {
+            let (ready, rebuilt) = self.prepare_gpu_filter_preview_session(uniforms);
+            if ready && (self.gpu_filter_preview_dirty || rebuilt) {
+                if let (Some((_, _, spec)), Some((_, _, _, _, _, session))) = (
+                    &self.gpu_filter_preview_spec,
+                    &self.gpu_filter_preview_session,
+                ) {
+                    frame.apply_gpu_filter_preview(encoder, &gpu.queue, session, spec);
+                    self.gpu_filter_preview_dirty = false;
+                    did_work = true;
+                }
+            }
+        }
+
+        if self.gpu_liquify_session.is_some() && !self.gpu_liquify_pending_dabs.is_empty() {
+            let dabs = std::mem::take(&mut self.gpu_liquify_pending_dabs);
+            let target_layer = self.gpu_liquify_layer.unwrap_or(self.active_layer);
+            let pending_tiles = if let Some(session) = &self.gpu_liquify_session {
+                self.collect_pending_gpu_liquify_tiles(
+                    session,
+                    &dabs,
+                    target_layer,
+                    self.gpu_liquify_seed_snapshot.as_ref(),
+                )
+            } else {
+                None
+            };
+            let mut overflowed = pending_tiles.is_none();
+            if let (Some(session), Some(pending_tiles)) =
+                (&mut self.gpu_liquify_session, pending_tiles)
+            {
+                for tile in pending_tiles {
+                    if !session.ensure_tile_uploaded_with_encoder(Some(encoder), tile) {
+                        overflowed = true;
+                        break;
+                    }
+                }
+                if !overflowed && !session.is_capacity_exceeded() {
+                    session.reset_step_cursor();
+                    frame.apply_gpu_liquify(encoder, session, &dabs);
+                    did_work = true;
+                } else {
+                    overflowed = true;
+                }
+            }
+            if overflowed {
+                if let Some(session) = self.gpu_liquify_session.take() {
+                    self.spill_gpu_liquify_session_to_cpu(session, target_layer, &dabs);
+                }
+            }
+        }
+        if !self.gpu_liquify_reblit_coords.is_empty() {
+            let reblit_coords = std::mem::take(&mut self.gpu_liquify_reblit_coords);
+            if let Some(session) = &mut self.gpu_liquify_session {
+                frame.reblit_gpu_liquify_tiles(encoder, session, &reblit_coords);
+                did_work = true;
+            }
+        }
+
+        if let Some(mut old_session) = self.gpu_transform_clear_overlay_pending.take() {
+            frame.clear_gpu_transform_preview(encoder, &mut old_session);
+            did_work = true;
+        }
+        if self.gpu_transform_preview_dirty {
+            if let (Some(ft), Some(_)) = (&self.free_transform, &self.gpu_transform_preview_session)
+            {
+                let xfm_uniforms = self.build_gpu_transform_uniforms(ft);
+                if let Some(session) = &mut self.gpu_transform_preview_session {
+                    frame.apply_gpu_transform_preview(encoder, session, xfm_uniforms);
+                    self.gpu_transform_preview_dirty = false;
+                    did_work = true;
+                }
+            } else {
+                self.gpu_transform_preview_dirty = false;
+            }
+        }
+
+        did_work
+    }
+
+    /// Headless helper executing pending GPU preview passes onto `renderer` without a swapchain surface.
+    #[doc(hidden)]
+    pub fn record_gpu_preview_offscreen_for_test(
+        &mut self,
+        renderer: &mut PresentRenderer,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        uniforms: &PresentUniforms,
+    ) -> bool {
+        let mut did_work = false;
+
+        if self.gpu_filter_preview_spec.is_some() {
+            let (ready, rebuilt) = self.prepare_gpu_filter_preview_session(uniforms);
+            if ready && (self.gpu_filter_preview_dirty || rebuilt) {
+                if let (Some((_, _, spec)), Some((_, _, _, _, _, session))) = (
+                    &self.gpu_filter_preview_spec,
+                    &self.gpu_filter_preview_session,
+                ) {
+                    renderer.apply_filter_preview_for_test(device, queue, session, spec);
+                    self.gpu_filter_preview_dirty = false;
+                    did_work = true;
+                }
+            }
+        }
+
+        if self.gpu_liquify_session.is_some() && !self.gpu_liquify_pending_dabs.is_empty() {
+            let dabs = std::mem::take(&mut self.gpu_liquify_pending_dabs);
+            let target_layer = self.gpu_liquify_layer.unwrap_or(self.active_layer);
+            let pending_tiles = if let Some(session) = &self.gpu_liquify_session {
+                self.collect_pending_gpu_liquify_tiles(
+                    session,
+                    &dabs,
+                    target_layer,
+                    self.gpu_liquify_seed_snapshot.as_ref(),
+                )
+            } else {
+                None
+            };
+            let mut overflowed = pending_tiles.is_none();
+            if let (Some(session), Some(pending_tiles)) =
+                (&mut self.gpu_liquify_session, pending_tiles)
+            {
+                for tile in pending_tiles {
+                    if !session.ensure_tile_uploaded_with_encoder(None, tile) {
+                        overflowed = true;
+                        break;
+                    }
+                }
+                if !overflowed && !session.is_capacity_exceeded() {
+                    session.reset_step_cursor();
+                    renderer.apply_liquify_for_test(device, queue, session, &dabs);
+                    did_work = true;
+                } else {
+                    overflowed = true;
+                }
+            }
+            if overflowed {
+                if let Some(session) = self.gpu_liquify_session.take() {
+                    self.spill_gpu_liquify_session_to_cpu(session, target_layer, &dabs);
+                }
+            }
+        }
+        if !self.gpu_liquify_reblit_coords.is_empty() {
+            let reblit_coords = std::mem::take(&mut self.gpu_liquify_reblit_coords);
+            if let Some(session) = &mut self.gpu_liquify_session {
+                renderer.reblit_liquify_for_test(device, queue, session, &reblit_coords);
+                did_work = true;
+            }
+        }
+
+        if let Some(mut old_session) = self.gpu_transform_clear_overlay_pending.take() {
+            renderer.clear_transform_preview_for_test(device, queue, &mut old_session);
+            did_work = true;
+        }
+        if self.gpu_transform_preview_dirty {
+            if let (Some(ft), Some(_)) = (&self.free_transform, &self.gpu_transform_preview_session)
+            {
+                let xfm_uniforms = self.build_gpu_transform_uniforms(ft);
+                if let Some(session) = &mut self.gpu_transform_preview_session {
+                    renderer.apply_transform_preview_for_test(device, queue, session, xfm_uniforms);
+                    self.gpu_transform_preview_dirty = false;
+                    did_work = true;
+                }
+            } else {
+                self.gpu_transform_preview_dirty = false;
+            }
+        }
+
+        did_work
     }
 
     fn is_top_normal_raster_layer(&self, snap: &DocumentSnapshot, allow_lock_alpha: bool) -> bool {
@@ -21057,7 +22434,55 @@ impl StudioController {
         self.gpu_wet_mix_touched.clear();
         self.gpu_wet_mix_layer = None;
         self.gpu_wet_mix_seed_snapshot = None;
-        self.gpu_wet_mix_baseline.clear();
+        self.gpu_wet_mix_sample_all = false;
+        self.gpu_wet_mix_config = SmudgeConfig::default();
+        self.gpu_liquify_session = None;
+        self.gpu_liquify_layer = None;
+        self.gpu_liquify_seed_snapshot = None;
+        self.gpu_liquify_pending_dabs.clear();
+        self.gpu_liquify_reblit_coords.clear();
+
+        if self.tool == ActiveTool::Liquify && self.can_use_gpu_liquify(snap) {
+            if let Some(gpu) = &self.gpu_engine {
+                if let (Some(root), Some(node)) =
+                    (snap.node(snap.root_id), snap.node(self.active_layer))
+                {
+                    if let (Some(active_idx), Some(blend_mode_id)) = (
+                        root.children.iter().position(|&id| id == self.active_layer),
+                        gpu_blend_mode_id(node.blend_mode),
+                    ) {
+                        let has_above = root.children[(active_idx + 1)..]
+                            .iter()
+                            .filter_map(|id| snap.node(*id))
+                            .any(|n| {
+                                n.visible
+                                    && n.opacity > 0.0
+                                    && !matches!(n.content, NodeContent::Ruler(_))
+                            });
+                        let session = gpu.begin_liquify_session(
+                            (self.canvas_w, self.canvas_h),
+                            self.overlay_dimensions(),
+                            !self.selection.is_empty(),
+                            node.lock_alpha,
+                            has_above,
+                            blend_mode_id,
+                            node.opacity,
+                        );
+                        self.gpu_liquify_layer = Some(self.active_layer);
+                        self.gpu_liquify_seed_snapshot = Some(snap.clone());
+                        self.gpu_liquify_session = Some(session);
+                        self.smudge_dirty = false;
+                        self.drawing_active = true;
+                        self.stabilizer = Stabilizer::from_sai2_level(self.stabilizer_level);
+                        self.dab_gen.begin_stroke();
+                        self.stroke_points_count = 0;
+                        self.active_stroke_points.clear();
+                        self.last_doc_pos = Some([dx, dy]);
+                        return;
+                    }
+                }
+            }
+        }
 
         if self.can_start_gpu_wet_mix(snap) {
             if let Some(gpu) = &self.gpu_engine {

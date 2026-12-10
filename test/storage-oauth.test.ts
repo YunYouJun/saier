@@ -10,7 +10,7 @@ afterEach(() => vi.unstubAllGlobals())
 
 function tab() {
   const values = new Map<string, string>()
-  const storage = { getItem: (k: string) => values.get(k) ?? null, setItem: (k: string, v: string) => values.set(k, v), removeItem: (k: string) => values.delete(k) } as Storage
+  const storage = { getItem: (k: string) => values.get(k) ?? null, setItem: (k: string, v: string) => values.set(k, v), removeItem: (k: string) => values.delete(k) } as unknown as Storage
   const location = { origin: 'https://saier.example', pathname: '/paint', search: '?draft=1', hash: '', assign: vi.fn() }
   vi.stubGlobal('location', location)
   const account = vi.fn()

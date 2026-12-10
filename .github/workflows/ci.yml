@@ -4,10 +4,28 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - 'crates/**'
+      - 'apps/macos/**'
+      - 'addons/**'
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - .github/workflows/rust.yml
+      - .github/workflows/studio-release.yml
 
   pull_request:
     branches:
       - main
+    paths-ignore:
+      - 'crates/**'
+      - 'apps/macos/**'
+      - 'addons/**'
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - .github/workflows/rust.yml
+      - .github/workflows/studio-release.yml
 
 permissions:
   contents: read

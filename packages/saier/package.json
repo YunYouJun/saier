@@ -13,14 +13,20 @@
   "homepage": "https://saier.yunle.fun",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/YunYouJun/saier.git"
+    "url": "git+https://github.com/YunYouJun/saier.git",
+    "directory": "packages/saier"
   },
   "bugs": "https://github.com/YunYouJun/saier/issues",
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.mjs",
-      "require": "./dist/index.cjs"
+      "import": {
+        "types": "./dist/index.d.mts",
+        "default": "./dist/index.mjs"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
     }
   },
   "main": "./dist/index.mjs",
@@ -33,19 +39,20 @@
   "scripts": {
     "build": "unbuild",
     "dev": "unbuild --stub",
-    "prepublishOnly": "npm run build",
+    "typecheck": "tsc --noEmit",
+    "prepublishOnly": "pnpm run build",
     "publish:beta": "pnpm publish --access public --tag beta"
   },
   "dependencies": {
     "@ctrl/tinycolor": "^4.2.0",
     "@saier/core": "workspace:*",
     "@saier/pixi": "workspace:*",
-    "consola": "^3.4.2",
+    "consola": "catalog:",
     "hotkeys-js": "^4.0.4",
-    "mitt": "^3.0.1",
-    "pixi.js": "^8.19.0"
+    "mitt": "catalog:",
+    "pixi.js": "catalog:"
   },
   "devDependencies": {
-    "unbuild": "^3.6.1"
+    "unbuild": "catalog:"
   }
 }

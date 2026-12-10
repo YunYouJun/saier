@@ -58,6 +58,7 @@ const DESIGN_EN: DefaultTheme.NavItemWithLink[] = [
   { text: 'Brand & Color', link: '/design/brand' },
   { text: 'Testing & Determinism', link: '/design/testing' },
   { text: 'Stroke Recording', link: '/design/stroke-recording' },
+  { text: 'Image Transform Workflow', link: '/design/image-transform-workflow' },
   { text: 'Watermark Workbench & PSD', link: '/design/watermark-workbench' },
   { text: 'Cloud Rooms', link: '/design/cloud-rooms' },
   { text: 'Native Engine (Rust + MCP)', link: '/design/native-engine' },

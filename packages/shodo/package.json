@@ -2,11 +2,12 @@
   "name": "@saier/shodo",
   "version": "0.1.6-beta.1",
   "private": true,
+  "license": "MPL-2.0",
   "dependencies": {
     "@saier/core": "workspace:*",
     "@saier/pixi": "workspace:*"
   },
   "devDependencies": {
-    "pixi.js": "8.19.0"
+    "pixi.js": "catalog:"
   }
 }

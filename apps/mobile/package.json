@@ -15,10 +15,10 @@
     "sync": "pnpm run prepare:web && cap sync"
   },
   "dependencies": {
-    "@capacitor/core": "^8.4.1",
-    "@capacitor/filesystem": "^8.1.2",
-    "@capacitor/share": "^8.0.1",
-    "@capacitor/status-bar": "^8.0.2"
+    "@capacitor/core": "catalog:",
+    "@capacitor/filesystem": "catalog:",
+    "@capacitor/share": "catalog:",
+    "@capacitor/status-bar": "catalog:"
   },
   "devDependencies": {
     "@capacitor/cli": "^8.4.1"

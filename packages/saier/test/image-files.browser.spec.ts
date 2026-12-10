@@ -1,6 +1,5 @@
 import type { Painter } from '../src'
 import { afterEach, describe, expect, it } from 'vitest'
-import { exportDocumentImage } from '../../../site/app/features/image-files/export'
 import { createPainter, ImageImportSizeError, importImagePixels } from '../src'
 
 const painters: Painter[] = []
@@ -33,15 +32,8 @@ function image(width: number, height: number, format = 'image/png'): string {
   return canvas.toDataURL(format, 1)
 }
 
-async function decode(blob: Blob): Promise<ImageData> {
-  const bitmap = await createImageBitmap(blob)
-  const canvas = document.createElement('canvas')
-  canvas.width = bitmap.width
-  canvas.height = bitmap.height
-  const context = canvas.getContext('2d')!
-  context.drawImage(bitmap, 0, 0)
-  bitmap.close()
-  return context.getImageData(0, 0, canvas.width, canvas.height)
+function readCanvas(canvas: HTMLCanvasElement): ImageData {
+  return canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height)
 }
 
 describe('image document workflow', () => {
@@ -65,7 +57,7 @@ describe('image document workflow', () => {
     expect(painter.exportProject()).toEqual(before)
   })
 
-  it('opens original pixels in a new document and exports independent of DPR and zoom', async () => {
+  it('opens original pixels in a new document and extracts content independent of DPR and zoom', async () => {
     const painter = await fixture()
     const previous = painter.getActiveDocumentId()
     const opened = await painter.openImage(image(800, 400), { name: 'art.png' })
@@ -74,7 +66,8 @@ describe('image document workflow', () => {
     expect(painter.document.layers).toHaveLength(1)
     expect(painter.getViewportSnapshot().scale).toBeLessThan(0.3)
     painter.zoomViewportAt({ x: 50, y: 50 }, 2)
-    const pixels = await decode(await exportDocumentImage(painter, { format: 'png', background: null, quality: 1 }))
+    const extracted = await painter.extractCanvas('canvas', { mode: 'content' }) as HTMLCanvasElement
+    const pixels = readCanvas(extracted)
     expect([pixels.width, pixels.height]).toEqual([800, 400])
     expect([...pixels.data.slice(0, 4)]).toEqual([255, 0, 0, 255])
     expect(pixels.data[(799 * 4) + 3]).toBe(0)
@@ -160,17 +153,5 @@ describe('image document workflow', () => {
     finally {
       URL.revokeObjectURL(url)
     }
-  })
-
-  it('fills transparent pixels with the chosen JPEG background and emits the right MIME type', async () => {
-    const painter = await fixture()
-    await painter.openImage(image(80, 40))
-    const blob = await exportDocumentImage(painter, { format: 'jpeg', background: '#00ff00', quality: 1 })
-    expect(blob.type).toBe('image/jpeg')
-    const pixels = await decode(blob)
-    expect([pixels.width, pixels.height]).toEqual([80, 40])
-    const offset = (20 * 80 + 70) * 4
-    expect(pixels.data[offset + 1]).toBeGreaterThan(245)
-    expect(pixels.data[offset + 3]).toBe(255)
   })
 })

@@ -8,10 +8,9 @@ import type {
 } from '../types'
 import mitt from 'mitt'
 
-export interface UndoManagerEvents {
+// eslint-disable-next-line ts/consistent-type-definitions -- mitt requires an implicit index signature without widening `keyof UndoManagerEvents`.
+export type UndoManagerEvents = {
   'history:change': { canUndo: boolean, canRedo: boolean }
-  [key: string]: unknown
-  [key: symbol]: unknown
 }
 
 export interface UndoManagerOptions {

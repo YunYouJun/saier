@@ -21,18 +21,19 @@ struct InspectorContainerView: View {
 
             Divider()
 
-            ScrollView(.vertical, showsIndicators: true) {
-                VStack(alignment: .leading, spacing: 14) {
-                    switch model.inspectorTab {
-                    case .brush:
-                        BrushInspectorView(model: model)
-                    case .color:
-                        ColorInspectorView(model: model)
-                    case .layers:
-                        LayersInspectorView(model: model)
-                    }
+            switch model.inspectorTab {
+            case .brush:
+                ScrollView(.vertical, showsIndicators: true) {
+                    BrushInspectorView(model: model)
+                        .padding(MacSpacing.md)
                 }
-                .padding(MacSpacing.md)
+            case .color:
+                ScrollView(.vertical, showsIndicators: true) {
+                    ColorInspectorView(model: model)
+                        .padding(MacSpacing.md)
+                }
+            case .layers:
+                LayersInspectorView(model: model)
             }
         }
         .frame(minWidth: 256, idealWidth: 272, maxWidth: 320)
@@ -513,6 +514,89 @@ private struct BrushInspectorView: View {
                                 isZh: isZh
                             ) { model.setBrushPigmentLuminancePreserve(Float($0 / 100.0)) }
                         }
+
+                        VStack(alignment: .leading, spacing: MacSpacing.xs) {
+                            Text(L10n.pick(isZh, "物理介质快速预设", "Media & Pigment Presets"))
+                                .font(MacTypography.caption)
+                                .foregroundStyle(.secondary)
+                            let mediaPresets: [(id: String, zh: String, en: String)] = [
+                                ("pigment_watercolor", "光学水彩", "Pigment WC"),
+                                ("wet_watercolor", "湿水彩晕染", "Wet Watercolor"),
+                                ("pigment_oil", "光学油画", "Pigment Oil"),
+                                ("impasto_oil", "厚涂油画", "Impasto Oil"),
+                                ("palette_knife", "油画刮刀", "Palette Knife"),
+                            ]
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: MacSpacing.xs)], spacing: MacSpacing.xs) {
+                                ForEach(mediaPresets, id: \.id) { preset in
+                                    Button(L10n.pick(isZh, preset.zh, preset.en)) {
+                                        model.selectBuiltinBrushPreset(preset.id)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .font(MacTypography.micro)
+                                }
+                            }
+                        }
+
+                        DisclosureGroup(L10n.pick(isZh, "水彩物理 (纸面扩散)", "Watercolor Physics")) {
+                            VStack(alignment: .leading, spacing: MacSpacing.xs) {
+                                ScrubbableSliderRow(
+                                    title: L10n.pick(isZh, "含水量", "Water Amount"),
+                                    value: Double(snap.brushWaterAmount * 100.0),
+                                    range: 0...100,
+                                    unit: "%",
+                                    isZh: isZh
+                                ) { model.setBrushWaterAmount(Float($0 / 100.0)) }
+
+                                ScrubbableSliderRow(
+                                    title: L10n.pick(isZh, "纸面扩散", "Water Diffusion"),
+                                    value: Double(snap.brushWaterDiffusion * 100.0),
+                                    range: 0...100,
+                                    unit: "%",
+                                    isZh: isZh
+                                ) { model.setBrushWaterDiffusion(Float($0 / 100.0)) }
+
+                                ScrubbableSliderRow(
+                                    title: L10n.pick(isZh, "纸纹沉淀", "Paper Granulation"),
+                                    value: Double(snap.brushGranulation * 100.0),
+                                    range: 0...100,
+                                    unit: "%",
+                                    isZh: isZh
+                                ) { model.setBrushGranulation(Float($0 / 100.0)) }
+
+                                ScrubbableSliderRow(
+                                    title: L10n.pick(isZh, "水痕回流", "Backrun / Water Ring"),
+                                    value: Double(snap.brushBackrunStrength * 100.0),
+                                    range: 0...100,
+                                    unit: "%",
+                                    isZh: isZh
+                                ) { model.setBrushBackrunStrength(Float($0 / 100.0)) }
+                            }
+                            .padding(.top, MacSpacing.xxs)
+                        }
+                        .font(MacTypography.caption)
+
+                        DisclosureGroup(L10n.pick(isZh, "厚涂浮雕 (油画/刮刀)", "Impasto Relief")) {
+                            VStack(alignment: .leading, spacing: MacSpacing.xs) {
+                                ScrubbableSliderRow(
+                                    title: L10n.pick(isZh, "厚涂堆积", "Impasto Depth"),
+                                    value: Double(snap.brushImpastoDepth * 100.0),
+                                    range: 0...100,
+                                    unit: "%",
+                                    isZh: isZh
+                                ) { model.setBrushImpastoDepth(Float($0 / 100.0)) }
+
+                                ScrubbableSliderRow(
+                                    title: L10n.pick(isZh, "颜料光泽", "Paint Gloss"),
+                                    value: Double(snap.brushImpastoGloss * 100.0),
+                                    range: 0...100,
+                                    unit: "%",
+                                    isZh: isZh
+                                ) { model.setBrushImpastoGloss(Float($0 / 100.0)) }
+                            }
+                            .padding(.top, MacSpacing.xxs)
+                        }
+                        .font(MacTypography.caption)
 
                         Toggle(
                             L10n.pick(isZh, "保持不透明度", "Keep Opacity"),
@@ -1082,16 +1166,51 @@ private struct SwatchGridSection: View {
 
 private struct LayersInspectorView: View {
     var model: StudioModel
+    @State private var headerContentHeight: CGFloat = 320
+
+    var body: some View {
+        GeometryReader { geo in
+            // Guarantee generous visible height for the native layer outline while keeping
+            // controls tightly fitted when few sections are expanded.
+            let minListAndFooterHeight: CGFloat = 216
+            let maxHeaderHeight = max(160, geo.size.height - minListAndFooterHeight)
+            let clampedHeaderHeight = min(headerContentHeight, maxHeaderHeight)
+
+            VStack(spacing: 0) {
+                ScrollView(.vertical, showsIndicators: true) {
+                    LayersInspectorControlsSection(model: model)
+                        .padding(MacSpacing.md)
+                        .onGeometryChange(for: CGFloat.self) { proxy in
+                            proxy.size.height
+                        } action: { newHeight in
+                            if abs(newHeight - headerContentHeight) > 0.5 {
+                                headerContentHeight = newHeight
+                            }
+                        }
+                }
+                .frame(height: clampedHeaderHeight)
+
+                Divider()
+
+                NativeLayerOutlineSection(model: model)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                Divider()
+
+                LayersInspectorFooterBar(model: model)
+            }
+        }
+    }
+}
+
+private struct LayersInspectorControlsSection: View {
+    var model: StudioModel
     @State private var navigatorExpanded = true
-    @State private var renamingLayerId: UInt64? = nil
-    @State private var renameText: String = ""
-    @State private var dropTargetId: UInt64? = nil
-    @State private var dropPlaceAbove: Bool = true
     @State private var draftRulerAngle: (UInt64, Float)? = nil
     @State private var isEditingRulerAngle = false
+    @State private var isEditingImpastoLighting = false
     @State private var draftRulerGridDensity: (UInt64, UInt8)? = nil
     @State private var isEditingRulerGrid = false
-    @FocusState private var layerStackFocused: Bool
 
     var body: some View {
         let isZh = model.isZh
@@ -1347,6 +1466,215 @@ private struct LayersInspectorView: View {
                     }
 
                     HStack(spacing: MacSpacing.xs) {
+                        Button {
+                            model.dryActiveLayer()
+                        } label: {
+                            Label(L10n.pick(isZh, "吹干图层", "Dry Layer"), systemImage: "wind")
+                                .font(MacTypography.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(!layer.hasWetMedia)
+                        .help(L10n.pick(isZh, "吹干当前图层的水彩湿度（保留厚涂凹凸）", "Dry wet watercolor on the active layer (preserves impasto height)"))
+
+                        if layer.hasWetMedia {
+                            Text(L10n.pick(isZh, "未干水彩", "Wet"))
+                                .font(MacTypography.micro)
+                                .foregroundStyle(.tint)
+                        }
+                        if layer.hasImpastoMedia {
+                            Text(L10n.pick(isZh, "含厚涂浮雕", "Impasto"))
+                                .font(MacTypography.micro)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    DisclosureGroup(L10n.pick(isZh, "厚涂光照", "Impasto Lighting")) {
+                        VStack(alignment: .leading, spacing: MacSpacing.xs) {
+                            Toggle(
+                                L10n.pick(isZh, "厚涂浮雕光照", "Impasto Relief Shading"),
+                                isOn: Binding(
+                                    get: { snap.impastoLightingEnabled },
+                                    set: {
+                                        model.setImpastoLighting(
+                                            enabled: $0,
+                                            azimuthDeg: snap.impastoLightingAzimuthDeg,
+                                            elevationDeg: snap.impastoLightingElevationDeg,
+                                            strength: snap.impastoLightingStrength,
+                                            specular: snap.impastoLightingSpecular
+                                        )
+                                    }
+                                )
+                            )
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .font(MacTypography.caption)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack {
+                                    Text(L10n.pick(isZh, "光照方位角", "Light Azimuth"))
+                                        .font(MacTypography.caption)
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Text("\(Int(snap.impastoLightingAzimuthDeg.rounded()))°")
+                                        .font(MacTypography.caption.monospacedDigit())
+                                        .foregroundStyle(.primary)
+                                }
+                                Slider(
+                                    value: Binding(
+                                        get: { Double(snap.impastoLightingAzimuthDeg) },
+                                        set: { nextVal in
+                                            model.previewImpastoLighting(
+                                                enabled: snap.impastoLightingEnabled,
+                                                azimuthDeg: Float(nextVal),
+                                                elevationDeg: snap.impastoLightingElevationDeg,
+                                                strength: snap.impastoLightingStrength,
+                                                specular: snap.impastoLightingSpecular
+                                            )
+                                        }
+                                    ),
+                                    in: 0...360,
+                                    onEditingChanged: { editing in
+                                        isEditingImpastoLighting = editing
+                                        if !editing {
+                                            model.setImpastoLighting(
+                                                enabled: snap.impastoLightingEnabled,
+                                                azimuthDeg: snap.impastoLightingAzimuthDeg,
+                                                elevationDeg: snap.impastoLightingElevationDeg,
+                                                strength: snap.impastoLightingStrength,
+                                                specular: snap.impastoLightingSpecular
+                                            )
+                                        }
+                                    }
+                                )
+                                .controlSize(.small)
+                            }
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack {
+                                    Text(L10n.pick(isZh, "光照仰角", "Light Elevation"))
+                                        .font(MacTypography.caption)
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Text("\(Int(snap.impastoLightingElevationDeg.rounded()))°")
+                                        .font(MacTypography.caption.monospacedDigit())
+                                        .foregroundStyle(.primary)
+                                }
+                                Slider(
+                                    value: Binding(
+                                        get: { Double(snap.impastoLightingElevationDeg) },
+                                        set: { nextVal in
+                                            model.previewImpastoLighting(
+                                                enabled: snap.impastoLightingEnabled,
+                                                azimuthDeg: snap.impastoLightingAzimuthDeg,
+                                                elevationDeg: Float(nextVal),
+                                                strength: snap.impastoLightingStrength,
+                                                specular: snap.impastoLightingSpecular
+                                            )
+                                        }
+                                    ),
+                                    in: 10...85,
+                                    onEditingChanged: { editing in
+                                        isEditingImpastoLighting = editing
+                                        if !editing {
+                                            model.setImpastoLighting(
+                                                enabled: snap.impastoLightingEnabled,
+                                                azimuthDeg: snap.impastoLightingAzimuthDeg,
+                                                elevationDeg: snap.impastoLightingElevationDeg,
+                                                strength: snap.impastoLightingStrength,
+                                                specular: snap.impastoLightingSpecular
+                                            )
+                                        }
+                                    }
+                                )
+                                .controlSize(.small)
+                            }
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack {
+                                    Text(L10n.pick(isZh, "浮雕强度", "Relief Strength"))
+                                        .font(MacTypography.caption)
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Text("\(Int((snap.impastoLightingStrength * 100.0).rounded()))%")
+                                        .font(MacTypography.caption.monospacedDigit())
+                                        .foregroundStyle(.primary)
+                                }
+                                Slider(
+                                    value: Binding(
+                                        get: { Double(snap.impastoLightingStrength * 100.0) },
+                                        set: { nextVal in
+                                            model.previewImpastoLighting(
+                                                enabled: snap.impastoLightingEnabled,
+                                                azimuthDeg: snap.impastoLightingAzimuthDeg,
+                                                elevationDeg: snap.impastoLightingElevationDeg,
+                                                strength: Float(nextVal / 100.0),
+                                                specular: snap.impastoLightingSpecular
+                                            )
+                                        }
+                                    ),
+                                    in: 0...300,
+                                    onEditingChanged: { editing in
+                                        isEditingImpastoLighting = editing
+                                        if !editing {
+                                            model.setImpastoLighting(
+                                                enabled: snap.impastoLightingEnabled,
+                                                azimuthDeg: snap.impastoLightingAzimuthDeg,
+                                                elevationDeg: snap.impastoLightingElevationDeg,
+                                                strength: snap.impastoLightingStrength,
+                                                specular: snap.impastoLightingSpecular
+                                            )
+                                        }
+                                    }
+                                )
+                                .controlSize(.small)
+                            }
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack {
+                                    Text(L10n.pick(isZh, "高光强度", "Specular"))
+                                        .font(MacTypography.caption)
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Text("\(Int((snap.impastoLightingSpecular * 100.0).rounded()))%")
+                                        .font(MacTypography.caption.monospacedDigit())
+                                        .foregroundStyle(.primary)
+                                }
+                                Slider(
+                                    value: Binding(
+                                        get: { Double(snap.impastoLightingSpecular * 100.0) },
+                                        set: { nextVal in
+                                            model.previewImpastoLighting(
+                                                enabled: snap.impastoLightingEnabled,
+                                                azimuthDeg: snap.impastoLightingAzimuthDeg,
+                                                elevationDeg: snap.impastoLightingElevationDeg,
+                                                strength: snap.impastoLightingStrength,
+                                                specular: Float(nextVal / 100.0)
+                                            )
+                                        }
+                                    ),
+                                    in: 0...200,
+                                    onEditingChanged: { editing in
+                                        isEditingImpastoLighting = editing
+                                        if !editing {
+                                            model.setImpastoLighting(
+                                                enabled: snap.impastoLightingEnabled,
+                                                azimuthDeg: snap.impastoLightingAzimuthDeg,
+                                                elevationDeg: snap.impastoLightingElevationDeg,
+                                                strength: snap.impastoLightingStrength,
+                                                specular: snap.impastoLightingSpecular
+                                            )
+                                        }
+                                    }
+                                )
+                                .controlSize(.small)
+                            }
+                        }
+                        .padding(.top, MacSpacing.xxs)
+                    }
+                    .font(MacTypography.caption)
+
+                    HStack(spacing: MacSpacing.xs) {
                         if !layer.hasMask {
                             Button {
                                 model.addLayerMask(layer.id)
@@ -1448,7 +1776,8 @@ private struct LayersInspectorView: View {
                     }
 
                     if let textVal = layer.textContent {
-                        let fontVal = layer.textFontFamily ?? (snap.systemFonts.first ?? "Default")
+                        let availableFonts = model.resolvedSystemFonts
+                        let fontVal = layer.textFontFamily ?? (availableFonts.first ?? "Default")
                         let sizeVal = layer.textFontSize ?? 42.0
                         let vertVal = layer.textVertical
                         let outlineVal = layer.textOutlineWidth
@@ -1489,7 +1818,7 @@ private struct LayersInspectorView: View {
                                         }
                                     )
                                 ) {
-                                    ForEach(snap.systemFonts.isEmpty ? ["Default"] : snap.systemFonts, id: \.self) { font in
+                                    ForEach(availableFonts.isEmpty ? ["Default"] : availableFonts, id: \.self) { font in
                                         Text(font).tag(font)
                                     }
                                 }
@@ -1757,307 +2086,98 @@ private struct LayersInspectorView: View {
                     }
                 }
             }
-
-            // Layer Stack (draggable reorder + inline double-click rename + arrow key navigation)
-            VStack(spacing: 3) {
-                ForEach(snap.layers) { layer in
-                    LayerRowView(
-                        layer: layer,
-                        thumbnail: model.layerThumbnails[layer.id],
-                        isZh: isZh,
-                        isRenaming: renamingLayerId == layer.id,
-                        renameText: $renameText,
-                        dropHighlightTop: dropTargetId == layer.id && dropPlaceAbove,
-                        dropHighlightBottom: dropTargetId == layer.id && !dropPlaceAbove,
-                        onSelect: {
-                            layerStackFocused = true
-                            model.selectLayer(layer.id)
-                        },
-                        onToggleVisible: { model.setLayerVisible(layer.id, visible: !layer.visible) },
-                        onToggleGroupCollapsed: { model.toggleGroupCollapsed(layer.id) },
-                        onBeginRename: {
-                            renamingLayerId = layer.id
-                            renameText = layer.name
-                        },
-                        onCommitRename: {
-                            let trimmed = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if !trimmed.isEmpty && trimmed != layer.name {
-                                model.renameLayer(layer.id, name: trimmed)
-                            }
-                            renamingLayerId = nil
-                        },
-                        onCancelRename: {
-                            renamingLayerId = nil
-                        },
-                        onDuplicate: { model.duplicateLayer(layer.id) },
-                        onMergeDown: { model.mergeLayerDown(layer.id) },
-                        onClear: { model.clearLayer(layer.id) },
-                        onDelete: { model.deleteLayer(layer.id) }
-                    )
-                    .draggable(String(layer.id))
-                    .dropDestination(for: String.self) { items, location in
-                        dropTargetId = nil
-                        guard let raw = items.first, let draggedId = UInt64(raw), draggedId != layer.id else {
-                            return false
-                        }
-                        let above = location.y < 23.0
-                        return model.reorderLayer(draggedId: draggedId, targetId: layer.id, placeAbove: above)
-                    } isTargeted: { targeted in
-                        if targeted {
-                            dropTargetId = layer.id
-                            dropPlaceAbove = true
-                        } else if dropTargetId == layer.id {
-                            dropTargetId = nil
-                        }
-                    }
-                }
-            }
-            .focusable()
-            .focused($layerStackFocused)
-            .onKeyPress(.upArrow) {
-                moveActiveLayerSelection(delta: -1, layers: snap.layers)
-            }
-            .onKeyPress(.downArrow) {
-                moveActiveLayerSelection(delta: 1, layers: snap.layers)
-            }
-
-            if let layer = activeLayer {
-                HStack(spacing: MacSpacing.xxs) {
-                    Button { model.moveLayerUp(layer.id) } label: {
-                        Image(systemName: "arrow.up")
-                    }
-                    .help(L10n.pick(isZh, "上移图层", "Move Up"))
-                    .accessibilityLabel(L10n.pick(isZh, "上移当前图层", "Move Layer Up"))
-
-                    Button { model.moveLayerDown(layer.id) } label: {
-                        Image(systemName: "arrow.down")
-                    }
-                    .help(L10n.pick(isZh, "下移图层", "Move Down"))
-                    .accessibilityLabel(L10n.pick(isZh, "下移当前图层", "Move Layer Down"))
-
-                    Button { model.duplicateLayer(layer.id) } label: {
-                        Image(systemName: "plus.square.on.square")
-                    }
-                    .help(L10n.pick(isZh, "复制图层", "Duplicate"))
-                    .accessibilityLabel(L10n.pick(isZh, "复制当前图层", "Duplicate Layer"))
-
-                    Button { model.mergeLayerDown(layer.id) } label: {
-                        Image(systemName: "square.stack.3d.down.right")
-                    }
-                    .help(L10n.pick(isZh, "向下合并", "Merge Down"))
-                    .accessibilityLabel(L10n.pick(isZh, "向下合并图层", "Merge Layer Down"))
-
-                    Spacer()
-
-                    Button(role: .destructive) {
-                        model.deleteLayer(layer.id)
-                    } label: {
-                        Image(systemName: "trash")
-                    }
-                    .help(L10n.pick(isZh, "删除图层", "Delete Layer"))
-                    .accessibilityLabel(L10n.pick(isZh, "删除当前图层", "Delete Layer"))
-                }
-                .buttonStyle(.borderless)
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-                .padding(.top, 2)
-            }
         }
-    }
-
-    private func moveActiveLayerSelection(delta: Int, layers: [MacLayerItem]) -> KeyPress.Result {
-        guard renamingLayerId == nil,
-              let idx = layers.firstIndex(where: { $0.isActive }) else {
-            return .ignored
-        }
-        let targetIdx = idx + delta
-        guard layers.indices.contains(targetIdx) else { return .ignored }
-        model.selectLayer(layers[targetIdx].id)
-        return .handled
     }
 }
 
-private struct LayerRowView: View {
-    let layer: MacLayerItem
-    let thumbnail: CGImage?
-    let isZh: Bool
-    let isRenaming: Bool
-    @Binding var renameText: String
-    let dropHighlightTop: Bool
-    let dropHighlightBottom: Bool
-    let onSelect: () -> Void
-    let onToggleVisible: () -> Void
-    let onToggleGroupCollapsed: () -> Void
-    let onBeginRename: () -> Void
-    let onCommitRename: () -> Void
-    let onCancelRename: () -> Void
-    let onDuplicate: () -> Void
-    let onMergeDown: () -> Void
-    let onClear: () -> Void
-    let onDelete: () -> Void
-
-    @State private var isHovered = false
-    @FocusState private var renameFieldFocused: Bool
-
-    private var accessibilityStatusSummary: String {
-        var parts: [String] = [
-            layer.kind,
-            "\(Int((layer.opacity * 100.0).rounded()))%",
-        ]
-        if !layer.visible {
-            parts.append(L10n.pick(isZh, "已隐藏", "Hidden"))
-        }
-        if layer.lockAlpha {
-            parts.append(L10n.pick(isZh, "保护透明", "Alpha Locked"))
-        }
-        if layer.clippingMask {
-            parts.append(L10n.pick(isZh, "剪贴蒙版", "Clipped"))
-        }
-        if layer.editingMask {
-            parts.append(L10n.pick(isZh, "正在编辑蒙版", "Editing Mask"))
-        }
-        return parts.joined(separator: ", ")
-    }
+private struct NativeLayerOutlineSection: View {
+    var model: StudioModel
 
     var body: some View {
-        HStack(spacing: MacSpacing.sm) {
-            if layer.depth > 0 {
-                Color.clear.frame(width: CGFloat(layer.depth) * 12.0)
-            }
-
-            if layer.isGroup {
-                Button(action: onToggleGroupCollapsed) {
-                    Image(systemName: layer.collapsed ? "chevron.right" : "chevron.down")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 14, height: 14)
-                }
-                .buttonStyle(.plain)
-            } else if layer.clippingMask {
-                Image(systemName: "arrow.turn.down.right")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-            }
-
-            // Thumbnail with transparency checkerboard
-            ZStack {
-                CheckerboardBackground(cellSize: 4)
-                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                if let thumbnail {
-                    Image(decorative: thumbnail, scale: 1.0)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .clipShape(RoundedRectangle(cornerRadius: MacRadius.xs, style: .continuous))
-                } else if layer.isGroup {
-                    Image(systemName: "folder")
-                        .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
-                } else if layer.isAdjustment {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .frame(width: 34, height: 34)
-            .overlay(
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .strokeBorder(.primary.opacity(0.14), lineWidth: 0.5)
+        NativeLayerOutlineView(
+            state: model.layerListState,
+            actions: LayerOutlineActions(
+                onSelect: { model.selectLayer($0) },
+                onToggleVisible: { model.setLayerVisible($0, visible: $1) },
+                onToggleGroupCollapsed: { model.toggleGroupCollapsed($0) },
+                onRename: { model.renameLayer($0, name: $1) },
+                onReorder: { model.reorderLayer(draggedId: $0, targetId: $1, placeAbove: $2) },
+                onDuplicate: { model.duplicateLayer($0) },
+                onMergeDown: { model.mergeLayerDown($0) },
+                onClear: { model.clearLayer($0) },
+                onDelete: { model.deleteLayer($0) }
             )
-
-            VStack(alignment: .leading, spacing: 2) {
-                if isRenaming {
-                    TextField(L10n.pick(isZh, "图层名称", "Layer name"), text: $renameText)
-                        .textFieldStyle(.roundedBorder)
-                        .font(MacTypography.controlCompact)
-                        .focused($renameFieldFocused)
-                        .onAppear { renameFieldFocused = true }
-                        .onSubmit { onCommitRename() }
-                        .onExitCommand { onCancelRename() }
-                        .onChange(of: renameFieldFocused) { _, focused in
-                            if !focused && isRenaming {
-                                onCommitRename()
-                            }
-                        }
-                } else {
-                    HStack(spacing: MacSpacing.xxs) {
-                        Text(layer.name)
-                            .font(layer.isActive ? MacTypography.controlStrong : MacTypography.controlCompact)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                        if layer.lockAlpha {
-                            Image(systemName: "lock.fill")
-                                .font(.system(size: 9))
-                                .foregroundStyle(.secondary)
-                        }
-                        if layer.hasMask {
-                            Image(systemName: layer.editingMask ? "square.dashed.inset.filled" : "circle.square")
-                                .font(.system(size: 9.5))
-                                .foregroundStyle(layer.editingMask ? Color.accentColor : .secondary)
-                        }
-                    }
-                    Text("\(Int((layer.opacity * 100.0).rounded()))% · \(layer.kind)")
-                        .font(MacTypography.micro)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                        .lineLimit(1)
-                }
-            }
-
-            Spacer(minLength: MacSpacing.xxs)
-
-            Button(action: onToggleVisible) {
-                Image(systemName: layer.visible ? "eye" : "eye.slash")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(layer.visible ? Color.primary.opacity(0.75) : Color.secondary.opacity(0.45))
-                    .frame(width: 24, height: 24)
-            }
-            .buttonStyle(.plain)
-            .help(layer.visible ? L10n.pick(isZh, "隐藏图层", "Hide Layer") : L10n.pick(isZh, "显示图层", "Show Layer"))
-        }
-        .padding(.horizontal, MacSpacing.sm)
-        .padding(.vertical, MacSpacing.xs)
-        .background(
-            RoundedRectangle(cornerRadius: MacRadius.md, style: .continuous)
-                .fill(
-                    layer.isActive
-                        ? Color.accentColor.opacity(0.16)
-                        : (isHovered ? Color.primary.opacity(0.05) : Color.clear)
-                )
         )
-        .overlay(alignment: .top) {
-            if dropHighlightTop {
-                Capsule()
-                    .fill(Color.accentColor)
-                    .frame(height: 2)
+        .padding(.vertical, MacSpacing.xxs)
+    }
+}
+
+private struct LayersInspectorFooterBar: View {
+    var model: StudioModel
+
+    var body: some View {
+        let layerState = model.layerListState
+        let isZh = layerState.isZh
+        let activeLayer = layerState.layers.first(where: { $0.isActive })
+
+        HStack(spacing: MacSpacing.xs) {
+            Button {
+                if let id = activeLayer?.id { model.moveLayerUp(id) }
+            } label: {
+                Image(systemName: "arrow.up")
+                    .frame(width: 22, height: 22)
             }
-        }
-        .overlay(alignment: .bottom) {
-            if dropHighlightBottom {
-                Capsule()
-                    .fill(Color.accentColor)
-                    .frame(height: 2)
+            .disabled(activeLayer == nil)
+            .help(L10n.pick(isZh, "上移图层", "Move Up"))
+            .accessibilityLabel(L10n.pick(isZh, "上移当前图层", "Move Layer Up"))
+
+            Button {
+                if let id = activeLayer?.id { model.moveLayerDown(id) }
+            } label: {
+                Image(systemName: "arrow.down")
+                    .frame(width: 22, height: 22)
             }
+            .disabled(activeLayer == nil)
+            .help(L10n.pick(isZh, "下移图层", "Move Down"))
+            .accessibilityLabel(L10n.pick(isZh, "下移当前图层", "Move Layer Down"))
+
+            Button {
+                if let id = activeLayer?.id { model.duplicateLayer(id) }
+            } label: {
+                Image(systemName: "plus.square.on.square")
+                    .frame(width: 22, height: 22)
+            }
+            .disabled(activeLayer == nil)
+            .help(L10n.pick(isZh, "复制图层", "Duplicate"))
+            .accessibilityLabel(L10n.pick(isZh, "复制当前图层", "Duplicate Layer"))
+
+            Button {
+                if let id = activeLayer?.id { model.mergeLayerDown(id) }
+            } label: {
+                Image(systemName: "square.stack.3d.down.right")
+                    .frame(width: 22, height: 22)
+            }
+            .disabled(activeLayer == nil)
+            .help(L10n.pick(isZh, "向下合并", "Merge Down"))
+            .accessibilityLabel(L10n.pick(isZh, "向下合并图层", "Merge Layer Down"))
+
+            Spacer()
+
+            Button(role: .destructive) {
+                if let id = activeLayer?.id { model.deleteLayer(id) }
+            } label: {
+                Image(systemName: "trash")
+                    .frame(width: 22, height: 22)
+            }
+            .disabled(activeLayer == nil)
+            .help(L10n.pick(isZh, "删除图层", "Delete Layer"))
+            .accessibilityLabel(L10n.pick(isZh, "删除当前图层", "Delete Layer"))
         }
-        .contentShape(RoundedRectangle(cornerRadius: MacRadius.md, style: .continuous))
-        .onTapGesture(count: 2, perform: onBeginRename)
-        .onTapGesture(count: 1, perform: onSelect)
-        .onHover { isHovered = $0 }
-        .contextMenu {
-            Button(L10n.pick(isZh, "重命名", "Rename"), action: onBeginRename)
-            Button(L10n.pick(isZh, "复制图层", "Duplicate Layer"), action: onDuplicate)
-            Button(L10n.pick(isZh, "向下合并", "Merge Down"), action: onMergeDown)
-            Button(L10n.pick(isZh, "清空图层", "Clear Layer"), action: onClear)
-            Divider()
-            Button(L10n.pick(isZh, "删除图层", "Delete Layer"), role: .destructive, action: onDelete)
-        }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(layer.name)
-        .accessibilityValue(accessibilityStatusSummary)
-        .accessibilityAddTraits(layer.isActive ? [.isButton, .isSelected] : [.isButton])
-        .accessibilityAction(named: layer.visible ? L10n.pick(isZh, "隐藏图层", "Hide Layer") : L10n.pick(isZh, "显示图层", "Show Layer"), onToggleVisible)
-        .accessibilityAction(named: L10n.pick(isZh, "重命名", "Rename"), onBeginRename)
-        .accessibilityAction(named: L10n.pick(isZh, "复制图层", "Duplicate Layer"), onDuplicate)
-        .accessibilityAction(named: L10n.pick(isZh, "删除图层", "Delete Layer"), onDelete)
+        .buttonStyle(.borderless)
+        .font(.system(size: 12))
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, MacSpacing.sm)
+        .padding(.vertical, MacSpacing.xxs)
     }
 }
 

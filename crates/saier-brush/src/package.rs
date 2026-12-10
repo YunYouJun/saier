@@ -123,6 +123,18 @@ pub struct BrushPackagePresetV1 {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pigment_luminance_preserve: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub water_amount: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub water_diffusion: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granulation: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backrun_strength: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impasto_depth: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impasto_gloss: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tilt_size: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tilt_roundness: Option<f32>,
@@ -312,6 +324,12 @@ pub fn parse_brush_package_json(json: &str) -> Result<DecodedBrushPackage, Brush
                 .pigment_luminance_preserve
                 .unwrap_or(DEFAULT_PIGMENT_LUMINANCE_PRESERVE)
                 .clamp(0.0, 1.0),
+            water_amount: p.water_amount.unwrap_or(0.0).clamp(0.0, 1.0),
+            water_diffusion: p.water_diffusion.unwrap_or(0.0).clamp(0.0, 1.0),
+            granulation: p.granulation.unwrap_or(0.0).clamp(0.0, 1.0),
+            backrun_strength: p.backrun_strength.unwrap_or(0.0).clamp(0.0, 1.0),
+            impasto_depth: p.impasto_depth.unwrap_or(0.0).clamp(0.0, 1.0),
+            impasto_gloss: p.impasto_gloss.unwrap_or(0.0).clamp(0.0, 1.0),
             tilt_size: p.tilt_size.unwrap_or(0.0).clamp(0.0, 2.0),
             tilt_roundness: p.tilt_roundness.unwrap_or(0.0).clamp(0.0, 1.0),
             tilt_angle_follow: p.tilt_angle_follow.unwrap_or(0.0).clamp(0.0, 1.0),
@@ -397,6 +415,17 @@ pub fn export_single_preset_package(
                 || (preset.pigment_luminance_preserve - DEFAULT_PIGMENT_LUMINANCE_PRESERVE).abs()
                     > 1e-4)
                 .then_some(preset.pigment_luminance_preserve.clamp(0.0, 1.0)),
+            water_amount: (preset.water_amount > 1e-4)
+                .then_some(preset.water_amount.clamp(0.0, 1.0)),
+            water_diffusion: (preset.water_diffusion > 1e-4)
+                .then_some(preset.water_diffusion.clamp(0.0, 1.0)),
+            granulation: (preset.granulation > 1e-4).then_some(preset.granulation.clamp(0.0, 1.0)),
+            backrun_strength: (preset.backrun_strength > 1e-4)
+                .then_some(preset.backrun_strength.clamp(0.0, 1.0)),
+            impasto_depth: (preset.impasto_depth > 1e-4)
+                .then_some(preset.impasto_depth.clamp(0.0, 1.0)),
+            impasto_gloss: (preset.impasto_gloss > 1e-4)
+                .then_some(preset.impasto_gloss.clamp(0.0, 1.0)),
             tilt_size: (preset.tilt_size > 0.0).then_some(preset.tilt_size),
             tilt_roundness: (preset.tilt_roundness > 0.0).then_some(preset.tilt_roundness),
             tilt_angle_follow: (preset.tilt_angle_follow > 0.0).then_some(preset.tilt_angle_follow),

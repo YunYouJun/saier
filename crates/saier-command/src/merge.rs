@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -163,11 +163,29 @@ pub fn merge_proposal(
                     }
                     _ => {}
                 }
+                if let Some(media_tiles) = &prop_node.media_tiles {
+                    if !media_tiles.is_empty() {
+                        let deltas: Vec<TileDelta> = media_tiles
+                            .iter()
+                            .map(|(&coord, &tid)| TileDelta {
+                                coord,
+                                before: None,
+                                after: Some(tid),
+                            })
+                            .collect();
+                        merged_tile_count += deltas.len();
+                        commands.push(KernelCommand::PatchLayerMediaTiles {
+                            layer_id: node_id,
+                            deltas,
+                        });
+                    }
+                }
                 created_layers.push(node_id);
             }
             // Existing node present in base, target, and proposal: 3-way merge.
             (Some(base_node), Some(target_node)) => {
                 let mut layer_touched = false;
+                let mut media_handled = false;
 
                 if prop_node.parent != base_node.parent
                     && (target_node.parent == base_node.parent
@@ -218,11 +236,20 @@ pub fn merge_proposal(
                         NodeContent::Raster { tiles: t_tiles },
                         NodeContent::Raster { tiles: p_tiles },
                     ) => {
-                        let (deltas, conflicts) =
+                        media_handled = true;
+                        let empty_media = BTreeMap::new();
+                        let b_media = base_node.media_tiles.as_deref().unwrap_or(&empty_media);
+                        let t_media = target_node.media_tiles.as_deref().unwrap_or(&empty_media);
+                        let p_media = prop_node.media_tiles.as_deref().unwrap_or(&empty_media);
+
+                        let (mut deltas, conflicts) =
                             diff_tiles_three_way(b_tiles, t_tiles, p_tiles, strategy);
-                        if !conflicts.is_empty() {
-                            match strategy {
-                                MergeStrategy::FailOnConflict => {
+                        let (mut media_deltas, media_conflicts) =
+                            diff_tiles_three_way(b_media, t_media, p_media, strategy);
+
+                        match strategy {
+                            MergeStrategy::FailOnConflict => {
+                                if !conflicts.is_empty() {
                                     return Err(CommandError::MergeConflict {
                                         layer_id: node_id,
                                         conflicting_tiles: conflicts
@@ -231,7 +258,66 @@ pub fn merge_proposal(
                                             .collect(),
                                     });
                                 }
-                                MergeStrategy::ForkConflictingLayerToAiDraft => {
+                                if !media_conflicts.is_empty() {
+                                    return Err(CommandError::MergeConflict {
+                                        layer_id: node_id,
+                                        conflicting_tiles: media_conflicts
+                                            .iter()
+                                            .map(|(coord, _)| *coord)
+                                            .collect(),
+                                    });
+                                }
+                            }
+                            MergeStrategy::PreferTarget => {
+                                let raster_conflict_coords: HashSet<TileCoord> =
+                                    conflicts.iter().map(|(coord, _)| *coord).collect();
+                                // Keep target's color & media paired on any raster-conflicted tile.
+                                media_deltas.retain(|d| !raster_conflict_coords.contains(&d.coord));
+                                skipped_conflict_tiles.extend(
+                                    conflicts.into_iter().map(|(coord, _)| (node_id, coord)),
+                                );
+                                skipped_conflict_tiles.extend(
+                                    media_conflicts
+                                        .into_iter()
+                                        .map(|(coord, _)| (node_id, coord)),
+                                );
+                            }
+                            MergeStrategy::PreferProposal => {
+                                // When a raster conflict is resolved in favor of proposal, apply
+                                // proposal's media state on that tile (including clearing if cleared).
+                                let mut media_delta_coords: HashSet<TileCoord> =
+                                    media_deltas.iter().map(|d| d.coord).collect();
+                                for d in &deltas {
+                                    let coord = d.coord;
+                                    let b_r = b_tiles.get(&coord).copied();
+                                    let t_r = t_tiles.get(&coord).copied();
+                                    let p_r = p_tiles.get(&coord).copied();
+                                    let raster_conflicted = b_r != t_r && p_r != b_r && p_r != t_r;
+                                    if raster_conflicted && !media_delta_coords.contains(&coord) {
+                                        let t_m = t_media.get(&coord).copied();
+                                        let p_m = p_media.get(&coord).copied();
+                                        if t_m != p_m {
+                                            media_deltas.push(TileDelta {
+                                                coord,
+                                                before: t_m,
+                                                after: p_m,
+                                            });
+                                            media_delta_coords.insert(coord);
+                                        }
+                                    }
+                                }
+                                media_deltas.sort_by_key(|d| d.coord);
+                            }
+                            MergeStrategy::ForkConflictingLayerToAiDraft => {
+                                let mut joint_conflicts: BTreeSet<TileCoord> =
+                                    conflicts.iter().map(|(coord, _)| *coord).collect();
+                                joint_conflicts
+                                    .extend(media_conflicts.iter().map(|(coord, _)| *coord));
+                                if !joint_conflicts.is_empty() {
+                                    // Do not apply conflicting/paired proposal raster or media onto the target layer.
+                                    deltas.retain(|d| !joint_conflicts.contains(&d.coord));
+                                    media_deltas.retain(|d| !joint_conflicts.contains(&d.coord));
+
                                     let fork_id = store.alloc_node_id();
                                     let parent = target_node.parent.unwrap_or(target.root_id);
                                     let insert_idx = target.node(parent).and_then(|p| {
@@ -252,32 +338,46 @@ pub fn merge_proposal(
                                             semantic: sem,
                                         },
                                     ));
-                                    let fork_deltas: Vec<TileDelta> = conflicts
-                                        .into_iter()
-                                        .filter_map(|(coord, prop_tid)| {
-                                            prop_tid.map(|tid| TileDelta {
-                                                coord,
+
+                                    let fork_deltas: Vec<TileDelta> = joint_conflicts
+                                        .iter()
+                                        .filter_map(|coord| {
+                                            p_tiles.get(coord).map(|&tid| TileDelta {
+                                                coord: *coord,
                                                 before: None,
                                                 after: Some(tid),
                                             })
                                         })
                                         .collect();
-                                    merged_tile_count += fork_deltas.len();
                                     if !fork_deltas.is_empty() {
+                                        merged_tile_count += fork_deltas.len();
                                         commands.push(KernelCommand::PatchRasterTiles {
                                             layer_id: fork_id,
                                             deltas: fork_deltas,
                                             source_meta: None,
                                         });
                                     }
+
+                                    let fork_media_deltas: Vec<TileDelta> = joint_conflicts
+                                        .iter()
+                                        .filter_map(|coord| {
+                                            p_media.get(coord).map(|&tid| TileDelta {
+                                                coord: *coord,
+                                                before: None,
+                                                after: Some(tid),
+                                            })
+                                        })
+                                        .collect();
+                                    if !fork_media_deltas.is_empty() {
+                                        merged_tile_count += fork_media_deltas.len();
+                                        commands.push(KernelCommand::PatchLayerMediaTiles {
+                                            layer_id: fork_id,
+                                            deltas: fork_media_deltas,
+                                        });
+                                    }
+
                                     forked_conflict_layers.push(fork_id);
                                 }
-                                MergeStrategy::PreferTarget => {
-                                    skipped_conflict_tiles.extend(
-                                        conflicts.into_iter().map(|(coord, _)| (node_id, coord)),
-                                    );
-                                }
-                                MergeStrategy::PreferProposal => {}
                             }
                         }
 
@@ -289,6 +389,14 @@ pub fn merge_proposal(
                                 layer_id: node_id,
                                 deltas,
                                 source_meta: None,
+                            });
+                            layer_touched = true;
+                        }
+                        if !media_deltas.is_empty() {
+                            merged_tile_count += media_deltas.len();
+                            commands.push(KernelCommand::PatchLayerMediaTiles {
+                                layer_id: node_id,
+                                deltas: media_deltas,
                             });
                             layer_touched = true;
                         }
@@ -700,6 +808,87 @@ pub fn merge_proposal(
                         }
                     }
                     _ => {}
+                }
+
+                if !media_handled {
+                    let empty_media = BTreeMap::new();
+                    let b_media = base_node.media_tiles.as_deref().unwrap_or(&empty_media);
+                    let t_media = target_node.media_tiles.as_deref().unwrap_or(&empty_media);
+                    let p_media = prop_node.media_tiles.as_deref().unwrap_or(&empty_media);
+                    if !b_media.is_empty() || !t_media.is_empty() || !p_media.is_empty() {
+                        let (media_deltas, media_conflicts) =
+                            diff_tiles_three_way(b_media, t_media, p_media, strategy);
+                        if !media_conflicts.is_empty() {
+                            match strategy {
+                                MergeStrategy::FailOnConflict => {
+                                    return Err(CommandError::MergeConflict {
+                                        layer_id: node_id,
+                                        conflicting_tiles: media_conflicts
+                                            .iter()
+                                            .map(|(coord, _)| *coord)
+                                            .collect(),
+                                    });
+                                }
+                                MergeStrategy::ForkConflictingLayerToAiDraft => {
+                                    let fork_id = store.alloc_node_id();
+                                    let parent = target_node.parent.unwrap_or(target.root_id);
+                                    let insert_idx = target.node(parent).and_then(|p| {
+                                        p.children
+                                            .iter()
+                                            .position(|&c| c == node_id)
+                                            .map(|idx| idx + 1)
+                                    });
+                                    let mut sem = prop_node.semantic.clone();
+                                    sem.role = SemanticRole::AiDraft;
+                                    commands.push(KernelCommand::MutateSceneTree(
+                                        TreeOp::CreateNode {
+                                            id: fork_id,
+                                            parent,
+                                            index: insert_idx,
+                                            name: format!("{} (AI Draft)", prop_node.name),
+                                            kind: NodeKind::Raster,
+                                            semantic: sem,
+                                        },
+                                    ));
+                                    let fork_media_deltas: Vec<TileDelta> = media_conflicts
+                                        .into_iter()
+                                        .filter_map(|(coord, prop_tid)| {
+                                            prop_tid.map(|tid| TileDelta {
+                                                coord,
+                                                before: None,
+                                                after: Some(tid),
+                                            })
+                                        })
+                                        .collect();
+                                    if !fork_media_deltas.is_empty() {
+                                        merged_tile_count += fork_media_deltas.len();
+                                        commands.push(KernelCommand::PatchLayerMediaTiles {
+                                            layer_id: fork_id,
+                                            deltas: fork_media_deltas,
+                                        });
+                                    }
+                                    forked_conflict_layers.push(fork_id);
+                                }
+                                MergeStrategy::PreferTarget => {
+                                    skipped_conflict_tiles.extend(
+                                        media_conflicts
+                                            .into_iter()
+                                            .map(|(coord, _)| (node_id, coord)),
+                                    );
+                                }
+                                MergeStrategy::PreferProposal => {}
+                            }
+                        }
+
+                        if !media_deltas.is_empty() {
+                            merged_tile_count += media_deltas.len();
+                            commands.push(KernelCommand::PatchLayerMediaTiles {
+                                layer_id: node_id,
+                                deltas: media_deltas,
+                            });
+                            layer_touched = true;
+                        }
+                    }
                 }
 
                 if layer_touched {

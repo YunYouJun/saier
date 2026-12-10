@@ -5,6 +5,7 @@ import {
   createBrushEngineFromPreset,
   createDefaultBrushEngineRegistry,
   createDefaultBrushPresetRegistry,
+  inferBrushCapabilities,
   isSmudgeBrushEngine,
   loadBrushEngineRegistration,
   parseMyPaintBrushPreset,
@@ -76,6 +77,12 @@ describe('brush presets', () => {
       density: 0.8,
       pigmentMix: 1,
       pigmentLuminancePreserve: 0.3,
+      waterAmount: 0.75,
+      waterDiffusion: 0.6,
+      granulation: 0.4,
+      backrunStrength: 0.55,
+      impastoDepth: 0.5,
+      impastoGloss: 0.35,
       paperTextureId: 'cold-press',
       paperTextureStrength: 0.35,
       sizeCurve: [
@@ -97,6 +104,12 @@ describe('brush presets', () => {
       density: 0.8,
       pigmentMix: 1,
       pigmentLuminancePreserve: 0.3,
+      waterAmount: 0.75,
+      waterDiffusion: 0.6,
+      granulation: 0.4,
+      backrunStrength: 0.55,
+      impastoDepth: 0.5,
+      impastoGloss: 0.35,
       paperTextureId: 'cold-press',
       paperTextureStrength: 0.35,
       tags: ['wash'],
@@ -190,13 +203,66 @@ describe('brush presets', () => {
       ...preset,
       pigmentMix: 0,
       pigmentLuminancePreserve: 0.3,
+      waterAmount: 0,
+      waterDiffusion: 0.45,
+      granulation: 0.2,
+      backrunStrength: 0.65,
+      impastoDepth: 0.7,
+      impastoGloss: 0.4,
     }, engineRegistry)
     expect(pigmentSummary.pigmentMix).toBe(0)
     expect(pigmentSummary.pigmentLuminancePreserve).toBe(0.3)
+    expect(pigmentSummary.waterAmount).toBe(0)
+    expect(pigmentSummary.waterDiffusion).toBe(0.45)
+    expect(pigmentSummary.granulation).toBe(0.2)
+    expect(pigmentSummary.backrunStrength).toBe(0.65)
+    expect(pigmentSummary.impastoDepth).toBe(0.7)
+    expect(pigmentSummary.impastoGloss).toBe(0.4)
+    expect(pigmentSummary.capabilities).toContain('water-diffusion')
+    expect(pigmentSummary.capabilities).toContain('impasto')
 
     const legacySummary = toBrushPresetSummary(preset, engineRegistry)
     expect('pigmentMix' in legacySummary).toBe(false)
     expect('pigmentLuminancePreserve' in legacySummary).toBe(false)
+    expect('waterAmount' in legacySummary).toBe(false)
+    expect('waterDiffusion' in legacySummary).toBe(false)
+    expect('granulation' in legacySummary).toBe(false)
+    expect('backrunStrength' in legacySummary).toBe(false)
+    expect('impastoDepth' in legacySummary).toBe(false)
+    expect('impastoGloss' in legacySummary).toBe(false)
+    expect(legacySummary.capabilities).not.toContain('water-diffusion')
+    expect(legacySummary.capabilities).not.toContain('impasto')
+  })
+
+  it('infers water-diffusion and impasto capabilities from M9 preset fields', () => {
+    const base: BrushPreset = {
+      id: 'cap-base',
+      name: 'Cap Base',
+      engine: 'simple',
+      tipId: 'round-soft',
+      size: 20,
+      opacity: 1,
+      spacing: 0.25,
+      hardness: 0.4,
+    }
+
+    expect(inferBrushCapabilities(base)).not.toContain('water-diffusion')
+    expect(inferBrushCapabilities(base)).not.toContain('impasto')
+
+    expect(inferBrushCapabilities({ ...base, waterAmount: 0.2 })).toContain('water-diffusion')
+    expect(inferBrushCapabilities({ ...base, waterDiffusion: 0.2 })).toContain('water-diffusion')
+    expect(inferBrushCapabilities({ ...base, granulation: 0.2 })).toContain('water-diffusion')
+    expect(inferBrushCapabilities({ ...base, backrunStrength: 0.2 })).toContain('water-diffusion')
+    expect(inferBrushCapabilities({
+      ...base,
+      waterAmount: 0,
+      waterDiffusion: 0,
+      granulation: 0,
+      backrunStrength: 0,
+    })).not.toContain('water-diffusion')
+
+    expect(inferBrushCapabilities({ ...base, impastoDepth: 0.4 })).toContain('impasto')
+    expect(inferBrushCapabilities({ ...base, impastoDepth: 0, impastoGloss: 0.8 })).not.toContain('impasto')
   })
 
   it('reports missing P9 engines without falling back to builtins', () => {

@@ -6,14 +6,16 @@ use std::process::{Command, Stdio};
 use serde::{Deserialize, Serialize};
 
 use saier_brush::{
-    apply_blur_dab, apply_mixing_dab, touched_tile_range_for_disk, BrushDab, BrushPreset,
-    BrushTextureKind, DabGenerator, SmudgeConfig, SmudgeState, StrokePoint,
+    apply_blur_dab, apply_mixing_dab, diffuse_watercolor_tiles, dry_media_tile_buffer,
+    touched_tile_range_for_disk, BrushDab, BrushPreset, BrushTextureKind, DabGenerator,
+    MediaPhysicsParams, SmudgeConfig, SmudgeState, StrokePoint,
 };
 use saier_scene::{
-    blend_premul_pixel, compute_fill_spread_field, compute_flood_fill_mask_rgba,
-    eval_fill_spread_alpha, f32_to_u16, linear_to_srgb_u8, srgb_to_linear_f32, srgb_u8_to_linear,
-    u16_to_f32, BlendMode, DocumentSnapshot, FillSpreadField, NodeContent, NodeId, RectU32,
-    TileBuffer, TileCoord, TILE_SIZE,
+    apply_impasto_relief_to_buffer, blend_premul_pixel, compute_fill_spread_field,
+    compute_flood_fill_mask_rgba, eval_fill_spread_alpha, f32_to_u16, linear_to_srgb_u8,
+    srgb_to_linear_f32, srgb_u8_to_linear, u16_to_f32, BlendMode, DocumentSnapshot,
+    FillSpreadField, ImpastoLighting, NodeContent, NodeId, RectU32, SelectionMask, TileBuffer,
+    TileCoord, TileId, TileSource, MEDIA_CH_GLOSS, MEDIA_CH_HEIGHT, TILE_SIZE,
 };
 
 use saier_storage::encode_rgba8_to_jpeg;
@@ -410,6 +412,20 @@ pub struct RecordedBrushOverrides {
     pub pigment_mix: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pigment_luminance_preserve: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub water_amount: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub water_diffusion: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granulation: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backrun_strength: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impasto_depth: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impasto_gloss: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub palette_knife: Option<bool>,
 }
 
 impl RecordedBrushOverrides {
@@ -433,6 +449,13 @@ impl RecordedBrushOverrides {
             && self.tilt_texture_density_u8.is_none()
             && self.pigment_mix.is_none()
             && self.pigment_luminance_preserve.is_none()
+            && self.water_amount.is_none()
+            && self.water_diffusion.is_none()
+            && self.granulation.is_none()
+            && self.backrun_strength.is_none()
+            && self.impasto_depth.is_none()
+            && self.impasto_gloss.is_none()
+            && self.palette_knife.is_none()
     }
 }
 
@@ -569,6 +592,178 @@ pub struct TrajectoryPointDelta {
     pub continuation: bool,
 }
 
+fn encode_rle_u8(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut iter = bytes.iter().copied();
+    let Some(mut cur) = iter.next() else {
+        return out;
+    };
+    let mut count = 1u8;
+    for b in iter {
+        if b == cur && count < u8::MAX {
+            count += 1;
+        } else {
+            out.push(count);
+            out.push(cur);
+            cur = b;
+            count = 1;
+        }
+    }
+    out.push(count);
+    out.push(cur);
+    out
+}
+
+fn decode_rle_u8(rle: &[u8], expected_len: usize) -> Vec<u8> {
+    let mut out = vec![0u8; expected_len];
+    let mut pos = 0usize;
+    for &[count_u8, val] in rle.as_chunks::<2>().0 {
+        let count = count_u8 as usize;
+        if count == 0 {
+            continue;
+        }
+        let take = count.min(expected_len.saturating_sub(pos));
+        if take > 0 && val > 0 {
+            out[pos..pos + take].fill(val);
+        }
+        pos += take;
+        if pos >= expected_len {
+            break;
+        }
+    }
+    out
+}
+
+struct RawAlphaTileSource {
+    tiles: HashMap<TileId, std::sync::Arc<TileBuffer>>,
+}
+
+impl TileSource for RawAlphaTileSource {
+    fn get_tile(&self, id: TileId) -> Option<std::sync::Arc<TileBuffer>> {
+        self.tiles.get(&id).cloned()
+    }
+}
+
+/// Compact RLE-encoded selection coverage clip attached to a stroke for exact replay clipping.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecordedSelectionClip {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    /// Compact RLE-encoded u8 alpha mask (`width * height` bytes, `0..=255`).
+    pub alpha_rle: Vec<u8>,
+}
+
+impl RecordedSelectionClip {
+    /// Extracts the tight non-zero bounding box of `mask` and RLE-encodes its u8 coverage.
+    /// Returns `None` when `mask` is empty or contains no non-zero pixels.
+    #[must_use]
+    pub fn from_selection_mask(mask: &SelectionMask) -> Option<Self> {
+        if mask.is_empty() || mask.width() == 0 || mask.height() == 0 {
+            return None;
+        }
+        let bounds = mask.bounds()?;
+        let x0 = bounds.x.min(mask.width());
+        let y0 = bounds.y.min(mask.height());
+        let x1 = bounds.x.saturating_add(bounds.width).min(mask.width());
+        let y1 = bounds.y.saturating_add(bounds.height).min(mask.height());
+        if x0 >= x1 || y0 >= y1 {
+            return None;
+        }
+
+        let mut min_x = u32::MAX;
+        let mut min_y = u32::MAX;
+        let mut max_x = 0u32;
+        let mut max_y = 0u32;
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let v = (mask.alpha_at(px as i32, py as i32) * 255.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                if v > 0 {
+                    min_x = min_x.min(px);
+                    min_y = min_y.min(py);
+                    max_x = max_x.max(px);
+                    max_y = max_y.max(py);
+                }
+            }
+        }
+        if min_x > max_x || min_y > max_y {
+            return None;
+        }
+
+        let width = max_x - min_x + 1;
+        let height = max_y - min_y + 1;
+        let mut raw = Vec::with_capacity((width as usize).saturating_mul(height as usize));
+        for py in min_y..=max_y {
+            for px in min_x..=max_x {
+                let v = (mask.alpha_at(px as i32, py as i32) * 255.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                raw.push(v);
+            }
+        }
+        Some(Self {
+            x: min_x,
+            y: min_y,
+            width,
+            height,
+            alpha_rle: encode_rle_u8(&raw),
+        })
+    }
+
+    /// Reconstructs a document-space [`SelectionMask`] for a canvas of size `(canvas_w, canvas_h)`.
+    #[must_use]
+    pub fn to_selection_mask(&self, canvas_w: u32, canvas_h: u32) -> SelectionMask {
+        if self.width == 0
+            || self.height == 0
+            || canvas_w == 0
+            || canvas_h == 0
+            || self.x >= canvas_w
+            || self.y >= canvas_h
+        {
+            return SelectionMask::new_empty(canvas_w, canvas_h);
+        }
+        let raw_len = (self.width as usize).saturating_mul(self.height as usize);
+        let raw = decode_rle_u8(&self.alpha_rle, raw_len);
+        let x1 = self.x.saturating_add(self.width).min(canvas_w);
+        let y1 = self.y.saturating_add(self.height).min(canvas_h);
+        let tile_size_i = TILE_SIZE as i32;
+        let mut tile_bufs: BTreeMap<TileCoord, TileBuffer> = BTreeMap::new();
+        for py in self.y..y1 {
+            let row = (py - self.y) as usize * (self.width as usize);
+            let ty = (py as i32).div_euclid(tile_size_i);
+            let ly = py % TILE_SIZE;
+            for px in self.x..x1 {
+                let v = raw[row + (px - self.x) as usize];
+                if v == 0 {
+                    continue;
+                }
+                let tx = (px as i32).div_euclid(tile_size_i);
+                let lx = px % TILE_SIZE;
+                let coord = TileCoord { x: tx, y: ty };
+                let buf = tile_bufs.entry(coord).or_insert_with(TileBuffer::new_empty);
+                buf.set_pixel(lx, ly, [0, 0, 0, f32_to_u16(f32::from(v) / 255.0)]);
+            }
+        }
+        if tile_bufs.is_empty() {
+            return SelectionMask::new_empty(canvas_w, canvas_h);
+        }
+        let mut tile_ids = BTreeMap::new();
+        let mut source_tiles = HashMap::with_capacity(tile_bufs.len());
+        for (idx, (coord, buf)) in tile_bufs.into_iter().enumerate() {
+            let tid = TileId((idx as u64) + 1);
+            tile_ids.insert(coord, tid);
+            source_tiles.insert(tid, std::sync::Arc::new(buf));
+        }
+        let source = RawAlphaTileSource {
+            tiles: source_tiles,
+        };
+        SelectionMask::from_layer_alpha(&tile_ids, &source, canvas_w, canvas_h)
+    }
+}
+
 /// Compact delta-encoded representation of a single stroke, pen-up hover travel segment,
 /// reference-layer flood fill, or layer clear event.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -591,12 +786,18 @@ pub struct RecordedStroke {
     pub clear_layer: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub delete_layer: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dry_layer: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impasto_lighting: Option<ImpastoLighting>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layer_z: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layer_meta: Option<RecordedLayerMeta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brush_overrides: Option<RecordedBrushOverrides>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_clip: Option<RecordedSelectionClip>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub tilt_dynamics_v2: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -621,7 +822,11 @@ impl RecordedStroke {
 
     #[must_use]
     pub fn replay_units(&self, animate_fills: bool) -> usize {
-        if self.delete_layer || self.clear_layer {
+        if self.delete_layer
+            || self.clear_layer
+            || self.dry_layer
+            || self.impasto_lighting.is_some()
+        {
             1
         } else if self.fill.is_some() && animate_fills {
             8
@@ -751,6 +956,24 @@ impl RecordedStroke {
             if let Some(v) = ov.pigment_luminance_preserve.filter(|v| v.is_finite()) {
                 preset.pigment_luminance_preserve = v.clamp(0.0, 1.0);
             }
+            if let Some(v) = ov.water_amount.filter(|v| v.is_finite()) {
+                preset.water_amount = v.clamp(0.0, 1.0);
+            }
+            if let Some(v) = ov.water_diffusion.filter(|v| v.is_finite()) {
+                preset.water_diffusion = v.clamp(0.0, 1.0);
+            }
+            if let Some(v) = ov.granulation.filter(|v| v.is_finite()) {
+                preset.granulation = v.clamp(0.0, 1.0);
+            }
+            if let Some(v) = ov.backrun_strength.filter(|v| v.is_finite()) {
+                preset.backrun_strength = v.clamp(0.0, 1.0);
+            }
+            if let Some(v) = ov.impasto_depth.filter(|v| v.is_finite()) {
+                preset.impasto_depth = v.clamp(0.0, 1.0);
+            }
+            if let Some(v) = ov.impasto_gloss.filter(|v| v.is_finite()) {
+                preset.impasto_gloss = v.clamp(0.0, 1.0);
+            }
         }
         preset
     }
@@ -768,7 +991,13 @@ impl RecordedStroke {
     /// for this brush/eraser stroke (matches replay rasterization segment-for-segment).
     #[must_use]
     pub fn touched_tiles(&self) -> Vec<[i32; 2]> {
-        if self.hover || self.clear_layer || self.delete_layer || self.fill.is_some() {
+        if self.hover
+            || self.clear_layer
+            || self.delete_layer
+            || self.dry_layer
+            || self.impasto_lighting.is_some()
+            || self.fill.is_some()
+        {
             return Vec::new();
         }
         let preset = self.build_preset();
@@ -981,9 +1210,12 @@ impl TrajectoryRecorder {
             mix_op: None,
             clear_layer: false,
             delete_layer: false,
+            dry_layer: false,
+            impasto_lighting: None,
             layer_z,
             layer_meta,
             brush_overrides: brush_overrides.filter(|ov| !ov.is_empty()),
+            selection_clip: None,
             tilt_dynamics_v2: true,
             commit_id,
             excluded_tiles: Vec::new(),
@@ -1029,9 +1261,12 @@ impl TrajectoryRecorder {
             mix_op: None,
             clear_layer: false,
             delete_layer: false,
+            dry_layer: false,
+            impasto_lighting: None,
             layer_z,
             layer_meta: None,
             brush_overrides: None,
+            selection_clip: None,
             tilt_dynamics_v2: false,
             commit_id,
             excluded_tiles: Vec::new(),
@@ -1067,9 +1302,12 @@ impl TrajectoryRecorder {
             mix_op: None,
             clear_layer: true,
             delete_layer: false,
+            dry_layer: false,
+            impasto_lighting: None,
             layer_z,
             layer_meta: None,
             brush_overrides: None,
+            selection_clip: None,
             tilt_dynamics_v2: false,
             commit_id,
             excluded_tiles: Vec::new(),
@@ -1100,9 +1338,88 @@ impl TrajectoryRecorder {
             mix_op: None,
             clear_layer: false,
             delete_layer: true,
+            dry_layer: false,
+            impasto_lighting: None,
             layer_z: None,
             layer_meta: None,
             brush_overrides: None,
+            selection_clip: None,
+            tilt_dynamics_v2: false,
+            commit_id,
+            excluded_tiles: Vec::new(),
+            start_x_q: 0,
+            start_y_q: 0,
+            start_pressure_u8: 0,
+            start_tilt_x_i8: 0,
+            start_tilt_y_i8: 0,
+            deltas: Vec::new(),
+        });
+        self.recompute_sizes();
+    }
+
+    /// Appends a layer-drying event (`DryLayer`) to the trajectory recorder.
+    pub fn record_dry_layer(&mut self, layer_id: u64, commit_id: Option<u64>) {
+        self.next_seq += 1;
+        self.strokes.push(RecordedStroke {
+            seq: self.next_seq,
+            layer_id,
+            preset_id: "dry".to_owned(),
+            color_srgb: [0, 0, 0, 0],
+            radius_q: 10,
+            opacity_u8: 0,
+            hardness_u8: 0,
+            erase: false,
+            hover: false,
+            fill: None,
+            mix_op: None,
+            clear_layer: false,
+            delete_layer: false,
+            dry_layer: true,
+            impasto_lighting: None,
+            layer_z: None,
+            layer_meta: None,
+            brush_overrides: None,
+            selection_clip: None,
+            tilt_dynamics_v2: false,
+            commit_id,
+            excluded_tiles: Vec::new(),
+            start_x_q: 0,
+            start_y_q: 0,
+            start_pressure_u8: 0,
+            start_tilt_x_i8: 0,
+            start_tilt_y_i8: 0,
+            deltas: Vec::new(),
+        });
+        self.recompute_sizes();
+    }
+
+    /// Appends an impasto relief lighting update (`SetImpastoLighting`) to the trajectory recorder.
+    pub fn record_set_impasto_lighting(
+        &mut self,
+        lighting: ImpastoLighting,
+        commit_id: Option<u64>,
+    ) {
+        self.next_seq += 1;
+        self.strokes.push(RecordedStroke {
+            seq: self.next_seq,
+            layer_id: 0,
+            preset_id: "impasto_lighting".to_owned(),
+            color_srgb: [0, 0, 0, 0],
+            radius_q: 10,
+            opacity_u8: 0,
+            hardness_u8: 0,
+            erase: false,
+            hover: false,
+            fill: None,
+            mix_op: None,
+            clear_layer: false,
+            delete_layer: false,
+            dry_layer: false,
+            impasto_lighting: Some(lighting.sanitized()),
+            layer_z: None,
+            layer_meta: None,
+            brush_overrides: None,
+            selection_clip: None,
             tilt_dynamics_v2: false,
             commit_id,
             excluded_tiles: Vec::new(),
@@ -1125,7 +1442,7 @@ impl TrajectoryRecorder {
     ) {
         let mut live_order: Vec<u64> = Vec::new();
         for s in &self.strokes {
-            if s.hover {
+            if s.hover || s.impasto_lighting.is_some() {
                 continue;
             }
             if s.delete_layer {
@@ -1146,26 +1463,33 @@ impl TrajectoryRecorder {
     pub fn has_live_layer(&self, layer_id: u64) -> bool {
         let mut present = false;
         for s in &self.strokes {
-            if !s.hover && s.layer_id == layer_id {
+            if !s.hover && s.impasto_lighting.is_none() && s.layer_id == layer_id {
                 present = !s.delete_layer;
             }
         }
         present
     }
 
-    /// Returns the last recorded canvas point (ignoring clear-layer and delete-layer sentinels).
+    /// Returns the last recorded canvas point (ignoring clear-layer, delete-layer, dry-layer, and lighting sentinels).
     #[must_use]
     pub fn last_point(&self) -> Option<[f32; 2]> {
         self.strokes
             .iter()
             .rev()
-            .find(|s| !s.clear_layer && !s.delete_layer)
+            .find(|s| {
+                !s.clear_layer && !s.delete_layer && !s.dry_layer && s.impasto_lighting.is_none()
+            })
             .map(RecordedStroke::end_point)
     }
 
     /// Attaches [`RecordedLayerMeta`] to the most recently recorded non-hover entry.
     pub fn set_last_layer_meta(&mut self, meta: RecordedLayerMeta) {
-        if let Some(last) = self.strokes.iter_mut().rev().find(|s| !s.hover) {
+        if let Some(last) = self
+            .strokes
+            .iter_mut()
+            .rev()
+            .find(|s| !s.hover && s.impasto_lighting.is_none())
+        {
             last.layer_meta = Some(meta);
             self.recompute_sizes();
         }
@@ -1176,25 +1500,44 @@ impl TrajectoryRecorder {
         if overrides.is_empty() {
             return;
         }
-        if let Some(last) = self
-            .strokes
-            .iter_mut()
-            .rev()
-            .find(|s| !s.hover && s.fill.is_none() && !s.clear_layer && !s.delete_layer)
-        {
+        if let Some(last) = self.strokes.iter_mut().rev().find(|s| {
+            !s.hover
+                && s.fill.is_none()
+                && !s.clear_layer
+                && !s.delete_layer
+                && !s.dry_layer
+                && s.impasto_lighting.is_none()
+        }) {
             last.brush_overrides = Some(overrides);
+            self.recompute_sizes();
+        }
+    }
+
+    /// Attaches an optional [`RecordedSelectionClip`] to the most recently recorded non-hover brush stroke.
+    pub fn set_last_selection_clip(&mut self, clip: Option<RecordedSelectionClip>) {
+        if let Some(last) = self.strokes.iter_mut().rev().find(|s| {
+            !s.hover
+                && s.fill.is_none()
+                && !s.clear_layer
+                && !s.delete_layer
+                && !s.dry_layer
+                && s.impasto_lighting.is_none()
+        }) {
+            last.selection_clip = clip;
             self.recompute_sizes();
         }
     }
 
     /// Attaches [`RecordedMixOp`] to the most recently recorded non-hover brush stroke.
     pub fn set_last_mix_op(&mut self, mix_op: RecordedMixOp) {
-        if let Some(last) = self
-            .strokes
-            .iter_mut()
-            .rev()
-            .find(|s| !s.hover && s.fill.is_none() && !s.clear_layer && !s.delete_layer)
-        {
+        if let Some(last) = self.strokes.iter_mut().rev().find(|s| {
+            !s.hover
+                && s.fill.is_none()
+                && !s.clear_layer
+                && !s.delete_layer
+                && !s.dry_layer
+                && s.impasto_lighting.is_none()
+        }) {
             last.mix_op = Some(mix_op);
             self.recompute_sizes();
         }
@@ -1211,7 +1554,11 @@ impl TrajectoryRecorder {
     ) {
         let mut changed = false;
         for s in &mut self.strokes {
-            if !s.hover && s.layer_id == layer_id && apply_layer_meta_to_stroke(s, layer_z, &meta) {
+            if !s.hover
+                && s.impasto_lighting.is_none()
+                && s.layer_id == layer_id
+                && apply_layer_meta_to_stroke(s, layer_z, &meta)
+            {
                 changed = true;
             }
         }
@@ -1231,7 +1578,7 @@ impl TrajectoryRecorder {
         }
         let mut changed = false;
         for s in &mut self.strokes {
-            if !s.hover {
+            if !s.hover && s.impasto_lighting.is_none() {
                 if let Some((layer_z, meta)) = updates.get(&s.layer_id) {
                     if apply_layer_meta_to_stroke(s, *layer_z, meta) {
                         changed = true;
@@ -1384,9 +1731,12 @@ impl TrajectoryRecorder {
             mix_op: None,
             clear_layer: false,
             delete_layer: false,
+            dry_layer: false,
+            impasto_lighting: None,
             layer_z: None,
             layer_meta: None,
             brush_overrides: None,
+            selection_clip: None,
             tilt_dynamics_v2: false,
             commit_id: None,
             excluded_tiles: Vec::new(),
@@ -1586,6 +1936,11 @@ impl TrajectoryRecorder {
                     continue;
                 }
 
+                if let Some(lighting) = stroke.impasto_lighting {
+                    canvas.set_impasto_lighting(lighting);
+                    continue;
+                }
+
                 if stroke.delete_layer {
                     canvas.delete_layer(stroke.layer_id);
                     continue;
@@ -1598,6 +1953,11 @@ impl TrajectoryRecorder {
                         stroke.layer_meta.as_ref(),
                         &stroke.excluded_tiles,
                     );
+                    continue;
+                }
+
+                if stroke.dry_layer {
+                    canvas.dry_layer(stroke.layer_id);
                     continue;
                 }
 
@@ -1647,66 +2007,20 @@ impl TrajectoryRecorder {
 
                 let pts = stroke.to_points();
                 let take_n = pts.len().min(remaining);
-                let preset = stroke.build_preset();
-                let color = stroke.color_f32();
-                let mut dg = DabGenerator::new();
-                dg.begin_stroke();
-                let mut mix_state = SmudgeState::default();
+                let mut session = StrokeReplaySession::begin(stroke, canvas.width, canvas.height);
                 for &pt in &pts[..take_n] {
-                    for dab in dg.add_point(&preset, color, pt) {
-                        if let Some(mix_op) = &stroke.mix_op {
-                            canvas.apply_mix_dab(
-                                stroke.layer_id,
-                                stroke.layer_z,
-                                stroke.layer_meta.as_ref(),
-                                mix_op,
-                                &mut mix_state,
-                                &dab,
-                                &stroke.excluded_tiles,
-                            );
-                        } else {
-                            canvas.stamp_dab(
-                                stroke.layer_id,
-                                stroke.layer_z,
-                                stroke.layer_meta.as_ref(),
-                                &dab,
-                                stroke.erase,
-                                &stroke.excluded_tiles,
-                            );
-                        }
-                    }
+                    session.apply_point(&mut canvas, pt);
                     push_trail(&mut trail, [pt.x, pt.y], true);
                     cursor_state = Some(CursorOverlayState {
                         pos: [pt.x, pt.y],
                         pen_down: true,
-                        radius: preset.base_radius,
+                        radius: session.preset.base_radius,
                         color_srgb: stroke.color_srgb,
                         erase: stroke.erase,
                     });
                 }
                 if take_n == pts.len() {
-                    for dab in dg.finish_stroke(&preset, color) {
-                        if let Some(mix_op) = &stroke.mix_op {
-                            canvas.apply_mix_dab(
-                                stroke.layer_id,
-                                stroke.layer_z,
-                                stroke.layer_meta.as_ref(),
-                                mix_op,
-                                &mut mix_state,
-                                &dab,
-                                &stroke.excluded_tiles,
-                            );
-                        } else {
-                            canvas.stamp_dab(
-                                stroke.layer_id,
-                                stroke.layer_z,
-                                stroke.layer_meta.as_ref(),
-                                &dab,
-                                stroke.erase,
-                                &stroke.excluded_tiles,
-                            );
-                        }
-                    }
+                    session.finish(&mut canvas);
                 }
             }
 
@@ -1907,6 +2221,18 @@ impl TrajectoryRecorder {
                 continue;
             }
 
+            if let Some(lighting) = stroke.impasto_lighting {
+                canvas.set_impasto_lighting(lighting);
+                current_unit += stroke.replay_units(opts.animate_fills);
+                let exact =
+                    render_scaled_replay_frame(&canvas, out_w, out_h, opts.paper_rgba, None);
+                let jpg = encode_rgba8_to_jpeg(&exact, out_w, out_h, 88)
+                    .map_err(|e| TimelapseError::Ffmpeg(format!("jpeg encode: {e}")))?;
+                jpeg_frames.push(jpg);
+                pacer.mark_emitted(current_unit);
+                continue;
+            }
+
             if stroke.delete_layer {
                 canvas.delete_layer(stroke.layer_id);
                 current_unit += stroke.replay_units(opts.animate_fills);
@@ -1933,6 +2259,20 @@ impl TrajectoryRecorder {
                     .map_err(|e| TimelapseError::Ffmpeg(format!("jpeg encode: {e}")))?;
                 jpeg_frames.push(jpg);
                 pacer.mark_emitted(current_unit);
+                continue;
+            }
+
+            if stroke.dry_layer {
+                canvas.dry_layer(stroke.layer_id);
+                current_unit += stroke.replay_units(opts.animate_fills);
+                if pacer.should_emit(current_unit) {
+                    let exact =
+                        render_scaled_replay_frame(&canvas, out_w, out_h, opts.paper_rgba, None);
+                    let jpg = encode_rgba8_to_jpeg(&exact, out_w, out_h, 88)
+                        .map_err(|e| TimelapseError::Ffmpeg(format!("jpeg encode: {e}")))?;
+                    jpeg_frames.push(jpg);
+                    pacer.mark_emitted(current_unit);
+                }
                 continue;
             }
 
@@ -2026,42 +2366,17 @@ impl TrajectoryRecorder {
                 continue;
             }
 
-            let preset = stroke.build_preset();
-            let color = stroke.color_f32();
-            let mut dg = DabGenerator::new();
-            dg.begin_stroke();
-            let mut mix_state = SmudgeState::default();
+            let mut session = StrokeReplaySession::begin(stroke, canvas.width, canvas.height);
 
             for &pt in &pts {
-                for dab in dg.add_point(&preset, color, pt) {
-                    if let Some(mix_op) = &stroke.mix_op {
-                        canvas.apply_mix_dab(
-                            stroke.layer_id,
-                            stroke.layer_z,
-                            stroke.layer_meta.as_ref(),
-                            mix_op,
-                            &mut mix_state,
-                            &dab,
-                            &stroke.excluded_tiles,
-                        );
-                    } else {
-                        canvas.stamp_dab(
-                            stroke.layer_id,
-                            stroke.layer_z,
-                            stroke.layer_meta.as_ref(),
-                            &dab,
-                            stroke.erase,
-                            &stroke.excluded_tiles,
-                        );
-                    }
-                }
+                session.apply_point(&mut canvas, pt);
                 push_trail(&mut trail, [pt.x, pt.y], true);
                 current_unit += 1;
                 if pacer.should_emit(current_unit) {
                     let cs = CursorOverlayState {
                         pos: [pt.x, pt.y],
                         pen_down: true,
-                        radius: preset.base_radius,
+                        radius: session.preset.base_radius,
                         color_srgb: stroke.color_srgb,
                         erase: stroke.erase,
                     };
@@ -2082,28 +2397,7 @@ impl TrajectoryRecorder {
                     pacer.mark_emitted(current_unit);
                 }
             }
-            for dab in dg.finish_stroke(&preset, color) {
-                if let Some(mix_op) = &stroke.mix_op {
-                    canvas.apply_mix_dab(
-                        stroke.layer_id,
-                        stroke.layer_z,
-                        stroke.layer_meta.as_ref(),
-                        mix_op,
-                        &mut mix_state,
-                        &dab,
-                        &stroke.excluded_tiles,
-                    );
-                } else {
-                    canvas.stamp_dab(
-                        stroke.layer_id,
-                        stroke.layer_z,
-                        stroke.layer_meta.as_ref(),
-                        &dab,
-                        stroke.erase,
-                        &stroke.excluded_tiles,
-                    );
-                }
-            }
+            session.finish(&mut canvas);
         }
 
         let final_exact = render_scaled_replay_frame(&canvas, out_w, out_h, opts.paper_rgba, None);
@@ -2184,6 +2478,17 @@ impl TrajectoryRecorder {
                 continue;
             }
 
+            if let Some(lighting) = stroke.impasto_lighting {
+                canvas.set_impasto_lighting(lighting);
+                current_unit += stroke.replay_units(opts.animate_fills);
+                let exact =
+                    render_scaled_replay_frame(&canvas, out_w, out_h, opts.paper_rgba, None);
+                emit_frame(&exact)?;
+                frame_idx += 1;
+                pacer.mark_emitted(current_unit);
+                continue;
+            }
+
             if stroke.delete_layer {
                 canvas.delete_layer(stroke.layer_id);
                 current_unit += stroke.replay_units(opts.animate_fills);
@@ -2208,6 +2513,19 @@ impl TrajectoryRecorder {
                 emit_frame(&exact)?;
                 frame_idx += 1;
                 pacer.mark_emitted(current_unit);
+                continue;
+            }
+
+            if stroke.dry_layer {
+                canvas.dry_layer(stroke.layer_id);
+                current_unit += stroke.replay_units(opts.animate_fills);
+                if pacer.should_emit(current_unit) {
+                    let exact =
+                        render_scaled_replay_frame(&canvas, out_w, out_h, opts.paper_rgba, None);
+                    emit_frame(&exact)?;
+                    frame_idx += 1;
+                    pacer.mark_emitted(current_unit);
+                }
                 continue;
             }
 
@@ -2299,42 +2617,17 @@ impl TrajectoryRecorder {
                 continue;
             }
 
-            let preset = stroke.build_preset();
-            let color = stroke.color_f32();
-            let mut dg = DabGenerator::new();
-            dg.begin_stroke();
-            let mut mix_state = SmudgeState::default();
+            let mut session = StrokeReplaySession::begin(stroke, canvas.width, canvas.height);
 
             for &pt in &pts {
-                for dab in dg.add_point(&preset, color, pt) {
-                    if let Some(mix_op) = &stroke.mix_op {
-                        canvas.apply_mix_dab(
-                            stroke.layer_id,
-                            stroke.layer_z,
-                            stroke.layer_meta.as_ref(),
-                            mix_op,
-                            &mut mix_state,
-                            &dab,
-                            &stroke.excluded_tiles,
-                        );
-                    } else {
-                        canvas.stamp_dab(
-                            stroke.layer_id,
-                            stroke.layer_z,
-                            stroke.layer_meta.as_ref(),
-                            &dab,
-                            stroke.erase,
-                            &stroke.excluded_tiles,
-                        );
-                    }
-                }
+                session.apply_point(&mut canvas, pt);
                 push_trail(&mut trail, [pt.x, pt.y], true);
                 current_unit += 1;
                 if pacer.should_emit(current_unit) {
                     let cs = CursorOverlayState {
                         pos: [pt.x, pt.y],
                         pen_down: true,
-                        radius: preset.base_radius,
+                        radius: session.preset.base_radius,
                         color_srgb: stroke.color_srgb,
                         erase: stroke.erase,
                     };
@@ -2354,28 +2647,7 @@ impl TrajectoryRecorder {
                     pacer.mark_emitted(current_unit);
                 }
             }
-            for dab in dg.finish_stroke(&preset, color) {
-                if let Some(mix_op) = &stroke.mix_op {
-                    canvas.apply_mix_dab(
-                        stroke.layer_id,
-                        stroke.layer_z,
-                        stroke.layer_meta.as_ref(),
-                        mix_op,
-                        &mut mix_state,
-                        &dab,
-                        &stroke.excluded_tiles,
-                    );
-                } else {
-                    canvas.stamp_dab(
-                        stroke.layer_id,
-                        stroke.layer_z,
-                        stroke.layer_meta.as_ref(),
-                        &dab,
-                        stroke.erase,
-                        &stroke.excluded_tiles,
-                    );
-                }
-            }
+            session.finish(&mut canvas);
         }
 
         let final_frame = render_scaled_replay_frame(&canvas, out_w, out_h, opts.paper_rgba, None);
@@ -2605,12 +2877,160 @@ struct ReplayLayer {
     clip_base: ClipBaseRef,
     ancestor_clip_groups: Vec<AncestorClipGroup>,
     rgba: Vec<u8>,
+    media_tiles: HashMap<TileCoord, TileBuffer>,
 }
 
 struct ReplayCanvas {
     width: u32,
     height: u32,
     layers: BTreeMap<u64, ReplayLayer>,
+    impasto_lighting: ImpastoLighting,
+}
+
+struct StrokeReplaySession<'a> {
+    stroke: &'a RecordedStroke,
+    preset: BrushPreset,
+    color: [f32; 4],
+    palette_knife: bool,
+    selection_mask: Option<SelectionMask>,
+    dg: DabGenerator,
+    mix_state: SmudgeState,
+    wc_params: Option<MediaPhysicsParams>,
+    wc_dirty_bounds: Option<[u32; 4]>,
+}
+
+impl<'a> StrokeReplaySession<'a> {
+    fn begin(stroke: &'a RecordedStroke, canvas_w: u32, canvas_h: u32) -> Self {
+        let preset = stroke.build_preset();
+        let color = stroke.color_f32();
+        let palette_knife = stroke
+            .brush_overrides
+            .as_ref()
+            .and_then(|ov| ov.palette_knife)
+            .unwrap_or_else(|| preset.id == "palette_knife");
+        let selection_mask = stroke
+            .selection_clip
+            .as_ref()
+            .map(|clip| clip.to_selection_mask(canvas_w, canvas_h));
+        let mut dg = DabGenerator::new();
+        dg.begin_stroke();
+        let wc_params = (!stroke.erase
+            && (preset.water_diffusion > 1e-4
+                || preset.granulation > 1e-4
+                || preset.backrun_strength > 1e-4))
+            .then(|| MediaPhysicsParams {
+                water_amount: preset.water_amount.clamp(0.0, 1.0),
+                water_diffusion: preset.water_diffusion.clamp(0.0, 1.0),
+                granulation: preset.granulation.clamp(0.0, 1.0),
+                backrun_strength: preset.backrun_strength.clamp(0.0, 1.0),
+                impasto_depth: preset.impasto_depth.clamp(0.0, 1.0),
+                impasto_gloss: preset.impasto_gloss.clamp(0.0, 1.0),
+                pigment_mix: preset.pigment_mix.clamp(0.0, 1.0),
+                pigment_luminance_preserve: preset.pigment_luminance_preserve.clamp(0.0, 1.0),
+                palette_knife,
+                texture_kind: preset.texture_kind,
+                texture_scale: preset.texture_scale.clamp(0.1, 16.0),
+            });
+        Self {
+            stroke,
+            preset,
+            color,
+            palette_knife,
+            selection_mask,
+            dg,
+            mix_state: SmudgeState::default(),
+            wc_params,
+            wc_dirty_bounds: None,
+        }
+    }
+
+    fn apply_dab(&mut self, canvas: &mut ReplayCanvas, dab: &BrushDab) {
+        let selection = self.selection_mask.as_ref();
+        if let Some(mix_op) = &self.stroke.mix_op {
+            canvas.apply_mix_dab(
+                self.stroke.layer_id,
+                self.stroke.layer_z,
+                self.stroke.layer_meta.as_ref(),
+                mix_op,
+                &mut self.mix_state,
+                dab,
+                selection,
+                &self.stroke.excluded_tiles,
+            );
+        } else {
+            canvas.stamp_dab(
+                self.stroke.layer_id,
+                self.stroke.layer_z,
+                self.stroke.layer_meta.as_ref(),
+                dab,
+                self.stroke.erase,
+                selection,
+                &self.stroke.excluded_tiles,
+            );
+        }
+
+        let dab_media = MediaPhysicsParams::from_dab(dab, self.palette_knife);
+        let layer_has_media = canvas.layer_has_media(self.stroke.layer_id);
+        if (!self.stroke.erase && dab_media.is_any_active())
+            || (self.stroke.erase && layer_has_media)
+        {
+            canvas.stamp_media_dab(
+                self.stroke.layer_id,
+                self.stroke.layer_meta.as_ref(),
+                dab,
+                &dab_media,
+                self.stroke.erase,
+                selection,
+                &self.stroke.excluded_tiles,
+            );
+        }
+
+        if self.wc_params.is_some() && dab.radius > 0.0 && dab.opacity > 0.0 {
+            let pad = if dab.rotation.abs() > 1e-4 {
+                (dab.radius * 1.45).ceil() as i32 + 1
+            } else {
+                dab.radius.ceil() as i32 + 1
+            };
+            let x0 = (dab.x.floor() as i32 - pad).clamp(0, canvas.width as i32) as u32;
+            let y0 = (dab.y.floor() as i32 - pad).clamp(0, canvas.height as i32) as u32;
+            let x1 = (dab.x.ceil() as i32 + pad + 1).clamp(0, canvas.width as i32) as u32;
+            let y1 = (dab.y.ceil() as i32 + pad + 1).clamp(0, canvas.height as i32) as u32;
+            if x1 > x0 && y1 > y0 {
+                self.wc_dirty_bounds = Some(match self.wc_dirty_bounds {
+                    Some([bx0, by0, bx1, by1]) => {
+                        [bx0.min(x0), by0.min(y0), bx1.max(x1), by1.max(y1)]
+                    }
+                    None => [x0, y0, x1, y1],
+                });
+            }
+        }
+    }
+
+    fn apply_point(&mut self, canvas: &mut ReplayCanvas, pt: StrokePoint) {
+        let dabs = self.dg.add_point(&self.preset, self.color, pt);
+        for dab in dabs {
+            self.apply_dab(canvas, &dab);
+        }
+    }
+
+    fn finish(&mut self, canvas: &mut ReplayCanvas) {
+        let dabs = self.dg.finish_stroke(&self.preset, self.color);
+        for dab in dabs {
+            self.apply_dab(canvas, &dab);
+        }
+        if let (Some(wc_params), Some([x0, y0, x1, y1])) = (self.wc_params, self.wc_dirty_bounds) {
+            if x1 > x0 && y1 > y0 {
+                canvas.diffuse_watercolor_roi(
+                    self.stroke.layer_id,
+                    self.stroke.layer_meta.as_ref(),
+                    RectU32::new(x0, y0, x1 - x0, y1 - y0),
+                    &wc_params,
+                    self.selection_mask.as_ref(),
+                    &self.stroke.excluded_tiles,
+                );
+            }
+        }
+    }
 }
 
 impl ReplayCanvas {
@@ -2619,11 +3039,44 @@ impl ReplayCanvas {
             width,
             height,
             layers: BTreeMap::new(),
+            impasto_lighting: ImpastoLighting::default(),
         }
+    }
+
+    fn set_impasto_lighting(&mut self, lighting: ImpastoLighting) {
+        self.impasto_lighting = lighting.sanitized();
     }
 
     fn delete_layer(&mut self, layer_id: u64) {
         self.layers.remove(&layer_id);
+    }
+
+    fn layer_has_media(&self, layer_id: u64) -> bool {
+        self.layers
+            .get(&layer_id)
+            .is_some_and(|l| !l.media_tiles.is_empty())
+    }
+
+    fn dry_layer(&mut self, layer_id: u64) {
+        let Some(layer) = self.layers.get_mut(&layer_id) else {
+            return;
+        };
+        if layer.media_tiles.is_empty() {
+            return;
+        }
+        let coords: Vec<TileCoord> = layer.media_tiles.keys().copied().collect();
+        for coord in coords {
+            if let Some(buf) = layer.media_tiles.get(&coord) {
+                match dry_media_tile_buffer(buf) {
+                    Some(dried) => {
+                        layer.media_tiles.insert(coord, dried);
+                    }
+                    None => {
+                        layer.media_tiles.remove(&coord);
+                    }
+                }
+            }
+        }
     }
 
     fn ensure_layer_mut(
@@ -2642,6 +3095,7 @@ impl ReplayCanvas {
             clip_base: ClipBaseRef::LegacyAdjacent,
             ancestor_clip_groups: Vec::new(),
             rgba: vec![0u8; len],
+            media_tiles: HashMap::new(),
         });
         if let Some(z) = layer_z {
             entry.z = z;
@@ -2657,6 +3111,7 @@ impl ReplayCanvas {
         entry
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stamp_dab(
         &mut self,
         layer_id: u64,
@@ -2664,6 +3119,7 @@ impl ReplayCanvas {
         layer_meta: Option<&RecordedLayerMeta>,
         dab: &BrushDab,
         erase: bool,
+        selection: Option<&SelectionMask>,
         excluded_tiles: &[[i32; 2]],
     ) {
         let w = self.width;
@@ -2677,6 +3133,7 @@ impl ReplayCanvas {
             dab,
             erase,
             lock_alpha,
+            selection,
             excluded_tiles,
         );
     }
@@ -2690,6 +3147,7 @@ impl ReplayCanvas {
         mix_op: &RecordedMixOp,
         mix_state: &mut SmudgeState,
         dab: &BrushDab,
+        selection: Option<&SelectionMask>,
         excluded_tiles: &[[i32; 2]],
     ) {
         let w = self.width;
@@ -2762,7 +3220,7 @@ impl ReplayCanvas {
                     (f32::from(mix_op.strength_u8) / 255.0).clamp(0.1, 1.0),
                     f32::from(mix_op.hardness_u8) / 255.0,
                     lock_alpha,
-                    None,
+                    selection,
                 );
             }
             RecordedMixKind::Smudge | RecordedMixKind::Watercolor => {
@@ -2800,7 +3258,7 @@ impl ReplayCanvas {
                     },
                 };
                 apply_mixing_dab(
-                    &mut tiles, None, mix_state, &cfg, &mix_dab, lock_alpha, None, None, None,
+                    &mut tiles, None, mix_state, &cfg, &mix_dab, lock_alpha, selection, None, None,
                 );
             }
         }
@@ -2844,6 +3302,153 @@ impl ReplayCanvas {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn stamp_media_dab(
+        &mut self,
+        layer_id: u64,
+        layer_meta: Option<&RecordedLayerMeta>,
+        dab: &BrushDab,
+        params: &MediaPhysicsParams,
+        erase: bool,
+        selection: Option<&SelectionMask>,
+        excluded_tiles: &[[i32; 2]],
+    ) {
+        let lock_alpha = layer_meta.is_some_and(|m| m.lock_alpha);
+        let w = self.width;
+        let h = self.height;
+        let Some(layer) = self.layers.get_mut(&layer_id) else {
+            return;
+        };
+        let ReplayLayer {
+            rgba, media_tiles, ..
+        } = layer;
+        let saved_excluded = if excluded_tiles.is_empty() {
+            Vec::new()
+        } else {
+            excluded_tiles
+                .iter()
+                .map(|&[tx, ty]| {
+                    let coord = TileCoord { x: tx, y: ty };
+                    (coord, media_tiles.get(&coord).cloned())
+                })
+                .collect()
+        };
+        let mut touched = HashSet::new();
+        let base_media = |_coord: TileCoord| -> Option<TileBuffer> { None };
+        let base_color = |coord: TileCoord| -> Option<TileBuffer> {
+            if lock_alpha {
+                extract_rgba_tile(rgba, w, h, coord, true)
+            } else {
+                None
+            }
+        };
+        saier_brush::stamp_media_dab_with_alpha_lock(
+            media_tiles,
+            &base_media,
+            dab,
+            params,
+            erase,
+            lock_alpha,
+            None,
+            Some(&base_color),
+            None,
+            None,
+            selection,
+            &mut touched,
+        );
+        for (coord, prev) in saved_excluded {
+            match prev {
+                Some(buf) => {
+                    media_tiles.insert(coord, buf);
+                }
+                None => {
+                    media_tiles.remove(&coord);
+                }
+            }
+        }
+        if erase {
+            for coord in touched {
+                if media_tiles.get(&coord).is_some_and(TileBuffer::is_empty) {
+                    media_tiles.remove(&coord);
+                }
+            }
+        }
+    }
+
+    fn diffuse_watercolor_roi(
+        &mut self,
+        layer_id: u64,
+        layer_meta: Option<&RecordedLayerMeta>,
+        roi: RectU32,
+        params: &MediaPhysicsParams,
+        selection: Option<&SelectionMask>,
+        excluded_tiles: &[[i32; 2]],
+    ) {
+        let w = self.width;
+        let h = self.height;
+        if w == 0 || h == 0 || roi.width == 0 || roi.height == 0 {
+            return;
+        }
+        let lock_alpha = layer_meta.is_some_and(|m| m.lock_alpha);
+        let Some(layer) = self.layers.get_mut(&layer_id) else {
+            return;
+        };
+        let ReplayLayer {
+            rgba, media_tiles, ..
+        } = layer;
+        let saved_excluded_media = if excluded_tiles.is_empty() {
+            Vec::new()
+        } else {
+            excluded_tiles
+                .iter()
+                .map(|&[tx, ty]| {
+                    let coord = TileCoord { x: tx, y: ty };
+                    (coord, media_tiles.get(&coord).cloned())
+                })
+                .collect()
+        };
+        let mut color_tiles: HashMap<TileCoord, TileBuffer> = HashMap::new();
+        let mut touched_color = HashSet::new();
+        let mut touched_media = HashSet::new();
+        // Replay layer buffers store sRGB-encoded RGBA; always decode to linear premultiplied
+        // before running watercolor diffusion and encode back to sRGB on writeback.
+        let base_color =
+            |coord: TileCoord| -> Option<TileBuffer> { extract_rgba_tile(rgba, w, h, coord, true) };
+        let base_media = |_coord: TileCoord| -> Option<TileBuffer> { None };
+        diffuse_watercolor_tiles(
+            &mut color_tiles,
+            media_tiles,
+            &base_color,
+            &base_media,
+            roi,
+            (w, h),
+            params,
+            None,
+            lock_alpha,
+            selection,
+            &mut touched_color,
+            &mut touched_media,
+        );
+        for (coord, prev) in saved_excluded_media {
+            match prev {
+                Some(buf) => {
+                    media_tiles.insert(coord, buf);
+                }
+                None => {
+                    media_tiles.remove(&coord);
+                }
+            }
+        }
+        for coord in touched_color {
+            if excluded_tiles.contains(&[coord.x, coord.y]) {
+                continue;
+            }
+            if let Some(buf) = color_tiles.get(&coord) {
+                writeback_rgba_tile(rgba, w, h, coord, buf, true);
+            }
+        }
+    }
+
     fn clear_layer(
         &mut self,
         layer_id: u64,
@@ -2856,6 +3461,7 @@ impl ReplayCanvas {
         let layer = self.ensure_layer_mut(layer_id, layer_z, layer_meta);
         if excluded_tiles.is_empty() {
             layer.rgba.fill(0);
+            layer.media_tiles.clear();
         } else {
             for y in 0..h {
                 for x in 0..w {
@@ -2866,6 +3472,9 @@ impl ReplayCanvas {
                     layer.rgba[idx..idx + 4].fill(0);
                 }
             }
+            layer
+                .media_tiles
+                .retain(|coord, _| excluded_tiles.contains(&[coord.x, coord.y]));
         }
     }
 
@@ -3247,10 +3856,152 @@ impl ReplayCanvas {
             0,
             &self.layers,
             &mut explicit_clip_cache,
-            pixel_count,
+            self.width,
+            self.height,
+            self.impasto_lighting,
         );
         out
     }
+}
+
+fn extract_rgba_tile(
+    rgba: &[u8],
+    w: u32,
+    h: u32,
+    coord: TileCoord,
+    use_linear_pigment: bool,
+) -> Option<TileBuffer> {
+    let (ox, oy) = coord.pixel_origin();
+    if ox >= w as i32 || oy >= h as i32 || ox + TILE_SIZE as i32 <= 0 || oy + TILE_SIZE as i32 <= 0
+    {
+        return None;
+    }
+    let mut buf = TileBuffer::new_empty();
+    let mut any = false;
+    for ly in 0..TILE_SIZE {
+        let py = oy + ly as i32;
+        if py < 0 || py >= h as i32 {
+            continue;
+        }
+        for lx in 0..TILE_SIZE {
+            let px = ox + lx as i32;
+            if px < 0 || px >= w as i32 {
+                continue;
+            }
+            let idx = ((py as u32 * w + px as u32) as usize) * 4;
+            let a = f32::from(rgba[idx + 3]) / 255.0;
+            if a > 1e-4 {
+                let [r, g, b] = if use_linear_pigment {
+                    [
+                        srgb_u8_to_linear(rgba[idx]),
+                        srgb_u8_to_linear(rgba[idx + 1]),
+                        srgb_u8_to_linear(rgba[idx + 2]),
+                    ]
+                } else {
+                    [
+                        f32::from(rgba[idx]) / 255.0,
+                        f32::from(rgba[idx + 1]) / 255.0,
+                        f32::from(rgba[idx + 2]) / 255.0,
+                    ]
+                };
+                buf.set_pixel(
+                    lx,
+                    ly,
+                    [
+                        f32_to_u16(r * a),
+                        f32_to_u16(g * a),
+                        f32_to_u16(b * a),
+                        f32_to_u16(a),
+                    ],
+                );
+                any = true;
+            }
+        }
+    }
+    any.then_some(buf)
+}
+
+fn writeback_rgba_tile(
+    rgba: &mut [u8],
+    w: u32,
+    h: u32,
+    coord: TileCoord,
+    buf: &TileBuffer,
+    use_linear_pigment: bool,
+) {
+    let (ox, oy) = coord.pixel_origin();
+    for ly in 0..TILE_SIZE {
+        let py = oy + ly as i32;
+        if py < 0 || py >= h as i32 {
+            continue;
+        }
+        for lx in 0..TILE_SIZE {
+            let px = ox + lx as i32;
+            if px < 0 || px >= w as i32 {
+                continue;
+            }
+            let raw = buf.get_pixel(lx, ly);
+            let idx = ((py as u32 * w + px as u32) as usize) * 4;
+            let a = u16_to_f32(raw[3]);
+            if a <= 1e-4 {
+                rgba[idx..idx + 4].fill(0);
+            } else {
+                let r = u16_to_f32(raw[0]) / a;
+                let g = u16_to_f32(raw[1]) / a;
+                let b = u16_to_f32(raw[2]) / a;
+                if use_linear_pigment {
+                    rgba[idx] = linear_to_srgb_u8(r.clamp(0.0, 1.0));
+                    rgba[idx + 1] = linear_to_srgb_u8(g.clamp(0.0, 1.0));
+                    rgba[idx + 2] = linear_to_srgb_u8(b.clamp(0.0, 1.0));
+                } else {
+                    rgba[idx] = (r * 255.0).round().clamp(0.0, 255.0) as u8;
+                    rgba[idx + 1] = (g * 255.0).round().clamp(0.0, 255.0) as u8;
+                    rgba[idx + 2] = (b * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
+                rgba[idx + 3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+fn sample_replay_layer_media(
+    layer: &ReplayLayer,
+    w: usize,
+    h: usize,
+) -> Option<(Vec<f32>, Vec<f32>)> {
+    if layer.media_tiles.is_empty() || w == 0 || h == 0 {
+        return None;
+    }
+    let len = w * h;
+    let mut height_map = vec![0.0_f32; len];
+    let mut gloss_map = vec![0.0_f32; len];
+    let mut any_height = false;
+    for (coord, tile) in &layer.media_tiles {
+        let (ox, oy) = coord.pixel_origin();
+        let src_pixels = tile.as_pixels();
+        for ly in 0..TILE_SIZE {
+            let py = oy + ly as i32;
+            if py < 0 || py >= h as i32 {
+                continue;
+            }
+            let row_off = (py as usize) * w;
+            let src_row = (ly as usize) * (TILE_SIZE as usize);
+            for lx in 0..TILE_SIZE {
+                let px = ox + lx as i32;
+                if px < 0 || px >= w as i32 {
+                    continue;
+                }
+                let mpx = src_pixels[src_row + lx as usize];
+                if mpx[MEDIA_CH_HEIGHT] > 0 {
+                    any_height = true;
+                    let idx = row_off + (px as usize);
+                    height_map[idx] = u16_to_f32(mpx[MEDIA_CH_HEIGHT]);
+                    gloss_map[idx] = u16_to_f32(mpx[MEDIA_CH_GLOSS]);
+                }
+            }
+        }
+    }
+    any_height.then_some((height_map, gloss_map))
 }
 
 enum ReplayCompositeTarget<'a> {
@@ -3352,14 +4103,18 @@ fn blend_premul_onto_root(dst: &mut [u8], src_lin: [f32; 4], blend_mode: BlendMo
     dst[2] = linear_to_srgb_u8(out_lin[2].clamp(0.0, 1.0));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn composite_replay_slice(
     dst: &mut ReplayCompositeTarget<'_>,
     slice: &[(u64, &ReplayLayer)],
     depth: usize,
     all_layers: &BTreeMap<u64, ReplayLayer>,
     explicit_clip_cache: &mut BTreeMap<u64, Option<Vec<f32>>>,
-    pixel_count: usize,
+    canvas_w: u32,
+    canvas_h: u32,
+    impasto_lighting: ImpastoLighting,
 ) {
+    let pixel_count = (canvas_w as usize) * (canvas_h as usize);
     let mut clip_base_alpha: Option<Vec<f32>> = None;
     let mut i = 0usize;
     while i < slice.len() {
@@ -3400,7 +4155,9 @@ fn composite_replay_slice(
                         depth + 1,
                         all_layers,
                         explicit_clip_cache,
-                        pixel_count,
+                        canvas_w,
+                        canvas_h,
+                        impasto_lighting,
                     );
                     for (px_idx, src_lin) in group_buf.into_iter().enumerate() {
                         let mut scale = grp_op;
@@ -3468,6 +4225,47 @@ fn composite_replay_slice(
         } else {
             None
         };
+
+        if impasto_lighting.is_active() && !layer.media_tiles.is_empty() {
+            let w = canvas_w as usize;
+            let h = canvas_h as usize;
+            if let Some((height_map, gloss_map)) = sample_replay_layer_media(layer, w, h) {
+                let mut shaded = vec![[0.0_f32; 4]; pixel_count];
+                for (px_idx, src) in layer.rgba.as_chunks::<4>().0.iter().enumerate() {
+                    let a = f32::from(src[3]) / 255.0;
+                    if a > 1e-4 {
+                        shaded[px_idx] = [
+                            srgb_u8_to_linear(src[0]) * a,
+                            srgb_u8_to_linear(src[1]) * a,
+                            srgb_u8_to_linear(src[2]) * a,
+                            a,
+                        ];
+                    }
+                }
+                apply_impasto_relief_to_buffer(
+                    &mut shaded,
+                    w,
+                    h,
+                    &height_map,
+                    &gloss_map,
+                    impasto_lighting,
+                );
+                for (px_idx, src_lin) in shaded.into_iter().enumerate() {
+                    if src_lin[3] <= 1e-6 {
+                        continue;
+                    }
+                    let mut scale = opacity;
+                    if let Some(mask) = clip_mask {
+                        scale *= mask[px_idx];
+                    }
+                    if scale <= 1e-6 {
+                        continue;
+                    }
+                    dst.blend_premul_group(px_idx, src_lin, scale, layer.blend_mode);
+                }
+                continue;
+            }
+        }
 
         for (px_idx, src) in layer.rgba.as_chunks::<4>().0.iter().enumerate() {
             if src[3] == 0 {
@@ -3827,6 +4625,7 @@ fn pixel_in_excluded_tiles(x: u32, y: u32, excluded_tiles: &[[i32; 2]]) -> bool 
     excluded_tiles.contains(&[tx, ty])
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stamp_dab_rgba(
     buf: &mut [u8],
     width: u32,
@@ -3834,6 +4633,7 @@ fn stamp_dab_rgba(
     dab: &BrushDab,
     erase: bool,
     lock_alpha: bool,
+    selection: Option<&SelectionMask>,
     excluded_tiles: &[[i32; 2]],
 ) {
     let eff_opacity = dab.opacity * (1.0 - dab.dilution.clamp(0.0, 1.0));
@@ -3888,6 +4688,16 @@ fn stamp_dab_rgba(
             if pixel_in_excluded_tiles(px as u32, py as u32, excluded_tiles) {
                 continue;
             }
+            let sel_cov = match selection {
+                Some(sel) => {
+                    let cov = sel.alpha_at(px, py);
+                    if cov <= 1e-4 {
+                        continue;
+                    }
+                    cov
+                }
+                None => 1.0,
+            };
             let dx = (px as f32 + 0.5) - dab.x;
             let (rx, ry) = if has_rotation {
                 (
@@ -3935,7 +4745,7 @@ fn stamp_dab_rgba(
             } else {
                 1.0
             };
-            let raw_sa = (eff_opacity * falloff * tex_mul).clamp(0.0, 1.0);
+            let raw_sa = (eff_opacity * falloff * tex_mul * sel_cov).clamp(0.0, 1.0);
             let sa = if dab.binary_mode {
                 if raw_sa >= 0.5 {
                     1.0

@@ -415,6 +415,7 @@ pub struct SceneNode {
     pub transform: Affine2D,
     pub bounds: Rect,
     pub mask_tiles: Option<Arc<BTreeMap<TileCoord, TileId>>>,
+    pub media_tiles: Option<Arc<BTreeMap<TileCoord, TileId>>>,
     pub mask_enabled: bool,
     pub watercolor_fringe: f32,
     pub locked: bool,

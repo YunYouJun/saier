@@ -2,6 +2,7 @@
 
 pub mod input;
 pub mod liquify;
+pub mod media_physics;
 pub mod package;
 pub mod pigment;
 pub mod predictor;
@@ -19,6 +20,13 @@ pub use input::{
     StrokePoint,
 };
 pub use liquify::{apply_liquify_dab, LiquifyMode, LiquifyParams};
+pub use media_physics::{
+    diffuse_watercolor_buffers, diffuse_watercolor_tiles, diffuse_watercolor_tiles_with_solver,
+    diffusion_step_count, dry_media_tile_buffer, sample_paper_height, stamp_media_dab,
+    stamp_media_dab_with_alpha_lock, MediaPhysicsParams, BACKRUN_CENTER_DILUTE,
+    BACKRUN_EDGE_STRENGTH, DIFFUSION_BASE_RATE, DIFFUSION_PAPER_RESISTANCE,
+    GRANULATION_MOD_STRENGTH, IMPASTO_RIDGE_BOOST, MAX_DIFFUSION_CHUNK_DIM,
+};
 pub use package::{
     export_single_preset_package, parse_brush_package_json, BrushBitmapAssetV1, BrushPackageError,
     BrushPackagePresetV1, BrushPackageV1, DecodedBrushPackage, SAIER_BRUSH_PACKAGE_FORMAT,

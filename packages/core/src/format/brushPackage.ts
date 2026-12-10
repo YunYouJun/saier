@@ -427,6 +427,12 @@ export function normalizeBrushPresetRecord(value: unknown): BrushPreset | undefi
     'density',
     'pigmentMix',
     'pigmentLuminancePreserve',
+    'waterAmount',
+    'waterDiffusion',
+    'granulation',
+    'backrunStrength',
+    'impastoDepth',
+    'impastoGloss',
     'tiltSize',
     'tiltRoundness',
     'tiltAngleFollow',
@@ -454,6 +460,18 @@ export function normalizeBrushPresetRecord(value: unknown): BrushPreset | undefi
     preset.pigmentMix = clamp01(preset.pigmentMix)
   if (preset.pigmentLuminancePreserve !== undefined)
     preset.pigmentLuminancePreserve = clamp01(preset.pigmentLuminancePreserve)
+  if (preset.waterAmount !== undefined)
+    preset.waterAmount = clamp01(preset.waterAmount)
+  if (preset.waterDiffusion !== undefined)
+    preset.waterDiffusion = clamp01(preset.waterDiffusion)
+  if (preset.granulation !== undefined)
+    preset.granulation = clamp01(preset.granulation)
+  if (preset.backrunStrength !== undefined)
+    preset.backrunStrength = clamp01(preset.backrunStrength)
+  if (preset.impastoDepth !== undefined)
+    preset.impastoDepth = clamp01(preset.impastoDepth)
+  if (preset.impastoGloss !== undefined)
+    preset.impastoGloss = clamp01(preset.impastoGloss)
 
   if (typeof record.angleFollow === 'boolean')
     preset.angleFollow = record.angleFollow

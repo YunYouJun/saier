@@ -41,6 +41,9 @@ struct MacLayerItem: Identifiable, Codable, Equatable, Sendable {
     let rulerGridDensity: UInt8
     let rulerAngleDeg: Float
     let rulerIsFocused: Bool
+    let hasWetMedia: Bool
+    let hasImpastoMedia: Bool
+    let thumbnailRev: UInt64
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -77,6 +80,50 @@ struct MacLayerItem: Identifiable, Codable, Equatable, Sendable {
         case rulerGridDensity = "ruler_grid_density"
         case rulerAngleDeg = "ruler_angle_deg"
         case rulerIsFocused = "ruler_is_focused"
+        case hasWetMedia = "has_wet_media"
+        case hasImpastoMedia = "has_impasto_media"
+        case thumbnailRev = "thumbnail_rev"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UInt64.self, forKey: .id)
+        parentId = try c.decodeIfPresent(UInt64.self, forKey: .parentId)
+        name = try c.decode(String.self, forKey: .name)
+        kindId = try c.decode(String.self, forKey: .kindId)
+        kind = try c.decode(String.self, forKey: .kind)
+        visible = try c.decode(Bool.self, forKey: .visible)
+        opacity = try c.decode(Float.self, forKey: .opacity)
+        blendMode = try c.decode(String.self, forKey: .blendMode)
+        clippingMask = try c.decode(Bool.self, forKey: .clippingMask)
+        lockAlpha = try c.decode(Bool.self, forKey: .lockAlpha)
+        locked = try c.decode(Bool.self, forKey: .locked)
+        selectionSource = try c.decode(Bool.self, forKey: .selectionSource)
+        paperTextureKind = try c.decodeIfPresent(String.self, forKey: .paperTextureKind)
+        paperTextureStrength = try c.decode(Float.self, forKey: .paperTextureStrength)
+        isActive = try c.decode(Bool.self, forKey: .isActive)
+        isSelected = try c.decode(Bool.self, forKey: .isSelected)
+        isGroup = try c.decode(Bool.self, forKey: .isGroup)
+        isAdjustment = try c.decode(Bool.self, forKey: .isAdjustment)
+        depth = try c.decode(Int.self, forKey: .depth)
+        hasMask = try c.decode(Bool.self, forKey: .hasMask)
+        maskEnabled = try c.decode(Bool.self, forKey: .maskEnabled)
+        editingMask = try c.decode(Bool.self, forKey: .editingMask)
+        collapsed = try c.decode(Bool.self, forKey: .collapsed)
+        textContent = try c.decodeIfPresent(String.self, forKey: .textContent)
+        textFontFamily = try c.decodeIfPresent(String.self, forKey: .textFontFamily)
+        textFontSize = try c.decodeIfPresent(Float.self, forKey: .textFontSize)
+        textVertical = try c.decode(Bool.self, forKey: .textVertical)
+        textOutlineWidth = try c.decode(Float.self, forKey: .textOutlineWidth)
+        rulerKind = try c.decodeIfPresent(String.self, forKey: .rulerKind)
+        rulerSnapEnabled = try c.decode(Bool.self, forKey: .rulerSnapEnabled)
+        rulerSnapVertical = try c.decode(Bool.self, forKey: .rulerSnapVertical)
+        rulerGridDensity = try c.decode(UInt8.self, forKey: .rulerGridDensity)
+        rulerAngleDeg = try c.decode(Float.self, forKey: .rulerAngleDeg)
+        rulerIsFocused = try c.decode(Bool.self, forKey: .rulerIsFocused)
+        hasWetMedia = try c.decode(Bool.self, forKey: .hasWetMedia)
+        hasImpastoMedia = try c.decode(Bool.self, forKey: .hasImpastoMedia)
+        thumbnailRev = try c.decodeIfPresent(UInt64.self, forKey: .thumbnailRev) ?? 0
     }
 }
 
@@ -347,6 +394,12 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
     var brushKeepOpacity: Bool = false
     var brushPigmentMix: Float = 0
     var brushPigmentLuminancePreserve: Float = 0.85
+    var brushWaterAmount: Float = 0
+    var brushWaterDiffusion: Float = 0
+    var brushGranulation: Float = 0
+    var brushBackrunStrength: Float = 0
+    var brushImpastoDepth: Float = 0
+    var brushImpastoGloss: Float = 0
     var brushTiltSize: Float = 0.0
     var brushTiltRoundness: Float = 0.0
     var brushTiltAngleFollow: Float = 0.0
@@ -465,6 +518,12 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
     var softProofGamutWarning: Bool = false
     var softProofSimulatePaperWhite: Bool = false
     var softProofRenderingIntent: String = "relative_colorimetric"
+    var impastoLightingEnabled: Bool = true
+    var impastoLightingAzimuthDeg: Float = 315.0
+    var impastoLightingElevationDeg: Float = 42.0
+    var impastoLightingStrength: Float = 1.0
+    var impastoLightingSpecular: Float = 0.65
+    var hasDryableWetMedia: Bool = false
 
     enum CodingKeys: String, CodingKey {
         case revision
@@ -499,6 +558,12 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
         case brushKeepOpacity = "brush_keep_opacity"
         case brushPigmentMix = "brush_pigment_mix"
         case brushPigmentLuminancePreserve = "brush_pigment_luminance_preserve"
+        case brushWaterAmount = "brush_water_amount"
+        case brushWaterDiffusion = "brush_water_diffusion"
+        case brushGranulation = "brush_granulation"
+        case brushBackrunStrength = "brush_backrun_strength"
+        case brushImpastoDepth = "brush_impasto_depth"
+        case brushImpastoGloss = "brush_impasto_gloss"
         case brushTiltSize = "brush_tilt_size"
         case brushTiltRoundness = "brush_tilt_roundness"
         case brushTiltAngleFollow = "brush_tilt_angle_follow"
@@ -611,6 +676,12 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
         case softProofGamutWarning = "soft_proof_gamut_warning"
         case softProofSimulatePaperWhite = "soft_proof_simulate_paper_white"
         case softProofRenderingIntent = "soft_proof_rendering_intent"
+        case impastoLightingEnabled = "impasto_lighting_enabled"
+        case impastoLightingAzimuthDeg = "impasto_lighting_azimuth_deg"
+        case impastoLightingElevationDeg = "impasto_lighting_elevation_deg"
+        case impastoLightingStrength = "impasto_lighting_strength"
+        case impastoLightingSpecular = "impasto_lighting_specular"
+        case hasDryableWetMedia = "has_dryable_wet_media"
     }
 }
 
@@ -900,6 +971,42 @@ final class ViewportHudState {
     }
 }
 
+/// Isolated observable state slice for the native layer outline so unrelated studio snapshot
+/// changes (brush params, color wheel, cursor hover, selection overlays) never trigger layer list updates.
+@MainActor
+@Observable
+final class LayerListState {
+    var layers: [MacLayerItem] = []
+    var thumbnails: [UInt64: CGImage] = [:]
+    var thumbnailRevs: [UInt64: UInt64] = [:]
+    var isZh: Bool = true
+    var updateGeneration: UInt64 = 0
+
+    func syncLayers(_ nextLayers: [MacLayerItem], isZh nextIsZh: Bool) {
+        guard layers != nextLayers || isZh != nextIsZh else { return }
+        if layers != nextLayers {
+            layers = nextLayers
+        }
+        if isZh != nextIsZh {
+            isZh = nextIsZh
+        }
+        updateGeneration &+= 1
+    }
+
+    func updateThumbnails(_ nextThumbnails: [UInt64: CGImage], revs: [UInt64: UInt64]) {
+        thumbnails = nextThumbnails
+        thumbnailRevs = revs
+        updateGeneration &+= 1
+    }
+
+    func clearThumbnails() {
+        guard !thumbnails.isEmpty || !thumbnailRevs.isEmpty else { return }
+        thumbnails = [:]
+        thumbnailRevs = [:]
+        updateGeneration &+= 1
+    }
+}
+
 @MainActor
 @Observable
 final class StudioModel {
@@ -921,6 +1028,7 @@ final class StudioModel {
     var snapshot = MacStudioSnapshot()
     let viewportHud = ViewportHudState()
     let selectionOverlay = SelectionOverlayState()
+    let layerListState = LayerListState()
     var layerThumbnails: [UInt64: CGImage] = [:]
     var navigatorImage: CGImage? = nil
     var referenceImage: CGImage? = nil
@@ -951,13 +1059,16 @@ final class StudioModel {
     @ObservationIgnored private var syncedSelectionOverlayRevision: UInt64 = 0
     @ObservationIgnored private var syncedImageDocKey: DocumentImageCacheKey? = nil
     @ObservationIgnored private var syncedThumbsRev: UInt64? = nil
+    @ObservationIgnored private var syncedLayerThumbRevs: [UInt64: UInt64] = [:]
     @ObservationIgnored private var syncedNavRev: UInt64? = nil
     @ObservationIgnored private var syncedRefImgRev: UInt64? = nil
     @ObservationIgnored private var syncedSplitRev: UInt64? = nil
+    @ObservationIgnored private var cachedSystemFonts: [String] = []
     @ObservationIgnored private var lastPanelSyncSignature: PanelSyncSignature? = nil
     @ObservationIgnored var hadViewportOverlays: Bool = false
     @ObservationIgnored var debugSnapshotDecodeCount: Int = 0
     @ObservationIgnored var debugImageRefreshCount: Int = 0
+    @ObservationIgnored var debugLayerThumbnailCopyCount: Int = 0
     @ObservationIgnored private var appearanceObserver: NSKeyValueObservation?
     @ObservationIgnored private var bgPollTimer: Timer?
     @ObservationIgnored private var autosaveTimer: Timer?
@@ -973,6 +1084,13 @@ final class StudioModel {
 
     var isZh: Bool {
         snapshot.locale.lowercased().hasPrefix("zh")
+    }
+
+    var resolvedSystemFonts: [String] {
+        if !snapshot.systemFonts.isEmpty {
+            return snapshot.systemFonts
+        }
+        return cachedSystemFonts
     }
 
     var preferredColorScheme: ColorScheme? {
@@ -1157,9 +1275,11 @@ final class StudioModel {
     private func invalidateDocumentImageCaches(for docKey: DocumentImageCacheKey?) {
         syncedImageDocKey = docKey
         syncedThumbsRev = nil
+        syncedLayerThumbRevs = [:]
         syncedNavRev = nil
         syncedSplitRev = nil
         layerThumbnails = [:]
+        layerListState.clearThumbnails()
         navigatorImage = nil
         splitPreviewImage = nil
     }
@@ -1224,11 +1344,15 @@ final class StudioModel {
               let decoded = try? snapshotDecoder.decode(MacStudioSnapshot.self, from: data) else {
             return false
         }
+        if !decoded.systemFonts.isEmpty {
+            cachedSystemFonts = decoded.systemFonts
+        }
         snapshot = decoded
         syncedRevision = rev
         debugSnapshotDecodeCount += 1
         syncedSelectionOverlayRevision = saier_studio_get_selection_overlay_revision(handle)
         selectionOverlay.apply(snapshot: decoded)
+        layerListState.syncLayers(decoded.layers, isZh: decoded.locale.lowercased().hasPrefix("zh"))
 
         var vpState = SaierViewportState()
         if saier_studio_get_viewport_state(handle, &vpState) {
@@ -1312,24 +1436,55 @@ final class StudioModel {
         guard let handle = activeHandle else { return false }
         let side = 48
         var buffer = [UInt8](repeating: 0, count: side * side * 4)
-        var next: [UInt64: CGImage] = [:]
+        var next = layerThumbnails
+        var nextRevs = syncedLayerThumbRevs
+        var expectedIds = Set<UInt64>()
+        expectedIds.reserveCapacity(layers.count)
         var outW: UInt32 = 0
         var outH: UInt32 = 0
         var allExpectedSucceeded = true
+        var mutated = false
+
         for layer in layers {
             let expectsThumbnail = !layer.isGroup && !layer.isAdjustment && layer.kindId != "ruler"
             guard expectsThumbnail else { continue }
+            expectedIds.insert(layer.id)
+
+            // Incremental O(1) thumbnail sync: skip unchanged layers when their per-layer revision matches.
+            let rev = layer.thumbnailRev
+            if rev > 0, nextRevs[layer.id] == rev, next[layer.id] != nil {
+                continue
+            }
+
             let ok = buffer.withUnsafeMutableBytes { raw in
                 guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
                 return saier_studio_copy_layer_thumbnail_rgba(handle, layer.id, base, raw.count, &outW, &outH)
             }
             if ok, outW > 0, outH > 0, let img = Self.makeCGImage(rgba: buffer, width: Int(outW), height: Int(outH)) {
                 next[layer.id] = img
+                nextRevs[layer.id] = rev > 0 ? rev : (nextRevs[layer.id] ?? 0) &+ 1
+                debugLayerThumbnailCopyCount += 1
+                mutated = true
             } else {
                 allExpectedSucceeded = false
             }
         }
-        layerThumbnails = next
+
+        // Evict deleted or non-thumbnail layers without touching surviving entries.
+        let staleIds = next.keys.filter { !expectedIds.contains($0) }
+        if !staleIds.isEmpty {
+            for id in staleIds {
+                next.removeValue(forKey: id)
+                nextRevs.removeValue(forKey: id)
+            }
+            mutated = true
+        }
+
+        syncedLayerThumbRevs = nextRevs
+        if mutated || layerThumbnails.isEmpty != next.isEmpty {
+            layerThumbnails = next
+            layerListState.updateThumbnails(next, revs: nextRevs)
+        }
         return allExpectedSucceeded
     }
 
@@ -1352,11 +1507,41 @@ final class StudioModel {
     }
 
     private static func makeCGImage(rgba: [UInt8], width: Int, height: Int) -> CGImage? {
-        guard rgba.count >= width * height * 4 else { return nil }
-        let data = Data(rgba)
-        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
+        let byteCount = width * height * 4
+        guard byteCount > 0, rgba.count >= byteCount else { return nil }
+        // Convert straight RGBA8 to premultiplied RGBA8 once up front so CoreAnimation/Metal
+        // composites thumbnails directly without per-frame software premultiplication.
+        var premul = Data(count: byteCount)
+        premul.withUnsafeMutableBytes { dstRaw in
+            rgba.withUnsafeBytes { srcRaw in
+                guard let dst = dstRaw.bindMemory(to: UInt8.self).baseAddress,
+                      let src = srcRaw.bindMemory(to: UInt8.self).baseAddress else { return }
+                var i = 0
+                while i < byteCount {
+                    let a = UInt16(src[i + 3])
+                    if a == 255 {
+                        dst[i] = src[i]
+                        dst[i + 1] = src[i + 1]
+                        dst[i + 2] = src[i + 2]
+                        dst[i + 3] = 255
+                    } else if a == 0 {
+                        dst[i] = 0
+                        dst[i + 1] = 0
+                        dst[i + 2] = 0
+                        dst[i + 3] = 0
+                    } else {
+                        dst[i] = UInt8((UInt16(src[i]) * a + 127) / 255)
+                        dst[i + 1] = UInt8((UInt16(src[i + 1]) * a + 127) / 255)
+                        dst[i + 2] = UInt8((UInt16(src[i + 2]) * a + 127) / 255)
+                        dst[i + 3] = UInt8(a)
+                    }
+                    i += 4
+                }
+            }
+        }
+        guard let provider = CGDataProvider(data: premul as CFData) else { return nil }
         let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue)
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
         return CGImage(
             width: width,
             height: height,
@@ -2953,6 +3138,35 @@ final class StudioModel {
     func setBrushKeepOpacity(_ enabled: Bool) { dispatch(["type": "set_brush_keep_opacity", "enabled": enabled]) }
     func setBrushPigmentMix(_ value: Float) { dispatch(["type": "set_brush_pigment_mix", "value": value]) }
     func setBrushPigmentLuminancePreserve(_ value: Float) { dispatch(["type": "set_brush_pigment_luminance_preserve", "value": value]) }
+    func setBrushWaterAmount(_ value: Float) { dispatch(["type": "set_brush_water_amount", "value": value]) }
+    func setBrushWaterDiffusion(_ value: Float) { dispatch(["type": "set_brush_water_diffusion", "value": value]) }
+    func setBrushGranulation(_ value: Float) { dispatch(["type": "set_brush_granulation", "value": value]) }
+    func setBrushBackrunStrength(_ value: Float) { dispatch(["type": "set_brush_backrun_strength", "value": value]) }
+    func setBrushImpastoDepth(_ value: Float) { dispatch(["type": "set_brush_impasto_depth", "value": value]) }
+    func setBrushImpastoGloss(_ value: Float) { dispatch(["type": "set_brush_impasto_gloss", "value": value]) }
+    func selectBuiltinBrushPreset(_ id: String) { dispatch(["type": "select_builtin_brush_preset", "id": id]) }
+    func dryActiveLayer() { dispatch(["type": "dry_active_layer"]) }
+    func dryAllLayers() { dispatch(["type": "dry_all_layers"]) }
+    func previewImpastoLighting(enabled: Bool, azimuthDeg: Float, elevationDeg: Float, strength: Float, specular: Float) {
+        dispatch([
+            "type": "preview_impasto_lighting",
+            "enabled": enabled,
+            "azimuth_deg": azimuthDeg,
+            "elevation_deg": elevationDeg,
+            "strength": strength,
+            "specular": specular,
+        ])
+    }
+    func setImpastoLighting(enabled: Bool, azimuthDeg: Float, elevationDeg: Float, strength: Float, specular: Float) {
+        dispatch([
+            "type": "set_impasto_lighting",
+            "enabled": enabled,
+            "azimuth_deg": azimuthDeg,
+            "elevation_deg": elevationDeg,
+            "strength": strength,
+            "specular": specular,
+        ])
+    }
     func setBrushTiltSize(_ value: Float) { dispatch(["type": "set_brush_tilt_size", "value": value]) }
     func setBrushTiltRoundness(_ value: Float) { dispatch(["type": "set_brush_tilt_roundness", "value": value]) }
     func setBrushTiltAngleFollow(_ value: Float) { dispatch(["type": "set_brush_tilt_angle_follow", "value": value]) }

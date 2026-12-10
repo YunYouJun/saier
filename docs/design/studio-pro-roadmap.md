@@ -48,7 +48,7 @@ title: Studio Pro Roadmap (M5–M10)
 | `M8-01`  | M8 · 老用户迁移生态           | `.sai2` 原生工程只读导入（一阶段：栅格层、分组、蒙版与混合模式）   | M4 PSD 互通          | ✅ 已完成 |
 | `M8-02`  | M8 · 老用户迁移生态           | `.sai2` 矢量线稿层与透视尺导入（及写回可行性评估）                 | M8-01                | ✅ 已完成 |
 | `M9-01`  | M9 · 次世代物理笔刷与色彩     | 6 波段光谱 Kubelka-Munk 光学混色笔刷引擎（CPU + GPU + 预设）       | M6-02                | ✅ 已完成 |
-| `M9-02`  | M9 · 次世代物理笔刷与色彩     | 真实水彩干湿纸面扩散与厚涂堆积（Impasto / Water Diffusion）        | M9-01                | ⬜ 待开始 |
+| `M9-02`  | M9 · 次世代物理笔刷与色彩     | 真实水彩干湿纸面扩散与厚涂堆积（Impasto / Water Diffusion）        | M9-01                | ✅ 已完成 |
 | `M9-03`  | M9 · 次世代物理笔刷与色彩     | 动态笔刷色彩动力学与双笔刷（Color Dynamics / Dual Brush）          | M6-02                | ⬜ 待开始 |
 | `M10-01` | M10 · AI 清稿勾线与大模型协同 | 外部多模态大模型 / 本机 Agent 清稿勾线工作流（ROI + 影子分支预览） | M4 MCP / MVCC        | ⬜ 待开始 |
 | `M10-02` | M10 · AI 清稿勾线与大模型协同 | 清稿结果矢量化与原生笔刷重绘（`Raster → VectorLayer` + 压感拟合）  | M10-01 / M4 矢量线稿 | ⬜ 待开始 |
@@ -262,8 +262,9 @@ title: Studio Pro Roadmap (M5–M10)
   - `pigment_mix = 0.0` 与标准 RGB 混色逐像素完全一致；涂抹工具 `apply_mixing_dab` 开启后呈现绿色过渡且 `.saierbrush` 往返保留参数。
 - **明确不做**：不引入任何第三方专有混色库或专利 LUT（100% 自主公共领域物理公式）。
 
-#### `M9-02` 真实水彩干湿纸面扩散与厚涂堆积（Impasto / Water Diffusion） `⬜ 待开始`
+#### `M9-02` 真实水彩干湿纸面扩散与厚涂堆积（Impasto / Water Diffusion） `✅ 已完成`
 
+- **状态**：✅ 已完成（2026-12-10：在 `saier-scene` / `saier-command` / `saier-storage` 新增稀疏 4 通道 `SceneNode::media_tiles`（`R=height / G=wetness / B=gloss / A=presence` 复用 `TilePool` 稀疏不变式与 `.saier` SQLite 兼容持久化）、文档级可撤销 `ImpastoLighting`（方位角/仰角/强度/高光，支持拖拽实时预览不刷爆撤销栈）与无瓦片接缝的 3×3 Sobel 法线 + Blinn-Phong 非破坏性厚涂浮雕合成；在 `saier-brush` 新增 `media_physics.rs` 纯 Rust 确定性水彩各向异性纸纹毛细扩散（支持 `M9-01` 6 波段光谱混色传输、纸纹凹谷沉淀 `granulation` 与干湿交界咖啡环水痕回流 `backrun_strength`）、厚涂笔触脊线/刚毛槽纹堆积、刮刀（Palette Knife）高度场重排与「吹干图层」(`dry_media_tile_buffer`)，并内置 `wet_watercolor` / `impasto_oil` / `palette_knife` 预设与 `schemas/brush-preset.v2.json` / `@saier/core` / `.saierbrush` 6 字段往返；在 `saier-gpu` 落地 `media_physics.wgsl` + `media.rs` 分块光晕（chunked halo）扩散与设备限额保护 Compute 管线并通过 CPU/GPU `<= 2/255` 一致性校验（512×512 实测 4 步水彩扩散+沉淀+回流 `10.03 ms`、厚涂浮雕 `3.30 ms`）；在 `saier-timelapse`、`saier-studio`（含实时 `live_media_tiles` 预览、单步 `Transaction` 原子提交撤销、复制/清空/向下合并/裁切与几何变换/自由变换/剪切/锁透明/选区轨迹回放对齐与大 ROI GPU 自动加速）以及 SDL3 + macOS 原生 SwiftUI 双壳完成全链路对齐验收）
 - **目标范围**：在 `M9-01` 光学混色基础上引入画布水份场与纸纹高度场交互、毛细扩散边缘与厚涂法线凹凸浮雕效果。
 - **验收标准**：水彩停留与重叠产生自然水痕边界，厚涂笔触具有可调高光立体堆积质感。
 
@@ -322,3 +323,4 @@ title: Studio Pro Roadmap (M5–M10)
 | `M7-05`         | Windows 毫秒级 COM 文件对话框 + 完整 Alpha 透明系统剪贴板互通（告别拷贝变黑/白底）                                | ✅ 已同步 |
 | `M8-01 / M8-02` | `.sai2` 原生工程只读导入（栅格层/分组/蒙版/21 种混合模式/`liwk` 矢量线稿/`pers` 透视尺 + 兼容性报告；不覆盖写回） | ✅ 已同步 |
 | `M9-01`         | 6 波段光谱 Kubelka-Munk 光学颜料混色引擎（CPU + GPU 同构、零专有 LUT、黄+蓝自然混绿）                             | ✅ 已同步 |
+| `M9-02`         | 真实水彩干湿纸面扩散（毛细晕染 / 凹谷沉淀 / 水痕回流 / 吹干图层）与非破坏性厚涂法线浮雕（含刮刀与实时可调光照）   | ✅ 已同步 |

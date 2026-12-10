@@ -54,6 +54,8 @@ export type BrushCapability
     | 'airbrush-flow'
     | 'calligraphy-velocity'
     | 'tilt-dynamics'
+    | 'water-diffusion'
+    | 'impasto'
 
 export type BuiltinBrushPresetEngine = 'simple' | 'airbrush' | 'calligraphy' | 'smudge'
 
@@ -149,6 +151,18 @@ export interface BrushPreset {
   pigmentMix?: number
   /** Pigment mixing luminance preservation factor, `0..1`. */
   pigmentLuminancePreserve?: number
+  /** Watercolor carrier fluid amount, `0..1`; `0` disables fluid simulation. */
+  waterAmount?: number
+  /** Watercolor capillary diffusion rate, `0..1`. */
+  waterDiffusion?: number
+  /** Paper-tooth pigment settling / granulation strength, `0..1`. */
+  granulation?: number
+  /** Drying rim / backrun edge concentration strength, `0..1`. */
+  backrunStrength?: number
+  /** Impasto paint pile height / thickness contribution, `0..1`; `0` disables relief. */
+  impastoDepth?: number
+  /** Impasto specular glossiness for directional relief shading, `0..1`. */
+  impastoGloss?: number
   /** Tilt magnitude contribution to dab size expansion, `0..2`. */
   tiltSize?: number
   /** Tilt magnitude contribution to footprint flattening (side-shading), `0..1`. */
@@ -205,6 +219,18 @@ export interface BrushPresetSummary {
   pigmentMix?: number
   /** Pigment mixing luminance preservation factor, `0..1`. */
   pigmentLuminancePreserve?: number
+  /** Watercolor carrier fluid amount, `0..1`. */
+  waterAmount?: number
+  /** Watercolor capillary diffusion rate, `0..1`. */
+  waterDiffusion?: number
+  /** Paper-tooth pigment settling / granulation strength, `0..1`. */
+  granulation?: number
+  /** Drying rim / backrun edge concentration strength, `0..1`. */
+  backrunStrength?: number
+  /** Impasto paint pile height / thickness contribution, `0..1`. */
+  impastoDepth?: number
+  /** Impasto specular glossiness for directional relief shading, `0..1`. */
+  impastoGloss?: number
   author?: BrushAuthor
   license?: BrushLicense
   description?: string
@@ -647,6 +673,16 @@ export function inferBrushCapabilities(preset: BrushPreset): BrushCapability[] {
   ) {
     caps.add('tilt-dynamics')
   }
+  if (
+    (preset.waterAmount ?? 0) > 0
+    || (preset.waterDiffusion ?? 0) > 0
+    || (preset.granulation ?? 0) > 0
+    || (preset.backrunStrength ?? 0) > 0
+  ) {
+    caps.add('water-diffusion')
+  }
+  if ((preset.impastoDepth ?? 0) > 0)
+    caps.add('impasto')
   return [...caps]
 }
 
@@ -670,6 +706,12 @@ export function toBrushPresetSummary(
     hardness: preset.hardness,
     ...(preset.pigmentMix !== undefined ? { pigmentMix: preset.pigmentMix } : {}),
     ...(preset.pigmentLuminancePreserve !== undefined ? { pigmentLuminancePreserve: preset.pigmentLuminancePreserve } : {}),
+    ...(preset.waterAmount !== undefined ? { waterAmount: preset.waterAmount } : {}),
+    ...(preset.waterDiffusion !== undefined ? { waterDiffusion: preset.waterDiffusion } : {}),
+    ...(preset.granulation !== undefined ? { granulation: preset.granulation } : {}),
+    ...(preset.backrunStrength !== undefined ? { backrunStrength: preset.backrunStrength } : {}),
+    ...(preset.impastoDepth !== undefined ? { impastoDepth: preset.impastoDepth } : {}),
+    ...(preset.impastoGloss !== undefined ? { impastoGloss: preset.impastoGloss } : {}),
     ...(preset.author ? { author: { ...preset.author } } : {}),
     ...(preset.license ? { license: preset.license } : {}),
     ...(preset.description ? { description: preset.description } : {}),

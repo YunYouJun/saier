@@ -1605,3 +1605,905 @@ fn legacy_json_without_pigment_fields_deserializes_to_exact_defaults() {
     assert_eq!(decoded_smudge.pigment_mix, 0.0);
     assert_eq!(decoded_smudge.pigment_luminance_preserve, 0.35);
 }
+
+#[test]
+fn m9_02_inactive_params_are_bit_exact() {
+    use saier_brush::{
+        apply_mixing_dab, diffuse_watercolor_tiles, stamp_media_dab, MediaPhysicsParams,
+        SmudgeConfig, SmudgeState,
+    };
+    use std::collections::{HashMap, HashSet};
+
+    let pen = BrushPreset::default_pen(10.0);
+    assert_eq!(pen.water_amount, 0.0);
+    assert_eq!(pen.water_diffusion, 0.0);
+    assert_eq!(pen.granulation, 0.0);
+    assert_eq!(pen.backrun_strength, 0.0);
+    assert_eq!(pen.impasto_depth, 0.0);
+    assert_eq!(pen.impasto_gloss, 0.0);
+
+    let params = MediaPhysicsParams::default();
+    assert!(!params.is_watercolor_active());
+    assert!(!params.is_impasto_active());
+    assert!(!params.is_any_active());
+
+    // Preset resolution & DabGenerator propagation for new M9-02 presets.
+    for id in ["wet_watercolor", "wet-watercolor"] {
+        let p = BrushPreset::from_id(id, 12.0);
+        assert_eq!(p.id, "wet_watercolor");
+        assert!((p.water_amount - 0.78).abs() < 1e-6);
+        assert!((p.water_diffusion - 0.65).abs() < 1e-6);
+        assert!((p.granulation - 0.55).abs() < 1e-6);
+        assert!((p.backrun_strength - 0.60).abs() < 1e-6);
+    }
+    for id in ["impasto_oil", "impasto-oil"] {
+        let p = BrushPreset::from_id(id, 12.0);
+        assert_eq!(p.id, "impasto_oil");
+        assert!((p.impasto_depth - 0.78).abs() < 1e-6);
+        assert!((p.impasto_gloss - 0.55).abs() < 1e-6);
+    }
+    for id in ["palette_knife", "palette-knife"] {
+        let p = BrushPreset::from_id(id, 12.0);
+        assert_eq!(p.id, "palette_knife");
+        assert!((p.impasto_depth - 0.65).abs() < 1e-6);
+        assert!((p.impasto_gloss - 0.65).abs() < 1e-6);
+    }
+
+    let wet_preset = BrushPreset::default_wet_watercolor(10.0);
+    let mut gen = DabGenerator::new();
+    gen.begin_stroke();
+    let dabs = gen.add_point(
+        &wet_preset,
+        [0.1, 0.3, 0.8, 1.0],
+        StrokePoint {
+            x: 50.0,
+            y: 50.0,
+            pressure: 0.8,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 0.0,
+        },
+    );
+    assert_eq!(dabs.len(), 1);
+    assert!((dabs[0].water_amount - 0.78).abs() < 1e-6);
+    assert!((dabs[0].water_diffusion - 0.65).abs() < 1e-6);
+    assert!((dabs[0].granulation - 0.55).abs() < 1e-6);
+    assert!((dabs[0].backrun_strength - 0.60).abs() < 1e-6);
+
+    // Zero-overhead bit-exact check for rasterize_dab_into_tile and inactive media pipeline.
+    let coord = TileCoord { x: 0, y: 0 };
+    let dab_zero = BrushDab {
+        x: 64.0,
+        y: 64.0,
+        radius: 12.0,
+        opacity: 0.75,
+        hardness: 0.6,
+        color: [0.2, 0.5, 0.9, 1.0],
+        ..BrushDab::default()
+    };
+    let dab_tiny = BrushDab {
+        water_amount: 1e-6,
+        water_diffusion: 1e-6,
+        granulation: 1e-6,
+        backrun_strength: 1e-6,
+        impasto_depth: 1e-6,
+        impasto_gloss: 1e-6,
+        ..dab_zero
+    };
+
+    let mut tile_a = TileBuffer::new_empty();
+    let mut tile_b = TileBuffer::new_empty();
+    rasterize_dab_into_tile(&mut tile_a, coord, &dab_zero, false, false);
+    rasterize_dab_into_tile(&mut tile_b, coord, &dab_tiny, false, false);
+    assert_eq!(tile_a.content_hash(), tile_b.content_hash());
+
+    let mut mix_a: HashMap<TileCoord, TileBuffer> = HashMap::from([(coord, tile_a.clone())]);
+    let mut mix_b: HashMap<TileCoord, TileBuffer> = HashMap::from([(coord, tile_b.clone())]);
+    let cfg = SmudgeConfig::default();
+    let mut state_a = SmudgeState::new();
+    let mut state_b = SmudgeState::new();
+    apply_mixing_dab(
+        &mut mix_a,
+        None,
+        &mut state_a,
+        &cfg,
+        &dab_zero,
+        false,
+        None,
+        None,
+        None,
+    );
+    apply_mixing_dab(
+        &mut mix_b,
+        None,
+        &mut state_b,
+        &cfg,
+        &dab_tiny,
+        false,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(mix_a[&coord].content_hash(), mix_b[&coord].content_hash());
+
+    let mut color_tiles: HashMap<TileCoord, TileBuffer> = HashMap::from([(coord, tile_a.clone())]);
+    let mut media_tiles: HashMap<TileCoord, TileBuffer> = HashMap::new();
+    let mut touched_c = HashSet::new();
+    let mut touched_m = HashSet::new();
+    let inactive_params = MediaPhysicsParams::from_dab(&dab_tiny, false);
+    assert!(!inactive_params.is_any_active());
+
+    stamp_media_dab(
+        &mut media_tiles,
+        &|_| None,
+        &dab_tiny,
+        &inactive_params,
+        false,
+        None,
+        None,
+        None,
+        &mut touched_m,
+    );
+    assert!(media_tiles.is_empty());
+    assert!(touched_m.is_empty());
+
+    diffuse_watercolor_tiles(
+        &mut color_tiles,
+        &mut media_tiles,
+        &|_| None,
+        &|_| None,
+        RectU32::new(40, 40, 48, 48),
+        (256, 256),
+        &inactive_params,
+        None,
+        false,
+        None,
+        &mut touched_c,
+        &mut touched_m,
+    );
+    assert!(touched_c.is_empty());
+    assert!(touched_m.is_empty());
+    assert_eq!(color_tiles[&coord].content_hash(), tile_a.content_hash());
+}
+
+#[test]
+fn m9_02_watercolor_diffusion_spreads_anisotropically_and_forms_backrun() {
+    use saier_brush::{diffuse_watercolor_tiles, stamp_media_dab, MediaPhysicsParams};
+    use saier_scene::u16_to_f32;
+    use std::collections::{HashMap, HashSet};
+
+    let coord = TileCoord { x: 0, y: 0 };
+    let dab = BrushDab {
+        x: 64.5,
+        y: 64.5,
+        radius: 10.0,
+        opacity: 0.80,
+        hardness: 0.85,
+        color: [0.15, 0.45, 0.85, 1.0],
+        texture_kind: BrushTextureKind::WatercolorColdPress,
+        texture_scale: 1.0,
+        water_amount: 0.85,
+        water_diffusion: 0.85,
+        granulation: 0.55,
+        backrun_strength: 0.80,
+        ..BrushDab::default()
+    };
+    let params = MediaPhysicsParams::from_dab(&dab, false);
+
+    let mut base_color_tile = TileBuffer::new_empty();
+    rasterize_dab_into_tile(&mut base_color_tile, coord, &dab, false, false);
+    assert_eq!(base_color_tile.get_pixel(77, 64), [0, 0, 0, 0]);
+
+    let mut color_tiles = HashMap::from([(coord, base_color_tile.clone())]);
+    let mut media_tiles = HashMap::new();
+    let mut touched_m = HashSet::new();
+    stamp_media_dab(
+        &mut media_tiles,
+        &|_| None,
+        &dab,
+        &params,
+        false,
+        None,
+        None,
+        None,
+        &mut touched_m,
+    );
+    assert!(!media_tiles.is_empty());
+
+    // Clone pre-backrun state so we can compare backrun=0 vs backrun=0.80 at the wet/dry rim.
+    let mut color_no_backrun = color_tiles.clone();
+    let mut media_no_backrun = media_tiles.clone();
+    let mut params_no_backrun = params;
+    params_no_backrun.backrun_strength = 0.0;
+
+    let roi = RectU32::new(50, 50, 30, 30);
+    let mut tc1 = HashSet::new();
+    let mut tm1 = HashSet::new();
+    diffuse_watercolor_tiles(
+        &mut color_tiles,
+        &mut media_tiles,
+        &|_| None,
+        &|_| None,
+        roi,
+        (256, 256),
+        &params,
+        None,
+        false,
+        None,
+        &mut tc1,
+        &mut tm1,
+    );
+
+    let mut tc2 = HashSet::new();
+    let mut tm2 = HashSet::new();
+    diffuse_watercolor_tiles(
+        &mut color_no_backrun,
+        &mut media_no_backrun,
+        &|_| None,
+        &|_| None,
+        roi,
+        (256, 256),
+        &params_no_backrun,
+        None,
+        false,
+        None,
+        &mut tc2,
+        &mut tm2,
+    );
+
+    let diffused_tile = &color_tiles[&coord];
+    let no_backrun_tile = &color_no_backrun[&coord];
+
+    // 1. Paint spread beyond original dab radius (outer=10.5px -> r=11.0px at (75, 64) was 0 before).
+    assert_eq!(base_color_tile.get_pixel(75, 64), [0, 0, 0, 0]);
+    let fringe_px = diffused_tile.get_pixel(75, 64);
+    assert!(
+        fringe_px[3] > 0,
+        "expected watercolor diffusion to spread outside original dab radius: {fringe_px:?}"
+    );
+
+    // 2. Anisotropy: symmetric offsets at r=11 around (64.5, 64.5) are not identical due to paper grain.
+    let samples = [
+        diffused_tile.get_pixel(75, 64),
+        diffused_tile.get_pixel(53, 64),
+        diffused_tile.get_pixel(64, 75),
+        diffused_tile.get_pixel(64, 53),
+    ];
+    let all_equal = samples.windows(2).all(|w| w[0] == w[1]);
+    assert!(
+        !all_equal,
+        "expected anisotropic paper-guided diffusion across directions, got {samples:?}"
+    );
+
+    // 3. Backrun / coffee-ring: boundary pixels near wet/dry edge become denser/darker than no-backrun,
+    //    while wet interior is slightly diluted compared to no-backrun.
+    let mut rim_alpha_backrun = 0.0_f32;
+    let mut rim_alpha_plain = 0.0_f32;
+    let mut rim_luma_backrun = 0.0_f32;
+    let mut rim_luma_plain = 0.0_f32;
+    let mut rim_count = 0usize;
+    for y in 52..77 {
+        for x in 52..77 {
+            let d = (x as f32 + 0.5 - 64.5).hypot(y as f32 + 0.5 - 64.5);
+            if (9.5..=11.5).contains(&d) {
+                let pb = diffused_tile.get_pixel(x, y);
+                let pp = no_backrun_tile.get_pixel(x, y);
+                let ab = u16_to_f32(pb[3]);
+                let ap = u16_to_f32(pp[3]);
+                if ab > 1e-3 && ap > 1e-3 {
+                    rim_alpha_backrun += ab;
+                    rim_alpha_plain += ap;
+                    // Straight luminance = premul_luma / a
+                    let lb = (0.2126 * u16_to_f32(pb[0])
+                        + 0.7152 * u16_to_f32(pb[1])
+                        + 0.0722 * u16_to_f32(pb[2]))
+                        / ab;
+                    let lp = (0.2126 * u16_to_f32(pp[0])
+                        + 0.7152 * u16_to_f32(pp[1])
+                        + 0.0722 * u16_to_f32(pp[2]))
+                        / ap;
+                    rim_luma_backrun += lb;
+                    rim_luma_plain += lp;
+                    rim_count += 1;
+                }
+            }
+        }
+    }
+    assert!(rim_count > 10);
+    assert!(
+        rim_alpha_backrun > rim_alpha_plain,
+        "expected backrun to increase rim alpha: backrun={rim_alpha_backrun} vs plain={rim_alpha_plain}"
+    );
+    assert!(
+        rim_luma_backrun < rim_luma_plain,
+        "expected backrun to darken rim straight luminance: backrun={rim_luma_backrun} vs plain={rim_luma_plain}"
+    );
+
+    let center_backrun = u16_to_f32(diffused_tile.get_pixel(64, 64)[3]);
+    let center_plain = u16_to_f32(no_backrun_tile.get_pixel(64, 64)[3]);
+    assert!(
+        center_backrun < center_plain,
+        "expected backrun to lightly dilute wet interior: backrun={center_backrun} vs plain={center_plain}"
+    );
+}
+
+#[test]
+fn m9_02_watercolor_pigment_diffusion_yellow_blue_turns_green() {
+    use saier_brush::{diffuse_watercolor_tiles, stamp_media_dab, MediaPhysicsParams};
+    use saier_scene::u16_to_f32;
+    use std::collections::{HashMap, HashSet};
+
+    let coord = TileCoord { x: 0, y: 0 };
+    let yellow_dab = BrushDab {
+        x: 53.0,
+        y: 64.0,
+        radius: 11.0,
+        opacity: 0.9,
+        hardness: 0.95,
+        color: [1.0, 0.85, 0.0, 1.0],
+        texture_kind: BrushTextureKind::WatercolorColdPress,
+        pigment_mix: 1.0,
+        water_amount: 0.85,
+        water_diffusion: 0.90,
+        ..BrushDab::default()
+    };
+    let blue_dab = BrushDab {
+        x: 76.0,
+        y: 64.0,
+        color: [0.0, 0.15, 0.95, 1.0],
+        ..yellow_dab
+    };
+
+    let mut color_tiles = HashMap::from([(coord, TileBuffer::new_empty())]);
+    let mut media_tiles = HashMap::new();
+    let mut tm = HashSet::new();
+
+    if let Some(t) = color_tiles.get_mut(&coord) {
+        rasterize_dab_into_tile(t, coord, &yellow_dab, false, false);
+        rasterize_dab_into_tile(t, coord, &blue_dab, false, false);
+    }
+    let params = MediaPhysicsParams::from_dab(&yellow_dab, false);
+    stamp_media_dab(
+        &mut media_tiles,
+        &|_| None,
+        &yellow_dab,
+        &params,
+        false,
+        None,
+        None,
+        None,
+        &mut tm,
+    );
+    stamp_media_dab(
+        &mut media_tiles,
+        &|_| None,
+        &blue_dab,
+        &params,
+        false,
+        None,
+        None,
+        None,
+        &mut tm,
+    );
+
+    // Before diffusion, the gap pixel (64, 64) is empty.
+    assert_eq!(color_tiles[&coord].get_pixel(64, 64), [0, 0, 0, 0]);
+
+    let mut tc = HashSet::new();
+    diffuse_watercolor_tiles(
+        &mut color_tiles,
+        &mut media_tiles,
+        &|_| None,
+        &|_| None,
+        RectU32::new(38, 48, 54, 32),
+        (256, 256),
+        &params,
+        None,
+        false,
+        None,
+        &mut tc,
+        &mut tm,
+    );
+
+    let mid_px = color_tiles[&coord].get_pixel(64, 64);
+    let r = u16_to_f32(mid_px[0]);
+    let g = u16_to_f32(mid_px[1]);
+    let b = u16_to_f32(mid_px[2]);
+    let a = u16_to_f32(mid_px[3]);
+    assert!(
+        a > 0.02,
+        "expected mixed paint at interface (64,64), got a={a}"
+    );
+    assert!(
+        g > r && g > b,
+        "expected green-dominant KM pigment diffusion at yellow/blue interface: r={r}, g={g}, b={b}, a={a}"
+    );
+}
+
+#[test]
+fn m9_02_dry_media_tile_clears_wetness_preserves_impasto() {
+    use saier_brush::dry_media_tile_buffer;
+    use saier_scene::{
+        f32_to_u16, MEDIA_CH_GLOSS, MEDIA_CH_HEIGHT, MEDIA_CH_PRESENCE, MEDIA_CH_WETNESS,
+    };
+
+    // 1. Wet-only tile dries to None.
+    let mut wet_only = TileBuffer::new_empty();
+    let w_u16 = f32_to_u16(0.72);
+    wet_only.set_pixel(10, 10, [0, w_u16, 0, w_u16]);
+    assert!(dry_media_tile_buffer(&wet_only).is_none());
+
+    // 2. Mixed tile with wetness + impasto clears wetness and preserves impasto height & gloss.
+    let mut mixed = TileBuffer::new_empty();
+    let h_u16 = f32_to_u16(0.64);
+    let g_u16 = f32_to_u16(0.55);
+    mixed.set_pixel(20, 20, [0, w_u16, 0, w_u16]);
+    mixed.set_pixel(30, 30, [h_u16, w_u16, g_u16, h_u16.max(w_u16)]);
+
+    let dried = dry_media_tile_buffer(&mixed).expect("impasto tile remains non-empty");
+    assert_eq!(dried.get_pixel(20, 20), [0, 0, 0, 0]);
+    let p30 = dried.get_pixel(30, 30);
+    assert_eq!(p30[MEDIA_CH_HEIGHT], h_u16);
+    assert_eq!(p30[MEDIA_CH_WETNESS], 0);
+    assert_eq!(p30[MEDIA_CH_GLOSS], g_u16);
+    assert_eq!(p30[MEDIA_CH_PRESENCE], h_u16);
+}
+
+#[test]
+fn m9_02_impasto_stamp_ridge_palette_knife_and_erase() {
+    use saier_brush::{stamp_media_dab, MediaPhysicsParams};
+    use saier_scene::{
+        f32_to_u16, u16_to_f32, MEDIA_CH_GLOSS, MEDIA_CH_HEIGHT, MEDIA_CH_PRESENCE,
+        MEDIA_CH_WETNESS,
+    };
+    use std::collections::{HashMap, HashSet};
+
+    let coord = TileCoord { x: 0, y: 0 };
+    let impasto_dab = BrushDab {
+        x: 64.0,
+        y: 64.0,
+        radius: 16.0,
+        opacity: 0.95,
+        hardness: 0.70,
+        roundness: 0.80,
+        rotation: 0.25,
+        impasto_depth: 0.80,
+        impasto_gloss: 0.65,
+        ..BrushDab::default()
+    };
+    let impasto_params = MediaPhysicsParams::from_dab(&impasto_dab, false);
+    let mut media_tiles = HashMap::new();
+    let mut touched = HashSet::new();
+
+    stamp_media_dab(
+        &mut media_tiles,
+        &|_| None,
+        &impasto_dab,
+        &impasto_params,
+        false,
+        None,
+        None,
+        None,
+        &mut touched,
+    );
+    assert!(touched.contains(&coord));
+    let t = &media_tiles[&coord];
+    let center_px = t.get_pixel(64, 64);
+    assert!(u16_to_f32(center_px[MEDIA_CH_HEIGHT]) > 0.4);
+    assert!((u16_to_f32(center_px[MEDIA_CH_GLOSS]) - 0.65).abs() < 0.08);
+    assert_eq!(
+        center_px[MEDIA_CH_PRESENCE],
+        center_px[MEDIA_CH_HEIGHT].max(center_px[MEDIA_CH_WETNESS])
+    );
+
+    // Bristle groove variation along rotated Y inside the dab interior.
+    let groove_heights: Vec<f32> = (60..69)
+        .map(|y| u16_to_f32(t.get_pixel(64, y)[MEDIA_CH_HEIGHT]))
+        .collect();
+    let min_gh = groove_heights.iter().copied().fold(f32::INFINITY, f32::min);
+    let max_gh = groove_heights.iter().copied().fold(0.0_f32, f32::max);
+    assert!(
+        max_gh - min_gh > 0.05,
+        "expected directional bristle groove height modulation: {groove_heights:?}"
+    );
+
+    // Palette knife flattens an existing uniform impasto mound interior and raises a rim ridge.
+    let mut mound = TileBuffer::new_empty();
+    let h_init = f32_to_u16(0.60);
+    let g_init = f32_to_u16(0.30);
+    for y in 40..90 {
+        for x in 40..90 {
+            mound.set_pixel(x, y, [h_init, 0, g_init, h_init]);
+        }
+    }
+    let mut knife_tiles = HashMap::from([(coord, mound)]);
+    let knife_dab = BrushDab {
+        x: 64.5,
+        y: 64.5,
+        radius: 14.0,
+        opacity: 1.0,
+        hardness: 0.90,
+        roundness: 1.0,
+        impasto_depth: 0.70,
+        impasto_gloss: 0.70,
+        ..BrushDab::default()
+    };
+    let knife_params = MediaPhysicsParams::from_dab(&knife_dab, true);
+    let mut knife_touched = HashSet::new();
+    stamp_media_dab(
+        &mut knife_tiles,
+        &|_| None,
+        &knife_dab,
+        &knife_params,
+        false,
+        None,
+        None,
+        None,
+        &mut knife_touched,
+    );
+    let kt = &knife_tiles[&coord];
+    let knife_center_h = u16_to_f32(kt.get_pixel(64, 64)[MEDIA_CH_HEIGHT]);
+    let knife_rim_h = u16_to_f32(kt.get_pixel(75, 64)[MEDIA_CH_HEIGHT]); // r_norm ~= 11 / 14 ~= 0.786
+    assert!(
+        knife_center_h < 0.59,
+        "expected palette knife to flatten interior below 0.60, got {knife_center_h}"
+    );
+    assert!(
+        knife_rim_h > knife_center_h + 0.10,
+        "expected palette knife to push raised rim ridge above interior: rim={knife_rim_h}, center={knife_center_h}"
+    );
+
+    // Erasing clears media channels back to empty.
+    let erase_dab = BrushDab {
+        x: 64.0,
+        y: 64.0,
+        radius: 32.0,
+        opacity: 1.0,
+        hardness: 1.0,
+        ..BrushDab::default()
+    };
+    let mut erase_touched = HashSet::new();
+    stamp_media_dab(
+        &mut media_tiles,
+        &|_| None,
+        &erase_dab,
+        &MediaPhysicsParams::default(),
+        true,
+        None,
+        None,
+        None,
+        &mut erase_touched,
+    );
+    assert!(media_tiles[&coord].is_empty());
+}
+
+#[test]
+fn m9_02_brush_package_roundtrip_preserves_media_physics() {
+    use saier_brush::{export_single_preset_package, parse_brush_package_json};
+
+    let presets = [
+        BrushPreset::default_wet_watercolor(14.0),
+        BrushPreset::default_impasto_oil(18.0),
+        BrushPreset::default_palette_knife(20.0),
+    ];
+
+    for orig in &presets {
+        let json = export_single_preset_package(orig, None).unwrap();
+        let decoded = parse_brush_package_json(&json).unwrap();
+        let rt = &decoded.presets[0];
+        assert!((rt.water_amount - orig.water_amount).abs() < 1e-5);
+        assert!((rt.water_diffusion - orig.water_diffusion).abs() < 1e-5);
+        assert!((rt.granulation - orig.granulation).abs() < 1e-5);
+        assert!((rt.backrun_strength - orig.backrun_strength).abs() < 1e-5);
+        assert!((rt.impasto_depth - orig.impasto_depth).abs() < 1e-5);
+        assert!((rt.impasto_gloss - orig.impasto_gloss).abs() < 1e-5);
+    }
+
+    // Default pen should omit inactive media physics fields from JSON.
+    let pen_json = export_single_preset_package(&BrushPreset::default_pen(8.0), None).unwrap();
+    assert!(!pen_json.contains("waterAmount"));
+    assert!(!pen_json.contains("waterDiffusion"));
+    assert!(!pen_json.contains("granulation"));
+    assert!(!pen_json.contains("backrunStrength"));
+    assert!(!pen_json.contains("impastoDepth"));
+    assert!(!pen_json.contains("impastoGloss"));
+}
+
+#[test]
+fn m9_02_diffusion_conserves_isolated_dab_alpha() {
+    use saier_brush::{diffuse_watercolor_buffers, MediaPhysicsParams};
+
+    let w = 17usize;
+    let h = 17usize;
+    let len = w * h;
+    let mut color = vec![[0.0_f32; 4]; len];
+    let mut wetness = vec![0.0_f32; len];
+    let paper = vec![0.0_f32; len];
+
+    // Isolated opaque wet pixel at center (8, 8) with zero pigment on neighbors.
+    let center = 8 * w + 8;
+    color[center] = [0.8, 0.2, 0.1, 1.0];
+    wetness[center] = 1.0;
+
+    let before_alpha: f32 = color.iter().map(|c| c[3]).sum();
+    let params = MediaPhysicsParams {
+        water_amount: 1.0,
+        water_diffusion: 1.0,
+        granulation: 0.0,
+        backrun_strength: 0.0,
+        pigment_mix: 0.0,
+        ..MediaPhysicsParams::default()
+    };
+
+    diffuse_watercolor_buffers(&mut color, &mut wetness, &paper, w, h, &params, false);
+
+    let after_alpha: f32 = color.iter().map(|c| c[3]).sum();
+    assert!(
+        after_alpha <= before_alpha + 1e-3,
+        "isolated wet pixel must conserve total alpha: before={before_alpha}, after={after_alpha}"
+    );
+    assert!(
+        (after_alpha - before_alpha).abs() < 1e-3,
+        "expected near-exact alpha conservation on flat paper: before={before_alpha}, after={after_alpha}"
+    );
+    assert!(
+        color[center][3] < 1.0,
+        "center pixel must debit outgoing pigment to neighbors (got {})",
+        color[center][3]
+    );
+}
+
+#[test]
+fn m9_02_lock_alpha_blocks_hidden_media_deposits() {
+    use saier_brush::{
+        diffuse_watercolor_tiles, stamp_media_dab_with_alpha_lock, MediaPhysicsParams,
+    };
+    use saier_scene::{
+        f32_to_u16, u16_to_f32, RectU32, TileBuffer, TileCoord, MEDIA_CH_HEIGHT, MEDIA_CH_WETNESS,
+    };
+    use std::collections::{HashMap, HashSet};
+
+    let coord = TileCoord { x: 0, y: 0 };
+    let mut color_tile = TileBuffer::new_empty();
+    // Only top-left 32x32..64x64 has opaque paint; (16, 16) is transparent.
+    for y in 32..64u32 {
+        for x in 32..64u32 {
+            color_tile.set_pixel(x, y, [f32_to_u16(0.5), 0, 0, u16::MAX]);
+        }
+    }
+    let mut color_tiles = HashMap::from([(coord, color_tile)]);
+    let mut media_tiles = HashMap::new();
+
+    let dab = BrushDab {
+        x: 32.0,
+        y: 32.0,
+        radius: 24.0,
+        opacity: 1.0,
+        hardness: 1.0,
+        water_amount: 0.9,
+        water_diffusion: 0.75,
+        impasto_depth: 0.8,
+        impasto_gloss: 0.7,
+        ..BrushDab::default()
+    };
+    let params = MediaPhysicsParams::from_dab(&dab, false);
+    let mut touched = HashSet::new();
+    let no_base = |_: TileCoord| None;
+
+    stamp_media_dab_with_alpha_lock(
+        &mut media_tiles,
+        &no_base,
+        &dab,
+        &params,
+        false,
+        true,
+        Some(&color_tiles),
+        Some(&no_base),
+        None,
+        None,
+        None,
+        &mut touched,
+    );
+
+    let mt = &media_tiles[&coord];
+    // Transparent pixel inside dab footprint (20, 20) must have zero height & zero wetness.
+    assert_eq!(mt.get_pixel(20, 20), [0, 0, 0, 0]);
+    // Opaque pixel inside dab footprint (40, 40) must receive both height & wetness.
+    assert!(u16_to_f32(mt.get_pixel(40, 40)[MEDIA_CH_HEIGHT]) > 0.2);
+    assert!(u16_to_f32(mt.get_pixel(40, 40)[MEDIA_CH_WETNESS]) > 0.2);
+
+    // Diffusion with lock_alpha = true must also never write wetness onto transparent pixels.
+    let mut touched_c = HashSet::new();
+    let mut touched_m = HashSet::new();
+    diffuse_watercolor_tiles(
+        &mut color_tiles,
+        &mut media_tiles,
+        &no_base,
+        &no_base,
+        RectU32::new(16, 16, 48, 48),
+        (256, 256),
+        &params,
+        None,
+        true,
+        None,
+        &mut touched_c,
+        &mut touched_m,
+    );
+    let mt_after = &media_tiles[&coord];
+    assert_eq!(mt_after.get_pixel(31, 32)[MEDIA_CH_WETNESS], 0);
+    assert_eq!(mt_after.get_pixel(20, 20)[MEDIA_CH_WETNESS], 0);
+}
+
+#[test]
+fn m9_02_chunked_large_roi_and_wet_interior_have_no_fake_backrun_rim() {
+    use saier_brush::{
+        diffuse_watercolor_tiles, diffuse_watercolor_tiles_with_solver, MediaPhysicsParams,
+        MAX_DIFFUSION_CHUNK_DIM,
+    };
+    use saier_scene::{
+        f32_to_u16, u16_to_f32, RectU32, TileBuffer, TileCoord, MEDIA_CH_WETNESS, TILE_SIZE,
+    };
+    use std::collections::{HashMap, HashSet};
+
+    // 1. Wet interior: stamping/diffusing a sub-ROI inside a larger uniform wet wash must not
+    //    darken the ROI rectangle border.
+    let coord = TileCoord { x: 0, y: 0 };
+    let mut color_t = TileBuffer::new_empty();
+    let mut media_t = TileBuffer::new_empty();
+    let wash_c = [
+        f32_to_u16(0.35),
+        f32_to_u16(0.45),
+        f32_to_u16(0.65),
+        f32_to_u16(0.8),
+    ];
+    let wash_w = f32_to_u16(0.75);
+    for y in 16..144u32 {
+        for x in 16..144u32 {
+            color_t.set_pixel(x, y, wash_c);
+            media_t.set_pixel(x, y, [0, wash_w, 0, wash_w]);
+        }
+    }
+    let mut color_tiles = HashMap::from([(coord, color_t)]);
+    let mut media_tiles = HashMap::from([(coord, media_t)]);
+    let params = MediaPhysicsParams {
+        water_amount: 0.75,
+        water_diffusion: 0.75,
+        granulation: 0.0,
+        backrun_strength: 0.9,
+        pigment_mix: 0.0,
+        ..MediaPhysicsParams::default()
+    };
+    let mut tc = HashSet::new();
+    let mut tm = HashSet::new();
+    let no_base = |_: TileCoord| None;
+    // ROI (48, 48, 64, 64) sits well inside the uniform wet wash [16..144, 16..144].
+    diffuse_watercolor_tiles(
+        &mut color_tiles,
+        &mut media_tiles,
+        &no_base,
+        &no_base,
+        RectU32::new(48, 48, 64, 64),
+        (256, 256),
+        &params,
+        None,
+        false,
+        None,
+        &mut tc,
+        &mut tm,
+    );
+    // The ROI boundary pixels (e.g. x=48, y=80) and spread-pad border (x=44, y=80) must NOT have
+    // a dark coffee-ring rim compared to the interior (x=80, y=80).
+    let interior_r = u16_to_f32(color_tiles[&coord].get_pixel(80, 80)[0]);
+    let roi_edge_r = u16_to_f32(color_tiles[&coord].get_pixel(48, 80)[0]);
+    let pad_edge_r = u16_to_f32(color_tiles[&coord].get_pixel(44, 80)[0]);
+    assert!(
+        (roi_edge_r - interior_r).abs() < 0.02 && (pad_edge_r - interior_r).abs() < 0.02,
+        "wet interior ROI edge should not form a fake backrun rim: interior={interior_r}, roi_edge={roi_edge_r}, pad_edge={pad_edge_r}"
+    );
+
+    // 2. Large ROI (> MAX_DIFFUSION_CHUNK_DIM) chunks cleanly without exceeding chunk bounds
+    //    and diffuses seamlessly across the 512px chunk boundary.
+    let canvas_dim = 1024u32;
+    let mut big_color = HashMap::new();
+    let mut big_media = HashMap::new();
+    for ty in 0..4i32 {
+        for tx in 0..4i32 {
+            let c = TileCoord { x: tx, y: ty };
+            let mut ct = TileBuffer::new_empty();
+            let mut mt = TileBuffer::new_empty();
+            for y in 0..TILE_SIZE {
+                for x in 0..TILE_SIZE {
+                    let gx = (tx as u32) * TILE_SIZE + x;
+                    let gy = (ty as u32) * TILE_SIZE + y;
+                    if (200..800).contains(&gx) && (200..800).contains(&gy) {
+                        ct.set_pixel(x, y, wash_c);
+                        mt.set_pixel(x, y, [0, wash_w, 0, wash_w]);
+                    }
+                }
+            }
+            big_color.insert(c, ct);
+            big_media.insert(c, mt);
+        }
+    }
+    let mut max_solver_dim = 0usize;
+    let mut chunk_calls = 0usize;
+    let mut tc2 = HashSet::new();
+    let mut tm2 = HashSet::new();
+    diffuse_watercolor_tiles_with_solver(
+        &mut big_color,
+        &mut big_media,
+        &no_base,
+        &no_base,
+        RectU32::new(100, 100, 800, 800),
+        (canvas_dim, canvas_dim),
+        &params,
+        None,
+        false,
+        None,
+        &mut tc2,
+        &mut tm2,
+        |c, w, p, bw, bh, prms, la| {
+            chunk_calls += 1;
+            max_solver_dim = max_solver_dim.max(bw).max(bh);
+            saier_brush::diffuse_watercolor_buffers(c, w, p, bw, bh, prms, la);
+        },
+    );
+    assert!(
+        chunk_calls >= 4,
+        "expected 800x800 ROI to split into >= 4 chunks"
+    );
+    assert!(
+        max_solver_dim <= (MAX_DIFFUSION_CHUNK_DIM + 24) as usize,
+        "chunked solver dim {max_solver_dim} exceeded bounded chunk + halo"
+    );
+    // Check seam continuity across chunk boundary x = 100 - 4 + 512 = 608 against an
+    // unchunked reference covering [592..624, 340..372].
+    let ref_x0 = 592u32;
+    let ref_y0 = 340u32;
+    let ref_dim = 32usize;
+    let mut ref_c = vec![[0.0_f32; 4]; ref_dim * ref_dim];
+    let mut ref_w = vec![0.0_f32; ref_dim * ref_dim];
+    let mut ref_p = vec![0.0_f32; ref_dim * ref_dim];
+    for ry in 0..ref_dim {
+        for rx in 0..ref_dim {
+            let gx = ref_x0 + rx as u32;
+            let gy = ref_y0 + ry as u32;
+            let idx = ry * ref_dim + rx;
+            if (200..800).contains(&gx) && (200..800).contains(&gy) {
+                ref_c[idx] = [
+                    u16_to_f32(wash_c[0]),
+                    u16_to_f32(wash_c[1]),
+                    u16_to_f32(wash_c[2]),
+                    u16_to_f32(wash_c[3]),
+                ];
+                ref_w[idx] = u16_to_f32(wash_w);
+            }
+            ref_p[idx] = saier_brush::sample_paper_height(
+                gx as i32,
+                gy as i32,
+                params.texture_kind,
+                params.texture_scale,
+                None,
+            );
+        }
+    }
+    saier_brush::diffuse_watercolor_buffers(
+        &mut ref_c, &mut ref_w, &ref_p, ref_dim, ref_dim, &params, false,
+    );
+    for gx in 604..=611u32 {
+        let gy = 356u32;
+        let coord = TileCoord {
+            x: (gx / TILE_SIZE) as i32,
+            y: (gy / TILE_SIZE) as i32,
+        };
+        let chunked_w = u16_to_f32(
+            big_media[&coord].get_pixel(gx % TILE_SIZE, gy % TILE_SIZE)[MEDIA_CH_WETNESS],
+        );
+        let ref_idx = ((gy - ref_y0) as usize) * ref_dim + ((gx - ref_x0) as usize);
+        assert!(
+            (chunked_w - ref_w[ref_idx]).abs() < 1e-4,
+            "chunk boundary seam mismatch at x={gx}: chunked={chunked_w}, unchunked={}",
+            ref_w[ref_idx]
+        );
+    }
+}

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use saier_brush::{BrushTextureKind, GlobalPressureCurve, PressureCurvePreset};
 use saier_scene::{
-    AdjustmentSpec, BlendMode, ColorGamut, LayerPaperTexture, NodeContent, NodeId,
+    AdjustmentSpec, BlendMode, ColorGamut, ImpastoLighting, LayerPaperTexture, NodeContent, NodeId,
     RenderingIntent, RulerLayerKind, SelectionOp, SoftProofProfile, TextAlign, TextLayerSpec,
     TextOrientation,
 };
@@ -59,6 +59,9 @@ pub struct MacLayerItem {
     pub ruler_grid_density: u8,
     pub ruler_angle_deg: f32,
     pub ruler_is_focused: bool,
+    pub has_wet_media: bool,
+    pub has_impasto_media: bool,
+    pub thumbnail_rev: u64,
 }
 
 /// Interactive canvas handle projected from a [`NodeContent::Ruler`] layer.
@@ -277,6 +280,12 @@ pub struct MacStudioSnapshot {
     pub brush_keep_opacity: bool,
     pub brush_pigment_mix: f32,
     pub brush_pigment_luminance_preserve: f32,
+    pub brush_water_amount: f32,
+    pub brush_water_diffusion: f32,
+    pub brush_granulation: f32,
+    pub brush_backrun_strength: f32,
+    pub brush_impasto_depth: f32,
+    pub brush_impasto_gloss: f32,
     pub brush_tilt_size: f32,
     pub brush_tilt_roundness: f32,
     pub brush_tilt_angle_follow: f32,
@@ -389,6 +398,12 @@ pub struct MacStudioSnapshot {
     pub soft_proof_gamut_warning: bool,
     pub soft_proof_simulate_paper_white: bool,
     pub soft_proof_rendering_intent: String,
+    pub impasto_lighting_enabled: bool,
+    pub impasto_lighting_azimuth_deg: f32,
+    pub impasto_lighting_elevation_deg: f32,
+    pub impasto_lighting_strength: f32,
+    pub impasto_lighting_specular: f32,
+    pub has_dryable_wet_media: bool,
 }
 
 /// JSON-deserializable commands dispatched from the macOS SwiftUI thin shell.
@@ -449,6 +464,24 @@ pub enum MacStudioCommand {
     SetBrushPigmentLuminancePreserve {
         value: f32,
     },
+    SetBrushWaterAmount {
+        value: f32,
+    },
+    SetBrushWaterDiffusion {
+        value: f32,
+    },
+    SetBrushGranulation {
+        value: f32,
+    },
+    SetBrushBackrunStrength {
+        value: f32,
+    },
+    SetBrushImpastoDepth {
+        value: f32,
+    },
+    SetBrushImpastoGloss {
+        value: f32,
+    },
     SetBrushTiltSize {
         value: f32,
     },
@@ -466,6 +499,25 @@ pub enum MacStudioCommand {
     },
     SelectBuiltinBrushTip {
         tip_id: String,
+    },
+    SelectBuiltinBrushPreset {
+        id: String,
+    },
+    DryActiveLayer,
+    DryAllLayers,
+    PreviewImpastoLighting {
+        enabled: bool,
+        azimuth_deg: f32,
+        elevation_deg: f32,
+        strength: f32,
+        specular: f32,
+    },
+    SetImpastoLighting {
+        enabled: bool,
+        azimuth_deg: f32,
+        elevation_deg: f32,
+        strength: f32,
+        specular: f32,
     },
     SetWatercolorDilution {
         value: f32,
@@ -1177,6 +1229,9 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
                 .as_ref()
                 .map_or(0.0, |r| r.angle_rad.to_degrees()),
             ruler_is_focused: vm.focused_ruler_layer == Some(l.id),
+            has_wet_media: l.has_wet_media,
+            has_impasto_media: l.has_impasto_media,
+            thumbnail_rev: ctrl.layer_thumbnail_revision(l.id),
         })
         .collect();
 
@@ -1365,6 +1420,12 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
         brush_keep_opacity: vm.brush_keep_opacity,
         brush_pigment_mix: vm.brush_pigment_mix,
         brush_pigment_luminance_preserve: vm.brush_pigment_luminance_preserve,
+        brush_water_amount: vm.brush_water_amount,
+        brush_water_diffusion: vm.brush_water_diffusion,
+        brush_granulation: vm.brush_granulation,
+        brush_backrun_strength: vm.brush_backrun_strength,
+        brush_impasto_depth: vm.brush_impasto_depth,
+        brush_impasto_gloss: vm.brush_impasto_gloss,
         brush_tilt_size: vm.brush_tilt_size,
         brush_tilt_roundness: vm.brush_tilt_roundness,
         brush_tilt_angle_follow: vm.brush_tilt_angle_follow,
@@ -1474,7 +1535,16 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
         animation,
         split_preview,
         stylus_backend: stylus_backend_to_str(vm.stylus_backend).to_owned(),
-        system_fonts: vm.system_fonts,
+        system_fonts: if vm.text_edit_overlay.is_some()
+            || vm
+                .layers
+                .iter()
+                .any(|l| l.is_active && l.text_spec.is_some())
+        {
+            vm.system_fonts
+        } else {
+            Vec::new()
+        },
         ruler_layers,
         ruler_drag_active: vm.ruler_drag_active,
         ruler_handle_hovered: vm.hovered_ruler_handle.is_some(),
@@ -1515,6 +1585,12 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
         soft_proof_simulate_paper_white: vm.soft_proof.simulate_paper_white,
         soft_proof_rendering_intent: rendering_intent_to_str(vm.soft_proof.rendering_intent)
             .to_owned(),
+        impasto_lighting_enabled: vm.impasto_lighting.enabled,
+        impasto_lighting_azimuth_deg: vm.impasto_lighting.azimuth_deg,
+        impasto_lighting_elevation_deg: vm.impasto_lighting.elevation_deg,
+        impasto_lighting_strength: vm.impasto_lighting.strength,
+        impasto_lighting_specular: vm.impasto_lighting.specular,
+        has_dryable_wet_media: vm.has_dryable_wet_media,
     }
 }
 
@@ -1565,6 +1641,20 @@ pub fn apply_mac_command(
         MacStudioCommand::SetBrushPigmentLuminancePreserve { value } => {
             StudioAction::SetBrushPigmentLuminancePreserve(value)
         }
+        MacStudioCommand::SetBrushWaterAmount { value } => StudioAction::SetBrushWaterAmount(value),
+        MacStudioCommand::SetBrushWaterDiffusion { value } => {
+            StudioAction::SetBrushWaterDiffusion(value)
+        }
+        MacStudioCommand::SetBrushGranulation { value } => StudioAction::SetBrushGranulation(value),
+        MacStudioCommand::SetBrushBackrunStrength { value } => {
+            StudioAction::SetBrushBackrunStrength(value)
+        }
+        MacStudioCommand::SetBrushImpastoDepth { value } => {
+            StudioAction::SetBrushImpastoDepth(value)
+        }
+        MacStudioCommand::SetBrushImpastoGloss { value } => {
+            StudioAction::SetBrushImpastoGloss(value)
+        }
         MacStudioCommand::SetBrushTiltSize { value } => StudioAction::SetBrushTiltSize(value),
         MacStudioCommand::SetBrushTiltRoundness { value } => {
             StudioAction::SetBrushTiltRoundness(value)
@@ -1579,6 +1669,37 @@ pub fn apply_mac_command(
         MacStudioCommand::SelectBuiltinBrushTip { tip_id } => {
             StudioAction::SelectBuiltinBrushTip(tip_id)
         }
+        MacStudioCommand::SelectBuiltinBrushPreset { id } => {
+            StudioAction::SelectBuiltinBrushPreset(id)
+        }
+        MacStudioCommand::DryActiveLayer => StudioAction::DryActiveLayer,
+        MacStudioCommand::DryAllLayers => StudioAction::DryAllLayers,
+        MacStudioCommand::PreviewImpastoLighting {
+            enabled,
+            azimuth_deg,
+            elevation_deg,
+            strength,
+            specular,
+        } => StudioAction::PreviewImpastoLighting(ImpastoLighting {
+            enabled,
+            azimuth_deg,
+            elevation_deg,
+            strength,
+            specular,
+        }),
+        MacStudioCommand::SetImpastoLighting {
+            enabled,
+            azimuth_deg,
+            elevation_deg,
+            strength,
+            specular,
+        } => StudioAction::SetImpastoLighting(ImpastoLighting {
+            enabled,
+            azimuth_deg,
+            elevation_deg,
+            strength,
+            specular,
+        }),
         MacStudioCommand::SetWatercolorDilution { value } => {
             StudioAction::SetWatercolorDilution(value)
         }
@@ -3029,5 +3150,153 @@ mod tests {
             serde_json::from_str(r#"{"type":"set_proof_rendering_intent","intent":"unknown"}"#)
                 .unwrap();
         assert!(!apply_mac_command(&mut ctrl, bad_intent, 800.0, 600.0));
+    }
+
+    #[test]
+    fn snapshot_and_commands_support_m9_02_media_physics_and_lighting() {
+        let mut ctrl = test_controller();
+        let snap0 = build_snapshot(&ctrl, 1);
+        assert_eq!(snap0.brush_water_amount, 0.0);
+        assert_eq!(snap0.brush_water_diffusion, 0.0);
+        assert_eq!(snap0.brush_granulation, 0.0);
+        assert_eq!(snap0.brush_backrun_strength, 0.0);
+        assert_eq!(snap0.brush_impasto_depth, 0.0);
+        assert_eq!(snap0.brush_impasto_gloss, 0.0);
+        assert!(snap0.impasto_lighting_enabled);
+        assert!((snap0.impasto_lighting_azimuth_deg - 315.0).abs() < 1e-4);
+        assert!((snap0.impasto_lighting_elevation_deg - 42.0).abs() < 1e-4);
+        assert!((snap0.impasto_lighting_strength - 1.0).abs() < 1e-4);
+        assert!((snap0.impasto_lighting_specular - 0.65).abs() < 1e-4);
+        assert!(snap0
+            .layers
+            .iter()
+            .all(|l| !l.has_wet_media && !l.has_impasto_media));
+
+        for (json_cmd, check_fn) in [
+            (
+                r#"{"type":"set_brush_water_amount","value":0.75}"#,
+                Box::new(|s: &MacStudioSnapshot| (s.brush_water_amount - 0.75).abs() < 1e-5)
+                    as Box<dyn Fn(&MacStudioSnapshot) -> bool>,
+            ),
+            (
+                r#"{"type":"set_brush_water_diffusion","value":1.8}"#,
+                Box::new(|s: &MacStudioSnapshot| (s.brush_water_diffusion - 1.0).abs() < 1e-5),
+            ),
+            (
+                r#"{"type":"set_brush_granulation","value":0.42}"#,
+                Box::new(|s: &MacStudioSnapshot| (s.brush_granulation - 0.42).abs() < 1e-5),
+            ),
+            (
+                r#"{"type":"set_brush_backrun_strength","value":-0.3}"#,
+                Box::new(|s: &MacStudioSnapshot| s.brush_backrun_strength.abs() < 1e-5),
+            ),
+            (
+                r#"{"type":"set_brush_impasto_depth","value":0.88}"#,
+                Box::new(|s: &MacStudioSnapshot| (s.brush_impasto_depth - 0.88).abs() < 1e-5),
+            ),
+            (
+                r#"{"type":"set_brush_impasto_gloss","value":0.51}"#,
+                Box::new(|s: &MacStudioSnapshot| (s.brush_impasto_gloss - 0.51).abs() < 1e-5),
+            ),
+        ] {
+            let cmd: MacStudioCommand = serde_json::from_str(json_cmd).unwrap();
+            assert!(apply_mac_command(&mut ctrl, cmd, 800.0, 600.0));
+            let snap = build_snapshot(&ctrl, 2);
+            assert!(check_fn(&snap), "failed check for {json_cmd}");
+        }
+
+        let preset_cmd: MacStudioCommand =
+            serde_json::from_str(r#"{"type":"select_builtin_brush_preset","id":"impasto_oil"}"#)
+                .unwrap();
+        assert!(apply_mac_command(&mut ctrl, preset_cmd, 800.0, 600.0));
+        let snap_oil = build_snapshot(&ctrl, 3);
+        assert!(snap_oil.brush_impasto_depth > 0.7);
+        assert!(snap_oil.brush_impasto_gloss > 0.4);
+
+        let light_cmd: MacStudioCommand = serde_json::from_str(
+            r#"{"type":"set_impasto_lighting","enabled":false,"azimuth_deg":135.0,"elevation_deg":60.0,"strength":2.2,"specular":1.5}"#,
+        )
+        .unwrap();
+        assert!(apply_mac_command(&mut ctrl, light_cmd, 800.0, 600.0));
+        let snap_light = build_snapshot(&ctrl, 4);
+        assert!(!snap_light.impasto_lighting_enabled);
+        assert!((snap_light.impasto_lighting_azimuth_deg - 135.0).abs() < 1e-4);
+        assert!((snap_light.impasto_lighting_elevation_deg - 60.0).abs() < 1e-4);
+        assert!((snap_light.impasto_lighting_strength - 2.2).abs() < 1e-4);
+        assert!((snap_light.impasto_lighting_specular - 1.5).abs() < 1e-4);
+
+        assert!(!snap_light.has_dryable_wet_media);
+
+        let preview_cmd: MacStudioCommand = serde_json::from_str(
+            r#"{"type":"preview_impasto_lighting","enabled":true,"azimuth_deg":45.0,"elevation_deg":50.0,"strength":1.8,"specular":0.9}"#,
+        )
+        .unwrap();
+        assert!(apply_mac_command(&mut ctrl, preview_cmd, 800.0, 600.0));
+        let snap_preview = build_snapshot(&ctrl, 5);
+        assert!(snap_preview.impasto_lighting_enabled);
+        assert!((snap_preview.impasto_lighting_azimuth_deg - 45.0).abs() < 1e-4);
+        assert!((snap_preview.impasto_lighting_elevation_deg - 50.0).abs() < 1e-4);
+        assert!((snap_preview.impasto_lighting_strength - 1.8).abs() < 1e-4);
+        assert!((snap_preview.impasto_lighting_specular - 0.9).abs() < 1e-4);
+
+        let undo_cmd: MacStudioCommand = serde_json::from_str(r#"{"type":"undo"}"#).unwrap();
+        assert!(apply_mac_command(&mut ctrl, undo_cmd, 800.0, 600.0));
+        let snap_undone = build_snapshot(&ctrl, 6);
+        assert!(snap_undone.impasto_lighting_enabled);
+        assert!((snap_undone.impasto_lighting_azimuth_deg - 315.0).abs() < 1e-4);
+
+        let dry_cmd: MacStudioCommand =
+            serde_json::from_str(r#"{"type":"dry_active_layer"}"#).unwrap();
+        assert!(apply_mac_command(&mut ctrl, dry_cmd, 800.0, 600.0));
+        let dry_all_cmd: MacStudioCommand =
+            serde_json::from_str(r#"{"type":"dry_all_layers"}"#).unwrap();
+        assert!(apply_mac_command(&mut ctrl, dry_all_cmd, 800.0, 600.0));
+    }
+
+    #[test]
+    fn snapshot_tracks_per_layer_thumbnail_revisions_and_omits_idle_system_fonts() {
+        let mut ctrl = test_controller();
+        let add_cmd: MacStudioCommand =
+            serde_json::from_str(r#"{"type":"add_raster_layer"}"#).unwrap();
+        assert!(apply_mac_command(&mut ctrl, add_cmd, 800.0, 600.0));
+
+        let snap_before = build_snapshot(&ctrl, 1);
+        assert!(
+            snap_before.system_fonts.is_empty(),
+            "non-text raster snapshots should not serialize system_fonts"
+        );
+        let active_before = snap_before.layers.iter().find(|l| l.is_active).unwrap();
+        let inactive_revs: Vec<(u64, u64)> = snap_before
+            .layers
+            .iter()
+            .filter(|l| l.id != active_before.id)
+            .map(|l| (l.id, l.thumbnail_rev))
+            .collect();
+        assert!(!inactive_revs.is_empty());
+
+        let reset_cmd: MacStudioCommand = serde_json::from_str(r#"{"type":"reset_view"}"#).unwrap();
+        assert!(apply_mac_command(&mut ctrl, reset_cmd, 800.0, 600.0));
+        ctrl.begin_pointer(400.0, 300.0, 0.9, 10.0);
+        ctrl.move_pointer(440.0, 320.0, 0.9, 26.0);
+        ctrl.end_pointer();
+        ctrl.refresh_active_layer_thumbnail();
+
+        let snap_after = build_snapshot(&ctrl, 2);
+        let active_after = snap_after
+            .layers
+            .iter()
+            .find(|l| l.id == active_before.id)
+            .unwrap();
+        assert!(
+            active_after.thumbnail_rev > active_before.thumbnail_rev,
+            "active layer thumbnail_rev must increment after painting"
+        );
+        for (id, prev_rev) in inactive_revs {
+            let cur = snap_after.layers.iter().find(|l| l.id == id).unwrap();
+            assert_eq!(
+                cur.thumbnail_rev, prev_rev,
+                "untouched layer {id} thumbnail_rev must remain unchanged"
+            );
+        }
     }
 }

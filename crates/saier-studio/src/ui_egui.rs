@@ -2651,6 +2651,106 @@ fn render_brush_properties_section(
                 |v| actions.push(StudioAction::SetBrushPigmentLuminancePreserve(v)),
             );
         }
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(loc.pick("物理介质快速预设", "Media & Pigment Presets"))
+                .size(10.5)
+                .color(p.text_muted),
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+            for (preset_id, label) in
+                saier_studio::controller::StudioController::builtin_media_presets(loc)
+            {
+                if ui.small_button(RichText::new(label).size(10.0)).clicked() {
+                    actions.push(StudioAction::SelectBuiltinBrushPreset(preset_id.to_owned()));
+                }
+            }
+        });
+
+        egui::CollapsingHeader::new(
+            RichText::new(loc.pick("水彩物理 (纸面扩散)", "Watercolor Physics"))
+                .size(10.5)
+                .color(p.accent),
+        )
+        .default_open(
+            vm.tool == ActiveTool::Watercolor
+                || vm.brush_water_amount > 1e-4
+                || vm.brush_water_diffusion > 1e-4
+                || vm.brush_granulation > 1e-4
+                || vm.brush_backrun_strength > 1e-4,
+        )
+        .show(ui, |ui| {
+            let mut water_amount = vm.brush_water_amount;
+            slider_row(
+                ui,
+                p,
+                loc.pick("含水量", "Water Amount"),
+                &format!("{:.0}%", water_amount * 100.0),
+                &mut water_amount,
+                0.0..=1.0,
+                |v| actions.push(StudioAction::SetBrushWaterAmount(v)),
+            );
+            let mut water_diffusion = vm.brush_water_diffusion;
+            slider_row(
+                ui,
+                p,
+                loc.pick("纸面扩散", "Water Diffusion"),
+                &format!("{:.0}%", water_diffusion * 100.0),
+                &mut water_diffusion,
+                0.0..=1.0,
+                |v| actions.push(StudioAction::SetBrushWaterDiffusion(v)),
+            );
+            let mut granulation = vm.brush_granulation;
+            slider_row(
+                ui,
+                p,
+                loc.pick("纸纹沉淀", "Paper Granulation"),
+                &format!("{:.0}%", granulation * 100.0),
+                &mut granulation,
+                0.0..=1.0,
+                |v| actions.push(StudioAction::SetBrushGranulation(v)),
+            );
+            let mut backrun = vm.brush_backrun_strength;
+            slider_row(
+                ui,
+                p,
+                loc.pick("水痕回流", "Backrun / Water Ring"),
+                &format!("{:.0}%", backrun * 100.0),
+                &mut backrun,
+                0.0..=1.0,
+                |v| actions.push(StudioAction::SetBrushBackrunStrength(v)),
+            );
+        });
+
+        egui::CollapsingHeader::new(
+            RichText::new(loc.pick("厚涂浮雕 (油画/刮刀)", "Impasto Relief"))
+                .size(10.5)
+                .color(p.accent),
+        )
+        .default_open(vm.brush_impasto_depth > 1e-4 || vm.brush_impasto_gloss > 1e-4)
+        .show(ui, |ui| {
+            let mut depth = vm.brush_impasto_depth;
+            slider_row(
+                ui,
+                p,
+                loc.pick("厚涂堆积", "Impasto Depth"),
+                &format!("{:.0}%", depth * 100.0),
+                &mut depth,
+                0.0..=1.0,
+                |v| actions.push(StudioAction::SetBrushImpastoDepth(v)),
+            );
+            let mut gloss = vm.brush_impasto_gloss;
+            slider_row(
+                ui,
+                p,
+                loc.pick("颜料光泽", "Paint Gloss"),
+                &format!("{:.0}%", gloss * 100.0),
+                &mut gloss,
+                0.0..=1.0,
+                |v| actions.push(StudioAction::SetBrushImpastoGloss(v)),
+            );
+        });
         let mut keep_op = vm.brush_keep_opacity;
         if ui
             .checkbox(
@@ -4106,6 +4206,148 @@ fn render_layers_section(
                     },
                 );
             }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 3.0);
+                if ui
+                    .add_enabled(
+                        active.has_wet_media,
+                        egui::Button::new(
+                            RichText::new(loc.pick("吹干图层", "Dry Layer")).size(10.5),
+                        ),
+                    )
+                    .on_hover_text(loc.pick(
+                        "吹干当前图层的水彩湿度（保留厚涂凹凸）",
+                        "Dry wet watercolor on the active layer (preserves impasto height)",
+                    ))
+                    .clicked()
+                {
+                    actions.push(StudioAction::DryActiveLayer);
+                }
+                if active.has_wet_media {
+                    ui.label(
+                        RichText::new(loc.pick("未干水彩", "Wet"))
+                            .size(10.0)
+                            .color(p.accent),
+                    );
+                }
+                if active.has_impasto_media {
+                    ui.label(
+                        RichText::new(loc.pick("含厚涂浮雕", "Impasto"))
+                            .size(10.0)
+                            .color(p.text_muted),
+                    );
+                }
+            });
+            egui::CollapsingHeader::new(
+                RichText::new(loc.pick("厚涂光照", "Impasto Lighting"))
+                    .size(10.5)
+                    .color(p.accent),
+            )
+            .default_open(false)
+            .show(ui, |ui| {
+                let mut lighting = vm.impasto_lighting;
+                let mut preview_changed = false;
+                let mut commit_now = false;
+                if ui
+                    .checkbox(
+                        &mut lighting.enabled,
+                        RichText::new(loc.pick("厚涂浮雕光照", "Impasto Relief Shading"))
+                            .size(10.5),
+                    )
+                    .changed()
+                {
+                    commit_now = true;
+                }
+                let mut azimuth = lighting.azimuth_deg;
+                let (az_changed, az_resp) = slider_row_response(
+                    ui,
+                    p,
+                    loc.pick("光照方位角", "Light Azimuth"),
+                    &format!("{azimuth:.0}°"),
+                    &mut azimuth,
+                    0.0..=360.0,
+                );
+                if az_changed {
+                    lighting.azimuth_deg = azimuth;
+                    if az_resp.dragged() {
+                        preview_changed = true;
+                    } else {
+                        commit_now = true;
+                    }
+                }
+                if az_resp.drag_stopped() {
+                    commit_now = true;
+                }
+
+                let mut elevation = lighting.elevation_deg;
+                let (el_changed, el_resp) = slider_row_response(
+                    ui,
+                    p,
+                    loc.pick("光照仰角", "Light Elevation"),
+                    &format!("{elevation:.0}°"),
+                    &mut elevation,
+                    10.0..=85.0,
+                );
+                if el_changed {
+                    lighting.elevation_deg = elevation;
+                    if el_resp.dragged() {
+                        preview_changed = true;
+                    } else {
+                        commit_now = true;
+                    }
+                }
+                if el_resp.drag_stopped() {
+                    commit_now = true;
+                }
+
+                let mut strength = lighting.strength;
+                let (st_changed, st_resp) = slider_row_response(
+                    ui,
+                    p,
+                    loc.pick("浮雕强度", "Relief Strength"),
+                    &format!("{:.0}%", strength * 100.0),
+                    &mut strength,
+                    0.0..=3.0,
+                );
+                if st_changed {
+                    lighting.strength = strength;
+                    if st_resp.dragged() {
+                        preview_changed = true;
+                    } else {
+                        commit_now = true;
+                    }
+                }
+                if st_resp.drag_stopped() {
+                    commit_now = true;
+                }
+
+                let mut specular = lighting.specular;
+                let (sp_changed, sp_resp) = slider_row_response(
+                    ui,
+                    p,
+                    loc.pick("高光强度", "Specular"),
+                    &format!("{:.0}%", specular * 100.0),
+                    &mut specular,
+                    0.0..=2.0,
+                );
+                if sp_changed {
+                    lighting.specular = specular;
+                    if sp_resp.dragged() {
+                        preview_changed = true;
+                    } else {
+                        commit_now = true;
+                    }
+                }
+                if sp_resp.drag_stopped() {
+                    commit_now = true;
+                }
+
+                if commit_now {
+                    actions.push(StudioAction::SetImpastoLighting(lighting));
+                } else if preview_changed {
+                    actions.push(StudioAction::PreviewImpastoLighting(lighting));
+                }
+            });
         }
         if vm.selected_layer_ids.len() >= 2 {
             ui.horizontal_wrapped(|ui| {
@@ -4731,6 +4973,20 @@ fn render_layers_section(
                                                     RichText::new(badge).color(p.accent).size(9.5),
                                                 );
                                             }
+                                            if layer.has_wet_media {
+                                                ui.label(
+                                                    RichText::new(loc.pick("[湿]", "[Wet]"))
+                                                        .color(p.accent)
+                                                        .size(9.5),
+                                                );
+                                            }
+                                            if layer.has_impasto_media {
+                                                ui.label(
+                                                    RichText::new(loc.pick("[厚]", "[Imp]"))
+                                                        .color(p.text_muted)
+                                                        .size(9.5),
+                                                );
+                                            }
                                             let is_renaming = state
                                                 .renaming_layer
                                                 .as_ref()
@@ -4969,6 +5225,16 @@ fn modern_slider(
     range: std::ops::RangeInclusive<f32>,
     step: Option<f32>,
 ) -> bool {
+    modern_slider_response(ui, p, val, range, step).0
+}
+
+fn modern_slider_response(
+    ui: &mut Ui,
+    p: &ThemePalette,
+    val: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: Option<f32>,
+) -> (bool, egui::Response) {
     let min = *range.start();
     let max = *range.end();
     let span = (max - min).max(1e-6);
@@ -5042,7 +5308,29 @@ fn modern_slider(
         painter.circle_stroke(Pos2::new(thumb_x, cy), r, thumb_stroke);
     }
 
-    changed
+    (changed, resp)
+}
+
+fn slider_row_response(
+    ui: &mut Ui,
+    p: &ThemePalette,
+    label: &str,
+    value_text: &str,
+    val: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+) -> (bool, egui::Response) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(11.0).color(p.text_muted));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new(value_text)
+                    .monospace()
+                    .size(11.0)
+                    .color(p.text_primary),
+            );
+        });
+    });
+    modern_slider_response(ui, p, val, range, None)
 }
 
 fn slider_row(

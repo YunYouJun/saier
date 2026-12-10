@@ -18,9 +18,10 @@ pub use color::{
     PreparedIccTransform,
 };
 pub use compositor::{
-    blend_premul_pixel, build_curve_lut, composite_roi, composite_roi_split_around_layer,
-    composite_roi_with_grid, composite_roi_with_layer_override, composite_roi_with_overrides,
-    sample_curve_lut, sample_layer_paper_texture_factor, ActiveLayerCompositeCache,
+    apply_impasto_relief_to_buffer, blend_premul_pixel, build_curve_lut, composite_roi,
+    composite_roi_split_around_layer, composite_roi_with_grid, composite_roi_with_layer_override,
+    composite_roi_with_media_override, composite_roi_with_overrides, sample_curve_lut,
+    sample_layer_paper_texture_factor, ActiveLayerCompositeCache,
 };
 pub use flood_fill::{
     compute_fill_spread_field, compute_flood_fill_mask_rgba, eval_fill_spread_alpha,
@@ -42,10 +43,11 @@ pub use tile::{
     downsample_rgba8_area_subrect, f32_to_u16, finalize_thumbnail_accum, linear_to_srgb_f32,
     linear_to_srgb_u8, srgb_to_linear_f32, srgb_u8_to_linear, u16_to_f32, TileBuffer, TileEntry,
     TileEvictionReport, TilePool, TilePoolBudget, TilePoolStats, TileResidency, TileSource,
-    UnpromotedTileSource, TILE_CPU_BYTES,
+    UnpromotedTileSource, MEDIA_CH_GLOSS, MEDIA_CH_HEIGHT, MEDIA_CH_PRESENCE, MEDIA_CH_WETNESS,
+    TILE_CPU_BYTES,
 };
 pub use types::{
-    Affine2D, BlendMode, ColorGamut, ColorProfile, NodeId, OutputColorSpace, Rect, RectU32,
-    RenderingIntent, RevisionId, SemanticMeta, SemanticRole, SoftProofConfig, SoftProofProfile,
-    TileCoord, TileId, TILE_SIZE,
+    Affine2D, BlendMode, ColorGamut, ColorProfile, ImpastoLighting, NodeId, OutputColorSpace, Rect,
+    RectU32, RenderingIntent, RevisionId, SemanticMeta, SemanticRole, SoftProofConfig,
+    SoftProofProfile, TileCoord, TileId, TILE_SIZE,
 };

@@ -38,7 +38,7 @@ title: 主流绘画软件对比
 - **云绘补齐了什么**：
   1. **原生跨越 macOS 与 Web**：不需要再在 Mac 上折腾虚拟机或转译层，Apple Silicon Mac 与浏览器开箱即用；
   2. **原生延时与轨迹录制**：画完即可导出纯净无遮挡的 30s / 逐笔轨迹视频，不再依赖 OBS 录屏软件；
-  3. **现代工程安全与 AI 协同**：支持 SQLite WAL `.saier` 60 秒后台自动保存、`.myb` / `.abr` / `.saierbrush` 导入、多图层 PSD 互通，以及原生 21 工具 MCP AI 协同。
+  3. **现代 Windows 原生体验与工程安全**：支持 `wintab32.dll` + Windows Ink 高频双栈切换、Win32 COM 原生文件对话框、全透明 PNG/`CF_DIBV5` 系统剪贴板互贴（告别跨软件复制丢 Alpha 变黑/白底）、单实例标签页打开、SQLite WAL `.saier` 60 秒后台自动保存、`.myb` / `.abr` / `.saierbrush` 导入、多图层 PSD 互通，以及原生 21 工具 MCP AI 协同。
 
 ### 2. 对比 Procreate：走出单一平板生态，把“纯画布体验”带到全桌面与浏览器
 

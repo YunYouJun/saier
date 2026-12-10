@@ -75,6 +75,12 @@ LangString LaunchNow ${LANG_ENGLISH} "Launch Saier Studio"
 LangString ProjectTypeDesc ${LANG_SIMPCHINESE} "云绘工程文件"
 LangString ProjectTypeDesc ${LANG_ENGLISH} "Saier Studio Project"
 
+LangString BrushTypeDesc ${LANG_SIMPCHINESE} "云绘笔刷包"
+LangString BrushTypeDesc ${LANG_ENGLISH} "Saier Brush Package"
+
+LangString PsdTypeDesc ${LANG_SIMPCHINESE} "Adobe Photoshop 文档 (用云绘打开)"
+LangString PsdTypeDesc ${LANG_ENGLISH} "Adobe Photoshop Document (Saier)"
+
 Function .onInit
   !insertmacro MUI_LANGDLL_DISPLAY
 FunctionEnd
@@ -100,11 +106,33 @@ Section "MainApplication" SecMain
   CreateShortcut "$SMPROGRAMS\$(ShortcutName)\$(UninstallLabel).lnk" "$INSTDIR\Uninstall.exe" "" "$INSTDIR\AppIcon.ico" 0
   CreateShortcut "$DESKTOP\$(ShortcutName).lnk" "$INSTDIR\saier-studio.exe" "" "$INSTDIR\saier-studio.exe" 0
 
-  ; Per-user .saier file association
+  ; Per-user .saier and .saierbrush file associations + non-destructive .psd OpenWith
   WriteRegStr HKCU "Software\Classes\.saier" "" "SaierStudio.Project"
   WriteRegStr HKCU "Software\Classes\SaierStudio.Project" "" "$(ProjectTypeDesc)"
   WriteRegStr HKCU "Software\Classes\SaierStudio.Project\DefaultIcon" "" "$INSTDIR\saier-studio.exe,0"
   WriteRegStr HKCU "Software\Classes\SaierStudio.Project\shell\open\command" "" '"$INSTDIR\saier-studio.exe" "%1"'
+
+  WriteRegStr HKCU "Software\Classes\.saierbrush" "" "SaierStudio.BrushPackage"
+  WriteRegStr HKCU "Software\Classes\SaierStudio.BrushPackage" "" "$(BrushTypeDesc)"
+  WriteRegStr HKCU "Software\Classes\SaierStudio.BrushPackage\DefaultIcon" "" "$INSTDIR\saier-studio.exe,0"
+  WriteRegStr HKCU "Software\Classes\SaierStudio.BrushPackage\shell\open\command" "" '"$INSTDIR\saier-studio.exe" "%1"'
+
+  WriteRegStr HKCU "Software\Classes\.psd\OpenWithProgids" "SaierStudio.Psd" ""
+  WriteRegStr HKCU "Software\Classes\SaierStudio.Psd" "" "$(PsdTypeDesc)"
+  WriteRegStr HKCU "Software\Classes\SaierStudio.Psd\DefaultIcon" "" "$INSTDIR\saier-studio.exe,0"
+  WriteRegStr HKCU "Software\Classes\SaierStudio.Psd\shell\open\command" "" '"$INSTDIR\saier-studio.exe" "%1"'
+
+  WriteRegStr HKCU "Software\Classes\Applications\saier-studio.exe" "FriendlyAppName" "$(BrandName)"
+  WriteRegStr HKCU "Software\Classes\Applications\saier-studio.exe\DefaultIcon" "" "$INSTDIR\saier-studio.exe,0"
+  WriteRegStr HKCU "Software\Classes\Applications\saier-studio.exe\shell\open\command" "" '"$INSTDIR\saier-studio.exe" "%1"'
+  WriteRegStr HKCU "Software\Classes\Applications\saier-studio.exe\SupportedTypes" ".saier" ""
+  WriteRegStr HKCU "Software\Classes\Applications\saier-studio.exe\SupportedTypes" ".saierbrush" ""
+  WriteRegStr HKCU "Software\Classes\Applications\saier-studio.exe\SupportedTypes" ".psd" ""
+  WriteRegStr HKCU "Software\Classes\Applications\saier-studio.exe\SupportedTypes" ".png" ""
+  WriteRegStr HKCU "Software\Classes\Applications\saier-studio.exe\SupportedTypes" ".jpg" ""
+  WriteRegStr HKCU "Software\Classes\Applications\saier-studio.exe\SupportedTypes" ".jpeg" ""
+  WriteRegStr HKCU "Software\Classes\Applications\saier-studio.exe\SupportedTypes" ".webp" ""
+  WriteRegStr HKCU "Software\Classes\Applications\saier-studio.exe\SupportedTypes" ".bmp" ""
 
   ; Install location & Uninstall metadata
   WriteRegStr HKCU "Software\SaierStudio" "InstallDir" "$INSTDIR"
@@ -144,6 +172,11 @@ Section "Uninstall"
 
   DeleteRegKey HKCU "Software\Classes\.saier"
   DeleteRegKey HKCU "Software\Classes\SaierStudio.Project"
+  DeleteRegKey HKCU "Software\Classes\.saierbrush"
+  DeleteRegKey HKCU "Software\Classes\SaierStudio.BrushPackage"
+  DeleteRegValue HKCU "Software\Classes\.psd\OpenWithProgids" "SaierStudio.Psd"
+  DeleteRegKey HKCU "Software\Classes\SaierStudio.Psd"
+  DeleteRegKey HKCU "Software\Classes\Applications\saier-studio.exe"
   DeleteRegKey HKCU "${UNINSTALL_KEY}"
   DeleteRegKey HKCU "Software\SaierStudio"
 

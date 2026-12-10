@@ -2717,6 +2717,8 @@ pub struct StudioController {
     recent_thumbnails: HashMap<String, (u32, u32, Vec<u8>)>,
     recent_thumbs_revision: u64,
     clipboard: Option<ClipboardBuffer>,
+    sync_os_clipboard: bool,
+    clipboard_os_seq: Option<u32>,
     tabs: Vec<DocumentTabSnapshot>,
     active_tab_index: usize,
     next_tab_id: u64,
@@ -3152,6 +3154,8 @@ impl StudioController {
             recent_thumbnails: HashMap::new(),
             recent_thumbs_revision: 0,
             clipboard: None,
+            sync_os_clipboard: false,
+            clipboard_os_seq: None,
             tabs: vec![DocumentTabSnapshot::placeholder(
                 1,
                 1,
@@ -6218,7 +6222,8 @@ impl StudioController {
             onboarding_completed: self.onboarding_completed,
             onboarding_step: self.onboarding_step,
             show_welcome_on_startup: self.show_welcome_on_startup,
-            has_clipboard: self.clipboard.is_some(),
+            has_clipboard: self.clipboard.is_some()
+                || (self.sync_os_clipboard && crate::os_clipboard::has_clipboard_image()),
             tabs: self
                 .tabs
                 .iter()
@@ -6806,64 +6811,7 @@ impl StudioController {
             }
             StudioAction::ImportBrushPackage => {
                 let pkg_path = self.brush_package_path.clone();
-                match std::fs::read_to_string(&pkg_path)
-                    .map_err(|e| e.to_string())
-                    .and_then(|json| parse_brush_package_json(&json).map_err(|e| e.to_string()))
-                {
-                    Ok(decoded) => {
-                        for tip in decoded.tips {
-                            self.custom_tips.insert(tip.id.clone(), tip);
-                        }
-                        if let Some(first) = decoded.presets.first().cloned() {
-                            self.brush_radius = first.base_radius.clamp(1.0, 256.0);
-                            self.brush_opacity = first.opacity.clamp(0.05, 1.0);
-                            self.brush_hardness = first.hardness.clamp(0.0, 1.0);
-                            self.brush_texture = first.texture_kind;
-                            self.brush_texture_strength = first.texture_strength.clamp(0.0, 1.0);
-                            self.brush_roundness = first.roundness.clamp(0.05, 1.0);
-                            self.brush_rotation = first.rotation;
-                            self.brush_angle_follow = first.angle_follow;
-                            self.brush_scatter = first.scatter.clamp(0.0, 4.0);
-                            self.brush_size_jitter = first.size_jitter.clamp(0.0, 1.0);
-                            self.brush_angle_jitter = first.angle_jitter.clamp(0.0, 1.0);
-                            self.brush_min_size = first.pressure_size.min.clamp(0.0, 1.0);
-                            self.brush_min_density = first.pressure_opacity.min.clamp(0.0, 1.0);
-                            self.brush_blending = first.blending.clamp(0.0, 1.0);
-                            self.brush_color_amount = first.color_amount.clamp(0.0, 1.0);
-                            self.brush_keep_opacity = first.keep_opacity;
-                            self.brush_pigment_mix = first.pigment_mix.clamp(0.0, 1.0);
-                            self.brush_pigment_luminance_preserve =
-                                first.pigment_luminance_preserve.clamp(0.0, 1.0);
-                            self.brush_tilt_size = first.tilt_size.clamp(0.0, 2.0);
-                            self.brush_tilt_roundness = first.tilt_roundness.clamp(0.0, 1.0);
-                            self.brush_tilt_angle_follow = first.tilt_angle_follow.clamp(0.0, 1.0);
-                            self.brush_tilt_scatter = first.tilt_scatter.clamp(0.0, 2.0);
-                            self.brush_tilt_texture_density =
-                                first.tilt_texture_density.clamp(0.0, 1.0);
-                            self.brush_tilt_overridden = true;
-                            self.active_tip_id = first.tip_id.clone();
-                            self.active_custom_preset_id = Some(first.id.clone());
-                            self.custom_presets.retain(|p| p.id != first.id);
-                            self.custom_presets.push(first.clone());
-                            let stamp = self.lww_clock.tick();
-                            let brush_id = first.id.clone();
-                            self.record_brush_preset_in_library(&first, stamp);
-                            self.persist_sync_domain(SyncDomain::Brushes, Some(&brush_id));
-                            self.save_active_tool_profile();
-                            self.status_message = format!(
-                                "{}: {}",
-                                loc.pick("已导入笔刷包", "Imported brush package"),
-                                first.name
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        self.status_message = format!(
-                            "{}: {e}",
-                            loc.pick("导入笔刷包失败", "Brush package import failed")
-                        );
-                    }
-                }
+                self.import_brush_package_from_path(&pkg_path);
             }
             StudioAction::SetStabilizer(s) => {
                 let s = s.clamp(0.0, 1.0);
@@ -20761,6 +20709,67 @@ impl StudioController {
         self.active_popover = ActivePopover::None;
     }
 
+    fn import_brush_package_from_path(&mut self, path: &Path) {
+        let loc = self.locale;
+        match std::fs::read_to_string(path)
+            .map_err(|e| e.to_string())
+            .and_then(|json| parse_brush_package_json(&json).map_err(|e| e.to_string()))
+        {
+            Ok(decoded) => {
+                for tip in decoded.tips {
+                    self.custom_tips.insert(tip.id.clone(), tip);
+                }
+                if let Some(first) = decoded.presets.first().cloned() {
+                    self.brush_radius = first.base_radius.clamp(1.0, 256.0);
+                    self.brush_opacity = first.opacity.clamp(0.05, 1.0);
+                    self.brush_hardness = first.hardness.clamp(0.0, 1.0);
+                    self.brush_texture = first.texture_kind;
+                    self.brush_texture_strength = first.texture_strength.clamp(0.0, 1.0);
+                    self.brush_roundness = first.roundness.clamp(0.05, 1.0);
+                    self.brush_rotation = first.rotation;
+                    self.brush_angle_follow = first.angle_follow;
+                    self.brush_scatter = first.scatter.clamp(0.0, 4.0);
+                    self.brush_size_jitter = first.size_jitter.clamp(0.0, 1.0);
+                    self.brush_angle_jitter = first.angle_jitter.clamp(0.0, 1.0);
+                    self.brush_min_size = first.pressure_size.min.clamp(0.0, 1.0);
+                    self.brush_min_density = first.pressure_opacity.min.clamp(0.0, 1.0);
+                    self.brush_blending = first.blending.clamp(0.0, 1.0);
+                    self.brush_color_amount = first.color_amount.clamp(0.0, 1.0);
+                    self.brush_keep_opacity = first.keep_opacity;
+                    self.brush_pigment_mix = first.pigment_mix.clamp(0.0, 1.0);
+                    self.brush_pigment_luminance_preserve =
+                        first.pigment_luminance_preserve.clamp(0.0, 1.0);
+                    self.brush_tilt_size = first.tilt_size.clamp(0.0, 2.0);
+                    self.brush_tilt_roundness = first.tilt_roundness.clamp(0.0, 1.0);
+                    self.brush_tilt_angle_follow = first.tilt_angle_follow.clamp(0.0, 1.0);
+                    self.brush_tilt_scatter = first.tilt_scatter.clamp(0.0, 2.0);
+                    self.brush_tilt_texture_density = first.tilt_texture_density.clamp(0.0, 1.0);
+                    self.brush_tilt_overridden = true;
+                    self.active_tip_id = first.tip_id.clone();
+                    self.active_custom_preset_id = Some(first.id.clone());
+                    self.custom_presets.retain(|p| p.id != first.id);
+                    self.custom_presets.push(first.clone());
+                    let stamp = self.lww_clock.tick();
+                    let brush_id = first.id.clone();
+                    self.record_brush_preset_in_library(&first, stamp);
+                    self.persist_sync_domain(SyncDomain::Brushes, Some(&brush_id));
+                    self.save_active_tool_profile();
+                    self.status_message = format!(
+                        "{}: {}",
+                        loc.pick("已导入笔刷包", "Imported brush package"),
+                        first.name
+                    );
+                }
+            }
+            Err(e) => {
+                self.status_message = format!(
+                    "{}: {e}",
+                    loc.pick("导入笔刷包失败", "Brush package import failed")
+                );
+            }
+        }
+    }
+
     fn handle_drop_file(&mut self, path: &Path, viewport_w: f32, viewport_h: f32) {
         let ext = path
             .extension()
@@ -20771,6 +20780,7 @@ impl StudioController {
             "saier" | "sqlite" | "db" | "psd" | "sai2" => {
                 self.open_recent_artwork_path(path, viewport_w, viewport_h);
             }
+            "saierbrush" => self.import_brush_package_from_path(path),
             "png" | "jpg" | "jpeg" | "webp" | "bmp" => self.import_image_as_layer(path),
             _ => {
                 self.status_message = format!(
@@ -20899,6 +20909,20 @@ impl StudioController {
             origin_y: bounds.y,
             pixels,
         });
+        if self.sync_os_clipboard {
+            if let Some(ref clip) = self.clipboard {
+                let os_img = crate::os_clipboard::OsClipboardImage {
+                    width: clip.width,
+                    height: clip.height,
+                    rgba8: crate::os_clipboard::premul_linear_u16_to_straight_srgb_rgba8(
+                        &clip.pixels,
+                    ),
+                };
+                if let Ok(seq) = crate::os_clipboard::write_clipboard_image(&os_img) {
+                    self.clipboard_os_seq = seq;
+                }
+            }
+        }
         self.status_message = format!(
             "{} ({}×{})",
             loc.pick("已复制像素", "Copied pixels"),
@@ -21006,10 +21030,35 @@ impl StudioController {
 
     fn paste_clipboard(&mut self) {
         let loc = self.locale;
+        if self.sync_os_clipboard {
+            let os_seq = crate::os_clipboard::clipboard_sequence_number();
+            let use_os =
+                self.clipboard.is_none() || (os_seq.is_some() && os_seq != self.clipboard_os_seq);
+            if use_os {
+                if let Some(img) = crate::os_clipboard::read_clipboard_image() {
+                    let pixels =
+                        crate::os_clipboard::straight_srgb_rgba8_to_premul_linear_u16(&img.rgba8);
+                    let clip = ClipboardBuffer {
+                        width: img.width,
+                        height: img.height,
+                        origin_x: self.canvas_w.saturating_sub(img.width) / 2,
+                        origin_y: self.canvas_h.saturating_sub(img.height) / 2,
+                        pixels,
+                    };
+                    self.paste_clipboard_buffer(&clip);
+                    return;
+                }
+            }
+        }
         let Some(clip) = self.clipboard.clone() else {
             self.status_message = loc.pick("剪贴板为空", "Clipboard is empty").to_owned();
             return;
         };
+        self.paste_clipboard_buffer(&clip);
+    }
+
+    fn paste_clipboard_buffer(&mut self, clip: &ClipboardBuffer) {
+        let loc = self.locale;
         let mut tile_map: HashMap<TileCoord, TileBuffer> = HashMap::new();
         for row in 0..clip.height {
             let py = clip.origin_y + row;
@@ -21251,6 +21300,11 @@ impl StudioController {
                 self.locale.pick("图层已重命名", "Renamed layer")
             );
         }
+    }
+
+    /// Enables or disables synchronizing `Copy`/`Cut`/`Paste` with the OS image clipboard.
+    pub fn set_os_clipboard_enabled(&mut self, enabled: bool) {
+        self.sync_os_clipboard = enabled;
     }
 
     /// Attaches the desktop `wgpu` engine so large round brush strokes can use compute acceleration.

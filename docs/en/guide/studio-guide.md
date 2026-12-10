@@ -62,6 +62,17 @@ Desktop recording (`saier-timelapse`) is **commit-driven** and zero-overhead on 
 
 ---
 
+## Windows Native Tablet, Transparent Clipboard & Single-Instance Opening
+
+On Windows desktop (`Saier Studio`):
+
+- **Wintab32 + Windows Ink Dual Stack**: Zero-dependency `wintab32.dll` + high-frequency Windows Ink pointer history with live switching in Settings and automatic press-and-hold/ripple feedback suppression.
+- **Instant COM File Dialogs**: Open, Save, and Folder dialogs call Win32 COM `IFileOpenDialog` / `IFileSaveDialog` attached modally to the main `HWND` with zero console flash.
+- **Full-Alpha PNG & `CF_DIBV5` Clipboard**: Copy/Cut/Paste writes both registered `"PNG"` and `CF_DIBV5` (32-bit BGRA alpha), preserving soft anti-aliased edges cleanly when pasting across browsers, PureRef, QQ/WeChat, Photoshop, and CSP.
+- **Single-Instance Tab Routing**: Installing via the NSIS `setup.exe` associates `.saier` / `.saierbrush` / `.psd`, routing Explorer double-clicks cleanly into new tabs inside the running window.
+
+---
+
 ## Auto-Updater & Opt-Out Control
 
 On launch, Saier Studio silently checks `https://dl.yunle.fun/saier/studio-latest.json` (primary CDN with transitional jsDelivr / `raw.githubusercontent.com` mirror fallback) and verifies downloads via pure-Rust SHA-256 hashing before prompting to install.

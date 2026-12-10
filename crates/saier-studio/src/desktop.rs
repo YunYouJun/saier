@@ -2351,7 +2351,30 @@ fn handle_sdl_event(
     }
 }
 
+struct NativeDialogOwnerGuard;
+
+impl Drop for NativeDialogOwnerGuard {
+    fn drop(&mut self) {
+        saier_studio::native_dialog::set_native_dialog_owner_hwnd(0);
+    }
+}
+
 pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
+    let single_instance_host = if cfg!(target_os = "windows")
+        && std::env::var_os("SAIER_ALLOW_MULTI_INSTANCE").is_none()
+    {
+        match saier_studio::single_instance::SingleInstanceHost::try_acquire_or_forward_default(
+            initial_file.as_deref(),
+        ) {
+            saier_studio::single_instance::SingleInstanceAcquire::Primary(host) => Some(host),
+            saier_studio::single_instance::SingleInstanceAcquire::ForwardedToPrimary => {
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+
     let running_in_bundle = std::env::current_exe()
         .ok()
         .is_some_and(|p| saier_studio::is_macos_app_bundle_exe(&p));
@@ -2441,6 +2464,33 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
     }
 
     let init_metrics = query_window_metrics(&window);
+    let hwnd_usize: usize = {
+        use wgpu::rwh::{HasWindowHandle, RawWindowHandle};
+        window
+            .window_handle()
+            .ok()
+            .and_then(|h| match h.as_raw() {
+                RawWindowHandle::Win32(win32) => Some(win32.hwnd.get() as usize),
+                _ => None,
+            })
+            .unwrap_or(0)
+    };
+    saier_studio::native_dialog::set_native_dialog_owner_hwnd(hwnd_usize);
+    let _native_dialog_owner_guard = NativeDialogOwnerGuard;
+    let single_instance_wake_type: u32 = if let Some(ref host) = single_instance_host {
+        let wake_type = unsafe { sdl3::sys::events::SDL_RegisterEvents(1) };
+        if wake_type != 0 {
+            host.set_wake_callback(move || unsafe {
+                let mut sdl_ev: sdl3::sys::events::SDL_Event = core::mem::zeroed();
+                sdl_ev.r#type = wake_type;
+                sdl_ev.user.r#type = wake_type;
+                let _ = sdl3::sys::events::SDL_PushEvent(&raw mut sdl_ev);
+            });
+        }
+        wake_type
+    } else {
+        0
+    };
     let (init_w, init_h) = init_metrics.pixel_size;
     let instance = wgpu::Instance::default();
     let surface = unsafe {
@@ -2476,6 +2526,7 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
     );
 
     let mut ctrl = StudioController::new_with_locale(init_locale);
+    ctrl.set_os_clipboard_enabled(cfg!(target_os = "windows"));
     ctrl.set_gpu_engine(gpu.clone());
     ctrl.set_gpu_live_stroke_enabled(true);
     ctrl.init_desktop_session_with_options(initial_file.is_some());
@@ -2619,6 +2670,14 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
             };
         for event in first_event.into_iter().chain(event_pump.poll_iter()) {
             let now_ms = start_instant.elapsed().as_millis() as u64;
+            if single_instance_wake_type != 0 {
+                if let Event::User { type_, .. } = event {
+                    if type_ == single_instance_wake_type {
+                        had_events = true;
+                        continue;
+                    }
+                }
+            }
             #[cfg(target_os = "windows")]
             if let Event::User {
                 type_, code, data1, ..
@@ -2694,6 +2753,27 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
                 suppress_sdl_pen,
                 defer_wintab_mouse_down,
             );
+        }
+        if let Some(ref host) = single_instance_host {
+            let metrics = query_window_metrics(&window);
+            while let Some(msg) = host.try_recv() {
+                for path in msg.paths {
+                    ctrl.apply_action(
+                        StudioAction::DropFile(path),
+                        metrics.logical_w,
+                        metrics.logical_h,
+                    );
+                }
+                if msg.activate {
+                    let _ = window.restore();
+                    let _ = window.raise();
+                    if hwnd_usize != 0 {
+                        saier_studio::single_instance::bring_hwnd_to_foreground(hwnd_usize);
+                    }
+                }
+                pacer.request_redraw();
+                had_events = true;
+            }
         }
         #[cfg(target_os = "windows")]
         {

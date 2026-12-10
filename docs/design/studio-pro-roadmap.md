@@ -44,7 +44,7 @@ title: Studio Pro Roadmap (M5–M8)
 | `M7-02` | M7 · 硬件驱动、排版与色彩 | 画布内直接编辑文字体验（光标/选区/IME/旋转缩放框/富排版）        | M4 `TextLayerSpec`   | ⬜ 待开始 |
 | `M7-03` | M7 · 硬件驱动、排版与色彩 | 全链路色彩管理（ICC Profile / Display P3 真渲染 / CMYK 软打样）  | M6-01                | ⬜ 待开始 |
 | `M7-04` | M7 · 硬件驱动、排版与色彩 | Windows / Linux 零依赖原生视频编码（MediaFoundation）            | M4 `saier-timelapse` | ✅ 已完成 |
-| `M7-05` | M7 · 硬件驱动、排版与色彩 | Windows 原生系统体验收口（COM 对话框、透明剪贴板、单实例与发版） | M4 / M7-01           | ⬜ 待开始 |
+| `M7-05` | M7 · 硬件驱动、排版与色彩 | Windows 原生系统体验收口（COM 对话框、透明剪贴板、单实例与发版） | M4 / M7-01           | ✅ 已完成 |
 | `M8-01` | M8 · 老用户迁移生态       | `.sai2` 原生工程只读导入（一阶段：栅格层、分组、蒙版与混合模式） | M4 PSD 互通          | ✅ 已完成 |
 | `M8-02` | M8 · 老用户迁移生态       | `.sai2` 矢量线稿层与透视尺导入（及写回可行性评估）               | M8-01                | ✅ 已完成 |
 | `M9-01` | M9 · 次世代物理笔刷与色彩 | 6 波段光谱 Kubelka-Munk 光学混色笔刷引擎（CPU + GPU + 预设）     | M6-02                | ✅ 已完成 |
@@ -184,21 +184,12 @@ title: Studio Pro Roadmap (M5–M8)
   - 在 `crates/saier-timelapse/src/video_io.rs` 与 `trajectory.rs` 打通 PNG 延时帧与流式 RGBA 轨迹回放直写 `WindowsMfMp4Writer`，保留 `ffmpeg` 作为 Tier 1 高级编码与 Linux 回退路径。
   - 在 `crates/saier-studio/src/ui_egui.rs` 与用户/设计文档同步更新状态徽章与三层零捆绑导出说明。
 
-#### `M7-05` Windows 原生系统体验收口（COM 文件对话框、透明剪贴板、单实例与发版闭环）
+#### `M7-05` Windows 原生系统体验收口（COM 文件对话框、透明剪贴板、单实例与发版闭环） `✅ 已完成`
 
-- **现状基线**：
-  - `crates/saier-studio/src/native_dialog.rs` 在 Windows 上通过启动 `powershell.exe` + `System.Windows.Forms` 打开/保存文件与选目录，冷启动慢且无主窗口模态父级；
-  - `crates/saier-studio/src/controller.rs` 剪贴板仅限进程内部，尚未打通 Windows 系统剪贴板；
-  - 双击多个 `.saier` 文件会启动多个进程，且 `.github/workflows/studio-release.yml` 尚未直接调用 `scripts/bundle-windows-studio.ps1` 产出带版本号与文件关联的 NSIS `setup.exe`。
-- **目标范围**：
-  - **Win32 COM 原生文件对话框**：用 `IFileOpenDialog` / `IFileSaveDialog`（含 `FOS_PICKFOLDERS` 与主窗口 `HWND` 模态挂靠）替换 PowerShell 子进程，实现毫秒级原生 Win11 对话框。
-  - **Win32 系统透明剪贴板**：支持 `"PNG"` 注册格式与 `CF_DIBV5`（32-bit BGRA Alpha）双向读写，实现与浏览器、微信/QQ、PureRef、PS/CSP/SAI2 无损透明背景互贴（直接解决 SAI2 跨软件拷贝丢 Alpha 变黑/白底的痛点）。
-  - **单实例与发版闭环**：通过 Named Pipe / `WM_COPYDATA` 将资源管理器双击打开的 `.saier` / `.psd` / 图片路由到已有窗口新开标签页；统一 `studio-release.yml` 复用 `bundle-windows-studio.ps1` 产出 `.zip` + NSIS `setup.exe`（补齐 `.saierbrush` / `.psd` 关联与版本号注入），并在 `package.json` 增加 `studio:win*` 脚本。
-- **验收标准**：
-  - Windows 下打开/保存/选目录零 PowerShell 进程闪烁；
-  - 带半透明抗锯齿边缘的图层可与外部软件双向复制粘贴且保留完整 Alpha；
-  - CI 与本地构建同时产出通过校验的便携 `.zip` 与 NSIS 安装包，并同步更新对外文档展示超越 SAI2 特性。
-- **明确不做**：此阶段不做 Windows Explorer `.saier` 缩略图 Shell 扩展或 EV 代码签名证书接入。
+- **已落地范围**：
+  - **Win32 COM 原生文件对话框**：在 `crates/saier-studio/src/native_dialog.rs` 用零依赖 COM `IFileOpenDialog` / `IFileSaveDialog`（`FOS_PICKFOLDERS`、扩展名过滤器、`HWND` 模态挂靠）彻底替换 `powershell.exe` 子进程，消除打开/保存/选目录的冷启动与终端闪烁；
+  - **Win32 系统透明剪贴板**：新增 `crates/saier-studio/src/os_clipboard.rs` 并接入 `StudioController`，支持 `"PNG"` 注册格式与 `CF_DIBV5`（32-bit BGRA Alpha）无损透明双向互贴，并兼容第三方 32-bit `BI_RGB` / `BI_BITFIELDS` / 24-bit DIB 导入；
+  - **单实例与发版闭环**：新增 `crates/saier-studio/src/single_instance.rs`，通过会话隔离的 Named Pipe + 互斥锁将资源管理器双击 `.saier` / `.saierbrush` / `.psd` / 图片路由至已有窗口新开标签页；统一 `.github/workflows/studio-release.yml` 复用 `scripts/bundle-windows-studio.ps1` 与 `windows-installer.nsi` 同时产出便携 `.zip` 与 NSIS `setup.exe`（补齐 `.saier` / `.saierbrush` / `.psd` 关联、`windowsX64Installer` 清单字段及 `package.json` `studio:win*` 脚本）。
 
 ---
 
@@ -279,7 +270,7 @@ title: Studio Pro Roadmap (M5–M8)
 | `M5-02` | 画布内直接拖拽透视消失点 / 地平线 / 椭圆尺手柄（且支持单步 Undo）                      | ⬜ 待补文档 |
 | `M5-03` | 完整笔锋倾斜角（Tilt / Azimuth）侧锋动力学                                             | ⬜ 待补文档 |
 | `M6-01` | GPU Tile Atlas + 三级 LZ4 换出，10000×10000 多层超低内存占位                           | ⬜ 待补文档 |
-| `M7-01` | Windows 原生 `wintab32.dll` + Windows Ink 高频历史点双栈热切换 + 系统圈/水波纹自动屏蔽 | ⬜ 待补文档 |
+| `M7-01` | Windows 原生 `wintab32.dll` + Windows Ink 高频历史点双栈热切换 + 系统圈/水波纹自动屏蔽 | ✅ 已同步   |
 | `M7-04` | Windows 零 FFmpeg 捆绑、MediaFoundation 原生硬件 MP4 纯净延时导出（体量仍维持 ~9 MB）  | ✅ 已同步   |
-| `M7-05` | Windows 毫秒级 COM 文件对话框 + 完整 Alpha 透明系统剪贴板互通（告别拷贝变黑/白底）     | ⬜ 随 M7-05 |
+| `M7-05` | Windows 毫秒级 COM 文件对话框 + 完整 Alpha 透明系统剪贴板互通（告别拷贝变黑/白底）     | ✅ 已同步   |
 | `M8-01` | `.sai2` 原生工程直开导入，零迁移阻力                                                   | ⬜ 随 M8-01 |

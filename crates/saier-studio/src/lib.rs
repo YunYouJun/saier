@@ -20,6 +20,7 @@ pub mod frame_pacing;
 pub mod i18n;
 pub mod keymap;
 pub mod native_dialog;
+pub mod os_clipboard;
 pub mod perspective;
 pub mod platform_ux;
 pub mod plugin;
@@ -28,6 +29,7 @@ pub mod prefs;
 pub mod rulers;
 pub use rulers::RulerHandleKind;
 pub mod scratchpad;
+pub mod single_instance;
 pub mod stylus_backend;
 pub mod sync_library;
 pub mod text_render;
@@ -83,7 +85,7 @@ fn is_supported_initial_open_file(arg: &str) -> bool {
     p.extension().and_then(|s| s.to_str()).is_some_and(|ext| {
         matches!(
             ext.to_ascii_lowercase().as_str(),
-            "saier" | "png" | "jpg" | "jpeg" | "psd"
+            "saier" | "saierbrush" | "png" | "jpg" | "jpeg" | "psd"
         )
     })
 }

@@ -11,7 +11,7 @@ use egui::{
 use saier_brush::{BrushTextureKind, GlobalPressureCurve, LiquifyMode, PressureCurvePreset};
 use saier_scene::{
     build_curve_lut, linear_to_srgb_u8, AdjustmentSpec, BlendMode, NodeId, RulerLayerKind,
-    SelectionOp, SemanticRole, TextLayerSpec, TextOrientation,
+    SelectionOp, SemanticRole, TextAlign, TextLayerSpec, TextOrientation,
 };
 use saier_studio::controller::{
     ActivePopover, ActiveTool, LiveStrokeOverlayData, ReplaySource, SampleSourceMode, StudioAction,
@@ -1037,6 +1037,7 @@ pub fn render_ui(
     draw_vector_overlay(&ctx, &p, vm, canvas_rect);
     draw_gradient_preview_overlay(&ctx, &p, vm, canvas_rect);
     draw_transform_overlay(&ctx, &p, vm, canvas_rect, &mut actions);
+    draw_text_edit_overlay(&ctx, &p, vm, canvas_rect, &mut actions);
     draw_predicted_stroke_overlay(&ctx, vm, canvas_rect);
     draw_brush_cursor(&ctx, vm, canvas_rect, state.hw_brush_ring_active);
     draw_stabilizer_guide(&ctx, &p, vm, canvas_rect);
@@ -1045,7 +1046,7 @@ pub fn render_ui(
 
     // 7. Stacked Bottom Contextual Bars & Popover Menus
     let mut bottom_offset = -34.0_f32;
-    if vm.free_transform_active {
+    if vm.free_transform_active || vm.text_edit_overlay.is_some() {
         bottom_offset -= 44.0;
     }
     if vm.active_proposal_id.is_some() {
@@ -4255,17 +4256,38 @@ fn render_layers_section(
             });
         }
         if let Some(spec) = &active.text_spec {
-            let mut next = spec.clone();
+            let live_editing_this = vm
+                .text_edit_overlay
+                .as_ref()
+                .is_some_and(|o| o.layer_id == active.id);
+            let mut next = vm
+                .text_edit_overlay
+                .as_ref()
+                .filter(|o| o.layer_id == active.id)
+                .map_or_else(|| spec.clone(), |o| o.spec.clone());
             let mut changed = false;
             ui.add_space(4.0);
-            ui.label(
-                RichText::new(loc.pick("文字图层属性", "Text Layer"))
-                    .size(10.5)
-                    .color(p.accent),
-            );
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(loc.pick("文字图层属性", "Text Layer"))
+                        .size(10.5)
+                        .color(p.accent),
+                );
+                if live_editing_this {
+                    if ui.small_button(loc.pick("完成编辑", "Done")).clicked() {
+                        actions.push(StudioAction::CommitTextEdit);
+                    }
+                } else if ui
+                    .small_button(loc.pick("画布编辑", "Edit on Canvas"))
+                    .clicked()
+                {
+                    actions.push(StudioAction::BeginTextEdit(active.id));
+                }
+            });
             changed |= ui
                 .add(
-                    egui::TextEdit::singleline(&mut next.text)
+                    egui::TextEdit::multiline(&mut next.text)
+                        .desired_rows(3)
                         .desired_width((inner_w - 8.0).max(80.0)),
                 )
                 .changed();
@@ -4290,6 +4312,36 @@ fn render_layers_section(
                         }
                     });
             });
+            ui.horizontal(|ui| {
+                let bold_on = next.font_weight >= 600;
+                if ui
+                    .selectable_label(bold_on, RichText::new("B").strong())
+                    .on_hover_text(loc.pick("粗体", "Bold"))
+                    .clicked()
+                {
+                    next.font_weight = if bold_on { 400 } else { 700 };
+                    changed = true;
+                }
+                if ui
+                    .selectable_label(next.italic, RichText::new("I").italics())
+                    .on_hover_text(loc.pick("斜体", "Italic"))
+                    .clicked()
+                {
+                    next.italic = !next.italic;
+                    changed = true;
+                }
+                ui.separator();
+                for (align, lbl) in [
+                    (TextAlign::Left, loc.pick("左", "L")),
+                    (TextAlign::Center, loc.pick("中", "C")),
+                    (TextAlign::Right, loc.pick("右", "R")),
+                ] {
+                    if ui.selectable_label(next.align == align, lbl).clicked() {
+                        next.align = align;
+                        changed = true;
+                    }
+                }
+            });
             changed |= ui
                 .add(
                     egui::Slider::new(&mut next.font_size, 8.0..=200.0)
@@ -4298,8 +4350,27 @@ fn render_layers_section(
                 .changed();
             changed |= ui
                 .add(
+                    egui::Slider::new(&mut next.letter_spacing, -4.0..=48.0)
+                        .text(loc.pick("字距", "Tracking")),
+                )
+                .changed();
+            changed |= ui
+                .add(
+                    egui::Slider::new(&mut next.line_height, 0.8..=3.0)
+                        .text(loc.pick("行高", "Leading")),
+                )
+                .changed();
+            changed |= ui
+                .add(
                     egui::Slider::new(&mut next.outline_width, 0.0..=16.0)
                         .text(loc.pick("描边", "Outline")),
+                )
+                .changed();
+            changed |= ui
+                .add(
+                    egui::Slider::new(&mut next.rotation_deg, -180.0..=180.0)
+                        .suffix("°")
+                        .text(loc.pick("旋转", "Rotate")),
                 )
                 .changed();
             ui.horizontal(|ui| {
@@ -4328,10 +4399,14 @@ fn render_layers_section(
                 }
             });
             if changed {
-                actions.push(StudioAction::UpdateTextLayer {
-                    id: active.id,
-                    spec: next,
-                });
+                if live_editing_this {
+                    actions.push(StudioAction::UpdateActiveTextEditSpec(next));
+                } else {
+                    actions.push(StudioAction::UpdateTextLayer {
+                        id: active.id,
+                        spec: next,
+                    });
+                }
             }
         }
         if let Some(spec) = &active.ruler_spec {
@@ -5622,6 +5697,182 @@ fn draw_selection_overlay(
             .collect();
         painter.add(Shape::line(pts, Stroke::new(1.5, p.accent)));
     }
+}
+
+fn draw_text_edit_overlay(
+    ctx: &egui::Context,
+    p: &ThemePalette,
+    vm: &StudioViewModel,
+    canvas_rect: Rect,
+    actions: &mut Vec<StudioAction>,
+) {
+    let Some(overlay) = &vm.text_edit_overlay else {
+        return;
+    };
+    let loc = vm.locale;
+    let painter = ctx
+        .layer_painter(LayerId::new(
+            Order::Foreground,
+            Id::unique("saier_text_edit_overlay"),
+        ))
+        .with_clip_rect(canvas_rect);
+
+    let sel_fill = Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 72);
+    for quad in &overlay.selection_quads_screen {
+        let pts: Vec<Pos2> = quad.iter().map(|&[x, y]| Pos2::new(x, y)).collect();
+        painter.add(Shape::convex_polygon(pts, sel_fill, Stroke::NONE));
+    }
+
+    let pre_fill = Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 36);
+    for quad in &overlay.preedit_quads_screen {
+        let pts: Vec<Pos2> = quad.iter().map(|&[x, y]| Pos2::new(x, y)).collect();
+        let bl = pts[3];
+        let br = pts[2];
+        painter.add(Shape::convex_polygon(pts, pre_fill, Stroke::NONE));
+        painter.line_segment([bl, br], Stroke::new(2.0, p.accent));
+    }
+
+    let pts: Vec<Pos2> = overlay
+        .box_corners_screen
+        .iter()
+        .map(|&[x, y]| Pos2::new(x, y))
+        .collect();
+    painter.add(Shape::closed_line(pts.clone(), Stroke::new(1.5, p.accent)));
+
+    let top_mid = Pos2::new((pts[0].x + pts[1].x) * 0.5, (pts[0].y + pts[1].y) * 0.5);
+    let knob = Pos2::new(overlay.rotate_knob_screen[0], overlay.rotate_knob_screen[1]);
+    painter.line_segment([top_mid, knob], Stroke::new(1.4, p.accent));
+    painter.circle_filled(knob, 5.0, Color32::WHITE);
+    painter.circle_stroke(knob, 5.0, Stroke::new(1.6, p.accent));
+
+    for pt in pts {
+        let r = Rect::from_center_size(pt, Vec2::splat(8.0));
+        painter.rect_filled(r, CornerRadius::same(2), Color32::WHITE);
+        painter.rect_stroke(
+            r,
+            CornerRadius::same(2),
+            Stroke::new(1.5, p.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    let blink_on = overlay.has_preedit || (ctx.input(|i| i.time) * 1.8).fract() < 0.55;
+    if blink_on {
+        let c0 = Pos2::new(overlay.caret_screen.0[0], overlay.caret_screen.0[1]);
+        let c1 = Pos2::new(overlay.caret_screen.1[0], overlay.caret_screen.1[1]);
+        painter.line_segment(
+            [c0, c1],
+            Stroke::new(3.2, Color32::from_rgba_unmultiplied(255, 255, 255, 190)),
+        );
+        painter.line_segment([c0, c1], Stroke::new(1.8, p.accent));
+    }
+
+    Area::new(Id::unique("saier_text_edit_bar"))
+        .order(Order::Foreground)
+        .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -34.0))
+        .show(ctx, |ui| {
+            floating_pill_frame(p, (12, 6), 12).show(ui, |ui| {
+                let mut next = overlay.spec.clone();
+                let mut changed = false;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.label(
+                        RichText::new(loc.pick("文字", "Text"))
+                            .strong()
+                            .color(p.accent),
+                    );
+                    let bold_on = next.font_weight >= 600;
+                    if ui
+                        .selectable_label(bold_on, RichText::new("B").strong())
+                        .on_hover_text(loc.pick("粗体", "Bold"))
+                        .clicked()
+                    {
+                        next.font_weight = if bold_on { 400 } else { 700 };
+                        changed = true;
+                    }
+                    if ui
+                        .selectable_label(next.italic, RichText::new("I").italics())
+                        .on_hover_text(loc.pick("斜体", "Italic"))
+                        .clicked()
+                    {
+                        next.italic = !next.italic;
+                        changed = true;
+                    }
+                    ui.separator();
+                    for (align, lbl) in [
+                        (TextAlign::Left, loc.pick("左", "L")),
+                        (TextAlign::Center, loc.pick("中", "C")),
+                        (TextAlign::Right, loc.pick("右", "R")),
+                    ] {
+                        if ui.selectable_label(next.align == align, lbl).clicked() {
+                            next.align = align;
+                            changed = true;
+                        }
+                    }
+                    let orient_lbl = if next.orientation == TextOrientation::Horizontal {
+                        loc.pick("横", "H")
+                    } else {
+                        loc.pick("竖", "V")
+                    };
+                    if ui
+                        .small_button(orient_lbl)
+                        .on_hover_text(loc.pick("横排 / 竖排", "Horizontal / Vertical"))
+                        .clicked()
+                    {
+                        next.orientation = match next.orientation {
+                            TextOrientation::Horizontal => TextOrientation::Vertical,
+                            TextOrientation::Vertical => TextOrientation::Horizontal,
+                        };
+                        changed = true;
+                    }
+                    ui.separator();
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut next.font_size)
+                                .range(8.0..=200.0)
+                                .speed(0.5)
+                                .suffix("pt"),
+                        )
+                        .changed();
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut next.letter_spacing)
+                                .range(-4.0..=48.0)
+                                .speed(0.2)
+                                .prefix(loc.pick("距", "Tr")),
+                        )
+                        .changed();
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut next.line_height)
+                                .range(0.8..=3.0)
+                                .speed(0.05)
+                                .prefix(loc.pick("行", "Ln")),
+                        )
+                        .changed();
+                    ui.separator();
+                    if ui
+                        .small_button("×")
+                        .on_hover_text(loc.pick("取消", "Cancel"))
+                        .clicked()
+                    {
+                        actions.push(StudioAction::CancelTextEdit);
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(loc.pick("✓ 完成", "✓ Done")).strong())
+                                .fill(p.accent),
+                        )
+                        .clicked()
+                    {
+                        actions.push(StudioAction::CommitTextEdit);
+                    }
+                });
+                if changed {
+                    actions.push(StudioAction::UpdateActiveTextEditSpec(next));
+                }
+            });
+        });
 }
 
 fn draw_transform_overlay(

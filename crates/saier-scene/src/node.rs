@@ -190,6 +190,16 @@ pub enum TextOrientation {
     Vertical,
 }
 
+/// Text paragraph alignment inside its layout box.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
 /// Editable parameters of a live [`NodeContent::Text`] layer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TextLayerSpec {
@@ -199,6 +209,16 @@ pub struct TextLayerSpec {
     pub font_family: String,
     #[serde(default = "default_text_font_size")]
     pub font_size: f32,
+    #[serde(default = "default_text_font_weight")]
+    pub font_weight: u16,
+    #[serde(default)]
+    pub italic: bool,
+    #[serde(default)]
+    pub align: TextAlign,
+    #[serde(default)]
+    pub box_width: Option<f32>,
+    #[serde(default)]
+    pub box_height: Option<f32>,
     #[serde(default = "default_text_color")]
     pub color: [f32; 4],
     #[serde(default)]
@@ -229,6 +249,9 @@ fn default_text_font_family() -> String {
 const fn default_text_font_size() -> f32 {
     42.0
 }
+const fn default_text_font_weight() -> u16 {
+    400
+}
 const fn default_text_color() -> [f32; 4] {
     [0.10, 0.12, 0.18, 1.0]
 }
@@ -245,6 +268,11 @@ impl Default for TextLayerSpec {
             text: "Saier".to_owned(),
             font_family: default_text_font_family(),
             font_size: default_text_font_size(),
+            font_weight: default_text_font_weight(),
+            italic: false,
+            align: TextAlign::Left,
+            box_width: None,
+            box_height: None,
             color: default_text_color(),
             x: 120.0,
             y: 120.0,

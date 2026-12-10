@@ -1,6 +1,6 @@
 use saier_scene::{
     AdjustmentSpec, BlendMode, NodeContent, RectU32, RulerLayerKind, RulerLayerSpec, SelectionOp,
-    SemanticRole, TextLayerSpec, TextOrientation,
+    SemanticRole, TextAlign, TextLayerSpec, TextOrientation,
 };
 use saier_studio::controller::{
     ActivePopover, ActiveTool, ReplaySource, StudioAction, StudioController, TransformMode,
@@ -12,6 +12,7 @@ use saier_studio::rulers::{
 };
 use saier_studio::scratchpad::ScratchpadState;
 use saier_studio::stylus_backend::{resolve_effective_backend, sdl_stylus_hints};
+use saier_studio::text_edit::TextEditKeyAction;
 
 #[test]
 fn decoupled_studio_controller_handles_actions_headlessly() {
@@ -5481,4 +5482,207 @@ fn studio_pigment_brush_and_low_mix_trajectory_replay_match_live_canvas() {
             "low-active pigment replay ch={ch} mismatch (must stay in linear-light path): replay={replay_low_px:?} vs live={live_low_px:?}"
         );
     }
+}
+
+#[test]
+fn m7_02_on_canvas_text_editing_ime_handles_and_roundtrip_work() {
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 512,
+            height: 512,
+        },
+        1280.0,
+        800.0,
+    );
+
+    // 1. Add initial horizontal text layer and click on it with Text tool to enter canvas edit mode.
+    let spec = TextLayerSpec {
+        text: "Hello World".to_owned(),
+        font_size: 42.0,
+        font_weight: 400,
+        italic: false,
+        align: TextAlign::Left,
+        color: [0.05, 0.08, 0.12, 1.0],
+        x: 64.0,
+        y: 96.0,
+        ..TextLayerSpec::default()
+    };
+    ctrl.apply_action(StudioAction::AddTextLayer(spec), 1280.0, 800.0);
+    let text_id = ctrl.view_model().active_layer.unwrap().id;
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Text), 1280.0, 800.0);
+
+    let [sx, sy] = ctrl.doc_to_screen(90.0, 112.0);
+    ctrl.begin_pointer(sx, sy, 1.0, 100.0);
+    ctrl.end_pointer();
+    assert!(ctrl.is_text_editing());
+    assert_eq!(ctrl.text_edit_layer_id(), Some(text_id));
+    assert!(ctrl.text_edit_ime_rect_screen().is_some());
+
+    // Double-click rapid streak selects a word cleanly.
+    ctrl.begin_pointer(sx, sy, 1.0, 220.0);
+    ctrl.end_pointer();
+    assert!(
+        ctrl.text_edit_selected_text().is_some(),
+        "Double-click inside text box should select a word"
+    );
+
+    // 2. IME preedit renders inline before commit without altering stored node text.
+    ctrl.apply_action(
+        StudioAction::TextEditPreedit {
+            text: "nihao".to_owned(),
+            start: 5,
+            length: 0,
+        },
+        1280.0,
+        800.0,
+    );
+    let overlay_pre = ctrl.view_model().text_edit_overlay.unwrap();
+    assert!(overlay_pre.has_preedit);
+    assert!(!overlay_pre.preedit_quads_screen.is_empty());
+    let stored_during_preedit = ctrl
+        .store()
+        .snapshot("main")
+        .unwrap()
+        .node(text_id)
+        .and_then(|n| match &n.content {
+            NodeContent::Text { spec, .. } => Some(spec.text.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(stored_during_preedit, "Hello World");
+
+    // Insert committed IME text and finish with CommitTextEdit -> 1 Undo step.
+    ctrl.apply_action(
+        StudioAction::TextEditInsert("你好".to_owned()),
+        1280.0,
+        800.0,
+    );
+    ctrl.apply_action(
+        StudioAction::TextEditKey(TextEditKeyAction::End { extend: false }),
+        1280.0,
+        800.0,
+    );
+    ctrl.apply_action(
+        StudioAction::TextEditKey(TextEditKeyAction::Enter),
+        1280.0,
+        800.0,
+    );
+    ctrl.apply_action(
+        StudioAction::TextEditInsert("SAI3".to_owned()),
+        1280.0,
+        800.0,
+    );
+    let mut rich = ctrl.view_model().text_edit_overlay.unwrap().spec;
+    rich.font_weight = 700;
+    rich.italic = true;
+    rich.align = TextAlign::Center;
+    ctrl.apply_action(StudioAction::UpdateActiveTextEditSpec(rich), 1280.0, 800.0);
+    ctrl.apply_action(StudioAction::CommitTextEdit, 1280.0, 800.0);
+    assert!(!ctrl.is_text_editing());
+
+    let committed_spec = ctrl.view_model().active_layer.unwrap().text_spec.unwrap();
+    assert!(committed_spec.text.contains("你好"));
+    assert!(
+        committed_spec.text.ends_with('\n'.to_string().as_str())
+            || committed_spec.text.contains("SAI3")
+    );
+    assert_eq!(committed_spec.font_weight, 700);
+    assert!(committed_spec.italic);
+    assert_eq!(committed_spec.align, TextAlign::Center);
+
+    // Single Undo reverts all text edits made during that session; Redo restores them.
+    ctrl.apply_action(StudioAction::Undo, 1280.0, 800.0);
+    assert_eq!(
+        ctrl.view_model()
+            .active_layer
+            .unwrap()
+            .text_spec
+            .unwrap()
+            .text,
+        "Hello World"
+    );
+    ctrl.apply_action(StudioAction::Redo, 1280.0, 800.0);
+    assert!(
+        ctrl.view_model()
+            .active_layer
+            .unwrap()
+            .text_spec
+            .unwrap()
+            .italic
+    );
+
+    // 3. Transform handles: drag rotate knob & bottom-right corner on canvas.
+    ctrl.apply_action(StudioAction::BeginTextEdit(text_id), 1280.0, 800.0);
+    let overlay_box = ctrl.view_model().text_edit_overlay.unwrap();
+    let br = overlay_box.box_corners_screen[2];
+    ctrl.begin_pointer(br[0], br[1], 1.0, 1000.0);
+    ctrl.move_pointer(br[0] + 40.0, br[1] + 20.0, 1.0, 1016.0);
+    ctrl.end_pointer();
+    let resized = ctrl.view_model().text_edit_overlay.unwrap();
+    assert!(resized.spec.box_width.is_some());
+    assert!(resized.spec.box_height.is_some());
+
+    let rk = resized.rotate_knob_screen;
+    ctrl.begin_pointer(rk[0], rk[1], 1.0, 1050.0);
+    ctrl.move_pointer(rk[0] + 60.0, rk[1] + 30.0, 1.0, 1066.0);
+    ctrl.end_pointer();
+    ctrl.apply_action(StudioAction::CommitTextEdit, 1280.0, 800.0);
+
+    let after_handle_spec = ctrl.view_model().active_layer.unwrap().text_spec.unwrap();
+    assert!(after_handle_spec.rotation_deg.abs() > 1.0);
+    assert!(after_handle_spec.box_width.is_some());
+
+    // 4. .saier save/load roundtrip preserves typography & box dimensions, and .psd export succeeds.
+    let tmp_saier =
+        std::env::temp_dir().join(format!("saier-m702-text-{}.saier", std::process::id()));
+    let tmp_psd = std::env::temp_dir().join(format!("saier-m702-text-{}.psd", std::process::id()));
+    let _ = std::fs::remove_file(&tmp_saier);
+    let _ = std::fs::remove_file(&tmp_psd);
+    ctrl.apply_action(
+        StudioAction::SaveProjectAs(tmp_saier.clone()),
+        1280.0,
+        800.0,
+    );
+    ctrl.apply_action(StudioAction::ExportPsdTo(tmp_psd.clone()), 1280.0, 800.0);
+    assert!(tmp_psd.exists());
+
+    let mut reloaded = StudioController::new();
+    reloaded.apply_action(
+        StudioAction::LoadProjectFrom(tmp_saier.clone()),
+        1280.0,
+        800.0,
+    );
+    let _ = std::fs::remove_file(&tmp_saier);
+    let _ = std::fs::remove_file(&tmp_psd);
+    let reloaded_snap = reloaded.store().snapshot("main").unwrap();
+    let saved_node = reloaded_snap
+        .nodes
+        .values()
+        .find_map(|n| match &n.content {
+            NodeContent::Text { spec, .. } => Some(spec.clone()),
+            _ => None,
+        })
+        .expect("saved text node should exist");
+    assert_eq!(saved_node.font_weight, 700);
+    assert!(saved_node.italic);
+    assert_eq!(saved_node.align, TextAlign::Center);
+    assert_eq!(saved_node.box_width, after_handle_spec.box_width);
+    assert!((saved_node.rotation_deg - after_handle_spec.rotation_deg).abs() < 1e-3);
+
+    // 5. Clicking empty canvas with empty default text and canceling removes placeholder layer cleanly.
+    reloaded.apply_action(
+        StudioAction::SetTextToolContent(String::new()),
+        1280.0,
+        800.0,
+    );
+    reloaded.apply_action(StudioAction::SelectTool(ActiveTool::Text), 1280.0, 800.0);
+    let count_before_empty = reloaded.view_model().layers.len();
+    let [ex, ey] = reloaded.doc_to_screen(420.0, 420.0);
+    reloaded.begin_pointer(ex, ey, 1.0, 1200.0);
+    reloaded.end_pointer();
+    assert!(reloaded.is_text_editing());
+    reloaded.apply_action(StudioAction::CancelTextEdit, 1280.0, 800.0);
+    assert!(!reloaded.is_text_editing());
+    assert_eq!(reloaded.view_model().layers.len(), count_before_empty);
 }

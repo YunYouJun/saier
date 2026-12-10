@@ -32,6 +32,7 @@ pub mod scratchpad;
 pub mod single_instance;
 pub mod stylus_backend;
 pub mod sync_library;
+pub mod text_edit;
 pub mod text_render;
 pub mod theme;
 pub mod updater;

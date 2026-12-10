@@ -38,11 +38,6 @@ fn unpack_u16x4(v: vec2<u32>) -> vec4<f32> {
     );
 }
 
-fn linear_to_srgb_ch(c: f32) -> f32 {
-    let x = clamp(c, 0.0, 1.0);
-    return select(1.055 * pow(x, 1.0 / 2.4) - 0.055, 12.92 * x, x <= 0.0031308);
-}
-
 fn sample_src_bilinear_linear(u: f32, v: f32) -> vec4<f32> {
     let w = t.orig_bounds.z;
     let h = t.orig_bounds.w;
@@ -164,9 +159,9 @@ fn cs_transform_preview(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let out_srgb = vec4<f32>(
-        linear_to_srgb_ch(lin.r),
-        linear_to_srgb_ch(lin.g),
-        linear_to_srgb_ch(lin.b),
+        linear_to_srgb_channel(lin.r),
+        linear_to_srgb_channel(lin.g),
+        linear_to_srgb_channel(lin.b),
         a,
     );
     textureStore(overlay_out, vec2<i32>(i32(ox), i32(oy)), out_srgb);

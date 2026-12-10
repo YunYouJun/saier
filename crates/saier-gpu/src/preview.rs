@@ -417,15 +417,36 @@ impl GpuPreviewPipelines {
     pub(crate) fn new(device: &wgpu::Device) -> Self {
         let filter_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("saier-filter-preview-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/filter_preview.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(
+                    include_str!("shaders/color_common.wgsl"),
+                    "\n",
+                    include_str!("shaders/filter_preview.wgsl"),
+                )
+                .into(),
+            ),
         });
         let liq_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("saier-liquify-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/liquify.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(
+                    include_str!("shaders/color_common.wgsl"),
+                    "\n",
+                    include_str!("shaders/liquify.wgsl"),
+                )
+                .into(),
+            ),
         });
         let xfm_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("saier-transform-preview-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/transform_preview.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(
+                    include_str!("shaders/color_common.wgsl"),
+                    "\n",
+                    include_str!("shaders/transform_preview.wgsl"),
+                )
+                .into(),
+            ),
         });
 
         let filter_bgl_common = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

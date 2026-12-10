@@ -2,30 +2,10 @@ use std::collections::BTreeMap;
 
 use saier_command::TileDelta;
 use saier_scene::{
-    build_curve_lut, f32_to_u16, linear_to_srgb_u8, sample_curve_lut, srgb_u8_to_linear,
-    u16_to_f32, AdjustmentSpec, RectU32, SelectionMask, TileBuffer, TileCoord, TileId, TilePool,
-    TILE_SIZE,
+    build_curve_lut, f32_to_u16, linear_to_srgb_f32, linear_to_srgb_u8, sample_curve_lut,
+    srgb_to_linear_f32, srgb_u8_to_linear, u16_to_f32, AdjustmentSpec, RectU32, SelectionMask,
+    TileBuffer, TileCoord, TileId, TilePool, TILE_SIZE,
 };
-
-#[inline]
-fn linear_to_srgb_f32(c: f32) -> f32 {
-    let c = c.clamp(0.0, 1.0);
-    if c <= 0.003_130_8 {
-        c * 12.92
-    } else {
-        1.055 * c.powf(1.0 / 2.4) - 0.055
-    }
-}
-
-#[inline]
-fn srgb_to_linear_f32(c: f32) -> f32 {
-    let c = c.clamp(0.0, 1.0);
-    if c <= 0.040_45 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
-}
 
 #[inline]
 fn rgb_to_hsl(r: f32, g: f32, b: f32) -> (f32, f32, f32) {

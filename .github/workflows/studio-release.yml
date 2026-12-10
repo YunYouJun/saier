@@ -265,62 +265,9 @@ jobs:
           REQUIRE_R2: ${{ vars.RELEASE_REQUIRE_R2 }}
           DISABLE_GIT_META: ${{ vars.RELEASE_DISABLE_GIT_META }}
         run: |
-          node --input-type=module - <<'EOF'
-          import { appendFileSync } from 'node:fs'
-          import { isPrereleaseVersion } from './scripts/generate-release-manifest.ts'
-
-          const required = [
-            'RELEASE_S3_ENDPOINT',
-            'RELEASE_S3_BUCKET',
-            'RELEASE_S3_ACCESS_KEY_ID',
-            'RELEASE_S3_SECRET_ACCESS_KEY',
-          ]
-          const present = required.filter(name => Boolean(process.env[name]?.trim()))
-          const missing = required.filter(name => !process.env[name]?.trim())
-
-          if (present.length > 0 && missing.length > 0) {
-            console.error(`Incomplete R2/S3 release secrets; missing: ${missing.join(', ')}`)
-            process.exit(1)
-          }
-
-          if (present.length === 0) {
-            if (process.env.REQUIRE_R2 === 'true') {
-              console.error('RELEASE_REQUIRE_R2=true but none of the RELEASE_S3_* secrets are configured.')
-              process.exit(1)
-            }
-            if (process.env.DISABLE_GIT_META === 'true') {
-              console.error('RELEASE_DISABLE_GIT_META=true requires RELEASE_S3_* secrets; refusing to publish without updating any client-readable manifest channel.')
-              process.exit(1)
-            }
-
-            const pointerFile = isPrereleaseVersion(process.env.TAG || '')
-              ? 'studio-prerelease.json'
-              : 'studio-latest.json'
-            const probeUrl = `https://dl.yunle.fun/saier/${pointerFile}`
-            let probeStatus = null
-            try {
-              const res = await fetch(probeUrl, {
-                method: 'HEAD',
-                signal: AbortSignal.timeout(5000),
-              })
-              probeStatus = res.status
-            }
-            catch (error) {
-              console.log(`::notice::R2 channel probe (${probeUrl}) did not respond (${error instanceof Error ? error.message : String(error)}); proceeding with GitHub-only fallback.`)
-            }
-
-            if (probeStatus === 200) {
-              console.error(`Refusing GitHub-only release: R2 production channel pointer ${probeUrl} is already live (HTTP 200). Configure RELEASE_S3_* secrets so clients on R2 do not stay stuck on an older version.`)
-              process.exit(1)
-            }
-
-            console.log('::warning::RELEASE_S3_* secrets are not configured; skipping R2 publish and using GitHub Release only.')
-            appendFileSync(process.env.GITHUB_OUTPUT, 'r2_enabled=false\n')
-          }
-          else {
-            appendFileSync(process.env.GITHUB_OUTPUT, 'r2_enabled=true\n')
-          }
-          EOF
+          node scripts/publish-release-github.ts validate-r2-config \
+            --tag "$TAG" \
+            --github-output "$GITHUB_OUTPUT"
 
       - name: Resolve deterministic release timestamp
         id: release_time
@@ -389,68 +336,27 @@ jobs:
             '' \
             '- **macOS Gatekeeper**: If macOS blocks opening `Saier.app`, right-click -> **Open** (or go to **System Settings -> Privacy & Security -> Open Anyway**), or run `xattr -cr /Applications/Saier.app`.' \
             '- **Windows SmartScreen**: Extract the entire `.zip` archive (keeping `saier-studio.exe` and `SDL3.dll` in the same folder), then click **More info -> Run anyway** if SmartScreen prompts.')"
-          IS_PRERELEASE="$(node --input-type=module -e "import { isPrereleaseVersion } from './scripts/generate-release-manifest.ts'; process.stdout.write(isPrereleaseVersion(process.env.TAG) ? 'true' : 'false')")"
+          IS_PRERELEASE="$(node scripts/publish-release-github.ts is-prerelease --tag "$TAG")"
           PRERELEASE_FLAG=()
           if [[ "$IS_PRERELEASE" == "true" ]]; then
             PRERELEASE_FLAG+=(--prerelease)
           fi
-          EXISTING_ASSETS_JSON="[]"
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --title "$TAG" "${PRERELEASE_FLAG[@]}" --notes "$NOTES"
-          else
-            gh release edit "$TAG" --notes "$NOTES"
-            EXISTING_ASSETS_JSON="$(gh api "repos/$REPO/releases/tags/$TAG" --jq '.assets')"
-          fi
-          export EXISTING_ASSETS_JSON
+          REMOTE_ASSETS_FILE="$(mktemp)"
           UPLOAD_LIST_FILE="$(mktemp)"
           DELETE_LIST_FILE="$(mktemp)"
-          trap 'rm -f "$UPLOAD_LIST_FILE" "$DELETE_LIST_FILE"' EXIT
-          export DELETE_LIST_FILE
-          node --input-type=module - <<'EOF' > "$UPLOAD_LIST_FILE"
-          import { readdirSync, statSync, writeFileSync } from 'node:fs'
-          import { join } from 'node:path'
-          import { sha256File } from './scripts/generate-release-manifest.ts'
-
-          const existing = JSON.parse(process.env.EXISTING_ASSETS_JSON || '[]')
-          const existingMap = new Map(existing.map(asset => [asset.name, asset]))
-          const dir = 'release-assets'
-          const names = readdirSync(dir).sort()
-          const deleteIds = []
-
-          for (const name of names) {
-            const fullPath = join(dir, name)
-            const st = statSync(fullPath)
-            if (!st.isFile())
-              continue
-            const remote = existingMap.get(name)
-            if (!remote) {
-              console.log(fullPath)
-              continue
-            }
-            if (remote.state !== 'uploaded') {
-              console.error(`[cleanup] deleting incomplete GitHub Release asset '${name}' (state=${String(remote.state)}, id=${String(remote.id)})`)
-              if (remote.id !== undefined && remote.id !== null)
-                deleteIds.push(String(remote.id))
-              console.log(fullPath)
-              continue
-            }
-            if (typeof remote.size === 'number' && remote.size !== st.size) {
-              console.error(`Immutable GitHub Release asset '${name}' already exists with size ${remote.size} != ${st.size}`)
-              process.exit(1)
-            }
-            if (typeof remote.digest === 'string' && remote.digest.startsWith('sha256:')) {
-              const localDigest = await sha256File(fullPath)
-              const remoteDigest = remote.digest.slice('sha256:'.length).toLowerCase()
-              if (remoteDigest !== localDigest) {
-                console.error(`Immutable GitHub Release asset '${name}' already exists with sha256 ${remoteDigest} != ${localDigest}`)
-                process.exit(1)
-              }
-            }
-            console.error(`[skip] GitHub Release asset already matches: ${name}`)
-          }
-
-          writeFileSync(process.env.DELETE_LIST_FILE, deleteIds.length > 0 ? `${deleteIds.join('\n')}\n` : '', 'utf8')
-          EOF
+          trap 'rm -f "$REMOTE_ASSETS_FILE" "$UPLOAD_LIST_FILE" "$DELETE_LIST_FILE"' EXIT
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "$TAG" "${PRERELEASE_FLAG[@]}" --notes "$NOTES"
+            printf '[]\n' > "$REMOTE_ASSETS_FILE"
+          else
+            gh release edit "$TAG" --notes "$NOTES"
+            gh api "repos/$REPO/releases/tags/$TAG" --jq '.assets' > "$REMOTE_ASSETS_FILE"
+          fi
+          node scripts/publish-release-github.ts plan-github-assets \
+            --assets-dir release-assets \
+            --remote-assets-json "$REMOTE_ASSETS_FILE" \
+            --upload-list-out "$UPLOAD_LIST_FILE" \
+            --delete-ids-out "$DELETE_LIST_FILE"
           mapfile -t TO_DELETE < "$DELETE_LIST_FILE"
           for ASSET_ID in "${TO_DELETE[@]}"; do
             [[ -n "$ASSET_ID" ]] || continue
@@ -467,47 +373,16 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           WORK=$(mktemp -d)
+          trap 'rm -rf "$WORK"' EXIT
           git clone --depth 1 --branch release-meta "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" "$WORK" 2>/dev/null || {
             git init "$WORK"
             git -C "$WORK" remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
             git -C "$WORK" checkout --orphan release-meta
           }
-          export WORK
-          node --input-type=module - <<'EOF'
-          import { copyFileSync, existsSync, readFileSync } from 'node:fs'
-          import { join } from 'node:path'
-          import { compareSemVer, isPrereleaseVersion } from './scripts/generate-release-manifest.ts'
-
-          const workDir = process.env.WORK
-          const nextManifestPath = 'release-assets/studio-latest.json'
-          const nextManifest = JSON.parse(readFileSync(nextManifestPath, 'utf8'))
-          const prerelease = isPrereleaseVersion(nextManifest.tag)
-          const targetFile = prerelease ? 'studio-prerelease.json' : 'studio-latest.json'
-          const targetPath = join(workDir, targetFile)
-
-          if (existsSync(targetPath)) {
-            const currentManifest = JSON.parse(readFileSync(targetPath, 'utf8'))
-            if (currentManifest?.version) {
-              const cmp = compareSemVer(nextManifest.version, currentManifest.version)
-              if (cmp < 0) {
-                console.log(`[skip] release-meta ${targetFile} is already at newer version ${currentManifest.version} (${currentManifest.tag}) > ${nextManifest.version}`)
-                process.exit(0)
-              }
-              if (cmp === 0 && currentManifest.tag === nextManifest.tag) {
-                console.log(`[skip] release-meta ${targetFile} already points to ${nextManifest.tag}`)
-                process.exit(0)
-              }
-              if (cmp === 0 && currentManifest.tag !== nextManifest.tag) {
-                console.error(`Refusing to overwrite release-meta ${targetFile}: equal SemVer precedence ${nextManifest.version} for conflicting tags '${currentManifest.tag}' vs '${nextManifest.tag}'.`)
-                process.exit(1)
-              }
-            }
-          }
-
-          copyFileSync(nextManifestPath, targetPath)
-          if (!prerelease)
-            copyFileSync('release-assets/SHA256SUMS.txt', join(workDir, 'SHA256SUMS.txt'))
-          EOF
+          node scripts/publish-release-github.ts update-release-meta \
+            --work-dir "$WORK" \
+            --manifest release-assets/studio-latest.json \
+            --checksums release-assets/SHA256SUMS.txt
           git -C "$WORK" config user.name "github-actions[bot]"
           git -C "$WORK" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git -C "$WORK" add -A

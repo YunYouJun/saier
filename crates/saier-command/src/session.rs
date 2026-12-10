@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use saier_brush::{
-    rasterize_dab_into_tile_with_tip, touched_tile_range_for_dab, BrushDab, CustomBrushTexture,
+    rasterize_dab_into_tile_with_tips, touched_tile_range_for_dab, BrushDab, CustomBrushTexture,
     CustomBrushTip,
 };
 use saier_scene::{
@@ -116,6 +116,30 @@ impl LiveStrokeSession {
         custom_texture: Option<&CustomBrushTexture>,
         custom_tip: Option<&CustomBrushTip>,
     ) {
+        self.paint_dab_masked_with_tips(
+            base_snapshot,
+            pool,
+            dab,
+            selection,
+            custom_texture,
+            custom_tip,
+            None,
+        );
+    }
+
+    /// Applies a single brush dab with optional selection mask, custom paper grain, primary tip,
+    /// and secondary (dual-brush) tip.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_dab_masked_with_tips(
+        &mut self,
+        base_snapshot: &DocumentSnapshot,
+        pool: &TilePool,
+        dab: &BrushDab,
+        selection: Option<&SelectionMask>,
+        custom_texture: Option<&CustomBrushTexture>,
+        custom_tip: Option<&CustomBrushTip>,
+        dual_tip: Option<&CustomBrushTip>,
+    ) {
         let base_tiles = base_snapshot.node(self.layer_id).and_then(|n| {
             if self.mask_mode {
                 n.mask_tiles.as_ref().map(std::sync::Arc::as_ref)
@@ -136,7 +160,7 @@ impl LiveStrokeSession {
                         .unwrap_or_default()
                 });
 
-                rasterize_dab_into_tile_with_tip(
+                rasterize_dab_into_tile_with_tips(
                     buf,
                     coord,
                     dab,
@@ -145,6 +169,7 @@ impl LiveStrokeSession {
                     selection,
                     custom_texture,
                     custom_tip,
+                    dual_tip,
                 );
                 self.dirty_coords.insert(coord);
             }
@@ -171,6 +196,30 @@ impl LiveStrokeSession {
         custom_texture: Option<&CustomBrushTexture>,
         custom_tip: Option<&CustomBrushTip>,
     ) {
+        self.paint_dabs_masked_with_tips(
+            base_snapshot,
+            pool,
+            dabs,
+            selection,
+            custom_texture,
+            custom_tip,
+            None,
+        );
+    }
+
+    /// Applies a batch of brush dabs onto scratch tiles with optional primary and dual-brush tips,
+    /// parallelizing across touched tiles when multiple tiles are hit by large brushes (`radius >= 24.0`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_dabs_masked_with_tips(
+        &mut self,
+        base_snapshot: &DocumentSnapshot,
+        pool: &TilePool,
+        dabs: &[BrushDab],
+        selection: Option<&SelectionMask>,
+        custom_texture: Option<&CustomBrushTexture>,
+        custom_tip: Option<&CustomBrushTip>,
+        dual_tip: Option<&CustomBrushTip>,
+    ) {
         if dabs.is_empty() {
             return;
         }
@@ -180,13 +229,14 @@ impl LiveStrokeSession {
             let tile_count =
                 ((max_tx - min_tx + 1).max(0) as usize) * ((max_ty - min_ty + 1).max(0) as usize);
             if tile_count < 2 || dab.radius < 24.0 {
-                self.paint_dab_masked_with_assets(
+                self.paint_dab_masked_with_tips(
                     base_snapshot,
                     pool,
                     dab,
                     selection,
                     custom_texture,
                     custom_tip,
+                    dual_tip,
                 );
                 return;
             }
@@ -248,7 +298,7 @@ impl LiveStrokeSession {
                                 && coord.y >= min_ty
                                 && coord.y <= max_ty
                             {
-                                rasterize_dab_into_tile_with_tip(
+                                rasterize_dab_into_tile_with_tips(
                                     buf,
                                     coord,
                                     dab,
@@ -257,6 +307,7 @@ impl LiveStrokeSession {
                                     selection,
                                     custom_texture,
                                     custom_tip,
+                                    dual_tip,
                                 );
                             }
                         }
@@ -273,7 +324,7 @@ impl LiveStrokeSession {
                     for tx in min_tx..=max_tx {
                         let coord = TileCoord { x: tx, y: ty };
                         if let Some(buf) = self.scratch_tiles.get_mut(&coord) {
-                            rasterize_dab_into_tile_with_tip(
+                            rasterize_dab_into_tile_with_tips(
                                 buf,
                                 coord,
                                 dab,
@@ -282,6 +333,7 @@ impl LiveStrokeSession {
                                 selection,
                                 custom_texture,
                                 custom_tip,
+                                dual_tip,
                             );
                         }
                     }
@@ -352,12 +404,13 @@ impl LiveStrokeSession {
                     *buf = accelerated;
                 } else {
                     for dab in &tile_dabs {
-                        rasterize_dab_into_tile_with_tip(
+                        rasterize_dab_into_tile_with_tips(
                             buf,
                             coord,
                             dab,
                             self.erase,
                             self.lock_alpha,
+                            None,
                             None,
                             None,
                             None,

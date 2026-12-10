@@ -3,12 +3,18 @@ use serde::{Deserialize, Serialize};
 use saier_scene::{f32_to_u16, u16_to_f32, SelectionMask, TileBuffer, TileCoord, TILE_SIZE};
 
 use crate::input::{PressureCurve, StrokePoint};
-use crate::pigment::{composite_pigment_over_premul, DEFAULT_PIGMENT_LUMINANCE_PRESERVE};
+use crate::pigment::{
+    composite_pigment_over_premul, mix_linear_rgb_with_pigment, DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+};
 use crate::rng::SplitMix64;
 use crate::texture::{sample_brush_texture, BrushTextureKind, CustomBrushTexture, CustomBrushTip};
 
 const fn default_pigment_luminance_preserve() -> f32 {
     DEFAULT_PIGMENT_LUMINANCE_PRESERVE
+}
+
+const fn default_dual_tip_scale() -> f32 {
+    1.0
 }
 
 const fn default_texture_scale() -> f32 {
@@ -166,6 +172,88 @@ pub struct BrushAuthor {
     pub url: Option<String>,
 }
 
+/// Alpha blend mode combining a primary brush tip mask with a tiled secondary dual-brush tip mask.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DualBrushBlendMode {
+    #[default]
+    Multiply,
+    Subtract,
+    Min,
+    Overlay,
+}
+
+impl DualBrushBlendMode {
+    /// Encodes the blend mode into a GPU-friendly integer discriminant (`0..=3`).
+    #[must_use]
+    pub const fn to_u32(self) -> u32 {
+        match self {
+            Self::Multiply => 0,
+            Self::Subtract => 1,
+            Self::Min => 2,
+            Self::Overlay => 3,
+        }
+    }
+
+    /// Decodes a GPU-friendly integer discriminant (`0..=3`) into [`DualBrushBlendMode`].
+    #[must_use]
+    pub const fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::Subtract,
+            2 => Self::Min,
+            3 => Self::Overlay,
+            _ => Self::Multiply,
+        }
+    }
+}
+
+/// Quantizes a dual-tip strength identically to `GpuLiveDab::from_brush_dab` (`unorm8`)
+/// so CPU and GPU evaluate the exact same dual-brush blend threshold (no binary flips).
+#[inline]
+#[must_use]
+pub const fn canonical_dual_tip_strength(strength: f32) -> f32 {
+    if strength > 1e-4 {
+        let c = if strength > 1.0 { 1.0 } else { strength };
+        let mut q = (c * 255.0 + 0.5) as u32;
+        if q < 1 {
+            q = 1;
+        } else if q > 255 {
+            q = 255;
+        }
+        q as f32 / 255.0
+    } else {
+        0.0
+    }
+}
+
+/// Combines primary tip alpha with a secondary dual-brush tip sample in `[0, 1]`.
+#[inline]
+#[must_use]
+pub fn combine_dual_brush_alpha(
+    primary: f32,
+    secondary: f32,
+    strength: f32,
+    mode: DualBrushBlendMode,
+) -> f32 {
+    let s = canonical_dual_tip_strength(strength);
+    if s <= 1e-4 {
+        return primary;
+    }
+    match mode {
+        DualBrushBlendMode::Multiply => primary * (1.0 - s + s * secondary),
+        DualBrushBlendMode::Subtract => (primary - secondary * s).clamp(0.0, 1.0),
+        DualBrushBlendMode::Min => primary + (primary.min(secondary) - primary) * s,
+        DualBrushBlendMode::Overlay => {
+            let ov = if primary < 0.5 {
+                2.0 * primary * secondary
+            } else {
+                1.0 - 2.0 * (1.0 - primary) * (1.0 - secondary)
+            };
+            (primary + (ov - primary) * s).clamp(0.0, 1.0)
+        }
+    }
+}
+
 /// Brush preset configuration evaluated purely in document space.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BrushPreset {
@@ -245,6 +333,30 @@ pub struct BrushPreset {
     pub tilt_scatter: f32,
     #[serde(default)]
     pub tilt_texture_density: f32,
+    #[serde(default)]
+    pub hue_jitter: f32,
+    #[serde(default)]
+    pub saturation_jitter: f32,
+    #[serde(default)]
+    pub lightness_jitter: f32,
+    #[serde(default)]
+    pub fg_bg_jitter: f32,
+    #[serde(default)]
+    pub color_pressure_shift: f32,
+    #[serde(default)]
+    pub color_velocity_shift: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dual_tip_id: Option<String>,
+    #[serde(default = "default_dual_tip_scale")]
+    pub dual_tip_scale: f32,
+    #[serde(default)]
+    pub dual_tip_scatter: f32,
+    #[serde(default)]
+    pub dual_tip_rotation: f32,
+    #[serde(default)]
+    pub dual_tip_strength: f32,
+    #[serde(default)]
+    pub dual_tip_blend: DualBrushBlendMode,
     /// Pre-M5-03 legacy tilt evaluator toggle for unversioned vector/trajectory replay.
     #[serde(default, skip)]
     pub legacy_tilt: bool,
@@ -309,6 +421,18 @@ impl BrushPreset {
             tilt_angle_follow: 0.0,
             tilt_scatter: 0.0,
             tilt_texture_density: 0.0,
+            hue_jitter: 0.0,
+            saturation_jitter: 0.0,
+            lightness_jitter: 0.0,
+            fg_bg_jitter: 0.0,
+            color_pressure_shift: 0.0,
+            color_velocity_shift: 0.0,
+            dual_tip_id: None,
+            dual_tip_scale: 1.0,
+            dual_tip_scatter: 0.0,
+            dual_tip_rotation: 0.0,
+            dual_tip_strength: 0.0,
+            dual_tip_blend: DualBrushBlendMode::Multiply,
             legacy_tilt: false,
             author: None,
             license: None,
@@ -657,6 +781,50 @@ impl BrushPreset {
         }
     }
 
+    /// Organic foliage/spatter preset with color jitter, scatter, and pressure/velocity color shifts.
+    #[must_use]
+    pub fn default_foliage_dynamics(radius: f32) -> Self {
+        Self {
+            id: "foliage_dynamics".to_owned(),
+            name: "Foliage Dynamics".to_owned(),
+            base_radius: radius.max(1.0),
+            tip_id: "speckle".to_owned(),
+            spacing: 0.28,
+            scatter: 0.72,
+            size_jitter: 0.34,
+            angle_jitter: 0.85,
+            hue_jitter: 0.12,
+            saturation_jitter: 0.18,
+            lightness_jitter: 0.16,
+            fg_bg_jitter: 0.22,
+            color_pressure_shift: 0.25,
+            color_velocity_shift: 0.15,
+            ..Self::default_pen(radius)
+        }
+    }
+
+    /// Dual-tip dry chalk preset combining a flat bristle primary tip with a tiled charcoal grain cutout.
+    #[must_use]
+    pub fn default_dual_chalk(radius: f32) -> Self {
+        Self {
+            id: "dual_chalk".to_owned(),
+            name: "Dual Chalk".to_owned(),
+            base_radius: radius.max(1.0),
+            tip_id: "flat_bristle".to_owned(),
+            roundness: 0.68,
+            angle_follow: true,
+            spacing: 0.12,
+            dual_tip_id: Some("charcoal_rough".to_owned()),
+            dual_tip_scale: 0.85,
+            dual_tip_scatter: 0.45,
+            dual_tip_strength: 0.78,
+            dual_tip_blend: DualBrushBlendMode::Multiply,
+            lightness_jitter: 0.08,
+            color_pressure_shift: 0.20,
+            ..Self::default_pen(radius)
+        }
+    }
+
     /// Resolves a preset by identifier with fallback to a default pen.
     #[must_use]
     pub fn from_id(id: &str, radius: f32) -> Self {
@@ -674,6 +842,10 @@ impl BrushPreset {
             "pigment_oil" | "pigment-oil" => Self::default_pigment_oil(radius),
             "impasto_oil" | "impasto-oil" => Self::default_impasto_oil(radius),
             "palette_knife" | "palette-knife" => Self::default_palette_knife(radius),
+            "foliage_dynamics" | "foliage-dynamics" | "foliage_scatter" | "foliage-scatter" => {
+                Self::default_foliage_dynamics(radius)
+            }
+            "dual_chalk" | "dual-chalk" => Self::default_dual_chalk(radius),
             _ => {
                 let mut pen = Self::default_pen(radius);
                 if !id.is_empty() {
@@ -728,6 +900,16 @@ pub struct BrushDab {
     pub impasto_depth: f32,
     #[serde(default)]
     pub impasto_gloss: f32,
+    #[serde(default)]
+    pub dual_tip_strength: f32,
+    #[serde(default = "default_dual_tip_scale")]
+    pub dual_tip_scale: f32,
+    #[serde(default)]
+    pub dual_tip_rotation: f32,
+    #[serde(default)]
+    pub dual_tip_offset: [f32; 2],
+    #[serde(default)]
+    pub dual_tip_blend: DualBrushBlendMode,
 }
 
 impl Default for BrushDab {
@@ -756,9 +938,17 @@ impl Default for BrushDab {
             backrun_strength: 0.0,
             impasto_depth: 0.0,
             impasto_gloss: 0.0,
+            dual_tip_strength: 0.0,
+            dual_tip_scale: 1.0,
+            dual_tip_rotation: 0.0,
+            dual_tip_offset: [0.0, 0.0],
+            dual_tip_blend: DualBrushBlendMode::Multiply,
         }
     }
 }
+
+const COLOR_RNG_SALT: u64 = 0x517c_c1b7_2722_0a95;
+const DUAL_RNG_SALT: u64 = 0x94d0_49bb_1331_11eb;
 
 /// Generates evenly spaced [`BrushDab`] stamps along a stream of [`StrokePoint`]s.
 #[derive(Clone, Debug)]
@@ -768,18 +958,27 @@ pub struct DabGenerator {
     p2: Option<StrokePoint>,
     carry_dist: f32,
     last_angle: f32,
+    last_velocity_px_per_ms: f32,
+    explicit_seed: bool,
     rng: SplitMix64,
+    color_rng: SplitMix64,
+    dual_rng: SplitMix64,
 }
 
 impl Default for DabGenerator {
     fn default() -> Self {
+        let seed = default_seed();
         Self {
             p0: None,
             p1: None,
             p2: None,
             carry_dist: 0.0,
             last_angle: 0.0,
-            rng: SplitMix64::new(default_seed()),
+            last_velocity_px_per_ms: 0.0,
+            explicit_seed: false,
+            rng: SplitMix64::new(seed),
+            color_rng: SplitMix64::new(seed ^ COLOR_RNG_SALT),
+            dual_rng: SplitMix64::new(seed ^ DUAL_RNG_SALT),
         }
     }
 }
@@ -790,19 +989,27 @@ impl DabGenerator {
         Self::default()
     }
 
-    /// Resets stroke interpolation state.
-    pub fn begin_stroke(&mut self) {
-        self.begin_stroke_with_seed(default_seed());
-    }
-
-    /// Resets stroke interpolation and deterministic PRNG with an explicit seed.
-    pub fn begin_stroke_with_seed(&mut self, seed: u64) {
+    fn reset_stroke_with_seed(&mut self, seed: u64, explicit: bool) {
         self.p0 = None;
         self.p1 = None;
         self.p2 = None;
         self.carry_dist = 0.0;
         self.last_angle = 0.0;
+        self.last_velocity_px_per_ms = 0.0;
+        self.explicit_seed = explicit;
         self.rng = SplitMix64::new(seed);
+        self.color_rng = SplitMix64::new(seed ^ COLOR_RNG_SALT);
+        self.dual_rng = SplitMix64::new(seed ^ DUAL_RNG_SALT);
+    }
+
+    /// Resets stroke interpolation state.
+    pub fn begin_stroke(&mut self) {
+        self.reset_stroke_with_seed(default_seed(), false);
+    }
+
+    /// Resets stroke interpolation and deterministic PRNG with an explicit seed.
+    pub fn begin_stroke_with_seed(&mut self, seed: u64) {
+        self.reset_stroke_with_seed(seed, true);
     }
 
     /// Emits spaced dabs along a C1-continuous centripetal Catmull-Rom spline
@@ -813,18 +1020,39 @@ impl DabGenerator {
         color: [f32; 4],
         point: StrokePoint,
     ) -> Vec<BrushDab> {
+        self.add_point_with_secondary(preset, color, None, point)
+    }
+
+    /// Emits spaced dabs along a C1-continuous centripetal Catmull-Rom spline,
+    /// using an optional `secondary_color` (background color) for color dynamics.
+    pub fn add_point_with_secondary(
+        &mut self,
+        preset: &BrushPreset,
+        color: [f32; 4],
+        secondary_color: Option<[f32; 4]>,
+        point: StrokePoint,
+    ) -> Vec<BrushDab> {
         let mut dabs = Vec::new();
         if !point.x.is_finite() || !point.y.is_finite() || !point.pressure.is_finite() {
             return dabs;
         }
         let Some(p1) = self.p1 else {
-            self.rng = SplitMix64::new(preset.seed);
+            if !self.explicit_seed {
+                self.rng = SplitMix64::new(preset.seed);
+                self.color_rng = SplitMix64::new(preset.seed ^ COLOR_RNG_SALT);
+                self.dual_rng = SplitMix64::new(preset.seed ^ DUAL_RNG_SALT);
+            }
+            self.last_velocity_px_per_ms = 0.0;
             dabs.push(make_dab(
                 preset,
                 color,
+                secondary_color,
                 point,
                 self.last_angle,
+                self.last_velocity_px_per_ms,
                 &mut self.rng,
+                &mut self.color_rng,
+                &mut self.dual_rng,
             ));
             self.p0 = None;
             self.p1 = Some(point);
@@ -846,7 +1074,7 @@ impl DabGenerator {
         }
 
         let q0 = self.p0.unwrap_or_else(|| reflect_stroke_point(p1, p2));
-        self.emit_spline_segment(preset, color, q0, p1, p2, point, &mut dabs);
+        self.emit_spline_segment(preset, color, secondary_color, q0, p1, p2, point, &mut dabs);
         self.p0 = Some(p1);
         self.p1 = Some(p2);
         self.p2 = Some(point);
@@ -856,11 +1084,22 @@ impl DabGenerator {
     /// Flushes the remaining 1-point-lag tail segment (`p1 -> p2`) at stroke end
     /// and resets interpolation state.
     pub fn finish_stroke(&mut self, preset: &BrushPreset, color: [f32; 4]) -> Vec<BrushDab> {
+        self.finish_stroke_with_secondary(preset, color, None)
+    }
+
+    /// Flushes the remaining 1-point-lag tail segment (`p1 -> p2`) at stroke end
+    /// with an optional `secondary_color` for color dynamics, then resets interpolation state.
+    pub fn finish_stroke_with_secondary(
+        &mut self,
+        preset: &BrushPreset,
+        color: [f32; 4],
+        secondary_color: Option<[f32; 4]>,
+    ) -> Vec<BrushDab> {
         let mut dabs = Vec::new();
         if let (Some(p1), Some(p2)) = (self.p1, self.p2) {
             let q0 = self.p0.unwrap_or_else(|| reflect_stroke_point(p1, p2));
             let q3 = reflect_stroke_point(p2, p1);
-            self.emit_spline_segment(preset, color, q0, p1, p2, q3, &mut dabs);
+            self.emit_spline_segment(preset, color, secondary_color, q0, p1, p2, q3, &mut dabs);
         }
         self.end_stroke();
         dabs
@@ -889,6 +1128,7 @@ impl DabGenerator {
         &mut self,
         preset: &BrushPreset,
         color: [f32; 4],
+        secondary_color: Option<[f32; 4]>,
         q0: StrokePoint,
         q1: StrokePoint,
         q2: StrokePoint,
@@ -897,7 +1137,7 @@ impl DabGenerator {
     ) {
         let mut sub_prev = q1;
         for sub_next in subdivide_catmull_rom_segment(q0, q1, q2, q3) {
-            self.emit_segment_dabs(preset, color, sub_prev, sub_next, out);
+            self.emit_segment_dabs(preset, color, secondary_color, sub_prev, sub_next, out);
             sub_prev = sub_next;
         }
     }
@@ -906,6 +1146,7 @@ impl DabGenerator {
         &mut self,
         preset: &BrushPreset,
         color: [f32; 4],
+        secondary_color: Option<[f32; 4]>,
         prev: StrokePoint,
         point: StrokePoint,
         out: &mut Vec<BrushDab>,
@@ -919,6 +1160,9 @@ impl DabGenerator {
         }
         let stroke_angle = dy.atan2(dx);
         self.last_angle = stroke_angle;
+        let dt_ms = ((point.time_ms - prev.time_ms) as f32).max(0.5);
+        let vel = seg_len / dt_ms;
+        self.last_velocity_px_per_ms = vel;
 
         let avg_pressure = 0.5 * (prev.pressure + point.pressure);
         let approx_radius =
@@ -937,7 +1181,17 @@ impl DabGenerator {
                 tilt_y: prev.tilt_y + (point.tilt_y - prev.tilt_y) * t,
                 time_ms: prev.time_ms + (point.time_ms - prev.time_ms) * f64::from(t),
             };
-            out.push(make_dab(preset, color, interp, stroke_angle, &mut self.rng));
+            out.push(make_dab(
+                preset,
+                color,
+                secondary_color,
+                interp,
+                stroke_angle,
+                vel,
+                &mut self.rng,
+                &mut self.color_rng,
+                &mut self.dual_rng,
+            ));
             dist += step;
             emitted += 1;
         }
@@ -951,11 +1205,7 @@ impl DabGenerator {
 
     /// Ends the active stroke.
     pub fn end_stroke(&mut self) {
-        self.p0 = None;
-        self.p1 = None;
-        self.p2 = None;
-        self.carry_dist = 0.0;
-        self.last_angle = 0.0;
+        self.reset_stroke_with_seed(default_seed(), false);
     }
 }
 
@@ -1047,16 +1297,237 @@ pub fn subdivide_catmull_rom_segment(
     out
 }
 
+#[inline]
+fn linear_to_srgb_channel(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+#[inline]
+fn srgb_to_linear_channel(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.040_45 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn srgb_to_hsl(rgb: [f32; 3]) -> [f32; 3] {
+    let r = rgb[0].clamp(0.0, 1.0);
+    let g = rgb[1].clamp(0.0, 1.0);
+    let b = rgb[2].clamp(0.0, 1.0);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = 0.5 * (max + min);
+    let d = max - min;
+    if d <= 1e-6 {
+        return [0.0, 0.0, l];
+    }
+    let s = if l > 0.5 {
+        d / (2.0 - max - min).max(1e-6)
+    } else {
+        d / (max + min).max(1e-6)
+    };
+    let mut h = if (max - r).abs() <= 1e-6 {
+        (g - b) / d + if g < b { 6.0 } else { 0.0 }
+    } else if (max - g).abs() <= 1e-6 {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    h /= 6.0;
+    [h.rem_euclid(1.0), s.clamp(0.0, 1.0), l.clamp(0.0, 1.0)]
+}
+
+#[inline]
+fn hue_to_rgb(p: f32, q: f32, mut t: f32) -> f32 {
+    if t < 0.0 {
+        t += 1.0;
+    }
+    if t > 1.0 {
+        t -= 1.0;
+    }
+    if t < 1.0 / 6.0 {
+        return p + (q - p) * 6.0 * t;
+    }
+    if t < 0.5 {
+        return q;
+    }
+    if t < 2.0 / 3.0 {
+        return p + (q - p) * (2.0 / 3.0 - t) * 6.0;
+    }
+    p
+}
+
+#[inline]
+fn hsl_to_srgb(hsl: [f32; 3]) -> [f32; 3] {
+    let h = hsl[0].rem_euclid(1.0);
+    let s = hsl[1].clamp(0.0, 1.0);
+    let l = hsl[2].clamp(0.0, 1.0);
+    if s <= 1e-6 {
+        return [l, l, l];
+    }
+    let q = if l < 0.5 {
+        l * (1.0 + s)
+    } else {
+        l + s - l * s
+    };
+    let p = 2.0 * l - q;
+    [
+        hue_to_rgb(p, q, h + 1.0 / 3.0).clamp(0.0, 1.0),
+        hue_to_rgb(p, q, h).clamp(0.0, 1.0),
+        hue_to_rgb(p, q, h - 1.0 / 3.0).clamp(0.0, 1.0),
+    ]
+}
+
+/// Deterministically evaluates per-dab color dynamics (foreground/background mix,
+/// HSL jitter, and pressure/velocity color shifts) in linear RGBA.
+///
+/// When all 6 color-dynamics fields on `preset` are inactive (`abs <= 1e-4`), returns
+/// `fg_linear` unchanged without advancing `rng`.
+#[must_use]
+pub fn apply_color_dynamics(
+    fg_linear: [f32; 4],
+    bg_linear: Option<[f32; 4]>,
+    pressure: f32,
+    velocity_px_per_ms: f32,
+    preset: &BrushPreset,
+    rng: &mut SplitMix64,
+) -> [f32; 4] {
+    if preset.hue_jitter.abs() <= 1e-4
+        && preset.saturation_jitter.abs() <= 1e-4
+        && preset.lightness_jitter.abs() <= 1e-4
+        && preset.fg_bg_jitter.abs() <= 1e-4
+        && preset.color_pressure_shift.abs() <= 1e-4
+        && preset.color_velocity_shift.abs() <= 1e-4
+    {
+        return fg_linear;
+    }
+
+    let mut rgb = [
+        fg_linear[0].clamp(0.0, 1.0),
+        fg_linear[1].clamp(0.0, 1.0),
+        fg_linear[2].clamp(0.0, 1.0),
+    ];
+    let p = pressure.clamp(0.0, 1.0);
+    let v_norm = (velocity_px_per_ms / 2.5).clamp(0.0, 1.0);
+    let cp = preset.color_pressure_shift.clamp(-1.0, 1.0);
+    let cv = preset.color_velocity_shift.clamp(-1.0, 1.0);
+
+    if let Some(bg) = bg_linear {
+        let fg_bg = preset.fg_bg_jitter.clamp(0.0, 1.0);
+        if fg_bg > 1e-4 || cp.abs() > 1e-4 || cv.abs() > 1e-4 {
+            let t_rand = if fg_bg > 1e-4 {
+                rng.next_f32() * fg_bg
+            } else {
+                0.0
+            };
+            let t_press = if cp > 0.0 {
+                (1.0 - p) * cp * 0.45
+            } else if cp < 0.0 {
+                p * (-cp) * 0.45
+            } else {
+                0.0
+            };
+            let t_vel = if cv > 0.0 {
+                v_norm * cv * 0.45
+            } else if cv < 0.0 {
+                (1.0 - v_norm) * (-cv) * 0.45
+            } else {
+                0.0
+            };
+            let t = (t_rand + t_press + t_vel).clamp(0.0, 1.0);
+            if t > 1e-6 {
+                let bg_rgb = [
+                    bg[0].clamp(0.0, 1.0),
+                    bg[1].clamp(0.0, 1.0),
+                    bg[2].clamp(0.0, 1.0),
+                ];
+                if preset.pigment_mix > 1e-4 {
+                    rgb = mix_linear_rgb_with_pigment(
+                        rgb,
+                        bg_rgb,
+                        t,
+                        preset.pigment_mix,
+                        preset.pigment_luminance_preserve,
+                    );
+                } else {
+                    rgb = [
+                        rgb[0] + (bg_rgb[0] - rgb[0]) * t,
+                        rgb[1] + (bg_rgb[1] - rgb[1]) * t,
+                        rgb[2] + (bg_rgb[2] - rgb[2]) * t,
+                    ];
+                }
+            }
+        }
+    }
+
+    let srgb = [
+        linear_to_srgb_channel(rgb[0]),
+        linear_to_srgb_channel(rgb[1]),
+        linear_to_srgb_channel(rgb[2]),
+    ];
+    let mut hsl = srgb_to_hsl(srgb);
+
+    let dh = if preset.hue_jitter > 1e-4 {
+        (rng.next_f32() * 2.0 - 1.0) * preset.hue_jitter.clamp(0.0, 1.0) * 0.5
+    } else {
+        0.0
+    } + cv * (v_norm - 0.5) * 0.12;
+    let ds = if preset.saturation_jitter > 1e-4 {
+        (rng.next_f32() * 2.0 - 1.0) * preset.saturation_jitter.clamp(0.0, 1.0) * 0.5
+    } else {
+        0.0
+    } + cp * (p - 0.5) * 0.35;
+    let dl = if preset.lightness_jitter > 1e-4 {
+        (rng.next_f32() * 2.0 - 1.0) * preset.lightness_jitter.clamp(0.0, 1.0) * 0.5
+    } else {
+        0.0
+    } + cp * (0.5 - p) * 0.25
+        + cv * (v_norm - 0.5) * 0.18;
+
+    hsl[0] = (hsl[0] + dh).rem_euclid(1.0);
+    hsl[1] = (hsl[1] + ds).clamp(0.0, 1.0);
+    hsl[2] = (hsl[2] + dl).clamp(0.0, 1.0);
+
+    let out_srgb = hsl_to_srgb(hsl);
+    [
+        srgb_to_linear_channel(out_srgb[0]),
+        srgb_to_linear_channel(out_srgb[1]),
+        srgb_to_linear_channel(out_srgb[2]),
+        fg_linear[3],
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
 fn make_dab(
     preset: &BrushPreset,
     color: [f32; 4],
+    secondary_color: Option<[f32; 4]>,
     point: StrokePoint,
     stroke_angle: f32,
+    velocity_px_per_ms: f32,
     rng: &mut SplitMix64,
+    color_rng: &mut SplitMix64,
+    dual_rng: &mut SplitMix64,
 ) -> BrushDab {
+    let dab_color = apply_color_dynamics(
+        color,
+        secondary_color,
+        point.pressure,
+        velocity_px_per_ms,
+        preset,
+        color_rng,
+    );
     let mut radius = (preset.base_radius * preset.pressure_size.evaluate(point.pressure)).max(0.5);
     let mut opacity =
-        (preset.opacity * preset.pressure_opacity.evaluate(point.pressure) * color[3])
+        (preset.opacity * preset.pressure_opacity.evaluate(point.pressure) * dab_color[3])
             .clamp(0.0, 1.0);
     let mut roundness = preset.roundness.clamp(0.05, 1.0);
     let mut rotation = preset.rotation
@@ -1147,13 +1618,37 @@ fn make_dab(
         y += perp.sin() * offset;
     }
 
+    let has_dual = preset.dual_tip_strength > 1e-4
+        && preset.dual_tip_id.as_deref().is_some_and(|s| !s.is_empty());
+    let (dual_tip_strength, dual_tip_scale, dual_tip_rotation, dual_tip_offset, dual_tip_blend) =
+        if has_dual {
+            let scatter = preset.dual_tip_scatter.clamp(0.0, 2.0);
+            let offset = if scatter > 1e-4 {
+                [
+                    (dual_rng.next_f32() - 0.5) * scatter,
+                    (dual_rng.next_f32() - 0.5) * scatter,
+                ]
+            } else {
+                [0.0, 0.0]
+            };
+            (
+                preset.dual_tip_strength.clamp(0.0, 1.0),
+                preset.dual_tip_scale.clamp(0.1, 4.0),
+                preset.dual_tip_rotation,
+                offset,
+                preset.dual_tip_blend,
+            )
+        } else {
+            (0.0, 1.0, 0.0, [0.0, 0.0], DualBrushBlendMode::Multiply)
+        };
+
     BrushDab {
         x,
         y,
         radius,
         opacity,
         hardness: preset.hardness.clamp(0.0, 1.0),
-        color,
+        color: dab_color,
         texture_kind: preset.texture_kind,
         texture_strength,
         texture_scale: preset.texture_scale,
@@ -1171,6 +1666,11 @@ fn make_dab(
         backrun_strength: preset.backrun_strength.clamp(0.0, 1.0),
         impasto_depth: preset.impasto_depth.clamp(0.0, 1.0),
         impasto_gloss: preset.impasto_gloss.clamp(0.0, 1.0),
+        dual_tip_strength,
+        dual_tip_scale,
+        dual_tip_rotation,
+        dual_tip_offset,
+        dual_tip_blend,
     }
 }
 
@@ -1271,6 +1771,34 @@ pub fn rasterize_dab_into_tile_with_tip(
     custom_texture: Option<&CustomBrushTexture>,
     custom_tip: Option<&CustomBrushTip>,
 ) {
+    rasterize_dab_into_tile_with_tips(
+        tile,
+        tile_coord,
+        dab,
+        erase,
+        lock_alpha,
+        selection,
+        custom_texture,
+        custom_tip,
+        None,
+    );
+}
+
+/// Full deterministic tile rasterizer supporting both primary and secondary (dual-brush)
+/// custom grayscale bitmap tips, ellipse roundness, rotation, wet-edge pigment buildup,
+/// and paper grain.
+#[allow(clippy::too_many_arguments)]
+pub fn rasterize_dab_into_tile_with_tips(
+    tile: &mut TileBuffer,
+    tile_coord: TileCoord,
+    dab: &BrushDab,
+    erase: bool,
+    lock_alpha: bool,
+    selection: Option<&SelectionMask>,
+    custom_texture: Option<&CustomBrushTexture>,
+    custom_tip: Option<&CustomBrushTip>,
+    dual_tip: Option<&CustomBrushTip>,
+) {
     let eff_opacity = dab.opacity * (1.0 - dab.dilution.clamp(0.0, 1.0));
     if eff_opacity <= 0.0 || dab.radius <= 0.0 {
         return;
@@ -1310,6 +1838,7 @@ pub fn rasterize_dab_into_tile_with_tip(
     let edge_only = dab.texture_edge_only.clamp(0.0, 1.0);
     let has_texture = custom_texture.is_some()
         || (dab.texture_kind != BrushTextureKind::None && dab.texture_strength > 1e-4);
+    let has_dual_tip = dab.dual_tip_strength > 1e-4 && dual_tip.is_some();
     let col_r = dab.color[0].clamp(0.0, 1.0);
     let col_g = dab.color[1].clamp(0.0, 1.0);
     let col_b = dab.color[2].clamp(0.0, 1.0);
@@ -1323,6 +1852,7 @@ pub fn rasterize_dab_into_tile_with_tip(
         && !has_texture
         && selection.is_none()
         && custom_tip.is_none()
+        && !has_dual_tip
         && !dab.binary_mode
         && dab.pigment_mix <= 1e-4
     {
@@ -1439,6 +1969,30 @@ pub fn rasterize_dab_into_tile_with_tip(
 
             if falloff <= 0.0 {
                 continue;
+            }
+
+            if dab.dual_tip_strength > 1e-4 {
+                if let Some(dt) = dual_tip {
+                    // Evaluate dual tip in dab-centered coordinates (before primary rotation)
+                    // so `dual_tip_rotation` is independent of primary brush angle.
+                    let sec_a = dt.sample_dual_tiled(
+                        dx,
+                        dy,
+                        r,
+                        dab.dual_tip_scale,
+                        dab.dual_tip_rotation,
+                        dab.dual_tip_offset,
+                    );
+                    falloff = combine_dual_brush_alpha(
+                        falloff,
+                        sec_a,
+                        dab.dual_tip_strength,
+                        dab.dual_tip_blend,
+                    );
+                    if falloff <= 0.0 {
+                        continue;
+                    }
+                }
             }
 
             if has_wet_edge {

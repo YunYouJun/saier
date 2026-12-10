@@ -8,7 +8,9 @@ use egui::{
     TextureOptions, Ui, Vec2,
 };
 
-use saier_brush::{BrushTextureKind, GlobalPressureCurve, LiquifyMode, PressureCurvePreset};
+use saier_brush::{
+    BrushTextureKind, DualBrushBlendMode, GlobalPressureCurve, LiquifyMode, PressureCurvePreset,
+};
 use saier_scene::{
     build_curve_lut, linear_to_srgb_u8, AdjustmentSpec, BlendMode, ColorGamut, NodeId,
     RulerLayerKind, SelectionOp, SemanticRole, SoftProofProfile, TextAlign, TextLayerSpec,
@@ -2270,6 +2272,8 @@ fn render_brush_properties_section(
                 ("round-hard", "圆头", "Round"),
                 ("bristle", "鬃毛", "Bristle"),
                 ("flat_bristle", "扁平鬃毛", "Flat Bristle"),
+                ("speckle", "星散斑点", "Speckle"),
+                ("charcoal_rough", "粗糙炭笔", "Charcoal Rough"),
             ] {
                 let active = vm.active_tip_id == id;
                 if ui
@@ -2499,6 +2503,219 @@ fn render_brush_properties_section(
                 &mut gloss,
                 0.0..=1.0,
                 |v| actions.push(StudioAction::SetBrushImpastoGloss(v)),
+            );
+        });
+
+        let color_dyn_open = vm.brush_hue_jitter > 1e-4
+            || vm.brush_saturation_jitter > 1e-4
+            || vm.brush_lightness_jitter > 1e-4
+            || vm.brush_fg_bg_jitter > 1e-4
+            || vm.brush_color_pressure_shift.abs() > 1e-4
+            || vm.brush_color_velocity_shift.abs() > 1e-4;
+        egui::CollapsingHeader::new(
+            RichText::new(loc.pick("色彩动力学", "Color Dynamics"))
+                .size(10.5)
+                .color(p.accent),
+        )
+        .default_open(color_dyn_open)
+        .show(ui, |ui| {
+            let mut hue_jitter = vm.brush_hue_jitter;
+            slider_row(
+                ui,
+                p,
+                loc.pick("色相抖动", "Hue Jitter"),
+                &format!("{:.0}%", hue_jitter * 100.0),
+                &mut hue_jitter,
+                0.0..=1.0,
+                |v| actions.push(StudioAction::SetBrushHueJitter(v)),
+            );
+            let mut sat_jitter = vm.brush_saturation_jitter;
+            slider_row(
+                ui,
+                p,
+                loc.pick("饱和度抖动", "Saturation Jitter"),
+                &format!("{:.0}%", sat_jitter * 100.0),
+                &mut sat_jitter,
+                0.0..=1.0,
+                |v| actions.push(StudioAction::SetBrushSaturationJitter(v)),
+            );
+            let mut lit_jitter = vm.brush_lightness_jitter;
+            slider_row(
+                ui,
+                p,
+                loc.pick("明度抖动", "Lightness Jitter"),
+                &format!("{:.0}%", lit_jitter * 100.0),
+                &mut lit_jitter,
+                0.0..=1.0,
+                |v| actions.push(StudioAction::SetBrushLightnessJitter(v)),
+            );
+            let mut fg_bg = vm.brush_fg_bg_jitter;
+            slider_row(
+                ui,
+                p,
+                loc.pick("前背景色抖动", "FG/BG Mix Jitter"),
+                &format!("{:.0}%", fg_bg * 100.0),
+                &mut fg_bg,
+                0.0..=1.0,
+                |v| actions.push(StudioAction::SetBrushFgBgJitter(v)),
+            );
+            let mut p_shift = vm.brush_color_pressure_shift;
+            slider_row(
+                ui,
+                p,
+                loc.pick("压感色彩偏移", "Pressure Color Shift"),
+                &format!("{:+.0}%", p_shift * 100.0),
+                &mut p_shift,
+                -1.0..=1.0,
+                |v| actions.push(StudioAction::SetBrushColorPressureShift(v)),
+            );
+            let mut v_shift = vm.brush_color_velocity_shift;
+            slider_row(
+                ui,
+                p,
+                loc.pick("速度色彩偏移", "Velocity Color Shift"),
+                &format!("{:+.0}%", v_shift * 100.0),
+                &mut v_shift,
+                -1.0..=1.0,
+                |v| actions.push(StudioAction::SetBrushColorVelocityShift(v)),
+            );
+        });
+
+        let dual_brush_open = vm.brush_dual_tip_id.is_some() && vm.brush_dual_tip_strength > 1e-4;
+        egui::CollapsingHeader::new(
+            RichText::new(loc.pick("双笔刷", "Dual Brush"))
+                .size(10.5)
+                .color(p.accent),
+        )
+        .default_open(dual_brush_open)
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(loc.pick("副笔尖", "Secondary Tip"))
+                    .size(10.0)
+                    .color(p.text_muted),
+            );
+            let builtin_dual_tips: [(Option<&str>, &str, &str); 5] = [
+                (None, "无", "None"),
+                (Some("bristle"), "刚毛", "Bristle"),
+                (Some("flat_bristle"), "平头刚毛", "Flat Bristle"),
+                (Some("speckle"), "星散斑点", "Speckle"),
+                (Some("charcoal_rough"), "粗糙炭笔", "Charcoal Rough"),
+            ];
+            let selected_dual_label = match vm.brush_dual_tip_id.as_deref() {
+                None => loc.pick("无", "None").to_owned(),
+                Some(id) => {
+                    if let Some((_, zh, en)) = builtin_dual_tips
+                        .iter()
+                        .find(|(opt, _, _)| *opt == Some(id))
+                    {
+                        loc.pick(zh, en).to_owned()
+                    } else if let Some(custom) = vm.custom_tips.iter().find(|t| t.id == id) {
+                        custom.name.clone()
+                    } else {
+                        id.to_owned()
+                    }
+                }
+            };
+            egui::ComboBox::from_id_salt("dual_brush_tip_combo")
+                .width((ui.available_width() - 4.0).max(110.0))
+                .selected_text(RichText::new(selected_dual_label).size(10.0))
+                .show_ui(ui, |ui| {
+                    for (id_opt, zh, en) in builtin_dual_tips {
+                        let active = vm.brush_dual_tip_id.as_deref() == id_opt;
+                        if ui
+                            .selectable_label(active, RichText::new(loc.pick(zh, en)).size(10.0))
+                            .clicked()
+                        {
+                            actions
+                                .push(StudioAction::SetBrushDualTipId(id_opt.map(str::to_owned)));
+                        }
+                    }
+                    for tip in &vm.custom_tips {
+                        if builtin_dual_tips
+                            .iter()
+                            .any(|(opt, _, _)| *opt == Some(tip.id.as_str()))
+                        {
+                            continue;
+                        }
+                        let active = vm.brush_dual_tip_id.as_deref() == Some(tip.id.as_str());
+                        if ui
+                            .selectable_label(active, RichText::new(&tip.name).size(10.0))
+                            .clicked()
+                        {
+                            actions.push(StudioAction::SetBrushDualTipId(Some(tip.id.clone())));
+                        }
+                    }
+                    if let Some(active_id) = vm.brush_dual_tip_id.as_deref() {
+                        let known_builtin = builtin_dual_tips
+                            .iter()
+                            .any(|(opt, _, _)| *opt == Some(active_id));
+                        let known_custom = vm.custom_tips.iter().any(|t| t.id == active_id);
+                        if !known_builtin && !known_custom {
+                            let _ = ui.selectable_label(true, RichText::new(active_id).size(10.0));
+                        }
+                    }
+                });
+            ui.label(
+                RichText::new(loc.pick("混合模式", "Blend Mode"))
+                    .size(10.0)
+                    .color(p.text_muted),
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+                for (mode, zh, en) in [
+                    (DualBrushBlendMode::Multiply, "正片叠底", "Multiply"),
+                    (DualBrushBlendMode::Subtract, "减去", "Subtract"),
+                    (DualBrushBlendMode::Min, "取暗", "Min"),
+                    (DualBrushBlendMode::Overlay, "叠加", "Overlay"),
+                ] {
+                    let active = vm.brush_dual_tip_blend == mode;
+                    if ui
+                        .selectable_label(active, RichText::new(loc.pick(zh, en)).size(10.0))
+                        .clicked()
+                    {
+                        actions.push(StudioAction::SetBrushDualTipBlend(mode));
+                    }
+                }
+            });
+            let mut strength = vm.brush_dual_tip_strength;
+            slider_row(
+                ui,
+                p,
+                loc.pick("双笔刷强度", "Dual Strength"),
+                &format!("{:.0}%", strength * 100.0),
+                &mut strength,
+                0.0..=1.0,
+                |v| actions.push(StudioAction::SetBrushDualTipStrength(v)),
+            );
+            let mut scale = vm.brush_dual_tip_scale;
+            slider_row(
+                ui,
+                p,
+                loc.pick("副笔尖缩放", "Dual Scale"),
+                &format!("{scale:.2}x"),
+                &mut scale,
+                0.1..=4.0,
+                |v| actions.push(StudioAction::SetBrushDualTipScale(v)),
+            );
+            let mut scatter = vm.brush_dual_tip_scatter;
+            slider_row(
+                ui,
+                p,
+                loc.pick("副笔尖散射", "Dual Scatter"),
+                &format!("{:.0}%", scatter * 100.0),
+                &mut scatter,
+                0.0..=2.0,
+                |v| actions.push(StudioAction::SetBrushDualTipScatter(v)),
+            );
+            let mut rot_deg = vm.brush_dual_tip_rotation.to_degrees().clamp(-180.0, 180.0);
+            slider_row(
+                ui,
+                p,
+                loc.pick("副笔尖旋转", "Dual Rotation"),
+                &format!("{rot_deg:.0}°"),
+                &mut rot_deg,
+                -180.0..=180.0,
+                |deg| actions.push(StudioAction::SetBrushDualTipRotation(deg.to_radians())),
             );
         });
         let mut keep_op = vm.brush_keep_opacity;

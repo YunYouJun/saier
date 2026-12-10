@@ -2507,3 +2507,701 @@ fn m9_02_chunked_large_roi_and_wet_interior_have_no_fake_backrun_rim() {
         );
     }
 }
+
+#[test]
+fn m9_03_inactive_color_dynamics_and_dual_brush_are_bit_exact() {
+    use saier_brush::{
+        apply_color_dynamics, rasterize_dab_into_tile_with_tip, rasterize_dab_into_tile_with_tips,
+        BrushPreset, CustomBrushTip, DabGenerator, SplitMix64, StrokePoint,
+    };
+    use saier_scene::{TileBuffer, TileCoord};
+
+    let fg = [0.75, 0.25, 0.15, 1.0];
+    let bg = Some([0.1, 0.6, 0.85, 1.0]);
+    let preset = BrushPreset::default_pen(8.0);
+
+    // 1. Inactive color dynamics returns fg_linear unchanged and does not advance RNG.
+    let mut rng_a = SplitMix64::new(42);
+    let mut rng_b = SplitMix64::new(42);
+    let out = apply_color_dynamics(fg, bg, 0.4, 1.2, &preset, &mut rng_a);
+    assert_eq!(out, fg);
+    assert_eq!(rng_a.next_f32(), rng_b.next_f32());
+
+    // 2. Inactive dual brush & color dynamics produce bit-exact dabs vs legacy flow.
+    let pts = [
+        StrokePoint {
+            x: 16.0,
+            y: 32.0,
+            pressure: 0.5,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 0.0,
+        },
+        StrokePoint {
+            x: 64.0,
+            y: 40.0,
+            pressure: 0.85,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 16.0,
+        },
+        StrokePoint {
+            x: 112.0,
+            y: 48.0,
+            pressure: 0.7,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 32.0,
+        },
+    ];
+
+    let mut gen1 = DabGenerator::new();
+    let mut gen2 = DabGenerator::new();
+    gen1.begin_stroke();
+    gen2.begin_stroke();
+    let mut dabs1 = Vec::new();
+    let mut dabs2 = Vec::new();
+    for pt in pts {
+        dabs1.extend(gen1.add_point(&preset, fg, pt));
+        dabs2.extend(gen2.add_point_with_secondary(&preset, fg, bg, pt));
+    }
+    dabs1.extend(gen1.finish_stroke(&preset, fg));
+    dabs2.extend(gen2.finish_stroke_with_secondary(&preset, fg, bg));
+    assert_eq!(dabs1, dabs2);
+
+    // 3. `rasterize_dab_into_tile_with_tips(..., None)` is bit-identical to `rasterize_dab_into_tile_with_tip`.
+    let mut t1 = TileBuffer::new_empty();
+    let mut t2 = TileBuffer::new_empty();
+    let coord = TileCoord { x: 0, y: 0 };
+    let tip = CustomBrushTip::builtin_by_id_cached("bristle").unwrap();
+    for dab in &dabs1 {
+        rasterize_dab_into_tile_with_tip(&mut t1, coord, dab, false, false, None, None, Some(tip));
+        rasterize_dab_into_tile_with_tips(
+            &mut t2,
+            coord,
+            dab,
+            false,
+            false,
+            None,
+            None,
+            Some(tip),
+            None,
+        );
+    }
+    assert_eq!(t1.as_pixels(), t2.as_pixels());
+}
+
+#[test]
+fn m9_03_color_dynamics_deterministic_seed_pressure_velocity_and_fg_bg() {
+    use saier_brush::{apply_color_dynamics, BrushPreset, DabGenerator, SplitMix64, StrokePoint};
+
+    let fg = [0.80, 0.18, 0.12, 1.0];
+    let bg = [0.12, 0.24, 0.88, 1.0];
+
+    let foliage = BrushPreset::from_id("foliage_dynamics", 10.0);
+    assert_eq!(foliage.id, "foliage_dynamics");
+    assert_eq!(foliage.tip_id, "speckle");
+
+    // 1. Same seed -> identical dabs; different seed -> divergent colors.
+    let run_stroke = |seed: u64| {
+        let mut p = foliage.clone();
+        p.seed = seed;
+        let mut gen = DabGenerator::new();
+        gen.begin_stroke_with_seed(seed);
+        let mut dabs = gen.add_point_with_secondary(
+            &p,
+            fg,
+            Some(bg),
+            StrokePoint {
+                x: 20.0,
+                y: 20.0,
+                pressure: 0.4,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: 0.0,
+            },
+        );
+        dabs.extend(gen.add_point_with_secondary(
+            &p,
+            fg,
+            Some(bg),
+            StrokePoint {
+                x: 80.0,
+                y: 20.0,
+                pressure: 0.9,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: 16.0,
+            },
+        ));
+        dabs.extend(gen.finish_stroke_with_secondary(&p, fg, Some(bg)));
+        dabs
+    };
+    let dabs_a1 = run_stroke(12345);
+    let dabs_a2 = run_stroke(12345);
+    let dabs_b = run_stroke(67890);
+    assert_eq!(dabs_a1, dabs_a2);
+    assert!(dabs_a1.len() >= 3);
+    assert_ne!(dabs_a1[0].color, dabs_b[0].color);
+
+    // 2. Pressure shift moves monotonically toward bg / higher saturation & lightness shift.
+    let mut press_preset = BrushPreset::default_pen(8.0);
+    press_preset.color_pressure_shift = 0.85;
+    let mut rng_low = SplitMix64::new(7);
+    let mut rng_mid = SplitMix64::new(7);
+    let mut rng_high = SplitMix64::new(7);
+    let c_low = apply_color_dynamics(fg, Some(bg), 0.1, 0.0, &press_preset, &mut rng_low);
+    let c_mid = apply_color_dynamics(fg, Some(bg), 0.5, 0.0, &press_preset, &mut rng_mid);
+    let c_high = apply_color_dynamics(fg, Some(bg), 0.95, 0.0, &press_preset, &mut rng_high);
+    // Low pressure mixes more toward blue bg (higher B channel than high pressure).
+    assert!(
+        c_low[2] > c_mid[2] && c_mid[2] > c_high[2],
+        "expected monotonic pressure color shift on B: low={}, mid={}, high={}",
+        c_low[2],
+        c_mid[2],
+        c_high[2]
+    );
+
+    // 3. Velocity shift moves monotonically with stroke speed.
+    let mut vel_preset = BrushPreset::default_pen(8.0);
+    vel_preset.color_velocity_shift = 0.90;
+    let mut r1 = SplitMix64::new(9);
+    let mut r2 = SplitMix64::new(9);
+    let mut r3 = SplitMix64::new(9);
+    let v_slow = apply_color_dynamics(fg, Some(bg), 0.7, 0.1, &vel_preset, &mut r1);
+    let v_med = apply_color_dynamics(fg, Some(bg), 0.7, 1.2, &vel_preset, &mut r2);
+    let v_fast = apply_color_dynamics(fg, Some(bg), 0.7, 2.5, &vel_preset, &mut r3);
+    assert!(
+        v_fast[2] > v_med[2] && v_med[2] > v_slow[2],
+        "expected monotonic velocity color shift on B: slow={}, med={}, fast={}",
+        v_slow[2],
+        v_med[2],
+        v_fast[2]
+    );
+
+    // 4. fg_bg_jitter mixes toward secondary color.
+    let mut fg_bg_preset = BrushPreset::default_pen(8.0);
+    fg_bg_preset.fg_bg_jitter = 1.0;
+    let mut r_fgbg = SplitMix64::new(77);
+    let mixed = apply_color_dynamics(fg, Some(bg), 0.5, 0.0, &fg_bg_preset, &mut r_fgbg);
+    assert!(mixed[2] > fg[2] && mixed[0] < fg[0]);
+}
+
+#[test]
+fn m9_03_dual_brush_blend_modes_modulate_alpha_deterministically() {
+    use saier_brush::{
+        apply_mixing_dab_with_dual_tip, combine_dual_brush_alpha,
+        rasterize_dab_into_tile_with_tips, BrushDab, BrushPreset, CustomBrushTip,
+        DualBrushBlendMode, SmudgeConfig, SmudgeState,
+    };
+    use saier_scene::{TileBuffer, TileCoord};
+    use std::collections::HashMap;
+
+    // 1. Built-in secondary tips exist and are deterministic.
+    let speckle = CustomBrushTip::builtin_by_id_cached("speckle").unwrap();
+    let charcoal_rough = CustomBrushTip::builtin_by_id_cached("charcoal_rough").unwrap();
+    assert_eq!(speckle.width, 64);
+    assert_eq!(charcoal_rough.width, 64);
+    assert_eq!(
+        CustomBrushTip::builtin_by_id("speckle-scatter")
+            .unwrap()
+            .alpha,
+        speckle.alpha
+    );
+    assert_eq!(
+        CustomBrushTip::builtin_by_id("chalk-grain").unwrap().alpha,
+        charcoal_rough.alpha
+    );
+
+    let dual_chalk = BrushPreset::from_id("dual_chalk", 14.0);
+    assert_eq!(dual_chalk.id, "dual_chalk");
+    assert_eq!(dual_chalk.dual_tip_id.as_deref(), Some("charcoal_rough"));
+
+    // 2. All 4 DualBrushBlendMode variants produce distinct deterministic outputs.
+    let coord = TileCoord { x: 0, y: 0 };
+    let primary_tip = CustomBrushTip::builtin_by_id_cached("flat_bristle").unwrap();
+    let mut mode_pixels = Vec::new();
+    for mode in [
+        DualBrushBlendMode::Multiply,
+        DualBrushBlendMode::Subtract,
+        DualBrushBlendMode::Min,
+        DualBrushBlendMode::Overlay,
+    ] {
+        let mut tile_a = TileBuffer::new_empty();
+        let mut tile_b = TileBuffer::new_empty();
+        let dab = BrushDab {
+            x: 64.0,
+            y: 64.0,
+            radius: 28.0,
+            opacity: 0.9,
+            hardness: 0.8,
+            color: [0.2, 0.4, 0.7, 1.0],
+            dual_tip_strength: 0.85,
+            dual_tip_scale: 0.9,
+            dual_tip_rotation: 0.35,
+            dual_tip_offset: [0.15, 0.25],
+            dual_tip_blend: mode,
+            ..BrushDab::default()
+        };
+        rasterize_dab_into_tile_with_tips(
+            &mut tile_a,
+            coord,
+            &dab,
+            false,
+            false,
+            None,
+            None,
+            Some(primary_tip),
+            Some(charcoal_rough),
+        );
+        rasterize_dab_into_tile_with_tips(
+            &mut tile_b,
+            coord,
+            &dab,
+            false,
+            false,
+            None,
+            None,
+            Some(primary_tip),
+            Some(charcoal_rough),
+        );
+        assert_eq!(tile_a.as_pixels(), tile_b.as_pixels());
+        let nonzero = tile_a.as_pixels().iter().filter(|p| p[3] > 0).count();
+        assert!(nonzero > 100, "mode {mode:?} should stamp visible pixels");
+        mode_pixels.push((mode, tile_a.as_pixels().to_vec()));
+    }
+    for i in 0..mode_pixels.len() {
+        for j in (i + 1)..mode_pixels.len() {
+            assert_ne!(
+                mode_pixels[i].1, mode_pixels[j].1,
+                "modes {:?} and {:?} must produce distinct cutout patterns",
+                mode_pixels[i].0, mode_pixels[j].0
+            );
+        }
+    }
+
+    // 3. `combine_dual_brush_alpha` strength=0 returns primary unchanged.
+    assert_eq!(
+        combine_dual_brush_alpha(0.62, 0.1, 0.0, DualBrushBlendMode::Subtract),
+        0.62
+    );
+
+    // 4. `apply_mixing_dab_with_dual_tip` applies dual-brush cutout identically.
+    let mut smudge_tiles = HashMap::new();
+    let mut state = SmudgeState::new();
+    let cfg = SmudgeConfig {
+        paint_load: [0.8, 0.2, 0.2, 1.0],
+        strength: 0.9,
+        ..SmudgeConfig::default()
+    };
+    let mix_dab = BrushDab {
+        x: 64.0,
+        y: 64.0,
+        radius: 22.0,
+        opacity: 0.9,
+        dual_tip_strength: 0.8,
+        dual_tip_scale: 0.75,
+        dual_tip_blend: DualBrushBlendMode::Multiply,
+        ..BrushDab::default()
+    };
+    apply_mixing_dab_with_dual_tip(
+        &mut smudge_tiles,
+        None,
+        &mut state,
+        &cfg,
+        &mix_dab,
+        false,
+        None,
+        None,
+        Some(primary_tip),
+        Some(speckle),
+    );
+    let stamped = smudge_tiles.get(&coord).expect("mix dab should write tile");
+    assert!(stamped.as_pixels().iter().any(|p| p[3] > 0));
+}
+
+#[test]
+fn m9_03_brush_package_roundtrip_preserves_color_dynamics_and_dual_brush() {
+    use saier_brush::{
+        export_single_preset_package_with_tips, parse_brush_package_json, BrushPreset,
+        CustomBrushTip, DualBrushBlendMode,
+    };
+
+    let mut preset = BrushPreset::from_id("foliage_dynamics", 12.0);
+    preset.dual_tip_id = Some("custom-dual-grain".to_owned());
+    preset.dual_tip_scale = 1.35;
+    preset.dual_tip_scatter = 0.62;
+    preset.dual_tip_rotation = 0.78;
+    preset.dual_tip_strength = 0.81;
+    preset.dual_tip_blend = DualBrushBlendMode::Overlay;
+    preset.hue_jitter = 0.25;
+    preset.saturation_jitter = 0.30;
+    preset.lightness_jitter = 0.20;
+    preset.fg_bg_jitter = 0.45;
+    preset.color_pressure_shift = -0.35;
+    preset.color_velocity_shift = 0.55;
+
+    let primary_tip = CustomBrushTip::builtin_by_id("speckle").unwrap();
+    let custom_dual = CustomBrushTip::new(
+        "custom-dual-grain",
+        "Custom Dual Grain",
+        4,
+        4,
+        vec![
+            255, 128, 64, 0, 128, 255, 192, 32, 64, 192, 255, 128, 0, 32, 128, 255,
+        ],
+    )
+    .unwrap();
+
+    let json =
+        export_single_preset_package_with_tips(&preset, Some(&primary_tip), Some(&custom_dual))
+            .unwrap();
+    let decoded = parse_brush_package_json(&json).unwrap();
+    assert_eq!(decoded.presets.len(), 1);
+    assert_eq!(decoded.tips.len(), 2);
+
+    let imp = &decoded.presets[0];
+    assert!((imp.hue_jitter - preset.hue_jitter).abs() < 1e-4);
+    assert!((imp.saturation_jitter - preset.saturation_jitter).abs() < 1e-4);
+    assert!((imp.lightness_jitter - preset.lightness_jitter).abs() < 1e-4);
+    assert!((imp.fg_bg_jitter - preset.fg_bg_jitter).abs() < 1e-4);
+    assert!((imp.color_pressure_shift - preset.color_pressure_shift).abs() < 1e-4);
+    assert!((imp.color_velocity_shift - preset.color_velocity_shift).abs() < 1e-4);
+    assert_eq!(imp.dual_tip_id.as_deref(), Some("custom-dual-grain"));
+    assert!((imp.dual_tip_scale - preset.dual_tip_scale).abs() < 1e-4);
+    assert!((imp.dual_tip_scatter - preset.dual_tip_scatter).abs() < 1e-4);
+    assert!((imp.dual_tip_rotation - preset.dual_tip_rotation).abs() < 1e-4);
+    assert!((imp.dual_tip_strength - preset.dual_tip_strength).abs() < 1e-4);
+    assert_eq!(imp.dual_tip_blend, DualBrushBlendMode::Overlay);
+
+    let decoded_dual = decoded
+        .tips
+        .iter()
+        .find(|t| t.id == "custom-dual-grain")
+        .expect("custom dual tip asset should round-trip");
+    assert_eq!(decoded_dual.alpha, custom_dual.alpha);
+}
+
+#[test]
+fn m9_03_wet_mix_uses_per_dab_color_dynamics_rgb() {
+    use saier_brush::{apply_mixing_dab_with_dual_tip, BrushDab, SmudgeConfig, SmudgeState};
+    use saier_scene::u16_to_f32;
+    use std::collections::HashMap;
+
+    let mut tiles = HashMap::new();
+    let mut state = SmudgeState::new();
+    let cfg = SmudgeConfig {
+        persistence: 0.7,
+        strength: 0.9,
+        hardness: 0.9,
+        paint_load: [0.0, 0.0, 0.0, 0.85],
+        blending: 0.5,
+        dilution: 0.0,
+        keep_opacity: false,
+        ..SmudgeConfig::default()
+    };
+
+    // Dab 1: pure red
+    let dab_red = BrushDab {
+        x: 48.0,
+        y: 64.0,
+        radius: 12.0,
+        opacity: 0.95,
+        hardness: 0.9,
+        color: [0.95, 0.05, 0.05, 1.0],
+        ..BrushDab::default()
+    };
+    apply_mixing_dab_with_dual_tip(
+        &mut tiles, None, &mut state, &cfg, &dab_red, false, None, None, None, None,
+    );
+
+    // Dab 2: pure blue at a distinct position
+    let dab_blue = BrushDab {
+        x: 96.0,
+        y: 64.0,
+        radius: 12.0,
+        opacity: 0.95,
+        hardness: 0.9,
+        color: [0.05, 0.1, 0.95, 1.0],
+        ..BrushDab::default()
+    };
+    apply_mixing_dab_with_dual_tip(
+        &mut tiles, None, &mut state, &cfg, &dab_blue, false, None, None, None, None,
+    );
+
+    let tile = tiles.get(&TileCoord { x: 0, y: 0 }).unwrap();
+    let px_red = tile.get_pixel(48, 64);
+    let px_blue = tile.get_pixel(96, 64);
+    assert!(
+        u16_to_f32(px_red[0]) > u16_to_f32(px_red[2]) + 0.3,
+        "first dab should deposit red, got {:?}",
+        px_red
+    );
+    assert!(
+        u16_to_f32(px_blue[2]) > u16_to_f32(px_blue[0]),
+        "second dab should shift toward blue, got {:?}",
+        px_blue
+    );
+}
+
+#[test]
+fn m9_03_dual_brush_modulates_media_physics_footprint() {
+    use saier_brush::{
+        rasterize_dab_into_tile_with_tips, stamp_media_dab_with_tips_and_alpha_lock, BrushDab,
+        CustomBrushTip, DualBrushBlendMode, MediaPhysicsParams,
+    };
+    use saier_scene::{MEDIA_CH_HEIGHT, MEDIA_CH_PRESENCE, MEDIA_CH_WETNESS};
+    use std::collections::{HashMap, HashSet};
+
+    // Split dual tip: left half 255, right half 0 (cleanly separates solid vs hole regions).
+    let mut split = vec![0u8; 8 * 8];
+    for y in 0..8 {
+        for x in 0..8 {
+            split[y * 8 + x] = if x < 4 { 255 } else { 0 };
+        }
+    }
+    let dual_tip = CustomBrushTip::new("split-media", "Split Media", 8, 8, split).unwrap();
+
+    let dab = BrushDab {
+        x: 64.0,
+        y: 64.0,
+        radius: 20.0,
+        opacity: 0.95,
+        hardness: 1.0,
+        color: [0.2, 0.4, 0.8, 1.0],
+        water_amount: 0.8,
+        impasto_depth: 0.9,
+        impasto_gloss: 0.5,
+        dual_tip_strength: 1.0,
+        dual_tip_scale: 0.4,
+        dual_tip_blend: DualBrushBlendMode::Multiply,
+        ..BrushDab::default()
+    };
+    let params = MediaPhysicsParams::from_dab(&dab, false);
+
+    let coord = TileCoord { x: 0, y: 0 };
+    let mut color_tile = TileBuffer::new_empty();
+    rasterize_dab_into_tile_with_tips(
+        &mut color_tile,
+        coord,
+        &dab,
+        false,
+        false,
+        None,
+        None,
+        None,
+        Some(&dual_tip),
+    );
+
+    let mut media_tiles = HashMap::new();
+    let mut touched = HashSet::new();
+    let no_base = |_: TileCoord| None;
+    let no_base_c = |_: TileCoord| None;
+    stamp_media_dab_with_tips_and_alpha_lock(
+        &mut media_tiles,
+        &no_base,
+        &dab,
+        &params,
+        false,
+        false,
+        Some(&HashMap::from([(coord, color_tile.clone())])),
+        Some(&no_base_c),
+        None,
+        Some(&dual_tip),
+        None,
+        None,
+        &mut touched,
+    );
+
+    let media_tile = media_tiles.get(&coord).expect("media tile written");
+    let mut holes_matched = 0usize;
+    let mut solids_matched = 0usize;
+    for y in 52..76u32 {
+        for x in 52..76u32 {
+            let ca = color_tile.get_pixel(x, y)[3];
+            let mp = media_tile.get_pixel(x, y);
+            if ca == 0 {
+                assert_eq!(mp[MEDIA_CH_HEIGHT], 0);
+                assert_eq!(mp[MEDIA_CH_WETNESS], 0);
+                assert_eq!(mp[MEDIA_CH_PRESENCE], 0);
+                holes_matched += 1;
+            } else {
+                assert!(mp[MEDIA_CH_HEIGHT] > 0 && mp[MEDIA_CH_WETNESS] > 0);
+                solids_matched += 1;
+            }
+        }
+    }
+    assert!(holes_matched > 20 && solids_matched > 20);
+
+    // Erasing a solid media disk with the same dual mask erases where dual mask is solid
+    // and preserves media where dual mask is 0.
+    let mut full_dab = dab;
+    full_dab.opacity = 1.0;
+    full_dab.dual_tip_strength = 0.0;
+    let mut solid_media = HashMap::new();
+    let mut touched_solid = HashSet::new();
+    stamp_media_dab_with_tips_and_alpha_lock(
+        &mut solid_media,
+        &no_base,
+        &full_dab,
+        &MediaPhysicsParams::from_dab(&full_dab, false),
+        false,
+        false,
+        None,
+        Some(&no_base_c),
+        None,
+        None,
+        None,
+        None,
+        &mut touched_solid,
+    );
+    let mut erase_dab = dab;
+    erase_dab.opacity = 1.0;
+    let mut touched_erase = HashSet::new();
+    stamp_media_dab_with_tips_and_alpha_lock(
+        &mut solid_media,
+        &no_base,
+        &erase_dab,
+        &MediaPhysicsParams::from_dab(&erase_dab, true),
+        true,
+        false,
+        None,
+        Some(&no_base_c),
+        None,
+        Some(&dual_tip),
+        None,
+        None,
+        &mut touched_erase,
+    );
+    let erased_tile = solid_media.get(&coord).unwrap();
+    let mut erased_solid_count = 0usize;
+    let mut preserved_hole_count = 0usize;
+    for y in 52..76u32 {
+        for x in 52..76u32 {
+            let ca = color_tile.get_pixel(x, y)[3];
+            let mp = erased_tile.get_pixel(x, y)[MEDIA_CH_PRESENCE];
+            if ca == 0 && mp > 0 {
+                preserved_hole_count += 1;
+            } else if ca > 0 && mp == 0 {
+                erased_solid_count += 1;
+            }
+        }
+    }
+    assert!(
+        erased_solid_count > 20 && preserved_hole_count > 20,
+        "expected erase with dual mask to erase solid ({erased_solid_count}) and preserve holes ({preserved_hole_count})"
+    );
+}
+
+#[test]
+fn m9_03_explicit_stroke_seed_and_isolated_prng_streams() {
+    use saier_brush::{BrushPreset, DabGenerator, StrokePoint};
+
+    let mut preset_a = BrushPreset::default_pen(14.0);
+    preset_a.seed = 0x1111_2222_3333_4444;
+    preset_a.size_jitter = 0.4;
+    preset_a.opacity_jitter = 0.3;
+    preset_a.angle_jitter = 0.5;
+    preset_a.scatter = 0.6;
+
+    let mut preset_b = preset_a.clone();
+    preset_b.seed = 0x9999_8888_7777_6666;
+
+    let pts = [
+        StrokePoint {
+            x: 10.0,
+            y: 20.0,
+            pressure: 0.7,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 0.0,
+        },
+        StrokePoint {
+            x: 60.0,
+            y: 35.0,
+            pressure: 0.9,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 16.0,
+        },
+        StrokePoint {
+            x: 120.0,
+            y: 45.0,
+            pressure: 0.8,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 32.0,
+        },
+    ];
+
+    let run_with_seed = |preset: &BrushPreset, seed: u64, sec: Option<[f32; 4]>| {
+        let mut dg = DabGenerator::new();
+        dg.begin_stroke_with_seed(seed);
+        let mut out = Vec::new();
+        for &p in &pts {
+            out.extend(dg.add_point_with_secondary(preset, [0.9, 0.2, 0.2, 1.0], sec, p));
+        }
+        out.extend(dg.finish_stroke_with_secondary(preset, [0.9, 0.2, 0.2, 1.0], sec));
+        out
+    };
+
+    // 1. Explicit seed 42 is NOT overwritten by preset.seed.
+    let dabs_a = run_with_seed(&preset_a, 42, None);
+    let dabs_b = run_with_seed(&preset_b, 42, None);
+    assert_eq!(dabs_a.len(), dabs_b.len());
+    for (a, b) in dabs_a.iter().zip(dabs_b.iter()) {
+        assert!((a.x - b.x).abs() < 1e-6);
+        assert!((a.y - b.y).abs() < 1e-6);
+        assert!((a.radius - b.radius).abs() < 1e-6);
+    }
+
+    // 2. Enabling color dynamics + dual_tip_scatter does NOT perturb primary geometry.
+    let mut preset_dyn = preset_a.clone();
+    preset_dyn.fg_bg_jitter = 0.75;
+    preset_dyn.hue_jitter = 0.5;
+    preset_dyn.dual_tip_id = Some("nonexistent-tip".to_owned());
+    preset_dyn.dual_tip_strength = 0.8;
+    preset_dyn.dual_tip_scatter = 1.5;
+
+    let dabs_dyn = run_with_seed(&preset_dyn, 42, Some([0.1, 0.2, 0.9, 1.0]));
+    assert_eq!(dabs_a.len(), dabs_dyn.len());
+    for (a, b) in dabs_a.iter().zip(dabs_dyn.iter()) {
+        assert!((a.x - b.x).abs() < 1e-6);
+        assert!((a.y - b.y).abs() < 1e-6);
+        assert!((a.radius - b.radius).abs() < 1e-6);
+        assert!((a.rotation - b.rotation).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn m9_03_package_seed_hex_and_dual_scatter_bounds() {
+    use saier_brush::{export_single_preset_package, parse_brush_package_json, BrushPreset};
+
+    let mut preset = BrushPreset::default_pen(12.0);
+    preset.seed = 0x9e37_79b9_7f4a_7c15;
+    preset.dual_tip_id = Some("speckle".to_owned());
+    preset.dual_tip_strength = 0.8;
+    preset.dual_tip_scatter = 3.5;
+
+    let json = export_single_preset_package(&preset, None).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let p0 = &v["presets"][0];
+    assert_eq!(p0["seedHex"].as_str(), Some("9e3779b97f4a7c15"));
+    assert!(p0["seed"].as_u64().unwrap() <= u64::from(u32::MAX));
+    assert!((p0["dualTipScatter"].as_f64().unwrap() - 2.0).abs() < 1e-5);
+
+    let decoded = parse_brush_package_json(&json).unwrap();
+    assert_eq!(decoded.presets[0].seed, 0x9e37_79b9_7f4a_7c15);
+    assert!((decoded.presets[0].dual_tip_scatter - 2.0).abs() < 1e-5);
+}
+
+#[test]
+fn m9_03_canonical_dual_tip_strength_binary_consistency() {
+    use saier_brush::{canonical_dual_tip_strength, combine_dual_brush_alpha, DualBrushBlendMode};
+
+    let s = canonical_dual_tip_strength(0.5);
+    assert!((s - 128.0 / 255.0).abs() < 1e-7);
+    let a = combine_dual_brush_alpha(1.0, 0.0, 0.5, DualBrushBlendMode::Multiply);
+    assert!((a - (1.0 - 128.0 / 255.0)).abs() < 1e-7);
+    assert!(a < 0.5);
+}

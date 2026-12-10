@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use saier_brush::{BrushTextureKind, GlobalPressureCurve, PressureCurvePreset};
+use saier_brush::{BrushTextureKind, DualBrushBlendMode, GlobalPressureCurve, PressureCurvePreset};
 use saier_scene::{
     AdjustmentSpec, BlendMode, ColorGamut, ImpastoLighting, LayerPaperTexture, NodeContent, NodeId,
     RenderingIntent, RulerLayerKind, SelectionOp, SoftProofProfile, TextAlign, TextLayerSpec,
@@ -245,6 +245,13 @@ pub fn build_selection_overlay(
     }
 }
 
+/// Lightweight custom brush tip item exposed to the macOS inspector picker.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MacCustomTipItem {
+    pub id: String,
+    pub name: String,
+}
+
 /// JSON-serializable state snapshot consumed by the macOS SwiftUI thin shell.
 #[derive(Clone, Debug, Serialize)]
 pub struct MacStudioSnapshot {
@@ -286,12 +293,26 @@ pub struct MacStudioSnapshot {
     pub brush_backrun_strength: f32,
     pub brush_impasto_depth: f32,
     pub brush_impasto_gloss: f32,
+    pub brush_hue_jitter: f32,
+    pub brush_saturation_jitter: f32,
+    pub brush_lightness_jitter: f32,
+    pub brush_fg_bg_jitter: f32,
+    pub brush_color_pressure_shift: f32,
+    pub brush_color_velocity_shift: f32,
+    pub brush_dual_tip_id: Option<String>,
+    pub brush_dual_tip_scale: f32,
+    pub brush_dual_tip_scatter: f32,
+    pub brush_dual_tip_rotation: f32,
+    pub brush_dual_tip_strength: f32,
+    pub brush_dual_tip_blend: String,
     pub brush_tilt_size: f32,
     pub brush_tilt_roundness: f32,
     pub brush_tilt_angle_follow: f32,
     pub brush_tilt_scatter: f32,
     pub brush_tilt_texture_density: f32,
     pub active_tip_id: String,
+    #[serde(default)]
+    pub custom_tips: Vec<MacCustomTipItem>,
     pub watercolor_dilution: f32,
     pub watercolor_persistence: f32,
     pub watercolor_wet_edge: f32,
@@ -481,6 +502,42 @@ pub enum MacStudioCommand {
     },
     SetBrushImpastoGloss {
         value: f32,
+    },
+    SetBrushHueJitter {
+        value: f32,
+    },
+    SetBrushSaturationJitter {
+        value: f32,
+    },
+    SetBrushLightnessJitter {
+        value: f32,
+    },
+    SetBrushFgBgJitter {
+        value: f32,
+    },
+    SetBrushColorPressureShift {
+        value: f32,
+    },
+    SetBrushColorVelocityShift {
+        value: f32,
+    },
+    SetBrushDualTipId {
+        id: Option<String>,
+    },
+    SetBrushDualTipScale {
+        value: f32,
+    },
+    SetBrushDualTipScatter {
+        value: f32,
+    },
+    SetBrushDualTipRotation {
+        value: f32,
+    },
+    SetBrushDualTipStrength {
+        value: f32,
+    },
+    SetBrushDualTipBlend {
+        blend: String,
     },
     SetBrushTiltSize {
         value: f32,
@@ -1426,12 +1483,32 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
         brush_backrun_strength: vm.brush_backrun_strength,
         brush_impasto_depth: vm.brush_impasto_depth,
         brush_impasto_gloss: vm.brush_impasto_gloss,
+        brush_hue_jitter: vm.brush_hue_jitter,
+        brush_saturation_jitter: vm.brush_saturation_jitter,
+        brush_lightness_jitter: vm.brush_lightness_jitter,
+        brush_fg_bg_jitter: vm.brush_fg_bg_jitter,
+        brush_color_pressure_shift: vm.brush_color_pressure_shift,
+        brush_color_velocity_shift: vm.brush_color_velocity_shift,
+        brush_dual_tip_id: vm.brush_dual_tip_id,
+        brush_dual_tip_scale: vm.brush_dual_tip_scale,
+        brush_dual_tip_scatter: vm.brush_dual_tip_scatter,
+        brush_dual_tip_rotation: vm.brush_dual_tip_rotation,
+        brush_dual_tip_strength: vm.brush_dual_tip_strength,
+        brush_dual_tip_blend: dual_brush_blend_to_str(vm.brush_dual_tip_blend).to_owned(),
         brush_tilt_size: vm.brush_tilt_size,
         brush_tilt_roundness: vm.brush_tilt_roundness,
         brush_tilt_angle_follow: vm.brush_tilt_angle_follow,
         brush_tilt_scatter: vm.brush_tilt_scatter,
         brush_tilt_texture_density: vm.brush_tilt_texture_density,
         active_tip_id: vm.active_tip_id,
+        custom_tips: vm
+            .custom_tips
+            .into_iter()
+            .map(|t| MacCustomTipItem {
+                id: t.id,
+                name: t.name,
+            })
+            .collect(),
         watercolor_dilution: vm.watercolor_dilution,
         watercolor_persistence: vm.watercolor_persistence,
         watercolor_wet_edge: vm.watercolor_wet_edge,
@@ -1654,6 +1731,39 @@ pub fn apply_mac_command(
         }
         MacStudioCommand::SetBrushImpastoGloss { value } => {
             StudioAction::SetBrushImpastoGloss(value)
+        }
+        MacStudioCommand::SetBrushHueJitter { value } => StudioAction::SetBrushHueJitter(value),
+        MacStudioCommand::SetBrushSaturationJitter { value } => {
+            StudioAction::SetBrushSaturationJitter(value)
+        }
+        MacStudioCommand::SetBrushLightnessJitter { value } => {
+            StudioAction::SetBrushLightnessJitter(value)
+        }
+        MacStudioCommand::SetBrushFgBgJitter { value } => StudioAction::SetBrushFgBgJitter(value),
+        MacStudioCommand::SetBrushColorPressureShift { value } => {
+            StudioAction::SetBrushColorPressureShift(value)
+        }
+        MacStudioCommand::SetBrushColorVelocityShift { value } => {
+            StudioAction::SetBrushColorVelocityShift(value)
+        }
+        MacStudioCommand::SetBrushDualTipId { id } => StudioAction::SetBrushDualTipId(id),
+        MacStudioCommand::SetBrushDualTipScale { value } => {
+            StudioAction::SetBrushDualTipScale(value)
+        }
+        MacStudioCommand::SetBrushDualTipScatter { value } => {
+            StudioAction::SetBrushDualTipScatter(value)
+        }
+        MacStudioCommand::SetBrushDualTipRotation { value } => {
+            StudioAction::SetBrushDualTipRotation(value)
+        }
+        MacStudioCommand::SetBrushDualTipStrength { value } => {
+            StudioAction::SetBrushDualTipStrength(value)
+        }
+        MacStudioCommand::SetBrushDualTipBlend { blend } => {
+            let Some(mode) = parse_dual_brush_blend(&blend) else {
+                return false;
+            };
+            StudioAction::SetBrushDualTipBlend(mode)
         }
         MacStudioCommand::SetBrushTiltSize { value } => StudioAction::SetBrushTiltSize(value),
         MacStudioCommand::SetBrushTiltRoundness { value } => {
@@ -2789,6 +2899,25 @@ pub fn str_to_pressure_curve_preset(name: &str) -> Option<PressureCurvePreset> {
 }
 
 #[must_use]
+pub const fn dual_brush_blend_to_str(mode: DualBrushBlendMode) -> &'static str {
+    match mode {
+        DualBrushBlendMode::Multiply => "multiply",
+        DualBrushBlendMode::Subtract => "subtract",
+        DualBrushBlendMode::Min => "min",
+        DualBrushBlendMode::Overlay => "overlay",
+    }
+}
+
+pub fn parse_dual_brush_blend(raw: &str) -> Option<DualBrushBlendMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "multiply" => Some(DualBrushBlendMode::Multiply),
+        "subtract" => Some(DualBrushBlendMode::Subtract),
+        "min" => Some(DualBrushBlendMode::Min),
+        "overlay" => Some(DualBrushBlendMode::Overlay),
+        _ => None,
+    }
+}
+
 pub const fn keymap_preset_to_str(preset: KeymapPreset) -> &'static str {
     match preset {
         KeymapPreset::SaierDefault => "saier",
@@ -3251,6 +3380,111 @@ mod tests {
         let dry_all_cmd: MacStudioCommand =
             serde_json::from_str(r#"{"type":"dry_all_layers"}"#).unwrap();
         assert!(apply_mac_command(&mut ctrl, dry_all_cmd, 800.0, 600.0));
+    }
+
+    #[test]
+    fn snapshot_and_commands_support_m9_03_color_dynamics_and_dual_brush() {
+        let mut ctrl = test_controller();
+        let snap0 = build_snapshot(&ctrl, 1);
+        assert_eq!(snap0.brush_hue_jitter, 0.0);
+        assert_eq!(snap0.brush_saturation_jitter, 0.0);
+        assert_eq!(snap0.brush_lightness_jitter, 0.0);
+        assert_eq!(snap0.brush_fg_bg_jitter, 0.0);
+        assert_eq!(snap0.brush_color_pressure_shift, 0.0);
+        assert_eq!(snap0.brush_color_velocity_shift, 0.0);
+        assert!(snap0.brush_dual_tip_id.is_none());
+        assert!((snap0.brush_dual_tip_scale - 1.0).abs() < 1e-5);
+        assert_eq!(snap0.brush_dual_tip_scatter, 0.0);
+        assert_eq!(snap0.brush_dual_tip_rotation, 0.0);
+        assert_eq!(snap0.brush_dual_tip_strength, 0.0);
+        assert_eq!(snap0.brush_dual_tip_blend, "multiply");
+
+        for (json_cmd, check_fn) in [
+            (
+                r#"{"type":"set_brush_hue_jitter","value":0.35}"#,
+                Box::new(|s: &MacStudioSnapshot| (s.brush_hue_jitter - 0.35).abs() < 1e-5)
+                    as Box<dyn Fn(&MacStudioSnapshot) -> bool>,
+            ),
+            (
+                r#"{"type":"set_brush_saturation_jitter","value":0.42}"#,
+                Box::new(|s: &MacStudioSnapshot| (s.brush_saturation_jitter - 0.42).abs() < 1e-5),
+            ),
+            (
+                r#"{"type":"set_brush_lightness_jitter","value":0.28}"#,
+                Box::new(|s: &MacStudioSnapshot| (s.brush_lightness_jitter - 0.28).abs() < 1e-5),
+            ),
+            (
+                r#"{"type":"set_brush_fg_bg_jitter","value":0.64}"#,
+                Box::new(|s: &MacStudioSnapshot| (s.brush_fg_bg_jitter - 0.64).abs() < 1e-5),
+            ),
+            (
+                r#"{"type":"set_brush_color_pressure_shift","value":-0.55}"#,
+                Box::new(|s: &MacStudioSnapshot| {
+                    (s.brush_color_pressure_shift - (-0.55)).abs() < 1e-5
+                }),
+            ),
+            (
+                r#"{"type":"set_brush_color_velocity_shift","value":0.75}"#,
+                Box::new(|s: &MacStudioSnapshot| {
+                    (s.brush_color_velocity_shift - 0.75).abs() < 1e-5
+                }),
+            ),
+            (
+                r#"{"type":"set_brush_dual_tip_id","id":"charcoal_rough"}"#,
+                Box::new(|s: &MacStudioSnapshot| {
+                    s.brush_dual_tip_id.as_deref() == Some("charcoal_rough")
+                }),
+            ),
+            (
+                r#"{"type":"set_brush_dual_tip_scale","value":1.85}"#,
+                Box::new(|s: &MacStudioSnapshot| (s.brush_dual_tip_scale - 1.85).abs() < 1e-5),
+            ),
+            (
+                r#"{"type":"set_brush_dual_tip_scatter","value":0.95}"#,
+                Box::new(|s: &MacStudioSnapshot| (s.brush_dual_tip_scatter - 0.95).abs() < 1e-5),
+            ),
+            (
+                r#"{"type":"set_brush_dual_tip_rotation","value":0.785398}"#,
+                Box::new(|s: &MacStudioSnapshot| {
+                    (s.brush_dual_tip_rotation - std::f32::consts::FRAC_PI_4).abs() < 1e-4
+                }),
+            ),
+            (
+                r#"{"type":"set_brush_dual_tip_strength","value":0.82}"#,
+                Box::new(|s: &MacStudioSnapshot| (s.brush_dual_tip_strength - 0.82).abs() < 1e-5),
+            ),
+            (
+                r#"{"type":"set_brush_dual_tip_blend","blend":"overlay"}"#,
+                Box::new(|s: &MacStudioSnapshot| s.brush_dual_tip_blend == "overlay"),
+            ),
+        ] {
+            let cmd: MacStudioCommand = serde_json::from_str(json_cmd).unwrap();
+            assert!(apply_mac_command(&mut ctrl, cmd, 800.0, 600.0));
+            let snap = build_snapshot(&ctrl, 2);
+            assert!(check_fn(&snap), "failed check for {json_cmd}");
+        }
+
+        let foliage_cmd: MacStudioCommand = serde_json::from_str(
+            r#"{"type":"select_builtin_brush_preset","id":"foliage_dynamics"}"#,
+        )
+        .unwrap();
+        assert!(apply_mac_command(&mut ctrl, foliage_cmd, 800.0, 600.0));
+        let snap_foliage = build_snapshot(&ctrl, 3);
+        assert!(snap_foliage.brush_hue_jitter > 0.05);
+        assert!(snap_foliage.brush_fg_bg_jitter > 0.1);
+        assert_eq!(snap_foliage.active_tip_id, "speckle");
+
+        let chalk_cmd: MacStudioCommand =
+            serde_json::from_str(r#"{"type":"select_builtin_brush_preset","id":"dual_chalk"}"#)
+                .unwrap();
+        assert!(apply_mac_command(&mut ctrl, chalk_cmd, 800.0, 600.0));
+        let snap_chalk = build_snapshot(&ctrl, 4);
+        assert_eq!(
+            snap_chalk.brush_dual_tip_id.as_deref(),
+            Some("charcoal_rough")
+        );
+        assert!(snap_chalk.brush_dual_tip_strength > 0.5);
+        assert_eq!(snap_chalk.brush_dual_tip_blend, "multiply");
     }
 
     #[test]

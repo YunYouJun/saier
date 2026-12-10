@@ -357,6 +357,8 @@ private struct BrushInspectorView: View {
                         Text(L10n.pick(isZh, "圆头", "Round")).tag("round-hard")
                         Text(L10n.pick(isZh, "鬃毛", "Bristle")).tag("bristle")
                         Text(L10n.pick(isZh, "扁平鬃毛", "Flat Bristle")).tag("flat_bristle")
+                        Text(L10n.pick(isZh, "星散斑点", "Speckle")).tag("speckle")
+                        Text(L10n.pick(isZh, "粗糙炭笔", "Charcoal Rough")).tag("charcoal_rough")
                     }
                     .controlSize(.small)
 
@@ -525,6 +527,8 @@ private struct BrushInspectorView: View {
                                 ("pigment_oil", "光学油画", "Pigment Oil"),
                                 ("impasto_oil", "厚涂油画", "Impasto Oil"),
                                 ("palette_knife", "油画刮刀", "Palette Knife"),
+                                ("foliage_dynamics", "彩叶动力学", "Foliage"),
+                                ("dual_chalk", "双笔刷粉笔", "Dual Chalk"),
                             ]
                             LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: MacSpacing.xs)], spacing: MacSpacing.xs) {
                                 ForEach(mediaPresets, id: \.id) { preset in
@@ -593,6 +597,143 @@ private struct BrushInspectorView: View {
                                     unit: "%",
                                     isZh: isZh
                                 ) { model.setBrushImpastoGloss(Float($0 / 100.0)) }
+                            }
+                            .padding(.top, MacSpacing.xxs)
+                        }
+                        .font(MacTypography.caption)
+
+                        DisclosureGroup(L10n.pick(isZh, "色彩动力学", "Color Dynamics")) {
+                            VStack(alignment: .leading, spacing: MacSpacing.xs) {
+                                ScrubbableSliderRow(
+                                    title: L10n.pick(isZh, "色相抖动", "Hue Jitter"),
+                                    value: Double(snap.brushHueJitter * 100.0),
+                                    range: 0...100,
+                                    unit: "%",
+                                    isZh: isZh
+                                ) { model.setBrushHueJitter(Float($0 / 100.0)) }
+
+                                ScrubbableSliderRow(
+                                    title: L10n.pick(isZh, "饱和度抖动", "Saturation Jitter"),
+                                    value: Double(snap.brushSaturationJitter * 100.0),
+                                    range: 0...100,
+                                    unit: "%",
+                                    isZh: isZh
+                                ) { model.setBrushSaturationJitter(Float($0 / 100.0)) }
+
+                                ScrubbableSliderRow(
+                                    title: L10n.pick(isZh, "明度抖动", "Lightness Jitter"),
+                                    value: Double(snap.brushLightnessJitter * 100.0),
+                                    range: 0...100,
+                                    unit: "%",
+                                    isZh: isZh
+                                ) { model.setBrushLightnessJitter(Float($0 / 100.0)) }
+
+                                ScrubbableSliderRow(
+                                    title: L10n.pick(isZh, "前背景色抖动", "FG/BG Mix Jitter"),
+                                    value: Double(snap.brushFgBgJitter * 100.0),
+                                    range: 0...100,
+                                    unit: "%",
+                                    isZh: isZh
+                                ) { model.setBrushFgBgJitter(Float($0 / 100.0)) }
+
+                                ScrubbableSliderRow(
+                                    title: L10n.pick(isZh, "压感色彩偏移", "Pressure Color Shift"),
+                                    value: Double(snap.brushColorPressureShift * 100.0),
+                                    range: -100...100,
+                                    unit: "%",
+                                    isZh: isZh
+                                ) { model.setBrushColorPressureShift(Float($0 / 100.0)) }
+
+                                ScrubbableSliderRow(
+                                    title: L10n.pick(isZh, "速度色彩偏移", "Velocity Color Shift"),
+                                    value: Double(snap.brushColorVelocityShift * 100.0),
+                                    range: -100...100,
+                                    unit: "%",
+                                    isZh: isZh
+                                ) { model.setBrushColorVelocityShift(Float($0 / 100.0)) }
+                            }
+                            .padding(.top, MacSpacing.xxs)
+                        }
+                        .font(MacTypography.caption)
+
+                        DisclosureGroup(L10n.pick(isZh, "双笔刷", "Dual Brush")) {
+                            VStack(alignment: .leading, spacing: MacSpacing.xs) {
+                                Picker(
+                                    L10n.pick(isZh, "副笔尖", "Secondary Tip"),
+                                    selection: Binding(
+                                        get: { snap.brushDualTipId ?? "" },
+                                        set: { model.setBrushDualTipId($0.isEmpty ? nil : $0) }
+                                    )
+                                ) {
+                                    Text(L10n.pick(isZh, "无", "None")).tag("")
+                                    Text(L10n.pick(isZh, "刚毛", "Bristle")).tag("bristle")
+                                    Text(L10n.pick(isZh, "平头刚毛", "Flat Bristle")).tag("flat_bristle")
+                                    Text(L10n.pick(isZh, "星散斑点", "Speckle")).tag("speckle")
+                                    Text(L10n.pick(isZh, "粗糙炭笔", "Charcoal Rough")).tag("charcoal_rough")
+                                    ForEach(
+                                        snap.customTips.filter {
+                                            !["bristle", "flat_bristle", "speckle", "charcoal_rough"]
+                                                .contains($0.id)
+                                        }
+                                    ) { tip in
+                                        Text(tip.name).tag(tip.id)
+                                    }
+                                    if let activeId = snap.brushDualTipId,
+                                       !activeId.isEmpty,
+                                       !["bristle", "flat_bristle", "speckle", "charcoal_rough"]
+                                        .contains(activeId),
+                                       !snap.customTips.contains(where: { $0.id == activeId })
+                                    {
+                                        Text(activeId).tag(activeId)
+                                    }
+                                }
+                                .controlSize(.small)
+
+                                Picker(
+                                    L10n.pick(isZh, "混合模式", "Blend Mode"),
+                                    selection: Binding(
+                                        get: { snap.brushDualTipBlend },
+                                        set: { model.setBrushDualTipBlend($0) }
+                                    )
+                                ) {
+                                    Text(L10n.pick(isZh, "正片叠底", "Multiply")).tag("multiply")
+                                    Text(L10n.pick(isZh, "减去", "Subtract")).tag("subtract")
+                                    Text(L10n.pick(isZh, "取暗", "Min")).tag("min")
+                                    Text(L10n.pick(isZh, "叠加", "Overlay")).tag("overlay")
+                                }
+                                .controlSize(.small)
+
+                                ScrubbableSliderRow(
+                                    title: L10n.pick(isZh, "双笔刷强度", "Dual Strength"),
+                                    value: Double(snap.brushDualTipStrength * 100.0),
+                                    range: 0...100,
+                                    unit: "%",
+                                    isZh: isZh
+                                ) { model.setBrushDualTipStrength(Float($0 / 100.0)) }
+
+                                ScrubbableSliderRow(
+                                    title: L10n.pick(isZh, "副笔尖缩放", "Dual Scale"),
+                                    value: Double(snap.brushDualTipScale),
+                                    range: 0.1...4.0,
+                                    unit: "x",
+                                    isZh: isZh
+                                ) { model.setBrushDualTipScale(Float($0)) }
+
+                                ScrubbableSliderRow(
+                                    title: L10n.pick(isZh, "副笔尖散射", "Dual Scatter"),
+                                    value: Double(snap.brushDualTipScatter * 100.0),
+                                    range: 0...200,
+                                    unit: "%",
+                                    isZh: isZh
+                                ) { model.setBrushDualTipScatter(Float($0 / 100.0)) }
+
+                                ScrubbableSliderRow(
+                                    title: L10n.pick(isZh, "副笔尖旋转", "Dual Rotation"),
+                                    value: Double(snap.brushDualTipRotation) * 180.0 / Double.pi,
+                                    range: -180...180,
+                                    unit: "°",
+                                    isZh: isZh
+                                ) { model.setBrushDualTipRotation(Float($0 * Double.pi / 180.0)) }
                             }
                             .padding(.top, MacSpacing.xxs)
                         }

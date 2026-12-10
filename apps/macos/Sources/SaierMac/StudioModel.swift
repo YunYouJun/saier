@@ -361,6 +361,11 @@ struct MacTextEditOverlay: Codable, Equatable, Sendable {
     }
 }
 
+struct MacCustomTipItem: Identifiable, Codable, Equatable, Sendable {
+    let id: String
+    let name: String
+}
+
 struct MacStudioSnapshot: Codable, Equatable, Sendable {
     var revision: UInt64 = 0
     var locale: String = "zh-CN"
@@ -400,12 +405,25 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
     var brushBackrunStrength: Float = 0
     var brushImpastoDepth: Float = 0
     var brushImpastoGloss: Float = 0
+    var brushHueJitter: Float = 0
+    var brushSaturationJitter: Float = 0
+    var brushLightnessJitter: Float = 0
+    var brushFgBgJitter: Float = 0
+    var brushColorPressureShift: Float = 0
+    var brushColorVelocityShift: Float = 0
+    var brushDualTipId: String? = nil
+    var brushDualTipScale: Float = 1
+    var brushDualTipScatter: Float = 0
+    var brushDualTipRotation: Float = 0
+    var brushDualTipStrength: Float = 0
+    var brushDualTipBlend: String = "multiply"
     var brushTiltSize: Float = 0.0
     var brushTiltRoundness: Float = 0.0
     var brushTiltAngleFollow: Float = 0.0
     var brushTiltScatter: Float = 0.0
     var brushTiltTextureDensity: Float = 0.0
     var activeTipId: String = "round-hard"
+    var customTips: [MacCustomTipItem] = []
     var watercolorDilution: Float = 0.3
     var watercolorPersistence: Float = 0.7
     var watercolorWetEdge: Float = 0.3
@@ -564,12 +582,25 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
         case brushBackrunStrength = "brush_backrun_strength"
         case brushImpastoDepth = "brush_impasto_depth"
         case brushImpastoGloss = "brush_impasto_gloss"
+        case brushHueJitter = "brush_hue_jitter"
+        case brushSaturationJitter = "brush_saturation_jitter"
+        case brushLightnessJitter = "brush_lightness_jitter"
+        case brushFgBgJitter = "brush_fg_bg_jitter"
+        case brushColorPressureShift = "brush_color_pressure_shift"
+        case brushColorVelocityShift = "brush_color_velocity_shift"
+        case brushDualTipId = "brush_dual_tip_id"
+        case brushDualTipScale = "brush_dual_tip_scale"
+        case brushDualTipScatter = "brush_dual_tip_scatter"
+        case brushDualTipRotation = "brush_dual_tip_rotation"
+        case brushDualTipStrength = "brush_dual_tip_strength"
+        case brushDualTipBlend = "brush_dual_tip_blend"
         case brushTiltSize = "brush_tilt_size"
         case brushTiltRoundness = "brush_tilt_roundness"
         case brushTiltAngleFollow = "brush_tilt_angle_follow"
         case brushTiltScatter = "brush_tilt_scatter"
         case brushTiltTextureDensity = "brush_tilt_texture_density"
         case activeTipId = "active_tip_id"
+        case customTips = "custom_tips"
         case watercolorDilution = "watercolor_dilution"
         case watercolorPersistence = "watercolor_persistence"
         case watercolorWetEdge = "watercolor_wet_edge"
@@ -3144,6 +3175,24 @@ final class StudioModel {
     func setBrushBackrunStrength(_ value: Float) { dispatch(["type": "set_brush_backrun_strength", "value": value]) }
     func setBrushImpastoDepth(_ value: Float) { dispatch(["type": "set_brush_impasto_depth", "value": value]) }
     func setBrushImpastoGloss(_ value: Float) { dispatch(["type": "set_brush_impasto_gloss", "value": value]) }
+    func setBrushHueJitter(_ value: Float) { dispatch(["type": "set_brush_hue_jitter", "value": value]) }
+    func setBrushSaturationJitter(_ value: Float) { dispatch(["type": "set_brush_saturation_jitter", "value": value]) }
+    func setBrushLightnessJitter(_ value: Float) { dispatch(["type": "set_brush_lightness_jitter", "value": value]) }
+    func setBrushFgBgJitter(_ value: Float) { dispatch(["type": "set_brush_fg_bg_jitter", "value": value]) }
+    func setBrushColorPressureShift(_ value: Float) { dispatch(["type": "set_brush_color_pressure_shift", "value": value]) }
+    func setBrushColorVelocityShift(_ value: Float) { dispatch(["type": "set_brush_color_velocity_shift", "value": value]) }
+    func setBrushDualTipId(_ id: String?) {
+        if let id, !id.isEmpty {
+            dispatch(["type": "set_brush_dual_tip_id", "id": id])
+        } else {
+            dispatch(["type": "set_brush_dual_tip_id", "id": NSNull()])
+        }
+    }
+    func setBrushDualTipScale(_ value: Float) { dispatch(["type": "set_brush_dual_tip_scale", "value": value]) }
+    func setBrushDualTipScatter(_ value: Float) { dispatch(["type": "set_brush_dual_tip_scatter", "value": value]) }
+    func setBrushDualTipRotation(_ value: Float) { dispatch(["type": "set_brush_dual_tip_rotation", "value": value]) }
+    func setBrushDualTipStrength(_ value: Float) { dispatch(["type": "set_brush_dual_tip_strength", "value": value]) }
+    func setBrushDualTipBlend(_ blend: String) { dispatch(["type": "set_brush_dual_tip_blend", "blend": blend]) }
     func selectBuiltinBrushPreset(_ id: String) { dispatch(["type": "select_builtin_brush_preset", "id": id]) }
     func dryActiveLayer() { dispatch(["type": "dry_active_layer"]) }
     func dryAllLayers() { dispatch(["type": "dry_all_layers"]) }

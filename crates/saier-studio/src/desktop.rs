@@ -3600,7 +3600,15 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
             });
 
         if !live_dabs.is_empty() {
-            frame.set_live_brush_assets(&gpu.device, &gpu.queue, live_tip.as_ref(), None);
+            let (pinned_tip, live_dual_tip) = ctrl.resolve_live_stroke_tips();
+            let effective_live_tip = pinned_tip.or(live_tip);
+            frame.set_live_brush_assets_with_dual_tip(
+                &gpu.device,
+                &gpu.queue,
+                effective_live_tip.as_ref(),
+                None,
+                live_dual_tip.as_ref(),
+            );
             frame.stamp_live_dabs(
                 &gpu.device,
                 &gpu.queue,

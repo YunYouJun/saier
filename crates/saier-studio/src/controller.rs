@@ -4,16 +4,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use saier_brush::{
-    apply_blur_dab, apply_liquify_dab, apply_mixing_dab, diffuse_watercolor_buffers,
+    apply_blur_dab, apply_liquify_dab, apply_mixing_dab_with_dual_tip, diffuse_watercolor_buffers,
     diffuse_watercolor_tiles_with_solver, dry_media_tile_buffer, erase_vector_strokes_at,
-    export_single_preset_package, find_nearest_control_point, find_nearest_stroke_segment,
-    join_vector_strokes, parse_brush_package_json, rasterize_vector_strokes_to_tiles_bounded,
-    simplify_polyline_rdp, split_vector_stroke_at_anchor, stamp_media_dab_with_alpha_lock,
+    export_single_preset_package_with_tips, find_nearest_control_point,
+    find_nearest_stroke_segment, join_vector_strokes, parse_brush_package_json,
+    rasterize_vector_strokes_to_tiles_bounded, simplify_polyline_rdp,
+    split_vector_stroke_at_anchor, stamp_media_dab_with_tips_and_alpha_lock,
     touched_tile_range_for_dab, touched_tile_range_for_disk, transform_tilt_to_doc,
     transform_vector_stroke, BrushDab, BrushPreset, BrushTextureKind, CustomBrushTip, DabGenerator,
-    GlobalPressureCurve, LiquifyMode, LiquifyParams, MediaPhysicsParams, PressureCurvePreset,
-    SmudgeConfig, SmudgeState, Stabilizer, StrokePoint, StrokePredictor, VectorEraseMode,
-    VectorRasterLimits, DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+    DualBrushBlendMode, GlobalPressureCurve, LiquifyMode, LiquifyParams, MediaPhysicsParams,
+    PressureCurvePreset, SmudgeConfig, SmudgeState, Stabilizer, StrokePoint, StrokePredictor,
+    VectorEraseMode, VectorRasterLimits, DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
 };
 use saier_command::{
     AuthorKind, CommitId, DocumentStore, KernelCommand, LiveStrokeSession, NodeKind,
@@ -490,6 +491,13 @@ fn soft_proof_label(loc: Locale, profile: SoftProofProfile) -> &'static str {
     }
 }
 
+/// Pure UI projection of a registered custom brush tip.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomTipItem {
+    pub id: String,
+    pub name: String,
+}
+
 /// Pure UI projection of a saved custom brush preset.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CustomBrushPresetView {
@@ -556,12 +564,25 @@ pub struct StudioViewModel {
     pub brush_backrun_strength: f32,
     pub brush_impasto_depth: f32,
     pub brush_impasto_gloss: f32,
+    pub brush_hue_jitter: f32,
+    pub brush_saturation_jitter: f32,
+    pub brush_lightness_jitter: f32,
+    pub brush_fg_bg_jitter: f32,
+    pub brush_color_pressure_shift: f32,
+    pub brush_color_velocity_shift: f32,
+    pub brush_dual_tip_id: Option<String>,
+    pub brush_dual_tip_scale: f32,
+    pub brush_dual_tip_scatter: f32,
+    pub brush_dual_tip_rotation: f32,
+    pub brush_dual_tip_strength: f32,
+    pub brush_dual_tip_blend: DualBrushBlendMode,
     pub brush_tilt_size: f32,
     pub brush_tilt_roundness: f32,
     pub brush_tilt_angle_follow: f32,
     pub brush_tilt_scatter: f32,
     pub brush_tilt_texture_density: f32,
     pub active_tip_id: String,
+    pub custom_tips: Vec<CustomTipItem>,
     pub custom_presets: Vec<CustomBrushPresetView>,
     pub active_custom_preset_id: Option<String>,
     pub tool_icons: Vec<(ActiveTool, String)>,
@@ -855,6 +876,18 @@ pub enum StudioAction {
     SetBrushBackrunStrength(f32),
     SetBrushImpastoDepth(f32),
     SetBrushImpastoGloss(f32),
+    SetBrushHueJitter(f32),
+    SetBrushSaturationJitter(f32),
+    SetBrushLightnessJitter(f32),
+    SetBrushFgBgJitter(f32),
+    SetBrushColorPressureShift(f32),
+    SetBrushColorVelocityShift(f32),
+    SetBrushDualTipId(Option<String>),
+    SetBrushDualTipScale(f32),
+    SetBrushDualTipScatter(f32),
+    SetBrushDualTipRotation(f32),
+    SetBrushDualTipStrength(f32),
+    SetBrushDualTipBlend(DualBrushBlendMode),
     SetBrushTiltSize(f32),
     SetBrushTiltRoundness(f32),
     SetBrushTiltAngleFollow(f32),
@@ -2412,12 +2445,27 @@ struct ToolBrushProfile {
     backrun_strength: f32,
     impasto_depth: f32,
     impasto_gloss: f32,
+    hue_jitter: f32,
+    saturation_jitter: f32,
+    lightness_jitter: f32,
+    fg_bg_jitter: f32,
+    color_pressure_shift: f32,
+    color_velocity_shift: f32,
+    dual_tip_id: Option<String>,
+    dual_tip_scale: f32,
+    dual_tip_scatter: f32,
+    dual_tip_rotation: f32,
+    dual_tip_strength: f32,
+    dual_tip_blend: DualBrushBlendMode,
     tilt_size: f32,
     tilt_roundness: f32,
     tilt_angle_follow: f32,
     tilt_scatter: f32,
     tilt_texture_density: f32,
     tilt_overridden: bool,
+    spacing: Option<f32>,
+    seed: u64,
+    active_builtin_preset_id: Option<String>,
 }
 
 impl ToolBrushProfile {
@@ -2454,12 +2502,27 @@ impl ToolBrushProfile {
                     backrun_strength: p.backrun_strength,
                     impasto_depth: p.impasto_depth,
                     impasto_gloss: p.impasto_gloss,
+                    hue_jitter: p.hue_jitter,
+                    saturation_jitter: p.saturation_jitter,
+                    lightness_jitter: p.lightness_jitter,
+                    fg_bg_jitter: p.fg_bg_jitter,
+                    color_pressure_shift: p.color_pressure_shift,
+                    color_velocity_shift: p.color_velocity_shift,
+                    dual_tip_id: p.dual_tip_id,
+                    dual_tip_scale: p.dual_tip_scale,
+                    dual_tip_scatter: p.dual_tip_scatter,
+                    dual_tip_rotation: p.dual_tip_rotation,
+                    dual_tip_strength: p.dual_tip_strength,
+                    dual_tip_blend: p.dual_tip_blend,
                     tilt_size: p.tilt_size,
                     tilt_roundness: p.tilt_roundness,
                     tilt_angle_follow: p.tilt_angle_follow,
                     tilt_scatter: p.tilt_scatter,
                     tilt_texture_density: p.tilt_texture_density,
                     tilt_overridden: false,
+                    spacing: Some(p.spacing),
+                    seed: p.seed,
+                    active_builtin_preset_id: None,
                 }
             }
             ActiveTool::Marker => {
@@ -2493,12 +2556,27 @@ impl ToolBrushProfile {
                     backrun_strength: p.backrun_strength,
                     impasto_depth: p.impasto_depth,
                     impasto_gloss: p.impasto_gloss,
+                    hue_jitter: p.hue_jitter,
+                    saturation_jitter: p.saturation_jitter,
+                    lightness_jitter: p.lightness_jitter,
+                    fg_bg_jitter: p.fg_bg_jitter,
+                    color_pressure_shift: p.color_pressure_shift,
+                    color_velocity_shift: p.color_velocity_shift,
+                    dual_tip_id: p.dual_tip_id,
+                    dual_tip_scale: p.dual_tip_scale,
+                    dual_tip_scatter: p.dual_tip_scatter,
+                    dual_tip_rotation: p.dual_tip_rotation,
+                    dual_tip_strength: p.dual_tip_strength,
+                    dual_tip_blend: p.dual_tip_blend,
                     tilt_size: p.tilt_size,
                     tilt_roundness: p.tilt_roundness,
                     tilt_angle_follow: p.tilt_angle_follow,
                     tilt_scatter: p.tilt_scatter,
                     tilt_texture_density: p.tilt_texture_density,
                     tilt_overridden: false,
+                    spacing: Some(p.spacing),
+                    seed: p.seed,
+                    active_builtin_preset_id: None,
                 }
             }
             ActiveTool::Watercolor => {
@@ -2532,12 +2610,27 @@ impl ToolBrushProfile {
                     backrun_strength: p.backrun_strength,
                     impasto_depth: p.impasto_depth,
                     impasto_gloss: p.impasto_gloss,
+                    hue_jitter: p.hue_jitter,
+                    saturation_jitter: p.saturation_jitter,
+                    lightness_jitter: p.lightness_jitter,
+                    fg_bg_jitter: p.fg_bg_jitter,
+                    color_pressure_shift: p.color_pressure_shift,
+                    color_velocity_shift: p.color_velocity_shift,
+                    dual_tip_id: p.dual_tip_id,
+                    dual_tip_scale: p.dual_tip_scale,
+                    dual_tip_scatter: p.dual_tip_scatter,
+                    dual_tip_rotation: p.dual_tip_rotation,
+                    dual_tip_strength: p.dual_tip_strength,
+                    dual_tip_blend: p.dual_tip_blend,
                     tilt_size: p.tilt_size,
                     tilt_roundness: p.tilt_roundness,
                     tilt_angle_follow: p.tilt_angle_follow,
                     tilt_scatter: p.tilt_scatter,
                     tilt_texture_density: p.tilt_texture_density,
                     tilt_overridden: false,
+                    spacing: Some(p.spacing),
+                    seed: p.seed,
+                    active_builtin_preset_id: None,
                 }
             }
             ActiveTool::Airbrush => {
@@ -2571,12 +2664,27 @@ impl ToolBrushProfile {
                     backrun_strength: p.backrun_strength,
                     impasto_depth: p.impasto_depth,
                     impasto_gloss: p.impasto_gloss,
+                    hue_jitter: p.hue_jitter,
+                    saturation_jitter: p.saturation_jitter,
+                    lightness_jitter: p.lightness_jitter,
+                    fg_bg_jitter: p.fg_bg_jitter,
+                    color_pressure_shift: p.color_pressure_shift,
+                    color_velocity_shift: p.color_velocity_shift,
+                    dual_tip_id: p.dual_tip_id,
+                    dual_tip_scale: p.dual_tip_scale,
+                    dual_tip_scatter: p.dual_tip_scatter,
+                    dual_tip_rotation: p.dual_tip_rotation,
+                    dual_tip_strength: p.dual_tip_strength,
+                    dual_tip_blend: p.dual_tip_blend,
                     tilt_size: p.tilt_size,
                     tilt_roundness: p.tilt_roundness,
                     tilt_angle_follow: p.tilt_angle_follow,
                     tilt_scatter: p.tilt_scatter,
                     tilt_texture_density: p.tilt_texture_density,
                     tilt_overridden: false,
+                    spacing: Some(p.spacing),
+                    seed: p.seed,
+                    active_builtin_preset_id: None,
                 }
             }
             ActiveTool::Smudge => Self {
@@ -2608,12 +2716,27 @@ impl ToolBrushProfile {
                 backrun_strength: 0.0,
                 impasto_depth: 0.0,
                 impasto_gloss: 0.0,
+                hue_jitter: 0.0,
+                saturation_jitter: 0.0,
+                lightness_jitter: 0.0,
+                fg_bg_jitter: 0.0,
+                color_pressure_shift: 0.0,
+                color_velocity_shift: 0.0,
+                dual_tip_id: None,
+                dual_tip_scale: 1.0,
+                dual_tip_scatter: 0.0,
+                dual_tip_rotation: 0.0,
+                dual_tip_strength: 0.0,
+                dual_tip_blend: DualBrushBlendMode::Multiply,
                 tilt_size: 0.0,
                 tilt_roundness: 0.0,
                 tilt_angle_follow: 0.0,
                 tilt_scatter: 0.0,
                 tilt_texture_density: 0.0,
                 tilt_overridden: false,
+                spacing: None,
+                seed: BrushPreset::default_pen(1.0).seed,
+                active_builtin_preset_id: None,
             },
             ActiveTool::Blur => Self {
                 radius: 18.0,
@@ -2644,12 +2767,27 @@ impl ToolBrushProfile {
                 backrun_strength: 0.0,
                 impasto_depth: 0.0,
                 impasto_gloss: 0.0,
+                hue_jitter: 0.0,
+                saturation_jitter: 0.0,
+                lightness_jitter: 0.0,
+                fg_bg_jitter: 0.0,
+                color_pressure_shift: 0.0,
+                color_velocity_shift: 0.0,
+                dual_tip_id: None,
+                dual_tip_scale: 1.0,
+                dual_tip_scatter: 0.0,
+                dual_tip_rotation: 0.0,
+                dual_tip_strength: 0.0,
+                dual_tip_blend: DualBrushBlendMode::Multiply,
                 tilt_size: 0.0,
                 tilt_roundness: 0.0,
                 tilt_angle_follow: 0.0,
                 tilt_scatter: 0.0,
                 tilt_texture_density: 0.0,
                 tilt_overridden: false,
+                spacing: None,
+                seed: BrushPreset::default_pen(1.0).seed,
+                active_builtin_preset_id: None,
             },
             ActiveTool::Liquify => Self {
                 radius: 32.0,
@@ -2680,12 +2818,27 @@ impl ToolBrushProfile {
                 backrun_strength: 0.0,
                 impasto_depth: 0.0,
                 impasto_gloss: 0.0,
+                hue_jitter: 0.0,
+                saturation_jitter: 0.0,
+                lightness_jitter: 0.0,
+                fg_bg_jitter: 0.0,
+                color_pressure_shift: 0.0,
+                color_velocity_shift: 0.0,
+                dual_tip_id: None,
+                dual_tip_scale: 1.0,
+                dual_tip_scatter: 0.0,
+                dual_tip_rotation: 0.0,
+                dual_tip_strength: 0.0,
+                dual_tip_blend: DualBrushBlendMode::Multiply,
                 tilt_size: 0.0,
                 tilt_roundness: 0.0,
                 tilt_angle_follow: 0.0,
                 tilt_scatter: 0.0,
                 tilt_texture_density: 0.0,
                 tilt_overridden: false,
+                spacing: None,
+                seed: BrushPreset::default_pen(1.0).seed,
+                active_builtin_preset_id: None,
             },
             ActiveTool::Eraser => Self {
                 radius: 20.0,
@@ -2716,12 +2869,27 @@ impl ToolBrushProfile {
                 backrun_strength: 0.0,
                 impasto_depth: 0.0,
                 impasto_gloss: 0.0,
+                hue_jitter: 0.0,
+                saturation_jitter: 0.0,
+                lightness_jitter: 0.0,
+                fg_bg_jitter: 0.0,
+                color_pressure_shift: 0.0,
+                color_velocity_shift: 0.0,
+                dual_tip_id: None,
+                dual_tip_scale: 1.0,
+                dual_tip_scatter: 0.0,
+                dual_tip_rotation: 0.0,
+                dual_tip_strength: 0.0,
+                dual_tip_blend: DualBrushBlendMode::Multiply,
                 tilt_size: 0.0,
                 tilt_roundness: 0.0,
                 tilt_angle_follow: 0.0,
                 tilt_scatter: 0.0,
                 tilt_texture_density: 0.0,
                 tilt_overridden: false,
+                spacing: None,
+                seed: BrushPreset::default_pen(1.0).seed,
+                active_builtin_preset_id: None,
             },
             _ => Self {
                 radius: 6.0,
@@ -2752,12 +2920,27 @@ impl ToolBrushProfile {
                 backrun_strength: 0.0,
                 impasto_depth: 0.0,
                 impasto_gloss: 0.0,
+                hue_jitter: 0.0,
+                saturation_jitter: 0.0,
+                lightness_jitter: 0.0,
+                fg_bg_jitter: 0.0,
+                color_pressure_shift: 0.0,
+                color_velocity_shift: 0.0,
+                dual_tip_id: None,
+                dual_tip_scale: 1.0,
+                dual_tip_scatter: 0.0,
+                dual_tip_rotation: 0.0,
+                dual_tip_strength: 0.0,
+                dual_tip_blend: DualBrushBlendMode::Multiply,
                 tilt_size: 0.0,
                 tilt_roundness: 0.0,
                 tilt_angle_follow: 0.0,
                 tilt_scatter: 0.0,
                 tilt_texture_density: 0.0,
                 tilt_overridden: false,
+                spacing: None,
+                seed: BrushPreset::default_pen(1.0).seed,
+                active_builtin_preset_id: None,
             },
         }
     }
@@ -2858,6 +3041,18 @@ pub struct StudioController {
     brush_backrun_strength: f32,
     brush_impasto_depth: f32,
     brush_impasto_gloss: f32,
+    brush_hue_jitter: f32,
+    brush_saturation_jitter: f32,
+    brush_lightness_jitter: f32,
+    brush_fg_bg_jitter: f32,
+    brush_color_pressure_shift: f32,
+    brush_color_velocity_shift: f32,
+    brush_dual_tip_id: Option<String>,
+    brush_dual_tip_scale: f32,
+    brush_dual_tip_scatter: f32,
+    brush_dual_tip_rotation: f32,
+    brush_dual_tip_strength: f32,
+    brush_dual_tip_blend: DualBrushBlendMode,
     brush_package_path: PathBuf,
     brush_tilt_size: f32,
     brush_tilt_roundness: f32,
@@ -2866,9 +3061,16 @@ pub struct StudioController {
     brush_tilt_texture_density: f32,
     brush_tilt_overridden: bool,
     active_tip_id: String,
+    brush_spacing: Option<f32>,
+    brush_seed: u64,
+    pinned_live_tip: Option<CustomBrushTip>,
+    pinned_live_dual_tip: Option<CustomBrushTip>,
+    pinned_stroke_preset: Option<BrushPreset>,
+    pinned_live_tips_active: bool,
     custom_presets: Vec<BrushPreset>,
     custom_tips: HashMap<String, CustomBrushTip>,
     active_custom_preset_id: Option<String>,
+    active_builtin_preset_id: Option<String>,
     tool_profiles: HashMap<ActiveTool, ToolBrushProfile>,
     tool_icons: HashMap<ActiveTool, String>,
     custom_brush_icons: HashMap<String, CustomBrushIconAsset>,
@@ -3291,6 +3493,18 @@ impl StudioController {
             brush_backrun_strength: 0.0,
             brush_impasto_depth: 0.0,
             brush_impasto_gloss: 0.0,
+            brush_hue_jitter: 0.0,
+            brush_saturation_jitter: 0.0,
+            brush_lightness_jitter: 0.0,
+            brush_fg_bg_jitter: 0.0,
+            brush_color_pressure_shift: 0.0,
+            brush_color_velocity_shift: 0.0,
+            brush_dual_tip_id: None,
+            brush_dual_tip_scale: 1.0,
+            brush_dual_tip_scatter: 0.0,
+            brush_dual_tip_rotation: 0.0,
+            brush_dual_tip_strength: 0.0,
+            brush_dual_tip_blend: DualBrushBlendMode::Multiply,
             brush_package_path: PathBuf::from(DEFAULT_BRUSH_PACKAGE_PATH),
             brush_tilt_size: 0.0,
             brush_tilt_roundness: 0.0,
@@ -3299,9 +3513,16 @@ impl StudioController {
             brush_tilt_texture_density: 0.0,
             brush_tilt_overridden: false,
             active_tip_id: "round-hard".to_owned(),
+            brush_spacing: None,
+            brush_seed: BrushPreset::default_pen(1.0).seed,
+            pinned_live_tip: None,
+            pinned_live_dual_tip: None,
+            pinned_stroke_preset: None,
+            pinned_live_tips_active: false,
             custom_presets: Vec::new(),
             custom_tips: HashMap::new(),
             active_custom_preset_id: None,
+            active_builtin_preset_id: None,
             tool_profiles: ActiveTool::ALL
                 .iter()
                 .map(|&t| (t, ToolBrushProfile::default_for(t)))
@@ -4084,12 +4305,27 @@ impl StudioController {
                 backrun_strength: self.brush_backrun_strength,
                 impasto_depth: self.brush_impasto_depth,
                 impasto_gloss: self.brush_impasto_gloss,
+                hue_jitter: self.brush_hue_jitter,
+                saturation_jitter: self.brush_saturation_jitter,
+                lightness_jitter: self.brush_lightness_jitter,
+                fg_bg_jitter: self.brush_fg_bg_jitter,
+                color_pressure_shift: self.brush_color_pressure_shift,
+                color_velocity_shift: self.brush_color_velocity_shift,
+                dual_tip_id: self.brush_dual_tip_id.clone(),
+                dual_tip_scale: self.brush_dual_tip_scale,
+                dual_tip_scatter: self.brush_dual_tip_scatter,
+                dual_tip_rotation: self.brush_dual_tip_rotation,
+                dual_tip_strength: self.brush_dual_tip_strength,
+                dual_tip_blend: self.brush_dual_tip_blend,
                 tilt_size: self.brush_tilt_size,
                 tilt_roundness: self.brush_tilt_roundness,
                 tilt_angle_follow: self.brush_tilt_angle_follow,
                 tilt_scatter: self.brush_tilt_scatter,
                 tilt_texture_density: self.brush_tilt_texture_density,
                 tilt_overridden: self.brush_tilt_overridden,
+                spacing: self.brush_spacing,
+                seed: self.brush_seed,
+                active_builtin_preset_id: self.active_builtin_preset_id.clone(),
             },
         );
     }
@@ -4125,12 +4361,27 @@ impl StudioController {
             self.brush_backrun_strength = prof.backrun_strength;
             self.brush_impasto_depth = prof.impasto_depth;
             self.brush_impasto_gloss = prof.impasto_gloss;
+            self.brush_hue_jitter = prof.hue_jitter;
+            self.brush_saturation_jitter = prof.saturation_jitter;
+            self.brush_lightness_jitter = prof.lightness_jitter;
+            self.brush_fg_bg_jitter = prof.fg_bg_jitter;
+            self.brush_color_pressure_shift = prof.color_pressure_shift;
+            self.brush_color_velocity_shift = prof.color_velocity_shift;
+            self.brush_dual_tip_id = prof.dual_tip_id;
+            self.brush_dual_tip_scale = prof.dual_tip_scale;
+            self.brush_dual_tip_scatter = prof.dual_tip_scatter;
+            self.brush_dual_tip_rotation = prof.dual_tip_rotation;
+            self.brush_dual_tip_strength = prof.dual_tip_strength;
+            self.brush_dual_tip_blend = prof.dual_tip_blend;
             self.brush_tilt_size = prof.tilt_size;
             self.brush_tilt_roundness = prof.tilt_roundness;
             self.brush_tilt_angle_follow = prof.tilt_angle_follow;
             self.brush_tilt_scatter = prof.tilt_scatter;
             self.brush_tilt_texture_density = prof.tilt_texture_density;
             self.brush_tilt_overridden = prof.tilt_overridden;
+            self.brush_spacing = prof.spacing;
+            self.brush_seed = prof.seed;
+            self.active_builtin_preset_id = prof.active_builtin_preset_id;
         }
     }
 
@@ -6843,12 +7094,36 @@ impl StudioController {
             brush_backrun_strength: self.brush_backrun_strength,
             brush_impasto_depth: self.brush_impasto_depth,
             brush_impasto_gloss: self.brush_impasto_gloss,
+            brush_hue_jitter: self.brush_hue_jitter,
+            brush_saturation_jitter: self.brush_saturation_jitter,
+            brush_lightness_jitter: self.brush_lightness_jitter,
+            brush_fg_bg_jitter: self.brush_fg_bg_jitter,
+            brush_color_pressure_shift: self.brush_color_pressure_shift,
+            brush_color_velocity_shift: self.brush_color_velocity_shift,
+            brush_dual_tip_id: self.brush_dual_tip_id.clone(),
+            brush_dual_tip_scale: self.brush_dual_tip_scale,
+            brush_dual_tip_scatter: self.brush_dual_tip_scatter,
+            brush_dual_tip_rotation: self.brush_dual_tip_rotation,
+            brush_dual_tip_strength: self.brush_dual_tip_strength,
+            brush_dual_tip_blend: self.brush_dual_tip_blend,
             brush_tilt_size: self.brush_tilt_size,
             brush_tilt_roundness: self.brush_tilt_roundness,
             brush_tilt_angle_follow: self.brush_tilt_angle_follow,
             brush_tilt_scatter: self.brush_tilt_scatter,
             brush_tilt_texture_density: self.brush_tilt_texture_density,
             active_tip_id: self.active_tip_id.clone(),
+            custom_tips: {
+                let mut tips: Vec<CustomTipItem> = self
+                    .custom_tips
+                    .values()
+                    .map(|t| CustomTipItem {
+                        id: t.id.clone(),
+                        name: t.name.clone(),
+                    })
+                    .collect();
+                tips.sort_by(|a, b| a.id.cmp(&b.id));
+                tips
+            },
             custom_presets: self
                 .custom_presets
                 .iter()
@@ -7394,6 +7669,56 @@ impl StudioController {
                 self.brush_impasto_gloss = v.clamp(0.0, 1.0);
                 self.save_active_tool_profile();
             }
+            StudioAction::SetBrushHueJitter(v) => {
+                self.brush_hue_jitter = v.clamp(0.0, 1.0);
+                self.save_active_tool_profile();
+            }
+            StudioAction::SetBrushSaturationJitter(v) => {
+                self.brush_saturation_jitter = v.clamp(0.0, 1.0);
+                self.save_active_tool_profile();
+            }
+            StudioAction::SetBrushLightnessJitter(v) => {
+                self.brush_lightness_jitter = v.clamp(0.0, 1.0);
+                self.save_active_tool_profile();
+            }
+            StudioAction::SetBrushFgBgJitter(v) => {
+                self.brush_fg_bg_jitter = v.clamp(0.0, 1.0);
+                self.save_active_tool_profile();
+            }
+            StudioAction::SetBrushColorPressureShift(v) => {
+                self.brush_color_pressure_shift = v.clamp(-1.0, 1.0);
+                self.save_active_tool_profile();
+            }
+            StudioAction::SetBrushColorVelocityShift(v) => {
+                self.brush_color_velocity_shift = v.clamp(-1.0, 1.0);
+                self.save_active_tool_profile();
+            }
+            StudioAction::SetBrushDualTipId(id) => {
+                self.brush_dual_tip_id = id.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+                self.save_active_tool_profile();
+            }
+            StudioAction::SetBrushDualTipScale(v) => {
+                self.brush_dual_tip_scale = v.clamp(0.1, 4.0);
+                self.save_active_tool_profile();
+            }
+            StudioAction::SetBrushDualTipScatter(v) => {
+                self.brush_dual_tip_scatter = v.clamp(0.0, 2.0);
+                self.save_active_tool_profile();
+            }
+            StudioAction::SetBrushDualTipRotation(v) => {
+                if v.is_finite() {
+                    self.brush_dual_tip_rotation = v;
+                    self.save_active_tool_profile();
+                }
+            }
+            StudioAction::SetBrushDualTipStrength(v) => {
+                self.brush_dual_tip_strength = v.clamp(0.0, 1.0);
+                self.save_active_tool_profile();
+            }
+            StudioAction::SetBrushDualTipBlend(blend) => {
+                self.brush_dual_tip_blend = blend;
+                self.save_active_tool_profile();
+            }
             StudioAction::SetBrushTiltSize(v) => {
                 self.brush_tilt_size = v.clamp(0.0, 2.0);
                 self.brush_tilt_overridden = true;
@@ -7423,6 +7748,8 @@ impl StudioController {
                 let normalized = match tip_id.as_str() {
                     "bristle" => "bristle",
                     "flat_bristle" | "flat-bristle" => "flat_bristle",
+                    "speckle" | "speckle-scatter" => "speckle",
+                    "charcoal_rough" | "charcoal-rough" | "chalk-grain" => "charcoal_rough",
                     _ => "round-hard",
                 };
                 self.active_tip_id = normalized.to_owned();
@@ -7465,6 +7792,7 @@ impl StudioController {
                     self.tool = target_tool;
                 }
                 self.active_custom_preset_id = None;
+                self.active_builtin_preset_id = Some(preset.id.clone());
                 self.apply_brush_preset(&preset);
                 self.status_message = format!(
                     "{}: {}",
@@ -7516,6 +7844,7 @@ impl StudioController {
             StudioAction::SelectCustomBrushPreset(id) => {
                 if let Some(preset) = self.custom_presets.iter().find(|p| p.id == id).cloned() {
                     self.active_custom_preset_id = Some(preset.id.clone());
+                    self.active_builtin_preset_id = None;
                     self.apply_brush_preset(&preset);
                     self.status_message = format!(
                         "{}: {}",
@@ -7671,8 +8000,12 @@ impl StudioController {
             StudioAction::ExportBrushPackage => {
                 let preset = self.current_preset();
                 let tip = self.custom_tips.get(&self.active_tip_id);
+                let dual_tip = self
+                    .brush_dual_tip_id
+                    .as_deref()
+                    .and_then(|id| self.custom_tips.get(id));
                 let pkg_path = self.brush_package_path.clone();
-                match export_single_preset_package(&preset, tip)
+                match export_single_preset_package_with_tips(&preset, tip, dual_tip)
                     .map_err(|e| e.to_string())
                     .and_then(|json| {
                         std::fs::write(&pkg_path, &json)
@@ -12052,6 +12385,7 @@ impl StudioController {
             self.clear_fill_spread();
             self.committed_dirty = true;
         }
+        self.pin_live_stroke_tips();
         let [dx, dy] = self.screen_to_doc(sx, sy);
 
         let hit_kind = self
@@ -13341,7 +13675,10 @@ impl StudioController {
             self.active_stroke_points.push(sp);
             let preset = self.current_preset();
             let paint_color = self.working_color_from_srgb(self.color);
-            let dabs = self.dab_gen.add_point(&preset, paint_color, sp);
+            let secondary_color = Some(self.working_color_from_srgb(self.secondary_color));
+            let dabs =
+                self.dab_gen
+                    .add_point_with_secondary(&preset, paint_color, secondary_color, sp);
             let sym_dabs = expand_symmetry_dabs(&dabs, &self.symmetry);
             self.gpu_wet_mix_pending_dabs.extend(sym_dabs);
             return;
@@ -13361,7 +13698,10 @@ impl StudioController {
             self.active_stroke_points.push(sp);
             let preset = self.current_preset();
             let paint_color = self.working_color_from_srgb(self.color);
-            let dabs = self.dab_gen.add_point(&preset, paint_color, sp);
+            let secondary_color = Some(self.working_color_from_srgb(self.secondary_color));
+            let dabs =
+                self.dab_gen
+                    .add_point_with_secondary(&preset, paint_color, secondary_color, sp);
             let sym_dabs = expand_symmetry_dabs(&dabs, &self.symmetry);
             self.apply_smudge_dabs(&sym_dabs);
             return;
@@ -13381,16 +13721,21 @@ impl StudioController {
         self.active_stroke_points.push(sp);
 
         let preset = self.current_preset();
-        let dab_color = if self
+        let is_mask_session = self
             .live_session
             .as_ref()
-            .is_some_and(LiveStrokeSession::is_mask_mode)
-        {
-            [1.0, 1.0, 1.0, 1.0]
+            .is_some_and(LiveStrokeSession::is_mask_mode);
+        let (dab_color, secondary_color) = if is_mask_session {
+            ([1.0, 1.0, 1.0, 1.0], None)
         } else {
-            self.working_color_from_srgb(self.color)
+            (
+                self.working_color_from_srgb(self.color),
+                Some(self.working_color_from_srgb(self.secondary_color)),
+            )
         };
-        let mut raw_dabs = self.dab_gen.add_point(&preset, dab_color, sp);
+        let mut raw_dabs =
+            self.dab_gen
+                .add_point_with_secondary(&preset, dab_color, secondary_color, sp);
         if self.tool == ActiveTool::BinaryPen {
             for d in &mut raw_dabs {
                 d.binary_mode = true;
@@ -13405,17 +13750,14 @@ impl StudioController {
             }
             return;
         }
-        let resolved_tip = self.resolve_active_tip();
+        let (resolved_tip, resolved_dual_tip) = self.resolve_live_stroke_tips();
         let custom_tip = resolved_tip.as_ref();
+        let dual_tip = resolved_dual_tip.as_ref();
         let can_gpu = self.can_use_gpu_brush(
             custom_tip,
             (!self.selection.is_empty()).then_some(&self.selection),
             &dabs,
         );
-        let is_mask_session = self
-            .live_session
-            .as_ref()
-            .is_some_and(LiveStrokeSession::is_mask_mode);
         let erase = self.is_erase_active();
         {
             let sel_ref = (!self.selection.is_empty()).then_some(&self.selection);
@@ -13439,18 +13781,19 @@ impl StudioController {
                             },
                         );
                     } else {
-                        session.paint_dabs_masked_with_assets(
+                        session.paint_dabs_masked_with_tips(
                             &snap,
                             self.router.store().pool(),
                             &dabs,
                             sel_ref,
                             None,
                             custom_tip,
+                            dual_tip,
                         );
                     }
                 }
                 if !is_mask_session && !dabs.is_empty() {
-                    self.stamp_live_media_dabs(&snap, &dabs, erase, custom_tip, None);
+                    self.stamp_live_media_dabs(&snap, &dabs, erase, custom_tip, dual_tip, None);
                 }
             }
         }
@@ -13468,10 +13811,12 @@ impl StudioController {
 
         if let Some(ft) = &mut self.free_transform {
             ft.drag = None;
+            self.clear_pinned_live_tips();
             return;
         }
         if let Some(te) = &mut self.text_edit {
             te.active_drag = None;
+            self.clear_pinned_live_tips();
             return;
         }
 
@@ -13706,14 +14051,24 @@ impl StudioController {
         if self.gpu_wet_mix_session.is_some() {
             let preset = self.current_preset();
             let paint_color = self.working_color_from_srgb(self.color);
+            let secondary_color = Some(self.working_color_from_srgb(self.secondary_color));
             let tail = self.stabilizer.flush_tail();
             let mut dabs = Vec::new();
             for pt in tail {
                 self.stroke_points_count += 1;
                 self.active_stroke_points.push(pt);
-                dabs.extend(self.dab_gen.add_point(&preset, paint_color, pt));
+                dabs.extend(self.dab_gen.add_point_with_secondary(
+                    &preset,
+                    paint_color,
+                    secondary_color,
+                    pt,
+                ));
             }
-            dabs.extend(self.dab_gen.finish_stroke(&preset, paint_color));
+            dabs.extend(self.dab_gen.finish_stroke_with_secondary(
+                &preset,
+                paint_color,
+                secondary_color,
+            ));
             if !dabs.is_empty() {
                 let sym_dabs = expand_symmetry_dabs(&dabs, &self.symmetry);
                 self.gpu_wet_mix_pending_dabs.extend(sym_dabs);
@@ -13816,28 +14171,16 @@ impl StudioController {
                             ) {
                                 Ok(_) => {
                                     if !recorded_pts.is_empty() {
-                                        let media_preset = if self.is_palette_knife_active() {
-                                            Some("palette_knife")
-                                        } else if self.brush_impasto_depth > 1e-4 {
-                                            Some("impasto_oil")
-                                        } else if self.brush_water_diffusion > 1e-4 {
-                                            Some("wet_watercolor")
-                                        } else {
-                                            None
-                                        };
-                                        let (preset_id, mix_kind) = match self.tool {
-                                            ActiveTool::Smudge => (
-                                                media_preset.unwrap_or("smudge"),
-                                                saier_timelapse::RecordedMixKind::Smudge,
-                                            ),
-                                            _ => (
-                                                media_preset.unwrap_or("watercolor"),
-                                                saier_timelapse::RecordedMixKind::Watercolor,
-                                            ),
+                                        let preset_id = self.resolved_wet_recorded_preset_id();
+                                        let mix_kind = match self.tool {
+                                            ActiveTool::Smudge => {
+                                                saier_timelapse::RecordedMixKind::Smudge
+                                            }
+                                            _ => saier_timelapse::RecordedMixKind::Watercolor,
                                         };
                                         self.record_completed_stroke_trajectory(
                                             target_layer.0,
-                                            preset_id,
+                                            &preset_id,
                                             self.brush_radius,
                                             self.brush_opacity,
                                             self.brush_hardness,
@@ -14027,14 +14370,24 @@ impl StudioController {
             if self.tool != ActiveTool::Liquify {
                 let preset = self.current_preset();
                 let paint_color = self.working_color_from_srgb(self.color);
+                let secondary_color = Some(self.working_color_from_srgb(self.secondary_color));
                 let tail = self.stabilizer.flush_tail();
                 let mut dabs = Vec::new();
                 for pt in tail {
                     self.stroke_points_count += 1;
                     self.active_stroke_points.push(pt);
-                    dabs.extend(self.dab_gen.add_point(&preset, paint_color, pt));
+                    dabs.extend(self.dab_gen.add_point_with_secondary(
+                        &preset,
+                        paint_color,
+                        secondary_color,
+                        pt,
+                    ));
                 }
-                dabs.extend(self.dab_gen.finish_stroke(&preset, paint_color));
+                dabs.extend(self.dab_gen.finish_stroke_with_secondary(
+                    &preset,
+                    paint_color,
+                    secondary_color,
+                ));
                 if !dabs.is_empty() {
                     let sym_dabs = expand_symmetry_dabs(&dabs, &self.symmetry);
                     self.apply_smudge_dabs(&sym_dabs);
@@ -14198,25 +14551,11 @@ impl StudioController {
                         .store_mut()
                         .commit("main", label, AuthorKind::Human, cmd);
                     if self.tool != ActiveTool::Liquify && !recorded_pts.is_empty() {
-                        let media_preset = if self.is_palette_knife_active() {
-                            Some("palette_knife")
-                        } else if self.brush_impasto_depth > 1e-4 {
-                            Some("impasto_oil")
-                        } else if self.brush_water_diffusion > 1e-4 {
-                            Some("wet_watercolor")
-                        } else {
-                            None
-                        };
-                        let (preset_id, mix_kind) = match self.tool {
-                            ActiveTool::Blur => ("blur", saier_timelapse::RecordedMixKind::Blur),
-                            ActiveTool::Smudge => (
-                                media_preset.unwrap_or("smudge"),
-                                saier_timelapse::RecordedMixKind::Smudge,
-                            ),
-                            _ => (
-                                media_preset.unwrap_or("watercolor"),
-                                saier_timelapse::RecordedMixKind::Watercolor,
-                            ),
+                        let preset_id = self.resolved_wet_recorded_preset_id();
+                        let mix_kind = match self.tool {
+                            ActiveTool::Blur => saier_timelapse::RecordedMixKind::Blur,
+                            ActiveTool::Smudge => saier_timelapse::RecordedMixKind::Smudge,
+                            _ => saier_timelapse::RecordedMixKind::Watercolor,
                         };
                         let cfg = self.active_smudge_config();
                         let strength = if self.tool == ActiveTool::Blur {
@@ -14226,7 +14565,7 @@ impl StudioController {
                         };
                         self.record_completed_stroke_trajectory(
                             smudge_target_layer.0,
-                            preset_id,
+                            &preset_id,
                             self.brush_radius,
                             self.brush_opacity,
                             self.brush_hardness,
@@ -14262,22 +14601,34 @@ impl StudioController {
         let tail = self.stabilizer.flush_tail();
         {
             let preset = self.current_preset();
-            let dab_color = if self
+            let is_mask_session = self
                 .live_session
                 .as_ref()
-                .is_some_and(LiveStrokeSession::is_mask_mode)
-            {
-                [1.0, 1.0, 1.0, 1.0]
+                .is_some_and(LiveStrokeSession::is_mask_mode);
+            let (dab_color, secondary_color) = if is_mask_session {
+                ([1.0, 1.0, 1.0, 1.0], None)
             } else {
-                self.working_color_from_srgb(self.color)
+                (
+                    self.working_color_from_srgb(self.color),
+                    Some(self.working_color_from_srgb(self.secondary_color)),
+                )
             };
             let mut raw_dabs = Vec::new();
             for pt in tail {
                 self.stroke_points_count += 1;
                 self.active_stroke_points.push(pt);
-                raw_dabs.extend(self.dab_gen.add_point(&preset, dab_color, pt));
+                raw_dabs.extend(self.dab_gen.add_point_with_secondary(
+                    &preset,
+                    dab_color,
+                    secondary_color,
+                    pt,
+                ));
             }
-            raw_dabs.extend(self.dab_gen.finish_stroke(&preset, dab_color));
+            raw_dabs.extend(self.dab_gen.finish_stroke_with_secondary(
+                &preset,
+                dab_color,
+                secondary_color,
+            ));
             if self.tool == ActiveTool::BinaryPen {
                 for d in &mut raw_dabs {
                     d.binary_mode = true;
@@ -14289,7 +14640,7 @@ impl StudioController {
                     self.gpu_live_stroke_dabs.extend(dabs);
                 } else {
                     let snap_opt = self.router.store().snapshot("main").ok();
-                    let custom_tip = self.resolve_active_tip();
+                    let (custom_tip, dual_tip) = self.resolve_live_stroke_tips();
                     let is_mask = self
                         .live_session
                         .as_ref()
@@ -14298,13 +14649,14 @@ impl StudioController {
                     {
                         let sel_ref = (!self.selection.is_empty()).then_some(&self.selection);
                         if let (Some(snap), Some(session)) = (&snap_opt, &mut self.live_session) {
-                            session.paint_dabs_masked_with_assets(
+                            session.paint_dabs_masked_with_tips(
                                 snap,
                                 self.router.store().pool(),
                                 &dabs,
                                 sel_ref,
                                 None,
                                 custom_tip.as_ref(),
+                                dual_tip.as_ref(),
                             );
                         }
                     }
@@ -14315,6 +14667,7 @@ impl StudioController {
                                 &dabs,
                                 erase,
                                 custom_tip.as_ref(),
+                                dual_tip.as_ref(),
                                 None,
                             );
                         }
@@ -14332,7 +14685,7 @@ impl StudioController {
             self.gpu_live_stroke_clear_pending = true;
             let all_dabs = std::mem::take(&mut self.gpu_live_stroke_dabs);
             if !all_dabs.is_empty() {
-                let custom_tip = self.resolve_active_tip();
+                let (custom_tip, dual_tip) = self.resolve_live_stroke_tips();
                 if let (Ok(snap), Some(session)) =
                     (self.router.store().snapshot("main"), &mut self.live_session)
                 {
@@ -14346,13 +14699,14 @@ impl StudioController {
                             self.router.store().pool(),
                             &all_dabs,
                             |tiles, batch_dabs, erase, lock_alpha| {
-                                gpu.dispatch_brush_dabs_on_tiles_batch(
+                                gpu.dispatch_brush_dabs_on_tiles_batch_with_dual_tip(
                                     tiles,
                                     batch_dabs,
                                     erase,
                                     lock_alpha,
                                     None,
                                     custom_tip.as_ref(),
+                                    dual_tip.as_ref(),
                                 )
                                 .ok()
                             },
@@ -14361,13 +14715,14 @@ impl StudioController {
                         false
                     };
                     if !used_gpu_batch {
-                        session.paint_dabs_masked_with_assets(
+                        session.paint_dabs_masked_with_tips(
                             &snap,
                             self.router.store().pool(),
                             &all_dabs,
                             sel_ref,
                             None,
                             custom_tip.as_ref(),
+                            dual_tip.as_ref(),
                         );
                     }
                 }
@@ -14431,6 +14786,7 @@ impl StudioController {
         }
         self.dab_gen.end_stroke();
         self.predictor.reset();
+        self.clear_pinned_live_tips();
     }
 
     /// Commits a straight line stroke from the previous stroke end point to `(sx, sy)` (`Shift`+Click).
@@ -14505,7 +14861,9 @@ impl StudioController {
         let mut dirty_dabs: Vec<[f32; 3]> = Vec::new();
         let mut line_dabs: Vec<BrushDab> = Vec::new();
         let paint_color = self.working_color_from_srgb(self.color);
+        let secondary_color = Some(self.working_color_from_srgb(self.secondary_color));
         let custom_tip = self.resolve_active_tip();
+        let dual_tip = self.resolve_dual_tip();
         {
             let sel_ref = (!self.selection.is_empty()).then_some(&self.selection);
             for i in 0..=steps {
@@ -14519,27 +14877,29 @@ impl StudioController {
                     time_ms: timestamp_ms + f64::from(i as u32) * 2.0,
                 };
                 line_pts.push(sp);
-                for dab in dg.add_point(&preset, paint_color, sp) {
-                    session.paint_dab_masked_with_assets(
+                for dab in dg.add_point_with_secondary(&preset, paint_color, secondary_color, sp) {
+                    session.paint_dab_masked_with_tips(
                         &snap,
                         self.router.store().pool(),
                         &dab,
                         sel_ref,
                         None,
                         custom_tip.as_ref(),
+                        dual_tip.as_ref(),
                     );
                     dirty_dabs.push([dab.x, dab.y, dab.radius]);
                     line_dabs.push(dab);
                 }
             }
-            for dab in dg.finish_stroke(&preset, paint_color) {
-                session.paint_dab_masked_with_assets(
+            for dab in dg.finish_stroke_with_secondary(&preset, paint_color, secondary_color) {
+                session.paint_dab_masked_with_tips(
                     &snap,
                     self.router.store().pool(),
                     &dab,
                     sel_ref,
                     None,
                     custom_tip.as_ref(),
+                    dual_tip.as_ref(),
                 );
                 dirty_dabs.push([dab.x, dab.y, dab.radius]);
                 line_dabs.push(dab);
@@ -14551,6 +14911,7 @@ impl StudioController {
                 &line_dabs,
                 erase,
                 custom_tip.as_ref(),
+                dual_tip.as_ref(),
                 Some(session.scratch_tiles()),
             );
         }
@@ -14861,6 +15222,68 @@ impl StudioController {
         CustomBrushTip::builtin_by_id_cached(&self.active_tip_id).cloned()
     }
 
+    /// Resolves the active secondary (dual-brush) tip bitmap from custom or built-in tips.
+    #[must_use]
+    pub fn resolve_dual_tip(&self) -> Option<CustomBrushTip> {
+        let id = self.brush_dual_tip_id.as_deref()?;
+        if let Some(t) = self.custom_tips.get(id) {
+            return Some(t.clone());
+        }
+        CustomBrushTip::builtin_by_id_cached(id).cloned()
+    }
+
+    fn pin_live_stroke_tips(&mut self) {
+        self.pinned_live_tips_active = false;
+        self.pinned_stroke_preset = Some(self.current_preset());
+        self.pinned_live_tip = self.resolve_active_tip();
+        self.pinned_live_dual_tip = self.resolve_dual_tip();
+        self.pinned_live_tips_active = true;
+    }
+
+    fn clear_pinned_live_tips(&mut self) {
+        self.pinned_live_tip = None;
+        self.pinned_live_dual_tip = None;
+        self.pinned_stroke_preset = None;
+        self.pinned_live_tips_active = false;
+    }
+
+    fn resolved_wet_recorded_preset_id(&self) -> String {
+        if self.tool == ActiveTool::Blur {
+            return "blur".to_owned();
+        }
+        if let Some(ref bid) = self.active_builtin_preset_id {
+            return bid.clone();
+        }
+        if self.is_palette_knife_active() {
+            return "palette_knife".to_owned();
+        }
+        if self.brush_impasto_depth > 1e-4 {
+            return "impasto_oil".to_owned();
+        }
+        if self.brush_water_diffusion > 1e-4 {
+            return "wet_watercolor".to_owned();
+        }
+        match self.tool {
+            ActiveTool::Smudge => "smudge".to_owned(),
+            _ => "watercolor".to_owned(),
+        }
+    }
+
+    /// Resolves the primary and secondary (dual-brush) tip bitmaps for the active stroke.
+    /// While a stroke is in progress, returns the tips pinned at stroke start so mid-stroke UI
+    /// changes cannot tear an active stroke.
+    #[must_use]
+    pub fn resolve_live_stroke_tips(&self) -> (Option<CustomBrushTip>, Option<CustomBrushTip>) {
+        if self.pinned_live_tips_active {
+            (
+                self.pinned_live_tip.clone(),
+                self.pinned_live_dual_tip.clone(),
+            )
+        } else {
+            (self.resolve_active_tip(), self.resolve_dual_tip())
+        }
+    }
+
     fn active_smudge_config(&self) -> SmudgeConfig {
         let pigment_mix = self.brush_pigment_mix.clamp(0.0, 1.0);
         let pigment_luminance_preserve = self.brush_pigment_luminance_preserve.clamp(0.0, 1.0);
@@ -14899,15 +15322,17 @@ impl StudioController {
         }
     }
 
-    /// Returns the built-in optical pigment & physical media brush preset IDs and localized labels.
+    /// Returns the built-in optical pigment, physical media, and M9-03 color/dual brush preset IDs and localized labels.
     #[must_use]
-    pub fn builtin_media_presets(loc: Locale) -> [(&'static str, &'static str); 5] {
+    pub fn builtin_media_presets(loc: Locale) -> [(&'static str, &'static str); 7] {
         [
             ("pigment_watercolor", loc.pick("光学水彩", "Pigment WC")),
             ("wet_watercolor", loc.pick("湿水彩晕染", "Wet Watercolor")),
             ("pigment_oil", loc.pick("光学油画", "Pigment Oil")),
             ("impasto_oil", loc.pick("厚涂油画", "Impasto Oil")),
             ("palette_knife", loc.pick("油画刮刀", "Palette Knife")),
+            ("foliage_dynamics", loc.pick("彩叶动力学", "Foliage")),
+            ("dual_chalk", loc.pick("双笔刷粉笔", "Dual Chalk")),
         ]
     }
 
@@ -14937,6 +15362,27 @@ impl StudioController {
         self.brush_backrun_strength = preset.backrun_strength.clamp(0.0, 1.0);
         self.brush_impasto_depth = preset.impasto_depth.clamp(0.0, 1.0);
         self.brush_impasto_gloss = preset.impasto_gloss.clamp(0.0, 1.0);
+        self.brush_hue_jitter = preset.hue_jitter.clamp(0.0, 1.0);
+        self.brush_saturation_jitter = preset.saturation_jitter.clamp(0.0, 1.0);
+        self.brush_lightness_jitter = preset.lightness_jitter.clamp(0.0, 1.0);
+        self.brush_fg_bg_jitter = preset.fg_bg_jitter.clamp(0.0, 1.0);
+        self.brush_color_pressure_shift = preset.color_pressure_shift.clamp(-1.0, 1.0);
+        self.brush_color_velocity_shift = preset.color_velocity_shift.clamp(-1.0, 1.0);
+        self.brush_dual_tip_id = preset
+            .dual_tip_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        self.brush_dual_tip_scale = preset.dual_tip_scale.clamp(0.1, 4.0);
+        self.brush_dual_tip_scatter = preset.dual_tip_scatter.clamp(0.0, 2.0);
+        self.brush_dual_tip_rotation = if preset.dual_tip_rotation.is_finite() {
+            preset.dual_tip_rotation
+        } else {
+            0.0
+        };
+        self.brush_dual_tip_strength = preset.dual_tip_strength.clamp(0.0, 1.0);
+        self.brush_dual_tip_blend = preset.dual_tip_blend;
         if preset.dilution > 1e-4
             || preset.wet_edge > 1e-4
             || preset.water_amount > 1e-4
@@ -14952,6 +15398,8 @@ impl StudioController {
         self.brush_tilt_scatter = preset.tilt_scatter.clamp(0.0, 2.0);
         self.brush_tilt_texture_density = preset.tilt_texture_density.clamp(0.0, 1.0);
         self.brush_tilt_overridden = true;
+        self.brush_spacing = Some(preset.spacing.clamp(0.01, 4.0));
+        self.brush_seed = preset.seed;
         self.active_tip_id = preset.tip_id.clone();
         self.save_active_tool_profile();
     }
@@ -15018,6 +15466,7 @@ impl StudioController {
         dabs: &[BrushDab],
         erase: bool,
         custom_tip: Option<&CustomBrushTip>,
+        dual_tip: Option<&CustomBrushTip>,
         extra_color_tiles: Option<&HashMap<TileCoord, TileBuffer>>,
     ) {
         if dabs.is_empty() {
@@ -15078,7 +15527,7 @@ impl StudioController {
             });
             if should_stamp_media {
                 let params = MediaPhysicsParams::from_dab(dab, palette_knife);
-                stamp_media_dab_with_alpha_lock(
+                stamp_media_dab_with_tips_and_alpha_lock(
                     &mut self.live_media_tiles,
                     &base_media,
                     dab,
@@ -15088,6 +15537,7 @@ impl StudioController {
                     color_tiles_ref,
                     Some(&base_color),
                     custom_tip,
+                    dual_tip,
                     None,
                     sel_ref,
                     &mut self.live_media_touched,
@@ -15488,11 +15938,15 @@ impl StudioController {
     }
 
     fn current_preset(&self) -> BrushPreset {
-        let mut preset = match self.tool {
-            ActiveTool::Pencil => BrushPreset::default_pencil(self.brush_radius),
-            ActiveTool::Marker => BrushPreset::default_marker(self.brush_radius),
-            ActiveTool::Airbrush => BrushPreset::default_airbrush(self.brush_radius),
-            _ => BrushPreset::default_pen(self.brush_radius),
+        let mut preset = if let Some(builtin_id) = &self.active_builtin_preset_id {
+            BrushPreset::from_id(builtin_id, self.brush_radius)
+        } else {
+            match self.tool {
+                ActiveTool::Pencil => BrushPreset::default_pencil(self.brush_radius),
+                ActiveTool::Marker => BrushPreset::default_marker(self.brush_radius),
+                ActiveTool::Airbrush => BrushPreset::default_airbrush(self.brush_radius),
+                _ => BrushPreset::default_pen(self.brush_radius),
+            }
         };
         preset.opacity = self.brush_opacity;
         preset.hardness = if self.tool == ActiveTool::BinaryPen {
@@ -15538,6 +15992,22 @@ impl StudioController {
         preset.backrun_strength = self.brush_backrun_strength.clamp(0.0, 1.0);
         preset.impasto_depth = self.brush_impasto_depth.clamp(0.0, 1.0);
         preset.impasto_gloss = self.brush_impasto_gloss.clamp(0.0, 1.0);
+        preset.hue_jitter = self.brush_hue_jitter.clamp(0.0, 1.0);
+        preset.saturation_jitter = self.brush_saturation_jitter.clamp(0.0, 1.0);
+        preset.lightness_jitter = self.brush_lightness_jitter.clamp(0.0, 1.0);
+        preset.fg_bg_jitter = self.brush_fg_bg_jitter.clamp(0.0, 1.0);
+        preset.color_pressure_shift = self.brush_color_pressure_shift.clamp(-1.0, 1.0);
+        preset.color_velocity_shift = self.brush_color_velocity_shift.clamp(-1.0, 1.0);
+        preset.dual_tip_id = self.brush_dual_tip_id.clone();
+        preset.dual_tip_scale = self.brush_dual_tip_scale.clamp(0.1, 4.0);
+        preset.dual_tip_scatter = self.brush_dual_tip_scatter.clamp(0.0, 2.0);
+        preset.dual_tip_rotation = if self.brush_dual_tip_rotation.is_finite() {
+            self.brush_dual_tip_rotation
+        } else {
+            0.0
+        };
+        preset.dual_tip_strength = self.brush_dual_tip_strength.clamp(0.0, 1.0);
+        preset.dual_tip_blend = self.brush_dual_tip_blend;
         if self.tool == ActiveTool::Watercolor || self.brush_blending > 0.001 {
             preset.dilution = self.watercolor_dilution;
             preset.persistence = self.watercolor_persistence;
@@ -15545,6 +16015,10 @@ impl StudioController {
             preset.persistence = self.watercolor_persistence;
         }
         preset.tip_id = self.active_tip_id.clone();
+        if let Some(sp) = self.brush_spacing {
+            preset.spacing = sp.clamp(0.01, 4.0);
+        }
+        preset.seed = self.brush_seed;
         preset.roundness = self.brush_roundness;
         preset.rotation = self.brush_rotation;
         preset.angle_follow = self.brush_angle_follow;
@@ -15557,6 +16031,19 @@ impl StudioController {
         preset.tilt_scatter = self.brush_tilt_scatter;
         preset.tilt_texture_density = self.brush_tilt_texture_density;
         preset.icon = Some(self.active_brush_icon_id());
+        if self.pinned_live_tips_active {
+            if let Some(ref pinned) = self.pinned_stroke_preset {
+                preset.tip_id = pinned.tip_id.clone();
+                preset.dual_tip_id = pinned.dual_tip_id.clone();
+                preset.dual_tip_strength = pinned.dual_tip_strength;
+                preset.dual_tip_scale = pinned.dual_tip_scale;
+                preset.dual_tip_scatter = pinned.dual_tip_scatter;
+                preset.dual_tip_rotation = pinned.dual_tip_rotation;
+                preset.dual_tip_blend = pinned.dual_tip_blend;
+                preset.spacing = pinned.spacing;
+                preset.seed = pinned.seed;
+            }
+        }
         preset
     }
 
@@ -15593,6 +16080,81 @@ impl StudioController {
         let base = BrushPreset::from_id(preset_id, radius);
         let encode_u8_unit = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         let encode_u8_two = |v: f32| ((v.clamp(0.0, 2.0) * 0.5) * 255.0).round() as u8;
+        let color_dynamics_active = self.brush_hue_jitter > 1e-4
+            || self.brush_saturation_jitter > 1e-4
+            || self.brush_lightness_jitter > 1e-4
+            || self.brush_fg_bg_jitter > 1e-4
+            || self.brush_color_pressure_shift.abs() > 1e-4
+            || self.brush_color_velocity_shift.abs() > 1e-4;
+        let pinned = if self.pinned_live_tips_active {
+            self.pinned_stroke_preset.as_ref()
+        } else {
+            None
+        };
+        let active_tip_id = pinned
+            .map(|p| p.tip_id.as_str())
+            .unwrap_or(self.active_tip_id.as_str());
+        let active_dual_tip_id = pinned
+            .map(|p| p.dual_tip_id.as_deref())
+            .unwrap_or(self.brush_dual_tip_id.as_deref());
+        let dual_tip_strength = pinned
+            .map(|p| p.dual_tip_strength)
+            .unwrap_or(self.brush_dual_tip_strength);
+        let dual_tip_scale = pinned
+            .map(|p| p.dual_tip_scale)
+            .unwrap_or(self.brush_dual_tip_scale);
+        let dual_tip_scatter = pinned
+            .map(|p| p.dual_tip_scatter)
+            .unwrap_or(self.brush_dual_tip_scatter);
+        let dual_tip_rotation = pinned
+            .map(|p| p.dual_tip_rotation)
+            .unwrap_or(self.brush_dual_tip_rotation);
+        let dual_tip_blend = pinned
+            .map(|p| p.dual_tip_blend)
+            .unwrap_or(self.brush_dual_tip_blend);
+        let effective_spacing = pinned
+            .map(|p| p.spacing)
+            .unwrap_or_else(|| self.brush_spacing.unwrap_or(base.spacing))
+            .clamp(0.01, 4.0);
+        let brush_seed = pinned.map(|p| p.seed).unwrap_or(self.brush_seed);
+        let (dual_tip_id, dual_tip_disabled) =
+            if base.dual_tip_id.is_some() && active_dual_tip_id.is_none() {
+                (None, Some(true))
+            } else if active_dual_tip_id != base.dual_tip_id.as_deref() {
+                (active_dual_tip_id.map(str::to_owned), None)
+            } else {
+                (None, None)
+            };
+        let custom_primary_tip = self
+            .custom_tips
+            .get(active_tip_id)
+            .or_else(|| {
+                self.pinned_live_tips_active
+                    .then_some(self.pinned_live_tip.as_ref())
+                    .flatten()
+                    .filter(|t| {
+                        t.id == active_tip_id
+                            && CustomBrushTip::builtin_by_id_cached(&t.id).is_none()
+                    })
+            })
+            .map(saier_timelapse::RecordedTipBitmap::from_tip);
+        let custom_dual_tip = (dual_tip_strength > 1e-4)
+            .then(|| {
+                active_dual_tip_id
+                    .and_then(|id| {
+                        self.custom_tips.get(id).or_else(|| {
+                            self.pinned_live_tips_active
+                                .then_some(self.pinned_live_dual_tip.as_ref())
+                                .flatten()
+                                .filter(|t| {
+                                    t.id == id
+                                        && CustomBrushTip::builtin_by_id_cached(&t.id).is_none()
+                                })
+                        })
+                    })
+                    .map(saier_timelapse::RecordedTipBitmap::from_tip)
+            })
+            .flatten();
         saier_timelapse::RecordedBrushOverrides {
             tilt_size_u8: ((self.brush_tilt_size - base.tilt_size).abs() > 1e-3)
                 .then(|| encode_u8_two(self.brush_tilt_size)),
@@ -15628,6 +16190,52 @@ impl StudioController {
             impasto_gloss: ((self.brush_impasto_gloss - base.impasto_gloss).abs() > 1e-5)
                 .then(|| self.brush_impasto_gloss.clamp(0.0, 1.0)),
             palette_knife: self.is_palette_knife_active().then_some(true),
+            hue_jitter: ((self.brush_hue_jitter - base.hue_jitter).abs() > 1e-5)
+                .then(|| self.brush_hue_jitter.clamp(0.0, 1.0)),
+            saturation_jitter: ((self.brush_saturation_jitter - base.saturation_jitter).abs()
+                > 1e-5)
+                .then(|| self.brush_saturation_jitter.clamp(0.0, 1.0)),
+            lightness_jitter: ((self.brush_lightness_jitter - base.lightness_jitter).abs() > 1e-5)
+                .then(|| self.brush_lightness_jitter.clamp(0.0, 1.0)),
+            fg_bg_jitter: ((self.brush_fg_bg_jitter - base.fg_bg_jitter).abs() > 1e-5)
+                .then(|| self.brush_fg_bg_jitter.clamp(0.0, 1.0)),
+            color_pressure_shift: ((self.brush_color_pressure_shift - base.color_pressure_shift)
+                .abs()
+                > 1e-5)
+                .then(|| self.brush_color_pressure_shift.clamp(-1.0, 1.0)),
+            color_velocity_shift: ((self.brush_color_velocity_shift - base.color_velocity_shift)
+                .abs()
+                > 1e-5)
+                .then(|| self.brush_color_velocity_shift.clamp(-1.0, 1.0)),
+            secondary_color_srgb: color_dynamics_active.then(|| {
+                [
+                    (self.secondary_color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (self.secondary_color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (self.secondary_color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (self.secondary_color[3].clamp(0.0, 1.0) * 255.0).round() as u8,
+                ]
+            }),
+            dual_tip_id,
+            dual_tip_scale: ((dual_tip_scale - base.dual_tip_scale).abs() > 1e-5)
+                .then(|| dual_tip_scale.clamp(0.1, 4.0)),
+            dual_tip_scatter: ((dual_tip_scatter - base.dual_tip_scatter).abs() > 1e-5)
+                .then(|| dual_tip_scatter.clamp(0.0, 2.0)),
+            dual_tip_rotation: ((dual_tip_rotation - base.dual_tip_rotation).abs() > 1e-5)
+                .then_some(dual_tip_rotation),
+            dual_tip_strength: ((dual_tip_strength - base.dual_tip_strength).abs() > 1e-5)
+                .then(|| dual_tip_strength.clamp(0.0, 1.0)),
+            dual_tip_blend: (dual_tip_blend != base.dual_tip_blend).then_some(dual_tip_blend),
+            spacing: ((effective_spacing - base.spacing).abs() > 1e-4).then_some(effective_spacing),
+            tip_id: (active_tip_id != base.tip_id).then(|| active_tip_id.to_owned()),
+            dual_tip_disabled,
+            primary_color_linear: color_dynamics_active
+                .then(|| self.working_color_from_srgb(self.color)),
+            secondary_color_linear: color_dynamics_active
+                .then(|| self.working_color_from_srgb(self.secondary_color)),
+            custom_primary_tip,
+            custom_dual_tip,
+            seed: (brush_seed != base.seed).then_some(brush_seed),
+            binary_mode: (self.tool == ActiveTool::BinaryPen).then_some(true),
             ..Default::default()
         }
     }
@@ -21510,7 +22118,7 @@ impl StudioController {
         let cfg = self.active_smudge_config();
         let sample_all = self.smudge_sample_all_layers;
 
-        let cached_custom_tip = self.resolve_active_tip();
+        let (cached_custom_tip, cached_dual_tip) = self.resolve_live_stroke_tips();
         for dab in dabs {
             Self::ensure_smudge_tiles_for_dab_in(
                 &mut self.smudge_tiles,
@@ -21575,7 +22183,7 @@ impl StudioController {
                     sel_ref,
                 );
             } else {
-                apply_mixing_dab(
+                apply_mixing_dab_with_dual_tip(
                     &mut self.smudge_tiles,
                     src_opt,
                     &mut self.smudge_state,
@@ -21585,12 +22193,20 @@ impl StudioController {
                     sel_ref,
                     None,
                     cached_custom_tip.as_ref(),
+                    cached_dual_tip.as_ref(),
                 );
             }
             self.accumulate_dab_dirty_for_dab(dab);
         }
         if self.tool != ActiveTool::Blur {
-            self.stamp_live_media_dabs(&snap, dabs, false, cached_custom_tip.as_ref(), None);
+            self.stamp_live_media_dabs(
+                &snap,
+                dabs,
+                false,
+                cached_custom_tip.as_ref(),
+                cached_dual_tip.as_ref(),
+                None,
+            );
         }
         if let Some(last) = dabs.last() {
             self.last_doc_pos = Some([last.x, last.y]);
@@ -23064,16 +23680,22 @@ impl StudioController {
         stamp: crate::sync_library::LwwStamp,
     ) {
         let tip = self.custom_tips.get(&preset.tip_id).cloned();
+        let dual_tip = preset
+            .dual_tip_id
+            .as_deref()
+            .and_then(|id| self.custom_tips.get(id))
+            .cloned();
         let icon_b64 = preset
             .icon
             .as_deref()
             .filter(|id| id.starts_with("custom:"))
             .and_then(|id| self.custom_brush_icons.get(id))
             .and_then(|asset| encode_icon_rgba_to_base64(asset.width, asset.height, &asset.rgba));
-        self.library_state.record_brush_upsert(
+        self.library_state.record_brush_upsert_with_tips(
             stamp,
             preset.clone(),
             tip,
+            dual_tip,
             preset.icon.clone(),
             icon_b64,
         );
@@ -23207,11 +23829,54 @@ impl StudioController {
         if !self.library_state.brushes.is_empty() {
             let mut presets = Vec::new();
             for entry in self.library_state.active_brushes() {
-                if let Some(ref preset) = entry.preset {
-                    presets.push(preset.clone());
-                }
+                let mut preset_opt = entry.preset.clone();
+                let preset_ns = preset_opt
+                    .as_ref()
+                    .map(|p| p.id.clone())
+                    .unwrap_or_default();
                 if let Some(ref tip) = entry.tip {
-                    self.custom_tips.insert(tip.id.clone(), tip.clone());
+                    let collides = self.custom_tips.get(&tip.id).is_some_and(|existing| {
+                        existing.width != tip.width
+                            || existing.height != tip.height
+                            || existing.alpha != tip.alpha
+                    });
+                    if collides {
+                        let mut tip = tip.clone();
+                        let ns_id = format!("{preset_ns}::{}", tip.id);
+                        if let Some(ref mut preset) = preset_opt {
+                            if preset.tip_id == tip.id {
+                                preset.tip_id = ns_id.clone();
+                            }
+                        }
+                        tip.id = ns_id.clone();
+                        self.custom_tips.insert(ns_id, tip);
+                    } else {
+                        self.custom_tips.insert(tip.id.clone(), tip.clone());
+                    }
+                }
+                if let Some(ref dual_tip) = entry.dual_tip {
+                    let collides = self.custom_tips.get(&dual_tip.id).is_some_and(|existing| {
+                        existing.width != dual_tip.width
+                            || existing.height != dual_tip.height
+                            || existing.alpha != dual_tip.alpha
+                    });
+                    if collides {
+                        let mut dual_tip = dual_tip.clone();
+                        let ns_id = format!("{preset_ns}::{}", dual_tip.id);
+                        if let Some(ref mut preset) = preset_opt {
+                            if preset.dual_tip_id.as_deref() == Some(dual_tip.id.as_str()) {
+                                preset.dual_tip_id = Some(ns_id.clone());
+                            }
+                        }
+                        dual_tip.id = ns_id.clone();
+                        self.custom_tips.insert(ns_id, dual_tip);
+                    } else {
+                        self.custom_tips
+                            .insert(dual_tip.id.clone(), dual_tip.clone());
+                    }
+                }
+                if let Some(preset) = preset_opt {
+                    presets.push(preset);
                 }
                 if let (Some(ref icon_id), Some(ref b64)) = (&entry.icon_id, &entry.icon_png_base64)
                 {
@@ -24245,6 +24910,7 @@ impl StudioController {
                     self.custom_tips.insert(tip.id.clone(), tip);
                 }
                 if let Some(first) = decoded.presets.first().cloned() {
+                    self.active_builtin_preset_id = None;
                     self.apply_brush_preset(&first);
                     self.active_custom_preset_id = Some(first.id.clone());
                     self.custom_presets.retain(|p| p.id != first.id);
@@ -24979,7 +25645,7 @@ impl StudioController {
             || !self.gpu_live_pending_dabs.is_empty()
             || self.gpu_live_stroke_clear_pending
         {
-            self.resolve_active_tip()
+            self.resolve_live_stroke_tips().0
         } else {
             None
         }
@@ -25087,6 +25753,12 @@ impl StudioController {
     #[must_use]
     pub fn active_smudge_config_for_test(&self) -> SmudgeConfig {
         self.active_smudge_config()
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_gpu_engine_for_test(&self) -> bool {
+        self.gpu_engine.is_some()
     }
 
     #[doc(hidden)]
@@ -26313,7 +26985,8 @@ impl StudioController {
                 let cfg = self.active_smudge_config();
                 let sample_all = self.smudge_sample_all_layers;
                 let tip = self.resolve_active_tip();
-                let session = gpu.begin_wet_mix_session(
+                let dual_tip = self.resolve_dual_tip();
+                let session = gpu.begin_wet_mix_session_with_dual_tip(
                     self.canvas_w,
                     self.canvas_h,
                     cfg,
@@ -26321,6 +26994,7 @@ impl StudioController {
                     sample_all,
                     None,
                     tip.as_ref(),
+                    dual_tip.as_ref(),
                 );
                 self.gpu_wet_mix_config = cfg;
                 self.gpu_wet_mix_sample_all = sample_all;
@@ -26574,6 +27248,7 @@ impl StudioController {
         self.active_ruler_drag = None;
         self.ruler_preview = None;
         self.drawing_active = false;
+        self.clear_pinned_live_tips();
         self.stroke_start_doc = None;
         self.hovered_ruler_handle = None;
         let (ow, oh) = self.overlay_dimensions();

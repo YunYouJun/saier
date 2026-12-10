@@ -66,9 +66,12 @@ struct TileDispatchParams {
     has_paper: u32,
     tile_count: u32,
     _pad: u32,
+    dual_tip_size: [u32; 2],
+    has_dual_tip: u32,
+    _pad2: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<TileDispatchParams>() == 48);
+const _: () = assert!(std::mem::size_of::<TileDispatchParams>() == 64);
 
 #[inline]
 const fn texture_kind_code(kind: BrushTextureKind) -> u32 {
@@ -94,7 +97,7 @@ fn hash_r8_asset(w: u32, h: u32, alpha: &[u8]) -> u64 {
     hash
 }
 
-/// Unified 64-byte GPU brush dab record shared by tile compute, live overlay, and wet-mixing shaders.
+/// Unified 80-byte GPU brush dab record shared by tile compute, live overlay, and wet-mixing shaders.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct GpuLiveDab {
@@ -114,9 +117,13 @@ pub struct GpuLiveDab {
     pub texture_scale: f32,
     pub texture_edge_only: f32,
     pub flags: u32,
+    pub dual_scale: f32,
+    pub dual_rotation: f32,
+    pub dual_offset_x: f32,
+    pub dual_offset_y: f32,
 }
 
-const _: () = assert!(std::mem::size_of::<GpuLiveDab>() == 64);
+const _: () = assert!(std::mem::size_of::<GpuLiveDab>() == 80);
 
 impl Default for GpuLiveDab {
     fn default() -> Self {
@@ -159,15 +166,19 @@ const fn quantize_active_unorm8(v: f32) -> u32 {
 }
 
 impl GpuLiveDab {
-    /// Packs a document-space [`BrushDab`] into a 64-byte GPU instance record.
+    /// Packs a document-space [`BrushDab`] into an 80-byte GPU instance record.
     #[must_use]
     pub const fn from_brush_dab(dab: &BrushDab) -> Self {
         let pm_q = quantize_active_unorm8(dab.pigment_mix);
         let lp_q = quantize_unorm8(dab.pigment_luminance_preserve);
+        let dual_blend_bits = (dab.dual_tip_blend.to_u32() & 0x3) << 5;
+        let dual_str_q = quantize_active_unorm8(dab.dual_tip_strength) << 24;
         let flags = texture_kind_code(dab.texture_kind)
             | ((dab.binary_mode as u32) << 4)
+            | dual_blend_bits
             | (pm_q << 8)
-            | (lp_q << 16);
+            | (lp_q << 16)
+            | dual_str_q;
         Self {
             x: dab.x,
             y: dab.y,
@@ -185,6 +196,10 @@ impl GpuLiveDab {
             texture_scale: dab.texture_scale,
             texture_edge_only: dab.texture_edge_only,
             flags,
+            dual_scale: dab.dual_tip_scale,
+            dual_rotation: dab.dual_tip_rotation,
+            dual_offset_x: dab.dual_tip_offset[0],
+            dual_offset_y: dab.dual_tip_offset[1],
         }
     }
 }
@@ -197,7 +212,12 @@ struct LiveDabUniforms {
     paper_size: [u32; 2],
     has_tip: u32,
     has_paper: u32,
+    dual_tip_size: [u32; 2],
+    has_dual_tip: u32,
+    _pad: u32,
 }
+
+const _: () = assert!(std::mem::size_of::<LiveDabUniforms>() == 48);
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
@@ -517,6 +537,16 @@ impl GpuEngine {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -640,6 +670,32 @@ impl GpuEngine {
         custom_texture: Option<&CustomBrushTexture>,
         custom_tip: Option<&CustomBrushTip>,
     ) -> GpuWetMixSession {
+        self.begin_wet_mix_session_with_dual_tip(
+            canvas_w,
+            canvas_h,
+            config,
+            lock_alpha,
+            sample_all,
+            custom_texture,
+            custom_tip,
+            None,
+        )
+    }
+
+    /// Starts a persistent GPU wet-mixing session with an optional secondary dual-brush bitmap tip.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn begin_wet_mix_session_with_dual_tip(
+        &self,
+        canvas_w: u32,
+        canvas_h: u32,
+        config: SmudgeConfig,
+        lock_alpha: bool,
+        sample_all: bool,
+        custom_texture: Option<&CustomBrushTexture>,
+        custom_tip: Option<&CustomBrushTip>,
+        dual_tip: Option<&CustomBrushTip>,
+    ) -> GpuWetMixSession {
         GpuWetMixSession::begin(
             self.device.clone(),
             self.queue.clone(),
@@ -651,6 +707,7 @@ impl GpuEngine {
             sample_all,
             custom_texture,
             custom_tip,
+            dual_tip,
         )
     }
 
@@ -681,16 +738,43 @@ impl GpuEngine {
         custom_texture: Option<&CustomBrushTexture>,
         custom_tip: Option<&CustomBrushTip>,
     ) -> Result<TileBuffer, GpuError> {
+        self.dispatch_brush_dabs_on_tile_with_dual_tip(
+            tile,
+            coord,
+            dabs,
+            erase,
+            lock_alpha,
+            custom_texture,
+            custom_tip,
+            None,
+        )
+    }
+
+    /// Dispatches the WGSL compute brush shader across a single `256x256` tile with optional
+    /// custom paper grain, primary bitmap tip, and secondary dual-brush bitmap tip assets.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_brush_dabs_on_tile_with_dual_tip(
+        &self,
+        tile: &TileBuffer,
+        coord: TileCoord,
+        dabs: &[BrushDab],
+        erase: bool,
+        lock_alpha: bool,
+        custom_texture: Option<&CustomBrushTexture>,
+        custom_tip: Option<&CustomBrushTip>,
+        dual_tip: Option<&CustomBrushTip>,
+    ) -> Result<TileBuffer, GpuError> {
         if dabs.is_empty() {
             return Ok(tile.clone());
         }
-        let mut results = self.dispatch_brush_dabs_on_tiles_batch(
+        let mut results = self.dispatch_brush_dabs_on_tiles_batch_with_dual_tip(
             &[(coord, tile.clone())],
             dabs,
             erase,
             lock_alpha,
             custom_texture,
             custom_tip,
+            dual_tip,
         )?;
         Ok(results
             .pop()
@@ -708,6 +792,30 @@ impl GpuEngine {
         lock_alpha: bool,
         custom_texture: Option<&CustomBrushTexture>,
         custom_tip: Option<&CustomBrushTip>,
+    ) -> Result<Vec<(TileCoord, TileBuffer)>, GpuError> {
+        self.dispatch_brush_dabs_on_tiles_batch_with_dual_tip(
+            tiles,
+            dabs,
+            erase,
+            lock_alpha,
+            custom_texture,
+            custom_tip,
+            None,
+        )
+    }
+
+    /// Dispatches all touched tiles in batched GPU compute submissions with optional secondary
+    /// dual-brush bitmap tip.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_brush_dabs_on_tiles_batch_with_dual_tip(
+        &self,
+        tiles: &[(TileCoord, TileBuffer)],
+        dabs: &[BrushDab],
+        erase: bool,
+        lock_alpha: bool,
+        custom_texture: Option<&CustomBrushTexture>,
+        custom_tip: Option<&CustomBrushTip>,
+        dual_tip: Option<&CustomBrushTip>,
     ) -> Result<Vec<(TileCoord, TileBuffer)>, GpuError> {
         const MAX_BATCH_TILES: usize = 64;
         if tiles.is_empty() || dabs.is_empty() {
@@ -728,12 +836,21 @@ impl GpuEngine {
                 create_r8_texture(&self.device, "tile-brush-paper", paper.width, paper.height);
             (tex, view, [paper.width, paper.height], &paper.alpha)
         });
+        let dual_tip_tex_holder = dual_tip.map(|dt| {
+            let (tex, view) =
+                create_r8_texture(&self.device, "tile-brush-dual-tip", dt.width, dt.height);
+            (tex, view, [dt.width, dt.height], &dt.alpha)
+        });
 
         let (has_tip, tip_size, tip_view) = match &tip_tex_holder {
             Some((_, view, sz, _)) => (1u32, *sz, view),
             None => (0u32, [1, 1], &self.brush_dummy_view),
         };
         let (has_paper, paper_size, paper_view) = match &paper_tex_holder {
+            Some((_, view, sz, _)) => (1u32, *sz, view),
+            None => (0u32, [1, 1], &self.brush_dummy_view),
+        };
+        let (has_dual_tip, dual_tip_size, dual_tip_view) = match &dual_tip_tex_holder {
             Some((_, view, sz, _)) => (1u32, *sz, view),
             None => (0u32, [1, 1], &self.brush_dummy_view),
         };
@@ -782,6 +899,9 @@ impl GpuEngine {
                 has_paper,
                 tile_count: chunk_len as u32,
                 _pad: 0,
+                dual_tip_size,
+                has_dual_tip,
+                _pad2: 0,
             };
 
             let mut linear_pixels = Vec::with_capacity(chunk_len * tile_pixels);
@@ -860,6 +980,10 @@ impl GpuEngine {
                         binding: 5,
                         resource: origins_buf.as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::TextureView(dual_tip_view),
+                    },
                 ],
             });
 
@@ -881,6 +1005,16 @@ impl GpuEngine {
                     ));
                 }
                 if let Some((tex, _, sz, alpha)) = &paper_tex_holder {
+                    _asset_staging.push(stage_r8_texture_copy(
+                        &self.device,
+                        &mut encoder,
+                        tex,
+                        sz[0],
+                        sz[1],
+                        alpha,
+                    ));
+                }
+                if let Some((tex, _, sz, alpha)) = &dual_tip_tex_holder {
                     _asset_staging.push(stage_r8_texture_copy(
                         &self.device,
                         &mut encoder,
@@ -1651,10 +1785,13 @@ pub struct PresentRenderer {
     live_dummy_view: wgpu::TextureView,
     live_tip_tex: Option<(wgpu::Texture, wgpu::TextureView, u32, u32, u64)>,
     live_paper_tex: Option<(wgpu::Texture, wgpu::TextureView, u32, u32, u64)>,
+    live_dual_tip_tex: Option<(wgpu::Texture, wgpu::TextureView, u32, u32, u64)>,
     live_has_tip: u32,
     live_has_paper: u32,
+    live_has_dual_tip: u32,
     live_tip_size: [u32; 2],
     live_paper_size: [u32; 2],
+    live_dual_tip_size: [u32; 2],
     live_stroke_has_content: bool,
     canvas_width: u32,
     canvas_height: u32,
@@ -2112,6 +2249,9 @@ impl PresentRenderer {
             paper_size: [1, 1],
             has_tip: 0,
             has_paper: 0,
+            dual_tip_size: [1, 1],
+            has_dual_tip: 0,
+            _pad: 0,
         };
         let live_dab_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("saier-live-dab-uniforms"),
@@ -2151,6 +2291,16 @@ impl PresentRenderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let (_live_dummy_tex, live_dummy_view) =
@@ -2169,6 +2319,10 @@ impl PresentRenderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&live_dummy_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
                     resource: wgpu::BindingResource::TextureView(&live_dummy_view),
                 },
             ],
@@ -2217,6 +2371,11 @@ impl PresentRenderer {
                     offset: 60,
                     shader_location: 4,
                     format: wgpu::VertexFormat::Uint32,
+                },
+                wgpu::VertexAttribute {
+                    offset: 64,
+                    shader_location: 5,
+                    format: wgpu::VertexFormat::Float32x4,
                 },
             ],
         };
@@ -2286,10 +2445,13 @@ impl PresentRenderer {
             live_dummy_view,
             live_tip_tex: None,
             live_paper_tex: None,
+            live_dual_tip_tex: None,
             live_has_tip: 0,
             live_has_paper: 0,
+            live_has_dual_tip: 0,
             live_tip_size: [1, 1],
             live_paper_size: [1, 1],
+            live_dual_tip_size: [1, 1],
             live_stroke_has_content: false,
             canvas_width: w,
             canvas_height: h,
@@ -2778,6 +2940,9 @@ impl PresentRenderer {
             paper_size: self.live_paper_size,
             has_tip: self.live_has_tip,
             has_paper: self.live_has_paper,
+            dual_tip_size: self.live_dual_tip_size,
+            has_dual_tip: self.live_has_dual_tip,
+            _pad: 0,
         };
         queue.write_buffer(
             &self.live_dab_uniform_buf,
@@ -3071,6 +3236,7 @@ impl PresentRenderer {
         queue: &wgpu::Queue,
         custom_tip: Option<&CustomBrushTip>,
         custom_texture: Option<&CustomBrushTexture>,
+        dual_tip: Option<&CustomBrushTip>,
     ) {
         let mut changed = false;
 
@@ -3131,6 +3297,32 @@ impl PresentRenderer {
             None => {}
         }
 
+        match dual_tip {
+            Some(dt) => {
+                let hash = hash_r8_asset(dt.width, dt.height, &dt.alpha);
+                let needs_update = !matches!(
+                    &self.live_dual_tip_tex,
+                    Some((_, _, w, h, h0)) if *w == dt.width && *h == dt.height && *h0 == hash
+                );
+                if needs_update {
+                    let (tex, view) =
+                        create_r8_texture(device, "saier-live-dab-dual-tip", dt.width, dt.height);
+                    write_r8_texture(queue, &tex, dt.width, dt.height, &dt.alpha);
+                    self.live_dual_tip_tex = Some((tex, view, dt.width, dt.height, hash));
+                    self.live_dual_tip_size = [dt.width, dt.height];
+                    self.live_has_dual_tip = 1;
+                    changed = true;
+                }
+            }
+            None if self.live_has_dual_tip != 0 => {
+                self.live_dual_tip_tex = None;
+                self.live_dual_tip_size = [1, 1];
+                self.live_has_dual_tip = 0;
+                changed = true;
+            }
+            None => {}
+        }
+
         if changed {
             let live_dab_uniforms = LiveDabUniforms {
                 canvas_size: [self.canvas_width as f32, self.canvas_height as f32],
@@ -3138,6 +3330,9 @@ impl PresentRenderer {
                 paper_size: self.live_paper_size,
                 has_tip: self.live_has_tip,
                 has_paper: self.live_has_paper,
+                dual_tip_size: self.live_dual_tip_size,
+                has_dual_tip: self.live_has_dual_tip,
+                _pad: 0,
             };
             queue.write_buffer(
                 &self.live_dab_uniform_buf,
@@ -3150,6 +3345,10 @@ impl PresentRenderer {
                 .map_or(&self.live_dummy_view, |(_, v, ..)| v);
             let paper_view = self
                 .live_paper_tex
+                .as_ref()
+                .map_or(&self.live_dummy_view, |(_, v, ..)| v);
+            let dual_tip_view = self
+                .live_dual_tip_tex
                 .as_ref()
                 .map_or(&self.live_dummy_view, |(_, v, ..)| v);
             self.live_dab_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -3167,6 +3366,10 @@ impl PresentRenderer {
                     wgpu::BindGroupEntry {
                         binding: 2,
                         resource: wgpu::BindingResource::TextureView(paper_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(dual_tip_view),
                     },
                 ],
             });
@@ -3199,7 +3402,20 @@ impl PresentRenderer {
         custom_tip: Option<&CustomBrushTip>,
         custom_texture: Option<&CustomBrushTexture>,
     ) {
-        self.set_live_brush_assets_internal(device, queue, custom_tip, custom_texture);
+        self.set_live_brush_assets_internal(device, queue, custom_tip, custom_texture, None);
+    }
+
+    /// Headless test helper binding custom live brush assets including secondary dual-brush tip.
+    #[doc(hidden)]
+    pub fn set_live_brush_assets_with_dual_tip_for_test(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        custom_tip: Option<&CustomBrushTip>,
+        custom_texture: Option<&CustomBrushTexture>,
+        dual_tip: Option<&CustomBrushTip>,
+    ) {
+        self.set_live_brush_assets_internal(device, queue, custom_tip, custom_texture, dual_tip);
     }
 
     /// Headless test helper executing GPU wet-mixing and blitting into `committed_tex`.
@@ -4284,8 +4500,32 @@ impl PresentFrame<'_> {
         custom_tip: Option<&CustomBrushTip>,
         custom_texture: Option<&CustomBrushTexture>,
     ) {
-        self.renderer
-            .set_live_brush_assets_internal(device, queue, custom_tip, custom_texture);
+        self.renderer.set_live_brush_assets_internal(
+            device,
+            queue,
+            custom_tip,
+            custom_texture,
+            None,
+        );
+    }
+
+    /// Uploads or clears optional custom bitmap brush tip, paper texture, and secondary dual-brush
+    /// tip for GPU live strokes.
+    pub fn set_live_brush_assets_with_dual_tip(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        custom_tip: Option<&CustomBrushTip>,
+        custom_texture: Option<&CustomBrushTexture>,
+        dual_tip: Option<&CustomBrushTip>,
+    ) {
+        self.renderer.set_live_brush_assets_internal(
+            device,
+            queue,
+            custom_tip,
+            custom_texture,
+            dual_tip,
+        );
     }
 
     /// Dispatches persistent GPU wet-mixing passes and blits updated tiles directly to `committed_tex`.

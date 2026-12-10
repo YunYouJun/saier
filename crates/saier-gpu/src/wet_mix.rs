@@ -46,11 +46,14 @@ struct WetMixParamsGpu {
     dilution: f32,
     pigment_mix: f32,
     pigment_luminance_preserve: f32,
-    _pad2: u32,
+    has_dual_tip: u32,
     paint_load: [f32; 4],
+    dual_tip_size: [u32; 2],
+    _pad3: u32,
+    _pad4: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<WetMixParamsGpu>() == 96);
+const _: () = assert!(std::mem::size_of::<WetMixParamsGpu>() == 112);
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
@@ -173,6 +176,16 @@ impl WetMixPipelines {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: false },
@@ -508,8 +521,10 @@ pub struct GpuWetMixSession {
     capacity_exceeded: bool,
     tip_tex: Option<(wgpu::Texture, wgpu::TextureView)>,
     paper_tex: Option<(wgpu::Texture, wgpu::TextureView)>,
+    dual_tip_tex: Option<(wgpu::Texture, wgpu::TextureView)>,
     pending_tip_upload: Option<(u32, u32, Vec<u8>)>,
     pending_paper_upload: Option<(u32, u32, Vec<u8>)>,
+    pending_dual_tip_upload: Option<(u32, u32, Vec<u8>)>,
     bg_common: wgpu::BindGroup,
     bg_sample: wgpu::BindGroup,
     bg_stamp: wgpu::BindGroup,
@@ -528,6 +543,7 @@ impl GpuWetMixSession {
         sample_all: bool,
         custom_texture: Option<&CustomBrushTexture>,
         custom_tip: Option<&CustomBrushTip>,
+        dual_tip: Option<&CustomBrushTip>,
     ) -> Self {
         let cw = canvas_w.max(1);
         let ch = canvas_h.max(1);
@@ -561,6 +577,20 @@ impl GpuWetMixSession {
                 (None, None, [1, 1], 0u32)
             };
 
+        let (dual_tip_tex, pending_dual_tip_upload, dual_tip_size, has_dual_tip) = if let Some(dt) =
+            dual_tip
+        {
+            let pair = create_r8_texture(&device, "saier-wet-mix-dual-tip", dt.width, dt.height);
+            (
+                Some(pair),
+                Some((dt.width, dt.height, dt.alpha.clone())),
+                [dt.width, dt.height],
+                1u32,
+            )
+        } else {
+            (None, None, [1, 1], 0u32)
+        };
+
         let params = WetMixParamsGpu {
             canvas_size: [cw, ch],
             grid_size: [grid_w, grid_h],
@@ -577,8 +607,11 @@ impl GpuWetMixSession {
             dilution: config.dilution,
             pigment_mix: config.pigment_mix.clamp(0.0, 1.0),
             pigment_luminance_preserve: config.pigment_luminance_preserve.clamp(0.0, 1.0),
-            _pad2: 0,
+            has_dual_tip,
             paint_load: config.paint_load,
+            dual_tip_size,
+            _pad3: 0,
+            _pad4: 0,
         };
         let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("saier-wet-mix-params"),
@@ -668,6 +701,7 @@ impl GpuWetMixSession {
             &page_table_buf,
             tip_tex.as_ref().map(|(_, v)| v),
             paper_tex.as_ref().map(|(_, v)| v),
+            dual_tip_tex.as_ref().map(|(_, v)| v),
         );
         let bg_sample = Self::build_sample_bg(
             &device,
@@ -712,8 +746,10 @@ impl GpuWetMixSession {
             capacity_exceeded: false,
             tip_tex,
             paper_tex,
+            dual_tip_tex,
             pending_tip_upload,
             pending_paper_upload,
+            pending_dual_tip_upload,
             bg_common,
             bg_sample,
             bg_stamp,
@@ -730,6 +766,7 @@ impl GpuWetMixSession {
         page_table_buf: &wgpu::Buffer,
         tip_view: Option<&wgpu::TextureView>,
         paper_view: Option<&wgpu::TextureView>,
+        dual_tip_view: Option<&wgpu::TextureView>,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("saier-wet-mix-common-bg"),
@@ -767,6 +804,12 @@ impl GpuWetMixSession {
                     binding: 5,
                     resource: wgpu::BindingResource::TextureView(
                         paper_view.unwrap_or(&pipelines.dummy_tex_view),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(
+                        dual_tip_view.unwrap_or(&pipelines.dummy_tex_view),
                     ),
                 },
             ],
@@ -827,6 +870,7 @@ impl GpuWetMixSession {
             &self.page_table_buf,
             self.tip_tex.as_ref().map(|(_, v)| v),
             self.paper_tex.as_ref().map(|(_, v)| v),
+            self.dual_tip_tex.as_ref().map(|(_, v)| v),
         );
     }
 
@@ -1160,6 +1204,18 @@ impl GpuWetMixSession {
                 ));
             }
         }
+        if let Some((w, h, alpha)) = self.pending_dual_tip_upload.take() {
+            if let Some((tex, _)) = &self.dual_tip_tex {
+                staged.push(stage_r8_texture_copy(
+                    &self.device,
+                    encoder,
+                    tex,
+                    w,
+                    h,
+                    &alpha,
+                ));
+            }
+        }
         staged
     }
 
@@ -1169,6 +1225,16 @@ impl GpuWetMixSession {
         &mut self,
         custom_texture: Option<&CustomBrushTexture>,
         custom_tip: Option<&CustomBrushTip>,
+    ) {
+        self.set_assets_with_dual_tip(custom_texture, custom_tip, None);
+    }
+
+    /// Updates custom brush tip, paper texture, and optional secondary dual-brush tip assets.
+    pub fn set_assets_with_dual_tip(
+        &mut self,
+        custom_texture: Option<&CustomBrushTexture>,
+        custom_tip: Option<&CustomBrushTip>,
+        dual_tip: Option<&CustomBrushTip>,
     ) {
         let mut changed = false;
         match custom_tip {
@@ -1211,6 +1277,28 @@ impl GpuWetMixSession {
                 self.pending_paper_upload = None;
                 self.params.paper_size = [1, 1];
                 self.params.has_paper = 0;
+                changed = true;
+            }
+            None => {}
+        }
+        match dual_tip {
+            Some(dt) => {
+                self.dual_tip_tex = Some(create_r8_texture(
+                    &self.device,
+                    "saier-wet-mix-dual-tip",
+                    dt.width,
+                    dt.height,
+                ));
+                self.pending_dual_tip_upload = Some((dt.width, dt.height, dt.alpha.clone()));
+                self.params.dual_tip_size = [dt.width, dt.height];
+                self.params.has_dual_tip = 1;
+                changed = true;
+            }
+            None if self.params.has_dual_tip != 0 => {
+                self.dual_tip_tex = None;
+                self.pending_dual_tip_upload = None;
+                self.params.dual_tip_size = [1, 1];
+                self.params.has_dual_tip = 0;
                 changed = true;
             }
             None => {}

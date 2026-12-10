@@ -7500,3 +7500,629 @@ fn m9_02_trajectory_records_palette_knife_and_selection_clip() {
         "selected wet/impasto stroke must record selection_clip for replay"
     );
 }
+
+#[test]
+fn m9_03_color_dynamics_uses_secondary_color_and_matches_trajectory_replay() {
+    let run_stroke = |secondary: [f32; 4]| -> (Vec<u8>, StudioController) {
+        let mut ctrl = StudioController::new();
+        ctrl.apply_action(
+            StudioAction::NewCanvas {
+                width: 128,
+                height: 128,
+            },
+            1440.0,
+            900.0,
+        );
+        ctrl.apply_action(
+            StudioAction::SelectBuiltinBrushPreset("foliage_dynamics".to_owned()),
+            1440.0,
+            900.0,
+        );
+        ctrl.apply_action(StudioAction::SetRadius(8.0), 1440.0, 900.0);
+        ctrl.apply_action(StudioAction::SetStabilizerLevel(0), 1440.0, 900.0);
+        ctrl.apply_action(
+            StudioAction::SetColor([0.05, 0.55, 0.15, 1.0]),
+            1440.0,
+            900.0,
+        );
+        ctrl.apply_action(StudioAction::SetSecondaryColor(secondary), 1440.0, 900.0);
+
+        let points = [
+            (20.0_f32, 64.0_f32, 0.25_f32, 0.0_f64),
+            (48.0, 56.0, 0.55, 12.0),
+            (76.0, 72.0, 0.85, 24.0),
+            (108.0, 64.0, 1.0, 36.0),
+        ];
+        let s0 = ctrl.doc_to_screen(points[0].0, points[0].1);
+        ctrl.begin_pointer(s0[0], s0[1], points[0].2, points[0].3);
+        for &(dx, dy, p, t) in &points[1..] {
+            let s = ctrl.doc_to_screen(dx, dy);
+            ctrl.move_pointer(s[0], s[1], p, t);
+        }
+        ctrl.end_pointer();
+        let rgba = ctrl.composite_committed_rgba().unwrap();
+        (rgba, ctrl)
+    };
+
+    let (rgba_warm_bg, mut ctrl) = run_stroke([0.96, 0.20, 0.10, 1.0]);
+    let live_warm_cache = ctrl.sync_committed_cache_full().unwrap().to_vec();
+    let (rgba_cool_bg, _) = run_stroke([0.10, 0.25, 0.96, 1.0]);
+
+    // 1. Changing secondary_color visibly shifts the rendered foliage stroke.
+    let diff_count = rgba_warm_bg
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rgba_cool_bg.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| {
+            a[0].abs_diff(b[0]) > 4 || a[1].abs_diff(b[1]) > 4 || a[2].abs_diff(b[2]) > 4
+        })
+        .count();
+    assert!(
+        diff_count > 16,
+        "expected secondary_color to influence foliage_dynamics stroke (diff_count={diff_count})"
+    );
+
+    // 2. Trajectory records M9-03 color dynamics + secondary_color_srgb and replays deterministically.
+    let strokes = ctrl.trajectory_strokes_for_test();
+    let last = strokes
+        .iter()
+        .rfind(|s| !s.hover)
+        .expect("recorded foliage_dynamics stroke");
+    assert_eq!(last.preset_id, "foliage_dynamics");
+    assert_eq!(
+        last.brush_overrides
+            .as_ref()
+            .and_then(|o| o.secondary_color_srgb),
+        Some([245, 51, 26, 255])
+    );
+
+    ctrl.apply_action(StudioAction::ToggleReplayMode, 1440.0, 900.0);
+    ctrl.apply_action(
+        StudioAction::SetReplaySource(ReplaySource::StrokeTrajectory),
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SetReplayProgress(1.0), 1440.0, 900.0);
+    let replay_rgba_a = ctrl.composite_committed_rgba().unwrap();
+    ctrl.apply_action(StudioAction::SetReplayProgress(0.5), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetReplayProgress(1.0), 1440.0, 900.0);
+    let replay_rgba_b = ctrl.composite_committed_rgba().unwrap();
+    assert_eq!(
+        replay_rgba_a, replay_rgba_b,
+        "trajectory replay of foliage_dynamics must be deterministic"
+    );
+    let live_stroke_px = |px: &[u8]| px[0] < 245 || px[1] < 245 || px[2] < 245;
+    let mut inter = 0usize;
+    let mut union = 0usize;
+    let mut sum_abs_diff = 0u64;
+    for (a, b) in live_warm_cache
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(replay_rgba_a.as_chunks::<4>().0.iter())
+    {
+        let la = live_stroke_px(a);
+        let rb = live_stroke_px(b);
+        if la && rb {
+            inter += 1;
+            sum_abs_diff += u64::from(a[0].abs_diff(b[0]))
+                + u64::from(a[1].abs_diff(b[1]))
+                + u64::from(a[2].abs_diff(b[2]));
+        }
+        if la || rb {
+            union += 1;
+        }
+    }
+    let iou = (inter as f32) / (union.max(1) as f32);
+    let mean_ch_diff = (sum_abs_diff as f32) / ((inter.max(1) * 3) as f32);
+    assert!(
+        iou > 0.90 && mean_ch_diff < 18.0,
+        "live committed foliage_dynamics canvas must match trajectory replay (iou={iou:.3}, mean_ch_diff={mean_ch_diff:.2})"
+    );
+    let non_paper_pixels = replay_rgba_a
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[0] < 245 || px[1] < 245 || px[2] < 245)
+        .count();
+    assert!(
+        non_paper_pixels > 32,
+        "expected non-empty foliage_dynamics trajectory replay (non_paper_pixels={non_paper_pixels})"
+    );
+}
+
+#[test]
+fn m9_03_dual_brush_cpu_gpu_and_saierbrush_package_roundtrip() {
+    use saier_brush::{parse_brush_package_json, CustomBrushTip, DualBrushBlendMode};
+    use saier_gpu::{GpuConfig, GpuEngine, GpuError};
+    use std::sync::Arc;
+
+    // 1. CPU Dual Brush cutout: dual_chalk (strength=0.78) vs strength=0.0 produce distinct output.
+    let paint_dual_cpu = |radius: f32, strength: f32| -> Vec<u8> {
+        let mut ctrl = StudioController::new();
+        ctrl.apply_action(
+            StudioAction::NewCanvas {
+                width: 128,
+                height: 128,
+            },
+            1440.0,
+            900.0,
+        );
+        ctrl.apply_action(
+            StudioAction::SelectBuiltinBrushPreset("dual_chalk".to_owned()),
+            1440.0,
+            900.0,
+        );
+        ctrl.apply_action(StudioAction::SetRadius(radius), 1440.0, 900.0);
+        ctrl.apply_action(
+            StudioAction::SetBrushDualTipStrength(strength),
+            1440.0,
+            900.0,
+        );
+        ctrl.apply_action(
+            StudioAction::SetColor([0.12, 0.14, 0.20, 1.0]),
+            1440.0,
+            900.0,
+        );
+        let p0 = ctrl.doc_to_screen(24.0, 64.0);
+        let p1 = ctrl.doc_to_screen(104.0, 64.0);
+        ctrl.begin_pointer(p0[0], p0[1], 1.0, 0.0);
+        ctrl.move_pointer(p1[0], p1[1], 1.0, 16.0);
+        ctrl.end_pointer();
+        ctrl.composite_committed_rgba().unwrap()
+    };
+
+    let cpu_with_dual = paint_dual_cpu(16.0, 0.78);
+    let cpu_no_dual = paint_dual_cpu(16.0, 0.0);
+    let cpu_diff = cpu_with_dual
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(cpu_no_dual.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| {
+            a[0].abs_diff(b[0]) > 4 || a[1].abs_diff(b[1]) > 4 || a[2].abs_diff(b[2]) > 4
+        })
+        .count();
+    assert!(
+        cpu_diff > 16,
+        "expected dual_chalk secondary tip cutout to alter CPU stroke (cpu_diff={cpu_diff})"
+    );
+
+    // 2. GPU live stroke & batch compute paths match CPU dual-brush cutout at exact same radius & stroke.
+    let cpu_with_dual_24 = paint_dual_cpu(24.0, 0.78);
+    let cpu_no_dual_24 = paint_dual_cpu(24.0, 0.0);
+    if let Ok(engine) = GpuEngine::new_headless(GpuConfig::default()).map(Arc::new) {
+        let mut gpu_ctrl = StudioController::new();
+        gpu_ctrl.set_gpu_engine(Arc::clone(&engine));
+        gpu_ctrl.set_gpu_live_stroke_enabled(true);
+        gpu_ctrl.apply_action(
+            StudioAction::NewCanvas {
+                width: 128,
+                height: 128,
+            },
+            1440.0,
+            900.0,
+        );
+        gpu_ctrl.apply_action(
+            StudioAction::SelectBuiltinBrushPreset("dual_chalk".to_owned()),
+            1440.0,
+            900.0,
+        );
+        gpu_ctrl.apply_action(StudioAction::SetRadius(24.0), 1440.0, 900.0);
+        gpu_ctrl.apply_action(
+            StudioAction::SetColor([0.12, 0.14, 0.20, 1.0]),
+            1440.0,
+            900.0,
+        );
+        let p0 = gpu_ctrl.doc_to_screen(24.0, 64.0);
+        let p1 = gpu_ctrl.doc_to_screen(104.0, 64.0);
+        assert!(gpu_ctrl.has_gpu_engine_for_test());
+        assert!(gpu_ctrl.can_start_gpu_live_stroke_for_test(false));
+        gpu_ctrl.begin_pointer(p0[0], p0[1], 1.0, 0.0);
+        assert!(gpu_ctrl.resolve_dual_tip().is_some());
+        gpu_ctrl.move_pointer(p1[0], p1[1], 1.0, 16.0);
+        gpu_ctrl.end_pointer();
+        let gpu_rgba = gpu_ctrl.composite_committed_rgba().unwrap();
+        assert_ne!(gpu_rgba, cpu_no_dual_24);
+        let max_ch_diff = gpu_rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(cpu_with_dual_24.as_chunks::<4>().0.iter())
+            .map(|(a, b)| {
+                a[0].abs_diff(b[0])
+                    .max(a[1].abs_diff(b[1]))
+                    .max(a[2].abs_diff(b[2]))
+                    .max(a[3].abs_diff(b[3]))
+            })
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_ch_diff <= 2,
+            "expected CPU vs GPU dual-brush parity within <=2/255 at radius 24, got max_ch_diff={max_ch_diff}"
+        );
+    } else if let Err(err) = GpuEngine::new_headless(GpuConfig::default()) {
+        assert!(
+            matches!(err, GpuError::NoAdapter),
+            "unexpected GPU error: {err}"
+        );
+    }
+
+    // 3. `.saierbrush` export/import roundtrip preserves all 12 M9-03 fields & custom secondary tip.
+    let tmp_dir = std::env::temp_dir().join(format!("saier_m9_03_pkg_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let pkg_path = tmp_dir.join("m9_03_custom_dual.saierbrush");
+
+    let custom_dual = CustomBrushTip::new(
+        "custom_dual_grid".to_owned(),
+        "Custom Dual Grid".to_owned(),
+        16,
+        16,
+        (0..256)
+            .map(|i| {
+                if ((i % 16) + (i / 16)) % 2 == 0 {
+                    220
+                } else {
+                    40
+                }
+            })
+            .collect(),
+    )
+    .unwrap();
+
+    let mut ctrl = StudioController::new();
+    ctrl.register_custom_tip_for_test(custom_dual.clone());
+    ctrl.apply_action(StudioAction::SetBrushHueJitter(0.21), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetBrushSaturationJitter(0.32), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetBrushLightnessJitter(0.43), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetBrushFgBgJitter(0.54), 1440.0, 900.0);
+    ctrl.apply_action(
+        StudioAction::SetBrushColorPressureShift(-0.35),
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SetBrushColorVelocityShift(0.65),
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SetBrushDualTipId(Some("custom_dual_grid".to_owned())),
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SetBrushDualTipScale(1.75), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetBrushDualTipScatter(0.85), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetBrushDualTipRotation(0.5), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetBrushDualTipStrength(0.77), 1440.0, 900.0);
+    ctrl.apply_action(
+        StudioAction::SetBrushDualTipBlend(DualBrushBlendMode::Overlay),
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SaveCustomBrushPreset, 1440.0, 900.0);
+    ctrl.set_brush_package_path_for_test(pkg_path.clone());
+    ctrl.apply_action(StudioAction::ExportBrushPackage, 1440.0, 900.0);
+
+    let json = std::fs::read_to_string(&pkg_path).unwrap();
+    let decoded = parse_brush_package_json(&json).unwrap();
+    assert!(
+        decoded.tips.iter().any(|t| t.id == "custom_dual_grid"),
+        "exported .saierbrush must embed custom secondary tip bitmap"
+    );
+
+    let mut ctrl2 = StudioController::new();
+    ctrl2.set_brush_package_path_for_test(pkg_path);
+    ctrl2.apply_action(StudioAction::ImportBrushPackage, 1440.0, 900.0);
+    let vm = ctrl2.view_model();
+    assert!((vm.brush_hue_jitter - 0.21).abs() < 1e-4);
+    assert!((vm.brush_saturation_jitter - 0.32).abs() < 1e-4);
+    assert!((vm.brush_lightness_jitter - 0.43).abs() < 1e-4);
+    assert!((vm.brush_fg_bg_jitter - 0.54).abs() < 1e-4);
+    assert!((vm.brush_color_pressure_shift - (-0.35)).abs() < 1e-4);
+    assert!((vm.brush_color_velocity_shift - 0.65).abs() < 1e-4);
+    assert_eq!(vm.brush_dual_tip_id.as_deref(), Some("custom_dual_grid"));
+    assert!((vm.brush_dual_tip_scale - 1.75).abs() < 1e-4);
+    assert!((vm.brush_dual_tip_scatter - 0.85).abs() < 1e-4);
+    assert!((vm.brush_dual_tip_rotation - 0.5).abs() < 1e-4);
+    assert!((vm.brush_dual_tip_strength - 0.77).abs() < 1e-4);
+    assert_eq!(vm.brush_dual_tip_blend, DualBrushBlendMode::Overlay);
+    assert_eq!(
+        ctrl2.resolve_dual_tip().map(|t| t.alpha),
+        Some(custom_dual.alpha.clone())
+    );
+
+    // 4. Persisted/synced brush library reloads custom secondary tip bitmap on a fresh controller.
+    let sync_dir = tmp_dir.join("sync_lib");
+    let _ = std::fs::create_dir_all(&sync_dir);
+    ctrl2.apply_action(
+        StudioAction::SetSyncLibraryDirWithoutPersist(Some(sync_dir.clone())),
+        1440.0,
+        900.0,
+    );
+    ctrl2.apply_action(StudioAction::SaveCustomBrushPreset, 1440.0, 900.0);
+    let mut ctrl3 = StudioController::new();
+    ctrl3.apply_action(
+        StudioAction::SetSyncLibraryDirWithoutPersist(Some(sync_dir)),
+        1440.0,
+        900.0,
+    );
+    let saved_id = ctrl3
+        .view_model()
+        .custom_presets
+        .last()
+        .expect("reloaded custom preset")
+        .id
+        .clone();
+    ctrl3.apply_action(
+        StudioAction::SelectCustomBrushPreset(saved_id),
+        1440.0,
+        900.0,
+    );
+    assert_eq!(
+        ctrl3.resolve_dual_tip().map(|t| t.alpha),
+        Some(custom_dual.alpha),
+        "fresh controller must reload persisted custom secondary tip bitmap from brush library"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn m9_03_dual_tip_disablement_transition_preservation_and_media_cutout() {
+    use saier_brush::{export_single_preset_package_with_tips, BrushPreset, CustomBrushTip};
+
+    // 1. `dual_chalk` with dual tip set to `None` records `dual_tip_disabled: Some(true)` and replays without cutout.
+    let run_dual_chalk_replay =
+        |disable_tip: bool, strength: Option<f32>| -> (Vec<u8>, StudioController) {
+            let mut ctrl = StudioController::new();
+            ctrl.apply_action(
+                StudioAction::NewCanvas {
+                    width: 128,
+                    height: 128,
+                },
+                1440.0,
+                900.0,
+            );
+            ctrl.apply_action(
+                StudioAction::SelectBuiltinBrushPreset("dual_chalk".to_owned()),
+                1440.0,
+                900.0,
+            );
+            ctrl.apply_action(StudioAction::SetRadius(16.0), 1440.0, 900.0);
+            ctrl.apply_action(StudioAction::SetStabilizerLevel(0), 1440.0, 900.0);
+            if disable_tip {
+                ctrl.apply_action(StudioAction::SetBrushDualTipId(None), 1440.0, 900.0);
+            }
+            if let Some(s) = strength {
+                ctrl.apply_action(StudioAction::SetBrushDualTipStrength(s), 1440.0, 900.0);
+            }
+            let p0 = ctrl.doc_to_screen(24.0, 64.0);
+            let p1 = ctrl.doc_to_screen(104.0, 64.0);
+            ctrl.begin_pointer(p0[0], p0[1], 1.0, 0.0);
+            ctrl.move_pointer(p1[0], p1[1], 1.0, 16.0);
+            ctrl.end_pointer();
+            ctrl.apply_action(StudioAction::ToggleReplayMode, 1440.0, 900.0);
+            ctrl.apply_action(
+                StudioAction::SetReplaySource(ReplaySource::StrokeTrajectory),
+                1440.0,
+                900.0,
+            );
+            ctrl.apply_action(StudioAction::SetReplayProgress(1.0), 1440.0, 900.0);
+            (ctrl.composite_committed_rgba().unwrap(), ctrl)
+        };
+
+    let (replay_no_dual, ctrl) = run_dual_chalk_replay(true, None);
+    let (replay_strength_zero, _) = run_dual_chalk_replay(false, Some(0.0));
+    let (replay_with_cutout, _) = run_dual_chalk_replay(false, None);
+
+    let strokes = ctrl.trajectory_strokes_for_test();
+    let last = strokes.iter().rfind(|s| !s.hover).expect("recorded stroke");
+    assert_eq!(
+        last.brush_overrides
+            .as_ref()
+            .and_then(|o| o.dual_tip_disabled),
+        Some(true)
+    );
+    assert_eq!(
+        last.brush_overrides
+            .as_ref()
+            .and_then(|o| o.dual_tip_id.as_ref()),
+        None
+    );
+
+    assert_eq!(
+        replay_no_dual, replay_strength_zero,
+        "dual_chalk with dual_tip_id=None must replay identically to dual_tip_strength=0.0 (no cutout)"
+    );
+    assert_ne!(
+        replay_no_dual, replay_with_cutout,
+        "dual_chalk with dual_tip_id=None must not apply default charcoal cutout on replay"
+    );
+
+    // 2. Importing `.saierbrush` after `foliage_dynamics` clears `active_builtin_preset_id` and preserves
+    //    the imported preset's spacing & seed; switching tools away and back preserves `foliage_dynamics`.
+    let tmp_dir =
+        std::env::temp_dir().join(format!("saier_m9_03_transition_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let pkg_path = tmp_dir.join("imported_custom_spacing_seed.saierbrush");
+    let mut imported_preset = BrushPreset::default_pen(12.0);
+    imported_preset.id = "custom_spacing_seed".to_owned();
+    imported_preset.name = "Custom Spacing Seed".to_owned();
+    imported_preset.spacing = 0.67;
+    imported_preset.seed = 0xDEAD_BEEF_CAFE_BABE;
+    let pkg_json = export_single_preset_package_with_tips(&imported_preset, None, None).unwrap();
+    std::fs::write(&pkg_path, pkg_json).unwrap();
+
+    let mut tctrl = StudioController::new();
+    tctrl.apply_action(
+        StudioAction::SelectBuiltinBrushPreset("foliage_dynamics".to_owned()),
+        1440.0,
+        900.0,
+    );
+    let foliage_base = BrushPreset::from_id("foliage_dynamics", 12.0);
+    tctrl.apply_action(StudioAction::SelectTool(ActiveTool::Eraser), 1440.0, 900.0);
+    tctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1440.0, 900.0);
+    let restored = tctrl.current_preset_for_test();
+    assert_eq!(restored.id, "foliage_dynamics");
+    assert!((restored.spacing - foliage_base.spacing).abs() < 1e-5);
+    assert_eq!(restored.seed, foliage_base.seed);
+
+    tctrl.set_brush_package_path_for_test(pkg_path);
+    tctrl.apply_action(StudioAction::ImportBrushPackage, 1440.0, 900.0);
+    let after_import = tctrl.current_preset_for_test();
+    assert_ne!(after_import.id, "foliage_dynamics");
+    assert!((after_import.spacing - 0.67).abs() < 1e-5);
+    assert_eq!(after_import.seed, 0xDEAD_BEEF_CAFE_BABE);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 3. Dual-brush stroke with active impasto punches matching holes in BOTH color tiles and media_tiles.
+    let checker_dual = CustomBrushTip::new(
+        "checker_media_hole".to_owned(),
+        "Checker Media Hole".to_owned(),
+        16,
+        16,
+        (0..256)
+            .map(|i| {
+                let x = i % 16;
+                let y = i / 16;
+                if x < 8 && y < 8 {
+                    0
+                } else {
+                    255
+                }
+            })
+            .collect(),
+    )
+    .unwrap();
+    let paint_impasto_dual = |dual_strength: f32| -> (Vec<u8>, Vec<[u16; 4]>) {
+        let mut mctrl = StudioController::new();
+        mctrl.register_custom_tip_for_test(checker_dual.clone());
+        mctrl.apply_action(
+            StudioAction::NewCanvas {
+                width: 128,
+                height: 128,
+            },
+            1440.0,
+            900.0,
+        );
+        mctrl.apply_action(
+            StudioAction::SelectBuiltinBrushPreset("impasto_oil".to_owned()),
+            1440.0,
+            900.0,
+        );
+        mctrl.apply_action(StudioAction::SetRadius(16.0), 1440.0, 900.0);
+        mctrl.apply_action(
+            StudioAction::SetBrushDualTipId(Some("checker_media_hole".to_owned())),
+            1440.0,
+            900.0,
+        );
+        mctrl.apply_action(
+            StudioAction::SetBrushDualTipStrength(dual_strength),
+            1440.0,
+            900.0,
+        );
+        let pt = mctrl.doc_to_screen(64.0, 64.0);
+        mctrl.begin_pointer(pt[0], pt[1], 1.0, 0.0);
+        mctrl.end_pointer();
+        let rgba = mctrl.composite_committed_rgba().unwrap();
+        let snap = mctrl.store().snapshot("main").unwrap();
+        let active_id = mctrl.view_model().active_layer.unwrap().id;
+        let media_map = snap
+            .node(active_id)
+            .unwrap()
+            .media_tiles
+            .as_ref()
+            .expect("impasto media_tiles");
+        let tid = media_map[&saier_scene::TileCoord { x: 0, y: 0 }];
+        let tile = mctrl.store().pool().get(tid).unwrap();
+        let mut media_pixels = Vec::with_capacity(64 * 64);
+        for py in 0..64u32 {
+            for px in 0..64u32 {
+                media_pixels.push(tile.get_pixel(px, py));
+            }
+        }
+        (rgba, media_pixels)
+    };
+    let (rgba_solid, media_solid) = paint_impasto_dual(0.0);
+    let (rgba_hole, media_hole) = paint_impasto_dual(1.0);
+    assert_ne!(
+        rgba_solid, rgba_hole,
+        "dual brush must alter color tiles on impasto stroke"
+    );
+    let media_diff_count = media_solid
+        .iter()
+        .zip(media_hole.iter())
+        .filter(|(a, b)| a[0].abs_diff(b[0]) > 256 || a[3].abs_diff(b[3]) > 256)
+        .count();
+    assert!(
+        media_diff_count > 16,
+        "dual brush must punch matching holes in media_tiles (media_diff_count={media_diff_count})"
+    );
+}
+
+#[test]
+fn m9_03_mid_stroke_dual_tip_picker_change_and_cpu_wet_foliage_preset_id() {
+    // 1. Mid-stroke SetBrushDualTipId(None) must NOT disable the active stroke's dual tip or
+    //    corrupt its recorded `dual_tip_disabled` flag.
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 128,
+            height: 128,
+        },
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SelectBuiltinBrushPreset("dual_chalk".to_owned()),
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SetRadius(16.0), 1440.0, 900.0);
+    let p0 = ctrl.doc_to_screen(24.0, 64.0);
+    let p1 = ctrl.doc_to_screen(96.0, 64.0);
+    ctrl.begin_pointer(p0[0], p0[1], 1.0, 0.0);
+    ctrl.apply_action(StudioAction::SetBrushDualTipId(None), 1440.0, 900.0);
+    ctrl.move_pointer(p1[0], p1[1], 1.0, 16.0);
+    ctrl.end_pointer();
+
+    let strokes = ctrl.trajectory_strokes_for_test();
+    assert_eq!(strokes.len(), 1);
+    let ov = strokes[0].brush_overrides.as_ref();
+    assert_ne!(
+        ov.and_then(|o| o.dual_tip_disabled),
+        Some(true),
+        "mid-stroke SetBrushDualTipId(None) must not mark active stroke as dual_tip_disabled"
+    );
+
+    // 2. CPU wet recording on `foliage_dynamics` (with blending enabled) must preserve `"foliage_dynamics"`.
+    let mut wctrl = StudioController::new();
+    wctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 128,
+            height: 128,
+        },
+        1440.0,
+        900.0,
+    );
+    wctrl.apply_action(
+        StudioAction::SelectBuiltinBrushPreset("foliage_dynamics".to_owned()),
+        1440.0,
+        900.0,
+    );
+    wctrl.apply_action(StudioAction::SetBrushBlending(0.45), 1440.0, 900.0);
+    let wp0 = wctrl.doc_to_screen(32.0, 64.0);
+    let wp1 = wctrl.doc_to_screen(88.0, 64.0);
+    wctrl.begin_pointer(wp0[0], wp0[1], 1.0, 0.0);
+    wctrl.move_pointer(wp1[0], wp1[1], 1.0, 16.0);
+    wctrl.end_pointer();
+
+    let wstrokes = wctrl.trajectory_strokes_for_test();
+    assert_eq!(wstrokes.len(), 1);
+    assert_eq!(
+        wstrokes[0].preset_id, "foliage_dynamics",
+        "CPU wet recording on foliage_dynamics must preserve preset_id"
+    );
+}

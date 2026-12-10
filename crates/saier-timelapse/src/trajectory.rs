@@ -6,16 +6,18 @@ use std::process::{Command, Stdio};
 use serde::{Deserialize, Serialize};
 
 use saier_brush::{
-    apply_blur_dab, apply_mixing_dab, diffuse_watercolor_tiles, dry_media_tile_buffer,
-    touched_tile_range_for_disk, BrushDab, BrushPreset, BrushTextureKind, DabGenerator,
+    apply_blur_dab, apply_mixing_dab_with_dual_tip, combine_dual_brush_alpha,
+    diffuse_watercolor_tiles, dry_media_tile_buffer, touched_tile_range_for_disk, BrushDab,
+    BrushPreset, BrushTextureKind, CustomBrushTip, DabGenerator, DualBrushBlendMode,
     MediaPhysicsParams, SmudgeConfig, SmudgeState, StrokePoint,
 };
 use saier_scene::{
     apply_impasto_relief_to_buffer, blend_premul_pixel, compute_fill_spread_field,
-    compute_flood_fill_mask_rgba, eval_fill_spread_alpha, f32_to_u16, linear_to_srgb_u8,
-    srgb_to_linear_f32, srgb_u8_to_linear, u16_to_f32, BlendMode, DocumentSnapshot,
-    FillSpreadField, ImpastoLighting, NodeContent, NodeId, RectU32, SelectionMask, TileBuffer,
-    TileCoord, TileId, TileSource, MEDIA_CH_GLOSS, MEDIA_CH_HEIGHT, TILE_SIZE,
+    compute_flood_fill_mask_rgba, eval_fill_spread_alpha, f32_to_u16, linear_to_srgb_f32,
+    linear_to_srgb_u8, srgb_to_linear_f32, srgb_u8_to_linear, u16_to_f32, BlendMode,
+    DocumentSnapshot, FillSpreadField, ImpastoLighting, NodeContent, NodeId, RectU32,
+    SelectionMask, TileBuffer, TileCoord, TileId, TileSource, MEDIA_CH_GLOSS, MEDIA_CH_HEIGHT,
+    TILE_SIZE,
 };
 
 use saier_storage::encode_rgba8_to_jpeg;
@@ -70,6 +72,8 @@ fn push_subdivided_delta(
     tilt_x_i8: i8,
     tilt_y_i8: i8,
     dt_ms: u16,
+    raw_dt_ms: f64,
+    mut sub_dts: Option<&mut Vec<f32>>,
 ) {
     const MAX_HOP_Q: i32 = 16_384;
     let start_x_q = *cur_x_q;
@@ -80,6 +84,7 @@ fn push_subdivided_delta(
     let max_abs = total_dx.abs().max(total_dy.abs());
     let steps = (max_abs / MAX_HOP_Q + i32::from(max_abs % MAX_HOP_Q != 0)).max(1);
     let mut rem_dt = u32::from(dt_ms);
+    let mut rem_sub_dt = raw_dt_ms.max(0.0);
 
     for step in 1..=steps {
         let (nx_q, ny_q, np_u8) = if step == steps {
@@ -96,6 +101,15 @@ fn push_subdivided_delta(
         let rem_steps = (steps - step + 1) as u32;
         let step_dt = (rem_dt / rem_steps) as u16;
         rem_dt = rem_dt.saturating_sub(u32::from(step_dt));
+        if let Some(ref mut out_sub) = sub_dts {
+            let step_sub = if step == steps {
+                rem_sub_dt
+            } else {
+                rem_sub_dt / f64::from(rem_steps)
+            };
+            rem_sub_dt = (rem_sub_dt - step_sub).max(0.0);
+            out_sub.push(step_sub as f32);
+        }
         deltas.push(TrajectoryPointDelta {
             dx_q: (nx_q - *cur_x_q).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
             dy_q: (ny_q - *cur_y_q).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
@@ -376,7 +390,47 @@ impl Default for RecordedLayerMeta {
 }
 
 /// Optional per-stroke brush dynamics and texture overrides captured for exact replay parity.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// Compact RLE-encoded custom brush tip bitmap (`0` = transparent, `255` = opaque).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordedTipBitmap {
+    pub id: String,
+    pub width: u32,
+    pub height: u32,
+    /// Compact RLE-encoded u8 alpha bytes (`width * height`) using the existing `encode_rle_u8` / `decode_rle_u8`.
+    pub alpha_rle: Vec<u8>,
+}
+
+impl RecordedTipBitmap {
+    /// Encodes a [`CustomBrushTip`] into a compact RLE representation.
+    #[must_use]
+    pub fn from_tip(tip: &CustomBrushTip) -> Self {
+        Self {
+            id: tip.id.clone(),
+            width: tip.width,
+            height: tip.height,
+            alpha_rle: encode_rle_u8(&tip.alpha),
+        }
+    }
+
+    /// Decodes this RLE bitmap back into a [`CustomBrushTip`].
+    #[must_use]
+    pub fn to_tip(&self) -> Option<CustomBrushTip> {
+        if self.width == 0 || self.height == 0 || self.width > 512 || self.height > 512 {
+            return None;
+        }
+        let expected_len = (self.width as usize).checked_mul(self.height as usize)?;
+        let alpha = decode_rle_u8(&self.alpha_rle, expected_len);
+        CustomBrushTip::new(
+            self.id.clone(),
+            self.id.clone(),
+            self.width,
+            self.height,
+            alpha,
+        )
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RecordedBrushOverrides {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub texture_kind: Option<BrushTextureKind>,
@@ -426,6 +480,50 @@ pub struct RecordedBrushOverrides {
     pub impasto_gloss: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub palette_knife: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hue_jitter: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saturation_jitter: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lightness_jitter: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fg_bg_jitter: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_pressure_shift: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_velocity_shift: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_color_srgb: Option<[u8; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dual_tip_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dual_tip_scale: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dual_tip_scatter: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dual_tip_rotation: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dual_tip_strength: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dual_tip_blend: Option<DualBrushBlendMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spacing: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tip_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dual_tip_disabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_color_linear: Option<[f32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_color_linear: Option<[f32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_primary_tip: Option<RecordedTipBitmap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_dual_tip: Option<RecordedTipBitmap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_mode: Option<bool>,
 }
 
 impl RecordedBrushOverrides {
@@ -456,6 +554,28 @@ impl RecordedBrushOverrides {
             && self.impasto_depth.is_none()
             && self.impasto_gloss.is_none()
             && self.palette_knife.is_none()
+            && self.hue_jitter.is_none()
+            && self.saturation_jitter.is_none()
+            && self.lightness_jitter.is_none()
+            && self.fg_bg_jitter.is_none()
+            && self.color_pressure_shift.is_none()
+            && self.color_velocity_shift.is_none()
+            && self.secondary_color_srgb.is_none()
+            && self.dual_tip_id.is_none()
+            && self.dual_tip_scale.is_none()
+            && self.dual_tip_scatter.is_none()
+            && self.dual_tip_rotation.is_none()
+            && self.dual_tip_strength.is_none()
+            && self.dual_tip_blend.is_none()
+            && self.spacing.is_none()
+            && self.tip_id.is_none()
+            && self.dual_tip_disabled.is_none()
+            && self.primary_color_linear.is_none()
+            && self.secondary_color_linear.is_none()
+            && self.custom_primary_tip.is_none()
+            && self.custom_dual_tip.is_none()
+            && self.seed.is_none()
+            && self.binary_mode.is_none()
     }
 }
 
@@ -812,6 +932,8 @@ pub struct RecordedStroke {
     #[serde(default, skip_serializing_if = "is_zero_i8")]
     pub start_tilt_y_i8: i8,
     pub deltas: Vec<TrajectoryPointDelta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dt_sub_ms: Option<Vec<f32>>,
 }
 
 impl RecordedStroke {
@@ -860,6 +982,10 @@ impl RecordedStroke {
         let mut x_q = self.start_x_q;
         let mut y_q = self.start_y_q;
         let mut time_ms = 0.0_f64;
+        let sub_ms = self
+            .dt_sub_ms
+            .as_ref()
+            .filter(|v| v.len() == self.deltas.len());
         out.push(StrokePoint {
             x: (x_q as f32) * 0.25,
             y: (y_q as f32) * 0.25,
@@ -868,10 +994,13 @@ impl RecordedStroke {
             tilt_y: f32::from(self.start_tilt_y_i8) / 127.0,
             time_ms,
         });
-        for d in &self.deltas {
+        for (idx, d) in self.deltas.iter().enumerate() {
             x_q = x_q.saturating_add(i32::from(d.dx_q));
             y_q = y_q.saturating_add(i32::from(d.dy_q));
-            time_ms += f64::from(d.dt_ms);
+            let dt = sub_ms
+                .map(|v| f64::from(v[idx].max(0.0)))
+                .unwrap_or_else(|| f64::from(d.dt_ms));
+            time_ms += dt;
             if d.continuation {
                 continue;
             }
@@ -903,7 +1032,7 @@ impl RecordedStroke {
         if !self.tilt_dynamics_v2 && !has_explicit_tilt_override {
             preset.legacy_tilt = true;
         }
-        if let Some(ov) = self.brush_overrides {
+        if let Some(ov) = &self.brush_overrides {
             if let Some(kind) = ov.texture_kind {
                 preset.texture_kind = kind;
             }
@@ -974,6 +1103,56 @@ impl RecordedStroke {
             if let Some(v) = ov.impasto_gloss.filter(|v| v.is_finite()) {
                 preset.impasto_gloss = v.clamp(0.0, 1.0);
             }
+            if let Some(v) = ov.hue_jitter.filter(|v| v.is_finite()) {
+                preset.hue_jitter = v.clamp(0.0, 1.0);
+            }
+            if let Some(v) = ov.saturation_jitter.filter(|v| v.is_finite()) {
+                preset.saturation_jitter = v.clamp(0.0, 1.0);
+            }
+            if let Some(v) = ov.lightness_jitter.filter(|v| v.is_finite()) {
+                preset.lightness_jitter = v.clamp(0.0, 1.0);
+            }
+            if let Some(v) = ov.fg_bg_jitter.filter(|v| v.is_finite()) {
+                preset.fg_bg_jitter = v.clamp(0.0, 1.0);
+            }
+            if let Some(v) = ov.color_pressure_shift.filter(|v| v.is_finite()) {
+                preset.color_pressure_shift = v.clamp(-1.0, 1.0);
+            }
+            if let Some(v) = ov.color_velocity_shift.filter(|v| v.is_finite()) {
+                preset.color_velocity_shift = v.clamp(-1.0, 1.0);
+            }
+            if let Some(v) = ov.spacing.filter(|v| v.is_finite()) {
+                preset.spacing = v.clamp(0.01, 4.0);
+            }
+            if let Some(id) = ov.tip_id.as_deref().filter(|s| !s.is_empty()) {
+                preset.tip_id = id.to_owned();
+            }
+            if ov.dual_tip_disabled == Some(true) {
+                preset.dual_tip_id = None;
+                preset.dual_tip_strength = 0.0;
+            } else {
+                if let Some(id) = ov.dual_tip_id.as_deref().filter(|s| !s.is_empty()) {
+                    preset.dual_tip_id = Some(id.to_owned());
+                }
+                if let Some(v) = ov.dual_tip_strength.filter(|v| v.is_finite()) {
+                    preset.dual_tip_strength = v.clamp(0.0, 1.0);
+                }
+            }
+            if let Some(v) = ov.dual_tip_scale.filter(|v| v.is_finite()) {
+                preset.dual_tip_scale = v.clamp(0.1, 4.0);
+            }
+            if let Some(v) = ov.dual_tip_scatter.filter(|v| v.is_finite()) {
+                preset.dual_tip_scatter = v.clamp(0.0, 2.0);
+            }
+            if let Some(v) = ov.dual_tip_rotation.filter(|v| v.is_finite()) {
+                preset.dual_tip_rotation = v;
+            }
+            if let Some(blend) = ov.dual_tip_blend {
+                preset.dual_tip_blend = blend;
+            }
+            if let Some(seed) = ov.seed {
+                preset.seed = seed;
+            }
         }
         preset
     }
@@ -985,6 +1164,53 @@ impl RecordedStroke {
             f32::from(self.color_srgb[2]) / 255.0,
             f32::from(self.color_srgb[3]) / 255.0,
         ]
+    }
+
+    fn resolve_replay_colors(&self, preset: &BrushPreset) -> ([f32; 4], Option<[f32; 4]>, bool) {
+        let ov = self.brush_overrides.as_ref();
+        let has_color_dynamics = preset.hue_jitter.abs() > 1e-4
+            || preset.saturation_jitter.abs() > 1e-4
+            || preset.lightness_jitter.abs() > 1e-4
+            || preset.fg_bg_jitter.abs() > 1e-4
+            || preset.color_pressure_shift.abs() > 1e-4
+            || preset.color_velocity_shift.abs() > 1e-4;
+        let has_linear_override = ov.is_some_and(|o| {
+            o.primary_color_linear.is_some() || o.secondary_color_linear.is_some()
+        });
+        let color_is_linear = has_color_dynamics || has_linear_override;
+
+        if color_is_linear {
+            let primary = ov.and_then(|o| o.primary_color_linear).unwrap_or_else(|| {
+                [
+                    srgb_u8_to_linear(self.color_srgb[0]),
+                    srgb_u8_to_linear(self.color_srgb[1]),
+                    srgb_u8_to_linear(self.color_srgb[2]),
+                    f32::from(self.color_srgb[3]) / 255.0,
+                ]
+            });
+            let secondary = ov.and_then(|o| o.secondary_color_linear).or_else(|| {
+                ov.and_then(|o| o.secondary_color_srgb).map(|c| {
+                    [
+                        srgb_u8_to_linear(c[0]),
+                        srgb_u8_to_linear(c[1]),
+                        srgb_u8_to_linear(c[2]),
+                        f32::from(c[3]) / 255.0,
+                    ]
+                })
+            });
+            (primary, secondary, true)
+        } else {
+            let primary = self.color_f32();
+            let secondary = ov.and_then(|o| o.secondary_color_srgb).map(|c| {
+                [
+                    f32::from(c[0]) / 255.0,
+                    f32::from(c[1]) / 255.0,
+                    f32::from(c[2]) / 255.0,
+                    f32::from(c[3]) / 255.0,
+                ]
+            });
+            (primary, secondary, false)
+        }
     }
 
     /// Computes every tile `[tx, ty]` touched by the deterministic `DabGenerator` footprint
@@ -1001,7 +1227,42 @@ impl RecordedStroke {
             return Vec::new();
         }
         let preset = self.build_preset();
-        let color = self.color_f32();
+        let primary_tip = self
+            .brush_overrides
+            .as_ref()
+            .and_then(|ov| ov.custom_primary_tip.as_ref())
+            .and_then(RecordedTipBitmap::to_tip)
+            .or_else(|| CustomBrushTip::builtin_by_id_cached(&preset.tip_id).cloned());
+        if primary_tip
+            .as_ref()
+            .is_some_and(|t| t.alpha.iter().all(|&a| a == 0))
+        {
+            return Vec::new();
+        }
+        let dual_tip = if preset.dual_tip_id.is_none() || preset.dual_tip_strength <= 1e-4 {
+            None
+        } else {
+            self.brush_overrides
+                .as_ref()
+                .and_then(|ov| ov.custom_dual_tip.as_ref())
+                .and_then(RecordedTipBitmap::to_tip)
+                .or_else(|| {
+                    preset
+                        .dual_tip_id
+                        .as_deref()
+                        .and_then(CustomBrushTip::builtin_by_id_cached)
+                        .cloned()
+                })
+        };
+        if preset.dual_tip_strength >= 1.0 - 1e-4
+            && preset.dual_tip_blend == DualBrushBlendMode::Multiply
+            && dual_tip
+                .as_ref()
+                .is_some_and(|t| t.alpha.iter().all(|&a| a == 0))
+        {
+            return Vec::new();
+        }
+        let (color, secondary_color, _) = self.resolve_replay_colors(&preset);
         let mut dg = DabGenerator::new();
         dg.begin_stroke();
         let mut out: Vec<[i32; 2]> = Vec::new();
@@ -1020,11 +1281,11 @@ impl RecordedStroke {
             }
         };
         for &pt in &self.to_points() {
-            for dab in dg.add_point(&preset, color, pt) {
+            for dab in dg.add_point_with_secondary(&preset, color, secondary_color, pt) {
                 record_dab(&dab);
             }
         }
-        for dab in dg.finish_stroke(&preset, color) {
+        for dab in dg.finish_stroke_with_secondary(&preset, color, secondary_color) {
             record_dab(&dab);
         }
         out
@@ -1152,6 +1413,8 @@ impl TrajectoryRecorder {
         let start_tilt_y_i8 = prev_ty_i8;
 
         let mut deltas = Vec::with_capacity(points.len().saturating_sub(1));
+        let mut sub_dts = Vec::with_capacity(points.len().saturating_sub(1));
+        let mut has_sub_ms = false;
         for (idx, pt) in points.iter().enumerate().skip(1) {
             let x_q = (pt.x * 4.0).round() as i32;
             let y_q = (pt.y * 4.0).round() as i32;
@@ -1170,9 +1433,11 @@ impl TrajectoryRecorder {
             {
                 continue;
             }
-            let dt_ms = (pt.time_ms - prev_t)
-                .clamp(0.0, f64::from(u16::MAX))
-                .round() as u16;
+            let raw_dt = (pt.time_ms - prev_t).max(0.0);
+            let dt_ms = raw_dt.min(f64::from(u16::MAX)).round() as u16;
+            if raw_dt < f64::from(u16::MAX) && (raw_dt - raw_dt.round()).abs() > 1e-3 {
+                has_sub_ms = true;
+            }
             push_subdivided_delta(
                 &mut deltas,
                 &mut prev_x_q,
@@ -1184,6 +1449,8 @@ impl TrajectoryRecorder {
                 tx_i8,
                 ty_i8,
                 dt_ms,
+                raw_dt,
+                Some(&mut sub_dts),
             );
             prev_tx_i8 = tx_i8;
             prev_ty_i8 = ty_i8;
@@ -1225,6 +1492,7 @@ impl TrajectoryRecorder {
             start_tilt_x_i8,
             start_tilt_y_i8,
             deltas,
+            dt_sub_ms: has_sub_ms.then_some(sub_dts),
         });
         self.recompute_sizes();
     }
@@ -1276,6 +1544,7 @@ impl TrajectoryRecorder {
             start_tilt_x_i8: 0,
             start_tilt_y_i8: 0,
             deltas: Vec::new(),
+            dt_sub_ms: None,
         });
         self.recompute_sizes();
     }
@@ -1317,6 +1586,7 @@ impl TrajectoryRecorder {
             start_tilt_x_i8: 0,
             start_tilt_y_i8: 0,
             deltas: Vec::new(),
+            dt_sub_ms: None,
         });
         self.recompute_sizes();
     }
@@ -1353,6 +1623,7 @@ impl TrajectoryRecorder {
             start_tilt_x_i8: 0,
             start_tilt_y_i8: 0,
             deltas: Vec::new(),
+            dt_sub_ms: None,
         });
         self.recompute_sizes();
     }
@@ -1389,6 +1660,7 @@ impl TrajectoryRecorder {
             start_tilt_x_i8: 0,
             start_tilt_y_i8: 0,
             deltas: Vec::new(),
+            dt_sub_ms: None,
         });
         self.recompute_sizes();
     }
@@ -1429,6 +1701,7 @@ impl TrajectoryRecorder {
             start_tilt_x_i8: 0,
             start_tilt_y_i8: 0,
             deltas: Vec::new(),
+            dt_sub_ms: None,
         });
         self.recompute_sizes();
     }
@@ -1510,6 +1783,23 @@ impl TrajectoryRecorder {
         }) {
             last.brush_overrides = Some(overrides);
             self.recompute_sizes();
+        }
+    }
+
+    /// Attaches sub-millisecond delta timings to the most recently recorded non-hover brush stroke.
+    pub fn set_last_sub_ms_deltas(&mut self, dts: Vec<f32>) {
+        if let Some(last) = self.strokes.iter_mut().rev().find(|s| {
+            !s.hover
+                && s.fill.is_none()
+                && !s.clear_layer
+                && !s.delete_layer
+                && !s.dry_layer
+                && s.impasto_lighting.is_none()
+        }) {
+            if dts.len() == last.deltas.len() {
+                last.dt_sub_ms = Some(dts);
+                self.recompute_sizes();
+            }
         }
     }
 
@@ -1707,6 +1997,8 @@ impl TrajectoryRecorder {
                 0,
                 0,
                 dt_ms,
+                dt,
+                None,
             );
             prev_t = pt.time_ms;
         }
@@ -1746,6 +2038,7 @@ impl TrajectoryRecorder {
             start_tilt_x_i8: 0,
             start_tilt_y_i8: 0,
             deltas,
+            dt_sub_ms: None,
         });
         self.recompute_sizes();
         point_count
@@ -2891,7 +3184,12 @@ struct StrokeReplaySession<'a> {
     stroke: &'a RecordedStroke,
     preset: BrushPreset,
     color: [f32; 4],
+    secondary_color: Option<[f32; 4]>,
+    color_is_linear: bool,
+    primary_tip: Option<CustomBrushTip>,
+    dual_tip: Option<CustomBrushTip>,
     palette_knife: bool,
+    binary_mode: bool,
     selection_mask: Option<SelectionMask>,
     dg: DabGenerator,
     mix_state: SmudgeState,
@@ -2902,12 +3200,40 @@ struct StrokeReplaySession<'a> {
 impl<'a> StrokeReplaySession<'a> {
     fn begin(stroke: &'a RecordedStroke, canvas_w: u32, canvas_h: u32) -> Self {
         let preset = stroke.build_preset();
-        let color = stroke.color_f32();
+        let (color, secondary_color, color_is_linear) = stroke.resolve_replay_colors(&preset);
+        let primary_tip = stroke
+            .brush_overrides
+            .as_ref()
+            .and_then(|ov| ov.custom_primary_tip.as_ref())
+            .and_then(RecordedTipBitmap::to_tip)
+            .or_else(|| CustomBrushTip::builtin_by_id_cached(&preset.tip_id).cloned());
+        let dual_tip = if preset.dual_tip_id.is_none() || preset.dual_tip_strength <= 1e-4 {
+            None
+        } else {
+            stroke
+                .brush_overrides
+                .as_ref()
+                .and_then(|ov| ov.custom_dual_tip.as_ref())
+                .and_then(RecordedTipBitmap::to_tip)
+                .or_else(|| {
+                    preset
+                        .dual_tip_id
+                        .as_deref()
+                        .and_then(CustomBrushTip::builtin_by_id_cached)
+                        .cloned()
+                })
+        };
         let palette_knife = stroke
             .brush_overrides
             .as_ref()
             .and_then(|ov| ov.palette_knife)
             .unwrap_or_else(|| preset.id == "palette_knife");
+        let binary_mode = stroke.preset_id == "binary_pen"
+            || stroke
+                .brush_overrides
+                .as_ref()
+                .and_then(|ov| ov.binary_mode)
+                == Some(true);
         let selection_mask = stroke
             .selection_clip
             .as_ref()
@@ -2935,7 +3261,12 @@ impl<'a> StrokeReplaySession<'a> {
             stroke,
             preset,
             color,
+            secondary_color,
+            color_is_linear,
+            primary_tip,
+            dual_tip,
             palette_knife,
+            binary_mode,
             selection_mask,
             dg,
             mix_state: SmudgeState::default(),
@@ -2945,6 +3276,11 @@ impl<'a> StrokeReplaySession<'a> {
     }
 
     fn apply_dab(&mut self, canvas: &mut ReplayCanvas, dab: &BrushDab) {
+        let mut dab = *dab;
+        if self.binary_mode {
+            dab.binary_mode = true;
+        }
+        let dab = &dab;
         let selection = self.selection_mask.as_ref();
         if let Some(mix_op) = &self.stroke.mix_op {
             canvas.apply_mix_dab(
@@ -2954,8 +3290,11 @@ impl<'a> StrokeReplaySession<'a> {
                 mix_op,
                 &mut self.mix_state,
                 dab,
+                self.color_is_linear,
                 selection,
                 &self.stroke.excluded_tiles,
+                self.primary_tip.as_ref(),
+                self.dual_tip.as_ref(),
             );
         } else {
             canvas.stamp_dab(
@@ -2963,9 +3302,12 @@ impl<'a> StrokeReplaySession<'a> {
                 self.stroke.layer_z,
                 self.stroke.layer_meta.as_ref(),
                 dab,
+                self.color_is_linear,
                 self.stroke.erase,
                 selection,
                 &self.stroke.excluded_tiles,
+                self.primary_tip.as_ref(),
+                self.dual_tip.as_ref(),
             );
         }
 
@@ -2980,6 +3322,8 @@ impl<'a> StrokeReplaySession<'a> {
                 dab,
                 &dab_media,
                 self.stroke.erase,
+                self.primary_tip.as_ref(),
+                self.dual_tip.as_ref(),
                 selection,
                 &self.stroke.excluded_tiles,
             );
@@ -3007,14 +3351,18 @@ impl<'a> StrokeReplaySession<'a> {
     }
 
     fn apply_point(&mut self, canvas: &mut ReplayCanvas, pt: StrokePoint) {
-        let dabs = self.dg.add_point(&self.preset, self.color, pt);
+        let dabs =
+            self.dg
+                .add_point_with_secondary(&self.preset, self.color, self.secondary_color, pt);
         for dab in dabs {
             self.apply_dab(canvas, &dab);
         }
     }
 
     fn finish(&mut self, canvas: &mut ReplayCanvas) {
-        let dabs = self.dg.finish_stroke(&self.preset, self.color);
+        let dabs =
+            self.dg
+                .finish_stroke_with_secondary(&self.preset, self.color, self.secondary_color);
         for dab in dabs {
             self.apply_dab(canvas, &dab);
         }
@@ -3118,9 +3466,12 @@ impl ReplayCanvas {
         layer_z: Option<i32>,
         layer_meta: Option<&RecordedLayerMeta>,
         dab: &BrushDab,
+        color_is_linear: bool,
         erase: bool,
         selection: Option<&SelectionMask>,
         excluded_tiles: &[[i32; 2]],
+        primary_tip: Option<&CustomBrushTip>,
+        dual_tip: Option<&CustomBrushTip>,
     ) {
         let w = self.width;
         let h = self.height;
@@ -3131,10 +3482,13 @@ impl ReplayCanvas {
             w,
             h,
             dab,
+            color_is_linear,
             erase,
             lock_alpha,
             selection,
             excluded_tiles,
+            primary_tip,
+            dual_tip,
         );
     }
 
@@ -3147,8 +3501,11 @@ impl ReplayCanvas {
         mix_op: &RecordedMixOp,
         mix_state: &mut SmudgeState,
         dab: &BrushDab,
+        color_is_linear: bool,
         selection: Option<&SelectionMask>,
         excluded_tiles: &[[i32; 2]],
+        primary_tip: Option<&CustomBrushTip>,
+        dual_tip: Option<&CustomBrushTip>,
     ) {
         let w = self.width;
         let h = self.height;
@@ -3156,7 +3513,7 @@ impl ReplayCanvas {
             return;
         }
         let lock_alpha = layer_meta.is_some_and(|m| m.lock_alpha);
-        let use_linear_pigment = dab.pigment_mix > 1e-4;
+        let use_linear_pigment = dab.pigment_mix > 1e-4 || color_is_linear;
         let layer = self.ensure_layer_mut(layer_id, layer_z, layer_meta);
         let (min_tx, max_tx, min_ty, max_ty) =
             touched_tile_range_for_disk(dab.x, dab.y, dab.radius);
@@ -3225,10 +3582,14 @@ impl ReplayCanvas {
             }
             RecordedMixKind::Smudge | RecordedMixKind::Watercolor => {
                 let mut mix_dab = *dab;
-                if use_linear_pigment {
+                if use_linear_pigment && !color_is_linear {
                     mix_dab.color[0] = srgb_to_linear_f32(dab.color[0]);
                     mix_dab.color[1] = srgb_to_linear_f32(dab.color[1]);
                     mix_dab.color[2] = srgb_to_linear_f32(dab.color[2]);
+                } else if !use_linear_pigment && color_is_linear {
+                    mix_dab.color[0] = linear_to_srgb_f32(dab.color[0]);
+                    mix_dab.color[1] = linear_to_srgb_f32(dab.color[1]);
+                    mix_dab.color[2] = linear_to_srgb_f32(dab.color[2]);
                 }
                 let cfg = SmudgeConfig {
                     persistence: f32::from(mix_op.persistence_u8) / 255.0,
@@ -3257,8 +3618,17 @@ impl ReplayCanvas {
                         ]
                     },
                 };
-                apply_mixing_dab(
-                    &mut tiles, None, mix_state, &cfg, &mix_dab, lock_alpha, selection, None, None,
+                apply_mixing_dab_with_dual_tip(
+                    &mut tiles,
+                    None,
+                    mix_state,
+                    &cfg,
+                    &mix_dab,
+                    lock_alpha,
+                    selection,
+                    None,
+                    primary_tip,
+                    dual_tip,
                 );
             }
         }
@@ -3310,6 +3680,8 @@ impl ReplayCanvas {
         dab: &BrushDab,
         params: &MediaPhysicsParams,
         erase: bool,
+        primary_tip: Option<&CustomBrushTip>,
+        dual_tip: Option<&CustomBrushTip>,
         selection: Option<&SelectionMask>,
         excluded_tiles: &[[i32; 2]],
     ) {
@@ -3342,7 +3714,7 @@ impl ReplayCanvas {
                 None
             }
         };
-        saier_brush::stamp_media_dab_with_alpha_lock(
+        saier_brush::stamp_media_dab_with_tips_and_alpha_lock(
             media_tiles,
             &base_media,
             dab,
@@ -3351,7 +3723,8 @@ impl ReplayCanvas {
             lock_alpha,
             None,
             Some(&base_color),
-            None,
+            primary_tip,
+            dual_tip,
             None,
             selection,
             &mut touched,
@@ -4631,16 +5004,24 @@ fn stamp_dab_rgba(
     width: u32,
     height: u32,
     dab: &BrushDab,
+    color_is_linear: bool,
     erase: bool,
     lock_alpha: bool,
     selection: Option<&SelectionMask>,
     excluded_tiles: &[[i32; 2]],
+    custom_tip: Option<&CustomBrushTip>,
+    dual_tip: Option<&CustomBrushTip>,
 ) {
     let eff_opacity = dab.opacity * (1.0 - dab.dilution.clamp(0.0, 1.0));
     if eff_opacity <= 0.0 || dab.radius <= 0.0 {
         return;
     }
-    let pad = dab.radius.ceil() as i32 + 1;
+    let has_rotation = dab.rotation.abs() > 1e-4;
+    let pad = if custom_tip.is_some() && has_rotation {
+        (dab.radius * 1.45).ceil() as i32 + 1
+    } else {
+        dab.radius.ceil() as i32 + 1
+    };
     let x0 = (dab.x.floor() as i32 - pad).max(0);
     let x1 = (dab.x.ceil() as i32 + pad).min(width as i32 - 1);
     let y0 = (dab.y.floor() as i32 - pad).max(0);
@@ -4652,7 +5033,6 @@ fn stamp_dab_rgba(
     let r = dab.radius.max(0.5);
     let inv_r = 1.0 / r;
     let inv_roundness = 1.0 / dab.roundness.clamp(0.05, 1.0);
-    let has_rotation = dab.rotation.abs() > 1e-4;
     let (sin_r, cos_r) = if has_rotation {
         (-dab.rotation).sin_cos()
     } else {
@@ -4668,16 +5048,34 @@ fn stamp_dab_rgba(
     let edge_only = dab.texture_edge_only.clamp(0.0, 1.0);
     let has_texture = dab.texture_kind != BrushTextureKind::None && dab.texture_strength > 1e-4;
 
-    let sr = (dab.color[0].clamp(0.0, 1.0) * 255.0).round();
-    let sg = (dab.color[1].clamp(0.0, 1.0) * 255.0).round();
-    let sb = (dab.color[2].clamp(0.0, 1.0) * 255.0).round();
+    let (sr, sg, sb) = if color_is_linear {
+        (
+            (linear_to_srgb_f32(dab.color[0]) * 255.0).round(),
+            (linear_to_srgb_f32(dab.color[1]) * 255.0).round(),
+            (linear_to_srgb_f32(dab.color[2]) * 255.0).round(),
+        )
+    } else {
+        (
+            (dab.color[0].clamp(0.0, 1.0) * 255.0).round(),
+            (dab.color[1].clamp(0.0, 1.0) * 255.0).round(),
+            (dab.color[2].clamp(0.0, 1.0) * 255.0).round(),
+        )
+    };
     let use_pigment = !erase && dab.pigment_mix > 1e-4;
     let src_lin = if use_pigment {
-        [
-            srgb_to_linear_f32(dab.color[0]),
-            srgb_to_linear_f32(dab.color[1]),
-            srgb_to_linear_f32(dab.color[2]),
-        ]
+        if color_is_linear {
+            [
+                dab.color[0].clamp(0.0, 1.0),
+                dab.color[1].clamp(0.0, 1.0),
+                dab.color[2].clamp(0.0, 1.0),
+            ]
+        } else {
+            [
+                srgb_to_linear_f32(dab.color[0]),
+                srgb_to_linear_f32(dab.color[1]),
+                srgb_to_linear_f32(dab.color[2]),
+            ]
+        }
     } else {
         [0.0; 3]
     };
@@ -4708,16 +5106,50 @@ fn stamp_dab_rgba(
                 (dx * inv_r, dy * inv_r)
             };
             let ny = ry * inv_roundness;
-            let d2 = rx * rx + ny * ny;
-            if d2 >= outer_sq {
+            let mut falloff = if let Some(tip) = custom_tip {
+                tip.sample_normalized(rx, ny)
+            } else {
+                let d2 = rx * rx + ny * ny;
+                if d2 >= outer_sq {
+                    continue;
+                }
+                if d2 <= inner_norm_sq {
+                    1.0
+                } else {
+                    let t = ((d2.sqrt() - inner_norm) * inv_edge).clamp(0.0, 1.0);
+                    1.0 - t * t * (3.0 - 2.0 * t)
+                }
+            };
+            if falloff <= 0.0 {
                 continue;
             }
-            let mut falloff = if d2 <= inner_norm_sq {
-                1.0
-            } else {
-                let t = ((d2.sqrt() - inner_norm) * inv_edge).clamp(0.0, 1.0);
-                1.0 - t * t * (3.0 - 2.0 * t)
-            };
+            if dab.dual_tip_strength > 1e-4 {
+                if let Some(dt) = dual_tip {
+                    let sec_a = dt.sample_dual_tiled(
+                        dx,
+                        dy,
+                        r,
+                        dab.dual_tip_scale,
+                        dab.dual_tip_rotation,
+                        dab.dual_tip_offset,
+                    );
+                    falloff = combine_dual_brush_alpha(
+                        falloff,
+                        sec_a,
+                        dab.dual_tip_strength,
+                        dab.dual_tip_blend,
+                    );
+                    if falloff <= 0.0 {
+                        continue;
+                    }
+                }
+            }
+            if dab.binary_mode {
+                falloff = if falloff >= 0.5 { 1.0 } else { 0.0 };
+                if falloff <= 0.0 {
+                    continue;
+                }
+            }
             if has_wet_edge {
                 let center_wash = falloff * (1.0 - wet_edge * 0.5);
                 let edge_deposit = falloff * (1.0 - falloff) * wet_edge * 1.3;
@@ -4802,19 +5234,50 @@ fn stamp_dab_rgba(
                     continue;
                 }
                 let inv = 1.0 - sa;
-                buf[idx] = (sr * sa + f32::from(buf[idx]) * inv).clamp(0.0, 255.0) as u8;
-                buf[idx + 1] = (sg * sa + f32::from(buf[idx + 1]) * inv).clamp(0.0, 255.0) as u8;
-                buf[idx + 2] = (sb * sa + f32::from(buf[idx + 2]) * inv).clamp(0.0, 255.0) as u8;
+                if color_is_linear {
+                    let dr = srgb_u8_to_linear(buf[idx]);
+                    let dg = srgb_u8_to_linear(buf[idx + 1]);
+                    let db = srgb_u8_to_linear(buf[idx + 2]);
+                    buf[idx] = linear_to_srgb_u8(
+                        (dab.color[0].clamp(0.0, 1.0) * sa + dr * inv).clamp(0.0, 1.0),
+                    );
+                    buf[idx + 1] = linear_to_srgb_u8(
+                        (dab.color[1].clamp(0.0, 1.0) * sa + dg * inv).clamp(0.0, 1.0),
+                    );
+                    buf[idx + 2] = linear_to_srgb_u8(
+                        (dab.color[2].clamp(0.0, 1.0) * sa + db * inv).clamp(0.0, 1.0),
+                    );
+                } else {
+                    buf[idx] = (sr * sa + f32::from(buf[idx]) * inv).clamp(0.0, 255.0) as u8;
+                    buf[idx + 1] =
+                        (sg * sa + f32::from(buf[idx + 1]) * inv).clamp(0.0, 255.0) as u8;
+                    buf[idx + 2] =
+                        (sb * sa + f32::from(buf[idx + 2]) * inv).clamp(0.0, 255.0) as u8;
+                }
             } else {
                 let da = f32::from(buf[idx + 3]) / 255.0;
                 let out_a = sa + da * (1.0 - sa);
                 if out_a > 1e-4 {
-                    buf[idx] = ((sr * sa + f32::from(buf[idx]) * da * (1.0 - sa)) / out_a)
-                        .clamp(0.0, 255.0) as u8;
-                    buf[idx + 1] = ((sg * sa + f32::from(buf[idx + 1]) * da * (1.0 - sa)) / out_a)
-                        .clamp(0.0, 255.0) as u8;
-                    buf[idx + 2] = ((sb * sa + f32::from(buf[idx + 2]) * da * (1.0 - sa)) / out_a)
-                        .clamp(0.0, 255.0) as u8;
+                    if color_is_linear {
+                        let dr = srgb_u8_to_linear(buf[idx]);
+                        let dg = srgb_u8_to_linear(buf[idx + 1]);
+                        let db = srgb_u8_to_linear(buf[idx + 2]);
+                        let lr = (dab.color[0].clamp(0.0, 1.0) * sa + dr * da * (1.0 - sa)) / out_a;
+                        let lg = (dab.color[1].clamp(0.0, 1.0) * sa + dg * da * (1.0 - sa)) / out_a;
+                        let lb = (dab.color[2].clamp(0.0, 1.0) * sa + db * da * (1.0 - sa)) / out_a;
+                        buf[idx] = linear_to_srgb_u8(lr.clamp(0.0, 1.0));
+                        buf[idx + 1] = linear_to_srgb_u8(lg.clamp(0.0, 1.0));
+                        buf[idx + 2] = linear_to_srgb_u8(lb.clamp(0.0, 1.0));
+                    } else {
+                        buf[idx] = ((sr * sa + f32::from(buf[idx]) * da * (1.0 - sa)) / out_a)
+                            .clamp(0.0, 255.0) as u8;
+                        buf[idx + 1] = ((sg * sa + f32::from(buf[idx + 1]) * da * (1.0 - sa))
+                            / out_a)
+                            .clamp(0.0, 255.0) as u8;
+                        buf[idx + 2] = ((sb * sa + f32::from(buf[idx + 2]) * da * (1.0 - sa))
+                            / out_a)
+                            .clamp(0.0, 255.0) as u8;
+                    }
                     buf[idx + 3] = (out_a * 255.0).round() as u8;
                 }
             }

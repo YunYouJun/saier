@@ -265,6 +265,74 @@ describe('brush presets', () => {
     expect(inferBrushCapabilities({ ...base, impastoDepth: 0, impastoGloss: 0.8 })).not.toContain('impasto')
   })
 
+  it('infers color-jitter and dual-brush capabilities and propagates M9-03 summary fields', () => {
+    const base: BrushPreset = {
+      id: 'm9-03-base',
+      name: 'M9-03 Base',
+      engine: 'simple',
+      tipId: 'round-soft',
+      size: 20,
+      opacity: 1,
+      spacing: 0.25,
+      hardness: 0.4,
+    }
+
+    expect(inferBrushCapabilities(base)).not.toContain('color-jitter')
+    expect(inferBrushCapabilities(base)).not.toContain('dual-brush')
+
+    expect(inferBrushCapabilities({ ...base, fgBgJitter: 0.25 })).toContain('color-jitter')
+    expect(inferBrushCapabilities({ ...base, colorPressureShift: -0.4 })).toContain('color-jitter')
+    expect(inferBrushCapabilities({ ...base, colorVelocityShift: 0.3 })).toContain('color-jitter')
+    expect(inferBrushCapabilities({
+      ...base,
+      fgBgJitter: 0,
+      colorPressureShift: 0,
+      colorVelocityShift: 0,
+    })).not.toContain('color-jitter')
+
+    expect(inferBrushCapabilities({ ...base, dualTipId: 'grain-tip', dualTipStrength: 0.6 })).toContain('dual-brush')
+    expect(inferBrushCapabilities({ ...base, dualTipId: 'grain-tip', dualTipStrength: 0 })).not.toContain('dual-brush')
+    expect(inferBrushCapabilities({ ...base, dualTipId: 'grain-tip' })).not.toContain('dual-brush')
+    expect(inferBrushCapabilities({ ...base, dualTipStrength: 0.6 })).not.toContain('dual-brush')
+
+    const fullSummary = toBrushPresetSummary({
+      ...base,
+      fgBgJitter: 0.2,
+      colorPressureShift: -0.5,
+      colorVelocityShift: 0.4,
+      dualTipId: 'grain-tip',
+      dualTipScale: 1.5,
+      dualTipScatter: 0.8,
+      dualTipRotation: 0.75,
+      dualTipStrength: 0.65,
+      dualTipBlend: 'overlay',
+    })
+    expect(fullSummary).toMatchObject({
+      fgBgJitter: 0.2,
+      colorPressureShift: -0.5,
+      colorVelocityShift: 0.4,
+      dualTipId: 'grain-tip',
+      dualTipScale: 1.5,
+      dualTipScatter: 0.8,
+      dualTipRotation: 0.75,
+      dualTipStrength: 0.65,
+      dualTipBlend: 'overlay',
+    })
+    expect(fullSummary.capabilities).toContain('color-jitter')
+    expect(fullSummary.capabilities).toContain('dual-brush')
+
+    const legacySummary = toBrushPresetSummary(base)
+    expect('fgBgJitter' in legacySummary).toBe(false)
+    expect('colorPressureShift' in legacySummary).toBe(false)
+    expect('colorVelocityShift' in legacySummary).toBe(false)
+    expect('dualTipId' in legacySummary).toBe(false)
+    expect('dualTipScale' in legacySummary).toBe(false)
+    expect('dualTipScatter' in legacySummary).toBe(false)
+    expect('dualTipRotation' in legacySummary).toBe(false)
+    expect('dualTipStrength' in legacySummary).toBe(false)
+    expect('dualTipBlend' in legacySummary).toBe(false)
+  })
+
   it('reports missing P9 engines without falling back to builtins', () => {
     const preset: BrushPreset = {
       id: 'missing-engine-preset',

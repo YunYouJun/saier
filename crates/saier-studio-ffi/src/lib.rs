@@ -387,7 +387,15 @@ impl SaierStudioHandle {
             });
 
         if !live_dabs.is_empty() {
-            frame.set_live_brush_assets(&gs.gpu.device, &gs.gpu.queue, live_tip.as_ref(), None);
+            let (pinned_tip, live_dual_tip) = self.ctrl.resolve_live_stroke_tips();
+            let effective_live_tip = pinned_tip.or(live_tip);
+            frame.set_live_brush_assets_with_dual_tip(
+                &gs.gpu.device,
+                &gs.gpu.queue,
+                effective_live_tip.as_ref(),
+                None,
+                live_dual_tip.as_ref(),
+            );
             frame.stamp_live_dabs(
                 &gs.gpu.device,
                 &gs.gpu.queue,

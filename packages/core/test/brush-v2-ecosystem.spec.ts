@@ -657,4 +657,218 @@ describe('brush v2 engine, bitmap assets, packages & marketplace', () => {
     expect(reserializedLegacy).not.toContain('impastoDepth')
     expect(reserializedLegacy).not.toContain('impastoGloss')
   })
+
+  it('roundtrips, clamps, and embeds custom bitmap dualTipId assets for M9-03 color dynamics & dual brush in .saierbrush', () => {
+    const dualTip: BrushTip = {
+      id: 'dual-grain-tip',
+      name: 'Dual Grain Tip',
+      shape: 'bitmap',
+      hardness: 0,
+      width: 4,
+      height: 4,
+      alpha: new Uint8Array(16).fill(180),
+      custom: true,
+    }
+    const preset: BrushPreset = {
+      id: 'color-dual-brush',
+      name: 'Color Dual Brush',
+      engine: 'simple',
+      tipId: 'round-soft',
+      size: 26,
+      opacity: 0.9,
+      spacing: 0.25,
+      hardness: 0.4,
+      fgBgJitter: 0.35,
+      colorPressureShift: -0.6,
+      colorVelocityShift: 0.45,
+      dualTipId: dualTip.id,
+      dualTipScale: 1.75,
+      dualTipScatter: 0.9,
+      dualTipRotation: 1.25,
+      dualTipStrength: 0.7,
+      dualTipBlend: 'subtract',
+    }
+
+    const pkg = createBrushPackage([preset], { tips: [dualTip] })
+    expect(pkg.presets[0]?.capabilities).toContain('color-jitter')
+    expect(pkg.presets[0]?.capabilities).toContain('dual-brush')
+    expect(pkg.assets?.tips?.map(t => t.id)).toEqual(['dual-grain-tip'])
+
+    const json = serializeBrushPackage(pkg)
+    clearCustomBrushTips()
+
+    const parsed = parseBrushPackage(json)
+    expect(parsed.tips).toHaveLength(1)
+    expect(parsed.tips[0]?.id).toBe('dual-grain-tip')
+    expect(parsed.presets[0]).toMatchObject({
+      fgBgJitter: 0.35,
+      colorPressureShift: -0.6,
+      colorVelocityShift: 0.45,
+      dualTipId: 'dual-grain-tip',
+      dualTipScale: 1.75,
+      dualTipScatter: 0.9,
+      dualTipRotation: 1.25,
+      dualTipStrength: 0.7,
+      dualTipBlend: 'subtract',
+    })
+
+    const clampedJson = JSON.stringify({
+      format: 'saier.brush-package.v1',
+      version: 1,
+      packageId: 'm9-03-clamped-pack',
+      name: 'M9-03 Clamped Pack',
+      license: 'CC0-1.0',
+      presets: [
+        {
+          id: 'm9-03-clamped',
+          name: 'M9-03 Clamped',
+          engine: 'simple',
+          tipId: 'round-soft',
+          size: 24,
+          opacity: 0.9,
+          spacing: 0.2,
+          hardness: 0.4,
+          fgBgJitter: 1.8,
+          colorPressureShift: -2.5,
+          colorVelocityShift: 3.2,
+          dualTipId: '  dual-grain-tip  ',
+          dualTipScale: 0.01,
+          dualTipScatter: 5.5,
+          dualTipRotation: -2.1,
+          dualTipStrength: 1.4,
+          dualTipBlend: 'invalid-blend',
+        },
+        {
+          id: 'm9-03-clamped-upper',
+          name: 'M9-03 Clamped Upper',
+          engine: 'simple',
+          tipId: 'round-soft',
+          size: 24,
+          opacity: 0.9,
+          spacing: 0.2,
+          hardness: 0.4,
+          fgBgJitter: -0.3,
+          colorPressureShift: 2.5,
+          colorVelocityShift: -3.2,
+          dualTipId: '   ',
+          dualTipScale: 9,
+          dualTipScatter: -1,
+          dualTipStrength: -0.5,
+          dualTipBlend: 'min',
+        },
+      ],
+    })
+
+    const parsedClamped = parseBrushPackage(clampedJson)
+    expect(parsedClamped.presets[0]).toMatchObject({
+      fgBgJitter: 1,
+      colorPressureShift: -1,
+      colorVelocityShift: 1,
+      dualTipId: 'dual-grain-tip',
+      dualTipScale: 0.1,
+      dualTipScatter: 2,
+      dualTipRotation: -2.1,
+      dualTipStrength: 1,
+    })
+    expect('dualTipBlend' in parsedClamped.presets[0]!).toBe(false)
+
+    expect(parsedClamped.presets[1]).toMatchObject({
+      fgBgJitter: 0,
+      colorPressureShift: 1,
+      colorVelocityShift: -1,
+      dualTipScale: 4,
+      dualTipScatter: 0,
+      dualTipStrength: 0,
+      dualTipBlend: 'min',
+    })
+    expect('dualTipId' in parsedClamped.presets[1]!).toBe(false)
+  })
+
+  it('clamps hue/saturation/lightness jitter and roundtrips lossless 64-bit seedHex in .saierbrush', () => {
+    const seededPreset: BrushPreset = {
+      id: 'seeded-64bit',
+      name: 'Seeded 64-bit',
+      engine: 'simple',
+      tipId: 'round-soft',
+      size: 20,
+      opacity: 0.9,
+      spacing: 0.25,
+      hardness: 0.4,
+      seedHex: '9e3779b97f4a7c15',
+    }
+    const pkg = createBrushPackage([seededPreset])
+    const parsed = parseBrushPackage(serializeBrushPackage(pkg))
+    expect(parsed.presets[0]?.seedHex).toBe('9e3779b97f4a7c15')
+    expect(parsed.presets[0]?.seed).toBe(0x7F4A7C15)
+
+    const clampedJson = JSON.stringify({
+      format: 'saier.brush-package.v1',
+      version: 1,
+      packageId: 'hsl-seed-clamped',
+      name: 'HSL Seed Clamped',
+      license: 'CC0-1.0',
+      presets: [
+        {
+          id: 'hsl-clamped',
+          name: 'HSL Clamped',
+          engine: 'simple',
+          tipId: 'round-soft',
+          size: 16,
+          opacity: 1,
+          spacing: 0.2,
+          hardness: 0.5,
+          hueJitter: 2,
+          saturationJitter: -0.5,
+          lightnessJitter: 3,
+          seed: 1,
+          seedHex: '9E3779B97F4A7C15',
+        },
+        {
+          id: 'hsl-negative-seed',
+          name: 'HSL Negative Seed',
+          engine: 'simple',
+          tipId: 'round-soft',
+          size: 16,
+          opacity: 1,
+          spacing: 0.2,
+          hardness: 0.5,
+          hueJitter: -1,
+          saturationJitter: 1.5,
+          lightnessJitter: -0.2,
+          seed: -42,
+          seedHex: 'invalid-hex',
+        },
+        {
+          id: 'numeric-seed-overflow',
+          name: 'Numeric Seed Overflow',
+          engine: 'simple',
+          tipId: 'round-soft',
+          size: 16,
+          opacity: 1,
+          spacing: 0.2,
+          hardness: 0.5,
+          seed: 1e20,
+        },
+      ],
+    })
+
+    const parsedClamped = parseBrushPackage(clampedJson)
+    expect(parsedClamped.presets[0]).toMatchObject({
+      hueJitter: 1,
+      saturationJitter: 0,
+      lightnessJitter: 1,
+      seed: 0x7F4A7C15,
+      seedHex: '9e3779b97f4a7c15',
+    })
+    expect(parsedClamped.presets[1]).toMatchObject({
+      hueJitter: 0,
+      saturationJitter: 1,
+      lightnessJitter: 0,
+      seed: 0,
+    })
+    expect('seedHex' in parsedClamped.presets[1]!).toBe(false)
+    expect(parsedClamped.presets[2]).toMatchObject({
+      seed: 0xFFFFFFFF,
+    })
+  })
 })

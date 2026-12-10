@@ -4,11 +4,81 @@ struct LiveDabUniforms {
     paper_size: vec2<u32>,
     has_tip: u32,
     has_paper: u32,
+    dual_tip_size: vec2<u32>,
+    has_dual_tip: u32,
+    _pad: u32,
 };
 
 @group(0) @binding(0) var<uniform> u: LiveDabUniforms;
 @group(0) @binding(1) var tip_tex: texture_2d<f32>;
 @group(0) @binding(2) var paper_tex: texture_2d<f32>;
+@group(0) @binding(3) var dual_tip_tex: texture_2d<f32>;
+
+fn sample_dual_tip(
+    dx: f32,
+    dy: f32,
+    radius: f32,
+    dual_scale: f32,
+    dual_rotation: f32,
+    dual_offset: vec2<f32>,
+    dual_tip_size: vec2<u32>,
+) -> f32 {
+    let w = i32(dual_tip_size.x);
+    let h = i32(dual_tip_size.y);
+    if (w <= 0 || h <= 0) {
+        return 0.0;
+    }
+    if (w == 1 && h == 1) {
+        return textureLoad(dual_tip_tex, vec2<i32>(0, 0), 0).r;
+    }
+    let period = max(2.0 * radius * clamp(dual_scale, 0.1, 4.0), 1.0);
+    let sin_r = sin(dual_rotation);
+    let cos_r = cos(dual_rotation);
+    let rx = dx * cos_r + dy * sin_r;
+    let ry = -dx * sin_r + dy * cos_r;
+    let u_coord = fract(rx / period + 0.5 + dual_offset.x);
+    let v_coord = fract(ry / period + 0.5 + dual_offset.y);
+    let fu = u_coord * f32(w) - 0.5;
+    let fv = v_coord * f32(h) - 0.5;
+    let ix0 = i32(floor(fu));
+    let iy0 = i32(floor(fv));
+    let fx = clamp(fu - f32(ix0), 0.0, 1.0);
+    let fy = clamp(fv - f32(iy0), 0.0, 1.0);
+    let x0 = ((ix0 % w) + w) % w;
+    let y0 = ((iy0 % h) + h) % h;
+    let x1 = (x0 + 1) % w;
+    let y1 = (y0 + 1) % h;
+
+    let a00 = textureLoad(dual_tip_tex, vec2<i32>(x0, y0), 0).r;
+    let a10 = textureLoad(dual_tip_tex, vec2<i32>(x1, y0), 0).r;
+    let a01 = textureLoad(dual_tip_tex, vec2<i32>(x0, y1), 0).r;
+    let a11 = textureLoad(dual_tip_tex, vec2<i32>(x1, y1), 0).r;
+    let top = a00 + (a10 - a00) * fx;
+    let bot = a01 + (a11 - a01) * fx;
+    return clamp(top + (bot - top) * fy, 0.0, 1.0);
+}
+
+fn combine_dual_brush_alpha(primary: f32, secondary: f32, strength: f32, mode: u32) -> f32 {
+    let s = clamp(strength, 0.0, 1.0);
+    if (s <= 1e-4) {
+        return primary;
+    }
+    if (mode == 0u) {
+        return primary * (1.0 - s + s * secondary);
+    } else if (mode == 1u) {
+        return clamp(primary - secondary * s, 0.0, 1.0);
+    } else if (mode == 2u) {
+        return primary + (min(primary, secondary) - primary) * s;
+    } else {
+        var ov: f32;
+        if (primary < 0.5) {
+            ov = 2.0 * primary * secondary;
+        } else {
+            ov = 1.0 - 2.0 * (1.0 - primary) * (1.0 - secondary);
+        }
+        return clamp(primary + (ov - primary) * s, 0.0, 1.0);
+    }
+}
 
 struct DabInstance {
     @location(0) pos_rad: vec4<f32>,  // x, y, radius, opacity
@@ -16,6 +86,7 @@ struct DabInstance {
     @location(2) shape_wet: vec4<f32>, // roundness, rotation, wet_edge, dilution
     @location(3) tex_params: vec3<f32>, // texture_strength, texture_scale, texture_edge_only
     @location(4) flags: u32,
+    @location(5) dual_params: vec4<f32>, // dual_scale, dual_rotation, dual_offset_x, dual_offset_y
 };
 
 struct VsOut {
@@ -26,6 +97,7 @@ struct VsOut {
     @location(3) shape_wet: vec4<f32>,
     @location(4) tex_params: vec3<f32>,
     @location(5) @interpolate(flat) flags: u32,
+    @location(6) dual_params: vec4<f32>,
 };
 
 @vertex
@@ -55,6 +127,7 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: DabInstance) -> VsOut {
     out.shape_wet = inst.shape_wet;
     out.tex_params = inst.tex_params;
     out.flags = inst.flags;
+    out.dual_params = inst.dual_params;
     return out;
 }
 
@@ -101,6 +174,24 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
     if (falloff <= 0.0) {
         discard;
+    }
+
+    let dual_strength = f32((in.flags >> 24u) & 0xffu) / 255.0;
+    if (u.has_dual_tip != 0u && dual_strength > 1e-4) {
+        let dual_blend = (in.flags >> 5u) & 0x3u;
+        let sec_a = sample_dual_tip(
+            d.x,
+            d.y,
+            r,
+            in.dual_params.x,
+            in.dual_params.y,
+            in.dual_params.zw,
+            u.dual_tip_size,
+        );
+        falloff = combine_dual_brush_alpha(falloff, sec_a, dual_strength, dual_blend);
+        if (falloff <= 0.0) {
+            discard;
+        }
     }
 
     let wet_edge = clamp(in.shape_wet.z, 0.0, 1.0);

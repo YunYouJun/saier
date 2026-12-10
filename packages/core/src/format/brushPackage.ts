@@ -152,6 +152,13 @@ export function createBrushPackage(
         tipAssets.push(encodeBitmapAsset(tip.id, tip.name, 'tip', tip.width, tip.height, tip.alpha, tip.sha256))
     }
 
+    if (preset.dualTipId && !seenTips.has(preset.dualTipId)) {
+      seenTips.add(preset.dualTipId)
+      const dualTip = providedTips.get(preset.dualTipId) ?? getBrushTip(preset.dualTipId)
+      if (dualTip.shape === 'bitmap' && dualTip.width && dualTip.height && dualTip.alpha)
+        tipAssets.push(encodeBitmapAsset(dualTip.id, dualTip.name, 'tip', dualTip.width, dualTip.height, dualTip.alpha, dualTip.sha256))
+    }
+
     if (preset.paperTextureId && !seenTextures.has(preset.paperTextureId)) {
       seenTextures.add(preset.paperTextureId)
       const texture = providedTextures.get(preset.paperTextureId) ?? getPaperTexture(preset.paperTextureId)
@@ -418,6 +425,13 @@ export function normalizeBrushPresetRecord(value: unknown): BrushPreset | undefi
     'hueJitter',
     'saturationJitter',
     'lightnessJitter',
+    'fgBgJitter',
+    'colorPressureShift',
+    'colorVelocityShift',
+    'dualTipScale',
+    'dualTipScatter',
+    'dualTipRotation',
+    'dualTipStrength',
     'seed',
     'smudge',
     'colorAmount',
@@ -456,6 +470,12 @@ export function normalizeBrushPresetRecord(value: unknown): BrushPreset | undefi
       (preset as unknown as Record<string, unknown>)[field] = val
   }
 
+  if (preset.hueJitter !== undefined)
+    preset.hueJitter = clamp01(preset.hueJitter)
+  if (preset.saturationJitter !== undefined)
+    preset.saturationJitter = clamp01(preset.saturationJitter)
+  if (preset.lightnessJitter !== undefined)
+    preset.lightnessJitter = clamp01(preset.lightnessJitter)
   if (preset.pigmentMix !== undefined)
     preset.pigmentMix = clamp01(preset.pigmentMix)
   if (preset.pigmentLuminancePreserve !== undefined)
@@ -472,6 +492,42 @@ export function normalizeBrushPresetRecord(value: unknown): BrushPreset | undefi
     preset.impastoDepth = clamp01(preset.impastoDepth)
   if (preset.impastoGloss !== undefined)
     preset.impastoGloss = clamp01(preset.impastoGloss)
+  if (preset.fgBgJitter !== undefined)
+    preset.fgBgJitter = clamp01(preset.fgBgJitter)
+  if (preset.colorPressureShift !== undefined)
+    preset.colorPressureShift = clampRange(preset.colorPressureShift, -1, 1)
+  if (preset.colorVelocityShift !== undefined)
+    preset.colorVelocityShift = clampRange(preset.colorVelocityShift, -1, 1)
+  if (preset.dualTipScale !== undefined)
+    preset.dualTipScale = clampRange(preset.dualTipScale, 0.1, 4)
+  if (preset.dualTipScatter !== undefined)
+    preset.dualTipScatter = clampRange(preset.dualTipScatter, 0, 2)
+  if (preset.dualTipStrength !== undefined)
+    preset.dualTipStrength = clamp01(preset.dualTipStrength)
+  if (preset.seed !== undefined) {
+    const clamped = clampRange(Math.trunc(preset.seed), 0, 0xFFFFFFFF)
+    preset.seed = clamped === 0 ? 0 : clamped
+  }
+
+  const seedHexRaw = nonEmptyString(record.seedHex)
+  if (seedHexRaw && /^[0-9a-f]{1,16}$/i.test(seedHexRaw)) {
+    const normalizedHex = seedHexRaw.toLowerCase()
+    preset.seedHex = normalizedHex
+    // Always derive low-32 seed from seedHex when present so TS matches Rust seedHex precedence.
+    preset.seed = Number(BigInt(`0x${normalizedHex}`) & 0xFFFFFFFFn)
+  }
+
+  const dualTipId = nonEmptyString(record.dualTipId)
+  if (dualTipId)
+    preset.dualTipId = dualTipId
+  if (
+    record.dualTipBlend === 'multiply'
+    || record.dualTipBlend === 'subtract'
+    || record.dualTipBlend === 'min'
+    || record.dualTipBlend === 'overlay'
+  ) {
+    preset.dualTipBlend = record.dualTipBlend
+  }
 
   if (typeof record.angleFollow === 'boolean')
     preset.angleFollow = record.angleFollow
@@ -739,9 +795,13 @@ function finiteNumber(value: unknown): number | undefined {
 }
 
 function clamp01(value: number): number {
-  if (value < 0)
-    return 0
-  if (value > 1)
-    return 1
+  return clampRange(value, 0, 1)
+}
+
+function clampRange(value: number, min: number, max: number): number {
+  if (value < min)
+    return min
+  if (value > max)
+    return max
   return value
 }

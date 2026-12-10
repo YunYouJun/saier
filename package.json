@@ -60,6 +60,7 @@
     "studio:macos:native:app": "bash scripts/bundle-macos-native.sh --open",
     "studio:macos:native:release": "bash scripts/bundle-macos-native.sh --release --zip --dmg",
     "studio:win:desktop": "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/bundle-windows-studio.ps1 -Run",
+    "studio:win:test": "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/test-windows-studio.ps1",
     "studio:win:bundle": "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/bundle-windows-studio.ps1 -Zip -Installer",
     "studio:win:release": "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/bundle-windows-studio.ps1 -Release -Zip -Installer",
     "test": "vitest",

@@ -56,6 +56,10 @@ pnpm studio:macos:app          # bundle and launch localized macOS .app
 pnpm studio:macos:native       # build FFI & run native macOS SwiftUI app
 pnpm studio:macos:native:bundle # build native SwiftUI SaierNative.app bundle
 pnpm studio:macos:native:app   # bundle and launch native SwiftUI SaierNative.app
+pnpm studio:win:test            # run Windows clippy + native desktop/MediaFoundation/COM tests
+pnpm studio:win:desktop         # build and launch Windows SDL3 + wgpu + egui desktop studio
+pnpm studio:win:bundle          # package Windows portable .zip and NSIS setup.exe
+pnpm studio:win:release         # build release Windows portable .zip and NSIS setup.exe
 ```
 
 ## Repository Layout

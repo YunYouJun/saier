@@ -188,6 +188,7 @@ title: Studio Pro Roadmap (M5–M10)
   - 在 `crates/saier-command` 新增可撤销 `KernelCommand::SetColorProfile`；在 `crates/saier-storage`（`image_io.rs`、`psd.rs`）落地 **PNG `iCCP`、JPEG `APP2`（`ICC_PROFILE\0`）与 PSD `0x040F`** 导入导出 ICC 识别嵌入及原像素精确转换。
   - 在 `crates/saier-gpu`（`engine.rs`、`canvas_present.wgsl`）与 `apps/macos`（`MetalCanvasView.swift`、`saier-studio-ffi`）打通 `SurfaceColorSpace::DisplayP3` 与 `CAMetalLayer.colorspace = .displayP3` 广色域表面协商，并在呈现片元着色器内实时完成线性工作色域到显示色域变换、CMYK 软打样（Japan Color 2001 / FOGRA39 / SWOP v2 / Uncoated Newsprint，含纸白模拟与渲染意图）与非破坏性色域溢出警告叠加。
   - 在 `crates/saier-studio`（`controller.rs`、`desktop.rs`、`ui_menu.rs`、`ui_egui.rs`）开放「视图 → 色彩管理与校样」完整控制与状态栏快捷开关，导入/转换/软打样/ICC 导出全链路已通过端到端测试与 GPU 读回一致性验证。
+  - **Windows DX12 / `egui-wgpu` 广色域边界**：`saier-gpu::new_for_surface` 为共享 `egui` 桌面 Swapchain 有意保留非 sRGB 8-bit 格式（`Bgra8Unorm`），因为 `egui-wgpu` 会在 `!format.is_srgb()` 时走 `fs_main_gamma_framebuffer`；若在未拆分线性/Gamma UI Pass 的情况下直接切至 `Rgba16Float` + `ExtendedSrgbLinear` 会导致 `egui` 双重 Gamma 偏色（留待后续独立 UI/画布拆分管线再开启 Windows ACM/HDR 16F 输出）。
 
 #### `M7-04` Windows / Linux 零依赖原生视频编码（MediaFoundation） `✅ 已完成`
 
@@ -201,7 +202,8 @@ title: Studio Pro Roadmap (M5–M10)
 - **已落地范围**：
   - **Win32 COM 原生文件对话框**：在 `crates/saier-studio/src/native_dialog.rs` 用零依赖 COM `IFileOpenDialog` / `IFileSaveDialog`（`FOS_PICKFOLDERS`、扩展名过滤器、`HWND` 模态挂靠）彻底替换 `powershell.exe` 子进程，消除打开/保存/选目录的冷启动与终端闪烁；
   - **Win32 系统透明剪贴板**：新增 `crates/saier-studio/src/os_clipboard.rs` 并接入 `StudioController`，支持 `"PNG"` 注册格式与 `CF_DIBV5`（32-bit BGRA Alpha）无损透明双向互贴，并兼容第三方 32-bit `BI_RGB` / `BI_BITFIELDS` / 24-bit DIB 导入；
-  - **单实例与发版闭环**：新增 `crates/saier-studio/src/single_instance.rs`，通过会话隔离的 Named Pipe + 互斥锁将资源管理器双击 `.saier` / `.saierbrush` / `.psd` / 图片路由至已有窗口新开标签页；统一 `.github/workflows/studio-release.yml` 复用 `scripts/bundle-windows-studio.ps1` 与 `windows-installer.nsi` 同时产出便携 `.zip` 与 NSIS `setup.exe`（补齐 `.saier` / `.saierbrush` / `.psd` 关联、`windowsX64Installer` 清单字段及 `package.json` `studio:win*` 脚本）。
+  - **单实例与发版闭环**：新增 `crates/saier-studio/src/single_instance.rs`，通过会话隔离的 Named Pipe + 互斥锁将资源管理器双击 `.saier` / `.saierbrush` / `.psd` / 图片路由至已有窗口新开标签页；统一 `.github/workflows/studio-release.yml` 复用 `scripts/bundle-windows-studio.ps1` 与 `windows-installer.nsi` 同时产出便携 `.zip` 与 NSIS `setup.exe`（补齐 `.saier` / `.saierbrush` / `.psd` / `.sai2` 关联、`windowsX64Installer` 清单字段及 `package.json` `studio:win*` 脚本）。
+  - **Windows 自动化验证矩阵与实机边界**：Windows 原生验证矩阵（clippy、MediaFoundation H.264 MP4、COM 文件对话框、PNG/`CF_DIBV5` 透明剪贴板、Named Pipe 单实例、Wintab ABI、DX12 GPU parity 与性能基准）现已通过 `pnpm studio:win:test`（`-IncludeGpu` 含 GPU/性能回归）与 `.github/workflows/rust.yml` 自动化覆盖；物理数位板硬件回归（Wacom/XP-Pen/Huion + 混合 DPI）、真实 SAI2 导出的 `.sai2` 样本交叉验证与 CJK IME 候选框定位仍作为实机手工清单保留。
 
 ---
 

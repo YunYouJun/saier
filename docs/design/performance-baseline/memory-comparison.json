@@ -89,7 +89,7 @@
       "app": "Saier Studio (Rust + wgpu)",
       "installerSize": "~9.6 MB macOS .dmg / ~8.7 MB Windows .zip / ~4.1 MB CLI",
       "tileFormat": "Sparse 256x256 RGBA16F (512 KiB/tile allocated on touch)",
-      "status": "TBD — run `pnpm perf:memory --sample-process <pid|name> --save` or `pnpm perf:memory --run-saier-self-check --save` to record local RSS."
+      "status": "Windows headless self-check peak Working Set recorded (208.67 MiB on 8192x8192 Vulkan/RTX 4080); interactive GUI S1/S2/S3 scenarios remain capturable via `pnpm perf:memory --sample-process <pid|name> --save`."
     },
     "webCore": {
       "app": "Saier Web (@saier/core + PixiJS v8)",
@@ -105,12 +105,25 @@
       "sourceType": "measured-engine-only",
       "capturedAt": "2026-07-06T08:29:40.721Z",
       "platform": "Windows NT 10.0 x64 (Chromium 149)",
-      "engineSurfaceMiB": 2.0,
-      "engineUndoMiB": 50.0,
-      "engineTotalMiB": 52.0,
+      "engineSurfaceMiB": 2,
+      "engineUndoMiB": 50,
+      "engineTotalMiB": 52,
       "browserBytesMiB": 87.45,
       "driftAfterCapBytes": 0,
       "notes": "Extracted from latest.json (4096x4096, 32 strokes, 13140 dabs, 4 allocated tiles, 25-step undo cap). Engine buffers stay capped at 52.0 MiB with 0 B drift; browser shell overhead is measured separately via browserBytes (~87.45 MiB)."
+    },
+    {
+      "id": "saier-studio-self-check-2026-12-10",
+      "app": "Saier Studio (headless self-check)",
+      "scenario": "S1-idle-4k",
+      "sourceType": "measured-process-rss",
+      "capturedAt": "2026-12-10T12:19:05.248Z",
+      "platform": "win32 10.0.22631 (x64)",
+      "cpuModel": "13th Gen Intel(R) Core(TM) i9-13900K",
+      "totalRamGiB": 31.72,
+      "peakMiB": 208.67,
+      "wallMs": 2021,
+      "notes": "Measured via Win32 K32GetProcessMemoryInfo PeakWorkingSetSize (8192x8192 Vulkan, NVIDIA GeForce RTX 4080)."
     }
   ]
 }

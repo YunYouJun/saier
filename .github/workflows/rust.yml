@@ -10,6 +10,9 @@ on:
       - 'schemas/**'
       - scripts/bundle-macos-native.sh
       - scripts/bundle-macos-studio.sh
+      - scripts/bundle-windows-studio.ps1
+      - scripts/test-windows-studio.ps1
+      - scripts/windows-installer.nsi
       - Cargo.toml
       - Cargo.lock
       - rust-toolchain.toml
@@ -24,6 +27,9 @@ on:
       - 'schemas/**'
       - scripts/bundle-macos-native.sh
       - scripts/bundle-macos-studio.sh
+      - scripts/bundle-windows-studio.ps1
+      - scripts/test-windows-studio.ps1
+      - scripts/windows-installer.nsi
       - Cargo.toml
       - Cargo.lock
       - rust-toolchain.toml
@@ -109,7 +115,7 @@ jobs:
 
   windows-desktop-check:
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
 
     steps:
       - name: Checkout
@@ -120,6 +126,7 @@ jobs:
         with:
           toolchain: 1.100.1
           targets: x86_64-pc-windows-msvc
+          components: clippy
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
@@ -142,8 +149,10 @@ jobs:
           $sdlLibDir = $libFile.Directory.FullName
           "LIB=$sdlLibDir;$env:LIB" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "RUSTFLAGS=-L native=$sdlLibDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $sdlLibDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - name: Check Windows desktop target and storage hard-link tests
+      - name: Run Windows clippy and native studio test matrix
+        shell: pwsh
         run: |
-          cargo check -p saier-studio --features desktop --all-targets
-          cargo test -p saier-storage --test storage_tests
+          $sdlWork = Join-Path $env:RUNNER_TEMP 'sdl3-vc'
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/test-windows-studio.ps1 -Sdl3Dir $sdlWork

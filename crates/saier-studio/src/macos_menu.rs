@@ -12,6 +12,7 @@ use saier_studio::rulers::{RulerMode, SymmetryMode};
 use crate::ui_egui::UiRuntimeState;
 
 /// Commands emitted by the native macOS `NSMenu` bar and resolved in the desktop event loop.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NativeMenuCommand {
     // App menu
@@ -137,6 +138,7 @@ pub enum NativeMenuCommand {
     OpenCrashLogsDir,
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Clone, Debug)]
 pub(crate) struct MenuEntrySpec {
     pub(crate) command: NativeMenuCommand,

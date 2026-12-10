@@ -2513,10 +2513,14 @@ fn phase4_stylus_backend_selector_prefs_roundtrip_and_sdl_hints() {
     #[cfg(target_os = "windows")]
     {
         assert!(supported_backends().contains(&StylusBackendPref::WindowsInk));
-        assert!(!supported_backends().contains(&StylusBackendPref::Wintab));
+        assert!(supported_backends().contains(&StylusBackendPref::Wintab));
         assert_eq!(
             resolve_effective_backend(StylusBackendPref::WindowsInk),
             StylusBackendPref::WindowsInk
+        );
+        assert_eq!(
+            resolve_effective_backend(StylusBackendPref::Wintab),
+            StylusBackendPref::Wintab
         );
     }
     #[cfg(not(target_os = "windows"))]

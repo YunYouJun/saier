@@ -19,6 +19,8 @@ use crate::ui_egui::{
     theme_accent_color, UiRuntimeState,
 };
 use crate::ui_icons::decode_yunhui_dock_icon_rgba;
+#[cfg(target_os = "windows")]
+use crate::windows_tablet::WindowsTabletHost;
 use saier_studio::controller::{
     ActivePopover, ActiveTool, StudioAction, StudioController, CANVAS_H, CANVAS_W,
 };
@@ -27,7 +29,8 @@ use saier_studio::cursor::{
     CanvasNavState, StudioCursor,
 };
 use saier_studio::diagnostics::{
-    record_display_info, record_input_event, InputTraceEntry, RuntimeDisplayInfo,
+    record_display_info, record_input_event, record_stylus_info, InputTraceEntry,
+    RuntimeDisplayInfo,
 };
 use saier_studio::display_metrics::{
     canvas_rect_to_scissor_px, compute_initial_window_size, validate_restored_window_rect,
@@ -39,8 +42,21 @@ use saier_studio::frame_pacing::{
 use saier_studio::i18n::Locale;
 use saier_studio::keymap::{KeyChord, KeyCodeName, KeyCommand};
 use saier_studio::platform_ux::TopMenuMnemonic;
-use saier_studio::pointer_filter::{PenMotionAction, PointerGuard, RectBounds};
+use saier_studio::pointer_filter::{
+    ActivePointerSource, PenMotionAction, PointerGuard, RectBounds,
+};
 use saier_studio::prefs::{PenButtonAction, StudioPreferences, WindowGeometryPrefs};
+#[cfg(target_os = "windows")]
+use saier_studio::stylus_backend::ActiveStylusDriver;
+#[cfg(not(target_os = "windows"))]
+use saier_studio::stylus_backend::StylusRuntimeInfo;
+use saier_studio::stylus_backend::{
+    mouse_press_matches_recent_wintab_barrel, resolve_post_barrel_contact,
+    sample_screen_px_to_logical, step_driver_switch_tip_suppression,
+    wintab_sample_matches_pending_mouse, DeferredMouseKeyUp, DeferredMouseModifiers,
+    PendingWintabMouseDown, TabletButtonTracker, TipSuppressionMode, WindowsTabletEvent,
+    WintabMouseButton,
+};
 use saier_studio::APP_IDENTIFIER;
 
 #[cfg(target_os = "windows")]
@@ -61,8 +77,10 @@ struct DesktopInputState {
     ctrl_held: bool,
     gui_held: bool,
     panning: bool,
+    mouse_pan_active: bool,
     rotating: bool,
     eyedropper_active: bool,
+    mouse_eyedropper_active: bool,
     resizing_brush: bool,
     scrub_zooming: bool,
     gesture_anchor: [f32; 2],
@@ -70,10 +88,26 @@ struct DesktopInputState {
     last_pan_pos: [f32; 2],
     pen_tilt_x: f32,
     pen_tilt_y: f32,
+    pending_pen_down_sample: Option<(f32, f32, f32)>,
+    pending_wintab_mouse_downs: [Option<PendingWintabMouseDown>; 3],
+    last_wintab_tip_press: Option<(f32, f32, u64)>,
+    last_wintab_barrel_press: Option<(f32, f32, u64)>,
+    pending_wintab_key_commands: Vec<KeyCommand>,
     pen_eraser_override_prev_tool: Option<ActiveTool>,
     pen_button_eraser_prev_tool: Option<ActiveTool>,
     active_pen_button: Option<(u8, PenButtonAction)>,
+    sdl_barrel_interrupted_pos: Option<[f32; 2]>,
+    native_barrel_interrupted_pos: Option<[f32; 2]>,
+    raw_tip_in_contact: bool,
+    tip_suppression: TipSuppressionMode,
+    pen_ui_button_down: bool,
+    mouse_left_pushed_to_egui: bool,
+    mouse_right_pushed_to_egui: bool,
+    mouse_middle_pushed_to_egui: bool,
+    window_focused: bool,
+    tablet_buttons: TabletButtonTracker,
     pointer_guard: PointerGuard,
+    last_native_hover_pos: Option<[f32; 2]>,
     last_hover_trace_ms: u64,
     running: bool,
     raw_egui_events: Vec<egui::Event>,
@@ -88,8 +122,10 @@ impl Default for DesktopInputState {
             ctrl_held: false,
             gui_held: false,
             panning: false,
+            mouse_pan_active: false,
             rotating: false,
             eyedropper_active: false,
+            mouse_eyedropper_active: false,
             resizing_brush: false,
             scrub_zooming: false,
             gesture_anchor: [0.0, 0.0],
@@ -97,10 +133,26 @@ impl Default for DesktopInputState {
             last_pan_pos: [0.0, 0.0],
             pen_tilt_x: 0.0,
             pen_tilt_y: 0.0,
+            pending_pen_down_sample: None,
+            pending_wintab_mouse_downs: [None, None, None],
+            last_wintab_tip_press: None,
+            last_wintab_barrel_press: None,
+            pending_wintab_key_commands: Vec::new(),
             pen_eraser_override_prev_tool: None,
             pen_button_eraser_prev_tool: None,
             active_pen_button: None,
+            sdl_barrel_interrupted_pos: None,
+            native_barrel_interrupted_pos: None,
+            raw_tip_in_contact: false,
+            tip_suppression: TipSuppressionMode::None,
+            pen_ui_button_down: false,
+            mouse_left_pushed_to_egui: false,
+            mouse_right_pushed_to_egui: false,
+            mouse_middle_pushed_to_egui: false,
+            window_focused: true,
+            tablet_buttons: TabletButtonTracker::default(),
             pointer_guard: PointerGuard::default(),
+            last_native_hover_pos: None,
             last_hover_trace_ms: 0,
             running: true,
             raw_egui_events: Vec::new(),
@@ -162,6 +214,309 @@ fn release_pen_button_override(
     }
 }
 
+fn barrel_button_owns_gesture(input: &DesktopInputState) -> bool {
+    matches!(
+        input.active_pen_button,
+        Some((
+            _,
+            PenButtonAction::PanCanvas
+                | PenButtonAction::BrushResize
+                | PenButtonAction::Eyedropper
+                | PenButtonAction::Undo
+        ))
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_pen_button_down(
+    button: u8,
+    x: f32,
+    y: f32,
+    vw: f32,
+    vh: f32,
+    ctrl: &mut StudioController,
+    input: &mut DesktopInputState,
+    pacer: &mut DesktopFramePacer,
+) {
+    release_pen_button_override(input, ctrl, vw, vh);
+    let action = ctrl.pen_button_action(button);
+    if matches!(
+        action,
+        PenButtonAction::Eyedropper | PenButtonAction::PanCanvas | PenButtonAction::BrushResize
+    ) {
+        input.panning = false;
+        input.mouse_pan_active = false;
+        input.rotating = false;
+        input.scrub_zooming = false;
+        input.eyedropper_active = false;
+        input.mouse_eyedropper_active = false;
+        ctrl.set_eyedropper_loupe(None);
+        input.resizing_brush = false;
+        ctrl.set_brush_resize_preview(None);
+    }
+    match action {
+        PenButtonAction::Eyedropper => {
+            input.active_pen_button = Some((button, action));
+            input.eyedropper_active = true;
+            sync_nav_state(input, ctrl);
+            ctrl.apply_action(StudioAction::PickColorAtScreen(x, y), vw, vh);
+        }
+        PenButtonAction::PanCanvas => {
+            input.active_pen_button = Some((button, action));
+            input.panning = true;
+            input.last_pan_pos = [x, y];
+            sync_nav_state(input, ctrl);
+        }
+        PenButtonAction::BrushResize => {
+            input.active_pen_button = Some((button, action));
+            let start_r = ctrl.view_model().brush_radius;
+            input.resizing_brush = true;
+            input.gesture_anchor = [x, y];
+            input.gesture_start_value = start_r;
+            ctrl.set_brush_resize_preview(Some(([x, y], start_r)));
+            sync_nav_state(input, ctrl);
+        }
+        PenButtonAction::ToggleEraser => {
+            input.active_pen_button = Some((button, action));
+            let current_tool = ctrl.tool();
+            if current_tool != ActiveTool::Eraser {
+                input.pen_button_eraser_prev_tool = Some(current_tool);
+                ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Eraser), vw, vh);
+            }
+        }
+        PenButtonAction::Undo => {
+            input.active_pen_button = Some((button, action));
+            ctrl.apply_action(StudioAction::Undo, vw, vh);
+        }
+        PenButtonAction::None => {}
+    }
+    pacer.request_redraw();
+}
+
+fn apply_pen_button_up(
+    button: u8,
+    vw: f32,
+    vh: f32,
+    ctrl: &mut StudioController,
+    input: &mut DesktopInputState,
+    pacer: &mut DesktopFramePacer,
+) {
+    if input.active_pen_button.is_some_and(|(b, _)| b == button) {
+        release_pen_button_override(input, ctrl, vw, vh);
+        pacer.request_redraw();
+    }
+}
+
+fn finish_pen_ui_press(input: &mut DesktopInputState, pos: Pos2) {
+    if input.pen_ui_button_down {
+        input.pen_ui_button_down = false;
+        let modifiers = current_egui_modifiers(
+            input.alt_held,
+            input.shift_held,
+            input.ctrl_held,
+            input.gui_held,
+        );
+        input.raw_egui_events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers,
+        });
+    }
+}
+
+fn cancel_egui_buttons(
+    egui_ctx: &egui::Context,
+    input: &mut DesktopInputState,
+    buttons: &[egui::PointerButton],
+) {
+    if buttons.is_empty() {
+        return;
+    }
+    egui_ctx.stop_dragging();
+    let offscreen = Pos2::new(-100_000.0, -100_000.0);
+    let release_pos = egui_ctx.pointer_latest_pos().unwrap_or(offscreen);
+    let modifiers = current_egui_modifiers(
+        input.alt_held,
+        input.shift_held,
+        input.ctrl_held,
+        input.gui_held,
+    );
+    input
+        .raw_egui_events
+        .push(egui::Event::PointerMoved(offscreen));
+    for &button in buttons {
+        input.raw_egui_events.push(egui::Event::PointerButton {
+            pos: release_pos,
+            button,
+            pressed: false,
+            modifiers,
+        });
+    }
+    input.raw_egui_events.push(egui::Event::PointerGone);
+}
+
+fn cancel_pen_ui_press(egui_ctx: &egui::Context, input: &mut DesktopInputState) {
+    if input.pen_ui_button_down {
+        input.pen_ui_button_down = false;
+        cancel_egui_buttons(egui_ctx, input, &[egui::PointerButton::Primary]);
+    }
+}
+
+fn cancel_egui_mouse_presses(egui_ctx: &egui::Context, input: &mut DesktopInputState) {
+    let mut held = Vec::with_capacity(3);
+    if core::mem::take(&mut input.mouse_left_pushed_to_egui) {
+        held.push(egui::PointerButton::Primary);
+    }
+    if core::mem::take(&mut input.mouse_right_pushed_to_egui) {
+        held.push(egui::PointerButton::Secondary);
+    }
+    if core::mem::take(&mut input.mouse_middle_pushed_to_egui) {
+        held.push(egui::PointerButton::Middle);
+    }
+    cancel_egui_buttons(egui_ctx, input, &held);
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+fn reset_active_pen_state(
+    egui_ctx: &egui::Context,
+    ctrl: &mut StudioController,
+    input: &mut DesktopInputState,
+    vw: f32,
+    vh: f32,
+    now_ms: u64,
+    preserve_held_buttons: bool,
+    from_deactivation: bool,
+) -> bool {
+    let had_held_tip = input.raw_tip_in_contact
+        || input.pointer_guard.pen_in_contact()
+        || input.native_barrel_interrupted_pos.is_some()
+        || input.sdl_barrel_interrupted_pos.is_some();
+    cancel_pen_ui_press(egui_ctx, input);
+    if preserve_held_buttons {
+        input.tablet_buttons.suppress_held_until_release();
+    } else {
+        input.tablet_buttons.reset();
+    }
+    let ended = if from_deactivation {
+        input.pointer_guard.on_pen_deactivated(now_ms)
+    } else {
+        input.pointer_guard.on_pen_proximity_out(now_ms)
+    };
+    if ended {
+        end_primary_canvas_gesture(ctrl, input);
+    }
+    release_pen_button_override(input, ctrl, vw, vh);
+    restore_pen_eraser_override(input, ctrl, vw, vh);
+    input.pen_tilt_x = 0.0;
+    input.pen_tilt_y = 0.0;
+    input.pending_pen_down_sample = None;
+    if from_deactivation {
+        input.pending_wintab_mouse_downs = [None, None, None];
+        input.last_wintab_tip_press = None;
+        input.last_wintab_barrel_press = None;
+    }
+    input.last_native_hover_pos = None;
+    input.sdl_barrel_interrupted_pos = None;
+    input.native_barrel_interrupted_pos = None;
+    input.raw_tip_in_contact = false;
+    if preserve_held_buttons
+        && from_deactivation
+        && had_held_tip
+        && input.tip_suppression == TipSuppressionMode::None
+    {
+        input.tip_suppression = TipSuppressionMode::UntilReleaseOrFreshContact;
+    }
+    ctrl.set_pen_tilt(0.0, 0.0);
+    let _ = flush_pending_wintab_key_commands_if_ready(vw, vh, ctrl, input);
+    ended
+}
+
+#[cfg(target_os = "windows")]
+fn reset_pen_for_driver_switch(
+    egui_ctx: &egui::Context,
+    ctrl: &mut StudioController,
+    input: &mut DesktopInputState,
+    vw: f32,
+    vh: f32,
+    now_ms: u64,
+) {
+    let had_held_tip = input.raw_tip_in_contact
+        || input.pointer_guard.pen_in_contact()
+        || input.native_barrel_interrupted_pos.is_some()
+        || input.sdl_barrel_interrupted_pos.is_some();
+    let _ = reset_active_pen_state(egui_ctx, ctrl, input, vw, vh, now_ms, true, true);
+    input.tablet_buttons.suppress_held_on_driver_switch();
+    if had_held_tip || input.tip_suppression != TipSuppressionMode::None {
+        input.tip_suppression = TipSuppressionMode::UntilReleaseOrFreshContact;
+    }
+}
+
+fn should_process_native_hover(
+    last_hover: Option<[f32; 2]>,
+    x: f32,
+    y: f32,
+    has_button_transitions: bool,
+) -> bool {
+    has_button_transitions || last_hover.is_none_or(|[lx, ly]| (x - lx).hypot(y - ly) >= 0.05)
+}
+
+fn clear_nav_gestures_on_key_up(
+    input: &mut DesktopInputState,
+    ctrl: &mut StudioController,
+    released_space: bool,
+) {
+    let pen_panning = matches!(
+        input.active_pen_button,
+        Some((_, PenButtonAction::PanCanvas))
+    );
+    let pen_resizing = matches!(
+        input.active_pen_button,
+        Some((_, PenButtonAction::BrushResize))
+    );
+    if released_space {
+        input.space_held = false;
+        if !pen_panning && !input.mouse_pan_active {
+            input.panning = false;
+        }
+        input.rotating = false;
+        input.scrub_zooming = false;
+    }
+    if !input.alt_held {
+        input.rotating = false;
+        if input.resizing_brush && !pen_resizing {
+            input.resizing_brush = false;
+            ctrl.set_brush_resize_preview(None);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn sync_wintab_barrel_suppression(
+    windows_tablet: &WindowsTabletHost,
+    ctrl: &StudioController,
+    egui_ctx: &egui::Context,
+    scale_factor: f32,
+    canvas_rect: egui::Rect,
+) {
+    // Suppress identified Wintab barrel mouse emulation on canvas even when both side buttons are
+    // mapped to Disabled (`PenButtonAction::None`) so emulated right/middle clicks cannot trigger
+    // eyedropper or pan unexpectedly.
+    let suppress = !ctrl.has_blocking_modal() && !egui_ctx.egui_is_using_pointer();
+    let canvas_client_px = if canvas_rect.is_positive() {
+        Some((
+            (canvas_rect.min.x * scale_factor).round() as i32,
+            (canvas_rect.min.y * scale_factor).round() as i32,
+            (canvas_rect.max.x * scale_factor).round() as i32,
+            (canvas_rect.max.y * scale_factor).round() as i32,
+        ))
+    } else {
+        None
+    };
+    windows_tablet.set_wintab_barrel_suppression(suppress, canvas_client_px);
+}
+
 fn to_rect_bounds(rect: egui::Rect) -> Option<RectBounds> {
     if rect.is_positive() {
         Some(RectBounds {
@@ -207,15 +562,29 @@ fn reconcile_live_modifiers(
         input.gui_held &= mods.intersects(Mod::LGUIMOD | Mod::RGUIMOD);
     }
 
-    if !input.alt_held {
+    let pen_panning = matches!(
+        input.active_pen_button,
+        Some((_, PenButtonAction::PanCanvas))
+    );
+    let pen_resizing = matches!(
+        input.active_pen_button,
+        Some((_, PenButtonAction::BrushResize))
+    );
+
+    if !input.alt_held && !pen_resizing {
         input.rotating = false;
         if input.resizing_brush {
             input.resizing_brush = false;
             ctrl.set_brush_resize_preview(None);
         }
+    } else if !input.alt_held {
+        input.rotating = false;
     }
-    if !input.space_held {
+    if !input.space_held && !pen_panning {
         input.panning = false;
+        input.rotating = false;
+        input.scrub_zooming = false;
+    } else if !input.space_held {
         input.rotating = false;
         input.scrub_zooming = false;
     }
@@ -228,6 +597,11 @@ fn reconcile_live_modifiers(
         input.gui_held,
     );
     if prev != next {
+        let released_space = prev.0 && !next.0;
+        let mods = captured_mouse_modifiers(input);
+        for slot in input.pending_wintab_mouse_downs.iter_mut().flatten() {
+            slot.record_key_up(released_space, mods);
+        }
         ctrl.set_shift_held(input.shift_held);
         sync_nav_state(input, ctrl);
         record_input_event(InputTraceEntry {
@@ -271,6 +645,16 @@ fn sync_nav_state(input: &DesktopInputState, ctrl: &mut StudioController) {
     });
 }
 
+fn captured_mouse_modifiers(input: &DesktopInputState) -> DeferredMouseModifiers {
+    DeferredMouseModifiers {
+        alt: input.alt_held,
+        shift: input.shift_held,
+        ctrl: input.ctrl_held,
+        gui: input.gui_held,
+        space: input.space_held,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn begin_primary_canvas_gesture(
     px: f32,
@@ -282,6 +666,25 @@ fn begin_primary_canvas_gesture(
     ctrl: &mut StudioController,
     input: &mut DesktopInputState,
 ) {
+    let mods = captured_mouse_modifiers(input);
+    begin_primary_canvas_gesture_with_modifiers(px, py, ts, pressure, vw, vh, mods, ctrl, input);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn begin_primary_canvas_gesture_with_modifiers(
+    px: f32,
+    py: f32,
+    ts: f64,
+    pressure: f32,
+    vw: f32,
+    vh: f32,
+    mods: DeferredMouseModifiers,
+    ctrl: &mut StudioController,
+    input: &mut DesktopInputState,
+) {
+    if barrel_button_owns_gesture(input) {
+        return;
+    }
     if ctrl.has_blocking_modal() {
         return;
     }
@@ -289,28 +692,28 @@ fn begin_primary_canvas_gesture(
         ctrl.apply_action(StudioAction::ClosePopovers, vw, vh);
         return;
     }
-    if (input.ctrl_held || input.gui_held) && input.alt_held {
+    if (mods.ctrl || mods.gui) && mods.alt {
         let start_radius = ctrl.view_model().brush_radius;
         input.resizing_brush = true;
         input.gesture_anchor = [px, py];
         input.gesture_start_value = start_radius;
         ctrl.set_brush_resize_preview(Some(([px, py], start_radius)));
-    } else if (input.ctrl_held || input.gui_held) && input.space_held {
+    } else if (mods.ctrl || mods.gui) && mods.space {
         input.scrub_zooming = true;
         input.gesture_anchor = [px, py];
         input.last_pan_pos = [px, py];
-    } else if input.alt_held && input.space_held {
+    } else if mods.alt && mods.space {
         input.rotating = true;
         input.gesture_anchor = [px, py];
         input.last_pan_pos = [px, py];
         input.gesture_start_value = ctrl.view_model().rotation_rad;
-    } else if input.space_held {
+    } else if mods.space {
         input.panning = true;
         input.last_pan_pos = [px, py];
-    } else if input.alt_held {
+    } else if mods.alt {
         input.eyedropper_active = true;
         ctrl.apply_action(StudioAction::PickColorAtScreen(px, py), vw, vh);
-    } else if input.shift_held
+    } else if mods.shift
         && !ctrl.free_transform_active()
         && ctrl.hit_test_ruler_handle_screen(px, py).is_none()
     {
@@ -319,6 +722,25 @@ fn begin_primary_canvas_gesture(
         ctrl.begin_pointer(px, py, pressure, ts);
     }
     sync_nav_state(input, ctrl);
+}
+
+fn flush_pending_pen_start(
+    start_pos: (f32, f32, f64),
+    saved_sample: Option<(f32, f32, f32)>,
+    vw: f32,
+    vh: f32,
+    ctrl: &mut StudioController,
+    input: &mut DesktopInputState,
+) {
+    let (bx, by, bts) = start_pos;
+    let start_pressure = if let Some((p, tx, ty)) = saved_sample {
+        ctrl.set_pen_tilt(tx, ty);
+        p
+    } else {
+        ctrl.mapped_pen_pressure()
+    };
+    begin_primary_canvas_gesture(bx, by, bts, start_pressure, vw, vh, ctrl, input);
+    ctrl.set_pen_tilt(input.pen_tilt_x, input.pen_tilt_y);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -371,9 +793,245 @@ fn end_primary_canvas_gesture(ctrl: &mut StudioController, input: &mut DesktopIn
         ctrl.set_eyedropper_loupe(None);
     }
     input.panning = false;
+    input.mouse_pan_active = false;
+    input.mouse_eyedropper_active = false;
     input.rotating = false;
     ctrl.end_pointer();
     sync_nav_state(input, ctrl);
+}
+
+fn apply_deferred_mouse_key_up(
+    ku: DeferredMouseKeyUp,
+    vw: f32,
+    vh: f32,
+    ctrl: &mut StudioController,
+    input: &mut DesktopInputState,
+) {
+    let prev_shift = input.shift_held;
+    input.alt_held = ku.modifiers.alt;
+    input.shift_held = ku.modifiers.shift;
+    input.space_held = ku.modifiers.space;
+    clear_nav_gestures_on_key_up(input, ctrl, ku.released_space);
+    ctrl.set_shift_held(input.shift_held);
+    if input.rotating && prev_shift != input.shift_held {
+        let raw =
+            input.gesture_start_value + (input.last_pan_pos[0] - input.gesture_anchor[0]) * 0.006;
+        let snapped = snap_rotation_rad(raw, input.shift_held);
+        ctrl.apply_action(StudioAction::SetRotation(snapped), vw, vh);
+    }
+    sync_nav_state(input, ctrl);
+}
+
+fn replay_deferred_left_canvas_gesture(
+    pending: &PendingWintabMouseDown,
+    vw: f32,
+    vh: f32,
+    ctrl: &mut StudioController,
+    input: &mut DesktopInputState,
+) {
+    let saved_nav = (input.shift_held, input.alt_held, input.space_held);
+    input.shift_held = pending.modifiers.shift;
+    input.alt_held = pending.modifiers.alt;
+    input.space_held = pending.modifiers.space;
+    ctrl.set_shift_held(input.shift_held);
+    begin_primary_canvas_gesture_with_modifiers(
+        pending.x,
+        pending.y,
+        pending.ts_ms,
+        0.85,
+        vw,
+        vh,
+        pending.modifiers,
+        ctrl,
+        input,
+    );
+    let mut key_up_idx = 0usize;
+    while key_up_idx < pending.buffered_key_ups.len()
+        && pending.buffered_key_ups[key_up_idx].before_move_index == 0
+    {
+        apply_deferred_mouse_key_up(pending.buffered_key_ups[key_up_idx], vw, vh, ctrl, input);
+        key_up_idx += 1;
+    }
+    for (move_idx, &(mx, my, mts)) in pending.buffered_moves.iter().enumerate() {
+        handle_canvas_motion(mx, my, mts, 0.85, true, vw, vh, ctrl, input);
+        while key_up_idx < pending.buffered_key_ups.len()
+            && pending.buffered_key_ups[key_up_idx].before_move_index <= move_idx + 1
+        {
+            apply_deferred_mouse_key_up(pending.buffered_key_ups[key_up_idx], vw, vh, ctrl, input);
+            key_up_idx += 1;
+        }
+    }
+    while key_up_idx < pending.buffered_key_ups.len() {
+        apply_deferred_mouse_key_up(pending.buffered_key_ups[key_up_idx], vw, vh, ctrl, input);
+        key_up_idx += 1;
+    }
+    input.shift_held = saved_nav.0;
+    input.alt_held = saved_nav.1;
+    input.space_held = saved_nav.2;
+    ctrl.set_shift_held(input.shift_held);
+    clear_nav_gestures_on_key_up(input, ctrl, !input.space_held);
+    sync_nav_state(input, ctrl);
+}
+
+fn flush_pending_wintab_key_commands_if_ready(
+    vw: f32,
+    vh: f32,
+    ctrl: &mut StudioController,
+    input: &mut DesktopInputState,
+) -> bool {
+    if input.pending_wintab_key_commands.is_empty()
+        || input.pending_wintab_mouse_downs.iter().any(Option::is_some)
+    {
+        return false;
+    }
+    let cmds = core::mem::take(&mut input.pending_wintab_key_commands);
+    let mut ran = false;
+    for cmd in cmds {
+        if ctrl.has_blocking_modal() {
+            break;
+        }
+        ctrl.apply_action(StudioAction::ExecuteKeyCommand(cmd), vw, vh);
+        ran = true;
+    }
+    ran
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_pending_wintab_mouse_down(
+    pending: PendingWintabMouseDown,
+    sdl: &sdl3::Sdl,
+    vw: f32,
+    vh: f32,
+    ctrl: &mut StudioController,
+    pacer: &mut DesktopFramePacer,
+    input: &mut DesktopInputState,
+    now_ms: u64,
+) {
+    if reconcile_live_modifiers(sdl, input, ctrl, now_ms) {
+        pacer.request_redraw();
+    }
+    let (egui_btn, pushed_flag) = match pending.button {
+        WintabMouseButton::Left => (
+            egui::PointerButton::Primary,
+            &mut input.mouse_left_pushed_to_egui,
+        ),
+        WintabMouseButton::Right => (
+            egui::PointerButton::Secondary,
+            &mut input.mouse_right_pushed_to_egui,
+        ),
+        WintabMouseButton::Middle => (
+            egui::PointerButton::Middle,
+            &mut input.mouse_middle_pushed_to_egui,
+        ),
+    };
+    *pushed_flag = true;
+    let modifiers = current_egui_modifiers(
+        pending.modifiers.alt,
+        pending.modifiers.shift,
+        pending.modifiers.ctrl,
+        pending.modifiers.gui,
+    );
+    input.raw_egui_events.push(egui::Event::PointerButton {
+        pos: Pos2::new(pending.x, pending.y),
+        button: egui_btn,
+        pressed: true,
+        modifiers,
+    });
+    if !pending.canvas_eligible {
+        for &(mx, my, _) in &pending.buffered_moves {
+            input
+                .raw_egui_events
+                .push(egui::Event::PointerMoved(Pos2::new(mx, my)));
+        }
+    } else if ctrl.has_blocking_modal() {
+        // Still forward the matching quick-release to egui below if buffered.
+    } else if ctrl.active_popover() != ActivePopover::None {
+        ctrl.apply_action(StudioAction::ClosePopovers, vw, vh);
+    } else {
+        let mut started_left_canvas = false;
+        match pending.button {
+            WintabMouseButton::Left => {
+                input.pen_tilt_x = 0.0;
+                input.pen_tilt_y = 0.0;
+                ctrl.set_pen_tilt(0.0, 0.0);
+                if input.pointer_guard.on_mouse_down(false, now_ms) {
+                    started_left_canvas = true;
+                    replay_deferred_left_canvas_gesture(&pending, vw, vh, ctrl, input);
+                }
+            }
+            WintabMouseButton::Middle => {
+                input.panning = true;
+                input.mouse_pan_active = true;
+                input.last_pan_pos = [pending.x, pending.y];
+                sync_nav_state(input, ctrl);
+                for &(mx, my, mts) in &pending.buffered_moves {
+                    handle_canvas_motion(mx, my, mts, 0.85, false, vw, vh, ctrl, input);
+                }
+            }
+            WintabMouseButton::Right => {
+                input.eyedropper_active = true;
+                input.mouse_eyedropper_active = true;
+                sync_nav_state(input, ctrl);
+                ctrl.apply_action(
+                    StudioAction::PickColorAtScreen(pending.x, pending.y),
+                    vw,
+                    vh,
+                );
+                for &(mx, my, mts) in &pending.buffered_moves {
+                    handle_canvas_motion(mx, my, mts, 0.85, false, vw, vh, ctrl, input);
+                }
+            }
+        }
+        if let Some((rx, ry, rel_mods)) = pending.pending_release {
+            let rel_egui_mods =
+                current_egui_modifiers(rel_mods.alt, rel_mods.shift, rel_mods.ctrl, rel_mods.gui);
+            *match pending.button {
+                WintabMouseButton::Left => &mut input.mouse_left_pushed_to_egui,
+                WintabMouseButton::Right => &mut input.mouse_right_pushed_to_egui,
+                WintabMouseButton::Middle => &mut input.mouse_middle_pushed_to_egui,
+            } = false;
+            input.raw_egui_events.push(egui::Event::PointerButton {
+                pos: Pos2::new(rx, ry),
+                button: egui_btn,
+                pressed: false,
+                modifiers: rel_egui_mods,
+            });
+            match pending.button {
+                WintabMouseButton::Left if started_left_canvas => {
+                    let _ = input.pointer_guard.on_mouse_up(false, now_ms);
+                    end_primary_canvas_gesture(ctrl, input);
+                }
+                WintabMouseButton::Middle => {
+                    input.mouse_pan_active = false;
+                    input.panning = false;
+                    sync_nav_state(input, ctrl);
+                }
+                WintabMouseButton::Right => {
+                    input.mouse_eyedropper_active = false;
+                    input.eyedropper_active = false;
+                    ctrl.set_eyedropper_loupe(None);
+                    sync_nav_state(input, ctrl);
+                }
+                _ => {}
+            }
+            return;
+        }
+    }
+    if let Some((rx, ry, rel_mods)) = pending.pending_release {
+        let rel_egui_mods =
+            current_egui_modifiers(rel_mods.alt, rel_mods.shift, rel_mods.ctrl, rel_mods.gui);
+        *match pending.button {
+            WintabMouseButton::Left => &mut input.mouse_left_pushed_to_egui,
+            WintabMouseButton::Right => &mut input.mouse_right_pushed_to_egui,
+            WintabMouseButton::Middle => &mut input.mouse_middle_pushed_to_egui,
+        } = false;
+        input.raw_egui_events.push(egui::Event::PointerButton {
+            pos: Pos2::new(rx, ry),
+            button: egui_btn,
+            pressed: false,
+            modifiers: rel_egui_mods,
+        });
+    }
 }
 
 fn query_window_metrics(window: &sdl3::video::Window) -> DisplayMetrics {
@@ -398,6 +1056,8 @@ fn handle_sdl_event(
     open_menu_mnemonic: &mut Option<TopMenuMnemonic>,
     canvas_rect: egui::Rect,
     now_ms: u64,
+    suppress_sdl_pen: bool,
+    defer_wintab_mouse_down: bool,
 ) {
     let metrics = query_window_metrics(window);
     let vw = metrics.logical_w;
@@ -475,17 +1135,41 @@ fn handle_sdl_event(
             input.ctrl_held = false;
             input.gui_held = false;
             input.panning = false;
+            input.mouse_pan_active = false;
             input.rotating = false;
             input.eyedropper_active = false;
+            input.mouse_eyedropper_active = false;
             input.resizing_brush = false;
             input.scrub_zooming = false;
+            input.window_focused = false;
+            let had_held_tip = input.raw_tip_in_contact
+                || input.pointer_guard.pen_in_contact()
+                || input.native_barrel_interrupted_pos.is_some()
+                || input.sdl_barrel_interrupted_pos.is_some();
+            input.sdl_barrel_interrupted_pos = None;
+            input.native_barrel_interrupted_pos = None;
+            input.raw_tip_in_contact = false;
+            if had_held_tip && input.tip_suppression == TipSuppressionMode::None {
+                input.tip_suppression = TipSuppressionMode::UntilReleaseOrFreshContact;
+            }
+            input.pending_wintab_mouse_downs = [None, None, None];
+            input.last_wintab_tip_press = None;
+            input.last_wintab_barrel_press = None;
             input.pointer_guard.on_focus_lost();
+            input.tablet_buttons.suppress_held_until_release();
+            cancel_pen_ui_press(egui_ctx, input);
+            cancel_egui_mouse_presses(egui_ctx, input);
             ctrl.set_shift_held(false);
             ctrl.set_brush_resize_preview(None);
             ctrl.set_eyedropper_loupe(None);
             ctrl.end_pointer();
             release_pen_button_override(input, ctrl, vw, vh);
             restore_pen_eraser_override(input, ctrl, vw, vh);
+            input.pen_tilt_x = 0.0;
+            input.pen_tilt_y = 0.0;
+            input.pending_pen_down_sample = None;
+            ctrl.set_pen_tilt(0.0, 0.0);
+            let _ = flush_pending_wintab_key_commands_if_ready(vw, vh, ctrl, input);
             sync_nav_state(input, ctrl);
             pacer.request_redraw();
             input
@@ -496,6 +1180,7 @@ fn handle_sdl_event(
             win_event: WindowEvent::FocusGained,
             ..
         } => {
+            input.window_focused = true;
             if reconcile_live_modifiers(sdl, input, ctrl, now_ms) {
                 pacer.request_redraw();
             }
@@ -657,7 +1342,13 @@ fn handle_sdl_event(
                                 | KeyCommand::Redo
                         );
                         if !repeat || allow_repeat {
-                            ctrl.apply_action(StudioAction::ExecuteKeyCommand(cmd), vw, vh);
+                            if input.pending_wintab_mouse_downs.iter().any(Option::is_some) {
+                                if input.pending_wintab_key_commands.len() < 64 {
+                                    input.pending_wintab_key_commands.push(cmd);
+                                }
+                            } else {
+                                ctrl.apply_action(StudioAction::ExecuteKeyCommand(cmd), vw, vh);
+                            }
                         }
                     } else if !repeat && alt && !cmd_or_ctrl && !shift && !ctrl.is_drawing() {
                         #[cfg(not(target_os = "macos"))]
@@ -683,21 +1374,9 @@ fn handle_sdl_event(
                 input.ctrl_held,
                 input.gui_held,
             );
-            if kc == Keycode::Space {
-                input.space_held = false;
-                input.panning = false;
-                input.rotating = false;
-                input.scrub_zooming = false;
-            }
             input.alt_held = keymod.intersects(Mod::LALTMOD | Mod::RALTMOD)
                 && !matches!(kc, Keycode::LAlt | Keycode::RAlt);
-            if !input.alt_held {
-                input.rotating = false;
-                if input.resizing_brush {
-                    input.resizing_brush = false;
-                    ctrl.set_brush_resize_preview(None);
-                }
-            }
+            clear_nav_gestures_on_key_up(input, ctrl, kc == Keycode::Space);
             input.shift_held = keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD)
                 && !matches!(kc, Keycode::LShift | Keycode::RShift);
             input.ctrl_held = keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD)
@@ -706,6 +1385,21 @@ fn handle_sdl_event(
                 && !matches!(kc, Keycode::LGui | Keycode::RGui);
             ctrl.set_shift_held(input.shift_held);
             sync_nav_state(input, ctrl);
+            if prev_nav
+                != (
+                    input.space_held,
+                    input.alt_held,
+                    input.shift_held,
+                    input.ctrl_held,
+                    input.gui_held,
+                )
+                || kc == Keycode::Space
+            {
+                let mods = captured_mouse_modifiers(input);
+                for slot in input.pending_wintab_mouse_downs.iter_mut().flatten() {
+                    slot.record_key_up(kc == Keycode::Space, mods);
+                }
+            }
 
             if input.rotating && prev_nav.2 != input.shift_held {
                 let raw = input.gesture_start_value
@@ -754,13 +1448,7 @@ fn handle_sdl_event(
                 input.gui_held,
             );
             input.alt_held = keymod.intersects(Mod::LALTMOD | Mod::RALTMOD);
-            if !input.alt_held {
-                input.rotating = false;
-                if input.resizing_brush {
-                    input.resizing_brush = false;
-                    ctrl.set_brush_resize_preview(None);
-                }
-            }
+            clear_nav_gestures_on_key_up(input, ctrl, false);
             input.shift_held = keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD);
             input.ctrl_held = keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD);
             input.gui_held = keymod.intersects(Mod::LGUIMOD | Mod::RGUIMOD);
@@ -775,6 +1463,10 @@ fn handle_sdl_event(
                     input.gui_held,
                 )
             {
+                let mods = captured_mouse_modifiers(input);
+                for slot in input.pending_wintab_mouse_downs.iter_mut().flatten() {
+                    slot.record_key_up(false, mods);
+                }
                 pacer.request_redraw();
             }
         }
@@ -783,6 +1475,14 @@ fn handle_sdl_event(
                 input.raw_egui_events.push(egui::Event::Text(text));
             }
         }
+        Event::PenAxis { .. }
+        | Event::PenDown { .. }
+        | Event::PenMotion { .. }
+        | Event::PenUp { .. }
+        | Event::PenButtonDown { .. }
+        | Event::PenButtonUp { .. }
+        | Event::PenProximityOut { .. }
+            if suppress_sdl_pen => {}
         Event::PenAxis {
             axis: PenAxis::Pressure,
             value,
@@ -829,62 +1529,104 @@ fn handle_sdl_event(
             ..
         } => {
             let (x, y) = metrics.window_to_logical(x, y);
+            input.raw_tip_in_contact = true;
+            input.pending_wintab_mouse_downs[WintabMouseButton::Left.index()] = None;
+            if flush_pending_wintab_key_commands_if_ready(vw, vh, ctrl, input) {
+                pacer.request_redraw();
+            }
+            input.tip_suppression = TipSuppressionMode::None;
             let allow_canvas_start = !ctrl.has_blocking_modal()
                 && !egui_ctx.egui_wants_pointer_input()
                 && !is_pos_over_egui(egui_ctx, Pos2::new(x, y), canvas_rect);
-            if eraser && allow_canvas_start {
-                if input.pen_eraser_override_prev_tool.is_none() {
-                    let current_tool = ctrl.view_model().tool;
-                    if current_tool != ActiveTool::Eraser {
-                        input.pen_eraser_override_prev_tool = Some(current_tool);
-                        ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Eraser), vw, vh);
+            if barrel_button_owns_gesture(input) {
+                let ts = (timestamp as f64) / 1_000_000.0;
+                let action =
+                    input
+                        .pointer_guard
+                        .on_pen_down(x, y, ts, now_ms, vw, vh, canvas_bounds, false);
+                if action.end_mouse_first {
+                    end_primary_canvas_gesture(ctrl, input);
+                }
+                input.sdl_barrel_interrupted_pos = Some([x, y]);
+                cancel_pen_ui_press(egui_ctx, input);
+                if action.accept_cursor_pos {
+                    ctrl.set_cursor_pos(Some([x, y]));
+                    input
+                        .raw_egui_events
+                        .push(egui::Event::PointerMoved(Pos2::new(x, y)));
+                }
+            } else {
+                if eraser && allow_canvas_start {
+                    if input.pen_eraser_override_prev_tool.is_none() {
+                        let current_tool = ctrl.tool();
+                        if current_tool != ActiveTool::Eraser {
+                            input.pen_eraser_override_prev_tool = Some(current_tool);
+                            ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Eraser), vw, vh);
+                        }
+                    }
+                } else if !eraser {
+                    restore_pen_eraser_override(input, ctrl, vw, vh);
+                }
+                let ts = (timestamp as f64) / 1_000_000.0;
+                let action = input.pointer_guard.on_pen_down(
+                    x,
+                    y,
+                    ts,
+                    now_ms,
+                    vw,
+                    vh,
+                    canvas_bounds,
+                    allow_canvas_start,
+                );
+                let outcome = if !allow_canvas_start {
+                    "ui_hit"
+                } else if action.accept_cursor_pos {
+                    "accepted"
+                } else {
+                    "rejected_spike"
+                };
+                record_input_event(InputTraceEntry {
+                    t_ms: now_ms,
+                    kind: Cow::Borrowed("PenDown"),
+                    x,
+                    y,
+                    pressure: ctrl.pen_pressure(),
+                    flags: Cow::Borrowed(if eraser { "eraser" } else { "tip" }),
+                    outcome: Cow::Borrowed(outcome),
+                });
+                if action.end_mouse_first {
+                    end_primary_canvas_gesture(ctrl, input);
+                }
+                if action.accept_cursor_pos {
+                    ctrl.set_cursor_pos(Some([x, y]));
+                    input
+                        .raw_egui_events
+                        .push(egui::Event::PointerMoved(Pos2::new(x, y)));
+                    if !allow_canvas_start {
+                        let modifiers = current_egui_modifiers(
+                            input.alt_held,
+                            input.shift_held,
+                            input.ctrl_held,
+                            input.gui_held,
+                        );
+                        input.raw_egui_events.push(egui::Event::PointerButton {
+                            pos: Pos2::new(x, y),
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers,
+                        });
+                        input.pen_ui_button_down = true;
                     }
                 }
-            } else if !eraser {
-                restore_pen_eraser_override(input, ctrl, vw, vh);
-            }
-            let ts = (timestamp as f64) / 1_000_000.0;
-            let action = input.pointer_guard.on_pen_down(
-                x,
-                y,
-                ts,
-                now_ms,
-                vw,
-                vh,
-                canvas_bounds,
-                allow_canvas_start,
-            );
-            let outcome = if !allow_canvas_start {
-                "ui_hit"
-            } else if action.accept_cursor_pos {
-                "accepted"
-            } else {
-                "rejected_spike"
-            };
-            record_input_event(InputTraceEntry {
-                t_ms: now_ms,
-                kind: Cow::Borrowed("PenDown"),
-                x,
-                y,
-                pressure: ctrl.pen_pressure(),
-                flags: Cow::Borrowed(if eraser { "eraser" } else { "tip" }),
-                outcome: Cow::Borrowed(outcome),
-            });
-            if action.end_mouse_first {
-                end_primary_canvas_gesture(ctrl, input);
-            }
-            if action.accept_cursor_pos {
-                ctrl.set_cursor_pos(Some([x, y]));
-                input
-                    .raw_egui_events
-                    .push(egui::Event::PointerMoved(Pos2::new(x, y)));
             }
         }
         Event::PenMotion {
             timestamp, x, y, ..
         } => {
             let (x, y) = metrics.window_to_logical(x, y);
-            let allow_canvas_start = !ctrl.has_blocking_modal()
+            let barrel_owns = barrel_button_owns_gesture(input);
+            let allow_canvas_start = !barrel_owns
+                && !ctrl.has_blocking_modal()
                 && !egui_ctx.egui_wants_pointer_input()
                 && !is_pos_over_egui(egui_ctx, Pos2::new(x, y), canvas_rect);
             let ts = (timestamp as f64) / 1_000_000.0;
@@ -918,11 +1660,12 @@ fn handle_sdl_event(
                     move_pos,
                     allow_draw,
                 } => {
-                    if allow_draw
-                        || begin_pos.is_some()
+                    let effective_allow_draw = allow_draw && !barrel_owns;
+                    if effective_allow_draw
+                        || (!barrel_owns && begin_pos.is_some())
                         || now_ms.saturating_sub(input.last_hover_trace_ms) >= 16
                     {
-                        if !allow_draw && begin_pos.is_none() {
+                        if !effective_allow_draw && (barrel_owns || begin_pos.is_none()) {
                             input.last_hover_trace_ms = now_ms;
                         }
                         record_input_event(InputTraceEntry {
@@ -931,15 +1674,27 @@ fn handle_sdl_event(
                             x,
                             y,
                             pressure: ctrl.pen_pressure(),
-                            flags: Cow::Borrowed(if allow_draw { "draw" } else { "hover" }),
-                            outcome: Cow::Borrowed(if begin_pos.is_some() {
+                            flags: Cow::Borrowed(if effective_allow_draw {
+                                "draw"
+                            } else {
+                                "hover"
+                            }),
+                            outcome: Cow::Borrowed(if !barrel_owns && begin_pos.is_some() {
                                 "flushed_start"
                             } else {
                                 "accepted"
                             }),
                         });
                     }
-                    if let Some((bx, by, bts)) = begin_pos {
+                    let mut suppress_post_barrel_resume = false;
+                    if barrel_owns {
+                        input.sdl_barrel_interrupted_pos = if input.pointer_guard.pen_in_contact() {
+                            Some([x, y])
+                        } else {
+                            None
+                        };
+                    } else if let Some((bx, by, bts)) = begin_pos {
+                        input.sdl_barrel_interrupted_pos = None;
                         if reconcile_live_modifiers(sdl, input, ctrl, now_ms) {
                             pacer.request_redraw();
                         }
@@ -953,7 +1708,39 @@ fn handle_sdl_event(
                             ctrl,
                             input,
                         );
+                    } else if let Some(anchor) = input.sdl_barrel_interrupted_pos {
+                        let in_canvas =
+                            canvas_rect.is_positive() && canvas_rect.contains(Pos2::new(x, y));
+                        if !input.pointer_guard.pen_in_contact() || ctrl.is_drawing() {
+                            input.sdl_barrel_interrupted_pos = None;
+                        } else {
+                            let (next_pos, suppress) = resolve_post_barrel_contact(
+                                Some(anchor),
+                                x,
+                                y,
+                                true,
+                                allow_canvas_start && in_canvas,
+                            );
+                            input.sdl_barrel_interrupted_pos = next_pos;
+                            suppress_post_barrel_resume = suppress;
+                            if !suppress && allow_canvas_start && in_canvas {
+                                if reconcile_live_modifiers(sdl, input, ctrl, now_ms) {
+                                    pacer.request_redraw();
+                                }
+                                begin_primary_canvas_gesture(
+                                    x,
+                                    y,
+                                    ts,
+                                    ctrl.mapped_pen_pressure(),
+                                    vw,
+                                    vh,
+                                    ctrl,
+                                    input,
+                                );
+                            }
+                        }
                     }
+                    let effective_allow_draw = effective_allow_draw && !suppress_post_barrel_resume;
                     ctrl.set_cursor_pos(Some([x, y]));
                     input
                         .raw_egui_events
@@ -964,7 +1751,7 @@ fn handle_sdl_event(
                             my,
                             mts,
                             ctrl.mapped_pen_pressure(),
-                            allow_draw,
+                            effective_allow_draw,
                             vw,
                             vh,
                             ctrl,
@@ -976,37 +1763,50 @@ fn handle_sdl_event(
         }
         Event::PenUp { x, y, .. } => {
             let (x, y) = metrics.window_to_logical(x, y);
-            let up_action = input.pointer_guard.on_pen_up(now_ms);
-            record_input_event(InputTraceEntry {
-                t_ms: now_ms,
-                kind: Cow::Borrowed("PenUp"),
-                x,
-                y,
-                pressure: ctrl.pen_pressure(),
-                flags: Cow::Borrowed(""),
-                outcome: Cow::Borrowed(if up_action.end_gesture {
-                    "end_gesture"
+            input.sdl_barrel_interrupted_pos = None;
+            input.raw_tip_in_contact = false;
+            input.tip_suppression = TipSuppressionMode::None;
+            if barrel_button_owns_gesture(input) {
+                if input.pointer_guard.pen_in_contact() {
+                    let _ = input.pointer_guard.on_pen_up(now_ms);
                 } else {
-                    "no_gesture"
-                }),
-            });
-            if let Some((bx, by, bts)) = up_action.flush_begin_pos {
-                if reconcile_live_modifiers(sdl, input, ctrl, now_ms) {
-                    pacer.request_redraw();
+                    input.pointer_guard.note_pen_activity(now_ms);
                 }
-                begin_primary_canvas_gesture(
-                    bx,
-                    by,
-                    bts,
-                    ctrl.mapped_pen_pressure(),
-                    vw,
-                    vh,
-                    ctrl,
-                    input,
-                );
-            }
-            if up_action.end_gesture {
-                end_primary_canvas_gesture(ctrl, input);
+                cancel_pen_ui_press(egui_ctx, input);
+            } else {
+                finish_pen_ui_press(input, Pos2::new(x, y));
+                let up_action = input.pointer_guard.on_pen_up(now_ms);
+                record_input_event(InputTraceEntry {
+                    t_ms: now_ms,
+                    kind: Cow::Borrowed("PenUp"),
+                    x,
+                    y,
+                    pressure: ctrl.pen_pressure(),
+                    flags: Cow::Borrowed(""),
+                    outcome: Cow::Borrowed(if up_action.end_gesture {
+                        "end_gesture"
+                    } else {
+                        "no_gesture"
+                    }),
+                });
+                if let Some((bx, by, bts)) = up_action.flush_begin_pos {
+                    if reconcile_live_modifiers(sdl, input, ctrl, now_ms) {
+                        pacer.request_redraw();
+                    }
+                    begin_primary_canvas_gesture(
+                        bx,
+                        by,
+                        bts,
+                        ctrl.mapped_pen_pressure(),
+                        vw,
+                        vh,
+                        ctrl,
+                        input,
+                    );
+                }
+                if up_action.end_gesture {
+                    end_primary_canvas_gesture(ctrl, input);
+                }
             }
             restore_pen_eraser_override(input, ctrl, vw, vh);
         }
@@ -1015,55 +1815,43 @@ fn handle_sdl_event(
             let allow_canvas_start = !ctrl.has_blocking_modal()
                 && !egui_ctx.egui_wants_pointer_input()
                 && !is_pos_over_egui(egui_ctx, Pos2::new(x, y), canvas_rect);
-            if allow_canvas_start {
-                release_pen_button_override(input, ctrl, vw, vh);
-                let action = ctrl.pen_button_action(button);
-                match action {
-                    PenButtonAction::Eyedropper => {
-                        input.active_pen_button = Some((button, action));
-                        input.eyedropper_active = true;
-                        sync_nav_state(input, ctrl);
-                        ctrl.apply_action(StudioAction::PickColorAtScreen(x, y), vw, vh);
-                    }
-                    PenButtonAction::PanCanvas => {
-                        input.active_pen_button = Some((button, action));
-                        input.panning = true;
-                        input.last_pan_pos = [x, y];
-                        sync_nav_state(input, ctrl);
-                    }
-                    PenButtonAction::BrushResize => {
-                        input.active_pen_button = Some((button, action));
-                        let start_r = ctrl.view_model().brush_radius;
-                        input.resizing_brush = true;
-                        input.gesture_anchor = [x, y];
-                        input.gesture_start_value = start_r;
-                        ctrl.set_brush_resize_preview(Some(([x, y], start_r)));
-                        sync_nav_state(input, ctrl);
-                    }
-                    PenButtonAction::ToggleEraser => {
-                        input.active_pen_button = Some((button, action));
-                        let current_tool = ctrl.view_model().tool;
-                        if current_tool != ActiveTool::Eraser {
-                            input.pen_button_eraser_prev_tool = Some(current_tool);
-                            ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Eraser), vw, vh);
-                        }
-                    }
-                    PenButtonAction::Undo => {
-                        input.active_pen_button = Some((button, action));
-                        ctrl.apply_action(StudioAction::Undo, vw, vh);
-                    }
-                    PenButtonAction::None => {}
+            let in_canvas = canvas_rect.is_positive() && canvas_rect.contains(Pos2::new(x, y));
+            let action = ctrl.pen_button_action(button);
+            if input.pointer_guard.pen_in_contact()
+                || (allow_canvas_start && in_canvas && action != PenButtonAction::None)
+            {
+                input.pointer_guard.note_pen_activity(now_ms);
+            }
+            if allow_canvas_start && in_canvas {
+                if input.pointer_guard.pen_in_contact()
+                    && matches!(
+                        action,
+                        PenButtonAction::PanCanvas
+                            | PenButtonAction::BrushResize
+                            | PenButtonAction::Eyedropper
+                            | PenButtonAction::Undo
+                    )
+                {
+                    cancel_pen_ui_press(egui_ctx, input);
+                    let _ = input.pointer_guard.take_pending_pen_down();
+                    end_primary_canvas_gesture(ctrl, input);
+                    input.sdl_barrel_interrupted_pos = Some([x, y]);
                 }
-                pacer.request_redraw();
+                apply_pen_button_down(button, x, y, vw, vh, ctrl, input, pacer);
             }
         }
         Event::PenButtonUp { button, .. } => {
-            if input.active_pen_button.is_some_and(|(b, _)| b == button) {
-                release_pen_button_override(input, ctrl, vw, vh);
-                pacer.request_redraw();
+            if input.active_pen_button.is_some() || input.pointer_guard.pen_in_contact() {
+                input.pointer_guard.note_pen_activity(now_ms);
             }
+            apply_pen_button_up(button, vw, vh, ctrl, input, pacer);
         }
         Event::PenProximityOut { .. } => {
+            cancel_pen_ui_press(egui_ctx, input);
+            input.sdl_barrel_interrupted_pos = None;
+            input.raw_tip_in_contact = false;
+            input.tip_suppression = TipSuppressionMode::None;
+            input.tablet_buttons.reset();
             let ended = input.pointer_guard.on_pen_proximity_out(now_ms);
             record_input_event(InputTraceEntry {
                 t_ms: now_ms,
@@ -1081,6 +1869,7 @@ fn handle_sdl_event(
             restore_pen_eraser_override(input, ctrl, vw, vh);
             input.pen_tilt_x = 0.0;
             input.pen_tilt_y = 0.0;
+            input.pending_pen_down_sample = None;
             ctrl.set_pen_tilt(0.0, 0.0);
         }
         Event::MouseMotion {
@@ -1092,9 +1881,41 @@ fn handle_sdl_event(
         } => {
             let (x, y) = metrics.window_to_logical(x, y);
             let from_pen = which == sdl3::sys::pen::SDL_PEN_MOUSEID.0;
+            let ts = (timestamp as f64) / 1_000_000.0;
             let (accept_cursor_and_nav, allow_draw) =
                 input.pointer_guard.on_mouse_motion(from_pen, now_ms);
             if !accept_cursor_and_nav {
+                if (from_pen || input.pointer_guard.pen_in_contact())
+                    && input.pending_wintab_mouse_downs[WintabMouseButton::Left.index()]
+                        .as_ref()
+                        .is_some_and(|p| p.canvas_eligible)
+                {
+                    input.pending_wintab_mouse_downs[WintabMouseButton::Left.index()] = None;
+                }
+                if !from_pen {
+                    for slot in 0..3 {
+                        if input.pending_wintab_mouse_downs[slot]
+                            .as_ref()
+                            .is_some_and(|p| !p.canvas_eligible)
+                        {
+                            if input.pending_wintab_mouse_downs[slot]
+                                .as_ref()
+                                .is_some_and(|p| p.should_flush_on_motion(x, y, now_ms))
+                            {
+                                if let Some(pending) = input.pending_wintab_mouse_downs[slot].take()
+                                {
+                                    commit_pending_wintab_mouse_down(
+                                        pending, sdl, vw, vh, ctrl, pacer, input, now_ms,
+                                    );
+                                }
+                            } else if let Some(pending) =
+                                input.pending_wintab_mouse_downs[slot].as_mut()
+                            {
+                                pending.push_motion(x, y, ts);
+                            }
+                        }
+                    }
+                }
                 if ctrl.is_drawing() {
                     record_input_event(InputTraceEntry {
                         t_ms: now_ms,
@@ -1106,7 +1927,11 @@ fn handle_sdl_event(
                         outcome: Cow::Borrowed("pen_shadowed"),
                     });
                 }
-                if egui_ctx.is_pointer_over_egui() {
+                if egui_ctx.is_pointer_over_egui()
+                    || input.mouse_left_pushed_to_egui
+                    || input.mouse_right_pushed_to_egui
+                    || input.mouse_middle_pushed_to_egui
+                {
                     input
                         .raw_egui_events
                         .push(egui::Event::PointerMoved(Pos2::new(x, y)));
@@ -1129,11 +1954,39 @@ fn handle_sdl_event(
                     input.pen_tilt_y = 0.0;
                     ctrl.set_pen_tilt(0.0, 0.0);
                 }
+                let mut committed_left_pending = false;
+                for slot in 0..3 {
+                    if input.pending_wintab_mouse_downs[slot].is_some() && !from_pen {
+                        if input.pending_wintab_mouse_downs[slot]
+                            .as_ref()
+                            .is_some_and(|p| p.should_flush_on_motion(x, y, now_ms))
+                        {
+                            if let Some(pending) = input.pending_wintab_mouse_downs[slot].take() {
+                                if pending.button == WintabMouseButton::Left {
+                                    committed_left_pending = true;
+                                }
+                                commit_pending_wintab_mouse_down(
+                                    pending, sdl, vw, vh, ctrl, pacer, input, now_ms,
+                                );
+                            }
+                        } else if let Some(pending) =
+                            input.pending_wintab_mouse_downs[slot].as_mut()
+                        {
+                            pending.push_motion(x, y, ts);
+                        }
+                    }
+                }
                 input
                     .raw_egui_events
                     .push(egui::Event::PointerMoved(Pos2::new(x, y)));
-                let ts = (timestamp as f64) / 1_000_000.0;
-                handle_canvas_motion(x, y, ts, 0.85, allow_draw, vw, vh, ctrl, input);
+                let motion_allow_draw = (allow_draw
+                    || (committed_left_pending
+                        && input.pointer_guard.on_mouse_motion(from_pen, now_ms).1))
+                    && input.pending_wintab_mouse_downs[WintabMouseButton::Left.index()].is_none();
+                handle_canvas_motion(x, y, ts, 0.85, motion_allow_draw, vw, vh, ctrl, input);
+            }
+            if flush_pending_wintab_key_commands_if_ready(vw, vh, ctrl, input) {
+                pacer.request_redraw();
             }
         }
         Event::MouseButtonDown {
@@ -1151,12 +2004,108 @@ fn handle_sdl_event(
                 input.pen_tilt_y = 0.0;
                 ctrl.set_pen_tilt(0.0, 0.0);
             }
+            let over_canvas = !ctrl.has_blocking_modal()
+                && !egui_ctx.egui_wants_pointer_input()
+                && !is_pos_over_egui(egui_ctx, Pos2::new(x, y), canvas_rect);
+            let wbtn = match mouse_btn {
+                MouseButton::Left => Some(WintabMouseButton::Left),
+                MouseButton::Right => Some(WintabMouseButton::Right),
+                MouseButton::Middle => Some(WintabMouseButton::Middle),
+                _ => None,
+            };
+            if defer_wintab_mouse_down && !from_pen {
+                if let Some(wb) = wbtn {
+                    if input.pending_wintab_mouse_downs[wb.index()]
+                        .as_ref()
+                        .is_some_and(|p| p.pending_release.is_some())
+                    {
+                        if let Some(prev) = input.pending_wintab_mouse_downs[wb.index()].take() {
+                            if !(prev.button == WintabMouseButton::Left
+                                && prev.canvas_eligible
+                                && (input.pointer_guard.is_mouse_shadowed(false, now_ms)
+                                    || barrel_button_owns_gesture(input)))
+                            {
+                                commit_pending_wintab_mouse_down(
+                                    prev, sdl, vw, vh, ctrl, pacer, input, now_ms,
+                                );
+                            }
+                            if flush_pending_wintab_key_commands_if_ready(vw, vh, ctrl, input) {
+                                pacer.request_redraw();
+                            }
+                        }
+                    }
+                    let ts = (timestamp as f64) / 1_000_000.0;
+                    if wb == WintabMouseButton::Left
+                        && mouse_press_matches_recent_wintab_barrel(
+                            input.last_wintab_tip_press,
+                            x,
+                            y,
+                            now_ms,
+                        )
+                    {
+                        input.last_wintab_tip_press = None;
+                        return;
+                    }
+                    if wb == WintabMouseButton::Left
+                        && over_canvas
+                        && ctrl.active_popover() == ActivePopover::None
+                        && (input.pointer_guard.is_mouse_shadowed(false, now_ms)
+                            || barrel_button_owns_gesture(input))
+                    {
+                        record_input_event(InputTraceEntry {
+                            t_ms: now_ms,
+                            kind: Cow::Borrowed("MouseDown"),
+                            x,
+                            y,
+                            pressure: 0.85,
+                            flags: Cow::Borrowed("left"),
+                            outcome: Cow::Borrowed("pen_shadowed"),
+                        });
+                        return;
+                    }
+                    if matches!(wb, WintabMouseButton::Right | WintabMouseButton::Middle)
+                        && over_canvas
+                        && ctrl.active_popover() == ActivePopover::None
+                        && mouse_press_matches_recent_wintab_barrel(
+                            input.last_wintab_barrel_press,
+                            x,
+                            y,
+                            now_ms,
+                        )
+                    {
+                        input.last_wintab_barrel_press = None;
+                        return;
+                    }
+                    if reconcile_live_modifiers(sdl, input, ctrl, now_ms) {
+                        pacer.request_redraw();
+                    }
+                    let mods = captured_mouse_modifiers(input);
+                    input.pending_wintab_mouse_downs[wb.index()] = Some(
+                        PendingWintabMouseDown::new(wb, x, y, ts, now_ms, over_canvas)
+                            .with_modifiers(mods),
+                    );
+                    if wb == WintabMouseButton::Left && over_canvas {
+                        record_input_event(InputTraceEntry {
+                            t_ms: now_ms,
+                            kind: Cow::Borrowed("MouseDown"),
+                            x,
+                            y,
+                            pressure: 0.85,
+                            flags: Cow::Borrowed("left"),
+                            outcome: Cow::Borrowed("deferred_wintab"),
+                        });
+                    }
+                    return;
+                }
+            }
             let btn = match mouse_btn {
                 MouseButton::Left => Some(egui::PointerButton::Primary),
                 MouseButton::Right => Some(egui::PointerButton::Secondary),
                 MouseButton::Middle => Some(egui::PointerButton::Middle),
                 _ => None,
             };
+            let suppress_egui_primary = from_pen;
+            let suppress_pen_mouse_buttons = from_pen && input.active_pen_button.is_some();
             let modifiers = current_egui_modifiers(
                 input.alt_held,
                 input.shift_held,
@@ -1164,34 +2113,48 @@ fn handle_sdl_event(
                 input.gui_held,
             );
             if let Some(b) = btn {
-                input.raw_egui_events.push(egui::Event::PointerButton {
-                    pos: Pos2::new(x, y),
-                    button: b,
-                    pressed: true,
-                    modifiers,
-                });
+                let forward_to_egui = match b {
+                    egui::PointerButton::Primary => !suppress_egui_primary,
+                    egui::PointerButton::Secondary | egui::PointerButton::Middle => {
+                        !suppress_pen_mouse_buttons
+                    }
+                    _ => true,
+                };
+                if forward_to_egui {
+                    match b {
+                        egui::PointerButton::Primary => input.mouse_left_pushed_to_egui = true,
+                        egui::PointerButton::Secondary => input.mouse_right_pushed_to_egui = true,
+                        egui::PointerButton::Middle => input.mouse_middle_pushed_to_egui = true,
+                        _ => {}
+                    }
+                    input.raw_egui_events.push(egui::Event::PointerButton {
+                        pos: Pos2::new(x, y),
+                        button: b,
+                        pressed: true,
+                        modifiers,
+                    });
+                }
             }
-            if !ctrl.has_blocking_modal()
-                && !egui_ctx.egui_wants_pointer_input()
-                && !is_pos_over_egui(egui_ctx, Pos2::new(x, y), canvas_rect)
-            {
+            if over_canvas {
                 if ctrl.active_popover() != ActivePopover::None {
                     ctrl.apply_action(StudioAction::ClosePopovers, vw, vh);
-                } else if from_pen
-                    && input.active_pen_button.is_some()
+                } else if suppress_pen_mouse_buttons
                     && matches!(mouse_btn, MouseButton::Right | MouseButton::Middle)
                 {
-                    // Synthesized pen-mouse button events are handled via Event::PenButtonDown.
+                    // Suppress synthesized or Wintab-emulated mouse buttons for handled pen switches.
                 } else if mouse_btn == MouseButton::Middle {
                     input.panning = true;
+                    input.mouse_pan_active = true;
                     input.last_pan_pos = [x, y];
                     sync_nav_state(input, ctrl);
                 } else if mouse_btn == MouseButton::Right {
                     input.eyedropper_active = true;
+                    input.mouse_eyedropper_active = true;
                     sync_nav_state(input, ctrl);
                     ctrl.apply_action(StudioAction::PickColorAtScreen(x, y), vw, vh);
                 } else if mouse_btn == MouseButton::Left {
                     if input.pointer_guard.on_mouse_down(from_pen, now_ms) {
+                        let ts = (timestamp as f64) / 1_000_000.0;
                         record_input_event(InputTraceEntry {
                             t_ms: now_ms,
                             kind: Cow::Borrowed("MouseDown"),
@@ -1204,7 +2167,6 @@ fn handle_sdl_event(
                         if reconcile_live_modifiers(sdl, input, ctrl, now_ms) {
                             pacer.request_redraw();
                         }
-                        let ts = (timestamp as f64) / 1_000_000.0;
                         begin_primary_canvas_gesture(x, y, ts, 0.85, vw, vh, ctrl, input);
                     } else {
                         record_input_event(InputTraceEntry {
@@ -1229,6 +2191,53 @@ fn handle_sdl_event(
         } => {
             let (x, y) = metrics.window_to_logical(x, y);
             let from_pen = which == sdl3::sys::pen::SDL_PEN_MOUSEID.0;
+            let suppress_pen_mouse_buttons = from_pen && input.active_pen_button.is_some();
+            let wbtn = match mouse_btn {
+                MouseButton::Left => Some(WintabMouseButton::Left),
+                MouseButton::Right => Some(WintabMouseButton::Right),
+                MouseButton::Middle => Some(WintabMouseButton::Middle),
+                _ => None,
+            };
+            let mut left_accepted: Option<bool> = None;
+            if let Some(wb) = wbtn {
+                if defer_wintab_mouse_down
+                    && !from_pen
+                    && input.pending_wintab_mouse_downs[wb.index()]
+                        .as_ref()
+                        .is_some_and(|p| !p.is_expired(now_ms))
+                {
+                    if reconcile_live_modifiers(sdl, input, ctrl, now_ms) {
+                        pacer.request_redraw();
+                    }
+                    let rel_mods = captured_mouse_modifiers(input);
+                    if let Some(pending) = input.pending_wintab_mouse_downs[wb.index()].as_mut() {
+                        pending.record_release(x, y, rel_mods);
+                    }
+                    return;
+                }
+                if let Some(pending) = input.pending_wintab_mouse_downs[wb.index()].take() {
+                    match wb {
+                        WintabMouseButton::Left => {
+                            if !pending.canvas_eligible
+                                || !input.pointer_guard.is_mouse_shadowed(from_pen, now_ms)
+                                || ctrl.active_popover() != ActivePopover::None
+                            {
+                                commit_pending_wintab_mouse_down(
+                                    pending, sdl, vw, vh, ctrl, pacer, input, now_ms,
+                                );
+                            }
+                            left_accepted = Some(input.pointer_guard.on_mouse_up(from_pen, now_ms));
+                        }
+                        WintabMouseButton::Right | WintabMouseButton::Middle => {
+                            if !suppress_pen_mouse_buttons {
+                                commit_pending_wintab_mouse_down(
+                                    pending, sdl, vw, vh, ctrl, pacer, input, now_ms,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             let btn = match mouse_btn {
                 MouseButton::Left => Some(egui::PointerButton::Primary),
                 MouseButton::Right => Some(egui::PointerButton::Secondary),
@@ -1242,27 +2251,53 @@ fn handle_sdl_event(
                 input.gui_held,
             );
             if let Some(b) = btn {
-                input.raw_egui_events.push(egui::Event::PointerButton {
-                    pos: Pos2::new(x, y),
-                    button: b,
-                    pressed: false,
-                    modifiers,
-                });
+                let forward_release_to_egui = match b {
+                    egui::PointerButton::Primary => {
+                        core::mem::take(&mut input.mouse_left_pushed_to_egui)
+                    }
+                    egui::PointerButton::Secondary => {
+                        core::mem::take(&mut input.mouse_right_pushed_to_egui)
+                    }
+                    egui::PointerButton::Middle => {
+                        core::mem::take(&mut input.mouse_middle_pushed_to_egui)
+                    }
+                    _ => true,
+                };
+                if forward_release_to_egui {
+                    input.raw_egui_events.push(egui::Event::PointerButton {
+                        pos: Pos2::new(x, y),
+                        button: b,
+                        pressed: false,
+                        modifiers,
+                    });
+                }
             }
-            if from_pen
-                && input.active_pen_button.is_some()
-                && matches!(mouse_btn, MouseButton::Right | MouseButton::Middle)
-            {
-                // Synthesized pen-mouse release handled via Event::PenButtonUp.
-            } else if mouse_btn == MouseButton::Middle {
+            if mouse_btn == MouseButton::Middle && input.mouse_pan_active {
+                input.mouse_pan_active = false;
                 input.panning = false;
                 sync_nav_state(input, ctrl);
-            } else if mouse_btn == MouseButton::Right && input.eyedropper_active {
+            } else if mouse_btn == MouseButton::Right && input.mouse_eyedropper_active {
+                input.mouse_eyedropper_active = false;
+                input.eyedropper_active = false;
+                ctrl.set_eyedropper_loupe(None);
+                sync_nav_state(input, ctrl);
+            } else if suppress_pen_mouse_buttons
+                && matches!(mouse_btn, MouseButton::Right | MouseButton::Middle)
+            {
+                // Suppress synthesized or Wintab-emulated mouse releases for handled pen switches.
+            } else if mouse_btn == MouseButton::Middle && !barrel_button_owns_gesture(input) {
+                input.panning = false;
+                sync_nav_state(input, ctrl);
+            } else if mouse_btn == MouseButton::Right
+                && input.eyedropper_active
+                && !barrel_button_owns_gesture(input)
+            {
                 input.eyedropper_active = false;
                 ctrl.set_eyedropper_loupe(None);
                 sync_nav_state(input, ctrl);
             } else if mouse_btn == MouseButton::Left {
-                let accepted = input.pointer_guard.on_mouse_up(from_pen, now_ms);
+                let accepted = left_accepted
+                    .unwrap_or_else(|| input.pointer_guard.on_mouse_up(from_pen, now_ms));
                 record_input_event(InputTraceEntry {
                     t_ms: now_ms,
                     kind: Cow::Borrowed("MouseUp"),
@@ -1275,6 +2310,9 @@ fn handle_sdl_event(
                 if accepted {
                     end_primary_canvas_gesture(ctrl, input);
                 }
+            }
+            if flush_pending_wintab_key_commands_if_ready(vw, vh, ctrl, input) {
+                pacer.request_redraw();
             }
         }
         Event::MouseWheel {
@@ -1441,6 +2479,28 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
     ctrl.set_gpu_engine(gpu.clone());
     ctrl.set_gpu_live_stroke_enabled(true);
     ctrl.init_desktop_session_with_options(initial_file.is_some());
+    #[cfg(target_os = "windows")]
+    let mut windows_tablet = WindowsTabletHost::attach(&window, ctrl.stylus_backend());
+    #[cfg(target_os = "windows")]
+    {
+        let info = windows_tablet.runtime_info();
+        ctrl.set_stylus_runtime_info(info.clone());
+        record_stylus_info(info);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let info = StylusRuntimeInfo::for_current_platform(ctrl.stylus_backend());
+        ctrl.set_stylus_runtime_info(info.clone());
+        record_stylus_info(info);
+    }
+    #[cfg(target_os = "windows")]
+    let mut last_stylus_pref = ctrl.stylus_backend();
+    #[cfg(target_os = "windows")]
+    let mut last_stylus_info_sync = Instant::now();
+    #[cfg(target_os = "windows")]
+    let mut last_synced_stylus_info = windows_tablet.runtime_info();
+    #[cfg(target_os = "windows")]
+    let mut tablet_events: Vec<WindowsTabletEvent> = Vec::with_capacity(64);
     if let Some(prefers_light) = detect_system_prefers_light() {
         ctrl.apply_system_theme_if_auto(prefers_light);
     }
@@ -1492,6 +2552,21 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
     let mut bridge_poll_counter = 0u32;
 
     while input.running && !ctrl.should_quit() {
+        #[cfg(target_os = "windows")]
+        if sync_windows_stylus_preference(
+            &window,
+            &mut windows_tablet,
+            &mut tablet_events,
+            &mut last_stylus_pref,
+            &mut last_synced_stylus_info,
+            &mut last_stylus_info_sync,
+            &egui_ctx,
+            &mut ctrl,
+            &mut input,
+            start_instant.elapsed().as_millis() as u64,
+        ) {
+            pacer.request_redraw();
+        }
         let thumb_ready = ctrl.thumbnails_dirty
             && !ctrl.is_drawing()
             && last_thumb_refresh.elapsed() >= Duration::from_millis(120);
@@ -1517,35 +2592,93 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
 
         let mut had_events = false;
         let mut waited_for_idle = false;
-        if let Some(mut wait) = pacer.event_wait_timeout(Instant::now(), continuously_active) {
-            if (ctrl.is_bridge_running() || ctrl.has_pending_update_job())
-                && !pacer.is_occluded()
-                && !pacer.is_minimized()
-            {
-                wait = wait.min(Duration::from_millis(80));
-            }
-            waited_for_idle = true;
-            if let Some(event) = event_pump.wait_event_timeout(wait) {
-                had_events = true;
-                let now_ms = start_instant.elapsed().as_millis() as u64;
-                handle_sdl_event(
-                    event,
-                    &sdl,
-                    &window,
-                    &egui_ctx,
-                    &mut ctrl,
-                    &mut pacer,
-                    &mut input,
-                    &mut ui_state.capturing_shortcut,
-                    &mut ui_state.open_menu_mnemonic,
-                    ui_state.last_canvas_rect,
-                    now_ms,
-                );
-            }
-        }
-        for event in event_pump.poll_iter() {
-            had_events = true;
+        let first_event =
+            if let Some(mut wait) = pacer.event_wait_timeout(Instant::now(), continuously_active) {
+                if (ctrl.is_bridge_running() || ctrl.has_pending_update_job())
+                    && !pacer.is_occluded()
+                    && !pacer.is_minimized()
+                {
+                    wait = wait.min(Duration::from_millis(80));
+                }
+                if let Some(rem_ms) = input
+                    .pending_wintab_mouse_downs
+                    .iter()
+                    .flatten()
+                    .map(|p| {
+                        p.remaining_wait_ms(start_instant.elapsed().as_millis() as u64)
+                            .max(1)
+                    })
+                    .min()
+                {
+                    wait = wait.min(Duration::from_millis(rem_ms));
+                }
+                waited_for_idle = true;
+                event_pump.wait_event_timeout(wait)
+            } else {
+                None
+            };
+        for event in first_event.into_iter().chain(event_pump.poll_iter()) {
             let now_ms = start_instant.elapsed().as_millis() as u64;
+            #[cfg(target_os = "windows")]
+            if let Event::User {
+                type_, code, data1, ..
+            } = event
+            {
+                let wake_type = windows_tablet.wake_event_type();
+                if wake_type != 0 && type_ == wake_type {
+                    let seq =
+                        crate::windows_tablet::WindowsTabletHost::decode_wake_seq(code, data1);
+                    let metrics = query_window_metrics(&window);
+                    if dispatch_windows_tablet_events(
+                        Some(seq),
+                        &mut windows_tablet,
+                        &mut tablet_events,
+                        &mut last_synced_stylus_info,
+                        &sdl,
+                        metrics,
+                        &egui_ctx,
+                        &mut ctrl,
+                        &mut pacer,
+                        &mut input,
+                        ui_state.last_canvas_rect,
+                        now_ms,
+                    ) {
+                        had_events = true;
+                    }
+                    continue;
+                }
+            }
+            #[cfg(target_os = "windows")]
+            let (suppress_sdl_pen, defer_wintab_mouse_down) = {
+                sync_wintab_barrel_suppression(
+                    &windows_tablet,
+                    &ctrl,
+                    &egui_ctx,
+                    query_window_metrics(&window).scale_factor,
+                    ui_state.last_canvas_rect,
+                );
+                (
+                    windows_tablet.is_consuming_pen_input(),
+                    windows_tablet.active_driver() == ActiveStylusDriver::Wintab,
+                )
+            };
+            #[cfg(not(target_os = "windows"))]
+            let (suppress_sdl_pen, defer_wintab_mouse_down) = (false, false);
+            if suppress_sdl_pen
+                && matches!(
+                    event,
+                    Event::PenAxis { .. }
+                        | Event::PenDown { .. }
+                        | Event::PenMotion { .. }
+                        | Event::PenUp { .. }
+                        | Event::PenButtonDown { .. }
+                        | Event::PenButtonUp { .. }
+                        | Event::PenProximityOut { .. }
+                )
+            {
+                continue;
+            }
+            had_events = true;
             handle_sdl_event(
                 event,
                 &sdl,
@@ -1558,7 +2691,80 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
                 &mut ui_state.open_menu_mnemonic,
                 ui_state.last_canvas_rect,
                 now_ms,
+                suppress_sdl_pen,
+                defer_wintab_mouse_down,
             );
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let metrics = query_window_metrics(&window);
+            let now_ms = start_instant.elapsed().as_millis() as u64;
+            if dispatch_windows_tablet_events(
+                None,
+                &mut windows_tablet,
+                &mut tablet_events,
+                &mut last_synced_stylus_info,
+                &sdl,
+                metrics,
+                &egui_ctx,
+                &mut ctrl,
+                &mut pacer,
+                &mut input,
+                ui_state.last_canvas_rect,
+                now_ms,
+            ) {
+                had_events = true;
+            }
+            let current_pref = ctrl.stylus_backend();
+            if current_pref != last_stylus_pref {
+                if sync_windows_stylus_preference(
+                    &window,
+                    &mut windows_tablet,
+                    &mut tablet_events,
+                    &mut last_stylus_pref,
+                    &mut last_synced_stylus_info,
+                    &mut last_stylus_info_sync,
+                    &egui_ctx,
+                    &mut ctrl,
+                    &mut input,
+                    now_ms,
+                ) {
+                    pacer.request_redraw();
+                }
+            } else if last_stylus_info_sync.elapsed() >= Duration::from_millis(250) {
+                let _ = windows_tablet.poll_wintab_recovery();
+                let info = windows_tablet.runtime_info();
+                if info.active_driver != last_synced_stylus_info.active_driver
+                    || info.wintab_dll_loaded != last_synced_stylus_info.wintab_dll_loaded
+                    || info.device_name != last_synced_stylus_info.device_name
+                    || info.max_pressure != last_synced_stylus_info.max_pressure
+                    || info.supports_tilt != last_synced_stylus_info.supports_tilt
+                    || info.supports_rotation != last_synced_stylus_info.supports_rotation
+                    || info.reported_rate_hz != last_synced_stylus_info.reported_rate_hz
+                    || info.ink_feedback_suppressed
+                        != last_synced_stylus_info.ink_feedback_suppressed
+                    || info.fallback_reason != last_synced_stylus_info.fallback_reason
+                    || (info.measured_rate_hz - last_synced_stylus_info.measured_rate_hz).abs()
+                        >= 5.0
+                {
+                    if info.active_driver != last_synced_stylus_info.active_driver {
+                        reset_pen_for_driver_switch(
+                            &egui_ctx,
+                            &mut ctrl,
+                            &mut input,
+                            metrics.logical_w,
+                            metrics.logical_h,
+                            now_ms,
+                        );
+                        windows_tablet.discard_events_not_from_driver(info.active_driver);
+                    }
+                    last_synced_stylus_info = info.clone();
+                    ctrl.set_stylus_runtime_info(info.clone());
+                    record_stylus_info(info);
+                    pacer.request_redraw();
+                }
+                last_stylus_info_sync = Instant::now();
+            }
         }
         let pending_menu_cmds = native_menu.drain_commands();
         if !pending_menu_cmds.is_empty() && !ctrl.has_blocking_modal() {
@@ -1582,16 +2788,58 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
         }
         if let Some((px, py, pts)) = input.pointer_guard.take_pending_pen_down() {
             let m = query_window_metrics(&window);
-            begin_primary_canvas_gesture(
-                px,
-                py,
-                pts,
-                ctrl.mapped_pen_pressure(),
+            let saved = input.pending_pen_down_sample.take();
+            flush_pending_pen_start(
+                (px, py, pts),
+                saved,
                 m.logical_w,
                 m.logical_h,
                 &mut ctrl,
                 &mut input,
             );
+            pacer.request_redraw();
+        } else {
+            input.pending_pen_down_sample = None;
+        }
+        for slot in 0..3 {
+            if input.pending_wintab_mouse_downs[slot]
+                .as_ref()
+                .is_some_and(|p| p.is_expired(loop_now_ms))
+            {
+                if let Some(pending) = input.pending_wintab_mouse_downs[slot].take() {
+                    if !(pending.button == WintabMouseButton::Left
+                        && pending.canvas_eligible
+                        && input.pointer_guard.pen_in_contact())
+                    {
+                        let m = query_window_metrics(&window);
+                        commit_pending_wintab_mouse_down(
+                            pending,
+                            &sdl,
+                            m.logical_w,
+                            m.logical_h,
+                            &mut ctrl,
+                            &mut pacer,
+                            &mut input,
+                            loop_now_ms,
+                        );
+                        pacer.request_redraw();
+                    }
+                }
+            }
+        }
+        if !input.pending_wintab_key_commands.is_empty()
+            && !input.pending_wintab_mouse_downs.iter().any(Option::is_some)
+        {
+            let m = query_window_metrics(&window);
+            if flush_pending_wintab_key_commands_if_ready(
+                m.logical_w,
+                m.logical_h,
+                &mut ctrl,
+                &mut input,
+            ) {
+                had_events = true;
+                pacer.request_redraw();
+            }
         }
         bridge_poll_counter = bridge_poll_counter.wrapping_add(1);
         if (!ctrl.is_drawing() || bridge_poll_counter.is_multiple_of(16))
@@ -2039,6 +3287,14 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
             ppp,
             (surface_config.width, surface_config.height),
         );
+        #[cfg(target_os = "windows")]
+        sync_wintab_barrel_suppression(
+            &windows_tablet,
+            &ctrl,
+            &egui_ctx,
+            ppp,
+            ui_state.last_canvas_rect,
+        );
 
         let view = frame.create_view();
         let mut encoder = gpu
@@ -2278,5 +3534,1182 @@ const fn sdl_keycode_to_egui_key(kc: Keycode) -> Option<egui::Key> {
         Keycode::_8 => Some(egui::Key::Num8),
         Keycode::_9 => Some(egui::Key::Num9),
         _ => None,
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
+fn sync_windows_stylus_preference(
+    window: &sdl3::video::Window,
+    windows_tablet: &mut crate::windows_tablet::WindowsTabletHost,
+    tablet_events: &mut Vec<WindowsTabletEvent>,
+    last_stylus_pref: &mut saier_studio::prefs::StylusBackendPref,
+    last_synced_stylus_info: &mut saier_studio::stylus_backend::StylusRuntimeInfo,
+    last_stylus_info_sync: &mut Instant,
+    egui_ctx: &egui::Context,
+    ctrl: &mut StudioController,
+    input: &mut DesktopInputState,
+    now_ms: u64,
+) -> bool {
+    let current_pref = ctrl.stylus_backend();
+    if current_pref == *last_stylus_pref {
+        return false;
+    }
+    *last_stylus_pref = current_pref;
+    let prev_driver = last_synced_stylus_info.active_driver;
+    windows_tablet.set_preference(current_pref);
+    let info = windows_tablet.runtime_info();
+    let driver_changed = info.active_driver != prev_driver;
+    if driver_changed {
+        let metrics = query_window_metrics(window);
+        reset_pen_for_driver_switch(
+            egui_ctx,
+            ctrl,
+            input,
+            metrics.logical_w,
+            metrics.logical_h,
+            now_ms,
+        );
+        tablet_events.clear();
+        windows_tablet.discard_events_not_from_driver(info.active_driver);
+    }
+    *last_synced_stylus_info = info.clone();
+    ctrl.set_stylus_runtime_info(info.clone());
+    record_stylus_info(info);
+    *last_stylus_info_sync = Instant::now();
+    driver_changed
+}
+
+#[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
+fn dispatch_windows_tablet_events(
+    max_seq: Option<u64>,
+    windows_tablet: &mut crate::windows_tablet::WindowsTabletHost,
+    tablet_events: &mut Vec<WindowsTabletEvent>,
+    last_synced_stylus_info: &mut saier_studio::stylus_backend::StylusRuntimeInfo,
+    sdl: &sdl3::Sdl,
+    metrics: DisplayMetrics,
+    egui_ctx: &egui::Context,
+    ctrl: &mut StudioController,
+    pacer: &mut DesktopFramePacer,
+    input: &mut DesktopInputState,
+    canvas_rect: egui::Rect,
+    now_ms: u64,
+) -> bool {
+    tablet_events.clear();
+    let drained_count = windows_tablet.drain_events_up_to(max_seq, tablet_events);
+    if !input.window_focused {
+        if drained_count > 0
+            && tablet_events
+                .drain(..)
+                .any(|ev| matches!(ev, WindowsTabletEvent::DeviceChanged))
+        {
+            windows_tablet.handle_device_or_display_change();
+            let info = windows_tablet.runtime_info();
+            if info.active_driver != last_synced_stylus_info.active_driver {
+                reset_pen_for_driver_switch(
+                    egui_ctx,
+                    ctrl,
+                    input,
+                    metrics.logical_w,
+                    metrics.logical_h,
+                    now_ms,
+                );
+                windows_tablet.discard_events_not_from_driver(info.active_driver);
+            }
+            *last_synced_stylus_info = info.clone();
+            ctrl.set_stylus_runtime_info(info.clone());
+            record_stylus_info(info);
+            pacer.request_redraw();
+        }
+        tablet_events.clear();
+        return false;
+    }
+    let expected_driver = windows_tablet.active_driver();
+    let mut any_changed = false;
+    if expected_driver != last_synced_stylus_info.active_driver {
+        reset_pen_for_driver_switch(
+            egui_ctx,
+            ctrl,
+            input,
+            metrics.logical_w,
+            metrics.logical_h,
+            now_ms,
+        );
+        windows_tablet.discard_events_not_from_driver(expected_driver);
+        tablet_events.retain(|ev| ev.keep_for_driver(expected_driver));
+        let info = windows_tablet.runtime_info();
+        *last_synced_stylus_info = info.clone();
+        ctrl.set_stylus_runtime_info(info.clone());
+        record_stylus_info(info);
+        pacer.request_redraw();
+        any_changed = true;
+    }
+    if drained_count == 0 && !any_changed {
+        return false;
+    }
+
+    let client_origin = windows_tablet.client_origin_px();
+    let mut device_changed = false;
+    for tev in tablet_events.drain(..) {
+        match tev {
+            WindowsTabletEvent::DeviceChanged => {
+                device_changed = true;
+            }
+            WindowsTabletEvent::Sample { driver, .. }
+            | WindowsTabletEvent::Proximity { driver, .. }
+                if driver != expected_driver => {}
+            WindowsTabletEvent::Deactivated { driver: Some(d) }
+            | WindowsTabletEvent::QueueOverflowed { driver: Some(d) }
+                if d != expected_driver => {}
+            other => {
+                if handle_windows_tablet_event(
+                    other,
+                    sdl,
+                    metrics,
+                    client_origin,
+                    egui_ctx,
+                    ctrl,
+                    pacer,
+                    input,
+                    canvas_rect,
+                    now_ms,
+                ) {
+                    any_changed = true;
+                }
+            }
+        }
+    }
+    if device_changed {
+        windows_tablet.handle_device_or_display_change();
+        let info = windows_tablet.runtime_info();
+        if info.active_driver != last_synced_stylus_info.active_driver {
+            reset_pen_for_driver_switch(
+                egui_ctx,
+                ctrl,
+                input,
+                metrics.logical_w,
+                metrics.logical_h,
+                now_ms,
+            );
+            windows_tablet.discard_events_not_from_driver(info.active_driver);
+        }
+        *last_synced_stylus_info = info.clone();
+        ctrl.set_stylus_runtime_info(info.clone());
+        record_stylus_info(info);
+        any_changed = true;
+    }
+    if any_changed {
+        pacer.request_redraw();
+    }
+    if flush_pending_wintab_key_commands_if_ready(metrics.logical_w, metrics.logical_h, ctrl, input)
+    {
+        any_changed = true;
+        pacer.request_redraw();
+    }
+    any_changed
+}
+
+#[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
+fn handle_windows_tablet_event(
+    event: WindowsTabletEvent,
+    sdl: &sdl3::Sdl,
+    metrics: DisplayMetrics,
+    client_origin: (i32, i32),
+    egui_ctx: &egui::Context,
+    ctrl: &mut StudioController,
+    pacer: &mut DesktopFramePacer,
+    input: &mut DesktopInputState,
+    canvas_rect: egui::Rect,
+    now_ms: u64,
+) -> bool {
+    let vw = metrics.logical_w;
+    let vh = metrics.logical_h;
+    let canvas_bounds = to_rect_bounds(canvas_rect);
+
+    match event {
+        WindowsTabletEvent::DeviceChanged => false,
+        WindowsTabletEvent::Deactivated { .. } => {
+            let had_stylus = input.active_pen_button.is_some()
+                || input.pen_eraser_override_prev_tool.is_some()
+                || input.pen_button_eraser_prev_tool.is_some()
+                || input.last_native_hover_pos.is_some()
+                || input.pen_ui_button_down
+                || input.pending_pen_down_sample.is_some()
+                || input.pointer_guard.pen_in_contact();
+            let ended = reset_active_pen_state(egui_ctx, ctrl, input, vw, vh, now_ms, true, true);
+            if had_stylus || ended {
+                record_input_event(InputTraceEntry {
+                    t_ms: now_ms,
+                    kind: Cow::Borrowed("WinPenDeactivated"),
+                    x: 0.0,
+                    y: 0.0,
+                    pressure: 0.0,
+                    flags: Cow::Borrowed(""),
+                    outcome: Cow::Borrowed(if ended {
+                        "deactivated_reset_stroke"
+                    } else {
+                        "deactivated_reset"
+                    }),
+                });
+                true
+            } else {
+                false
+            }
+        }
+        WindowsTabletEvent::QueueOverflowed { .. } => {
+            let ended = reset_active_pen_state(egui_ctx, ctrl, input, vw, vh, now_ms, true, true);
+            input.tablet_buttons.suppress_held_on_driver_switch();
+            // Even if the last delivered sample before overflow was hover, the pen-down edge could
+            // have been dropped inside the overflowed batch; require a release or fresh contact.
+            input.tip_suppression = TipSuppressionMode::UntilReleaseOrFreshContact;
+            record_input_event(InputTraceEntry {
+                t_ms: now_ms,
+                kind: Cow::Borrowed("WinPenOverflow"),
+                x: 0.0,
+                y: 0.0,
+                pressure: 0.0,
+                flags: Cow::Borrowed(""),
+                outcome: Cow::Borrowed(if ended {
+                    "queue_overflow_reset_stroke"
+                } else {
+                    "queue_overflow_reset"
+                }),
+            });
+            true
+        }
+        WindowsTabletEvent::Proximity { in_range, .. } => {
+            if in_range {
+                if input.pointer_guard.active_source() != ActivePointerSource::Mouse
+                    && !input.pending_wintab_mouse_downs.iter().any(Option::is_some)
+                {
+                    input.pointer_guard.note_pen_activity(now_ms);
+                }
+            } else {
+                input.tip_suppression = TipSuppressionMode::None;
+                let ended =
+                    reset_active_pen_state(egui_ctx, ctrl, input, vw, vh, now_ms, false, false);
+                record_input_event(InputTraceEntry {
+                    t_ms: now_ms,
+                    kind: Cow::Borrowed("WinPenProxOut"),
+                    x: 0.0,
+                    y: 0.0,
+                    pressure: 0.0,
+                    flags: Cow::Borrowed(""),
+                    outcome: Cow::Borrowed(if ended { "ended_stroke" } else { "cleared" }),
+                });
+            }
+            true
+        }
+        WindowsTabletEvent::Sample {
+            screen_x,
+            screen_y,
+            client_origin_px,
+            scale_factor,
+            pressure,
+            tilt_x_deg,
+            tilt_y_deg,
+            in_contact,
+            fresh_contact_start,
+            eraser,
+            buttons,
+            timestamp_ms,
+            driver,
+            ..
+        } => {
+            let (x, y) = sample_screen_px_to_logical(
+                screen_x,
+                screen_y,
+                client_origin_px,
+                scale_factor,
+                client_origin,
+                metrics.scale_factor,
+            );
+            let prev_raw_tip = input.raw_tip_in_contact;
+            input.raw_tip_in_contact = in_contact;
+            if driver == ActiveStylusDriver::Wintab
+                && in_contact
+                && (!prev_raw_tip || fresh_contact_start)
+            {
+                input.last_wintab_tip_press = Some((x, y, now_ms));
+            }
+            if in_contact
+                && input.pending_wintab_mouse_downs[WintabMouseButton::Left.index()]
+                    .as_ref()
+                    .is_some_and(|p| wintab_sample_matches_pending_mouse(p, x, y, now_ms))
+            {
+                input.pending_wintab_mouse_downs[WintabMouseButton::Left.index()] = None;
+                input.last_wintab_tip_press = None;
+                let _ = flush_pending_wintab_key_commands_if_ready(vw, vh, ctrl, input);
+            }
+            let (next_tip_suppression, suppress_tip) = step_driver_switch_tip_suppression(
+                input.tip_suppression,
+                in_contact,
+                fresh_contact_start,
+            );
+            input.tip_suppression = next_tip_suppression;
+            if suppress_tip {
+                let suppressed_transitions = input.tablet_buttons.update(buttons);
+                if suppressed_transitions.iter().any(|t| t.pressed) {
+                    if driver == ActiveStylusDriver::Wintab {
+                        input.last_wintab_barrel_press = Some((x, y, now_ms));
+                    }
+                    for wb in [WintabMouseButton::Right, WintabMouseButton::Middle] {
+                        if input.pending_wintab_mouse_downs[wb.index()]
+                            .as_ref()
+                            .is_some_and(|p| {
+                                p.canvas_eligible
+                                    && wintab_sample_matches_pending_mouse(p, x, y, now_ms)
+                            })
+                        {
+                            input.pending_wintab_mouse_downs[wb.index()] = None;
+                            input.last_wintab_barrel_press = None;
+                        }
+                    }
+                    let _ = flush_pending_wintab_key_commands_if_ready(vw, vh, ctrl, input);
+                }
+                ctrl.set_pen_pressure(pressure);
+                input.pen_tilt_x = tilt_x_deg;
+                input.pen_tilt_y = tilt_y_deg;
+                ctrl.set_pen_tilt(tilt_x_deg, tilt_y_deg);
+                ctrl.set_cursor_pos(Some([x, y]));
+                input
+                    .raw_egui_events
+                    .push(egui::Event::PointerMoved(Pos2::new(x, y)));
+                return true;
+            }
+            let allow_canvas_start = !ctrl.has_blocking_modal()
+                && !egui_ctx.egui_wants_pointer_input()
+                && !is_pos_over_egui(egui_ctx, Pos2::new(x, y), canvas_rect);
+            let in_canvas = canvas_rect.is_positive() && canvas_rect.contains(Pos2::new(x, y));
+
+            let mut was_in_contact = input.pointer_guard.pen_in_contact();
+            let is_tip_release = was_in_contact && !in_contact;
+            let defer_eraser_button_up = is_tip_release
+                && matches!(
+                    input.active_pen_button,
+                    Some((_, PenButtonAction::ToggleEraser))
+                );
+            let tool_before_buttons = ctrl.tool();
+            let button_transitions = input.tablet_buttons.update(buttons);
+            if button_transitions.iter().any(|t| t.pressed) {
+                if driver == ActiveStylusDriver::Wintab {
+                    input.last_wintab_barrel_press = Some((x, y, now_ms));
+                }
+                for wb in [WintabMouseButton::Right, WintabMouseButton::Middle] {
+                    if input.pending_wintab_mouse_downs[wb.index()]
+                        .as_ref()
+                        .is_some_and(|p| {
+                            p.canvas_eligible
+                                && wintab_sample_matches_pending_mouse(p, x, y, now_ms)
+                        })
+                    {
+                        input.pending_wintab_mouse_downs[wb.index()] = None;
+                        input.last_wintab_barrel_press = None;
+                    }
+                }
+                let _ = flush_pending_wintab_key_commands_if_ready(vw, vh, ctrl, input);
+            }
+            if !defer_eraser_button_up {
+                for transition in &button_transitions {
+                    if !transition.pressed {
+                        apply_pen_button_up(transition.button, vw, vh, ctrl, input, pacer);
+                    }
+                }
+            }
+            if !is_tip_release {
+                for transition in &button_transitions {
+                    if transition.pressed && allow_canvas_start && in_canvas {
+                        let action = ctrl.pen_button_action(transition.button);
+                        if was_in_contact
+                            && matches!(
+                                action,
+                                PenButtonAction::PanCanvas
+                                    | PenButtonAction::BrushResize
+                                    | PenButtonAction::Eyedropper
+                                    | PenButtonAction::Undo
+                            )
+                        {
+                            cancel_pen_ui_press(egui_ctx, input);
+                            let _ = input.pointer_guard.on_pen_up(now_ms);
+                            end_primary_canvas_gesture(ctrl, input);
+                            input.pending_pen_down_sample = None;
+                            input.native_barrel_interrupted_pos = Some([x, y]);
+                            was_in_contact = false;
+                        }
+                        apply_pen_button_down(transition.button, x, y, vw, vh, ctrl, input, pacer);
+                    }
+                }
+            }
+
+            ctrl.set_pen_pressure(pressure);
+            input.pen_tilt_x = tilt_x_deg;
+            input.pen_tilt_y = tilt_y_deg;
+            ctrl.set_pen_tilt(tilt_x_deg, tilt_y_deg);
+
+            if barrel_button_owns_gesture(input) {
+                input.native_barrel_interrupted_pos = if in_contact { Some([x, y]) } else { None };
+                cancel_pen_ui_press(egui_ctx, input);
+                if was_in_contact {
+                    let _ = input.pointer_guard.on_pen_up(now_ms);
+                    ctrl.end_pointer();
+                    input.pending_pen_down_sample = None;
+                }
+                if !in_contact || !eraser {
+                    restore_pen_eraser_override(input, ctrl, vw, vh);
+                }
+                match input.pointer_guard.on_pen_motion(
+                    x,
+                    y,
+                    timestamp_ms,
+                    now_ms,
+                    vw,
+                    vh,
+                    canvas_bounds,
+                    false,
+                ) {
+                    PenMotionAction::IgnoreSpike => {
+                        record_input_event(InputTraceEntry {
+                            t_ms: now_ms,
+                            kind: Cow::Borrowed("WinPenMotion"),
+                            x,
+                            y,
+                            pressure: ctrl.pen_pressure(),
+                            flags: Cow::Borrowed("barrel_spike"),
+                            outcome: Cow::Borrowed("spike_ignored"),
+                        });
+                    }
+                    PenMotionAction::Accept { move_pos, .. } => {
+                        ctrl.set_cursor_pos(Some([x, y]));
+                        input
+                            .raw_egui_events
+                            .push(egui::Event::PointerMoved(Pos2::new(x, y)));
+                        if let Some((mx, my, mts)) = move_pos {
+                            handle_canvas_motion(
+                                mx,
+                                my,
+                                mts,
+                                ctrl.mapped_pen_pressure(),
+                                false,
+                                vw,
+                                vh,
+                                ctrl,
+                                input,
+                            );
+                        }
+                    }
+                }
+                return true;
+            }
+
+            if was_in_contact
+                && in_contact
+                && !input.pen_ui_button_down
+                && ctrl.tool() != tool_before_buttons
+            {
+                let _ = input.pointer_guard.on_pen_up(now_ms);
+                input.pending_pen_down_sample = None;
+                was_in_contact = false;
+            }
+
+            let driver_flag = match driver {
+                saier_studio::stylus_backend::ActiveStylusDriver::Wintab => "wintab",
+                saier_studio::stylus_backend::ActiveStylusDriver::WindowsInk => "winink",
+                saier_studio::stylus_backend::ActiveStylusDriver::SdlNative => "sdl",
+            };
+
+            let (next_barrel_pos, suppress_post_barrel_contact) = resolve_post_barrel_contact(
+                input.native_barrel_interrupted_pos,
+                x,
+                y,
+                in_contact,
+                allow_canvas_start && in_canvas,
+            );
+            input.native_barrel_interrupted_pos = next_barrel_pos;
+            if suppress_post_barrel_contact {
+                ctrl.set_cursor_pos(Some([x, y]));
+                input
+                    .raw_egui_events
+                    .push(egui::Event::PointerMoved(Pos2::new(x, y)));
+                return true;
+            }
+
+            if !was_in_contact && in_contact {
+                input.last_native_hover_pos = None;
+                if eraser && allow_canvas_start {
+                    if input.pen_eraser_override_prev_tool.is_none() {
+                        let current_tool = ctrl.tool();
+                        if current_tool != ActiveTool::Eraser {
+                            input.pen_eraser_override_prev_tool = Some(current_tool);
+                            ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Eraser), vw, vh);
+                        }
+                    }
+                } else if !eraser {
+                    restore_pen_eraser_override(input, ctrl, vw, vh);
+                }
+
+                let action = input.pointer_guard.on_pen_down(
+                    x,
+                    y,
+                    timestamp_ms,
+                    now_ms,
+                    vw,
+                    vh,
+                    canvas_bounds,
+                    allow_canvas_start,
+                );
+                let outcome = if !allow_canvas_start {
+                    "ui_hit"
+                } else if action.accept_cursor_pos {
+                    "accepted"
+                } else {
+                    "rejected_spike"
+                };
+                record_input_event(InputTraceEntry {
+                    t_ms: now_ms,
+                    kind: Cow::Borrowed("WinPenDown"),
+                    x,
+                    y,
+                    pressure: ctrl.pen_pressure(),
+                    flags: Cow::Borrowed(driver_flag),
+                    outcome: Cow::Borrowed(outcome),
+                });
+                if action.end_mouse_first {
+                    end_primary_canvas_gesture(ctrl, input);
+                }
+                if action.accept_cursor_pos {
+                    ctrl.set_cursor_pos(Some([x, y]));
+                    input
+                        .raw_egui_events
+                        .push(egui::Event::PointerMoved(Pos2::new(x, y)));
+                    if !allow_canvas_start {
+                        input.pending_pen_down_sample = None;
+                        if (buttons & 1) != 0 {
+                            let modifiers = current_egui_modifiers(
+                                input.alt_held,
+                                input.shift_held,
+                                input.ctrl_held,
+                                input.gui_held,
+                            );
+                            input.raw_egui_events.push(egui::Event::PointerButton {
+                                pos: Pos2::new(x, y),
+                                button: egui::PointerButton::Primary,
+                                pressed: true,
+                                modifiers,
+                            });
+                            input.pen_ui_button_down = true;
+                        }
+                    } else {
+                        // Hold initial pressure + tilt so a same-batch motion packet can still filter
+                        // a stale pen-down coordinate jump before flushing at loop end.
+                        input.pending_pen_down_sample =
+                            Some((ctrl.mapped_pen_pressure(), tilt_x_deg, tilt_y_deg));
+                    }
+                } else {
+                    input.pending_pen_down_sample = None;
+                }
+            } else if was_in_contact && in_contact {
+                if input.pen_ui_button_down {
+                    if let PenMotionAction::Accept { .. } = input.pointer_guard.on_pen_motion(
+                        x,
+                        y,
+                        timestamp_ms,
+                        now_ms,
+                        vw,
+                        vh,
+                        None,
+                        false,
+                    ) {
+                        ctrl.set_cursor_pos(Some([x, y]));
+                        input
+                            .raw_egui_events
+                            .push(egui::Event::PointerMoved(Pos2::new(x, y)));
+                    }
+                } else {
+                    match input.pointer_guard.on_pen_motion(
+                        x,
+                        y,
+                        timestamp_ms,
+                        now_ms,
+                        vw,
+                        vh,
+                        canvas_bounds,
+                        allow_canvas_start,
+                    ) {
+                        PenMotionAction::IgnoreSpike => {
+                            record_input_event(InputTraceEntry {
+                                t_ms: now_ms,
+                                kind: Cow::Borrowed("WinPenMotion"),
+                                x,
+                                y,
+                                pressure: ctrl.pen_pressure(),
+                                flags: Cow::Borrowed(driver_flag),
+                                outcome: Cow::Borrowed("spike_ignored"),
+                            });
+                        }
+                        PenMotionAction::Accept {
+                            begin_pos,
+                            move_pos,
+                            allow_draw,
+                        } => {
+                            if let Some((bx, by, bts)) = begin_pos {
+                                if reconcile_live_modifiers(sdl, input, ctrl, now_ms) {
+                                    pacer.request_redraw();
+                                }
+                                let saved = input
+                                    .pending_pen_down_sample
+                                    .take()
+                                    .filter(|_| move_pos.is_some());
+                                flush_pending_pen_start((bx, by, bts), saved, vw, vh, ctrl, input);
+                            }
+                            ctrl.set_cursor_pos(Some([x, y]));
+                            input
+                                .raw_egui_events
+                                .push(egui::Event::PointerMoved(Pos2::new(x, y)));
+                            if let Some((mx, my, mts)) = move_pos {
+                                handle_canvas_motion(
+                                    mx,
+                                    my,
+                                    mts,
+                                    ctrl.mapped_pen_pressure(),
+                                    allow_draw,
+                                    vw,
+                                    vh,
+                                    ctrl,
+                                    input,
+                                );
+                            }
+                        }
+                    }
+                }
+            } else if was_in_contact && !in_contact {
+                finish_pen_ui_press(input, Pos2::new(x, y));
+                let up_action = input.pointer_guard.on_pen_up(now_ms);
+                let tap_sample = input.pending_pen_down_sample.take();
+                record_input_event(InputTraceEntry {
+                    t_ms: now_ms,
+                    kind: Cow::Borrowed("WinPenUp"),
+                    x,
+                    y,
+                    pressure: ctrl.pen_pressure(),
+                    flags: Cow::Borrowed(driver_flag),
+                    outcome: Cow::Borrowed(if up_action.end_gesture {
+                        "end_gesture"
+                    } else {
+                        "no_gesture"
+                    }),
+                });
+                if let Some((bx, by, bts)) = up_action.flush_begin_pos {
+                    if reconcile_live_modifiers(sdl, input, ctrl, now_ms) {
+                        pacer.request_redraw();
+                    }
+                    flush_pending_pen_start((bx, by, bts), tap_sample, vw, vh, ctrl, input);
+                }
+                if up_action.end_gesture {
+                    end_primary_canvas_gesture(ctrl, input);
+                }
+                restore_pen_eraser_override(input, ctrl, vw, vh);
+                if defer_eraser_button_up {
+                    for transition in &button_transitions {
+                        if !transition.pressed {
+                            apply_pen_button_up(transition.button, vw, vh, ctrl, input, pacer);
+                        }
+                    }
+                }
+                ctrl.set_cursor_pos(Some([x, y]));
+                input
+                    .raw_egui_events
+                    .push(egui::Event::PointerMoved(Pos2::new(x, y)));
+                for transition in &button_transitions {
+                    if transition.pressed && allow_canvas_start && in_canvas {
+                        apply_pen_button_down(transition.button, x, y, vw, vh, ctrl, input, pacer);
+                    }
+                }
+            } else {
+                restore_pen_eraser_override(input, ctrl, vw, vh);
+                let mouse_owns_interaction = input.pointer_guard.active_source()
+                    == ActivePointerSource::Mouse
+                    || input.mouse_left_pushed_to_egui
+                    || input.mouse_right_pushed_to_egui
+                    || input.mouse_middle_pushed_to_egui
+                    || input.mouse_pan_active
+                    || input.mouse_eyedropper_active
+                    || input.pending_wintab_mouse_downs.iter().any(Option::is_some);
+                if driver == ActiveStylusDriver::Wintab
+                    && mouse_owns_interaction
+                    && button_transitions.is_empty()
+                {
+                    return false;
+                }
+                if !should_process_native_hover(
+                    input.last_native_hover_pos,
+                    x,
+                    y,
+                    !button_transitions.is_empty(),
+                ) {
+                    return false;
+                }
+                input.last_native_hover_pos = Some([x, y]);
+                let hover_action = if driver == ActiveStylusDriver::Wintab {
+                    input.pointer_guard.on_pen_hover_unshadowed(
+                        x,
+                        y,
+                        timestamp_ms,
+                        vw,
+                        vh,
+                        canvas_bounds,
+                    )
+                } else {
+                    input.pointer_guard.on_pen_motion(
+                        x,
+                        y,
+                        timestamp_ms,
+                        now_ms,
+                        vw,
+                        vh,
+                        canvas_bounds,
+                        allow_canvas_start,
+                    )
+                };
+                if let PenMotionAction::Accept { move_pos, .. } = hover_action {
+                    if now_ms.saturating_sub(input.last_hover_trace_ms) >= 16 {
+                        input.last_hover_trace_ms = now_ms;
+                        record_input_event(InputTraceEntry {
+                            t_ms: now_ms,
+                            kind: Cow::Borrowed("WinPenHover"),
+                            x,
+                            y,
+                            pressure: ctrl.pen_pressure(),
+                            flags: Cow::Borrowed(driver_flag),
+                            outcome: Cow::Borrowed("accepted"),
+                        });
+                    }
+                    ctrl.set_cursor_pos(Some([x, y]));
+                    input
+                        .raw_egui_events
+                        .push(egui::Event::PointerMoved(Pos2::new(x, y)));
+                    if let Some((mx, my, mts)) = move_pos {
+                        handle_canvas_motion(
+                            mx,
+                            my,
+                            mts,
+                            ctrl.mapped_pen_pressure(),
+                            false,
+                            vw,
+                            vh,
+                            ctrl,
+                            input,
+                        );
+                    }
+                }
+            }
+            true
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_pen_ui_press_releases_widget_without_triggering_click() {
+        let ctx = egui::Context::default();
+        let mut input = DesktopInputState {
+            pen_ui_button_down: true,
+            ..Default::default()
+        };
+        let pos = Pos2::new(40.0, 20.0);
+        let mut clicked = false;
+
+        let run_step = |events: Vec<egui::Event>, time: f64, clicked: &mut bool| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    egui::vec2(400.0, 300.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut full_output = ctx.run_ui(raw, |ui| {
+                egui::Area::new(egui::Id::unique("cancel_test_area"))
+                    .fixed_pos(Pos2::new(10.0, 10.0))
+                    .show(ui, |ui| {
+                        if ui.button("Target").clicked() {
+                            *clicked = true;
+                        }
+                    });
+            });
+            full_output.textures_delta.clear();
+        };
+
+        run_step(vec![egui::Event::PointerMoved(pos)], 0.01, &mut clicked);
+        run_step(
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            0.02,
+            &mut clicked,
+        );
+
+        cancel_pen_ui_press(&ctx, &mut input);
+        assert!(!input.pen_ui_button_down);
+        run_step(
+            core::mem::take(&mut input.raw_egui_events),
+            0.05,
+            &mut clicked,
+        );
+        assert!(!clicked);
+        assert!(!ctx.input(|i| i.pointer.any_down()));
+    }
+
+    #[test]
+    fn cancel_pen_ui_press_does_not_drag_slider_to_zero() {
+        let ctx = egui::Context::default();
+        let mut input = DesktopInputState {
+            pen_ui_button_down: true,
+            ..Default::default()
+        };
+        let mut slider_val = 20.0_f32;
+        let mut slider_rect = egui::Rect::NOTHING;
+
+        let run_step = |events: Vec<egui::Event>,
+                        time: f64,
+                        slider_val: &mut f32,
+                        slider_rect: &mut egui::Rect| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    egui::vec2(400.0, 300.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut full_output = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let resp = ui.add(egui::Slider::new(slider_val, 0.0..=100.0).show_value(false));
+                    *slider_rect = resp.rect;
+                });
+            });
+            full_output.textures_delta.clear();
+        };
+
+        // Initial layout frame to discover the slider rail rect.
+        run_step(Vec::new(), 0.01, &mut slider_val, &mut slider_rect);
+        let press_pos = slider_rect.center();
+        let drag_pos = Pos2::new(
+            slider_rect.left() + slider_rect.width() * 0.65,
+            slider_rect.center().y,
+        );
+
+        run_step(
+            vec![egui::Event::PointerMoved(press_pos)],
+            0.02,
+            &mut slider_val,
+            &mut slider_rect,
+        );
+        run_step(
+            vec![egui::Event::PointerButton {
+                pos: press_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            0.03,
+            &mut slider_val,
+            &mut slider_rect,
+        );
+        run_step(
+            vec![egui::Event::PointerMoved(drag_pos)],
+            0.04,
+            &mut slider_val,
+            &mut slider_rect,
+        );
+        let val_before_cancel = slider_val;
+        assert!(
+            val_before_cancel > 50.0,
+            "expected slider near 65, got {val_before_cancel}"
+        );
+
+        cancel_pen_ui_press(&ctx, &mut input);
+        assert!(!input.pen_ui_button_down);
+        run_step(
+            core::mem::take(&mut input.raw_egui_events),
+            0.05,
+            &mut slider_val,
+            &mut slider_rect,
+        );
+        assert!(
+            (slider_val - val_before_cancel).abs() < 1e-4,
+            "slider jumped from {val_before_cancel} to {slider_val}"
+        );
+        assert!(ctx.dragged_id().is_none());
+        assert!(!ctx.input(|i| i.pointer.any_down()));
+    }
+
+    #[test]
+    fn barrel_gesture_blocks_primary_canvas_stroke_start() {
+        let mut ctrl = StudioController::new();
+        let mut input = DesktopInputState {
+            active_pen_button: Some((2, PenButtonAction::PanCanvas)),
+            panning: true,
+            ..Default::default()
+        };
+
+        assert!(barrel_button_owns_gesture(&input));
+        begin_primary_canvas_gesture(
+            320.0, 240.0, 12.0, 0.75, 1280.0, 800.0, &mut ctrl, &mut input,
+        );
+        assert!(!ctrl.is_drawing());
+    }
+
+    #[test]
+    fn cancel_egui_mouse_presses_releases_drag_without_jumping_slider() {
+        let ctx = egui::Context::default();
+        let mut input = DesktopInputState {
+            mouse_left_pushed_to_egui: true,
+            ..Default::default()
+        };
+        let mut slider_val = 20.0_f32;
+        let mut slider_rect = egui::Rect::NOTHING;
+
+        let run_step = |events: Vec<egui::Event>,
+                        time: f64,
+                        slider_val: &mut f32,
+                        slider_rect: &mut egui::Rect| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    egui::vec2(400.0, 300.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut full_output = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let resp = ui.add(egui::Slider::new(slider_val, 0.0..=100.0).show_value(false));
+                    *slider_rect = resp.rect;
+                });
+            });
+            full_output.textures_delta.clear();
+        };
+
+        run_step(Vec::new(), 0.01, &mut slider_val, &mut slider_rect);
+        let press_pos = slider_rect.center();
+        let drag_pos = Pos2::new(
+            slider_rect.left() + slider_rect.width() * 0.65,
+            slider_rect.center().y,
+        );
+        run_step(
+            vec![egui::Event::PointerMoved(press_pos)],
+            0.02,
+            &mut slider_val,
+            &mut slider_rect,
+        );
+        run_step(
+            vec![egui::Event::PointerButton {
+                pos: press_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            0.03,
+            &mut slider_val,
+            &mut slider_rect,
+        );
+        run_step(
+            vec![egui::Event::PointerMoved(drag_pos)],
+            0.04,
+            &mut slider_val,
+            &mut slider_rect,
+        );
+        let val_before_cancel = slider_val;
+        assert!(val_before_cancel > 50.0);
+
+        cancel_egui_mouse_presses(&ctx, &mut input);
+        assert!(!input.mouse_left_pushed_to_egui);
+        run_step(
+            core::mem::take(&mut input.raw_egui_events),
+            0.05,
+            &mut slider_val,
+            &mut slider_rect,
+        );
+        assert!((slider_val - val_before_cancel).abs() < 1e-4);
+        assert!(ctx.dragged_id().is_none());
+        assert!(!ctx.input(|i| i.pointer.any_down()));
+    }
+
+    #[test]
+    fn stationary_native_hover_lets_mouse_take_over() {
+        assert!(should_process_native_hover(None, 320.0, 240.0, false));
+        assert!(!should_process_native_hover(
+            Some([320.0, 240.0]),
+            320.01,
+            240.01,
+            false
+        ));
+        assert!(should_process_native_hover(
+            Some([320.0, 240.0]),
+            320.0,
+            240.0,
+            true
+        ));
+        assert!(should_process_native_hover(
+            Some([320.0, 240.0]),
+            321.0,
+            240.0,
+            false
+        ));
+    }
+
+    #[test]
+    fn key_up_preserves_barrel_owned_pan_and_brush_resize() {
+        let mut ctrl = StudioController::new();
+        let mut input = DesktopInputState {
+            space_held: true,
+            panning: true,
+            active_pen_button: Some((1, PenButtonAction::PanCanvas)),
+            ..Default::default()
+        };
+        clear_nav_gestures_on_key_up(&mut input, &mut ctrl, true);
+        assert!(!input.space_held);
+        assert!(input.panning);
+
+        input.panning = false;
+        input.active_pen_button = Some((2, PenButtonAction::BrushResize));
+        input.resizing_brush = true;
+        clear_nav_gestures_on_key_up(&mut input, &mut ctrl, false);
+        assert!(input.resizing_brush);
+    }
+
+    #[test]
+    fn deferred_wintab_mouse_drag_honors_alt_release_during_brush_resize() {
+        let mut ctrl = StudioController::new();
+        let initial_radius = ctrl.view_model().brush_radius;
+        let ctrl_alt = DeferredMouseModifiers {
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        };
+        let ctrl_only = DeferredMouseModifiers {
+            ctrl: true,
+            alt: false,
+            ..Default::default()
+        };
+
+        // Case 1: Drag +20 px under Ctrl+Alt, then release Alt, then move +200 px.
+        let mut pending =
+            PendingWintabMouseDown::new(WintabMouseButton::Left, 100.0, 200.0, 10.0, 10, true)
+                .with_modifiers(ctrl_alt);
+        pending.push_motion(120.0, 200.0, 15.0);
+        pending.record_key_up(false, ctrl_only);
+        pending.push_motion(320.0, 200.0, 20.0);
+
+        let mut input = DesktopInputState {
+            ctrl_held: true,
+            ..Default::default()
+        };
+        replay_deferred_left_canvas_gesture(&pending, 1280.0, 720.0, &mut ctrl, &mut input);
+        let expected_radius = (initial_radius + 20.0 * 0.35).clamp(1.0, 256.0);
+        assert!((ctrl.view_model().brush_radius - expected_radius).abs() < 1e-4);
+        assert!(!input.resizing_brush);
+        assert!(ctrl.view_model().brush_resize_preview.is_none());
+        assert!(!ctrl.is_drawing());
+
+        // Case 2: Release Alt before any buffered motion occurs, then move +200 px.
+        let mut ctrl2 = StudioController::new();
+        let start_radius2 = ctrl2.view_model().brush_radius;
+        let mut pending_immediate_release =
+            PendingWintabMouseDown::new(WintabMouseButton::Left, 100.0, 200.0, 10.0, 10, true)
+                .with_modifiers(ctrl_alt);
+        pending_immediate_release.record_key_up(false, ctrl_only);
+        pending_immediate_release.push_motion(320.0, 200.0, 20.0);
+
+        let mut input2 = DesktopInputState {
+            ctrl_held: true,
+            ..Default::default()
+        };
+        replay_deferred_left_canvas_gesture(
+            &pending_immediate_release,
+            1280.0,
+            720.0,
+            &mut ctrl2,
+            &mut input2,
+        );
+        assert!((ctrl2.view_model().brush_radius - start_radius2).abs() < 1e-4);
+        assert!(!input2.resizing_brush);
+        assert!(ctrl2.view_model().brush_resize_preview.is_none());
+    }
+
+    #[test]
+    fn deferred_wintab_click_executes_before_queued_undo_and_tool_shortcut() {
+        let mut ctrl = StudioController::new();
+        assert_eq!(ctrl.tool(), ActiveTool::Pen);
+        assert!(!ctrl.has_unsaved_changes());
+
+        let mut pending =
+            PendingWintabMouseDown::new(WintabMouseButton::Left, 640.0, 360.0, 10.0, 10, true);
+        pending.push_motion(680.0, 365.0, 18.0);
+        pending.record_release(680.0, 365.0, DeferredMouseModifiers::default());
+
+        let mut input = DesktopInputState::default();
+        input.pending_wintab_mouse_downs[WintabMouseButton::Left.index()] = Some(pending);
+        input
+            .pending_wintab_key_commands
+            .push(KeyCommand::ToolEraser);
+        input.pending_wintab_key_commands.push(KeyCommand::Undo);
+
+        // Shortcuts stay queued while the deferred click is still unresolved.
+        assert!(!flush_pending_wintab_key_commands_if_ready(
+            1280.0, 720.0, &mut ctrl, &mut input
+        ));
+        assert_eq!(ctrl.tool(), ActiveTool::Pen);
+        assert_eq!(input.pending_wintab_key_commands.len(), 2);
+
+        let resolved = input.pending_wintab_mouse_downs[WintabMouseButton::Left.index()]
+            .take()
+            .expect("pending click");
+        assert!(input.pointer_guard.on_mouse_down(false, 35));
+        replay_deferred_left_canvas_gesture(&resolved, 1280.0, 720.0, &mut ctrl, &mut input);
+        assert_eq!(ctrl.tool(), ActiveTool::Pen);
+        assert!(input.pointer_guard.on_mouse_up(false, 35));
+        end_primary_canvas_gesture(&mut ctrl, &mut input);
+        assert!(ctrl.has_unsaved_changes());
+
+        // Once the click commits and finishes its stroke, ToolEraser and Undo run in order.
+        assert!(flush_pending_wintab_key_commands_if_ready(
+            1280.0, 720.0, &mut ctrl, &mut input
+        ));
+        assert_eq!(ctrl.tool(), ActiveTool::Eraser);
+        assert!(!ctrl.has_unsaved_changes());
+        assert!(input.pending_wintab_key_commands.is_empty());
+    }
+
+    #[test]
+    fn reset_active_pen_state_preserves_and_flushes_queued_shortcuts() {
+        let egui_ctx = egui::Context::default();
+        let mut ctrl = StudioController::new();
+        assert_eq!(ctrl.tool(), ActiveTool::Pen);
+        let mut input = DesktopInputState::default();
+        input.pending_wintab_mouse_downs[WintabMouseButton::Left.index()] = Some(
+            PendingWintabMouseDown::new(WintabMouseButton::Left, 640.0, 360.0, 10.0, 10, true),
+        );
+        input
+            .pending_wintab_key_commands
+            .push(KeyCommand::ToolEraser);
+
+        let _ = reset_active_pen_state(
+            &egui_ctx, &mut ctrl, &mut input, 1280.0, 720.0, 50, true, true,
+        );
+        assert!(input.pending_wintab_mouse_downs.iter().all(Option::is_none));
+        assert!(input.pending_wintab_key_commands.is_empty());
+        assert_eq!(ctrl.tool(), ActiveTool::Eraser);
     }
 }

@@ -21,6 +21,8 @@ mod ui_icons;
 mod ui_menu;
 #[cfg(feature = "desktop")]
 mod ui_welcome;
+#[cfg(all(target_os = "windows", feature = "desktop"))]
+mod windows_tablet;
 
 use std::collections::HashMap;
 use std::io::{BufReader, BufWriter};

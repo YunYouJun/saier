@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app_version;
 use crate::prefs::app_data_dir;
+use crate::stylus_backend::StylusRuntimeInfo;
 use crate::updater::is_safe_http_url;
 
 /// GitHub new-issue URL used when reporting bugs or crashes from the desktop app.
@@ -89,6 +90,8 @@ pub struct DiagnosticSnapshot {
     pub locale: String,
     pub timestamp_unix_secs: u64,
     pub display: RuntimeDisplayInfo,
+    #[serde(default)]
+    pub stylus: StylusRuntimeInfo,
     pub canvas: CanvasDiagnosticState,
     pub latest_crash_summary: Option<String>,
     pub recent_input_events: Vec<InputTraceEntry>,
@@ -109,6 +112,7 @@ struct ExportedDiagnosticBundle<'a> {
 
 struct GlobalTelemetry {
     display: RuntimeDisplayInfo,
+    stylus: StylusRuntimeInfo,
     input_trace: VecDeque<InputTraceEntry>,
 }
 
@@ -116,6 +120,7 @@ impl Default for GlobalTelemetry {
     fn default() -> Self {
         Self {
             display: RuntimeDisplayInfo::default(),
+            stylus: StylusRuntimeInfo::default(),
             input_trace: VecDeque::with_capacity(INPUT_TRACE_CAPACITY),
         }
     }
@@ -148,6 +153,22 @@ pub fn current_display_info() -> RuntimeDisplayInfo {
     telemetry()
         .lock()
         .map(|g| g.display.clone())
+        .unwrap_or_default()
+}
+
+/// Updates the active stylus driver/device capability metadata stored in process telemetry.
+pub fn record_stylus_info(info: StylusRuntimeInfo) {
+    if let Ok(mut guard) = telemetry().lock() {
+        guard.stylus = info;
+    }
+}
+
+/// Returns the most recently recorded stylus driver/device capability metadata.
+#[must_use]
+pub fn current_stylus_info() -> StylusRuntimeInfo {
+    telemetry()
+        .lock()
+        .map(|g| g.stylus.clone())
         .unwrap_or_default()
 }
 
@@ -193,6 +214,7 @@ pub fn crashes_dir() -> PathBuf {
 pub fn format_crash_report(panic_msg: &str, location: Option<&str>, backtrace: &str) -> String {
     let ts = unix_timestamp_secs();
     let display = current_display_info();
+    let stylus = current_stylus_info();
     let trace = recent_input_events(64);
     let mut out = String::with_capacity(2048);
     let _ = writeln!(out, "Saier Studio Crash Report");
@@ -219,6 +241,7 @@ pub fn format_crash_report(panic_msg: &str, location: Option<&str>, backtrace: &
         display.gpu_backend,
         display.gpu_adapter,
     );
+    let _ = writeln!(out, "Stylus: {}", stylus.summary_label(false));
     let _ = writeln!(out);
     let _ = writeln!(out, "Recent Input Events ({}):", trace.len());
     for ev in &trace {
@@ -431,6 +454,7 @@ fn format_diagnostic_markdown(
         "- GPU: {} ({})",
         snapshot.display.gpu_backend, snapshot.display.gpu_adapter
     );
+    let _ = writeln!(out, "- Stylus: {}", snapshot.stylus.summary_label(false));
     let _ = writeln!(
         out,
         "- Canvas: {}x{}, zoom={:.3}, pan=[{:.1}, {:.1}], rot={:.1} deg, flip_h={}",

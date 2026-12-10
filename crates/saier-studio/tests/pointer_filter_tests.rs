@@ -182,3 +182,64 @@ fn legitimate_fast_continuous_stroke_and_mouse_after_cooldown_work() {
     );
     assert!(guard.on_mouse_up(false, after_cooldown + 8));
 }
+
+#[test]
+fn note_pen_activity_shadows_non_pen_mouse_events_within_window() {
+    let mut guard = PointerGuard::default();
+    guard.note_pen_activity(1_000);
+
+    // Wintab `CXO_SYSTEM` can report emulated mouse clicks without `SDL_PEN_MOUSEID` (`from_pen = false`).
+    assert!(guard.is_mouse_shadowed(false, 1_000 + PEN_MOUSE_SHADOW_MS - 1));
+    assert!(!guard.is_mouse_shadowed(false, 1_000 + PEN_MOUSE_SHADOW_MS));
+}
+
+#[test]
+fn mouse_only_deactivation_does_not_start_pen_cooldown() {
+    let mut guard = PointerGuard::default();
+    assert!(!guard.on_pen_deactivated(1_000));
+    assert!(!guard.is_mouse_shadowed(false, 1_050));
+    assert!(guard.on_mouse_down(false, 1_050));
+    assert!(guard.on_mouse_up(false, 1_060));
+
+    // When a pen stroke IS active, deactivation ends it cleanly and starts the cooldown.
+    let mut pen_guard = PointerGuard::default();
+    let down = pen_guard.on_pen_down(100.0, 100.0, 10.0, 2_000, 1280.0, 800.0, None, true);
+    assert!(down.accept_cursor_pos);
+    assert!(pen_guard.on_pen_deactivated(2_020));
+    assert!(pen_guard.is_mouse_shadowed(false, 2_050));
+}
+
+#[test]
+fn on_pen_hover_unshadowed_does_not_block_physical_mouse_clicks() {
+    let mut guard = PointerGuard::default();
+
+    guard.on_pen_down(500.0, 350.0, 10.0, 10, VW, VH, Some(CANVAS_RECT), true);
+    assert!(guard.on_pen_up(40).end_gesture);
+
+    // Wait past the initial post-stroke shadow window, then stream continuous hover jitter.
+    let mut now = 40 + PEN_MOUSE_SHADOW_MS + 10;
+    for step in 0..20 {
+        let hx = 520.0 + (step as f32) * 0.5;
+        let hy = 360.0 - (step as f32) * 0.25;
+        assert_eq!(
+            guard.on_pen_hover_unshadowed(hx, hy, now as f64, VW, VH, Some(CANVAS_RECT)),
+            PenMotionAction::Accept {
+                begin_pos: None,
+                move_pos: Some((hx, hy, now as f64)),
+                allow_draw: false,
+            }
+        );
+        // Hover validation still rejects NaN / (0, 0) spikes.
+        assert_eq!(
+            guard.on_pen_hover_unshadowed(0.0, 0.0, now as f64, VW, VH, Some(CANVAS_RECT)),
+            PenMotionAction::IgnoreSpike
+        );
+        now += 10;
+    }
+
+    // Physical mouse click and drag on canvas must not be shadowed by hover jitter.
+    assert!(!guard.is_mouse_shadowed(false, now));
+    assert!(guard.on_mouse_down(false, now));
+    assert_eq!(guard.on_mouse_motion(false, now + 8), (true, true));
+    assert!(guard.on_mouse_up(false, now + 16));
+}

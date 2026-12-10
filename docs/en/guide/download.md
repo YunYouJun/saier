@@ -30,7 +30,7 @@ This repository publishes both npm packages (`v*` tags) and native desktop relea
 | **Blender 5.2 LTS Bridge**        | `saier-studio-blender-bridge.zip`                                | ~10 KB            | Pure Python stdlib Blender 4.5 / 5.2+ extension for live camera perspective & render pass sync                                                                                                                                              |
 
 ::: info Why is the native installer only ~9 MB?
-Saier Studio compiles via full-LTO pure Rust (`wgpu` + `SDL3` + `egui`) with zero Electron/Chromium runtime bloat and no bundled static FFmpeg binary (timelapse export uses a **local FFmpeg → macOS `avconvert` → built-in QuickTime `.mov`** 3-tier cascade). You get native tablet latency and 16-bit GPU tile compute in an instant-start ~9 MB download.
+Saier Studio compiles via full-LTO pure Rust (`wgpu` + `SDL3` + `egui`) with zero Electron/Chromium runtime bloat and no bundled static FFmpeg binary (timelapse export uses a **local FFmpeg → macOS `avconvert` / Windows MediaFoundation hardware H.264 MP4 → built-in QuickTime `.mov`** 3-tier cascade). You get native tablet latency, hardware H.264 MP4 export without FFmpeg, and 16-bit GPU tile compute in an instant-start ~9 MB download.
 :::
 
 ## Verify Checksums (SHA-256)

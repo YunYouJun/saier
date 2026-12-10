@@ -30,7 +30,7 @@ title: 客户端下载 (Saier Studio)
 | **Blender 5.2 LTS Bridge**        | `saier-studio-blender-bridge.zip`                                | 约 10 KB           | 安装到 Blender 5.2+ 的纯 Python 标准库扩展，用于实时同步相机透视与渲染深度/遮罩通道                                                                                                                                |
 
 ::: info 为什么原生客户端只有 ~9 MB？
-Saier Studio 全量基于纯 Rust LTO 编译（`wgpu` + `SDL3` + `egui`），不打包 Electron / Chromium 运行时，也不内置数十 MB 的静态 FFmpeg 二进制（延时导出采用 **本机 FFmpeg → macOS `avconvert` → 内置 QuickTime `.mov`** 三级回退），因此在提供硬件级压感与 16-bit GPU 瓦片计算的同时保持了毫秒级冷启动与极小安装包体积。
+Saier Studio 全量基于纯 Rust LTO 编译（`wgpu` + `SDL3` + `egui`），不打包 Electron / Chromium 运行时，也不内置数十 MB 的静态 FFmpeg 二进制（延时导出采用 **本机 FFmpeg → macOS `avconvert` / Windows MediaFoundation 原生硬件 MP4 → 内置 QuickTime `.mov`** 三级回退），因此在提供硬件级压感、免 FFmpeg 硬件 MP4 直出与 16-bit GPU 瓦片计算的同时保持了毫秒级冷启动与极小安装包体积。
 :::
 
 ## 校验安装包完整性（SHA-256）

@@ -8,7 +8,9 @@ use saier_command::{
 use saier_scene::{ColorProfile, NodeId, SemanticMeta};
 use saier_storage::encode_rgba8_to_jpeg;
 use saier_timelapse::{
-    encode_jpeg_frames_to_mov, TimelapseConfig, TimelapseRecorder, TrajectoryRecorder,
+    compute_mf_h264_bitrate, encode_jpeg_frames_to_mov, mp4_moov_precedes_mdat,
+    normalize_even_video_dims, relocate_mp4_moov_before_mdat, relocate_mp4_moov_before_mdat_file,
+    rgba8_to_nv12_bt709, TimelapseConfig, TimelapseRecorder, TrajectoryRecorder,
 };
 
 #[test]
@@ -2179,4 +2181,410 @@ fn trajectory_replay_wet_mix_pigment_single_dab_matches_linear_mixing() {
             "wet-mix pigment replay ch={ch} mismatch: replay={got:?} vs linear ref={ref_srgb:?}"
         );
     }
+}
+
+#[test]
+fn nv12_bt709_conversion_and_bitrate_scaling_are_exact() {
+    assert_eq!(normalize_even_video_dims(1, 1), (2, 2));
+    assert_eq!(normalize_even_video_dims(129, 127), (128, 126));
+    assert_eq!(normalize_even_video_dims(1920, 1080), (1920, 1080));
+
+    let b720 = compute_mf_h264_bitrate(1280, 720, 30);
+    let b1080 = compute_mf_h264_bitrate(1920, 1080, 30);
+    let b4k = compute_mf_h264_bitrate(3840, 2160, 30);
+    assert!((3_000_000..=5_000_000).contains(&b720));
+    assert!((6_000_000..=10_000_000).contains(&b1080));
+    assert!((25_000_000..=35_000_000).contains(&b4k));
+
+    let mut nv12 = Vec::new();
+    // Solid black 4x4 RGBA8 -> Y = 16, Cb = 128, Cr = 128
+    let black = vec![0u8; 4 * 4 * 4];
+    rgba8_to_nv12_bt709(&black, 4, 4, &mut nv12);
+    assert_eq!(nv12.len(), 24);
+    assert!(nv12[..16].iter().all(|&y| y == 16));
+    for uv in nv12[16..].chunks_exact(2) {
+        assert_eq!(uv, &[128, 128]);
+    }
+
+    // Solid white 4x4 RGBA8 -> Y = 235, Cb = 128, Cr = 128
+    let white = vec![255u8; 4 * 4 * 4];
+    rgba8_to_nv12_bt709(&white, 4, 4, &mut nv12);
+    assert!(nv12[..16].iter().all(|&y| y == 235));
+    for uv in nv12[16..].chunks_exact(2) {
+        assert_eq!(uv, &[128, 128]);
+    }
+
+    // Pure saturated blue 2x2 RGBA8 -> high Cb (~240), low Cr (~118)
+    let blue = [0u8, 0, 255, 255].repeat(4);
+    rgba8_to_nv12_bt709(&blue, 2, 2, &mut nv12);
+    assert!(nv12[4] >= 235);
+    assert!(nv12[5] <= 122);
+}
+
+#[test]
+fn mp4_faststart_box_scanner_detects_moov_before_mdat() {
+    let push_box = |dst: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]| {
+        let len = (8 + payload.len()) as u32;
+        dst.extend_from_slice(&len.to_be_bytes());
+        dst.extend_from_slice(tag);
+        dst.extend_from_slice(payload);
+    };
+
+    let mut faststart = Vec::new();
+    push_box(&mut faststart, b"ftyp", b"isom\0\0\x02\0isommp41");
+    push_box(&mut faststart, b"moov", &[0u8; 16]);
+    push_box(&mut faststart, b"mdat", &[1u8; 32]);
+    assert!(mp4_moov_precedes_mdat(&faststart));
+
+    let mut trailing = Vec::new();
+    push_box(&mut trailing, b"ftyp", b"isom\0\0\x02\0isommp41");
+    push_box(&mut trailing, b"mdat", &[1u8; 32]);
+    push_box(&mut trailing, b"moov", &[0u8; 16]);
+    assert!(!mp4_moov_precedes_mdat(&trailing));
+
+    // 64-bit extended-size mdat atom followed by trailing moov.
+    let mut wide64 = Vec::new();
+    push_box(&mut wide64, b"ftyp", b"isom\0\0\x02\0isommp41");
+    wide64.extend_from_slice(&1u32.to_be_bytes());
+    wide64.extend_from_slice(b"mdat");
+    wide64.extend_from_slice(&24u64.to_be_bytes());
+    wide64.extend_from_slice(&[9u8; 8]);
+    push_box(&mut wide64, b"moov", &[0u8; 12]);
+    assert!(!mp4_moov_precedes_mdat(&wide64));
+
+    // Malformed u64::MAX extended box size must abort cleanly without integer wraparound.
+    let mut malformed = Vec::new();
+    push_box(&mut malformed, b"ftyp", b"isom\0\0\x02\0isommp41");
+    malformed.extend_from_slice(&1u32.to_be_bytes());
+    malformed.extend_from_slice(b"free");
+    malformed.extend_from_slice(&u64::MAX.to_be_bytes());
+    push_box(&mut malformed, b"moov", &[0u8; 16]);
+    push_box(&mut malformed, b"mdat", &[1u8; 16]);
+    assert!(!mp4_moov_precedes_mdat(&malformed));
+}
+
+#[test]
+fn mp4_faststart_relocator_moves_moov_and_patches_stco_and_co64() {
+    let make_box = |tag: &[u8; 4], payload: &[u8]| -> Vec<u8> {
+        let len = (8 + payload.len()) as u32;
+        let mut v = Vec::with_capacity(len as usize);
+        v.extend_from_slice(&len.to_be_bytes());
+        v.extend_from_slice(tag);
+        v.extend_from_slice(payload);
+        v
+    };
+
+    let mut stco_payload = vec![0u8; 4];
+    stco_payload.extend_from_slice(&2u32.to_be_bytes());
+    stco_payload.extend_from_slice(&100u32.to_be_bytes());
+    stco_payload.extend_from_slice(&200u32.to_be_bytes());
+    let stco = make_box(b"stco", &stco_payload);
+
+    let mut co64_payload = vec![0u8; 4];
+    co64_payload.extend_from_slice(&1u32.to_be_bytes());
+    co64_payload.extend_from_slice(&300u64.to_be_bytes());
+    let co64 = make_box(b"co64", &co64_payload);
+
+    let mut stbl_payload = Vec::new();
+    stbl_payload.extend_from_slice(&stco);
+    stbl_payload.extend_from_slice(&co64);
+    let stbl = make_box(b"stbl", &stbl_payload);
+    let minf = make_box(b"minf", &stbl);
+    let mdia = make_box(b"mdia", &minf);
+    let trak = make_box(b"trak", &mdia);
+    let moov = make_box(b"moov", &trak);
+    let moov_len = moov.len();
+
+    let mut trailing_mp4 = Vec::new();
+    trailing_mp4.extend_from_slice(&make_box(b"ftyp", b"isom\0\0\x02\0isommp41"));
+    trailing_mp4.extend_from_slice(&make_box(b"mdat", &[7u8; 256]));
+    trailing_mp4.extend_from_slice(&moov);
+    assert!(!mp4_moov_precedes_mdat(&trailing_mp4));
+
+    let relocated = relocate_mp4_moov_before_mdat(&trailing_mp4).unwrap();
+    assert_eq!(relocated.len(), trailing_mp4.len());
+    assert!(mp4_moov_precedes_mdat(&relocated));
+
+    let stco_pos = relocated.windows(4).position(|w| w == b"stco").unwrap();
+    assert_eq!(
+        u32::from_be_bytes(relocated[stco_pos + 12..stco_pos + 16].try_into().unwrap()),
+        100 + moov_len as u32
+    );
+    assert_eq!(
+        u32::from_be_bytes(relocated[stco_pos + 16..stco_pos + 20].try_into().unwrap()),
+        200 + moov_len as u32
+    );
+
+    let co64_pos = relocated.windows(4).position(|w| w == b"co64").unwrap();
+    assert_eq!(
+        u64::from_be_bytes(relocated[co64_pos + 12..co64_pos + 20].try_into().unwrap()),
+        300 + moov_len as u64
+    );
+    assert!(relocate_mp4_moov_before_mdat(&relocated).is_none());
+
+    // Trailing moov encoded with size32 == 0 (to-EOF) must get an explicit 32-bit header size when moved.
+    let mut unbounded_moov = moov.clone();
+    unbounded_moov[0..4].copy_from_slice(&0u32.to_be_bytes());
+    let mut unbounded_mp4 = Vec::new();
+    unbounded_mp4.extend_from_slice(&make_box(b"ftyp", b"isom\0\0\x02\0isommp41"));
+    unbounded_mp4.extend_from_slice(&make_box(b"mdat", &[7u8; 256]));
+    unbounded_mp4.extend_from_slice(&unbounded_moov);
+    let fixed_unbounded = relocate_mp4_moov_before_mdat(&unbounded_mp4).unwrap();
+    assert_eq!(fixed_unbounded, relocated);
+    assert!(mp4_moov_precedes_mdat(&fixed_unbounded));
+
+    // Streaming file relocator matches in-memory relocation and skips already-faststart files.
+    let tmp_dir = std::env::temp_dir().join(format!("saier-faststart-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let src_path = tmp_dir.join("trailing.mp4");
+    let dst_path = tmp_dir.join("faststart.mp4");
+    let noop_path = tmp_dir.join("noop.mp4");
+    std::fs::write(&src_path, &unbounded_mp4).unwrap();
+    assert!(relocate_mp4_moov_before_mdat_file(&src_path, &dst_path).unwrap());
+    assert_eq!(std::fs::read(&dst_path).unwrap(), relocated);
+    assert!(!relocate_mp4_moov_before_mdat_file(&dst_path, &noop_path).unwrap());
+    assert!(!noop_path.exists());
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_media_foundation_exports_valid_faststart_h264_mp4_1080p_and_4k() {
+    use saier_timelapse::{
+        encode_png_frames_to_mp4_windows_mf, encode_rgba_frames_to_mp4_windows_mf,
+        windows_media_foundation_available, VideoEncoderBackend, WindowsMfMp4Writer,
+    };
+
+    if !windows_media_foundation_available() {
+        return;
+    }
+
+    let make_gradient = |w: u32, h: u32, phase: u8| -> Vec<u8> {
+        let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+        for (y, row) in buf.chunks_exact_mut((w as usize) * 4).enumerate() {
+            let cy = (y as u32).wrapping_add(u32::from(phase)) as u8;
+            for (x, px) in row.chunks_exact_mut(4).enumerate() {
+                px[0] = (x as u32).wrapping_add(u32::from(phase)) as u8;
+                px[1] = cy;
+                px[2] = 220u8.saturating_sub(phase.wrapping_mul(10));
+                px[3] = 255;
+            }
+        }
+        buf
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!("saier-mf-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // 1) Odd-dimension input via batch API + verify moov-before-mdat and H.264 container atoms.
+    let odd_frames: Vec<Vec<u8>> = (0..6u8).map(|i| make_gradient(129, 127, i * 12)).collect();
+    let odd_refs: Vec<&[u8]> = odd_frames.iter().map(Vec::as_slice).collect();
+    let odd_mp4 = tmp_dir.join("odd.mp4");
+    let odd_out = encode_rgba_frames_to_mp4_windows_mf(&odd_refs, 129, 127, 30, &odd_mp4).unwrap();
+    assert_eq!(odd_out.backend, VideoEncoderBackend::WindowsMediaFoundation);
+    assert_eq!(odd_out.frame_count, 6);
+    let odd_bytes = std::fs::read(&odd_mp4).unwrap();
+    assert!(odd_bytes.len() > 1024);
+    assert_eq!(&odd_bytes[4..8], b"ftyp");
+    assert!(odd_bytes.windows(4).any(|w| w == b"avc1"));
+    assert!(mp4_moov_precedes_mdat(&odd_bytes));
+
+    // 2) Full 1080p, 2K, and 4K hardware/system H.264 MP4 exports via streaming writer.
+    for (tag, w, h, count) in [
+        ("1080p", 1920u32, 1080u32, 8u8),
+        ("2k", 2560u32, 1440u32, 5u8),
+        ("4k", 3840u32, 2160u32, 4u8),
+    ] {
+        let out_mp4 = tmp_dir.join(format!("timelapse-{tag}.mp4"));
+        let mut writer = WindowsMfMp4Writer::create(&out_mp4, w, h, 30).unwrap();
+        assert_eq!(writer.encoded_dims(), (w, h));
+        for i in 0..count {
+            let frame = make_gradient(w, h, i * 20);
+            writer.push_rgba_frame(&frame, w, h).unwrap();
+        }
+        let outcome = writer.finish().unwrap();
+        assert_eq!(outcome.backend, VideoEncoderBackend::WindowsMediaFoundation);
+        assert_eq!(outcome.frame_count, usize::from(count));
+        let bytes = std::fs::read(&out_mp4).unwrap();
+        assert!(bytes.len() > 2048, "{tag} MP4 unexpectedly small");
+        assert_eq!(&bytes[4..8], b"ftyp");
+        assert!(bytes.windows(4).any(|w| w == b"avc1"));
+        assert!(
+            mp4_moov_precedes_mdat(&bytes),
+            "{tag} MP4 missing faststart moov"
+        );
+    }
+
+    // 3) PNG stream downsampling (60 input fps -> 30 output fps emits ~30 frames, ~1.0s).
+    let mut png_bytes_vec = Vec::with_capacity(60);
+    for idx in 0..60u8 {
+        let mut rgba = vec![idx.wrapping_mul(4); 64 * 64 * 4];
+        for px in rgba.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        let mut buf = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut buf, 64, 64);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&rgba).unwrap();
+        }
+        png_bytes_vec.push(buf);
+    }
+    let png_refs: Vec<&[u8]> = png_bytes_vec.iter().map(Vec::as_slice).collect();
+    let downsample_mp4 = tmp_dir.join("downsample-60-to-30.mp4");
+    let downsample_out =
+        encode_png_frames_to_mp4_windows_mf(&png_refs, &downsample_mp4, 60.0, 30).unwrap();
+    assert_eq!(
+        downsample_out.backend,
+        VideoEncoderBackend::WindowsMediaFoundation
+    );
+    assert_eq!(downsample_out.frame_count, 30);
+    assert_eq!(downsample_out.fps, 30);
+    assert!((downsample_out.duration_secs - 1.0).abs() < 0.05);
+    assert!(mp4_moov_precedes_mdat(
+        &std::fs::read(&downsample_mp4).unwrap()
+    ));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_timelapse_and_trajectory_auto_export_produce_native_mp4() {
+    use saier_timelapse::{find_ffmpeg, windows_media_foundation_available, VideoEncoderBackend};
+
+    if !windows_media_foundation_available() {
+        return;
+    }
+    let mut store = DocumentStore::new(256, 256, ColorProfile::default());
+    let recorder = Arc::new(TimelapseRecorder::start(TimelapseConfig {
+        target_max_dim: 256,
+        record_branch: "main".to_owned(),
+        queue_capacity: 16,
+    }));
+    store.add_observer(recorder.clone());
+
+    let layer_id = store.alloc_node_id();
+    store
+        .commit(
+            "main",
+            "Create Layer",
+            AuthorKind::Human,
+            KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                id: layer_id,
+                parent: NodeId(0),
+                index: None,
+                name: "Layer 1".to_owned(),
+                kind: NodeKind::Raster,
+                semantic: SemanticMeta::default(),
+            }),
+        )
+        .unwrap();
+    let snap = store.snapshot("main").unwrap();
+    let mut stroke = LiveStrokeSession::begin(&snap, layer_id, false).unwrap();
+    stroke.paint_dab(
+        &snap,
+        store.pool(),
+        &BrushDab {
+            x: 96.0,
+            y: 96.0,
+            radius: 18.0,
+            opacity: 1.0,
+            hardness: 0.9,
+            color: [0.9, 0.2, 0.3, 1.0],
+            ..BrushDab::default()
+        },
+    );
+    stroke
+        .commit(&mut store, "main", AuthorKind::Human, "pen", 1)
+        .unwrap();
+
+    let tmp_dir = std::env::temp_dir().join(format!("saier-auto-mp4-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let tl_mp4 = tmp_dir.join("timelapse.mp4");
+    let tl_report = recorder.export_mp4_smart(&tl_mp4, Some(2), 30).unwrap();
+    assert!(tl_report.file_bytes > 1024);
+    assert!(tl_mp4.exists());
+
+    let mut traj = TrajectoryRecorder::new();
+    let pts: Vec<StrokePoint> = (0..40)
+        .map(|i| StrokePoint {
+            x: 32.0 + (i as f32) * 3.0,
+            y: 64.0 + ((i as f32) * 0.2).sin() * 16.0,
+            pressure: 0.8,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: f64::from(i) * 5.0,
+        })
+        .collect();
+    traj.record_stroke(1, "pen", [0.1, 0.4, 0.9, 1.0], 6.0, 1.0, 0.9, false, &pts);
+    let traj_mp4 = tmp_dir.join("trajectory.mp4");
+    let traj_report = traj
+        .export_trajectory_mp4(&traj_mp4, 256, 256, 256, 2, 30, [251, 250, 247, 255])
+        .unwrap();
+    assert!(traj_report.file_bytes > 1024);
+    assert!(traj_mp4.exists());
+
+    let has_ffmpeg = find_ffmpeg(None).is_some();
+    let expected_backend = if has_ffmpeg {
+        VideoEncoderBackend::Ffmpeg
+    } else {
+        VideoEncoderBackend::WindowsMediaFoundation
+    };
+    assert_eq!(tl_report.backend, expected_backend);
+    assert_eq!(traj_report.backend, expected_backend);
+
+    if !has_ffmpeg {
+        let tl_bytes = std::fs::read(&tl_mp4).unwrap();
+        assert!(tl_bytes.windows(4).any(|w| w == b"avc1"));
+        assert!(mp4_moov_precedes_mdat(&tl_bytes));
+
+        let traj_bytes = std::fs::read(&traj_mp4).unwrap();
+        assert!(traj_bytes.windows(4).any(|w| w == b"avc1"));
+        assert!(mp4_moov_precedes_mdat(&traj_bytes));
+
+        // High-FPS (>60) trajectory export via Windows MF must recompute target frame budget at 60 fps.
+        let mut dense_traj = TrajectoryRecorder::new();
+        let dense_pts: Vec<StrokePoint> = (0..260)
+            .map(|i| StrokePoint {
+                x: 24.0 + ((i % 100) as f32) * 2.0,
+                y: 64.0 + (i as f32) * 0.5,
+                pressure: 0.75,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: f64::from(i) * 4.0,
+            })
+            .collect();
+        dense_traj.record_stroke(
+            1,
+            "pen",
+            [0.2, 0.7, 0.4, 1.0],
+            4.0,
+            1.0,
+            0.9,
+            false,
+            &dense_pts,
+        );
+        let traj_120_mp4 = tmp_dir.join("trajectory-120fps.mp4");
+        let report_120 = dense_traj
+            .export_trajectory_mp4(&traj_120_mp4, 256, 256, 256, 2, 120, [251, 250, 247, 255])
+            .unwrap();
+        assert_eq!(
+            report_120.backend,
+            VideoEncoderBackend::WindowsMediaFoundation
+        );
+        assert!(
+            report_120.duration_secs <= 2.6,
+            "120->60fps trajectory pacing stretched to {:.2}s",
+            report_120.duration_secs
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

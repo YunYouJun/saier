@@ -3,6 +3,8 @@
 pub mod recorder;
 pub mod trajectory;
 pub mod video_io;
+#[cfg(target_os = "windows")]
+pub mod windows_mf;
 
 pub use recorder::{
     ExportVideoReport, TimelapseConfig, TimelapseError, TimelapseFrame, TimelapseRecorder,
@@ -15,9 +17,17 @@ pub use trajectory::{
     RecordedStroke, TrajectoryPointDelta, TrajectoryRecorder, TrajectoryReplayOptions,
     TrajectoryStats,
 };
+#[cfg(target_os = "windows")]
+pub use video_io::encode_png_frames_to_mp4_windows_mf;
 pub use video_io::{
-    default_app_bin_dir, detect_video_backend, encode_jpeg_frames_to_mov,
+    compute_mf_h264_bitrate, default_app_bin_dir, detect_video_backend, encode_jpeg_frames_to_mov,
     encode_jpeg_frames_to_video_auto, encode_png_frames_to_video, encode_rgba_frames_to_video,
-    find_ffmpeg, install_ffmpeg_on_demand, transcode_mov_to_mp4_macos, VideoEncoderBackend,
-    VideoExportOutcome,
+    find_ffmpeg, install_ffmpeg_on_demand, mp4_moov_precedes_mdat, normalize_even_video_dims,
+    relocate_mp4_moov_before_mdat, relocate_mp4_moov_before_mdat_file, rgba8_to_nv12_bt709,
+    transcode_mov_to_mp4_macos, VideoEncoderBackend, VideoExportOutcome,
+};
+#[cfg(target_os = "windows")]
+pub use windows_mf::{
+    encode_rgba_frames_to_mp4 as encode_rgba_frames_to_mp4_windows_mf,
+    is_available as windows_media_foundation_available, WindowsMfMp4Writer,
 };

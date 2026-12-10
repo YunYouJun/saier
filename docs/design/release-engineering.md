@@ -141,7 +141,7 @@ Desktop runtime latency and numerical correctness take priority over shaving the
 Never bundle static `ffmpeg` (`libx264` GPL, 30–80 MB per OS) inside default installers. Follow the 3-tier cascade implemented in `crates/saier-timelapse/src/video_io.rs`:
 
 1. **Tier 1 (FFmpeg if present)**: Discover user-installed or app-managed `ffmpeg(.exe)` in `<app_data_dir>/bin` or `PATH`.
-2. **Tier 2 (OS native hardware encoder)**: On macOS, invoke built-in `/usr/bin/avconvert` (`PresetHighestQuality`) over a temporary Photo-JPEG `.mov`.
+2. **Tier 2 (OS native hardware/system encoder)**: On macOS, invoke built-in `/usr/bin/avconvert` (`PresetHighestQuality`) over a temporary Photo-JPEG `.mov`; on Windows, encode BT.709 NV12 frames directly via dynamic MediaFoundation `IMFSinkWriter` H.264 MP4 with streaming `+faststart` (`moov`-before-`mdat`) relocation.
 3. **Tier 3 (Zero-dependency built-in muxer)**: Emit pure-Rust QuickTime Photo-JPEG `.mov` directly so exports never fail offline.
 4. **On-Demand Installer**: Provide an explicit UI action that downloads a standalone `ffmpeg` binary into `<app_data_dir>/bin` on request.
 

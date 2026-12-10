@@ -57,7 +57,7 @@ Desktop recording (`saier-timelapse`) is **commit-driven** and zero-overhead on 
 2. Viewport zoom, pan, rotation, UI panels, and discarded AI proposals are automatically excluded from the output.
 3. Scrub the timeline bar in-app to preview any stroke stage, then export via a 3-tier cascade:
    - **Tier 1 (FFmpeg)**: Uses system `PATH` or an on-demand managed `ffmpeg` in `<app_data_dir>/bin` to export **30s Highlight MP4** or **Stroke Trajectory MP4**.
-   - **Tier 2 (macOS Hardware Encoder)**: Falls back to built-in `/usr/bin/avconvert` on macOS.
+   - **Tier 2 (macOS / Windows Native Hardware Encoder)**: Falls back to built-in `/usr/bin/avconvert` on macOS or zero-dependency **Windows MediaFoundation (`IMFSinkWriter`)** for `+faststart` H.264 MP4.
    - **Tier 3 (Built-in Pure-Rust Muxer)**: Outputs QuickTime Photo-JPEG `.mov` and `PNG` frame sequences offline with zero external dependencies.
 
 ---

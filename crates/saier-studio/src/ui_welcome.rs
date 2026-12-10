@@ -16,9 +16,8 @@ use saier_studio::platform_ux::{clamp_modal_height, DialogButtonOrder};
 use saier_studio::prefs::{PenButtonAction, WorkspacePreset};
 use saier_studio::theme::ThemeSpec;
 
-use crate::ui_egui::{
-    floating_pill_frame, pen_button_action_label, ThemePalette, UiRuntimeState, BRAND_SIX_COLORS,
-};
+use crate::ui_egui::{pen_button_action_label, UiRuntimeState, BRAND_SIX_COLORS};
+use crate::ui_kit::{floating_pill_frame, pill_button, stroke_subtle, ThemePalette};
 
 const CANVAS_PRESETS: &[(u32, u32, &str, &str)] = &[
     (1024, 1024, "正方形草图", "Square Sketch"),
@@ -211,15 +210,12 @@ pub(crate) fn render_onboarding_modal(
                     let pill_w = ((modal_w - 12.0) / 3.0).max(120.0);
                     for (idx, title) in step_titles.iter().enumerate() {
                         let active = usize::from(step) == idx;
-                        let fill = if active { p.accent_fill } else { p.control_bg };
-                        let stroke = if active { p.accent } else { p.border };
                         let text_color = if active { p.accent } else { p.text_muted };
-                        let btn = egui::Button::new(
+                        let btn = pill_button(
                             RichText::new(*title).size(11.5).strong().color(text_color),
+                            p,
+                            active,
                         )
-                        .fill(fill)
-                        .stroke(Stroke::new(1.0, stroke))
-                        .corner_radius(CornerRadius::same(7))
                         .min_size(Vec2::new(pill_w, 28.0));
                         if ui.add(btn).clicked() {
                             actions.push(StudioAction::SetOnboardingStep(idx as u8));
@@ -358,7 +354,7 @@ fn render_onboarding_step_habits(
                         ui.painter().rect_stroke(
                             rect,
                             CornerRadius::same(3),
-                            Stroke::new(1.0, p.border),
+                            stroke_subtle(p, ui.ctx().pixels_per_point()),
                             egui::StrokeKind::Inside,
                         );
                         if ui
@@ -393,7 +389,7 @@ fn render_onboarding_step_habits(
                 .fill(if active { p.accent_fill } else { p.control_bg })
                 .stroke(Stroke::new(
                     if active { 1.5 } else { 1.0 },
-                    if active { p.accent } else { p.border },
+                    if active { p.accent } else { p.border_control },
                 ))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::same(8));
@@ -474,7 +470,7 @@ fn render_onboarding_step_habits(
                 .fill(if active { p.accent_fill } else { p.control_bg })
                 .stroke(Stroke::new(
                     if active { 1.5 } else { 1.0 },
-                    if active { p.accent } else { p.border },
+                    if active { p.accent } else { p.border_control },
                 ))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::same(8));
@@ -525,7 +521,7 @@ fn render_onboarding_step_tablet(
             painter.rect_stroke(
                 plot_rect,
                 CornerRadius::same(6),
-                Stroke::new(1.0, p.border),
+                stroke_subtle(p, ui.ctx().pixels_per_point()),
                 egui::StrokeKind::Inside,
             );
             for step in 1..4 {
@@ -537,14 +533,14 @@ fn render_onboarding_step_tablet(
                         Pos2::new(gx, plot_rect.min.y),
                         Pos2::new(gx, plot_rect.max.y),
                     ],
-                    Stroke::new(0.5, p.border),
+                    Stroke::new(0.5, p.border_subtle),
                 );
                 painter.line_segment(
                     [
                         Pos2::new(plot_rect.min.x, gy),
                         Pos2::new(plot_rect.max.x, gy),
                     ],
-                    Stroke::new(0.5, p.border),
+                    Stroke::new(0.5, p.border_subtle),
                 );
             }
             let lut = vm.global_pressure_curve.build_lut();
@@ -720,7 +716,7 @@ fn render_onboarding_step_start(
             let ui = &mut cols[idx % 2];
             let frame = Frame::new()
                 .fill(p.control_bg)
-                .stroke(Stroke::new(1.0, p.border))
+                .stroke(Stroke::new(1.0, p.border_control))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::same(10));
             let resp = frame
@@ -1075,12 +1071,11 @@ fn render_welcome_quick_start(
         .spacing(Vec2::new(6.0, 5.0))
         .show(ui, |ui| {
             for (idx, &(w, h, zh, en)) in CANVAS_PRESETS.iter().enumerate() {
-                let btn = egui::Button::new(
+                let btn = pill_button(
                     RichText::new(format!("{}\n{w}×{h}", loc.pick(zh, en))).size(10.5),
+                    p,
+                    false,
                 )
-                .fill(p.control_bg)
-                .stroke(Stroke::new(1.0, p.border))
-                .corner_radius(CornerRadius::same(6))
                 .min_size(Vec2::new(cell_w, 40.0));
                 if ui.add(btn).clicked() {
                     actions.push(StudioAction::StartNewArtworkFromWelcome {
@@ -1119,11 +1114,8 @@ fn render_welcome_quick_start(
             true,
         ),
     ] {
-        let btn = egui::Button::new(RichText::new(label).size(11.5))
-            .fill(p.control_bg)
-            .stroke(Stroke::new(1.0, p.border))
-            .corner_radius(CornerRadius::same(6))
-            .min_size(Vec2::new(width, 26.0));
+        let btn =
+            pill_button(RichText::new(label).size(11.5), p, false).min_size(Vec2::new(width, 26.0));
         if ui.add(btn).clicked() {
             if let Some(path) = pick_open_file(label, exts) {
                 if is_image {
@@ -1140,7 +1132,7 @@ fn render_welcome_quick_start(
     let (ws_title, _) = workspace_preset_label(loc, vm.workspace_layout.preset);
     Frame::new()
         .fill(p.toolbar_bg)
-        .stroke(Stroke::new(1.0, p.border))
+        .stroke(Stroke::new(1.0, p.border_subtle))
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::same(8))
         .show(ui, |ui| {
@@ -1238,7 +1230,7 @@ fn render_welcome_recent_gallery(
     if filtered.is_empty() {
         Frame::new()
             .fill(p.toolbar_bg)
-            .stroke(Stroke::new(1.0, p.border))
+            .stroke(Stroke::new(1.0, p.border_subtle))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::same(18))
             .show(ui, |ui| {
@@ -1309,7 +1301,7 @@ fn render_recent_artwork_card(
     let border_color = if entry.pinned {
         p.accent
     } else {
-        p.control_border
+        p.border_control
     };
     let card_fill = if entry.exists {
         p.control_bg

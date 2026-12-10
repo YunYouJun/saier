@@ -33,7 +33,7 @@ UI 与绘画引擎的职责边界见 [D7 · UI 分层](./decisions#d7)。本页�
 
 ### 2. 工程治理红线（吸收 Visual Studio UX Guidelines）
 
-- **颜色与字体服务化（零硬编码）**：控件背景、文本、边框、分割线与状态色（`danger` / `success` / `warning` / `recording`）必须从 `ThemeSpec` / `ThemePalette`（原生端）或 `--saier-color-*`（Web 端）语义变量获取，禁止在业务渲染代码里写死状态或面板 RGB。
+- **颜色与字体服务化（零硬编码）**：控件背景、文本、边框、分割线与状态色（`danger` / `success` / `warning` / `recording`）必须从 `ThemeSpec` / `ThemePalette`（原生端）或 `--saier-color-*`（Web 端）语义变量获取，禁止在业务渲染代码里写死状态或面板 RGB。桌面端边框收敛为 4 级不透明语义层级：`divider`（面板缝隙、工具栏分隔线、Win32 DWM 窗口边框）、`border_subtle`（非交互卡片/凹槽/色板框/预览框）、`border_control` / `border_control_hover`（按钮/标签页/输入框/浮层静态与悬停描边）与 `border_focus`（`accent` 激活态）；原生 GPU Swapchain 清屏底色必须跟随当前主题 `panel_bg`，防止 `egui` `Panel` 1 px `outer_margin` 缝隙透出深色底色。
 - **高密度与多倍 DPI 缩放纪律**：在 96 DPI 基准下，模态弹窗与浮层总高度不得超过 `700px`（默认上限 `680px`），主体内容必须包裹在纵向 `ScrollArea` 内，保证在 Windows 125% / 150% / 200% / 250% DPI 与 macOS Retina 2x 下内容不裁切、不溢出。
 - **图标视觉语言词典**：`ui_icons.rs` 与 Web 图标遵守「单图标最多组合 1–2 个图形隐喻、禁止在图标内嵌文字、统一 16px 视觉重心与线宽」原则。
 - **明确交互反模式**：

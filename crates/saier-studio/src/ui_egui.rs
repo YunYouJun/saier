@@ -1735,6 +1735,39 @@ fn render_bottom_status_bar(ui: &mut Ui, p: &ThemePalette, vm: &StudioViewModel)
                 )
                 .on_hover_text(&vm.status_message);
 
+                if !vm.last_sai2_import_diagnostics.is_empty() {
+                    let diag_btn_label = format!(
+                        "{} ({})",
+                        loc.pick("⚠ 兼容报告", "⚠ Report"),
+                        vm.last_sai2_import_diagnostics.len()
+                    );
+                    ui.menu_button(
+                        RichText::new(diag_btn_label).size(11.0).color(p.accent),
+                        |ui| {
+                            ui.label(
+                                RichText::new(loc.pick(
+                                    "SAI2 导入兼容性明细",
+                                    "SAI2 Import Compatibility Report",
+                                ))
+                                .strong()
+                                .size(12.0),
+                            );
+                            ui.separator();
+                            egui::ScrollArea::vertical()
+                                .id_salt("sai2_import_diag_scroll")
+                                .max_height(260.0)
+                                .show(ui, |ui| {
+                                    ui.set_max_width(420.0);
+                                    for line in &vm.last_sai2_import_diagnostics {
+                                        ui.label(RichText::new(line).size(11.0));
+                                    }
+                                });
+                        },
+                    )
+                    .response
+                    .on_hover_text(vm.last_sai2_import_diagnostics.join("\n"));
+                }
+
                 if left_w > 240.0 {
                     if let Some(layer) = &vm.active_layer {
                         ui.separator();
@@ -6019,6 +6052,18 @@ fn render_actions_popover(
                         }
                         actions.push(StudioAction::ClosePopovers);
                     }
+                    if ui
+                        .button(loc.pick("导入 SAI2...", "Import .sai2..."))
+                        .clicked()
+                    {
+                        if let Some(path) = pick_open_file(
+                            loc.pick("导入 PaintTool SAI 2", "Import PaintTool SAI 2"),
+                            &["sai2"],
+                        ) {
+                            actions.push(StudioAction::ImportSai2From(path));
+                        }
+                        actions.push(StudioAction::ClosePopovers);
+                    }
                 });
 
                 ui.add_space(6.0);
@@ -6558,12 +6603,12 @@ fn draw_ruler_and_symmetry_overlay(
             let r = if h.active || h.hovered { 6.5 } else { 5.0 };
             let fill = if h.active {
                 p.accent
-            } else if h.hovered {
-                Color32::from_rgb(0xf5, 0x9e, 0x0b)
-            } else if matches!(
-                h.kind,
-                RulerHandleKind::HorizonMove | RulerHandleKind::HorizonRotate
-            ) {
+            } else if h.hovered
+                || matches!(
+                    h.kind,
+                    RulerHandleKind::HorizonMove | RulerHandleKind::HorizonRotate
+                )
+            {
                 Color32::from_rgb(0xf5, 0x9e, 0x0b)
             } else {
                 Color32::from_rgb(r_u8, g_u8, b_u8)

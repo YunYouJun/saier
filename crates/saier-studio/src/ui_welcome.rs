@@ -776,16 +776,17 @@ fn render_onboarding_step_start(
         if ui
             .button(
                 RichText::new(loc.pick(
-                    "打开已有画稿 (.saier / .psd)...",
-                    "Open Existing Artwork (.saier / .psd)...",
+                    "打开已有画稿 (.saier / .psd / .sai2)...",
+                    "Open Existing Artwork (.saier / .psd / .sai2)...",
                 ))
                 .size(12.0),
             )
             .clicked()
         {
-            if let Some(path) =
-                pick_open_file(loc.pick("打开画稿", "Open Artwork"), &["saier", "psd"])
-            {
+            if let Some(path) = pick_open_file(
+                loc.pick("打开画稿", "Open Artwork"),
+                &["saier", "psd", "sai2"],
+            ) {
                 actions.push(StudioAction::OpenRecentArtwork(path));
             }
         }
@@ -1251,8 +1252,8 @@ fn render_welcome_recent_gallery(
                     };
                     let empty_sub = if total == 0 {
                         loc.pick(
-                            "保存 .saier 工程或导入 .psd 后会自动生成带缩略图的最近画稿卡片。\n你也可以直接把 .saier / .psd / 图片拖放到窗口中打开。",
-                            "Saved .saier projects and imported .psd files appear here with preview thumbnails.\nYou can also drag & drop .saier, .psd, or image files directly into the window.",
+                            "保存 .saier 工程或导入 .psd / .sai2 后会自动生成带缩略图的最近画稿卡片。\n你也可以直接把 .saier / .psd / .sai2 / 图片拖放到窗口中打开。",
+                            "Saved .saier projects and imported .psd / .sai2 files appear here with preview thumbnails.\nYou can also drag & drop .saier, .psd, .sai2, or image files directly into the window.",
                         )
                     } else {
                         loc.pick(

@@ -6,12 +6,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 use saier_brush::{
     apply_blur_dab, apply_liquify_dab, apply_mixing_dab, erase_vector_strokes_at,
     export_single_preset_package, find_nearest_control_point, find_nearest_stroke_segment,
-    join_vector_strokes, parse_brush_package_json, rasterize_vector_strokes_to_tiles,
+    join_vector_strokes, parse_brush_package_json, rasterize_vector_strokes_to_tiles_bounded,
     simplify_polyline_rdp, split_vector_stroke_at_anchor, touched_tile_range_for_dab,
     touched_tile_range_for_disk, transform_tilt_to_doc, transform_vector_stroke, BrushDab,
     BrushPreset, BrushTextureKind, CustomBrushTip, DabGenerator, GlobalPressureCurve, LiquifyMode,
     LiquifyParams, PressureCurvePreset, SmudgeConfig, SmudgeState, Stabilizer, StrokePoint,
-    StrokePredictor, VectorEraseMode,
+    StrokePredictor, VectorEraseMode, VectorRasterLimits,
 };
 use saier_command::{
     AuthorKind, CommitId, DocumentStore, KernelCommand, LiveStrokeSession, NodeKind,
@@ -36,9 +36,10 @@ use saier_scene::{
 };
 use saier_storage::{
     canonical_file_identity, decode_image_file_to_rgba8, export_psd_to_path,
-    export_rgba8_to_jpeg_path_with_dpi, import_psd_from_path, is_hard_linked_file,
-    project_file_fingerprint, resolve_canonical_project_path, ProjectFileIdentity,
-    ProjectWriteLock, SaierProjectDb, StagedProjectDir, StorageError, StoredTimelapseFrame,
+    export_rgba8_to_jpeg_path_with_dpi, import_psd_from_path, import_sai2_from_path_with_limits,
+    is_hard_linked_file, project_file_fingerprint, resolve_canonical_project_path,
+    ProjectFileIdentity, ProjectWriteLock, Sai2DecodeLimits, Sai2ImportReport, SaierProjectDb,
+    StagedProjectDir, StorageError, StoredTimelapseFrame,
 };
 pub use saier_timelapse::VideoEncoderBackend;
 use saier_timelapse::{
@@ -639,6 +640,7 @@ pub struct StudioViewModel {
     pub ruler_drag_active: bool,
     pub hovered_ruler_handle: Option<(NodeId, RulerHandleKind)>,
     pub focused_ruler_layer: Option<NodeId>,
+    pub last_sai2_import_diagnostics: Vec<String>,
 }
 
 /// Minimal per-frame overlay data needed while actively painting on the canvas,
@@ -861,6 +863,7 @@ pub enum StudioAction {
     ExportPsdTo(PathBuf),
     ImportPsd,
     ImportPsdFrom(PathBuf),
+    ImportSai2From(PathBuf),
     ExportPngTo(PathBuf),
     ExportJpegTo(PathBuf),
     ImportImageAsLayer(PathBuf),
@@ -1292,6 +1295,7 @@ struct DocumentTabSnapshot {
     perspective_guide: Option<PerspectiveGuide>,
     focused_ruler_layer: Option<NodeId>,
     focus_transitions: HashMap<CommitId, (Option<NodeId>, Option<NodeId>)>,
+    last_sai2_import_report: Option<Sai2ImportReport>,
 }
 
 #[derive(Clone)]
@@ -1351,6 +1355,7 @@ impl DocumentTabSnapshot {
             perspective_guide: None,
             focused_ruler_layer: None,
             focus_transitions: HashMap::new(),
+            last_sai2_import_report: None,
         }
     }
 }
@@ -2692,6 +2697,7 @@ pub struct StudioController {
     ref_image: ReferenceImageState,
     animation: AnimationState,
     pending_crash_report: Option<PendingCrashReport>,
+    pub last_sai2_import_report: Option<Sai2ImportReport>,
 }
 
 impl Default for StudioController {
@@ -3107,6 +3113,7 @@ impl StudioController {
             },
             animation: AnimationState::default(),
             pending_crash_report: None,
+            last_sai2_import_report: None,
         };
         register_builtin_plugins(&mut ctrl.plugins, &mut ctrl.themes);
         ctrl.dark_theme = ctrl.themes.active().is_dark;
@@ -6159,6 +6166,10 @@ impl StudioController {
             ruler_layers,
             ruler_drag_active: self.active_ruler_drag.is_some(),
             hovered_ruler_handle: self.hovered_ruler_handle(),
+            last_sai2_import_diagnostics: self
+                .last_sai2_import_report
+                .as_ref()
+                .map_or_else(Vec::new, Sai2ImportReport::detail_lines),
         }
     }
 
@@ -7192,10 +7203,19 @@ impl StudioController {
                 self.export_psd_to_path_action(&path);
             }
             StudioAction::ImportPsd => {
-                self.import_psd_from_path_action(Path::new(DEFAULT_PSD_PATH));
+                self.import_psd_from_paths_action(
+                    Path::new(DEFAULT_PSD_PATH),
+                    Path::new(DEFAULT_PSD_PATH),
+                    true,
+                    viewport_w,
+                    viewport_h,
+                );
             }
             StudioAction::ImportPsdFrom(path) => {
-                self.import_psd_from_path_action(&path);
+                self.import_psd_from_paths_action(&path, &path, true, viewport_w, viewport_h);
+            }
+            StudioAction::ImportSai2From(path) => {
+                self.import_sai2_from_paths_action(&path, &path, true, viewport_w, viewport_h);
             }
             StudioAction::ExportPngTo(path) => {
                 self.export_png_to_path(&path);
@@ -10894,7 +10914,20 @@ impl StudioController {
                                 .map(|s| VectorOp::RemoveStroke { stroke_id: s.id })
                                 .chain(updated.iter().cloned().map(VectorOp::AddStroke))
                                 .collect();
-                            let mut scratch = rasterize_vector_strokes_to_tiles(&updated, false);
+                            let Ok(mut scratch) = Self::rasterize_vector_strokes_bounded_dims(
+                                &updated,
+                                self.canvas_w,
+                                self.canvas_h,
+                            ) else {
+                                self.status_message = self
+                                    .locale
+                                    .pick(
+                                        "矢量光栅化超出预算，已取消本次编辑",
+                                        "Vector rasterization exceeded budget; edit canceled",
+                                    )
+                                    .to_owned();
+                                return;
+                            };
                             let mut deltas = Vec::new();
                             for (coord, buf) in scratch.drain() {
                                 let before = cached_tiles.get(&coord).copied();
@@ -13470,10 +13503,36 @@ impl StudioController {
                         let unaffected_buffers = if unaffected_strokes.is_empty() {
                             HashMap::new()
                         } else {
-                            rasterize_vector_strokes_to_tiles(&unaffected_strokes, false)
+                            let Ok(bufs) = Self::rasterize_vector_strokes_bounded_dims(
+                                &unaffected_strokes,
+                                self.canvas_w,
+                                self.canvas_h,
+                            ) else {
+                                self.status_message = self
+                                    .locale
+                                    .pick(
+                                        "矢量光栅化超出预算，已取消本次变换",
+                                        "Vector rasterization exceeded budget; transform canceled",
+                                    )
+                                    .to_owned();
+                                return;
+                            };
+                            bufs
                         };
-                        let affected_buffers =
-                            rasterize_vector_strokes_to_tiles(&affected_strokes, false);
+                        let Ok(affected_buffers) = Self::rasterize_vector_strokes_bounded_dims(
+                            &affected_strokes,
+                            self.canvas_w,
+                            self.canvas_h,
+                        ) else {
+                            self.status_message = self
+                                .locale
+                                .pick(
+                                    "矢量光栅化超出预算，已取消本次变换",
+                                    "Vector rasterization exceeded budget; transform canceled",
+                                )
+                                .to_owned();
+                            return;
+                        };
                         let mut v_min_x = u32::MAX;
                         let mut v_min_y = u32::MAX;
                         let mut v_max_x = 0u32;
@@ -13937,7 +13996,20 @@ impl StudioController {
                                 }
                             })
                             .collect();
-                        let mut scratch = rasterize_vector_strokes_to_tiles(&updated_all, false);
+                        let Ok(mut scratch) = Self::rasterize_vector_strokes_bounded_dims(
+                            &updated_all,
+                            self.canvas_w,
+                            self.canvas_h,
+                        ) else {
+                            self.status_message = self
+                                .locale
+                                .pick(
+                                    "矢量光栅化超出预算，已取消本次变换",
+                                    "Vector rasterization exceeded budget; transform canceled",
+                                )
+                                .to_owned();
+                            return;
+                        };
                         let mut deltas = Vec::new();
                         for (coord, buf) in scratch.drain() {
                             let before = existing_tiles.get(&coord).copied();
@@ -15780,6 +15852,7 @@ impl StudioController {
                 }
                 self.last_saved_commit_id = self.router.store().head_commit_id("main").ok();
                 self.last_autosave_commit_id = self.last_saved_commit_id;
+                self.last_sai2_import_report = None;
                 self.sync_canvas_dimensions_from_store();
                 self.committed_dirty = true;
                 self.refresh_layer_thumbnails();
@@ -15801,6 +15874,23 @@ impl StudioController {
 
     fn load_project_from_staged_path(&mut self, display_path: &Path, staged_path: &Path) {
         self.clear_filter_preview();
+        let ext = display_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        match ext.as_str() {
+            "psd" => {
+                self.import_psd_from_paths_action(display_path, staged_path, false, 1440.0, 900.0);
+                return;
+            }
+            "sai2" => {
+                self.import_sai2_from_paths_action(display_path, staged_path, false, 1440.0, 900.0);
+                return;
+            }
+            _ => {}
+        }
+        self.last_sai2_import_report = None;
         let loc = self.locale;
         let io_path = resolve_canonical_project_path(display_path)
             .unwrap_or_else(|_| display_path.to_path_buf());
@@ -15820,6 +15910,7 @@ impl StudioController {
 
     fn load_project_from_path(&mut self, path: &Path) {
         self.clear_filter_preview();
+        self.last_sai2_import_report = None;
         let loc = self.locale;
         let Ok(io_path) = resolve_canonical_project_path(path) else {
             self.status_message = format!(
@@ -15869,62 +15960,158 @@ impl StudioController {
         }
     }
 
-    fn import_psd_from_path_action(&mut self, path: &Path) {
+    fn install_imported_document(
+        &mut self,
+        loaded: DocumentStore,
+        display_path: &Path,
+        status: String,
+        imported_selection: Option<SelectionMask>,
+        preserve_unsaved_in_new_tab: bool,
+        viewport: [f32; 2],
+    ) -> bool {
+        let Ok(snap) = loaded.snapshot("main") else {
+            return false;
+        };
+        if !self.validate_canvas_dimensions_for_gpu(snap.canvas_size.0, snap.canvas_size.1) {
+            return false;
+        }
+        if preserve_unsaved_in_new_tab
+            && (self.has_unsaved_changes() || self.current_project_path.is_some())
+        {
+            self.new_document_tab(
+                snap.canvas_size.0,
+                snap.canvas_size.1,
+                viewport[0],
+                viewport[1],
+            );
+        }
+        let top_id = snap
+            .node(snap.root_id)
+            .and_then(|r| r.children.last().copied())
+            .unwrap_or(NodeId(1));
+        self.clear_fill_spread();
+        *self.router.store_mut() = loaded;
+        self.timelapse.clear();
+        self.trajectory = TrajectoryRecorder::new();
+        self.router.store_mut().add_observer(self.timelapse.clone());
+        self.active_layer = top_id;
+        self.selected_layers.clear();
+        self.selected_layers.insert(top_id);
+        self.current_project_path = None;
+        self.last_loaded_file_fingerprint = None;
+        self.last_loaded_file_meta = None;
+        self.external_conflict_path = None;
+        self.last_saved_commit_id = None;
+        self.last_autosave_commit_id = None;
+        self.bump_document_generation();
+        self.reset_document_bridge_state();
+        if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+            if let Some(stem) = display_path.file_stem().and_then(|s| s.to_str()) {
+                if !stem.is_empty() {
+                    tab.title = stem.to_owned();
+                }
+            }
+        }
+        self.sync_canvas_dimensions_from_store();
+        if let Some(sel) = imported_selection.filter(|s| !s.is_empty()) {
+            self.selection = sel;
+        } else {
+            self.selection.clear();
+        }
+        self.rebuild_selection_contours();
+        self.free_transform = None;
+        self.committed_dirty = true;
+        self.layer_thumbnails.clear();
+        self.layer_thumb_keys.clear();
+        self.tile_thumb_contrib_cache.clear();
+        self.refresh_layer_thumbnails();
+        self.refresh_navigator_thumbnail();
+        let captured = self.capture_current_canvas_thumbnail();
+        self.record_recent_artwork_with_preview(display_path, captured);
+        self.status_message = status;
+        true
+    }
+
+    fn import_psd_from_paths_action(
+        &mut self,
+        display_path: &Path,
+        read_path: &Path,
+        preserve_unsaved_in_new_tab: bool,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) {
         self.clear_filter_preview();
         let loc = self.locale;
-        match import_psd_from_path(path) {
+        match import_psd_from_path(read_path) {
             Ok(loaded) => {
-                let Ok(snap) = loaded.snapshot("main") else {
+                if loaded.snapshot("main").is_err() {
                     self.status_message = loc.pick("读取 PSD 失败", "Load PSD failed").to_owned();
                     return;
-                };
-                if !self.validate_canvas_dimensions_for_gpu(snap.canvas_size.0, snap.canvas_size.1)
-                {
-                    return;
                 }
-                let top_id = snap
-                    .node(snap.root_id)
-                    .and_then(|r| r.children.last().copied())
-                    .unwrap_or(NodeId(1));
-                self.clear_fill_spread();
-                *self.router.store_mut() = loaded;
-                self.timelapse.clear();
-                self.trajectory = TrajectoryRecorder::new();
-                self.router.store_mut().add_observer(self.timelapse.clone());
-                self.active_layer = top_id;
-                self.selected_layers.clear();
-                self.selected_layers.insert(top_id);
-                self.current_project_path = None;
-                self.last_loaded_file_fingerprint = None;
-                self.last_loaded_file_meta = None;
-                self.external_conflict_path = None;
-                self.bump_document_generation();
-                self.reset_document_bridge_state();
-                if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
-                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                        if !stem.is_empty() {
-                            tab.title = stem.to_owned();
-                        }
-                    }
-                }
-                self.sync_canvas_dimensions_from_store();
-                self.selection.clear();
-                self.rebuild_selection_contours();
-                self.free_transform = None;
-                self.committed_dirty = true;
-                self.refresh_layer_thumbnails();
-                self.refresh_navigator_thumbnail();
-                let captured = self.capture_current_canvas_thumbnail();
-                self.record_recent_artwork_with_preview(path, captured);
-                self.status_message = format!(
+                let status = format!(
                     "{}: {}",
                     loc.pick("已导入 PSD", "Imported PSD"),
-                    path.display()
+                    display_path.display()
                 );
+                if self.install_imported_document(
+                    loaded,
+                    display_path,
+                    status,
+                    None,
+                    preserve_unsaved_in_new_tab,
+                    [viewport_w, viewport_h],
+                ) {
+                    self.last_sai2_import_report = None;
+                }
             }
             Err(e) => {
                 self.status_message =
                     format!("{}: {e}", loc.pick("导入 PSD 失败", "PSD import failed"));
+            }
+        }
+    }
+
+    fn import_sai2_from_paths_action(
+        &mut self,
+        display_path: &Path,
+        read_path: &Path,
+        preserve_unsaved_in_new_tab: bool,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) {
+        self.clear_filter_preview();
+        let loc = self.locale;
+        let limits = Sai2DecodeLimits {
+            max_canvas_dim: self.max_gpu_canvas_dim.max(1024),
+            ..Sai2DecodeLimits::default()
+        };
+        match import_sai2_from_path_with_limits(read_path, limits) {
+            Ok(outcome) => {
+                if outcome.store.snapshot("main").is_err() {
+                    self.status_message = loc.pick("读取 SAI2 失败", "Load SAI2 failed").to_owned();
+                    return;
+                }
+                let is_zh = matches!(loc, Locale::ZhCn);
+                let summary = outcome.report.summary_text(is_zh);
+                let status = format!(
+                    "{}: {} ({summary})",
+                    loc.pick("已导入 SAI2", "Imported SAI2"),
+                    display_path.display()
+                );
+                if self.install_imported_document(
+                    outcome.store,
+                    display_path,
+                    status,
+                    outcome.selection_mask,
+                    preserve_unsaved_in_new_tab,
+                    [viewport_w, viewport_h],
+                ) {
+                    self.last_sai2_import_report = Some(outcome.report);
+                }
+            }
+            Err(e) => {
+                self.status_message =
+                    format!("{}: {e}", loc.pick("导入 SAI2 失败", "SAI2 import failed"));
             }
         }
     }
@@ -16206,6 +16393,7 @@ impl StudioController {
         self.bump_document_generation();
         self.last_saved_commit_id = self.router.store().head_commit_id("main").ok();
         self.last_autosave_commit_id = self.last_saved_commit_id;
+        self.last_sai2_import_report = None;
         self.trajectory = TrajectoryRecorder::new();
         self.active_proposal_id = None;
         self.reset_document_bridge_state();
@@ -16388,7 +16576,17 @@ impl StudioController {
         }
 
         for (nid, old_strokes, new_strokes, old_cached) in layer_vector_updates {
-            let mut scratch = rasterize_vector_strokes_to_tiles(&new_strokes, false);
+            let Ok(mut scratch) = Self::rasterize_vector_strokes_bounded_dims(&new_strokes, nw, nh)
+            else {
+                self.status_message = self
+                    .locale
+                    .pick(
+                        "矢量光栅化超出预算，已取消画布尺寸修改",
+                        "Vector rasterization exceeded budget; canvas resize canceled",
+                    )
+                    .to_owned();
+                return;
+            };
             scratch.retain(|coord, _| {
                 let (ox, oy) = coord.pixel_origin();
                 ox < nw as i32
@@ -16870,7 +17068,20 @@ impl StudioController {
         let NodeContent::Vector { cached_tiles, .. } = &node.content else {
             return false;
         };
-        let mut scratch = rasterize_vector_strokes_to_tiles(&updated_strokes, false);
+        let Ok(mut scratch) = Self::rasterize_vector_strokes_bounded_dims(
+            &updated_strokes,
+            self.canvas_w,
+            self.canvas_h,
+        ) else {
+            self.status_message = self
+                .locale
+                .pick(
+                    "矢量光栅化超出预算，已取消本次编辑",
+                    "Vector rasterization exceeded budget; edit canceled",
+                )
+                .to_owned();
+            return false;
+        };
         let mut deltas = Vec::new();
         for (coord, buf) in scratch.drain() {
             let before = cached_tiles.get(&coord).copied();
@@ -17329,7 +17540,18 @@ impl StudioController {
         };
         let mut updated = (**strokes).clone();
         updated.push(stroke.clone());
-        let mut scratch = rasterize_vector_strokes_to_tiles(&updated, false);
+        let Ok(mut scratch) =
+            Self::rasterize_vector_strokes_bounded_dims(&updated, self.canvas_w, self.canvas_h)
+        else {
+            self.status_message = self
+                .locale
+                .pick(
+                    "矢量光栅化超出预算，已取消添加矢量笔画",
+                    "Vector rasterization exceeded budget; stroke canceled",
+                )
+                .to_owned();
+            return;
+        };
         let mut deltas = Vec::new();
         for (coord, buf) in scratch.drain() {
             let before = cached_tiles.get(&coord).copied();
@@ -17395,7 +17617,18 @@ impl StudioController {
         } else {
             return;
         }
-        let mut scratch = rasterize_vector_strokes_to_tiles(&updated, false);
+        let Ok(mut scratch) =
+            Self::rasterize_vector_strokes_bounded_dims(&updated, self.canvas_w, self.canvas_h)
+        else {
+            self.status_message = self
+                .locale
+                .pick(
+                    "矢量光栅化超出预算，已取消本次编辑",
+                    "Vector rasterization exceeded budget; edit canceled",
+                )
+                .to_owned();
+            return;
+        };
         let mut deltas = Vec::new();
         for (coord, buf) in scratch.drain() {
             let before = cached_tiles.get(&coord).copied();
@@ -17435,6 +17668,24 @@ impl StudioController {
             self.committed_dirty = true;
             self.refresh_layer_thumbnails();
         }
+    }
+
+    fn rasterize_vector_strokes_bounded_dims(
+        strokes: &[VectorStroke],
+        width: u32,
+        height: u32,
+    ) -> Result<HashMap<TileCoord, TileBuffer>, saier_brush::VectorRasterBudgetError> {
+        let max_tx = (width.max(1).div_ceil(TILE_SIZE) as i32).saturating_add(1);
+        let max_ty = (height.max(1).div_ceil(TILE_SIZE) as i32).saturating_add(1);
+        rasterize_vector_strokes_to_tiles_bounded(
+            strokes,
+            false,
+            VectorRasterLimits {
+                max_tiles: 8192,
+                max_work_pixels: 256_000_000,
+                allowed_tile_bounds: Some((-2, -2, max_tx, max_ty)),
+            },
+        )
     }
 
     fn recolor_active_vector_layer(&mut self, color: [f32; 4]) {
@@ -20062,18 +20313,20 @@ impl StudioController {
             return;
         }
 
-        if self.has_unsaved_changes() || self.current_project_path.is_some() {
-            self.new_document_tab(self.canvas_w, self.canvas_h, viewport_w, viewport_h);
-        }
-
-        let is_psd = path
+        let ext = path
             .extension()
             .and_then(|s| s.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("psd"));
-        if is_psd {
-            self.import_psd_from_path_action(path);
-        } else {
-            self.load_project_from_path(path);
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        match ext.as_str() {
+            "psd" => self.import_psd_from_paths_action(path, path, true, viewport_w, viewport_h),
+            "sai2" => self.import_sai2_from_paths_action(path, path, true, viewport_w, viewport_h),
+            _ => {
+                if self.has_unsaved_changes() || self.current_project_path.is_some() {
+                    self.new_document_tab(self.canvas_w, self.canvas_h, viewport_w, viewport_h);
+                }
+                self.load_project_from_path(path);
+            }
         }
 
         if self.active_popover == ActivePopover::Onboarding {
@@ -20090,7 +20343,7 @@ impl StudioController {
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
         match ext.as_str() {
-            "saier" | "sqlite" | "db" | "psd" => {
+            "saier" | "sqlite" | "db" | "psd" | "sai2" => {
                 self.open_recent_artwork_path(path, viewport_w, viewport_h);
             }
             "png" | "jpg" | "jpeg" | "webp" | "bmp" => self.import_image_as_layer(path),
@@ -21058,6 +21311,10 @@ impl StudioController {
         std::mem::swap(&mut self.perspective_guide, &mut tab.perspective_guide);
         std::mem::swap(&mut self.focused_ruler_layer, &mut tab.focused_ruler_layer);
         std::mem::swap(&mut self.focus_transitions, &mut tab.focus_transitions);
+        std::mem::swap(
+            &mut self.last_sai2_import_report,
+            &mut tab.last_sai2_import_report,
+        );
     }
 
     fn refresh_after_tab_switch(&mut self) {

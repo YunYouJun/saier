@@ -356,8 +356,30 @@ fn vector_rdp_simplification_and_stroke_rasterization_work_deterministically() {
         find_nearest_stroke_segment(std::slice::from_ref(&stroke), [30.0, 10.0], 4.0).is_some()
     );
 
-    let tiles = rasterize_vector_strokes_to_tiles(&[stroke], false);
+    let tiles = rasterize_vector_strokes_to_tiles(std::slice::from_ref(&stroke), false);
     assert!(!tiles.is_empty());
+
+    let mut exact_stroke = stroke;
+    exact_stroke.style = Some(saier_scene::VectorStrokeStyle {
+        pressure_size_max: Some(1.0),
+        ..Default::default()
+    });
+    let exact_tiles = rasterize_vector_strokes_to_tiles(&[exact_stroke], false);
+    // Native vector stroke uses legacy 2.5x size factor at p=1.0, whereas opt-in 1.0 stays nominal.
+    let legacy_cov: usize = tiles
+        .values()
+        .flat_map(|b| b.as_pixels().iter())
+        .filter(|px| px[3] > 0)
+        .count();
+    let exact_cov: usize = exact_tiles
+        .values()
+        .flat_map(|b| b.as_pixels().iter())
+        .filter(|px| px[3] > 0)
+        .count();
+    assert!(
+        legacy_cov > exact_cov,
+        "legacy vector pressure response ({legacy_cov}) should remain wider than opt-in 1.0 ({exact_cov})"
+    );
 }
 
 #[test]

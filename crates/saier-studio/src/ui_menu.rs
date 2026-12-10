@@ -243,6 +243,22 @@ pub(crate) fn render_menu_bar(
                         actions.push(StudioAction::ImportPsdFrom(path));
                     }
                 }
+                if menu_cmd_button(
+                    ui,
+                    loc.pick(
+                        "导入 PaintTool SAI 2 (.sai2)...",
+                        "Import PaintTool SAI 2 (.sai2)...",
+                    ),
+                    "",
+                    true,
+                ) {
+                    if let Some(path) = pick_open_file(
+                        loc.pick("导入 PaintTool SAI 2", "Import PaintTool SAI 2"),
+                        &["sai2"],
+                    ) {
+                        actions.push(StudioAction::ImportSai2From(path));
+                    }
+                }
                 ui.menu_button(
                     RichText::new(loc.pick("导出", "Export")).size(12.0),
                     |ui| {

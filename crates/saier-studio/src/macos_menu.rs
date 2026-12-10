@@ -32,6 +32,7 @@ pub enum NativeMenuCommand {
     SaveProjectAsDialog,
     ImportImageAsLayerDialog,
     ImportPsdDialog,
+    ImportSai2Dialog,
     ExportPngDialog,
     ExportJpegDialog,
     ExportPsdDialog,
@@ -436,6 +437,11 @@ pub fn resolve_menu_command(
             pick_open_file(loc.pick("导入 Adobe PSD", "Import Adobe PSD"), &["psd"])
                 .map(StudioAction::ImportPsdFrom)
         }
+        NativeMenuCommand::ImportSai2Dialog => pick_open_file(
+            loc.pick("导入 PaintTool SAI 2", "Import PaintTool SAI 2"),
+            &["sai2"],
+        )
+        .map(StudioAction::ImportSai2From),
         NativeMenuCommand::ExportPngDialog => pick_save_file(
             loc.pick("导出 PNG 图像", "Export PNG Image"),
             "artwork.png",
@@ -1403,6 +1409,17 @@ mod macos_impl {
             file_menu,
             loc.pick("导入 Adobe PSD...", "Import Adobe PSD..."),
             NativeMenuCommand::ImportPsdDialog,
+            None,
+            true,
+            false,
+        );
+        b.add_action_item(
+            file_menu,
+            loc.pick(
+                "导入 PaintTool SAI 2 (.sai2)...",
+                "Import PaintTool SAI 2 (.sai2)...",
+            ),
+            NativeMenuCommand::ImportSai2Dialog,
             None,
             true,
             false,

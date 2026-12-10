@@ -41,7 +41,9 @@ pub use texture::{sample_brush_texture, BrushTextureKind, CustomBrushTexture, Cu
 pub use vector_edit::{
     evaluate_vector_stroke_samples, find_nearest_control_point, find_nearest_stroke_segment,
     join_vector_strokes, preset_for_vector_stroke, rasterize_vector_strokes_to_tiles,
-    simplify_polyline_rdp, split_vector_stroke_at_anchor, transform_vector_stroke,
+    rasterize_vector_strokes_to_tiles_bounded, simplify_polyline_rdp,
+    split_vector_stroke_at_anchor, transform_vector_stroke, VectorRasterBudgetError,
+    VectorRasterLimits,
 };
 pub use vector_eraser::{erase_vector_strokes_at, VectorEraseMode};
 pub use vector_fit::{

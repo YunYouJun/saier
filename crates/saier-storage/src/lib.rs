@@ -4,6 +4,7 @@ pub mod error;
 pub mod image_io;
 pub mod project;
 pub mod psd;
+pub mod sai2;
 pub mod sha256;
 
 pub use error::StorageError;
@@ -19,5 +20,10 @@ pub use project::{
 };
 pub use psd::{
     decode_psd_bytes, encode_psd_bytes, export_psd_to_path, import_psd_from_path, PsdExportStats,
+};
+pub use sai2::{
+    decode_sai2_bytes, decode_sai2_bytes_with_limits, import_sai2_from_path,
+    import_sai2_from_path_with_limits, Sai2DecodeLimits, Sai2ImportDiagnostic,
+    Sai2ImportDiagnosticSeverity, Sai2ImportOutcome, Sai2ImportReport,
 };
 pub use sha256::{sha256_hex, Sha256};

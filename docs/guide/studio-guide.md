@@ -57,7 +57,7 @@ Saier Studio 支持在设置中一键切换 **4 套快捷键预设**（定义于
 2. 输出画面自动去除界面面板、画布缩放与旋转抖动，并自动过滤被 `Discard` 的 AI 影子分支试错。
 3. 在底部回放条可即时拖动进度预览逐笔演变，导出时按三级优先级自动适配：
    - **Tier 1（FFmpeg）**：优先调用系统 `PATH` 或 `<app_data_dir>/bin` 中按需安装的独立 `ffmpeg`，导出 **30s 精华延时 MP4** 或 **逐笔轨迹 MP4**。
-   - **Tier 2（macOS 原生硬件编码）**：无 FFmpeg 时在 macOS 自动调用 `/usr/bin/avconvert`。
+   - **Tier 2（macOS / Windows 系统原生硬件编码）**：无 FFmpeg 时，macOS 自动调用 `/usr/bin/avconvert`，Windows 自动调用零依赖系统 **MediaFoundation (`IMFSinkWriter`)** 直出 `+faststart` H.264 MP4。
    - **Tier 3（纯 Rust 内置封装）**：离线兜底直出 QuickTime Photo-JPEG `.mov` 与 `PNG` 帧序列，确保导出永不失败。
 
 ---

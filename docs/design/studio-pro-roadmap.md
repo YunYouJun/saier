@@ -43,7 +43,7 @@ title: Studio Pro Roadmap (M5–M8)
 | `M7-01` | M7 · 硬件驱动、排版与色彩 | 真正的 Windows 原生 Wintab（`wintab32.dll`）对接与多设备回归     | M2 输入线程          | ✅ 已完成 |
 | `M7-02` | M7 · 硬件驱动、排版与色彩 | 画布内直接编辑文字体验（光标/选区/IME/旋转缩放框/富排版）        | M4 `TextLayerSpec`   | ⬜ 待开始 |
 | `M7-03` | M7 · 硬件驱动、排版与色彩 | 全链路色彩管理（ICC Profile / Display P3 真渲染 / CMYK 软打样）  | M6-01                | ⬜ 待开始 |
-| `M7-04` | M7 · 硬件驱动、排版与色彩 | Windows / Linux 零依赖原生视频编码（MediaFoundation）            | M4 `saier-timelapse` | ⬜ 待开始 |
+| `M7-04` | M7 · 硬件驱动、排版与色彩 | Windows / Linux 零依赖原生视频编码（MediaFoundation）            | M4 `saier-timelapse` | ✅ 已完成 |
 | `M7-05` | M7 · 硬件驱动、排版与色彩 | Windows 原生系统体验收口（COM 对话框、透明剪贴板、单实例与发版） | M4 / M7-01           | ⬜ 待开始 |
 | `M8-01` | M8 · 老用户迁移生态       | `.sai2` 原生工程只读导入（一阶段：栅格层、分组、蒙版与混合模式） | M4 PSD 互通          | ✅ 已完成 |
 | `M8-02` | M8 · 老用户迁移生态       | `.sai2` 矢量线稿层与透视尺导入（及写回可行性评估）               | M8-01                | ✅ 已完成 |
@@ -177,16 +177,12 @@ title: Studio Pro Roadmap (M5–M8)
   - 开启 CMYK 软打样时画布高饱和霓虹色域按选定印刷配置文件实时衰减模拟，且不影响导出原图真实像素。
 - **明确不做**：不直接支持原生 CMYK 通道编辑（底层文档仍保持高精度线性 RGB 工作空间）。
 
-#### `M7-04` Windows / Linux 零依赖原生视频编码（MediaFoundation）
+#### `M7-04` Windows / Linux 零依赖原生视频编码（MediaFoundation） `✅ 已完成`
 
-- **现状基线**：`crates/saier-timelapse/src/video_io.rs` 在 macOS 已实现内置 `/usr/bin/avconvert`（VideoToolbox）零外置依赖硬件导出，但在 Windows / Linux 仍强依赖外部 `ffmpeg` 可执行文件或自动联网下载。
-- **目标范围**：
-  - 在 Windows 接入原生 MediaFoundation（`IMFSinkWriter`）实现开箱即用的 H.264 MP4 硬件/系统编码，对齐 macOS 零依赖体验。
-  - 保留 `ffmpeg` 作为高级编码或 Linux 发行版的兼容回退路径。
-- **验收标准**：
-  - 全新无 `ffmpeg` 的 Windows 环境可直接导出 1080p/2K/4K 延时摄影 MP4 且能在浏览器与微信正常播放。
-  - 验收完成后同步更新对外对比与指南文档，突出“零 FFmpeg 捆绑、~9 MB 安装包直出硬件延时 MP4”。
-- **明确不做**：不在未安装硬件解码器的老旧设备上强行打包内置 GPL/LGPL 静态 `ffmpeg`。
+- **已落地范围**：
+  - 在 `crates/saier-timelapse/src/windows_mf.rs` 零新增 Cargo 依赖动态加载系统 `ole32.dll` / `mfplat.dll` / `mfreadwrite.dll`，通过 COM `IMFSinkWriter`（NV12 BT.709 输入 + H.264 Main Profile）与流式 `+faststart` (`moov`-before-`mdat`) 重排实现 Windows 零依赖硬件/系统 MP4 原生导出，并在无硬件 MFT 时自动回退软件 H.264 MFT，对齐 macOS `avconvert` 体验。
+  - 在 `crates/saier-timelapse/src/video_io.rs` 与 `trajectory.rs` 打通 PNG 延时帧与流式 RGBA 轨迹回放直写 `WindowsMfMp4Writer`，保留 `ffmpeg` 作为 Tier 1 高级编码与 Linux 回退路径。
+  - 在 `crates/saier-studio/src/ui_egui.rs` 与用户/设计文档同步更新状态徽章与三层零捆绑导出说明。
 
 #### `M7-05` Windows 原生系统体验收口（COM 文件对话框、透明剪贴板、单实例与发版闭环）
 
@@ -284,6 +280,6 @@ title: Studio Pro Roadmap (M5–M8)
 | `M5-03` | 完整笔锋倾斜角（Tilt / Azimuth）侧锋动力学                                             | ⬜ 待补文档 |
 | `M6-01` | GPU Tile Atlas + 三级 LZ4 换出，10000×10000 多层超低内存占位                           | ⬜ 待补文档 |
 | `M7-01` | Windows 原生 `wintab32.dll` + Windows Ink 高频历史点双栈热切换 + 系统圈/水波纹自动屏蔽 | ⬜ 待补文档 |
-| `M7-04` | Windows 零 FFmpeg 捆绑、MediaFoundation 原生硬件 MP4 纯净延时导出（体量仍维持 ~9 MB）  | ⬜ 随 M7-04 |
+| `M7-04` | Windows 零 FFmpeg 捆绑、MediaFoundation 原生硬件 MP4 纯净延时导出（体量仍维持 ~9 MB）  | ✅ 已同步   |
 | `M7-05` | Windows 毫秒级 COM 文件对话框 + 完整 Alpha 透明系统剪贴板互通（告别拷贝变黑/白底）     | ⬜ 随 M7-05 |
 | `M8-01` | `.sai2` 原生工程直开导入，零迁移阻力                                                   | ⬜ 随 M8-01 |

@@ -42,7 +42,7 @@
 
 ### 原生端核心特性
 
-- **约 9 MB 极致轻量体积（零 Electron / 零内置 FFmpeg）**：基于纯 Rust LTO 编译（`macOS .dmg` 约 **9.6 MB** / `Windows .zip` 约 **8.7 MB** / 无头 MCP CLI 约 **4.0–4.1 MB** / Blender 桥接仅 **10 KB**），内置 `SDL3` 而不打包 Electron/Chromium（立省百兆级体积）或静态 FFmpeg（延时导出采用 `FFmpeg → macOS avconvert → 内置 QuickTime .mov` 三级回退），冷启动极快、分发零负担。
+- **约 9 MB 极致轻量体积（零 Electron / 零内置 FFmpeg）**：基于纯 Rust LTO 编译（`macOS .dmg` 约 **9.6 MB** / `Windows .zip` 约 **8.7 MB** / 无头 MCP CLI 约 **4.0–4.1 MB** / Blender 桥接仅 **10 KB**），内置 `SDL3` 而不打包 Electron/Chromium（立省百兆级体积）或静态 FFmpeg（延时导出采用 `FFmpeg → macOS avconvert / Windows MediaFoundation 原生硬件 H.264 MP4 → 内置 QuickTime .mov` 三级回退），冷启动极快、分发零负担。
 - **原生 MCP 协议 · 21 个工具直控画布**：内置无头 JSON-RPC 2.0 MCP Server（`saier-studio mcp-stdio`），无需第三方插件即可直连 Claude Desktop / Cursor / Codex CLI；AI 始终在 MVCC `proposal/*` 影子分支作画，不锁人类 `main` 主画布，配合**分屏卷帘 / 叠加对比**、**单步 `Cmd/Ctrl+Z` 整包撤回**与纯净延时过滤，协同安全可控。
 - **高性能引擎与画意手感**：Linear 16-bit `256×256` CoW 稀疏瓦片池、`wgpu` WGSL Compute 笔刷、SAI2 双模防抖（`0–15` 加权平滑 + `S-1..S-7` 牵引绳）与 Centripetal Catmull-Rom 曲线平滑、水彩湿混色、涂抹（Smudge）、纸纹材质与 `.myb` / `.abr` / `.saierbrush` 笔刷生态。
 - **专业绘画工具链**：液化、4×4 网格变形、色调曲线、参考图浮窗、逐帧动画与洋葱皮、透视尺、参考线稿封闭填色、矢量交点擦除。

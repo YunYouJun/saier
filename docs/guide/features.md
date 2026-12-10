@@ -24,7 +24,7 @@ title: 特色功能与亮点
 ### 1. 约 9 MB 极致轻量体积（零 Electron / 零内置 FFmpeg）
 
 - **纯 Rust LTO 原生打包**：`Saier-Studio-macos-arm64.dmg` 仅约 **9.6 MB**（自包含 `Saier.app` 与内置 `SDL3`）、`Saier-Studio-windows-x86_64.zip` 仅约 **8.7 MB**、无头 MCP CLI 仅约 **4.0–4.1 MB**、Blender 5.2 桥接插件仅约 **10 KB**，相比动辄数百 MB 的 Electron / 传统大型商业软件轻量一个数量级。
-- **不捆绑冗余运行时**：完全摆脱 Chromium 内核与静态 FFmpeg 大包——延时视频导出采用 **本机 FFmpeg → macOS `avconvert` → 内置纯 Rust QuickTime `.mov`** 三级平滑回退，做到秒级冷启动与即下即画。
+- **不捆绑冗余运行时**：完全摆脱 Chromium 内核与静态 FFmpeg 大包——延时视频导出采用 **本机 FFmpeg → macOS `avconvert` / Windows MediaFoundation 原生硬件 MP4 → 内置纯 Rust QuickTime `.mov`** 三级平滑回退，~9 MB 安装包即可在双平台免 FFmpeg 直出硬件 H.264 MP4。
 
 ### 2. 画意笔刷与 SAI2 / CSP 级手感
 

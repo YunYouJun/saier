@@ -1,7 +1,8 @@
 //! Cross-platform video export (`FFmpeg H.264 MP4` -> `macOS avconvert H.264 MP4` -> `Pure-Rust Photo-JPEG MOV`)
 //! plus on-demand `ffmpeg` discovery & standalone installation.
 
-use std::io::{Cursor, Write};
+use std::fs::File;
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -16,6 +17,8 @@ pub enum VideoEncoderBackend {
     Ffmpeg,
     /// Built-in macOS `/usr/bin/avconvert` hardware VideoToolbox H.264 MP4 transcoder.
     MacOsAvConvert,
+    /// Built-in Windows MediaFoundation (`IMFSinkWriter`) hardware/system H.264 MP4 encoder.
+    WindowsMediaFoundation,
     /// Zero-dependency pure-Rust QuickTime Photo-JPEG `.mov` muxer.
     #[default]
     BuiltinMov,
@@ -34,6 +37,13 @@ impl VideoEncoderBackend {
                     "macOS Native H.264 MP4 (avconvert)"
                 }
             }
+            Self::WindowsMediaFoundation => {
+                if zh {
+                    "Windows 原生硬件 MP4 (MediaFoundation)"
+                } else {
+                    "Windows Native H.264 MP4 (MediaFoundation)"
+                }
+            }
             Self::BuiltinMov => {
                 if zh {
                     "内置零依赖 MOV (无需 FFmpeg)"
@@ -43,6 +53,429 @@ impl VideoEncoderBackend {
             }
         }
     }
+}
+
+/// Normalizes video frame dimensions to positive even numbers required by H.264 / NV12 encoders.
+#[must_use]
+pub const fn normalize_even_video_dims(width: u32, height: u32) -> (u32, u32) {
+    let w = if width < 2 { 2 } else { width & !1 };
+    let h = if height < 2 { 2 } else { height & !1 };
+    (w, h)
+}
+
+/// Computes an appropriate target H.264 average bitrate (bps) scaled by resolution and frame rate.
+#[must_use]
+pub fn compute_mf_h264_bitrate(width: u32, height: u32, fps: u32) -> u32 {
+    let bps = f64::from(width.max(2)) * f64::from(height.max(2)) * f64::from(fps.max(1)) * 0.13;
+    bps.round().clamp(1_500_000.0, 35_000_000.0) as u32
+}
+
+/// Converts packed top-down `RGBA8` pixels (even dimensions) to limited-range BT.709 `NV12`.
+pub fn rgba8_to_nv12_bt709(rgba: &[u8], width: u32, height: u32, nv12_out: &mut Vec<u8>) {
+    let w = (width & !1).max(2) as usize;
+    let h = (height & !1).max(2) as usize;
+    let y_len = w * h;
+    let total_len = y_len + y_len / 2;
+    nv12_out.clear();
+    nv12_out.resize(total_len, 0);
+    if rgba.len() < y_len * 4 {
+        nv12_out[..y_len].fill(16);
+        nv12_out[y_len..].fill(128);
+        return;
+    }
+
+    let (y_plane, uv_plane) = nv12_out.split_at_mut(y_len);
+    for row in 0..h {
+        let src_row = row * w * 4;
+        let dst_row = row * w;
+        for col in 0..w {
+            let p = src_row + col * 4;
+            let r = i32::from(rgba[p]);
+            let g = i32::from(rgba[p + 1]);
+            let b = i32::from(rgba[p + 2]);
+            let y = 16 + ((47 * r + 157 * g + 16 * b + 128) >> 8);
+            y_plane[dst_row + col] = y.clamp(16, 235) as u8;
+        }
+    }
+
+    let stride = w * 4;
+    for row_pair in 0..(h / 2) {
+        let r0 = (row_pair * 2) * stride;
+        let r1 = r0 + stride;
+        let uv_row = row_pair * w;
+        for col_pair in 0..(w / 2) {
+            let c0 = col_pair * 8;
+            let c1 = c0 + 4;
+            let r_avg = (i32::from(rgba[r0 + c0])
+                + i32::from(rgba[r0 + c1])
+                + i32::from(rgba[r1 + c0])
+                + i32::from(rgba[r1 + c1])
+                + 2)
+                >> 2;
+            let g_avg = (i32::from(rgba[r0 + c0 + 1])
+                + i32::from(rgba[r0 + c1 + 1])
+                + i32::from(rgba[r1 + c0 + 1])
+                + i32::from(rgba[r1 + c1 + 1])
+                + 2)
+                >> 2;
+            let b_avg = (i32::from(rgba[r0 + c0 + 2])
+                + i32::from(rgba[r0 + c1 + 2])
+                + i32::from(rgba[r1 + c0 + 2])
+                + i32::from(rgba[r1 + c1 + 2])
+                + 2)
+                >> 2;
+            let cb = 128 + ((-26 * r_avg - 86 * g_avg + 112 * b_avg + 128) >> 8);
+            let cr = 128 + ((112 * r_avg - 102 * g_avg - 10 * b_avg + 128) >> 8);
+            let dst = uv_row + col_pair * 2;
+            uv_plane[dst] = cb.clamp(16, 240) as u8;
+            uv_plane[dst + 1] = cr.clamp(16, 240) as u8;
+        }
+    }
+}
+
+/// Scans top-level ISO BMFF atoms and returns `true` when `moov` appears before `mdat` (`+faststart`).
+#[must_use]
+pub fn mp4_moov_precedes_mdat(bytes: &[u8]) -> bool {
+    let mut offset = 0usize;
+    let mut moov_offset: Option<usize> = None;
+    let mut mdat_offset: Option<usize> = None;
+    while let Some((_, box_len, tag)) = parse_bmff_box_bounds(bytes, offset) {
+        if &tag == b"moov" && moov_offset.is_none() {
+            moov_offset = Some(offset);
+        } else if &tag == b"mdat" && mdat_offset.is_none() {
+            mdat_offset = Some(offset);
+        }
+        offset += box_len;
+    }
+    matches!((moov_offset, mdat_offset), (Some(mv), Some(md)) if mv < md)
+}
+
+fn parse_bmff_box_bounds(bytes: &[u8], offset: usize) -> Option<(usize, usize, [u8; 4])> {
+    if offset + 8 > bytes.len() {
+        return None;
+    }
+    let size32 = u32::from_be_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ]);
+    let tag: [u8; 4] = [
+        bytes[offset + 4],
+        bytes[offset + 5],
+        bytes[offset + 6],
+        bytes[offset + 7],
+    ];
+    let (hdr_len, total_len) = if size32 == 1 {
+        if offset + 16 > bytes.len() {
+            return None;
+        }
+        let size64 = u64::from_be_bytes([
+            bytes[offset + 8],
+            bytes[offset + 9],
+            bytes[offset + 10],
+            bytes[offset + 11],
+            bytes[offset + 12],
+            bytes[offset + 13],
+            bytes[offset + 14],
+            bytes[offset + 15],
+        ]);
+        let len = usize::try_from(size64).ok()?;
+        if len < 16 {
+            return None;
+        }
+        (16usize, len)
+    } else if size32 == 0 {
+        (8usize, bytes.len() - offset)
+    } else {
+        let len = size32 as usize;
+        if len < 8 {
+            return None;
+        }
+        (8usize, len)
+    };
+    if offset.checked_add(total_len)? > bytes.len() {
+        return None;
+    }
+    Some((hdr_len, total_len, tag))
+}
+
+fn patch_moov_chunk_offsets(
+    slice: &mut [u8],
+    delta: u64,
+    patched_tables: &mut usize,
+) -> Option<()> {
+    let mut offset = 0usize;
+    while offset < slice.len() {
+        let (hdr_len, box_len, tag) = parse_bmff_box_bounds(slice, offset)?;
+        let payload = &mut slice[offset + hdr_len..offset + box_len];
+        match &tag {
+            b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" | b"edts" | b"dinf" | b"udta" => {
+                patch_moov_chunk_offsets(payload, delta, patched_tables)?;
+            }
+            b"stco" => {
+                if payload.len() < 8 {
+                    return None;
+                }
+                let count =
+                    u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize;
+                let expected = count.checked_mul(4)?.checked_add(8)?;
+                if payload.len() != expected {
+                    return None;
+                }
+                for entry in payload[8..].chunks_exact_mut(4) {
+                    let old = u32::from_be_bytes([entry[0], entry[1], entry[2], entry[3]]);
+                    let updated = u64::from(old).checked_add(delta)?;
+                    let updated32 = u32::try_from(updated).ok()?;
+                    entry.copy_from_slice(&updated32.to_be_bytes());
+                }
+                *patched_tables += 1;
+            }
+            b"co64" => {
+                if payload.len() < 8 {
+                    return None;
+                }
+                let count =
+                    u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize;
+                let expected = count.checked_mul(8)?.checked_add(8)?;
+                if payload.len() != expected {
+                    return None;
+                }
+                for entry in payload[8..].chunks_exact_mut(8) {
+                    let old = u64::from_be_bytes([
+                        entry[0], entry[1], entry[2], entry[3], entry[4], entry[5], entry[6],
+                        entry[7],
+                    ]);
+                    let updated = old.checked_add(delta)?;
+                    entry.copy_from_slice(&updated.to_be_bytes());
+                }
+                *patched_tables += 1;
+            }
+            _ => {}
+        }
+        offset += box_len;
+    }
+    Some(())
+}
+
+/// Relocates a trailing `moov` atom before the first `mdat` atom and shifts all `stco` / `co64`
+/// chunk offsets so the resulting MP4 is `+faststart` ready for browsers and messaging apps.
+#[must_use]
+pub fn relocate_mp4_moov_before_mdat(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut boxes: Vec<(usize, usize, [u8; 4])> = Vec::new();
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let (_, len, tag) = parse_bmff_box_bounds(bytes, offset)?;
+        boxes.push((offset, len, tag));
+        offset += len;
+    }
+
+    let first_mdat_idx = boxes.iter().position(|b| &b.2 == b"mdat")?;
+    let mut moov_indices = boxes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| (&b.2 == b"moov").then_some(i));
+    let moov_idx = moov_indices.next()?;
+    if moov_indices.next().is_some() || moov_idx < first_mdat_idx {
+        return None;
+    }
+    if boxes[moov_idx + 1..].iter().any(|b| &b.2 == b"mdat") {
+        return None;
+    }
+
+    let (moov_start, moov_len, _) = boxes[moov_idx];
+    let mut moov_bytes = bytes[moov_start..moov_start + moov_len].to_vec();
+    if moov_bytes.get(0..4) == Some(&[0, 0, 0, 0]) {
+        let explicit_len = u32::try_from(moov_len).ok()?;
+        moov_bytes[0..4].copy_from_slice(&explicit_len.to_be_bytes());
+    }
+    let mut patched_tables = 0usize;
+    patch_moov_chunk_offsets(&mut moov_bytes, moov_len as u64, &mut patched_tables)?;
+    if patched_tables == 0 {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(bytes.len());
+    for (idx, &(start, len, _)) in boxes.iter().enumerate() {
+        if idx == first_mdat_idx {
+            out.extend_from_slice(&moov_bytes);
+        }
+        if idx != moov_idx {
+            out.extend_from_slice(&bytes[start..start + len]);
+        }
+    }
+    if out.len() == bytes.len() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn read_bmff_file_box_header(
+    file: &mut File,
+    offset: u64,
+    file_len: u64,
+) -> Result<(u64, u64, [u8; 4]), String> {
+    if offset.checked_add(8).is_none_or(|end| end > file_len) {
+        return Err("truncated ISO BMFF box header".to_owned());
+    }
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("seek MP4 box header failed: {e}"))?;
+    let mut hdr = [0u8; 8];
+    file.read_exact(&mut hdr)
+        .map_err(|e| format!("read MP4 box header failed: {e}"))?;
+    let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let tag = [hdr[4], hdr[5], hdr[6], hdr[7]];
+    let (hdr_len, total_len) = if size32 == 1 {
+        if offset.checked_add(16).is_none_or(|end| end > file_len) {
+            return Err("truncated ISO BMFF extended box size".to_owned());
+        }
+        let mut ext = [0u8; 8];
+        file.read_exact(&mut ext)
+            .map_err(|e| format!("read MP4 largesize failed: {e}"))?;
+        let size64 = u64::from_be_bytes(ext);
+        if size64 < 16 {
+            return Err("invalid ISO BMFF extended box size < 16".to_owned());
+        }
+        (16u64, size64)
+    } else if size32 == 0 {
+        (8u64, file_len - offset)
+    } else {
+        let len = u64::from(size32);
+        if len < 8 {
+            return Err("invalid ISO BMFF box size < 8".to_owned());
+        }
+        (8u64, len)
+    };
+    if offset
+        .checked_add(total_len)
+        .is_none_or(|end| end > file_len)
+    {
+        return Err("ISO BMFF box extends past EOF".to_owned());
+    }
+    Ok((hdr_len, total_len, tag))
+}
+
+fn copy_file_range(
+    src: &mut File,
+    dst: &mut File,
+    start: u64,
+    len: u64,
+    buf: &mut [u8],
+) -> Result<(), String> {
+    src.seek(SeekFrom::Start(start))
+        .map_err(|e| format!("seek MP4 copy range failed: {e}"))?;
+    let mut remaining = len;
+    while remaining > 0 {
+        let chunk = remaining.min(buf.len() as u64) as usize;
+        src.read_exact(&mut buf[..chunk])
+            .map_err(|e| format!("read MP4 copy chunk failed: {e}"))?;
+        dst.write_all(&buf[..chunk])
+            .map_err(|e| format!("write MP4 copy chunk failed: {e}"))?;
+        remaining -= chunk as u64;
+    }
+    Ok(())
+}
+
+/// Streams an on-disk MP4 file to `dst_path` with a trailing `moov` atom moved ahead of `mdat`
+/// (`+faststart`) and updated `stco`/`co64` offsets, reading only headers and the `moov` box into RAM.
+///
+/// Returns `Ok(false)` when `moov` already precedes `mdat` (no rewrite performed), and `Ok(true)`
+/// after writing the relocated `+faststart` MP4 to `dst_path`.
+pub fn relocate_mp4_moov_before_mdat_file(
+    src_path: &Path,
+    dst_path: &Path,
+) -> Result<bool, String> {
+    const MAX_MOOV_BYTES: u64 = 64 * 1024 * 1024;
+    const COPY_BUF_BYTES: usize = 256 * 1024;
+
+    let mut src =
+        File::open(src_path).map_err(|e| format!("open MP4 for faststart failed: {e}"))?;
+    let file_len = src
+        .metadata()
+        .map_err(|e| format!("stat MP4 for faststart failed: {e}"))?
+        .len();
+    if file_len < 16 {
+        return Err("MP4 file is too small for ISO BMFF relocation".to_owned());
+    }
+
+    let mut boxes: Vec<(u64, u64, [u8; 4])> = Vec::new();
+    let mut offset = 0u64;
+    while offset < file_len {
+        let (_, len, tag) = read_bmff_file_box_header(&mut src, offset, file_len)?;
+        boxes.push((offset, len, tag));
+        offset += len;
+    }
+
+    let first_mdat_idx = boxes
+        .iter()
+        .position(|b| &b.2 == b"mdat")
+        .ok_or_else(|| "MP4 contains no mdat box".to_owned())?;
+    let mut moov_indices = boxes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| (&b.2 == b"moov").then_some(i));
+    let moov_idx = moov_indices
+        .next()
+        .ok_or_else(|| "MP4 contains no moov box".to_owned())?;
+    if moov_indices.next().is_some() {
+        return Err("MP4 contains multiple moov boxes".to_owned());
+    }
+    if moov_idx < first_mdat_idx {
+        return Ok(false);
+    }
+    if boxes[moov_idx + 1..].iter().any(|b| &b.2 == b"mdat") {
+        return Err("MP4 has mdat atoms after moov".to_owned());
+    }
+
+    let (moov_start, moov_len, _) = boxes[moov_idx];
+    if moov_len > MAX_MOOV_BYTES {
+        return Err(format!(
+            "moov box size ({moov_len} bytes) exceeds 64 MiB streaming limit"
+        ));
+    }
+    let moov_len_usize =
+        usize::try_from(moov_len).map_err(|_| "moov box size overflows usize".to_owned())?;
+    let mut moov_bytes = vec![0u8; moov_len_usize];
+    src.seek(SeekFrom::Start(moov_start))
+        .map_err(|e| format!("seek MP4 moov failed: {e}"))?;
+    src.read_exact(&mut moov_bytes)
+        .map_err(|e| format!("read MP4 moov failed: {e}"))?;
+    if moov_bytes.get(0..4) == Some(&[0, 0, 0, 0]) {
+        let explicit_len = u32::try_from(moov_len)
+            .map_err(|_| "unbounded trailing moov exceeds 4 GiB".to_owned())?;
+        moov_bytes[0..4].copy_from_slice(&explicit_len.to_be_bytes());
+    }
+    let mut patched_tables = 0usize;
+    patch_moov_chunk_offsets(&mut moov_bytes, moov_len, &mut patched_tables)
+        .ok_or_else(|| "patch stco/co64 offsets failed".to_owned())?;
+    if patched_tables == 0 {
+        return Err("MP4 moov contains no stco/co64 tables".to_owned());
+    }
+
+    let mut dst =
+        File::create(dst_path).map_err(|e| format!("create faststart output MP4 failed: {e}"))?;
+    let write_res: Result<(), String> = (|| {
+        let mut copy_buf = vec![0u8; COPY_BUF_BYTES];
+        for (idx, &(start, len, _)) in boxes.iter().enumerate() {
+            if idx == first_mdat_idx {
+                dst.write_all(&moov_bytes)
+                    .map_err(|e| format!("write faststart moov failed: {e}"))?;
+            }
+            if idx != moov_idx {
+                copy_file_range(&mut src, &mut dst, start, len, &mut copy_buf)?;
+            }
+        }
+        dst.flush()
+            .map_err(|e| format!("flush faststart MP4 failed: {e}"))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        drop(dst);
+        let _ = std::fs::remove_file(dst_path);
+        return Err(err);
+    }
+    Ok(true)
 }
 
 /// Summary of a completed video export.
@@ -180,6 +613,12 @@ pub fn detect_video_backend() -> (VideoEncoderBackend, Option<PathBuf>) {
             return (VideoEncoderBackend::MacOsAvConvert, Some(avconvert));
         }
     }
+    #[cfg(target_os = "windows")]
+    {
+        if crate::windows_mf::is_available() {
+            return (VideoEncoderBackend::WindowsMediaFoundation, None);
+        }
+    }
     (VideoEncoderBackend::BuiltinMov, None)
 }
 
@@ -220,6 +659,18 @@ pub fn encode_png_frames_to_video(
             Err(err) => {
                 // Fall back cleanly if FFmpeg fails unexpectedly on an unusual host build.
                 let _ = err;
+            }
+        }
+    }
+
+    // Tier 2 (Windows): Built-in MediaFoundation hardware/system H.264 MP4
+    #[cfg(target_os = "windows")]
+    {
+        if crate::windows_mf::is_available() {
+            if let Some(res) =
+                try_encode_png_frames_windows_mf(png_frames, output_path, safe_in_fps, safe_out_fps)
+            {
+                return res;
             }
         }
     }
@@ -317,6 +768,20 @@ pub fn encode_rgba_frames_to_video(
             width,
             height,
             out_fps,
+            output_path,
+        ) {
+            return Ok(outcome);
+        }
+    }
+
+    // Tier 2 (Windows): Built-in MediaFoundation H.264 MP4
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(outcome) = crate::windows_mf::encode_rgba_frames_to_mp4(
+            rgba_frames,
+            width,
+            height,
+            out_fps.clamp(1, 60),
             output_path,
         ) {
             return Ok(outcome);
@@ -627,6 +1092,66 @@ fn ensure_mov_extension(path: &Path) -> PathBuf {
         path.to_path_buf()
     } else {
         path.with_extension("mov")
+    }
+}
+
+#[cfg(target_os = "windows")]
+/// Encodes packed PNG frames directly to a `+faststart` H.264 `.mp4` via Windows MediaFoundation.
+pub fn encode_png_frames_to_mp4_windows_mf(
+    png_frames: &[&[u8]],
+    output_path: &Path,
+    in_fps: f32,
+    out_fps: u32,
+) -> Result<VideoExportOutcome, String> {
+    if png_frames.is_empty() {
+        return Err("no frames supplied for Windows MediaFoundation PNG export".to_owned());
+    }
+    let (first_rgba, w0, h0) =
+        decode_png_rgba8(png_frames[0]).map_err(|e| format!("decode png frame 0 failed: {e}"))?;
+    let mf_fps = out_fps.clamp(1, 60);
+    let in_fps_f = if in_fps.is_finite() && in_fps > 0.0 {
+        f64::from(in_fps)
+    } else {
+        1.0
+    };
+    let mut writer = crate::windows_mf::WindowsMfMp4Writer::create(output_path, w0, h0, mf_fps)?;
+
+    let mut emitted_frames = 0usize;
+    for (idx, png_bytes) in png_frames.iter().enumerate() {
+        let target_end = ((((idx + 1) as f64) * f64::from(mf_fps)) / in_fps_f).round() as usize;
+        let mut repeat_count = target_end.saturating_sub(emitted_frames);
+        if repeat_count == 0 && idx + 1 == png_frames.len() && emitted_frames == 0 {
+            repeat_count = 1;
+        }
+        if repeat_count == 0 {
+            continue;
+        }
+        let decoded_next;
+        let (rgba_slice, w, h): (&[u8], u32, u32) = if idx == 0 {
+            (&first_rgba, w0, h0)
+        } else {
+            decoded_next = decode_png_rgba8(png_bytes)
+                .map_err(|e| format!("decode png frame {idx} failed: {e}"))?;
+            (&decoded_next.0, decoded_next.1, decoded_next.2)
+        };
+        writer.push_rgba_frame_repeated(rgba_slice, w, h, repeat_count)?;
+        emitted_frames += repeat_count;
+    }
+
+    writer.finish()
+}
+
+#[cfg(target_os = "windows")]
+fn try_encode_png_frames_windows_mf(
+    png_frames: &[&[u8]],
+    output_path: &Path,
+    in_fps: f32,
+    out_fps: u32,
+) -> Option<Result<VideoExportOutcome, String>> {
+    match encode_png_frames_to_mp4_windows_mf(png_frames, output_path, in_fps, out_fps) {
+        Ok(outcome) => Some(Ok(outcome)),
+        Err(e) if e.starts_with("decode png frame ") => Some(Err(e)),
+        Err(_) => None,
     }
 }
 

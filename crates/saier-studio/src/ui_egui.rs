@@ -6125,7 +6125,9 @@ fn render_actions_popover(
                 );
                 let zh = matches!(loc, Locale::ZhCn);
                 let backend_color = match vm.video_backend {
-                    VideoEncoderBackend::Ffmpeg | VideoEncoderBackend::MacOsAvConvert => {
+                    VideoEncoderBackend::Ffmpeg
+                    | VideoEncoderBackend::MacOsAvConvert
+                    | VideoEncoderBackend::WindowsMediaFoundation => {
                         Color32::from_rgb(0x22, 0xc5, 0x5e)
                     }
                     VideoEncoderBackend::BuiltinMov => Color32::from_rgb(0xf5, 0x9e, 0x0b),

@@ -1844,6 +1844,28 @@ impl TrajectoryRecorder {
             }
         }
 
+        #[cfg(target_os = "windows")]
+        {
+            if crate::windows_mf::is_available() {
+                if let Ok(report) = self.export_trajectory_via_windows_mf(
+                    output_path,
+                    canvas_w,
+                    canvas_h,
+                    out_w,
+                    out_h,
+                    out_fps,
+                    target_seconds,
+                    total_units,
+                    overlay_scale,
+                    &active,
+                    opts,
+                    end_hold_ms,
+                ) {
+                    return Ok(report);
+                }
+            }
+        }
+
         // Zero-dependency path: render scaled frames incrementally & compress to JPEG (~20MB in RAM max)
         let mut canvas = ReplayCanvas::new(canvas_w, canvas_h);
         let mut current_unit = 0usize;
@@ -2105,10 +2127,8 @@ impl TrajectoryRecorder {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn export_trajectory_via_ffmpeg(
+    fn replay_trajectory_rgba_stream<F>(
         &self,
-        ffmpeg_path: &Path,
-        output_path: &Path,
         canvas_w: u32,
         canvas_h: u32,
         out_w: u32,
@@ -2120,45 +2140,11 @@ impl TrajectoryRecorder {
         active: &[&RecordedStroke],
         opts: TrajectoryReplayOptions,
         end_hold_ms: u32,
-    ) -> Result<ExportVideoReport, TimelapseError> {
-        let mut child = Command::new(ffmpeg_path)
-            .args([
-                "-y",
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgba",
-                "-s",
-                &format!("{out_w}x{out_h}"),
-                "-r",
-                &out_fps.to_string(),
-                "-i",
-                "-",
-                "-vf",
-                "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-                "-c:v",
-                "libx264",
-                "-crf",
-                "22",
-                "-preset",
-                "medium",
-                "-pix_fmt",
-                "yuv420p",
-                "-movflags",
-                "+faststart",
-                &output_path.to_string_lossy(),
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| TimelapseError::Ffmpeg(format!("failed to launch ffmpeg: {e}")))?;
-
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| TimelapseError::Ffmpeg("missing ffmpeg stdin".to_owned()))?;
-
+        mut emit_frame: F,
+    ) -> Result<usize, TimelapseError>
+    where
+        F: FnMut(&[u8]) -> Result<(), TimelapseError>,
+    {
         let mut canvas = ReplayCanvas::new(canvas_w, canvas_h);
         let mut current_unit = 0usize;
         let mut frame_idx = 0usize;
@@ -2190,7 +2176,7 @@ impl TrajectoryRecorder {
                                 overlay_scale,
                             )),
                         );
-                        stdin.write_all(&exact)?;
+                        emit_frame(&exact)?;
                         frame_idx += 1;
                         pacer.mark_emitted(current_unit);
                     }
@@ -2203,7 +2189,7 @@ impl TrajectoryRecorder {
                 current_unit += stroke.replay_units(opts.animate_fills);
                 let exact =
                     render_scaled_replay_frame(&canvas, out_w, out_h, opts.paper_rgba, None);
-                stdin.write_all(&exact)?;
+                emit_frame(&exact)?;
                 frame_idx += 1;
                 pacer.mark_emitted(current_unit);
                 continue;
@@ -2219,7 +2205,7 @@ impl TrajectoryRecorder {
                 current_unit += pts.len();
                 let exact =
                     render_scaled_replay_frame(&canvas, out_w, out_h, opts.paper_rgba, None);
-                stdin.write_all(&exact)?;
+                emit_frame(&exact)?;
                 frame_idx += 1;
                 pacer.mark_emitted(current_unit);
                 continue;
@@ -2289,7 +2275,7 @@ impl TrajectoryRecorder {
                                         (opts.show_cursor && current_unit < total_units)
                                             .then_some((&cs, trail.as_slice(), overlay_scale)),
                                     );
-                                stdin.write_all(&exact)?;
+                                emit_frame(&exact)?;
                                 frame_idx += 1;
                                 pacer.mark_emitted(current_unit);
                             }
@@ -2363,7 +2349,7 @@ impl TrajectoryRecorder {
                             overlay_scale,
                         )),
                     );
-                    stdin.write_all(&exact)?;
+                    emit_frame(&exact)?;
                     frame_idx += 1;
                     pacer.mark_emitted(current_unit);
                 }
@@ -2395,9 +2381,133 @@ impl TrajectoryRecorder {
         let final_frame = render_scaled_replay_frame(&canvas, out_w, out_h, opts.paper_rgba, None);
         let hold_frames = replay_end_hold_frames(out_fps, end_hold_ms);
         for _ in 0..hold_frames {
-            stdin.write_all(&final_frame)?;
+            emit_frame(&final_frame)?;
             frame_idx += 1;
         }
+        Ok(frame_idx)
+    }
+
+    #[cfg(target_os = "windows")]
+    #[allow(clippy::too_many_arguments)]
+    fn export_trajectory_via_windows_mf(
+        &self,
+        output_path: &Path,
+        canvas_w: u32,
+        canvas_h: u32,
+        out_w: u32,
+        out_h: u32,
+        out_fps: u32,
+        target_seconds: u32,
+        total_units: usize,
+        overlay_scale: f32,
+        active: &[&RecordedStroke],
+        opts: TrajectoryReplayOptions,
+        end_hold_ms: u32,
+    ) -> Result<ExportVideoReport, TimelapseError> {
+        let mf_fps = out_fps.clamp(1, 60);
+        let mf_target_frames = ((target_seconds.max(1) as usize) * (mf_fps as usize))
+            .min(total_units.max(mf_fps as usize))
+            .max(15);
+        let mut writer =
+            crate::windows_mf::WindowsMfMp4Writer::create(output_path, out_w, out_h, mf_fps)
+                .map_err(TimelapseError::Ffmpeg)?;
+        self.replay_trajectory_rgba_stream(
+            canvas_w,
+            canvas_h,
+            out_w,
+            out_h,
+            mf_fps,
+            mf_target_frames,
+            total_units,
+            overlay_scale,
+            active,
+            opts,
+            end_hold_ms,
+            |frame| {
+                writer
+                    .push_rgba_frame(frame, out_w, out_h)
+                    .map_err(TimelapseError::Ffmpeg)
+            },
+        )?;
+        let outcome = writer.finish().map_err(TimelapseError::Ffmpeg)?;
+        Ok(ExportVideoReport {
+            output_path: outcome.output_path,
+            backend: outcome.backend,
+            frame_count: outcome.frame_count,
+            duration_secs: outcome.duration_secs,
+            file_bytes: outcome.file_bytes,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn export_trajectory_via_ffmpeg(
+        &self,
+        ffmpeg_path: &Path,
+        output_path: &Path,
+        canvas_w: u32,
+        canvas_h: u32,
+        out_w: u32,
+        out_h: u32,
+        out_fps: u32,
+        target_frames: usize,
+        total_units: usize,
+        overlay_scale: f32,
+        active: &[&RecordedStroke],
+        opts: TrajectoryReplayOptions,
+        end_hold_ms: u32,
+    ) -> Result<ExportVideoReport, TimelapseError> {
+        let mut child = Command::new(ffmpeg_path)
+            .args([
+                "-y",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgba",
+                "-s",
+                &format!("{out_w}x{out_h}"),
+                "-r",
+                &out_fps.to_string(),
+                "-i",
+                "-",
+                "-vf",
+                "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                "-c:v",
+                "libx264",
+                "-crf",
+                "22",
+                "-preset",
+                "medium",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+                &output_path.to_string_lossy(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| TimelapseError::Ffmpeg(format!("failed to launch ffmpeg: {e}")))?;
+
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| TimelapseError::Ffmpeg("missing ffmpeg stdin".to_owned()))?;
+
+        let frame_idx = self.replay_trajectory_rgba_stream(
+            canvas_w,
+            canvas_h,
+            out_w,
+            out_h,
+            out_fps,
+            target_frames,
+            total_units,
+            overlay_scale,
+            active,
+            opts,
+            end_hold_ms,
+            |frame| Ok(stdin.write_all(frame)?),
+        )?;
 
         drop(stdin);
         let output = child.wait_with_output()?;

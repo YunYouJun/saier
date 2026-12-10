@@ -91,6 +91,7 @@ use crate::rulers::{
     snap_stroke_point_to_ruler_layer, RulerHandleKind, RulerMode, RulerState, SymmetryMode,
     SymmetryState,
 };
+use crate::stylus_backend::StylusRuntimeInfo;
 use crate::sync_library::{
     decode_icon_base64_to_rgba, detect_cloud_drive_suggestion, encode_icon_rgba_to_base64,
     generate_device_id, library_dir_fast_fingerprint, load_and_merge_library_dir,
@@ -522,6 +523,7 @@ pub struct StudioViewModel {
     pub pen_button_1: PenButtonAction,
     pub pen_button_2: PenButtonAction,
     pub stylus_backend: StylusBackendPref,
+    pub stylus_runtime: StylusRuntimeInfo,
     pub system_fonts: Vec<String>,
     pub fill_tolerance: f32,
     pub fill_close_gap_px: u32,
@@ -2556,6 +2558,7 @@ pub struct StudioController {
     pen_button_1: PenButtonAction,
     pen_button_2: PenButtonAction,
     stylus_backend: StylusBackendPref,
+    stylus_runtime_info: StylusRuntimeInfo,
     fill_tolerance: f32,
     fill_close_gap_px: u32,
     fill_expand_px: i32,
@@ -2970,6 +2973,7 @@ impl StudioController {
             pen_button_1: PenButtonAction::Eyedropper,
             pen_button_2: PenButtonAction::PanCanvas,
             stylus_backend: StylusBackendPref::Auto,
+            stylus_runtime_info: StylusRuntimeInfo::for_current_platform(StylusBackendPref::Auto),
             fill_tolerance: 0.12,
             fill_close_gap_px: 3,
             fill_expand_px: 1,
@@ -4349,6 +4353,15 @@ impl StudioController {
 
     pub fn set_pen_pressure(&mut self, pressure: f32) {
         self.pen_pressure = pressure.clamp(0.0, 1.0);
+    }
+
+    #[must_use]
+    pub const fn stylus_backend(&self) -> StylusBackendPref {
+        self.stylus_backend
+    }
+
+    pub fn set_stylus_runtime_info(&mut self, info: StylusRuntimeInfo) {
+        self.stylus_runtime_info = info;
     }
 
     pub fn set_pen_tilt(&mut self, x_deg: f32, y_deg: f32) {
@@ -6038,6 +6051,7 @@ impl StudioController {
             pen_button_1: self.pen_button_1,
             pen_button_2: self.pen_button_2,
             stylus_backend: self.stylus_backend,
+            stylus_runtime: self.stylus_runtime_info.clone(),
             system_fonts: crate::text_render::list_system_fonts().to_vec(),
             fill_tolerance: self.fill_tolerance,
             fill_close_gap_px: self.fill_close_gap_px,
@@ -6324,6 +6338,7 @@ impl StudioController {
             locale: self.locale.code().to_owned(),
             timestamp_unix_secs,
             display: current_display_info(),
+            stylus: self.stylus_runtime_info.clone(),
             canvas: CanvasDiagnosticState {
                 canvas_size: [self.canvas_w, self.canvas_h],
                 zoom: self.zoom,
@@ -8591,6 +8606,7 @@ impl StudioController {
             }
             StudioAction::SetStylusBackend(pref) => {
                 self.stylus_backend = pref;
+                self.stylus_runtime_info.requested_pref = pref;
                 crate::stylus_backend::apply_sdl_stylus_hints(pref);
                 self.save_user_preferences_if_loaded();
                 self.status_message = format!(
@@ -19521,6 +19537,7 @@ impl StudioController {
         self.pen_button_1 = prefs.pen_button_1;
         self.pen_button_2 = prefs.pen_button_2;
         self.stylus_backend = prefs.stylus_backend;
+        self.stylus_runtime_info = StylusRuntimeInfo::for_current_platform(self.stylus_backend);
         crate::stylus_backend::apply_sdl_stylus_hints(self.stylus_backend);
         self.workspace_layout = prefs.workspace_layout;
         self.blender_custom_path = prefs

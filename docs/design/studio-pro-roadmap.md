@@ -40,10 +40,11 @@ title: Studio Pro Roadmap (M5–M8)
 | `M6-01` | M6 · GPU 瓦片与大画布性能 | 真正 GPU Tile Atlas 分块合成 + 瓦片 LZ4 压缩与磁盘换出           | M5-01                | ✅ 已完成 |
 | `M6-02` | M6 · GPU 瓦片与大画布性能 | 纹理 / 自定义位图笔尖与大尺寸湿画混色（200px+）GPU Compute 化    | M6-01                | ✅ 已完成 |
 | `M6-03` | M6 · GPU 瓦片与大画布性能 | 重型滤镜与液化 / 网格变形实时 GPU 预览                           | M6-01                | ✅ 已完成 |
-| `M7-01` | M7 · 硬件驱动、排版与色彩 | 真正的 Windows 原生 Wintab（`wintab32.dll`）对接与多设备回归     | M2 输入线程          | ⬜ 待开始 |
+| `M7-01` | M7 · 硬件驱动、排版与色彩 | 真正的 Windows 原生 Wintab（`wintab32.dll`）对接与多设备回归     | M2 输入线程          | ✅ 已完成 |
 | `M7-02` | M7 · 硬件驱动、排版与色彩 | 画布内直接编辑文字体验（光标/选区/IME/旋转缩放框/富排版）        | M4 `TextLayerSpec`   | ⬜ 待开始 |
 | `M7-03` | M7 · 硬件驱动、排版与色彩 | 全链路色彩管理（ICC Profile / Display P3 真渲染 / CMYK 软打样）  | M6-01                | ⬜ 待开始 |
 | `M7-04` | M7 · 硬件驱动、排版与色彩 | Windows / Linux 零依赖原生视频编码（MediaFoundation）            | M4 `saier-timelapse` | ⬜ 待开始 |
+| `M7-05` | M7 · 硬件驱动、排版与色彩 | Windows 原生系统体验收口（COM 对话框、透明剪贴板、单实例与发版） | M4 / M7-01           | ⬜ 待开始 |
 | `M8-01` | M8 · 老用户迁移生态       | `.sai2` 原生工程只读导入（一阶段：栅格层、分组、蒙版与混合模式） | M4 PSD 互通          | ✅ 已完成 |
 | `M8-02` | M8 · 老用户迁移生态       | `.sai2` 矢量线稿层与透视尺导入（及写回可行性评估）               | M8-01                | ✅ 已完成 |
 | `M9-01` | M9 · 次世代物理笔刷与色彩 | 6 波段光谱 Kubelka-Munk 光学混色笔刷引擎（CPU + GPU + 预设）     | M6-02                | ✅ 已完成 |
@@ -141,16 +142,15 @@ title: Studio Pro Roadmap (M5–M8)
 
 ### M7 · 硬件驱动、画布直编文字与专业色彩管理（解决主力画师与商稿痛点）
 
-#### `M7-01` 真正的 Windows 原生 Wintab（`wintab32.dll`）对接与多设备回归
+#### `M7-01` 真正的 Windows 原生 Wintab（`wintab32.dll`）对接与多设备回归 `✅ 已完成`
 
-- **现状基线**：`crates/saier-studio/src/stylus_backend.rs` 目前仅向 SDL3 注入环境变量提示（如 `SAIER_WINDOWS_PEN_BACKEND=wintab`），但 SDL3 自身在 Windows 并不真正走原生 `wintab32.dll` 协议，无法解决旧款 Wacom / 国产数位板/旧驱动下的压感丢失与队列延迟问题。
-- **目标范围**：
-  - 在 `#[cfg(target_os = "windows")]` 下通过动态加载 `wintab32.dll`（`WTInfoA` / `WTOpenA` / `WTPacketsGet` / `WTEnable`）接管原始高频率压感、倾斜角、橡皮擦端与侧键事件包，直接喂入无锁 SPSC Ring Buffer。
-  - 在设置中保留「Windows Ink / Wintab 原生 / 自动」切换与热插拔重连，并确保缺少 `wintab32.dll` 时无崩溃优雅降级。
-  - 补充 Windows 实机多品牌数位板（Wacom / XP-Pen / Huion）与高 DPI 多屏坐标映射回归清单。
-- **验收标准**：
-  - Windows 实机开启 Wintab 模式后，画布可接收到真实高采样率压感与倾斜数据，无额外系统墨迹圆环/长按右键干扰；
-  - 多显示器不同缩放比（如 100% + 150%）下坐标精确对齐，无 `wintab32.dll` 的环境可正常启动并回退 Windows Ink。
+- **已落地范围**：
+  - 在 `crates/saier-studio/src/windows_tablet.rs` 通过动态加载 `wintab32.dll`（`WTInfoW` / `WTOpenW` / `WTPacketsGet` / `WTEnable` / `WTOverlap` / `WTQueueSizeSet`）与 `SetWindowSubclass` 接管原生 Wintab 1.4 数据包队列（压感、倾角/方位角、旋转、橡皮端、侧键、热插拔与虚拟桌面多屏坐标映射），并直连无锁 `SpscRingBuffer`。
+  - Windows Ink 模式接入 `WM_POINTER` + `GetPointerPenInfoHistory` 按时间顺序展开 200–500Hz 合并历史采样点，并通过 `MicrosoftTabletPenServiceProperty` 屏蔽系统长按右键圆环、水波纹、Barrel 反馈与 Flicks 干扰。
+  - 在 `crates/saier-studio/src/stylus_backend.rs`、`controller.rs` 与 `ui_egui.rs` 开放 `Auto / Windows Ink / Wintab` 热切换，缺失 `wintab32.dll` 或未插数位板时无崩溃优雅回退 Windows Ink，并在设置栏与 `DiagnosticSnapshot` 暴露实时驱动状态与实测采样率（Hz）。
+- **实机设备回归清单（Wacom / XP-Pen / Huion & 混合 DPI）**：
+  - 按住笔杆侧键切换 `Wintab` / `Windows Ink` 时无需重启即可热切换且正确释放残留手势；拔掉多板之一或卸载 Wintab 驱动时实时重校验活动句柄并平滑回退，弹窗/画布无报错或卡死；
+  - 单屏 150% / 200% 及双屏混合 DPI（如副屏在主屏左侧负坐标区 `100% + 150%`）下，指针落点、橡皮端与 `M5-03` 侧锋倾角方向精确对齐。
 - **明确不做**：不修改 macOS（原生 `NSEvent` / Metal）与 Linux（SDL3 / libinput）输入栈。
 
 #### `M7-02` 画布内直接编辑文字体验
@@ -185,7 +185,24 @@ title: Studio Pro Roadmap (M5–M8)
   - 保留 `ffmpeg` 作为高级编码或 Linux 发行版的兼容回退路径。
 - **验收标准**：
   - 全新无 `ffmpeg` 的 Windows 环境可直接导出 1080p/2K/4K 延时摄影 MP4 且能在浏览器与微信正常播放。
+  - 验收完成后同步更新对外对比与指南文档，突出“零 FFmpeg 捆绑、~9 MB 安装包直出硬件延时 MP4”。
 - **明确不做**：不在未安装硬件解码器的老旧设备上强行打包内置 GPL/LGPL 静态 `ffmpeg`。
+
+#### `M7-05` Windows 原生系统体验收口（COM 文件对话框、透明剪贴板、单实例与发版闭环）
+
+- **现状基线**：
+  - `crates/saier-studio/src/native_dialog.rs` 在 Windows 上通过启动 `powershell.exe` + `System.Windows.Forms` 打开/保存文件与选目录，冷启动慢且无主窗口模态父级；
+  - `crates/saier-studio/src/controller.rs` 剪贴板仅限进程内部，尚未打通 Windows 系统剪贴板；
+  - 双击多个 `.saier` 文件会启动多个进程，且 `.github/workflows/studio-release.yml` 尚未直接调用 `scripts/bundle-windows-studio.ps1` 产出带版本号与文件关联的 NSIS `setup.exe`。
+- **目标范围**：
+  - **Win32 COM 原生文件对话框**：用 `IFileOpenDialog` / `IFileSaveDialog`（含 `FOS_PICKFOLDERS` 与主窗口 `HWND` 模态挂靠）替换 PowerShell 子进程，实现毫秒级原生 Win11 对话框。
+  - **Win32 系统透明剪贴板**：支持 `"PNG"` 注册格式与 `CF_DIBV5`（32-bit BGRA Alpha）双向读写，实现与浏览器、微信/QQ、PureRef、PS/CSP/SAI2 无损透明背景互贴（直接解决 SAI2 跨软件拷贝丢 Alpha 变黑/白底的痛点）。
+  - **单实例与发版闭环**：通过 Named Pipe / `WM_COPYDATA` 将资源管理器双击打开的 `.saier` / `.psd` / 图片路由到已有窗口新开标签页；统一 `studio-release.yml` 复用 `bundle-windows-studio.ps1` 产出 `.zip` + NSIS `setup.exe`（补齐 `.saierbrush` / `.psd` 关联与版本号注入），并在 `package.json` 增加 `studio:win*` 脚本。
+- **验收标准**：
+  - Windows 下打开/保存/选目录零 PowerShell 进程闪烁；
+  - 带半透明抗锯齿边缘的图层可与外部软件双向复制粘贴且保留完整 Alpha；
+  - CI 与本地构建同时产出通过校验的便携 `.zip` 与 NSIS 安装包，并同步更新对外文档展示超越 SAI2 特性。
+- **明确不做**：此阶段不做 Windows Explorer `.saier` 缩略图 Shell 扩展或 EV 代码签名证书接入。
 
 ---
 
@@ -226,6 +243,8 @@ title: Studio Pro Roadmap (M5–M8)
 
 ---
 
+---
+
 ### M9 · 次世代物理笔刷与色彩动力学引擎
 
 #### `M9-01` 6 波段光谱 Kubelka-Munk 光学混色笔刷引擎（CPU + GPU + 预设） `✅ 已完成`
@@ -251,3 +270,20 @@ title: Studio Pro Roadmap (M5–M8)
 
 - **目标范围**：支持压感/速度/随机驱动的色相/明度/饱和度抖动以及主副双笔尖叠加纹理裁剪。
 - **验收标准**：色彩抖动与双笔刷在 CPU/GPU 双管线均具备确定性随机种子并可完整保存至 `.saierbrush`。
+
+---
+
+## 五、对外文档联动清单（超越 SAI2 特性验收后同步）
+
+> 原则：**只宣传已落地并经过验收的能力，不提前对外写未实现特性占位**；每当对应里程碑验收通过后，同步更新 `docs/guide/comparisons.md`、`docs/en/guide/comparisons.md`、`docs/guide/studio-guide.md`、`docs/en/guide/studio-guide.md` 与 `README*.md`。
+
+| 里程碑  | 超越 SAI2 的对外展示要点                                                               | 联动状态    |
+| :------ | :------------------------------------------------------------------------------------- | :---------- |
+| `M5-01` | Mipmap 金字塔 + 物理像素级旋转/缩小细线稿抗锯齿                                        | ⬜ 待补文档 |
+| `M5-02` | 画布内直接拖拽透视消失点 / 地平线 / 椭圆尺手柄（且支持单步 Undo）                      | ⬜ 待补文档 |
+| `M5-03` | 完整笔锋倾斜角（Tilt / Azimuth）侧锋动力学                                             | ⬜ 待补文档 |
+| `M6-01` | GPU Tile Atlas + 三级 LZ4 换出，10000×10000 多层超低内存占位                           | ⬜ 待补文档 |
+| `M7-01` | Windows 原生 `wintab32.dll` + Windows Ink 高频历史点双栈热切换 + 系统圈/水波纹自动屏蔽 | ⬜ 待补文档 |
+| `M7-04` | Windows 零 FFmpeg 捆绑、MediaFoundation 原生硬件 MP4 纯净延时导出（体量仍维持 ~9 MB）  | ⬜ 随 M7-04 |
+| `M7-05` | Windows 毫秒级 COM 文件对话框 + 完整 Alpha 透明系统剪贴板互通（告别拷贝变黑/白底）     | ⬜ 随 M7-05 |
+| `M8-01` | `.sai2` 原生工程直开导入，零迁移阻力                                                   | ⬜ 随 M8-01 |

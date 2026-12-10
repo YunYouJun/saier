@@ -8,6 +8,7 @@ pub const fn rgb_to_win32_colorref(rgba: [u8; 4]) -> u32 {
 }
 
 /// Normalizes an `[r, g, b, a]` sRGB byte color into `[0.0, 1.0]` floating-point channels.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[must_use]
 pub fn srgb_rgba_to_unit_f64(rgba: [u8; 4]) -> [f64; 4] {
     [

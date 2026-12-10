@@ -98,6 +98,12 @@ impl PointerGuard {
         self.pen_in_contact
     }
 
+    /// Records stylus activity (e.g. proximity-in or barrel button events) so synthesized
+    /// mouse events emitted by OS/Wintab drivers stay shadowed during [`PEN_MOUSE_SHADOW_MS`].
+    pub fn note_pen_activity(&mut self, now_ms: u64) {
+        self.last_pen_event_ms = Some(now_ms);
+    }
+
     /// Returns `true` when mouse events should be ignored for canvas gestures because a stylus
     /// is active or was active within [`PEN_MOUSE_SHADOW_MS`].
     #[must_use]
@@ -254,6 +260,28 @@ impl PointerGuard {
         }
     }
 
+    /// Validates a stylus hover sample (`!pen_in_contact`) without refreshing `last_pen_event_ms`
+    /// so continuous tablet hover jitter does not indefinitely shadow physical mouse clicks/drags.
+    pub fn on_pen_hover_unshadowed(
+        &mut self,
+        x: f32,
+        y: f32,
+        ts_ms: f64,
+        vw: f32,
+        vh: f32,
+        canvas_rect: Option<RectBounds>,
+    ) -> PenMotionAction {
+        if !self.is_valid_pen_sample(x, y, ts_ms, vw, vh, canvas_rect) {
+            return PenMotionAction::IgnoreSpike;
+        }
+        self.last_valid_pen_pos = Some(([x, y], ts_ms));
+        PenMotionAction::Accept {
+            begin_pos: None,
+            move_pos: Some((x, y, ts_ms)),
+            allow_draw: false,
+        }
+    }
+
     pub fn on_pen_up(&mut self, now_ms: u64) -> PenUpAction {
         self.last_pen_event_ms = Some(now_ms);
         let flush_begin_pos = self.pending_pen_down.take();
@@ -280,6 +308,22 @@ impl PointerGuard {
         if self.active_source == ActivePointerSource::Pen {
             self.active_source = ActivePointerSource::None;
             true
+        } else {
+            false
+        }
+    }
+
+    /// Clears pen state when a host/window deactivates; only refreshes the pen-to-mouse
+    /// shadow timer when pen state was actually active so mouse-only focus changes do not
+    /// suppress subsequent clicks.
+    pub fn on_pen_deactivated(&mut self, now_ms: u64) -> bool {
+        let had_pen = self.active_source == ActivePointerSource::Pen
+            || self.pen_in_contact
+            || self.pending_pen_down.is_some()
+            || self.awaiting_valid_pen_contact_pos
+            || self.last_valid_pen_pos.is_some();
+        if had_pen {
+            self.on_pen_proximity_out(now_ms)
         } else {
             false
         }

@@ -3320,6 +3320,17 @@ fn render_global_pressure_section(
                         }
                     });
             });
+            let runtime_summary = vm.stylus_runtime.summary_label(matches!(loc, Locale::ZhCn));
+            let runtime_color = if vm.stylus_runtime.fallback_reason.is_some() {
+                p.warning
+            } else {
+                p.text_muted
+            };
+            ui.label(
+                RichText::new(runtime_summary)
+                    .size(9.5)
+                    .color(runtime_color),
+            );
         }
     });
 }

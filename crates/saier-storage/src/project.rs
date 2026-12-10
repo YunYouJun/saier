@@ -1066,7 +1066,7 @@ impl SaierProjectDb {
                                 });
                             }
                         }
-                        Ok(hash_open_file(&mut handle)?)
+                        hash_open_file(&mut handle)
                     })?;
                     Some(Some(fp))
                 } else {
@@ -2081,6 +2081,7 @@ fn ensure_private_dir(path: &Path) -> Result<(), StorageError> {
             std::fs::create_dir_all(parent)?;
         }
     }
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -2152,6 +2153,7 @@ impl StagedProjectDir {
         for _ in 0..1024 {
             let seq = NEXT_STAGE_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
             let candidate = root.join(format!("stage-{pid}-{nanos}-{seq}"));
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
             {
@@ -2228,6 +2230,7 @@ impl ProjectWriteLock {
 
     fn acquire_lock_file(project_path: &Path, canonical: &Path) -> Result<Self, StorageError> {
         let lock_path = project_lock_path(canonical)?;
+        #[cfg_attr(not(unix), allow(clippy::never_loop))]
         for _attempt in 0..8 {
             let file = std::fs::OpenOptions::new()
                 .read(true)

@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use saier_command::TileDelta;
 use saier_scene::{
     build_curve_lut, f32_to_u16, linear_to_srgb_u8, sample_curve_lut, srgb_u8_to_linear,
-    u16_to_f32, AdjustmentSpec, SelectionMask, TileBuffer, TileCoord, TileId, TilePool, TILE_SIZE,
+    u16_to_f32, AdjustmentSpec, RectU32, SelectionMask, TileBuffer, TileCoord, TileId, TilePool,
+    TILE_SIZE,
 };
 
 #[inline]
@@ -260,13 +261,62 @@ pub fn apply_tone_curves(
     })
 }
 
-fn read_linear_canvas(
+fn read_linear_roi(
     tiles: &BTreeMap<TileCoord, TileId>,
     pool: &TilePool,
     canvas_size: (u32, u32),
-) -> Vec<[f32; 4]> {
+    pad_x: u32,
+    pad_y: u32,
+) -> Option<(RectU32, Vec<[f32; 4]>)> {
     let (cw, ch) = canvas_size;
-    let mut img = vec![[0.0_f32; 4]; (cw as usize) * (ch as usize)];
+    if cw == 0 || ch == 0 || tiles.is_empty() {
+        return None;
+    }
+    let max_tx = cw.div_ceil(TILE_SIZE) as i32;
+    let max_ty = ch.div_ceil(TILE_SIZE) as i32;
+    let mut min_tx = i32::MAX;
+    let mut min_ty = i32::MAX;
+    let mut hi_tx = i32::MIN;
+    let mut hi_ty = i32::MIN;
+    for &coord in tiles.keys() {
+        if coord.x < 0 || coord.y < 0 || coord.x >= max_tx || coord.y >= max_ty {
+            continue;
+        }
+        min_tx = min_tx.min(coord.x);
+        min_ty = min_ty.min(coord.y);
+        hi_tx = hi_tx.max(coord.x);
+        hi_ty = hi_ty.max(coord.y);
+    }
+    if min_tx > hi_tx || min_ty > hi_ty {
+        return None;
+    }
+    let px0 = (min_tx as u32)
+        .saturating_mul(TILE_SIZE)
+        .saturating_sub(pad_x);
+    let py0 = (min_ty as u32)
+        .saturating_mul(TILE_SIZE)
+        .saturating_sub(pad_y);
+    let px1 = ((hi_tx as u32 + 1)
+        .saturating_mul(TILE_SIZE)
+        .saturating_add(pad_x))
+    .min(cw);
+    let py1 = ((hi_ty as u32 + 1)
+        .saturating_mul(TILE_SIZE)
+        .saturating_add(pad_y))
+    .min(ch);
+
+    // Align outward to TILE_SIZE boundaries so every tile inside the ROI is completely covered.
+    let rx0 = (px0 / TILE_SIZE) * TILE_SIZE;
+    let ry0 = (py0 / TILE_SIZE) * TILE_SIZE;
+    let rx1 = (px1.div_ceil(TILE_SIZE) * TILE_SIZE).min(cw);
+    let ry1 = (py1.div_ceil(TILE_SIZE) * TILE_SIZE).min(ch);
+    let rw = rx1.saturating_sub(rx0);
+    let rh = ry1.saturating_sub(ry0);
+    if rw == 0 || rh == 0 {
+        return None;
+    }
+    let roi = RectU32::new(rx0, ry0, rw, rh);
+    let mut img = vec![[0.0_f32; 4]; (rw as usize) * (rh as usize)];
     for (&coord, &tid) in tiles {
         let Some(tile) = pool.get(tid) else {
             continue;
@@ -275,19 +325,21 @@ fn read_linear_canvas(
         let src = tile.as_pixels();
         for ly in 0..TILE_SIZE as i32 {
             let py = oy + ly;
-            if py < 0 || py >= ch as i32 {
+            if py < ry0 as i32 || py >= ry1 as i32 {
                 continue;
             }
             for lx in 0..TILE_SIZE as i32 {
                 let px = ox + lx;
-                if px < 0 || px >= cw as i32 {
+                if px < rx0 as i32 || px >= rx1 as i32 {
                     continue;
                 }
                 let raw = src[(ly as usize) * (TILE_SIZE as usize) + (lx as usize)];
                 if raw[3] == 0 {
                     continue;
                 }
-                img[(py as usize) * (cw as usize) + (px as usize)] = [
+                let idx =
+                    ((py as u32 - ry0) as usize) * (rw as usize) + ((px as u32 - rx0) as usize);
+                img[idx] = [
                     u16_to_f32(raw[0]),
                     u16_to_f32(raw[1]),
                     u16_to_f32(raw[2]),
@@ -296,24 +348,26 @@ fn read_linear_canvas(
             }
         }
     }
-    img
+    Some((roi, img))
 }
 
-fn commit_linear_canvas_deltas(
+fn commit_linear_roi_deltas(
     tiles: &BTreeMap<TileCoord, TileId>,
     pool: &mut TilePool,
-    canvas_size: (u32, u32),
+    roi: RectU32,
     selection: Option<&SelectionMask>,
     orig: &[[f32; 4]],
     edited: &[[f32; 4]],
 ) -> Vec<TileDelta> {
-    let (cw, ch) = canvas_size;
-    let max_tx = cw.div_ceil(TILE_SIZE) as i32;
-    let max_ty = ch.div_ceil(TILE_SIZE) as i32;
+    let min_tx = (roi.x / TILE_SIZE) as i32;
+    let min_ty = (roi.y / TILE_SIZE) as i32;
+    let max_tx = roi.x.saturating_add(roi.width).div_ceil(TILE_SIZE) as i32;
+    let max_ty = roi.y.saturating_add(roi.height).div_ceil(TILE_SIZE) as i32;
+    let rw = roi.width as usize;
     let mut deltas = Vec::new();
 
-    for ty in 0..max_ty {
-        for tx in 0..max_tx {
+    for ty in min_ty..max_ty {
+        for tx in min_tx..max_tx {
             let coord = TileCoord { x: tx, y: ty };
             let (ox, oy) = coord.pixel_origin();
             let before = tiles.get(&coord).copied();
@@ -323,15 +377,15 @@ fn commit_linear_canvas_deltas(
 
             for ly in 0..TILE_SIZE as i32 {
                 let py = oy + ly;
-                if py < 0 || py >= ch as i32 {
+                if py < roi.y as i32 || py >= (roi.y + roi.height) as i32 {
                     continue;
                 }
                 for lx in 0..TILE_SIZE as i32 {
                     let px = ox + lx;
-                    if px < 0 || px >= cw as i32 {
+                    if px < roi.x as i32 || px >= (roi.x + roi.width) as i32 {
                         continue;
                     }
-                    let idx = (py as usize) * (cw as usize) + (px as usize);
+                    let idx = ((py as u32 - roi.y) as usize) * rw + ((px as u32 - roi.x) as usize);
                     let src_px = orig[idx];
                     let dst_px = if selection.is_some_and(|s| !s.is_selected(px as u32, py as u32))
                     {
@@ -391,11 +445,11 @@ pub fn apply_gaussian_blur(
     radius_px: f32,
 ) -> Vec<TileDelta> {
     let radius = radius_px.clamp(0.5, 48.0);
-    if tiles.is_empty() || canvas_size.0 == 0 || canvas_size.1 == 0 {
+    let pad = (radius * 3.0).ceil() as u32;
+    let Some((roi, orig)) = read_linear_roi(tiles, pool, canvas_size, pad, pad) else {
         return Vec::new();
-    }
-    let (cw, ch) = (canvas_size.0 as usize, canvas_size.1 as usize);
-    let orig = read_linear_canvas(tiles, pool, canvas_size);
+    };
+    let (cw, ch) = (roi.width as usize, roi.height as usize);
 
     let r_int = radius.ceil() as isize;
     let sigma = (radius * 0.5).max(0.5);
@@ -444,7 +498,7 @@ pub fn apply_gaussian_blur(
         }
     }
 
-    commit_linear_canvas_deltas(tiles, pool, canvas_size, selection, &orig, &blurred)
+    commit_linear_roi_deltas(tiles, pool, roi, selection, &orig, &blurred)
 }
 
 /// Applies SAI2 Outline / Stroke halo around opaque pixels in `tiles`.
@@ -457,11 +511,11 @@ pub fn apply_outline_stroke(
     color_srgb: [f32; 4],
 ) -> Vec<TileDelta> {
     let radius = width_px.clamp(1.0, 32.0);
-    if tiles.is_empty() || canvas_size.0 == 0 || canvas_size.1 == 0 {
+    let pad = radius.ceil() as u32 + 1;
+    let Some((roi, orig)) = read_linear_roi(tiles, pool, canvas_size, pad, pad) else {
         return Vec::new();
-    }
-    let (cw, ch) = (canvas_size.0 as usize, canvas_size.1 as usize);
-    let orig = read_linear_canvas(tiles, pool, canvas_size);
+    };
+    let (cw, ch) = (roi.width as usize, roi.height as usize);
     let r_ceil = radius.ceil() as isize;
 
     let outline_lin = [
@@ -517,7 +571,7 @@ pub fn apply_outline_stroke(
         }
     }
 
-    commit_linear_canvas_deltas(tiles, pool, canvas_size, selection, &orig, &out)
+    commit_linear_roi_deltas(tiles, pool, roi, selection, &orig, &out)
 }
 
 #[inline]
@@ -578,11 +632,28 @@ pub fn apply_drop_shadow(
     blur_radius: f32,
     color_srgb: [f32; 4],
 ) -> Vec<TileDelta> {
-    if tiles.is_empty() || canvas_size.0 == 0 || canvas_size.1 == 0 {
+    let radius = blur_radius.clamp(0.0, 48.0);
+    let pad_blur = if radius <= 0.25 {
+        0
+    } else {
+        (radius * 3.0).ceil() as u32
+    };
+    let ox = if offset_x.is_finite() {
+        offset_x.abs().ceil().min(canvas_size.0 as f32) as u32
+    } else {
+        0
+    };
+    let oy = if offset_y.is_finite() {
+        offset_y.abs().ceil().min(canvas_size.1 as f32) as u32
+    } else {
+        0
+    };
+    let pad_x = ox.saturating_add(pad_blur).saturating_add(1);
+    let pad_y = oy.saturating_add(pad_blur).saturating_add(1);
+    let Some((roi, orig)) = read_linear_roi(tiles, pool, canvas_size, pad_x, pad_y) else {
         return Vec::new();
-    }
-    let (cw, ch) = (canvas_size.0 as usize, canvas_size.1 as usize);
-    let orig = read_linear_canvas(tiles, pool, canvas_size);
+    };
+    let (cw, ch) = (roi.width as usize, roi.height as usize);
 
     // 1. Shift source alpha by (-offset_x, -offset_y) so shadow appears at +offset.
     let mut shifted_a = vec![0.0_f32; cw * ch];
@@ -602,7 +673,6 @@ pub fn apply_drop_shadow(
     }
 
     // 2. Separable Gaussian blur on alpha when blur_radius > 0.25.
-    let radius = blur_radius.clamp(0.0, 48.0);
     let shadow_alpha = if radius <= 0.25 {
         shifted_a
     } else {
@@ -670,7 +740,7 @@ pub fn apply_drop_shadow(
         ];
     }
 
-    commit_linear_canvas_deltas(tiles, pool, canvas_size, selection, &orig, &out)
+    commit_linear_roi_deltas(tiles, pool, roi, selection, &orig, &out)
 }
 
 /// Applies deterministic film grain / paper noise in sRGB space on pixels with `alpha > 0`.
@@ -778,21 +848,26 @@ pub fn apply_chromatic_aberration(
     radial: bool,
 ) -> Vec<TileDelta> {
     let shift = shift_px.clamp(-32.0, 32.0);
-    if shift.abs() <= 1e-3 || tiles.is_empty() || canvas_size.0 == 0 || canvas_size.1 == 0 {
+    if shift.abs() <= 1e-3 {
         return Vec::new();
     }
-    let (cw, ch) = (canvas_size.0 as usize, canvas_size.1 as usize);
-    let orig = read_linear_canvas(tiles, pool, canvas_size);
+    let pad = shift.abs().ceil() as u32 + 1;
+    let Some((roi, orig)) = read_linear_roi(tiles, pool, canvas_size, pad, pad) else {
+        return Vec::new();
+    };
+    let (cw, ch) = (roi.width as usize, roi.height as usize);
     let mut out = orig.clone();
-    let cx = (cw as f32) * 0.5;
-    let cy = (ch as f32) * 0.5;
+    let cx = (canvas_size.0 as f32) * 0.5;
+    let cy = (canvas_size.1 as f32) * 0.5;
     let max_r = cx.hypot(cy).max(1.0);
 
     for y in 0..ch {
+        let doc_y = (roi.y as f32) + (y as f32);
         for x in 0..cw {
+            let doc_x = (roi.x as f32) + (x as f32);
             let (dx, dy) = if radial {
-                let vx = (x as f32) - cx;
-                let vy = (y as f32) - cy;
+                let vx = doc_x - cx;
+                let vy = doc_y - cy;
                 let dist = vx.hypot(vy);
                 if dist <= 1e-4 {
                     (0.0, 0.0)
@@ -812,7 +887,7 @@ pub fn apply_chromatic_aberration(
         }
     }
 
-    commit_linear_canvas_deltas(tiles, pool, canvas_size, selection, &orig, &out)
+    commit_linear_roi_deltas(tiles, pool, roi, selection, &orig, &out)
 }
 
 /// Applies rotated halftone dot screening while preserving original hue and alpha.
@@ -825,18 +900,19 @@ pub fn apply_halftone_dots(
     contrast: f32,
     angle_deg: f32,
 ) -> Vec<TileDelta> {
-    if tiles.is_empty() || canvas_size.0 == 0 || canvas_size.1 == 0 {
+    let Some((roi, orig)) = read_linear_roi(tiles, pool, canvas_size, 0, 0) else {
         return Vec::new();
-    }
+    };
     let cell = cell_size.clamp(3.0, 32.0);
     let cont = contrast.clamp(0.0, 1.0);
     let (sin_a, cos_a) = angle_deg.to_radians().sin_cos();
-    let (cw, ch) = (canvas_size.0 as usize, canvas_size.1 as usize);
-    let orig = read_linear_canvas(tiles, pool, canvas_size);
+    let (cw, ch) = (roi.width as usize, roi.height as usize);
     let mut out = orig.clone();
 
     for y in 0..ch {
+        let doc_y = (roi.y as f32) + (y as f32);
         for x in 0..cw {
+            let doc_x = (roi.x as f32) + (x as f32);
             let idx = y * cw + x;
             let px = orig[idx];
             let a = px[3].clamp(0.0, 1.0);
@@ -849,9 +925,9 @@ pub fn apply_halftone_dots(
             let sb = linear_to_srgb_f32(px[2] * inv_a);
             let lum = (0.2126 * sr + 0.7152 * sg + 0.0722 * sb).clamp(0.0, 1.0);
 
-            // Rotate into dot grid space
-            let fx = (x as f32) + 0.5;
-            let fy = (y as f32) + 0.5;
+            // Rotate into dot grid space (document coordinates)
+            let fx = doc_x + 0.5;
+            let fy = doc_y + 0.5;
             let gx = (fx * cos_a + fy * sin_a) / cell;
             let gy = (-fx * sin_a + fy * cos_a) / cell;
             let dx = gx - gx.floor() - 0.5;
@@ -887,7 +963,7 @@ pub fn apply_halftone_dots(
         }
     }
 
-    commit_linear_canvas_deltas(tiles, pool, canvas_size, selection, &orig, &out)
+    commit_linear_roi_deltas(tiles, pool, roi, selection, &orig, &out)
 }
 
 #[inline]

@@ -587,3 +587,207 @@ fn gpu_wet_mix_4096_250px_meets_realtime_budget() {
         );
     }
 }
+
+#[test]
+fn m6_03_8k_gpu_filter_liquify_and_mesh_warp_preview_benchmark() {
+    use saier_gpu::{GpuConfig, GpuEngine, GpuError, PresentUniforms};
+    use std::sync::Arc;
+
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => Arc::new(e),
+        Err(GpuError::NoAdapter) => {
+            println!("[perf] M6-03 8K GPU preview benchmark skipped (no GPU adapter)");
+            return;
+        }
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+
+    const CW: u32 = 8192;
+    const CH: u32 = 8192;
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: CW,
+            height: CH,
+        },
+        1280.0,
+        720.0,
+    );
+    ctrl.set_gpu_engine(Arc::clone(&engine));
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1280.0, 720.0);
+    ctrl.apply_action(StudioAction::SetRadius(80.0), 1280.0, 720.0);
+    ctrl.apply_action(
+        StudioAction::SetColor([0.85, 0.25, 0.30, 1.0]),
+        1280.0,
+        720.0,
+    );
+    // Paint a colorful region around canvas center (4096, 4096).
+    let s0 = ctrl.doc_to_screen(3960.0, 4096.0);
+    let s1 = ctrl.doc_to_screen(4220.0, 4096.0);
+    ctrl.begin_pointer(s0[0], s0[1], 1.0, 0.0);
+    ctrl.move_pointer(s1[0], s1[1], 1.0, 8.0);
+    ctrl.end_pointer();
+
+    let mut renderer = engine
+        .create_present_renderer(wgpu::TextureFormat::Bgra8UnormSrgb, CW, CH)
+        .unwrap();
+    // Populate resident physical atlas tiles around (4096, 4096) so the 8K filter benchmark
+    // exercises resident-tile atlas blits as well.
+    renderer.begin_tile_frame_for_test(14, 14, 17, 17);
+    let tile_rgba = vec![128u8; 256 * 256 * 4];
+    for ty in 14..=17 {
+        for tx in 14..=17 {
+            renderer.upload_committed_tile_for_test(&engine.queue, tx, ty, 256, 256, &tile_rgba);
+        }
+    }
+    assert!(renderer.is_tile_resident_for_test(16, 16));
+    let uniforms = PresentUniforms {
+        viewport_size: [1280.0, 720.0],
+        canvas_size: [CW as f32, CH as f32],
+        pan: [0.0, 0.0],
+        zoom: 1.0,
+        proposal_opacity: 0.0,
+        split_x: -1.0,
+        show_proposal: 0,
+        dark_theme: 1,
+        rotation_rad: 0.0,
+        flip_h: 0,
+        show_grid: 0,
+        surface_is_srgb: 1,
+        _pad1: 0,
+    };
+
+    // 1. GaussianBlur slider drag (cold session upload + 8 warm frames).
+    let t_blur_cold = Instant::now();
+    ctrl.apply_action(StudioAction::PreviewGaussianBlur(6.0), 1280.0, 720.0);
+    assert!(ctrl.record_gpu_preview_offscreen_for_test(
+        &mut renderer,
+        &engine.device,
+        &engine.queue,
+        &uniforms,
+    ));
+    let _ = engine.device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    });
+    let blur_cold_ms = t_blur_cold.elapsed().as_secs_f64() * 1000.0;
+
+    let t_blur_warm = Instant::now();
+    for i in 0..8 {
+        ctrl.apply_action(
+            StudioAction::PreviewGaussianBlur(8.0 + (i as f32) * 1.5),
+            1280.0,
+            720.0,
+        );
+        assert!(ctrl.record_gpu_preview_offscreen_for_test(
+            &mut renderer,
+            &engine.device,
+            &engine.queue,
+            &uniforms,
+        ));
+        let _ = engine.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+    }
+    let blur_warm_avg_ms = (t_blur_warm.elapsed().as_secs_f64() * 1000.0) / 8.0;
+
+    // 2. HueSaturation slider drag (warm session reuse across 8 frames).
+    let t_hue = Instant::now();
+    for i in 0..8 {
+        ctrl.apply_action(
+            StudioAction::PreviewHueSaturation {
+                hue_deg: -60.0 + (i as f32) * 20.0,
+                sat_delta: 0.2,
+                light_delta: 0.0,
+            },
+            1280.0,
+            720.0,
+        );
+        assert!(ctrl.record_gpu_preview_offscreen_for_test(
+            &mut renderer,
+            &engine.device,
+            &engine.queue,
+            &uniforms,
+        ));
+        let _ = engine.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+    }
+    let hue_warm_avg_ms = (t_hue.elapsed().as_secs_f64() * 1000.0) / 8.0;
+    ctrl.apply_action(StudioAction::ClearFilterPreview, 1280.0, 720.0);
+
+    // 3. Liquify drag across 8 frames.
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Liquify), 1280.0, 720.0);
+    ctrl.apply_action(StudioAction::SetRadius(64.0), 1280.0, 720.0);
+    let ls0 = ctrl.doc_to_screen(4096.0, 4096.0);
+    ctrl.begin_pointer(ls0[0], ls0[1], 1.0, 0.0);
+    let mut liq_times = Vec::with_capacity(8);
+    for i in 1..=8 {
+        let lp = ctrl.doc_to_screen(4096.0 + (i as f32) * 8.0, 4096.0 - (i as f32) * 5.0);
+        let t_l = Instant::now();
+        ctrl.move_pointer(lp[0], lp[1], 1.0, (i as f64) * 8.0);
+        assert!(ctrl.record_gpu_preview_offscreen_for_test(
+            &mut renderer,
+            &engine.device,
+            &engine.queue,
+            &uniforms,
+        ));
+        let _ = engine.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        liq_times.push(t_l.elapsed().as_secs_f64() * 1000.0);
+    }
+    let liq_steady_avg_ms = liq_times[1..].iter().sum::<f64>() / (liq_times.len() - 1) as f64;
+    let t_liq_commit = Instant::now();
+    ctrl.end_pointer();
+    let liq_commit_ms = t_liq_commit.elapsed().as_secs_f64() * 1000.0;
+
+    // 4. MeshWarp 4x4 drag across 8 frames.
+    ctrl.apply_action(StudioAction::BeginFreeTransform, 1280.0, 720.0);
+    assert!(ctrl.record_gpu_preview_offscreen_for_test(
+        &mut renderer,
+        &engine.device,
+        &engine.queue,
+        &uniforms,
+    ));
+    let _ = engine.device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    });
+    let t_mesh = Instant::now();
+    for i in 1..=8 {
+        ctrl.apply_action(
+            StudioAction::SetTransformMeshPoint {
+                index: 5,
+                pos: [4060.0 + (i as f32) * 5.0, 4060.0 - (i as f32) * 4.0],
+            },
+            1280.0,
+            720.0,
+        );
+        assert!(ctrl.record_gpu_preview_offscreen_for_test(
+            &mut renderer,
+            &engine.device,
+            &engine.queue,
+            &uniforms,
+        ));
+        let _ = engine.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+    }
+    let mesh_avg_ms = (t_mesh.elapsed().as_secs_f64() * 1000.0) / 8.0;
+    ctrl.apply_action(StudioAction::CancelFreeTransform, 1280.0, 720.0);
+
+    println!(
+        "[perf] M6-03 8192^2 GPU preview: Blur_cold={blur_cold_ms:.2}ms | Blur_warm={blur_warm_avg_ms:.2}ms/f | HueSat_warm={hue_warm_avg_ms:.2}ms/f | Liquify_steady={liq_steady_avg_ms:.2}ms/f (commit={liq_commit_ms:.2}ms) | MeshWarp={mesh_avg_ms:.2}ms/f"
+    );
+    if std::env::var_os("SAIER_PERF_STRICT").is_some() {
+        assert!(blur_warm_avg_ms < 16.6);
+        assert!(hue_warm_avg_ms < 16.6);
+        assert!(liq_steady_avg_ms < 16.6);
+        assert!(mesh_avg_ms < 16.6);
+    }
+}

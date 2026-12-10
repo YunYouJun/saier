@@ -1509,6 +1509,7 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
             || ctrl.has_live_dirty()
             || ctrl.has_pending_gpu_live_dabs()
             || ctrl.has_pending_gpu_wet_mix_dabs()
+            || ctrl.has_pending_gpu_preview()
             || ctrl.needs_gpu_live_clear()
             || thumb_ready
             || ctrl.overlay_dirty
@@ -1624,6 +1625,7 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
             || ctrl.has_live_dirty()
             || ctrl.has_pending_gpu_live_dabs()
             || ctrl.has_pending_gpu_wet_mix_dabs()
+            || ctrl.has_pending_gpu_preview()
             || ctrl.needs_gpu_live_clear()
             || thumb_ready
             || ctrl.overlay_dirty
@@ -2058,6 +2060,7 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
             frame.clear_live_stroke(&mut encoder);
         }
         ctrl.record_gpu_wet_mix_frame(&mut encoder, &mut frame);
+        ctrl.record_gpu_preview_frame(&mut encoder, &mut frame, &frame_uniforms);
         frame.render_clipped(
             &gpu.device,
             &gpu.queue,
@@ -2124,6 +2127,7 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
             || ctrl.has_live_dirty()
             || ctrl.has_pending_gpu_live_dabs()
             || ctrl.has_pending_gpu_wet_mix_dabs()
+            || ctrl.has_pending_gpu_preview()
             || ctrl.needs_gpu_live_clear()
             || ctrl.overlay_dirty
             || ctrl.proposal_dirty

@@ -210,6 +210,12 @@ impl SaierStudioHandle {
                 let _ = gs.gpu.device.poll(wgpu::PollType::Poll);
                 return self.ctrl.committed_dirty
                     || self.ctrl.has_live_dirty()
+                    || self.ctrl.has_pending_gpu_live_dabs()
+                    || self.ctrl.has_pending_gpu_wet_mix_dabs()
+                    || self.ctrl.has_pending_gpu_preview()
+                    || self.ctrl.needs_gpu_live_clear()
+                    || self.ctrl.overlay_dirty
+                    || self.ctrl.proposal_dirty
                     || self.ctrl.has_active_fill_spread()
                     || self.ctrl.is_replay_playing()
                     || self.ctrl.is_animation_playing()
@@ -347,6 +353,8 @@ impl SaierStudioHandle {
             frame.clear_live_stroke(&mut encoder);
         }
         self.ctrl.record_gpu_wet_mix_frame(&mut encoder, &mut frame);
+        self.ctrl
+            .record_gpu_preview_frame(&mut encoder, &mut frame, &uniforms);
 
         frame.render(&gs.gpu.device, &gs.gpu.queue, &mut encoder, &view);
         gs.gpu.queue.submit(Some(encoder.finish()));
@@ -366,6 +374,7 @@ impl SaierStudioHandle {
             || self.ctrl.has_live_dirty()
             || self.ctrl.has_pending_gpu_live_dabs()
             || self.ctrl.has_pending_gpu_wet_mix_dabs()
+            || self.ctrl.has_pending_gpu_preview()
             || self.ctrl.needs_gpu_live_clear()
             || self.ctrl.overlay_dirty
             || self.ctrl.proposal_dirty

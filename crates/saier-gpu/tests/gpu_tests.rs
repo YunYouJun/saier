@@ -1,15 +1,21 @@
 use std::collections::HashMap;
 
+use bytemuck::Zeroable;
 use saier_brush::{
-    apply_mixing_dab, rasterize_dab_into_tile, rasterize_dab_into_tile_with_tip, BrushDab,
-    BrushTextureKind, CustomBrushTexture, CustomBrushTip, SmudgeConfig, SmudgeState,
+    apply_liquify_dab, apply_mixing_dab, rasterize_dab_into_tile, rasterize_dab_into_tile_with_tip,
+    BrushDab, BrushTextureKind, CustomBrushTexture, CustomBrushTip, LiquifyMode, LiquifyParams,
+    SmudgeConfig, SmudgeState,
 };
 use saier_gpu::{
-    coalesce_overlapping_rects, effective_physical_zoom, mip_dimensions, mip_level_count_for_size,
-    propagate_dirty_mip_rect, viewport_samples_nonzero_mip, FrameTelemetry, GpuConfig, GpuEngine,
-    GpuError, GpuLiveDab, PresentUniforms, TileAtlasManager,
+    coalesce_overlapping_rects, effective_physical_zoom, gpu_blend_mode_id, mip_dimensions,
+    mip_level_count_for_size, propagate_dirty_mip_rect, viewport_samples_nonzero_mip,
+    FrameTelemetry, GpuConfig, GpuEngine, GpuError, GpuFilterSpec, GpuLiquifyDab, GpuLiveDab,
+    GpuTransformUniformData, PendingLiquifyTile, PresentUniforms, TileAtlasManager,
 };
-use saier_scene::{TileBuffer, TileCoord, TileId, TILE_SIZE};
+use saier_scene::{
+    f32_to_u16, linear_to_srgb_f32, srgb_to_linear_f32, u16_to_f32, BlendMode, RectU32,
+    SelectionMask, TileBuffer, TileCoord, TileId, TILE_SIZE,
+};
 
 #[test]
 fn wgsl_compute_brush_matches_cpu_rasterizer_parity() {
@@ -1840,4 +1846,585 @@ fn gpu_wet_mix_partial_edge_tile_matches_cpu() {
         assert!((gpu_state.bucket_rgba[ch] - cpu_state.bucket_rgba[ch]).abs() <= 0.02);
     }
     assert_tile_parity(&cpu_tiles[&c11], &gpu_map[&c11], 768, "partial_edge_1_1");
+}
+
+#[test]
+fn gpu_filter_preview_matches_cpu_reference_within_tolerance() {
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => e,
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+
+    let w = 128u32;
+    let h = 128u32;
+    let mut src_u16 = vec![0u16; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = ((y * w + x) * 4) as usize;
+            let fx = x as f32 / (w - 1) as f32;
+            let fy = y as f32 / (h - 1) as f32;
+            // Inner colored square [24..104, 24..104] on transparent periphery for blur/shadow/outline.
+            if (24..104).contains(&x) && (24..104).contains(&y) {
+                let a = if (32..96).contains(&x) && (32..96).contains(&y) {
+                    0.95_f32
+                } else {
+                    0.6_f32
+                };
+                let r = srgb_to_linear_f32(0.15 + 0.75 * fx) * a;
+                let g = srgb_to_linear_f32(0.2 + 0.65 * fy) * a;
+                let b = srgb_to_linear_f32(0.75 - 0.5 * fx) * a;
+                src_u16[idx] = f32_to_u16(r);
+                src_u16[idx + 1] = f32_to_u16(g);
+                src_u16[idx + 2] = f32_to_u16(b);
+                src_u16[idx + 3] = f32_to_u16(a);
+            }
+        }
+    }
+
+    let below_rgba8 = vec![240u8; (w * h * 4) as usize];
+    let mut sel_alpha = vec![255u8; (w * h) as usize];
+    for y in 0..h {
+        for x in 0..16 {
+            sel_alpha[(y * w + x) as usize] = 0;
+        }
+    }
+
+    let session = engine.begin_filter_preview_session(
+        RectU32::new(0, 0, w, h),
+        (w, h),
+        (w, h),
+        &src_u16,
+        &below_rgba8,
+        None,
+        Some(&sel_alpha),
+        gpu_blend_mode_id(BlendMode::Normal).unwrap(),
+        1.0,
+    );
+
+    // 1. InvertColors exact sRGB-space parity.
+    let inv_out = session.run_and_readback_linear_u16_for_test(&GpuFilterSpec::invert_colors());
+    let center = ((64 * w + 64) * 4) as usize;
+    let center_a = u16_to_f32(src_u16[center + 3]).max(1e-5);
+    for ch in 0..3 {
+        let srgb = linear_to_srgb_f32(u16_to_f32(src_u16[center + ch]) / center_a);
+        let expected = srgb_to_linear_f32(1.0 - srgb) * center_a;
+        let got = u16_to_f32(inv_out[center + ch]);
+        assert!(
+            (expected - got).abs() < 0.005,
+            "invert mismatch ch {ch}: exp={expected}, got={got}"
+        );
+    }
+    // Outside selection remains untouched.
+    assert_eq!(&inv_out[0..4], &src_u16[0..4]);
+
+    // 2. ToneCurves identity LUT parity.
+    let mut id_luts = vec![0.0_f32; 4 * 256];
+    for table in 0..4 {
+        for i in 0..256 {
+            id_luts[table * 256 + i] = i as f32 / 255.0;
+        }
+    }
+    let tc_id = session.run_and_readback_linear_u16_for_test(&GpuFilterSpec::tone_curves(id_luts));
+    for (idx, (&a, &b)) in src_u16.iter().zip(tc_id.iter()).enumerate() {
+        assert!(
+            (i32::from(a) - i32::from(b)).abs() <= 350,
+            "identity tone curve mismatch at {idx}: src={a}, got={b}"
+        );
+    }
+
+    // 3. HueSaturation shifts color meaningfully and preserves alpha.
+    let hs_out = session
+        .run_and_readback_linear_u16_for_test(&GpuFilterSpec::hue_saturation(90.0, 0.25, 0.0));
+    assert!((i32::from(hs_out[center + 3]) - i32::from(src_u16[center + 3])).abs() <= 64);
+    assert!(
+        (i32::from(hs_out[center]) - i32::from(src_u16[center])).abs() > 2000,
+        "hue_saturation had negligible effect"
+    );
+
+    // 4. BrightnessContrast & Levels.
+    let bc_out = session
+        .run_and_readback_linear_u16_for_test(&GpuFilterSpec::brightness_contrast(0.25, 0.35));
+    assert_ne!(bc_out[center..center + 3], src_u16[center..center + 3]);
+
+    let lv_out =
+        session.run_and_readback_linear_u16_for_test(&GpuFilterSpec::levels(0.1, 1.4, 0.9));
+    assert_ne!(lv_out[center..center + 3], src_u16[center..center + 3]);
+
+    // 5. GaussianBlur spreads alpha outside original square [24..104] -> [18, 64].
+    let blur_out = session.run_and_readback_linear_u16_for_test(&GpuFilterSpec::gaussian_blur(6.0));
+    let outside_idx = ((64 * w + 20) * 4) as usize;
+    assert_eq!(src_u16[outside_idx + 3], 0);
+    assert!(
+        u16_to_f32(blur_out[outside_idx + 3]) > 0.05,
+        "gaussian_blur failed to spread alpha into halo: {}",
+        u16_to_f32(blur_out[outside_idx + 3])
+    );
+
+    // 6. OutlineStroke & DropShadow emit colored pixels in halo around [24..104].
+    let outline_out = session.run_and_readback_linear_u16_for_test(&GpuFilterSpec::outline_stroke(
+        4.0,
+        [1.0, 0.0, 0.0, 1.0],
+    ));
+    let outline_edge = ((64 * w + 22) * 4) as usize;
+    assert!(u16_to_f32(outline_out[outline_edge + 3]) > 0.5);
+    assert!(
+        u16_to_f32(outline_out[outline_edge]) > u16_to_f32(outline_out[outline_edge + 1]) + 0.3
+    );
+
+    let shadow_out = session.run_and_readback_linear_u16_for_test(&GpuFilterSpec::drop_shadow(
+        8.0,
+        8.0,
+        4.0,
+        [0.0, 0.0, 0.2, 0.9],
+    ));
+    let shadow_tail = ((108 * w + 108) * 4) as usize;
+    assert!(
+        u16_to_f32(shadow_out[shadow_tail + 3]) > 0.1,
+        "drop shadow missing in offset halo"
+    );
+
+    // 7. FilmGrain, ChromaticAberration, HalftoneDots.
+    let grain_out =
+        session.run_and_readback_linear_u16_for_test(&GpuFilterSpec::film_grain(0.5, false, 42));
+    assert_eq!(grain_out[center + 3], src_u16[center + 3]);
+
+    let ca_out = session
+        .run_and_readback_linear_u16_for_test(&GpuFilterSpec::chromatic_aberration(4.0, false));
+    assert_ne!(ca_out[center..center + 3], src_u16[center..center + 3]);
+
+    let ht_out =
+        session.run_and_readback_linear_u16_for_test(&GpuFilterSpec::halftone_dots(8.0, 0.5, 45.0));
+    assert_ne!(ht_out[center..center + 3], src_u16[center..center + 3]);
+
+    // 8. Verify blit + PresentRenderer path produces inverted pixels at center.
+    let mut renderer = engine
+        .create_present_renderer(wgpu::TextureFormat::Bgra8UnormSrgb, w, h)
+        .unwrap();
+    renderer.apply_filter_preview_for_test(
+        &engine.device,
+        &engine.queue,
+        &session,
+        &GpuFilterSpec::invert_colors(),
+    );
+    let u = centered_uniforms(w, h, w, h, 1.0, 0.0);
+    let (rendered, _) =
+        renderer.render_existing_offscreen_for_test(&engine.device, &engine.queue, &u, w, h);
+    let p90 = ((90 * w + 90) * 4) as usize;
+    let b_diff = (i32::from(rendered[p90 + 2]) - i32::from(rendered[p90])).abs();
+    assert!(
+        b_diff > 40 && rendered[p90 + 2] > rendered[p90],
+        "present blit failed to draw inverted pixels at (90, 90): {:?}",
+        &rendered[p90..p90 + 4]
+    );
+}
+
+#[test]
+fn gpu_liquify_matches_cpu_reference_across_modes_lock_alpha_and_selection() {
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => e,
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+
+    let cw = 320u32;
+    let ch = 320u32;
+    let c00 = TileCoord { x: 0, y: 0 };
+    let c10 = TileCoord { x: 1, y: 0 };
+    let c01 = TileCoord { x: 0, y: 1 };
+    let c11 = TileCoord { x: 1, y: 1 };
+
+    let mut seed_tiles = HashMap::new();
+    for &c in &[c00, c10, c01, c11] {
+        let mut buf = TileBuffer::new_empty();
+        rasterize_dab_into_tile(
+            &mut buf,
+            c,
+            &BrushDab {
+                x: 256.0,
+                y: 256.0,
+                radius: 42.0,
+                opacity: 0.9,
+                hardness: 0.7,
+                color: [0.85, 0.25, 0.15, 1.0],
+                ..BrushDab::default()
+            },
+            false,
+            false,
+        );
+        rasterize_dab_into_tile(
+            &mut buf,
+            c,
+            &BrushDab {
+                x: 242.0,
+                y: 246.0,
+                radius: 22.0,
+                opacity: 0.95,
+                hardness: 0.85,
+                color: [0.1, 0.75, 0.9, 1.0],
+                ..BrushDab::default()
+            },
+            false,
+            false,
+        );
+        seed_tiles.insert(c, buf);
+    }
+
+    let mut sel = SelectionMask::new_empty(cw, ch);
+    sel.paint_disk(256.0, 256.0, 48.0, 0.9, false);
+
+    let dabs = vec![
+        GpuLiquifyDab {
+            center: [252.0, 252.0],
+            delta: [6.0, -4.0],
+            params: LiquifyParams {
+                mode: LiquifyMode::Push,
+                radius: 36.0,
+                strength: 0.75,
+            },
+        },
+        GpuLiquifyDab {
+            center: [256.0, 256.0],
+            delta: [0.0, 0.0],
+            params: LiquifyParams {
+                mode: LiquifyMode::Bloat,
+                radius: 32.0,
+                strength: 0.55,
+            },
+        },
+        GpuLiquifyDab {
+            center: [256.0, 256.0],
+            delta: [0.0, 0.0],
+            params: LiquifyParams {
+                mode: LiquifyMode::Pinch,
+                radius: 30.0,
+                strength: 0.5,
+            },
+        },
+        GpuLiquifyDab {
+            center: [254.0, 258.0],
+            delta: [0.0, 0.0],
+            params: LiquifyParams {
+                mode: LiquifyMode::TwirlCw,
+                radius: 34.0,
+                strength: 0.6,
+            },
+        },
+        GpuLiquifyDab {
+            center: [258.0, 254.0],
+            delta: [0.0, 0.0],
+            params: LiquifyParams {
+                mode: LiquifyMode::TwirlCcw,
+                radius: 34.0,
+                strength: 0.5,
+            },
+        },
+    ];
+
+    for lock_alpha in [false, true] {
+        let mut cpu_tiles = seed_tiles.clone();
+        for dab in &dabs {
+            apply_liquify_dab(
+                &mut cpu_tiles,
+                dab.center,
+                dab.delta,
+                dab.params,
+                Some(&sel),
+                lock_alpha,
+                (cw, ch),
+            );
+        }
+
+        let mut session = engine.begin_liquify_session(
+            (cw, ch),
+            (cw, ch),
+            true,
+            lock_alpha,
+            false,
+            gpu_blend_mode_id(BlendMode::Normal).unwrap(),
+            1.0,
+        );
+        for &c in &[c00, c10, c01, c11] {
+            let (ox, oy) = c.pixel_origin();
+            let tw = cw.saturating_sub(ox as u32).min(TILE_SIZE);
+            let th = ch.saturating_sub(oy as u32).min(TILE_SIZE);
+            let mut sel_tile = vec![0u8; (TILE_SIZE * TILE_SIZE) as usize];
+            for ly in 0..th {
+                for lx in 0..tw {
+                    sel_tile[(ly * TILE_SIZE + lx) as usize] =
+                        (sel.alpha_at(ox + lx as i32, oy + ly as i32) * 255.0).round() as u8;
+                }
+            }
+            let uploaded = session.ensure_tile_uploaded_with_encoder(
+                None,
+                PendingLiquifyTile {
+                    coord: c,
+                    active_tile: seed_tiles.get(&c).cloned(),
+                    below_rgba8: Some(vec![255u8; (tw * th * 4) as usize]),
+                    above_rgba8: None,
+                    selection_tile: Some(sel_tile),
+                },
+            );
+            assert!(uploaded);
+        }
+
+        let mut renderer = engine
+            .create_present_renderer(wgpu::TextureFormat::Bgra8UnormSrgb, cw, ch)
+            .unwrap();
+        renderer.apply_liquify_for_test(&engine.device, &engine.queue, &mut session, &dabs);
+        let gpu_vec = session.finish_and_readback_tiles().unwrap();
+        let gpu_map: HashMap<TileCoord, TileBuffer> = gpu_vec.into_iter().collect();
+
+        for &c in &[c00, c10, c01, c11] {
+            // Tolerance <= 520 / 65535 (~2/255 sRGB step across multi-dab bilinear warps).
+            assert_tile_parity(
+                &cpu_tiles[&c],
+                &gpu_map[&c],
+                520,
+                &format!("liq_{lock_alpha}_{c:?}"),
+            );
+        }
+        // Pixel outside selection (200, 200 in c00) must remain completely untouched.
+        assert_eq!(
+            gpu_map[&c00].get_pixel(200, 200),
+            seed_tiles[&c00].get_pixel(200, 200)
+        );
+    }
+}
+
+fn solve_homography_3x3(src: [[f32; 2]; 4], dst: [[f32; 2]; 4]) -> Option<[[f32; 3]; 3]> {
+    let mut a = [[0.0_f64; 9]; 8];
+    for i in 0..4 {
+        let (x, y) = (f64::from(src[i][0]), f64::from(src[i][1]));
+        let (u, v) = (f64::from(dst[i][0]), f64::from(dst[i][1]));
+        a[2 * i] = [x, y, 1.0, 0.0, 0.0, 0.0, -u * x, -u * y, u];
+        a[2 * i + 1] = [0.0, 0.0, 0.0, x, y, 1.0, -v * x, -v * y, v];
+    }
+    for col in 0..8 {
+        let mut piv = col;
+        for r in (col + 1)..8 {
+            if a[r][col].abs() > a[piv][col].abs() {
+                piv = r;
+            }
+        }
+        if a[piv][col].abs() < 1e-10 {
+            return None;
+        }
+        a.swap(col, piv);
+        let div = a[col][col];
+        for v in &mut a[col][col..9] {
+            *v /= div;
+        }
+        for r in 0..8 {
+            if r != col {
+                let f = a[r][col];
+                let (piv_row, target_row) = if r < col {
+                    let (top, bot) = a.split_at_mut(col);
+                    (&bot[0], &mut top[r])
+                } else {
+                    let (top, bot) = a.split_at_mut(r);
+                    (&top[col], &mut bot[0])
+                };
+                for (dst, src) in target_row[col..9].iter_mut().zip(&piv_row[col..9]) {
+                    *dst -= f * *src;
+                }
+            }
+        }
+    }
+    let h = [
+        a[0][8], a[1][8], a[2][8], a[3][8], a[4][8], a[5][8], a[6][8], a[7][8], 1.0,
+    ];
+    Some([
+        [h[0] as f32, h[1] as f32, h[2] as f32],
+        [h[3] as f32, h[4] as f32, h[5] as f32],
+        [h[6] as f32, h[7] as f32, h[8] as f32],
+    ])
+}
+
+#[test]
+fn gpu_transform_preview_matches_cpu_for_affine_perspective_and_mesh_warp() {
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => e,
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+
+    let cw = 256u32;
+    let ch = 256u32;
+    let bw = 64u32;
+    let bh = 64u32;
+    let mut src_u16 = vec![0u16; (bw * bh * 4) as usize];
+    for i in 0..(bw * bh) as usize {
+        src_u16[i * 4] = f32_to_u16(srgb_to_linear_f32(0.95));
+        src_u16[i * 4 + 1] = f32_to_u16(srgb_to_linear_f32(0.15));
+        src_u16[i * 4 + 2] = f32_to_u16(srgb_to_linear_f32(0.15));
+        src_u16[i * 4 + 3] = u16::MAX;
+    }
+
+    let mut session = engine.begin_transform_preview_session(&src_u16);
+    let mut renderer = engine
+        .create_present_renderer(wgpu::TextureFormat::Bgra8UnormSrgb, cw, ch)
+        .unwrap();
+    let white_bg = vec![255u8; (cw * ch * 4) as usize];
+    let u = centered_uniforms(cw, ch, cw, ch, 1.0, 0.0);
+    let _ = renderer.render_committed_offscreen_for_test(
+        &engine.device,
+        &engine.queue,
+        &white_bg,
+        None,
+        &u,
+        cw,
+        ch,
+    );
+
+    // 1. ScaleRotate: translate to (140, 140), scale 1.2x.
+    let mut td = bytemuck::Zeroable::zeroed();
+    let set_base = |d: &mut GpuTransformUniformData, mode: u32| {
+        d.mode = mode;
+        d.orig_bounds = [32, 32, bw, bh];
+        d.canvas_size = [cw, ch];
+        d.overlay_size = [cw, ch];
+        d.dirty_rect = [0, 0, cw, ch];
+    };
+    set_base(&mut td, 0);
+    td.center = [140.0, 140.0];
+    td.scale = [1.2, 1.2];
+    td.rot_sin_cos = [0.0, 1.0];
+    renderer.apply_transform_preview_for_test(&engine.device, &engine.queue, &mut session, td);
+    let (out0, _) =
+        renderer.render_existing_offscreen_for_test(&engine.device, &engine.queue, &u, cw, ch);
+    let p_affine = ((140 * cw + 140) * 4) as usize;
+    assert!(
+        i32::from(out0[p_affine]) > i32::from(out0[p_affine + 2]) + 150,
+        "affine preview should draw red at (140, 140), got {:?}",
+        &out0[p_affine..p_affine + 4]
+    );
+
+    // 2. PerspectiveDeform: quad shifted to [60..140, 60..140].
+    let dst_quad = [[60.0, 60.0], [140.0, 60.0], [140.0, 140.0], [60.0, 140.0]];
+    let src_quad = [
+        [0.0, 0.0],
+        [bw as f32, 0.0],
+        [bw as f32, bh as f32],
+        [0.0, bh as f32],
+    ];
+    let h = solve_homography_3x3(dst_quad, src_quad).unwrap();
+    let mut td1 = GpuTransformUniformData::zeroed();
+    set_base(&mut td1, 1);
+    td1.inv_h0 = [h[0][0], h[0][1], h[0][2], 0.0];
+    td1.inv_h1 = [h[1][0], h[1][1], h[1][2], 0.0];
+    td1.inv_h2 = [h[2][0], h[2][1], h[2][2], 0.0];
+    td1.has_inv_h = 1;
+    renderer.apply_transform_preview_for_test(&engine.device, &engine.queue, &mut session, td1);
+    let (out1, _) =
+        renderer.render_existing_offscreen_for_test(&engine.device, &engine.queue, &u, cw, ch);
+    let p_persp = ((100 * cw + 100) * 4) as usize;
+    assert!(i32::from(out1[p_persp]) > i32::from(out1[p_persp + 2]) + 150);
+    // Previously affine-occupied (155, 155) must have cleared back to white!
+    let p_old = ((155 * cw + 155) * 4) as usize;
+    assert!(out1[p_old] > 240 && out1[p_old + 2] > 240);
+
+    // 3. MeshWarp 4x4 grid shifted to [80..200, 80..200].
+    let mut td2 = GpuTransformUniformData::zeroed();
+    set_base(&mut td2, 2);
+    td2.mesh_cols = 4;
+    td2.mesh_rows = 4;
+    let cw_src = bw as f32 / 3.0;
+    let ch_src = bh as f32 / 3.0;
+    for r in 0..4 {
+        for c in 0..4 {
+            td2.mesh_points[r * 4 + c] = [80.0 + c as f32 * 40.0, 80.0 + r as f32 * 40.0, 0.0, 0.0];
+        }
+    }
+    for r in 0..3 {
+        for c in 0..3 {
+            let p00 = td2.mesh_points[r * 4 + c];
+            let p10 = td2.mesh_points[r * 4 + c + 1];
+            let p11 = td2.mesh_points[(r + 1) * 4 + c + 1];
+            let p01 = td2.mesh_points[(r + 1) * 4 + c];
+            let hm = solve_homography_3x3(
+                [
+                    [p00[0], p00[1]],
+                    [p10[0], p10[1]],
+                    [p11[0], p11[1]],
+                    [p01[0], p01[1]],
+                ],
+                [[0.0, 0.0], [cw_src, 0.0], [cw_src, ch_src], [0.0, ch_src]],
+            )
+            .unwrap();
+            let base = (r * 3 + c) * 3;
+            td2.mesh_inv_h[base] = [hm[0][0], hm[0][1], hm[0][2], 0.0];
+            td2.mesh_inv_h[base + 1] = [hm[1][0], hm[1][1], hm[1][2], 0.0];
+            td2.mesh_inv_h[base + 2] = [hm[2][0], hm[2][1], hm[2][2], 1.0];
+        }
+    }
+    renderer.apply_transform_preview_for_test(&engine.device, &engine.queue, &mut session, td2);
+    let (out2, _) =
+        renderer.render_existing_offscreen_for_test(&engine.device, &engine.queue, &u, cw, ch);
+    let p_mesh = ((180 * cw + 180) * 4) as usize;
+    assert!(i32::from(out2[p_mesh]) > i32::from(out2[p_mesh + 2]) + 150);
+
+    // 4. Clear overlay cleanly back to white background.
+    renderer.clear_transform_preview_for_test(&engine.device, &engine.queue, &mut session);
+    let (out3, _) =
+        renderer.render_existing_offscreen_for_test(&engine.device, &engine.queue, &u, cw, ch);
+    assert!(out3[p_mesh] > 240 && out3[p_mesh + 1] > 240 && out3[p_mesh + 2] > 240);
+}
+
+#[test]
+fn gpu_filter_preview_uses_separate_x_and_y_scales_for_nonsquare_roi() {
+    use saier_scene::RectU32;
+
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => e,
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+
+    // Non-square ROI: 65x256 downsampled into 16x64 (scale_x = 16/65 = 0.24615, scale_y = 64/256 = 0.25).
+    // A stripe near the bottom (rows 220..248) must stay aligned vertically without shifting/dropping.
+    let cw = 256u32;
+    let ch = 256u32;
+    let roi = RectU32::new(0, 0, 65, 256);
+    let (bw, bh) = (16u32, 64u32);
+    let mut src_u16 = vec![0u16; (bw * bh * 4) as usize];
+    let below_rgba8 = vec![255u8; (bw * bh * 4) as usize];
+    for by in 55..62u32 {
+        for bx in 0..bw {
+            let idx = ((by * bw + bx) * 4) as usize;
+            src_u16[idx] = 65_535;
+            src_u16[idx + 3] = 65_535;
+        }
+    }
+
+    let session = engine.begin_filter_preview_session(
+        roi,
+        (bw, bh),
+        (cw, ch),
+        &src_u16,
+        &below_rgba8,
+        None,
+        None,
+        0,
+        1.0,
+    );
+    let mut renderer = engine
+        .create_present_renderer(wgpu::TextureFormat::Bgra8UnormSrgb, cw, ch)
+        .unwrap();
+    renderer.apply_filter_preview_for_test(
+        &engine.device,
+        &engine.queue,
+        &session,
+        &GpuFilterSpec::brightness_contrast(0.0, 0.0),
+    );
+    let u = centered_uniforms(cw, ch, 256, 256, 1.0, 0.0);
+    let (out, _) =
+        renderer.render_existing_offscreen_for_test(&engine.device, &engine.queue, &u, cw, ch);
+    // Check pixel at (32, 232) inside the bottom stripe [220..248]: must still be red, not white.
+    let idx = ((232 * cw + 32) * 4) as usize;
+    assert!(
+        out[idx] > 200 && out[idx + 1] < 40 && out[idx + 2] < 40,
+        "bottom stripe of non-square ROI shifted/missing at (32, 232): {:?}",
+        &out[idx..idx + 4]
+    );
 }

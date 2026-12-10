@@ -590,8 +590,19 @@ pub fn find_ffmpeg(custom_bin_dir: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
+pub(crate) fn configure_silent_command(cmd: &mut Command) -> &mut Command {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 fn verify_ffmpeg_executable(path: &Path) -> bool {
-    Command::new(path)
+    let mut cmd = Command::new(path);
+    configure_silent_command(&mut cmd)
         .arg("-version")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -907,7 +918,8 @@ fn encode_png_frames_with_ffmpeg(
 ) -> Result<VideoExportOutcome, String> {
     let in_fps_str = format!("{in_fps:.2}");
     let out_fps_str = out_fps.to_string();
-    let mut child = Command::new(ffmpeg)
+    let mut cmd = Command::new(ffmpeg);
+    let mut child = configure_silent_command(&mut cmd)
         .args([
             "-y",
             "-f",
@@ -979,7 +991,8 @@ fn encode_rgba_frames_with_ffmpeg(
     output_path: &Path,
 ) -> Result<VideoExportOutcome, String> {
     let fps_str = fps.to_string();
-    let mut child = Command::new(ffmpeg)
+    let mut cmd = Command::new(ffmpeg);
+    let mut child = configure_silent_command(&mut cmd)
         .args([
             "-y",
             "-f",
@@ -1576,25 +1589,45 @@ pub fn install_ffmpeg_on_demand(target_dir: Option<&Path>) -> Result<PathBuf, St
     #[cfg(target_os = "windows")]
     {
         let dest = bin_dir.join("ffmpeg.exe");
-        let ps = format!(
-            "$ErrorActionPreference = 'Stop'; \
+        let ps = "$ErrorActionPreference = 'Stop'; \
+             $ProgressPreference = 'SilentlyContinue'; \
+             try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch {}; \
              $tmp = Join-Path $env:TEMP ('saier-ffmpeg-' + $PID); \
              New-Item -ItemType Directory -Force -Path $tmp | Out-Null; \
-             $zip = Join-Path $tmp 'ffmpeg.zip'; \
-             Invoke-WebRequest -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' -OutFile $zip; \
-             Expand-Archive -Path $zip -DestinationPath $tmp -Force; \
-             $exe = Get-ChildItem -Path $tmp -Filter 'ffmpeg.exe' -Recurse | Select-Object -First 1; \
-             if (-not $exe) {{ throw 'ffmpeg.exe not found in archive' }}; \
-             Copy-Item -Path $exe.FullName -Destination '{}' -Force; \
-             Remove-Item -Path $tmp -Recurse -Force",
-            dest.display().to_string().replace('\'', "''")
-        );
-        let st = Command::new("powershell")
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
-            .status()
+             try { \
+                 $zip = Join-Path $tmp 'ffmpeg.zip'; \
+                 Invoke-WebRequest -UseBasicParsing -TimeoutSec 120 -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' -OutFile $zip; \
+                 Expand-Archive -LiteralPath $zip -DestinationPath $tmp -Force; \
+                 $exe = Get-ChildItem -LiteralPath $tmp -Filter 'ffmpeg.exe' -Recurse | Select-Object -First 1; \
+                 if (-not $exe) { throw 'ffmpeg.exe not found in archive' }; \
+                 Copy-Item -LiteralPath $exe.FullName -Destination $env:SAIER_FFMPEG_DEST -Force; \
+             } finally { \
+                 if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force } \
+             }";
+        let mut cmd = Command::new("powershell");
+        let out = configure_silent_command(&mut cmd)
+            .env("SAIER_FFMPEG_DEST", &dest)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                ps,
+            ])
+            .stdin(Stdio::null())
+            .output()
             .map_err(|e| format!("powershell ffmpeg install failed: {e}"))?;
-        if !st.success() {
-            return Err(format!("Windows ffmpeg installer exited with status {st}"));
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            return Err(if stderr.is_empty() {
+                format!("Windows ffmpeg installer exited with status {}", out.status)
+            } else {
+                format!(
+                    "Windows ffmpeg installer exited with status {}: {stderr}",
+                    out.status
+                )
+            });
         }
         if verify_ffmpeg_executable(&dest) {
             return Ok(dest);

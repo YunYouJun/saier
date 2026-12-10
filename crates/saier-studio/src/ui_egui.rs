@@ -5801,7 +5801,18 @@ fn draw_text_edit_overlay(
         );
     }
 
-    let blink_on = overlay.has_preedit || (ctx.input(|i| i.time) * 1.8).fract() < 0.55;
+    let phase = (ctx.input(|i| i.time) * 1.8).fract();
+    let blink_on = overlay.has_preedit || phase < 0.55;
+    if !overlay.has_preedit {
+        let secs_to_toggle = if phase < 0.55 {
+            (0.55 - phase) / 1.8
+        } else {
+            (1.0 - phase) / 1.8
+        };
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+            secs_to_toggle.clamp(0.02, 0.35),
+        ));
+    }
     if blink_on {
         let c0 = Pos2::new(overlay.caret_screen.0[0], overlay.caret_screen.0[1]);
         let c1 = Pos2::new(overlay.caret_screen.1[0], overlay.caret_screen.1[1]);

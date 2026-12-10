@@ -1990,4 +1990,85 @@ mod tests {
             saier_studio_destroy(handle);
         }
     }
+
+    #[test]
+    fn ffi_on_canvas_text_editing_ime_commands_and_overlay_roundtrip() {
+        let _env_guard = FFI_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _data_guard = IsolatedAppDataDirGuard::enter("text_editing");
+        std::env::set_var("SAIER_DISABLE_PREFS", "1");
+
+        let handle = saier_studio_create();
+        assert!(!handle.is_null());
+
+        unsafe {
+            unsafe fn run_cmd(h: *mut SaierStudioHandle, json: &str) -> bool {
+                let c = CString::new(json).unwrap();
+                unsafe { saier_studio_dispatch_command_json(h, c.as_ptr()) }
+            }
+            unsafe fn read_snapshot(h: *const SaierStudioHandle) -> serde_json::Value {
+                let ptr = unsafe { saier_studio_copy_state_json(h) };
+                assert!(!ptr.is_null());
+                let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+                unsafe { saier_studio_free_string(ptr) };
+                serde_json::from_str(&s).unwrap()
+            }
+
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"add_text_layer","text":"Hello","font_size":36}"#
+            ));
+            let snap0 = read_snapshot(handle);
+            let text_id = snap0["active_layer_id"].as_u64().unwrap();
+            assert!(snap0["text_edit_overlay"].is_null());
+
+            let begin_cmd = format!(r#"{{"type":"begin_text_edit","id":{text_id}}}"#);
+            assert!(run_cmd(handle, &begin_cmd));
+
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"text_edit_preedit","text":"nihao","start":5,"length":0}"#
+            ));
+            let snap_pre = read_snapshot(handle);
+            assert_eq!(snap_pre["text_edit_overlay"]["has_preedit"], true);
+            assert!(!snap_pre["text_edit_overlay"]["preedit_quads_screen"]
+                .as_array()
+                .unwrap()
+                .is_empty());
+
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"text_edit_insert","text":"世界"}"#
+            ));
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"text_edit_key","key":"select_all"}"#
+            ));
+            let snap_sel = read_snapshot(handle);
+            assert_eq!(snap_sel["text_edit_overlay"]["has_selection"], true);
+            assert_eq!(snap_sel["text_edit_overlay"]["selected_text"], "Hello世界");
+
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"update_active_text_edit_spec","font_weight":700,"italic":true,"align":"center"}"#
+            ));
+            let snap_upd = read_snapshot(handle);
+            assert_eq!(snap_upd["text_edit_overlay"]["font_weight"], 700);
+            assert_eq!(snap_upd["text_edit_overlay"]["italic"], true);
+            assert_eq!(snap_upd["text_edit_overlay"]["align"], "center");
+
+            assert!(run_cmd(handle, r#"{"type":"commit_text_edit"}"#));
+            let snap_done = read_snapshot(handle);
+            assert!(snap_done["text_edit_overlay"].is_null());
+            let active_layer = snap_done["layers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|l| l["id"].as_u64() == Some(text_id))
+                .unwrap();
+            assert_eq!(active_layer["text_content"], "Hello世界");
+
+            run_cmd(handle, r#"{"type":"discard_owned_autosaves"}"#);
+            saier_studio_destroy(handle);
+        }
+    }
 }

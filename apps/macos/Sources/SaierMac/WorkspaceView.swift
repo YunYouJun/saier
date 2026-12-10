@@ -135,11 +135,14 @@ struct WorkspaceView: View {
                             .padding(14)
                         }
 
-                        if snap.freeTransformActive || snap.activeProposalId != nil || snap.replayMode || snap.animation.enabled {
+                        if snap.freeTransformActive || snap.textEditOverlay != nil || snap.activeProposalId != nil || snap.replayMode || snap.animation.enabled {
                             VStack(spacing: MacSpacing.sm) {
                                 Spacer()
                                 if snap.freeTransformActive {
                                     FreeTransformFloatingBar(model: model)
+                                }
+                                if snap.textEditOverlay != nil {
+                                    TextEditFloatingBar(model: model)
                                 }
                                 if snap.activeProposalId != nil {
                                     AiProposalFloatingBar(model: model)

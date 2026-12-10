@@ -5,7 +5,9 @@ use std::ops::Range;
 
 use saier_scene::{NodeId, TextLayerSpec, TextOrientation, TileBuffer, TileCoord};
 
-use crate::text_render::{layout_text_layer, text_word_range_at, TextLayout};
+use crate::text_render::{
+    find_caret_line_index, layout_text_layer, text_word_range_at, TextLayout,
+};
 
 /// Interactive hit zone on an active on-canvas text editing box.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -59,6 +61,8 @@ pub(crate) enum TextEditDrag {
         orig_box_h: f32,
     },
     RotateBox {
+        orig_x: f32,
+        orig_y: f32,
         pivot_doc: [f32; 2],
         start_angle_rad: f32,
         orig_rot_deg: f32,
@@ -89,6 +93,7 @@ pub struct TextEditSession {
     pub created_new: bool,
     pub caret: usize,
     pub anchor: usize,
+    pub caret_affinity_downstream: bool,
     pub preedit: Option<TextImePreedit>,
     pub preview_tiles: HashMap<TileCoord, TileBuffer>,
     pub(crate) active_drag: Option<TextEditDrag>,
@@ -126,6 +131,7 @@ impl TextEditSession {
             created_new,
             caret: len,
             anchor: len,
+            caret_affinity_downstream: false,
             preedit: None,
             preview_tiles,
             active_drag: None,
@@ -288,6 +294,7 @@ impl TextEditSession {
                 true
             }
             TextEditKeyAction::Left { extend } => {
+                self.caret_affinity_downstream = false;
                 if !extend && self.caret != self.anchor {
                     let s = self.caret.min(self.anchor);
                     self.caret = s;
@@ -305,6 +312,7 @@ impl TextEditSession {
                 self.move_caret_to(next, extend)
             }
             TextEditKeyAction::Right { extend } => {
+                self.caret_affinity_downstream = false;
                 if !extend && self.caret != self.anchor {
                     let e = self.caret.max(self.anchor);
                     self.caret = e;
@@ -319,22 +327,45 @@ impl TextEditSession {
                         .next()
                         .map_or(len, |ch| self.caret + ch.len_utf8())
                 };
+                if is_soft_wrap_start(layout, next) {
+                    self.caret_affinity_downstream = true;
+                }
                 self.move_caret_to(next, extend)
             }
             TextEditKeyAction::Home { extend } => {
-                let line = find_line_for_caret(layout, self.caret);
-                self.move_caret_to(line.byte_start.min(len), extend)
+                let line_idx =
+                    find_caret_line_index(layout, self.caret, self.caret_affinity_downstream);
+                let target = layout.lines.get(line_idx).map_or(0, |l| l.byte_start);
+                self.caret_affinity_downstream = is_soft_wrap_start(layout, target);
+                self.move_caret_to(target.min(len), extend)
             }
             TextEditKeyAction::End { extend } => {
-                let line = find_line_for_caret(layout, self.caret);
-                self.move_caret_to(line.byte_end.min(len), extend)
+                let line_idx =
+                    find_caret_line_index(layout, self.caret, self.caret_affinity_downstream);
+                let target = layout.lines.get(line_idx).map_or(len, |l| l.byte_end);
+                self.caret_affinity_downstream = false;
+                self.move_caret_to(target.min(len), extend)
             }
             TextEditKeyAction::Up { extend } => {
-                let target = move_caret_vertical(&self.working_spec, layout, self.caret, -1);
+                let (target, downstream) = move_caret_vertical(
+                    &self.working_spec,
+                    layout,
+                    self.caret,
+                    self.caret_affinity_downstream,
+                    -1,
+                );
+                self.caret_affinity_downstream = downstream;
                 self.move_caret_to(target, extend)
             }
             TextEditKeyAction::Down { extend } => {
-                let target = move_caret_vertical(&self.working_spec, layout, self.caret, 1);
+                let (target, downstream) = move_caret_vertical(
+                    &self.working_spec,
+                    layout,
+                    self.caret,
+                    self.caret_affinity_downstream,
+                    1,
+                );
+                self.caret_affinity_downstream = downstream;
                 self.move_caret_to(target, extend)
             }
         }
@@ -359,36 +390,36 @@ impl TextEditSession {
     }
 }
 
-fn find_line_for_caret(layout: &TextLayout, caret: usize) -> &crate::text_render::LaidOutLine {
-    let mut matched = &layout.lines[0];
-    for line in &layout.lines {
-        if caret >= line.byte_start && caret <= line.byte_end {
-            return line;
-        }
-        if caret > line.byte_end {
-            matched = line;
-        }
-    }
-    matched
+fn is_soft_wrap_start(layout: &TextLayout, byte_idx: usize) -> bool {
+    layout
+        .lines
+        .windows(2)
+        .any(|pair| byte_idx == pair[1].byte_start && pair[1].byte_start == pair[0].byte_end)
 }
 
 fn move_caret_vertical(
     spec: &TextLayerSpec,
     layout: &TextLayout,
     caret: usize,
+    prefer_downstream: bool,
     delta: i32,
-) -> usize {
+) -> (usize, bool) {
     if layout.lines.is_empty() {
-        return caret;
+        return (caret, prefer_downstream);
     }
-    let cur_line = find_line_for_caret(layout, caret);
+    let cur_idx = find_caret_line_index(layout, caret, prefer_downstream);
+    let cur_line = &layout.lines[cur_idx];
     let next_idx = if delta < 0 {
         cur_line.line_idx.saturating_sub(1)
     } else {
         (cur_line.line_idx + 1).min(layout.lines.len() - 1)
     };
     if next_idx == cur_line.line_idx {
-        return if delta < 0 { 0 } else { spec.text.len() };
+        return if delta < 0 {
+            (0, false)
+        } else {
+            (spec.text.len(), false)
+        };
     }
 
     let cur_coord = if let Some(g) = layout.glyphs[cur_line.glyph_range.clone()]
@@ -413,10 +444,13 @@ fn move_caret_vertical(
             TextOrientation::Vertical => g.local_y + g.advance * 0.5,
         };
         if cur_coord <= mid {
-            return g.byte_start;
+            let downstream = target_line.line_idx > 0
+                && g.byte_start == target_line.byte_start
+                && target_line.byte_start == layout.lines[target_line.line_idx - 1].byte_end;
+            return (g.byte_start, downstream);
         }
     }
-    target_line.byte_end
+    (target_line.byte_end, false)
 }
 
 #[cfg(test)]

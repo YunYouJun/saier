@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use saier_brush::{BrushTextureKind, GlobalPressureCurve, PressureCurvePreset};
 use saier_scene::{
-    AdjustmentSpec, BlendMode, LayerPaperTexture, NodeContent, NodeId, RulerLayerKind,
+    AdjustmentSpec, BlendMode, LayerPaperTexture, NodeContent, NodeId, RulerLayerKind, TextAlign,
     TextLayerSpec, TextOrientation,
 };
 use saier_studio::controller::{
@@ -14,6 +14,7 @@ use saier_studio::i18n::Locale;
 use saier_studio::keymap::{KeyChord, KeyCodeName, KeymapPreset};
 use saier_studio::prefs::{SplitViewMode, StylusBackendPref};
 use saier_studio::rulers::{RulerMode, SymmetryMode};
+use saier_studio::text_edit::TextEditKeyAction;
 use serde::{Deserialize, Serialize};
 
 const fn default_true() -> bool {
@@ -175,6 +176,34 @@ pub struct MacSplitPreviewView {
     pub rev: u64,
 }
 
+/// Interactive on-canvas text editor overlay and typography state projected for macOS.
+#[derive(Clone, Debug, Serialize)]
+pub struct MacTextEditOverlay {
+    pub layer_id: u64,
+    pub box_corners_screen: [[f32; 2]; 4],
+    pub rotate_knob_screen: [f32; 2],
+    pub caret_screen: [[f32; 2]; 2],
+    pub selection_quads_screen: Vec<[[f32; 2]; 4]>,
+    pub preedit_quads_screen: Vec<[[f32; 2]; 4]>,
+    pub ime_rect_screen: [f32; 4],
+    pub has_preedit: bool,
+    pub has_selection: bool,
+    pub selected_text: Option<String>,
+    pub text: String,
+    pub font_family: String,
+    pub font_size: f32,
+    pub font_weight: u16,
+    pub italic: bool,
+    pub align: String,
+    pub vertical: bool,
+    pub letter_spacing: f32,
+    pub line_height: f32,
+    pub outline_width: f32,
+    pub rotation_deg: f32,
+    pub flip_x: bool,
+    pub flip_y: bool,
+}
+
 /// JSON-serializable state snapshot consumed by the macOS SwiftUI thin shell.
 #[derive(Clone, Debug, Serialize)]
 pub struct MacStudioSnapshot {
@@ -307,6 +336,7 @@ pub struct MacStudioSnapshot {
     pub ruler_drag_active: bool,
     pub ruler_handle_hovered: bool,
     pub focused_ruler_layer_id: Option<u64>,
+    pub text_edit_overlay: Option<MacTextEditOverlay>,
 }
 
 /// JSON-deserializable commands dispatched from the macOS SwiftUI thin shell.
@@ -933,6 +963,54 @@ pub enum MacStudioCommand {
     RasterizeTextLayer {
         id: u64,
     },
+    BeginTextEdit {
+        id: u64,
+    },
+    CommitTextEdit,
+    CancelTextEdit,
+    TextEditInsert {
+        text: String,
+    },
+    TextEditPreedit {
+        text: String,
+        #[serde(default)]
+        start: i32,
+        #[serde(default)]
+        length: i32,
+    },
+    TextEditKey {
+        key: String,
+        #[serde(default)]
+        extend: bool,
+    },
+    UpdateActiveTextEditSpec {
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        font_family: Option<String>,
+        #[serde(default)]
+        font_size: Option<f32>,
+        #[serde(default)]
+        font_weight: Option<u16>,
+        #[serde(default)]
+        italic: Option<bool>,
+        #[serde(default)]
+        align: Option<String>,
+        #[serde(default)]
+        vertical: Option<bool>,
+        #[serde(default)]
+        letter_spacing: Option<f32>,
+        #[serde(default)]
+        line_height: Option<f32>,
+        #[serde(default)]
+        outline_width: Option<f32>,
+        #[serde(default)]
+        rotation_deg: Option<f32>,
+        #[serde(default)]
+        flip_x: Option<bool>,
+        #[serde(default)]
+        flip_y: Option<bool>,
+    },
     AddRulerLayer {
         kind: String,
     },
@@ -1315,6 +1393,36 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
         ruler_drag_active: vm.ruler_drag_active,
         ruler_handle_hovered: vm.hovered_ruler_handle.is_some(),
         focused_ruler_layer_id: vm.focused_ruler_layer.map(|id| id.0),
+        text_edit_overlay: vm.text_edit_overlay.map(|ov| MacTextEditOverlay {
+            layer_id: ov.layer_id.0,
+            box_corners_screen: ov.box_corners_screen,
+            rotate_knob_screen: ov.rotate_knob_screen,
+            caret_screen: [ov.caret_screen.0, ov.caret_screen.1],
+            selection_quads_screen: ov.selection_quads_screen,
+            preedit_quads_screen: ov.preedit_quads_screen,
+            ime_rect_screen: ov.ime_rect_screen,
+            has_preedit: ov.has_preedit,
+            has_selection: ov.has_selection,
+            selected_text: ctrl.text_edit_selected_text(),
+            text: ov.spec.text,
+            font_family: ov.spec.font_family,
+            font_size: ov.spec.font_size,
+            font_weight: ov.spec.font_weight,
+            italic: ov.spec.italic,
+            align: match ov.spec.align {
+                TextAlign::Left => "left",
+                TextAlign::Center => "center",
+                TextAlign::Right => "right",
+            }
+            .to_owned(),
+            vertical: ov.spec.orientation == TextOrientation::Vertical,
+            letter_spacing: ov.spec.letter_spacing,
+            line_height: ov.spec.line_height,
+            outline_width: ov.spec.outline_width,
+            rotation_deg: ov.spec.rotation_deg,
+            flip_x: ov.spec.flip_x,
+            flip_y: ov.spec.flip_y,
+        }),
     }
 }
 
@@ -2052,6 +2160,103 @@ pub fn apply_mac_command(
             }
         }
         MacStudioCommand::RasterizeTextLayer { id } => StudioAction::RasterizeTextLayer(NodeId(id)),
+        MacStudioCommand::BeginTextEdit { id } => StudioAction::BeginTextEdit(NodeId(id)),
+        MacStudioCommand::CommitTextEdit => StudioAction::CommitTextEdit,
+        MacStudioCommand::CancelTextEdit => StudioAction::CancelTextEdit,
+        MacStudioCommand::TextEditInsert { text } => StudioAction::TextEditInsert(text),
+        MacStudioCommand::TextEditPreedit {
+            text,
+            start,
+            length,
+        } => StudioAction::TextEditPreedit {
+            text,
+            start,
+            length,
+        },
+        MacStudioCommand::TextEditKey { key, extend } => {
+            let key_action = match key.to_ascii_lowercase().as_str() {
+                "backspace" => TextEditKeyAction::Backspace,
+                "delete" => TextEditKeyAction::Delete,
+                "enter" | "return" | "new_line" => TextEditKeyAction::Enter,
+                "left" => TextEditKeyAction::Left { extend },
+                "right" => TextEditKeyAction::Right { extend },
+                "up" => TextEditKeyAction::Up { extend },
+                "down" => TextEditKeyAction::Down { extend },
+                "home" => TextEditKeyAction::Home { extend },
+                "end" => TextEditKeyAction::End { extend },
+                "select_all" => TextEditKeyAction::SelectAll,
+                _ => return false,
+            };
+            StudioAction::TextEditKey(key_action)
+        }
+        MacStudioCommand::UpdateActiveTextEditSpec {
+            text,
+            font_family,
+            font_size,
+            font_weight,
+            italic,
+            align,
+            vertical,
+            letter_spacing,
+            line_height,
+            outline_width,
+            rotation_deg,
+            flip_x,
+            flip_y,
+        } => {
+            let Some(ov) = ctrl.view_model_for_frame(false).text_edit_overlay else {
+                return false;
+            };
+            let mut spec = ov.spec;
+            if let Some(v) = text {
+                spec.text = v;
+            }
+            if let Some(v) = font_family {
+                spec.font_family = v;
+            }
+            if let Some(v) = font_size {
+                spec.font_size = v.clamp(8.0, 480.0);
+            }
+            if let Some(v) = font_weight {
+                spec.font_weight = v.clamp(100, 900);
+            }
+            if let Some(v) = italic {
+                spec.italic = v;
+            }
+            if let Some(a) = align {
+                spec.align = match a.as_str() {
+                    "center" => TextAlign::Center,
+                    "right" => TextAlign::Right,
+                    _ => TextAlign::Left,
+                };
+            }
+            if let Some(v) = vertical {
+                spec.orientation = if v {
+                    TextOrientation::Vertical
+                } else {
+                    TextOrientation::Horizontal
+                };
+            }
+            if let Some(v) = letter_spacing {
+                spec.letter_spacing = v.clamp(-20.0, 200.0);
+            }
+            if let Some(v) = line_height {
+                spec.line_height = v.clamp(0.5, 4.0);
+            }
+            if let Some(v) = outline_width {
+                spec.outline_width = v.clamp(0.0, 32.0);
+            }
+            if let Some(v) = rotation_deg {
+                spec.rotation_deg = v;
+            }
+            if let Some(v) = flip_x {
+                spec.flip_x = v;
+            }
+            if let Some(v) = flip_y {
+                spec.flip_y = v;
+            }
+            StudioAction::UpdateActiveTextEditSpec(spec)
+        }
         MacStudioCommand::AddRulerLayer { kind } => {
             StudioAction::AddRulerLayer(str_to_ruler_layer_kind(&kind))
         }

@@ -107,7 +107,7 @@ use crate::text_edit::{
 };
 use crate::text_render::{
     layout_text_layer, rasterize_text_layer_to_tiles, text_box_doc_corners,
-    text_box_rotate_handle_doc, text_caret_segment_doc, text_hit_test_byte_index,
+    text_box_rotate_handle_doc, text_caret_segment_doc_with_affinity, text_hit_test_caret,
     text_point_in_box, text_selection_quads_doc,
 };
 use crate::theme::{ThemeRegistry, ThemeSpec};
@@ -1381,7 +1381,7 @@ impl DocumentTabSnapshot {
             1,
             1,
             ColorProfile::LinearRgba16 {
-                gamut: ColorGamut::DisplayP3,
+                gamut: ColorGamut::Srgb,
             },
         );
         let timelapse = make_fresh_timelapse(timelapse_enabled);
@@ -2750,7 +2750,6 @@ pub struct StudioController {
     quit_approved: bool,
     filter_preview: Option<FilterPreviewState>,
     text_edit: Option<TextEditSession>,
-    text_edit_created_commit: Option<CommitId>,
     soft_proof: SoftProofConfig,
     last_active_proof_profile: SoftProofProfile,
     output_color_space: OutputColorSpace,
@@ -2854,7 +2853,7 @@ impl StudioController {
             CANVAS_W,
             CANVAS_H,
             ColorProfile::LinearRgba16 {
-                gamut: ColorGamut::DisplayP3,
+                gamut: ColorGamut::Srgb,
             },
         );
         let timelapse = Arc::new(TimelapseRecorder::start(TimelapseConfig {
@@ -3193,7 +3192,6 @@ impl StudioController {
             quit_approved: false,
             filter_preview: None,
             text_edit: None,
-            text_edit_created_commit: None,
             soft_proof: SoftProofConfig::default(),
             last_active_proof_profile: SoftProofProfile::JapanColor2001Coated,
             output_color_space: OutputColorSpace::Srgb,
@@ -3378,7 +3376,6 @@ impl StudioController {
         self.ruler_preview = None;
         self.hovered_ruler_handle = None;
         self.text_edit = None;
-        self.text_edit_created_commit = None;
         self.gpu_filter_preview_spec = None;
         self.gpu_filter_preview_session = None;
         self.gpu_filter_preview_dirty = false;
@@ -4559,10 +4556,26 @@ impl StudioController {
         if a <= 1e-4 {
             return Some([1.0, 1.0, 1.0, 1.0]);
         }
+        let doc_gamut = self.document_gamut();
+        if doc_gamut == ColorGamut::Srgb {
+            return Some([
+                f32::from(rgba[0]) / 255.0,
+                f32::from(rgba[1]) / 255.0,
+                f32::from(rgba[2]) / 255.0,
+                1.0,
+            ]);
+        }
+        let lin_work = [
+            srgb_u8_to_linear(rgba[0]),
+            srgb_u8_to_linear(rgba[1]),
+            srgb_u8_to_linear(rgba[2]),
+        ];
+        let m = gamut_to_gamut_matrix(doc_gamut, ColorGamut::Srgb);
+        let lin_srgb = mul_mat3(&m, lin_work);
         Some([
-            f32::from(rgba[0]) / 255.0,
-            f32::from(rgba[1]) / 255.0,
-            f32::from(rgba[2]) / 255.0,
+            linear_to_srgb_f32(lin_srgb[0]).clamp(0.0, 1.0),
+            linear_to_srgb_f32(lin_srgb[1]).clamp(0.0, 1.0),
+            linear_to_srgb_f32(lin_srgb[2]).clamp(0.0, 1.0),
             1.0,
         ])
     }
@@ -5252,12 +5265,18 @@ impl StudioController {
             ));
         }
         if let Some(te) = &self.text_edit {
-            let mut rgba = composite_roi_with_layer_override(
-                &prepared.snap,
-                &prepared.source,
-                rect,
-                Some((te.layer_id, &te.preview_tiles)),
-            );
+            let mut rgba = if te.created_new {
+                let mut base = composite_roi(&prepared.snap, &prepared.source, rect);
+                overlay_provisional_tiles_over_rgba(&te.preview_tiles, rect, &mut base);
+                base
+            } else {
+                composite_roi_with_layer_override(
+                    &prepared.snap,
+                    &prepared.source,
+                    rect,
+                    Some((te.layer_id, &te.preview_tiles)),
+                )
+            };
             if self.animation.enabled && self.animation.onion_skin_enabled {
                 self.blend_onion_skin_overlay_roi(&prepared.snap, rect, &mut rgba);
             }
@@ -5518,12 +5537,19 @@ impl StudioController {
             }
         }
         if let Some(te) = &self.text_edit {
-            let mut rgba = composite_roi_with_layer_override(
-                &snap,
-                self.router.store().pool(),
-                RectU32::new(0, 0, self.canvas_w, self.canvas_h),
-                Some((te.layer_id, &te.preview_tiles)),
-            );
+            let roi = RectU32::new(0, 0, self.canvas_w, self.canvas_h);
+            let mut rgba = if te.created_new {
+                let mut base = composite_roi(&snap, self.router.store().pool(), roi);
+                overlay_provisional_tiles_over_rgba(&te.preview_tiles, roi, &mut base);
+                base
+            } else {
+                composite_roi_with_layer_override(
+                    &snap,
+                    self.router.store().pool(),
+                    roi,
+                    Some((te.layer_id, &te.preview_tiles)),
+                )
+            };
             if self.animation.enabled && self.animation.onion_skin_enabled {
                 self.blend_onion_skin_overlay(&snap, &mut rgba);
             }
@@ -8673,7 +8699,9 @@ impl StudioController {
                     self.committed_dirty = true;
                 }
             }
-            StudioAction::AddTextLayer(spec) => {
+            StudioAction::AddTextLayer(mut spec) => {
+                spec.color = self.working_color_from_srgb(spec.color);
+                spec.outline_color = self.working_color_from_srgb(spec.outline_color);
                 let _ = self.add_text_layer(spec);
             }
             StudioAction::UpdateTextLayer { id, spec } => {
@@ -10172,7 +10200,6 @@ impl StudioController {
                 self.selected_layers.remove(&did);
                 if self.text_edit.as_ref().is_some_and(|te| te.layer_id == did) {
                     self.text_edit = None;
-                    self.text_edit_created_commit = None;
                     self.committed_dirty = true;
                 }
             }
@@ -11045,8 +11072,9 @@ impl StudioController {
         }
 
         if let Some(handle) = self.hit_test_text_edit_handle(dx, dy) {
+            let mut needs_preview_rebuild = false;
             if let Some(te) = &mut self.text_edit {
-                let (disp_spec, _, _, layout) = te.display_layout();
+                let (mut disp_spec, _, _, mut layout) = te.display_layout();
                 let corners = text_box_doc_corners(&disp_spec, &layout);
                 match handle {
                     TextBoxHandle::Rotate => {
@@ -11057,6 +11085,8 @@ impl StudioController {
                         let start_angle_rad = (dy - center[1]).atan2(dx - center[0]);
                         let orig_rot_deg = te.working_spec.rotation_deg;
                         te.active_drag = Some(TextEditDrag::RotateBox {
+                            orig_x: te.working_spec.x,
+                            orig_y: te.working_spec.y,
                             pivot_doc: center,
                             start_angle_rad,
                             orig_rot_deg,
@@ -11085,8 +11115,14 @@ impl StudioController {
                                 orig_y: te.working_spec.y,
                             });
                         } else {
-                            te.preedit = None;
-                            let byte_idx = text_hit_test_byte_index(&disp_spec, &layout, [dx, dy]);
+                            if te.preedit.take().is_some() {
+                                let (clean_spec, _, _, clean_layout) = te.display_layout();
+                                disp_spec = clean_spec;
+                                layout = clean_layout;
+                                needs_preview_rebuild = true;
+                            }
+                            let (byte_idx, downstream) =
+                                text_hit_test_caret(&disp_spec, &layout, [dx, dy]);
                             let dist = (dx - te.last_click_pos[0]).hypot(dy - te.last_click_pos[1]);
                             let is_rapid = timestamp_ms >= te.last_click_ms
                                 && (timestamp_ms - te.last_click_ms) <= 450.0
@@ -11099,15 +11135,20 @@ impl StudioController {
                             te.last_click_ms = timestamp_ms;
                             te.last_click_pos = [dx, dy];
                             match te.click_streak {
-                                2 => te.select_word_at(byte_idx),
+                                2 => {
+                                    te.select_word_at(byte_idx);
+                                    te.caret_affinity_downstream = false;
+                                }
                                 3 => {
                                     te.anchor = 0;
                                     te.caret = te.working_spec.text.len();
+                                    te.caret_affinity_downstream = false;
                                     te.active_drag = None;
                                 }
                                 _ => {
                                     te.caret = byte_idx;
                                     te.anchor = byte_idx;
+                                    te.caret_affinity_downstream = downstream;
                                     te.active_drag = Some(TextEditDrag::SelectChars);
                                 }
                             }
@@ -11115,6 +11156,9 @@ impl StudioController {
                     }
                 }
                 self.drawing_active = true;
+                if needs_preview_rebuild {
+                    self.rebuild_text_edit_preview();
+                }
                 return;
             }
         } else if self.text_edit.is_some() {
@@ -11232,11 +11276,12 @@ impl StudioController {
                 if let Ok(snap) = self.router.store().snapshot("main") {
                     let ref_layers = self.resolve_reference_layers(&snap, self.fill_sample_mode);
                     let ref_layer_u64s: Vec<u64> = ref_layers.iter().map(|id| id.0).collect();
+                    let fill_color = self.working_color_from_srgb(self.color);
                     let ff = FloodFillParams {
                         reference_layers: ref_layers,
                         target_layer: self.active_layer,
                         seed_points: vec![(dx as u32, dy as u32)],
-                        color: self.color,
+                        color: fill_color,
                         tolerance: self.fill_tolerance,
                         close_gap_px: self.fill_close_gap_px,
                         expand_px: self.fill_expand_px.max(0) as u32,
@@ -11889,7 +11934,9 @@ impl StudioController {
                     TextEditDrag::SelectChars => {
                         te.preedit = None;
                         let (disp_spec, _, _, layout) = te.display_layout();
-                        te.caret = text_hit_test_byte_index(&disp_spec, &layout, [dx, dy]);
+                        let (idx, downstream) = text_hit_test_caret(&disp_spec, &layout, [dx, dy]);
+                        te.caret = idx;
+                        te.caret_affinity_downstream = downstream;
                     }
                     TextEditDrag::MoveBox {
                         start_doc,
@@ -11972,6 +12019,8 @@ impl StudioController {
                         needs_preview_rebuild = true;
                     }
                     TextEditDrag::RotateBox {
+                        orig_x,
+                        orig_y,
                         pivot_doc,
                         start_angle_rad,
                         orig_rot_deg,
@@ -11987,6 +12036,12 @@ impl StudioController {
                         while deg < -180.0 {
                             deg += 360.0;
                         }
+                        let delta_rad = (deg - orig_rot_deg).to_radians();
+                        let (ds, dc) = delta_rad.sin_cos();
+                        let ox = orig_x - pivot_doc[0];
+                        let oy = orig_y - pivot_doc[1];
+                        te.working_spec.x = pivot_doc[0] + (ox * dc - oy * ds);
+                        te.working_spec.y = pivot_doc[1] + (ox * ds + oy * dc);
                         te.working_spec.rotation_deg = deg;
                         needs_preview_rebuild = true;
                     }
@@ -12163,7 +12218,8 @@ impl StudioController {
             self.stroke_points_count += 1;
             self.active_stroke_points.push(sp);
             let preset = self.current_preset();
-            let dabs = self.dab_gen.add_point(&preset, self.color, sp);
+            let paint_color = self.working_color_from_srgb(self.color);
+            let dabs = self.dab_gen.add_point(&preset, paint_color, sp);
             let sym_dabs = expand_symmetry_dabs(&dabs, &self.symmetry);
             self.gpu_wet_mix_pending_dabs.extend(sym_dabs);
             return;
@@ -12182,7 +12238,8 @@ impl StudioController {
             self.stroke_points_count += 1;
             self.active_stroke_points.push(sp);
             let preset = self.current_preset();
-            let dabs = self.dab_gen.add_point(&preset, self.color, sp);
+            let paint_color = self.working_color_from_srgb(self.color);
+            let dabs = self.dab_gen.add_point(&preset, paint_color, sp);
             let sym_dabs = expand_symmetry_dabs(&dabs, &self.symmetry);
             self.apply_smudge_dabs(&sym_dabs);
             return;
@@ -12209,7 +12266,7 @@ impl StudioController {
         {
             [1.0, 1.0, 1.0, 1.0]
         } else {
-            self.color
+            self.working_color_from_srgb(self.color)
         };
         let mut raw_dabs = self.dab_gen.add_point(&preset, dab_color, sp);
         if self.tool == ActiveTool::BinaryPen {
@@ -12379,6 +12436,7 @@ impl StudioController {
                     });
                 }
                 let simplified = simplify_polyline_rdp(&raw_pts, 1.5);
+                let vec_color = self.working_color_from_srgb(self.color);
                 if self.symmetry.mode == SymmetryMode::None {
                     let preset_id = self.current_preset().id;
                     let style = self.active_vector_stroke_style(&preset_id);
@@ -12386,7 +12444,7 @@ impl StudioController {
                     let stroke = VectorStroke {
                         id: sid,
                         brush_preset_id: preset_id,
-                        color: self.color,
+                        color: vec_color,
                         width: self.brush_radius * 2.0,
                         opacity: None,
                         style,
@@ -12417,7 +12475,7 @@ impl StudioController {
                         let stroke = VectorStroke {
                             id: sid,
                             brush_preset_id: preset_id.clone(),
-                            color: self.color,
+                            color: vec_color,
                             width: self.brush_radius * 2.0,
                             opacity: None,
                             style: style.clone(),
@@ -12511,14 +12569,15 @@ impl StudioController {
 
         if self.gpu_wet_mix_session.is_some() {
             let preset = self.current_preset();
+            let paint_color = self.working_color_from_srgb(self.color);
             let tail = self.stabilizer.flush_tail();
             let mut dabs = Vec::new();
             for pt in tail {
                 self.stroke_points_count += 1;
                 self.active_stroke_points.push(pt);
-                dabs.extend(self.dab_gen.add_point(&preset, self.color, pt));
+                dabs.extend(self.dab_gen.add_point(&preset, paint_color, pt));
             }
-            dabs.extend(self.dab_gen.finish_stroke(&preset, self.color));
+            dabs.extend(self.dab_gen.finish_stroke(&preset, paint_color));
             if !dabs.is_empty() {
                 let sym_dabs = expand_symmetry_dabs(&dabs, &self.symmetry);
                 self.gpu_wet_mix_pending_dabs.extend(sym_dabs);
@@ -12821,14 +12880,15 @@ impl StudioController {
         if self.smudge_dirty {
             if self.tool != ActiveTool::Liquify {
                 let preset = self.current_preset();
+                let paint_color = self.working_color_from_srgb(self.color);
                 let tail = self.stabilizer.flush_tail();
                 let mut dabs = Vec::new();
                 for pt in tail {
                     self.stroke_points_count += 1;
                     self.active_stroke_points.push(pt);
-                    dabs.extend(self.dab_gen.add_point(&preset, self.color, pt));
+                    dabs.extend(self.dab_gen.add_point(&preset, paint_color, pt));
                 }
-                dabs.extend(self.dab_gen.finish_stroke(&preset, self.color));
+                dabs.extend(self.dab_gen.finish_stroke(&preset, paint_color));
                 if !dabs.is_empty() {
                     let sym_dabs = expand_symmetry_dabs(&dabs, &self.symmetry);
                     self.apply_smudge_dabs(&sym_dabs);
@@ -12950,7 +13010,7 @@ impl StudioController {
             {
                 [1.0, 1.0, 1.0, 1.0]
             } else {
-                self.color
+                self.working_color_from_srgb(self.color)
             };
             let mut raw_dabs = Vec::new();
             for pt in tail {
@@ -13144,6 +13204,7 @@ impl StudioController {
         let steps = (dist / 2.0).ceil().clamp(2.0, 512.0) as usize;
         let mut line_pts = Vec::with_capacity(steps + 1);
         let mut dirty_dabs: Vec<[f32; 3]> = Vec::new();
+        let paint_color = self.working_color_from_srgb(self.color);
         {
             let sel_ref = (!self.selection.is_empty()).then_some(&self.selection);
             for i in 0..=steps {
@@ -13157,12 +13218,12 @@ impl StudioController {
                     time_ms: timestamp_ms + f64::from(i as u32) * 2.0,
                 };
                 line_pts.push(sp);
-                for dab in dg.add_point(&preset, self.color, sp) {
+                for dab in dg.add_point(&preset, paint_color, sp) {
                     session.paint_dab_masked(&snap, self.router.store().pool(), &dab, sel_ref);
                     dirty_dabs.push([dab.x, dab.y, dab.radius]);
                 }
             }
-            for dab in dg.finish_stroke(&preset, self.color) {
+            for dab in dg.finish_stroke(&preset, paint_color) {
                 session.paint_dab_masked(&snap, self.router.store().pool(), &dab, sel_ref);
                 dirty_dabs.push([dab.x, dab.y, dab.radius]);
             }
@@ -13466,10 +13527,11 @@ impl StudioController {
         } else {
             let blending = self.brush_blending.clamp(0.0, 1.0);
             let amt = self.brush_color_amount.clamp(0.0, 1.0);
+            let paint_color = self.working_color_from_srgb(self.color);
             let load_a = if amt <= 1e-4 {
                 0.0
             } else {
-                (self.color[3].clamp(0.15, 1.0) * amt).clamp(0.0, 1.0)
+                (paint_color[3].clamp(0.15, 1.0) * amt).clamp(0.0, 1.0)
             };
             SmudgeConfig {
                 persistence: self.watercolor_persistence,
@@ -13480,7 +13542,7 @@ impl StudioController {
                 keep_opacity: self.brush_keep_opacity,
                 pigment_mix,
                 pigment_luminance_preserve,
-                paint_load: [self.color[0], self.color[1], self.color[2], load_a],
+                paint_load: [paint_color[0], paint_color[1], paint_color[2], load_a],
             }
         }
     }
@@ -16198,6 +16260,7 @@ impl StudioController {
         policy: SaveConflictPolicy,
         save_id: u64,
     ) -> Result<PendingCoordinatedSave, String> {
+        self.commit_text_edit();
         let loc = self.locale;
         let io_path = match resolve_canonical_project_path(path) {
             Ok(resolved) => resolved,
@@ -16745,6 +16808,7 @@ impl StudioController {
     }
 
     fn export_psd_to_path_action(&mut self, path: &Path) {
+        self.commit_text_edit();
         let loc = self.locale;
         if let Ok(snap) = self.router.store().snapshot("main") {
             match export_psd_to_path(&snap, self.router.store().pool(), path) {
@@ -16923,6 +16987,7 @@ impl StudioController {
     }
 
     fn export_png_to_path(&mut self, path: &Path) {
+        self.commit_text_edit();
         let loc = self.locale;
         let Some(mut rgba) = self.composite_committed_rgba() else {
             return;
@@ -16971,6 +17036,7 @@ impl StudioController {
     }
 
     fn export_jpeg_to_path(&mut self, path: &Path) {
+        self.commit_text_edit();
         let loc = self.locale;
         let Some(mut rgba) = self.composite_committed_rgba() else {
             return;
@@ -17019,6 +17085,7 @@ impl StudioController {
         dst_gamut: ColorGamut,
     ) -> Vec<TileDelta> {
         let (copy_w, copy_h) = copy_size;
+        let prepared_icc = icc.map(|prof| prof.prepare_transform(dst_gamut));
         let m_gamut = gamut_to_gamut_matrix(src_gamut, dst_gamut);
         let mut tiles: HashMap<TileCoord, TileBuffer> = HashMap::new();
         for py in 0..copy_h {
@@ -17028,8 +17095,8 @@ impl StudioController {
                 if a <= 1e-4 {
                     continue;
                 }
-                let lin = if let Some(prof) = icc {
-                    prof.rgb_u8_to_linear_gamut([rgba[i], rgba[i + 1], rgba[i + 2]], dst_gamut)
+                let lin = if let Some(ref icc_xf) = prepared_icc {
+                    icc_xf.transform_u8([rgba[i], rgba[i + 1], rgba[i + 2]])
                 } else {
                     let s = [
                         encoded_u8_to_linear_gamut(rgba[i], src_gamut),
@@ -17240,7 +17307,7 @@ impl StudioController {
             w,
             h,
             ColorProfile::LinearRgba16 {
-                gamut: ColorGamut::DisplayP3,
+                gamut: ColorGamut::Srgb,
             },
         );
         self.timelapse = make_fresh_timelapse(self.timelapse_enabled);
@@ -17973,7 +18040,7 @@ impl StudioController {
         let stroke = VectorStroke {
             id: sid,
             brush_preset_id: preset_id,
-            color: self.color,
+            color: self.working_color_from_srgb(self.color),
             width: self.brush_radius * 2.0,
             opacity: None,
             style,
@@ -18944,11 +19011,12 @@ impl StudioController {
         };
         let existing = (**tiles).clone();
         let lock_alpha = node.lock_alpha;
-        let fill_a = self.color[3].clamp(0.0, 1.0);
+        let fill_col = self.working_color_from_srgb(self.color);
+        let fill_a = fill_col[3].clamp(0.0, 1.0);
         let fill_rgba = [
-            self.color[0].clamp(0.0, 1.0) * fill_a,
-            self.color[1].clamp(0.0, 1.0) * fill_a,
-            self.color[2].clamp(0.0, 1.0) * fill_a,
+            fill_col[0].clamp(0.0, 1.0) * fill_a,
+            fill_col[1].clamp(0.0, 1.0) * fill_a,
+            fill_col[2].clamp(0.0, 1.0) * fill_a,
             fill_a,
         ];
         let mut modified: HashMap<TileCoord, TileBuffer> = HashMap::new();
@@ -19115,11 +19183,12 @@ impl StudioController {
         let sy0 = y0.saturating_sub(pad);
         let sx1 = (x1 + pad).min(self.canvas_w);
         let sy1 = (y1 + pad).min(self.canvas_h);
-        let stroke_a = self.color[3].clamp(0.0, 1.0);
+        let stroke_col = self.working_color_from_srgb(self.color);
+        let stroke_a = stroke_col[3].clamp(0.0, 1.0);
         let stroke_rgba = [
-            self.color[0].clamp(0.0, 1.0) * stroke_a,
-            self.color[1].clamp(0.0, 1.0) * stroke_a,
-            self.color[2].clamp(0.0, 1.0) * stroke_a,
+            stroke_col[0].clamp(0.0, 1.0) * stroke_a,
+            stroke_col[1].clamp(0.0, 1.0) * stroke_a,
+            stroke_col[2].clamp(0.0, 1.0) * stroke_a,
             stroke_a,
         ];
         let mut hit_mask: HashSet<(u32, u32)> = HashSet::new();
@@ -19351,11 +19420,11 @@ impl StudioController {
         };
         let lock_alpha = node.lock_alpha;
         let has_sel = !self.selection.is_empty();
-        let c0 = self.color;
+        let c0 = self.working_color_from_srgb(self.color);
         let c1 = if self.gradient_to_transparent {
             [c0[0], c0[1], c0[2], 0.0]
         } else {
-            self.secondary_color
+            self.working_color_from_srgb(self.secondary_color)
         };
         let dx = end[0] - start[0];
         let dy = end[1] - start[1];
@@ -19557,21 +19626,26 @@ impl StudioController {
         }
     }
 
-    fn stamp_text_at(&mut self, dx: f32, dy: f32) -> Option<NodeId> {
+    fn default_text_spec_at(&self, dx: f32, dy: f32) -> TextLayerSpec {
         let default_font = crate::text_render::list_system_fonts()
             .first()
             .cloned()
             .unwrap_or_else(|| "Default".to_owned());
-        let spec = TextLayerSpec {
+        TextLayerSpec {
             text: self.text_tool_content.clone(),
             font_family: default_font,
             font_size: self.text_tool_size,
-            color: self.color,
+            color: self.working_color_from_srgb(self.color),
             x: dx,
             y: dy,
             orientation: TextOrientation::Horizontal,
             ..TextLayerSpec::default()
-        };
+        }
+    }
+
+    #[allow(dead_code)]
+    fn stamp_text_at(&mut self, dx: f32, dy: f32) -> Option<NodeId> {
+        let spec = self.default_text_spec_at(dx, dy);
         self.add_text_layer(spec)
     }
 
@@ -19859,12 +19933,42 @@ impl StudioController {
             .map(|o| o.ime_rect_screen)
     }
 
-    fn rebuild_text_edit_preview(&mut self) {
-        let Some(te) = &mut self.text_edit else {
+    fn populate_vacated_text_preview_tiles(
+        &self,
+        layer_id: NodeId,
+        created_new: bool,
+        preview_tiles: &mut HashMap<TileCoord, TileBuffer>,
+    ) {
+        if created_new {
+            return;
+        }
+        let Ok(snap) = self.router.store().snapshot("main") else {
             return;
         };
+        let Some(node) = snap.node(layer_id) else {
+            return;
+        };
+        if let NodeContent::Text { cached_tiles, .. } = &node.content {
+            for &coord in cached_tiles.keys() {
+                preview_tiles
+                    .entry(coord)
+                    .or_insert_with(TileBuffer::new_empty);
+            }
+        }
+    }
+
+    fn rebuild_text_edit_preview(&mut self) {
+        let Some(te) = &self.text_edit else {
+            return;
+        };
+        let layer_id = te.layer_id;
+        let created_new = te.created_new;
         let (disp_spec, _, _) = te.display_spec_and_preedit();
-        te.preview_tiles = rasterize_text_layer_to_tiles(&disp_spec, self.canvas_w, self.canvas_h);
+        let mut tiles = rasterize_text_layer_to_tiles(&disp_spec, self.canvas_w, self.canvas_h);
+        self.populate_vacated_text_preview_tiles(layer_id, created_new, &mut tiles);
+        if let Some(te_mut) = &mut self.text_edit {
+            te_mut.preview_tiles = tiles;
+        }
         self.committed_dirty = true;
     }
 
@@ -19880,7 +19984,9 @@ impl StudioController {
         ];
         let rot_doc = text_box_rotate_handle_doc(&spec, &layout, 24.0 / self.zoom.max(0.05));
         let rotate_knob_screen = self.doc_to_screen(rot_doc[0], rot_doc[1]);
-        let (c0_doc, c1_doc) = text_caret_segment_doc(&spec, &layout, eff_caret);
+        let prefer_downstream = pre_range.is_none() && te.caret_affinity_downstream;
+        let (c0_doc, c1_doc) =
+            text_caret_segment_doc_with_affinity(&spec, &layout, eff_caret, prefer_downstream);
         let c0 = self.doc_to_screen(c0_doc[0], c0_doc[1]);
         let c1 = self.doc_to_screen(c1_doc[0], c1_doc[1]);
 
@@ -20029,12 +20135,19 @@ impl StudioController {
     ) {
         if self.text_edit.as_ref().is_some_and(|te| te.layer_id == id) {
             if let Some(pt) = click_doc {
+                let mut rebuilt = false;
                 if let Some(te) = &mut self.text_edit {
+                    if te.preedit.take().is_some() {
+                        rebuilt = true;
+                    }
                     let (disp_spec, _, _, layout) = te.display_layout();
-                    let idx = text_hit_test_byte_index(&disp_spec, &layout, pt);
-                    te.preedit = None;
+                    let (idx, downstream) = text_hit_test_caret(&disp_spec, &layout, pt);
                     te.caret = idx;
                     te.anchor = idx;
+                    te.caret_affinity_downstream = downstream;
+                }
+                if rebuilt {
+                    self.rebuild_text_edit_preview();
                 }
             }
             return;
@@ -20058,19 +20171,19 @@ impl StudioController {
         self.active_layer = id;
         self.selected_layers.clear();
         self.selected_layers.insert(id);
-        let preview_tiles = rasterize_text_layer_to_tiles(spec, self.canvas_w, self.canvas_h);
+        let mut preview_tiles = rasterize_text_layer_to_tiles(spec, self.canvas_w, self.canvas_h);
+        self.populate_vacated_text_preview_tiles(id, created_new, &mut preview_tiles);
         let mut session = TextEditSession::new(id, spec.clone(), created_new, preview_tiles);
         if select_all {
             session.anchor = 0;
             session.caret = session.working_spec.text.len();
+            session.caret_affinity_downstream = false;
         } else if let Some(pt) = click_doc {
             let (disp_spec, _, _, layout) = session.display_layout();
-            let idx = text_hit_test_byte_index(&disp_spec, &layout, pt);
+            let (idx, downstream) = text_hit_test_caret(&disp_spec, &layout, pt);
             session.anchor = idx;
             session.caret = idx;
-        }
-        if !created_new {
-            self.text_edit_created_commit = None;
+            session.caret_affinity_downstream = downstream;
         }
         self.text_edit = Some(session);
         self.tool = ActiveTool::Text;
@@ -20096,43 +20209,44 @@ impl StudioController {
             self.drawing_active = true;
             return;
         }
-        if let Some(new_id) = self.stamp_text_at(dx, dy) {
-            self.text_edit_created_commit = self.router.store().head_commit_id("main").ok();
-            self.begin_text_edit(new_id, true, true, None);
-        }
-    }
-
-    fn remove_empty_created_text_layer(&mut self, layer_id: NodeId) {
-        let head = self.router.store().head_commit_id("main").ok();
-        if self.text_edit_created_commit.is_some() && head == self.text_edit_created_commit {
-            let _ = self.router.store_mut().undo("main");
-        } else {
-            let _ = self.router.store_mut().commit(
-                "main",
-                self.locale
-                    .pick("清理空文字图层", "Remove Empty Text Layer"),
-                AuthorKind::Human,
-                KernelCommand::MutateSceneTree(TreeOp::DeleteNode { node_id: layer_id }),
-            );
-        }
-        self.text_edit_created_commit = None;
-        self.reconcile_layer_selection_with_store();
-        self.refresh_layer_thumbnails();
-        self.refresh_navigator_thumbnail();
+        self.commit_text_edit();
+        self.cancel_free_transform();
+        self.clear_filter_preview();
+        let spec = self.default_text_spec_at(dx, dy);
+        let provisional_id = self.router.store_mut().alloc_node_id();
+        let preview_tiles = rasterize_text_layer_to_tiles(&spec, self.canvas_w, self.canvas_h);
+        let mut session = TextEditSession::new(provisional_id, spec, true, preview_tiles);
+        session.anchor = 0;
+        session.caret = session.working_spec.text.len();
+        self.text_edit = Some(session);
+        self.tool = ActiveTool::Text;
+        self.committed_dirty = true;
+        self.status_message = self
+            .locale
+            .pick(
+                "画布文字编辑中 (Esc / Ctrl+Enter 完成)",
+                "Editing text on canvas (Esc / Ctrl+Enter to finish)",
+            )
+            .to_owned();
     }
 
     fn commit_text_edit(&mut self) {
         let Some(te) = self.text_edit.take() else {
             return;
         };
-        let created_commit = self.text_edit_created_commit.take();
         self.committed_dirty = true;
-        if te.created_new && te.working_spec.text.trim().is_empty() {
-            self.text_edit_created_commit = created_commit;
-            self.remove_empty_created_text_layer(te.layer_id);
-            return;
-        }
-        if te.working_spec != te.original_spec {
+        if te.created_new {
+            if te.working_spec.text.trim().is_empty() {
+                self.status_message = self
+                    .locale
+                    .pick("已清理空文字草稿", "Discarded empty text draft")
+                    .to_owned();
+                return;
+            }
+            self.text_tool_content = te.working_spec.text.clone();
+            self.text_tool_size = te.working_spec.font_size;
+            let _ = self.add_text_layer(te.working_spec);
+        } else if te.working_spec != te.original_spec {
             self.text_tool_content = te.working_spec.text.clone();
             self.text_tool_size = te.working_spec.font_size;
             self.update_text_layer(te.layer_id, te.working_spec);
@@ -20144,15 +20258,10 @@ impl StudioController {
     }
 
     fn cancel_text_edit(&mut self) {
-        let Some(te) = self.text_edit.take() else {
+        let Some(_te) = self.text_edit.take() else {
             return;
         };
-        let created_commit = self.text_edit_created_commit.take();
         self.committed_dirty = true;
-        if te.created_new && te.working_spec.text.trim().is_empty() {
-            self.text_edit_created_commit = created_commit;
-            self.remove_empty_created_text_layer(te.layer_id);
-        }
         self.status_message = self
             .locale
             .pick("已取消文字编辑", "Canceled text editing")
@@ -20165,7 +20274,23 @@ impl StudioController {
         self.router
             .store()
             .snapshot("main")
-            .map_or(ColorGamut::DisplayP3, |s| s.color_profile.gamut())
+            .map_or(ColorGamut::Srgb, |s| s.color_profile.gamut())
+    }
+
+    #[must_use]
+    fn working_color_from_srgb(&self, srgb: [f32; 4]) -> [f32; 4] {
+        let gamut = self.document_gamut();
+        if gamut == ColorGamut::Srgb {
+            return srgb;
+        }
+        let m = gamut_to_gamut_matrix(ColorGamut::Srgb, gamut);
+        let conv = mul_mat3(&m, [srgb[0], srgb[1], srgb[2]]);
+        [
+            conv[0].clamp(0.0, 1.0),
+            conv[1].clamp(0.0, 1.0),
+            conv[2].clamp(0.0, 1.0),
+            srgb[3],
+        ]
     }
 
     /// Sets the surface output color space negotiated by the desktop/Metal presentation layer.
@@ -20184,6 +20309,7 @@ impl StudioController {
     }
 
     fn set_document_color_gamut(&mut self, next_gamut: ColorGamut, convert_pixels: bool) {
+        self.commit_text_edit();
         let loc = self.locale;
         let Ok(snap) = self.router.store().snapshot("main") else {
             return;
@@ -20198,55 +20324,162 @@ impl StudioController {
         if convert_pixels {
             let m = gamut_to_gamut_matrix(old_gamut, next_gamut);
             for (&nid, node) in snap.nodes.iter() {
-                if let NodeContent::Raster { tiles } = &node.content {
-                    let mut deltas = Vec::new();
-                    for (&coord, &before_tid) in tiles.iter() {
-                        let Some(src_tile) = self.router.store().pool().get(before_tid) else {
-                            continue;
-                        };
-                        let mut dst_tile = TileBuffer::new_empty();
-                        for py in 0..TILE_SIZE {
-                            for px in 0..TILE_SIZE {
-                                let p = src_tile.get_pixel(px, py);
-                                let a = u16_to_f32(p[3]);
-                                if a <= 1e-6 {
-                                    continue;
+                match &node.content {
+                    NodeContent::Raster { tiles } => {
+                        let mut deltas = Vec::new();
+                        for (&coord, &before_tid) in tiles.iter() {
+                            let Some(src_tile) = self.router.store().pool().get(before_tid) else {
+                                continue;
+                            };
+                            let mut dst_tile = TileBuffer::new_empty();
+                            for py in 0..TILE_SIZE {
+                                for px in 0..TILE_SIZE {
+                                    let p = src_tile.get_pixel(px, py);
+                                    let a = u16_to_f32(p[3]);
+                                    if a <= 1e-6 {
+                                        continue;
+                                    }
+                                    let inv_a = 1.0 / a;
+                                    let rgb_lin = [
+                                        u16_to_f32(p[0]) * inv_a,
+                                        u16_to_f32(p[1]) * inv_a,
+                                        u16_to_f32(p[2]) * inv_a,
+                                    ];
+                                    let conv = mul_mat3(&m, rgb_lin);
+                                    dst_tile.set_pixel(
+                                        px,
+                                        py,
+                                        [
+                                            f32_to_u16(conv[0].clamp(0.0, 1.0) * a),
+                                            f32_to_u16(conv[1].clamp(0.0, 1.0) * a),
+                                            f32_to_u16(conv[2].clamp(0.0, 1.0) * a),
+                                            p[3],
+                                        ],
+                                    );
                                 }
-                                let inv_a = 1.0 / a;
-                                let rgb_lin = [
-                                    u16_to_f32(p[0]) * inv_a,
-                                    u16_to_f32(p[1]) * inv_a,
-                                    u16_to_f32(p[2]) * inv_a,
-                                ];
-                                let conv = mul_mat3(&m, rgb_lin);
-                                dst_tile.set_pixel(
-                                    px,
-                                    py,
-                                    [
-                                        f32_to_u16(conv[0].clamp(0.0, 1.0) * a),
-                                        f32_to_u16(conv[1].clamp(0.0, 1.0) * a),
-                                        f32_to_u16(conv[2].clamp(0.0, 1.0) * a),
-                                        p[3],
-                                    ],
-                                );
+                            }
+                            if let Some(after_tid) =
+                                self.router.store_mut().pool_mut().insert(dst_tile)
+                            {
+                                deltas.push(TileDelta {
+                                    coord,
+                                    before: Some(before_tid),
+                                    after: Some(after_tid),
+                                });
                             }
                         }
-                        if let Some(after_tid) = self.router.store_mut().pool_mut().insert(dst_tile)
-                        {
-                            deltas.push(TileDelta {
-                                coord,
-                                before: Some(before_tid),
-                                after: Some(after_tid),
+                        if !deltas.is_empty() {
+                            cmds.push(KernelCommand::PatchRasterTiles {
+                                layer_id: nid,
+                                deltas,
+                                source_meta: None,
                             });
                         }
                     }
-                    if !deltas.is_empty() {
-                        cmds.push(KernelCommand::PatchRasterTiles {
+                    NodeContent::Text { spec, cached_tiles } => {
+                        let mut new_spec = spec.clone();
+                        let fc = mul_mat3(&m, [spec.color[0], spec.color[1], spec.color[2]]);
+                        new_spec.color = [
+                            fc[0].clamp(0.0, 1.0),
+                            fc[1].clamp(0.0, 1.0),
+                            fc[2].clamp(0.0, 1.0),
+                            spec.color[3],
+                        ];
+                        let oc = mul_mat3(
+                            &m,
+                            [
+                                spec.outline_color[0],
+                                spec.outline_color[1],
+                                spec.outline_color[2],
+                            ],
+                        );
+                        new_spec.outline_color = [
+                            oc[0].clamp(0.0, 1.0),
+                            oc[1].clamp(0.0, 1.0),
+                            oc[2].clamp(0.0, 1.0),
+                            spec.outline_color[3],
+                        ];
+                        let mut scratch =
+                            rasterize_text_layer_to_tiles(&new_spec, self.canvas_w, self.canvas_h);
+                        let mut deltas = Vec::new();
+                        for (coord, buf) in scratch.drain() {
+                            let before = cached_tiles.get(&coord).copied();
+                            let after = self.router.store_mut().pool_mut().insert(buf);
+                            if before != after {
+                                deltas.push(TileDelta {
+                                    coord,
+                                    before,
+                                    after,
+                                });
+                            }
+                        }
+                        for (&coord, &before) in cached_tiles.iter() {
+                            if !deltas.iter().any(|d| d.coord == coord) {
+                                deltas.push(TileDelta {
+                                    coord,
+                                    before: Some(before),
+                                    after: None,
+                                });
+                            }
+                        }
+                        cmds.push(KernelCommand::MutateSceneTree(TreeOp::SetTextSpec {
+                            node_id: nid,
+                            spec: new_spec,
+                            tile_deltas: deltas,
+                        }));
+                    }
+                    NodeContent::Vector {
+                        strokes,
+                        cached_tiles,
+                    } => {
+                        let mut new_strokes = Vec::with_capacity(strokes.len());
+                        let mut ops = Vec::with_capacity(strokes.len());
+                        for st in strokes.iter() {
+                            let mut nst = st.clone();
+                            let sc = mul_mat3(&m, [st.color[0], st.color[1], st.color[2]]);
+                            nst.color = [
+                                sc[0].clamp(0.0, 1.0),
+                                sc[1].clamp(0.0, 1.0),
+                                sc[2].clamp(0.0, 1.0),
+                                st.color[3],
+                            ];
+                            ops.push(VectorOp::ReplaceStroke(nst.clone()));
+                            new_strokes.push(nst);
+                        }
+                        let mut scratch = Self::rasterize_vector_strokes_bounded_dims(
+                            &new_strokes,
+                            self.canvas_w,
+                            self.canvas_h,
+                        )
+                        .unwrap_or_default();
+                        let mut deltas = Vec::new();
+                        for (coord, buf) in scratch.drain() {
+                            let before = cached_tiles.get(&coord).copied();
+                            let after = self.router.store_mut().pool_mut().insert(buf);
+                            if before != after {
+                                deltas.push(TileDelta {
+                                    coord,
+                                    before,
+                                    after,
+                                });
+                            }
+                        }
+                        for (&coord, &before) in cached_tiles.iter() {
+                            if !deltas.iter().any(|d| d.coord == coord) {
+                                deltas.push(TileDelta {
+                                    coord,
+                                    before: Some(before),
+                                    after: None,
+                                });
+                            }
+                        }
+                        cmds.push(KernelCommand::MutateVectorStrokes {
                             layer_id: nid,
-                            deltas,
-                            source_meta: None,
+                            ops,
+                            tile_deltas: deltas,
                         });
                     }
+                    _ => {}
                 }
             }
         }
@@ -21341,10 +21574,22 @@ impl StudioController {
         }
     }
 
-    /// Returns `true` if the active document has commits beyond the last saved state.
+    fn has_pending_text_edit_changes(&self) -> bool {
+        self.text_edit.as_ref().is_some_and(|te| {
+            if te.created_new {
+                !te.working_spec.text.trim().is_empty() || te.preedit.is_some()
+            } else {
+                te.working_spec != te.original_spec || te.preedit.is_some()
+            }
+        })
+    }
+
+    /// Returns `true` if the active document has commits beyond the last saved state
+    /// or uncommitted text edits in an open canvas text session.
     #[must_use]
     pub fn has_unsaved_changes(&self) -> bool {
         self.router.store().head_commit_id("main").ok() != self.last_saved_commit_id
+            || self.has_pending_text_edit_changes()
     }
 
     /// Returns `true` if the active document or any inactive tab has unsaved commits.
@@ -24114,6 +24359,7 @@ impl StudioController {
             self.pending_close_tab_id = None;
         }
         if idx == self.active_tab_index {
+            self.text_edit = None;
             remove_tab_autosave_files(
                 &self.autosave_session_path,
                 &mut self.restored_recovery_path,
@@ -25337,6 +25583,62 @@ fn build_conflict_copy_path(original_path: &Path) -> PathBuf {
         "{stem} (conflict {stamp}-{}).{ext}",
         std::process::id()
     ))
+}
+
+fn overlay_provisional_tiles_over_rgba(
+    tiles: &HashMap<TileCoord, TileBuffer>,
+    rect: RectU32,
+    rgba: &mut [u8],
+) {
+    if tiles.is_empty() || rect.width == 0 || rect.height == 0 {
+        return;
+    }
+    let rx0 = rect.x as i32;
+    let ry0 = rect.y as i32;
+    let rx1 = rx0 + rect.width as i32;
+    let ry1 = ry0 + rect.height as i32;
+    let row_stride = rect.width as usize;
+
+    for (&coord, buf) in tiles {
+        let (ox, oy) = coord.pixel_origin();
+        let tx0 = ox.max(rx0);
+        let ty0 = oy.max(ry0);
+        let tx1 = (ox + TILE_SIZE as i32).min(rx1);
+        let ty1 = (oy + TILE_SIZE as i32).min(ry1);
+        if tx0 >= tx1 || ty0 >= ty1 {
+            continue;
+        }
+        for doc_y in ty0..ty1 {
+            let ly = (doc_y - oy) as u32;
+            let row_off = ((doc_y - ry0) as usize) * row_stride;
+            for doc_x in tx0..tx1 {
+                let lx = (doc_x - ox) as u32;
+                let sp = buf.get_pixel(lx, ly);
+                let sa = u16_to_f32(sp[3]);
+                if sa <= 1e-6 {
+                    continue;
+                }
+                let src = [u16_to_f32(sp[0]), u16_to_f32(sp[1]), u16_to_f32(sp[2]), sa];
+                let idx = (row_off + (doc_x - rx0) as usize) * 4;
+                let da = f32::from(rgba[idx + 3]) / 255.0;
+                let dst = [
+                    srgb_u8_to_linear(rgba[idx]) * da,
+                    srgb_u8_to_linear(rgba[idx + 1]) * da,
+                    srgb_u8_to_linear(rgba[idx + 2]) * da,
+                    da,
+                ];
+                let out = blend_premul_pixel(dst, src, BlendMode::Normal);
+                let out_a = out[3].clamp(0.0, 1.0);
+                if out_a > 1e-6 {
+                    let inv_a = 1.0 / out_a;
+                    rgba[idx] = linear_to_srgb_u8(out[0] * inv_a);
+                    rgba[idx + 1] = linear_to_srgb_u8(out[1] * inv_a);
+                    rgba[idx + 2] = linear_to_srgb_u8(out[2] * inv_a);
+                    rgba[idx + 3] = (out_a * 255.0 + 0.5) as u8;
+                }
+            }
+        }
+    }
 }
 
 fn format_read_lock_error_message(loc: Locale, path: &Path, err: &StorageError) -> String {

@@ -599,6 +599,9 @@ fn smudge_interpolation_binary_pen_selection_pen_gradient_and_text() {
     let [tx, ty] = ctrl.doc_to_screen(40.0, 40.0);
     ctrl.begin_pointer(tx, ty, 1.0, 80.0);
     ctrl.end_pointer();
+    assert!(ctrl.is_text_editing());
+    assert_eq!(ctrl.view_model().layers.len(), layers_before);
+    ctrl.apply_action(StudioAction::CommitTextEdit, 1440.0, 900.0);
     assert_eq!(ctrl.view_model().layers.len(), layers_before + 1);
     assert!(ctrl.view_model().active_layer.unwrap().tile_count > 0);
 }
@@ -5801,4 +5804,395 @@ fn m7_03_icc_import_export_gamut_conversion_and_cmyk_soft_proofing_work() {
     let _ = std::fs::remove_file(&out_png);
     let _ = std::fs::remove_file(&out_jpg);
     let _ = std::fs::remove_file(&out_psd);
+}
+
+#[test]
+fn review_m702_provisional_text_undo_cancel_save_ghost_preedit_rotation_and_softwrap_work() {
+    use saier_scene::{NodeContent, TextAlign, TextLayerSpec};
+    use saier_studio::text_edit::TextEditKeyAction;
+    use saier_studio::text_render::{layout_text_layer, text_hit_test_caret};
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 600,
+            height: 600,
+        },
+        1280.0,
+        800.0,
+    );
+
+    // #8: Provisional new text layer — Cancel leaves zero layers & unchanged head commit; Commit creates 1 undoable commit.
+    let head_before = ctrl.store().head_commit_id("main").unwrap();
+    let layers_before = ctrl.view_model().layers.len();
+    ctrl.apply_action(
+        StudioAction::SetTextToolContent("DraftText".to_owned()),
+        1280.0,
+        800.0,
+    );
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Text), 1280.0, 800.0);
+    let [bx, by] = ctrl.doc_to_screen(80.0, 80.0);
+    ctrl.begin_pointer(bx, by, 1.0, 10.0);
+    ctrl.end_pointer();
+    assert!(ctrl.is_text_editing());
+    assert!(ctrl.has_unsaved_changes());
+    assert_eq!(ctrl.view_model().layers.len(), layers_before);
+    assert_eq!(ctrl.store().head_commit_id("main").unwrap(), head_before);
+    ctrl.apply_action(StudioAction::CancelTextEdit, 1280.0, 800.0);
+    assert!(!ctrl.is_text_editing());
+    assert_eq!(ctrl.view_model().layers.len(), layers_before);
+    assert_eq!(ctrl.store().head_commit_id("main").unwrap(), head_before);
+
+    // Click again, replace draft text, Commit -> 1 single commit so 1 Undo deletes the new layer cleanly.
+    ctrl.begin_pointer(bx, by, 1.0, 20.0);
+    ctrl.end_pointer();
+    ctrl.apply_action(
+        StudioAction::TextEditInsert("FinalText".to_owned()),
+        1280.0,
+        800.0,
+    );
+    ctrl.apply_action(StudioAction::CommitTextEdit, 1280.0, 800.0);
+    assert_eq!(ctrl.view_model().layers.len(), layers_before + 1);
+    let text_id = ctrl.view_model().active_layer.unwrap().id;
+    ctrl.apply_action(StudioAction::Undo, 1280.0, 800.0);
+    assert_eq!(ctrl.view_model().layers.len(), layers_before);
+    ctrl.apply_action(StudioAction::Redo, 1280.0, 800.0);
+    assert_eq!(ctrl.view_model().layers.len(), layers_before + 1);
+
+    // #2: Pending edits to saved text mark dirty and auto-commit on SaveProjectAs.
+    let tmp_proj = std::env::temp_dir().join(format!(
+        "saier-review-text-save-{}.saier",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&tmp_proj);
+    ctrl.apply_action(StudioAction::SaveProjectAs(tmp_proj.clone()), 1280.0, 800.0);
+    assert!(!ctrl.has_unsaved_changes());
+
+    ctrl.apply_action(StudioAction::BeginTextEdit(text_id), 1280.0, 800.0);
+    ctrl.apply_action(
+        StudioAction::TextEditKey(TextEditKeyAction::SelectAll),
+        1280.0,
+        800.0,
+    );
+    ctrl.apply_action(
+        StudioAction::TextEditInsert("SavedInline".to_owned()),
+        1280.0,
+        800.0,
+    );
+    assert!(
+        ctrl.has_unsaved_changes(),
+        "unsaved canvas text draft must mark document dirty before clicking Done"
+    );
+    ctrl.apply_action(StudioAction::SaveProjectAs(tmp_proj.clone()), 1280.0, 800.0);
+    assert!(!ctrl.is_text_editing());
+    assert!(!ctrl.has_unsaved_changes());
+
+    let mut reloaded = StudioController::new();
+    reloaded.apply_action(
+        StudioAction::OpenExternalFile(tmp_proj.clone()),
+        1280.0,
+        800.0,
+    );
+    let saved_text = reloaded
+        .store()
+        .snapshot("main")
+        .unwrap()
+        .nodes
+        .values()
+        .find_map(|n| match &n.content {
+            NodeContent::Text { spec, .. } => Some(spec.text.clone()),
+            _ => None,
+        });
+    assert_eq!(saved_text.as_deref(), Some("SavedInline"));
+    let _ = std::fs::remove_file(&tmp_proj);
+
+    // #3: Moving text across a 256px tile boundary clears old tile with zero ghosting; #9 preedit dismissal rebuilds tiles; #10 rotation keeps visual box center fixed.
+    let tile_spec = TextLayerSpec {
+        text: "MOVE".to_owned(),
+        font_family: "Default".to_owned(),
+        font_size: 48.0,
+        color: [0.0, 0.0, 0.0, 1.0],
+        x: 60.0,
+        y: 60.0,
+        box_width: Some(260.0),
+        align: TextAlign::Left,
+        ..TextLayerSpec::default()
+    };
+    ctrl.apply_action(StudioAction::AddTextLayer(tile_spec), 1280.0, 800.0);
+    let move_id = ctrl.view_model().active_layer.unwrap().id;
+    ctrl.apply_action(StudioAction::BeginTextEdit(move_id), 1280.0, 800.0);
+
+    // Preedit click dismissal (#9)
+    ctrl.apply_action(
+        StudioAction::TextEditPreedit {
+            text: "PREEDIT_ZZZ".to_owned(),
+            start: 11,
+            length: 0,
+        },
+        1280.0,
+        800.0,
+    );
+    assert!(
+        ctrl.view_model()
+            .text_edit_overlay
+            .as_ref()
+            .unwrap()
+            .has_preedit
+    );
+    let box_pt = ctrl.doc_to_screen(68.0, 72.0);
+    ctrl.begin_pointer(box_pt[0], box_pt[1], 1.0, 100.0);
+    ctrl.end_pointer();
+    assert!(
+        !ctrl
+            .view_model()
+            .text_edit_overlay
+            .as_ref()
+            .unwrap()
+            .has_preedit
+    );
+
+    // Vacated tile clearing (#3): move from x=60 to x=360 (across x=256 boundary) while editing
+    let mut moved_spec = ctrl
+        .view_model()
+        .text_edit_overlay
+        .as_ref()
+        .unwrap()
+        .spec
+        .clone();
+    moved_spec.x = 360.0;
+    moved_spec.y = 320.0;
+    ctrl.apply_action(
+        StudioAction::UpdateActiveTextEditSpec(moved_spec),
+        1280.0,
+        800.0,
+    );
+    for px_x in [70u32, 90, 110] {
+        let [sx, sy] = ctrl.doc_to_screen(px_x as f32, 82.0);
+        let col = ctrl.sample_color_at_screen(sx, sy).unwrap();
+        let _ = col; // Paper is sampled if committed; verify composited RGBA directly in old tile
+    }
+    let rgba = ctrl.composite_committed_rgba().unwrap();
+    let old_sample = ((80 * 600 + 80) * 4) as usize;
+    assert!(
+        rgba[old_sample] > 240 && rgba[old_sample + 1] > 240 && rgba[old_sample + 2] > 235,
+        "vacated old tile at (80,80) must show clean paper, got {:?}",
+        &rgba[old_sample..old_sample + 4]
+    );
+
+    // #10: Rotation drag preserves visual box center
+    let ov_before = ctrl.view_model().text_edit_overlay.clone().unwrap();
+    let center_before = [
+        (ov_before.box_corners_screen[0][0] + ov_before.box_corners_screen[2][0]) * 0.5,
+        (ov_before.box_corners_screen[0][1] + ov_before.box_corners_screen[2][1]) * 0.5,
+    ];
+    let knob = ov_before.rotate_knob_screen;
+    ctrl.begin_pointer(knob[0], knob[1], 1.0, 200.0);
+    ctrl.move_pointer(center_before[0] + 80.0, center_before[1], 1.0, 220.0);
+    ctrl.end_pointer();
+    let ov_after = ctrl.view_model().text_edit_overlay.clone().unwrap();
+    assert!(ov_after.spec.rotation_deg.abs() > 20.0);
+    let center_after = [
+        (ov_after.box_corners_screen[0][0] + ov_after.box_corners_screen[2][0]) * 0.5,
+        (ov_after.box_corners_screen[0][1] + ov_after.box_corners_screen[2][1]) * 0.5,
+    ];
+    let shift_px = (center_after[0] - center_before[0]).hypot(center_after[1] - center_before[1]);
+    assert!(
+        shift_px < 1.5,
+        "rotation drag shifted box center by {shift_px:.2}px"
+    );
+    ctrl.apply_action(StudioAction::CommitTextEdit, 1280.0, 800.0);
+
+    // #11: Soft-wrap caret preserves visual line 2 at shared byte boundary
+    let wrap_spec = TextLayerSpec {
+        text: "AAAA BBBB".to_owned(),
+        font_family: "Default".to_owned(),
+        font_size: 24.0,
+        box_width: Some(80.0),
+        ..TextLayerSpec::default()
+    };
+    let wrap_layout = layout_text_layer(&wrap_spec);
+    assert!(
+        wrap_layout.lines.len() >= 2,
+        "expected soft wrap into >=2 lines, got {}",
+        wrap_layout.lines.len()
+    );
+    let l1_start = wrap_layout.lines[1].byte_start;
+    let first_glyph_l1 = &wrap_layout.glyphs[wrap_layout.lines[1].glyph_range.clone()][0];
+    let click_l1_start = [
+        wrap_layout.lines[1].origin_x + 1.0,
+        first_glyph_l1.local_y + 4.0,
+    ];
+    let (hit_idx, prefer_downstream) =
+        text_hit_test_caret(&wrap_spec, &wrap_layout, click_l1_start);
+    assert_eq!(hit_idx, l1_start);
+    assert!(
+        prefer_downstream,
+        "clicking start of wrapped line 2 must set downstream affinity"
+    );
+    let mut wrap_session = saier_studio::text_edit::TextEditSession::new(
+        saier_scene::NodeId(999),
+        wrap_spec.clone(),
+        false,
+        std::collections::HashMap::new(),
+    );
+    wrap_session.caret = hit_idx;
+    wrap_session.anchor = hit_idx;
+    wrap_session.caret_affinity_downstream = prefer_downstream;
+    assert!(wrap_session.handle_key(TextEditKeyAction::End { extend: false }, &wrap_layout));
+    assert_eq!(wrap_session.caret, wrap_layout.lines[1].byte_end);
+}
+
+#[test]
+fn review_m703_picker_gamut_parity_and_text_vector_conversion_work() {
+    use saier_scene::{ColorGamut, NodeContent, TextLayerSpec};
+    use saier_storage::encode_rgba8_to_png_with_profile;
+
+    // #7: In a Display P3 document, painting with sRGB picker [1, 0, 0, 1] produces the same working RGB as an sRGB red PNG AND eyedropper reads back [1, 0, 0, 1].
+    let p3_png = encode_rgba8_to_png_with_profile(
+        &[255u8, 0, 0, 255].repeat(16 * 16),
+        16,
+        16,
+        false,
+        false,
+        300.0,
+        ColorGamut::DisplayP3,
+        None,
+    )
+    .unwrap();
+    let tmp_p3 = std::env::temp_dir().join(format!("saier-review-p3-{}.png", std::process::id()));
+    std::fs::write(&tmp_p3, &p3_png).unwrap();
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::OpenExternalFile(tmp_p3.clone()),
+        1280.0,
+        800.0,
+    );
+    let _ = std::fs::remove_file(&tmp_p3);
+    assert_eq!(ctrl.document_gamut(), ColorGamut::DisplayP3);
+
+    ctrl.apply_action(StudioAction::AddRasterLayer, 1280.0, 800.0);
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1280.0, 800.0);
+    ctrl.apply_action(StudioAction::SetRadius(8.0), 1280.0, 800.0);
+    ctrl.apply_action(StudioAction::SetOpacity(1.0), 1280.0, 800.0);
+    ctrl.apply_action(StudioAction::SetColor([1.0, 0.0, 0.0, 1.0]), 1280.0, 800.0);
+    let [sx, sy] = ctrl.doc_to_screen(8.0, 8.0);
+    ctrl.begin_pointer(sx, sy, 1.0, 10.0);
+    ctrl.end_pointer();
+
+    let snap_p3 = ctrl.store().snapshot("main").unwrap();
+    let active_lid = ctrl.view_model().active_layer.unwrap().id;
+    let tid = *snap_p3
+        .node(active_lid)
+        .unwrap()
+        .tiles()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap();
+    let px = ctrl.store().pool().get(tid).unwrap().get_pixel(8, 8);
+    let expected_p3_red =
+        saier_scene::gamut_to_gamut_matrix(ColorGamut::Srgb, ColorGamut::DisplayP3);
+    let stored_r = saier_scene::u16_to_f32(px[0]);
+    let stored_g = saier_scene::u16_to_f32(px[1]);
+    assert!(
+        (stored_r - expected_p3_red[0][0]).abs() < 0.02
+            && (stored_g - expected_p3_red[1][0]).abs() < 0.02,
+        "expected sRGB red converted to Display P3 working color ({:.3}, {:.3}), got ({:.3}, {:.3})",
+        expected_p3_red[0][0],
+        expected_p3_red[1][0],
+        stored_r,
+        stored_g
+    );
+    let sampled_srgb = ctrl.sample_color_at_screen(sx, sy).unwrap();
+    assert!(
+        (sampled_srgb[0] - 1.0).abs() < 0.03 && sampled_srgb[1] < 0.04,
+        "eyedropper on Display P3 stroke painted with sRGB red should return sRGB red, got {sampled_srgb:?}"
+    );
+
+    // #6: Convert Working Color Profile converts Text & Vector colors and tiles in the same transaction.
+    let text_spec = TextLayerSpec {
+        text: "Color".to_owned(),
+        color: [1.0, 0.0, 0.0, 1.0],
+        outline_color: [0.0, 1.0, 0.0, 1.0],
+        x: 4.0,
+        y: 4.0,
+        font_size: 16.0,
+        ..TextLayerSpec::default()
+    };
+    ctrl.apply_action(StudioAction::AddTextLayer(text_spec), 1280.0, 800.0);
+    let text_id = ctrl.view_model().active_layer.unwrap().id;
+
+    ctrl.apply_action(StudioAction::AddVectorLayer, 1280.0, 800.0);
+    let vlid = ctrl.view_model().active_layer.unwrap().id;
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1280.0, 800.0);
+    let [v0x, v0y] = ctrl.doc_to_screen(2.0, 2.0);
+    let [v1x, v1y] = ctrl.doc_to_screen(12.0, 12.0);
+    ctrl.begin_pointer(v0x, v0y, 1.0, 30.0);
+    ctrl.move_pointer(v1x, v1y, 1.0, 40.0);
+    ctrl.end_pointer();
+
+    let text_before_r = match &ctrl
+        .store()
+        .snapshot("main")
+        .unwrap()
+        .node(text_id)
+        .unwrap()
+        .content
+    {
+        NodeContent::Text { spec, .. } => spec.color[0],
+        _ => panic!("expected text"),
+    };
+    let vec_before_r = match &ctrl
+        .store()
+        .snapshot("main")
+        .unwrap()
+        .node(vlid)
+        .unwrap()
+        .content
+    {
+        NodeContent::Vector { strokes, .. } => strokes[0].color[0],
+        _ => panic!("expected vector"),
+    };
+
+    ctrl.apply_action(
+        StudioAction::SetDocumentColorGamut {
+            gamut: ColorGamut::AdobeRgb,
+            convert_pixels: true,
+        },
+        1280.0,
+        800.0,
+    );
+    let snap_adobe = ctrl.store().snapshot("main").unwrap();
+    let text_after_r = match &snap_adobe.node(text_id).unwrap().content {
+        NodeContent::Text { spec, .. } => spec.color[0],
+        _ => panic!("expected text"),
+    };
+    let vec_after_r = match &snap_adobe.node(vlid).unwrap().content {
+        NodeContent::Vector { strokes, .. } => strokes[0].color[0],
+        _ => panic!("expected vector"),
+    };
+    assert!(
+        (text_after_r - text_before_r).abs() > 0.05,
+        "text layer color should convert from DisplayP3 ({text_before_r}) to AdobeRgb ({text_after_r})"
+    );
+    assert!(
+        (vec_after_r - vec_before_r).abs() > 0.05,
+        "vector stroke color should convert from DisplayP3 ({vec_before_r}) to AdobeRgb ({vec_after_r})"
+    );
+
+    ctrl.apply_action(StudioAction::Undo, 1280.0, 800.0);
+    assert_eq!(ctrl.document_gamut(), ColorGamut::DisplayP3);
+    let text_undone_r = match &ctrl
+        .store()
+        .snapshot("main")
+        .unwrap()
+        .node(text_id)
+        .unwrap()
+        .content
+    {
+        NodeContent::Text { spec, .. } => spec.color[0],
+        _ => panic!("expected text"),
+    };
+    assert!((text_undone_r - text_before_r).abs() < 1e-5);
 }

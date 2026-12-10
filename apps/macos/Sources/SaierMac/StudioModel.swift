@@ -262,6 +262,58 @@ struct MacBlenderBridgeView: Codable, Equatable, Sendable {
     }
 }
 
+struct MacTextEditOverlay: Codable, Equatable, Sendable {
+    var layerId: UInt64
+    var boxCornersScreen: [[Float]]
+    var rotateKnobScreen: [Float]
+    var caretScreen: [[Float]]
+    var selectionQuadsScreen: [[[Float]]]
+    var preeditQuadsScreen: [[[Float]]]
+    var imeRectScreen: [Float]
+    var hasPreedit: Bool
+    var hasSelection: Bool
+    var selectedText: String?
+    var text: String
+    var fontFamily: String
+    var fontSize: Float
+    var fontWeight: UInt16
+    var italic: Bool
+    var align: String
+    var vertical: Bool
+    var letterSpacing: Float
+    var lineHeight: Float
+    var outlineWidth: Float
+    var rotationDeg: Float
+    var flipX: Bool
+    var flipY: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case layerId = "layer_id"
+        case boxCornersScreen = "box_corners_screen"
+        case rotateKnobScreen = "rotate_knob_screen"
+        case caretScreen = "caret_screen"
+        case selectionQuadsScreen = "selection_quads_screen"
+        case preeditQuadsScreen = "preedit_quads_screen"
+        case imeRectScreen = "ime_rect_screen"
+        case hasPreedit = "has_preedit"
+        case hasSelection = "has_selection"
+        case selectedText = "selected_text"
+        case text
+        case fontFamily = "font_family"
+        case fontSize = "font_size"
+        case fontWeight = "font_weight"
+        case italic
+        case align
+        case vertical
+        case letterSpacing = "letter_spacing"
+        case lineHeight = "line_height"
+        case outlineWidth = "outline_width"
+        case rotationDeg = "rotation_deg"
+        case flipX = "flip_x"
+        case flipY = "flip_y"
+    }
+}
+
 struct MacStudioSnapshot: Codable, Equatable, Sendable {
     var revision: UInt64 = 0
     var locale: String = "zh-CN"
@@ -392,6 +444,7 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
     var rulerDragActive: Bool = false
     var rulerHandleHovered: Bool = false
     var focusedRulerLayerId: UInt64? = nil
+    var textEditOverlay: MacTextEditOverlay? = nil
 
     enum CodingKeys: String, CodingKey {
         case revision
@@ -523,6 +576,7 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
         case rulerDragActive = "ruler_drag_active"
         case rulerHandleHovered = "ruler_handle_hovered"
         case focusedRulerLayerId = "focused_ruler_layer_id"
+        case textEditOverlay = "text_edit_overlay"
     }
 }
 
@@ -2634,6 +2688,30 @@ final class StudioModel {
 
     func clearRecentArtworks() { dispatch(["type": "clear_recent_artworks"]) }
     func pruneMissingRecentArtworks() { dispatch(["type": "prune_missing_recent_artworks"]) }
+
+    func beginTextEdit(_ id: UInt64) { dispatch(["type": "begin_text_edit", "id": id]) }
+    func commitTextEdit() { dispatch(["type": "commit_text_edit"]) }
+    func cancelTextEdit() { dispatch(["type": "cancel_text_edit"]) }
+    func textEditInsert(_ text: String) { dispatch(["type": "text_edit_insert", "text": text]) }
+    func textEditPreedit(_ text: String, start: Int, length: Int) {
+        dispatch(["type": "text_edit_preedit", "text": text, "start": start, "length": length])
+    }
+    func textEditKey(_ key: String, extend: Bool = false) {
+        dispatch(["type": "text_edit_key", "key": key, "extend": extend])
+    }
+    func updateActiveTextEditSpec(
+        fontWeight: UInt16? = nil,
+        italic: Bool? = nil,
+        align: String? = nil,
+        vertical: Bool? = nil
+    ) {
+        var payload: [String: Any] = ["type": "update_active_text_edit_spec"]
+        if let fontWeight { payload["font_weight"] = Int(fontWeight) }
+        if let italic { payload["italic"] = italic }
+        if let align { payload["align"] = align }
+        if let vertical { payload["vertical"] = vertical }
+        dispatch(payload)
+    }
 
     @discardableResult
     func triggerKeyChord(code: String, cmd: Bool = false, shift: Bool = false, alt: Bool = false) -> Bool {

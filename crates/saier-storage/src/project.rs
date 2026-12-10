@@ -50,6 +50,8 @@ struct PersistedMeta {
     next_node_id: u64,
     next_stroke_id: u64,
     next_revision_id: u64,
+    #[serde(default)]
+    color_managed: bool,
 }
 
 #[derive(Deserialize)]
@@ -594,6 +596,7 @@ impl SaierProjectDb {
             next_node_id: counters.next_node_id,
             next_stroke_id: counters.next_stroke_id,
             next_revision_id: counters.next_revision_id,
+            color_managed: true,
         };
         let meta_json = serde_json::to_string(&meta)?;
         tx.execute(
@@ -682,6 +685,22 @@ impl SaierProjectDb {
                 continue;
             }
             let pc: PersistedCommit = serde_json::from_str(trimmed)?;
+            let mut snapshot = from_persisted_snapshot(pc.snapshot);
+            if !meta.color_managed
+                && matches!(
+                    snapshot.color_profile,
+                    ColorProfile::LinearRgba16 {
+                        gamut: saier_scene::ColorGamut::DisplayP3
+                    }
+                )
+            {
+                // Legacy `.saier` files saved before M7-03 stored DisplayP3 metadata while
+                // treating pixel values as implicit sRGB; normalize every snapshot in the DAG
+                // so reopening preserves its appearance and exports with an sRGB ICC profile.
+                snapshot.color_profile = ColorProfile::LinearRgba16 {
+                    gamut: saier_scene::ColorGamut::Srgb,
+                };
+            }
             commits.insert(
                 pc.id,
                 CommitNode {
@@ -691,7 +710,7 @@ impl SaierProjectDb {
                     label: pc.label,
                     author: pc.author,
                     command: pc.command,
-                    snapshot: from_persisted_snapshot(pc.snapshot),
+                    snapshot,
                 },
             );
         }

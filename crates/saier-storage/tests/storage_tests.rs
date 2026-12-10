@@ -1598,3 +1598,112 @@ fn codex_psd_metric_unit_dpi_and_paper_texture_bake() {
         "expected baked paper texture variation in PSD layer alpha, min={min_a}, max={max_a}"
     );
 }
+
+#[test]
+fn png_jpeg_and_psd_embed_and_extract_icc_profiles_accurately() {
+    use saier_scene::{build_icc_profile_bytes, ParsedIccProfile};
+    use saier_storage::{
+        decode_image_file_with_icc, decode_psd_bytes, encode_psd_bytes,
+        encode_rgba8_to_jpeg_with_profile, encode_rgba8_to_png_with_profile,
+        extract_jpeg_icc_profile,
+    };
+
+    // 1. PNG Display P3 + Adobe RGB ICC roundtrip
+    let rgba = vec![
+        255, 40, 20, 255, 20, 220, 30, 255, 10, 40, 240, 255, 250, 250, 250, 255,
+    ];
+    for gamut in [ColorGamut::DisplayP3, ColorGamut::AdobeRgb] {
+        let png_bytes =
+            encode_rgba8_to_png_with_profile(&rgba, 2, 2, false, false, 300.0, gamut, None)
+                .unwrap();
+        let tmp_png = std::env::temp_dir().join(format!(
+            "saier-icc-test-{}-{gamut:?}.png",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_png, &png_bytes).unwrap();
+        let decoded = decode_image_file_with_icc(&tmp_png).unwrap();
+        let _ = std::fs::remove_file(&tmp_png);
+        assert_eq!(decoded.gamut, gamut);
+        assert!(decoded.icc_profile.is_some());
+        assert_eq!(decoded.rgba8, rgba);
+    }
+
+    // 2. JPEG APP2 ICC embed & extract roundtrip
+    let jpg_bytes =
+        encode_rgba8_to_jpeg_with_profile(&rgba, 2, 2, 92, 300.0, ColorGamut::DisplayP3, None)
+            .unwrap();
+    let extracted_jpg_icc =
+        extract_jpeg_icc_profile(&jpg_bytes).expect("JPEG must contain APP2 ICC");
+    let parsed_jpg_icc = ParsedIccProfile::parse(&extracted_jpg_icc).unwrap();
+    assert_eq!(parsed_jpg_icc.classify_gamut(), Some(ColorGamut::DisplayP3));
+    assert_eq!(
+        extracted_jpg_icc,
+        build_icc_profile_bytes(ColorGamut::DisplayP3)
+    );
+
+    // 3. PSD 0x040F ICC embed & decode roundtrip for AdobeRgb
+    let mut store = DocumentStore::new(
+        16,
+        16,
+        ColorProfile::LinearRgba16 {
+            gamut: ColorGamut::AdobeRgb,
+        },
+    );
+    let lid = store.alloc_node_id();
+    let mut tile = TileBuffer::new_empty();
+    for y in 0..16 {
+        for x in 0..16 {
+            // Pure Adobe RGB saturated red [1.0, 0.0, 0.0]
+            tile.set_pixel(x, y, [65_535, 0, 0, 65_535]);
+        }
+    }
+    let tid = store.pool_mut().insert(tile).unwrap();
+    store
+        .commit(
+            "main",
+            "AdobeRGB PSD test",
+            AuthorKind::Human,
+            KernelCommand::Transaction {
+                label: "AdobeRGB".to_owned(),
+                author: AuthorKind::Human,
+                commands: vec![
+                    KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                        id: lid,
+                        parent: NodeId(0),
+                        index: None,
+                        name: "Layer".to_owned(),
+                        kind: NodeKind::Raster,
+                        semantic: SemanticMeta::default(),
+                    }),
+                    KernelCommand::PatchRasterTiles {
+                        layer_id: lid,
+                        deltas: vec![saier_command::TileDelta {
+                            coord: TileCoord { x: 0, y: 0 },
+                            before: None,
+                            after: Some(tid),
+                        }],
+                        source_meta: None,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+    let psd_bytes = encode_psd_bytes(&store.snapshot("main").unwrap(), store.pool()).unwrap();
+    let decoded_psd = decode_psd_bytes(&psd_bytes).unwrap();
+    let snap = decoded_psd.snapshot("main").unwrap();
+    assert_eq!(snap.color_profile.gamut(), ColorGamut::AdobeRgb);
+    let dec_lid = snap.node(snap.root_id).unwrap().children[0];
+    let dec_tid = *snap
+        .node(dec_lid)
+        .unwrap()
+        .tiles()
+        .unwrap()
+        .get(&TileCoord { x: 0, y: 0 })
+        .unwrap();
+    let px = decoded_psd.pool().get(dec_tid).unwrap().get_pixel(4, 4);
+    assert!(
+        px[0] > 64_000 && px[1] < 1000 && px[2] < 1000,
+        "unexpected px={px:?}"
+    );
+}

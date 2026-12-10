@@ -601,16 +601,19 @@ impl DocumentStore {
         let mut nodes = (*snapshot.nodes).clone();
         let mut canvas_size = snapshot.canvas_size;
         let mut dpi = snapshot.dpi;
+        let mut color_profile = snapshot.color_profile;
         self.apply_command_to_map(
             &mut nodes,
             snapshot.root_id,
             &mut canvas_size,
             &mut dpi,
+            &mut color_profile,
             command,
         )?;
         snapshot.nodes = Arc::new(nodes);
         snapshot.canvas_size = canvas_size;
         snapshot.dpi = dpi;
+        snapshot.color_profile = color_profile;
         Ok(())
     }
 
@@ -620,6 +623,7 @@ impl DocumentStore {
         root_id: NodeId,
         canvas_size: &mut (u32, u32),
         dpi: &mut f32,
+        color_profile: &mut ColorProfile,
         command: &KernelCommand,
     ) -> Result<(), CommandError> {
         match command {
@@ -751,9 +755,21 @@ impl DocumentStore {
                     300.0
                 };
             }
+            KernelCommand::SetColorProfile {
+                color_profile: next_profile,
+            } => {
+                *color_profile = *next_profile;
+            }
             KernelCommand::Transaction { commands, .. } => {
                 for cmd in commands {
-                    self.apply_command_to_map(nodes, root_id, canvas_size, dpi, cmd)?;
+                    self.apply_command_to_map(
+                        nodes,
+                        root_id,
+                        canvas_size,
+                        dpi,
+                        color_profile,
+                        cmd,
+                    )?;
                 }
             }
         }

@@ -16,6 +16,16 @@ struct PresentUniforms {
     overview_size: vec2<f32>,
     atlas_lod_switch: f32,
     _pad2: f32,
+    work_to_output_row0: vec4<f32>,
+    work_to_output_row1: vec4<f32>,
+    work_to_output_row2: vec4<f32>,
+    work_to_srgb_row0: vec4<f32>,
+    work_to_srgb_row1: vec4<f32>,
+    work_to_srgb_row2: vec4<f32>,
+    srgb_to_work_row0: vec4<f32>,
+    srgb_to_work_row1: vec4<f32>,
+    srgb_to_work_row2: vec4<f32>,
+    color_meta: vec4<u32>,
 };
 
 @group(0) @binding(0) var<uniform> u: PresentUniforms;
@@ -42,6 +52,146 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
     return out;
 }
 
+fn srgb_to_linear_vec3(v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        srgb_to_linear_channel(v.r),
+        srgb_to_linear_channel(v.g),
+        srgb_to_linear_channel(v.b)
+    );
+}
+
+fn linear_to_srgb_vec3(v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        linear_to_srgb_channel(v.r),
+        linear_to_srgb_channel(v.g),
+        linear_to_srgb_channel(v.b)
+    );
+}
+
+fn mul_rows(r0: vec3<f32>, r1: vec3<f32>, r2: vec3<f32>, v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(dot(r0, v), dot(r1, v), dot(r2, v));
+}
+
+fn eval_cmyk_soft_proof(lin_work: vec3<f32>, profile_id: u32, flags: u32) -> vec4<f32> {
+    let lin_srgb = mul_rows(
+        u.work_to_srgb_row0.xyz,
+        u.work_to_srgb_row1.xyz,
+        u.work_to_srgb_row2.xyz,
+        lin_work
+    );
+    let wide_clip = lin_srgb.r < -0.008 || lin_srgb.g < -0.008 || lin_srgb.b < -0.008
+        || lin_srgb.r > 1.008 || lin_srgb.g > 1.008 || lin_srgb.b > 1.008;
+    if (profile_id == 0u) {
+        return vec4<f32>(lin_work, select(0.0, 1.0, wide_clip));
+    }
+
+    var paper_white = vec3<f32>(0.955, 0.945, 0.915);
+    var c_prim = vec3<f32>(0.004, 0.345, 0.720);
+    var m_prim = vec3<f32>(0.680, 0.018, 0.240);
+    var y_prim = vec3<f32>(0.910, 0.800, 0.006);
+    var my_prim = vec3<f32>(0.620, 0.025, 0.012);
+    var cy_prim = vec3<f32>(0.005, 0.275, 0.045);
+    var cm_prim = vec3<f32>(0.028, 0.026, 0.265);
+    var cmy_prim = vec3<f32>(0.022, 0.020, 0.022);
+    var black_floor = vec3<f32>(0.012, 0.011, 0.011);
+    var tac_limit = 3.10;
+    var gcr_start = 0.14;
+    var max_k = 0.92;
+
+    if (profile_id == 2u) {
+        paper_white = vec3<f32>(0.940, 0.930, 0.905);
+        c_prim = vec3<f32>(0.005, 0.330, 0.700);
+        m_prim = vec3<f32>(0.670, 0.020, 0.215);
+        y_prim = vec3<f32>(0.900, 0.785, 0.008);
+        my_prim = vec3<f32>(0.610, 0.028, 0.014);
+        cy_prim = vec3<f32>(0.007, 0.265, 0.042);
+        cm_prim = vec3<f32>(0.026, 0.025, 0.250);
+        cmy_prim = vec3<f32>(0.020, 0.019, 0.021);
+        black_floor = vec3<f32>(0.011, 0.010, 0.010);
+        tac_limit = 3.00;
+        gcr_start = 0.12;
+        max_k = 0.93;
+    } else if (profile_id == 3u) {
+        paper_white = vec3<f32>(0.920, 0.905, 0.865);
+        c_prim = vec3<f32>(0.008, 0.310, 0.640);
+        m_prim = vec3<f32>(0.640, 0.024, 0.210);
+        y_prim = vec3<f32>(0.875, 0.760, 0.012);
+        my_prim = vec3<f32>(0.585, 0.032, 0.016);
+        cy_prim = vec3<f32>(0.010, 0.245, 0.045);
+        cm_prim = vec3<f32>(0.032, 0.028, 0.230);
+        cmy_prim = vec3<f32>(0.026, 0.024, 0.025);
+        black_floor = vec3<f32>(0.015, 0.014, 0.013);
+        tac_limit = 2.85;
+        gcr_start = 0.15;
+        max_k = 0.90;
+    } else if (profile_id == 4u) {
+        paper_white = vec3<f32>(0.845, 0.820, 0.750);
+        c_prim = vec3<f32>(0.022, 0.250, 0.480);
+        m_prim = vec3<f32>(0.505, 0.045, 0.180);
+        y_prim = vec3<f32>(0.760, 0.650, 0.025);
+        my_prim = vec3<f32>(0.460, 0.052, 0.030);
+        cy_prim = vec3<f32>(0.024, 0.200, 0.062);
+        cm_prim = vec3<f32>(0.045, 0.042, 0.185);
+        cmy_prim = vec3<f32>(0.042, 0.040, 0.040);
+        black_floor = vec3<f32>(0.032, 0.030, 0.028);
+        tac_limit = 2.35;
+        gcr_start = 0.10;
+        max_k = 0.85;
+    }
+
+    var work_srgb = clamp(lin_srgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    if ((flags & 4u) != 0u) {
+        let luma = dot(work_srgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        work_srgb = vec3<f32>(luma) + (work_srgb - vec3<f32>(luma)) * 0.88;
+    }
+
+    let c0 = 1.0 - pow(clamp(work_srgb.r, 0.0, 1.0), 1.0 / 2.2);
+    let m0 = 1.0 - pow(clamp(work_srgb.g, 0.0, 1.0), 1.0 / 2.2);
+    let y0 = 1.0 - pow(clamp(work_srgb.b, 0.0, 1.0), 1.0 / 2.2);
+
+    let k_min = min(c0, min(m0, y0));
+    let k = clamp((k_min - gcr_start) / (1.0 - gcr_start), 0.0, 1.0) * max_k;
+    let denom = max(1.0 - k, 0.05);
+    var c = clamp((c0 - k * 0.85) / denom, 0.0, 1.0);
+    var m = clamp((m0 - k * 0.85) / denom, 0.0, 1.0);
+    var y = clamp((y0 - k * 0.85) / denom, 0.0, 1.0);
+
+    let cmy_sum = c + m + y;
+    let cmy_budget = max(tac_limit - k, 0.1);
+    if (cmy_sum > cmy_budget) {
+        let sc = cmy_budget / cmy_sum;
+        c *= sc;
+        m *= sc;
+        y *= sc;
+    }
+
+    let white_corner = select(vec3<f32>(1.0), paper_white, (flags & 2u) != 0u);
+    let x00 = mix(white_corner, c_prim, c);
+    let x10 = mix(m_prim, cm_prim, c);
+    let x01 = mix(y_prim, cy_prim, c);
+    let x11 = mix(my_prim, cmy_prim, c);
+    let xy0 = mix(x00, x10, m);
+    let xy1 = mix(x01, x11, m);
+    let press_cmy = mix(xy0, xy1, y);
+    var sim_srgb = mix(press_cmy, black_floor, k);
+
+    if ((flags & 2u) == 0u) {
+        sim_srgb = clamp(sim_srgb / paper_white, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+
+    let delta = length(lin_srgb - sim_srgb);
+    let max_c = max(lin_srgb.r, max(lin_srgb.g, lin_srgb.b));
+    let min_c = min(lin_srgb.r, min(lin_srgb.g, lin_srgb.b));
+    let oog = wide_clip || (delta > 0.20 && (max_c - min_c) > 0.35);
+
+    let sim_work = mul_rows(
+        u.srgb_to_work_row0.xyz,
+        u.srgb_to_work_row1.xyz,
+        u.srgb_to_work_row2.xyz,
+        sim_srgb
+    );
+    return vec4<f32>(sim_work, select(0.0, 1.0, oog));
+}
 fn over_linear_premul(dst: vec3<f32>, src: vec4<f32>, surface_is_srgb: u32) -> vec3<f32> {
     let a = clamp(src.a, 0.0, 1.0);
     if (a <= 0.0) {
@@ -354,6 +504,35 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (u.show_proposal != 0u && u.proposal_opacity > 0.0) {
             let prop_scaled = proposal * clamp(u.proposal_opacity, 0.0, 1.0);
             color = over_linear_premul(color, prop_scaled, u.surface_is_srgb);
+        }
+    }
+
+    if (u.color_meta.w != 0u) {
+        var lin_work = select(srgb_to_linear_vec3(color), color, u.surface_is_srgb != 0u);
+        let proof_id = u.color_meta.x;
+        let flags = u.color_meta.y;
+        var out_of_gamut = false;
+        if (proof_id != 0u || (flags & 1u) != 0u) {
+            let proof_res = eval_cmyk_soft_proof(lin_work, proof_id, flags);
+            if (proof_id != 0u) {
+                lin_work = proof_res.xyz;
+            }
+            out_of_gamut = proof_res.w > 0.5;
+        }
+        var lin_out = mul_rows(
+            u.work_to_output_row0.xyz,
+            u.work_to_output_row1.xyz,
+            u.work_to_output_row2.xyz,
+            lin_work
+        );
+        if ((flags & 1u) != 0u && out_of_gamut) {
+            lin_out = mix(lin_out, vec3<f32>(0.18, 0.21, 0.26), 0.78);
+        }
+        if (u.color_meta.z == 2u) {
+            color = lin_out;
+        } else {
+            let clamped = clamp(lin_out, vec3<f32>(0.0), vec3<f32>(1.0));
+            color = select(linear_to_srgb_vec3(clamped), clamped, u.surface_is_srgb != 0u);
         }
     }
 

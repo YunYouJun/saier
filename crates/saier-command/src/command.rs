@@ -156,6 +156,9 @@ pub enum KernelCommand {
     SetCanvasDpi {
         dpi: f32,
     },
+    SetColorProfile {
+        color_profile: saier_scene::ColorProfile,
+    },
     Transaction {
         label: String,
         author: AuthorKind,

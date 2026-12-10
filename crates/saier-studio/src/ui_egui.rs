@@ -10,8 +10,9 @@ use egui::{
 
 use saier_brush::{BrushTextureKind, GlobalPressureCurve, LiquifyMode, PressureCurvePreset};
 use saier_scene::{
-    build_curve_lut, linear_to_srgb_u8, AdjustmentSpec, BlendMode, NodeId, RulerLayerKind,
-    SelectionOp, SemanticRole, TextAlign, TextLayerSpec, TextOrientation,
+    build_curve_lut, linear_to_srgb_u8, AdjustmentSpec, BlendMode, ColorGamut, NodeId,
+    RulerLayerKind, SelectionOp, SemanticRole, SoftProofProfile, TextAlign, TextLayerSpec,
+    TextOrientation,
 };
 use saier_studio::controller::{
     ActivePopover, ActiveTool, LiveStrokeOverlayData, ReplaySource, SampleSourceMode, StudioAction,
@@ -964,7 +965,7 @@ pub fn render_ui(
         .exact_size(24.0)
         .frame(bar_frame(&p, false, ppp))
         .show(ui, |ui| {
-            render_bottom_status_bar(ui, &p, vm);
+            render_bottom_status_bar(ui, &p, vm, &mut actions);
         });
 
     // 3. Far-Side Vertical Tool Strip (Left or Right depending on WorkspaceLayout)
@@ -1705,7 +1706,12 @@ fn render_top_toolbar(
     });
 }
 
-fn render_bottom_status_bar(ui: &mut Ui, p: &ThemePalette, vm: &StudioViewModel) {
+fn render_bottom_status_bar(
+    ui: &mut Ui,
+    p: &ThemePalette,
+    vm: &StudioViewModel,
+    actions: &mut Vec<StudioAction>,
+) {
     let loc = vm.locale;
     let total_w = ui.available_width();
     let show_hints = total_w >= 1040.0;
@@ -1804,6 +1810,45 @@ fn render_bottom_status_bar(ui: &mut Ui, p: &ThemePalette, vm: &StudioViewModel)
             }
 
             if show_coords {
+                let gamut_badge = match vm.document_gamut {
+                    ColorGamut::Srgb => "sRGB",
+                    ColorGamut::DisplayP3 => "P3",
+                    ColorGamut::AdobeRgb => "AdobeRGB",
+                    ColorGamut::Rec2020 => "Rec.2020",
+                };
+                let proof_txt = if vm.soft_proof.profile != SoftProofProfile::Off {
+                    if vm.soft_proof.gamut_warning {
+                        format!("{gamut_badge} · CMYK⚠")
+                    } else {
+                        format!("{gamut_badge} · CMYK")
+                    }
+                } else if vm.soft_proof.gamut_warning {
+                    format!("{gamut_badge} · ⚠")
+                } else {
+                    gamut_badge.to_owned()
+                };
+                let proof_col = if vm.soft_proof.profile != SoftProofProfile::Off
+                    || vm.soft_proof.gamut_warning
+                {
+                    p.accent
+                } else {
+                    p.text_muted
+                };
+                if ui
+                    .small_button(
+                        RichText::new(proof_txt)
+                            .monospace()
+                            .size(10.5)
+                            .color(proof_col),
+                    )
+                    .on_hover_text(loc.pick(
+                        "点击开关 CMYK 软打样（完整配置请见 视图 → 色彩管理与校样）",
+                        "Click to toggle CMYK Soft Proofing (View -> Color Management)",
+                    ))
+                    .clicked()
+                {
+                    actions.push(StudioAction::ToggleSoftProof);
+                }
                 let coord_txt = match vm.cursor_doc_pos {
                     Some([dx, dy]) => format!("({dx:.0}, {dy:.0})"),
                     None => "(--, --)".to_owned(),

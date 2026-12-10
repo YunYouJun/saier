@@ -5686,3 +5686,119 @@ fn m7_02_on_canvas_text_editing_ime_handles_and_roundtrip_work() {
     assert!(!reloaded.is_text_editing());
     assert_eq!(reloaded.view_model().layers.len(), count_before_empty);
 }
+
+#[test]
+fn m7_03_icc_import_export_gamut_conversion_and_cmyk_soft_proofing_work() {
+    use saier_scene::{ColorGamut, ParsedIccProfile, SoftProofProfile};
+    use saier_storage::{
+        decode_image_file_with_icc, decode_psd_bytes, encode_rgba8_to_png_with_profile,
+        extract_jpeg_icc_profile,
+    };
+
+    // 1. Open a Display P3 PNG with embedded ICC -> document keeps Display P3 gamut
+    let p3_png = encode_rgba8_to_png_with_profile(
+        &vec![
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 40, 255, 255, 250, 250, 250, 255,
+        ],
+        2,
+        2,
+        false,
+        false,
+        300.0,
+        ColorGamut::DisplayP3,
+        None,
+    )
+    .unwrap();
+    let p3_path = std::env::temp_dir().join(format!("saier-m703-p3-{}.png", std::process::id()));
+    std::fs::write(&p3_path, &p3_png).unwrap();
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::OpenExternalFile(p3_path.clone()),
+        1280.0,
+        800.0,
+    );
+    let _ = std::fs::remove_file(&p3_path);
+    assert_eq!(ctrl.document_gamut(), ColorGamut::DisplayP3);
+    assert_eq!(ctrl.view_model().document_gamut, ColorGamut::DisplayP3);
+
+    // 2. Convert working gamut Display P3 -> sRGB (undoable)
+    ctrl.apply_action(
+        StudioAction::SetDocumentColorGamut {
+            gamut: ColorGamut::Srgb,
+            convert_pixels: true,
+        },
+        1280.0,
+        800.0,
+    );
+    assert_eq!(ctrl.document_gamut(), ColorGamut::Srgb);
+    ctrl.apply_action(StudioAction::Undo, 1280.0, 800.0);
+    assert_eq!(ctrl.document_gamut(), ColorGamut::DisplayP3);
+    ctrl.apply_action(StudioAction::Redo, 1280.0, 800.0);
+    assert_eq!(ctrl.document_gamut(), ColorGamut::Srgb);
+
+    // Switch to Adobe RGB before exporting with soft proof enabled
+    ctrl.apply_action(
+        StudioAction::SetDocumentColorGamut {
+            gamut: ColorGamut::AdobeRgb,
+            convert_pixels: true,
+        },
+        1280.0,
+        800.0,
+    );
+    assert_eq!(ctrl.document_gamut(), ColorGamut::AdobeRgb);
+
+    // 3. Export Adobe RGB PNG before soft proofing, then enable CMYK soft proofing + gamut warning and verify exports are byte-for-byte identical
+    let out_png_clean =
+        std::env::temp_dir().join(format!("saier-m703-clean-{}.png", std::process::id()));
+    ctrl.apply_action(
+        StudioAction::ExportPngTo(out_png_clean.clone()),
+        1280.0,
+        800.0,
+    );
+    let clean_png_bytes = std::fs::read(&out_png_clean).unwrap();
+    let _ = std::fs::remove_file(&out_png_clean);
+
+    ctrl.apply_action(
+        StudioAction::SetSoftProofProfile(SoftProofProfile::JapanColor2001Coated),
+        1280.0,
+        800.0,
+    );
+    ctrl.apply_action(StudioAction::ToggleGamutWarning, 1280.0, 800.0);
+    let gpu_cm = ctrl.gpu_color_management();
+    assert_eq!(gpu_cm.doc_gamut, ColorGamut::AdobeRgb);
+    assert_eq!(
+        gpu_cm.soft_proof.profile,
+        SoftProofProfile::JapanColor2001Coated
+    );
+    assert!(gpu_cm.soft_proof.gamut_warning);
+
+    let out_png = std::env::temp_dir().join(format!("saier-m703-out-{}.png", std::process::id()));
+    let out_jpg = std::env::temp_dir().join(format!("saier-m703-out-{}.jpg", std::process::id()));
+    let out_psd = std::env::temp_dir().join(format!("saier-m703-out-{}.psd", std::process::id()));
+    ctrl.apply_action(StudioAction::ExportPngTo(out_png.clone()), 1280.0, 800.0);
+    ctrl.apply_action(StudioAction::ExportJpegTo(out_jpg.clone()), 1280.0, 800.0);
+    ctrl.apply_action(StudioAction::ExportPsdTo(out_psd.clone()), 1280.0, 800.0);
+
+    let proof_png_bytes = std::fs::read(&out_png).unwrap();
+    assert_eq!(
+        clean_png_bytes, proof_png_bytes,
+        "CMYK soft proofing and gamut warning must never alter exported PNG pixels"
+    );
+    let dec_png = decode_image_file_with_icc(&out_png).unwrap();
+    assert_eq!(dec_png.gamut, ColorGamut::AdobeRgb);
+    assert!(dec_png.rgba8[0] >= 215 && dec_png.rgba8[1] <= 5 && dec_png.rgba8[2] <= 5);
+    let jpg_bytes = std::fs::read(&out_jpg).unwrap();
+    let jpg_icc = ParsedIccProfile::parse(&extract_jpeg_icc_profile(&jpg_bytes).unwrap()).unwrap();
+    assert_eq!(jpg_icc.classify_gamut(), Some(ColorGamut::AdobeRgb));
+    let psd_bytes = std::fs::read(&out_psd).unwrap();
+    let dec_psd = decode_psd_bytes(&psd_bytes).unwrap();
+    assert_eq!(
+        dec_psd.snapshot("main").unwrap().color_profile.gamut(),
+        ColorGamut::AdobeRgb
+    );
+
+    let _ = std::fs::remove_file(&out_png);
+    let _ = std::fs::remove_file(&out_jpg);
+    let _ = std::fs::remove_file(&out_psd);
+}

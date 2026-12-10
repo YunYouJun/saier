@@ -9,8 +9,9 @@ use saier_brush::{
     SmudgeConfig,
 };
 use saier_scene::{
-    downsample_rgba8_area, f32_to_u16, linear_to_srgb_u8, srgb_u8_to_linear, u16_to_f32,
-    TileBuffer, TileCoord, TileId, TILE_SIZE,
+    downsample_rgba8_area, f32_to_u16, gamut_to_gamut_matrix, linear_to_srgb_u8, srgb_u8_to_linear,
+    u16_to_f32, working_to_output_matrix, ColorGamut, OutputColorSpace, RenderingIntent,
+    SoftProofConfig, SoftProofProfile, TileBuffer, TileCoord, TileId, TILE_SIZE,
 };
 
 use crate::pipeline::{GpuConfig, SwapchainLatencyMode};
@@ -214,6 +215,41 @@ pub struct PresentUniforms {
     pub _pad1: u32,
 }
 
+/// Per-frame GPU color-management state (working gamut -> display output + CMYK soft proof).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct GpuColorManagement {
+    pub doc_gamut: ColorGamut,
+    pub output_space: OutputColorSpace,
+    pub soft_proof: SoftProofConfig,
+}
+
+impl Default for GpuColorManagement {
+    fn default() -> Self {
+        Self {
+            doc_gamut: ColorGamut::Srgb,
+            output_space: OutputColorSpace::Srgb,
+            soft_proof: SoftProofConfig::default(),
+        }
+    }
+}
+
+/// Maps a configured `wgpu` surface format + color space into the active [`OutputColorSpace`].
+#[must_use]
+pub const fn surface_output_color_space(config: &wgpu::SurfaceConfiguration) -> OutputColorSpace {
+    match config.color_space {
+        wgpu::SurfaceColorSpace::DisplayP3 | wgpu::SurfaceColorSpace::ExtendedDisplayP3 => {
+            OutputColorSpace::DisplayP3
+        }
+        wgpu::SurfaceColorSpace::ExtendedSrgbLinear => OutputColorSpace::ExtendedSrgbLinear,
+        wgpu::SurfaceColorSpace::Auto
+            if matches!(config.format, wgpu::TextureFormat::Rgba16Float) =>
+        {
+            OutputColorSpace::ExtendedSrgbLinear
+        }
+        _ => OutputColorSpace::Srgb,
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 struct PresentUniformsGpu {
@@ -234,9 +270,19 @@ struct PresentUniformsGpu {
     overview_size: [f32; 2],
     atlas_lod_switch: f32,
     _pad2: f32,
+    work_to_output_row0: [f32; 4],
+    work_to_output_row1: [f32; 4],
+    work_to_output_row2: [f32; 4],
+    work_to_srgb_row0: [f32; 4],
+    work_to_srgb_row1: [f32; 4],
+    work_to_srgb_row2: [f32; 4],
+    srgb_to_work_row0: [f32; 4],
+    srgb_to_work_row1: [f32; 4],
+    srgb_to_work_row2: [f32; 4],
+    color_meta: [u32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<PresentUniformsGpu>() == 96);
+const _: () = assert!(std::mem::size_of::<PresentUniformsGpu>() == 256);
 
 /// Core `wgpu` device, queue, and WGSL compute brush pipeline.
 pub struct GpuEngine {
@@ -298,6 +344,18 @@ impl GpuEngine {
             .or_else(|| caps.formats.first().copied())
             .ok_or(GpuError::SurfaceConfig)?;
 
+        let color_space = caps
+            .format_capabilities
+            .iter()
+            .find(|fc| fc.format == format)
+            .filter(|fc| {
+                fc.color_spaces
+                    .contains(wgpu::SurfaceColorSpaces::DISPLAY_P3)
+            })
+            .map_or(wgpu::SurfaceColorSpace::Auto, |_| {
+                wgpu::SurfaceColorSpace::DisplayP3
+            });
+
         let desired_mode = match config.latency_mode {
             SwapchainLatencyMode::MailboxLowLatency => wgpu::PresentMode::Mailbox,
             SwapchainLatencyMode::FifoVsync => wgpu::PresentMode::Fifo,
@@ -350,7 +408,7 @@ impl GpuEngine {
             alpha_mode,
             view_formats: vec![],
             desired_maximum_frame_latency: 1,
-            color_space: wgpu::SurfaceColorSpace::Auto,
+            color_space,
         };
         surface.configure(&engine.device, &surface_config);
         Ok((engine, surface_config))
@@ -1549,6 +1607,7 @@ pub struct PresentRenderer {
     upload_scratch: Vec<u8>,
     atlas: TileAtlasManager,
     dirty_tile_uploads: u64,
+    color_mgmt: GpuColorManagement,
 }
 
 struct PresentLayerTextures {
@@ -1844,6 +1903,7 @@ impl PresentRenderer {
             layer_w,
             layer_h,
             surface_is_srgb,
+            &GpuColorManagement::default(),
         );
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("saier-present-uniforms"),
@@ -2181,7 +2241,13 @@ impl PresentRenderer {
             upload_scratch: Vec::new(),
             atlas: TileAtlasManager::new(1024),
             dirty_tile_uploads: 0,
+            color_mgmt: GpuColorManagement::default(),
         }
+    }
+
+    /// Updates color management configuration for this renderer.
+    pub fn set_color_management(&mut self, cfg: GpuColorManagement) {
+        self.color_mgmt = cfg;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2195,6 +2261,7 @@ impl PresentRenderer {
         layer_w: u32,
         layer_h: u32,
         surface_is_srgb: bool,
+        color_mgmt: &GpuColorManagement,
     ) -> PresentUniformsGpu {
         let ov_ratio = ((canvas_w.max(1) as f32) / (layer_w.max(1) as f32))
             .max((canvas_h.max(1) as f32) / (layer_h.max(1) as f32))
@@ -2204,6 +2271,40 @@ impl PresentRenderer {
         } else {
             0.0
         };
+        let work_to_output =
+            working_to_output_matrix(color_mgmt.doc_gamut, color_mgmt.output_space);
+        let work_to_srgb = gamut_to_gamut_matrix(color_mgmt.doc_gamut, ColorGamut::Srgb);
+        let srgb_to_work = gamut_to_gamut_matrix(ColorGamut::Srgb, color_mgmt.doc_gamut);
+        let proof_id = match color_mgmt.soft_proof.profile {
+            SoftProofProfile::Off => 0u32,
+            SoftProofProfile::JapanColor2001Coated => 1u32,
+            SoftProofProfile::Fogra39Coated => 2u32,
+            SoftProofProfile::SwopV2Coated => 3u32,
+            SoftProofProfile::UncoatedNewsprint => 4u32,
+        };
+        let mut proof_flags = 0u32;
+        if color_mgmt.soft_proof.gamut_warning {
+            proof_flags |= 1;
+        }
+        if color_mgmt.soft_proof.simulate_paper_white {
+            proof_flags |= 2;
+        }
+        if color_mgmt.soft_proof.rendering_intent == RenderingIntent::Perceptual {
+            proof_flags |= 4;
+        }
+        let output_space_id = match color_mgmt.output_space {
+            OutputColorSpace::Srgb => 0u32,
+            OutputColorSpace::DisplayP3 => 1u32,
+            OutputColorSpace::ExtendedSrgbLinear => 2u32,
+        };
+        let needs_xform = proof_id != 0
+            || color_mgmt.soft_proof.gamut_warning
+            || color_mgmt.output_space == OutputColorSpace::ExtendedSrgbLinear
+            || !matches!(
+                (color_mgmt.doc_gamut, color_mgmt.output_space),
+                (ColorGamut::Srgb, OutputColorSpace::Srgb)
+                    | (ColorGamut::DisplayP3, OutputColorSpace::DisplayP3)
+            );
         PresentUniformsGpu {
             viewport_size: uniforms.viewport_size,
             canvas_size: uniforms.canvas_size,
@@ -2227,6 +2328,66 @@ impl PresentRenderer {
             overview_size: [layer_w.max(1) as f32, layer_h.max(1) as f32],
             atlas_lod_switch,
             _pad2: 0.0,
+            work_to_output_row0: [
+                work_to_output[0][0],
+                work_to_output[0][1],
+                work_to_output[0][2],
+                0.0,
+            ],
+            work_to_output_row1: [
+                work_to_output[1][0],
+                work_to_output[1][1],
+                work_to_output[1][2],
+                0.0,
+            ],
+            work_to_output_row2: [
+                work_to_output[2][0],
+                work_to_output[2][1],
+                work_to_output[2][2],
+                0.0,
+            ],
+            work_to_srgb_row0: [
+                work_to_srgb[0][0],
+                work_to_srgb[0][1],
+                work_to_srgb[0][2],
+                0.0,
+            ],
+            work_to_srgb_row1: [
+                work_to_srgb[1][0],
+                work_to_srgb[1][1],
+                work_to_srgb[1][2],
+                0.0,
+            ],
+            work_to_srgb_row2: [
+                work_to_srgb[2][0],
+                work_to_srgb[2][1],
+                work_to_srgb[2][2],
+                0.0,
+            ],
+            srgb_to_work_row0: [
+                srgb_to_work[0][0],
+                srgb_to_work[0][1],
+                srgb_to_work[0][2],
+                0.0,
+            ],
+            srgb_to_work_row1: [
+                srgb_to_work[1][0],
+                srgb_to_work[1][1],
+                srgb_to_work[1][2],
+                0.0,
+            ],
+            srgb_to_work_row2: [
+                srgb_to_work[2][0],
+                srgb_to_work[2][1],
+                srgb_to_work[2][2],
+                0.0,
+            ],
+            color_meta: [
+                proof_id,
+                proof_flags,
+                output_space_id,
+                u32::from(needs_xform),
+            ],
         }
     }
 
@@ -3527,6 +3688,7 @@ impl PresentRenderer {
             self.layer_width,
             self.layer_height,
             self.surface_is_srgb,
+            &self.color_mgmt,
         );
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&gpu_uniforms));
         if self.physical_atlas.enabled {
@@ -4133,6 +4295,10 @@ impl PresentFrame<'_> {
             .clear_gpu_transform_preview_internal(encoder, session);
     }
 
+    pub fn set_color_management(&mut self, cfg: GpuColorManagement) {
+        self.renderer.set_color_management(cfg);
+    }
+
     pub fn update_uniforms(&mut self, queue: &wgpu::Queue, uniforms: &PresentUniforms) {
         let mut adjusted = *uniforms;
         adjusted.surface_is_srgb = u32::from(self.renderer.surface_is_srgb);
@@ -4147,6 +4313,7 @@ impl PresentFrame<'_> {
             self.renderer.layer_width,
             self.renderer.layer_height,
             self.renderer.surface_is_srgb,
+            &self.renderer.color_mgmt,
         );
         queue.write_buffer(
             &self.renderer.uniform_buf,

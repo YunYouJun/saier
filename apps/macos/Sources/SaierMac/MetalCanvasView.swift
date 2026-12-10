@@ -87,6 +87,7 @@ final class MetalCanvasNSView: NSView {
         let layer = CAMetalLayer()
         layer.device = MTLCreateSystemDefaultDevice()
         layer.pixelFormat = .bgra8Unorm
+        layer.colorspace = CGColorSpace(name: CGColorSpace.displayP3)
         layer.framebufferOnly = true
         layer.isOpaque = true
         layer.maximumDrawableCount = 2
@@ -170,6 +171,11 @@ final class MetalCanvasNSView: NSView {
         guard let window else { return }
         guard let metalLayer = self.metalLayer ?? (self.layer as? CAMetalLayer) else { return }
         self.metalLayer = metalLayer
+        let supportsP3 = window.screen?.canRepresent(.displayP3) ?? true
+        let targetCSName = supportsP3 ? CGColorSpace.displayP3 : CGColorSpace.sRGB
+        if let targetCS = CGColorSpace(name: targetCSName) {
+            metalLayer.colorspace = targetCS
+        }
 
         let boundsSize = bounds.size
         guard boundsSize.width > 1, boundsSize.height > 1 else { return }

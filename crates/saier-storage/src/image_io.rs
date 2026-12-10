@@ -1,11 +1,75 @@
 //! Baseline JPEG encoder and PNG/JPEG/WebP image file decoder without external native dependencies.
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 use std::process::Command;
 
+use saier_scene::{build_icc_profile_bytes, ColorGamut, ParsedIccProfile};
+
 use crate::error::StorageError;
+
+/// Decoded RGBA8 image along with its parsed ICC profile and working gamut classification.
+#[derive(Clone, Debug)]
+pub struct DecodedImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba8: Vec<u8>,
+    pub icc_profile: Option<Vec<u8>>,
+    pub gamut: ColorGamut,
+}
+
+/// Extracts and concatenates embedded ICC profile bytes from JPEG `APP2` (`ICC_PROFILE\0`) segments.
+#[must_use]
+pub fn extract_jpeg_icc_profile(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut pos = 2usize;
+    let mut chunks: Vec<(u8, u8, &[u8])> = Vec::new();
+    while pos + 4 <= bytes.len() {
+        if bytes[pos] != 0xFF {
+            break;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        if marker == 0xD9 || marker == 0xDA || marker == 0x00 {
+            break;
+        }
+        if (0xD0..=0xD8).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        let seg_len = usize::from(u16::from_be_bytes([*bytes.get(pos)?, *bytes.get(pos + 1)?]));
+        if seg_len < 2 || pos + seg_len > bytes.len() {
+            break;
+        }
+        let payload = &bytes[pos + 2..pos + seg_len];
+        if marker == 0xE2 && payload.len() >= 14 && &payload[..12] == b"ICC_PROFILE\0" {
+            chunks.push((payload[12], payload[13], &payload[14..]));
+        }
+        pos += seg_len;
+    }
+    if chunks.is_empty() {
+        return None;
+    }
+    let expected_total = chunks[0].1;
+    if expected_total == 0 {
+        return None;
+    }
+    chunks.sort_by_key(|(seq, _, _)| *seq);
+    let mut out = Vec::new();
+    for (_, _, slice) in chunks {
+        out.extend_from_slice(slice);
+    }
+    (!out.is_empty()).then_some(out)
+}
 
 #[rustfmt::skip]
 const STD_LUM_QUANT: [u16; 64] = [
@@ -320,6 +384,19 @@ pub fn encode_rgba8_to_jpeg_with_dpi(
     quality: u8,
     dpi: f32,
 ) -> Result<Vec<u8>, StorageError> {
+    encode_rgba8_to_jpeg_with_profile(rgba, width, height, quality, dpi, ColorGamut::Srgb, None)
+}
+
+/// Encodes straight RGBA8 pixels into a JFIF Baseline 4:4:4 JPEG byte buffer with `dpi` and an embedded `APP2` ICC profile.
+pub fn encode_rgba8_to_jpeg_with_profile(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    quality: u8,
+    dpi: f32,
+    gamut: ColorGamut,
+    custom_icc: Option<&[u8]>,
+) -> Result<Vec<u8>, StorageError> {
     if width == 0 || height == 0 || width > 65535 || height > 65535 {
         return Err(StorageError::InvalidFormat(
             "invalid image dimensions for JPEG export".to_owned(),
@@ -346,13 +423,37 @@ pub fn encode_rgba8_to_jpeg_with_dpi(
     };
     let [dx_hi, dx_lo] = dpi_u16.to_be_bytes();
 
-    let mut out = Vec::with_capacity((width as usize) * (height as usize) / 2 + 1024);
+    let owned_icc;
+    let icc_bytes = match custom_icc {
+        Some(c) if !c.is_empty() => c,
+        _ => {
+            owned_icc = build_icc_profile_bytes(gamut);
+            &owned_icc
+        }
+    };
+
+    let mut out =
+        Vec::with_capacity((width as usize) * (height as usize) / 2 + icc_bytes.len() + 1024);
     // SOI + APP0 (JFIF 1.1 with units=1 DPI)
     out.extend_from_slice(&[0xFF, 0xD8]);
     out.extend_from_slice(&[
         0xFF, 0xE0, 0x00, 16, b'J', b'F', b'I', b'F', 0x00, 1, 1, 1, dx_hi, dx_lo, dx_hi, dx_lo, 0,
         0,
     ]);
+    // APP2 ICC_PROFILE\0 chunks
+    const MAX_ICC_CHUNK: usize = 65_000;
+    let total_chunks = icc_bytes.chunks(MAX_ICC_CHUNK).len().max(1);
+    if total_chunks <= 255 {
+        for (idx, chunk) in icc_bytes.chunks(MAX_ICC_CHUNK).enumerate() {
+            let seg_len = (2 + 14 + chunk.len()) as u16;
+            out.extend_from_slice(&[0xFF, 0xE2]);
+            out.extend_from_slice(&seg_len.to_be_bytes());
+            out.extend_from_slice(b"ICC_PROFILE\0");
+            out.push((idx + 1) as u8);
+            out.push(total_chunks as u8);
+            out.extend_from_slice(chunk);
+        }
+    }
     push_dqt(&mut out, 0, &lum_q);
     push_dqt(&mut out, 1, &chr_q);
 
@@ -430,32 +531,64 @@ pub fn export_rgba8_to_jpeg_path_with_dpi(
     dpi: f32,
     path: &Path,
 ) -> Result<(), StorageError> {
+    export_rgba8_to_jpeg_path_with_profile(
+        rgba,
+        width,
+        height,
+        quality,
+        dpi,
+        ColorGamut::Srgb,
+        None,
+        path,
+    )
+}
+
+/// Exports straight RGBA8 pixels to a JPEG file on disk with explicit `dpi` and embedded ICC profile.
+#[allow(clippy::too_many_arguments)]
+pub fn export_rgba8_to_jpeg_path_with_profile(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    quality: u8,
+    dpi: f32,
+    gamut: ColorGamut,
+    custom_icc: Option<&[u8]>,
+    path: &Path,
+) -> Result<(), StorageError> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
-    let bytes = encode_rgba8_to_jpeg_with_dpi(rgba, width, height, quality, dpi)?;
+    let bytes =
+        encode_rgba8_to_jpeg_with_profile(rgba, width, height, quality, dpi, gamut, custom_icc)?;
     std::fs::write(path, bytes)?;
     Ok(())
 }
 
 /// Decodes a PNG file natively, or JPEG/WebP/BMP/TIFF/HEIC via platform image transcoder, into straight RGBA8.
 pub fn decode_image_file_to_rgba8(path: &Path) -> Result<(u32, u32, Vec<u8>), StorageError> {
+    let decoded = decode_image_file_with_icc(path)?;
+    Ok((decoded.width, decoded.height, decoded.rgba8))
+}
+
+/// Decodes a PNG/JPEG/WebP/BMP/TIFF/HEIC file while extracting any embedded ICC profile (`iCCP` / `APP2`).
+pub fn decode_image_file_with_icc(path: &Path) -> Result<DecodedImage, StorageError> {
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
 
-    let header = std::fs::read(path)
-        .ok()
-        .and_then(|v| v.get(..8).map(<[u8; 8]>::try_from))
-        .and_then(Result::ok);
-    let is_png_magic = header.is_some_and(|h| &h == b"\x89PNG\r\n\x1a\n");
+    let file_bytes = std::fs::read(path).ok();
+    let is_png_magic = file_bytes
+        .as_deref()
+        .and_then(|v| v.get(..8))
+        .is_some_and(|h| h == b"\x89PNG\r\n\x1a\n");
 
     if ext == "png" || is_png_magic {
-        return decode_png_file_to_rgba8(path);
+        return decode_png_file_with_icc(path);
     }
 
+    let extracted_icc = file_bytes.as_deref().and_then(extract_jpeg_icc_profile);
     let tmp_dir = std::env::temp_dir();
     let tmp_png = tmp_dir.join(format!(
         "saier_decode_{}_{}.png",
@@ -468,7 +601,14 @@ pub fn decode_image_file_to_rgba8(path: &Path) -> Result<(u32, u32, Vec<u8>), St
 
     let converted = transcode_to_temp_png(path, &tmp_png);
     let result = if converted {
-        decode_png_file_to_rgba8(&tmp_png)
+        let mut decoded = decode_png_file_with_icc(&tmp_png)?;
+        if let Some(icc) = extracted_icc {
+            decoded.gamut = ParsedIccProfile::parse(&icc)
+                .and_then(|p| p.classify_gamut())
+                .unwrap_or(decoded.gamut);
+            decoded.icc_profile = Some(icc);
+        }
+        Ok(decoded)
     } else {
         Err(StorageError::InvalidFormat(format!(
             "cannot decode image format '.{ext}' on this system"
@@ -527,7 +667,7 @@ fn transcode_to_temp_png(src: &Path, dst_png: &Path) -> bool {
         .is_ok_and(|out| out.status.success())
 }
 
-fn decode_png_file_to_rgba8(path: &Path) -> Result<(u32, u32, Vec<u8>), StorageError> {
+fn decode_png_file_with_icc(path: &Path) -> Result<DecodedImage, StorageError> {
     let file = File::open(path)?;
     let mut decoder = png::Decoder::new(BufReader::new(file));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
@@ -535,6 +675,27 @@ fn decode_png_file_to_rgba8(path: &Path) -> Result<(u32, u32, Vec<u8>), StorageE
         .read_info()
         .map_err(|e| StorageError::InvalidFormat(e.to_string()))?;
     let info = reader.info().clone();
+    let icc_profile = info.icc_profile.as_deref().map(ToOwned::to_owned);
+    let gamut = icc_profile
+        .as_deref()
+        .and_then(ParsedIccProfile::parse)
+        .and_then(|p| p.classify_gamut())
+        .unwrap_or_else(|| {
+            info.source_chromaticities
+                .as_ref()
+                .map_or(ColorGamut::Srgb, |chrm| {
+                    let gx = chrm.green.0.into_value();
+                    let gy = chrm.green.1.into_value();
+                    let rx = chrm.red.0.into_value();
+                    if gy > 0.67 && gx < 0.23 {
+                        ColorGamut::AdobeRgb
+                    } else if rx > 0.66 && gy > 0.67 {
+                        ColorGamut::DisplayP3
+                    } else {
+                        ColorGamut::Srgb
+                    }
+                })
+        });
     let mut raw = vec![0u8; reader.output_buffer_size().unwrap_or(0)];
     let frame = reader
         .next_frame(&mut raw)
@@ -569,7 +730,13 @@ fn decode_png_file_to_rgba8(path: &Path) -> Result<(u32, u32, Vec<u8>), StorageE
             ));
         }
     }
-    Ok((w, h, rgba))
+    Ok(DecodedImage {
+        width: w,
+        height: h,
+        rgba8: rgba,
+        icc_profile,
+        gamut,
+    })
 }
 
 /// Encodes straight RGBA8 pixels to PNG, optionally stripping the alpha channel to RGB when
@@ -601,6 +768,30 @@ pub fn encode_rgba8_to_png_with_dpi(
     high_compression: bool,
     dpi: f32,
 ) -> Result<Vec<u8>, StorageError> {
+    encode_rgba8_to_png_with_profile(
+        rgba,
+        width,
+        height,
+        strip_opaque_alpha,
+        high_compression,
+        dpi,
+        ColorGamut::Srgb,
+        None,
+    )
+}
+
+/// Encodes straight RGBA8 pixels to PNG with `pHYs` chunk (`dpi`) and embedded `iCCP` ICC profile.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_rgba8_to_png_with_profile(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    strip_opaque_alpha: bool,
+    high_compression: bool,
+    dpi: f32,
+    gamut: ColorGamut,
+    custom_icc: Option<&[u8]>,
+) -> Result<Vec<u8>, StorageError> {
     if width == 0 || height == 0 {
         return Err(StorageError::InvalidFormat(
             "png dimensions must be non-zero".to_owned(),
@@ -620,15 +811,27 @@ pub fn encode_rgba8_to_png_with_dpi(
     } else {
         11811
     };
+    let icc_vec = match custom_icc {
+        Some(c) if !c.is_empty() => c.to_vec(),
+        _ => build_icc_profile_bytes(gamut),
+    };
     let mut out = Vec::new();
     {
-        let mut encoder = png::Encoder::new(&mut out, width, height);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_pixel_dims(Some(png::PixelDimensions {
+        let mut info = png::Info::with_size(width, height);
+        info.color_type = if use_rgb {
+            png::ColorType::Rgb
+        } else {
+            png::ColorType::Rgba
+        };
+        info.bit_depth = png::BitDepth::Eight;
+        info.pixel_dims = Some(png::PixelDimensions {
             xppu: ppm,
             yppu: ppm,
             unit: png::Unit::Meter,
-        }));
+        });
+        info.icc_profile = Some(Cow::Owned(icc_vec));
+        let mut encoder = png::Encoder::with_info(&mut out, info)
+            .map_err(|e| StorageError::InvalidFormat(e.to_string()))?;
         if high_compression {
             encoder.set_compression(png::Compression::High);
             encoder.set_filter(png::Filter::Adaptive);
@@ -636,7 +839,6 @@ pub fn encode_rgba8_to_png_with_dpi(
             encoder.set_compression(png::Compression::Fast);
         }
         if use_rgb {
-            encoder.set_color(png::ColorType::Rgb);
             let mut rgb = Vec::with_capacity(pixel_count * 3);
             for px in rgba.as_chunks::<4>().0 {
                 rgb.extend_from_slice(&[px[0], px[1], px[2]]);
@@ -648,7 +850,6 @@ pub fn encode_rgba8_to_png_with_dpi(
                 .write_image_data(&rgb)
                 .map_err(|e| StorageError::InvalidFormat(e.to_string()))?;
         } else {
-            encoder.set_color(png::ColorType::Rgba);
             let mut writer = encoder
                 .write_header()
                 .map_err(|e| StorageError::InvalidFormat(e.to_string()))?;

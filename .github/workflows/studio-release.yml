@@ -106,85 +106,42 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Download and configure prebuilt SDL3 (MSVC x64)
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $sdlWork = Join-Path $env:RUNNER_TEMP 'sdl3-vc'
-          New-Item -ItemType Directory -Force -Path $sdlWork | Out-Null
-          $zipUrl = $null
-          try {
-            $headers = @{ 'User-Agent' = 'saier-ci' }
-            $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/libsdl-org/SDL/releases/latest' -Headers $headers
-            $asset = $release.assets | Where-Object { $_.name -match '^SDL3-devel-.*-VC\.zip$' } | Select-Object -First 1
-            if ($asset) { $zipUrl = $asset.browser_download_url }
-          } catch {
-            Write-Warning "GitHub API lookup failed, falling back to pinned SDL3 3.2.10 VC release"
-          }
-          if (-not $zipUrl) {
-            $zipUrl = 'https://github.com/libsdl-org/SDL/releases/download/release-3.2.10/SDL3-devel-3.2.10-VC.zip'
-          }
-          Write-Host "Downloading SDL3 VC package: $zipUrl"
-          $zipPath = Join-Path $sdlWork 'sdl3-vc.zip'
-          Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath
-          Expand-Archive -Path $zipPath -DestinationPath $sdlWork -Force
-          $libFile = Get-ChildItem -Path $sdlWork -Recurse -Filter 'SDL3.lib' |
-            Where-Object { $_.FullName -match '[/\\]lib[/\\]x64[/\\]SDL3\.lib$' } |
-            Select-Object -First 1
-          if (-not $libFile) { throw 'Could not find lib\x64\SDL3.lib inside SDL3 VC archive' }
-          $sdlLibDir = $libFile.Directory.FullName
-          $sdlDll = Join-Path $sdlLibDir 'SDL3.dll'
-          if (-not (Test-Path $sdlDll)) { throw "SDL3.dll missing beside $sdlLibDir" }
-          "LIB=$sdlLibDir;$env:LIB" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "RUSTFLAGS=-L native=$sdlLibDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "SAIER_SDL3_DLL=$sdlDll" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-
       - name: Resolve release version
         id: ver
-        shell: bash
-        env:
-          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
-        run: |
-          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            RAW_TAG="${GITHUB_REF_NAME}"
-            CLEAN="${RAW_TAG#studio-v}"
-            CLEAN="${CLEAN#v}"
-            echo "version=$CLEAN" >> "$GITHUB_OUTPUT"
-          else
-            FALLBACK="${INPUT_RELEASE_TAG:-0.1.0}"
-            echo "version=$FALLBACK" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Build Windows Saier Studio desktop binary
-        env:
-          SAIER_STUDIO_VERSION: ${{ steps.ver.outputs.version }}
-        run: cargo build --release -p saier-studio --features desktop --bin saier-studio
-
-      - name: Bundle Windows Saier Studio (.zip)
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
-          $stage = Join-Path 'dist' 'Saier-Studio-windows-x86_64'
-          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item 'target\release\saier-studio.exe' -Destination (Join-Path $stage 'saier-studio.exe')
-          Copy-Item $env:SAIER_SDL3_DLL -Destination (Join-Path $stage 'SDL3.dll')
-          @(
-            'Saier Studio (Windows x64 Desktop Client)'
-            ''
-            'Run saier-studio.exe to launch the painting studio (keep SDL3.dll in the same folder).'
-            'Homepage & downloads: https://www.yunle.fun/apps/saier'
-          ) | Out-File -FilePath (Join-Path $stage 'README.txt') -Encoding utf8
-          $zipOut = Join-Path 'dist' 'Saier-Studio-windows-x86_64.zip'
-          if (Test-Path $zipOut) { Remove-Item -Force $zipOut }
-          Compress-Archive -Path "$stage\*" -DestinationPath $zipOut
-          if (-not (Test-Path $zipOut)) { throw 'Failed to create Windows release archive' }
+          if ("${{ github.ref }}" -like "refs/tags/*") {
+            $raw = "${{ github.ref_name }}"
+            $clean = $raw -replace '^studio-v', '' -replace '^v', ''
+            "version=$clean" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          } else {
+            $ver = "${{ inputs.release_tag }}"
+            if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "0.1.0" }
+            "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          }
 
-      - name: Upload Windows Studio bundle
+      - name: Ensure NSIS (makensis) is available
+        shell: pwsh
+        run: |
+          if (-not (Get-Command 'makensis.exe' -ErrorAction SilentlyContinue) -and
+              -not (Test-Path 'C:\Program Files (x86)\NSIS\makensis.exe') -and
+              -not (Test-Path 'C:\Program Files\NSIS\makensis.exe')) {
+            choco install nsis -y --no-progress
+          }
+
+      - name: Build and bundle Windows Saier Studio (.zip + NSIS setup.exe)
+        shell: pwsh
+        env:
+          SAIER_STUDIO_VERSION: ${{ steps.ver.outputs.version }}
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/bundle-windows-studio.ps1 -Release -Zip -Installer -Version "${{ steps.ver.outputs.version }}"
+
+      - name: Upload Windows Studio bundles
         uses: actions/upload-artifact@v4
         with:
           name: windows-studio
-          path: dist/Saier-Studio-windows-x86_64.zip
+          path: |
+            dist/Saier-Studio-windows-x86_64.zip
+            dist/Saier-Studio-windows-x86_64-setup.exe
           if-no-files-found: error
 
   headless-cli:
@@ -294,6 +251,13 @@ jobs:
             --product "Saier Studio" \
             --homepage "https://www.yunle.fun/apps/saier" \
             --published-at "$PUBLISHED_AT" \
+            --asset-rule "macosArm64Dmg=Saier-Studio-macos-*.dmg" \
+            --asset-rule "macosArm64Zip=Saier-Studio-macos-*.zip" \
+            --asset-rule "windowsX64Installer=Saier-Studio-windows-x86_64-setup.exe" \
+            --asset-rule "windowsX64Zip=Saier-Studio-windows-x86_64.zip" \
+            --asset-rule "linuxX64Cli=saier-studio-cli-linux-x86_64.tar.gz" \
+            --asset-rule "windowsX64Cli=saier-studio-cli-windows-x86_64.zip" \
+            --asset-rule "blenderExtension=saier-studio-blender-bridge.zip" \
             --require-all-rules
 
       - name: Generate R2-backed studio-latest.json
@@ -314,6 +278,13 @@ jobs:
             --manifest-out r2-meta/studio-latest.json \
             --checksums-out r2-meta/SHA256SUMS.txt \
             --published-at "$PUBLISHED_AT" \
+            --asset-rule "macosArm64Dmg=Saier-Studio-macos-*.dmg" \
+            --asset-rule "macosArm64Zip=Saier-Studio-macos-*.zip" \
+            --asset-rule "windowsX64Installer=Saier-Studio-windows-x86_64-setup.exe" \
+            --asset-rule "windowsX64Zip=Saier-Studio-windows-x86_64.zip" \
+            --asset-rule "linuxX64Cli=saier-studio-cli-linux-x86_64.tar.gz" \
+            --asset-rule "windowsX64Cli=saier-studio-cli-windows-x86_64.zip" \
+            --asset-rule "blenderExtension=saier-studio-blender-bridge.zip" \
             --require-all-rules
 
       - name: Create or update GitHub Release
@@ -327,7 +298,7 @@ jobs:
             '' \
             '- **Official Homepage**: https://www.yunle.fun/apps/saier' \
             '- **macOS (Apple Silicon `arm64`)**: `Saier-Studio-macos-arm64.dmg` / `.zip` (`Saier.app`, self-contained with bundled `SDL3`)' \
-            '- **Windows (`x86_64`)**: `Saier-Studio-windows-x86_64.zip` (`saier-studio.exe` + `SDL3.dll`, keep both in the same folder)' \
+            '- **Windows (`x86_64`)**: `Saier-Studio-windows-x86_64-setup.exe` (NSIS installer with `.saier` / `.saierbrush` associations) & `Saier-Studio-windows-x86_64.zip` (portable `saier-studio.exe` + `SDL3.dll`)' \
             '- **Headless CLI / MCP Server**: `saier-studio-cli-*`' \
             '- **Blender 5.2 Bridge Extension**: `saier-studio-blender-bridge.zip`' \
             "- **Release Manifest**: \`https://github.com/${REPO}/releases/download/${TAG}/studio-latest.json\` (attached below)" \

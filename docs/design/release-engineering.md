@@ -132,7 +132,7 @@ Desktop runtime latency and numerical correctness take priority over shaving the
    - Package DMG with `-format ULFO` (LZFSE, supported macOS 10.11+) for faster mount decompression and smaller `.dmg` size without touching app bits.
    - Wrap `xcrun actool` `.icon` compilation with a clean fallback to `AppIcon.icns` so older Xcode runners do not abort.
 3. **Windows Bundling**:
-   - Link official MSVC `SDL3-devel-*-VC.zip` (`lib\x64\SDL3.lib`) and ship `SDL3.dll` directly alongside `saier-studio.exe` inside a single `.zip`.
+   - Link official MSVC `SDL3-devel-*-VC.zip` (`lib\x64\SDL3.lib`) and ship `saier-studio.exe` + `SDL3.dll` via `scripts/bundle-windows-studio.ps1`, emitting both a portable `.zip` and a per-user NSIS installer (`Saier-Studio-windows-x86_64-setup.exe` with `.saier`, `.saierbrush`, and `.psd` associations).
 
 ---
 

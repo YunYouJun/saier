@@ -423,6 +423,10 @@ fn macos_bundle_detection_and_launch_mode_resolution() {
         Some(Path::new("C:\\art\\demo.saier").to_path_buf())
     );
     assert_eq!(
+        extract_initial_open_file(&["C:\\art\\ink.saierbrush".to_owned()]),
+        Some(Path::new("C:\\art\\ink.saierbrush").to_path_buf())
+    );
+    assert_eq!(
         extract_initial_open_file(&["-psn_0_42".to_owned(), "sketch.png".to_owned()]),
         Some(Path::new("sketch.png").to_path_buf())
     );
@@ -1694,6 +1698,22 @@ fn drop_file_opens_new_tab_when_active_tab_is_dirty_and_imports_png_as_layer() {
     ctrl.apply_action(StudioAction::DropFile(dropped_png), 1440.0, 900.0);
     assert_eq!(ctrl.view_model().tabs.len(), 2);
     assert_eq!(ctrl.view_model().layers.len(), layers_before + 1);
+
+    // Dropping a .saierbrush imports custom presets without opening a new tab.
+    let brush_pkg = tmp_dir.join("ink-pack.saierbrush");
+    let custom_preset = saier_brush::BrushPreset {
+        id: "drop-test-ink".to_owned(),
+        name: "Drop Test Ink".to_owned(),
+        base_radius: 14.0,
+        opacity: 0.9,
+        hardness: 0.85,
+        ..saier_brush::BrushPreset::default_pen(14.0)
+    };
+    let brush_json = saier_brush::export_single_preset_package(&custom_preset, None).unwrap();
+    std::fs::write(&brush_pkg, brush_json).unwrap();
+    ctrl.apply_action(StudioAction::DropFile(brush_pkg), 1440.0, 900.0);
+    assert_eq!(ctrl.view_model().tabs.len(), 2);
+    assert!((ctrl.view_model().brush_radius - 14.0).abs() < 1e-4);
 
     // Tab 0 (dirty 512x512 artwork) remains intact.
     ctrl.apply_action(StudioAction::SwitchDocumentTab(0), 1440.0, 900.0);

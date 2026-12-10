@@ -38,7 +38,7 @@ title: Software Comparisons
 - **What Saier adds**:
   1. **Native macOS & Browser Support**: First-class Apple Silicon Metal execution and zero-install Web canvas without Wine wrappers or VMs;
   2. **Built-in Trajectory & Pure Video Export**: Export compact 30s or stroke-by-stroke timelapse videos directly with zero screen-capture software;
-  3. **Modern Persistence & AI Workflow**: Incremental 60s SQLite `.saier` autosave, `.myb` / `.abr` / `.saierbrush` import, multi-layer PSD round-tripping, and 21-tool native MCP support.
+  3. **Modern Windows Native Polish & Open Safety**: Adds dual-stack `wintab32.dll` + Windows Ink high-rate stylus capture, instant COM file dialogs, full-alpha PNG/`CF_DIBV5` OS clipboard round-tripping (no more black/white backgrounds on transparent copy-paste), single-instance Explorer tab routing, 60s `.saier` SQLite WAL autosave, `.myb` / `.abr` / `.saierbrush` import, layered PSD round-tripping, and 21-tool native MCP AI collaboration.
 
 ### 2. vs. Procreate: Pure-Canvas Timelapse Everywhere
 

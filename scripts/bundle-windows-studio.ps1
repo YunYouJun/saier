@@ -148,8 +148,8 @@ try {
             '   双击运行 saier-studio.exe（请保持 SDL3.dll 与主程序在同一目录）。'
             '2. Switch UI language (简体中文 / English) via the top bar badge or Settings popover.'
             '   可通过顶部栏语言按钮或设置面板随时切换 简体中文 / English 界面。'
-            '3. Open .saier projects or image files by dragging onto the window or passing as an argument.'
-            '   支持将 .saier 工程或常见图片/3D参考文件拖入窗口，或作为启动参数打开。'
+            '3. Open .saier, .saierbrush, .psd, or image files by dragging onto the window or double-clicking in Explorer (single-instance tab routing).'
+            '   支持将 .saier 工程、.saierbrush 笔刷包、.psd 或图片拖入窗口，或在资源管理器双击自动路由到已打开窗口的新标签页。'
             ''
             'Homepage & releases / 官网与下载: https://www.yunle.fun/apps/saier'
         )
@@ -174,7 +174,9 @@ try {
         if (-not $makensis) {
             foreach ($cand in @(
                 'C:\Program Files (x86)\NSIS\makensis.exe',
-                'C:\Program Files\NSIS\makensis.exe'
+                'C:\Program Files\NSIS\makensis.exe',
+                'C:\ProgramData\chocolatey\bin\makensis.exe',
+                (Join-Path $env:USERPROFILE 'scoop\shims\makensis.exe')
             )) {
                 if (Test-Path $cand) {
                     $makensis = $cand

@@ -3569,6 +3569,7 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
         };
 
         frame.set_color_management(ctrl.gpu_color_management());
+        frame.set_clear_color_srgb(ctrl.themes().active().clear_color_srgb_f32());
         frame.update_uniforms(&gpu.queue, &frame_uniforms);
         let canvas_scissor = canvas_rect_to_scissor_px(
             [

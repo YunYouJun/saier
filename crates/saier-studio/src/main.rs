@@ -18,6 +18,8 @@ mod ui_egui;
 #[cfg(feature = "desktop")]
 mod ui_icons;
 #[cfg(feature = "desktop")]
+mod ui_kit;
+#[cfg(feature = "desktop")]
 mod ui_menu;
 #[cfg(feature = "desktop")]
 mod ui_welcome;

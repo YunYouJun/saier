@@ -9,9 +9,10 @@ use saier_brush::{
     SmudgeConfig,
 };
 use saier_scene::{
-    downsample_rgba8_area, f32_to_u16, gamut_to_gamut_matrix, linear_to_srgb_u8, srgb_u8_to_linear,
-    u16_to_f32, working_to_output_matrix, ColorGamut, OutputColorSpace, RenderingIntent,
-    SoftProofConfig, SoftProofProfile, TileBuffer, TileCoord, TileId, TILE_SIZE,
+    downsample_rgba8_area, f32_to_u16, gamut_to_gamut_matrix, linear_to_srgb_u8,
+    srgb_to_linear_f32, srgb_u8_to_linear, u16_to_f32, working_to_output_matrix, ColorGamut,
+    OutputColorSpace, RenderingIntent, SoftProofConfig, SoftProofProfile, TileBuffer, TileCoord,
+    TileId, TILE_SIZE,
 };
 
 use crate::media::GpuMediaPhysicsPipelines;
@@ -1666,6 +1667,7 @@ pub struct PresentRenderer {
     atlas: TileAtlasManager,
     dirty_tile_uploads: u64,
     color_mgmt: GpuColorManagement,
+    clear_color_srgb: [f32; 4],
 }
 
 struct PresentLayerTextures {
@@ -2300,6 +2302,7 @@ impl PresentRenderer {
             atlas: TileAtlasManager::new(1024),
             dirty_tile_uploads: 0,
             color_mgmt: GpuColorManagement::default(),
+            clear_color_srgb: [0.09, 0.10, 0.12, 1.0],
         }
     }
 
@@ -3768,12 +3771,10 @@ impl PresentRenderer {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.09,
-                            g: 0.10,
-                            b: 0.12,
-                            a: 1.0,
-                        }),
+                        load: wgpu::LoadOp::Clear(clear_color_for_surface(
+                            self.clear_color_srgb,
+                            self.surface_is_srgb,
+                        )),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -4357,6 +4358,11 @@ impl PresentFrame<'_> {
         self.renderer.set_color_management(cfg);
     }
 
+    /// Sets the sRGB `[0..=1; 4]` swapchain clear color used outside the clipped canvas viewport.
+    pub fn set_clear_color_srgb(&mut self, rgba_srgb: [f32; 4]) {
+        self.renderer.clear_color_srgb = rgba_srgb;
+    }
+
     pub fn update_uniforms(&mut self, queue: &wgpu::Queue, uniforms: &PresentUniforms) {
         let mut adjusted = *uniforms;
         adjusted.surface_is_srgb = u32::from(self.renderer.surface_is_srgb);
@@ -4430,12 +4436,10 @@ impl PresentFrame<'_> {
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: 0.09,
-                        g: 0.10,
-                        b: 0.12,
-                        a: 1.0,
-                    }),
+                    load: wgpu::LoadOp::Clear(clear_color_for_surface(
+                        self.renderer.clear_color_srgb,
+                        self.renderer.surface_is_srgb,
+                    )),
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -4529,4 +4533,49 @@ fn write_rgba_subrect(
             depth_or_array_layers: 1,
         },
     );
+}
+
+/// Converts a normalized sRGB `[r, g, b, a]` clear color into a [`wgpu::Color`]
+/// matching the swapchain format's color encoding (`sRGB` vs `Unorm`).
+#[must_use]
+pub fn clear_color_for_surface(rgba_srgb: [f32; 4], surface_is_srgb: bool) -> wgpu::Color {
+    let map = |c: f32| {
+        let clamped = c.clamp(0.0, 1.0);
+        if surface_is_srgb {
+            f64::from(srgb_to_linear_f32(clamped))
+        } else {
+            f64::from(clamped)
+        }
+    };
+    wgpu::Color {
+        r: map(rgba_srgb[0]),
+        g: map(rgba_srgb[1]),
+        b: map(rgba_srgb[2]),
+        a: f64::from(rgba_srgb[3].clamp(0.0, 1.0)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_color_for_surface_respects_srgb_and_unorm_surfaces() {
+        let srgb = [
+            0xf2 as f32 / 255.0,
+            0xf3 as f32 / 255.0,
+            0xf5 as f32 / 255.0,
+            1.0,
+        ];
+        let unorm_col = clear_color_for_surface(srgb, false);
+        assert!((unorm_col.r - f64::from(srgb[0])).abs() < 1e-6);
+        assert!((unorm_col.g - f64::from(srgb[1])).abs() < 1e-6);
+        assert!((unorm_col.b - f64::from(srgb[2])).abs() < 1e-6);
+        assert_eq!(unorm_col.a, 1.0);
+
+        let srgb_col = clear_color_for_surface(srgb, true);
+        assert!((srgb_col.r - f64::from(srgb_to_linear_f32(srgb[0]))).abs() < 1e-6);
+        assert!(srgb_col.r < unorm_col.r);
+        assert_eq!(srgb_col.a, 1.0);
+    }
 }

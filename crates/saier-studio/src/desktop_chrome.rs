@@ -120,22 +120,7 @@ mod windows_impl {
                 size_of::<u32>() as u32,
             );
 
-            let border_rgba = if spec.is_dark {
-                [
-                    spec.panel_bg[0].saturating_add(18),
-                    spec.panel_bg[1].saturating_add(18),
-                    spec.panel_bg[2].saturating_add(20),
-                    255,
-                ]
-            } else {
-                [
-                    spec.panel_bg[0].saturating_sub(26),
-                    spec.panel_bg[1].saturating_sub(24),
-                    spec.panel_bg[2].saturating_sub(20),
-                    255,
-                ]
-            };
-            let border_col = rgb_to_win32_colorref(border_rgba);
+            let border_col = rgb_to_win32_colorref(spec.divider_color());
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_BORDER_COLOR,
@@ -288,5 +273,18 @@ mod tests {
         assert!((chrome[1] - (233.0 / 255.0)).abs() < 1e-12);
         assert!((chrome[2] - (236.0 / 255.0)).abs() < 1e-12);
         assert!((chrome[3] - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn dwm_border_colorref_matches_theme_divider_color() {
+        let light_div = saier_studio::theme::ThemeSpec::saier_light().divider_color();
+        let expected_light =
+            (light_div[0] as u32) | ((light_div[1] as u32) << 8) | ((light_div[2] as u32) << 16);
+        assert_eq!(rgb_to_win32_colorref(light_div), expected_light);
+
+        let dark_div = saier_studio::theme::ThemeSpec::saier_dark().divider_color();
+        let expected_dark =
+            (dark_div[0] as u32) | ((dark_div[1] as u32) << 8) | ((dark_div[2] as u32) << 16);
+        assert_eq!(rgb_to_win32_colorref(dark_div), expected_dark);
     }
 }

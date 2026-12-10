@@ -4,8 +4,8 @@ use std::sync::Arc;
 use egui::scroll_area::ScrollBarVisibility;
 use egui::{
     Align2, Area, Color32, ColorImage, CornerRadius, FontData, FontDefinitions, FontFamily, Frame,
-    Id, LayerId, Margin, Order, Pos2, Rect, RichText, ScrollArea, Shadow, Shape, Stroke,
-    TextureHandle, TextureOptions, Ui, Vec2, Visuals,
+    Id, LayerId, Margin, Order, Pos2, Rect, RichText, ScrollArea, Shape, Stroke, TextureHandle,
+    TextureOptions, Ui, Vec2,
 };
 
 use saier_brush::{BrushTextureKind, GlobalPressureCurve, LiquifyMode, PressureCurvePreset};
@@ -33,6 +33,12 @@ use crate::ui_icons::{
     decode_yunhui_icon_rgba, icon_pill_button, paint_brush_icon, paint_icon, IconKind,
     BRUSH_ICON_PRESETS,
 };
+pub use crate::ui_kit::{apply_theme, theme_accent_color};
+use crate::ui_kit::{
+    bar_frame, card_frame, dock_frame, pill_button, stroke_control, stroke_subtle, tab_frame,
+    well_frame,
+};
+pub(crate) use crate::ui_kit::{floating_pill_frame, ThemePalette};
 
 pub(crate) const BRAND_SIX_COLORS: [Color32; 6] = [
     Color32::from_rgb(0x25, 0x63, 0xeb),
@@ -123,6 +129,10 @@ pub struct UiRuntimeState {
     pub welcome_search: String,
     pub left_dock_width: Option<f32>,
     pub right_dock_width: Option<f32>,
+    pub left_dock_split_ratio: f32,
+    pub right_dock_split_ratio: f32,
+    pub left_lower_tab: Option<StudioPanelId>,
+    pub right_lower_tab: Option<StudioPanelId>,
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub open_menu_mnemonic: Option<TopMenuMnemonic>,
     #[cfg_attr(target_os = "macos", allow(dead_code))]
@@ -184,6 +194,10 @@ impl Default for UiRuntimeState {
             welcome_search: String::new(),
             left_dock_width: None,
             right_dock_width: None,
+            left_dock_split_ratio: 0.38,
+            right_dock_split_ratio: 0.26,
+            left_lower_tab: None,
+            right_lower_tab: None,
             open_menu_mnemonic: None,
             show_menu_mnemonics: false,
         }
@@ -366,169 +380,6 @@ pub fn sync_ui_textures(ctx: &egui::Context, state: &mut UiRuntimeState, ctrl: &
     }
 }
 
-pub(crate) struct ThemePalette {
-    pub(crate) is_dark: bool,
-    pub(crate) panel_bg: Color32,
-    pub(crate) toolbar_bg: Color32,
-    pub(crate) control_bg: Color32,
-    pub(crate) control_hover: Color32,
-    pub(crate) surface_elevated: Color32,
-    pub(crate) menu_bg: Color32,
-    pub(crate) well_bg: Color32,
-    pub(crate) border: Color32,
-    pub(crate) control_border: Color32,
-    pub(crate) control_border_hover: Color32,
-    pub(crate) ghost_hover: Color32,
-    pub(crate) text_primary: Color32,
-    pub(crate) text_muted: Color32,
-    pub(crate) accent: Color32,
-    pub(crate) accent_fill: Color32,
-    pub(crate) canvas_backdrop: Color32,
-    pub(crate) danger: Color32,
-    pub(crate) success: Color32,
-    #[allow(dead_code)]
-    pub(crate) warning: Color32,
-    pub(crate) recording: Color32,
-    pub(crate) on_accent: Color32,
-    pub(crate) panel_radius: u8,
-    pub(crate) control_radius: u8,
-    pub(crate) shadow: Shadow,
-    pub(crate) popup_shadow: Shadow,
-    pub(crate) control_shadow: Shadow,
-}
-
-fn c32(c: [u8; 4]) -> Color32 {
-    Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
-}
-
-/// Returns the egui accent color for a [`ThemeSpec`].
-#[must_use]
-pub fn theme_accent_color(spec: &ThemeSpec) -> Color32 {
-    c32(spec.accent)
-}
-
-impl ThemePalette {
-    fn from_spec(spec: &ThemeSpec) -> Self {
-        let [pr, pg, pb, _] = spec.panel_bg;
-        let surface_elevated = if spec.is_dark {
-            Color32::from_rgb(
-                pr.saturating_add(5),
-                pg.saturating_add(5),
-                pb.saturating_add(5),
-            )
-        } else {
-            Color32::from_rgb(
-                pr.saturating_add(5),
-                pg.saturating_add(4),
-                pb.saturating_add(4),
-            )
-        };
-        let menu_bg = if spec.is_dark {
-            surface_elevated
-        } else {
-            Color32::from_rgb(
-                pr.saturating_add(((255u16 - u16::from(pr)) * 3 / 4) as u8),
-                pg.saturating_add(((255u16 - u16::from(pg)) * 3 / 4) as u8),
-                pb.saturating_add(((255u16 - u16::from(pb)) * 3 / 4) as u8),
-            )
-        };
-        let well_bg = if spec.is_dark {
-            Color32::from_rgb(
-                pr.saturating_sub(4),
-                pg.saturating_sub(4),
-                pb.saturating_sub(4),
-            )
-        } else {
-            Color32::from_rgb(
-                pr.saturating_sub(16),
-                pg.saturating_sub(16),
-                pb.saturating_sub(13),
-            )
-        };
-        let border = c32(spec.border);
-        let control_border = if spec.is_dark {
-            border
-        } else {
-            Color32::from_rgba_unmultiplied(20, 22, 28, 22)
-        };
-        let control_border_hover = if spec.is_dark {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 42)
-        } else {
-            Color32::from_rgba_unmultiplied(20, 22, 28, 42)
-        };
-        let ghost_hover = if spec.is_dark {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 18)
-        } else {
-            Color32::from_rgba_unmultiplied(18, 20, 26, 16)
-        };
-        let control_shadow = if spec.is_dark {
-            Shadow::NONE
-        } else {
-            Shadow {
-                offset: [0, 1],
-                blur: 2,
-                spread: 0,
-                color: Color32::from_rgba_unmultiplied(18, 20, 26, 18),
-            }
-        };
-        let popup_shadow = Shadow {
-            offset: [0, 8],
-            blur: spec.shadow_blur.max(20),
-            spread: 0,
-            color: c32(spec.shadow_color),
-        };
-        let (danger, success, warning, recording) = if spec.is_dark {
-            (
-                Color32::from_rgb(0xf8, 0x71, 0x71),
-                Color32::from_rgb(0x4a, 0xde, 0x80),
-                Color32::from_rgb(0xfb, 0xbf, 0x24),
-                Color32::from_rgb(0xff, 0x6b, 0x4a),
-            )
-        } else {
-            (
-                Color32::from_rgb(0xdc, 0x26, 0x26),
-                Color32::from_rgb(0x16, 0xa3, 0x4a),
-                Color32::from_rgb(0xd9, 0x77, 0x06),
-                Color32::from_rgb(0xea, 0x43, 0x26),
-            )
-        };
-        Self {
-            is_dark: spec.is_dark,
-            panel_bg: c32(spec.panel_bg),
-            toolbar_bg: c32(spec.toolbar_bg),
-            control_bg: c32(spec.control_bg),
-            control_hover: c32(spec.control_hover),
-            surface_elevated,
-            menu_bg,
-            well_bg,
-            border,
-            control_border,
-            control_border_hover,
-            ghost_hover,
-            text_primary: c32(spec.text_primary),
-            text_muted: c32(spec.text_muted),
-            accent: c32(spec.accent),
-            accent_fill: c32(spec.accent_fill),
-            canvas_backdrop: c32(spec.canvas_backdrop),
-            danger,
-            success,
-            warning,
-            recording,
-            on_accent: Color32::WHITE,
-            panel_radius: spec.panel_radius,
-            control_radius: spec.control_radius,
-            shadow: Shadow {
-                offset: [0, 6],
-                blur: spec.shadow_blur,
-                spread: 0,
-                color: c32(spec.shadow_color),
-            },
-            popup_shadow,
-            control_shadow,
-        }
-    }
-}
-
 /// Loads OS system Latin + CJK + monospace fonts so Chinese & English UI and tabular numbers render cleanly on macOS, Windows, and Linux.
 pub fn install_system_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
@@ -660,96 +511,6 @@ pub fn install_system_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-/// Applies the active [`ThemeSpec`] visual tokens onto `egui::Context`.
-pub fn apply_theme(ctx: &egui::Context, spec: &ThemeSpec) {
-    let p = ThemePalette::from_spec(spec);
-    let mut visuals = if spec.is_dark {
-        Visuals::dark()
-    } else {
-        Visuals::light()
-    };
-
-    visuals.window_fill = p.menu_bg;
-    visuals.panel_fill = p.panel_bg;
-    visuals.faint_bg_color = p.well_bg;
-    visuals.extreme_bg_color = if p.is_dark { p.well_bg } else { p.control_bg };
-    visuals.window_corner_radius = CornerRadius::same(p.panel_radius);
-    visuals.menu_corner_radius = CornerRadius::same(9);
-    visuals.window_stroke = Stroke::new(1.0, p.control_border);
-    visuals.window_shadow = p.shadow;
-    visuals.popup_shadow = p.popup_shadow;
-    visuals.slider_trailing_fill = true;
-    visuals.handle_shape = egui::style::HandleShape::Circle;
-
-    visuals.selection.bg_fill = p.accent_fill;
-    visuals.selection.stroke = Stroke::new(1.0, p.accent);
-
-    visuals.widgets.noninteractive.bg_fill = p.panel_bg;
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text_primary);
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(p.control_radius);
-
-    visuals.widgets.inactive.bg_fill = p.control_bg;
-    visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, p.text_primary);
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, p.control_border);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(p.control_radius);
-
-    visuals.widgets.hovered.bg_fill = p.control_hover;
-    visuals.widgets.hovered.weak_bg_fill = p.ghost_hover;
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, p.text_primary);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, p.control_border_hover);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(p.control_radius);
-
-    visuals.widgets.active.bg_fill = p.accent_fill;
-    visuals.widgets.active.weak_bg_fill = p.accent_fill;
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, p.text_primary);
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, p.accent);
-    visuals.widgets.active.corner_radius = CornerRadius::same(p.control_radius);
-
-    visuals.widgets.open.bg_fill = p.control_hover;
-    visuals.widgets.open.weak_bg_fill = p.ghost_hover;
-    visuals.widgets.open.fg_stroke = Stroke::new(1.0, p.text_primary);
-    visuals.widgets.open.bg_stroke = Stroke::new(1.0, p.accent);
-    visuals.widgets.open.corner_radius = CornerRadius::same(p.control_radius);
-
-    ctx.set_theme(if spec.is_dark {
-        egui::Theme::Dark
-    } else {
-        egui::Theme::Light
-    });
-    ctx.set_visuals(visuals);
-    ctx.all_styles_mut(|style| {
-        style.spacing.button_padding = Vec2::new(8.0, 4.0);
-        style.spacing.item_spacing = Vec2::new(6.0, 5.0);
-        style.spacing.interact_size.y = 22.0;
-        style.spacing.scroll = egui::style::ScrollStyle::floating();
-        style.animation_time = 0.09;
-    });
-}
-
-fn bar_frame(p: &ThemePalette, is_top: bool, _ppp: f32) -> Frame {
-    Frame::new()
-        .fill(Color32::from_rgb(
-            p.toolbar_bg.r(),
-            p.toolbar_bg.g(),
-            p.toolbar_bg.b(),
-        ))
-        .stroke(Stroke::NONE)
-        .inner_margin(Margin::symmetric(10, if is_top { 5 } else { 3 }))
-}
-
-fn dock_frame(p: &ThemePalette, pad: i8, _ppp: f32) -> Frame {
-    Frame::new()
-        .fill(Color32::from_rgb(
-            p.panel_bg.r(),
-            p.panel_bg.g(),
-            p.panel_bg.b(),
-        ))
-        .stroke(Stroke::NONE)
-        .inner_margin(Margin::same(pad))
-}
-
 fn chevron_toggle_button(
     ui: &mut Ui,
     collapsed: bool,
@@ -866,15 +627,6 @@ fn paint_horizontal_scroll_right_fade(
     ui.painter().add(Shape::mesh(mesh));
 }
 
-pub(crate) fn floating_pill_frame(p: &ThemePalette, margin_xy: (i8, i8), radius: u8) -> Frame {
-    Frame::new()
-        .fill(p.surface_elevated)
-        .stroke(Stroke::new(1.0, p.control_border))
-        .corner_radius(CornerRadius::same(radius))
-        .shadow(p.popup_shadow)
-        .inner_margin(Margin::symmetric(margin_xy.0, margin_xy.1))
-}
-
 /// Renders the PC-native SAI2 / CSP docked Studio workspace and live canvas overlays.
 pub fn render_ui(
     ui: &mut Ui,
@@ -976,6 +728,7 @@ pub fn render_ui(
     };
     strip_panel
         .exact_size(44.0)
+        .resizable(false)
         .frame(dock_frame(&p, 6, ppp))
         .show(ui, |ui| {
             render_left_tool_strip(ui, &p, vm, state, &mut actions);
@@ -1974,7 +1727,7 @@ fn render_left_tool_strip(
         let fg_c = Pos2::new(dual_rect.min.x + 10.0, dual_rect.min.y + 10.0);
         ui.painter().circle_filled(bg_c, 7.0, bg_col);
         ui.painter()
-            .circle_stroke(bg_c, 7.0, Stroke::new(1.0, p.border));
+            .circle_stroke(bg_c, 7.0, Stroke::new(1.0, p.border_subtle));
         ui.painter().circle_filled(fg_c, 8.0, fg_col);
         ui.painter()
             .circle_stroke(fg_c, 8.0, Stroke::new(1.3, Color32::WHITE));
@@ -2028,13 +1781,11 @@ fn render_brush_properties_section(
         ui.painter().rect_stroke(
             icon_rect,
             CornerRadius::same(6),
-            Stroke::new(
-                1.0,
-                if state.brush_icon_picker_open || icon_resp.hovered() {
-                    p.accent
-                } else {
-                    p.border
-                },
+            stroke_control(
+                p,
+                state.brush_icon_picker_open,
+                icon_resp.hovered(),
+                ui.ctx().pixels_per_point(),
             ),
             egui::StrokeKind::Inside,
         );
@@ -2058,168 +1809,157 @@ fn render_brush_properties_section(
         }
 
         ui.label(
-            RichText::new(loc.pick("笔刷与工具", "Brush & Tool"))
+            RichText::new(i18n::tool_label(loc, vm.tool))
                 .strong()
-                .size(12.5),
+                .size(11.5),
         );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(
-                RichText::new(format!(
-                    "{} ({})",
-                    i18n::tool_label(loc, vm.tool),
-                    vm.tool_shortcut(vm.tool)
-                ))
-                .size(10.5)
-                .color(p.accent),
-            );
-        });
+        let shortcut = vm.tool_shortcut(vm.tool);
+        if !shortcut.is_empty() {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(shortcut).size(10.5).color(p.accent));
+            });
+        }
     });
 
     if state.brush_icon_picker_open {
         ui.add_space(4.0);
-        Frame::new()
-            .fill(p.well_bg)
-            .stroke(Stroke::new(1.0, p.border))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(egui::Margin::same(6))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(loc.pick("笔刷图标库", "Brush Icon Picker"))
-                            .strong()
-                            .size(10.5)
-                            .color(p.accent),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .button(RichText::new(loc.pick("还原", "Reset")).size(10.0))
-                            .clicked()
-                        {
-                            actions.push(StudioAction::ResetActiveBrushIcon);
-                        }
-                    });
-                });
-                ui.add_space(3.0);
-                egui::Grid::new("brush_icon_grid")
-                    .num_columns(8)
-                    .spacing([3.0, 3.0])
-                    .show(ui, |ui| {
-                        for (idx, preset) in BRUSH_ICON_PRESETS.iter().enumerate() {
-                            let selected = vm.active_brush_icon == preset.id;
-                            let (r, resp) =
-                                ui.allocate_exact_size(Vec2::splat(22.0), egui::Sense::click());
-                            ui.painter().rect_filled(
-                                r,
-                                CornerRadius::same(5),
-                                if selected {
-                                    p.accent_fill
-                                } else if resp.hovered() {
-                                    p.control_hover
-                                } else {
-                                    p.control_bg
-                                },
-                            );
-                            if selected {
-                                ui.painter().rect_stroke(
-                                    r,
-                                    CornerRadius::same(5),
-                                    Stroke::new(1.0, p.accent),
-                                    egui::StrokeKind::Inside,
-                                );
-                            }
-                            paint_icon(
-                                ui.painter(),
-                                r,
-                                preset.kind,
-                                if selected { p.accent } else { p.text_primary },
-                                1.35,
-                            );
-                            let tip = loc.pick(preset.label_zh, preset.label_en);
-                            if resp.on_hover_text(tip).clicked() {
-                                actions
-                                    .push(StudioAction::SetActiveBrushIcon(preset.id.to_owned()));
-                            }
-                            if idx % 8 == 7 {
-                                ui.end_row();
-                            }
-                        }
-                    });
-
-                if !vm.custom_icon_ids.is_empty() {
-                    ui.add_space(3.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::splat(3.0);
-                        for cid in &vm.custom_icon_ids {
-                            let selected = vm.active_brush_icon == *cid;
-                            let (r, resp) =
-                                ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::click());
-                            ui.painter().rect_filled(
-                                r,
-                                CornerRadius::same(5),
-                                if selected {
-                                    p.accent_fill
-                                } else {
-                                    p.control_bg
-                                },
-                            );
-                            if selected {
-                                ui.painter().rect_stroke(
-                                    r,
-                                    CornerRadius::same(5),
-                                    Stroke::new(1.0, p.accent),
-                                    egui::StrokeKind::Inside,
-                                );
-                            }
-                            paint_brush_icon(
-                                ui.painter(),
-                                r,
-                                cid,
-                                &state.custom_brush_icon_textures,
-                                p.text_primary,
-                                1.4,
-                            );
-                            if resp.on_hover_text(cid).clicked() {
-                                actions.push(StudioAction::SetActiveBrushIcon(cid.clone()));
-                            }
-                        }
-                    });
-                }
-
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(loc.pick("字标", "Glyph")).size(10.0));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.custom_icon_glyph_input)
-                            .desired_width(48.0)
-                            .hint_text("G / 笔"),
-                    );
+        well_frame(p, 6).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(loc.pick("笔刷图标库", "Brush Icon Picker"))
+                        .strong()
+                        .size(10.5)
+                        .color(p.accent),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .button(RichText::new(loc.pick("应用", "Apply")).size(10.0))
+                        .button(RichText::new(loc.pick("还原", "Reset")).size(10.0))
                         .clicked()
                     {
-                        let g = state.custom_icon_glyph_input.trim();
-                        if !g.is_empty() {
-                            actions.push(StudioAction::SetActiveBrushIcon(format!("glyph:{g}")));
-                        }
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("PNG").size(10.0));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.custom_icon_path_input)
-                            .desired_width((inner_w - 92.0).max(68.0))
-                            .hint_text("/path/icon.png"),
-                    );
-                    if ui
-                        .button(RichText::new(loc.pick("载入", "Load")).size(10.0))
-                        .clicked()
-                    {
-                        actions.push(StudioAction::LoadCustomBrushIconFromPath(
-                            state.custom_icon_path_input.clone(),
-                        ));
+                        actions.push(StudioAction::ResetActiveBrushIcon);
                     }
                 });
             });
+            ui.add_space(3.0);
+            egui::Grid::new("brush_icon_grid")
+                .num_columns(8)
+                .spacing([3.0, 3.0])
+                .show(ui, |ui| {
+                    for (idx, preset) in BRUSH_ICON_PRESETS.iter().enumerate() {
+                        let selected = vm.active_brush_icon == preset.id;
+                        let (r, resp) =
+                            ui.allocate_exact_size(Vec2::splat(22.0), egui::Sense::click());
+                        ui.painter().rect_filled(
+                            r,
+                            CornerRadius::same(5),
+                            if selected {
+                                p.accent_fill
+                            } else if resp.hovered() {
+                                p.control_hover
+                            } else {
+                                p.control_bg
+                            },
+                        );
+                        if selected {
+                            ui.painter().rect_stroke(
+                                r,
+                                CornerRadius::same(5),
+                                Stroke::new(1.0, p.accent),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        paint_icon(
+                            ui.painter(),
+                            r,
+                            preset.kind,
+                            if selected { p.accent } else { p.text_primary },
+                            1.35,
+                        );
+                        let tip = loc.pick(preset.label_zh, preset.label_en);
+                        if resp.on_hover_text(tip).clicked() {
+                            actions.push(StudioAction::SetActiveBrushIcon(preset.id.to_owned()));
+                        }
+                        if idx % 8 == 7 {
+                            ui.end_row();
+                        }
+                    }
+                });
+
+            if !vm.custom_icon_ids.is_empty() {
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::splat(3.0);
+                    for cid in &vm.custom_icon_ids {
+                        let selected = vm.active_brush_icon == *cid;
+                        let (r, resp) =
+                            ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::click());
+                        ui.painter().rect_filled(
+                            r,
+                            CornerRadius::same(5),
+                            if selected {
+                                p.accent_fill
+                            } else {
+                                p.control_bg
+                            },
+                        );
+                        if selected {
+                            ui.painter().rect_stroke(
+                                r,
+                                CornerRadius::same(5),
+                                Stroke::new(1.0, p.accent),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        paint_brush_icon(
+                            ui.painter(),
+                            r,
+                            cid,
+                            &state.custom_brush_icon_textures,
+                            p.text_primary,
+                            1.4,
+                        );
+                        if resp.on_hover_text(cid).clicked() {
+                            actions.push(StudioAction::SetActiveBrushIcon(cid.clone()));
+                        }
+                    }
+                });
+            }
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(loc.pick("字标", "Glyph")).size(10.0));
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.custom_icon_glyph_input)
+                        .desired_width(48.0)
+                        .hint_text("G / 笔"),
+                );
+                if ui
+                    .button(RichText::new(loc.pick("应用", "Apply")).size(10.0))
+                    .clicked()
+                {
+                    let g = state.custom_icon_glyph_input.trim();
+                    if !g.is_empty() {
+                        actions.push(StudioAction::SetActiveBrushIcon(format!("glyph:{g}")));
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("PNG").size(10.0));
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.custom_icon_path_input)
+                        .desired_width((inner_w - 92.0).max(68.0))
+                        .hint_text("/path/icon.png"),
+                );
+                if ui
+                    .button(RichText::new(loc.pick("载入", "Load")).size(10.0))
+                    .clicked()
+                {
+                    actions.push(StudioAction::LoadCustomBrushIconFromPath(
+                        state.custom_icon_path_input.clone(),
+                    ));
+                }
+            });
+        });
     }
     ui.add_space(4.0);
 
@@ -2257,7 +1997,7 @@ fn render_brush_properties_section(
                 ui.painter().rect_stroke(
                     rect,
                     CornerRadius::same(6),
-                    Stroke::new(1.0, if active { p.accent } else { p.border }),
+                    stroke_control(p, active, resp.hovered(), ui.ctx().pixels_per_point()),
                     egui::StrokeKind::Inside,
                 );
                 let icon_rect = Rect::from_min_size(
@@ -2319,7 +2059,7 @@ fn render_brush_properties_section(
                 ui.painter().rect_stroke(
                     rect,
                     CornerRadius::same(6),
-                    Stroke::new(1.0, if active { p.accent } else { p.border }),
+                    stroke_control(p, active, resp.hovered(), ui.ctx().pixels_per_point()),
                     egui::StrokeKind::Inside,
                 );
                 let icon_rect = Rect::from_min_size(
@@ -2411,7 +2151,7 @@ fn render_brush_properties_section(
             ui.painter().rect_stroke(
                 rect,
                 CornerRadius::same(6),
-                Stroke::new(1.0, if active { p.accent } else { p.border }),
+                stroke_control(p, active, resp.hovered(), ui.ctx().pixels_per_point()),
                 egui::StrokeKind::Inside,
             );
             ui.painter().circle_filled(
@@ -2462,49 +2202,6 @@ fn render_brush_properties_section(
         |v| actions.push(StudioAction::SetHardness(v)),
     );
 
-    let mut min_sz = vm.brush_min_size;
-    slider_row(
-        ui,
-        p,
-        loc.pick("最小直径", "Min Size"),
-        &format!("{:.0}%", min_sz * 100.0),
-        &mut min_sz,
-        0.0..=1.0,
-        |v| actions.push(StudioAction::SetBrushMinSize(v)),
-    );
-
-    let mut min_den = vm.brush_min_density;
-    slider_row(
-        ui,
-        p,
-        loc.pick("最小浓度", "Min Density"),
-        &format!("{:.0}%", min_den * 100.0),
-        &mut min_den,
-        0.0..=1.0,
-        |v| actions.push(StudioAction::SetBrushMinDensity(v)),
-    );
-
-    ui.horizontal_wrapped(|ui| {
-        ui.label(
-            RichText::new(loc.pick("笔尖形状", "Tip"))
-                .size(10.5)
-                .color(p.text_muted),
-        );
-        for (id, zh, en) in [
-            ("round-hard", "圆头", "Round"),
-            ("bristle", "鬃毛", "Bristle"),
-            ("flat_bristle", "扁平鬃毛", "Flat Bristle"),
-        ] {
-            let active = vm.active_tip_id == id;
-            if ui
-                .selectable_label(active, RichText::new(loc.pick(zh, en)).size(10.0))
-                .clicked()
-            {
-                actions.push(StudioAction::SelectBuiltinBrushTip(id.to_owned()));
-            }
-        }
-    });
-
     let mode_tag = if vm.stabilizer_level == 0 {
         loc.pick("关闭", "Off")
     } else if vm.stabilizer_level <= 15 {
@@ -2531,6 +2228,59 @@ fn render_brush_properties_section(
     if modern_slider(ui, p, &mut lvl, 0.0..=22.0, Some(1.0)) {
         actions.push(StudioAction::SetStabilizerLevel(lvl.round() as u8));
     }
+
+    ui.add_space(4.0);
+    egui::CollapsingHeader::new(
+        RichText::new(loc.pick("压感与笔尖", "Pressure & Tip"))
+            .size(11.0)
+            .color(p.text_muted),
+    )
+    .id_salt("brush_pressure_tip_section")
+    .default_open(false)
+    .show(ui, |ui| {
+        let mut min_sz = vm.brush_min_size;
+        slider_row(
+            ui,
+            p,
+            loc.pick("最小直径", "Min Size"),
+            &format!("{:.0}%", min_sz * 100.0),
+            &mut min_sz,
+            0.0..=1.0,
+            |v| actions.push(StudioAction::SetBrushMinSize(v)),
+        );
+
+        let mut min_den = vm.brush_min_density;
+        slider_row(
+            ui,
+            p,
+            loc.pick("最小浓度", "Min Density"),
+            &format!("{:.0}%", min_den * 100.0),
+            &mut min_den,
+            0.0..=1.0,
+            |v| actions.push(StudioAction::SetBrushMinDensity(v)),
+        );
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(loc.pick("笔尖形状", "Tip"))
+                    .size(10.5)
+                    .color(p.text_muted),
+            );
+            for (id, zh, en) in [
+                ("round-hard", "圆头", "Round"),
+                ("bristle", "鬃毛", "Bristle"),
+                ("flat_bristle", "扁平鬃毛", "Flat Bristle"),
+            ] {
+                let active = vm.active_tip_id == id;
+                if ui
+                    .selectable_label(active, RichText::new(loc.pick(zh, en)).size(10.0))
+                    .clicked()
+                {
+                    actions.push(StudioAction::SelectBuiltinBrushTip(id.to_owned()));
+                }
+            }
+        });
+    });
 
     if vm.tool == ActiveTool::Liquify {
         ui.add_space(4.0);
@@ -2938,55 +2688,61 @@ fn render_brush_properties_section(
         );
     }
 
-    ui.add_space(6.0);
-    ui.separator();
     ui.add_space(4.0);
-    ui.label(
-        RichText::new(loc.pick("笔刷纸纹 / 材质", "Paper & Brush Texture"))
-            .size(11.0)
-            .color(p.text_muted),
-    );
-    ui.add_space(4.0);
-    let tex_cell_w = ((ui.available_width() - 6.0) * 0.5).max(84.0);
-    egui::Grid::new("brush_texture_grid")
-        .num_columns(2)
-        .spacing(Vec2::new(6.0, 5.0))
+    let tex_header = if vm.brush_texture == BrushTextureKind::None {
+        loc.pick("笔刷纸纹 / 材质", "Paper & Brush Texture")
+            .to_owned()
+    } else {
+        format!(
+            "{} · {}",
+            loc.pick("笔刷纸纹", "Paper Texture"),
+            i18n::texture_label(loc, vm.brush_texture)
+        )
+    };
+    egui::CollapsingHeader::new(RichText::new(tex_header).size(11.0).color(p.text_muted))
+        .id_salt("brush_paper_texture_section")
+        .default_open(false)
         .show(ui, |ui| {
-            for (idx, &tex) in BrushTextureKind::ALL.iter().enumerate() {
-                let active = vm.brush_texture == tex;
-                let btn = egui::Button::new(
-                    RichText::new(i18n::texture_label(loc, tex))
-                        .size(10.5)
-                        .color(if active { p.accent } else { p.text_primary }),
-                )
-                .fill(if active { p.accent_fill } else { p.control_bg })
-                .stroke(Stroke::new(1.0, if active { p.accent } else { p.border }))
-                .corner_radius(CornerRadius::same(5))
-                .min_size(Vec2::new(tex_cell_w, 22.0));
-                if ui.add(btn).clicked() {
-                    actions.push(StudioAction::SetBrushTexture(tex));
-                }
-                if idx % 2 == 1 {
-                    ui.end_row();
-                }
-            }
-            if BrushTextureKind::ALL.len() % 2 == 1 {
-                ui.end_row();
+            let tex_cell_w = ((ui.available_width() - 6.0) * 0.5).max(84.0);
+            egui::Grid::new("brush_texture_grid")
+                .num_columns(2)
+                .spacing(Vec2::new(6.0, 5.0))
+                .show(ui, |ui| {
+                    for (idx, &tex) in BrushTextureKind::ALL.iter().enumerate() {
+                        let active = vm.brush_texture == tex;
+                        let btn = pill_button(
+                            RichText::new(i18n::texture_label(loc, tex))
+                                .size(10.5)
+                                .color(if active { p.accent } else { p.text_primary }),
+                            p,
+                            active,
+                        )
+                        .min_size(Vec2::new(tex_cell_w, 22.0));
+                        if ui.add(btn).clicked() {
+                            actions.push(StudioAction::SetBrushTexture(tex));
+                        }
+                        if idx % 2 == 1 {
+                            ui.end_row();
+                        }
+                    }
+                    if BrushTextureKind::ALL.len() % 2 == 1 {
+                        ui.end_row();
+                    }
+                });
+            if vm.brush_texture != BrushTextureKind::None {
+                ui.add_space(4.0);
+                let mut ts = vm.brush_texture_strength;
+                slider_row(
+                    ui,
+                    p,
+                    loc.pick("纹理凹凸强度", "Grain Depth"),
+                    &format!("{:.0}%", ts * 100.0),
+                    &mut ts,
+                    0.0..=1.0,
+                    |v| actions.push(StudioAction::SetBrushTextureStrength(v)),
+                );
             }
         });
-    if vm.brush_texture != BrushTextureKind::None {
-        ui.add_space(4.0);
-        let mut ts = vm.brush_texture_strength;
-        slider_row(
-            ui,
-            p,
-            loc.pick("纹理凹凸强度", "Grain Depth"),
-            &format!("{:.0}%", ts * 100.0),
-            &mut ts,
-            0.0..=1.0,
-            |v| actions.push(StudioAction::SetBrushTextureStrength(v)),
-        );
-    }
 
     ui.add_space(8.0);
     render_global_pressure_section(ui, p, vm, state, actions);
@@ -3319,7 +3075,7 @@ fn render_global_pressure_section(
         ui.painter().rect_stroke(
             rect,
             CornerRadius::same(7),
-            Stroke::new(1.0, p.border),
+            stroke_subtle(p, ui.ctx().pixels_per_point()),
             egui::StrokeKind::Inside,
         );
 
@@ -3330,7 +3086,7 @@ fn render_global_pressure_section(
                 plot.max.y - pt[1].clamp(0.0, 1.0) * plot.height(),
             )
         };
-        let grid_col = p.border.linear_multiply(0.45);
+        let grid_col = p.border_subtle.linear_multiply(0.55);
         for i in 1..4 {
             let frac = i as f32 / 4.0;
             let gx = plot.min.x + frac * plot.width();
@@ -3512,13 +3268,31 @@ fn panel_title(loc: Locale, panel: StudioPanelId) -> &'static str {
     }
 }
 
-fn render_dock_section_card(
+fn compute_dock_slot_heights(
+    total_h: f32,
+    ratio: f32,
+    splitter_h: f32,
+    min_top_h: f32,
+    min_bottom_h: f32,
+) -> (f32, f32) {
+    let usable = (total_h - splitter_h).max(0.0);
+    if usable <= min_top_h + min_bottom_h {
+        let r = ratio.clamp(0.2, 0.8);
+        let top_h = (usable * r).max(0.0);
+        let bottom_h = (usable - top_h).max(0.0);
+        return (top_h, bottom_h);
+    }
+    let top_h = (usable * ratio).clamp(min_top_h, usable - min_bottom_h);
+    let bottom_h = (usable - top_h).max(0.0);
+    (top_h, bottom_h)
+}
+
+fn render_dock_section_header(
     ui: &mut Ui,
     p: &ThemePalette,
     vm: &StudioViewModel,
     panel: StudioPanelId,
     actions: &mut Vec<StudioAction>,
-    body: impl FnOnce(&mut Ui, &mut Vec<StudioAction>),
 ) {
     let loc = vm.locale;
     let collapsed = vm.workspace_layout.is_collapsed(panel);
@@ -3551,13 +3325,210 @@ fn render_dock_section_card(
             }
         });
     });
-    if !collapsed {
-        ui.add_space(2.0);
-        body(ui, actions);
+}
+
+fn render_dock_panel_body(
+    ui: &mut Ui,
+    p: &ThemePalette,
+    vm: &StudioViewModel,
+    state: &mut UiRuntimeState,
+    panel: StudioPanelId,
+    actions: &mut Vec<StudioAction>,
+) {
+    match panel {
+        StudioPanelId::ColorWheel => {
+            let inner_w = ui.available_width();
+            render_color_popover(
+                ui,
+                &mut state.color_wheel,
+                vm,
+                (inner_w - 16.0).clamp(136.0, 210.0),
+                p,
+                actions,
+            );
+        }
+        StudioPanelId::BrushProps => {
+            render_brush_properties_section(ui, p, vm, state, actions);
+        }
+        StudioPanelId::Navigator => {
+            render_navigator_section(ui, p, vm, state, actions);
+        }
+        StudioPanelId::Layers => {
+            render_layers_section(ui, p, vm, state, actions);
+        }
     }
-    ui.add_space(4.0);
-    ui.separator();
-    ui.add_space(2.0);
+}
+
+fn render_dock_splitter(
+    ui: &mut Ui,
+    p: &ThemePalette,
+    id_salt: &str,
+    ratio: &mut f32,
+    default_ratio: f32,
+    usable_h: f32,
+    top_h: f32,
+) {
+    let w = ui.available_width().max(1.0);
+    let (_, rect) = ui.allocate_space(Vec2::new(w, 8.0));
+    let resp = ui
+        .interact(
+            rect,
+            ui.make_persistent_id(id_salt),
+            egui::Sense::click_and_drag(),
+        )
+        .on_hover_cursor(egui::CursorIcon::ResizeVertical);
+    if resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+        *ratio = ((top_h + resp.drag_delta().y) / usable_h.max(1.0)).clamp(0.15, 0.80);
+    }
+    if resp.double_clicked() {
+        *ratio = default_ratio;
+    }
+    if ui.is_rect_visible(rect) {
+        let cy = rect.center().y;
+        ui.painter().line_segment(
+            [Pos2::new(rect.min.x, cy), Pos2::new(rect.max.x, cy)],
+            Stroke::new(1.0, p.divider),
+        );
+        let grip_col = if resp.dragged() {
+            p.accent
+        } else if resp.hovered() {
+            p.border_control_hover
+        } else {
+            p.border_subtle
+        };
+        let grip_rect = Rect::from_center_size(rect.center(), Vec2::new(28.0, 2.5));
+        ui.painter()
+            .rect_filled(grip_rect, CornerRadius::same(2), grip_col);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_dock_slot(
+    ui: &mut Ui,
+    p: &ThemePalette,
+    vm: &StudioViewModel,
+    state: &mut UiRuntimeState,
+    side: DockSide,
+    panel: StudioPanelId,
+    slot_h: f32,
+    item_spacing_y: f32,
+    actions: &mut Vec<StudioAction>,
+) {
+    let avail_w = ui.available_width().max(1.0);
+    let slot_h = slot_h.max(0.0);
+    ui.allocate_ui_with_layout(
+        Vec2::new(avail_w, slot_h),
+        egui::Layout::top_down(egui::Align::LEFT),
+        |ui| {
+            ui.spacing_mut().item_spacing.y = item_spacing_y;
+            let clip = ui.max_rect().intersect(ui.clip_rect());
+            ui.set_clip_rect(clip);
+            render_dock_section_header(ui, p, vm, panel, actions);
+            if !vm.workspace_layout.is_collapsed(panel) {
+                ui.add_space(2.0);
+                let scroll_h = ui.available_height().max(32.0);
+                ScrollArea::vertical()
+                    .id_salt((side, panel, "slot_scroll"))
+                    .auto_shrink([false, false])
+                    .max_height(scroll_h)
+                    .show(ui, |ui| {
+                        render_dock_panel_body(ui, p, vm, state, panel, actions);
+                    });
+            }
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_dock_lower_tab_bar(
+    ui: &mut Ui,
+    p: &ThemePalette,
+    vm: &StudioViewModel,
+    state: &mut UiRuntimeState,
+    side: DockSide,
+    rest: &[StudioPanelId],
+    active_lower: StudioPanelId,
+    actions: &mut Vec<StudioAction>,
+) {
+    let loc = vm.locale;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for &tab_panel in rest {
+            let is_active = tab_panel == active_lower;
+            let btn = pill_button(
+                RichText::new(panel_title(loc, tab_panel))
+                    .size(10.5)
+                    .color(if is_active { p.accent } else { p.text_primary }),
+                p,
+                is_active,
+            );
+            if ui.add(btn).clicked() {
+                match side {
+                    DockSide::Left => state.left_lower_tab = Some(tab_panel),
+                    DockSide::Right => state.right_lower_tab = Some(tab_panel),
+                }
+            }
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let swap_tip = match vm.workspace_layout.panel_side(active_lower) {
+                DockSide::Left => loc.pick("移至右侧停靠栏", "Move to Right Dock"),
+                DockSide::Right => loc.pick("移至左侧停靠栏", "Move to Left Dock"),
+            };
+            if dock_swap_button(ui, p.text_muted, p.ghost_hover, swap_tip).clicked() {
+                actions.push(StudioAction::TogglePanelSide(active_lower));
+            }
+            if chevron_toggle_button(
+                ui,
+                vm.workspace_layout.is_collapsed(active_lower),
+                p.text_muted,
+                p.ghost_hover,
+                loc.pick("折叠 / 展开面板", "Collapse / Expand"),
+            )
+            .clicked()
+            {
+                actions.push(StudioAction::TogglePanelCollapsed(active_lower));
+            }
+        });
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_dock_lower_tabbed_slot(
+    ui: &mut Ui,
+    p: &ThemePalette,
+    vm: &StudioViewModel,
+    state: &mut UiRuntimeState,
+    side: DockSide,
+    rest: &[StudioPanelId],
+    active_lower: StudioPanelId,
+    slot_h: f32,
+    item_spacing_y: f32,
+    actions: &mut Vec<StudioAction>,
+) {
+    let avail_w = ui.available_width().max(1.0);
+    let slot_h = slot_h.max(0.0);
+    ui.allocate_ui_with_layout(
+        Vec2::new(avail_w, slot_h),
+        egui::Layout::top_down(egui::Align::LEFT),
+        |ui| {
+            ui.spacing_mut().item_spacing.y = item_spacing_y;
+            let clip = ui.max_rect().intersect(ui.clip_rect());
+            ui.set_clip_rect(clip);
+            render_dock_lower_tab_bar(ui, p, vm, state, side, rest, active_lower, actions);
+            if !vm.workspace_layout.is_collapsed(active_lower) {
+                ui.add_space(2.0);
+                let scroll_h = ui.available_height().max(32.0);
+                ScrollArea::vertical()
+                    .id_salt((side, active_lower, "slot_scroll"))
+                    .auto_shrink([false, false])
+                    .max_height(scroll_h)
+                    .show(ui, |ui| {
+                        render_dock_panel_body(ui, p, vm, state, active_lower, actions);
+                    });
+            }
+        },
+    );
 }
 
 fn render_dock_column(
@@ -3570,65 +3541,218 @@ fn render_dock_column(
 ) {
     let loc = vm.locale;
     let panels = vm.workspace_layout.panels_for_side(side);
-    let scroll_id = match side {
-        DockSide::Left => "left_dock_scroll",
-        DockSide::Right => "right_dock_scroll",
-    };
-    ScrollArea::vertical()
-        .id_salt(scroll_id)
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            if panels.is_empty() {
-                ui.add_space(12.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new(
-                            loc.pick("所有面板已移至另一侧", "All panels moved to opposite dock"),
-                        )
-                        .size(11.0)
-                        .color(p.text_muted),
-                    );
-                    ui.add_space(6.0);
-                    if ui
-                        .small_button(loc.pick("恢复 SAI2 经典布局", "Reset to SAI2 Classic"))
-                        .clicked()
-                    {
-                        actions.push(StudioAction::SetWorkspacePreset(
-                            saier_studio::prefs::WorkspacePreset::Sai2Classic,
-                        ));
-                    }
-                });
-                return;
-            }
-            for panel in panels {
-                render_dock_section_card(ui, p, vm, panel, actions, |ui, actions| match panel {
-                    StudioPanelId::ColorWheel => {
-                        let inner_w = ui.available_width();
-                        render_color_popover(
-                            ui,
-                            &mut state.color_wheel,
-                            vm,
-                            (inner_w - 16.0).clamp(136.0, 210.0),
-                            p.text_primary,
-                            p.text_muted,
-                            p.control_bg,
-                            p.border,
-                            p.accent,
-                            actions,
-                        );
-                    }
-                    StudioPanelId::BrushProps => {
-                        render_brush_properties_section(ui, p, vm, state, actions);
-                    }
-                    StudioPanelId::Navigator => {
-                        render_navigator_section(ui, p, vm, state, actions);
-                    }
-                    StudioPanelId::Layers => {
-                        render_layers_section(ui, p, vm, state, actions);
-                    }
-                });
+    if panels.is_empty() {
+        ui.add_space(12.0);
+        ui.vertical_centered(|ui| {
+            ui.label(
+                RichText::new(
+                    loc.pick("所有面板已移至另一侧", "All panels moved to opposite dock"),
+                )
+                .size(11.0)
+                .color(p.text_muted),
+            );
+            ui.add_space(6.0);
+            if ui
+                .small_button(loc.pick("恢复 SAI2 经典布局", "Reset to SAI2 Classic"))
+                .clicked()
+            {
+                actions.push(StudioAction::SetWorkspacePreset(
+                    saier_studio::prefs::WorkspacePreset::Sai2Classic,
+                ));
             }
         });
+        return;
+    }
+
+    let item_spacing_y = ui.spacing().item_spacing.y;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let total_h = ui.available_height().max(0.0);
+
+    if panels.len() == 1 {
+        let panel = panels[0];
+        render_dock_slot(
+            ui,
+            p,
+            vm,
+            state,
+            side,
+            panel,
+            total_h,
+            item_spacing_y,
+            actions,
+        );
+        return;
+    }
+
+    let default_ratio = match side {
+        DockSide::Left => 0.38,
+        DockSide::Right => 0.26,
+    };
+    let mut ratio = match side {
+        DockSide::Left => state.left_dock_split_ratio,
+        DockSide::Right => state.right_dock_split_ratio,
+    };
+    let splitter_id = match side {
+        DockSide::Left => "left_dock_splitter",
+        DockSide::Right => "right_dock_splitter",
+    };
+
+    if panels.len() == 2 {
+        let [top, bottom] = [panels[0], panels[1]];
+        let top_collapsed = vm.workspace_layout.is_collapsed(top);
+        let bottom_collapsed = vm.workspace_layout.is_collapsed(bottom);
+        match (top_collapsed, bottom_collapsed) {
+            (false, false) => {
+                let splitter_h = 8.0;
+                let usable_h = (total_h - splitter_h).max(0.0);
+                let (top_h, bottom_h) =
+                    compute_dock_slot_heights(total_h, ratio, splitter_h, 148.0, 160.0);
+                render_dock_slot(ui, p, vm, state, side, top, top_h, item_spacing_y, actions);
+                render_dock_splitter(
+                    ui,
+                    p,
+                    splitter_id,
+                    &mut ratio,
+                    default_ratio,
+                    usable_h,
+                    top_h,
+                );
+                match side {
+                    DockSide::Left => state.left_dock_split_ratio = ratio,
+                    DockSide::Right => state.right_dock_split_ratio = ratio,
+                }
+                render_dock_slot(
+                    ui,
+                    p,
+                    vm,
+                    state,
+                    side,
+                    bottom,
+                    bottom_h,
+                    item_spacing_y,
+                    actions,
+                );
+            }
+            (true, false) => {
+                render_dock_section_header(ui, p, vm, top, actions);
+                ui.add_space(2.0);
+                ui.separator();
+                ui.add_space(2.0);
+                let bottom_h = ui.available_height().max(32.0);
+                render_dock_slot(
+                    ui,
+                    p,
+                    vm,
+                    state,
+                    side,
+                    bottom,
+                    bottom_h,
+                    item_spacing_y,
+                    actions,
+                );
+            }
+            (false, true) => {
+                let collapsed_footer_h = 28.0;
+                let top_h = (total_h - collapsed_footer_h).max(32.0);
+                render_dock_slot(ui, p, vm, state, side, top, top_h, item_spacing_y, actions);
+                ui.add_space(2.0);
+                ui.separator();
+                ui.add_space(2.0);
+                render_dock_section_header(ui, p, vm, bottom, actions);
+            }
+            (true, true) => {
+                render_dock_section_header(ui, p, vm, top, actions);
+                ui.add_space(2.0);
+                ui.separator();
+                ui.add_space(2.0);
+                render_dock_section_header(ui, p, vm, bottom, actions);
+            }
+        }
+        return;
+    }
+
+    // 3+ panels: Top Slot + Lower Tabbed Slot
+    let top = panels[0];
+    let rest = &panels[1..];
+    let saved_lower = match side {
+        DockSide::Left => state.left_lower_tab,
+        DockSide::Right => state.right_lower_tab,
+    };
+    let active_lower = saved_lower
+        .filter(|id| rest.contains(id))
+        .unwrap_or(rest[0]);
+    let top_collapsed = vm.workspace_layout.is_collapsed(top);
+    let bottom_collapsed = vm.workspace_layout.is_collapsed(active_lower);
+
+    match (top_collapsed, bottom_collapsed) {
+        (false, false) => {
+            let splitter_h = 8.0;
+            let usable_h = (total_h - splitter_h).max(0.0);
+            let (top_h, bottom_h) =
+                compute_dock_slot_heights(total_h, ratio, splitter_h, 148.0, 160.0);
+            render_dock_slot(ui, p, vm, state, side, top, top_h, item_spacing_y, actions);
+            render_dock_splitter(
+                ui,
+                p,
+                splitter_id,
+                &mut ratio,
+                default_ratio,
+                usable_h,
+                top_h,
+            );
+            match side {
+                DockSide::Left => state.left_dock_split_ratio = ratio,
+                DockSide::Right => state.right_dock_split_ratio = ratio,
+            }
+            render_dock_lower_tabbed_slot(
+                ui,
+                p,
+                vm,
+                state,
+                side,
+                rest,
+                active_lower,
+                bottom_h,
+                item_spacing_y,
+                actions,
+            );
+        }
+        (true, false) => {
+            render_dock_section_header(ui, p, vm, top, actions);
+            ui.add_space(2.0);
+            ui.separator();
+            ui.add_space(2.0);
+            let bottom_h = ui.available_height().max(32.0);
+            render_dock_lower_tabbed_slot(
+                ui,
+                p,
+                vm,
+                state,
+                side,
+                rest,
+                active_lower,
+                bottom_h,
+                item_spacing_y,
+                actions,
+            );
+        }
+        (false, true) => {
+            let collapsed_footer_h = 28.0;
+            let top_h = (total_h - collapsed_footer_h).max(32.0);
+            render_dock_slot(ui, p, vm, state, side, top, top_h, item_spacing_y, actions);
+            ui.add_space(2.0);
+            ui.separator();
+            ui.add_space(2.0);
+            render_dock_lower_tab_bar(ui, p, vm, state, side, rest, active_lower, actions);
+        }
+        (true, true) => {
+            render_dock_section_header(ui, p, vm, top, actions);
+            ui.add_space(2.0);
+            ui.separator();
+            ui.add_space(2.0);
+            render_dock_lower_tab_bar(ui, p, vm, state, side, rest, active_lower, actions);
+        }
+    }
 }
 
 fn render_split_preview_pane(
@@ -3720,7 +3844,7 @@ fn render_split_preview_pane(
                 ui.painter().rect_stroke(
                     rect,
                     CornerRadius::same(6),
-                    Stroke::new(1.0, p.border),
+                    stroke_subtle(p, ui.ctx().pixels_per_point()),
                     egui::StrokeKind::Inside,
                 );
                 // Show subtle active viewport framing box relative to the document.
@@ -3828,7 +3952,7 @@ fn render_navigator_section(
     ui.vertical_centered(|ui| {
         Frame::new()
             .fill(Color32::from_rgb(0x16, 0x18, 0x1c))
-            .stroke(Stroke::new(1.0, p.border))
+            .stroke(Stroke::new(1.0, p.border_subtle))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::same(5))
             .show(ui, |ui| {
@@ -3845,7 +3969,7 @@ fn render_navigator_section(
                 ui.painter().rect_stroke(
                     rect,
                     CornerRadius::same(4),
-                    Stroke::new(1.0, p.border),
+                    stroke_subtle(p, ui.ctx().pixels_per_point()),
                     egui::StrokeKind::Inside,
                 );
                 if (resp.clicked() || resp.dragged()) && rect.width() > 1.0 && rect.height() > 1.0 {
@@ -4858,9 +4982,9 @@ fn render_layers_section(
 
     ui.add_space(4.0);
 
-    // Reserve bounded height for layer rows so ScrollArea fits safely inside either dock
+    // Reserve bounded height for layer rows so ScrollArea fills the dedicated lower slot cleanly
     let bottom_actions_h = if vm.active_layer.is_some() { 36.0 } else { 4.0 };
-    let list_max_h = (ui.available_height() - bottom_actions_h).clamp(160.0, 420.0);
+    let list_max_h = (ui.available_height() - bottom_actions_h).max(140.0);
 
     ScrollArea::vertical()
         .id_salt("layers_list_scroll")
@@ -4880,7 +5004,7 @@ fn render_layers_section(
                 } else if layer.is_selected {
                     Stroke::new(1.0, p.accent.linear_multiply(0.7))
                 } else {
-                    Stroke::new(1.0, p.control_border)
+                    Stroke::new(1.0, p.border_control)
                 };
                 ui.horizontal(|ui| {
                     if layer.depth > 0 {
@@ -4936,7 +5060,7 @@ fn render_layers_section(
                                 ui.painter().rect_stroke(
                                     t_rect,
                                     CornerRadius::same(5),
-                                    Stroke::new(1.0, p.border),
+                                    stroke_subtle(p, ui.ctx().pixels_per_point()),
                                     egui::StrokeKind::Inside,
                                 );
                                 if t_resp.clicked() {
@@ -5283,7 +5407,7 @@ fn modern_slider_response(
             painter.rect_stroke(
                 track_rect,
                 CornerRadius::same(2),
-                Stroke::new(0.6, p.border),
+                Stroke::new(0.6, p.border_subtle),
                 egui::StrokeKind::Inside,
             );
         }
@@ -5303,7 +5427,7 @@ fn modern_slider_response(
         let thumb_stroke = if hover_t > 0.05 {
             Stroke::new(1.2, p.accent.gamma_multiply(hover_t))
         } else {
-            Stroke::new(1.0, p.control_border_hover)
+            Stroke::new(1.0, p.border_control_hover)
         };
         painter.circle_stroke(Pos2::new(thumb_x, cy), r, thumb_stroke);
     }
@@ -7805,13 +7929,7 @@ fn render_plugins_keys_popover(
                         );
                         for (manifest, enabled) in &vm.plugins {
                             ui.add_space(4.0);
-                            Frame::new()
-                                .fill(p.control_bg)
-                                .stroke(Stroke::new(1.0, p.control_border))
-                                .shadow(p.control_shadow)
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(Margin::same(8))
-                                .show(ui, |ui| {
+                            card_frame(p, 8).show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.add(
                                             egui::Label::new(
@@ -7996,13 +8114,7 @@ fn render_blender_bridge_popover(
                         let b = &vm.blender_bridge;
 
                         // 1. Local Blender Environment & One-Click Installer
-                        Frame::new()
-                            .fill(p.control_bg)
-                            .stroke(Stroke::new(1.0, p.control_border))
-                            .shadow(p.control_shadow)
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::same(10))
-                            .show(ui, |ui| {
+                        card_frame(p, 10).show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     let env_col = if b.blender_detected {
                                         p.success
@@ -8150,13 +8262,7 @@ fn render_blender_bridge_popover(
                         ui.add_space(8.0);
 
                         // 2. Live Bridge Server Card
-                        Frame::new()
-                            .fill(p.control_bg)
-                            .stroke(Stroke::new(1.0, p.control_border))
-                            .shadow(p.control_shadow)
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::same(10))
-                            .show(ui, |ui| {
+                        card_frame(p, 10).show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     let dot_col = if b.running {
                                         p.success
@@ -8323,63 +8429,45 @@ fn render_document_tabs_bar(
     actions: &mut Vec<StudioAction>,
 ) {
     let loc = vm.locale;
-    let scroll_out = ScrollArea::horizontal()
-        .id_salt("saier_doc_tabs_scroll")
-        .auto_shrink([false, true])
-        .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
-        .show(ui, |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.spacing_mut().interact_size.y = 18.0;
-                let home_active = vm.active_popover == ActivePopover::Welcome;
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(loc.pick("⌂ 最近画稿", "⌂ Recent"))
-                                .size(11.0)
-                                .color(if home_active {
-                                    p.accent
-                                } else {
-                                    p.text_primary
-                                }),
+    let scroll_out =
+        ScrollArea::horizontal()
+            .id_salt("saier_doc_tabs_scroll")
+            .auto_shrink([false, true])
+            .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.spacing_mut().interact_size.y = 18.0;
+                    let home_active = vm.active_popover == ActivePopover::Welcome;
+                    if ui
+                        .add(
+                            pill_button(
+                                RichText::new(loc.pick("⌂ 最近画稿", "⌂ Recent"))
+                                    .size(11.0)
+                                    .color(if home_active {
+                                        p.accent
+                                    } else {
+                                        p.text_primary
+                                    }),
+                                p,
+                                home_active,
+                            )
+                            .min_size(Vec2::new(66.0, 20.0)),
                         )
-                        .fill(if home_active {
-                            p.accent_fill
+                        .on_hover_text(
+                            loc.pick("打开欢迎页与最近画稿画廊", "Open Welcome & Recent Artworks"),
+                        )
+                        .clicked()
+                    {
+                        actions.push(StudioAction::OpenWelcomeHub);
+                    }
+                    for tab in &vm.tabs {
+                        let label = if tab.dirty {
+                            format!("{} ●", tab.title)
                         } else {
-                            p.control_bg
-                        })
-                        .stroke(Stroke::new(
-                            1.0,
-                            if home_active { p.accent } else { p.border },
-                        ))
-                        .corner_radius(CornerRadius::same(5))
-                        .min_size(Vec2::new(66.0, 20.0)),
-                    )
-                    .on_hover_text(
-                        loc.pick("打开欢迎页与最近画稿画廊", "Open Welcome & Recent Artworks"),
-                    )
-                    .clicked()
-                {
-                    actions.push(StudioAction::OpenWelcomeHub);
-                }
-                for tab in &vm.tabs {
-                    let label = if tab.dirty {
-                        format!("{} ●", tab.title)
-                    } else {
-                        tab.title.clone()
-                    };
-                    let bg = if tab.active {
-                        p.accent_fill
-                    } else {
-                        p.control_bg
-                    };
-                    let stroke = if tab.active { p.accent } else { p.border };
-                    egui::Frame::new()
-                        .fill(bg)
-                        .stroke(Stroke::new(1.0, stroke))
-                        .corner_radius(CornerRadius::same(5))
-                        .inner_margin(egui::Margin::symmetric(8, 2))
-                        .show(ui, |ui| {
+                            tab.title.clone()
+                        };
+                        tab_frame(p, tab.active).show(ui, |ui| {
                             ui.horizontal_centered(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 ui.spacing_mut().interact_size.y = 15.0;
@@ -8412,25 +8500,26 @@ fn render_document_tabs_bar(
                                 }
                             });
                         });
-                }
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("+").size(12.0).color(p.text_primary))
-                            .fill(p.control_bg)
-                            .stroke(Stroke::new(1.0, p.border))
-                            .corner_radius(CornerRadius::same(5))
+                    }
+                    if ui
+                        .add(
+                            pill_button(
+                                RichText::new("+").size(12.0).color(p.text_primary),
+                                p,
+                                false,
+                            )
                             .min_size(Vec2::new(22.0, 20.0)),
-                    )
-                    .on_hover_text(loc.pick("新建文档标签页", "New Document Tab"))
-                    .clicked()
-                {
-                    actions.push(StudioAction::NewDocumentTab {
-                        width: vm.canvas_width,
-                        height: vm.canvas_height,
-                    });
-                }
+                        )
+                        .on_hover_text(loc.pick("新建文档标签页", "New Document Tab"))
+                        .clicked()
+                    {
+                        actions.push(StudioAction::NewDocumentTab {
+                            width: vm.canvas_width,
+                            height: vm.canvas_height,
+                        });
+                    }
+                });
             });
-        });
     paint_horizontal_scroll_right_fade(
         ui,
         scroll_out.inner_rect,
@@ -8493,7 +8582,7 @@ fn render_tone_curves_section(
     ui.painter().rect_stroke(
         rect,
         CornerRadius::same(4),
-        Stroke::new(1.0, p.border),
+        stroke_subtle(p, ui.ctx().pixels_per_point()),
         egui::StrokeKind::Inside,
     );
 
@@ -8503,11 +8592,11 @@ fn render_tone_curves_section(
         let gy = rect.min.y + rect.height() * f;
         ui.painter().line_segment(
             [Pos2::new(gx, rect.min.y), Pos2::new(gx, rect.max.y)],
-            Stroke::new(0.6, p.border),
+            Stroke::new(0.6, p.border_subtle),
         );
         ui.painter().line_segment(
             [Pos2::new(rect.min.x, gy), Pos2::new(rect.max.x, gy)],
-            Stroke::new(0.6, p.border),
+            Stroke::new(0.6, p.border_subtle),
         );
     }
 
@@ -9103,4 +9192,33 @@ fn render_close_tab_confirm_modal(
                 }
             });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_dock_slot_heights;
+
+    #[test]
+    fn dock_slot_heights_split_and_clamp_properly() {
+        // Standard height: 800 - 8 = 792 usable, ratio 0.38 -> ~300.96 / 491.04
+        let (top, bottom) = compute_dock_slot_heights(800.0, 0.38, 8.0, 148.0, 160.0);
+        assert!((top + bottom - 792.0).abs() < 1e-4);
+        assert!((top - 792.0 * 0.38).abs() < 1e-3);
+        assert!(top >= 148.0 && bottom >= 160.0);
+
+        // Clamped low: ratio 0.05 -> top clamped to min_top_h (148.0)
+        let (top, bottom) = compute_dock_slot_heights(800.0, 0.05, 8.0, 148.0, 160.0);
+        assert!((top - 148.0).abs() < 1e-4);
+        assert!((bottom - (792.0 - 148.0)).abs() < 1e-4);
+
+        // Clamped high: ratio 0.95 -> bottom clamped to min_bottom_h (160.0)
+        let (top, bottom) = compute_dock_slot_heights(800.0, 0.95, 8.0, 148.0, 160.0);
+        assert!((bottom - 160.0).abs() < 1e-4);
+        assert!((top - (792.0 - 160.0)).abs() < 1e-4);
+
+        // Very small container: usable <= min_top_h + min_bottom_h -> proportional, non-negative
+        let (top, bottom) = compute_dock_slot_heights(200.0, 0.4, 8.0, 148.0, 160.0);
+        assert!(top >= 0.0 && bottom >= 0.0);
+        assert!((top + bottom - 192.0).abs() < 1e-4);
+    }
 }

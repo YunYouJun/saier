@@ -85,6 +85,79 @@ impl ThemeSpec {
     pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
         serde_json::from_str(json)
     }
+
+    /// Opaque divider color for panel seams, toolbar separators, and OS window borders.
+    ///
+    /// Compositing `self.border` over `self.panel_bg` guarantees panel separators never
+    /// bleed underlying swapchain clear colors through 1 px seams.
+    #[must_use]
+    pub const fn divider_color(&self) -> [u8; 4] {
+        blend_over_opaque(self.border, self.panel_bg)
+    }
+
+    /// Opaque subtle border color for non-interactive containers, cards, wells, and preview boxes.
+    #[must_use]
+    pub fn border_subtle_color(&self) -> [u8; 4] {
+        let a = if self.is_dark {
+            self.border[3]
+        } else {
+            ((u16::from(self.border[3]) * 4) / 5).clamp(16, 255) as u8
+        };
+        let fg = [self.border[0], self.border[1], self.border[2], a];
+        blend_over_opaque(fg, self.panel_bg)
+    }
+
+    /// Opaque static border color shared by all interactive controls (buttons, tabs, inputs, popovers).
+    #[must_use]
+    pub fn border_control_color(&self) -> [u8; 4] {
+        if self.is_dark {
+            let a = ((u16::from(self.border[3]) * 135) / 100).clamp(22, 255) as u8;
+            let fg = [self.border[0], self.border[1], self.border[2], a];
+            blend_over_opaque(fg, self.control_bg)
+        } else {
+            let a = ((u16::from(self.border[3]) * 115) / 100).clamp(32, 255) as u8;
+            let fg = [self.border[0], self.border[1], self.border[2], a];
+            blend_over_opaque(fg, self.panel_bg)
+        }
+    }
+
+    /// Opaque hover border color for interactive controls.
+    #[must_use]
+    pub fn border_control_hover_color(&self) -> [u8; 4] {
+        if self.is_dark {
+            let a = ((u16::from(self.border[3]) * 23) / 10).clamp(38, 255) as u8;
+            let fg = [self.border[0], self.border[1], self.border[2], a];
+            blend_over_opaque(fg, self.control_hover)
+        } else {
+            let a = (u16::from(self.border[3]) * 2).clamp(56, 255) as u8;
+            let fg = [self.border[0], self.border[1], self.border[2], a];
+            blend_over_opaque(fg, self.panel_bg)
+        }
+    }
+
+    /// Swapchain clear color in normalized sRGB `[0.0..=1.0; 4]` matching [`Self::panel_bg`].
+    #[must_use]
+    pub fn clear_color_srgb_f32(&self) -> [f32; 4] {
+        [
+            f32::from(self.panel_bg[0]) / 255.0,
+            f32::from(self.panel_bg[1]) / 255.0,
+            f32::from(self.panel_bg[2]) / 255.0,
+            1.0,
+        ]
+    }
+}
+
+/// Composites straight sRGB `fg` over opaque sRGB `bg`, returning an opaque `[r, g, b, 255]`.
+#[must_use]
+pub const fn blend_over_opaque(fg: [u8; 4], bg: [u8; 4]) -> [u8; 4] {
+    let a = fg[3] as u16;
+    let inv = 255 - a;
+    [
+        ((fg[0] as u16 * a + bg[0] as u16 * inv + 127) / 255) as u8,
+        ((fg[1] as u16 * a + bg[1] as u16 * inv + 127) / 255) as u8,
+        ((fg[2] as u16 * a + bg[2] as u16 * inv + 127) / 255) as u8,
+        255,
+    ]
 }
 
 /// Manages active and registered themes (built-in Light/Dark + custom/plugin themes).
@@ -170,5 +243,100 @@ impl ThemeRegistry {
             }
         }
         loaded
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blend_over_opaque_endpoints_and_mid_alpha() {
+        let bg = [100, 150, 200, 255];
+        assert_eq!(blend_over_opaque([10, 20, 30, 0], bg), [100, 150, 200, 255]);
+        assert_eq!(blend_over_opaque([10, 20, 30, 255], bg), [10, 20, 30, 255]);
+        let mid = blend_over_opaque([200, 50, 100, 128], [100, 150, 200, 255]);
+        assert_eq!(mid[3], 255);
+        assert!((mid[0] as i16 - 150).abs() <= 1);
+        assert!((mid[1] as i16 - 100).abs() <= 1);
+        assert!((mid[2] as i16 - 150).abs() <= 1);
+    }
+
+    #[test]
+    fn derived_borders_are_opaque_and_monotonically_ordered() {
+        let light = ThemeSpec::saier_light();
+        let l_div = light.divider_color();
+        let l_sub = light.border_subtle_color();
+        let l_ctl = light.border_control_color();
+        let l_hov = light.border_control_hover_color();
+        for c in [l_div, l_sub, l_ctl, l_hov] {
+            assert_eq!(c[3], 255);
+            assert!(
+                c[0] >= 170,
+                "light border should stay neutral-light, got {c:?}"
+            );
+        }
+        assert!(
+            l_sub[0] > l_div[0],
+            "subtle border should be softer than divider"
+        );
+        assert!(
+            l_div[0] > l_ctl[0],
+            "control border should be slightly crisper than divider"
+        );
+        assert!(
+            l_ctl[0] > l_hov[0],
+            "hover border should be darker than static control border"
+        );
+
+        let dark = ThemeSpec::saier_dark();
+        let d_div = dark.divider_color();
+        let d_sub = dark.border_subtle_color();
+        let d_ctl = dark.border_control_color();
+        let d_hov = dark.border_control_hover_color();
+        for c in [d_div, d_sub, d_ctl, d_hov] {
+            assert_eq!(c[3], 255);
+            assert!(
+                c[0] > dark.panel_bg[0],
+                "dark border should lift above panel_bg"
+            );
+        }
+        assert!(d_ctl[0] > d_div[0]);
+        assert!(d_hov[0] > d_ctl[0]);
+
+        let warm = ThemeSpec {
+            id: "warm".to_owned(),
+            name: "Warm".to_owned(),
+            is_dark: false,
+            panel_bg: [0xf4, 0xee, 0xe3, 255],
+            toolbar_bg: [0xeb, 0xe3, 0xd5, 255],
+            control_bg: [0xff, 0xfd, 0xf9, 255],
+            control_hover: [0xf3, 0xec, 0xe0, 255],
+            border: [72, 54, 34, 38],
+            text_primary: [0x2d, 0x24, 0x1c, 255],
+            text_muted: [0x75, 0x67, 0x58, 255],
+            accent: [0xd9, 0x6b, 0x38, 255],
+            accent_fill: [0xd9, 0x6b, 0x38, 42],
+            canvas_backdrop: [0xd5, 0xcc, 0xbd, 255],
+            shadow_color: [45, 32, 18, 42],
+            panel_radius: 10,
+            control_radius: 6,
+            shadow_blur: 16,
+        };
+        assert_eq!(warm.divider_color()[3], 255);
+        assert_eq!(warm.border_subtle_color()[3], 255);
+        assert_eq!(warm.border_control_color()[3], 255);
+        assert_eq!(warm.border_control_hover_color()[3], 255);
+    }
+
+    #[test]
+    fn theme_spec_json_round_trip_preserves_tokens() {
+        let orig = ThemeSpec::saier_light();
+        let json = orig.to_json_pretty().expect("serialize theme");
+        let parsed = ThemeSpec::from_json(&json).expect("deserialize theme");
+        assert_eq!(parsed, orig);
+        let clear = orig.clear_color_srgb_f32();
+        assert!((clear[0] - (0xf2 as f32 / 255.0)).abs() < 1e-6);
+        assert_eq!(clear[3], 1.0);
     }
 }

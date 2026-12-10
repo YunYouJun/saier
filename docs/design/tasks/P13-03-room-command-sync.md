@@ -24,7 +24,7 @@ title: P13-03 · Room command sync
 ## Implementation Notes
 
 - P13-01 已在 `/` 页面给只读房间的 menu / toolbar / layer panel / document tab 命令加 guard，避免 viewer 从 UI 发起本地修改。
-- `saier-room-api` 已具备 document / layer command 的后端排序与权限入口。
+- 房间 HTTP 服务提供 document / layer command 的后端排序与权限入口。
 - site-side command serialization / apply adapter 位于 `useSiteCloudRoomCollaboration()`，保持在 site 内部，不扩展 `@saier/*` 公共 API。
 
 ## Out of scope

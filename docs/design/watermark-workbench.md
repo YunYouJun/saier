@@ -94,18 +94,12 @@ Web 不把 `Ctrl/Cmd+T` 作为必需的变换入口，它与浏览器新建标�
 
 ### 个人素材库与云同步
 
-2026-09-28 实施进度：主界面的水印插件已支持自定义 PNG / JPEG / WebP，以及显式上传、
-搜索和选入 Drive 私有素材。`saier-assets-api` 通过当前登录 UID 委托 Drive，沿用
-`@yunlefun/assets` 契约和统一 `user-storage-api` 配额。生产后端已完成合成 PNG 的上传、
-验收、下载哈希、去重与拒绝未授权访问验证，Drive 网页可见同一条素材。前端发布开关
-`NUXT_PUBLIC_SAIER_PRIVATE_ASSETS_ENABLED` 默认关闭，需要在发布此工作台时显式开启。
-当前连接绑定已授权用户的实际个人空间；其他用户需要自己的空间连接，不能复用同一个
-consumer credential 自动开通。详细部署与验证见 `cloudbase/functions/saier-assets-api/README.md`。
+主界面的水印插件已支持自定义 PNG / JPEG / WebP，以及显式上传、搜索和选入个人私有素材。私有水印素材统一通过 `useStorageAccount()` 读写 `https://storage.yunle.fun/v1/storage`（`appId: 'saier', kind: 'asset'`），共享账号统一存储配额。前端发布开关 `NUXT_PUBLIC_SAIER_PRIVATE_ASSETS_ENABLED` 默认关闭，需要在发布此工作台时显式开启。
 
-2026-09-27 需求补充：已有水印素材需要上传并跨设备同步，纳入 P15-03a。未登录仍可本地使用；登录后提供「同步到我的素材库」，云端素材默认仅本人可见。
+未登录仍可本地使用；登录后提供「同步到我的素材库」，云端素材默认仅本人可见。
 
-- 复用现有账号、`user-storage-api` 上传预约／完成、下载、共享配额与失败清理流程；新增明确的水印素材和预设数据契约，不伪装成工程文件或笔刷库。
-- `cloudFileKind.ts` 的 `project` / `brush-library` 与笔刷库单文件替换流程继续保持独立；素材通过 Drive 的 `asset` 委托进入统一存储，使用私有素材桶、owner 过滤和配额验收，不伪装成笔刷库文件。
+- 复用现有账号、`storage.yunle.fun` 上传预约／预签名 PUT 上传／确认、下载、共享配额与失败清理流程；新增明确的水印素材和预设数据契约，不伪装成工程文件或笔刷库。
+- `cloudFileKind.ts` 的 `project` / `brush-library` 与笔刷库单文件替换流程继续保持独立；水印素材使用 `kind: 'asset'`，按 owner 隔离和配额验收，不伪装成笔刷库文件。
 - PNG 水印保留原始透明素材；二进制文件按内容哈希去重。素材记录包含名称、尺寸、格式、缩略图、内容哈希和版本；预设引用素材并保存布局／样式规则。
 - 同步状态区分「仅本机、待同步、已同步、失败」；未完成云端确认不能标记已同步。离线编辑先保留本地，重连可重试；切换账号时隔离缓存与待上传队列。
 - 以版本号检查并发修改，避免两台设备静默覆盖；删除使用可同步的删除记录，并检查预设引用。删除素材库中的素材不破坏已保存工程中的内嵌副本。
@@ -120,7 +114,7 @@ consumer credential 自动开通。详细部署与验证见 `cloudbase/functions
 - 「避开脸部／手动保护区域」作为硬约束，主体重叠、背景繁杂度、可读性和位置偏好作为可配置优先级。检测不到脸不能被解释为确定没有脸。
 - 布局器生成多个候选位置，使用水印变换后的实际覆盖范围检查保护区域与画布边界。没有满足硬约束的位置时保留当前布局并提示调整尺寸／规则，不能静默降低保护要求。
 - 首先提供手动保护区域和确定性的候选布局，再接多模态语义分析。MediaPipe 一类真人脸检测器仅作为以后可选的照片辅助能力，不作为绘画角色脸识别的默认方案或前置依赖。
-- 分析通道由统一 provider 契约隔离：云乐坊 AI Runtime 与本机 Codex 返回相同结构的结果。选择启用时明确实际模型服务商与图像发送目的地；默认不自动发送整份工程或原尺寸作品。产品云端入口沿用云乐坊账号、统一 AI Runtime 与 AI 点账本，浏览器不直连模型绕过计费，也不放置平台凭证。CloudBase 只是 Runtime 可选择的下游模型通道之一。
+- 分析通道由统一 provider 契约隔离：云乐坊 AI Runtime（默认 `https://api.yunle.fun/ai/v2/apps/saier/watermark`）与本机 Codex 返回相同结构的结果。选择启用时明确实际模型服务商与图像发送目的地；默认不自动发送整份工程或原尺寸作品。产品云端入口沿用云乐坊账号（`@yunlefun/auth` Bearer Token）、统一 AI Runtime 与 AI 点账本，浏览器不直连模型绕过计费，也不放置平台凭证。
 - 现有 `pictionary-ai-remix.cjs` 是 Activity 图片生成能力，不能直接作为主体定位 API；新建工作台分析接口，复用鉴权与用量管理思路，保持与房间 Activity 的数据隔离。
 - 缓存按图像内容、分析尺寸、模型／规则版本区分。异步结果带文档 ID 与修订号；切换文档或画作变化后丢弃旧建议，缩略图分析坐标需正确映射回文档像素。
 - 展示候选布局和保护区域，用户应用后产生一次可撤销的图层操作。分析失败仍可手动放置水印；不承诺自动检测永远正确。
@@ -147,23 +141,11 @@ consumer credential 自动开通。详细部署与验证见 `cloudbase/functions
 
 官方依据：[Codex 非交互结构化输出](https://learn.chatgpt.com/docs/non-interactive-mode#create-structured-outputs-with-a-schema)、[App Server 图片输入和结构化结果](https://learn.chatgpt.com/docs/app-server#turns)。当前实现与实测范围见下方 P15-04a 接入原型记录；正式 App Server 长连接仍待实现。
 
-#### CloudBase 多模态能力核对（2026-09-27）
+#### 云乐坊账号与 AI 点复用
 
-对 `yunlefun-8g7ybcxc7345c490` 实际调用 `DescribeAIModels` 与 `DescribeManagedAIModelList`：
-
-- 已启用的 `cloudbase` 组包含 `glm-5v-turbo`，目录明确标注多模态理解；建议作为首个云端对照模型。
-- 托管目录还包含 `qwen3.5-flash`、`qwen3.5-plus`、`kimi-k2.6`、`hy-vision-2.0-instruct` 等多模态模型。目录可用不等于环境已启用，不能直接把所有目录模型放进可调用列表。
-- [官方多模态文档](https://docs.cloudbase.net/ai/model/multimodal) 支持在消息内容中组合文本与 `image_url`，图片可用 Base64 data URL。只请求保护区坐标，不请求生成图片。
-- `DescribeEnvPostpayPackage` 未返回有效的 `pkg_tcb_tokencredits_*` 包。这个查询只检查 CloudBase 平台资源包，**不能推断云乐坊用户没有 AI 点，也不构成用户使用云乐坊托管 AI 的统一前置条件**。此前将此结果扩大为整个云端接入的阻塞项，现已纠正；下游模型采购／额度由 Runtime 的具体 provider 单独检查。
-- 网页未来只呈现 Runtime 注册、允许当前账号使用且经过图片输入验证的模型别名；同一快照／规则可分别交给 Codex 与云乐坊 AI，比较保护区域、耗时与布局结果。云端选项已接统一 Runtime HTTP 协议，源码已注册 Saier 并增加图片输入；生产策略启用和部署后的真实扣费联调仍待完成。
-
-#### 云乐坊账号与 AI 点复用（2026-09-27 源码核对）
-
-- `YunLeFun/www.yunle.fun/cloudfunctions/account-api/ai-points.js` 是现有 AI 点账本；已有账户读取、逐任务预留、按确认用量结算、失败释放和幂等保护。`app/composables/useAiPoints.ts` 调用 `getMyAiPointAccount` / `listMyAiPointTransactions`，不需要 Saier 再建余额表。
-- `YunLeFun/api/packages/ai-runtime/src/billing.ts` 的 `PolicyBillingLedger` 已实现 `ai_points_metered`。Saier 云端分析应注册独立能力（例如 `saier` / `watermark.analyze`），复用它的鉴权、预留、用量、重试和结算；图片合成、改色和下载留在本机，不额外产生模型计费。
-- 云乐坊用户 AI 点与 CloudBase Token Credits 是不同层次的余额。前者属于用户产品账户；后者属于某个下游服务商资源账户，不能把两者混为一个余额或要求每个用户购买 CloudBase 资源包。
-- 当前源码已注册 `saier` / `watermark.analyze`，消息支持一段文字加一张受限 PNG。同步路径复用统一鉴权、幂等、用量与 AI 点账本，操作表只记录请求哈希和状态，禁止通过异步任务接口持久化图片。生产部署和真实账本联调不包含在本地验证结果中。
-- 本次核对的是已有源码与交付记录，没有读取用户私有余额、发起兑换、扣点或变更线上配置。
+- 云乐坊主后端（`YunLeFun/api`）提供统一的 AI 点账本与 `PolicyBillingLedger`（`ai_points_metered`），支持账户读取、逐任务预留、按确认用量结算、失败释放和幂等保护，不需要 Saier 再建余额表。
+- Saier 云端水印分析接口默认为 `https://api.yunle.fun/ai/v2/apps/saier/watermark`（对应 `saier` / `watermark.analyze` 能力），请求携带 `@yunlefun/auth` Bearer Token，消息支持一段文字加一张受限 PNG；图片合成、改色和下载留在本机，不额外产生模型计费。
+- 同步路径复用统一鉴权、幂等、用量与 AI 点账本，操作表只记录请求哈希和状态，禁止通过异步任务接口持久化图片。网页只呈现 Runtime 注册、允许当前账号使用且经过图片输入验证的模型别名。
 
 #### PSD 素材预设与提示词分工
 
@@ -402,25 +384,19 @@ SAIER_ANALYSIS_ORIGIN=http://localhost:8080 node scripts/watermark-bridge.mjs
 
 此接入沿用程序化预设适配器和 v1 工作文件，尚未升级通用 `saier.project` 文档协议。注册新插件仍需代码接入；面板内的素材、AI 规则与逐层参数可以由用户配置。
 
-## 自定义素材与 Drive 私有库
+## 自定义素材与私有库
 
 主界面「插件 → 水印 → 素材、布局与 AI 配置 → 我的水印」支持导入 PNG / JPEG / WebP，
 选择素材用途及是否随画面调整颜色。单文件上限 25 MB、最长边 8192px，每套最多 12 个素材，
 合计 3200 万像素。新增素材保留已有布局；所有图片转换为内嵌 PNG，随预设与工作文件保存。
 
-「Drive 私有素材库」复用云乐坊登录及 `@yunlefun/assets` 协议。读取、搜索、分页、选用和明确
-上传均走独立 `saier-assets-api` 云函数；文件直接通过短期签名上传至统一私有存储。不会自动
+「私有素材库」通过 `useStorageAccount()` 接入 `https://storage.yunle.fun/v1/storage`（`appId: 'saier', kind: 'asset'`）。
+读取、搜索、分页、选用、删除和明确上传均走统一存储 HTTP API 与短期预签名 PUT 上传，不会自动
 上传画作，也不会把素材加入公开预设。角色、混合效果及布局继续由 Saier 预设管理。
 
-服务端只接受网关 UID，Drive 再执行 owner / tenant / space 隔离。客户端每次请求检查真实
+服务端按 OAuth 2.1 存储令牌解析当前用户 UID 并执行 owner 隔离。客户端每次请求检查真实
 会话，换号立即清除云端列表；已明确选入当前本地文档的图片是文档内容，不会在退出时删除。
-下载校验字节数与 SHA-256，不持久化签名 URL。完成上传失败可以单独重试确认。
-
-2026-09-28 已完成 Saier 独立 consumer 注册、生产读写与网页端真实验收：从 Saier 主页面
-登录、上传 32 × 32 合成 PNG、云端重新选用，并在 Drive 查看同一私有图片。发布记录见下方 README。
-现有 Drive 凭据固定 tenant/space，多用户个人库须逐空间授权或由 Drive 补齐按用户的连接
-解析，不能把单用户 credential 当成全站授权。详细上线清单见仓库
-`cloudbase/functions/saier-assets-api/README.md`。
+下载校验字节数，不持久化签名 URL。完成上传失败可以单独重试确认（`finalizeStorageUpload`）。
 
 ### 水印本地草稿恢复（2026-10-05）
 

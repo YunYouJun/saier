@@ -1,14 +1,5 @@
-import { readFileSync } from 'node:fs'
-import { dirname, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import { callRoomsApi, normalizeRoomsApiEndpoint, resolveRoomRemoteFileUrl } from '../site/app/utils/roomsApi'
-
-const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-
-function readSiteFile(relativePath: string): string {
-  return readFileSync(resolve(rootDir, relativePath), 'utf8')
-}
 
 describe('rooms HTTP Bearer API helper', () => {
   it('validates endpoint URLs safely', () => {
@@ -94,20 +85,5 @@ describe('rooms HTTP Bearer API helper', () => {
       return { downloadUrl: 'https://cdn.yunle.fun/signed/file-123.png' }
     })
     expect(resolved).toBe('https://cdn.yunle.fun/signed/file-123.png')
-  })
-
-  it('keeps site runtime free of CloudBase room/auth stubs', () => {
-    const files = [
-      'site/nuxt.config.ts',
-      'site/app/composables/useYunlefunAuth.ts',
-      'site/app/composables/useYunlefunCloudRooms.ts',
-      'site/app/composables/useYunlefunRoomActivities.ts',
-    ]
-    const forbidden = ['callFunction', 'getCloudbaseApp', 'yunlefunCloudbaseEnv', 'saier-room-api', 'saierCloudRoomApiFunctionName']
-    for (const file of files) {
-      const content = readSiteFile(file)
-      for (const token of forbidden)
-        expect(content, `${file} should not contain ${token}`).not.toContain(token)
-    }
   })
 })

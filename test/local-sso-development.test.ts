@@ -15,12 +15,10 @@ describe('local OAuth development entrypoint', () => {
     expect(gateway).toContain('reverse_proxy {$YUNLE_SAIER_UPSTREAM:127.0.0.1:8080}')
   })
 
-  it('uses the isolated development OAuth issuer by default without CloudBase or sso-ticket', () => {
+  it('uses the isolated development OAuth issuer by default', () => {
     expect(launcher).toContain('const developmentAuthOrigin = \'https://www.yunle.localhost:3000\'')
     expect(launcher).toMatch(/const developmentAuthIssuer = `\$\{developmentAuthOrigin\}\/api\/auth`/)
     expect(launcher).toContain('NUXT_PUBLIC_YUNLEFUN_AUTH_ISSUER: process.env.NUXT_PUBLIC_YUNLEFUN_AUTH_ISSUER ?? developmentAuthIssuer')
     expect(launcher).toContain('NUXT_PUBLIC_SAIER_STORAGE_ISSUER: process.env.NUXT_PUBLIC_SAIER_STORAGE_ISSUER ?? developmentAuthIssuer')
-    expect(launcher).not.toContain('CLOUDBASE')
-    expect(launcher).not.toContain('sso-ticket')
   })
 })

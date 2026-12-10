@@ -4,7 +4,7 @@ title: YunLeFun Test Accounts
 
 # YunLeFun 测试账号机制
 
-> **迁移状态（Phase C5）**：云乐坊已退出腾讯云 CloudBase，账号与会话由 `https://auth.yunle.fun`（OAuth 2.1）签发，个人存储与配额由 `https://storage.yunle.fun`（PostgreSQL + COS）托管。下文保留的历史 CloudBase 环境 ID（`yunlefun-8g7ybcxc7345c490`）与 `mcporter` / `pnpm cleanup:yunlefun-test-data` 清理脚本均已在仓库 Phase C5 下线移除，E2E 夹具 `e2e/fixtures/yunlefun-browser-session.ts` 已切换为 OAuth 2.1 登录流程。
+> 账号与会话由 `https://auth.yunle.fun`（OAuth 2.1）签发，个人存储与配额由 `https://storage.yunle.fun`（PostgreSQL + 对象存储）托管，E2E 夹具 `e2e/fixtures/yunlefun-browser-session.ts` 走标准 OAuth 2.1 登录流程。
 
 这份规范定义 `www.yunle.fun` 生产环境里的正式测试账号。它服务于 Saier 云同步、云端房间、权限和 quota smoke，不用于普通手工体验账号。
 
@@ -44,14 +44,12 @@ Saier 约定 4 个固定槽位：
 }
 ```
 
-生产环境使用 `yunlefun_test_accounts` 作为管理态 registry，集合权限必须是 client-deny。真实账号资料表也可以冗余写入 `isTestAccount: true` 与同名 `testAccount` marker，便于 `account-api` / `user-storage-api` / 后台页面过滤。
+生产环境使用 `yunlefun_test_accounts` 作为管理态 registry。真实账号资料表也可以冗余写入 `isTestAccount: true` 与同名 `testAccount` marker，便于后端服务与管理后台过滤。
 
-## Production Status（历史记录，已迁离 CloudBase）
+## Production Status
 
-2026-07-08 曾于历史 CloudBase 环境 `yunlefun-8g7ybcxc7345c490` 初始化：
-
-- 曾创建 `yunlefun_test_accounts`、`ylf_test_saier_owner` / `ylf_test_saier_editor` / `ylf_test_saier_viewer` / `ylf_test_saier_member` 等测试账号及 registry 文档；现网认证与账号资料已统一迁至 `auth.yunle.fun` 与自建主后端 `YunLeFun/api`。
-- 历史成员态 `ylf_test_saier_member` 与 `ylfmembertest` 的存储配额现由 `storage.yunle.fun`（`services/storage`）管理。
+- 账号与会话由 `https://auth.yunle.fun` 与自建主后端 `YunLeFun/api` 统一管理。
+- 会员态测试账号（`ylf_test_saier_member`）的存储配额由 `https://storage.yunle.fun`（`services/storage`）管理。
 - 未在文档或仓库中记录任何密码。当前本机密码存放在 macOS Keychain service `saier-yunlefun-e2e`。
 
 ## 凭据
@@ -86,11 +84,11 @@ export SAIER_E2E_YUNLEFUN_MEMBER_PASSWORD="$(security find-generic-password -s s
 
 `.env.e2e.example` 只记录变量名和用户名，密码字段必须留空。
 
-## 创建与重置流程（当前架构）
+## 创建与重置流程
 
 1. 在 `auth.yunle.fun` / `YunLeFun/api` 统一身份中心创建或维护带 `ylf_test_` 前缀的测试账号，密码仅写入本地 Keychain 或 CI Secret。
 2. E2E 登录通过 `e2e/fixtures/yunlefun-browser-session.ts` 走标准 `auth.yunle.fun` OAuth 2.1 页面交互流程。
-3. 云存储数据与配额通过 `storage.yunle.fun` 管理态接口或对应应用 API 按测试账号 UID 隔离清理；原依赖 CloudBase `mcporter` 的 `scripts/cleanup-yunlefun-test-data.mjs` 与 `pnpm cleanup:yunlefun-test-data` 脚本已在 Phase C5 移除。
+3. 云存储数据与配额通过 `storage.yunle.fun` 管理态接口或对应应用 API 按测试账号 UID 隔离清理。
 
 ## 验收使用
 

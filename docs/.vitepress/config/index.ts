@@ -67,7 +67,6 @@ const DESIGN_EN: DefaultTheme.NavItemWithLink[] = [
   { text: 'Release Engineering', link: '/design/release-engineering' },
   { text: 'Browser Compatibility Matrix', link: '/design/browser-compatibility-matrix' },
   { text: 'Public Beta Checklist', link: '/design/public-beta-checklist' },
-  { text: 'CloudBase Exit & Migration', link: '/design/cloudbase-migration' },
   { text: 'YunLeFun Test Accounts', link: '/design/test-accounts' },
 ]
 
@@ -76,8 +75,6 @@ const DESIGN_ZH: DefaultTheme.NavItemWithLink[] = DESIGN_EN.map((item) => {
     return { ...item, text: '品牌与色彩' }
   if (item.link === '/design/studio-pro-roadmap')
     return { ...item, text: 'Studio 专业路线图 (M5–M8)' }
-  if (item.link === '/design/cloudbase-migration')
-    return { ...item, text: 'CloudBase 退出与迁移' }
   return item
 })
 

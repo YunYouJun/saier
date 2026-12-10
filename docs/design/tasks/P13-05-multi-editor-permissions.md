@@ -15,8 +15,8 @@ title: P13-05 · Multi-editor permissions
 
 ## Acceptance
 
-- [x] owner 可以授予 / 撤回 editor。`saier-room-api.setMemberRole` 支持 owner 将成员设为 viewer / editor。
-- [x] driver 模式同一时间只有一个 editor 能提交绘制 op。`saier-room-api.setRoomMode({ mode: 'driver', driverUserId })` 和 `appendOperation` 权限校验已覆盖该约束。
+- [x] owner 可以授予 / 撤回 editor。房间服务 `setMemberRole` 支持 owner 将成员设为 viewer / editor。
+- [x] driver 模式同一时间只有一个 editor 能提交绘制 op。房间服务 `setRoomMode({ mode: 'driver', driverUserId })` 和 `appendOperation` 权限校验已覆盖该约束。
 - [x] multi-editor 模式支持不同图层同时绘制。后端允许 editor 在 `multi-editor` 模式提交 op；客户端以 server revision 串行 replay committed patch。
 - [x] 同一图层同时绘制按服务端 revision 合并，并在 UI 中提示冲突边界。服务端 revision 串行化已具备；UI 通过 `revision_conflict` / permission notice 提示重试边界。
 - [x] 高风险 layer / document command 需要 owner 或锁。后端提供角色 / mode 权限边界；site command adapter 接入权限错误提示。

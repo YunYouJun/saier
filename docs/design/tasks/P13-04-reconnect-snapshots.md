@@ -23,9 +23,9 @@ title: P13-04 · Reconnect and snapshots
 
 ## Implementation Notes
 
-- `saier-room-api` 中 checkpoint revision 绑定当前 `room.headRevision`，并更新 `latestSnapshotRevision`。
+- 房间 HTTP 服务中 checkpoint revision 绑定当前 `room.headRevision`，并更新 `latestSnapshotRevision`。
 - site reconnect state machine 已维护 `lastAppliedRevision`，并在 `revision_conflict` 后先同步远端 ops 再重试一次本地 op。
-- `useSiteCloudRoomCollaboration()` 在可写 session 中按 `CHECKPOINT_OP_INTERVAL = 25` 或 `CHECKPOINT_TIME_WINDOW_MS = 5min` 创建 checkpoint；浏览器 storage 上传失败且 snapshot <= 4 MiB 时走 `finalizeSnapshotText` 函数侧上传 fallback。
+- `useSiteCloudRoomCollaboration()` 在可写 session 中按 `CHECKPOINT_OP_INTERVAL = 25` 或 `CHECKPOINT_TIME_WINDOW_MS = 5min` 创建 checkpoint；浏览器预签名上传失败且 snapshot <= 4 MiB 时走 `finalizeSnapshotText` 服务端代传 fallback。
 
 ## Out of scope
 

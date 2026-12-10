@@ -43,5 +43,5 @@ TS（`@saier/core`）与 Rust（`crates/saier-brush`）共享 [`schemas/brush-pr
    - **分享卡片 PNG**：生成带 S 形真实笔触、笔尖缩略图、作者、开源协议、核心参数与二维码的卡片图，同时内置 PNG `tEXt` 离线数据包；
    - **Web 即时试画链接（`?tryBrush=...` / `?brush=...`）**：打开网页即可在交互沙盒里直接试画并一键安装，无需先下载客户端。
 3. **开源笔刷市场（Open-Source Marketplace）**：
-   - 采用可插拔 `BrushMarketplaceProvider` 契约：默认内置 Git/静态目录（`site/public/brushes/catalog.json`）+ 本地发布扩展，无需重型服务端即可通过 PR 贡献开源笔刷，也可无缝对接 YunLeFun CloudBase 云端市场接口。
+   - 采用可插拔 `BrushMarketplaceProvider` 契约：默认内置 Git/静态目录（`site/public/brushes/catalog.json`）+ 本地发布扩展，无需重型服务端即可通过 PR 贡献开源笔刷，也可无缝对接 YunLeFun 云端市场 HTTP 接口。
    - **Remix 溯源**：基于任意市场笔刷二改时自动记录 `remixedFrom`（原笔刷 ID、名称、作者与包摘要），显式遵循 `CC0-1.0` / `CC-BY-4.0` / `CC-BY-SA-4.0` / `MPL-2.0` 等开源协议。

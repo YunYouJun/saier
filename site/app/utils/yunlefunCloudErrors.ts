@@ -15,7 +15,7 @@ export function isYunlefunQuotaExceededMessage(message: string): boolean {
 }
 
 export function isYunlefunStorageUnavailableMessage(message: string): boolean {
-  return /storage_unavailable|cloud storage|storage security|storage.*authority|Have no access right to the storage|security domain|uploadFile|getTempFileURL|deleteFile|fileid|文件上传|文件下载|存储.*(?:不可用|失败)/i.test(message)
+  return /storage_unavailable|cloud storage|文件上传|文件下载|存储.*(?:不可用|失败)/i.test(message)
 }
 
 function readJsonPayloadMessage(message: string): string | undefined {
@@ -28,7 +28,7 @@ function readJsonPayloadMessage(message: string): string | undefined {
     if (!isRecord(parsed))
       return undefined
 
-    const value = parsed.msg ?? parsed.message
+    const value = parsed.msg ?? parsed.message ?? parsed.error
     return typeof value === 'string' ? value : undefined
   }
   catch {
@@ -38,10 +38,8 @@ function readJsonPayloadMessage(message: string): string | undefined {
 
 function cleanupCloudErrorMessage(message: string): string {
   return message
-    .replace(/^\[FUNCTIONS_EXECUTE_FAIL\]\s*/i, '')
     .replace(/^Error:\s*/i, '')
     .replace(/\n[\s\S]*$/u, '')
-    .replace(/\s*更多错误信息请访问：https?:\/\/\S+$/u, '')
     .trim()
 }
 

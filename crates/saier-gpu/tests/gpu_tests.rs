@@ -3008,3 +3008,135 @@ fn gpu_wet_mix_pigment_4k_250px_perf_overhead() {
         );
     }
 }
+
+#[test]
+fn gpu_color_management_display_p3_and_cmyk_soft_proof_parity() {
+    use saier_scene::{
+        linear_to_srgb_u8, soft_proof_linear_rgb, srgb_u8_to_linear, ColorGamut, OutputColorSpace,
+        SoftProofConfig, SoftProofProfile,
+    };
+
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => e,
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+
+    let (cw, ch) = (64u32, 64u32);
+    let mut renderer = engine
+        .create_present_renderer(wgpu::TextureFormat::Bgra8UnormSrgb, cw, ch)
+        .unwrap();
+
+    // Neon green in Display P3 [0, 255, 0] -> outside sRGB; DisplayP3 output passes it intact while sRGB output clamps/shifts red channel upward.
+    let mut rgba = vec![0u8; (cw * ch * 4) as usize];
+    for px in rgba.chunks_exact_mut(4) {
+        px[0] = 0;
+        px[1] = 255;
+        px[2] = 0;
+        px[3] = 255;
+    }
+    let u = centered_uniforms(cw, ch, cw, ch, 1.0, 0.0);
+
+    // 1. DisplayP3 working -> DisplayP3 output: pass-through preserves [0, 255, 0].
+    renderer.set_color_management(saier_gpu::GpuColorManagement {
+        doc_gamut: ColorGamut::DisplayP3,
+        output_space: OutputColorSpace::DisplayP3,
+        soft_proof: SoftProofConfig::default(),
+    });
+    let (p3_out, _) = renderer.render_committed_offscreen_for_test(
+        &engine.device,
+        &engine.queue,
+        &rgba,
+        None,
+        &u,
+        cw,
+        ch,
+    );
+    let c_idx = ((32 * cw + 32) * 4) as usize;
+    assert!(
+        p3_out[c_idx] < 5 && p3_out[c_idx + 1] > 250,
+        "Display P3 passthrough altered pixel: {:?}",
+        &p3_out[c_idx..c_idx + 4]
+    );
+
+    // 2. DisplayP3 working -> sRGB output converts P3 green cleanly.
+    renderer.set_color_management(saier_gpu::GpuColorManagement {
+        doc_gamut: ColorGamut::DisplayP3,
+        output_space: OutputColorSpace::Srgb,
+        soft_proof: SoftProofConfig::default(),
+    });
+    let (srgb_out, _) =
+        renderer.render_existing_offscreen_for_test(&engine.device, &engine.queue, &u, cw, ch);
+    assert!(srgb_out[c_idx + 1] > 235);
+
+    // 3. CMYK Soft Proofing matches CPU reference (`soft_proof_linear_rgb`).
+    let proof_cfg = SoftProofConfig {
+        profile: SoftProofProfile::JapanColor2001Coated,
+        gamut_warning: false,
+        simulate_paper_white: false,
+        ..SoftProofConfig::default()
+    };
+    let mut blue_rgba = vec![0u8; (cw * ch * 4) as usize];
+    for px in blue_rgba.chunks_exact_mut(4) {
+        px[0] = 0;
+        px[1] = 60;
+        px[2] = 255;
+        px[3] = 255;
+    }
+    renderer.set_color_management(saier_gpu::GpuColorManagement {
+        doc_gamut: ColorGamut::Srgb,
+        output_space: OutputColorSpace::Srgb,
+        soft_proof: proof_cfg,
+    });
+    let (gpu_proof, _) = renderer.render_committed_offscreen_for_test(
+        &engine.device,
+        &engine.queue,
+        &blue_rgba,
+        None,
+        &u,
+        cw,
+        ch,
+    );
+    let lin_in = [
+        srgb_u8_to_linear(0),
+        srgb_u8_to_linear(60),
+        srgb_u8_to_linear(255),
+    ];
+    let (cpu_lin, oog) = soft_proof_linear_rgb(lin_in, ColorGamut::Srgb, proof_cfg);
+    assert!(oog);
+    let cpu_u8 = [
+        linear_to_srgb_u8(cpu_lin[0]),
+        linear_to_srgb_u8(cpu_lin[1]),
+        linear_to_srgb_u8(cpu_lin[2]),
+    ];
+    for ch_i in 0..3 {
+        let diff = (i32::from(gpu_proof[c_idx + ch_i]) - i32::from(cpu_u8[ch_i])).abs();
+        assert!(
+            diff <= 3,
+            "GPU vs CPU CMYK soft proof mismatch on channel {ch_i}: gpu={} cpu={}",
+            gpu_proof[c_idx + ch_i],
+            cpu_u8[ch_i]
+        );
+    }
+
+    // 4. Gamut Warning shifts out-of-gamut pixel toward warning overlay.
+    renderer.set_color_management(saier_gpu::GpuColorManagement {
+        doc_gamut: ColorGamut::Srgb,
+        output_space: OutputColorSpace::Srgb,
+        soft_proof: SoftProofConfig {
+            gamut_warning: true,
+            ..proof_cfg
+        },
+    });
+    let (warn_out, _) =
+        renderer.render_existing_offscreen_for_test(&engine.device, &engine.queue, &u, cw, ch);
+    let total_diff = (i32::from(warn_out[c_idx]) - i32::from(gpu_proof[c_idx])).abs()
+        + (i32::from(warn_out[c_idx + 1]) - i32::from(gpu_proof[c_idx + 1])).abs()
+        + (i32::from(warn_out[c_idx + 2]) - i32::from(gpu_proof[c_idx + 2])).abs();
+    assert!(
+        total_diff > 60,
+        "gamut warning should visibly mark out-of-gamut blue: warn={:?}, proof={:?}",
+        &warn_out[c_idx..c_idx + 4],
+        &gpu_proof[c_idx..c_idx + 4]
+    );
+}

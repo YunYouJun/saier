@@ -18,30 +18,34 @@ use saier_command::{
     NodePropsPatch, TileDelta, TreeOp, VectorOp,
 };
 use saier_gpu::{
-    compute_overview_dimensions, gpu_blend_mode_id, visible_tile_range, FrameTelemetry, GpuEngine,
-    GpuFilterPreviewSession, GpuFilterSpec, GpuLiquifyDab, GpuLiquifySession, GpuLiveDab,
-    GpuTransformPreviewSession, GpuTransformUniformData, GpuWetMixSession, PendingLiquifyTile,
-    PendingWetMixTile, PresentFrame, PresentRenderer, PresentUniforms, MAX_FILTER_PREVIEW_DIM,
-    MAX_TILED_CANVAS_DIM, OVERVIEW_MAX_DIM, TILED_CANVAS_THRESHOLD,
+    compute_overview_dimensions, gpu_blend_mode_id, visible_tile_range, FrameTelemetry,
+    GpuColorManagement, GpuEngine, GpuFilterPreviewSession, GpuFilterSpec, GpuLiquifyDab,
+    GpuLiquifySession, GpuLiveDab, GpuTransformPreviewSession, GpuTransformUniformData,
+    GpuWetMixSession, PendingLiquifyTile, PendingWetMixTile, PresentFrame, PresentRenderer,
+    PresentUniforms, MAX_FILTER_PREVIEW_DIM, MAX_TILED_CANVAS_DIM, OVERVIEW_MAX_DIM,
+    TILED_CANVAS_THRESHOLD,
 };
 use saier_mcp::McpToolRouter;
 use saier_scene::{
     blend_premul_pixel, build_curve_lut, composite_roi, composite_roi_split_around_layer,
     composite_roi_with_layer_override, composite_roi_with_overrides, compute_fill_spread_field,
-    eval_fill_spread_alpha, f32_to_u16, linear_to_srgb_f32, linear_to_srgb_u8, smart_flood_fill,
-    srgb_u8_to_linear, u16_to_f32, ActiveLayerCompositeCache, AdjustmentSpec, BlendMode,
-    ColorGamut, ColorProfile, DocumentSnapshot, FillSpreadField, FloodFillParams,
-    LayerPaperTexture, NodeContent, NodeId, RectU32, RulerLayerKind, RulerLayerSpec, SelectionMask,
-    SelectionOp, SemanticMeta, SemanticRole, TextLayerSpec, TextOrientation, TileBuffer, TileCoord,
-    TileId, TilePool, TilePoolBudget, TilePoolStats, TileSource, UnpromotedTileSource, VectorPoint,
-    VectorStroke, TILE_SIZE,
+    encoded_u8_to_linear_gamut, eval_fill_spread_alpha, f32_to_u16, gamut_to_gamut_matrix,
+    linear_to_srgb_f32, linear_to_srgb_u8, mul_mat3, reencode_srgb_rgba8_to_gamut,
+    smart_flood_fill, srgb_u8_to_linear, u16_to_f32, ActiveLayerCompositeCache, AdjustmentSpec,
+    BlendMode, ColorGamut, ColorProfile, DocumentSnapshot, FillSpreadField, FloodFillParams,
+    LayerPaperTexture, NodeContent, NodeId, OutputColorSpace, ParsedIccProfile, RectU32,
+    RenderingIntent, RulerLayerKind, RulerLayerSpec, SelectionMask, SelectionOp, SemanticMeta,
+    SemanticRole, SoftProofConfig, SoftProofProfile, TextLayerSpec, TextOrientation, TileBuffer,
+    TileCoord, TileId, TilePool, TilePoolBudget, TilePoolStats, TileSource, UnpromotedTileSource,
+    VectorPoint, VectorStroke, TILE_SIZE,
 };
 use saier_storage::{
-    canonical_file_identity, decode_image_file_to_rgba8, export_psd_to_path,
-    export_rgba8_to_jpeg_path_with_dpi, import_psd_from_path, import_sai2_from_path_with_limits,
-    is_hard_linked_file, project_file_fingerprint, resolve_canonical_project_path,
-    ProjectFileIdentity, ProjectWriteLock, Sai2DecodeLimits, Sai2ImportReport, SaierProjectDb,
-    StagedProjectDir, StorageError, StoredTimelapseFrame,
+    canonical_file_identity, decode_image_file_to_rgba8, decode_image_file_with_icc,
+    encode_rgba8_to_png_with_profile, export_psd_to_path, export_rgba8_to_jpeg_path_with_profile,
+    import_psd_from_path, import_sai2_from_path_with_limits, is_hard_linked_file,
+    project_file_fingerprint, resolve_canonical_project_path, ProjectFileIdentity,
+    ProjectWriteLock, Sai2DecodeLimits, Sai2ImportReport, SaierProjectDb, StagedProjectDir,
+    StorageError, StoredTimelapseFrame,
 };
 pub use saier_timelapse::VideoEncoderBackend;
 use saier_timelapse::{
@@ -452,6 +456,25 @@ pub struct RulerLayerOverlayView {
     pub handles: Vec<RulerHandleOverlay>,
 }
 
+const fn color_gamut_short_label(gamut: ColorGamut) -> &'static str {
+    match gamut {
+        ColorGamut::Srgb => "sRGB",
+        ColorGamut::DisplayP3 => "Display P3",
+        ColorGamut::AdobeRgb => "Adobe RGB",
+        ColorGamut::Rec2020 => "Rec.2020",
+    }
+}
+
+fn soft_proof_label(loc: Locale, profile: SoftProofProfile) -> &'static str {
+    match profile {
+        SoftProofProfile::Off => loc.pick("关闭", "Off"),
+        SoftProofProfile::JapanColor2001Coated => "Japan Color 2001 Coated",
+        SoftProofProfile::Fogra39Coated => "FOGRA39 Coated",
+        SoftProofProfile::SwopV2Coated => "SWOP v2 Coated",
+        SoftProofProfile::UncoatedNewsprint => loc.pick("未涂布新闻纸", "Uncoated Newsprint"),
+    }
+}
+
 /// Pure UI projection of a saved custom brush preset.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CustomBrushPresetView {
@@ -656,6 +679,9 @@ pub struct StudioViewModel {
     pub focused_ruler_layer: Option<NodeId>,
     pub last_sai2_import_diagnostics: Vec<String>,
     pub text_edit_overlay: Option<TextEditOverlayView>,
+    pub document_gamut: ColorGamut,
+    pub output_color_space: OutputColorSpace,
+    pub soft_proof: SoftProofConfig,
 }
 
 /// Minimal per-frame overlay data needed while actively painting on the canvas,
@@ -1090,6 +1116,15 @@ pub enum StudioAction {
     },
     TextEditKey(TextEditKeyAction),
     UpdateActiveTextEditSpec(TextLayerSpec),
+    SetDocumentColorGamut {
+        gamut: ColorGamut,
+        convert_pixels: bool,
+    },
+    SetSoftProofProfile(SoftProofProfile),
+    ToggleSoftProof,
+    ToggleGamutWarning,
+    ToggleSimulatePaperWhite,
+    SetProofRenderingIntent(RenderingIntent),
     AddRulerLayer(RulerLayerKind),
     FocusRulerLayer(NodeId),
     PreviewRulerLayer {
@@ -2716,6 +2751,9 @@ pub struct StudioController {
     filter_preview: Option<FilterPreviewState>,
     text_edit: Option<TextEditSession>,
     text_edit_created_commit: Option<CommitId>,
+    soft_proof: SoftProofConfig,
+    last_active_proof_profile: SoftProofProfile,
+    output_color_space: OutputColorSpace,
     max_gpu_canvas_dim: u32,
     autosave_session_path: PathBuf,
     custom_autosave_dir: Option<PathBuf>,
@@ -3156,6 +3194,9 @@ impl StudioController {
             filter_preview: None,
             text_edit: None,
             text_edit_created_commit: None,
+            soft_proof: SoftProofConfig::default(),
+            last_active_proof_profile: SoftProofProfile::JapanColor2001Coated,
+            output_color_space: OutputColorSpace::Srgb,
             max_gpu_canvas_dim: MAX_TILED_CANVAS_DIM,
             autosave_session_path: next_autosave_session_path(),
             custom_autosave_dir: None,
@@ -6382,6 +6423,9 @@ impl StudioController {
                 .as_ref()
                 .map_or_else(Vec::new, Sai2ImportReport::detail_lines),
             text_edit_overlay: self.build_text_edit_overlay_view(),
+            document_gamut: self.document_gamut(),
+            output_color_space: self.output_color_space,
+            soft_proof: self.soft_proof,
         }
     }
 
@@ -6997,6 +7041,64 @@ impl StudioController {
                     self.status_message =
                         format!("{} {:.0} DPI", loc.pick("画布分辨率", "DPI"), next_dpi);
                 }
+            }
+            StudioAction::SetDocumentColorGamut {
+                gamut,
+                convert_pixels,
+            } => {
+                self.set_document_color_gamut(gamut, convert_pixels);
+            }
+            StudioAction::SetSoftProofProfile(profile) => {
+                if profile != SoftProofProfile::Off {
+                    self.last_active_proof_profile = profile;
+                }
+                self.soft_proof.profile = profile;
+                self.status_message = format!(
+                    "{}: {}",
+                    loc.pick("CMYK 软打样", "Soft Proof"),
+                    soft_proof_label(loc, profile)
+                );
+            }
+            StudioAction::ToggleSoftProof => {
+                if self.soft_proof.profile == SoftProofProfile::Off {
+                    self.soft_proof.profile = self.last_active_proof_profile;
+                } else {
+                    self.last_active_proof_profile = self.soft_proof.profile;
+                    self.soft_proof.profile = SoftProofProfile::Off;
+                }
+                self.status_message = format!(
+                    "{}: {}",
+                    loc.pick("CMYK 软打样", "Soft Proof"),
+                    soft_proof_label(loc, self.soft_proof.profile)
+                );
+            }
+            StudioAction::ToggleGamutWarning => {
+                self.soft_proof.gamut_warning = !self.soft_proof.gamut_warning;
+                self.status_message = if self.soft_proof.gamut_warning {
+                    loc.pick("已开启色域溢出警告", "Gamut warning enabled")
+                } else {
+                    loc.pick("已关闭色域溢出警告", "Gamut warning disabled")
+                }
+                .to_owned();
+            }
+            StudioAction::ToggleSimulatePaperWhite => {
+                self.soft_proof.simulate_paper_white = !self.soft_proof.simulate_paper_white;
+                self.status_message = if self.soft_proof.simulate_paper_white {
+                    loc.pick("已开启纸白模拟", "Paper white simulation enabled")
+                } else {
+                    loc.pick("已关闭纸白模拟", "Paper white simulation disabled")
+                }
+                .to_owned();
+            }
+            StudioAction::SetProofRenderingIntent(intent) => {
+                self.soft_proof.rendering_intent = intent;
+                self.status_message = match intent {
+                    RenderingIntent::RelativeColorimetric => {
+                        loc.pick("渲染意图: 相对比色", "Intent: Relative Colorimetric")
+                    }
+                    RenderingIntent::Perceptual => loc.pick("渲染意图: 感知", "Intent: Perceptual"),
+                }
+                .to_owned();
             }
             StudioAction::SetTransformMeshGrid { cols, rows } => {
                 if let Some(ft) = &mut self.free_transform {
@@ -16822,29 +16924,33 @@ impl StudioController {
 
     fn export_png_to_path(&mut self, path: &Path) {
         let loc = self.locale;
-        let Some(rgba) = self.composite_committed_rgba() else {
+        let Some(mut rgba) = self.composite_committed_rgba() else {
             return;
         };
+        let doc_gamut = self.document_gamut();
+        reencode_srgb_rgba8_to_gamut(&mut rgba, doc_gamut);
         let dpi = self
             .router
             .store()
             .snapshot("main")
             .ok()
             .map_or(300.0, |s| s.dpi);
-        let ppm = (dpi.clamp(1.0, 2400.0) / 0.0254).round() as u32;
         let write_res = (|| -> Result<(), String> {
-            let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
-            let w = std::io::BufWriter::new(file);
-            let mut encoder = png::Encoder::new(w, self.canvas_w, self.canvas_h);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
-            encoder.set_pixel_dims(Some(png::PixelDimensions {
-                xppu: ppm,
-                yppu: ppm,
-                unit: png::Unit::Meter,
-            }));
-            let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
-            writer.write_image_data(&rgba).map_err(|e| e.to_string())?;
+            let png_bytes = encode_rgba8_to_png_with_profile(
+                &rgba,
+                self.canvas_w,
+                self.canvas_h,
+                false,
+                true,
+                dpi,
+                doc_gamut,
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(path, png_bytes).map_err(|e| e.to_string())?;
             Ok(())
         })();
         match write_res {
@@ -16866,17 +16972,27 @@ impl StudioController {
 
     fn export_jpeg_to_path(&mut self, path: &Path) {
         let loc = self.locale;
-        let Some(rgba) = self.composite_committed_rgba() else {
+        let Some(mut rgba) = self.composite_committed_rgba() else {
             return;
         };
+        let doc_gamut = self.document_gamut();
+        reencode_srgb_rgba8_to_gamut(&mut rgba, doc_gamut);
         let dpi = self
             .router
             .store()
             .snapshot("main")
             .ok()
             .map_or(300.0, |s| s.dpi);
-        match export_rgba8_to_jpeg_path_with_dpi(&rgba, self.canvas_w, self.canvas_h, 92, dpi, path)
-        {
+        match export_rgba8_to_jpeg_path_with_profile(
+            &rgba,
+            self.canvas_w,
+            self.canvas_h,
+            92,
+            dpi,
+            doc_gamut,
+            None,
+            path,
+        ) {
             Ok(()) => {
                 self.status_message = format!(
                     "{}: {} ({}×{})",
@@ -16893,13 +17009,17 @@ impl StudioController {
         }
     }
 
-    fn rgba8_to_tile_deltas(
+    fn rgba8_with_icc_to_tile_deltas(
         store: &mut DocumentStore,
-        copy_w: u32,
-        copy_h: u32,
+        copy_size: (u32, u32),
         src_w: u32,
         rgba: &[u8],
+        icc: Option<&ParsedIccProfile>,
+        src_gamut: ColorGamut,
+        dst_gamut: ColorGamut,
     ) -> Vec<TileDelta> {
+        let (copy_w, copy_h) = copy_size;
+        let m_gamut = gamut_to_gamut_matrix(src_gamut, dst_gamut);
         let mut tiles: HashMap<TileCoord, TileBuffer> = HashMap::new();
         for py in 0..copy_h {
             for px in 0..copy_w {
@@ -16908,9 +17028,19 @@ impl StudioController {
                 if a <= 1e-4 {
                     continue;
                 }
-                let lr = srgb_u8_to_linear(rgba[i]) * a;
-                let lg = srgb_u8_to_linear(rgba[i + 1]) * a;
-                let lb = srgb_u8_to_linear(rgba[i + 2]) * a;
+                let lin = if let Some(prof) = icc {
+                    prof.rgb_u8_to_linear_gamut([rgba[i], rgba[i + 1], rgba[i + 2]], dst_gamut)
+                } else {
+                    let s = [
+                        encoded_u8_to_linear_gamut(rgba[i], src_gamut),
+                        encoded_u8_to_linear_gamut(rgba[i + 1], src_gamut),
+                        encoded_u8_to_linear_gamut(rgba[i + 2], src_gamut),
+                    ];
+                    mul_mat3(&m_gamut, s)
+                };
+                let lr = lin[0].clamp(0.0, 1.0) * a;
+                let lg = lin[1].clamp(0.0, 1.0) * a;
+                let lb = lin[2].clamp(0.0, 1.0) * a;
                 let coord = TileCoord::from_pixel(px as i32, py as i32);
                 let (ox, oy) = coord.pixel_origin();
                 let buf = tiles.entry(coord).or_default();
@@ -16941,7 +17071,7 @@ impl StudioController {
 
     fn import_image_as_layer(&mut self, path: &Path) {
         let loc = self.locale;
-        let (src_w, src_h, rgba) = match decode_image_file_to_rgba8(path) {
+        let decoded = match decode_image_file_with_icc(path) {
             Ok(decoded) => decoded,
             Err(e) => {
                 self.status_message = format!(
@@ -16951,9 +17081,16 @@ impl StudioController {
                 return;
             }
         };
-        if src_w == 0 || src_h == 0 {
+        if decoded.width == 0 || decoded.height == 0 {
             return;
         }
+        let parsed_icc = decoded
+            .icc_profile
+            .as_deref()
+            .and_then(ParsedIccProfile::parse);
+        let src_w = decoded.width;
+        let src_h = decoded.height;
+        let dst_gamut = self.document_gamut();
         let layer_name = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -16963,8 +17100,15 @@ impl StudioController {
         let lid = self.router.store_mut().alloc_node_id();
         let copy_w = src_w.min(self.canvas_w);
         let copy_h = src_h.min(self.canvas_h);
-        let deltas =
-            Self::rgba8_to_tile_deltas(self.router.store_mut(), copy_w, copy_h, src_w, &rgba);
+        let deltas = Self::rgba8_with_icc_to_tile_deltas(
+            self.router.store_mut(),
+            (copy_w, copy_h),
+            src_w,
+            &decoded.rgba8,
+            parsed_icc.as_ref(),
+            decoded.gamut,
+            dst_gamut,
+        );
         let mut cmds = vec![KernelCommand::MutateSceneTree(TreeOp::CreateNode {
             id: lid,
             parent: NodeId(0),
@@ -17003,7 +17147,7 @@ impl StudioController {
 
     fn open_image_as_new_tab(&mut self, path: &Path, viewport_w: f32, viewport_h: f32) {
         let loc = self.locale;
-        let (src_w, src_h, rgba) = match decode_image_file_to_rgba8(path) {
+        let decoded = match decode_image_file_with_icc(path) {
             Ok(decoded) => decoded,
             Err(e) => {
                 self.status_message = format!(
@@ -17013,9 +17157,15 @@ impl StudioController {
                 return;
             }
         };
+        let src_w = decoded.width;
+        let src_h = decoded.height;
         if !self.validate_canvas_dimensions_for_gpu(src_w, src_h) {
             return;
         }
+        let parsed_icc = decoded
+            .icc_profile
+            .as_deref()
+            .and_then(ParsedIccProfile::parse);
         let layer_name = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -17026,11 +17176,19 @@ impl StudioController {
             src_w,
             src_h,
             ColorProfile::LinearRgba16 {
-                gamut: ColorGamut::DisplayP3,
+                gamut: decoded.gamut,
             },
         );
         let lid = store.alloc_node_id();
-        let deltas = Self::rgba8_to_tile_deltas(&mut store, src_w, src_h, src_w, &rgba);
+        let deltas = Self::rgba8_with_icc_to_tile_deltas(
+            &mut store,
+            (src_w, src_h),
+            src_w,
+            &decoded.rgba8,
+            parsed_icc.as_ref(),
+            decoded.gamut,
+            decoded.gamut,
+        );
         let mut cmds = vec![KernelCommand::MutateSceneTree(TreeOp::CreateNode {
             id: lid,
             parent: NodeId(0),
@@ -19999,6 +20157,124 @@ impl StudioController {
             .locale
             .pick("已取消文字编辑", "Canceled text editing")
             .to_owned();
+    }
+
+    /// Returns the active document's working color gamut.
+    #[must_use]
+    pub fn document_gamut(&self) -> ColorGamut {
+        self.router
+            .store()
+            .snapshot("main")
+            .map_or(ColorGamut::DisplayP3, |s| s.color_profile.gamut())
+    }
+
+    /// Sets the surface output color space negotiated by the desktop/Metal presentation layer.
+    pub fn set_output_color_space(&mut self, space: OutputColorSpace) {
+        self.output_color_space = space;
+    }
+
+    /// Returns the per-frame GPU color-management configuration (working gamut, display output, soft proof).
+    #[must_use]
+    pub fn gpu_color_management(&self) -> GpuColorManagement {
+        GpuColorManagement {
+            doc_gamut: self.document_gamut(),
+            output_space: self.output_color_space,
+            soft_proof: self.soft_proof,
+        }
+    }
+
+    fn set_document_color_gamut(&mut self, next_gamut: ColorGamut, convert_pixels: bool) {
+        let loc = self.locale;
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return;
+        };
+        let old_gamut = snap.color_profile.gamut();
+        if old_gamut == next_gamut {
+            return;
+        }
+        let mut cmds = vec![KernelCommand::SetColorProfile {
+            color_profile: ColorProfile::LinearRgba16 { gamut: next_gamut },
+        }];
+        if convert_pixels {
+            let m = gamut_to_gamut_matrix(old_gamut, next_gamut);
+            for (&nid, node) in snap.nodes.iter() {
+                if let NodeContent::Raster { tiles } = &node.content {
+                    let mut deltas = Vec::new();
+                    for (&coord, &before_tid) in tiles.iter() {
+                        let Some(src_tile) = self.router.store().pool().get(before_tid) else {
+                            continue;
+                        };
+                        let mut dst_tile = TileBuffer::new_empty();
+                        for py in 0..TILE_SIZE {
+                            for px in 0..TILE_SIZE {
+                                let p = src_tile.get_pixel(px, py);
+                                let a = u16_to_f32(p[3]);
+                                if a <= 1e-6 {
+                                    continue;
+                                }
+                                let inv_a = 1.0 / a;
+                                let rgb_lin = [
+                                    u16_to_f32(p[0]) * inv_a,
+                                    u16_to_f32(p[1]) * inv_a,
+                                    u16_to_f32(p[2]) * inv_a,
+                                ];
+                                let conv = mul_mat3(&m, rgb_lin);
+                                dst_tile.set_pixel(
+                                    px,
+                                    py,
+                                    [
+                                        f32_to_u16(conv[0].clamp(0.0, 1.0) * a),
+                                        f32_to_u16(conv[1].clamp(0.0, 1.0) * a),
+                                        f32_to_u16(conv[2].clamp(0.0, 1.0) * a),
+                                        p[3],
+                                    ],
+                                );
+                            }
+                        }
+                        if let Some(after_tid) = self.router.store_mut().pool_mut().insert(dst_tile)
+                        {
+                            deltas.push(TileDelta {
+                                coord,
+                                before: Some(before_tid),
+                                after: Some(after_tid),
+                            });
+                        }
+                    }
+                    if !deltas.is_empty() {
+                        cmds.push(KernelCommand::PatchRasterTiles {
+                            layer_id: nid,
+                            deltas,
+                            source_meta: None,
+                        });
+                    }
+                }
+            }
+        }
+        let label = if convert_pixels {
+            loc.pick("转换工作色域", "Convert Working Color Profile")
+        } else {
+            loc.pick("指定工作色域", "Assign Working Color Profile")
+        };
+        if self
+            .router
+            .store_mut()
+            .commit(
+                "main",
+                label,
+                AuthorKind::Human,
+                KernelCommand::Transaction {
+                    label: label.to_owned(),
+                    author: AuthorKind::Human,
+                    commands: cmds,
+                },
+            )
+            .is_ok()
+        {
+            self.committed_dirty = true;
+            self.refresh_layer_thumbnails();
+            self.refresh_navigator_thumbnail();
+            self.status_message = format!("{}: {}", label, color_gamut_short_label(next_gamut));
+        }
     }
 
     fn doc_focus_seq_leader(snap: &DocumentSnapshot) -> Option<NodeId> {

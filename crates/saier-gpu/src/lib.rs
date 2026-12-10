@@ -9,8 +9,9 @@ pub mod wet_mix;
 
 pub use engine::{
     coalesce_overlapping_rects, effective_physical_zoom, mip_dimensions, mip_level_count_for_size,
-    propagate_dirty_mip_rect, viewport_samples_nonzero_mip, visible_tile_range, GpuEngine,
-    GpuError, GpuLiveDab, PresentFrame, PresentRenderer, PresentUniforms, MIP_LOD_BIAS,
+    propagate_dirty_mip_rect, surface_output_color_space, viewport_samples_nonzero_mip,
+    visible_tile_range, GpuColorManagement, GpuEngine, GpuError, GpuLiveDab, PresentFrame,
+    PresentRenderer, PresentUniforms, MIP_LOD_BIAS,
 };
 pub use pipeline::{GpuConfig, SurfaceDescriptor, SwapchainLatencyMode};
 pub use preview::{

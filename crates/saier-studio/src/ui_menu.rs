@@ -5,7 +5,7 @@ use egui::{
 };
 
 #[cfg(not(target_os = "macos"))]
-use saier_scene::AdjustmentSpec;
+use saier_scene::{AdjustmentSpec, ColorGamut, RenderingIntent, SoftProofProfile};
 use saier_studio::controller::{ActivePopover, StudioAction, StudioViewModel};
 use saier_studio::i18n::{self, Locale};
 use saier_studio::keymap::{KeyCommand, KeyCommandCategory, KeymapPreset, CANVAS_GESTURES};
@@ -960,6 +960,119 @@ pub(crate) fn render_menu_bar(
                                 actions.push(StudioAction::SetRulerMode(mode));
                             }
                         }
+                    },
+                );
+                ui.menu_button(
+                    RichText::new(loc.pick("色彩管理与校样", "Color Management")).size(12.0),
+                    |ui| {
+                        ui.set_min_width(210.0);
+                        ui.menu_button(
+                            RichText::new(loc.pick("转换工作色域...", "Convert Working Profile"))
+                                .size(12.0),
+                            |ui| {
+                                for (g, lbl) in [
+                                    (ColorGamut::Srgb, "sRGB IEC61966-2.1"),
+                                    (ColorGamut::DisplayP3, "Display P3"),
+                                    (ColorGamut::AdobeRgb, "Adobe RGB (1998)"),
+                                    (ColorGamut::Rec2020, "ITU-R BT.2020"),
+                                ] {
+                                    if menu_check_button(ui, lbl, vm.document_gamut == g, "") {
+                                        actions.push(StudioAction::SetDocumentColorGamut {
+                                            gamut: g,
+                                            convert_pixels: true,
+                                        });
+                                    }
+                                }
+                            },
+                        );
+                        ui.menu_button(
+                            RichText::new(
+                                loc.pick("指定配置文件 (不改像素)", "Assign Profile (No Convert)"),
+                            )
+                            .size(12.0),
+                            |ui| {
+                                for (g, lbl) in [
+                                    (ColorGamut::Srgb, "sRGB IEC61966-2.1"),
+                                    (ColorGamut::DisplayP3, "Display P3"),
+                                    (ColorGamut::AdobeRgb, "Adobe RGB (1998)"),
+                                    (ColorGamut::Rec2020, "ITU-R BT.2020"),
+                                ] {
+                                    if menu_check_button(ui, lbl, vm.document_gamut == g, "") {
+                                        actions.push(StudioAction::SetDocumentColorGamut {
+                                            gamut: g,
+                                            convert_pixels: false,
+                                        });
+                                    }
+                                }
+                            },
+                        );
+                        ui.separator();
+                        ui.menu_button(
+                            RichText::new(loc.pick("CMYK 软打样配置", "CMYK Soft Proofing"))
+                                .size(12.0),
+                            |ui| {
+                                for (prof, lbl) in [
+                                    (SoftProofProfile::Off, loc.pick("关闭", "Off")),
+                                    (
+                                        SoftProofProfile::JapanColor2001Coated,
+                                        "Japan Color 2001 Coated",
+                                    ),
+                                    (SoftProofProfile::Fogra39Coated, "FOGRA39 (ISO Coated v2)"),
+                                    (SoftProofProfile::SwopV2Coated, "US Web Coated (SWOP v2)"),
+                                    (
+                                        SoftProofProfile::UncoatedNewsprint,
+                                        loc.pick("未涂布新闻纸", "Uncoated Newsprint"),
+                                    ),
+                                ] {
+                                    if menu_check_button(ui, lbl, vm.soft_proof.profile == prof, "")
+                                    {
+                                        actions.push(StudioAction::SetSoftProofProfile(prof));
+                                    }
+                                }
+                            },
+                        );
+                        if menu_check_button(
+                            ui,
+                            loc.pick("色域溢出警告", "Gamut Warning"),
+                            vm.soft_proof.gamut_warning,
+                            "",
+                        ) {
+                            actions.push(StudioAction::ToggleGamutWarning);
+                        }
+                        if menu_check_button(
+                            ui,
+                            loc.pick("模拟纸白", "Simulate Paper White"),
+                            vm.soft_proof.simulate_paper_white,
+                            "",
+                        ) {
+                            actions.push(StudioAction::ToggleSimulatePaperWhite);
+                        }
+                        ui.menu_button(
+                            RichText::new(loc.pick("渲染意图", "Rendering Intent")).size(12.0),
+                            |ui| {
+                                if menu_check_button(
+                                    ui,
+                                    loc.pick("相对比色", "Relative Colorimetric"),
+                                    vm.soft_proof.rendering_intent
+                                        == RenderingIntent::RelativeColorimetric,
+                                    "",
+                                ) {
+                                    actions.push(StudioAction::SetProofRenderingIntent(
+                                        RenderingIntent::RelativeColorimetric,
+                                    ));
+                                }
+                                if menu_check_button(
+                                    ui,
+                                    loc.pick("感知 (Perceptual)", "Perceptual"),
+                                    vm.soft_proof.rendering_intent == RenderingIntent::Perceptual,
+                                    "",
+                                ) {
+                                    actions.push(StudioAction::SetProofRenderingIntent(
+                                        RenderingIntent::Perceptual,
+                                    ));
+                                }
+                            },
+                        );
                     },
                 );
                 ui.menu_button(

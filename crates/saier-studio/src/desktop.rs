@@ -2691,6 +2691,7 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
 
     let mut ctrl = StudioController::new_with_locale(init_locale);
     ctrl.set_os_clipboard_enabled(cfg!(target_os = "windows"));
+    ctrl.set_output_color_space(saier_gpu::surface_output_color_space(&surface_config));
     ctrl.set_gpu_engine(gpu.clone());
     ctrl.set_gpu_live_stroke_enabled(true);
     ctrl.init_desktop_session_with_options(initial_file.is_some());
@@ -3562,6 +3563,7 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
             (jobs, ppp, tex_set, tex_free, repaint_delay, had_pending)
         };
 
+        frame.set_color_management(ctrl.gpu_color_management());
         frame.update_uniforms(&gpu.queue, &frame_uniforms);
         let canvas_scissor = canvas_rect_to_scissor_px(
             [

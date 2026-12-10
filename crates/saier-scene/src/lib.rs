@@ -1,5 +1,6 @@
 //! Immutable hybrid scene graph, copy-on-write tile pool, and deterministic CPU compositor.
 
+pub mod color;
 pub mod compositor;
 pub mod flood_fill;
 pub mod lz4;
@@ -9,6 +10,12 @@ pub mod snapshot;
 pub mod tile;
 pub mod types;
 
+pub use color::{
+    build_icc_profile_bytes, composite_roi_encoded_for_gamut, encoded_to_linear_gamut,
+    encoded_u8_to_linear_gamut, gamut_to_gamut_matrix, linear_to_encoded_gamut,
+    linear_to_encoded_u8_gamut, mul_mat3, reencode_srgb_rgba8_to_gamut, soft_proof_linear_rgb,
+    working_to_output_matrix, IccCurve, ParsedIccProfile,
+};
 pub use compositor::{
     blend_premul_pixel, build_curve_lut, composite_roi, composite_roi_split_around_layer,
     composite_roi_with_grid, composite_roi_with_layer_override, composite_roi_with_overrides,
@@ -37,6 +44,7 @@ pub use tile::{
     UnpromotedTileSource, TILE_CPU_BYTES,
 };
 pub use types::{
-    Affine2D, BlendMode, ColorGamut, ColorProfile, NodeId, Rect, RectU32, RevisionId, SemanticMeta,
-    SemanticRole, TileCoord, TileId, TILE_SIZE,
+    Affine2D, BlendMode, ColorGamut, ColorProfile, NodeId, OutputColorSpace, Rect, RectU32,
+    RenderingIntent, RevisionId, SemanticMeta, SemanticRole, SoftProofConfig, SoftProofProfile,
+    TileCoord, TileId, TILE_SIZE,
 };

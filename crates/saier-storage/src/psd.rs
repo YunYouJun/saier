@@ -3,9 +3,10 @@ use std::path::Path;
 
 use saier_command::{AuthorKind, DocumentStore, KernelCommand, NodeKind, TileDelta, TreeOp};
 use saier_scene::{
-    composite_roi, f32_to_u16, linear_to_srgb_u8, srgb_u8_to_linear, u16_to_f32, BlendMode,
-    ColorGamut, ColorProfile, DocumentSnapshot, NodeContent, NodeId, RectU32, SceneNode,
-    SemanticMeta, SemanticRole, TileBuffer, TileCoord, TileSource, TILE_SIZE,
+    build_icc_profile_bytes, composite_roi_encoded_for_gamut, encoded_u8_to_linear_gamut,
+    f32_to_u16, linear_to_encoded_u8_gamut, u16_to_f32, BlendMode, ColorGamut, ColorProfile,
+    DocumentSnapshot, NodeContent, NodeId, ParsedIccProfile, RectU32, SceneNode, SemanticMeta,
+    SemanticRole, TileBuffer, TileCoord, TileSource, TILE_SIZE,
 };
 
 use crate::error::StorageError;
@@ -71,8 +72,10 @@ pub fn encode_psd_bytes<T: TileSource + Sync>(
     // 2. Color Mode Data Section
     push_u32(&mut out, 0);
 
-    // 3. Image Resources Section (0x03ED ResolutionInfo)
-    let mut res_block = Vec::with_capacity(28);
+    // 3. Image Resources Section (0x03ED ResolutionInfo + 0x040F ICC Profile)
+    let doc_gamut = snapshot.color_profile.gamut();
+    let icc_bytes = build_icc_profile_bytes(doc_gamut);
+    let mut res_block = Vec::with_capacity(48 + icc_bytes.len());
     let dpi_fixed = (snapshot.dpi.clamp(1.0, 2400.0) * 65536.0).round() as u32;
     res_block.extend_from_slice(b"8BIM");
     push_u16(&mut res_block, 0x03ED);
@@ -84,6 +87,15 @@ pub fn encode_psd_bytes<T: TileSource + Sync>(
     push_u32(&mut res_block, dpi_fixed); // vRes (16.16)
     push_u16(&mut res_block, 1); // vResUnit = px/inch
     push_u16(&mut res_block, 2); // heightUnit = cm
+                                 // 0x040F: Embedded ICC Profile matching document gamut
+    res_block.extend_from_slice(b"8BIM");
+    push_u16(&mut res_block, 0x040F);
+    res_block.extend_from_slice(&[0u8, 0u8]); // empty Pascal name (even)
+    push_u32(&mut res_block, icc_bytes.len() as u32);
+    res_block.extend_from_slice(&icc_bytes);
+    if !icc_bytes.len().is_multiple_of(2) {
+        res_block.push(0);
+    }
     push_u32(&mut out, res_block.len() as u32);
     out.extend_from_slice(&res_block);
 
@@ -161,7 +173,7 @@ pub fn encode_psd_bytes<T: TileSource + Sync>(
         let mut ch_ids: Vec<i16> = vec![-1, 0, 1, 2];
         if has_pixels {
             let node = node_opt.expect("leaf always has node");
-            let planes = extract_layer_argb_planes(node, pool, width, height);
+            let planes = extract_layer_argb_planes(node, pool, width, height, doc_gamut);
             for plane in &planes {
                 let rle = encode_packbits_plane(plane, width, height);
                 let mut blob = Vec::with_capacity(2 + rle.len());
@@ -277,7 +289,12 @@ pub fn encode_psd_bytes<T: TileSource + Sync>(
     out.extend_from_slice(&layer_mask_section);
 
     // 5. Merged Composite Image Data (PackBits RLE planar R, G, B, A)
-    let flat = composite_roi(snapshot, pool, RectU32::new(0, 0, width, height));
+    let flat = composite_roi_encoded_for_gamut(
+        snapshot,
+        pool,
+        RectU32::new(0, 0, width, height),
+        doc_gamut,
+    );
     push_u16(&mut out, 1); // PackBits RLE
     let rows = height as usize;
     let w = width as usize;
@@ -347,6 +364,7 @@ pub fn decode_psd_bytes(bytes: &[u8]) -> Result<DocumentStore, StorageError> {
     let resources_len = r.read_u32()? as usize;
     let resources_end = (r.pos + resources_len).min(bytes.len());
     let mut parsed_dpi: Option<f32> = None;
+    let mut parsed_icc: Option<ParsedIccProfile> = None;
     while r.pos + 12 <= resources_end {
         let sig = r.read_bytes(4)?;
         if sig != b"8BIM" {
@@ -366,6 +384,11 @@ pub fn decode_psd_bytes(bytes: &[u8]) -> Result<DocumentStore, StorageError> {
             let dpi = (h_res_fixed as f32) / 65536.0;
             if dpi.is_finite() && dpi >= 1.0 {
                 parsed_dpi = Some(dpi.clamp(1.0, 2400.0));
+            }
+        } else if res_id == 0x040F && data_len >= 132 && data_start + data_len <= resources_end {
+            let icc_slice = r.read_bytes(data_len)?;
+            if parsed_icc.is_none() {
+                parsed_icc = ParsedIccProfile::parse(icc_slice);
             }
         }
         r.pos = (data_start + data_len + (data_len % 2)).min(resources_end);
@@ -546,11 +569,14 @@ pub fn decode_psd_bytes(bytes: &[u8]) -> Result<DocumentStore, StorageError> {
 
     r.pos = layer_section_end.min(bytes.len());
 
+    let imported_gamut = parsed_icc.as_ref().map_or(ColorGamut::Srgb, |icc| {
+        icc.classify_gamut().unwrap_or(ColorGamut::DisplayP3)
+    });
     let mut store = DocumentStore::new(
         width,
         height,
         ColorProfile::LinearRgba16 {
-            gamut: ColorGamut::DisplayP3,
+            gamut: imported_gamut,
         },
     );
 
@@ -571,6 +597,8 @@ pub fn decode_psd_bytes(bytes: &[u8]) -> Result<DocumentStore, StorageError> {
             Some(planes[0].as_slice()),
             Some(planes[1].as_slice()),
             Some(planes[2].as_slice()),
+            parsed_icc.as_ref(),
+            imported_gamut,
         );
         let nid = store.alloc_node_id();
         let mut deltas = Vec::new();
@@ -666,6 +694,8 @@ pub fn decode_psd_bytes(bytes: &[u8]) -> Result<DocumentStore, StorageError> {
         NodeId(0),
         width,
         height,
+        parsed_icc.as_ref(),
+        imported_gamut,
         &mut store,
         &mut tx_cmds,
     );
@@ -730,11 +760,14 @@ struct ParsedLayerSpec {
     mask_enabled: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_psd_imported_nodes(
     nodes: &[PsdImportedNode],
     parent: NodeId,
     width: u32,
     height: u32,
+    parsed_icc: Option<&ParsedIccProfile>,
+    dst_gamut: ColorGamut,
     store: &mut DocumentStore,
     tx_cmds: &mut Vec<KernelCommand>,
 ) {
@@ -788,7 +821,9 @@ fn emit_psd_imported_nodes(
                         init_fill_tiles: Some(init_fill),
                     }));
                 }
-                emit_psd_imported_nodes(children, gid, width, height, store, tx_cmds);
+                emit_psd_imported_nodes(
+                    children, gid, width, height, parsed_icc, dst_gamut, store, tx_cmds,
+                );
             }
             PsdImportedNode::Leaf {
                 spec,
@@ -812,6 +847,8 @@ fn emit_psd_imported_nodes(
                     ch_r.as_deref(),
                     ch_g.as_deref(),
                     ch_b.as_deref(),
+                    parsed_icc,
+                    dst_gamut,
                 );
                 let mut deltas = Vec::new();
                 for (coord, buf) in tiles {
@@ -983,6 +1020,7 @@ fn extract_layer_argb_planes<T: TileSource>(
     pool: &T,
     width: u32,
     height: u32,
+    gamut: ColorGamut,
 ) -> [Vec<u8>; 4] {
     let px_count = (width as usize) * (height as usize);
     let mut a_plane = vec![0u8; px_count];
@@ -1022,9 +1060,9 @@ fn extract_layer_argb_planes<T: TileSource>(
                         alpha
                     };
                 a_plane[idx] = (out_alpha * 255.0).round() as u8;
-                r_plane[idx] = linear_to_srgb_u8(u16_to_f32(px[0]) / alpha);
-                g_plane[idx] = linear_to_srgb_u8(u16_to_f32(px[1]) / alpha);
-                b_plane[idx] = linear_to_srgb_u8(u16_to_f32(px[2]) / alpha);
+                r_plane[idx] = linear_to_encoded_u8_gamut(u16_to_f32(px[0]) / alpha, gamut);
+                g_plane[idx] = linear_to_encoded_u8_gamut(u16_to_f32(px[1]) / alpha, gamut);
+                b_plane[idx] = linear_to_encoded_u8_gamut(u16_to_f32(px[2]) / alpha, gamut);
             }
         }
     }
@@ -1044,6 +1082,8 @@ fn planes_to_tile_map(
     ch_r: Option<&[u8]>,
     ch_g: Option<&[u8]>,
     ch_b: Option<&[u8]>,
+    parsed_icc: Option<&ParsedIccProfile>,
+    dst_gamut: ColorGamut,
 ) -> HashMap<TileCoord, TileBuffer> {
     let mut map: HashMap<TileCoord, TileBuffer> = HashMap::new();
     if lw == 0 || lh == 0 {
@@ -1069,6 +1109,15 @@ fn planes_to_tile_map(
             let g_u8 = ch_g.and_then(|p| p.get(idx).copied()).unwrap_or(0);
             let b_u8 = ch_b.and_then(|p| p.get(idx).copied()).unwrap_or(0);
             let a = f32::from(a_u8) / 255.0;
+            let lin = if let Some(icc) = parsed_icc {
+                icc.rgb_u8_to_linear_gamut([r_u8, g_u8, b_u8], dst_gamut)
+            } else {
+                [
+                    encoded_u8_to_linear_gamut(r_u8, dst_gamut),
+                    encoded_u8_to_linear_gamut(g_u8, dst_gamut),
+                    encoded_u8_to_linear_gamut(b_u8, dst_gamut),
+                ]
+            };
             let coord = TileCoord::from_pixel(doc_x, doc_y);
             let (ox, oy) = coord.pixel_origin();
             let lx = (doc_x - ox) as u32;
@@ -1078,9 +1127,9 @@ fn planes_to_tile_map(
                 lx,
                 ly,
                 [
-                    f32_to_u16(srgb_u8_to_linear(r_u8) * a),
-                    f32_to_u16(srgb_u8_to_linear(g_u8) * a),
-                    f32_to_u16(srgb_u8_to_linear(b_u8) * a),
+                    f32_to_u16(lin[0].clamp(0.0, 1.0) * a),
+                    f32_to_u16(lin[1].clamp(0.0, 1.0) * a),
+                    f32_to_u16(lin[2].clamp(0.0, 1.0) * a),
                     f32_to_u16(a),
                 ],
             );

@@ -169,11 +169,50 @@ impl Default for Affine2D {
 }
 
 /// Working color gamut for a document.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum ColorGamut {
     Srgb,
+    #[default]
     DisplayP3,
+    AdobeRgb,
     Rec2020,
+}
+
+/// ICC rendering intent used during gamut mapping and soft proofing.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum RenderingIntent {
+    #[default]
+    RelativeColorimetric,
+    Perceptual,
+}
+
+/// Target CMYK press profile for non-destructive soft proofing on canvas.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum SoftProofProfile {
+    #[default]
+    Off,
+    JapanColor2001Coated,
+    Fogra39Coated,
+    SwopV2Coated,
+    UncoatedNewsprint,
+}
+
+/// Viewport soft-proofing & gamut warning configuration (does not alter document pixels).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub struct SoftProofConfig {
+    pub profile: SoftProofProfile,
+    pub gamut_warning: bool,
+    pub simulate_paper_white: bool,
+    pub rendering_intent: RenderingIntent,
+}
+
+/// Negotiated display output color space for the desktop/Metal presentation surface.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum OutputColorSpace {
+    #[default]
+    Srgb,
+    DisplayP3,
+    ExtendedSrgbLinear,
 }
 
 /// Pixel representation and color profile of the document.
@@ -181,6 +220,17 @@ pub enum ColorGamut {
 pub enum ColorProfile {
     LinearRgba16 { gamut: ColorGamut },
     SrgbRgba8,
+}
+
+impl ColorProfile {
+    /// Returns the color gamut associated with this document pixel representation.
+    #[must_use]
+    pub const fn gamut(self) -> ColorGamut {
+        match self {
+            Self::LinearRgba16 { gamut } => gamut,
+            Self::SrgbRgba8 => ColorGamut::Srgb,
+        }
+    }
 }
 
 impl Default for ColorProfile {

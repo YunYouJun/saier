@@ -42,7 +42,7 @@ title: Studio Pro Roadmap (M5–M8)
 | `M6-03` | M6 · GPU 瓦片与大画布性能 | 重型滤镜与液化 / 网格变形实时 GPU 预览                           | M6-01                | ✅ 已完成 |
 | `M7-01` | M7 · 硬件驱动、排版与色彩 | 真正的 Windows 原生 Wintab（`wintab32.dll`）对接与多设备回归     | M2 输入线程          | ✅ 已完成 |
 | `M7-02` | M7 · 硬件驱动、排版与色彩 | 画布内直接编辑文字体验（光标/选区/IME/旋转缩放框/富排版）        | M4 `TextLayerSpec`   | ✅ 已完成 |
-| `M7-03` | M7 · 硬件驱动、排版与色彩 | 全链路色彩管理（ICC Profile / Display P3 真渲染 / CMYK 软打样）  | M6-01                | ⬜ 待开始 |
+| `M7-03` | M7 · 硬件驱动、排版与色彩 | 全链路色彩管理（ICC Profile / Display P3 真渲染 / CMYK 软打样）  | M6-01                | ✅ 已完成 |
 | `M7-04` | M7 · 硬件驱动、排版与色彩 | Windows / Linux 零依赖原生视频编码（MediaFoundation）            | M4 `saier-timelapse` | ✅ 已完成 |
 | `M7-05` | M7 · 硬件驱动、排版与色彩 | Windows 原生系统体验收口（COM 对话框、透明剪贴板、单实例与发版） | M4 / M7-01           | ✅ 已完成 |
 | `M8-01` | M8 · 老用户迁移生态       | `.sai2` 原生工程只读导入（一阶段：栅格层、分组、蒙版与混合模式） | M4 PSD 互通          | ✅ 已完成 |
@@ -181,6 +181,11 @@ title: Studio Pro Roadmap (M5–M8)
   - 导入带 Display P3 或 Adobe RGB ICC 的 PNG/PSD 时色彩还原准确，导出后在系统预览与 Photoshop 中比对无明显色偏；
   - 开启 CMYK 软打样时画布高饱和霓虹色域按选定印刷配置文件实时衰减模拟，且不影响导出原图真实像素。
 - **明确不做**：不直接支持原生 CMYK 通道编辑（底层文档仍保持高精度线性 RGB 工作空间）。
+- **已落地实现与验证（`M7-03` ✅）**：
+  - 在 `crates/saier-scene/src/types.rs` 与 `color.rs` 实现标准 CIE xy 色度与 Bradford D65↔D50 色适应矩阵、工作色域转换（`sRGB` / `Display P3` / `Adobe RGB (1998)` / `Rec.2020`）、传输曲线（sRGB / Adobe RGB `563/256` / BT.2020）、轻量 **ICC v2/v4 解析器（`curv`/`para`/`rXYZ`/`gXYZ`/`bXYZ`/`desc`/`mluc`）与 ICC v2.4 二进制生成**，以及 **16 项 Neugebauer 印刷模型 CMYK 软打样与色域溢出判断**。
+  - 在 `crates/saier-command` 新增可撤销 `KernelCommand::SetColorProfile`；在 `crates/saier-storage`（`image_io.rs`、`psd.rs`）落地 **PNG `iCCP`、JPEG `APP2`（`ICC_PROFILE\0`）与 PSD `0x040F`** 导入导出 ICC 识别嵌入及原像素精确转换。
+  - 在 `crates/saier-gpu`（`engine.rs`、`canvas_present.wgsl`）与 `apps/macos`（`MetalCanvasView.swift`、`saier-studio-ffi`）打通 `SurfaceColorSpace::DisplayP3` 与 `CAMetalLayer.colorspace = .displayP3` 广色域表面协商，并在呈现片元着色器内实时完成线性工作色域到显示色域变换、CMYK 软打样（Japan Color 2001 / FOGRA39 / SWOP v2 / Uncoated Newsprint，含纸白模拟与渲染意图）与非破坏性色域溢出警告叠加。
+  - 在 `crates/saier-studio`（`controller.rs`、`desktop.rs`、`ui_menu.rs`、`ui_egui.rs`）开放「视图 → 色彩管理与校样」完整控制与状态栏快捷开关，导入/转换/软打样/ICC 导出全链路已通过端到端测试与 GPU 读回一致性验证。
 
 #### `M7-04` Windows / Linux 零依赖原生视频编码（MediaFoundation） `✅ 已完成`
 

@@ -115,6 +115,8 @@ impl SaierStudioHandle {
             return false;
         };
 
+        self.ctrl
+            .set_output_color_space(saier_gpu::surface_output_color_space(&surface_config));
         self.ctrl.set_gpu_engine(gpu.clone());
         self.ctrl.set_gpu_live_stroke_enabled(true);
         self.ctrl.committed_dirty = true;
@@ -328,6 +330,7 @@ impl SaierStudioHandle {
         }
 
         let uniforms = self.ctrl.present_uniforms(self.logical_w, self.logical_h);
+        frame.set_color_management(self.ctrl.gpu_color_management());
         frame.update_uniforms(&gs.gpu.queue, &uniforms);
 
         let live_tip = self.ctrl.gpu_live_brush_tip();

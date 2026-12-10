@@ -148,8 +148,8 @@ try {
             '   双击运行 saier-studio.exe（请保持 SDL3.dll 与主程序在同一目录）。'
             '2. Switch UI language (简体中文 / English) via the top bar badge or Settings popover.'
             '   可通过顶部栏语言按钮或设置面板随时切换 简体中文 / English 界面。'
-            '3. Open .saier, .saierbrush, .psd, or image files by dragging onto the window or double-clicking in Explorer (single-instance tab routing).'
-            '   支持将 .saier 工程、.saierbrush 笔刷包、.psd 或图片拖入窗口，或在资源管理器双击自动路由到已打开窗口的新标签页。'
+            '3. Open .saier, .sai2, .saierbrush, .psd, or image files by dragging onto the window or double-clicking in Explorer (single-instance tab routing).'
+            '   支持将 .saier / .sai2 工程、.saierbrush 笔刷包、.psd 或图片拖入窗口，或在资源管理器双击自动路由到已打开窗口的新标签页。'
             ''
             'Homepage & releases / 官网与下载: https://www.yunle.fun/apps/saier'
         )

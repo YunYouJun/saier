@@ -3,6 +3,8 @@
 //! Preserves full 8-bit straight sRGB alpha across Windows clipboard transfers with browsers,
 //! QQ/WeChat, PureRef, Photoshop, Clip Studio Paint, and SAI2.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use saier_scene::{f32_to_u16, linear_to_srgb_u8, srgb_u8_to_linear, u16_to_f32};
 
 const MAX_CLIPBOARD_DIM: u32 = 16_384;
@@ -11,6 +13,13 @@ const BI_RGB: u32 = 0;
 const BI_BITFIELDS: u32 = 3;
 const LCS_SRGB: u32 = 0x7352_4742;
 const LCS_GM_IMAGES: u32 = 4;
+
+static CLIPBOARD_OWNER_HWND: AtomicUsize = AtomicUsize::new(0);
+
+/// Sets (or clears with `0`) the Win32 `HWND` used when publishing images to the system clipboard.
+pub fn set_clipboard_owner_hwnd(hwnd: usize) {
+    CLIPBOARD_OWNER_HWND.store(hwnd, Ordering::Relaxed);
+}
 
 /// Decoded straight sRGB RGBA8 image transferred to or from the OS clipboard.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -285,7 +294,14 @@ pub fn decode_dib_to_rgba8(bytes: &[u8]) -> Result<OsClipboardImage, String> {
         });
     }
 
-    let implicit_alpha_mask = if a_mask != 0 { a_mask } else { 0xFF00_0000 };
+    let rgb_union = r_mask | g_mask | b_mask;
+    let implicit_alpha_mask = if a_mask != 0 {
+        a_mask
+    } else if (rgb_union & 0xFF00_0000) == 0 {
+        0xFF00_0000
+    } else {
+        0
+    };
     let mut any_non_zero_alpha = false;
     for src_y in 0..height as usize {
         let dst_y = if top_down {
@@ -300,7 +316,11 @@ pub fn decode_dib_to_rgba8(bytes: &[u8]) -> Result<OsClipboardImage, String> {
             let r = extract_masked_u8(word, r_mask);
             let g = extract_masked_u8(word, g_mask);
             let b = extract_masked_u8(word, b_mask);
-            let a = extract_masked_u8(word, implicit_alpha_mask);
+            let a = if implicit_alpha_mask != 0 {
+                extract_masked_u8(word, implicit_alpha_mask)
+            } else {
+                255
+            };
             if a != 0 {
                 any_non_zero_alpha = true;
             }
@@ -312,12 +332,74 @@ pub fn decode_dib_to_rgba8(bytes: &[u8]) -> Result<OsClipboardImage, String> {
     }
 
     // Standard 32-bit BI_RGB / BI_BITFIELDS without an explicit alpha mask often leaves byte 3 as 0x00.
-    if a_mask == 0 && !any_non_zero_alpha {
+    if a_mask == 0 && implicit_alpha_mask != 0 && !any_non_zero_alpha {
         for dst_px in rgba8.chunks_exact_mut(4) {
             dst_px[3] = 255;
         }
     }
 
+    Ok(OsClipboardImage {
+        width,
+        height,
+        rgba8,
+    })
+}
+
+/// Decodes a clipboard PNG payload with header dimension bounds checks and 16-bit -> 8-bit normalization.
+pub fn decode_clipboard_png_rgba8(bytes: &[u8]) -> Result<OsClipboardImage, String> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(
+        png::Transformations::EXPAND | png::Transformations::STRIP_16 | png::Transformations::ALPHA,
+    );
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| format!("read clipboard PNG header failed: {e}"))?;
+    let (width, height) = {
+        let info = reader.info();
+        (info.width, info.height)
+    };
+    if width == 0 || height == 0 || width > MAX_CLIPBOARD_DIM || height > MAX_CLIPBOARD_DIM {
+        return Err(format!(
+            "clipboard PNG dimensions {width}x{height} exceed cap"
+        ));
+    }
+    let pixel_count = (width as usize)
+        .checked_mul(height as usize)
+        .filter(|&n| n <= MAX_CLIPBOARD_PIXELS)
+        .ok_or_else(|| "clipboard PNG pixel count exceeds budget".to_owned())?;
+    let buf_size = reader
+        .output_buffer_size()
+        .ok_or_else(|| "clipboard PNG output buffer size overflow".to_owned())?;
+    if buf_size > MAX_CLIPBOARD_PIXELS.saturating_mul(8) {
+        return Err("clipboard PNG decoded buffer exceeds limit".to_owned());
+    }
+    let mut buf = vec![0u8; buf_size];
+    let frame = reader
+        .next_frame(&mut buf)
+        .map_err(|e| format!("decode clipboard PNG frame failed: {e}"))?;
+    if frame.bit_depth != png::BitDepth::Eight {
+        return Err(format!(
+            "unsupported clipboard PNG bit depth {:?} after normalization",
+            frame.bit_depth
+        ));
+    }
+    let raw = &buf[..frame.buffer_size()];
+    let rgba8: Vec<u8> = match frame.color_type {
+        png::ColorType::Rgba => raw.to_vec(),
+        png::ColorType::Rgb => raw
+            .chunks_exact(3)
+            .flat_map(|px| [px[0], px[1], px[2], 255])
+            .collect(),
+        png::ColorType::GrayscaleAlpha => raw
+            .chunks_exact(2)
+            .flat_map(|px| [px[0], px[0], px[0], px[1]])
+            .collect(),
+        png::ColorType::Grayscale => raw.iter().flat_map(|&v| [v, v, v, 255]).collect(),
+        other => return Err(format!("unsupported clipboard PNG color type {other:?}")),
+    };
+    if rgba8.len() != pixel_count * 4 {
+        return Err("clipboard PNG decoded byte count mismatch".to_owned());
+    }
     Ok(OsClipboardImage {
         width,
         height,
@@ -380,14 +462,19 @@ pub fn read_clipboard_image() -> Option<OsClipboardImage> {
 #[cfg(target_os = "windows")]
 mod windows_impl {
     use core::ffi::c_void;
+    use std::sync::atomic::Ordering;
     use std::sync::OnceLock;
     use std::time::Duration;
 
-    use super::{decode_dib_to_rgba8, encode_rgba8_to_dibv5, OsClipboardImage};
+    use super::{
+        decode_clipboard_png_rgba8, decode_dib_to_rgba8, encode_rgba8_to_dibv5, OsClipboardImage,
+        CLIPBOARD_OWNER_HWND,
+    };
 
     const CF_DIB: u32 = 8;
     const CF_DIBV5: u32 = 17;
     const GMEM_MOVEABLE: u32 = 0x0002;
+    const HWND_MESSAGE: *mut c_void = -3isize as *mut c_void;
 
     #[link(name = "user32")]
     extern "system" {
@@ -399,6 +486,61 @@ mod windows_impl {
         fn IsClipboardFormatAvailable(format: u32) -> i32;
         fn RegisterClipboardFormatW(lpsz_format: *const u16) -> u32;
         fn GetClipboardSequenceNumber() -> u32;
+        fn CreateWindowExW(
+            dw_ex_style: u32,
+            lp_class_name: *const u16,
+            lp_window_name: *const u16,
+            dw_style: u32,
+            x: i32,
+            y: i32,
+            n_width: i32,
+            n_height: i32,
+            hwnd_parent: *mut c_void,
+            h_menu: *mut c_void,
+            h_instance: *mut c_void,
+            lp_param: *mut c_void,
+        ) -> *mut c_void;
+        fn DestroyWindow(hwnd: *mut c_void) -> i32;
+    }
+
+    struct OwnedClipboardWindow(*mut c_void);
+
+    impl OwnedClipboardWindow {
+        fn create_message_only() -> Result<Self, String> {
+            let class_w: Vec<u16> = "STATIC\0".encode_utf16().collect();
+            let title_w: Vec<u16> = "\0".encode_utf16().collect();
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    0,
+                    class_w.as_ptr(),
+                    title_w.as_ptr(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                )
+            };
+            if hwnd.is_null() {
+                Err("CreateWindowExW(HWND_MESSAGE) failed for clipboard owner".to_owned())
+            } else {
+                Ok(Self(hwnd))
+            }
+        }
+    }
+
+    impl Drop for OwnedClipboardWindow {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
     }
 
     #[link(name = "kernel32")]
@@ -436,9 +578,9 @@ mod windows_impl {
         })
     }
 
-    fn open_clipboard_with_retry() -> Result<ClipboardGuard, String> {
+    fn open_clipboard_with_retry(owner_hwnd: *mut c_void) -> Result<ClipboardGuard, String> {
         for attempt in 0..8 {
-            if unsafe { OpenClipboard(core::ptr::null_mut()) } != 0 {
+            if unsafe { OpenClipboard(owner_hwnd) } != 0 {
                 return Ok(ClipboardGuard);
             }
             if attempt < 7 {
@@ -527,7 +669,20 @@ mod windows_impl {
         let dibv5_bytes = encode_rgba8_to_dibv5(img.width, img.height, rgba)?;
         let png_fmt = png_format_id();
 
-        let _guard = open_clipboard_with_retry()?;
+        let configured_owner = CLIPBOARD_OWNER_HWND.load(Ordering::Relaxed);
+        let temp_owner: Option<OwnedClipboardWindow>;
+        let owner_hwnd: *mut c_void = if configured_owner != 0 {
+            temp_owner = None;
+            configured_owner as *mut c_void
+        } else {
+            let owned = OwnedClipboardWindow::create_message_only()?;
+            let ptr = owned.0;
+            temp_owner = Some(owned);
+            ptr
+        };
+        let _keep_owner_until_closed = temp_owner;
+
+        let _guard = open_clipboard_with_retry(owner_hwnd)?;
         unsafe {
             if EmptyClipboard() == 0 {
                 return Err("EmptyClipboard failed".to_owned());
@@ -544,31 +699,37 @@ mod windows_impl {
         let png_fmt = png_format_id();
         let mime_png = mime_png_format_id();
 
-        let raw_payload = {
-            let _guard = open_clipboard_with_retry().ok()?;
+        let candidates = {
+            let _guard = open_clipboard_with_retry(core::ptr::null_mut()).ok()?;
+            let mut list: Vec<(bool, Vec<u8>)> = Vec::new();
             unsafe {
                 if let Some(bytes) = read_format_bytes(png_fmt) {
-                    Some((true, bytes))
-                } else if let Some(bytes) = read_format_bytes(mime_png) {
-                    Some((true, bytes))
-                } else if let Some(bytes) = read_format_bytes(CF_DIBV5) {
-                    Some((false, bytes))
-                } else {
-                    read_format_bytes(CF_DIB).map(|bytes| (false, bytes))
+                    list.push((true, bytes));
+                }
+                if let Some(bytes) = read_format_bytes(mime_png) {
+                    list.push((true, bytes));
+                }
+                if let Some(bytes) = read_format_bytes(CF_DIBV5) {
+                    list.push((false, bytes));
+                }
+                if let Some(bytes) = read_format_bytes(CF_DIB) {
+                    list.push((false, bytes));
                 }
             }
-        }?;
+            list
+        };
 
-        if raw_payload.0 {
-            let (width, height, rgba8) = crate::decode_png_rgba_bytes(&raw_payload.1)?;
-            Some(OsClipboardImage {
-                width,
-                height,
-                rgba8,
-            })
-        } else {
-            decode_dib_to_rgba8(&raw_payload.1).ok()
+        for (is_png, bytes) in candidates {
+            let decoded = if is_png {
+                decode_clipboard_png_rgba8(&bytes).ok()
+            } else {
+                decode_dib_to_rgba8(&bytes).ok()
+            };
+            if decoded.is_some() {
+                return decoded;
+            }
         }
+        None
     }
 }
 
@@ -679,6 +840,59 @@ mod tests {
         oversized[12..14].copy_from_slice(&1u16.to_le_bytes());
         oversized[14..16].copy_from_slice(&32u16.to_le_bytes());
         assert!(decode_dib_to_rgba8(&oversized).is_err());
+
+        // 5) 10-bit RGB BI_BITFIELDS without an alpha mask uses top-byte color bits; must stay opaque.
+        let mut dib_rgb10 = vec![0u8; 56 + 4];
+        dib_rgb10[0..4].copy_from_slice(&56u32.to_le_bytes());
+        dib_rgb10[4..8].copy_from_slice(&1i32.to_le_bytes());
+        dib_rgb10[8..12].copy_from_slice(&1i32.to_le_bytes());
+        dib_rgb10[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib_rgb10[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib_rgb10[16..20].copy_from_slice(&BI_BITFIELDS.to_le_bytes());
+        dib_rgb10[40..44].copy_from_slice(&0x3FF0_0000u32.to_le_bytes());
+        dib_rgb10[44..48].copy_from_slice(&0x000F_FC00u32.to_le_bytes());
+        dib_rgb10[48..52].copy_from_slice(&0x0000_03FFu32.to_le_bytes());
+        dib_rgb10[52..56].copy_from_slice(&0u32.to_le_bytes());
+        // Red = 512 (0x200 << 20 => 0x2000_0000, non-zero in high byte), Green = 0, Blue = 1023.
+        dib_rgb10[56..60].copy_from_slice(&0x2000_03FFu32.to_le_bytes());
+        let decoded_rgb10 = decode_dib_to_rgba8(&dib_rgb10).unwrap();
+        assert_eq!(decoded_rgb10.rgba8[3], 255);
+        assert_eq!(decoded_rgb10.rgba8[2], 255);
+    }
+
+    #[test]
+    fn png_clipboard_decoder_strips_16bit_and_rejects_oversized_headers() {
+        // 1) 16-bit RGBA PNG must strip down cleanly to RGBA8 without byte-splitting corruption.
+        let mut png16 = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png16, 1, 1);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Sixteen);
+            let mut w = enc.write_header().unwrap();
+            let sample16 = [
+                0x80u8, 0x00, // R ~ 128
+                0x40, 0x00, // G ~ 64
+                0xFF, 0xFF, // B = 255
+                0x80, 0x00, // A ~ 128
+            ];
+            w.write_image_data(&sample16).unwrap();
+        }
+        let decoded = decode_clipboard_png_rgba8(&png16).unwrap();
+        assert_eq!(decoded.width, 1);
+        assert_eq!(decoded.height, 1);
+        assert_eq!(decoded.rgba8.len(), 4);
+        assert!((i16::from(decoded.rgba8[0]) - 128).abs() <= 1);
+        assert!((i16::from(decoded.rgba8[1]) - 64).abs() <= 1);
+        assert_eq!(decoded.rgba8[2], 255);
+        assert!((i16::from(decoded.rgba8[3]) - 128).abs() <= 1);
+
+        // 2) Oversized PNG header (> MAX_CLIPBOARD_DIM) rejects before pixel allocation.
+        let mut fake_huge = Vec::new();
+        {
+            let enc = png::Encoder::new(&mut fake_huge, 20_000, 20_000);
+            let _ = enc.write_header();
+        }
+        assert!(decode_clipboard_png_rgba8(&fake_huge).is_err());
     }
 
     #[cfg(target_os = "windows")]
@@ -694,11 +908,10 @@ mod tests {
                 40, 80, 240, 180,
             ],
         };
-        if let Ok(seq) = write_clipboard_image(&sample) {
-            assert!(seq.is_some());
-            assert!(has_clipboard_image());
-            let read_back = read_clipboard_image().expect("clipboard image read back");
-            assert_eq!(read_back, sample);
-        }
+        let seq = write_clipboard_image(&sample).expect("clipboard write must succeed");
+        assert!(seq.is_some());
+        assert!(has_clipboard_image());
+        let read_back = read_clipboard_image().expect("clipboard image read back");
+        assert_eq!(read_back, sample);
     }
 }

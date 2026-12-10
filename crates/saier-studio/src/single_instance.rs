@@ -1,7 +1,7 @@
 //! Single-instance desktop host & Named Pipe command forwarding (Windows),
 //! ensuring Explorer file launches route into an already-open Saier window as new tabs.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 #[cfg(not(target_os = "windows"))]
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -46,18 +46,47 @@ pub fn decode_single_instance_message(raw: &[u8]) -> Result<SingleInstanceMessag
         .map_err(|e| format!("decode single-instance message: {e}"))
 }
 
-/// Resolves relative launch arguments before forwarding them across processes with differing CWDs.
-#[must_use]
-pub fn resolve_open_path_for_forwarding(path: &Path) -> PathBuf {
-    if let Ok(canon) = std::fs::canonicalize(path) {
-        return canon;
-    }
-    if path.is_relative() {
-        if let Ok(cwd) = std::env::current_dir() {
-            return cwd.join(path);
+fn normalize_path_lexically(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !path.is_absolute() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
         }
     }
-    path.to_path_buf()
+    let s = out.to_string_lossy();
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else if s.is_empty() {
+        path.to_path_buf()
+    } else {
+        out
+    }
+}
+
+/// Resolves relative launch arguments before forwarding them across processes with differing CWDs,
+/// without introducing Windows `\\?\` verbatim prefixes that mismatch direct Explorer opens.
+#[must_use]
+pub fn resolve_open_path_for_forwarding(path: &Path) -> PathBuf {
+    let joined = if path.is_relative() {
+        if let Ok(cwd) = std::env::current_dir() {
+            cwd.join(path)
+        } else {
+            path.to_path_buf()
+        }
+    } else {
+        path.to_path_buf()
+    };
+    normalize_path_lexically(&joined)
 }
 
 /// Result of attempting to become (or forward to) the primary desktop studio instance.
@@ -73,7 +102,7 @@ pub struct SingleInstanceHost {
     #[cfg(target_os = "windows")]
     inner: windows_impl::WindowsSingleInstance,
     #[cfg(not(target_os = "windows"))]
-    rx: mpsc::Receiver<SingleInstanceMessage>,
+    rx: std::sync::mpsc::Receiver<SingleInstanceMessage>,
     wake_cb: WakeCallback,
 }
 
@@ -180,8 +209,10 @@ mod windows_impl {
     const ERROR_ALREADY_EXISTS: u32 = 183;
     const ERROR_PIPE_BUSY: u32 = 231;
     const ERROR_PIPE_CONNECTED: u32 = 535;
+    const ERROR_IO_PENDING: u32 = 997;
     const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
     const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
     const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
     const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
     const PIPE_WAIT: u32 = 0x0000_0000;
@@ -191,8 +222,19 @@ mod windows_impl {
     const GENERIC_WRITE: u32 = 0x4000_0000;
     const OPEN_EXISTING: u32 = 3;
     const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+    const WAIT_OBJECT_0: u32 = 0;
+    const INFINITE: u32 = 0xFFFF_FFFF;
     const SW_RESTORE: i32 = 9;
     const ASFW_ANY: u32 = u32::MAX;
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: *mut c_void,
+    }
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -242,6 +284,27 @@ mod windows_impl {
             lp_overlapped: *mut c_void,
         ) -> i32;
         fn FlushFileBuffers(h_file: *mut c_void) -> i32;
+        fn CreateEventW(
+            lp_event_attributes: *mut c_void,
+            b_manual_reset: i32,
+            b_initial_state: i32,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        fn SetEvent(h_event: *mut c_void) -> i32;
+        fn ResetEvent(h_event: *mut c_void) -> i32;
+        fn WaitForMultipleObjects(
+            n_count: u32,
+            lp_handles: *const *mut c_void,
+            b_wait_all: i32,
+            dw_milliseconds: u32,
+        ) -> u32;
+        fn CancelIoEx(h_file: *mut c_void, lp_overlapped: *mut c_void) -> i32;
+        fn GetOverlappedResult(
+            h_file: *mut c_void,
+            lp_overlapped: *mut c_void,
+            lp_number_of_bytes_transferred: *mut u32,
+            b_wait: i32,
+        ) -> i32;
     }
 
     #[link(name = "user32")]
@@ -252,9 +315,16 @@ mod windows_impl {
         fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
     }
 
+    #[derive(Clone)]
+    struct SharedEvent(Arc<RawHandle>);
+    // Win32 manual-reset Event handles are thread-safe to signal via SetEvent across threads.
+    unsafe impl Sync for SharedEvent {}
+    unsafe impl Send for SharedEvent {}
+
     struct RawHandle(*mut c_void);
-    // Win32 Kernel Mutex / NamedPipe handles are safe to own and close across threads.
+    // Win32 Kernel Mutex / Event / NamedPipe handles are safe to own and close across threads.
     unsafe impl Send for RawHandle {}
+    unsafe impl Sync for RawHandle {}
 
     impl Drop for RawHandle {
         fn drop(&mut self) {
@@ -285,7 +355,7 @@ mod windows_impl {
     pub struct WindowsSingleInstance {
         pub rx: mpsc::Receiver<SingleInstanceMessage>,
         stop: Arc<AtomicBool>,
-        pipe_name: String,
+        stop_event: Option<SharedEvent>,
         listener: Option<JoinHandle<()>>,
         _mutex: Option<RawHandle>,
     }
@@ -296,7 +366,7 @@ mod windows_impl {
             Self {
                 rx,
                 stop: Arc::new(AtomicBool::new(true)),
-                pipe_name: String::new(),
+                stop_event: None,
                 listener: None,
                 _mutex: None,
             }
@@ -306,23 +376,9 @@ mod windows_impl {
     impl Drop for WindowsSingleInstance {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::SeqCst);
-            if !self.pipe_name.is_empty() {
-                let pipe_w = to_wide_null(&self.pipe_name);
-                let wake = unsafe {
-                    CreateFileW(
-                        pipe_w.as_ptr(),
-                        GENERIC_READ | GENERIC_WRITE,
-                        0,
-                        core::ptr::null_mut(),
-                        OPEN_EXISTING,
-                        FILE_ATTRIBUTE_NORMAL,
-                        core::ptr::null_mut(),
-                    )
-                };
-                if !wake.is_null() && wake != INVALID_HANDLE_VALUE {
-                    unsafe {
-                        let _ = CloseHandle(wake as isize);
-                    }
+            if let Some(ref ev) = self.stop_event {
+                unsafe {
+                    let _ = SetEvent(ev.0 .0);
                 }
             }
             if let Some(handle) = self.listener.take() {
@@ -335,7 +391,7 @@ mod windows_impl {
         let handle = unsafe {
             CreateNamedPipeW(
                 pipe_w.as_ptr(),
-                PIPE_ACCESS_DUPLEX,
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 PIPE_UNLIMITED_INSTANCES,
                 1024,
@@ -349,6 +405,135 @@ mod windows_impl {
         } else {
             Some(RawHandle(handle))
         }
+    }
+
+    unsafe fn make_overlapped(io_event: *mut c_void) -> Overlapped {
+        let _ = ResetEvent(io_event);
+        Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            h_event: io_event,
+        }
+    }
+
+    unsafe fn wait_overlapped(
+        pipe: *mut c_void,
+        ov: &mut Overlapped,
+        io_event: *mut c_void,
+        stop_event: *mut c_void,
+        timeout_ms: u32,
+    ) -> Result<u32, ()> {
+        let handles = [io_event, stop_event];
+        let wait = WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout_ms);
+        if wait == WAIT_OBJECT_0 {
+            let mut transferred = 0u32;
+            if GetOverlappedResult(pipe, (&raw mut *ov).cast(), &raw mut transferred, 1) != 0 {
+                return Ok(transferred);
+            }
+            return Err(());
+        }
+        let _ = CancelIoEx(pipe, (&raw mut *ov).cast());
+        let mut drained = 0u32;
+        let _ = GetOverlappedResult(pipe, (&raw mut *ov).cast(), &raw mut drained, 1);
+        Err(())
+    }
+
+    unsafe fn overlapped_connect(
+        pipe: *mut c_void,
+        io_event: *mut c_void,
+        stop_event: *mut c_void,
+    ) -> bool {
+        let mut ov = make_overlapped(io_event);
+        let ok = ConnectNamedPipe(pipe, (&raw mut ov).cast());
+        if ok != 0 {
+            return true;
+        }
+        let err = GetLastError();
+        if err == ERROR_PIPE_CONNECTED {
+            return true;
+        }
+        if err == ERROR_IO_PENDING {
+            return wait_overlapped(pipe, &mut ov, io_event, stop_event, INFINITE).is_ok();
+        }
+        false
+    }
+
+    unsafe fn overlapped_read(
+        pipe: *mut c_void,
+        buf: &mut [u8],
+        io_event: *mut c_void,
+        stop_event: *mut c_void,
+        timeout_ms: u32,
+    ) -> Result<usize, ()> {
+        let mut ov = make_overlapped(io_event);
+        let mut sync_read = 0u32;
+        let ok = ReadFile(
+            pipe,
+            buf.as_mut_ptr().cast(),
+            buf.len() as u32,
+            &raw mut sync_read,
+            (&raw mut ov).cast(),
+        );
+        if ok != 0 {
+            if sync_read > 0 {
+                return Ok(sync_read as usize);
+            }
+            let mut transferred = 0u32;
+            if GetOverlappedResult(pipe, (&raw mut ov).cast(), &raw mut transferred, 0) != 0 {
+                return Ok(transferred as usize);
+            }
+            return Ok(0);
+        }
+        if GetLastError() == ERROR_IO_PENDING {
+            return wait_overlapped(pipe, &mut ov, io_event, stop_event, timeout_ms)
+                .map(|n| n as usize);
+        }
+        Err(())
+    }
+
+    unsafe fn overlapped_write_all(
+        pipe: *mut c_void,
+        data: &[u8],
+        io_event: *mut c_void,
+        stop_event: *mut c_void,
+        timeout_ms: u32,
+    ) -> bool {
+        let mut pos = 0usize;
+        while pos < data.len() {
+            let mut ov = make_overlapped(io_event);
+            let mut written = 0u32;
+            let ok = WriteFile(
+                pipe,
+                data[pos..].as_ptr().cast(),
+                (data.len() - pos) as u32,
+                &raw mut written,
+                (&raw mut ov).cast(),
+            );
+            let step = if ok != 0 {
+                if written > 0 {
+                    written as usize
+                } else {
+                    let mut transferred = 0u32;
+                    if GetOverlappedResult(pipe, (&raw mut ov).cast(), &raw mut transferred, 0) != 0
+                    {
+                        transferred as usize
+                    } else {
+                        return false;
+                    }
+                }
+            } else if GetLastError() == ERROR_IO_PENDING {
+                match wait_overlapped(pipe, &mut ov, io_event, stop_event, timeout_ms) {
+                    Ok(n) if n > 0 => n as usize,
+                    _ => return false,
+                }
+            } else {
+                return false;
+            };
+            pos += step;
+        }
+        true
     }
 
     fn forward_to_existing_primary(
@@ -398,6 +583,11 @@ mod windows_impl {
             }
         };
 
+        // Grant foreground activation permission before sending so the primary wins the first SetForegroundWindow.
+        unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+        }
+
         let mut written = 0u32;
         let ok_write = unsafe {
             WriteFile(
@@ -414,19 +604,32 @@ mod windows_impl {
         unsafe {
             let _ = FlushFileBuffers(pipe_handle.0);
         }
-        let mut ack = [0u8; 8];
-        let mut read = 0u32;
-        let _ = unsafe {
-            ReadFile(
-                pipe_handle.0,
-                ack.as_mut_ptr().cast(),
-                ack.len() as u32,
-                &raw mut read,
-                core::ptr::null_mut(),
-            )
-        };
-        unsafe {
-            let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let mut ack_buf = Vec::with_capacity(8);
+        let mut chunk = [0u8; 8];
+        while ack_buf.len() < 8 {
+            let mut read = 0u32;
+            let ok_read = unsafe {
+                ReadFile(
+                    pipe_handle.0,
+                    chunk.as_mut_ptr().cast(),
+                    chunk.len() as u32,
+                    &raw mut read,
+                    core::ptr::null_mut(),
+                )
+            };
+            if ok_read == 0 || read == 0 {
+                break;
+            }
+            ack_buf.extend_from_slice(&chunk[..read as usize]);
+            if ack_buf.contains(&b'\n') {
+                break;
+            }
+        }
+        if ack_buf.trim_ascii() != b"OK" {
+            return Err(format!(
+                "primary single-instance pipe rejected or closed without OK ack ({:?})",
+                String::from_utf8_lossy(&ack_buf)
+            ));
         }
         Ok(())
     }
@@ -453,17 +656,31 @@ mod windows_impl {
             return Ok(None);
         }
 
+        let stop_raw = unsafe { CreateEventW(core::ptr::null_mut(), 1, 0, core::ptr::null()) };
+        if stop_raw.is_null() {
+            return Err("CreateEventW(stop) failed for single-instance pipe".to_owned());
+        }
+        let stop_event = SharedEvent(Arc::new(RawHandle(stop_raw)));
+
         let pipe_w = to_wide_null(pipe_name);
         let mut initial_pipe = create_pipe_instance(&pipe_w);
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
+        let stop_event_bg = stop_event.clone();
         let pipe_name_owned = pipe_name.to_owned();
 
         let listener = std::thread::Builder::new()
             .name("saier-single-instance".to_owned())
             .spawn(move || {
+                let io_raw =
+                    unsafe { CreateEventW(core::ptr::null_mut(), 1, 0, core::ptr::null()) };
+                if io_raw.is_null() {
+                    return;
+                }
+                let _io_guard = RawHandle(io_raw);
                 let bg_pipe_w = to_wide_null(&pipe_name_owned);
+
                 while !stop_bg.load(Ordering::SeqCst) {
                     let Some(pipe) = initial_pipe
                         .take()
@@ -473,61 +690,64 @@ mod windows_impl {
                         continue;
                     };
 
-                    let connected = unsafe { ConnectNamedPipe(pipe.0, core::ptr::null_mut()) };
-                    let conn_ok =
-                        connected != 0 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+                    if !unsafe { overlapped_connect(pipe.0, io_raw, stop_event_bg.0 .0) } {
+                        break;
+                    }
                     if stop_bg.load(Ordering::SeqCst) {
                         unsafe {
                             let _ = DisconnectNamedPipe(pipe.0);
                         }
                         break;
                     }
-                    if conn_ok {
-                        let mut buf = Vec::new();
-                        let mut chunk = [0u8; 4096];
-                        while buf.len() < MAX_SINGLE_INSTANCE_MSG_BYTES {
-                            let mut read = 0u32;
-                            let ok = unsafe {
-                                ReadFile(
-                                    pipe.0,
-                                    chunk.as_mut_ptr().cast(),
-                                    chunk.len() as u32,
-                                    &raw mut read,
-                                    core::ptr::null_mut(),
-                                )
-                            };
-                            if ok == 0 || read == 0 {
-                                break;
-                            }
-                            let n = read as usize;
-                            buf.extend_from_slice(&chunk[..n]);
-                            if buf.contains(&b'\n') {
-                                break;
-                            }
-                        }
-                        if !buf.is_empty() {
-                            if let Ok(msg) = decode_single_instance_message(&buf) {
-                                let _ = tx.send(msg);
-                                if let Ok(cb_guard) = wake_cb.lock() {
-                                    if let Some(ref cb) = *cb_guard {
-                                        cb();
-                                    }
+
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    while buf.len() < MAX_SINGLE_INSTANCE_MSG_BYTES
+                        && !stop_bg.load(Ordering::SeqCst)
+                    {
+                        match unsafe {
+                            overlapped_read(pipe.0, &mut chunk, io_raw, stop_event_bg.0 .0, 500)
+                        } {
+                            Ok(0) | Err(()) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                if buf.contains(&b'\n') {
+                                    break;
                                 }
                             }
                         }
-                        let mut ack_written = 0u32;
-                        let ack = b"OK\n";
-                        unsafe {
-                            let _ = WriteFile(
-                                pipe.0,
-                                ack.as_ptr().cast(),
-                                ack.len() as u32,
-                                &raw mut ack_written,
-                                core::ptr::null_mut(),
-                            );
-                            let _ = FlushFileBuffers(pipe.0);
-                            let _ = DisconnectNamedPipe(pipe.0);
+                    }
+
+                    let accepted = if stop_bg.load(Ordering::SeqCst) || buf.is_empty() {
+                        false
+                    } else if let Ok(msg) = decode_single_instance_message(&buf) {
+                        if tx.send(msg).is_ok() {
+                            if let Ok(cb_guard) = wake_cb.lock() {
+                                if let Some(ref cb) = *cb_guard {
+                                    cb();
+                                }
+                            }
+                            true
+                        } else {
+                            false
                         }
+                    } else {
+                        false
+                    };
+
+                    let reply: &[u8] = if accepted { b"OK\n" } else { b"ERR\n" };
+                    if unsafe {
+                        overlapped_write_all(pipe.0, reply, io_raw, stop_event_bg.0 .0, 300)
+                    } {
+                        // Let the client finish reading the ACK and close before DisconnectNamedPipe,
+                        // bounded by a short cancellable wait so dead clients never stall exit.
+                        let mut eof_buf = [0u8; 8];
+                        let _ = unsafe {
+                            overlapped_read(pipe.0, &mut eof_buf, io_raw, stop_event_bg.0 .0, 150)
+                        };
+                    }
+                    unsafe {
+                        let _ = DisconnectNamedPipe(pipe.0);
                     }
                 }
             })
@@ -536,7 +756,7 @@ mod windows_impl {
         Ok(Some(WindowsSingleInstance {
             rx,
             stop,
-            pipe_name: pipe_name.to_owned(),
+            stop_event: Some(stop_event),
             listener: Some(listener),
             _mutex: Some(mutex_guard),
         }))
@@ -579,6 +799,18 @@ mod tests {
             activate: true,
         };
         assert!(encode_single_instance_message(&huge).is_err());
+    }
+
+    #[test]
+    fn forwarded_path_normalization_strips_verbatim_prefix_and_dot_segments() {
+        let rel_resolved = resolve_open_path_for_forwarding(Path::new("Cargo.toml"));
+        assert!(rel_resolved.is_absolute());
+        assert!(rel_resolved.ends_with("Cargo.toml"));
+        assert!(!rel_resolved.to_string_lossy().starts_with(r"\\?\"));
+
+        let verbatim = Path::new(r"\\?\C:\Art\..\Paint\demo.saier");
+        let resolved = resolve_open_path_for_forwarding(verbatim);
+        assert_eq!(resolved, PathBuf::from(r"C:\Paint\demo.saier"));
     }
 
     #[cfg(target_os = "windows")]
@@ -624,7 +856,15 @@ mod tests {
         };
         assert!(received.activate);
         assert_eq!(received.paths.len(), 1);
-        assert!(received.paths[0].ends_with("sample-artwork.saier"));
+        assert_eq!(received.paths[0], target_path);
         assert!(woke.load(Ordering::SeqCst));
+
+        // Dropping primary while idle must cancel overlapped ConnectNamedPipe and join quickly.
+        let t0 = Instant::now();
+        drop(primary);
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "single-instance shutdown stalled on drop"
+        );
     }
 }

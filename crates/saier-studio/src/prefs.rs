@@ -347,7 +347,21 @@ pub fn blender_install_dir() -> PathBuf {
 }
 
 fn normalize_recent_path_key(path: &str) -> String {
-    let normalized = path.trim().replace('\\', "/");
+    let trimmed = path.trim();
+    let unprefixed = if let Some(unc) = trimmed
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| trimmed.strip_prefix("//?/UNC/"))
+    {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = trimmed
+        .strip_prefix(r"\\?\")
+        .or_else(|| trimmed.strip_prefix("//?/"))
+    {
+        rest.to_owned()
+    } else {
+        trimmed.to_owned()
+    };
+    let normalized = unprefixed.replace('\\', "/");
     #[cfg(target_os = "windows")]
     {
         normalized.to_ascii_lowercase()

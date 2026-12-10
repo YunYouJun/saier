@@ -81,6 +81,9 @@ LangString BrushTypeDesc ${LANG_ENGLISH} "Saier Brush Package"
 LangString PsdTypeDesc ${LANG_SIMPCHINESE} "Adobe Photoshop 文档 (用云绘打开)"
 LangString PsdTypeDesc ${LANG_ENGLISH} "Adobe Photoshop Document (Saier)"
 
+LangString Sai2TypeDesc ${LANG_SIMPCHINESE} "PaintTool SAI2 工程 (用云绘打开)"
+LangString Sai2TypeDesc ${LANG_ENGLISH} "PaintTool SAI2 Project (Saier)"
+
 Function .onInit
   !insertmacro MUI_LANGDLL_DISPLAY
 FunctionEnd
@@ -92,6 +95,22 @@ FunctionEnd
 Section "MainApplication" SecMain
   SectionIn RO
   SetOutPath "$INSTDIR"
+
+  ; Wait briefly if saier-studio.exe is still closing after triggering an in-app update
+  IfFileExists "$INSTDIR\saier-studio.exe" 0 wait_exe_done
+    StrCpy $0 0
+    wait_exe_loop:
+      ClearErrors
+      FileOpen $1 "$INSTDIR\saier-studio.exe" a
+      IfErrors wait_exe_retry wait_exe_unlocked
+    wait_exe_retry:
+      IntOp $0 $0 + 1
+      IntCmp $0 15 wait_exe_done
+      Sleep 200
+      Goto wait_exe_loop
+    wait_exe_unlocked:
+      FileClose $1
+  wait_exe_done:
 
   File "${STAGE_DIR}\saier-studio.exe"
   File "${STAGE_DIR}\SDL3.dll"
@@ -122,10 +141,16 @@ Section "MainApplication" SecMain
   WriteRegStr HKCU "Software\Classes\SaierStudio.Psd\DefaultIcon" "" "$INSTDIR\saier-studio.exe,0"
   WriteRegStr HKCU "Software\Classes\SaierStudio.Psd\shell\open\command" "" '"$INSTDIR\saier-studio.exe" "%1"'
 
+  WriteRegStr HKCU "Software\Classes\.sai2\OpenWithProgids" "SaierStudio.Sai2" ""
+  WriteRegStr HKCU "Software\Classes\SaierStudio.Sai2" "" "$(Sai2TypeDesc)"
+  WriteRegStr HKCU "Software\Classes\SaierStudio.Sai2\DefaultIcon" "" "$INSTDIR\saier-studio.exe,0"
+  WriteRegStr HKCU "Software\Classes\SaierStudio.Sai2\shell\open\command" "" '"$INSTDIR\saier-studio.exe" "%1"'
+
   WriteRegStr HKCU "Software\Classes\Applications\saier-studio.exe" "FriendlyAppName" "$(BrandName)"
   WriteRegStr HKCU "Software\Classes\Applications\saier-studio.exe\DefaultIcon" "" "$INSTDIR\saier-studio.exe,0"
   WriteRegStr HKCU "Software\Classes\Applications\saier-studio.exe\shell\open\command" "" '"$INSTDIR\saier-studio.exe" "%1"'
   WriteRegStr HKCU "Software\Classes\Applications\saier-studio.exe\SupportedTypes" ".saier" ""
+  WriteRegStr HKCU "Software\Classes\Applications\saier-studio.exe\SupportedTypes" ".sai2" ""
   WriteRegStr HKCU "Software\Classes\Applications\saier-studio.exe\SupportedTypes" ".saierbrush" ""
   WriteRegStr HKCU "Software\Classes\Applications\saier-studio.exe\SupportedTypes" ".psd" ""
   WriteRegStr HKCU "Software\Classes\Applications\saier-studio.exe\SupportedTypes" ".png" ""
@@ -170,12 +195,22 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\Saier\Uninstall Saier.lnk"
   RMDir "$SMPROGRAMS\Saier"
 
-  DeleteRegKey HKCU "Software\Classes\.saier"
+  ReadRegStr $0 HKCU "Software\Classes\.saier" ""
+  StrCmp $0 "SaierStudio.Project" 0 skip_del_saier_default
+    DeleteRegValue HKCU "Software\Classes\.saier" ""
+  skip_del_saier_default:
   DeleteRegKey HKCU "Software\Classes\SaierStudio.Project"
-  DeleteRegKey HKCU "Software\Classes\.saierbrush"
+
+  ReadRegStr $0 HKCU "Software\Classes\.saierbrush" ""
+  StrCmp $0 "SaierStudio.BrushPackage" 0 skip_del_brush_default
+    DeleteRegValue HKCU "Software\Classes\.saierbrush" ""
+  skip_del_brush_default:
   DeleteRegKey HKCU "Software\Classes\SaierStudio.BrushPackage"
+
   DeleteRegValue HKCU "Software\Classes\.psd\OpenWithProgids" "SaierStudio.Psd"
   DeleteRegKey HKCU "Software\Classes\SaierStudio.Psd"
+  DeleteRegValue HKCU "Software\Classes\.sai2\OpenWithProgids" "SaierStudio.Sai2"
+  DeleteRegKey HKCU "Software\Classes\SaierStudio.Sai2"
   DeleteRegKey HKCU "Software\Classes\Applications\saier-studio.exe"
   DeleteRegKey HKCU "${UNINSTALL_KEY}"
   DeleteRegKey HKCU "Software\SaierStudio"

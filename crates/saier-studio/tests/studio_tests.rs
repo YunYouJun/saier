@@ -423,6 +423,10 @@ fn macos_bundle_detection_and_launch_mode_resolution() {
         Some(Path::new("C:\\art\\demo.saier").to_path_buf())
     );
     assert_eq!(
+        extract_initial_open_file(&["C:\\art\\legacy.sai2".to_owned()]),
+        Some(Path::new("C:\\art\\legacy.sai2").to_path_buf())
+    );
+    assert_eq!(
         extract_initial_open_file(&["C:\\art\\ink.saierbrush".to_owned()]),
         Some(Path::new("C:\\art\\ink.saierbrush").to_path_buf())
     );
@@ -1714,6 +1718,50 @@ fn drop_file_opens_new_tab_when_active_tab_is_dirty_and_imports_png_as_layer() {
     ctrl.apply_action(StudioAction::DropFile(brush_pkg), 1440.0, 900.0);
     assert_eq!(ctrl.view_model().tabs.len(), 2);
     assert!((ctrl.view_model().brush_radius - 14.0).abs() < 1e-4);
+
+    // Opening a PNG via OpenExternalFile (Explorer / CLI launch) opens a new tab sized to the image.
+    let ext_png = tmp_dir.join("external-wide.png");
+    {
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 640, 360);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            let pixels = vec![180u8; 640 * 360 * 4];
+            writer.write_image_data(&pixels).unwrap();
+        }
+        std::fs::write(&ext_png, png_bytes).unwrap();
+    }
+    ctrl.apply_action(StudioAction::OpenExternalFile(ext_png), 1440.0, 900.0);
+    assert_eq!(ctrl.view_model().tabs.len(), 3);
+    assert_eq!(ctrl.canvas_size(), (640, 360));
+
+    // Recent path normalization treats \\?\ verbatim Windows paths identically to standard paths.
+    assert!(saier_studio::prefs::recent_paths_equal(
+        r"C:\Art\demo.saier",
+        r"\\?\C:\Art\demo.saier"
+    ));
+
+    // Windows exe update waits for quit confirmation before spawning the installer.
+    #[cfg(target_os = "windows")]
+    {
+        let fake_exe = tmp_dir.join("Saier-Studio-setup.exe");
+        std::fs::write(&fake_exe, b"MZ").unwrap();
+        ctrl.set_ready_update_for_test(fake_exe.clone());
+        ctrl.apply_action(StudioAction::LaunchDownloadedUpdate, 1440.0, 900.0);
+        assert!(ctrl.view_model().quit_confirm_open);
+        assert!(!ctrl.should_quit());
+        ctrl.apply_action(StudioAction::CancelQuit, 1440.0, 900.0);
+        assert!(ctrl.take_pending_update_installer().is_none());
+
+        ctrl.set_ready_update_for_test(fake_exe.clone());
+        ctrl.apply_action(StudioAction::LaunchDownloadedUpdate, 1440.0, 900.0);
+        assert!(ctrl.view_model().quit_confirm_open);
+        ctrl.apply_action(StudioAction::ConfirmQuitDiscard, 1440.0, 900.0);
+        assert!(ctrl.should_quit());
+        assert_eq!(ctrl.take_pending_update_installer(), Some(fake_exe));
+    }
 
     // Tab 0 (dirty 512x512 artwork) remains intact.
     ctrl.apply_action(StudioAction::SwitchDocumentTab(0), 1440.0, 900.0);

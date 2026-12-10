@@ -452,4 +452,91 @@ describe('brush v2 engine, bitmap assets, packages & marketplace', () => {
     const airbrush = DEFAULT_BRUSH_PRESETS.find(p => p.id === 'airbrush')!
     expect(inferBrushCapabilities({ ...airbrush, tiltSize: 0.8 })).not.toContain('tilt-dynamics')
   })
+
+  it('roundtrips pigmentMix and pigmentLuminancePreserve in .saierbrush without injecting defaults for legacy presets', () => {
+    const pigmentJson = JSON.stringify({
+      format: 'saier.brush-package.v1',
+      version: 1,
+      packageId: 'pigment-pack',
+      name: 'Pigment Pack',
+      license: 'CC0-1.0',
+      presets: [
+        {
+          id: 'pigment-oil',
+          name: 'Pigment Oil',
+          engine: 'simple',
+          tipId: 'round-soft',
+          size: 24,
+          opacity: 0.9,
+          spacing: 0.2,
+          hardness: 0.4,
+          pigmentMix: 1,
+          pigmentLuminancePreserve: 0.3,
+        },
+        {
+          id: 'pigment-clamped',
+          name: 'Pigment Clamped',
+          engine: 'simple',
+          tipId: 'round-soft',
+          size: 24,
+          opacity: 0.9,
+          spacing: 0.2,
+          hardness: 0.4,
+          pigmentMix: 1.8,
+          pigmentLuminancePreserve: -0.4,
+        },
+      ],
+    })
+
+    const parsed = parseBrushPackage(pigmentJson)
+    expect(parsed.presets[0]).toMatchObject({
+      pigmentMix: 1,
+      pigmentLuminancePreserve: 0.3,
+    })
+    expect(parsed.presets[1]).toMatchObject({
+      pigmentMix: 1,
+      pigmentLuminancePreserve: 0,
+    })
+
+    const reserialized = serializeBrushPackage(parsed.pkg)
+    const reparsed = parseBrushPackage(reserialized)
+    expect(reparsed.presets[0]).toMatchObject({
+      pigmentMix: 1,
+      pigmentLuminancePreserve: 0.3,
+    })
+    expect(reparsed.presets[1]).toMatchObject({
+      pigmentMix: 1,
+      pigmentLuminancePreserve: 0,
+    })
+
+    // Legacy package without pigment fields should not have extra defaults injected
+    const legacyJson = JSON.stringify({
+      format: 'saier.brush-package.v1',
+      version: 1,
+      packageId: 'legacy-pack',
+      name: 'Legacy Pack',
+      license: 'CC0-1.0',
+      presets: [
+        {
+          id: 'legacy-pen',
+          name: 'Legacy Pen',
+          engine: 'simple',
+          tipId: 'round-hard',
+          size: 10,
+          opacity: 1,
+          spacing: 0.22,
+          hardness: 0,
+        },
+      ],
+    })
+
+    const parsedLegacy = parseBrushPackage(legacyJson)
+    const legacyPreset = parsedLegacy.presets[0]!
+    expect('pigmentMix' in legacyPreset).toBe(false)
+    expect('pigmentLuminancePreserve' in legacyPreset).toBe(false)
+
+    const reserializedLegacy = serializeBrushPackage(parsedLegacy.pkg)
+    expect(reserializedLegacy).not.toContain('pigmentMix')
+    expect(reserializedLegacy).not.toContain('pigmentLuminancePreserve')
+  })
 })

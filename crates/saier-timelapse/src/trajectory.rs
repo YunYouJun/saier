@@ -11,9 +11,9 @@ use saier_brush::{
 };
 use saier_scene::{
     blend_premul_pixel, compute_fill_spread_field, compute_flood_fill_mask_rgba,
-    eval_fill_spread_alpha, f32_to_u16, linear_to_srgb_u8, srgb_u8_to_linear, u16_to_f32,
-    BlendMode, DocumentSnapshot, FillSpreadField, NodeContent, NodeId, RectU32, TileBuffer,
-    TileCoord, TILE_SIZE,
+    eval_fill_spread_alpha, f32_to_u16, linear_to_srgb_u8, srgb_to_linear_f32, srgb_u8_to_linear,
+    u16_to_f32, BlendMode, DocumentSnapshot, FillSpreadField, NodeContent, NodeId, RectU32,
+    TileBuffer, TileCoord, TILE_SIZE,
 };
 
 use saier_storage::encode_rgba8_to_jpeg;
@@ -374,7 +374,7 @@ impl Default for RecordedLayerMeta {
 }
 
 /// Optional per-stroke brush dynamics and texture overrides captured for exact replay parity.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RecordedBrushOverrides {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub texture_kind: Option<BrushTextureKind>,
@@ -406,6 +406,10 @@ pub struct RecordedBrushOverrides {
     pub tilt_scatter_u8: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tilt_texture_density_u8: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pigment_mix: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pigment_luminance_preserve: Option<f32>,
 }
 
 impl RecordedBrushOverrides {
@@ -427,6 +431,8 @@ impl RecordedBrushOverrides {
             && self.tilt_angle_follow_u8.is_none()
             && self.tilt_scatter_u8.is_none()
             && self.tilt_texture_density_u8.is_none()
+            && self.pigment_mix.is_none()
+            && self.pigment_luminance_preserve.is_none()
     }
 }
 
@@ -565,7 +571,7 @@ pub struct TrajectoryPointDelta {
 
 /// Compact delta-encoded representation of a single stroke, pen-up hover travel segment,
 /// reference-layer flood fill, or layer clear event.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RecordedStroke {
     pub seq: u64,
     pub layer_id: u64,
@@ -738,6 +744,12 @@ impl RecordedStroke {
             }
             if let Some(v) = ov.tilt_texture_density_u8 {
                 preset.tilt_texture_density = (f32::from(v) / 255.0).clamp(0.0, 1.0);
+            }
+            if let Some(v) = ov.pigment_mix.filter(|v| v.is_finite()) {
+                preset.pigment_mix = v.clamp(0.0, 1.0);
+            }
+            if let Some(v) = ov.pigment_luminance_preserve.filter(|v| v.is_finite()) {
+                preset.pigment_luminance_preserve = v.clamp(0.0, 1.0);
             }
         }
         preset
@@ -2575,6 +2587,7 @@ impl ReplayCanvas {
             return;
         }
         let lock_alpha = layer_meta.is_some_and(|m| m.lock_alpha);
+        let use_linear_pigment = dab.pigment_mix > 1e-4;
         let layer = self.ensure_layer_mut(layer_id, layer_z, layer_meta);
         let (min_tx, max_tx, min_ty, max_ty) =
             touched_tile_range_for_disk(dab.x, dab.y, dab.radius);
@@ -2599,13 +2612,26 @@ impl ReplayCanvas {
                         let idx = ((py as u32 * w + px as u32) as usize) * 4;
                         let a = f32::from(layer.rgba[idx + 3]) / 255.0;
                         if a > 1e-4 {
+                            let [r, g, b] = if use_linear_pigment {
+                                [
+                                    srgb_u8_to_linear(layer.rgba[idx]),
+                                    srgb_u8_to_linear(layer.rgba[idx + 1]),
+                                    srgb_u8_to_linear(layer.rgba[idx + 2]),
+                                ]
+                            } else {
+                                [
+                                    f32::from(layer.rgba[idx]) / 255.0,
+                                    f32::from(layer.rgba[idx + 1]) / 255.0,
+                                    f32::from(layer.rgba[idx + 2]) / 255.0,
+                                ]
+                            };
                             buf.set_pixel(
                                 lx,
                                 ly,
                                 [
-                                    f32_to_u16((f32::from(layer.rgba[idx]) / 255.0) * a),
-                                    f32_to_u16((f32::from(layer.rgba[idx + 1]) / 255.0) * a),
-                                    f32_to_u16((f32::from(layer.rgba[idx + 2]) / 255.0) * a),
+                                    f32_to_u16(r * a),
+                                    f32_to_u16(g * a),
+                                    f32_to_u16(b * a),
                                     f32_to_u16(a),
                                 ],
                             );
@@ -2629,6 +2655,12 @@ impl ReplayCanvas {
                 );
             }
             RecordedMixKind::Smudge | RecordedMixKind::Watercolor => {
+                let mut mix_dab = *dab;
+                if use_linear_pigment {
+                    mix_dab.color[0] = srgb_to_linear_f32(dab.color[0]);
+                    mix_dab.color[1] = srgb_to_linear_f32(dab.color[1]);
+                    mix_dab.color[2] = srgb_to_linear_f32(dab.color[2]);
+                }
                 let cfg = SmudgeConfig {
                     persistence: f32::from(mix_op.persistence_u8) / 255.0,
                     hardness: if mix_op.kind == RecordedMixKind::Smudge {
@@ -2640,6 +2672,8 @@ impl ReplayCanvas {
                     blending: f32::from(mix_op.blending_u8) / 255.0,
                     dilution: f32::from(mix_op.dilution_u8) / 255.0,
                     keep_opacity: mix_op.keep_opacity,
+                    pigment_mix: dab.pigment_mix,
+                    pigment_luminance_preserve: dab.pigment_luminance_preserve,
                     paint_load: if mix_op.kind == RecordedMixKind::Smudge
                         || mix_op.color_amount_u8 == 0
                     {
@@ -2647,15 +2681,15 @@ impl ReplayCanvas {
                     } else {
                         let color_amount = f32::from(mix_op.color_amount_u8) / 255.0;
                         [
-                            dab.color[0],
-                            dab.color[1],
-                            dab.color[2],
-                            dab.color[3].clamp(0.15, 1.0) * color_amount,
+                            mix_dab.color[0],
+                            mix_dab.color[1],
+                            mix_dab.color[2],
+                            mix_dab.color[3].clamp(0.15, 1.0) * color_amount,
                         ]
                     },
                 };
                 apply_mixing_dab(
-                    &mut tiles, None, mix_state, &cfg, dab, lock_alpha, None, None, None,
+                    &mut tiles, None, mix_state, &cfg, &mix_dab, lock_alpha, None, None, None,
                 );
             }
         }
@@ -2680,12 +2714,18 @@ impl ReplayCanvas {
                     if a <= 1e-4 {
                         layer.rgba[idx..idx + 4].fill(0);
                     } else {
-                        layer.rgba[idx] =
-                            ((u16_to_f32(raw[0]) / a) * 255.0).round().clamp(0.0, 255.0) as u8;
-                        layer.rgba[idx + 1] =
-                            ((u16_to_f32(raw[1]) / a) * 255.0).round().clamp(0.0, 255.0) as u8;
-                        layer.rgba[idx + 2] =
-                            ((u16_to_f32(raw[2]) / a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                        let r = u16_to_f32(raw[0]) / a;
+                        let g = u16_to_f32(raw[1]) / a;
+                        let b = u16_to_f32(raw[2]) / a;
+                        if use_linear_pigment {
+                            layer.rgba[idx] = linear_to_srgb_u8(r.clamp(0.0, 1.0));
+                            layer.rgba[idx + 1] = linear_to_srgb_u8(g.clamp(0.0, 1.0));
+                            layer.rgba[idx + 2] = linear_to_srgb_u8(b.clamp(0.0, 1.0));
+                        } else {
+                            layer.rgba[idx] = (r * 255.0).round().clamp(0.0, 255.0) as u8;
+                            layer.rgba[idx + 1] = (g * 255.0).round().clamp(0.0, 255.0) as u8;
+                            layer.rgba[idx + 2] = (b * 255.0).round().clamp(0.0, 255.0) as u8;
+                        }
                         layer.rgba[idx + 3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
                     }
                 }
@@ -3720,6 +3760,16 @@ fn stamp_dab_rgba(
     let sr = (dab.color[0].clamp(0.0, 1.0) * 255.0).round();
     let sg = (dab.color[1].clamp(0.0, 1.0) * 255.0).round();
     let sb = (dab.color[2].clamp(0.0, 1.0) * 255.0).round();
+    let use_pigment = !erase && dab.pigment_mix > 1e-4;
+    let src_lin = if use_pigment {
+        [
+            srgb_to_linear_f32(dab.color[0]),
+            srgb_to_linear_f32(dab.color[1]),
+            srgb_to_linear_f32(dab.color[2]),
+        ]
+    } else {
+        [0.0; 3]
+    };
 
     for py in y0..=y1 {
         let dy = (py as f32 + 0.5) - dab.y;
@@ -3791,6 +3841,41 @@ fn stamp_dab_rgba(
             if erase {
                 let keep = 1.0 - sa;
                 buf[idx + 3] = (f32::from(buf[idx + 3]) * keep).round() as u8;
+            } else if use_pigment {
+                let dst_a = f32::from(buf[idx + 3]) / 255.0;
+                if lock_alpha && dst_a <= 1e-5 {
+                    continue;
+                }
+                let dst_premul = if dst_a > 1e-5 {
+                    [
+                        srgb_u8_to_linear(buf[idx]) * dst_a,
+                        srgb_u8_to_linear(buf[idx + 1]) * dst_a,
+                        srgb_u8_to_linear(buf[idx + 2]) * dst_a,
+                        dst_a,
+                    ]
+                } else {
+                    [0.0, 0.0, 0.0, 0.0]
+                };
+                let out = saier_brush::composite_pigment_over_premul(
+                    dst_premul,
+                    src_lin,
+                    sa,
+                    lock_alpha,
+                    dab.pigment_mix,
+                    dab.pigment_luminance_preserve,
+                );
+                let out_a = out[3].clamp(0.0, 1.0);
+                if out_a <= 1e-5 {
+                    buf[idx..idx + 4].fill(0);
+                } else {
+                    let inv_out_a = 1.0 / out_a;
+                    buf[idx] = linear_to_srgb_u8((out[0] * inv_out_a).clamp(0.0, 1.0));
+                    buf[idx + 1] = linear_to_srgb_u8((out[1] * inv_out_a).clamp(0.0, 1.0));
+                    buf[idx + 2] = linear_to_srgb_u8((out[2] * inv_out_a).clamp(0.0, 1.0));
+                    if !lock_alpha {
+                        buf[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
             } else if lock_alpha {
                 if buf[idx + 3] == 0 {
                     continue;

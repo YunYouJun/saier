@@ -425,6 +425,7 @@ fn gpu_wet_mix_4096_250px_meets_realtime_budget() {
         blending: 0.65,
         dilution: 0.15,
         keep_opacity: false,
+        ..SmudgeConfig::default()
     };
     let cpu_dabs: Vec<BrushDab> = (0..(FRAMES * STEPS_PER_FRAME))
         .map(|i| BrushDab {
@@ -443,6 +444,7 @@ fn gpu_wet_mix_4096_250px_meets_realtime_budget() {
             wet_edge: 0.45,
             dilution: 0.15,
             binary_mode: false,
+            ..BrushDab::default()
         })
         .collect();
     let mut cpu_tiles = HashMap::new();

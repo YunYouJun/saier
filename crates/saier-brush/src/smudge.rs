@@ -4,11 +4,16 @@ use serde::{Deserialize, Serialize};
 
 use saier_scene::{f32_to_u16, u16_to_f32, SelectionMask, TileBuffer, TileCoord, TILE_SIZE};
 
+use crate::pigment::{mix_linear_rgb_with_pigment, DEFAULT_PIGMENT_LUMINANCE_PRESERVE};
 use crate::stroke::{rasterize_dab_into_tile_with_tip, BrushDab};
 use crate::texture::{CustomBrushTexture, CustomBrushTip};
 
 const fn default_blending() -> f32 {
     1.0
+}
+
+const fn default_pigment_luminance_preserve() -> f32 {
+    DEFAULT_PIGMENT_LUMINANCE_PRESERVE
 }
 
 /// Configuration for sequential CPU color-bucket smudge / watercolor mixing.
@@ -31,6 +36,12 @@ pub struct SmudgeConfig {
     /// SAI2 Keep Opacity: preserves existing alpha on painted pixels while blending chroma.
     #[serde(default)]
     pub keep_opacity: bool,
+    /// Optical Kubelka-Munk pigment mixing factor (`0.0` = standard linear RGB, `1.0` = full KM).
+    #[serde(default)]
+    pub pigment_mix: f32,
+    /// Rec.709 relative luminance preservation factor during pigment mixing (`0.0..=1.0`).
+    #[serde(default = "default_pigment_luminance_preserve")]
+    pub pigment_luminance_preserve: f32,
 }
 
 impl Default for SmudgeConfig {
@@ -43,6 +54,8 @@ impl Default for SmudgeConfig {
             blending: 1.0,
             dilution: 0.0,
             keep_opacity: false,
+            pigment_mix: 0.0,
+            pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
         }
     }
 }
@@ -270,18 +283,40 @@ pub fn apply_mixing_dab(
         if load_alpha > 0.0 {
             let pickup_w = (1.0 - load_alpha) * blending;
             let total_w = (load_alpha + pickup_w * sampled[3]).max(1e-6);
-            state.bucket_rgba = [
-                ((config.paint_load[0] * load_alpha + sampled[0] * sampled[3] * pickup_w)
-                    / total_w)
-                    .clamp(0.0, 1.0),
-                ((config.paint_load[1] * load_alpha + sampled[1] * sampled[3] * pickup_w)
-                    / total_w)
-                    .clamp(0.0, 1.0),
-                ((config.paint_load[2] * load_alpha + sampled[2] * sampled[3] * pickup_w)
-                    / total_w)
-                    .clamp(0.0, 1.0),
-                (load_alpha + sampled[3] * pickup_w).clamp(0.0, 1.0),
-            ];
+            if config.pigment_mix <= 1e-4 {
+                state.bucket_rgba = [
+                    ((config.paint_load[0] * load_alpha + sampled[0] * sampled[3] * pickup_w)
+                        / total_w)
+                        .clamp(0.0, 1.0),
+                    ((config.paint_load[1] * load_alpha + sampled[1] * sampled[3] * pickup_w)
+                        / total_w)
+                        .clamp(0.0, 1.0),
+                    ((config.paint_load[2] * load_alpha + sampled[2] * sampled[3] * pickup_w)
+                        / total_w)
+                        .clamp(0.0, 1.0),
+                    (load_alpha + sampled[3] * pickup_w).clamp(0.0, 1.0),
+                ];
+            } else {
+                let w_b = pickup_w * sampled[3];
+                let t = (w_b / total_w).clamp(0.0, 1.0);
+                let rgb = mix_linear_rgb_with_pigment(
+                    [
+                        config.paint_load[0],
+                        config.paint_load[1],
+                        config.paint_load[2],
+                    ],
+                    [sampled[0], sampled[1], sampled[2]],
+                    t,
+                    config.pigment_mix,
+                    config.pigment_luminance_preserve,
+                );
+                state.bucket_rgba = [
+                    rgb[0].clamp(0.0, 1.0),
+                    rgb[1].clamp(0.0, 1.0),
+                    rgb[2].clamp(0.0, 1.0),
+                    (load_alpha + sampled[3] * pickup_w).clamp(0.0, 1.0),
+                ];
+            }
         } else {
             state.bucket_rgba = sampled;
         }
@@ -289,30 +324,54 @@ pub fn apply_mixing_dab(
     } else {
         // Premultiplied mix of previous bucket and current canvas sample scaled by `blending`.
         let prev = state.bucket_rgba;
-        let prev_p = [
-            prev[0] * prev[3],
-            prev[1] * prev[3],
-            prev[2] * prev[3],
-            prev[3],
-        ];
-        let samp_p = [
-            sampled[0] * sampled[3],
-            sampled[1] * sampled[3],
-            sampled[2] * sampled[3],
-            sampled[3],
-        ];
         let pickup_ratio = (1.0 - p) * blending;
         let keep_ratio = 1.0 - pickup_ratio;
-        let mix_a = prev_p[3] * keep_ratio + samp_p[3] * pickup_ratio;
-        if mix_a > 1e-6 {
-            state.bucket_rgba = [
-                ((prev_p[0] * keep_ratio + samp_p[0] * pickup_ratio) / mix_a).clamp(0.0, 1.0),
-                ((prev_p[1] * keep_ratio + samp_p[1] * pickup_ratio) / mix_a).clamp(0.0, 1.0),
-                ((prev_p[2] * keep_ratio + samp_p[2] * pickup_ratio) / mix_a).clamp(0.0, 1.0),
-                mix_a.clamp(0.0, 1.0),
+        if config.pigment_mix <= 1e-4 {
+            let prev_p = [
+                prev[0] * prev[3],
+                prev[1] * prev[3],
+                prev[2] * prev[3],
+                prev[3],
             ];
+            let samp_p = [
+                sampled[0] * sampled[3],
+                sampled[1] * sampled[3],
+                sampled[2] * sampled[3],
+                sampled[3],
+            ];
+            let mix_a = prev_p[3] * keep_ratio + samp_p[3] * pickup_ratio;
+            if mix_a > 1e-6 {
+                state.bucket_rgba = [
+                    ((prev_p[0] * keep_ratio + samp_p[0] * pickup_ratio) / mix_a).clamp(0.0, 1.0),
+                    ((prev_p[1] * keep_ratio + samp_p[1] * pickup_ratio) / mix_a).clamp(0.0, 1.0),
+                    ((prev_p[2] * keep_ratio + samp_p[2] * pickup_ratio) / mix_a).clamp(0.0, 1.0),
+                    mix_a.clamp(0.0, 1.0),
+                ];
+            } else {
+                state.bucket_rgba = [0.0, 0.0, 0.0, 0.0];
+            }
         } else {
-            state.bucket_rgba = [0.0, 0.0, 0.0, 0.0];
+            let w_a = prev[3] * keep_ratio;
+            let w_b = sampled[3] * pickup_ratio;
+            let mix_a = w_a + w_b;
+            if mix_a > 1e-6 {
+                let t = (w_b / mix_a).clamp(0.0, 1.0);
+                let rgb = mix_linear_rgb_with_pigment(
+                    [prev[0], prev[1], prev[2]],
+                    [sampled[0], sampled[1], sampled[2]],
+                    t,
+                    config.pigment_mix,
+                    config.pigment_luminance_preserve,
+                );
+                state.bucket_rgba = [
+                    rgb[0].clamp(0.0, 1.0),
+                    rgb[1].clamp(0.0, 1.0),
+                    rgb[2].clamp(0.0, 1.0),
+                    mix_a.clamp(0.0, 1.0),
+                ];
+            } else {
+                state.bucket_rgba = [0.0, 0.0, 0.0, 0.0];
+            }
         }
 
         if load_alpha > 0.0 {
@@ -323,21 +382,43 @@ pub fn apply_mixing_dab(
                 .max(load_alpha * (1.0 - dilution * 0.5))
                 .clamp(0.0, 1.0);
             let denom = (cur_a * (1.0 - inject_w) + load_alpha * inject_w).max(1e-6);
-            state.bucket_rgba = [
-                ((cur[0] * cur_a * (1.0 - inject_w)
-                    + config.paint_load[0] * load_alpha * inject_w)
-                    / denom)
-                    .clamp(0.0, 1.0),
-                ((cur[1] * cur_a * (1.0 - inject_w)
-                    + config.paint_load[1] * load_alpha * inject_w)
-                    / denom)
-                    .clamp(0.0, 1.0),
-                ((cur[2] * cur_a * (1.0 - inject_w)
-                    + config.paint_load[2] * load_alpha * inject_w)
-                    / denom)
-                    .clamp(0.0, 1.0),
-                out_a,
-            ];
+            if config.pigment_mix <= 1e-4 {
+                state.bucket_rgba = [
+                    ((cur[0] * cur_a * (1.0 - inject_w)
+                        + config.paint_load[0] * load_alpha * inject_w)
+                        / denom)
+                        .clamp(0.0, 1.0),
+                    ((cur[1] * cur_a * (1.0 - inject_w)
+                        + config.paint_load[1] * load_alpha * inject_w)
+                        / denom)
+                        .clamp(0.0, 1.0),
+                    ((cur[2] * cur_a * (1.0 - inject_w)
+                        + config.paint_load[2] * load_alpha * inject_w)
+                        / denom)
+                        .clamp(0.0, 1.0),
+                    out_a,
+                ];
+            } else {
+                let w_b = load_alpha * inject_w;
+                let t = (w_b / denom).clamp(0.0, 1.0);
+                let rgb = mix_linear_rgb_with_pigment(
+                    [cur[0], cur[1], cur[2]],
+                    [
+                        config.paint_load[0],
+                        config.paint_load[1],
+                        config.paint_load[2],
+                    ],
+                    t,
+                    config.pigment_mix,
+                    config.pigment_luminance_preserve,
+                );
+                state.bucket_rgba = [
+                    rgb[0].clamp(0.0, 1.0),
+                    rgb[1].clamp(0.0, 1.0),
+                    rgb[2].clamp(0.0, 1.0),
+                    out_a,
+                ];
+            }
         }
     }
 
@@ -361,6 +442,8 @@ pub fn apply_mixing_dab(
     ];
     // Dilution is already folded into bucket load; keep dab.dilution at 0 so rasterizer doesn't double-dilute.
     mixed_dab.dilution = 0.0;
+    mixed_dab.pigment_mix = config.pigment_mix.clamp(0.0, 1.0);
+    mixed_dab.pigment_luminance_preserve = config.pigment_luminance_preserve.clamp(0.0, 1.0);
 
     let effective_lock_alpha = lock_alpha || config.keep_opacity;
     let (min_tx, max_tx, min_ty, max_ty) = crate::stroke::touched_tile_range_for_dab(&mixed_dab);

@@ -145,6 +145,10 @@ export interface BrushPreset {
   wetEdge?: number
   /** Per-dab pigment deposit strength, `0..1`; omitted means full density. */
   density?: number
+  /** Optical pigment mixing strength, `0..1`; `0` disables pigment mixing. */
+  pigmentMix?: number
+  /** Pigment mixing luminance preservation factor, `0..1`. */
+  pigmentLuminancePreserve?: number
   /** Tilt magnitude contribution to dab size expansion, `0..2`. */
   tiltSize?: number
   /** Tilt magnitude contribution to footprint flattening (side-shading), `0..1`. */
@@ -197,6 +201,10 @@ export interface BrushPresetSummary {
   opacity?: number
   /** Default hardness `0..1`, useful for compact UI previews. */
   hardness?: number
+  /** Optical pigment mixing strength, `0..1`. */
+  pigmentMix?: number
+  /** Pigment mixing luminance preservation factor, `0..1`. */
+  pigmentLuminancePreserve?: number
   author?: BrushAuthor
   license?: BrushLicense
   description?: string
@@ -660,6 +668,8 @@ export function toBrushPresetSummary(
     size: preset.size,
     opacity: preset.opacity,
     hardness: preset.hardness,
+    ...(preset.pigmentMix !== undefined ? { pigmentMix: preset.pigmentMix } : {}),
+    ...(preset.pigmentLuminancePreserve !== undefined ? { pigmentLuminancePreserve: preset.pigmentLuminancePreserve } : {}),
     ...(preset.author ? { author: { ...preset.author } } : {}),
     ...(preset.license ? { license: preset.license } : {}),
     ...(preset.description ? { description: preset.description } : {}),

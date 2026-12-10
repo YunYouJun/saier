@@ -3,8 +3,13 @@ use serde::{Deserialize, Serialize};
 use saier_scene::{f32_to_u16, u16_to_f32, SelectionMask, TileBuffer, TileCoord, TILE_SIZE};
 
 use crate::input::{PressureCurve, StrokePoint};
+use crate::pigment::{composite_pigment_over_premul, DEFAULT_PIGMENT_LUMINANCE_PRESERVE};
 use crate::rng::SplitMix64;
 use crate::texture::{sample_brush_texture, BrushTextureKind, CustomBrushTexture, CustomBrushTip};
+
+const fn default_pigment_luminance_preserve() -> f32 {
+    DEFAULT_PIGMENT_LUMINANCE_PRESERVE
+}
 
 const fn default_texture_scale() -> f32 {
     1.0
@@ -215,6 +220,10 @@ pub struct BrushPreset {
     #[serde(default)]
     pub keep_opacity: bool,
     #[serde(default)]
+    pub pigment_mix: f32,
+    #[serde(default = "default_pigment_luminance_preserve")]
+    pub pigment_luminance_preserve: f32,
+    #[serde(default)]
     pub tilt_size: f32,
     #[serde(default)]
     pub tilt_roundness: f32,
@@ -275,6 +284,8 @@ impl BrushPreset {
             wet_edge: 0.0,
             blending: 0.0,
             keep_opacity: false,
+            pigment_mix: 0.0,
+            pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
             tilt_size: 0.0,
             tilt_roundness: 0.0,
             tilt_angle_follow: 0.0,
@@ -547,6 +558,33 @@ impl BrushPreset {
         }
     }
 
+    /// Spectral Kubelka-Munk pigment-mixing watercolor wash preset.
+    #[must_use]
+    pub fn default_pigment_watercolor(radius: f32) -> Self {
+        Self {
+            id: "pigment_watercolor".to_owned(),
+            name: "Pigment Watercolor".to_owned(),
+            pigment_mix: 1.0,
+            pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+            ..Self::default_watercolor(radius)
+        }
+    }
+
+    /// Spectral Kubelka-Munk pigment-mixing thick oil / bristle brush preset.
+    #[must_use]
+    pub fn default_pigment_oil(radius: f32) -> Self {
+        Self {
+            id: "pigment_oil".to_owned(),
+            name: "Pigment Oil".to_owned(),
+            tip_id: "bristle".to_owned(),
+            blending: 0.55,
+            persistence: 0.72,
+            pigment_mix: 1.0,
+            pigment_luminance_preserve: 0.30,
+            ..Self::default_bristle(radius)
+        }
+    }
+
     /// Resolves a preset by identifier with fallback to a default pen.
     #[must_use]
     pub fn from_id(id: &str, radius: f32) -> Self {
@@ -557,8 +595,10 @@ impl BrushPreset {
             "crayon" | "rough_pen" | "rough" => Self::default_crayon(radius),
             "marker" => Self::default_marker(radius),
             "watercolor" | "wash" => Self::default_watercolor(radius),
+            "pigment_watercolor" | "pigment-watercolor" => Self::default_pigment_watercolor(radius),
             "bristle" => Self::default_bristle(radius),
             "flat_bristle" | "flat-bristle" => Self::default_flat_bristle(radius),
+            "pigment_oil" | "pigment-oil" => Self::default_pigment_oil(radius),
             _ => {
                 let mut pen = Self::default_pen(radius);
                 if !id.is_empty() {
@@ -597,6 +637,10 @@ pub struct BrushDab {
     pub dilution: f32,
     #[serde(default)]
     pub binary_mode: bool,
+    #[serde(default)]
+    pub pigment_mix: f32,
+    #[serde(default = "default_pigment_luminance_preserve")]
+    pub pigment_luminance_preserve: f32,
 }
 
 impl Default for BrushDab {
@@ -617,6 +661,8 @@ impl Default for BrushDab {
             wet_edge: 0.0,
             dilution: 0.0,
             binary_mode: false,
+            pigment_mix: 0.0,
+            pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
         }
     }
 }
@@ -1024,6 +1070,8 @@ fn make_dab(
         wet_edge: preset.wet_edge.clamp(0.0, 1.0),
         dilution: preset.dilution.clamp(0.0, 1.0),
         binary_mode: false,
+        pigment_mix: preset.pigment_mix.clamp(0.0, 1.0),
+        pigment_luminance_preserve: preset.pigment_luminance_preserve.clamp(0.0, 1.0),
     }
 }
 
@@ -1177,6 +1225,7 @@ pub fn rasterize_dab_into_tile_with_tip(
         && selection.is_none()
         && custom_tip.is_none()
         && !dab.binary_mode
+        && dab.pigment_mix <= 1e-4
     {
         let solid_fill = eff_opacity >= 1.0 - 1e-6 && !erase && !lock_alpha;
         let solid_px = [
@@ -1350,6 +1399,35 @@ pub fn rasterize_dab_into_tile_with_tip(
                     f32_to_u16(u16_to_f32(dst[1]) * keep),
                     f32_to_u16(u16_to_f32(dst[2]) * keep),
                     f32_to_u16(u16_to_f32(dst[3]) * keep),
+                ];
+            } else if dab.pigment_mix > 1e-4 {
+                let dst_a = u16_to_f32(dst[3]);
+                if lock_alpha && dst_a <= 0.0 {
+                    continue;
+                }
+                let dst_premul = [
+                    u16_to_f32(dst[0]),
+                    u16_to_f32(dst[1]),
+                    u16_to_f32(dst[2]),
+                    dst_a,
+                ];
+                let out = composite_pigment_over_premul(
+                    dst_premul,
+                    [col_r, col_g, col_b],
+                    alpha,
+                    lock_alpha,
+                    dab.pigment_mix,
+                    dab.pigment_luminance_preserve,
+                );
+                row[lx] = [
+                    f32_to_u16(out[0]),
+                    f32_to_u16(out[1]),
+                    f32_to_u16(out[2]),
+                    if lock_alpha {
+                        dst[3]
+                    } else {
+                        f32_to_u16(out[3])
+                    },
                 ];
             } else {
                 let dst_a = u16_to_f32(dst[3]);

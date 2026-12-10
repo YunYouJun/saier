@@ -5,6 +5,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use crate::input::PressureCurve;
+use crate::pigment::DEFAULT_PIGMENT_LUMINANCE_PRESERVE;
 use crate::stroke::{BrushAuthor, BrushPreset};
 use crate::texture::{BrushTextureKind, CustomBrushTexture, CustomBrushTip};
 
@@ -117,6 +118,10 @@ pub struct BrushPackagePresetV1 {
     pub blending: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_opacity: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pigment_mix: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pigment_luminance_preserve: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tilt_size: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -302,6 +307,11 @@ pub fn parse_brush_package_json(json: &str) -> Result<DecodedBrushPackage, Brush
             wet_edge: p.wet_edge.unwrap_or(0.0).clamp(0.0, 1.0),
             blending: p.blending.or(p.smudge).unwrap_or(0.0).clamp(0.0, 1.0),
             keep_opacity: p.keep_opacity.unwrap_or(false),
+            pigment_mix: p.pigment_mix.unwrap_or(0.0).clamp(0.0, 1.0),
+            pigment_luminance_preserve: p
+                .pigment_luminance_preserve
+                .unwrap_or(DEFAULT_PIGMENT_LUMINANCE_PRESERVE)
+                .clamp(0.0, 1.0),
             tilt_size: p.tilt_size.unwrap_or(0.0).clamp(0.0, 2.0),
             tilt_roundness: p.tilt_roundness.unwrap_or(0.0).clamp(0.0, 1.0),
             tilt_angle_follow: p.tilt_angle_follow.unwrap_or(0.0).clamp(0.0, 1.0),
@@ -382,6 +392,11 @@ pub fn export_single_preset_package(
             wet_edge: (preset.wet_edge > 0.0).then_some(preset.wet_edge),
             blending: (preset.blending > 0.0).then_some(preset.blending),
             keep_opacity: preset.keep_opacity.then_some(true),
+            pigment_mix: (preset.pigment_mix > 0.0).then_some(preset.pigment_mix.clamp(0.0, 1.0)),
+            pigment_luminance_preserve: (preset.pigment_mix > 0.0
+                || (preset.pigment_luminance_preserve - DEFAULT_PIGMENT_LUMINANCE_PRESERVE).abs()
+                    > 1e-4)
+                .then_some(preset.pigment_luminance_preserve.clamp(0.0, 1.0)),
             tilt_size: (preset.tilt_size > 0.0).then_some(preset.tilt_size),
             tilt_roundness: (preset.tilt_roundness > 0.0).then_some(preset.tilt_roundness),
             tilt_angle_follow: (preset.tilt_angle_follow > 0.0).then_some(preset.tilt_angle_follow),

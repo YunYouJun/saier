@@ -5231,3 +5231,250 @@ fn m6_03_filter_selection_invalidation_thin_stroke_downsample_undo_transform_and
     ));
     ctrl.end_pointer();
 }
+
+#[test]
+fn imported_pigment_brush_package_propagates_through_controller_renders_green_and_guards_live_dab()
+{
+    use saier_brush::parse_brush_package_json;
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("saier-m9-01-ctrl-pigment-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let pkg_path = tmp_dir.join("pigment-brush.saierbrush");
+    let export_path = tmp_dir.join("pigment-brush-export.saierbrush");
+
+    let pkg_json = r#"{
+        "format": "saier.brush-package.v1",
+        "version": 1,
+        "packageId": "m9-pigment-test",
+        "name": "M9 Pigment Test",
+        "presets": [{
+            "id": "m9-pigment-custom",
+            "name": "M9 Pigment Custom",
+            "engine": "simple",
+            "tipId": "round-hard",
+            "size": 24.0,
+            "opacity": 0.55,
+            "spacing": 0.15,
+            "hardness": 0.9,
+            "blending": 0.0,
+            "pigmentMix": 0.85,
+            "pigmentLuminancePreserve": 0.42
+        }]
+    }"#;
+    std::fs::write(&pkg_path, pkg_json).unwrap();
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 256,
+            height: 256,
+        },
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1440.0, 900.0);
+    ctrl.set_gpu_live_stroke_enabled(true);
+    ctrl.apply_action(StudioAction::SetRadius(24.0), 1440.0, 900.0);
+    assert!(
+        ctrl.can_start_gpu_live_stroke_for_test(false),
+        "standard non-pigment pen >=16px should allow GPU live stroke"
+    );
+
+    ctrl.set_brush_package_path_for_test(pkg_path);
+    ctrl.apply_action(StudioAction::ImportBrushPackage, 1440.0, 900.0);
+
+    let vm = ctrl.view_model();
+    assert!((vm.brush_pigment_mix - 0.85).abs() < 1e-4);
+    assert!((vm.brush_pigment_luminance_preserve - 0.42).abs() < 1e-4);
+    let preset = ctrl.current_preset_for_test();
+    assert!((preset.pigment_mix - 0.85).abs() < 1e-4);
+    assert!((preset.pigment_luminance_preserve - 0.42).abs() < 1e-4);
+    let smudge_cfg = ctrl.active_smudge_config_for_test();
+    assert!((smudge_cfg.pigment_mix - 0.85).abs() < 1e-4);
+    assert!((smudge_cfg.pigment_luminance_preserve - 0.42).abs() < 1e-4);
+    assert!(
+        !ctrl.can_start_gpu_live_stroke_for_test(false),
+        "pigment_mix > 1e-4 must bypass fixed-blend live_dab.wgsl preview"
+    );
+
+    // Paint an opaque yellow stroke first (temporarily disabling pigmentMix), then re-select
+    // the imported custom preset to verify SelectCustomBrushPreset + ToolBrushProfile restore.
+    ctrl.apply_action(StudioAction::SetBrushPigmentMix(0.0), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetOpacity(1.0), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetColor([1.0, 0.85, 0.0, 1.0]), 1440.0, 900.0);
+    let p_a = ctrl.doc_to_screen(96.0, 128.0);
+    let p_b = ctrl.doc_to_screen(160.0, 128.0);
+    ctrl.begin_pointer(p_a[0], p_a[1], 1.0, 0.0);
+    ctrl.move_pointer(p_b[0], p_b[1], 1.0, 16.0);
+    ctrl.end_pointer();
+
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Eraser), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1440.0, 900.0);
+    ctrl.apply_action(
+        StudioAction::SelectCustomBrushPreset("m9-pigment-custom".to_owned()),
+        1440.0,
+        900.0,
+    );
+    assert!((ctrl.current_preset_for_test().pigment_mix - 0.85).abs() < 1e-4);
+    assert!((ctrl.current_preset_for_test().pigment_luminance_preserve - 0.42).abs() < 1e-4);
+    assert!(!ctrl.can_start_gpu_live_stroke_for_test(false));
+
+    // Paint translucent blue at (128, 128) over yellow using the imported optical pigment brush.
+    let p_mid = ctrl.doc_to_screen(128.0, 128.0);
+    ctrl.apply_action(
+        StudioAction::SetColor([0.0, 0.15, 0.95, 1.0]),
+        1440.0,
+        900.0,
+    );
+    ctrl.begin_pointer(p_mid[0], p_mid[1], 1.0, 32.0);
+    ctrl.end_pointer();
+
+    let rgba = ctrl.composite_committed_rgba().unwrap();
+    let mid_idx = (128 * 256 + 128) * 4;
+    assert!(
+        rgba[mid_idx + 1] > rgba[mid_idx] && rgba[mid_idx + 1] > rgba[mid_idx + 2],
+        "expected green-dominant rendered overlap from imported pigment brush, got {:?}",
+        &rgba[mid_idx..mid_idx + 4]
+    );
+
+    // SaveCustomBrushPreset + ToolBrushProfile roundtrip + ExportBrushPackage retain pigment fields.
+    ctrl.apply_action(StudioAction::SaveCustomBrushPreset, 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Eraser), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1440.0, 900.0);
+    assert!((ctrl.current_preset_for_test().pigment_mix - 0.85).abs() < 1e-4);
+    assert!((ctrl.current_preset_for_test().pigment_luminance_preserve - 0.42).abs() < 1e-4);
+
+    ctrl.set_brush_package_path_for_test(export_path.clone());
+    ctrl.apply_action(StudioAction::ExportBrushPackage, 1440.0, 900.0);
+    let exported_json = std::fs::read_to_string(&export_path).unwrap();
+    let redecoded = parse_brush_package_json(&exported_json).unwrap();
+    assert!((redecoded.presets[0].pigment_mix - 0.85).abs() < 1e-4);
+    assert!((redecoded.presets[0].pigment_luminance_preserve - 0.42).abs() < 1e-4);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn studio_pigment_brush_and_low_mix_trajectory_replay_match_live_canvas() {
+    // 1. Blue over yellow with optical pigment brush: Studio trajectory replay matches live canvas within <= 3.
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 256,
+            height: 256,
+        },
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetRadius(24.0), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetHardness(0.9), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetOpacity(1.0), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetBrushPigmentMix(0.0), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetColor([1.0, 0.85, 0.0, 1.0]), 1440.0, 900.0);
+
+    let p_a = ctrl.doc_to_screen(96.0, 128.0);
+    let p_b = ctrl.doc_to_screen(160.0, 128.0);
+    ctrl.begin_pointer(p_a[0], p_a[1], 1.0, 0.0);
+    ctrl.move_pointer(p_b[0], p_b[1], 1.0, 16.0);
+    ctrl.end_pointer();
+
+    ctrl.apply_action(StudioAction::SetBrushPigmentMix(1.0), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetOpacity(0.55), 1440.0, 900.0);
+    ctrl.apply_action(
+        StudioAction::SetColor([0.0, 0.15, 0.95, 1.0]),
+        1440.0,
+        900.0,
+    );
+    let p_mid = ctrl.doc_to_screen(128.0, 128.0);
+    ctrl.begin_pointer(p_mid[0], p_mid[1], 1.0, 32.0);
+    ctrl.end_pointer();
+
+    let live = ctrl.composite_committed_rgba().unwrap();
+    ctrl.apply_action(StudioAction::ToggleReplayMode, 1440.0, 900.0);
+    ctrl.apply_action(
+        StudioAction::SetReplaySource(ReplaySource::StrokeTrajectory),
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SetReplayProgress(1.0), 1440.0, 900.0);
+    let replay = ctrl.composite_committed_rgba().unwrap();
+
+    let mid_idx = (128 * 256 + 128) * 4;
+    let live_px = &live[mid_idx..mid_idx + 4];
+    let replay_px = &replay[mid_idx..mid_idx + 4];
+    assert!(
+        replay_px[1] > replay_px[0] && replay_px[1] > replay_px[2],
+        "expected green-dominant pigment trajectory replay, got replay={replay_px:?} live={live_px:?}"
+    );
+    for ch in 0..4 {
+        assert!(
+            replay_px[ch].abs_diff(live_px[ch]) <= 3,
+            "pigment replay ch={ch} mismatch: replay={replay_px:?} vs live={live_px:?}"
+        );
+    }
+
+    // 2. Low active pigment_mix=0.0019 recorded by Studio retains active state (>1e-4) and matches linear-light live canvas.
+    let mut ctrl_low = StudioController::new();
+    ctrl_low.apply_action(
+        StudioAction::NewCanvas {
+            width: 128,
+            height: 128,
+        },
+        1440.0,
+        900.0,
+    );
+    ctrl_low.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1440.0, 900.0);
+    ctrl_low.apply_action(StudioAction::SetRadius(20.0), 1440.0, 900.0);
+    ctrl_low.apply_action(StudioAction::SetHardness(0.9), 1440.0, 900.0);
+    ctrl_low.apply_action(StudioAction::SetBrushPigmentMix(0.0019), 1440.0, 900.0);
+    ctrl_low.apply_action(StudioAction::SetOpacity(1.0), 1440.0, 900.0);
+    ctrl_low.apply_action(StudioAction::SetColor([1.0, 0.85, 0.0, 1.0]), 1440.0, 900.0);
+    let c0 = ctrl_low.doc_to_screen(64.0, 64.0);
+    ctrl_low.begin_pointer(c0[0], c0[1], 1.0, 0.0);
+    ctrl_low.end_pointer();
+
+    ctrl_low.apply_action(StudioAction::SetOpacity(0.55), 1440.0, 900.0);
+    ctrl_low.apply_action(
+        StudioAction::SetColor([0.0, 0.15, 0.95, 1.0]),
+        1440.0,
+        900.0,
+    );
+    ctrl_low.begin_pointer(c0[0], c0[1], 1.0, 16.0);
+    ctrl_low.end_pointer();
+
+    let strokes = ctrl_low.trajectory_strokes_for_test();
+    assert_eq!(strokes.len(), 2);
+    for (idx_s, stroke) in strokes.iter().enumerate() {
+        let recorded_pm = stroke
+            .brush_overrides
+            .as_ref()
+            .and_then(|ov| ov.pigment_mix);
+        assert!(
+            recorded_pm.is_some_and(|v| (v - 0.0019).abs() < 1e-6 && v > 1e-4),
+            "stroke {idx_s} must preserve exact active pigment_mix=0.0019, got {recorded_pm:?}"
+        );
+    }
+
+    let live_low = ctrl_low.composite_committed_rgba().unwrap();
+    ctrl_low.apply_action(StudioAction::ToggleReplayMode, 1440.0, 900.0);
+    ctrl_low.apply_action(
+        StudioAction::SetReplaySource(ReplaySource::StrokeTrajectory),
+        1440.0,
+        900.0,
+    );
+    ctrl_low.apply_action(StudioAction::SetReplayProgress(1.0), 1440.0, 900.0);
+    let replay_low = ctrl_low.composite_committed_rgba().unwrap();
+
+    let low_idx = (64 * 128 + 64) * 4;
+    let live_low_px = &live_low[low_idx..low_idx + 4];
+    let replay_low_px = &replay_low[low_idx..low_idx + 4];
+    for ch in 0..4 {
+        assert!(
+            replay_low_px[ch].abs_diff(live_low_px[ch]) <= 3,
+            "low-active pigment replay ch={ch} mismatch (must stay in linear-light path): replay={replay_low_px:?} vs live={live_low_px:?}"
+        );
+    }
+}

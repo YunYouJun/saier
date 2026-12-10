@@ -1900,3 +1900,283 @@ fn trajectory_replay_respects_watercolor_color_amount_and_legacy_default() {
         &frame_full[idx..idx + 4]
     );
 }
+
+#[test]
+fn trajectory_replay_pigment_mix_regular_and_watercolor_yield_green_transitions() {
+    use saier_timelapse::{
+        RecordedBrushOverrides, RecordedMixKind, RecordedMixOp, TrajectoryRecorder,
+        TrajectoryReplayOptions,
+    };
+
+    let opts = TrajectoryReplayOptions {
+        paper_rgba: [255, 255, 255, 255],
+        show_cursor: false,
+        include_hover: false,
+        animate_fills: false,
+    };
+    let pts = vec![
+        StrokePoint {
+            x: 32.0,
+            y: 64.0,
+            pressure: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 0.0,
+        },
+        StrokePoint {
+            x: 96.0,
+            y: 64.0,
+            pressure: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 40.0,
+        },
+    ];
+    let single_dab_pts = vec![StrokePoint {
+        x: 64.0,
+        y: 64.0,
+        pressure: 1.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        time_ms: 0.0,
+    }];
+
+    // 1. Regular brush (`pen`) with pigment_mix=1.0 override: blue over yellow produces green.
+    let mut traj_std = TrajectoryRecorder::new();
+    traj_std.record_stroke(1, "pen", [1.0, 0.85, 0.0, 1.0], 18.0, 1.0, 0.9, false, &pts);
+    traj_std.record_stroke(
+        1,
+        "pen",
+        [0.0, 0.15, 0.95, 1.0],
+        18.0,
+        0.50,
+        0.9,
+        false,
+        &single_dab_pts,
+    );
+
+    let mut traj_pigment = TrajectoryRecorder::new();
+    traj_pigment.record_stroke(1, "pen", [1.0, 0.85, 0.0, 1.0], 18.0, 1.0, 0.9, false, &pts);
+    traj_pigment.record_stroke(
+        1,
+        "pen",
+        [0.0, 0.15, 0.95, 1.0],
+        18.0,
+        0.50,
+        0.9,
+        false,
+        &single_dab_pts,
+    );
+    traj_pigment.set_last_brush_overrides(RecordedBrushOverrides {
+        pigment_mix: Some(1.0),
+        pigment_luminance_preserve: Some(0.35),
+        ..RecordedBrushOverrides::default()
+    });
+
+    let frame_std = traj_std.render_replay_rgba_with_options(128, 128, 1.0, opts);
+    let frame_pigment = traj_pigment.render_replay_rgba_with_options(128, 128, 1.0, opts);
+    let idx = (64 * 128 + 64) * 4;
+    assert!(
+        frame_pigment[idx + 1] > frame_pigment[idx]
+            && frame_pigment[idx + 1] > frame_pigment[idx + 2],
+        "expected green-dominant regular pigment brush replay (blue over yellow), got {:?}",
+        &frame_pigment[idx..idx + 4]
+    );
+    assert!(
+        frame_pigment[idx + 1] > frame_std[idx + 1] + 20,
+        "expected pigment_mix=1.0 green channel higher than linear RGB: {:?} vs {:?}",
+        &frame_pigment[idx..idx + 4],
+        &frame_std[idx..idx + 4]
+    );
+
+    // 2. Wet-mix `pigment_watercolor` stroke: blue paint_load over yellow base yields green.
+    let yellow_srgb = [
+        saier_scene::linear_to_srgb_f32(1.0),
+        saier_scene::linear_to_srgb_f32(0.85),
+        0.0,
+        1.0,
+    ];
+    let blue_srgb = [
+        0.0,
+        saier_scene::linear_to_srgb_f32(0.15),
+        saier_scene::linear_to_srgb_f32(0.95),
+        1.0,
+    ];
+    let mut traj_wc = TrajectoryRecorder::new();
+    traj_wc.record_stroke(1, "pen", yellow_srgb, 28.0, 1.0, 0.9, false, &pts);
+    traj_wc.record_stroke(
+        1,
+        "pigment_watercolor",
+        blue_srgb,
+        16.0,
+        0.9,
+        0.5,
+        false,
+        &pts,
+    );
+    traj_wc.set_last_mix_op(RecordedMixOp {
+        kind: RecordedMixKind::Watercolor,
+        strength_u8: 230,
+        hardness_u8: 128,
+        persistence_u8: 185,
+        blending_u8: 165,
+        dilution_u8: 0,
+        keep_opacity: false,
+        color_amount_u8: 192,
+    });
+    let frame_wc = traj_wc.render_replay_rgba_with_options(128, 128, 1.0, opts);
+    assert!(
+        frame_wc[idx + 1] > frame_wc[idx] && frame_wc[idx + 1] > frame_wc[idx + 2],
+        "expected green-dominant pigment_watercolor replay, got {:?}",
+        &frame_wc[idx..idx + 4]
+    );
+}
+
+#[test]
+fn trajectory_replay_wet_mix_pigment_single_dab_matches_linear_mixing() {
+    use saier_brush::{
+        apply_mixing_dab, BrushPreset, DabGenerator, SmudgeConfig, SmudgeState,
+        DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+    };
+    use saier_scene::{
+        f32_to_u16, linear_to_srgb_f32, linear_to_srgb_u8, u16_to_f32, TileBuffer, TileCoord,
+    };
+    use saier_timelapse::{
+        RecordedMixKind, RecordedMixOp, TrajectoryRecorder, TrajectoryReplayOptions,
+    };
+    use std::collections::HashMap;
+
+    let opts = TrajectoryReplayOptions {
+        paper_rgba: [255, 255, 255, 255],
+        show_cursor: false,
+        include_hover: false,
+        animate_fills: false,
+    };
+    let yellow_lin = [1.0_f32, 0.85, 0.0, 1.0];
+    let blue_lin = [0.0_f32, 0.15, 0.95, 1.0];
+    let yellow_srgb = [
+        linear_to_srgb_f32(yellow_lin[0]),
+        linear_to_srgb_f32(yellow_lin[1]),
+        linear_to_srgb_f32(yellow_lin[2]),
+        1.0,
+    ];
+    let blue_srgb = [
+        linear_to_srgb_f32(blue_lin[0]),
+        linear_to_srgb_f32(blue_lin[1]),
+        linear_to_srgb_f32(blue_lin[2]),
+        1.0,
+    ];
+    let single_pt = vec![StrokePoint {
+        x: 64.0,
+        y: 64.0,
+        pressure: 1.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        time_ms: 0.0,
+    }];
+
+    // Trajectory: opaque yellow base dab, then single pigment_watercolor blue dab at (64, 64).
+    let mut traj = TrajectoryRecorder::new();
+    traj.record_stroke(1, "pen", yellow_srgb, 28.0, 1.0, 1.0, false, &single_pt);
+    traj.record_stroke(
+        1,
+        "pigment_watercolor",
+        blue_srgb,
+        16.0,
+        0.9,
+        0.5,
+        false,
+        &single_pt,
+    );
+    let mix_op = RecordedMixOp {
+        kind: RecordedMixKind::Watercolor,
+        strength_u8: 230,
+        hardness_u8: 128,
+        persistence_u8: 185,
+        blending_u8: 165,
+        dilution_u8: 0,
+        keep_opacity: false,
+        color_amount_u8: 192,
+    };
+    traj.set_last_mix_op(mix_op);
+    let replay = traj.render_replay_rgba_with_options(128, 128, 1.0, opts);
+
+    // Reference: compute exact linear-light apply_mixing_dab result on TileBuffer.
+    let mut ref_tiles: HashMap<TileCoord, TileBuffer> = HashMap::new();
+    let mut base_tile = TileBuffer::new_empty();
+    for ly in 0..saier_scene::TILE_SIZE {
+        for lx in 0..saier_scene::TILE_SIZE {
+            base_tile.set_pixel(
+                lx,
+                ly,
+                [
+                    f32_to_u16(yellow_lin[0]),
+                    f32_to_u16(yellow_lin[1]),
+                    f32_to_u16(yellow_lin[2]),
+                    f32_to_u16(1.0),
+                ],
+            );
+        }
+    }
+    ref_tiles.insert(TileCoord { x: 0, y: 0 }, base_tile);
+
+    let mut wc_preset = BrushPreset::from_id("pigment_watercolor", 16.0);
+    wc_preset.opacity = (230.0_f32 / 255.0).clamp(0.05, 1.0);
+    wc_preset.hardness = (128.0_f32 / 255.0).clamp(0.0, 1.0);
+    let mut dg = DabGenerator::new();
+    dg.begin_stroke();
+    let mut dabs = dg.add_point(&wc_preset, blue_lin, single_pt[0]);
+    dabs.extend(dg.finish_stroke(&wc_preset, blue_lin));
+    assert!(!dabs.is_empty());
+
+    let color_amount = f32::from(mix_op.color_amount_u8) / 255.0;
+    let cfg = SmudgeConfig {
+        persistence: f32::from(mix_op.persistence_u8) / 255.0,
+        hardness: f32::from(mix_op.hardness_u8) / 255.0,
+        strength: (f32::from(mix_op.strength_u8) / 255.0).clamp(0.15, 1.0),
+        blending: f32::from(mix_op.blending_u8) / 255.0,
+        dilution: f32::from(mix_op.dilution_u8) / 255.0,
+        keep_opacity: false,
+        pigment_mix: wc_preset.pigment_mix,
+        pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+        paint_load: [blue_lin[0], blue_lin[1], blue_lin[2], color_amount],
+    };
+    let mut state = SmudgeState::default();
+    for dab in &dabs {
+        apply_mixing_dab(
+            &mut ref_tiles,
+            None,
+            &mut state,
+            &cfg,
+            dab,
+            false,
+            None,
+            None,
+            None,
+        );
+    }
+    let raw = ref_tiles
+        .get(&TileCoord { x: 0, y: 0 })
+        .unwrap()
+        .get_pixel(64, 64);
+    let ref_a = u16_to_f32(raw[3]);
+    let ref_srgb = [
+        linear_to_srgb_u8((u16_to_f32(raw[0]) / ref_a).clamp(0.0, 1.0)),
+        linear_to_srgb_u8((u16_to_f32(raw[1]) / ref_a).clamp(0.0, 1.0)),
+        linear_to_srgb_u8((u16_to_f32(raw[2]) / ref_a).clamp(0.0, 1.0)),
+        255,
+    ];
+
+    let idx = (64 * 128 + 64) * 4;
+    let got = &replay[idx..idx + 4];
+    assert!(
+        got[1] > got[0] && got[1] > got[2],
+        "expected green-dominant single-dab pigment_watercolor replay, got {got:?}"
+    );
+    for ch in 0..3 {
+        assert!(
+            got[ch].abs_diff(ref_srgb[ch]) <= 2,
+            "wet-mix pigment replay ch={ch} mismatch: replay={got:?} vs linear ref={ref_srgb:?}"
+        );
+    }
+}

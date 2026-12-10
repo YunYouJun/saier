@@ -3,6 +3,7 @@
 pub mod input;
 pub mod liquify;
 pub mod package;
+pub mod pigment;
 pub mod predictor;
 pub mod ring_buffer;
 pub mod rng;
@@ -21,6 +22,10 @@ pub use liquify::{apply_liquify_dab, LiquifyMode, LiquifyParams};
 pub use package::{
     export_single_preset_package, parse_brush_package_json, BrushBitmapAssetV1, BrushPackageError,
     BrushPackagePresetV1, BrushPackageV1, DecodedBrushPackage, SAIER_BRUSH_PACKAGE_FORMAT,
+};
+pub use pigment::{
+    composite_pigment_over_premul, mix_linear_rgb_with_pigment, mix_pigment_linear_rgb,
+    DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
 };
 pub use predictor::StrokePredictor;
 pub use ring_buffer::{RingConsumer, RingProducer, SpscRingBuffer};

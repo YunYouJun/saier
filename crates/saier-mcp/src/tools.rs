@@ -495,7 +495,7 @@ pub struct RecordingGetStatusParams {
     pub include_zstd_base64: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RecordingStatusResult {
     pub timelapse_attached: bool,
     pub timelapse_enabled: bool,

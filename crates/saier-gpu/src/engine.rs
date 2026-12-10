@@ -121,11 +121,50 @@ impl Default for GpuLiveDab {
     }
 }
 
+#[inline]
+const fn quantize_unorm8(v: f32) -> u32 {
+    let clamped = if v >= 0.0 && v <= 1.0 {
+        v
+    } else if v > 1.0 {
+        1.0
+    } else {
+        0.0
+    };
+    let q = (clamped * 255.0 + 0.5) as u32;
+    if q > 255 {
+        255
+    } else {
+        q
+    }
+}
+
+#[inline]
+const fn quantize_active_unorm8(v: f32) -> u32 {
+    if v > 1e-4 {
+        let clamped = if v > 1.0 { 1.0 } else { v };
+        let q = (clamped * 255.0 + 0.5) as u32;
+        if q < 1 {
+            1
+        } else if q > 255 {
+            255
+        } else {
+            q
+        }
+    } else {
+        0
+    }
+}
+
 impl GpuLiveDab {
     /// Packs a document-space [`BrushDab`] into a 64-byte GPU instance record.
     #[must_use]
     pub const fn from_brush_dab(dab: &BrushDab) -> Self {
-        let flags = texture_kind_code(dab.texture_kind) | ((dab.binary_mode as u32) << 4);
+        let pm_q = quantize_active_unorm8(dab.pigment_mix);
+        let lp_q = quantize_unorm8(dab.pigment_luminance_preserve);
+        let flags = texture_kind_code(dab.texture_kind)
+            | ((dab.binary_mode as u32) << 4)
+            | (pm_q << 8)
+            | (lp_q << 16);
         Self {
             x: dab.x,
             y: dab.y,
@@ -342,7 +381,14 @@ impl GpuEngine {
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("saier-brush-stamp-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/brush_stamp.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(
+                    include_str!("shaders/pigment_common.wgsl"),
+                    "\n",
+                    include_str!("shaders/brush_stamp.wgsl"),
+                )
+                .into(),
+            ),
         });
 
         let brush_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

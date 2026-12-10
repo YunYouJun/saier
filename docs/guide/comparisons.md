@@ -114,7 +114,7 @@ pnpm perf:memory --report
 pnpm perf:memory --sample-process saier-studio --app "Saier Studio" --scenario S1-idle-4k --duration 10 --save
 pnpm perf:memory --sample-process "Clip Studio Paint" --app "CSP" --scenario S2-active-4k-10layers --duration 10 --save
 
-# 3. 测量 Saier Studio 无头 self-check 峰值 RSS（macOS / Linux）
+# 3. 测量 Saier Studio 无头 self-check 峰值 RSS / Working Set（macOS / Linux / Windows）
 pnpm perf:memory --run-saier-self-check --save
 ```
 

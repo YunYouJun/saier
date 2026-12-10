@@ -28,7 +28,7 @@ Usage:
 Actions:
   --report                     Generate Markdown report from memory-comparison.json (default)
   --sample-process <pid|name>  Sample live process RSS / Working Set over time
-  --run-saier-self-check       Run saier-studio self-check under /usr/bin/time to capture peak RSS
+  --run-saier-self-check       Run saier-studio self-check to capture peak RSS / Working Set (macOS/Linux/Windows)
   -h, --help                   Show this help text
 
 Options for --sample-process:
@@ -172,14 +172,16 @@ async function sampleUnixRssMiB(target) {
 async function sampleWindowsWorkingSetMiB(target) {
   const isNumericPid = /^\d+$/.test(target)
   const psScript = isNumericPid
-    ? `(Get-Process -Id ${target} -ErrorAction Stop).WorkingSet64`
-    : `$procs = Get-Process | Where-Object { $_.ProcessName -like '*${target.replace(/'/g, '\'\'')}*' }; if (-not $procs) { exit 2 }; ($procs | Measure-Object -Property WorkingSet64 -Sum).Sum`
+    ? `$p = Get-Process -Id ${target} -ErrorAction Stop; "1 $($p.WorkingSet64)"`
+    : `$procs = @(Get-Process | Where-Object { $_.ProcessName -like '*${target.replace(/'/g, '\'\'')}*' }); if ($procs.Count -eq 0) { exit 2 }; $sum = ($procs | Measure-Object -Property WorkingSet64 -Sum).Sum; "$($procs.Count) $sum"`
 
   const { stdout } = await execFileAsync('powershell', ['-NoProfile', '-Command', psScript])
-  const bytes = Number.parseFloat(stdout.trim())
-  if (!Number.isFinite(bytes))
+  const [countRaw, bytesRaw] = stdout.trim().split(/\s+/)
+  const processCount = Number.parseInt(countRaw, 10)
+  const bytes = Number.parseFloat(bytesRaw)
+  if (!Number.isFinite(processCount) || processCount <= 0 || !Number.isFinite(bytes))
     throw new Error(`Unable to read WorkingSet64 for "${target}".`)
-  return { totalMiB: round2(bytes / (1024 * 1024)), processCount: 1 }
+  return { totalMiB: round2(bytes / (1024 * 1024)), processCount }
 }
 
 async function sampleProcessOnce(target) {
@@ -242,9 +244,115 @@ async function runSampleProcess(opts) {
   }
 }
 
+async function runSaierSelfCheckWindows(opts) {
+  if (!opts.bin) {
+    await execFileAsync('cargo', ['build', '--release', '-p', 'saier-studio'], {
+      cwd: REPO_ROOT,
+      maxBuffer: 10 * 1024 * 1024,
+    })
+  }
+
+  const binPath = opts.bin
+    ? resolve(REPO_ROOT, opts.bin)
+    : resolve(REPO_ROOT, 'target/release/saier-studio.exe')
+
+  const psScript = [
+    '$ErrorActionPreference = \'Stop\'',
+    'Add-Type -TypeDefinition @"',
+    'using System;',
+    'using System.Runtime.InteropServices;',
+    'public static class SaierWinMem {',
+    '  [StructLayout(LayoutKind.Sequential)]',
+    '  public struct PROCESS_MEMORY_COUNTERS {',
+    '    public uint cb;',
+    '    public uint PageFaultCount;',
+    '    public UIntPtr PeakWorkingSetSize;',
+    '    public UIntPtr WorkingSetSize;',
+    '    public UIntPtr QuotaPeakPagedPoolUsage;',
+    '    public UIntPtr QuotaPagedPoolUsage;',
+    '    public UIntPtr QuotaPeakNonPagedPoolUsage;',
+    '    public UIntPtr QuotaNonPagedPoolUsage;',
+    '    public UIntPtr PagefileUsage;',
+    '    public UIntPtr PeakPagefileUsage;',
+    '  }',
+    '  [DllImport("kernel32.dll", SetLastError = true)]',
+    '  public static extern bool K32GetProcessMemoryInfo(IntPtr hProcess, out PROCESS_MEMORY_COUNTERS ppsmemCounters, uint cb);',
+    '}',
+    '"@',
+    '$psi = [System.Diagnostics.ProcessStartInfo]::new($env:SAIER_BENCH_BIN, \'self-check\')',
+    '$psi.WorkingDirectory = $env:SAIER_BENCH_CWD',
+    '$psi.UseShellExecute = $false',
+    '$psi.RedirectStandardOutput = $true',
+    '$psi.RedirectStandardError = $true',
+    '$p = [System.Diagnostics.Process]::Start($psi)',
+    'try {',
+    '  $outTask = $p.StandardOutput.ReadToEndAsync()',
+    '  $errTask = $p.StandardError.ReadToEndAsync()',
+    '  $p.WaitForExit()',
+    '  $stdout = $outTask.GetAwaiter().GetResult()',
+    '  $stderr = $errTask.GetAwaiter().GetResult()',
+    '  $pmc = New-Object SaierWinMem+PROCESS_MEMORY_COUNTERS',
+    '  $pmc.cb = [uint32][System.Runtime.InteropServices.Marshal]::SizeOf($pmc)',
+    '  $ok = [SaierWinMem]::K32GetProcessMemoryInfo($p.Handle, [ref]$pmc, $pmc.cb)',
+    '  if (-not $ok) { throw "K32GetProcessMemoryInfo failed with Win32 error $([System.Runtime.InteropServices.Marshal]::GetLastWin32Error())" }',
+    '  [pscustomobject]@{',
+    '    exitCode = $p.ExitCode',
+    '    peakBytes = $pmc.PeakWorkingSetSize.ToUInt64()',
+    '    stdout = $stdout',
+    '    stderr = $stderr',
+    '  } | ConvertTo-Json -Compress',
+    '} finally {',
+    '  $p.Dispose()',
+    '}',
+  ].join('\n')
+
+  const startedAt = Date.now()
+  const { stdout: psStdout } = await execFileAsync(
+    'powershell',
+    ['-NoProfile', '-Command', psScript],
+    {
+      cwd: REPO_ROOT,
+      env: {
+        ...process.env,
+        SAIER_BENCH_BIN: binPath,
+        SAIER_BENCH_CWD: REPO_ROOT,
+      },
+      maxBuffer: 10 * 1024 * 1024,
+    },
+  )
+  const wallMs = Date.now() - startedAt
+  const parsed = JSON.parse(psStdout.trim())
+  if (parsed.exitCode !== 0)
+    throw new Error(`saier-studio self-check exited with code ${parsed.exitCode}:\n${parsed.stderr || parsed.stdout}`)
+
+  const peakBytes = Number(parsed.peakBytes)
+  if (!Number.isFinite(peakBytes) || peakBytes <= 0)
+    throw new Error(`Invalid PeakWorkingSetSize from K32GetProcessMemoryInfo: ${psStdout}`)
+
+  const peakMiB = round2(peakBytes / (1024 * 1024))
+  const machine = getMachineMeta()
+  const nowIso = new Date().toISOString()
+
+  return {
+    id: `saier-studio-self-check-${nowIso.slice(0, 10)}`,
+    app: 'Saier Studio (headless self-check)',
+    scenario: 'S1-idle-4k',
+    sourceType: 'measured-process-rss',
+    capturedAt: nowIso,
+    platform: machine.platform,
+    cpuModel: machine.cpuModel,
+    totalRamGiB: machine.totalRamGiB,
+    peakMiB,
+    wallMs,
+    notes: opts.notes || `Measured via Win32 K32GetProcessMemoryInfo PeakWorkingSetSize (${String(parsed.stdout ?? '').replace(/\s+/g, ' ').trim().slice(0, 120) || 'self-check completed'}).`,
+  }
+}
+
 async function runSaierSelfCheck(opts) {
+  if (process.platform === 'win32')
+    return runSaierSelfCheckWindows(opts)
   if (process.platform !== 'darwin' && process.platform !== 'linux')
-    throw new Error('--run-saier-self-check currently supports macOS (/usr/bin/time -l) and Linux (/usr/bin/time -v).')
+    throw new Error('--run-saier-self-check supports macOS, Linux, and Windows.')
 
   const timeFlag = process.platform === 'darwin' ? '-l' : '-v'
   const cmdArgs = opts.bin
@@ -394,7 +502,7 @@ function generateMarkdownReport(data) {
     'pnpm perf:memory --sample-process saier-studio --app "Saier Studio" --scenario S1-idle-4k --duration 10 --save',
     'pnpm perf:memory --sample-process "Clip Studio Paint" --app "CSP" --scenario S2-active-4k-10layers --duration 10 --save',
     '',
-    '# Measure Saier Studio headless self-check peak RSS',
+    '# Measure Saier Studio headless self-check peak RSS / Working Set',
     'pnpm perf:memory --run-saier-self-check --save',
     '```',
   ]

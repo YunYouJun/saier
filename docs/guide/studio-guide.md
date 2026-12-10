@@ -90,7 +90,7 @@ Saier Studio 支持在设置中一键切换 **4 套快捷键预设**（定义于
 - **Wintab32 + Windows Ink 双栈热切换**：内置零依赖 `wintab32.dll` + Windows Ink 高频历史点采集（可随时在设置切换），自动抑制长按右键圆圈与按压水波纹干扰；
 - **毫秒级 COM 原生文件对话框**：打开/保存/选目录直接调用 Win32 COM `IFileOpenDialog` / `IFileSaveDialog` 并模态挂靠主窗口，无命令行子进程闪烁；
 - **全透明 Alpha 系统剪贴板互通**：复制与粘贴自动读写 `"PNG"` 与 `CF_DIBV5`（32-bit BGRA Alpha），与浏览器、微信/QQ、PureRef、PS / CSP 互贴可完整保留半透明抗锯齿边缘，不再出现黑/白底问题；
-- **单实例标签页打开**：通过 NSIS 安装包安装并关联 `.saier` / `.saierbrush` / `.psd` 后，在资源管理器中双击多个文件会自动路由到已打开窗口的新标签页。
+- **单实例标签页打开**：通过 NSIS 安装包安装并关联 `.saier` / `.saierbrush` / `.psd` / `.sai2` 后，在资源管理器中双击多个文件会自动路由到已打开窗口的新标签页。
 
 ---
 

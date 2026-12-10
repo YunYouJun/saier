@@ -302,7 +302,7 @@ jobs:
             '' \
             '- **Official Homepage**: https://www.yunle.fun/apps/saier' \
             '- **macOS (Apple Silicon `arm64`)**: `Saier-Studio-macos-arm64.dmg` / `.zip` (`Saier.app`, self-contained with bundled `SDL3`)' \
-            '- **Windows (`x86_64`)**: `Saier-Studio-windows-x86_64-setup.exe` (NSIS installer with `.saier` / `.saierbrush` associations) & `Saier-Studio-windows-x86_64.zip` (portable `saier-studio.exe` + `SDL3.dll`)' \
+            '- **Windows (`x86_64`)**: `Saier-Studio-windows-x86_64-setup.exe` (NSIS installer with `.saier` / `.saierbrush` / `.psd` / `.sai2` associations) & `Saier-Studio-windows-x86_64.zip` (portable `saier-studio.exe` + `SDL3.dll`)' \
             '- **Headless CLI / MCP Server**: `saier-studio-cli-*`' \
             '- **Blender 5.2 Bridge Extension**: `saier-studio-blender-bridge.zip`' \
             "- **Release Manifest**: \`https://github.com/${REPO}/releases/download/${TAG}/studio-latest.json\` (attached below)" \

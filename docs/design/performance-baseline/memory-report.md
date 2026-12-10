@@ -35,14 +35,15 @@ Standardized scenarios for comparing painting app memory usage across launches, 
 
 ## Saier Architectural Reference
 
-- **Saier Studio (Rust + wgpu)**: Installer `~9.6 MB macOS .dmg / ~8.7 MB Windows .zip / ~4.1 MB CLI` · Tile format: Sparse 256x256 RGBA16F (512 KiB/tile allocated on touch) · Status: TBD — run `pnpm perf:memory --sample-process <pid|name> --save` or `pnpm perf:memory --run-saier-self-check --save` to record local RSS.
+- **Saier Studio (Rust + wgpu)**: Installer `~9.6 MB macOS .dmg / ~8.7 MB Windows .zip / ~4.1 MB CLI` · Tile format: Sparse 256x256 RGBA16F (512 KiB/tile allocated on touch) · Status: Windows headless self-check peak Working Set recorded (208.67 MiB on 8192x8192 Vulkan/RTX 4080); interactive GUI S1/S2/S3 scenarios remain capturable via `pnpm perf:memory --sample-process <pid|name> --save`.
 - **Saier Web (@saier/core + PixiJS v8)**: Tile format: Sparse 256x256 RGBA8 (256 KiB/tile) + capped 25-step tile undo · Baseline: [`latest.json`](./latest.json)
 
 ## Recorded Measurements
 
-| ID                             | App                                  | Scenario                | Source Type            | Captured At              | Platform                           | Memory                                   | Notes                                                                                                                                                                                                                                    |
-| ------------------------------ | ------------------------------------ | ----------------------- | ---------------------- | ------------------------ | ---------------------------------- | ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `web-4096-baseline-2026-07-06` | Saier Web (@saier/core tiled engine) | `S2-active-4k-10layers` | `measured-engine-only` | 2026-07-06T08:29:40.721Z | Windows NT 10.0 x64 (Chromium 149) | 52.0 MiB engine (87.45 MiB browserBytes) | Extracted from latest.json (4096x4096, 32 strokes, 13140 dabs, 4 allocated tiles, 25-step undo cap). Engine buffers stay capped at 52.0 MiB with 0 B drift; browser shell overhead is measured separately via browserBytes (~87.45 MiB). |
+| ID                                   | App                                  | Scenario                | Source Type            | Captured At              | Platform                           | Memory                                   | Notes                                                                                                                                                                                                                                    |
+| ------------------------------------ | ------------------------------------ | ----------------------- | ---------------------- | ------------------------ | ---------------------------------- | ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `web-4096-baseline-2026-07-06`       | Saier Web (@saier/core tiled engine) | `S2-active-4k-10layers` | `measured-engine-only` | 2026-07-06T08:29:40.721Z | Windows NT 10.0 x64 (Chromium 149) | 52.0 MiB engine (87.45 MiB browserBytes) | Extracted from latest.json (4096x4096, 32 strokes, 13140 dabs, 4 allocated tiles, 25-step undo cap). Engine buffers stay capped at 52.0 MiB with 0 B drift; browser shell overhead is measured separately via browserBytes (~87.45 MiB). |
+| `saier-studio-self-check-2026-12-10` | Saier Studio (headless self-check)   | `S1-idle-4k`            | `measured-process-rss` | 2026-12-10T12:19:05.248Z | win32 10.0.22631 (x64)             | 208.67 MiB peak                          | Measured via Win32 K32GetProcessMemoryInfo PeakWorkingSetSize (8192x8192 Vulkan, NVIDIA GeForce RTX 4080).                                                                                                                               |
 
 ## Record Your Own Measurements
 
@@ -54,6 +55,6 @@ pnpm perf:memory --report
 pnpm perf:memory --sample-process saier-studio --app "Saier Studio" --scenario S1-idle-4k --duration 10 --save
 pnpm perf:memory --sample-process "Clip Studio Paint" --app "CSP" --scenario S2-active-4k-10layers --duration 10 --save
 
-# Measure Saier Studio headless self-check peak RSS
+# Measure Saier Studio headless self-check peak RSS / Working Set
 pnpm perf:memory --run-saier-self-check --save
 ```

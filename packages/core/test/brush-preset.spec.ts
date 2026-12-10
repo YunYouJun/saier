@@ -74,6 +74,8 @@ describe('brush presets', () => {
       persistence: 0.7,
       wetEdge: 0.5,
       density: 0.8,
+      pigmentMix: 1,
+      pigmentLuminancePreserve: 0.3,
       paperTextureId: 'cold-press',
       paperTextureStrength: 0.35,
       sizeCurve: [
@@ -93,6 +95,8 @@ describe('brush presets', () => {
       persistence: 0.7,
       wetEdge: 0.5,
       density: 0.8,
+      pigmentMix: 1,
+      pigmentLuminancePreserve: 0.3,
       paperTextureId: 'cold-press',
       paperTextureStrength: 0.35,
       tags: ['wash'],
@@ -181,6 +185,18 @@ describe('brush presets', () => {
       engineLabel: 'External Trace',
       experimental: true,
     })
+
+    const pigmentSummary = toBrushPresetSummary({
+      ...preset,
+      pigmentMix: 0,
+      pigmentLuminancePreserve: 0.3,
+    }, engineRegistry)
+    expect(pigmentSummary.pigmentMix).toBe(0)
+    expect(pigmentSummary.pigmentLuminancePreserve).toBe(0.3)
+
+    const legacySummary = toBrushPresetSummary(preset, engineRegistry)
+    expect('pigmentMix' in legacySummary).toBe(false)
+    expect('pigmentLuminancePreserve' in legacySummary).toBe(false)
   })
 
   it('reports missing P9 engines without falling back to builtins', () => {

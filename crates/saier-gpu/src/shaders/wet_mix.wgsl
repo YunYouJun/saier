@@ -12,8 +12,8 @@ struct WetMixParams {
     strength: f32,
     blending: f32,
     dilution: f32,
-    _pad0: u32,
-    _pad1: u32,
+    pigment_mix: f32,
+    pigment_luminance_preserve: f32,
     _pad2: u32,
     paint_load: vec4<f32>,
 };
@@ -323,27 +323,65 @@ fn sample_and_mix_bucket(@builtin(local_invocation_index) tid: u32) {
         if (load_alpha > 0.0) {
             let pickup_w = (1.0 - load_alpha) * blending;
             let total_w = max(load_alpha + pickup_w * sampled.a, 1e-6);
-            bucket = vec4<f32>(
-                clamp((params.paint_load.rgb * load_alpha + sampled.rgb * sampled.a * pickup_w) / total_w, vec3<f32>(0.0), vec3<f32>(1.0)),
-                clamp(load_alpha + sampled.a * pickup_w, 0.0, 1.0),
-            );
+            if (params.pigment_mix <= 1e-4) {
+                bucket = vec4<f32>(
+                    clamp((params.paint_load.rgb * load_alpha + sampled.rgb * sampled.a * pickup_w) / total_w, vec3<f32>(0.0), vec3<f32>(1.0)),
+                    clamp(load_alpha + sampled.a * pickup_w, 0.0, 1.0),
+                );
+            } else {
+                let w_b = pickup_w * sampled.a;
+                let t = clamp(w_b / total_w, 0.0, 1.0);
+                let rgb = mix_linear_rgb_with_pigment(
+                    params.paint_load.rgb,
+                    sampled.rgb,
+                    t,
+                    params.pigment_mix,
+                    params.pigment_luminance_preserve,
+                );
+                bucket = vec4<f32>(
+                    rgb,
+                    clamp(load_alpha + sampled.a * pickup_w, 0.0, 1.0),
+                );
+            }
         } else {
             bucket = sampled;
         }
         wet_state_rw.initialized = 1u;
     } else {
-        let prev_p = vec4<f32>(bucket.rgb * bucket.a, bucket.a);
-        let samp_p = vec4<f32>(sampled.rgb * sampled.a, sampled.a);
         let pickup_ratio = (1.0 - p) * blending;
         let keep_ratio = 1.0 - pickup_ratio;
-        let mix_a = prev_p.a * keep_ratio + samp_p.a * pickup_ratio;
-        if (mix_a > 1e-6) {
-            bucket = vec4<f32>(
-                clamp((prev_p.rgb * keep_ratio + samp_p.rgb * pickup_ratio) / mix_a, vec3<f32>(0.0), vec3<f32>(1.0)),
-                clamp(mix_a, 0.0, 1.0),
-            );
+        if (params.pigment_mix <= 1e-4) {
+            let prev_p = vec4<f32>(bucket.rgb * bucket.a, bucket.a);
+            let samp_p = vec4<f32>(sampled.rgb * sampled.a, sampled.a);
+            let mix_a = prev_p.a * keep_ratio + samp_p.a * pickup_ratio;
+            if (mix_a > 1e-6) {
+                bucket = vec4<f32>(
+                    clamp((prev_p.rgb * keep_ratio + samp_p.rgb * pickup_ratio) / mix_a, vec3<f32>(0.0), vec3<f32>(1.0)),
+                    clamp(mix_a, 0.0, 1.0),
+                );
+            } else {
+                bucket = vec4<f32>(0.0);
+            }
         } else {
-            bucket = vec4<f32>(0.0);
+            let w_a = bucket.a * keep_ratio;
+            let w_b = sampled.a * pickup_ratio;
+            let mix_a = w_a + w_b;
+            if (mix_a > 1e-6) {
+                let t = clamp(w_b / mix_a, 0.0, 1.0);
+                let rgb = mix_linear_rgb_with_pigment(
+                    bucket.rgb,
+                    sampled.rgb,
+                    t,
+                    params.pigment_mix,
+                    params.pigment_luminance_preserve,
+                );
+                bucket = vec4<f32>(
+                    rgb,
+                    clamp(mix_a, 0.0, 1.0),
+                );
+            } else {
+                bucket = vec4<f32>(0.0);
+            }
         }
 
         if (load_alpha > 0.0) {
@@ -351,10 +389,23 @@ fn sample_and_mix_bucket(@builtin(local_invocation_index) tid: u32) {
             let cur_a = bucket.a;
             let out_a = clamp(max(cur_a * (1.0 - inject_w) + load_alpha * inject_w, load_alpha * (1.0 - dilution * 0.5)), 0.0, 1.0);
             let denom = max(cur_a * (1.0 - inject_w) + load_alpha * inject_w, 1e-6);
-            bucket = vec4<f32>(
-                clamp((bucket.rgb * cur_a * (1.0 - inject_w) + params.paint_load.rgb * load_alpha * inject_w) / denom, vec3<f32>(0.0), vec3<f32>(1.0)),
-                out_a,
-            );
+            if (params.pigment_mix <= 1e-4) {
+                bucket = vec4<f32>(
+                    clamp((bucket.rgb * cur_a * (1.0 - inject_w) + params.paint_load.rgb * load_alpha * inject_w) / denom, vec3<f32>(0.0), vec3<f32>(1.0)),
+                    out_a,
+                );
+            } else {
+                let w_b_inj = load_alpha * inject_w;
+                let t = clamp(w_b_inj / denom, 0.0, 1.0);
+                let rgb = mix_linear_rgb_with_pigment(
+                    bucket.rgb,
+                    params.paint_load.rgb,
+                    t,
+                    params.pigment_mix,
+                    params.pigment_luminance_preserve,
+                );
+                bucket = vec4<f32>(rgb, out_a);
+            }
         }
     }
 
@@ -485,17 +536,31 @@ fn stamp_mixed_dab(@builtin(global_invocation_id) gid: vec3<u32>) {
     let px_idx = slot * 65536u + ly * 256u + lx;
     let dst = unpack_u16x4(working_tiles_rw[px_idx]);
 
-    let src_rgb = clamp(mixed.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * alpha;
-    let inv_a = 1.0 - alpha;
     let eff_lock = (params.lock_alpha != 0u) || (params.keep_opacity != 0u);
     var out_px: vec4<f32>;
-    if (eff_lock) {
-        if (dst.a <= 0.0) {
+    if (params.pigment_mix > 1e-4) {
+        if (eff_lock && dst.a <= 0.0) {
             return;
         }
-        out_px = vec4<f32>(src_rgb * dst.a + dst.rgb * inv_a, dst.a);
+        out_px = composite_pigment_over_premul(
+            dst,
+            mixed.rgb,
+            alpha,
+            eff_lock,
+            params.pigment_mix,
+            params.pigment_luminance_preserve,
+        );
     } else {
-        out_px = vec4<f32>(src_rgb + dst.rgb * inv_a, alpha + dst.a * inv_a);
+        let src_rgb = clamp(mixed.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * alpha;
+        let inv_a = 1.0 - alpha;
+        if (eff_lock) {
+            if (dst.a <= 0.0) {
+                return;
+            }
+            out_px = vec4<f32>(src_rgb * dst.a + dst.rgb * inv_a, dst.a);
+        } else {
+            out_px = vec4<f32>(src_rgb + dst.rgb * inv_a, alpha + dst.a * inv_a);
+        }
     }
     working_tiles_rw[px_idx] = pack_u16x4(out_px);
 }

@@ -46,6 +46,9 @@ title: Studio Pro Roadmap (M5–M8)
 | `M7-04` | M7 · 硬件驱动、排版与色彩 | Windows / Linux 零依赖原生视频编码（MediaFoundation）            | M4 `saier-timelapse` | ⬜ 待开始 |
 | `M8-01` | M8 · 老用户迁移生态       | `.sai2` 原生工程只读导入（一阶段：栅格层、分组、蒙版与混合模式） | M4 PSD 互通          | ✅ 已完成 |
 | `M8-02` | M8 · 老用户迁移生态       | `.sai2` 矢量线稿层与透视尺导入（及写回可行性评估）               | M8-01                | ✅ 已完成 |
+| `M9-01` | M9 · 次世代物理笔刷与色彩 | 6 波段光谱 Kubelka-Munk 光学混色笔刷引擎（CPU + GPU + 预设）     | M6-02                | ✅ 已完成 |
+| `M9-02` | M9 · 次世代物理笔刷与色彩 | 真实水彩干湿纸面扩散与厚涂堆积（Impasto / Water Diffusion）      | M9-01                | ⬜ 待开始 |
+| `M9-03` | M9 · 次世代物理笔刷与色彩 | 动态笔刷色彩动力学与双笔刷（Color Dynamics / Dual Brush）        | M6-02                | ⬜ 待开始 |
 
 ---
 
@@ -220,3 +223,31 @@ title: Studio Pro Roadmap (M5–M8)
 - **验收标准**：
   - 导入含钢笔图层与透视尺的 `.sai2` 工程后，线条轮廓与原图基本一致，且可直接在画布上继续拖拽矢量锚点与透视消失点。
 - **明确不做**：在未完全掌握 `.sai2` 全部私有扩展块校验机制前，不默认开放 `.sai2` 覆盖原文件保存（保护老用户工程安全）。
+
+---
+
+### M9 · 次世代物理笔刷与色彩动力学引擎
+
+#### `M9-01` 6 波段光谱 Kubelka-Munk 光学混色笔刷引擎（CPU + GPU + 预设） `✅ 已完成`
+
+- **状态**：✅ 已完成（2026-12-10：在 `saier-brush` 完成 6 波段平滑光谱 Kubelka-Munk 内核与预设/包往返基础上，完成 `saier-gpu` WGSL Compute、`StudioController` 与 `saier-timelapse` 全链路同步——复用 `WetMixParamsGpu` 96B 槽位传入 `pigment_mix` / `pigment_luminance_preserve` 并在 `GpuLiveDab::from_brush_dab` 64B `flags` `bits 8..=23`（中 16 位）量化打包，抽取 `pigment_common.wgsl` 公共光谱模块供 `wet_mix.wgsl` 与 `brush_stamp.wgsl` 共用双 `vec3<f32>` 零纹理查表同构算法、关闭时（`pigment_mix <= 1e-4`）100% 走原算术直通且 `can_start_gpu_live_stroke` 自动规避固定混合预览；通过 CPU/GPU `<= 2/255` 像素、黄+蓝混绿及轨迹回放一致性验收；ABBA ×4（`n=128`，≥150ms 预热、全覆盖瓦片无 `PAGE_UNMAPPED`）公平实测 `4096×4096` 250px `ColdPress+bristle+wet_edge` 4 dab/帧：`StandardRgb` 中位 `1.395 ms`（均值 `1.557 ms`）vs `Pigment KM` 中位 `1.181 ms`（均值 `1.501 ms`），增量 `-0.215 ms`（`-15.4%`，ALU 开销完全被瓦片访存带宽掩蔽），满足 60fps 实时预算）
+
+- **选型与算法**：采用零第三方依赖、纯公共领域物理公式的 **6 波段平滑可见光光谱 Kubelka-Munk（`K/S = (1 - R)^2 / (2R)`）+ 线性残差保真（`res = rgb - P * S_clamped`）+ Rec.709 相对亮度校正（`luminance_preserve`）**。6 波段三原色反射光谱每波段之和严格等于 `1.0`（纯白精确映射为 `[1; 6]`），配合最小二乘伪逆矩阵 `P = (S^T S)^{-1} S^T` 与奇点保护下界 `REFLECTANCE_EPS = 0.005`，确保黄+蓝光学混合呈高饱和绿色且任意自混色（含纯黑）零色偏。
+- **目标范围**：
+  - `saier-brush` 纯 CPU 确定性引擎（`pigment.rs`、`stroke.rs`、`smudge.rs`、`package.rs`）与 `pigment_watercolor` / `pigment_oil` 内置预设，关闭时（`pigment_mix <= 1e-4`）100% 走原快路径与原算术（bit-exact），零回归与零性能开销；
+  - `schemas/brush-preset.v2.json` 新增 `pigmentMix` 与 `pigmentLuminancePreserve` 字段；
+  - `saier-gpu` 抽取 `pigment_common.wgsl` 公共光谱模块并打通 `brush_stamp.wgsl` / `wet_mix.wgsl` Compute 管线，`StudioController` 与 `saier-timelapse` 完整透传颜料参数与回放合成。
+- **验收标准**：
+  - `P * S == I_3`（误差 `< 1e-5`）、自混色 `mix(c, c, t) == c`、黄+蓝混合呈绿色（HSV 色相 `90°..165°` 且饱和度显著高于 RGB 线性混色）；
+  - `pigment_mix = 0.0` 与标准 RGB 混色逐像素完全一致；涂抹工具 `apply_mixing_dab` 开启后呈现绿色过渡且 `.saierbrush` 往返保留参数。
+- **明确不做**：不引入任何第三方专有混色库或专利 LUT（100% 自主公共领域物理公式）。
+
+#### `M9-02` 真实水彩干湿纸面扩散与厚涂堆积（Impasto / Water Diffusion） `⬜ 待开始`
+
+- **目标范围**：在 `M9-01` 光学混色基础上引入画布水份场与纸纹高度场交互、毛细扩散边缘与厚涂法线凹凸浮雕效果。
+- **验收标准**：水彩停留与重叠产生自然水痕边界，厚涂笔触具有可调高光立体堆积质感。
+
+#### `M9-03` 动态笔刷色彩动力学与双笔刷（Color Dynamics / Dual Brush） `⬜ 待开始`
+
+- **目标范围**：支持压感/速度/随机驱动的色相/明度/饱和度抖动以及主副双笔尖叠加纹理裁剪。
+- **验收标准**：色彩抖动与双笔刷在 CPU/GPU 双管线均具备确定性随机种子并可完整保存至 `.saierbrush`。

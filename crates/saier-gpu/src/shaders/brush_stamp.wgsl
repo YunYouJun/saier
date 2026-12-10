@@ -277,9 +277,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             continue;
         }
 
+        let pm_u8 = (dab.flags >> 8u) & 0xffu;
         if (is_erase) {
             let keep = 1.0 - alpha;
             dst = dst * keep;
+        } else if (pm_u8 != 0u) {
+            let pigment_mix = f32(pm_u8) / 255.0;
+            let lum_preserve = f32((dab.flags >> 16u) & 0xffu) / 255.0;
+            if (lock_alpha && dst.a <= 0.0) {
+                continue;
+            }
+            dst = composite_pigment_over_premul(
+                dst,
+                vec3<f32>(dab.r, dab.g, dab.b),
+                alpha,
+                lock_alpha,
+                pigment_mix,
+                lum_preserve,
+            );
         } else {
             let src_rgb = clamp(vec3<f32>(dab.r, dab.g, dab.b), vec3<f32>(0.0), vec3<f32>(1.0)) * alpha;
             let inv_a = 1.0 - alpha;

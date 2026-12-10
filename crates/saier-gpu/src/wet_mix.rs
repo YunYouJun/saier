@@ -44,8 +44,8 @@ struct WetMixParamsGpu {
     strength: f32,
     blending: f32,
     dilution: f32,
-    _pad0: u32,
-    _pad1: u32,
+    pigment_mix: f32,
+    pigment_luminance_preserve: f32,
     _pad2: u32,
     paint_load: [f32; 4],
 }
@@ -100,7 +100,14 @@ impl WetMixPipelines {
     pub(crate) fn new(device: &wgpu::Device) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("saier-wet-mix-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/wet_mix.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(
+                    include_str!("shaders/pigment_common.wgsl"),
+                    "\n",
+                    include_str!("shaders/wet_mix.wgsl"),
+                )
+                .into(),
+            ),
         });
 
         let step_align = device.limits().min_uniform_buffer_offset_alignment.max(1) as usize;
@@ -564,8 +571,8 @@ impl GpuWetMixSession {
             strength: config.strength,
             blending: config.blending,
             dilution: config.dilution,
-            _pad0: 0,
-            _pad1: 0,
+            pigment_mix: config.pigment_mix.clamp(0.0, 1.0),
+            pigment_luminance_preserve: config.pigment_luminance_preserve.clamp(0.0, 1.0),
             _pad2: 0,
             paint_load: config.paint_load,
         };

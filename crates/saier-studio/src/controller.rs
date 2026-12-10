@@ -11,7 +11,7 @@ use saier_brush::{
     touched_tile_range_for_disk, transform_tilt_to_doc, transform_vector_stroke, BrushDab,
     BrushPreset, BrushTextureKind, CustomBrushTip, DabGenerator, GlobalPressureCurve, LiquifyMode,
     LiquifyParams, PressureCurvePreset, SmudgeConfig, SmudgeState, Stabilizer, StrokePoint,
-    StrokePredictor, VectorEraseMode, VectorRasterLimits,
+    StrokePredictor, VectorEraseMode, VectorRasterLimits, DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
 };
 use saier_command::{
     AuthorKind, CommitId, DocumentStore, KernelCommand, LiveStrokeSession, NodeKind,
@@ -487,6 +487,8 @@ pub struct StudioViewModel {
     pub brush_min_density: f32,
     pub brush_blending: f32,
     pub brush_keep_opacity: bool,
+    pub brush_pigment_mix: f32,
+    pub brush_pigment_luminance_preserve: f32,
     pub brush_tilt_size: f32,
     pub brush_tilt_roundness: f32,
     pub brush_tilt_angle_follow: f32,
@@ -766,6 +768,8 @@ pub enum StudioAction {
     SetBrushBlending(f32),
     SetBrushColorAmount(f32),
     SetBrushKeepOpacity(bool),
+    SetBrushPigmentMix(f32),
+    SetBrushPigmentLuminancePreserve(f32),
     SetBrushTiltSize(f32),
     SetBrushTiltRoundness(f32),
     SetBrushTiltAngleFollow(f32),
@@ -2137,6 +2141,8 @@ struct ToolBrushProfile {
     blending: f32,
     color_amount: f32,
     keep_opacity: bool,
+    pigment_mix: f32,
+    pigment_luminance_preserve: f32,
     tilt_size: f32,
     tilt_roundness: f32,
     tilt_angle_follow: f32,
@@ -2171,6 +2177,8 @@ impl ToolBrushProfile {
                     blending: 0.0,
                     color_amount: 1.0,
                     keep_opacity: false,
+                    pigment_mix: p.pigment_mix,
+                    pigment_luminance_preserve: p.pigment_luminance_preserve,
                     tilt_size: p.tilt_size,
                     tilt_roundness: p.tilt_roundness,
                     tilt_angle_follow: p.tilt_angle_follow,
@@ -2202,6 +2210,8 @@ impl ToolBrushProfile {
                     blending: 0.0,
                     color_amount: 1.0,
                     keep_opacity: false,
+                    pigment_mix: p.pigment_mix,
+                    pigment_luminance_preserve: p.pigment_luminance_preserve,
                     tilt_size: p.tilt_size,
                     tilt_roundness: p.tilt_roundness,
                     tilt_angle_follow: p.tilt_angle_follow,
@@ -2233,6 +2243,8 @@ impl ToolBrushProfile {
                     blending: 0.65,
                     color_amount: 1.0,
                     keep_opacity: false,
+                    pigment_mix: p.pigment_mix,
+                    pigment_luminance_preserve: p.pigment_luminance_preserve,
                     tilt_size: p.tilt_size,
                     tilt_roundness: p.tilt_roundness,
                     tilt_angle_follow: p.tilt_angle_follow,
@@ -2264,6 +2276,8 @@ impl ToolBrushProfile {
                     blending: 0.0,
                     color_amount: 1.0,
                     keep_opacity: false,
+                    pigment_mix: p.pigment_mix,
+                    pigment_luminance_preserve: p.pigment_luminance_preserve,
                     tilt_size: p.tilt_size,
                     tilt_roundness: p.tilt_roundness,
                     tilt_angle_follow: p.tilt_angle_follow,
@@ -2293,6 +2307,8 @@ impl ToolBrushProfile {
                 blending: 1.0,
                 color_amount: 1.0,
                 keep_opacity: false,
+                pigment_mix: 0.0,
+                pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
                 tilt_size: 0.0,
                 tilt_roundness: 0.0,
                 tilt_angle_follow: 0.0,
@@ -2321,6 +2337,8 @@ impl ToolBrushProfile {
                 blending: 0.0,
                 color_amount: 1.0,
                 keep_opacity: false,
+                pigment_mix: 0.0,
+                pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
                 tilt_size: 0.0,
                 tilt_roundness: 0.0,
                 tilt_angle_follow: 0.0,
@@ -2349,6 +2367,8 @@ impl ToolBrushProfile {
                 blending: 0.0,
                 color_amount: 1.0,
                 keep_opacity: false,
+                pigment_mix: 0.0,
+                pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
                 tilt_size: 0.0,
                 tilt_roundness: 0.0,
                 tilt_angle_follow: 0.0,
@@ -2377,6 +2397,8 @@ impl ToolBrushProfile {
                 blending: 0.0,
                 color_amount: 1.0,
                 keep_opacity: false,
+                pigment_mix: 0.0,
+                pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
                 tilt_size: 0.0,
                 tilt_roundness: 0.0,
                 tilt_angle_follow: 0.0,
@@ -2405,6 +2427,8 @@ impl ToolBrushProfile {
                 blending: 0.0,
                 color_amount: 1.0,
                 keep_opacity: false,
+                pigment_mix: 0.0,
+                pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
                 tilt_size: 0.0,
                 tilt_roundness: 0.0,
                 tilt_angle_follow: 0.0,
@@ -2501,6 +2525,9 @@ pub struct StudioController {
     brush_blending: f32,
     brush_color_amount: f32,
     brush_keep_opacity: bool,
+    brush_pigment_mix: f32,
+    brush_pigment_luminance_preserve: f32,
+    brush_package_path: PathBuf,
     brush_tilt_size: f32,
     brush_tilt_roundness: f32,
     brush_tilt_angle_follow: f32,
@@ -2909,6 +2936,9 @@ impl StudioController {
             brush_blending: 0.0,
             brush_color_amount: 1.0,
             brush_keep_opacity: false,
+            brush_pigment_mix: 0.0,
+            brush_pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+            brush_package_path: PathBuf::from(DEFAULT_BRUSH_PACKAGE_PATH),
             brush_tilt_size: 0.0,
             brush_tilt_roundness: 0.0,
             brush_tilt_angle_follow: 0.0,
@@ -3645,6 +3675,8 @@ impl StudioController {
                 blending: self.brush_blending,
                 color_amount: self.brush_color_amount,
                 keep_opacity: self.brush_keep_opacity,
+                pigment_mix: self.brush_pigment_mix,
+                pigment_luminance_preserve: self.brush_pigment_luminance_preserve,
                 tilt_size: self.brush_tilt_size,
                 tilt_roundness: self.brush_tilt_roundness,
                 tilt_angle_follow: self.brush_tilt_angle_follow,
@@ -3678,6 +3710,8 @@ impl StudioController {
             self.brush_blending = prof.blending;
             self.brush_color_amount = prof.color_amount;
             self.brush_keep_opacity = prof.keep_opacity;
+            self.brush_pigment_mix = prof.pigment_mix;
+            self.brush_pigment_luminance_preserve = prof.pigment_luminance_preserve;
             self.brush_tilt_size = prof.tilt_size;
             self.brush_tilt_roundness = prof.tilt_roundness;
             self.brush_tilt_angle_follow = prof.tilt_angle_follow;
@@ -5956,6 +5990,8 @@ impl StudioController {
             brush_min_density: self.brush_min_density,
             brush_blending: self.brush_blending,
             brush_keep_opacity: self.brush_keep_opacity,
+            brush_pigment_mix: self.brush_pigment_mix,
+            brush_pigment_luminance_preserve: self.brush_pigment_luminance_preserve,
             brush_tilt_size: self.brush_tilt_size,
             brush_tilt_roundness: self.brush_tilt_roundness,
             brush_tilt_angle_follow: self.brush_tilt_angle_follow,
@@ -6458,6 +6494,14 @@ impl StudioController {
                 self.brush_keep_opacity = on;
                 self.save_active_tool_profile();
             }
+            StudioAction::SetBrushPigmentMix(v) => {
+                self.brush_pigment_mix = v.clamp(0.0, 1.0);
+                self.save_active_tool_profile();
+            }
+            StudioAction::SetBrushPigmentLuminancePreserve(v) => {
+                self.brush_pigment_luminance_preserve = v.clamp(0.0, 1.0);
+                self.save_active_tool_profile();
+            }
             StudioAction::SetBrushTiltSize(v) => {
                 self.brush_tilt_size = v.clamp(0.0, 2.0);
                 self.brush_tilt_overridden = true;
@@ -6556,6 +6600,9 @@ impl StudioController {
                     self.brush_blending = preset.blending.clamp(0.0, 1.0);
                     self.brush_color_amount = preset.color_amount.clamp(0.0, 1.0);
                     self.brush_keep_opacity = preset.keep_opacity;
+                    self.brush_pigment_mix = preset.pigment_mix.clamp(0.0, 1.0);
+                    self.brush_pigment_luminance_preserve =
+                        preset.pigment_luminance_preserve.clamp(0.0, 1.0);
                     self.brush_tilt_size = preset.tilt_size.clamp(0.0, 2.0);
                     self.brush_tilt_roundness = preset.tilt_roundness.clamp(0.0, 1.0);
                     self.brush_tilt_angle_follow = preset.tilt_angle_follow.clamp(0.0, 1.0);
@@ -6718,17 +6765,19 @@ impl StudioController {
             StudioAction::ExportBrushPackage => {
                 let preset = self.current_preset();
                 let tip = self.custom_tips.get(&self.active_tip_id);
+                let pkg_path = self.brush_package_path.clone();
                 match export_single_preset_package(&preset, tip)
                     .map_err(|e| e.to_string())
                     .and_then(|json| {
-                        std::fs::write(DEFAULT_BRUSH_PACKAGE_PATH, &json)
+                        std::fs::write(&pkg_path, &json)
                             .map(|()| json.len())
                             .map_err(|e| e.to_string())
                     }) {
                     Ok(bytes) => {
                         self.status_message = format!(
-                            "{}: {DEFAULT_BRUSH_PACKAGE_PATH} ({:.1} KB)",
+                            "{}: {} ({:.1} KB)",
                             loc.pick("已导出笔刷包", "Exported brush package"),
+                            pkg_path.display(),
                             bytes as f64 / 1024.0
                         );
                     }
@@ -6741,7 +6790,8 @@ impl StudioController {
                 }
             }
             StudioAction::ImportBrushPackage => {
-                match std::fs::read_to_string(DEFAULT_BRUSH_PACKAGE_PATH)
+                let pkg_path = self.brush_package_path.clone();
+                match std::fs::read_to_string(&pkg_path)
                     .map_err(|e| e.to_string())
                     .and_then(|json| parse_brush_package_json(&json).map_err(|e| e.to_string()))
                 {
@@ -6766,6 +6816,9 @@ impl StudioController {
                             self.brush_blending = first.blending.clamp(0.0, 1.0);
                             self.brush_color_amount = first.color_amount.clamp(0.0, 1.0);
                             self.brush_keep_opacity = first.keep_opacity;
+                            self.brush_pigment_mix = first.pigment_mix.clamp(0.0, 1.0);
+                            self.brush_pigment_luminance_preserve =
+                                first.pigment_luminance_preserve.clamp(0.0, 1.0);
                             self.brush_tilt_size = first.tilt_size.clamp(0.0, 2.0);
                             self.brush_tilt_roundness = first.tilt_roundness.clamp(0.0, 1.0);
                             self.brush_tilt_angle_follow = first.tilt_angle_follow.clamp(0.0, 1.0);
@@ -12772,13 +12825,19 @@ impl StudioController {
                 ancestor_clip_groups: resolve_ancestor_clip_groups(&snap, NodeId(layer_id)),
             })
         });
+        let color_srgb = [
+            linear_to_srgb_f32(self.color[0]),
+            linear_to_srgb_f32(self.color[1]),
+            linear_to_srgb_f32(self.color[2]),
+            self.color[3].clamp(0.0, 1.0),
+        ];
         let overrides = self.build_tilt_brush_overrides(preset_id, radius);
         self.trajectory.record_stroke_complete(
             layer_id,
             None,
             None,
             preset_id,
-            self.color,
+            color_srgb,
             radius,
             opacity,
             hardness,
@@ -12989,6 +13048,8 @@ impl StudioController {
     }
 
     fn active_smudge_config(&self) -> SmudgeConfig {
+        let pigment_mix = self.brush_pigment_mix.clamp(0.0, 1.0);
+        let pigment_luminance_preserve = self.brush_pigment_luminance_preserve.clamp(0.0, 1.0);
         if self.tool == ActiveTool::Smudge {
             SmudgeConfig {
                 persistence: self.watercolor_persistence,
@@ -12997,6 +13058,8 @@ impl StudioController {
                 blending: 1.0,
                 dilution: 0.0,
                 keep_opacity: self.brush_keep_opacity,
+                pigment_mix,
+                pigment_luminance_preserve,
                 paint_load: [0.0, 0.0, 0.0, 0.0],
             }
         } else {
@@ -13014,6 +13077,8 @@ impl StudioController {
                 blending,
                 dilution: self.watercolor_dilution,
                 keep_opacity: self.brush_keep_opacity,
+                pigment_mix,
+                pigment_luminance_preserve,
                 paint_load: [self.color[0], self.color[1], self.color[2], load_a],
             }
         }
@@ -13062,6 +13127,8 @@ impl StudioController {
         preset.blending = self.brush_blending;
         preset.color_amount = self.brush_color_amount;
         preset.keep_opacity = self.brush_keep_opacity;
+        preset.pigment_mix = self.brush_pigment_mix.clamp(0.0, 1.0);
+        preset.pigment_luminance_preserve = self.brush_pigment_luminance_preserve.clamp(0.0, 1.0);
         if self.tool == ActiveTool::Watercolor || self.brush_blending > 0.001 {
             preset.dilution = self.watercolor_dilution;
             preset.persistence = self.watercolor_persistence;
@@ -13132,6 +13199,13 @@ impl StudioController {
                 .abs()
                 > 1e-3)
                 .then(|| encode_u8_unit(self.brush_tilt_texture_density)),
+            pigment_mix: ((self.brush_pigment_mix - base.pigment_mix).abs() > 1e-5)
+                .then(|| self.brush_pigment_mix.clamp(0.0, 1.0)),
+            pigment_luminance_preserve: ((self.brush_pigment_luminance_preserve
+                - base.pigment_luminance_preserve)
+                .abs()
+                > 1e-5)
+                .then(|| self.brush_pigment_luminance_preserve.clamp(0.0, 1.0)),
             ..Default::default()
         }
     }
@@ -21291,6 +21365,38 @@ impl StudioController {
         self.save_active_tool_profile();
     }
 
+    #[doc(hidden)]
+    pub fn set_brush_package_path_for_test(&mut self, path: PathBuf) {
+        self.brush_package_path = path;
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn current_preset_for_test(&self) -> BrushPreset {
+        self.current_preset()
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn active_smudge_config_for_test(&self) -> SmudgeConfig {
+        self.active_smudge_config()
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn can_start_gpu_live_stroke_for_test(&self, erase: bool) -> bool {
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return false;
+        };
+        self.can_start_gpu_live_stroke(&snap, erase)
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn trajectory_strokes_for_test(&self) -> &[saier_timelapse::RecordedStroke] {
+        self.trajectory.strokes()
+    }
+
     fn reset_gpu_live_stroke(&mut self) {
         self.gpu_live_stroke_active = false;
         self.gpu_live_stroke_dabs.clear();
@@ -22394,6 +22500,7 @@ impl StudioController {
                     | ActiveTool::Airbrush
             )
             || self.brush_blending > 0.001
+            || self.brush_pigment_mix > 1e-4
             || self.brush_radius < 16.0
         {
             return false;

@@ -58,6 +58,8 @@
     "persistence": { "type": "number", "minimum": 0, "maximum": 1 },
     "wetEdge": { "type": "number", "minimum": 0, "maximum": 1 },
     "density": { "type": "number", "minimum": 0, "maximum": 1 },
+    "pigmentMix": { "type": "number", "minimum": 0, "maximum": 1 },
+    "pigmentLuminancePreserve": { "type": "number", "minimum": 0, "maximum": 1 },
     "tiltSize": { "type": "number", "minimum": 0, "maximum": 2 },
     "tiltRoundness": { "type": "number", "minimum": 0, "maximum": 1 },
     "tiltAngleFollow": { "type": "number", "minimum": 0, "maximum": 1 },

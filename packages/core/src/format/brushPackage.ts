@@ -425,6 +425,8 @@ export function normalizeBrushPresetRecord(value: unknown): BrushPreset | undefi
     'persistence',
     'wetEdge',
     'density',
+    'pigmentMix',
+    'pigmentLuminancePreserve',
     'tiltSize',
     'tiltRoundness',
     'tiltAngleFollow',
@@ -447,6 +449,11 @@ export function normalizeBrushPresetRecord(value: unknown): BrushPreset | undefi
     if (val !== undefined)
       (preset as unknown as Record<string, unknown>)[field] = val
   }
+
+  if (preset.pigmentMix !== undefined)
+    preset.pigmentMix = clamp01(preset.pigmentMix)
+  if (preset.pigmentLuminancePreserve !== undefined)
+    preset.pigmentLuminancePreserve = clamp01(preset.pigmentLuminancePreserve)
 
   if (typeof record.angleFollow === 'boolean')
     preset.angleFollow = record.angleFollow

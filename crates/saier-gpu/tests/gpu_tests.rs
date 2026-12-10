@@ -4,7 +4,7 @@ use bytemuck::Zeroable;
 use saier_brush::{
     apply_liquify_dab, apply_mixing_dab, rasterize_dab_into_tile, rasterize_dab_into_tile_with_tip,
     BrushDab, BrushTextureKind, CustomBrushTexture, CustomBrushTip, LiquifyMode, LiquifyParams,
-    SmudgeConfig, SmudgeState,
+    SmudgeConfig, SmudgeState, DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
 };
 use saier_gpu::{
     coalesce_overlapping_rects, effective_physical_zoom, gpu_blend_mode_id, mip_dimensions,
@@ -145,6 +145,7 @@ fn wgsl_compute_brush_matches_cpu_rasterizer_parity() {
             wet_edge: 0.55,
             dilution: 0.15,
             binary_mode: false,
+            ..BrushDab::default()
         };
         let mut cpu_tex = TileBuffer::new_empty();
         rasterize_dab_into_tile_with_tip(&mut cpu_tex, coord, &dab, false, false, None, None, None);
@@ -188,6 +189,7 @@ fn wgsl_compute_brush_matches_cpu_rasterizer_parity() {
                 wet_edge: 0.35,
                 dilution: 0.1,
                 binary_mode: false,
+                ..BrushDab::default()
             },
             BrushDab {
                 x: 262.0,
@@ -205,6 +207,7 @@ fn wgsl_compute_brush_matches_cpu_rasterizer_parity() {
                 wet_edge: 0.35,
                 dilution: 0.1,
                 binary_mode: false,
+                ..BrushDab::default()
             },
         ];
         let coord0 = TileCoord { x: 0, y: 0 };
@@ -1342,6 +1345,7 @@ fn gpu_wet_mix_session_matches_cpu_mixing_parity() {
         blending: 0.65,
         dilution: 0.20,
         keep_opacity: false,
+        ..SmudgeConfig::default()
     };
     let stroke_dabs: Vec<BrushDab> = (0..12)
         .map(|i| BrushDab {
@@ -1360,6 +1364,7 @@ fn gpu_wet_mix_session_matches_cpu_mixing_parity() {
             wet_edge: 0.4,
             dilution: 0.20,
             binary_mode: false,
+            ..BrushDab::default()
         })
         .collect();
 
@@ -1418,6 +1423,7 @@ fn gpu_wet_mix_session_matches_cpu_mixing_parity() {
         blending: 1.0,
         dilution: 0.0,
         keep_opacity: true,
+        ..SmudgeConfig::default()
     };
     let mut cpu_active = HashMap::new();
     cpu_active.insert(TileCoord { x: 0, y: 0 }, seed0.clone());
@@ -1505,6 +1511,7 @@ fn present_renderer_textured_live_dab_and_wet_mix_blit_succeed() {
         wet_edge: 0.35,
         dilution: 0.0,
         binary_mode: false,
+        ..BrushDab::default()
     });
     let live_out = renderer.render_live_dab_offscreen_for_test(
         &engine.device,
@@ -1541,6 +1548,7 @@ fn present_renderer_textured_live_dab_and_wet_mix_blit_succeed() {
         blending: 0.5,
         dilution: 0.0,
         keep_opacity: false,
+        ..SmudgeConfig::default()
     };
     let mut session = engine.begin_wet_mix_session(cw, ch, cfg, false, false, None, None);
     let white_below = vec![255u8; (TILE_SIZE * TILE_SIZE * 4) as usize];
@@ -1610,6 +1618,7 @@ fn gpu_wet_mix_grows_past_64_tiles_without_validation_error() {
             blending: 0.6,
             dilution: 0.1,
             keep_opacity: false,
+            ..SmudgeConfig::default()
         };
         let mut session = engine.begin_wet_mix_session(CW, CH, cfg, false, sample_all, None, None);
         let mut uploaded = 0usize;
@@ -1795,6 +1804,7 @@ fn gpu_wet_mix_partial_edge_tile_matches_cpu() {
         blending: 0.65,
         dilution: 0.1,
         keep_opacity: false,
+        ..SmudgeConfig::default()
     };
     let dabs = [
         BrushDab {
@@ -2427,4 +2437,574 @@ fn gpu_filter_preview_uses_separate_x_and_y_scales_for_nonsquare_roi() {
         "bottom stripe of non-square ROI shifted/missing at (32, 232): {:?}",
         &out[idx..idx + 4]
     );
+}
+
+fn fill_solid_tile(rgba: [f32; 4]) -> TileBuffer {
+    let px = [
+        f32_to_u16(rgba[0] * rgba[3]),
+        f32_to_u16(rgba[1] * rgba[3]),
+        f32_to_u16(rgba[2] * rgba[3]),
+        f32_to_u16(rgba[3]),
+    ];
+    TileBuffer::from_raw_pixels(vec![px; (TILE_SIZE as usize) * (TILE_SIZE as usize)])
+        .expect("solid tile pixel count matches")
+}
+
+fn rgb_hsv_saturation(r: f32, g: f32, b: f32) -> f32 {
+    let max_c = r.max(g).max(b);
+    let min_c = r.min(g).min(b);
+    if max_c <= 1e-6 {
+        0.0
+    } else {
+        (max_c - min_c) / max_c
+    }
+}
+
+#[test]
+fn gpu_wet_mix_pigment_mode_matches_cpu_and_mixes_yellow_blue_to_green() {
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => e,
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+
+    let c0 = TileCoord { x: 0, y: 0 };
+    let c1 = TileCoord { x: 1, y: 0 };
+    let yellow_tile = fill_solid_tile([1.0, 0.85, 0.0, 1.0]);
+    let blue_tile = fill_solid_tile([0.0, 0.15, 0.95, 1.0]);
+
+    let dabs: Vec<BrushDab> = (0..16)
+        .map(|i| BrushDab {
+            x: 180.0 + (i as f32) * 10.0,
+            y: 128.0,
+            radius: 36.0,
+            opacity: 0.88,
+            hardness: 0.55,
+            color: [0.0, 0.15, 0.95, 1.0],
+            ..BrushDab::default()
+        })
+        .collect();
+
+    // Case A: Pure smudge sweeping left-to-right across yellow (0,0) -> blue (1,0) seam.
+    let km_smudge_cfg = SmudgeConfig {
+        persistence: 0.72,
+        strength: 0.88,
+        hardness: 0.55,
+        paint_load: [0.0, 0.0, 0.0, 0.0],
+        blending: 0.85,
+        dilution: 0.0,
+        keep_opacity: false,
+        pigment_mix: 1.0,
+        pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+    };
+    let rgb_smudge_cfg = SmudgeConfig {
+        pigment_mix: 0.0,
+        ..km_smudge_cfg
+    };
+
+    let mut cpu_km_tiles = HashMap::from([(c0, yellow_tile.clone()), (c1, blue_tile.clone())]);
+    let mut cpu_km_state = SmudgeState::new();
+    for dab in &dabs {
+        apply_mixing_dab(
+            &mut cpu_km_tiles,
+            None,
+            &mut cpu_km_state,
+            &km_smudge_cfg,
+            dab,
+            false,
+            None,
+            None,
+            None,
+        );
+    }
+
+    let mut gpu_km_session =
+        engine.begin_wet_mix_session(512, 256, km_smudge_cfg, false, false, None, None);
+    assert!(gpu_km_session.ensure_tile_uploaded(c0, Some(&yellow_tile), None, None));
+    assert!(gpu_km_session.ensure_tile_uploaded(c1, Some(&blue_tile), None, None));
+    gpu_km_session.submit_dabs(&dabs[..8]);
+    gpu_km_session.submit_dabs(&dabs[8..]);
+    let (gpu_km_vec, gpu_km_state) = gpu_km_session.finish_and_readback().unwrap();
+    let gpu_km_map: HashMap<TileCoord, TileBuffer> = gpu_km_vec.into_iter().collect();
+
+    assert!(gpu_km_state.initialized && cpu_km_state.initialized);
+    for ch in 0..4 {
+        assert!(
+            (gpu_km_state.bucket_rgba[ch] - cpu_km_state.bucket_rgba[ch]).abs() <= 0.02,
+            "KM smudge bucket mismatch ch={ch}: cpu={:?} gpu={:?}",
+            cpu_km_state.bucket_rgba,
+            gpu_km_state.bucket_rgba
+        );
+    }
+    // <= 2/255 in 16-bit (2 * 257 = 514).
+    assert_tile_parity(&cpu_km_tiles[&c0], &gpu_km_map[&c0], 514, "wet_mix_km_t0");
+    assert_tile_parity(&cpu_km_tiles[&c1], &gpu_km_map[&c1], 514, "wet_mix_km_t1");
+
+    // Reference standard RGB sweep on GPU for saturation comparison.
+    let mut gpu_rgb_session =
+        engine.begin_wet_mix_session(512, 256, rgb_smudge_cfg, false, false, None, None);
+    assert!(gpu_rgb_session.ensure_tile_uploaded(c0, Some(&yellow_tile), None, None));
+    assert!(gpu_rgb_session.ensure_tile_uploaded(c1, Some(&blue_tile), None, None));
+    gpu_rgb_session.submit_dabs(&dabs);
+    let (gpu_rgb_vec, _) = gpu_rgb_session.finish_and_readback().unwrap();
+    let gpu_rgb_map: HashMap<TileCoord, TileBuffer> = gpu_rgb_vec.into_iter().collect();
+
+    let mut green_pixels = 0usize;
+    let mut max_km_sat = 0.0_f32;
+    let mut max_sat_gain = 0.0_f32;
+    for lx in 0..48u32 {
+        let km_px = gpu_km_map[&c1].get_pixel(lx, 128);
+        let rgb_px = gpu_rgb_map[&c1].get_pixel(lx, 128);
+        let kr = u16_to_f32(km_px[0]);
+        let kg = u16_to_f32(km_px[1]);
+        let kb = u16_to_f32(km_px[2]);
+        let lr = u16_to_f32(rgb_px[0]);
+        let lg = u16_to_f32(rgb_px[1]);
+        let lb = u16_to_f32(rgb_px[2]);
+        if kg > kr + 0.05 && kg > kb + 0.05 {
+            green_pixels += 1;
+            let sat_km = rgb_hsv_saturation(kr, kg, kb);
+            let sat_rgb = rgb_hsv_saturation(lr, lg, lb);
+            max_km_sat = max_km_sat.max(sat_km);
+            max_sat_gain = max_sat_gain.max(sat_km - sat_rgb);
+        }
+    }
+    assert!(
+        green_pixels >= 12 && max_km_sat >= 0.45 && max_sat_gain >= 0.30,
+        "expected vivid green transition band across yellow/blue seam: green_pixels={green_pixels}, max_km_sat={max_km_sat:.3}, max_sat_gain={max_sat_gain:.3}"
+    );
+
+    // Case B: Watercolor paint_load + pigment_mix = 1.0 exercises all 3 bucket mix branches.
+    let wc_km_cfg = SmudgeConfig {
+        persistence: 0.65,
+        strength: 0.85,
+        hardness: 0.5,
+        paint_load: [0.0, 0.15, 0.95, 0.70],
+        blending: 0.65,
+        dilution: 0.15,
+        keep_opacity: false,
+        pigment_mix: 1.0,
+        pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+    };
+    let mut cpu_wc_tiles = HashMap::from([(c0, yellow_tile.clone()), (c1, blue_tile.clone())]);
+    let mut cpu_wc_state = SmudgeState::new();
+    for dab in &dabs {
+        apply_mixing_dab(
+            &mut cpu_wc_tiles,
+            None,
+            &mut cpu_wc_state,
+            &wc_km_cfg,
+            dab,
+            false,
+            None,
+            None,
+            None,
+        );
+    }
+    let mut gpu_wc_session =
+        engine.begin_wet_mix_session(512, 256, wc_km_cfg, false, false, None, None);
+    assert!(gpu_wc_session.ensure_tile_uploaded(c0, Some(&yellow_tile), None, None));
+    assert!(gpu_wc_session.ensure_tile_uploaded(c1, Some(&blue_tile), None, None));
+    gpu_wc_session.submit_dabs(&dabs);
+    let (gpu_wc_vec, gpu_wc_state) = gpu_wc_session.finish_and_readback().unwrap();
+    let gpu_wc_map: HashMap<TileCoord, TileBuffer> = gpu_wc_vec.into_iter().collect();
+    for ch in 0..4 {
+        assert!(
+            (gpu_wc_state.bucket_rgba[ch] - cpu_wc_state.bucket_rgba[ch]).abs() <= 0.02,
+            "KM watercolor bucket mismatch ch={ch}: cpu={:?} gpu={:?}",
+            cpu_wc_state.bucket_rgba,
+            gpu_wc_state.bucket_rgba
+        );
+    }
+    assert_tile_parity(
+        &cpu_wc_tiles[&c0],
+        &gpu_wc_map[&c0],
+        514,
+        "wet_mix_wc_km_t0",
+    );
+    assert_tile_parity(
+        &cpu_wc_tiles[&c1],
+        &gpu_wc_map[&c1],
+        514,
+        "wet_mix_wc_km_t1",
+    );
+}
+
+#[test]
+fn gpu_brush_stamp_pigment_overlay_matches_cpu() {
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => e,
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+
+    let coord = TileCoord { x: 0, y: 0 };
+    let yellow_base = fill_solid_tile([1.0, 0.85, 0.0, 1.0]);
+
+    let dab_km = BrushDab {
+        x: 128.0,
+        y: 128.0,
+        radius: 28.0,
+        opacity: 0.55,
+        hardness: 0.70,
+        color: [0.0, 0.15, 0.95, 1.0],
+        pigment_mix: 1.0,
+        pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+        ..BrushDab::default()
+    };
+    let dab_rgb = BrushDab {
+        pigment_mix: 0.0,
+        ..dab_km
+    };
+
+    let packed_km = GpuLiveDab::from_brush_dab(&dab_km);
+    assert_eq!((packed_km.flags >> 8) & 0xff, 255);
+    assert_eq!(
+        (packed_km.flags >> 16) & 0xff,
+        (DEFAULT_PIGMENT_LUMINANCE_PRESERVE * 255.0).round() as u32
+    );
+    let packed_rgb = GpuLiveDab::from_brush_dab(&dab_rgb);
+    assert_eq!((packed_rgb.flags >> 8) & 0xff, 0);
+
+    // 1. Pigment KM overlay on yellow base matches CPU and renders green.
+    let mut cpu_km = yellow_base.clone();
+    rasterize_dab_into_tile_with_tip(&mut cpu_km, coord, &dab_km, false, false, None, None, None);
+    let gpu_km = engine
+        .dispatch_brush_dabs_on_tile(&yellow_base, coord, &[dab_km], false, false)
+        .expect("WGSL brush_stamp pigment KM dispatch");
+    assert_tile_parity(&cpu_km, &gpu_km, 514, "brush_stamp_pigment_km");
+
+    // 2. Standard RGB overlay (pigment_mix = 0.0) matches CPU identically.
+    let mut cpu_rgb = yellow_base.clone();
+    rasterize_dab_into_tile_with_tip(
+        &mut cpu_rgb,
+        coord,
+        &dab_rgb,
+        false,
+        false,
+        None,
+        None,
+        None,
+    );
+    let gpu_rgb = engine
+        .dispatch_brush_dabs_on_tile(&yellow_base, coord, &[dab_rgb], false, false)
+        .expect("WGSL brush_stamp standard RGB dispatch");
+    assert_tile_parity(&cpu_rgb, &gpu_rgb, 256, "brush_stamp_pigment_off");
+
+    let c_km = gpu_km.get_pixel(128, 128);
+    let c_rgb = gpu_rgb.get_pixel(128, 128);
+    let (kr, kg, kb) = (
+        u16_to_f32(c_km[0]),
+        u16_to_f32(c_km[1]),
+        u16_to_f32(c_km[2]),
+    );
+    let (rr, rg, rb) = (
+        u16_to_f32(c_rgb[0]),
+        u16_to_f32(c_rgb[1]),
+        u16_to_f32(c_rgb[2]),
+    );
+    assert!(
+        kg > kr && kg > kb,
+        "expected KM overlay center to be green, got ({kr:.3}, {kg:.3}, {kb:.3})"
+    );
+    assert!(
+        rgb_hsv_saturation(kr, kg, kb) > rgb_hsv_saturation(rr, rg, rb) + 0.4,
+        "expected KM green saturation significantly higher than standard RGB ({kr:.3},{kg:.3},{kb:.3}) vs ({rr:.3},{rg:.3},{rb:.3})"
+    );
+
+    // 3. Also verify lock_alpha parity on semi-transparent yellow base.
+    let semi_yellow = fill_solid_tile([1.0, 0.85, 0.0, 0.6]);
+    let mut cpu_lock = semi_yellow.clone();
+    rasterize_dab_into_tile_with_tip(&mut cpu_lock, coord, &dab_km, false, true, None, None, None);
+    let gpu_lock = engine
+        .dispatch_brush_dabs_on_tile(&semi_yellow, coord, &[dab_km], false, true)
+        .expect("WGSL brush_stamp pigment KM lock_alpha dispatch");
+    assert_tile_parity(
+        &cpu_lock,
+        &gpu_lock,
+        514,
+        "brush_stamp_pigment_km_lock_alpha",
+    );
+}
+
+#[test]
+fn gpu_dab_packing_preserves_low_active_pigment_mix() {
+    let dab_low = BrushDab {
+        x: 128.0,
+        y: 128.0,
+        radius: 20.0,
+        opacity: 0.6,
+        hardness: 0.8,
+        color: [0.0, 0.15, 0.95, 1.0],
+        pigment_mix: 0.0019,
+        pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+        ..BrushDab::default()
+    };
+    let packed_low = GpuLiveDab::from_brush_dab(&dab_low);
+    assert_eq!(
+        (packed_low.flags >> 8) & 0xff,
+        1,
+        "low active pigment_mix=0.0019 (>1e-4) must pack to non-zero unorm8=1"
+    );
+
+    let dab_inactive = BrushDab {
+        pigment_mix: 0.0001,
+        ..dab_low
+    };
+    let packed_inactive = GpuLiveDab::from_brush_dab(&dab_inactive);
+    assert_eq!(
+        (packed_inactive.flags >> 8) & 0xff,
+        0,
+        "pigment_mix<=1e-4 must pack to 0"
+    );
+
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => e,
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+    let coord = TileCoord { x: 0, y: 0 };
+    let yellow_base = fill_solid_tile([1.0, 0.85, 0.0, 1.0]);
+    let mut cpu_low = yellow_base.clone();
+    rasterize_dab_into_tile_with_tip(
+        &mut cpu_low,
+        coord,
+        &dab_low,
+        false,
+        false,
+        None,
+        None,
+        None,
+    );
+    let gpu_low = engine
+        .dispatch_brush_dabs_on_tile(&yellow_base, coord, &[dab_low], false, false)
+        .expect("WGSL brush_stamp low active pigment dispatch");
+    assert_tile_parity(&cpu_low, &gpu_low, 514, "brush_stamp_low_active_pigment");
+}
+
+#[test]
+fn gpu_wet_mix_pigment_4k_250px_perf_overhead() {
+    use saier_brush::touched_tile_range_for_dab;
+    use std::time::{Duration, Instant};
+
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => e,
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+
+    const CW: u32 = 4096;
+    const CH: u32 = 4096;
+    const MEASURE_FRAMES: usize = 16;
+    const DABS_PER_FRAME: usize = 4;
+    const TX_RANGE: std::ops::RangeInclusive<i32> = 2..=12;
+    const TY_RANGE: std::ops::RangeInclusive<i32> = 3..=8;
+    const EXPECTED_SLOTS: usize = 11 * 6;
+
+    let tip = CustomBrushTip::builtin_by_id("bristle").unwrap();
+    let base_yellow = fill_solid_tile([1.0, 0.85, 0.0, 1.0]);
+    let below_white = vec![255u8; (TILE_SIZE * TILE_SIZE * 4) as usize];
+
+    let mut renderer = engine
+        .create_present_renderer(wgpu::TextureFormat::Bgra8UnormSrgb, CW, CH)
+        .unwrap();
+
+    let make_cfg = |pigment_mix: f32| SmudgeConfig {
+        persistence: 0.75,
+        strength: 0.90,
+        hardness: 0.50,
+        paint_load: [0.0, 0.15, 0.95, 0.75],
+        blending: 0.65,
+        dilution: 0.15,
+        keep_opacity: false,
+        pigment_mix,
+        pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+    };
+
+    let seed_session = |session: &mut saier_gpu::GpuWetMixSession| {
+        for ty in TY_RANGE {
+            for tx in TX_RANGE {
+                assert!(session.ensure_tile_uploaded(
+                    TileCoord { x: tx, y: ty },
+                    Some(&base_yellow),
+                    None,
+                    Some(&below_white)
+                ));
+            }
+        }
+        assert_eq!(session.resident_coords().len(), EXPECTED_SLOTS);
+        let _ = engine.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+    };
+
+    let make_frame_dabs = |f: usize, pigment_mix: f32| -> Vec<BrushDab> {
+        (0..DABS_PER_FRAME)
+            .map(|j| {
+                let step = f * DABS_PER_FRAME + j;
+                BrushDab {
+                    x: 720.0 + (step as f32) * 24.0,
+                    y: 1120.0 + (step as f32) * 8.0,
+                    radius: 125.0,
+                    opacity: 0.88,
+                    hardness: 0.50,
+                    color: [0.0, 0.15, 0.95, 1.0],
+                    texture_kind: BrushTextureKind::WatercolorColdPress,
+                    texture_strength: 0.65,
+                    texture_scale: 1.0,
+                    texture_edge_only: 0.35,
+                    roundness: 0.72,
+                    rotation: 0.3,
+                    wet_edge: 0.45,
+                    dilution: 0.15,
+                    binary_mode: false,
+                    pigment_mix,
+                    pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+                }
+            })
+            .collect()
+    };
+
+    // 1. Sufficient GPU warmup (>= 150ms continuous submissions) reusing the shared PresentRenderer.
+    {
+        let mut warm_session =
+            engine.begin_wet_mix_session(CW, CH, make_cfg(1.0), false, false, None, Some(&tip));
+        seed_session(&mut warm_session);
+        let warm_start = Instant::now();
+        let mut warm_frame = 0usize;
+        while warm_start.elapsed() < Duration::from_millis(150) || warm_frame < 6 {
+            let dabs = make_frame_dabs(warm_frame % MEASURE_FRAMES, 1.0);
+            if !renderer.is_tiled_atlas_mode() {
+                renderer.apply_wet_mix_for_test(
+                    &engine.device,
+                    &engine.queue,
+                    &mut warm_session,
+                    &dabs,
+                );
+            } else {
+                warm_session.submit_dabs(&dabs);
+            }
+            let _ = engine.device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            });
+            warm_frame += 1;
+        }
+        assert_eq!(warm_session.resident_coords().len(), EXPECTED_SLOTS);
+        let _ = warm_session.finish_and_readback().unwrap();
+    }
+
+    // 2. ABBA interleaved multi-round measurement: [0.0, 1.0, 1.0, 0.0] x 4 rounds.
+    let mut rgb_samples_ms = Vec::with_capacity(MEASURE_FRAMES * 8);
+    let mut km_samples_ms = Vec::with_capacity(MEASURE_FRAMES * 8);
+    for _round in 0..4 {
+        for &pigment_mix in &[0.0_f32, 1.0_f32, 1.0_f32, 0.0_f32] {
+            let mut session = engine.begin_wet_mix_session(
+                CW,
+                CH,
+                make_cfg(pigment_mix),
+                false,
+                false,
+                None,
+                Some(&tip),
+            );
+            seed_session(&mut session);
+
+            for f in 0..MEASURE_FRAMES {
+                let frame_dabs = make_frame_dabs(f, pigment_mix);
+                for dab in &frame_dabs {
+                    let (min_tx, max_tx, min_ty, max_ty) = touched_tile_range_for_dab(dab);
+                    for ty in min_ty..=max_ty {
+                        for tx in min_tx..=max_tx {
+                            assert!(
+                                session.has_tile(TileCoord { x: tx, y: ty }),
+                                "dab at ({}, {}) touched unmapped tile ({tx}, {ty}) causing PAGE_UNMAPPED early exit",
+                                dab.x,
+                                dab.y
+                            );
+                        }
+                    }
+                    let rot_pad = (dab.radius * 1.45).ceil() as i32 + 1;
+                    let pad_min_tx = (dab.x.floor() as i32 - rot_pad).div_euclid(TILE_SIZE as i32);
+                    let pad_max_tx = (dab.x.ceil() as i32 + rot_pad).div_euclid(TILE_SIZE as i32);
+                    let pad_min_ty = (dab.y.floor() as i32 - rot_pad).div_euclid(TILE_SIZE as i32);
+                    let pad_max_ty = (dab.y.ceil() as i32 + rot_pad).div_euclid(TILE_SIZE as i32);
+                    for ty in pad_min_ty..=pad_max_ty {
+                        for tx in pad_min_tx..=pad_max_tx {
+                            assert!(
+                                session.has_tile(TileCoord { x: tx, y: ty }),
+                                "rot_pad box touched unmapped tile ({tx}, {ty})"
+                            );
+                        }
+                    }
+                }
+
+                let t0 = Instant::now();
+                if !renderer.is_tiled_atlas_mode() {
+                    renderer.apply_wet_mix_for_test(
+                        &engine.device,
+                        &engine.queue,
+                        &mut session,
+                        &frame_dabs,
+                    );
+                } else {
+                    session.submit_dabs(&frame_dabs);
+                }
+                let _ = engine.device.poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                });
+                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(
+                    session.resident_coords().len(),
+                    EXPECTED_SLOTS,
+                    "slot_count drifted during submission (unexpected PAGE_UNMAPPED or eviction)"
+                );
+                if pigment_mix <= 1e-4 {
+                    rgb_samples_ms.push(elapsed_ms);
+                } else {
+                    km_samples_ms.push(elapsed_ms);
+                }
+            }
+            let _ = session.finish_and_readback().unwrap();
+        }
+    }
+
+    let stats = |samples: &mut Vec<f64>| -> (f64, f64) {
+        let mean = samples.iter().sum::<f64>() / (samples.len() as f64);
+        samples.sort_by(|a, b| a.total_cmp(b));
+        let mid = samples.len() / 2;
+        let median = if samples.len().is_multiple_of(2) {
+            (samples[mid - 1] + samples[mid]) * 0.5
+        } else {
+            samples[mid]
+        };
+        (median, mean)
+    };
+
+    let (rgb_med_ms, rgb_mean_ms) = stats(&mut rgb_samples_ms);
+    let (km_med_ms, km_mean_ms) = stats(&mut km_samples_ms);
+    let overhead_ms = km_med_ms - rgb_med_ms;
+    let overhead_pct = if rgb_med_ms > 1e-6 {
+        (overhead_ms / rgb_med_ms) * 100.0
+    } else {
+        0.0
+    };
+
+    println!(
+        "[perf] M9-01 4096x4096 250px ABBA x4 (4 dabs/frame, ColdPress+bristle+wet_edge, n={}): StandardRgb median={rgb_med_ms:.3} ms (mean={rgb_mean_ms:.3} ms) | PigmentKM median={km_med_ms:.3} ms (mean={km_mean_ms:.3} ms) | delta={overhead_ms:+.3} ms ({overhead_pct:+.1}%)",
+        rgb_samples_ms.len()
+    );
+
+    if std::env::var("SAIER_PERF_STRICT").is_ok() {
+        assert!(
+            km_med_ms < 50.0,
+            "4K 250px Pigment KM frame median {km_med_ms:.3} ms exceeded strict 50ms threshold"
+        );
+        assert!(
+            overhead_ms < 25.0,
+            "4K 250px Pigment KM overhead {overhead_ms:+.3} ms ({overhead_pct:+.1}%) exceeded strict budget"
+        );
+    }
 }

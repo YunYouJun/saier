@@ -794,6 +794,7 @@ fn mixing_dab_preserves_texture_wet_edge_tip_and_keep_opacity() {
         blending: 0.65,
         dilution: 0.2,
         keep_opacity: true,
+        ..SmudgeConfig::default()
     };
     apply_mixing_dab(
         &mut tiles_keep,
@@ -1390,4 +1391,217 @@ fn tilt_azimuth_side_shading_and_zero_tilt_compatibility() {
     );
     assert!((legacy_dabs[0].radius - 13.25).abs() < 1e-4);
     assert!((legacy_dabs[0].roundness - 0.725).abs() < 1e-4);
+}
+
+#[test]
+fn pigment_mix_zero_matches_standard_rgb_and_enabled_yields_green_transitions() {
+    use saier_brush::{
+        apply_mixing_dab, export_single_preset_package, mix_linear_rgb_with_pigment,
+        parse_brush_package_json, rasterize_dab_into_tile, BrushDab, BrushPreset, SmudgeConfig,
+        SmudgeState, DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+    };
+    use saier_scene::{f32_to_u16, u16_to_f32, TileBuffer, TileCoord};
+    use std::collections::HashMap;
+
+    // 1. Default built-in presets keep pigment_mix = 0.0, while new pigment presets enable it.
+    assert_eq!(BrushPreset::default_pen(6.0).pigment_mix, 0.0);
+    assert_eq!(BrushPreset::default_watercolor(8.0).pigment_mix, 0.0);
+    let pw = BrushPreset::from_id("pigment_watercolor", 8.0);
+    assert_eq!(pw.id, "pigment_watercolor");
+    assert!((pw.pigment_mix - 1.0).abs() < 1e-6);
+    assert!((pw.pigment_luminance_preserve - DEFAULT_PIGMENT_LUMINANCE_PRESERVE).abs() < 1e-6);
+
+    let po = BrushPreset::from_id("pigment_oil", 8.0);
+    assert_eq!(po.id, "pigment_oil");
+    assert_eq!(po.tip_id, "bristle");
+    assert!((po.pigment_mix - 1.0).abs() < 1e-6);
+    assert!((po.pigment_luminance_preserve - 0.30).abs() < 1e-6);
+
+    // 2. pigment_mix == 0.0 produces bit-identical pixel rasterization vs standard RGB compositing.
+    let coord = TileCoord { x: 0, y: 0 };
+    let mut base_tile = TileBuffer::new_empty();
+    let yellow_px = [
+        f32_to_u16(1.0),
+        f32_to_u16(0.85),
+        f32_to_u16(0.0),
+        f32_to_u16(1.0),
+    ];
+    for y in 40..88 {
+        for x in 40..88 {
+            base_tile.set_pixel(x, y, yellow_px);
+        }
+    }
+
+    let blue_dab_std = BrushDab {
+        x: 64.0,
+        y: 64.0,
+        radius: 14.0,
+        opacity: 0.5,
+        hardness: 0.7,
+        color: [0.0, 0.15, 0.95, 1.0],
+        pigment_mix: 0.0,
+        ..BrushDab::default()
+    };
+    let blue_dab_pigment = BrushDab {
+        pigment_mix: 1.0,
+        ..blue_dab_std
+    };
+
+    let mut tile_std = base_tile.clone();
+    rasterize_dab_into_tile(&mut tile_std, coord, &blue_dab_std, false, false);
+    // Also force the non-fast path with roundness=0.99 and verify pigment_mix=0.0 matches linear RGB.
+    let dab_non_fast_zero = BrushDab {
+        roundness: 0.99,
+        pigment_mix: 0.0,
+        ..blue_dab_std
+    };
+    let dab_non_fast_tiny = BrushDab {
+        pigment_mix: 1e-6,
+        ..dab_non_fast_zero
+    };
+    let mut tile_nf_zero = base_tile.clone();
+    let mut tile_nf_tiny = base_tile.clone();
+    rasterize_dab_into_tile(&mut tile_nf_zero, coord, &dab_non_fast_zero, false, false);
+    rasterize_dab_into_tile(&mut tile_nf_tiny, coord, &dab_non_fast_tiny, false, false);
+    assert_eq!(tile_nf_zero.content_hash(), tile_nf_tiny.content_hash());
+
+    // Yellow + 50% blue with pigment_mix=1.0 produces green-dominant center pixel.
+    let mut tile_pigment = base_tile.clone();
+    rasterize_dab_into_tile(&mut tile_pigment, coord, &blue_dab_pigment, false, false);
+    let center_std = tile_std.get_pixel(64, 64);
+    let center_km = tile_pigment.get_pixel(64, 64);
+    assert!(
+        u16_to_f32(center_km[1]) > u16_to_f32(center_km[0])
+            && u16_to_f32(center_km[1]) > u16_to_f32(center_km[2]),
+        "expected green-dominant center pixel for pigment composite over yellow: {center_km:?}"
+    );
+    assert!(
+        u16_to_f32(center_km[1]) > u16_to_f32(center_std[1]) + 0.05,
+        "expected KM green channel higher than linear RGB {center_std:?} vs {center_km:?}"
+    );
+
+    // Also verify mix_linear_rgb_with_pigment at 0.0 matches exact linear blend.
+    let lin = mix_linear_rgb_with_pigment([1.0, 0.85, 0.0], [0.0, 0.15, 0.95], 0.5, 0.0, 0.35);
+    assert!((lin[0] - 0.5).abs() < 1e-6);
+    assert!((lin[1] - 0.5).abs() < 1e-6);
+    assert!((lin[2] - 0.475).abs() < 1e-6);
+
+    // 3. apply_mixing_dab with pigment_mix=1.0 paints green transitions for both
+    //    (a) blue paint_load over yellow canvas, and (b) yellow paint_load over blue canvas.
+    let run_mixing_case = |bg_rgba: [f32; 4], load_rgba: [f32; 4]| -> [f32; 4] {
+        let mut tiles: HashMap<TileCoord, TileBuffer> = HashMap::new();
+        let mut t = TileBuffer::new_empty();
+        for y in 32..96 {
+            for x in 32..96 {
+                t.blend_pixel_over(x, y, bg_rgba, false);
+            }
+        }
+        tiles.insert(coord, t);
+
+        let cfg = SmudgeConfig {
+            persistence: 0.72,
+            strength: 0.9,
+            hardness: 0.6,
+            paint_load: load_rgba,
+            blending: 0.65,
+            dilution: 0.0,
+            keep_opacity: false,
+            pigment_mix: 1.0,
+            pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+        };
+        let mut state = SmudgeState::new();
+        for step in 0..3 {
+            let dab = BrushDab {
+                x: 56.0 + (step as f32) * 8.0,
+                y: 64.0,
+                radius: 12.0,
+                opacity: 0.9,
+                hardness: 0.6,
+                color: [load_rgba[0], load_rgba[1], load_rgba[2], 1.0],
+                ..BrushDab::default()
+            };
+            apply_mixing_dab(
+                &mut tiles, None, &mut state, &cfg, &dab, false, None, None, None,
+            );
+        }
+        let px = tiles[&coord].get_pixel(64, 64);
+        [
+            u16_to_f32(px[0]),
+            u16_to_f32(px[1]),
+            u16_to_f32(px[2]),
+            u16_to_f32(px[3]),
+        ]
+    };
+
+    let yellow_bg_blue_brush = run_mixing_case([1.0, 0.85, 0.0, 1.0], [0.0, 0.15, 0.95, 0.75]);
+    assert!(
+        yellow_bg_blue_brush[1] > yellow_bg_blue_brush[0]
+            && yellow_bg_blue_brush[1] > yellow_bg_blue_brush[2],
+        "expected green transition for blue brush on yellow canvas: {yellow_bg_blue_brush:?}"
+    );
+
+    let blue_bg_yellow_brush = run_mixing_case([0.0, 0.15, 0.95, 1.0], [1.0, 0.85, 0.0, 0.75]);
+    assert!(
+        blue_bg_yellow_brush[1] > blue_bg_yellow_brush[0]
+            && blue_bg_yellow_brush[1] > blue_bg_yellow_brush[2],
+        "expected green transition for yellow brush on blue canvas: {blue_bg_yellow_brush:?}"
+    );
+
+    // 4. .saierbrush package roundtrip preserves pigmentMix and pigmentLuminancePreserve.
+    let mut custom_pigment = BrushPreset::default_pigment_oil(12.0);
+    custom_pigment.pigment_mix = 0.82;
+    custom_pigment.pigment_luminance_preserve = 0.42;
+    let json = export_single_preset_package(&custom_pigment, None).unwrap();
+    assert!(json.contains("\"pigmentMix\""));
+    assert!(json.contains("\"pigmentLuminancePreserve\""));
+    let decoded = parse_brush_package_json(&json).unwrap();
+    let imp = &decoded.presets[0];
+    assert!((imp.pigment_mix - 0.82).abs() < 1e-4);
+    assert!((imp.pigment_luminance_preserve - 0.42).abs() < 1e-4);
+}
+
+#[test]
+fn legacy_json_without_pigment_fields_deserializes_to_exact_defaults() {
+    use saier_brush::{
+        parse_brush_package_json, BrushPreset, SmudgeConfig, DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+    };
+
+    assert_eq!(DEFAULT_PIGMENT_LUMINANCE_PRESERVE, 0.35);
+
+    // 1. Legacy BrushPackageV1 JSON without pigmentMix / pigmentLuminancePreserve.
+    let legacy_pkg_json = r#"{
+        "format": "saier.brush-package.v1",
+        "version": 1,
+        "packageId": "legacy-pkg",
+        "name": "Legacy Package",
+        "presets": [{
+            "id": "legacy-pen",
+            "name": "Legacy Pen",
+            "size": 12.0,
+            "opacity": 0.9,
+            "spacing": 0.15,
+            "hardness": 0.8
+        }]
+    }"#;
+    let decoded = parse_brush_package_json(legacy_pkg_json).unwrap();
+    assert_eq!(decoded.presets[0].pigment_mix, 0.0);
+    assert_eq!(decoded.presets[0].pigment_luminance_preserve, 0.35);
+
+    // 2. Legacy BrushPreset JSON without pigment_mix / pigment_luminance_preserve.
+    let mut preset_val = serde_json::to_value(BrushPreset::default_pen(8.0)).unwrap();
+    let preset_obj = preset_val.as_object_mut().unwrap();
+    preset_obj.remove("pigment_mix");
+    preset_obj.remove("pigment_luminance_preserve");
+    let decoded_preset: BrushPreset = serde_json::from_value(preset_val).unwrap();
+    assert_eq!(decoded_preset.pigment_mix, 0.0);
+    assert_eq!(decoded_preset.pigment_luminance_preserve, 0.35);
+
+    // 3. Legacy SmudgeConfig JSON without pigment_mix / pigment_luminance_preserve.
+    let mut smudge_val = serde_json::to_value(SmudgeConfig::default()).unwrap();
+    let smudge_obj = smudge_val.as_object_mut().unwrap();
+    smudge_obj.remove("pigment_mix");
+    smudge_obj.remove("pigment_luminance_preserve");
+    let decoded_smudge: SmudgeConfig = serde_json::from_value(smudge_val).unwrap();
+    assert_eq!(decoded_smudge.pigment_mix, 0.0);
+    assert_eq!(decoded_smudge.pigment_luminance_preserve, 0.35);
 }

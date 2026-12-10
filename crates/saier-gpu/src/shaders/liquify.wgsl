@@ -67,16 +67,6 @@ fn pack_u16x4(c: vec4<f32>) -> vec2<u32> {
     return vec2<u32>(q.r | (q.g << 16u), q.b | (q.a << 16u));
 }
 
-fn srgb_to_linear_ch(c: f32) -> f32 {
-    let x = clamp(c, 0.0, 1.0);
-    return select(pow((x + 0.055) / 1.055, 2.4), x / 12.92, x <= 0.04045);
-}
-
-fn linear_to_srgb_ch(c: f32) -> f32 {
-    let x = clamp(c, 0.0, 1.0);
-    return select(1.055 * pow(x, 1.0 / 2.4) - 0.055, 12.92 * x, x <= 0.0031308);
-}
-
 fn unpack_rgba8(packed: u32) -> vec4<f32> {
     return vec4<f32>(
         f32(packed & 0xffu) / 255.0,
@@ -92,9 +82,9 @@ fn srgb_rgba8_to_premul_linear(packed: u32) -> vec4<f32> {
         return vec4<f32>(0.0);
     }
     return vec4<f32>(
-        srgb_to_linear_ch(c.r) * c.a,
-        srgb_to_linear_ch(c.g) * c.a,
-        srgb_to_linear_ch(c.b) * c.a,
+        srgb_to_linear_channel(c.r) * c.a,
+        srgb_to_linear_channel(c.g) * c.a,
+        srgb_to_linear_channel(c.b) * c.a,
         c.a,
     );
 }
@@ -338,9 +328,9 @@ fn cs_liquify_blit_2d(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (out_a > 1e-6) {
         let out_rgb = min(max(comp.rgb, vec3<f32>(0.0)), vec3<f32>(out_a));
         out_srgb = vec4<f32>(
-            linear_to_srgb_ch(out_rgb.r),
-            linear_to_srgb_ch(out_rgb.g),
-            linear_to_srgb_ch(out_rgb.b),
+            linear_to_srgb_channel(out_rgb.r),
+            linear_to_srgb_channel(out_rgb.g),
+            linear_to_srgb_channel(out_rgb.b),
             out_a,
         );
     }
@@ -385,9 +375,9 @@ fn cs_liquify_blit_atlas(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (out_a > 1e-6) {
         let out_rgb = min(max(comp.rgb, vec3<f32>(0.0)), vec3<f32>(out_a));
         out_srgb = vec4<f32>(
-            linear_to_srgb_ch(out_rgb.r),
-            linear_to_srgb_ch(out_rgb.g),
-            linear_to_srgb_ch(out_rgb.b),
+            linear_to_srgb_channel(out_rgb.r),
+            linear_to_srgb_channel(out_rgb.g),
+            linear_to_srgb_channel(out_rgb.b),
             out_a,
         );
     }

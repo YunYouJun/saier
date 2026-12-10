@@ -385,6 +385,8 @@ impl GpuEngine {
                 concat!(
                     include_str!("shaders/pigment_common.wgsl"),
                     "\n",
+                    include_str!("shaders/brush_tex_common.wgsl"),
+                    "\n",
                     include_str!("shaders/brush_stamp.wgsl"),
                 )
                 .into(),
@@ -1725,7 +1727,14 @@ impl PresentRenderer {
 
         let mipmap_srgb_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("saier-mipmap-downsample-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/mipmap_downsample.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(
+                    include_str!("shaders/color_common.wgsl"),
+                    "\n",
+                    include_str!("shaders/mipmap_downsample.wgsl"),
+                )
+                .into(),
+            ),
         });
         let mipmap_srgb_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("saier-mipmap-srgb-pipeline-layout"),
@@ -1935,7 +1944,14 @@ impl PresentRenderer {
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("saier-canvas-present-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/canvas_present.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(
+                    include_str!("shaders/color_common.wgsl"),
+                    "\n",
+                    include_str!("shaders/canvas_present.wgsl"),
+                )
+                .into(),
+            ),
         });
 
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -2039,7 +2055,14 @@ impl PresentRenderer {
         });
         let live_dab_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("saier-live-dab-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/live_dab.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(
+                    include_str!("shaders/brush_tex_common.wgsl"),
+                    "\n",
+                    include_str!("shaders/live_dab.wgsl"),
+                )
+                .into(),
+            ),
         });
         let live_dab_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("saier-live-dab-pipeline-layout"),

@@ -3,7 +3,8 @@ use std::collections::HashMap;
 use crate::node::{AdjustmentSpec, NodeContent, SceneNode};
 use crate::snapshot::DocumentSnapshot;
 use crate::tile::{
-    linear_to_srgb_u8, srgb_u8_to_linear, u16_to_f32, TileBuffer, TilePool, TileSource,
+    linear_to_srgb_f32, linear_to_srgb_u8, srgb_to_linear_f32, srgb_u8_to_linear, u16_to_f32,
+    TileBuffer, TilePool, TileSource,
 };
 use crate::types::{Affine2D, BlendMode, NodeId, RectU32, RevisionId, TileCoord, TILE_SIZE};
 
@@ -1051,24 +1052,6 @@ fn apply_watercolor_fringe(buf: &mut [[f32; 4]], width: usize, height: usize, fr
                 buf[idx][2] *= darken;
             }
         }
-    }
-}
-
-fn linear_to_srgb_f32(c: f32) -> f32 {
-    let c = c.clamp(0.0, 1.0);
-    if c <= 0.003_130_8 {
-        c * 12.92
-    } else {
-        1.055 * c.powf(1.0 / 2.4) - 0.055
-    }
-}
-
-fn srgb_to_linear_f32(c: f32) -> f32 {
-    let c = c.clamp(0.0, 1.0);
-    if c <= 0.040_45 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
     }
 }
 

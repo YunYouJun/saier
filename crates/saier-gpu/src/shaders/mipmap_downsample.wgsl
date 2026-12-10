@@ -9,14 +9,6 @@ struct MipDispatchParams {
 @group(0) @binding(1) var dst_tex: texture_storage_2d<rgba8unorm, write>;
 @group(1) @binding(0) var<uniform> params: MipDispatchParams;
 
-fn linear_to_srgb_ch(c: f32) -> f32 {
-    let clamped = clamp(c, 0.0, 1.0);
-    if (clamped <= 0.0031308) {
-        return clamped * 12.92;
-    }
-    return 1.055 * pow(clamped, 1.0 / 2.4) - 0.055;
-}
-
 fn load_src_clamped(coord: vec2<i32>) -> vec4<f32> {
     let max_coord = vec2<i32>(params.src_size) - vec2<i32>(1, 1);
     let clamped = clamp(coord, vec2<i32>(0, 0), max_coord);
@@ -83,9 +75,9 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let linear_premul = polyphase_box_downsample(dst_coord);
     let encoded = vec4<f32>(
-        linear_to_srgb_ch(linear_premul.r),
-        linear_to_srgb_ch(linear_premul.g),
-        linear_to_srgb_ch(linear_premul.b),
+        linear_to_srgb_channel(linear_premul.r),
+        linear_to_srgb_channel(linear_premul.g),
+        linear_to_srgb_channel(linear_premul.b),
         clamp(linear_premul.a, 0.0, 1.0),
     );
     textureStore(dst_tex, vec2<i32>(dst_coord), encoded);

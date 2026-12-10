@@ -44,7 +44,7 @@ saier/
     studio-latest.json                # Immutable snapshot for studio-v0.1.0
 ```
 
-Key design invariants implemented by `scripts/generate-release-manifest.ts` and `scripts/publish-release-r2.ts`:
+Key design invariants implemented by `scripts/generate-release-manifest.ts`, `scripts/publish-release-github.ts`, and `scripts/publish-release-r2.ts`:
 
 1. **Single channel pointer (no floating `SHA256SUMS.txt`)**: Only `saier/studio-latest.json` (stable) or `saier/studio-prerelease.json` (prerelease) is updated as a floating pointer. `SHA256SUMS.txt` is stored strictly inside the immutable `saier/<tag>/SHA256SUMS.txt` directory and referenced via `manifest.checksumsUrl` so checksum files can never drift out of sync with binaries during concurrent or staggered fetches.
 2. **Immutable overwrite protection**:
@@ -88,7 +88,7 @@ Configure these repository secrets in GitHub (`Settings -> Secrets and variables
 
 ### Transitional `release-meta` Retirement Plan
 
-During migration, `publish-release` dual-publishes to R2 and the `release-meta` branch (protected by SemVer monotonic checks). Once the first R2 release (`studio-v*`) succeeds and `dl.yunle.fun/saier/studio-latest.json` is verified end-to-end:
+During migration, `publish-release` dual-publishes to R2 and the `release-meta` branch (protected by SemVer monotonic checks in `scripts/publish-release-github.ts`). Once the first R2 release (`studio-v*`) succeeds and `dl.yunle.fun/saier/studio-latest.json` is verified end-to-end:
 
 1. Confirm `site/` and `crates/saier-studio` updater builds default to `https://dl.yunle.fun/saier/studio-latest.json`.
 2. Set GitHub repository variable `RELEASE_DISABLE_GIT_META=true` (and optionally `RELEASE_REQUIRE_R2=true`).

@@ -1,4 +1,5 @@
 import type { S3Adapter, S3ObjectHead, S3ObjectWithEtag, S3PutObjectParams } from '../scripts/publish-release-r2.ts'
+import { Buffer } from 'node:buffer'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -11,6 +12,11 @@ import {
   isPrereleaseVersion,
   parseSemVer,
 } from '../scripts/generate-release-manifest.ts'
+import {
+  planGitHubAssetUploads,
+  updateReleaseMetaWorktree,
+  validateR2Config,
+} from '../scripts/publish-release-github.ts'
 import {
   buildAwsCliEnv,
   ImmutabilityError,
@@ -32,6 +38,7 @@ import {
 } from '../site/app/utils/appReleaseManifest'
 
 const GENERATE_SCRIPT_PATH = resolve(import.meta.dirname, '../scripts/generate-release-manifest.ts')
+const PUBLISH_GITHUB_SCRIPT_PATH = resolve(import.meta.dirname, '../scripts/publish-release-github.ts')
 
 const ALL_SIX_ASSET_FILES: ReadonlyArray<readonly [string, string]> = [
   ['Saier-Studio-macos-arm64.dmg', 'dmg-payload'],
@@ -1125,5 +1132,398 @@ describe('publishReleaseToS3', () => {
     expect(missingLengthFetch).toHaveBeenCalledTimes(2)
     expect(objects.has('saier/studio-latest.json')).toBe(false)
     expect(objects.has('saier/studio-v0.1.0/studio-latest.json')).toBe(true)
+  })
+})
+
+describe('publish-release-github helpers', () => {
+  describe('validateR2Config', () => {
+    it('throws on partial RELEASE_S3_* secrets', async () => {
+      await expect(validateR2Config({
+        tag: 'studio-v0.1.0',
+        env: {
+          RELEASE_S3_ENDPOINT: 'https://example.r2.cloudflarestorage.com',
+          RELEASE_S3_BUCKET: 'saier-release',
+        },
+        fetchImpl: vi.fn<typeof fetch>(),
+      })).rejects.toThrow(/Incomplete R2\/S3 release secrets; missing: RELEASE_S3_ACCESS_KEY_ID, RELEASE_S3_SECRET_ACCESS_KEY/)
+    })
+
+    it('throws when RELEASE_REQUIRE_R2=true and all RELEASE_S3_* secrets are missing', async () => {
+      await expect(validateR2Config({
+        tag: 'studio-v0.1.0',
+        env: {
+          REQUIRE_R2: 'true',
+        },
+        fetchImpl: vi.fn<typeof fetch>(),
+      })).rejects.toThrow(/RELEASE_REQUIRE_R2=true/)
+
+      await expect(validateR2Config({
+        tag: 'studio-v0.1.0',
+        env: {
+          RELEASE_REQUIRE_R2: 'true',
+        },
+        fetchImpl: vi.fn<typeof fetch>(),
+      })).rejects.toThrow(/RELEASE_REQUIRE_R2=true/)
+    })
+
+    it('throws when RELEASE_DISABLE_GIT_META=true and all RELEASE_S3_* secrets are missing', async () => {
+      await expect(validateR2Config({
+        tag: 'studio-v0.1.0',
+        env: {
+          DISABLE_GIT_META: 'true',
+        },
+        fetchImpl: vi.fn<typeof fetch>(),
+      })).rejects.toThrow(/RELEASE_DISABLE_GIT_META=true/)
+
+      await expect(validateR2Config({
+        tag: 'studio-v0.1.0',
+        env: {
+          RELEASE_DISABLE_GIT_META: 'true',
+        },
+        fetchImpl: vi.fn<typeof fetch>(),
+      })).rejects.toThrow(/RELEASE_DISABLE_GIT_META=true/)
+    })
+
+    it('blocks GitHub-only release when R2 channel probe returns HTTP 200', async () => {
+      const fetchMock = vi.fn<typeof fetch>(async () => new Response(null, { status: 200 }))
+
+      await expect(validateR2Config({
+        tag: 'studio-v0.2.0',
+        env: {},
+        fetchImpl: fetchMock,
+      })).rejects.toThrow(/Refusing GitHub-only release: R2 production channel pointer https:\/\/dl\.yunle\.fun\/saier\/studio-latest\.json is already live \(HTTP 200\)/)
+
+      expect(fetchMock).toHaveBeenCalledWith(
+        'https://dl.yunle.fun/saier/studio-latest.json',
+        expect.objectContaining({ method: 'HEAD' }),
+      )
+
+      const fetchPreMock = vi.fn<typeof fetch>(async () => new Response(null, { status: 200 }))
+      await expect(validateR2Config({
+        tag: 'studio-v0.2.0-rc.1',
+        env: {},
+        fetchImpl: fetchPreMock,
+      })).rejects.toThrow(/studio-prerelease\.json is already live \(HTTP 200\)/)
+    })
+
+    it('falls back to r2Enabled=false when R2 probe returns 404 or throws network error', async () => {
+      const fetch404 = vi.fn<typeof fetch>(async () => new Response('Not Found', { status: 404 }))
+      const res404 = await validateR2Config({
+        tag: 'studio-v0.1.0',
+        env: {},
+        fetchImpl: fetch404,
+      })
+      expect(res404).toMatchObject({
+        r2Enabled: false,
+        pointerFile: 'studio-latest.json',
+        probeStatus: 404,
+      })
+
+      const fetchErr = vi.fn<typeof fetch>(async () => {
+        throw new Error('network unreachable')
+      })
+      const resErr = await validateR2Config({
+        tag: 'studio-v0.1.0-beta.1',
+        env: {},
+        fetchImpl: fetchErr,
+      })
+      expect(resErr).toMatchObject({
+        r2Enabled: false,
+        pointerFile: 'studio-prerelease.json',
+        probeStatus: null,
+      })
+    })
+
+    it('returns r2Enabled=true when all 4 RELEASE_S3_* secrets are present and writes --github-output via CLI', async () => {
+      const env = {
+        RELEASE_S3_ENDPOINT: 'https://example.r2.cloudflarestorage.com',
+        RELEASE_S3_BUCKET: 'saier-release',
+        RELEASE_S3_ACCESS_KEY_ID: 'key-id',
+        RELEASE_S3_SECRET_ACCESS_KEY: 'secret-key',
+      }
+      const fetchMock = vi.fn<typeof fetch>()
+      const res = await validateR2Config({
+        tag: 'studio-v0.1.0',
+        env,
+        fetchImpl: fetchMock,
+      })
+      expect(res).toEqual({ r2Enabled: true })
+      expect(fetchMock).not.toHaveBeenCalled()
+
+      const dir = mkdtempSync(join(tmpdir(), 'saier-gh-output-'))
+      tempDirs.push(dir)
+      const ghOutputPath = join(dir, 'github-output.txt')
+      execFileSync(process.execPath, [
+        PUBLISH_GITHUB_SCRIPT_PATH,
+        'validate-r2-config',
+        '--tag',
+        'studio-v0.1.0',
+        '--github-output',
+        ghOutputPath,
+      ], {
+        env: { ...process.env, ...env },
+      })
+      expect(readFileSync(ghOutputPath, 'utf8')).toBe('r2_enabled=true\n')
+    })
+  })
+
+  describe('planGitHubAssetUploads', () => {
+    it('plans uploads for new assets, deletes & reuploads starter placeholders, and skips matching uploaded assets', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'saier-gh-plan-'))
+      tempDirs.push(dir)
+
+      writeFileSync(join(dir, 'a-new.zip'), 'new-content')
+      writeFileSync(join(dir, 'b-starter.dmg'), 'starter-content')
+      writeFileSync(join(dir, 'c-matching.zip'), 'matching-content')
+      writeFileSync(join(dir, 'd-no-digest.tar.gz'), 'no-digest-content')
+
+      const cHash = createHash('sha256').update('matching-content').digest('hex')
+      const fetchMock = vi.fn<typeof fetch>(async (input) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url === 'https://github.com/YunYouJun/saier/releases/download/studio-v0.1.0/d-no-digest.tar.gz')
+          return new Response('no-digest-content', { status: 200 })
+        return new Response('Not Found', { status: 404 })
+      })
+
+      const plan = await planGitHubAssetUploads({
+        assetsDir: dir,
+        remoteAssets: [
+          {
+            id: 101,
+            name: 'b-starter.dmg',
+            state: 'starter',
+            size: 15,
+          },
+          {
+            id: 102,
+            name: 'c-matching.zip',
+            state: 'uploaded',
+            size: Buffer.byteLength('matching-content'),
+            digest: `sha256:${cHash}`,
+          },
+          {
+            id: 103,
+            name: 'd-no-digest.tar.gz',
+            state: 'uploaded',
+            size: Buffer.byteLength('no-digest-content'),
+            digest: null,
+            browser_download_url: 'https://github.com/YunYouJun/saier/releases/download/studio-v0.1.0/d-no-digest.tar.gz',
+          },
+        ],
+        fetchImpl: fetchMock,
+      })
+
+      expect(plan).toEqual({
+        uploadPaths: [
+          join(dir, 'a-new.zip'),
+          join(dir, 'b-starter.dmg'),
+        ],
+        deleteAssetIds: ['101'],
+        skippedNames: [
+          'c-matching.zip',
+          'd-no-digest.tar.gz',
+        ],
+      })
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+    })
+
+    it('aborts on size mismatch, digest mismatch, or downloaded SHA-256 mismatch without writing CLI outputs', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'saier-gh-plan-err-'))
+      tempDirs.push(dir)
+
+      const filePath = join(dir, 'asset.zip')
+      writeFileSync(filePath, 'local-payload')
+
+      // 1. Size mismatch
+      await expect(planGitHubAssetUploads({
+        assetsDir: dir,
+        remoteAssets: [
+          {
+            id: 201,
+            name: 'asset.zip',
+            state: 'uploaded',
+            size: 999,
+            digest: `sha256:${'0'.repeat(64)}`,
+          },
+        ],
+      })).rejects.toThrow(/size 999 !=/)
+
+      // 2. Remote sha256 digest mismatch
+      await expect(planGitHubAssetUploads({
+        assetsDir: dir,
+        remoteAssets: [
+          {
+            id: 202,
+            name: 'asset.zip',
+            state: 'uploaded',
+            size: Buffer.byteLength('local-payload'),
+            digest: `sha256:${'0'.repeat(64)}`,
+          },
+        ],
+      })).rejects.toThrow(/sha256/)
+
+      // 3. Downloaded sha256 mismatch when remote.digest is absent
+      const fetchMismatch = vi.fn<typeof fetch>(async () => new Response('wrong-payload', { status: 200 }))
+      await expect(planGitHubAssetUploads({
+        assetsDir: dir,
+        remoteAssets: [
+          {
+            id: 203,
+            name: 'asset.zip',
+            state: 'uploaded',
+            size: Buffer.byteLength('local-payload'),
+            digest: null,
+            browser_download_url: 'https://github.com/YunYouJun/saier/releases/download/studio-v0.1.0/asset.zip',
+          },
+        ],
+        fetchImpl: fetchMismatch,
+      })).rejects.toThrow(/downloaded sha256/)
+
+      // 4. CLI must fail non-zero and not write output files when validation throws
+      const remoteJsonPath = join(dir, 'remote.json')
+      const uploadListOut = join(dir, 'upload.txt')
+      const deleteIdsOut = join(dir, 'delete.txt')
+      writeFileSync(remoteJsonPath, JSON.stringify([
+        {
+          id: 204,
+          name: 'asset.zip',
+          state: 'uploaded',
+          size: Buffer.byteLength('local-payload'),
+          digest: `sha256:${'f'.repeat(64)}`,
+        },
+      ]), 'utf8')
+
+      expect(() => {
+        execFileSync(process.execPath, [
+          PUBLISH_GITHUB_SCRIPT_PATH,
+          'plan-github-assets',
+          '--assets-dir',
+          dir,
+          '--remote-assets-json',
+          remoteJsonPath,
+          '--upload-list-out',
+          uploadListOut,
+          '--delete-ids-out',
+          deleteIdsOut,
+        ], { stdio: 'pipe' })
+      }).toThrow()
+
+      expect(() => readFileSync(uploadListOut, 'utf8')).toThrow()
+      expect(() => readFileSync(deleteIdsOut, 'utf8')).toThrow()
+    })
+  })
+
+  describe('updateReleaseMetaWorktree', () => {
+    it('writes studio-latest.json + SHA256SUMS.txt for stable and only studio-prerelease.json for prerelease', async () => {
+      const stableLocal = await createLocalReleaseDir({ tag: 'studio-v0.1.0' })
+      const workDir = mkdtempSync(join(tmpdir(), 'saier-release-meta-work-'))
+      tempDirs.push(workDir)
+
+      const stableRes = await updateReleaseMetaWorktree({
+        workDir,
+        nextManifestPath: stableLocal.manifestPath,
+        checksumsPath: stableLocal.checksumsPath,
+      })
+      expect(stableRes).toMatchObject({
+        updated: true,
+        targetFile: 'studio-latest.json',
+      })
+      expect(readFileSync(join(workDir, 'studio-latest.json'), 'utf8')).toBe(
+        readFileSync(stableLocal.manifestPath, 'utf8'),
+      )
+      expect(readFileSync(join(workDir, 'SHA256SUMS.txt'), 'utf8')).toBe(
+        readFileSync(stableLocal.checksumsPath, 'utf8'),
+      )
+
+      const preLocal = await createLocalReleaseDir({ tag: 'studio-v0.2.0-rc.1' })
+      const preWorkDir = mkdtempSync(join(tmpdir(), 'saier-release-meta-pre-'))
+      tempDirs.push(preWorkDir)
+
+      const preRes = await updateReleaseMetaWorktree({
+        workDir: preWorkDir,
+        nextManifestPath: preLocal.manifestPath,
+        checksumsPath: preLocal.checksumsPath,
+      })
+      expect(preRes).toMatchObject({
+        updated: true,
+        targetFile: 'studio-prerelease.json',
+      })
+      expect(readFileSync(join(preWorkDir, 'studio-prerelease.json'), 'utf8')).toBe(
+        readFileSync(preLocal.manifestPath, 'utf8'),
+      )
+      expect(() => readFileSync(join(preWorkDir, 'SHA256SUMS.txt'), 'utf8')).toThrow()
+      expect(() => readFileSync(join(preWorkDir, 'studio-latest.json'), 'utf8')).toThrow()
+    })
+
+    it('skips stale versions, skips identical tags idempotently, and rejects conflicting tags with equal SemVer', async () => {
+      const workDir = mkdtempSync(join(tmpdir(), 'saier-release-meta-semver-'))
+      tempDirs.push(workDir)
+
+      const v123 = await createLocalReleaseDir({ tag: 'studio-v1.2.3' })
+      await updateReleaseMetaWorktree({
+        workDir,
+        nextManifestPath: v123.manifestPath,
+        checksumsPath: v123.checksumsPath,
+      })
+      const baselineJson = readFileSync(join(workDir, 'studio-latest.json'), 'utf8')
+      const baselineSums = readFileSync(join(workDir, 'SHA256SUMS.txt'), 'utf8')
+
+      // Stale version 1.2.0 must not downgrade
+      const v120 = await createLocalReleaseDir({ tag: 'studio-v1.2.0' })
+      const staleRes = await updateReleaseMetaWorktree({
+        workDir,
+        nextManifestPath: v120.manifestPath,
+        checksumsPath: v120.checksumsPath,
+      })
+      expect(staleRes).toMatchObject({
+        updated: false,
+        reason: 'stale-version',
+      })
+      expect(readFileSync(join(workDir, 'studio-latest.json'), 'utf8')).toBe(baselineJson)
+      expect(readFileSync(join(workDir, 'SHA256SUMS.txt'), 'utf8')).toBe(baselineSums)
+
+      // Same tag 1.2.3 is idempotently skipped
+      const v123Retry = await createLocalReleaseDir({
+        tag: 'studio-v1.2.3',
+        publishedAt: '2026-12-09T00:00:00Z',
+      })
+      const sameRes = await updateReleaseMetaWorktree({
+        workDir,
+        nextManifestPath: v123Retry.manifestPath,
+        checksumsPath: v123Retry.checksumsPath,
+      })
+      expect(sameRes).toMatchObject({
+        updated: false,
+        reason: 'already-current',
+      })
+      expect(readFileSync(join(workDir, 'studio-latest.json'), 'utf8')).toBe(baselineJson)
+
+      // Equal SemVer precedence with different tag (studio-v1.2.3 vs studio-v1.2.3+build-1) must fail
+      const v123Build = await createLocalReleaseDir({ tag: 'studio-v1.2.3+build-1' })
+      await expect(updateReleaseMetaWorktree({
+        workDir,
+        nextManifestPath: v123Build.manifestPath,
+        checksumsPath: v123Build.checksumsPath,
+      })).rejects.toThrow(/Refusing to overwrite release-meta studio-latest\.json: equal SemVer precedence.*studio-v1\.2\.3.*studio-v1\.2\.3\+build-1/)
+      expect(readFileSync(join(workDir, 'studio-latest.json'), 'utf8')).toBe(baselineJson)
+    })
+  })
+
+  it('reports prerelease status via is-prerelease CLI subcommand', () => {
+    const stableOut = execFileSync(process.execPath, [
+      PUBLISH_GITHUB_SCRIPT_PATH,
+      'is-prerelease',
+      '--tag',
+      'studio-v1.2.3+build-1',
+    ], { encoding: 'utf8' })
+    expect(stableOut.trim()).toBe('false')
+
+    const preOut = execFileSync(process.execPath, [
+      PUBLISH_GITHUB_SCRIPT_PATH,
+      'is-prerelease',
+      '--tag',
+      'studio-v0.2.0-beta.1',
+    ], { encoding: 'utf8' })
+    expect(preOut.trim()).toBe('true')
   })
 })

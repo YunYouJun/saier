@@ -102,7 +102,11 @@ impl WetMixPipelines {
             label: Some("saier-wet-mix-wgsl"),
             source: wgpu::ShaderSource::Wgsl(
                 concat!(
+                    include_str!("shaders/color_common.wgsl"),
+                    "\n",
                     include_str!("shaders/pigment_common.wgsl"),
+                    "\n",
+                    include_str!("shaders/brush_tex_common.wgsl"),
                     "\n",
                     include_str!("shaders/wet_mix.wgsl"),
                 )

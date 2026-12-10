@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use crate::node::{NodeContent, SceneNode};
 use crate::tile::{linear_to_srgb_u8, u16_to_f32, TileBuffer, TileSource};
 use crate::types::{
-    Affine2D, BlendMode, ColorProfile, NodeId, Rect, RevisionId, SemanticMeta, SemanticRole,
-    TileCoord, TileId, TILE_SIZE,
+    Affine2D, BlendMode, ColorProfile, ImpastoLighting, NodeId, Rect, RevisionId, SemanticMeta,
+    SemanticRole, TileCoord, TileId, TILE_SIZE,
 };
 
 /// Lightweight JSON projection of a node stripped of pixel buffers and tile maps.
@@ -56,6 +56,7 @@ pub struct DocumentSnapshot {
     pub canvas_size: (u32, u32),
     pub color_profile: ColorProfile,
     pub dpi: f32,
+    pub impasto_lighting: ImpastoLighting,
 }
 
 impl DocumentSnapshot {
@@ -76,6 +77,7 @@ impl DocumentSnapshot {
             transform: Affine2D::IDENTITY,
             bounds: Rect::EMPTY,
             mask_tiles: None,
+            media_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
             locked: false,
@@ -94,6 +96,7 @@ impl DocumentSnapshot {
             canvas_size: (width, height),
             color_profile,
             dpi: 300.0,
+            impasto_lighting: ImpastoLighting::default(),
         }
     }
 
@@ -103,7 +106,7 @@ impl DocumentSnapshot {
         self.nodes.get(&id)
     }
 
-    /// Collects every [`TileId`] referenced by any node (including layer masks) in this snapshot.
+    /// Collects every [`TileId`] referenced by any node (including layer masks and media tiles) in this snapshot.
     pub fn collect_live_tile_ids(&self, out: &mut HashSet<TileId>) {
         for node in self.nodes.values() {
             if let Some(tiles) = node.tiles() {
@@ -112,17 +115,24 @@ impl DocumentSnapshot {
             if let Some(mask_tiles) = &node.mask_tiles {
                 out.extend(mask_tiles.values().copied());
             }
+            if let Some(media_tiles) = &node.media_tiles {
+                out.extend(media_tiles.values().copied());
+            }
         }
     }
 
-    /// Clones `Arc<TileBuffer>` handles for all tiles (including layer masks) referenced by this snapshot.
+    /// Clones `Arc<TileBuffer>` handles for all tiles (including layer masks and media tiles) referenced by this snapshot.
     #[must_use]
     pub fn collect_tile_arcs<T: TileSource>(&self, pool: &T) -> HashMap<TileId, Arc<TileBuffer>> {
         let mut out = HashMap::new();
         for node in self.nodes.values() {
-            for tile_map in [node.tiles(), node.mask_tiles.as_ref()]
-                .into_iter()
-                .flatten()
+            for tile_map in [
+                node.tiles(),
+                node.mask_tiles.as_ref(),
+                node.media_tiles.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
             {
                 for &tid in tile_map.values() {
                     if let std::collections::hash_map::Entry::Vacant(entry) = out.entry(tid) {

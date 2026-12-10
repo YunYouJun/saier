@@ -81,6 +81,8 @@ pub enum NativeMenuCommand {
     DeleteActiveLayerMask,
     ToggleActiveLayerClipping,
     ToggleActiveLayerLockAlpha,
+    DryActiveLayer,
+    DryAllLayers,
     MoveActiveLayerUp,
     MoveActiveLayerDown,
     ClearActiveLayerDirect,
@@ -123,6 +125,7 @@ pub enum NativeMenuCommand {
     ToggleSimulatePaperWhite,
     SetProofRenderingIntent(RenderingIntent),
     SetSymmetryMode(SymmetryMode),
+    ToggleImpastoLighting,
     ToggleImmersive,
 
     // Window
@@ -294,6 +297,8 @@ pub struct NativeMenuSyncKey {
     active_layer_editing_mask: bool,
     active_layer_clipping: bool,
     active_layer_lock_alpha: bool,
+    active_layer_has_wet_media: bool,
+    any_layer_has_wet_media: bool,
     active_layer_is_vector: bool,
     layer_count: usize,
     free_transform_active: bool,
@@ -308,6 +313,7 @@ pub struct NativeMenuSyncKey {
     ruler_mode: RulerMode,
     document_gamut: ColorGamut,
     soft_proof: SoftProofConfig,
+    impasto_lighting_enabled: bool,
     symmetry_mode: SymmetryMode,
     immersive_mode: bool,
     show_left_dock: bool,
@@ -354,6 +360,8 @@ impl NativeMenuSyncKey {
             active_layer_editing_mask: active.is_some_and(|l| l.editing_mask),
             active_layer_clipping: active.is_some_and(|l| l.clipping_mask),
             active_layer_lock_alpha: active.is_some_and(|l| l.lock_alpha),
+            active_layer_has_wet_media: active.is_some_and(|l| l.has_wet_media),
+            any_layer_has_wet_media: vm.layers.iter().any(|l| l.has_wet_media),
             active_layer_is_vector: vm.active_layer_is_vector,
             layer_count: vm.layers.len(),
             free_transform_active: vm.free_transform_active,
@@ -368,6 +376,7 @@ impl NativeMenuSyncKey {
             ruler_mode: vm.ruler_mode,
             document_gamut: vm.document_gamut,
             soft_proof: vm.soft_proof,
+            impasto_lighting_enabled: vm.impasto_lighting.enabled,
             symmetry_mode: vm.symmetry_mode,
             immersive_mode: vm.immersive_mode,
             show_left_dock: vm.show_left_dock,
@@ -581,6 +590,8 @@ pub fn resolve_menu_command(
         NativeMenuCommand::ToggleActiveLayerLockAlpha => {
             active_layer.map(|l| StudioAction::SetLayerLockAlpha(l.id, !l.lock_alpha))
         }
+        NativeMenuCommand::DryActiveLayer => Some(StudioAction::DryActiveLayer),
+        NativeMenuCommand::DryAllLayers => Some(StudioAction::DryAllLayers),
         NativeMenuCommand::MoveActiveLayerUp => {
             active_layer.map(|l| StudioAction::MoveLayerUp(l.id))
         }
@@ -640,6 +651,11 @@ pub fn resolve_menu_command(
             Some(StudioAction::SetProofRenderingIntent(intent))
         }
         NativeMenuCommand::SetSymmetryMode(mode) => Some(StudioAction::SetSymmetryMode(mode)),
+        NativeMenuCommand::ToggleImpastoLighting => {
+            let mut next = vm.impasto_lighting;
+            next.enabled = !next.enabled;
+            Some(StudioAction::SetImpastoLighting(next))
+        }
         NativeMenuCommand::ToggleImmersive => Some(StudioAction::ToggleImmersive),
 
         NativeMenuCommand::ToggleLeftDock => Some(StudioAction::ToggleLeftDock),
@@ -1833,6 +1849,22 @@ mod macos_impl {
                 true,
                 l.lock_alpha,
             );
+            b.add_action_item(
+                layer_menu,
+                loc.pick("吹干图层", "Dry Layer"),
+                NativeMenuCommand::DryActiveLayer,
+                None,
+                l.has_wet_media,
+                false,
+            );
+            b.add_action_item(
+                layer_menu,
+                loc.pick("吹干全部图层", "Dry All Layers"),
+                NativeMenuCommand::DryAllLayers,
+                None,
+                vm.layers.iter().any(|item| item.has_wet_media),
+                false,
+            );
             b.add_separator(layer_menu);
             b.add_action_item(
                 layer_menu,
@@ -2211,6 +2243,14 @@ mod macos_impl {
             );
         }
         b.add_separator(view_menu);
+        b.add_action_item(
+            view_menu,
+            loc.pick("厚涂浮雕光照", "Impasto Relief Shading"),
+            NativeMenuCommand::ToggleImpastoLighting,
+            None,
+            true,
+            vm.impasto_lighting.enabled,
+        );
         let eq = cmd_equiv(vm, &mut b.equivs, KeyCommand::ToggleImmersive);
         b.add_action_item(
             view_menu,

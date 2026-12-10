@@ -347,6 +347,16 @@ private struct WorkspaceCommands: Commands {
                     model?.addLayerMask(activeId)
                 }
 
+                Button(L10n.pick(isZh, "吹干图层", "Dry Layer")) {
+                    model?.dryActiveLayer()
+                }
+                .disabled(!(snap.layers.first(where: { $0.id == activeId })?.hasWetMedia ?? false))
+
+                Button(L10n.pick(isZh, "吹干全部图层", "Dry All Layers")) {
+                    model?.dryAllLayers()
+                }
+                .disabled(!snap.hasDryableWetMedia)
+
                 Button(L10n.pick(isZh, "清空当前图层", "Clear Layer")) {
                     model?.clearLayer(activeId)
                 }
@@ -578,6 +588,24 @@ private struct WorkspaceCommands: Commands {
             .disabled(model == nil)
 
             Divider()
+
+            Button {
+                model?.setImpastoLighting(
+                    enabled: !snap.impastoLightingEnabled,
+                    azimuthDeg: snap.impastoLightingAzimuthDeg,
+                    elevationDeg: snap.impastoLightingElevationDeg,
+                    strength: snap.impastoLightingStrength,
+                    specular: snap.impastoLightingSpecular
+                )
+            } label: {
+                let title = L10n.pick(isZh, "厚涂浮雕光照", "Impasto Relief Shading")
+                if snap.impastoLightingEnabled {
+                    Label(title, systemImage: "checkmark")
+                } else {
+                    Text(title)
+                }
+            }
+            .disabled(model == nil)
 
             Button(L10n.pick(isZh, "显示/隐藏右侧检查器", "Toggle Inspector")) {
                 model?.isInspectorPresented.toggle()

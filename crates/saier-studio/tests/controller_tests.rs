@@ -6613,3 +6613,890 @@ fn set_document_color_gamut_deduplicates_shared_raster_tiles() {
         "converting shared raster tiles must reuse a single converted TileId per source TileId"
     );
 }
+
+#[test]
+fn m9_02_impasto_stroke_shades_with_lighting_and_undoes_atomically() {
+    use saier_scene::{ImpastoLighting, MEDIA_CH_GLOSS, MEDIA_CH_HEIGHT, MEDIA_CH_WETNESS};
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 256,
+            height: 256,
+        },
+        1440.0,
+        900.0,
+    );
+    ctrl.set_gpu_live_stroke_enabled(true);
+    ctrl.apply_action(
+        StudioAction::SelectBuiltinBrushPreset("impasto_oil".to_owned()),
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SetRadius(14.0), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetOpacity(1.0), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetBrushBlending(0.0), 1440.0, 900.0);
+    ctrl.apply_action(
+        StudioAction::SetColor([0.75, 0.25, 0.15, 1.0]),
+        1440.0,
+        900.0,
+    );
+
+    let vm = ctrl.view_model();
+    assert!(vm.brush_impasto_depth > 0.7);
+    assert!(vm.brush_impasto_gloss > 0.4);
+    assert!(
+        !ctrl.can_start_gpu_live_stroke_for_test(false),
+        "active impasto brush must bypass fixed-blend GPU live stroke"
+    );
+
+    let active_id = vm.active_layer.as_ref().expect("active layer").id;
+
+    // Live stroke renders relief shading even before commit (top rim brighter than bottom rim under 315deg top-left lighting).
+    let p0 = ctrl.doc_to_screen(64.0, 128.0);
+    let p_mid = ctrl.doc_to_screen(128.0, 128.0);
+    let p1 = ctrl.doc_to_screen(192.0, 128.0);
+    ctrl.begin_pointer(p0[0], p0[1], 1.0, 0.0);
+    ctrl.move_pointer(p_mid[0], p_mid[1], 1.0, 8.0);
+    ctrl.move_pointer(p1[0], p1[1], 1.0, 16.0);
+    let live_rgba = ctrl.composite_committed_rgba().expect("live composite");
+    assert_eq!(live_rgba.len(), 256 * 256 * 4);
+    let lum_px = |rgba: &[u8], x: usize, y: usize| -> f32 {
+        let i = (y * 256 + x) * 4;
+        0.2126 * f32::from(rgba[i])
+            + 0.7152 * f32::from(rgba[i + 1])
+            + 0.0722 * f32::from(rgba[i + 2])
+    };
+    let live_top: f32 = (114..125).map(|y| lum_px(&live_rgba, 96, y)).sum();
+    let live_bot: f32 = (132..143).map(|y| lum_px(&live_rgba, 96, y)).sum();
+    assert!(
+        (live_top - live_bot).abs() > 2.0,
+        "live stroke must render 3D impasto relief shading before commit: top={live_top}, bot={live_bot}"
+    );
+    ctrl.end_pointer();
+
+    // After commit, layer holds media_tiles with non-zero impasto height & gloss, and 0 wetness.
+    let snap = ctrl.store().snapshot("main").unwrap();
+    let node = snap.node(active_id).unwrap();
+    let media_map = node.media_tiles.as_ref().expect("media_tiles committed");
+    let pool = ctrl.store().pool();
+    let mut max_h = 0u16;
+    let mut max_g = 0u16;
+    let mut max_w = 0u16;
+    for &tid in media_map.values() {
+        let buf = pool.get(tid).unwrap();
+        for px in buf.as_pixels() {
+            max_h = max_h.max(px[MEDIA_CH_HEIGHT]);
+            max_g = max_g.max(px[MEDIA_CH_GLOSS]);
+            max_w = max_w.max(px[MEDIA_CH_WETNESS]);
+        }
+    }
+    assert!(max_h > 0, "impasto stroke must deposit non-zero height");
+    assert!(max_g > 0, "impasto stroke must deposit non-zero gloss");
+    assert_eq!(max_w, 0, "impasto oil stroke should not deposit wetness");
+
+    let vm_after = ctrl.view_model();
+    let layer_after = vm_after.active_layer.as_ref().unwrap();
+    assert!(layer_after.has_impasto_media);
+    assert!(!layer_after.has_wet_media);
+
+    // Single Undo atomically reverts both raster pixels and media_tiles!
+    ctrl.apply_action(StudioAction::Undo, 1440.0, 900.0);
+    let snap_undone = ctrl.store().snapshot("main").unwrap();
+    let node_undone = snap_undone.node(active_id).unwrap();
+    assert!(
+        node_undone.media_tiles.is_none(),
+        "single undo must atomically revert media_tiles"
+    );
+    assert!(
+        node_undone.tiles().unwrap().is_empty(),
+        "single undo must atomically revert color tiles"
+    );
+    assert!(!ctrl.view_model().active_layer.unwrap().has_impasto_media);
+
+    // Redo restores both, then verify SetImpastoLighting azimuth flip alters top vs bottom rim shading.
+    ctrl.apply_action(StudioAction::Redo, 1440.0, 900.0);
+    assert!(ctrl.view_model().active_layer.unwrap().has_impasto_media);
+
+    ctrl.apply_action(
+        StudioAction::SetImpastoLighting(ImpastoLighting {
+            enabled: true,
+            azimuth_deg: 270.0,
+            elevation_deg: 35.0,
+            strength: 2.0,
+            specular: 1.5,
+        }),
+        1440.0,
+        900.0,
+    );
+    let top_lit = ctrl.composite_committed_rgba().unwrap();
+
+    ctrl.apply_action(
+        StudioAction::SetImpastoLighting(ImpastoLighting {
+            enabled: true,
+            azimuth_deg: 90.0,
+            elevation_deg: 35.0,
+            strength: 2.0,
+            specular: 1.5,
+        }),
+        1440.0,
+        900.0,
+    );
+    let bot_lit = ctrl.composite_committed_rgba().unwrap();
+
+    let lum_at = |rgba: &[u8], x: usize, y: usize| -> f32 {
+        let i = (y * 256 + x) * 4;
+        0.2126 * f32::from(rgba[i])
+            + 0.7152 * f32::from(rgba[i + 1])
+            + 0.0722 * f32::from(rgba[i + 2])
+    };
+    let mut top_band_diff = 0.0_f32;
+    let mut bot_band_diff = 0.0_f32;
+    for y in 110..126 {
+        top_band_diff += lum_at(&top_lit, 128, y) - lum_at(&bot_lit, 128, y);
+    }
+    for y in 130..146 {
+        bot_band_diff += lum_at(&bot_lit, 128, y) - lum_at(&top_lit, 128, y);
+    }
+    assert!(
+        top_band_diff > 5.0 && bot_band_diff > 5.0,
+        "flipping light azimuth 270->90 must shift top/bottom rim brightness: top_diff={top_band_diff}, bot_diff={bot_band_diff}"
+    );
+}
+
+#[test]
+fn m9_02_wet_watercolor_diffuses_and_dry_layers_are_undoable() {
+    use saier_scene::MEDIA_CH_WETNESS;
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 256,
+            height: 256,
+        },
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SelectBuiltinBrushPreset("wet_watercolor".to_owned()),
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SetRadius(14.0), 1440.0, 900.0);
+    ctrl.apply_action(
+        StudioAction::SetColor([0.1, 0.35, 0.85, 1.0]),
+        1440.0,
+        900.0,
+    );
+
+    let vm0 = ctrl.view_model();
+    assert!(vm0.brush_water_amount > 0.5);
+    assert!(vm0.brush_water_diffusion > 0.5);
+    assert!(vm0.brush_granulation > 0.4);
+    assert!(vm0.brush_backrun_strength > 0.4);
+
+    let active_id = vm0.active_layer.as_ref().unwrap().id;
+    let p0 = ctrl.doc_to_screen(96.0, 128.0);
+    let p1 = ctrl.doc_to_screen(160.0, 128.0);
+    ctrl.begin_pointer(p0[0], p0[1], 1.0, 0.0);
+    ctrl.move_pointer(p1[0], p1[1], 1.0, 16.0);
+    ctrl.end_pointer();
+
+    let vm1 = ctrl.view_model();
+    let active1 = vm1.active_layer.as_ref().unwrap();
+    assert!(
+        active1.has_wet_media,
+        "wet watercolor stroke must leave wet media"
+    );
+
+    // Verify wetness channel is non-zero in media_tiles and diffusion spread wetness past initial dab rim.
+    let snap1 = ctrl.store().snapshot("main").unwrap();
+    let node1 = snap1.node(active_id).unwrap();
+    assert!(node1.media_tiles.is_some());
+    assert!(!node1.tiles().unwrap().is_empty());
+    let m_tid1 = node1.media_tiles.as_ref().unwrap()[&saier_scene::TileCoord { x: 0, y: 0 }];
+    let media_buf1 = ctrl.store().pool().get(m_tid1).unwrap();
+    let mut wet_pixel_count = 0usize;
+    for px in media_buf1.as_pixels() {
+        if px[MEDIA_CH_WETNESS] > 0 {
+            wet_pixel_count += 1;
+        }
+    }
+    assert!(
+        wet_pixel_count > 100,
+        "wet watercolor stroke should populate wide wet region, got {wet_pixel_count}"
+    );
+
+    // DryActiveLayer clears wetness to 0 while keeping color pixels, and is undoable.
+    ctrl.apply_action(StudioAction::DryActiveLayer, 1440.0, 900.0);
+    assert!(
+        !ctrl.view_model().active_layer.unwrap().has_wet_media,
+        "DryActiveLayer must clear wetness"
+    );
+    let snap_dry = ctrl.store().snapshot("main").unwrap();
+    if let Some(m) = &snap_dry.node(active_id).unwrap().media_tiles {
+        for &tid in m.values() {
+            let buf = ctrl.store().pool().get(tid).unwrap();
+            assert!(buf.as_pixels().iter().all(|px| px[MEDIA_CH_WETNESS] == 0));
+        }
+    }
+
+    ctrl.apply_action(StudioAction::Undo, 1440.0, 900.0);
+    assert!(
+        ctrl.view_model().active_layer.unwrap().has_wet_media,
+        "Undo must restore wetness after DryActiveLayer"
+    );
+
+    // Add a second wet layer and test DryAllLayers.
+    ctrl.apply_action(StudioAction::AddRasterLayer, 1440.0, 900.0);
+    let p2 = ctrl.doc_to_screen(128.0, 96.0);
+    let p3 = ctrl.doc_to_screen(128.0, 160.0);
+    ctrl.begin_pointer(p2[0], p2[1], 1.0, 0.0);
+    ctrl.move_pointer(p3[0], p3[1], 1.0, 16.0);
+    ctrl.end_pointer();
+    assert!(
+        ctrl.view_model()
+            .layers
+            .iter()
+            .filter(|l| l.has_wet_media)
+            .count()
+            >= 2,
+        "both wet layers should report has_wet_media"
+    );
+
+    ctrl.apply_action(StudioAction::DryAllLayers, 1440.0, 900.0);
+    assert!(
+        ctrl.view_model().layers.iter().all(|l| !l.has_wet_media),
+        "DryAllLayers must clear wetness across all visible raster layers"
+    );
+}
+
+#[test]
+fn m9_02_palette_knife_and_eraser_modify_and_clear_media_tiles() {
+    use saier_scene::{MEDIA_CH_HEIGHT, MEDIA_CH_PRESENCE};
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 256,
+            height: 256,
+        },
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SelectBuiltinBrushPreset("impasto_oil".to_owned()),
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SetRadius(18.0), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetOpacity(1.0), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetBrushBlending(0.0), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetColor([0.2, 0.6, 0.3, 1.0]), 1440.0, 900.0);
+
+    let p0 = ctrl.doc_to_screen(128.0, 128.0);
+    ctrl.begin_pointer(p0[0], p0[1], 1.0, 0.0);
+    ctrl.end_pointer();
+
+    let active_id = ctrl.view_model().active_layer.unwrap().id;
+    let center_height_before = {
+        let snap = ctrl.store().snapshot("main").unwrap();
+        let tid = snap.node(active_id).unwrap().media_tiles.as_ref().unwrap()
+            [&saier_scene::TileCoord { x: 0, y: 0 }];
+        let buf = ctrl.store().pool().get(tid).unwrap();
+        buf.get_pixel(128, 128)[MEDIA_CH_HEIGHT]
+    };
+    assert!(center_height_before > 0);
+
+    // Palette knife flattens interior and pushes raised ridges at edges.
+    ctrl.apply_action(
+        StudioAction::SelectBuiltinBrushPreset("palette_knife".to_owned()),
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SetRadius(14.0), 1440.0, 900.0);
+    let p_knife_a = ctrl.doc_to_screen(120.0, 128.0);
+    let p_knife_b = ctrl.doc_to_screen(136.0, 128.0);
+    ctrl.begin_pointer(p_knife_a[0], p_knife_a[1], 1.0, 0.0);
+    ctrl.move_pointer(p_knife_b[0], p_knife_b[1], 1.0, 16.0);
+    ctrl.end_pointer();
+    assert!(ctrl.view_model().active_layer.unwrap().has_impasto_media);
+
+    // Eraser must bypass GPU live stroke when layer has media_tiles and clear media_tiles!
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Eraser), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetRadius(32.0), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetOpacity(1.0), 1440.0, 900.0);
+    ctrl.set_gpu_live_stroke_enabled(true);
+    assert!(
+        !ctrl.can_start_gpu_live_stroke_for_test(true),
+        "eraser on layer with media_tiles must not start GPU live stroke"
+    );
+    ctrl.begin_pointer(p0[0], p0[1], 1.0, 0.0);
+    ctrl.end_pointer();
+
+    let center_after_erase = {
+        let snap = ctrl.store().snapshot("main").unwrap();
+        snap.node(active_id)
+            .unwrap()
+            .media_tiles
+            .as_ref()
+            .and_then(|m| m.get(&saier_scene::TileCoord { x: 0, y: 0 }))
+            .and_then(|tid| ctrl.store().pool().get(*tid))
+            .map_or(0, |buf| buf.get_pixel(128, 128)[MEDIA_CH_PRESENCE])
+    };
+    assert_eq!(
+        center_after_erase, 0,
+        "eraser must clear media_tiles presence at erased center"
+    );
+
+    // Single Undo restores erased media_tiles.
+    ctrl.apply_action(StudioAction::Undo, 1440.0, 900.0);
+    let restored_presence = {
+        let snap = ctrl.store().snapshot("main").unwrap();
+        let tid = snap.node(active_id).unwrap().media_tiles.as_ref().unwrap()
+            [&saier_scene::TileCoord { x: 0, y: 0 }];
+        ctrl.store().pool().get(tid).unwrap().get_pixel(128, 128)[MEDIA_CH_PRESENCE]
+    };
+    assert!(restored_presence > 0);
+}
+
+#[test]
+fn m9_02_saierbrush_import_export_and_gpu_live_stroke_guard() {
+    use saier_brush::parse_brush_package_json;
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("saier-m9-02-ctrl-media-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let pkg_path = tmp_dir.join("media-brush.saierbrush");
+    let export_path = tmp_dir.join("media-brush-export.saierbrush");
+
+    let pkg_json = r#"{
+        "format": "saier.brush-package.v1",
+        "version": 1,
+        "packageId": "m9-media-test",
+        "name": "M9 Media Test",
+        "presets": [{
+            "id": "m9-media-custom",
+            "name": "M9 Media Custom",
+            "engine": "simple",
+            "tipId": "flat_bristle",
+            "size": 24.0,
+            "opacity": 0.85,
+            "spacing": 0.15,
+            "hardness": 0.7,
+            "blending": 0.0,
+            "waterAmount": 0.64,
+            "waterDiffusion": 0.52,
+            "granulation": 0.41,
+            "backrunStrength": 0.33,
+            "impastoDepth": 0.77,
+            "impastoGloss": 0.59
+        }]
+    }"#;
+    std::fs::write(&pkg_path, pkg_json).unwrap();
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 256,
+            height: 256,
+        },
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1440.0, 900.0);
+    ctrl.set_gpu_live_stroke_enabled(true);
+    ctrl.apply_action(StudioAction::SetRadius(24.0), 1440.0, 900.0);
+    assert!(ctrl.can_start_gpu_live_stroke_for_test(false));
+
+    ctrl.set_brush_package_path_for_test(pkg_path);
+    ctrl.apply_action(StudioAction::ImportBrushPackage, 1440.0, 900.0);
+
+    let vm = ctrl.view_model();
+    assert!((vm.brush_water_amount - 0.64).abs() < 1e-4);
+    assert!((vm.brush_water_diffusion - 0.52).abs() < 1e-4);
+    assert!((vm.brush_granulation - 0.41).abs() < 1e-4);
+    assert!((vm.brush_backrun_strength - 0.33).abs() < 1e-4);
+    assert!((vm.brush_impasto_depth - 0.77).abs() < 1e-4);
+    assert!((vm.brush_impasto_gloss - 0.59).abs() < 1e-4);
+    assert!(!ctrl.can_start_gpu_live_stroke_for_test(false));
+
+    let preset = ctrl.current_preset_for_test();
+    assert!((preset.water_amount - 0.64).abs() < 1e-4);
+    assert!((preset.water_diffusion - 0.52).abs() < 1e-4);
+    assert!((preset.granulation - 0.41).abs() < 1e-4);
+    assert!((preset.backrun_strength - 0.33).abs() < 1e-4);
+    assert!((preset.impasto_depth - 0.77).abs() < 1e-4);
+    assert!((preset.impasto_gloss - 0.59).abs() < 1e-4);
+
+    // Paint a stroke so active layer gets media_tiles, then reset to standard Pen -> still bypasses GPU live stroke!
+    let p = ctrl.doc_to_screen(128.0, 128.0);
+    ctrl.begin_pointer(p[0], p[1], 1.0, 0.0);
+    ctrl.end_pointer();
+
+    ctrl.apply_action(StudioAction::SaveCustomBrushPreset, 1440.0, 900.0);
+    ctrl.set_brush_package_path_for_test(export_path.clone());
+    ctrl.apply_action(StudioAction::ExportBrushPackage, 1440.0, 900.0);
+    let exported = std::fs::read_to_string(&export_path).unwrap();
+    let redecoded = parse_brush_package_json(&exported).unwrap();
+    assert!((redecoded.presets[0].water_amount - 0.64).abs() < 1e-4);
+    assert!((redecoded.presets[0].water_diffusion - 0.52).abs() < 1e-4);
+    assert!((redecoded.presets[0].granulation - 0.41).abs() < 1e-4);
+    assert!((redecoded.presets[0].backrun_strength - 0.33).abs() < 1e-4);
+    assert!((redecoded.presets[0].impasto_depth - 0.77).abs() < 1e-4);
+    assert!((redecoded.presets[0].impasto_gloss - 0.59).abs() < 1e-4);
+
+    ctrl.apply_action(StudioAction::SetBrushWaterAmount(0.0), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetBrushWaterDiffusion(0.0), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetBrushGranulation(0.0), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetBrushBackrunStrength(0.0), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetBrushImpastoDepth(0.0), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetBrushImpastoGloss(0.0), 1440.0, 900.0);
+    assert!(
+        !ctrl.can_start_gpu_live_stroke_for_test(false),
+        "layer with committed media_tiles must bypass fixed-blend GPU live stroke even with plain Pen"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn m9_02_duplicate_and_clear_layer_preserve_and_prune_media_tiles() {
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 256,
+            height: 256,
+        },
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SelectBuiltinBrushPreset("impasto_oil".to_owned()),
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SetRadius(20.0), 1440.0, 900.0);
+
+    let p0 = ctrl.doc_to_screen(80.0, 128.0);
+    let p1 = ctrl.doc_to_screen(176.0, 128.0);
+    ctrl.begin_pointer(p0[0], p0[1], 1.0, 0.0);
+    ctrl.move_pointer(p1[0], p1[1], 1.0, 16.0);
+    ctrl.end_pointer();
+
+    let orig_layer = ctrl.view_model().active_layer.unwrap().id;
+    let orig_item = ctrl
+        .view_model()
+        .layers
+        .iter()
+        .find(|l| l.id == orig_layer)
+        .cloned()
+        .unwrap();
+    assert!(orig_item.has_impasto_media);
+
+    // Duplicating a layer must preserve its impasto media_tiles on the new copy.
+    ctrl.apply_action(StudioAction::DuplicateLayer(orig_layer), 1440.0, 900.0);
+    let dup_layer = ctrl.view_model().active_layer.unwrap().id;
+    assert_ne!(dup_layer, orig_layer);
+    let dup_item = ctrl
+        .view_model()
+        .layers
+        .iter()
+        .find(|l| l.id == dup_layer)
+        .cloned()
+        .unwrap();
+    assert!(
+        dup_item.has_impasto_media,
+        "duplicated impasto layer must preserve media_tiles"
+    );
+
+    // Clearing the duplicated layer must remove both raster and media_tiles, and undo restores both.
+    ctrl.apply_action(StudioAction::ClearLayer(dup_layer), 1440.0, 900.0);
+    let after_clear = ctrl
+        .view_model()
+        .layers
+        .iter()
+        .find(|l| l.id == dup_layer)
+        .cloned()
+        .unwrap();
+    assert!(
+        !after_clear.has_impasto_media && !after_clear.has_wet_media,
+        "clearing layer must prune media_tiles to prevent ghost impasto relief"
+    );
+
+    ctrl.apply_action(StudioAction::Undo, 1440.0, 900.0);
+    let after_undo = ctrl
+        .view_model()
+        .layers
+        .iter()
+        .find(|l| l.id == dup_layer)
+        .cloned()
+        .unwrap();
+    assert!(
+        after_undo.has_impasto_media,
+        "single undo after ClearLayer must restore media_tiles atomically"
+    );
+}
+
+#[test]
+fn m9_02_merge_down_geometry_free_transform_and_cut_sync_media_tiles() {
+    use saier_scene::{MEDIA_CH_GLOSS, MEDIA_CH_HEIGHT};
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 128,
+            height: 128,
+        },
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SelectBuiltinBrushPreset("impasto_oil".to_owned()),
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SetRadius(12.0), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetOpacity(1.0), 1440.0, 900.0);
+
+    // Paint impasto on bottom layer at (32, 64)
+    let p0 = ctrl.doc_to_screen(32.0, 64.0);
+    ctrl.begin_pointer(p0[0], p0[1], 1.0, 0.0);
+    ctrl.end_pointer();
+    let below_id = ctrl.view_model().active_layer.unwrap().id;
+
+    // Add upper layer and paint opaque flat paint over (32, 64), and impasto at (96, 64)
+    ctrl.apply_action(StudioAction::AddRasterLayer, 1440.0, 900.0);
+    let upper_id = ctrl.view_model().active_layer.unwrap().id;
+    let p_upper_impasto = ctrl.doc_to_screen(96.0, 64.0);
+    ctrl.begin_pointer(p_upper_impasto[0], p_upper_impasto[1], 1.0, 10.0);
+    ctrl.end_pointer();
+
+    ctrl.apply_action(
+        StudioAction::SelectBuiltinBrushPreset("pen".to_owned()),
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SetRadius(12.0), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetOpacity(1.0), 1440.0, 900.0);
+    let p_flat = ctrl.doc_to_screen(32.0, 64.0);
+    ctrl.begin_pointer(p_flat[0], p_flat[1], 1.0, 20.0);
+    ctrl.end_pointer();
+
+    // Merge upper down onto below: (32, 64) ridge is buried by opaque flat paint, (96, 64) ridge is preserved.
+    ctrl.apply_action(StudioAction::MergeLayerDown(upper_id), 1440.0, 900.0);
+    let snap = ctrl.store().snapshot("main").unwrap();
+    let merged_node = snap.node(below_id).unwrap();
+    let media_map = merged_node.media_tiles.as_ref().unwrap();
+    let pool = ctrl.store().pool();
+    let tile = pool
+        .get(media_map[&saier_scene::TileCoord { x: 0, y: 0 }])
+        .unwrap();
+    assert_eq!(
+        tile.get_pixel(32, 64)[MEDIA_CH_HEIGHT],
+        0,
+        "opaque flat paint on upper layer must cover buried impasto height on merge down"
+    );
+    assert!(
+        tile.get_pixel(96, 64)[MEDIA_CH_HEIGHT] > 0,
+        "upper impasto ridge must survive merge down"
+    );
+    assert!(tile.get_pixel(96, 64)[MEDIA_CH_GLOSS] > 0);
+
+    // Undo merge down restores cleanly
+    ctrl.apply_action(StudioAction::Undo, 1440.0, 900.0);
+    let snap_undone = ctrl.store().snapshot("main").unwrap();
+    let below_undone = snap_undone.node(below_id).unwrap();
+    let tid_undone =
+        below_undone.media_tiles.as_ref().unwrap()[&saier_scene::TileCoord { x: 0, y: 0 }];
+    assert!(
+        ctrl.store()
+            .pool()
+            .get(tid_undone)
+            .unwrap()
+            .get_pixel(32, 64)[MEDIA_CH_HEIGHT]
+            > 0
+    );
+
+    // Redo merge down so (96, 64) is active on below_id
+    ctrl.apply_action(StudioAction::Redo, 1440.0, 900.0);
+
+    // FlipCanvasDocumentHorizontal geometry transform must mirror media_tiles from x=96 to x=31
+    ctrl.apply_action(StudioAction::FlipCanvasDocumentHorizontal, 1440.0, 900.0);
+    let snap_flip = ctrl.store().snapshot("main").unwrap();
+    let tid_flip = snap_flip
+        .node(below_id)
+        .unwrap()
+        .media_tiles
+        .as_ref()
+        .unwrap()[&saier_scene::TileCoord { x: 0, y: 0 }];
+    let buf_flip = ctrl.store().pool().get(tid_flip).unwrap();
+    assert_eq!(buf_flip.get_pixel(96, 64)[MEDIA_CH_HEIGHT], 0);
+    assert!(buf_flip.get_pixel(31, 64)[MEDIA_CH_HEIGHT] > 0);
+    ctrl.apply_action(StudioAction::Undo, 1440.0, 900.0);
+
+    // Free transform (select rect around (96, 64) and drag by (-32, 0)) must move media_tiles too
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::SelectRect),
+        1440.0,
+        900.0,
+    );
+    let s0 = ctrl.doc_to_screen(80.0, 48.0);
+    let s1 = ctrl.doc_to_screen(112.0, 80.0);
+    ctrl.begin_pointer(s0[0], s0[1], 1.0, 30.0);
+    ctrl.move_pointer(s1[0], s1[1], 1.0, 40.0);
+    ctrl.end_pointer();
+    ctrl.apply_action(StudioAction::BeginFreeTransform, 1440.0, 900.0);
+    let ft0 = ctrl.doc_to_screen(96.0, 64.0);
+    let ft1 = ctrl.doc_to_screen(64.0, 64.0);
+    ctrl.begin_pointer(ft0[0], ft0[1], 1.0, 50.0);
+    ctrl.move_pointer(ft1[0], ft1[1], 1.0, 60.0);
+    ctrl.end_pointer();
+    ctrl.apply_action(StudioAction::CommitFreeTransform, 1440.0, 900.0);
+    let snap_ft = ctrl.store().snapshot("main").unwrap();
+    let tid_ft = snap_ft
+        .node(below_id)
+        .unwrap()
+        .media_tiles
+        .as_ref()
+        .unwrap()[&saier_scene::TileCoord { x: 0, y: 0 }];
+    let buf_ft = ctrl.store().pool().get(tid_ft).unwrap();
+    assert_eq!(buf_ft.get_pixel(96, 64)[MEDIA_CH_HEIGHT], 0);
+    assert!(buf_ft.get_pixel(64, 64)[MEDIA_CH_HEIGHT] > 0);
+
+    // CutSelection around (64, 64) must clear media_tiles inside selection and undo atomically
+    let c0 = ctrl.doc_to_screen(48.0, 48.0);
+    let c1 = ctrl.doc_to_screen(80.0, 80.0);
+    ctrl.begin_pointer(c0[0], c0[1], 1.0, 70.0);
+    ctrl.move_pointer(c1[0], c1[1], 1.0, 80.0);
+    ctrl.end_pointer();
+    ctrl.apply_action(StudioAction::CutSelection, 1440.0, 900.0);
+    let snap_cut = ctrl.store().snapshot("main").unwrap();
+    let cut_has_h = snap_cut
+        .node(below_id)
+        .unwrap()
+        .media_tiles
+        .as_ref()
+        .and_then(|m| m.get(&saier_scene::TileCoord { x: 0, y: 0 }))
+        .and_then(|tid| ctrl.store().pool().get(*tid))
+        .is_some_and(|b| b.get_pixel(64, 64)[MEDIA_CH_HEIGHT] > 0);
+    assert!(
+        !cut_has_h,
+        "cut_selection must erase media_tiles inside selection"
+    );
+
+    ctrl.apply_action(StudioAction::Undo, 1440.0, 900.0);
+    let snap_uncut = ctrl.store().snapshot("main").unwrap();
+    let tid_uncut = snap_uncut
+        .node(below_id)
+        .unwrap()
+        .media_tiles
+        .as_ref()
+        .unwrap()[&saier_scene::TileCoord { x: 0, y: 0 }];
+    assert!(
+        ctrl.store()
+            .pool()
+            .get(tid_uncut)
+            .unwrap()
+            .get_pixel(64, 64)[MEDIA_CH_HEIGHT]
+            > 0,
+        "undo after cut_selection must restore media_tiles"
+    );
+}
+
+#[test]
+fn m9_02_lock_alpha_prevents_hidden_media_deposits_on_live_and_replay() {
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 128,
+            height: 128,
+        },
+        1440.0,
+        900.0,
+    );
+    let layer_id = ctrl.view_model().active_layer.unwrap().id;
+    ctrl.apply_action(
+        StudioAction::SetLayerLockAlpha(layer_id, true),
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SelectBuiltinBrushPreset("impasto_oil".to_owned()),
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SetRadius(16.0), 1440.0, 900.0);
+
+    // Paint on a completely transparent alpha-locked layer -> neither color nor media may be deposited!
+    let p0 = ctrl.doc_to_screen(64.0, 64.0);
+    let p1 = ctrl.doc_to_screen(80.0, 64.0);
+    ctrl.begin_pointer(p0[0], p0[1], 1.0, 0.0);
+    ctrl.move_pointer(p1[0], p1[1], 1.0, 16.0);
+    ctrl.end_pointer();
+
+    let snap = ctrl.store().snapshot("main").unwrap();
+    let node = snap.node(layer_id).unwrap();
+    let media_empty = node.media_tiles.as_ref().is_none_or(|m| m.is_empty());
+    assert!(
+        media_empty,
+        "lock_alpha on transparent pixels must not deposit hidden media_tiles"
+    );
+
+    // Replay must also produce transparent pixels with no hidden impasto shading!
+    let replayed = ctrl.trajectory_strokes_for_test().to_vec();
+    let mut rec = saier_timelapse::TrajectoryRecorder::new();
+    rec.replace_strokes(replayed);
+    let replay_rgba = rec.render_replay_rgba_with_options(
+        128,
+        128,
+        1.0,
+        saier_timelapse::TrajectoryReplayOptions {
+            paper_rgba: [255, 255, 255, 255],
+            show_cursor: false,
+            include_hover: false,
+            animate_fills: true,
+        },
+    );
+    assert!(
+        replay_rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|&px| px == [255, 255, 255, 255]),
+        "replaying alpha-locked impasto stroke on empty layer must leave paper untouched"
+    );
+}
+
+#[test]
+fn m9_02_preview_impasto_lighting_does_not_flood_undo_stack_and_reconciles_trajectory() {
+    use saier_scene::ImpastoLighting;
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 128,
+            height: 128,
+        },
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SelectBuiltinBrushPreset("impasto_oil".to_owned()),
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SetRadius(16.0), 1440.0, 900.0);
+    let p0 = ctrl.doc_to_screen(48.0, 64.0);
+    let p1 = ctrl.doc_to_screen(80.0, 64.0);
+    ctrl.begin_pointer(p0[0], p0[1], 1.0, 0.0);
+    ctrl.move_pointer(p1[0], p1[1], 1.0, 16.0);
+    ctrl.end_pointer();
+
+    let head_before = ctrl.store().head_commit_id("main").unwrap();
+    let base_rgba = ctrl.composite_committed_rgba().unwrap();
+
+    // Dragging PreviewImpastoLighting updates rendered shading and view_model without adding Undo steps.
+    ctrl.apply_action(
+        StudioAction::PreviewImpastoLighting(ImpastoLighting {
+            enabled: true,
+            azimuth_deg: 135.0,
+            elevation_deg: 35.0,
+            strength: 2.0,
+            specular: 1.5,
+        }),
+        1440.0,
+        900.0,
+    );
+    assert_eq!(ctrl.store().head_commit_id("main").unwrap(), head_before);
+    assert!((ctrl.view_model().impasto_lighting.azimuth_deg - 135.0).abs() < 1e-4);
+    let preview_rgba = ctrl.composite_committed_rgba().unwrap();
+    assert_ne!(base_rgba, preview_rgba);
+
+    // Committing SetImpastoLighting adds exactly 1 Undo step.
+    let final_lighting = ImpastoLighting {
+        enabled: true,
+        azimuth_deg: 135.0,
+        elevation_deg: 35.0,
+        strength: 2.0,
+        specular: 1.5,
+    };
+    ctrl.apply_action(
+        StudioAction::SetImpastoLighting(final_lighting),
+        1440.0,
+        900.0,
+    );
+    let head_after_set = ctrl.store().head_commit_id("main").unwrap();
+    assert_ne!(head_after_set, head_before);
+
+    // Duplicate SetImpastoLighting is a no-op (no extra Undo commit).
+    ctrl.apply_action(
+        StudioAction::SetImpastoLighting(final_lighting),
+        1440.0,
+        900.0,
+    );
+    assert_eq!(ctrl.store().head_commit_id("main").unwrap(), head_after_set);
+
+    // Undoing SetImpastoLighting removes it from trajectory as well, and Redo restores it.
+    let traj_before_undo = ctrl.trajectory_strokes_for_test().len();
+    ctrl.apply_action(StudioAction::Undo, 1440.0, 900.0);
+    assert_eq!(ctrl.store().head_commit_id("main").unwrap(), head_before);
+    assert_eq!(
+        ctrl.trajectory_strokes_for_test().len(),
+        traj_before_undo - 1
+    );
+
+    ctrl.apply_action(StudioAction::Redo, 1440.0, 900.0);
+    assert_eq!(ctrl.store().head_commit_id("main").unwrap(), head_after_set);
+    assert_eq!(ctrl.trajectory_strokes_for_test().len(), traj_before_undo);
+}
+
+#[test]
+fn m9_02_trajectory_records_palette_knife_and_selection_clip() {
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 128,
+            height: 128,
+        },
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::SelectRect),
+        1440.0,
+        900.0,
+    );
+    let s0 = ctrl.doc_to_screen(32.0, 32.0);
+    let s1 = ctrl.doc_to_screen(80.0, 80.0);
+    ctrl.begin_pointer(s0[0], s0[1], 1.0, 0.0);
+    ctrl.move_pointer(s1[0], s1[1], 1.0, 8.0);
+    ctrl.end_pointer();
+    ctrl.apply_action(
+        StudioAction::SelectBuiltinBrushPreset("palette_knife".to_owned()),
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SetRadius(12.0), 1440.0, 900.0);
+    let p0 = ctrl.doc_to_screen(40.0, 56.0);
+    let p1 = ctrl.doc_to_screen(96.0, 56.0);
+    ctrl.begin_pointer(p0[0], p0[1], 1.0, 10.0);
+    ctrl.move_pointer(p1[0], p1[1], 1.0, 26.0);
+    ctrl.end_pointer();
+
+    let strokes = ctrl.trajectory_strokes_for_test();
+    let last = strokes
+        .iter()
+        .rfind(|s| !s.hover)
+        .expect("recorded palette_knife stroke");
+    assert_eq!(last.preset_id, "palette_knife");
+    assert_eq!(
+        last.brush_overrides.as_ref().and_then(|o| o.palette_knife),
+        Some(true)
+    );
+    assert!(
+        last.selection_clip.is_some(),
+        "selected wet/impasto stroke must record selection_clip for replay"
+    );
+}

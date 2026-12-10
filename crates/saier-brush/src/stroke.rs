@@ -224,6 +224,18 @@ pub struct BrushPreset {
     #[serde(default = "default_pigment_luminance_preserve")]
     pub pigment_luminance_preserve: f32,
     #[serde(default)]
+    pub water_amount: f32,
+    #[serde(default)]
+    pub water_diffusion: f32,
+    #[serde(default)]
+    pub granulation: f32,
+    #[serde(default)]
+    pub backrun_strength: f32,
+    #[serde(default)]
+    pub impasto_depth: f32,
+    #[serde(default)]
+    pub impasto_gloss: f32,
+    #[serde(default)]
     pub tilt_size: f32,
     #[serde(default)]
     pub tilt_roundness: f32,
@@ -286,6 +298,12 @@ impl BrushPreset {
             keep_opacity: false,
             pigment_mix: 0.0,
             pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+            water_amount: 0.0,
+            water_diffusion: 0.0,
+            granulation: 0.0,
+            backrun_strength: 0.0,
+            impasto_depth: 0.0,
+            impasto_gloss: 0.0,
             tilt_size: 0.0,
             tilt_roundness: 0.0,
             tilt_angle_follow: 0.0,
@@ -585,6 +603,60 @@ impl BrushPreset {
         }
     }
 
+    /// Wet cold-press watercolor wash preset with anisotropic diffusion, granulation, and backruns.
+    #[must_use]
+    pub fn default_wet_watercolor(radius: f32) -> Self {
+        Self {
+            id: "wet_watercolor".to_owned(),
+            name: "Wet Watercolor".to_owned(),
+            water_amount: 0.78,
+            water_diffusion: 0.65,
+            granulation: 0.55,
+            backrun_strength: 0.60,
+            texture_kind: BrushTextureKind::WatercolorColdPress,
+            texture_strength: 0.35,
+            wet_edge: 0.35,
+            dilution: 0.45,
+            ..Self::default_pigment_watercolor(radius)
+        }
+    }
+
+    /// Thick impasto oil preset with 3D paint height ridge, bristle grooves, and specular gloss.
+    #[must_use]
+    pub fn default_impasto_oil(radius: f32) -> Self {
+        Self {
+            id: "impasto_oil".to_owned(),
+            name: "Impasto Oil".to_owned(),
+            tip_id: "flat_bristle".to_owned(),
+            roundness: 0.62,
+            angle_follow: true,
+            impasto_depth: 0.78,
+            impasto_gloss: 0.55,
+            blending: 0.52,
+            persistence: 0.74,
+            ..Self::default_pigment_oil(radius)
+        }
+    }
+
+    /// Palette knife preset that flattens impasto interiors and pushes raised paint ridges to edges.
+    #[must_use]
+    pub fn default_palette_knife(radius: f32) -> Self {
+        Self {
+            id: "palette_knife".to_owned(),
+            name: "Palette Knife".to_owned(),
+            smudge: 0.88,
+            blending: 0.92,
+            color_amount: 0.08,
+            persistence: 0.84,
+            pigment_mix: 0.85,
+            impasto_depth: 0.65,
+            impasto_gloss: 0.65,
+            roundness: 0.38,
+            angle_follow: true,
+            ..Self::default_flat_bristle(radius)
+        }
+    }
+
     /// Resolves a preset by identifier with fallback to a default pen.
     #[must_use]
     pub fn from_id(id: &str, radius: f32) -> Self {
@@ -596,9 +668,12 @@ impl BrushPreset {
             "marker" => Self::default_marker(radius),
             "watercolor" | "wash" => Self::default_watercolor(radius),
             "pigment_watercolor" | "pigment-watercolor" => Self::default_pigment_watercolor(radius),
+            "wet_watercolor" | "wet-watercolor" => Self::default_wet_watercolor(radius),
             "bristle" => Self::default_bristle(radius),
             "flat_bristle" | "flat-bristle" => Self::default_flat_bristle(radius),
             "pigment_oil" | "pigment-oil" => Self::default_pigment_oil(radius),
+            "impasto_oil" | "impasto-oil" => Self::default_impasto_oil(radius),
+            "palette_knife" | "palette-knife" => Self::default_palette_knife(radius),
             _ => {
                 let mut pen = Self::default_pen(radius);
                 if !id.is_empty() {
@@ -641,6 +716,18 @@ pub struct BrushDab {
     pub pigment_mix: f32,
     #[serde(default = "default_pigment_luminance_preserve")]
     pub pigment_luminance_preserve: f32,
+    #[serde(default)]
+    pub water_amount: f32,
+    #[serde(default)]
+    pub water_diffusion: f32,
+    #[serde(default)]
+    pub granulation: f32,
+    #[serde(default)]
+    pub backrun_strength: f32,
+    #[serde(default)]
+    pub impasto_depth: f32,
+    #[serde(default)]
+    pub impasto_gloss: f32,
 }
 
 impl Default for BrushDab {
@@ -663,6 +750,12 @@ impl Default for BrushDab {
             binary_mode: false,
             pigment_mix: 0.0,
             pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+            water_amount: 0.0,
+            water_diffusion: 0.0,
+            granulation: 0.0,
+            backrun_strength: 0.0,
+            impasto_depth: 0.0,
+            impasto_gloss: 0.0,
         }
     }
 }
@@ -1072,6 +1165,12 @@ fn make_dab(
         binary_mode: false,
         pigment_mix: preset.pigment_mix.clamp(0.0, 1.0),
         pigment_luminance_preserve: preset.pigment_luminance_preserve.clamp(0.0, 1.0),
+        water_amount: preset.water_amount.clamp(0.0, 1.0),
+        water_diffusion: preset.water_diffusion.clamp(0.0, 1.0),
+        granulation: preset.granulation.clamp(0.0, 1.0),
+        backrun_strength: preset.backrun_strength.clamp(0.0, 1.0),
+        impasto_depth: preset.impasto_depth.clamp(0.0, 1.0),
+        impasto_gloss: preset.impasto_gloss.clamp(0.0, 1.0),
     }
 }
 

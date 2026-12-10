@@ -14,6 +14,7 @@ use saier_scene::{
     SoftProofConfig, SoftProofProfile, TileBuffer, TileCoord, TileId, TILE_SIZE,
 };
 
+use crate::media::GpuMediaPhysicsPipelines;
 use crate::pipeline::{GpuConfig, SwapchainLatencyMode};
 use crate::preview::{
     GpuFilterPreviewSession, GpuFilterSpec, GpuLiquifyDab, GpuLiquifySession, GpuPreviewPipelines,
@@ -295,6 +296,7 @@ pub struct GpuEngine {
     brush_dummy_view: wgpu::TextureView,
     wet_mix_pipelines: Arc<WetMixPipelines>,
     preview_pipelines: Arc<GpuPreviewPipelines>,
+    media_pipelines: Arc<GpuMediaPhysicsPipelines>,
 }
 
 impl GpuEngine {
@@ -536,6 +538,7 @@ impl GpuEngine {
             create_r8_texture(&device, "saier-brush-dummy-r8", 1, 1);
         let wet_mix_pipelines = Arc::new(WetMixPipelines::new(&device));
         let preview_pipelines = Arc::new(GpuPreviewPipelines::new(&device));
+        let media_pipelines = Arc::new(GpuMediaPhysicsPipelines::new(&device));
 
         Ok(Self {
             device,
@@ -547,6 +550,7 @@ impl GpuEngine {
             brush_dummy_view,
             wet_mix_pipelines,
             preview_pipelines,
+            media_pipelines,
         })
     }
 
@@ -958,6 +962,55 @@ impl GpuEngine {
         }
         self.dispatch_brush_dabs_on_tile(tile, coord, dabs, erase, lock_alpha)
             .ok()
+    }
+
+    /// Runs watercolor Jacobi diffusion, paper-valley granulation, and coffee-ring backrun
+    /// on premultiplied linear RGBA buffers via GPU compute.
+    #[allow(clippy::too_many_arguments)]
+    pub fn diffuse_watercolor_buffers(
+        &self,
+        color: &mut [[f32; 4]],
+        wetness: &mut [f32],
+        paper_height: &[f32],
+        width: u32,
+        height: u32,
+        params: &saier_brush::MediaPhysicsParams,
+        lock_alpha: bool,
+    ) -> Result<(), GpuError> {
+        self.media_pipelines.diffuse_watercolor_buffers(
+            &self.device,
+            &self.queue,
+            color,
+            wetness,
+            paper_height,
+            width,
+            height,
+            params,
+            lock_alpha,
+        )
+    }
+
+    /// Applies directional Sobel-normal + Blinn-Phong impasto relief shading onto a premultiplied
+    /// linear RGBA buffer via GPU compute.
+    pub fn apply_impasto_relief_buffer(
+        &self,
+        color: &mut [[f32; 4]],
+        width: u32,
+        height: u32,
+        height_map: &[f32],
+        gloss_map: &[f32],
+        lighting: saier_scene::ImpastoLighting,
+    ) -> Result<(), GpuError> {
+        self.media_pipelines.apply_impasto_relief_buffer(
+            &self.device,
+            &self.queue,
+            color,
+            width,
+            height,
+            height_map,
+            gloss_map,
+            lighting,
+        )
     }
 
     /// Creates a [`PresentRenderer`] targeting `surface_format` for the interactive viewport.

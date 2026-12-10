@@ -290,3 +290,103 @@ pub struct SemanticMeta {
     pub tags: Vec<String>,
     pub notes: Option<String>,
 }
+
+const fn default_impasto_enabled() -> bool {
+    true
+}
+
+const fn default_impasto_azimuth_deg() -> f32 {
+    315.0
+}
+
+const fn default_impasto_elevation_deg() -> f32 {
+    42.0
+}
+
+const fn default_impasto_strength() -> f32 {
+    1.0
+}
+
+const fn default_impasto_specular() -> f32 {
+    0.65
+}
+
+/// Global directional relief lighting configuration for impasto height-field shading.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ImpastoLighting {
+    #[serde(default = "default_impasto_enabled")]
+    pub enabled: bool,
+    /// Light azimuth in degrees (0 = +X right, 90 = +Y down, 315 = top-right).
+    #[serde(default = "default_impasto_azimuth_deg")]
+    pub azimuth_deg: f32,
+    /// Light elevation above canvas in degrees (10..=85, default 42).
+    #[serde(default = "default_impasto_elevation_deg")]
+    pub elevation_deg: f32,
+    /// Relief normal strength multiplier (0.0..=3.0, default 1.0).
+    #[serde(default = "default_impasto_strength")]
+    pub strength: f32,
+    /// Specular highlight intensity (0.0..=2.0, default 0.65).
+    #[serde(default = "default_impasto_specular")]
+    pub specular: f32,
+}
+
+impl Default for ImpastoLighting {
+    fn default() -> Self {
+        Self {
+            enabled: default_impasto_enabled(),
+            azimuth_deg: default_impasto_azimuth_deg(),
+            elevation_deg: default_impasto_elevation_deg(),
+            strength: default_impasto_strength(),
+            specular: default_impasto_specular(),
+        }
+    }
+}
+
+impl ImpastoLighting {
+    /// Clamps parameters to valid ranges, substituting defaults for non-finite values.
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        Self {
+            enabled: self.enabled,
+            azimuth_deg: if self.azimuth_deg.is_finite() {
+                self.azimuth_deg.rem_euclid(360.0)
+            } else {
+                default_impasto_azimuth_deg()
+            },
+            elevation_deg: if self.elevation_deg.is_finite() {
+                self.elevation_deg.clamp(10.0, 85.0)
+            } else {
+                default_impasto_elevation_deg()
+            },
+            strength: if self.strength.is_finite() {
+                self.strength.clamp(0.0, 3.0)
+            } else {
+                default_impasto_strength()
+            },
+            specular: if self.specular.is_finite() {
+                self.specular.clamp(0.0, 2.0)
+            } else {
+                default_impasto_specular()
+            },
+        }
+    }
+
+    /// Returns `true` when relief shading is enabled and has non-negligible strength.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.enabled && self.strength > 1e-4
+    }
+
+    /// Returns the unit directional light vector `[lx, ly, lz]` in canvas space.
+    #[must_use]
+    pub fn light_direction(&self) -> [f32; 3] {
+        let s = self.sanitized();
+        let az = s.azimuth_deg.to_radians();
+        let el = s.elevation_deg.to_radians();
+        let cos_el = el.cos();
+        let lx = az.cos() * cos_el;
+        let ly = az.sin() * cos_el;
+        let lz = el.sin();
+        [lx, ly, lz]
+    }
+}

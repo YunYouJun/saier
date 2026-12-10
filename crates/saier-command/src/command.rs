@@ -143,6 +143,10 @@ pub enum KernelCommand {
         layer_id: NodeId,
         deltas: Vec<TileDelta>,
     },
+    PatchLayerMediaTiles {
+        layer_id: NodeId,
+        deltas: Vec<TileDelta>,
+    },
     MutateVectorStrokes {
         layer_id: NodeId,
         ops: Vec<VectorOp>,
@@ -158,6 +162,9 @@ pub enum KernelCommand {
     },
     SetColorProfile {
         color_profile: saier_scene::ColorProfile,
+    },
+    SetImpastoLighting {
+        lighting: saier_scene::ImpastoLighting,
     },
     Transaction {
         label: String,

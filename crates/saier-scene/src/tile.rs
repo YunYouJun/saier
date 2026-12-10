@@ -8,6 +8,15 @@ use serde::{Deserialize, Serialize};
 use crate::lz4::{compress_tile_buffer, decompress_tile_buffer};
 use crate::types::{RectU32, TileCoord, TileId, TILE_SIZE};
 
+/// Media tile channel index for impasto pile height (`0..=1`).
+pub const MEDIA_CH_HEIGHT: usize = 0;
+/// Media tile channel index for watercolor paper moisture / wetness (`0..=1`).
+pub const MEDIA_CH_WETNESS: usize = 1;
+/// Media tile channel index for impasto specular glossiness (`0..=1`).
+pub const MEDIA_CH_GLOSS: usize = 2;
+/// Media tile channel index for sparse presence (`max(height, wetness)`).
+pub const MEDIA_CH_PRESENCE: usize = 3;
+
 const INV_U16_MAX: f32 = 1.0 / 65535.0;
 
 static LINEAR_TO_SRGB_LUT: OnceLock<Box<[u8; 65536]>> = OnceLock::new();

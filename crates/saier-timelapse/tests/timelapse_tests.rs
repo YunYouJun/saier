@@ -2588,3 +2588,948 @@ fn windows_timelapse_and_trajectory_auto_export_produce_native_mp4() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn m9_02_watercolor_diffusion_impasto_lighting_and_dry_layer_replay() {
+    use saier_scene::ImpastoLighting;
+    use saier_timelapse::{RecordedBrushOverrides, TrajectoryReplayOptions};
+
+    let opts = TrajectoryReplayOptions {
+        paper_rgba: [255, 255, 255, 255],
+        show_cursor: false,
+        include_hover: false,
+        animate_fills: false,
+    };
+
+    // 1. Wet watercolor diffusion: single dab at (40, 40), radius=10.
+    //    Compare plain pigment stroke vs wet watercolor stroke with diffusion+granulation+backrun.
+    let single_pt = vec![StrokePoint {
+        x: 40.0,
+        y: 40.0,
+        pressure: 1.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        time_ms: 0.0,
+    }];
+    let mut plain_wc = TrajectoryRecorder::new();
+    plain_wc.record_stroke(
+        1,
+        "pen",
+        [0.15, 0.45, 0.85, 1.0],
+        10.0,
+        0.8,
+        0.85,
+        false,
+        &single_pt,
+    );
+    plain_wc.set_last_brush_overrides(RecordedBrushOverrides {
+        pigment_mix: Some(1.0),
+        ..RecordedBrushOverrides::default()
+    });
+
+    let mut wet_wc = TrajectoryRecorder::new();
+    wet_wc.record_stroke(
+        1,
+        "pen",
+        [0.15, 0.45, 0.85, 1.0],
+        10.0,
+        0.8,
+        0.85,
+        false,
+        &single_pt,
+    );
+    let wc_ov = RecordedBrushOverrides {
+        pigment_mix: Some(1.0),
+        water_amount: Some(0.90),
+        water_diffusion: Some(0.90),
+        granulation: Some(0.55),
+        backrun_strength: Some(0.80),
+        ..RecordedBrushOverrides::default()
+    };
+    assert!(!wc_ov.is_empty());
+    wet_wc.set_last_brush_overrides(wc_ov);
+
+    let plain_frame = plain_wc.render_replay_rgba_with_options(128, 128, 1.0, opts);
+    let wet_frame = wet_wc.render_replay_rgba_with_options(128, 128, 1.0, opts);
+
+    // At (50, 40) (pixel center 50.5 is at d=10.5 >= outer_r=10.5 of the original dab),
+    // plain is paper white while diffused wet watercolor spreads blue pigment there.
+    let fringe_i = (40 * 128 + 50) * 4;
+    assert_eq!(&plain_frame[fringe_i..fringe_i + 4], &[255, 255, 255, 255]);
+    assert!(
+        wet_frame[fringe_i] < 250 && wet_frame[fringe_i + 2] > wet_frame[fringe_i],
+        "expected diffused wet watercolor fringe at (50,40), got {:?}",
+        &wet_frame[fringe_i..fringe_i + 4]
+    );
+
+    // 2. DryLayer clears wetness: deposit wet puddle (diffusion=0) at (40,40),
+    //    then trigger diffusion at (40,40) with water_amount=0, water_diffusion=0.9.
+    //    Without DryLayer the puddle diffuses to (51,40); with DryLayer it stays dry and crisp.
+    let mut no_dry = TrajectoryRecorder::new();
+    no_dry.record_stroke(
+        1,
+        "pen",
+        [0.15, 0.45, 0.85, 1.0],
+        10.0,
+        0.8,
+        0.85,
+        false,
+        &single_pt,
+    );
+    no_dry.set_last_brush_overrides(RecordedBrushOverrides {
+        pigment_mix: Some(1.0),
+        water_amount: Some(0.90),
+        ..RecordedBrushOverrides::default()
+    });
+    no_dry.record_stroke(
+        1,
+        "pen",
+        [0.15, 0.45, 0.85, 1.0],
+        10.0,
+        0.05,
+        0.85,
+        false,
+        &single_pt,
+    );
+    no_dry.set_last_brush_overrides(RecordedBrushOverrides {
+        pigment_mix: Some(1.0),
+        water_diffusion: Some(0.90),
+        backrun_strength: Some(0.80),
+        ..RecordedBrushOverrides::default()
+    });
+
+    let mut with_dry = TrajectoryRecorder::new();
+    with_dry.record_stroke(
+        1,
+        "pen",
+        [0.15, 0.45, 0.85, 1.0],
+        10.0,
+        0.8,
+        0.85,
+        false,
+        &single_pt,
+    );
+    with_dry.set_last_brush_overrides(RecordedBrushOverrides {
+        pigment_mix: Some(1.0),
+        water_amount: Some(0.90),
+        ..RecordedBrushOverrides::default()
+    });
+    with_dry.record_dry_layer(1, Some(2));
+    with_dry.record_stroke(
+        1,
+        "pen",
+        [0.15, 0.45, 0.85, 1.0],
+        10.0,
+        0.05,
+        0.85,
+        false,
+        &single_pt,
+    );
+    with_dry.set_last_brush_overrides(RecordedBrushOverrides {
+        pigment_mix: Some(1.0),
+        water_diffusion: Some(0.90),
+        backrun_strength: Some(0.80),
+        ..RecordedBrushOverrides::default()
+    });
+
+    let no_dry_frame = no_dry.render_replay_rgba_with_options(128, 128, 1.0, opts);
+    let with_dry_frame = with_dry.render_replay_rgba_with_options(128, 128, 1.0, opts);
+    assert!(
+        no_dry_frame[fringe_i] < 252 && no_dry_frame[fringe_i + 2] > no_dry_frame[fringe_i],
+        "without DryLayer, wet puddle should diffuse outward to (50,40): {:?}",
+        &no_dry_frame[fringe_i..fringe_i + 4]
+    );
+    assert_eq!(
+        &with_dry_frame[fringe_i..fringe_i + 4],
+        &[255, 255, 255, 255],
+        "with DryLayer, wetness is cleared so puddle must not diffuse to (50,40)"
+    );
+
+    // 3. Impasto stroke + DryLayer + SetImpastoLighting + JSON & zstd round-trip.
+    let mut impasto_traj = wet_wc.clone();
+    impasto_traj.record_stroke_with_meta(
+        2,
+        Some(2),
+        Some(10),
+        "impasto_oil",
+        [0.85, 0.35, 0.20, 1.0],
+        14.0,
+        0.95,
+        0.70,
+        false,
+        &[
+            StrokePoint {
+                x: 88.0,
+                y: 80.0,
+                pressure: 1.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: 0.0,
+            },
+            StrokePoint {
+                x: 92.0,
+                y: 80.0,
+                pressure: 1.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: 10.0,
+            },
+        ],
+    );
+    impasto_traj.set_last_brush_overrides(RecordedBrushOverrides {
+        impasto_depth: Some(0.95),
+        impasto_gloss: Some(0.85),
+        ..RecordedBrushOverrides::default()
+    });
+    // Drying layer 2 preserves impasto height & gloss.
+    impasto_traj.record_dry_layer(2, Some(11));
+
+    let light_left = ImpastoLighting {
+        enabled: true,
+        azimuth_deg: 0.0,
+        elevation_deg: 35.0,
+        strength: 2.2,
+        specular: 1.2,
+    };
+    let light_right = ImpastoLighting {
+        enabled: true,
+        azimuth_deg: 180.0,
+        elevation_deg: 35.0,
+        strength: 2.2,
+        specular: 1.2,
+    };
+    let light_off = ImpastoLighting {
+        enabled: false,
+        ..light_left
+    };
+
+    let mut traj_left = impasto_traj.clone();
+    traj_left.record_set_impasto_lighting(light_left, Some(12));
+
+    let mut traj_right = impasto_traj.clone();
+    traj_right.record_set_impasto_lighting(light_right, Some(12));
+
+    let mut traj_off = impasto_traj;
+    traj_off.record_set_impasto_lighting(light_off, Some(12));
+
+    // Verify zstd + JSON roundtrip fidelity and deterministic replay.
+    let zstd_blob = traj_left.encode_zstd().unwrap();
+    let decoded_strokes = TrajectoryRecorder::decode_zstd(&zstd_blob).unwrap();
+    assert_eq!(decoded_strokes, traj_left.strokes());
+    let mut restored_left = TrajectoryRecorder::new();
+    restored_left.replace_strokes(decoded_strokes);
+
+    let json_str = serde_json::to_string(traj_right.strokes()).unwrap();
+    let json_decoded: Vec<saier_timelapse::RecordedStroke> =
+        serde_json::from_str(&json_str).unwrap();
+    assert_eq!(json_decoded, traj_right.strokes());
+
+    let frame_left = traj_left.render_replay_rgba_with_options(128, 128, 1.0, opts);
+    let frame_restored = restored_left.render_replay_rgba_with_options(128, 128, 1.0, opts);
+    let frame_right = traj_right.render_replay_rgba_with_options(128, 128, 1.0, opts);
+    let frame_off = traj_off.render_replay_rgba_with_options(128, 128, 1.0, opts);
+
+    assert_eq!(frame_left, frame_restored);
+    assert_ne!(
+        frame_left, frame_off,
+        "active ImpastoLighting must shade impasto relief differently from disabled lighting"
+    );
+    assert_ne!(
+        frame_left, frame_right,
+        "changing ImpastoLighting azimuth from 0 to 180 deg must change replayed impasto shading"
+    );
+
+    // Check left-vs-right edge luminance flip across the impasto stroke centered around x=90, y=80.
+    let luma_sum = |frame: &[u8], xs: std::ops::Range<usize>| -> u32 {
+        let mut sum = 0u32;
+        for y in 74..86 {
+            for x in xs.clone() {
+                let i = (y * 128 + x) * 4;
+                sum += u32::from(frame[i]) + u32::from(frame[i + 1]) + u32::from(frame[i + 2]);
+            }
+        }
+        sum
+    };
+    let left_side_az0 = luma_sum(&frame_left, 76..84);
+    let right_side_az0 = luma_sum(&frame_left, 96..104);
+    let left_side_az180 = luma_sum(&frame_right, 76..84);
+    let right_side_az180 = luma_sum(&frame_right, 96..104);
+    assert!(
+        right_side_az0 > right_side_az180 && left_side_az180 > left_side_az0,
+        "expected directional relief lighting flip: az0=({left_side_az0},{right_side_az0}), az180=({left_side_az180},{right_side_az180})"
+    );
+
+    // 4. Erasing over an impasto stroke clears both color and media relief cleanly.
+    let mut erased_traj = traj_left.clone();
+    erased_traj.record_stroke_with_meta(
+        2,
+        Some(2),
+        Some(13),
+        "pen",
+        [0.0, 0.0, 0.0, 1.0],
+        18.0,
+        1.0,
+        1.0,
+        true,
+        &[StrokePoint {
+            x: 90.0,
+            y: 80.0,
+            pressure: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 20.0,
+        }],
+    );
+    let erased_frame = erased_traj.render_replay_rgba_with_options(128, 128, 1.0, opts);
+    let erased_center_i = (80 * 128 + 90) * 4;
+    assert_eq!(
+        &erased_frame[erased_center_i..erased_center_i + 4],
+        &[255, 255, 255, 255]
+    );
+
+    // 5. MP4 export streaming path handles M9-02 strokes + DryLayer + SetImpastoLighting cleanly.
+    let mp4_path = std::env::temp_dir().join(format!("saier-m902-traj-{}.mp4", std::process::id()));
+    let _ = std::fs::remove_file(&mp4_path);
+    let report = erased_traj
+        .export_trajectory_mp4_with_options(&mp4_path, 128, 128, 128, 1, 15, opts)
+        .unwrap();
+    assert!(report.file_bytes > 400);
+    assert!(mp4_path.exists());
+    let _ = std::fs::remove_file(&mp4_path);
+}
+
+#[test]
+fn m9_02_legacy_recordings_deserialize_and_replay_cleanly() {
+    use saier_timelapse::{RecordedBrushOverrides, RecordedStroke, TrajectoryReplayOptions};
+
+    // Legacy stroke + brush_overrides JSON completely lacking all M9-02 fields.
+    let legacy_json = r#"[
+        {
+            "seq": 1,
+            "layer_id": 1,
+            "preset_id": "watercolor",
+            "color_srgb": [32, 96, 210, 255],
+            "radius_q": 80,
+            "opacity_u8": 200,
+            "hardness_u8": 120,
+            "erase": false,
+            "brush_overrides": {
+                "wet_edge_u8": 128,
+                "pigment_mix": 0.5
+            },
+            "start_x_q": 160,
+            "start_y_q": 160,
+            "start_pressure_u8": 255,
+            "deltas": [
+                {"dx_q": 120, "dy_q": 0, "pressure_u8": 255, "dt_ms": 10}
+            ]
+        }
+    ]"#;
+    let strokes: Vec<RecordedStroke> = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(strokes.len(), 1);
+    assert!(!strokes[0].dry_layer);
+    assert!(strokes[0].impasto_lighting.is_none());
+    let ov = strokes[0].brush_overrides.unwrap();
+    assert!(ov.water_amount.is_none());
+    assert!(ov.water_diffusion.is_none());
+    assert!(ov.granulation.is_none());
+    assert!(ov.backrun_strength.is_none());
+    assert!(ov.impasto_depth.is_none());
+    assert!(ov.impasto_gloss.is_none());
+
+    // Default RecordedBrushOverrides with all M9-02 fields None remains empty and omits them on serialize.
+    assert!(RecordedBrushOverrides::default().is_empty());
+    let reserialized = serde_json::to_string(&strokes).unwrap();
+    assert!(!reserialized.contains("water_amount"));
+    assert!(!reserialized.contains("impasto_depth"));
+    assert!(!reserialized.contains("dry_layer"));
+    assert!(!reserialized.contains("impasto_lighting"));
+
+    // Legacy zstd blob decodes and replays cleanly.
+    let zstd_blob = zstd::encode_all(legacy_json.as_bytes(), 3).unwrap();
+    let decoded = TrajectoryRecorder::decode_zstd(&zstd_blob).unwrap();
+    let mut traj = TrajectoryRecorder::new();
+    traj.replace_strokes(decoded);
+    let frame = traj.render_replay_rgba_with_options(
+        128,
+        128,
+        1.0,
+        TrajectoryReplayOptions {
+            paper_rgba: [255, 255, 255, 255],
+            show_cursor: false,
+            include_hover: false,
+            animate_fills: false,
+        },
+    );
+    let center_i = (40 * 128 + 55) * 4;
+    assert!(
+        frame[center_i + 2] > frame[center_i] + 20,
+        "expected legacy stroke to replay blue pigment cleanly: {:?}",
+        &frame[center_i..center_i + 4]
+    );
+}
+
+#[test]
+fn m9_02_undo_reconciles_dry_layer_and_impasto_lighting_commits() {
+    use saier_scene::ImpastoLighting;
+    use saier_timelapse::{RecordedBrushOverrides, TrajectoryReplayOptions};
+
+    let opts = TrajectoryReplayOptions {
+        paper_rgba: [255, 255, 255, 255],
+        show_cursor: false,
+        include_hover: false,
+        animate_fills: false,
+    };
+    let single_pt = vec![StrokePoint {
+        x: 40.0,
+        y: 40.0,
+        pressure: 1.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        time_ms: 0.0,
+    }];
+
+    // 1. Wet stroke (commit 1) -> DryLayer (commit 2) -> undoing commit 2 restores wetness
+    //    so a subsequent overlapping diffusion stroke (commit 3) spreads pigment outward.
+    let mut traj = TrajectoryRecorder::new();
+    traj.record_stroke_with_meta(
+        1,
+        Some(1),
+        Some(1),
+        "pen",
+        [0.15, 0.45, 0.85, 1.0],
+        10.0,
+        0.8,
+        0.85,
+        false,
+        &single_pt,
+    );
+    traj.set_last_brush_overrides(RecordedBrushOverrides {
+        pigment_mix: Some(1.0),
+        water_amount: Some(0.90),
+        ..RecordedBrushOverrides::default()
+    });
+    traj.record_dry_layer(1, Some(2));
+    traj.record_stroke_with_meta(
+        1,
+        Some(1),
+        Some(3),
+        "pen",
+        [0.15, 0.45, 0.85, 1.0],
+        10.0,
+        0.05,
+        0.85,
+        false,
+        &single_pt,
+    );
+    traj.set_last_brush_overrides(RecordedBrushOverrides {
+        pigment_mix: Some(1.0),
+        water_diffusion: Some(0.90),
+        backrun_strength: Some(0.80),
+        ..RecordedBrushOverrides::default()
+    });
+
+    let fringe_i = (40 * 128 + 50) * 4;
+    let dried_frame = traj.render_replay_rgba_with_options(128, 128, 1.0, opts);
+    assert_eq!(
+        &dried_frame[fringe_i..fringe_i + 4],
+        &[255, 255, 255, 255],
+        "while DryLayer(commit=2) is active, wetness is cleared and must not diffuse"
+    );
+
+    let removed_dry = traj.remove_by_commit_id(2);
+    assert_eq!(removed_dry.len(), 1);
+    assert!(removed_dry[0].dry_layer);
+    let undone_dry_frame = traj.render_replay_rgba_with_options(128, 128, 1.0, opts);
+    assert!(
+        undone_dry_frame[fringe_i] < 252
+            && undone_dry_frame[fringe_i + 2] > undone_dry_frame[fringe_i],
+        "undoing DryLayer(commit=2) must restore wetness for commit 3 diffusion: {:?}",
+        &undone_dry_frame[fringe_i..fringe_i + 4]
+    );
+
+    // 2. SetImpastoLighting (commit 3) -> undoing commit 3 restores prior lighting on replay.
+    let mut impasto_traj = TrajectoryRecorder::new();
+    impasto_traj.record_stroke_with_meta(
+        1,
+        Some(1),
+        Some(1),
+        "impasto_oil",
+        [0.85, 0.35, 0.20, 1.0],
+        14.0,
+        0.95,
+        0.70,
+        false,
+        &[
+            StrokePoint {
+                x: 56.0,
+                y: 64.0,
+                pressure: 1.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: 0.0,
+            },
+            StrokePoint {
+                x: 72.0,
+                y: 64.0,
+                pressure: 1.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: 10.0,
+            },
+        ],
+    );
+    impasto_traj.set_last_brush_overrides(RecordedBrushOverrides {
+        impasto_depth: Some(0.95),
+        impasto_gloss: Some(0.85),
+        ..RecordedBrushOverrides::default()
+    });
+    let prior_light = ImpastoLighting {
+        enabled: true,
+        azimuth_deg: 0.0,
+        elevation_deg: 35.0,
+        strength: 2.2,
+        specular: 1.2,
+    };
+    let next_light = ImpastoLighting {
+        enabled: true,
+        azimuth_deg: 180.0,
+        elevation_deg: 35.0,
+        strength: 2.2,
+        specular: 1.2,
+    };
+    impasto_traj.record_set_impasto_lighting(prior_light, Some(2));
+    let expected_prior_frame = impasto_traj.render_replay_rgba_with_options(128, 128, 1.0, opts);
+
+    impasto_traj.record_set_impasto_lighting(next_light, Some(3));
+    let after_next_frame = impasto_traj.render_replay_rgba_with_options(128, 128, 1.0, opts);
+    assert_ne!(expected_prior_frame, after_next_frame);
+
+    let removed_light = impasto_traj.remove_by_commit_id(3);
+    assert_eq!(removed_light.len(), 1);
+    assert_eq!(removed_light[0].impasto_lighting, Some(next_light));
+    let after_undo_frame = impasto_traj.render_replay_rgba_with_options(128, 128, 1.0, opts);
+    assert_eq!(
+        after_undo_frame, expected_prior_frame,
+        "undoing SetImpastoLighting(commit=3) must restore prior lighting on replay"
+    );
+}
+
+#[test]
+fn m9_02_palette_knife_override_replays_scraping_regardless_of_preset_id() {
+    use saier_scene::ImpastoLighting;
+    use saier_timelapse::{RecordedBrushOverrides, TrajectoryReplayOptions};
+
+    let opts = TrajectoryReplayOptions {
+        paper_rgba: [255, 255, 255, 255],
+        show_cursor: false,
+        include_hover: false,
+        animate_fills: false,
+    };
+    let mut base = TrajectoryRecorder::new();
+    base.record_set_impasto_lighting(
+        ImpastoLighting {
+            enabled: true,
+            azimuth_deg: 25.0,
+            elevation_deg: 35.0,
+            strength: 2.4,
+            specular: 1.2,
+        },
+        Some(1),
+    );
+    base.record_stroke_with_meta(
+        1,
+        Some(1),
+        Some(2),
+        "impasto_oil",
+        [0.85, 0.35, 0.20, 1.0],
+        14.0,
+        0.95,
+        0.75,
+        false,
+        &[
+            StrokePoint {
+                x: 40.0,
+                y: 64.0,
+                pressure: 1.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: 0.0,
+            },
+            StrokePoint {
+                x: 88.0,
+                y: 64.0,
+                pressure: 1.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: 15.0,
+            },
+        ],
+    );
+    base.set_last_brush_overrides(RecordedBrushOverrides {
+        impasto_depth: Some(0.95),
+        impasto_gloss: Some(0.85),
+        ..RecordedBrushOverrides::default()
+    });
+
+    let knife_pts = vec![
+        StrokePoint {
+            x: 64.0,
+            y: 44.0,
+            pressure: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 20.0,
+        },
+        StrokePoint {
+            x: 64.0,
+            y: 84.0,
+            pressure: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 35.0,
+        },
+    ];
+
+    let mut with_knife_override = base.clone();
+    with_knife_override.record_stroke_with_meta(
+        1,
+        Some(1),
+        Some(3),
+        "smudge",
+        [0.85, 0.35, 0.20, 1.0],
+        12.0,
+        0.90,
+        0.70,
+        false,
+        &knife_pts,
+    );
+    with_knife_override.set_last_brush_overrides(RecordedBrushOverrides {
+        impasto_depth: Some(0.85),
+        impasto_gloss: Some(0.80),
+        palette_knife: Some(true),
+        ..RecordedBrushOverrides::default()
+    });
+
+    let mut without_knife_override = base;
+    without_knife_override.record_stroke_with_meta(
+        1,
+        Some(1),
+        Some(3),
+        "smudge",
+        [0.85, 0.35, 0.20, 1.0],
+        12.0,
+        0.90,
+        0.70,
+        false,
+        &knife_pts,
+    );
+    without_knife_override.set_last_brush_overrides(RecordedBrushOverrides {
+        impasto_depth: Some(0.85),
+        impasto_gloss: Some(0.80),
+        palette_knife: Some(false),
+        ..RecordedBrushOverrides::default()
+    });
+
+    let frame_knife = with_knife_override.render_replay_rgba_with_options(128, 128, 1.0, opts);
+    let frame_no_knife =
+        without_knife_override.render_replay_rgba_with_options(128, 128, 1.0, opts);
+    assert_ne!(
+        frame_knife, frame_no_knife,
+        "palette_knife: Some(true) on preset_id='smudge' must replay knife scraping behavior"
+    );
+
+    // Verify JSON roundtrip preserves palette_knife override.
+    let json = serde_json::to_string(with_knife_override.strokes()).unwrap();
+    assert!(json.contains("\"palette_knife\":true"));
+    let decoded: Vec<saier_timelapse::RecordedStroke> = serde_json::from_str(&json).unwrap();
+    assert_eq!(decoded, with_knife_override.strokes());
+}
+
+#[test]
+fn m9_02_selection_clip_clips_color_and_media_diffusion_inside_selection() {
+    use saier_scene::{RectU32, SelectionMask, SelectionOp};
+    use saier_timelapse::{RecordedBrushOverrides, RecordedSelectionClip, TrajectoryReplayOptions};
+
+    let opts = TrajectoryReplayOptions {
+        paper_rgba: [255, 255, 255, 255],
+        show_cursor: false,
+        include_hover: false,
+        animate_fills: false,
+    };
+
+    // Build a feathered rectangular selection [24..56, 24..56] on a 128x128 canvas.
+    let mut sel = SelectionMask::new_empty(128, 128);
+    sel.apply_rect(RectU32::new(26, 26, 28, 28), SelectionOp::Replace);
+    sel.feather(2);
+    let clip = RecordedSelectionClip::from_selection_mask(&sel).expect("non-empty selection");
+    let roundtrip = clip.to_selection_mask(128, 128);
+    assert_eq!(roundtrip.bounds(), sel.bounds());
+    for y in 20..60 {
+        for x in 20..60 {
+            assert!(
+                (roundtrip.alpha_at(x, y) - sel.alpha_at(x, y)).abs() <= (1.0 / 255.0 + 1e-5),
+                "selection roundtrip mismatch at ({x},{y})"
+            );
+        }
+    }
+
+    // Stroke centered at (52, 40) with radius 18 and heavy watercolor diffusion:
+    // extends well past x=56 into [56..70] unless clipped by selection_clip.
+    let mut traj = TrajectoryRecorder::new();
+    traj.record_stroke_with_meta(
+        1,
+        Some(1),
+        Some(1),
+        "pen",
+        [0.10, 0.40, 0.90, 1.0],
+        18.0,
+        0.95,
+        0.85,
+        false,
+        &[StrokePoint {
+            x: 52.0,
+            y: 40.0,
+            pressure: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 0.0,
+        }],
+    );
+    traj.set_last_brush_overrides(RecordedBrushOverrides {
+        pigment_mix: Some(1.0),
+        water_amount: Some(0.95),
+        water_diffusion: Some(0.95),
+        granulation: Some(0.5),
+        backrun_strength: Some(0.85),
+        ..RecordedBrushOverrides::default()
+    });
+    traj.set_last_selection_clip(Some(clip));
+
+    let frame = traj.render_replay_rgba_with_options(128, 128, 1.0, opts);
+
+    // Inside selection at (46, 40): blue pigment is present.
+    let inside_i = (40 * 128 + 46) * 4;
+    assert!(
+        frame[inside_i + 2] > frame[inside_i] + 30,
+        "expected blue pigment inside selection at (46,40), got {:?}",
+        &frame[inside_i..inside_i + 4]
+    );
+
+    // Outside selection at (62, 40) (well within stroke radius+diffusion, outside feathered rect):
+    // must remain pure white paper!
+    assert_eq!(sel.alpha_at(62, 40), 0.0);
+    let outside_i = (40 * 128 + 62) * 4;
+    assert_eq!(
+        &frame[outside_i..outside_i + 4],
+        &[255, 255, 255, 255],
+        "selection_clip must prevent both color and media diffusion outside selection"
+    );
+}
+
+#[test]
+fn m9_02_standard_rgb_watercolor_diffusion_replays_in_linear_space() {
+    use saier_brush::{
+        diffuse_watercolor_tiles, stamp_media_dab, BrushPreset, DabGenerator, MediaPhysicsParams,
+    };
+    use saier_scene::{
+        f32_to_u16, linear_to_srgb_u8, srgb_to_linear_f32, u16_to_f32, RectU32, TileBuffer,
+        TileCoord, TILE_SIZE,
+    };
+    use saier_timelapse::{RecordedBrushOverrides, TrajectoryReplayOptions};
+    use std::collections::{HashMap, HashSet};
+
+    let opts = TrajectoryReplayOptions {
+        paper_rgba: [255, 255, 255, 255],
+        show_cursor: false,
+        include_hover: false,
+        animate_fills: false,
+    };
+    let pt = StrokePoint {
+        x: 32.0,
+        y: 32.0,
+        pressure: 1.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        time_ms: 0.0,
+    };
+    let color_srgb = [0.80_f32, 0.25, 0.15, 1.0];
+    let mut traj = TrajectoryRecorder::new();
+    traj.record_stroke(1, "pen", color_srgb, 10.0, 0.85, 0.80, false, &[pt]);
+    traj.set_last_brush_overrides(RecordedBrushOverrides {
+        pigment_mix: Some(0.0),
+        water_amount: Some(0.90),
+        water_diffusion: Some(0.90),
+        granulation: Some(0.55),
+        backrun_strength: Some(0.80),
+        ..RecordedBrushOverrides::default()
+    });
+    let replay_frame = traj.render_replay_rgba_with_options(64, 64, 1.0, opts);
+
+    // Run CPU linear solver directly with the exact same preset & quantized stroke parameters.
+    let stroke = &traj.strokes()[0];
+    let mut preset = BrushPreset::from_id("pen", (f32::from(stroke.radius_q) / 10.0).max(0.5));
+    preset.opacity = f32::from(stroke.opacity_u8) / 255.0;
+    preset.hardness = f32::from(stroke.hardness_u8) / 255.0;
+    preset.pigment_mix = 0.0;
+    preset.water_amount = 0.90;
+    preset.water_diffusion = 0.90;
+    preset.granulation = 0.55;
+    preset.backrun_strength = 0.80;
+
+    let mut dg = DabGenerator::new();
+    dg.begin_stroke();
+    let q_color = [
+        f32::from(stroke.color_srgb[0]) / 255.0,
+        f32::from(stroke.color_srgb[1]) / 255.0,
+        f32::from(stroke.color_srgb[2]) / 255.0,
+        f32::from(stroke.color_srgb[3]) / 255.0,
+    ];
+    let mut dabs = dg.add_point(&preset, q_color, stroke.to_points()[0]);
+    dabs.extend(dg.finish_stroke(&preset, q_color));
+
+    let mut color_tiles: HashMap<TileCoord, TileBuffer> = HashMap::new();
+    let mut media_tiles: HashMap<TileCoord, TileBuffer> = HashMap::new();
+    let mut touched_media = HashSet::new();
+    let base_media = |_c: TileCoord| -> Option<TileBuffer> { None };
+    let base_color = |_c: TileCoord| -> Option<TileBuffer> { None };
+
+    for dab in &dabs {
+        // Stamp dab in linear premultiplied space into TileBuffer.
+        let r_lin = srgb_to_linear_f32(dab.color[0]);
+        let g_lin = srgb_to_linear_f32(dab.color[1]);
+        let b_lin = srgb_to_linear_f32(dab.color[2]);
+        let pad = dab.radius.ceil() as i32 + 1;
+        let x0 = (dab.x.floor() as i32 - pad).max(0);
+        let x1 = (dab.x.ceil() as i32 + pad).min(63);
+        let y0 = (dab.y.floor() as i32 - pad).max(0);
+        let y1 = (dab.y.ceil() as i32 + pad).min(63);
+        let r = dab.radius.max(0.5);
+        let inv_r = 1.0 / r;
+        let inner_norm = dab.hardness.clamp(0.0, 0.99);
+        let outer = 1.0 + 0.5 * inv_r;
+        let inv_edge = 1.0 / (outer - inner_norm).max(0.01);
+        for py in y0..=y1 {
+            for px in x0..=x1 {
+                let d = (((px as f32 + 0.5) - dab.x) * inv_r)
+                    .hypot(((py as f32 + 0.5) - dab.y) * inv_r);
+                if d >= outer {
+                    continue;
+                }
+                let falloff = if d <= inner_norm {
+                    1.0
+                } else {
+                    let t = ((d - inner_norm) * inv_edge).clamp(0.0, 1.0);
+                    1.0 - t * t * (3.0 - 2.0 * t)
+                };
+                let sa = (dab.opacity * falloff).clamp(0.0, 1.0);
+                if sa <= 0.0 {
+                    continue;
+                }
+                let coord = TileCoord {
+                    x: px.div_euclid(TILE_SIZE as i32),
+                    y: py.div_euclid(TILE_SIZE as i32),
+                };
+                let lx = (px as u32) % TILE_SIZE;
+                let ly = (py as u32) % TILE_SIZE;
+                let buf = color_tiles
+                    .entry(coord)
+                    .or_insert_with(TileBuffer::new_empty);
+                let prev = buf.get_pixel(lx, ly);
+                let da = u16_to_f32(prev[3]);
+                let out_a = sa + da * (1.0 - sa);
+                buf.set_pixel(
+                    lx,
+                    ly,
+                    [
+                        f32_to_u16(r_lin * sa + u16_to_f32(prev[0]) * (1.0 - sa)),
+                        f32_to_u16(g_lin * sa + u16_to_f32(prev[1]) * (1.0 - sa)),
+                        f32_to_u16(b_lin * sa + u16_to_f32(prev[2]) * (1.0 - sa)),
+                        f32_to_u16(out_a),
+                    ],
+                );
+            }
+        }
+        let dab_media = MediaPhysicsParams::from_dab(dab, false);
+        if dab_media.is_any_active() {
+            stamp_media_dab(
+                &mut media_tiles,
+                &base_media,
+                dab,
+                &dab_media,
+                false,
+                None,
+                None,
+                None,
+                &mut touched_media,
+            );
+        }
+    }
+
+    let wc_params = MediaPhysicsParams {
+        water_amount: 0.90,
+        water_diffusion: 0.90,
+        granulation: 0.55,
+        backrun_strength: 0.80,
+        impasto_depth: 0.0,
+        impasto_gloss: 0.0,
+        pigment_mix: 0.0,
+        pigment_luminance_preserve: 0.0,
+        palette_knife: false,
+        texture_kind: preset.texture_kind,
+        texture_scale: preset.texture_scale,
+    };
+    let mut touched_color = HashSet::new();
+    let mut touched_wc_media = HashSet::new();
+    diffuse_watercolor_tiles(
+        &mut color_tiles,
+        &mut media_tiles,
+        &base_color,
+        &base_media,
+        RectU32::new(16, 16, 32, 32),
+        (64, 64),
+        &wc_params,
+        None,
+        false,
+        None,
+        &mut touched_color,
+        &mut touched_wc_media,
+    );
+
+    let mut max_diff = 0u8;
+    for py in 16..48u32 {
+        for px in 16..48u32 {
+            let coord = TileCoord {
+                x: (px as i32).div_euclid(TILE_SIZE as i32),
+                y: (py as i32).div_euclid(TILE_SIZE as i32),
+            };
+            let px_u16 = color_tiles
+                .get(&coord)
+                .map(|b| b.get_pixel(px % TILE_SIZE, py % TILE_SIZE))
+                .unwrap_or([0; 4]);
+            let a = u16_to_f32(px_u16[3]);
+            let exp_rgba = if a <= 1e-4 {
+                [255u8, 255, 255, 255]
+            } else {
+                let r = linear_to_srgb_u8((u16_to_f32(px_u16[0]) / a).clamp(0.0, 1.0));
+                let g = linear_to_srgb_u8((u16_to_f32(px_u16[1]) / a).clamp(0.0, 1.0));
+                let b = linear_to_srgb_u8((u16_to_f32(px_u16[2]) / a).clamp(0.0, 1.0));
+                let inv = 1.0 - a;
+                [
+                    (f32::from(r) * a + 255.0 * inv).round().clamp(0.0, 255.0) as u8,
+                    (f32::from(g) * a + 255.0 * inv).round().clamp(0.0, 255.0) as u8,
+                    (f32::from(b) * a + 255.0 * inv).round().clamp(0.0, 255.0) as u8,
+                    255,
+                ]
+            };
+            let i = ((py * 64 + px) * 4) as usize;
+            for c in 0..3 {
+                max_diff = max_diff.max(replay_frame[i + c].abs_diff(exp_rgba[c]));
+            }
+        }
+    }
+    assert!(
+        max_diff <= 2,
+        "standard RGB watercolor diffusion (pigment_mix=0) must match CPU linear solver (max_diff={max_diff})"
+    );
+}

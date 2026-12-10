@@ -144,27 +144,101 @@ extension View {
     }
 }
 
+/// Cached 2x Retina checkerboard tile images for GPU-friendly tiled rendering (zero per-frame Canvas Path loops).
+@MainActor
+enum CheckerboardPatternCache {
+    private struct Key: Hashable {
+        let cellPx: Int
+        let isDark: Bool
+    }
+
+    private static var cgCache: [Key: CGImage] = [:]
+    private static var nsColorCache: [Key: NSColor] = [:]
+
+    static func cgImage(cellSize: CGFloat, isDark: Bool) -> CGImage? {
+        let clamped = max(2, Int((cellSize * 2.0).rounded()))
+        let key = Key(cellPx: clamped, isDark: isDark)
+        if let existing = cgCache[key] {
+            return existing
+        }
+        let side = clamped * 2
+        let bytesPerRow = side * 4
+        var pixels = [UInt8](repeating: 0, count: side * bytesPerRow)
+
+        // Subtle neutral studio checkerboard tuned for light & dark appearances.
+        let lightRGBA: (UInt8, UInt8, UInt8, UInt8) = isDark
+            ? (46, 47, 50, 255)
+            : (247, 248, 250, 255)
+        let darkRGBA: (UInt8, UInt8, UInt8, UInt8) = isDark
+            ? (35, 36, 39, 255)
+            : (228, 230, 234, 255)
+
+        for y in 0..<side {
+            let rowOdd = (y / clamped) & 1
+            let rowOffset = y * bytesPerRow
+            for x in 0..<side {
+                let colOdd = (x / clamped) & 1
+                let c = (rowOdd ^ colOdd) == 0 ? lightRGBA : darkRGBA
+                let idx = rowOffset + x * 4
+                pixels[idx] = c.0
+                pixels[idx + 1] = c.1
+                pixels[idx + 2] = c.2
+                pixels[idx + 3] = c.3
+            }
+        }
+
+        let data = Data(pixels)
+        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+        guard let image = CGImage(
+            width: side,
+            height: side,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: bytesPerRow,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: bitmapInfo,
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        ) else {
+            return nil
+        }
+        cgCache[key] = image
+        return image
+    }
+
+    static func nsColor(cellSize: CGFloat, isDark: Bool) -> NSColor {
+        let clamped = max(2, Int((cellSize * 2.0).rounded()))
+        let key = Key(cellPx: clamped, isDark: isDark)
+        if let existing = nsColorCache[key] {
+            return existing
+        }
+        guard let cg = cgImage(cellSize: cellSize, isDark: isDark) else {
+            return .textBackgroundColor
+        }
+        let ptSide = CGFloat(clamped)
+        let nsImage = NSImage(cgImage: cg, size: NSSize(width: ptSide, height: ptSide))
+        let color = NSColor(patternImage: nsImage)
+        nsColorCache[key] = color
+        return color
+    }
+}
+
 /// Subtle transparency checkerboard pattern for layer thumbnails and transparent erase indicators.
 struct CheckerboardBackground: View {
+    @Environment(\.colorScheme) private var colorScheme
     var cellSize: CGFloat = 5
 
     var body: some View {
-        Canvas { context, size in
-            let cols = Int(ceil(size.width / cellSize))
-            let rows = Int(ceil(size.height / cellSize))
-            for r in 0..<rows {
-                for c in 0..<cols where (r + c).isMultiple(of: 2) {
-                    let rect = CGRect(
-                        x: CGFloat(c) * cellSize,
-                        y: CGFloat(r) * cellSize,
-                        width: cellSize,
-                        height: cellSize
-                    )
-                    context.fill(Path(rect), with: .color(.primary.opacity(0.08)))
-                }
-            }
+        if let tile = CheckerboardPatternCache.cgImage(cellSize: cellSize, isDark: colorScheme == .dark) {
+            Image(decorative: tile, scale: 2.0)
+                .resizable(resizingMode: .tile)
+                .allowsHitTesting(false)
+        } else {
+            MacSurfaceRole.textWellBackground
+                .allowsHitTesting(false)
         }
-        .background(MacSurfaceRole.textWellBackground)
-        .allowsHitTesting(false)
     }
 }

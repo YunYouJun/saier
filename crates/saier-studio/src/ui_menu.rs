@@ -704,6 +704,18 @@ pub(crate) fn render_menu_bar(
                     ) {
                         actions.push(StudioAction::SetLayerLockAlpha(l.id, !l.lock_alpha));
                     }
+                    if menu_cmd_button(ui, loc.pick("吹干图层", "Dry Layer"), "", l.has_wet_media)
+                    {
+                        actions.push(StudioAction::DryActiveLayer);
+                    }
+                    if menu_cmd_button(
+                        ui,
+                        loc.pick("吹干全部图层", "Dry All Layers"),
+                        "",
+                        vm.layers.iter().any(|item| item.has_wet_media),
+                    ) {
+                        actions.push(StudioAction::DryAllLayers);
+                    }
                     ui.separator();
                     if menu_cmd_button(ui, loc.pick("上移图层", "Move Layer Up"), "", true) {
                         actions.push(StudioAction::MoveLayerUp(l.id));
@@ -1093,6 +1105,16 @@ pub(crate) fn render_menu_bar(
                     },
                 );
                 ui.separator();
+                if menu_check_button(
+                    ui,
+                    loc.pick("厚涂浮雕光照", "Impasto Relief Shading"),
+                    vm.impasto_lighting.enabled,
+                    "",
+                ) {
+                    let mut next = vm.impasto_lighting;
+                    next.enabled = !next.enabled;
+                    actions.push(StudioAction::SetImpastoLighting(next));
+                }
                 if menu_check_button(
                     ui,
                     loc.pick("纯画布沉浸模式", "Immersive Canvas Mode"),

@@ -539,4 +539,122 @@ describe('brush v2 engine, bitmap assets, packages & marketplace', () => {
     expect(reserializedLegacy).not.toContain('pigmentMix')
     expect(reserializedLegacy).not.toContain('pigmentLuminancePreserve')
   })
+
+  it('creates, serializes, parses, and clamps water/impasto fields in .saierbrush without injecting defaults for legacy presets', () => {
+    const preset: BrushPreset = {
+      id: 'wet-impasto',
+      name: 'Wet Impasto',
+      engine: 'simple',
+      tipId: 'round-soft',
+      size: 28,
+      opacity: 0.85,
+      spacing: 0.2,
+      hardness: 0.5,
+      waterAmount: 0.7,
+      waterDiffusion: 0.55,
+      granulation: 0.35,
+      backrunStrength: 0.45,
+      impastoDepth: 0.6,
+      impastoGloss: 0.25,
+    }
+
+    const pkg = createBrushPackage([preset])
+    expect(pkg.presets[0]?.capabilities).toContain('water-diffusion')
+    expect(pkg.presets[0]?.capabilities).toContain('impasto')
+
+    const parsedFromPkg = parseBrushPackage(serializeBrushPackage(pkg))
+    expect(parsedFromPkg.presets[0]).toMatchObject({
+      waterAmount: 0.7,
+      waterDiffusion: 0.55,
+      granulation: 0.35,
+      backrunStrength: 0.45,
+      impastoDepth: 0.6,
+      impastoGloss: 0.25,
+    })
+    expect(parsedFromPkg.presets[0]?.capabilities).toContain('water-diffusion')
+    expect(parsedFromPkg.presets[0]?.capabilities).toContain('impasto')
+
+    const clampedJson = JSON.stringify({
+      format: 'saier.brush-package.v1',
+      version: 1,
+      packageId: 'm9-clamped-pack',
+      name: 'M9 Clamped Pack',
+      license: 'CC0-1.0',
+      presets: [
+        {
+          id: 'm9-clamped',
+          name: 'M9 Clamped',
+          engine: 'simple',
+          tipId: 'round-soft',
+          size: 24,
+          opacity: 0.9,
+          spacing: 0.2,
+          hardness: 0.4,
+          waterAmount: 1.5,
+          waterDiffusion: -0.2,
+          granulation: 2.1,
+          backrunStrength: -0.05,
+          impastoDepth: 1.3,
+          impastoGloss: -1,
+        },
+      ],
+    })
+
+    const parsedClamped = parseBrushPackage(clampedJson)
+    expect(parsedClamped.presets[0]).toMatchObject({
+      waterAmount: 1,
+      waterDiffusion: 0,
+      granulation: 1,
+      backrunStrength: 0,
+      impastoDepth: 1,
+      impastoGloss: 0,
+    })
+
+    const reparsedClamped = parseBrushPackage(serializeBrushPackage(parsedClamped.pkg))
+    expect(reparsedClamped.presets[0]).toMatchObject({
+      waterAmount: 1,
+      waterDiffusion: 0,
+      granulation: 1,
+      backrunStrength: 0,
+      impastoDepth: 1,
+      impastoGloss: 0,
+    })
+
+    const legacyJson = JSON.stringify({
+      format: 'saier.brush-package.v1',
+      version: 1,
+      packageId: 'm9-legacy-pack',
+      name: 'M9 Legacy Pack',
+      license: 'CC0-1.0',
+      presets: [
+        {
+          id: 'm9-legacy-pen',
+          name: 'M9 Legacy Pen',
+          engine: 'simple',
+          tipId: 'round-hard',
+          size: 10,
+          opacity: 1,
+          spacing: 0.22,
+          hardness: 0,
+        },
+      ],
+    })
+
+    const parsedLegacy = parseBrushPackage(legacyJson)
+    const legacyPreset = parsedLegacy.presets[0]!
+    expect('waterAmount' in legacyPreset).toBe(false)
+    expect('waterDiffusion' in legacyPreset).toBe(false)
+    expect('granulation' in legacyPreset).toBe(false)
+    expect('backrunStrength' in legacyPreset).toBe(false)
+    expect('impastoDepth' in legacyPreset).toBe(false)
+    expect('impastoGloss' in legacyPreset).toBe(false)
+
+    const reserializedLegacy = serializeBrushPackage(parsedLegacy.pkg)
+    expect(reserializedLegacy).not.toContain('waterAmount')
+    expect(reserializedLegacy).not.toContain('waterDiffusion')
+    expect(reserializedLegacy).not.toContain('granulation')
+    expect(reserializedLegacy).not.toContain('backrunStrength')
+    expect(reserializedLegacy).not.toContain('impastoDepth')
+    expect(reserializedLegacy).not.toContain('impastoGloss')
+  })
 })

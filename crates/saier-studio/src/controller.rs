@@ -4,18 +4,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use saier_brush::{
-    apply_blur_dab, apply_liquify_dab, apply_mixing_dab, erase_vector_strokes_at,
+    apply_blur_dab, apply_liquify_dab, apply_mixing_dab, diffuse_watercolor_buffers,
+    diffuse_watercolor_tiles_with_solver, dry_media_tile_buffer, erase_vector_strokes_at,
     export_single_preset_package, find_nearest_control_point, find_nearest_stroke_segment,
     join_vector_strokes, parse_brush_package_json, rasterize_vector_strokes_to_tiles_bounded,
-    simplify_polyline_rdp, split_vector_stroke_at_anchor, touched_tile_range_for_dab,
-    touched_tile_range_for_disk, transform_tilt_to_doc, transform_vector_stroke, BrushDab,
-    BrushPreset, BrushTextureKind, CustomBrushTip, DabGenerator, GlobalPressureCurve, LiquifyMode,
-    LiquifyParams, PressureCurvePreset, SmudgeConfig, SmudgeState, Stabilizer, StrokePoint,
-    StrokePredictor, VectorEraseMode, VectorRasterLimits, DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+    simplify_polyline_rdp, split_vector_stroke_at_anchor, stamp_media_dab_with_alpha_lock,
+    touched_tile_range_for_dab, touched_tile_range_for_disk, transform_tilt_to_doc,
+    transform_vector_stroke, BrushDab, BrushPreset, BrushTextureKind, CustomBrushTip, DabGenerator,
+    GlobalPressureCurve, LiquifyMode, LiquifyParams, MediaPhysicsParams, PressureCurvePreset,
+    SmudgeConfig, SmudgeState, Stabilizer, StrokePoint, StrokePredictor, VectorEraseMode,
+    VectorRasterLimits, DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
 };
 use saier_command::{
     AuthorKind, CommitId, DocumentStore, KernelCommand, LiveStrokeSession, NodeKind,
-    NodePropsPatch, TileDelta, TreeOp, VectorOp,
+    NodePropsPatch, StrokeMeta, TileDelta, TreeOp, VectorOp,
 };
 use saier_gpu::{
     compute_overview_dimensions, gpu_blend_mode_id, visible_tile_range, FrameTelemetry,
@@ -28,16 +30,17 @@ use saier_gpu::{
 use saier_mcp::McpToolRouter;
 use saier_scene::{
     blend_premul_pixel, build_curve_lut, composite_roi, composite_roi_split_around_layer,
-    composite_roi_with_layer_override, composite_roi_with_overrides, compute_fill_spread_field,
-    encoded_u8_to_linear_gamut, eval_fill_spread_alpha, f32_to_u16, gamut_to_gamut_matrix,
-    linear_to_srgb_f32, linear_to_srgb_u8, mul_mat3, reencode_srgb_rgba8_to_gamut,
-    smart_flood_fill, srgb_u8_to_linear, u16_to_f32, ActiveLayerCompositeCache, AdjustmentSpec,
-    BlendMode, ColorGamut, ColorProfile, DocumentSnapshot, FillSpreadField, FloodFillParams,
-    LayerPaperTexture, NodeContent, NodeId, OutputColorSpace, ParsedIccProfile, RectU32,
-    RenderingIntent, RulerLayerKind, RulerLayerSpec, SelectionMask, SelectionOp, SemanticMeta,
-    SemanticRole, SoftProofConfig, SoftProofProfile, TextLayerSpec, TextOrientation, TileBuffer,
-    TileCoord, TileId, TilePool, TilePoolBudget, TilePoolStats, TileSource, UnpromotedTileSource,
-    VectorPoint, VectorStroke, TILE_SIZE,
+    composite_roi_with_layer_override, composite_roi_with_media_override,
+    composite_roi_with_overrides, compute_fill_spread_field, encoded_u8_to_linear_gamut,
+    eval_fill_spread_alpha, f32_to_u16, gamut_to_gamut_matrix, linear_to_srgb_f32,
+    linear_to_srgb_u8, mul_mat3, reencode_srgb_rgba8_to_gamut, smart_flood_fill, srgb_u8_to_linear,
+    u16_to_f32, ActiveLayerCompositeCache, AdjustmentSpec, BlendMode, ColorGamut, ColorProfile,
+    DocumentSnapshot, FillSpreadField, FloodFillParams, ImpastoLighting, LayerPaperTexture,
+    NodeContent, NodeId, OutputColorSpace, ParsedIccProfile, Rect, RectU32, RenderingIntent,
+    RulerLayerKind, RulerLayerSpec, SelectionMask, SelectionOp, SemanticMeta, SemanticRole,
+    SoftProofConfig, SoftProofProfile, TextLayerSpec, TextOrientation, TileBuffer, TileCoord,
+    TileId, TilePool, TilePoolBudget, TilePoolStats, TileSource, UnpromotedTileSource, VectorPoint,
+    VectorStroke, MEDIA_CH_GLOSS, MEDIA_CH_HEIGHT, MEDIA_CH_WETNESS, TILE_SIZE,
 };
 use saier_storage::{
     canonical_file_identity, decode_image_file_to_rgba8, decode_image_file_with_icc,
@@ -434,6 +437,8 @@ pub struct LayerItemView {
     pub is_active: bool,
     pub is_selected: bool,
     pub tile_count: usize,
+    pub has_wet_media: bool,
+    pub has_impasto_media: bool,
 }
 
 /// Screen-space UI projection of a single interactive ruler handle.
@@ -545,6 +550,12 @@ pub struct StudioViewModel {
     pub brush_keep_opacity: bool,
     pub brush_pigment_mix: f32,
     pub brush_pigment_luminance_preserve: f32,
+    pub brush_water_amount: f32,
+    pub brush_water_diffusion: f32,
+    pub brush_granulation: f32,
+    pub brush_backrun_strength: f32,
+    pub brush_impasto_depth: f32,
+    pub brush_impasto_gloss: f32,
     pub brush_tilt_size: f32,
     pub brush_tilt_roundness: f32,
     pub brush_tilt_angle_follow: f32,
@@ -711,6 +722,8 @@ pub struct StudioViewModel {
     pub document_gamut: ColorGamut,
     pub output_color_space: OutputColorSpace,
     pub soft_proof: SoftProofConfig,
+    pub impasto_lighting: ImpastoLighting,
+    pub has_dryable_wet_media: bool,
 }
 
 /// Minimal per-frame overlay data needed while actively painting on the canvas,
@@ -836,12 +849,23 @@ pub enum StudioAction {
     SetBrushKeepOpacity(bool),
     SetBrushPigmentMix(f32),
     SetBrushPigmentLuminancePreserve(f32),
+    SetBrushWaterAmount(f32),
+    SetBrushWaterDiffusion(f32),
+    SetBrushGranulation(f32),
+    SetBrushBackrunStrength(f32),
+    SetBrushImpastoDepth(f32),
+    SetBrushImpastoGloss(f32),
     SetBrushTiltSize(f32),
     SetBrushTiltRoundness(f32),
     SetBrushTiltAngleFollow(f32),
     SetBrushTiltScatter(f32),
     SetBrushTiltTextureDensity(f32),
     SelectBuiltinBrushTip(String),
+    SelectBuiltinBrushPreset(String),
+    DryActiveLayer,
+    DryAllLayers,
+    PreviewImpastoLighting(ImpastoLighting),
+    SetImpastoLighting(ImpastoLighting),
     SaveCustomBrushPreset,
     SelectCustomBrushPreset(String),
     DeleteCustomBrushPreset(String),
@@ -1378,6 +1402,7 @@ struct DocumentTabSnapshot {
     selection: SelectionMask,
     timelapse: Arc<TimelapseRecorder>,
     trajectory: TrajectoryRecorder,
+    trajectory_redo_by_commit: HashMap<u64, Vec<saier_timelapse::RecordedStroke>>,
     last_saved_commit_id: Option<CommitId>,
     last_autosave_commit_id: Option<CommitId>,
     bridge_slot_layers: HashMap<String, NodeId>,
@@ -1438,6 +1463,7 @@ impl DocumentTabSnapshot {
             selection: SelectionMask::new_empty(1, 1),
             timelapse,
             trajectory: TrajectoryRecorder::new(),
+            trajectory_redo_by_commit: HashMap::new(),
             last_saved_commit_id: None,
             last_autosave_commit_id: None,
             bridge_slot_layers: HashMap::new(),
@@ -1693,8 +1719,11 @@ enum TransformTargetKind {
     Raster {
         orig_tiles: BTreeMap<TileCoord, TileId>,
         base_tiles_without_lifted: HashMap<TileCoord, TileBuffer>,
+        orig_media_tiles: Option<BTreeMap<TileCoord, TileId>>,
+        base_media_without_lifted: HashMap<TileCoord, TileBuffer>,
         target_bounds: RectU32,
         source_rgba: Vec<u16>,
+        source_media: Option<Vec<u16>>,
     },
     Vector {
         orig_strokes: Vec<VectorStroke>,
@@ -1718,7 +1747,9 @@ struct FreeTransformSession {
     canvas_size: (u32, u32),
     orig_bounds: RectU32,
     source_rgba: Vec<u16>,
+    source_media: Option<Vec<u16>>,
     base_tiles_without_lifted: HashMap<TileCoord, TileBuffer>,
+    base_media_without_lifted: HashMap<TileCoord, TileBuffer>,
     mode: TransformMode,
     corners: [[f32; 2]; 4],
     inv_homography: Option<[f32; 9]>,
@@ -2375,6 +2406,12 @@ struct ToolBrushProfile {
     keep_opacity: bool,
     pigment_mix: f32,
     pigment_luminance_preserve: f32,
+    water_amount: f32,
+    water_diffusion: f32,
+    granulation: f32,
+    backrun_strength: f32,
+    impasto_depth: f32,
+    impasto_gloss: f32,
     tilt_size: f32,
     tilt_roundness: f32,
     tilt_angle_follow: f32,
@@ -2411,6 +2448,12 @@ impl ToolBrushProfile {
                     keep_opacity: false,
                     pigment_mix: p.pigment_mix,
                     pigment_luminance_preserve: p.pigment_luminance_preserve,
+                    water_amount: p.water_amount,
+                    water_diffusion: p.water_diffusion,
+                    granulation: p.granulation,
+                    backrun_strength: p.backrun_strength,
+                    impasto_depth: p.impasto_depth,
+                    impasto_gloss: p.impasto_gloss,
                     tilt_size: p.tilt_size,
                     tilt_roundness: p.tilt_roundness,
                     tilt_angle_follow: p.tilt_angle_follow,
@@ -2444,6 +2487,12 @@ impl ToolBrushProfile {
                     keep_opacity: false,
                     pigment_mix: p.pigment_mix,
                     pigment_luminance_preserve: p.pigment_luminance_preserve,
+                    water_amount: p.water_amount,
+                    water_diffusion: p.water_diffusion,
+                    granulation: p.granulation,
+                    backrun_strength: p.backrun_strength,
+                    impasto_depth: p.impasto_depth,
+                    impasto_gloss: p.impasto_gloss,
                     tilt_size: p.tilt_size,
                     tilt_roundness: p.tilt_roundness,
                     tilt_angle_follow: p.tilt_angle_follow,
@@ -2477,6 +2526,12 @@ impl ToolBrushProfile {
                     keep_opacity: false,
                     pigment_mix: p.pigment_mix,
                     pigment_luminance_preserve: p.pigment_luminance_preserve,
+                    water_amount: p.water_amount,
+                    water_diffusion: p.water_diffusion,
+                    granulation: p.granulation,
+                    backrun_strength: p.backrun_strength,
+                    impasto_depth: p.impasto_depth,
+                    impasto_gloss: p.impasto_gloss,
                     tilt_size: p.tilt_size,
                     tilt_roundness: p.tilt_roundness,
                     tilt_angle_follow: p.tilt_angle_follow,
@@ -2510,6 +2565,12 @@ impl ToolBrushProfile {
                     keep_opacity: false,
                     pigment_mix: p.pigment_mix,
                     pigment_luminance_preserve: p.pigment_luminance_preserve,
+                    water_amount: p.water_amount,
+                    water_diffusion: p.water_diffusion,
+                    granulation: p.granulation,
+                    backrun_strength: p.backrun_strength,
+                    impasto_depth: p.impasto_depth,
+                    impasto_gloss: p.impasto_gloss,
                     tilt_size: p.tilt_size,
                     tilt_roundness: p.tilt_roundness,
                     tilt_angle_follow: p.tilt_angle_follow,
@@ -2541,6 +2602,12 @@ impl ToolBrushProfile {
                 keep_opacity: false,
                 pigment_mix: 0.0,
                 pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+                water_amount: 0.0,
+                water_diffusion: 0.0,
+                granulation: 0.0,
+                backrun_strength: 0.0,
+                impasto_depth: 0.0,
+                impasto_gloss: 0.0,
                 tilt_size: 0.0,
                 tilt_roundness: 0.0,
                 tilt_angle_follow: 0.0,
@@ -2571,6 +2638,12 @@ impl ToolBrushProfile {
                 keep_opacity: false,
                 pigment_mix: 0.0,
                 pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+                water_amount: 0.0,
+                water_diffusion: 0.0,
+                granulation: 0.0,
+                backrun_strength: 0.0,
+                impasto_depth: 0.0,
+                impasto_gloss: 0.0,
                 tilt_size: 0.0,
                 tilt_roundness: 0.0,
                 tilt_angle_follow: 0.0,
@@ -2601,6 +2674,12 @@ impl ToolBrushProfile {
                 keep_opacity: false,
                 pigment_mix: 0.0,
                 pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+                water_amount: 0.0,
+                water_diffusion: 0.0,
+                granulation: 0.0,
+                backrun_strength: 0.0,
+                impasto_depth: 0.0,
+                impasto_gloss: 0.0,
                 tilt_size: 0.0,
                 tilt_roundness: 0.0,
                 tilt_angle_follow: 0.0,
@@ -2631,6 +2710,12 @@ impl ToolBrushProfile {
                 keep_opacity: false,
                 pigment_mix: 0.0,
                 pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+                water_amount: 0.0,
+                water_diffusion: 0.0,
+                granulation: 0.0,
+                backrun_strength: 0.0,
+                impasto_depth: 0.0,
+                impasto_gloss: 0.0,
                 tilt_size: 0.0,
                 tilt_roundness: 0.0,
                 tilt_angle_follow: 0.0,
@@ -2661,6 +2746,12 @@ impl ToolBrushProfile {
                 keep_opacity: false,
                 pigment_mix: 0.0,
                 pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+                water_amount: 0.0,
+                water_diffusion: 0.0,
+                granulation: 0.0,
+                backrun_strength: 0.0,
+                impasto_depth: 0.0,
+                impasto_gloss: 0.0,
                 tilt_size: 0.0,
                 tilt_roundness: 0.0,
                 tilt_angle_follow: 0.0,
@@ -2715,6 +2806,8 @@ pub struct StudioController {
     timelapse_enabled: bool,
     hover_trajectory_enabled: bool,
     trajectory: TrajectoryRecorder,
+    trajectory_redo_by_commit: HashMap<u64, Vec<saier_timelapse::RecordedStroke>>,
+    preview_impasto_lighting: Option<ImpastoLighting>,
     active_stroke_points: Vec<StrokePoint>,
     pending_hover_points: Vec<StrokePoint>,
     hover_origin: std::time::Instant,
@@ -2759,6 +2852,12 @@ pub struct StudioController {
     brush_keep_opacity: bool,
     brush_pigment_mix: f32,
     brush_pigment_luminance_preserve: f32,
+    brush_water_amount: f32,
+    brush_water_diffusion: f32,
+    brush_granulation: f32,
+    brush_backrun_strength: f32,
+    brush_impasto_depth: f32,
+    brush_impasto_gloss: f32,
     brush_package_path: PathBuf,
     brush_tilt_size: f32,
     brush_tilt_roundness: f32,
@@ -2838,6 +2937,10 @@ pub struct StudioController {
     smudge_touched: HashSet<TileCoord>,
     smudge_state: SmudgeState,
     smudge_dirty: bool,
+    live_media_tiles: HashMap<TileCoord, TileBuffer>,
+    live_media_touched: HashSet<TileCoord>,
+    live_media_bounds: Option<Rect>,
+    media_tile_flags_cache: Mutex<HashMap<TileId, (bool, bool)>>,
     stabilizer: Stabilizer,
     predictor: StrokePredictor,
     dab_gen: DabGenerator,
@@ -2864,6 +2967,8 @@ pub struct StudioController {
     pub proposal_dirty: bool,
     layer_thumbnails: HashMap<NodeId, Vec<u8>>,
     layer_thumb_keys: HashMap<NodeId, LayerThumbKey>,
+    layer_thumbnail_revs: HashMap<NodeId, u64>,
+    next_layer_thumb_rev: u64,
     tile_thumb_contrib_cache: HashMap<TileThumbCacheKey, TileThumbContrib>,
     thumbnails_revision: u64,
     navigator_rgba: Vec<u8>,
@@ -3134,6 +3239,8 @@ impl StudioController {
             timelapse_enabled: true,
             hover_trajectory_enabled: true,
             trajectory: TrajectoryRecorder::new(),
+            trajectory_redo_by_commit: HashMap::new(),
+            preview_impasto_lighting: None,
             active_stroke_points: Vec::with_capacity(256),
             pending_hover_points: Vec::with_capacity(128),
             hover_origin: std::time::Instant::now(),
@@ -3178,6 +3285,12 @@ impl StudioController {
             brush_keep_opacity: false,
             brush_pigment_mix: 0.0,
             brush_pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+            brush_water_amount: 0.0,
+            brush_water_diffusion: 0.0,
+            brush_granulation: 0.0,
+            brush_backrun_strength: 0.0,
+            brush_impasto_depth: 0.0,
+            brush_impasto_gloss: 0.0,
             brush_package_path: PathBuf::from(DEFAULT_BRUSH_PACKAGE_PATH),
             brush_tilt_size: 0.0,
             brush_tilt_roundness: 0.0,
@@ -3272,6 +3385,10 @@ impl StudioController {
             smudge_touched: HashSet::new(),
             smudge_state: SmudgeState::new(),
             smudge_dirty: false,
+            live_media_tiles: HashMap::new(),
+            live_media_touched: HashSet::new(),
+            live_media_bounds: None,
+            media_tile_flags_cache: Mutex::new(HashMap::new()),
             stabilizer: Stabilizer::from_sai2_level(3),
             predictor: StrokePredictor::new(),
             dab_gen: DabGenerator::new(),
@@ -3298,6 +3415,8 @@ impl StudioController {
             proposal_dirty: false,
             layer_thumbnails: HashMap::new(),
             layer_thumb_keys: HashMap::new(),
+            layer_thumbnail_revs: HashMap::new(),
+            next_layer_thumb_rev: 0,
             tile_thumb_contrib_cache: HashMap::new(),
             thumbnails_revision: 0,
             navigator_rgba: vec![250u8; (NAV_SIZE * NAV_SIZE * 4) as usize],
@@ -3475,7 +3594,10 @@ impl StudioController {
             self.navigator_dirty_rects.clear();
             self.navigator_needs_full_rebuild = true;
             self.layer_thumb_keys.clear();
+            self.layer_thumbnail_revs.clear();
             self.tile_thumb_contrib_cache.clear();
+            self.clear_media_tile_flags_cache();
+            self.clear_live_media_state();
             self.selection = SelectionMask::new_empty(nw, nh);
             self.rebuild_selection_contours();
             self.free_transform = None;
@@ -3956,6 +4078,12 @@ impl StudioController {
                 keep_opacity: self.brush_keep_opacity,
                 pigment_mix: self.brush_pigment_mix,
                 pigment_luminance_preserve: self.brush_pigment_luminance_preserve,
+                water_amount: self.brush_water_amount,
+                water_diffusion: self.brush_water_diffusion,
+                granulation: self.brush_granulation,
+                backrun_strength: self.brush_backrun_strength,
+                impasto_depth: self.brush_impasto_depth,
+                impasto_gloss: self.brush_impasto_gloss,
                 tilt_size: self.brush_tilt_size,
                 tilt_roundness: self.brush_tilt_roundness,
                 tilt_angle_follow: self.brush_tilt_angle_follow,
@@ -3991,6 +4119,12 @@ impl StudioController {
             self.brush_keep_opacity = prof.keep_opacity;
             self.brush_pigment_mix = prof.pigment_mix;
             self.brush_pigment_luminance_preserve = prof.pigment_luminance_preserve;
+            self.brush_water_amount = prof.water_amount;
+            self.brush_water_diffusion = prof.water_diffusion;
+            self.brush_granulation = prof.granulation;
+            self.brush_backrun_strength = prof.backrun_strength;
+            self.brush_impasto_depth = prof.impasto_depth;
+            self.brush_impasto_gloss = prof.impasto_gloss;
             self.brush_tilt_size = prof.tilt_size;
             self.brush_tilt_roundness = prof.tilt_roundness;
             self.brush_tilt_angle_follow = prof.tilt_angle_follow;
@@ -4153,14 +4287,16 @@ impl StudioController {
         let mut items: Vec<(TileCoord, RectU32)> = self.live_dirty_tiles.drain().collect();
         items.sort_by_key(|(coord, _)| *coord);
 
-        let Ok(snap) = self.router.store().snapshot("main") else {
+        let Ok(mut snap) = self.router.store().snapshot("main") else {
             return Vec::new();
         };
+        self.apply_preview_impasto_lighting(&mut snap);
         if !self.is_tiled_canvas()
             && self.free_transform.is_none()
             && !self.replay_mode
             && self.filter_preview.is_none()
             && self.text_edit.is_none()
+            && self.live_media_tiles.is_empty()
         {
             self.active_layer_cache.ensure_valid(
                 &snap,
@@ -4172,6 +4308,7 @@ impl StudioController {
         }
         self.ensure_committed_cache_size();
 
+        let has_live_media = !self.live_media_tiles.is_empty();
         let mut out = Vec::with_capacity(items.len());
         for (_, rect) in items {
             if rect.width == 0 || rect.height == 0 {
@@ -4185,6 +4322,15 @@ impl StudioController {
                         rect,
                         None,
                         Some((session.layer_id, session.scratch_tiles())),
+                    )
+                } else if has_live_media {
+                    composite_roi_with_media_override(
+                        &snap,
+                        self.router.store().pool(),
+                        rect,
+                        Some((session.layer_id, session.scratch_tiles())),
+                        None,
+                        Some((self.active_layer, &self.live_media_tiles)),
                     )
                 } else if session.layer_id == self.active_layer {
                     self.active_layer_cache
@@ -4211,21 +4357,41 @@ impl StudioController {
                     )
                 }
             } else if self.smudge_dirty {
-                self.active_layer_cache
-                    .composite_live_roi(
+                if has_live_media {
+                    composite_roi_with_media_override(
                         &snap,
                         self.router.store().pool(),
                         rect,
-                        Some(&self.smudge_tiles),
+                        Some((self.active_layer, &self.smudge_tiles)),
+                        None,
+                        Some((self.active_layer, &self.live_media_tiles)),
                     )
-                    .unwrap_or_else(|| {
-                        composite_roi_with_layer_override(
+                } else {
+                    self.active_layer_cache
+                        .composite_live_roi(
                             &snap,
                             self.router.store().pool(),
                             rect,
-                            Some((self.active_layer, &self.smudge_tiles)),
+                            Some(&self.smudge_tiles),
                         )
-                    })
+                        .unwrap_or_else(|| {
+                            composite_roi_with_layer_override(
+                                &snap,
+                                self.router.store().pool(),
+                                rect,
+                                Some((self.active_layer, &self.smudge_tiles)),
+                            )
+                        })
+                }
+            } else if has_live_media {
+                composite_roi_with_media_override(
+                    &snap,
+                    self.router.store().pool(),
+                    rect,
+                    None,
+                    None,
+                    Some((self.active_layer, &self.live_media_tiles)),
+                )
             } else {
                 self.active_layer_cache
                     .composite_live_roi(&snap, self.router.store().pool(), rect, None)
@@ -4268,12 +4434,14 @@ impl StudioController {
             });
         }
         let rect = union_rect?;
-        let snap = self.router.store().snapshot("main").ok()?;
+        let mut snap = self.router.store().snapshot("main").ok()?;
+        self.apply_preview_impasto_lighting(&mut snap);
         if !self.is_tiled_canvas()
             && self.free_transform.is_none()
             && !self.replay_mode
             && self.filter_preview.is_none()
             && self.text_edit.is_none()
+            && self.live_media_tiles.is_empty()
         {
             self.active_layer_cache.ensure_valid(
                 &snap,
@@ -4283,6 +4451,7 @@ impl StudioController {
         } else {
             self.active_layer_cache.invalidate();
         }
+        let has_live_media = !self.live_media_tiles.is_empty();
         let roi_rgba = if let Some(session) = &self.live_session {
             if session.is_mask_mode() {
                 composite_roi_with_overrides(
@@ -4291,6 +4460,15 @@ impl StudioController {
                     rect,
                     None,
                     Some((session.layer_id, session.scratch_tiles())),
+                )
+            } else if has_live_media {
+                composite_roi_with_media_override(
+                    &snap,
+                    self.router.store().pool(),
+                    rect,
+                    Some((session.layer_id, session.scratch_tiles())),
+                    None,
+                    Some((self.active_layer, &self.live_media_tiles)),
                 )
             } else {
                 self.active_layer_cache
@@ -4310,21 +4488,41 @@ impl StudioController {
                     })
             }
         } else if self.smudge_dirty {
-            self.active_layer_cache
-                .composite_live_roi(
+            if has_live_media {
+                composite_roi_with_media_override(
                     &snap,
                     self.router.store().pool(),
                     rect,
-                    Some(&self.smudge_tiles),
+                    Some((self.active_layer, &self.smudge_tiles)),
+                    None,
+                    Some((self.active_layer, &self.live_media_tiles)),
                 )
-                .unwrap_or_else(|| {
-                    composite_roi_with_layer_override(
+            } else {
+                self.active_layer_cache
+                    .composite_live_roi(
                         &snap,
                         self.router.store().pool(),
                         rect,
-                        Some((self.active_layer, &self.smudge_tiles)),
+                        Some(&self.smudge_tiles),
                     )
-                })
+                    .unwrap_or_else(|| {
+                        composite_roi_with_layer_override(
+                            &snap,
+                            self.router.store().pool(),
+                            rect,
+                            Some((self.active_layer, &self.smudge_tiles)),
+                        )
+                    })
+            }
+        } else if has_live_media {
+            composite_roi_with_media_override(
+                &snap,
+                self.router.store().pool(),
+                rect,
+                None,
+                None,
+                Some((self.active_layer, &self.live_media_tiles)),
+            )
         } else {
             self.active_layer_cache
                 .composite_live_roi(&snap, self.router.store().pool(), rect, None)
@@ -5058,15 +5256,19 @@ impl StudioController {
         &mut self,
         nid: NodeId,
         tiles: &Arc<BTreeMap<TileCoord, TileId>>,
-    ) -> Vec<u8> {
+    ) -> Option<Vec<u8>> {
         if let Some((cw, ch, cached_arc)) = self.layer_thumb_keys.get(&nid) {
             if *cw == self.canvas_w
                 && *ch == self.canvas_h
                 && (Arc::ptr_eq(cached_arc, tiles) || cached_arc.as_ref() == tiles.as_ref())
+                && self.layer_thumbnails.contains_key(&nid)
             {
-                if let Some(existing) = self.layer_thumbnails.get(&nid) {
-                    return existing.clone();
+                if !self.layer_thumbnail_revs.contains_key(&nid) {
+                    self.next_layer_thumb_rev = self.next_layer_thumb_rev.wrapping_add(1).max(1);
+                    self.layer_thumbnail_revs
+                        .insert(nid, self.next_layer_thumb_rev);
                 }
+                return None;
             }
         }
         let px_count = (THUMB_SIZE as usize) * (THUMB_SIZE as usize);
@@ -5107,7 +5309,10 @@ impl StudioController {
         };
         self.layer_thumb_keys
             .insert(nid, (self.canvas_w, self.canvas_h, Arc::clone(tiles)));
-        rgba
+        self.next_layer_thumb_rev = self.next_layer_thumb_rev.wrapping_add(1).max(1);
+        self.layer_thumbnail_revs
+            .insert(nid, self.next_layer_thumb_rev);
+        Some(rgba)
     }
 
     /// Rebuilds the `48x48` sRGB thumbnail for the active layer only (fast post-stroke update).
@@ -5121,9 +5326,10 @@ impl StudioController {
         let Some(tiles) = node.tiles().map(Arc::clone) else {
             return;
         };
-        let rgba = self.build_layer_thumbnail_cached(self.active_layer, &tiles);
-        self.layer_thumbnails.insert(self.active_layer, rgba);
-        self.thumbnails_revision = self.thumbnails_revision.wrapping_add(1);
+        if let Some(rgba) = self.build_layer_thumbnail_cached(self.active_layer, &tiles) {
+            self.layer_thumbnails.insert(self.active_layer, rgba);
+            self.thumbnails_revision = self.thumbnails_revision.wrapping_add(1);
+        }
     }
 
     /// Rebuilds compact `48x48` sRGB layer thumbnails for the Layers popover.
@@ -5138,22 +5344,37 @@ impl StudioController {
             .filter_map(|(&nid, node)| node.tiles().map(|t| (nid, Arc::clone(t))))
             .collect();
 
-        let mut next = HashMap::with_capacity(entries.len());
         let mut live_ids = HashSet::with_capacity(entries.len());
+        let mut any_changed = false;
         for (nid, tiles) in entries {
             live_ids.insert(nid);
-            let thumb = self.build_layer_thumbnail_cached(nid, &tiles);
-            next.insert(nid, thumb);
+            if let Some(thumb) = self.build_layer_thumbnail_cached(nid, &tiles) {
+                self.layer_thumbnails.insert(nid, thumb);
+                any_changed = true;
+            }
         }
 
+        let prev_len = self.layer_thumbnails.len();
         self.layer_thumb_keys.retain(|id, _| live_ids.contains(id));
-        self.layer_thumbnails = next;
-        self.thumbnails_revision = self.thumbnails_revision.wrapping_add(1);
+        self.layer_thumbnails.retain(|id, _| live_ids.contains(id));
+        self.layer_thumbnail_revs
+            .retain(|id, _| live_ids.contains(id));
+        if self.layer_thumbnails.len() != prev_len {
+            any_changed = true;
+        }
+        if any_changed || self.thumbnails_revision == 0 {
+            self.thumbnails_revision = self.thumbnails_revision.wrapping_add(1);
+        }
     }
 
     #[must_use]
     pub fn layer_thumbnail_rgba(&self, id: NodeId) -> Option<&[u8]> {
         self.layer_thumbnails.get(&id).map(Vec::as_slice)
+    }
+
+    #[must_use]
+    pub fn layer_thumbnail_revision(&self, id: NodeId) -> u64 {
+        self.layer_thumbnail_revs.get(&id).copied().unwrap_or(0)
     }
 
     #[must_use]
@@ -5623,6 +5844,7 @@ impl StudioController {
 
     fn prepare_composite(&self, promote_tiles: bool) -> Option<PreparedComposite<'_>> {
         let mut snap = self.router.store().snapshot("main").ok()?;
+        self.apply_preview_impasto_lighting(&mut snap);
         let pool = self.router.store().pool();
         let source = if let Some(ft) = &self.free_transform {
             let mut nodes = (*snap.nodes).clone();
@@ -5692,6 +5914,7 @@ impl StudioController {
                 canvas_size: snap.canvas_size,
                 color_profile: snap.color_profile,
                 dpi: snap.dpi,
+                impasto_lighting: self.effective_impasto_lighting(&snap),
             };
             PreparedTileSource::Override {
                 promote: promote_tiles,
@@ -5725,6 +5948,8 @@ impl StudioController {
         if matches!(prepared.source, PreparedTileSource::Override { .. }) {
             return Some(composite_roi(&prepared.snap, &prepared.source, rect));
         }
+        let media_override = (!self.live_media_tiles.is_empty())
+            .then_some((self.active_layer, &self.live_media_tiles));
         if let Some(session) = &self.live_session {
             if session.is_mask_mode() {
                 return Some(composite_roi_with_overrides(
@@ -5735,6 +5960,16 @@ impl StudioController {
                     Some((session.layer_id, session.scratch_tiles())),
                 ));
             }
+            if media_override.is_some() {
+                return Some(composite_roi_with_media_override(
+                    &prepared.snap,
+                    &prepared.source,
+                    rect,
+                    Some((session.layer_id, session.scratch_tiles())),
+                    None,
+                    media_override,
+                ));
+            }
             return Some(composite_roi_with_layer_override(
                 &prepared.snap,
                 &prepared.source,
@@ -5743,6 +5978,16 @@ impl StudioController {
             ));
         }
         if self.smudge_dirty {
+            if media_override.is_some() {
+                return Some(composite_roi_with_media_override(
+                    &prepared.snap,
+                    &prepared.source,
+                    rect,
+                    Some((self.active_layer, &self.smudge_tiles)),
+                    None,
+                    media_override,
+                ));
+            }
             return Some(composite_roi_with_layer_override(
                 &prepared.snap,
                 &prepared.source,
@@ -6132,10 +6377,19 @@ impl StudioController {
         let mut layers = Vec::new();
         let mut active_layer_view = None;
         let mut canvas_dpi = 300.0_f32;
+        let mut impasto_lighting = ImpastoLighting::default();
+        let mut has_dryable_wet_media = false;
         let mut ruler_layers = Vec::new();
         let mut valid_selected_ids = Vec::new();
         if let Ok(snap) = self.router.store().snapshot("main") {
             canvas_dpi = snap.dpi;
+            impasto_lighting = self.effective_impasto_lighting(&snap);
+            has_dryable_wet_media = snap.nodes.values().any(|node| {
+                !node.locked
+                    && node.visible
+                    && matches!(node.content, NodeContent::Raster { .. })
+                    && self.layer_media_flags(node).0
+            });
             self.append_layer_tree_items(
                 &snap,
                 snap.root_id,
@@ -6583,6 +6837,12 @@ impl StudioController {
             brush_keep_opacity: self.brush_keep_opacity,
             brush_pigment_mix: self.brush_pigment_mix,
             brush_pigment_luminance_preserve: self.brush_pigment_luminance_preserve,
+            brush_water_amount: self.brush_water_amount,
+            brush_water_diffusion: self.brush_water_diffusion,
+            brush_granulation: self.brush_granulation,
+            brush_backrun_strength: self.brush_backrun_strength,
+            brush_impasto_depth: self.brush_impasto_depth,
+            brush_impasto_gloss: self.brush_impasto_gloss,
             brush_tilt_size: self.brush_tilt_size,
             brush_tilt_roundness: self.brush_tilt_roundness,
             brush_tilt_angle_follow: self.brush_tilt_angle_follow,
@@ -6909,6 +7169,8 @@ impl StudioController {
             document_gamut: self.document_gamut(),
             output_color_space: self.output_color_space,
             soft_proof: self.soft_proof,
+            impasto_lighting,
+            has_dryable_wet_media,
         }
     }
 
@@ -7108,6 +7370,30 @@ impl StudioController {
                 self.brush_pigment_luminance_preserve = v.clamp(0.0, 1.0);
                 self.save_active_tool_profile();
             }
+            StudioAction::SetBrushWaterAmount(v) => {
+                self.brush_water_amount = v.clamp(0.0, 1.0);
+                self.save_active_tool_profile();
+            }
+            StudioAction::SetBrushWaterDiffusion(v) => {
+                self.brush_water_diffusion = v.clamp(0.0, 1.0);
+                self.save_active_tool_profile();
+            }
+            StudioAction::SetBrushGranulation(v) => {
+                self.brush_granulation = v.clamp(0.0, 1.0);
+                self.save_active_tool_profile();
+            }
+            StudioAction::SetBrushBackrunStrength(v) => {
+                self.brush_backrun_strength = v.clamp(0.0, 1.0);
+                self.save_active_tool_profile();
+            }
+            StudioAction::SetBrushImpastoDepth(v) => {
+                self.brush_impasto_depth = v.clamp(0.0, 1.0);
+                self.save_active_tool_profile();
+            }
+            StudioAction::SetBrushImpastoGloss(v) => {
+                self.brush_impasto_gloss = v.clamp(0.0, 1.0);
+                self.save_active_tool_profile();
+            }
             StudioAction::SetBrushTiltSize(v) => {
                 self.brush_tilt_size = v.clamp(0.0, 2.0);
                 self.brush_tilt_overridden = true;
@@ -7162,6 +7448,46 @@ impl StudioController {
                 }
                 self.save_active_tool_profile();
             }
+            StudioAction::SelectBuiltinBrushPreset(id) => {
+                let preset = BrushPreset::from_id(&id, self.brush_radius);
+                let target_tool = match preset.id.as_str() {
+                    "watercolor" | "pigment_watercolor" | "wet_watercolor" => {
+                        ActiveTool::Watercolor
+                    }
+                    "palette_knife" => ActiveTool::Smudge,
+                    "pencil" | "charcoal" | "crayon" => ActiveTool::Pencil,
+                    "marker" => ActiveTool::Marker,
+                    "airbrush" => ActiveTool::Airbrush,
+                    _ => ActiveTool::Pen,
+                };
+                if self.tool != target_tool {
+                    self.save_active_tool_profile();
+                    self.tool = target_tool;
+                }
+                self.active_custom_preset_id = None;
+                self.apply_brush_preset(&preset);
+                self.status_message = format!(
+                    "{}: {}",
+                    loc.pick("已切换内置笔刷预设", "Selected built-in brush preset"),
+                    preset.name
+                );
+            }
+            StudioAction::DryActiveLayer => {
+                self.dry_active_layer();
+            }
+            StudioAction::DryAllLayers => {
+                self.dry_all_layers();
+            }
+            StudioAction::PreviewImpastoLighting(lighting) => {
+                self.preview_impasto_lighting = Some(lighting.sanitized());
+                self.committed_dirty = true;
+                if self.is_tiled_canvas() {
+                    self.tiled_all_dirty = true;
+                }
+            }
+            StudioAction::SetImpastoLighting(lighting) => {
+                self.set_impasto_lighting(lighting);
+            }
             StudioAction::SaveCustomBrushPreset => {
                 static NEXT_BRUSH_ID_SEQ: AtomicU64 = AtomicU64::new(1);
                 let idx = self.custom_presets.len() + 1;
@@ -7190,33 +7516,7 @@ impl StudioController {
             StudioAction::SelectCustomBrushPreset(id) => {
                 if let Some(preset) = self.custom_presets.iter().find(|p| p.id == id).cloned() {
                     self.active_custom_preset_id = Some(preset.id.clone());
-                    self.brush_radius = preset.base_radius.clamp(1.0, 256.0);
-                    self.brush_opacity = preset.opacity.clamp(0.05, 1.0);
-                    self.brush_hardness = preset.hardness.clamp(0.0, 1.0);
-                    self.brush_texture = preset.texture_kind;
-                    self.brush_texture_strength = preset.texture_strength.clamp(0.0, 1.0);
-                    self.brush_roundness = preset.roundness.clamp(0.05, 1.0);
-                    self.brush_rotation = preset.rotation;
-                    self.brush_angle_follow = preset.angle_follow;
-                    self.brush_scatter = preset.scatter.clamp(0.0, 4.0);
-                    self.brush_size_jitter = preset.size_jitter.clamp(0.0, 1.0);
-                    self.brush_angle_jitter = preset.angle_jitter.clamp(0.0, 1.0);
-                    self.brush_min_size = preset.pressure_size.min.clamp(0.0, 1.0);
-                    self.brush_min_density = preset.pressure_opacity.min.clamp(0.0, 1.0);
-                    self.brush_blending = preset.blending.clamp(0.0, 1.0);
-                    self.brush_color_amount = preset.color_amount.clamp(0.0, 1.0);
-                    self.brush_keep_opacity = preset.keep_opacity;
-                    self.brush_pigment_mix = preset.pigment_mix.clamp(0.0, 1.0);
-                    self.brush_pigment_luminance_preserve =
-                        preset.pigment_luminance_preserve.clamp(0.0, 1.0);
-                    self.brush_tilt_size = preset.tilt_size.clamp(0.0, 2.0);
-                    self.brush_tilt_roundness = preset.tilt_roundness.clamp(0.0, 1.0);
-                    self.brush_tilt_angle_follow = preset.tilt_angle_follow.clamp(0.0, 1.0);
-                    self.brush_tilt_scatter = preset.tilt_scatter.clamp(0.0, 2.0);
-                    self.brush_tilt_texture_density = preset.tilt_texture_density.clamp(0.0, 1.0);
-                    self.brush_tilt_overridden = true;
-                    self.active_tip_id = preset.tip_id.clone();
-                    self.save_active_tool_profile();
+                    self.apply_brush_preset(&preset);
                     self.status_message = format!(
                         "{}: {}",
                         loc.pick("已切换自定义笔刷", "Selected custom brush"),
@@ -7692,6 +7992,13 @@ impl StudioController {
                         self.focused_ruler_layer = None;
                     }
                     self.hovered_ruler_handle = None;
+                    self.preview_impasto_lighting = None;
+                    if let Some(cid) = undone_head {
+                        let removed = self.trajectory.remove_by_commit_id(cid.0);
+                        if !removed.is_empty() {
+                            self.trajectory_redo_by_commit.insert(cid.0, removed);
+                        }
+                    }
                     self.reset_gpu_live_stroke();
                     self.sync_canvas_dimensions_from_store();
                     self.reconcile_layer_selection_with_store();
@@ -7741,6 +8048,14 @@ impl StudioController {
                         self.focused_ruler_layer = None;
                     }
                     self.hovered_ruler_handle = None;
+                    self.preview_impasto_lighting = None;
+                    if let Some(cid) = new_head {
+                        if let Some(restored) = self.trajectory_redo_by_commit.remove(&cid.0) {
+                            let mut all = self.trajectory.strokes().to_vec();
+                            all.extend(restored);
+                            self.trajectory.replace_strokes(all);
+                        }
+                    }
                     self.reset_gpu_live_stroke();
                     self.sync_canvas_dimensions_from_store();
                     self.reconcile_layer_selection_with_store();
@@ -11053,6 +11368,65 @@ impl StudioController {
         }
     }
 
+    fn scan_media_tile_flags(buf: &TileBuffer) -> (bool, bool) {
+        let mut has_wet = false;
+        let mut has_impasto = false;
+        for px in buf.as_pixels() {
+            if px[MEDIA_CH_WETNESS] > 0 {
+                has_wet = true;
+            }
+            if px[MEDIA_CH_HEIGHT] > 0 {
+                has_impasto = true;
+            }
+            if has_wet && has_impasto {
+                break;
+            }
+        }
+        (has_wet, has_impasto)
+    }
+
+    fn layer_media_flags(&self, node: &saier_scene::SceneNode) -> (bool, bool) {
+        let mut has_wet = false;
+        let mut has_impasto = false;
+        if let Some(media_map) = &node.media_tiles {
+            let pool = self.router.store().pool();
+            let mut cache = self
+                .media_tile_flags_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for &tid in media_map.values() {
+                let flags = if let Some(&cached) = cache.get(&tid) {
+                    cached
+                } else if let Some(buf) = pool.get_unpromoted(tid) {
+                    let computed = Self::scan_media_tile_flags(&buf);
+                    cache.insert(tid, computed);
+                    computed
+                } else {
+                    (false, false)
+                };
+                has_wet |= flags.0;
+                has_impasto |= flags.1;
+                if has_wet && has_impasto {
+                    break;
+                }
+            }
+        }
+        if node.id == self.active_layer
+            && !self.live_media_tiles.is_empty()
+            && !(has_wet && has_impasto)
+        {
+            for buf in self.live_media_tiles.values() {
+                let flags = Self::scan_media_tile_flags(buf);
+                has_wet |= flags.0;
+                has_impasto |= flags.1;
+                if has_wet && has_impasto {
+                    break;
+                }
+            }
+        }
+        (has_wet, has_impasto)
+    }
+
     fn append_layer_tree_items(
         &self,
         snap: &DocumentSnapshot,
@@ -11145,6 +11519,7 @@ impl StudioController {
                 ),
             };
             let collapsed = is_group && self.collapsed_groups.contains(&cid);
+            let (has_wet_media, has_impasto_media) = self.layer_media_flags(node);
             let item = LayerItemView {
                 id: cid,
                 parent_id: node.parent,
@@ -11174,6 +11549,8 @@ impl StudioController {
                 is_active: cid == self.active_layer,
                 is_selected: cid == self.active_layer || self.selected_layers.contains(&cid),
                 tile_count,
+                has_wet_media,
+                has_impasto_media,
             };
             if item.is_active {
                 *active_out = Some(item.clone());
@@ -11202,7 +11579,8 @@ impl StudioController {
         let Some(tiles) = node.tiles() else {
             return;
         };
-        if tiles.is_empty() {
+        let existing_media = node.media_tiles.as_deref();
+        if tiles.is_empty() && existing_media.is_none_or(|m| m.is_empty()) {
             return;
         }
         let deltas: Vec<TileDelta> = if self.selection.is_empty() {
@@ -11251,7 +11629,72 @@ impl StudioController {
             }
             list
         };
-        if deltas.is_empty() {
+        let media_deltas: Vec<TileDelta> = if let Some(media_map) = existing_media {
+            if self.selection.is_empty() {
+                media_map
+                    .iter()
+                    .map(|(&coord, &tid)| TileDelta {
+                        coord,
+                        before: Some(tid),
+                        after: None,
+                    })
+                    .collect()
+            } else {
+                let mut updated = Vec::new();
+                for (&coord, &tid) in media_map.iter() {
+                    let Some(orig) = self.router.store().pool().get(tid) else {
+                        continue;
+                    };
+                    let (ox, oy) = coord.pixel_origin();
+                    let mut next = (*orig).clone();
+                    let mut changed = false;
+                    for ly in 0..TILE_SIZE {
+                        let dy = oy + ly as i32;
+                        for lx in 0..TILE_SIZE {
+                            let dx = ox + lx as i32;
+                            let sel = self.selection.alpha_at(dx, dy);
+                            if sel > 0.0 {
+                                let px = next.get_pixel(lx, ly);
+                                if (px[0] | px[1] | px[2] | px[3]) != 0 {
+                                    let keep = (1.0 - sel).clamp(0.0, 1.0);
+                                    let h = f32_to_u16(u16_to_f32(px[MEDIA_CH_HEIGHT]) * keep);
+                                    let w = f32_to_u16(u16_to_f32(px[MEDIA_CH_WETNESS]) * keep);
+                                    let g = if h == 0 {
+                                        0
+                                    } else {
+                                        f32_to_u16(u16_to_f32(px[MEDIA_CH_GLOSS]) * keep)
+                                    };
+                                    let p = h.max(w);
+                                    let next_px = [h, w, g, p];
+                                    if next_px != px {
+                                        next.set_pixel(lx, ly, next_px);
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if changed {
+                        updated.push((coord, tid, next));
+                    }
+                }
+                let mut list = Vec::new();
+                for (coord, before, buf) in updated {
+                    let after = self.router.store_mut().pool_mut().insert(buf);
+                    if Some(before) != after {
+                        list.push(TileDelta {
+                            coord,
+                            before: Some(before),
+                            after,
+                        });
+                    }
+                }
+                list
+            }
+        } else {
+            Vec::new()
+        };
+        if deltas.is_empty() && media_deltas.is_empty() {
             return;
         }
         let label = if self.selection.is_empty() {
@@ -11259,19 +11702,38 @@ impl StudioController {
         } else {
             self.locale.pick("清除选区像素", "Clear Selection")
         };
+        let cmd = if !deltas.is_empty() && !media_deltas.is_empty() {
+            KernelCommand::Transaction {
+                label: label.to_owned(),
+                author: AuthorKind::Human,
+                commands: vec![
+                    KernelCommand::PatchRasterTiles {
+                        layer_id: id,
+                        deltas,
+                        source_meta: None,
+                    },
+                    KernelCommand::PatchLayerMediaTiles {
+                        layer_id: id,
+                        deltas: media_deltas,
+                    },
+                ],
+            }
+        } else if !deltas.is_empty() {
+            KernelCommand::PatchRasterTiles {
+                layer_id: id,
+                deltas,
+                source_meta: None,
+            }
+        } else {
+            KernelCommand::PatchLayerMediaTiles {
+                layer_id: id,
+                deltas: media_deltas,
+            }
+        };
         if self
             .router
             .store_mut()
-            .commit(
-                "main",
-                label,
-                AuthorKind::Human,
-                KernelCommand::PatchRasterTiles {
-                    layer_id: id,
-                    deltas,
-                    source_meta: None,
-                },
-            )
+            .commit("main", label, AuthorKind::Human, cmd)
             .is_ok()
         {
             self.committed_dirty = true;
@@ -11432,12 +11894,105 @@ impl StudioController {
             }
         }
 
+        let mut media_deltas = Vec::new();
+        if upper_opacity > 0.0 && (upper.media_tiles.is_some() || below.media_tiles.is_some()) {
+            let upper_m_map = upper.media_tiles.as_deref();
+            let below_m_map = below.media_tiles.as_deref();
+            let mut m_coords: Vec<TileCoord> = below_m_map
+                .map(|m| m.keys().copied().collect())
+                .unwrap_or_default();
+            if let Some(um) = upper_m_map {
+                for &c in um.keys() {
+                    if !m_coords.contains(&c) {
+                        m_coords.push(c);
+                    }
+                }
+            }
+            let mut new_media_bufs: Vec<(TileCoord, Option<TileId>, TileBuffer)> = Vec::new();
+            {
+                let pool = self.router.store().pool();
+                for coord in m_coords {
+                    let before = below_m_map.and_then(|m| m.get(&coord)).copied();
+                    let below_m = before
+                        .and_then(|tid| pool.get(tid))
+                        .map(|b| (*b).clone())
+                        .unwrap_or_else(TileBuffer::new_empty);
+                    let upper_m = upper_m_map
+                        .and_then(|m| m.get(&coord))
+                        .and_then(|tid| pool.get(*tid));
+                    let upper_c = upper_tiles.get(&coord).and_then(|tid| pool.get(*tid));
+                    if upper_m.is_none() && upper_c.is_none() {
+                        continue;
+                    }
+                    let below_c = below_tiles.get(&coord).and_then(|tid| pool.get(*tid));
+                    let mut merged_m = below_m.clone();
+                    for ly in 0..TILE_SIZE {
+                        for lx in 0..TILE_SIZE {
+                            let up_alpha = upper_c
+                                .as_deref()
+                                .map_or(0.0, |c| u16_to_f32(c.get_pixel(lx, ly)[3]));
+                            let dn_alpha = below_c
+                                .as_deref()
+                                .map_or(0.0, |c| u16_to_f32(c.get_pixel(lx, ly)[3]));
+                            let mask = if clip { dn_alpha.clamp(0.0, 1.0) } else { 1.0 };
+                            let eff_a = (up_alpha * upper_opacity * mask).clamp(0.0, 1.0);
+                            if eff_a <= 0.0 {
+                                continue;
+                            }
+                            let dn_px = below_m.get_pixel(lx, ly);
+                            let up_px = upper_m.as_deref().map_or([0; 4], |m| m.get_pixel(lx, ly));
+                            let inv = 1.0 - eff_a;
+                            let h = f32_to_u16(
+                                u16_to_f32(dn_px[MEDIA_CH_HEIGHT]) * inv
+                                    + u16_to_f32(up_px[MEDIA_CH_HEIGHT]) * eff_a,
+                            );
+                            let w = f32_to_u16(
+                                u16_to_f32(dn_px[MEDIA_CH_WETNESS]) * inv
+                                    + u16_to_f32(up_px[MEDIA_CH_WETNESS]) * eff_a,
+                            );
+                            let g = if h == 0 {
+                                0
+                            } else {
+                                f32_to_u16(
+                                    u16_to_f32(dn_px[MEDIA_CH_GLOSS]) * inv
+                                        + u16_to_f32(up_px[MEDIA_CH_GLOSS]) * eff_a,
+                                )
+                            };
+                            let p = h.max(w);
+                            merged_m.set_pixel(lx, ly, [h, w, g, p]);
+                        }
+                    }
+                    new_media_bufs.push((coord, before, merged_m));
+                }
+            }
+            for (coord, before, buf) in new_media_bufs {
+                let after = if buf.is_empty() {
+                    None
+                } else {
+                    self.router.store_mut().pool_mut().insert(buf)
+                };
+                if before != after {
+                    media_deltas.push(TileDelta {
+                        coord,
+                        before,
+                        after,
+                    });
+                }
+            }
+        }
+
         let mut cmds = Vec::new();
         if !deltas.is_empty() {
             cmds.push(KernelCommand::PatchRasterTiles {
                 layer_id: below_id,
                 deltas,
                 source_meta: None,
+            });
+        }
+        if !media_deltas.is_empty() {
+            cmds.push(KernelCommand::PatchLayerMediaTiles {
+                layer_id: below_id,
+                deltas: media_deltas,
             });
         }
         cmds.push(KernelCommand::MutateSceneTree(TreeOp::DeleteNode {
@@ -12857,6 +13412,11 @@ impl StudioController {
             (!self.selection.is_empty()).then_some(&self.selection),
             &dabs,
         );
+        let is_mask_session = self
+            .live_session
+            .as_ref()
+            .is_some_and(LiveStrokeSession::is_mask_mode);
+        let erase = self.is_erase_active();
         {
             let sel_ref = (!self.selection.is_empty()).then_some(&self.selection);
             let gpu_opt = if can_gpu {
@@ -12888,6 +13448,9 @@ impl StudioController {
                             custom_tip,
                         );
                     }
+                }
+                if !is_mask_session && !dabs.is_empty() {
+                    self.stamp_live_media_dabs(&snap, &dabs, erase, custom_tip, None);
                 }
             }
         }
@@ -13253,12 +13816,22 @@ impl StudioController {
                             ) {
                                 Ok(_) => {
                                     if !recorded_pts.is_empty() {
+                                        let media_preset = if self.is_palette_knife_active() {
+                                            Some("palette_knife")
+                                        } else if self.brush_impasto_depth > 1e-4 {
+                                            Some("impasto_oil")
+                                        } else if self.brush_water_diffusion > 1e-4 {
+                                            Some("wet_watercolor")
+                                        } else {
+                                            None
+                                        };
                                         let (preset_id, mix_kind) = match self.tool {
-                                            ActiveTool::Smudge => {
-                                                ("smudge", saier_timelapse::RecordedMixKind::Smudge)
-                                            }
+                                            ActiveTool::Smudge => (
+                                                media_preset.unwrap_or("smudge"),
+                                                saier_timelapse::RecordedMixKind::Smudge,
+                                            ),
                                             _ => (
-                                                "watercolor",
+                                                media_preset.unwrap_or("watercolor"),
                                                 saier_timelapse::RecordedMixKind::Watercolor,
                                             ),
                                         };
@@ -13473,15 +14046,78 @@ impl StudioController {
             self.smudge_sample_tiles.clear();
             let touched = std::mem::take(&mut self.smudge_touched);
             let mut smudge_tiles = std::mem::take(&mut self.smudge_tiles);
+            let mut media_touched = std::mem::take(&mut self.live_media_touched);
+            let mut media_tiles = std::mem::take(&mut self.live_media_tiles);
+            let media_bounds = self.live_media_bounds.take();
             let recorded_pts = std::mem::take(&mut self.active_stroke_points);
             if let Ok(snap) = self.router.store().snapshot("main") {
-                let existing = snap
-                    .node(smudge_target_layer)
+                let target_node = snap.node(smudge_target_layer);
+                let lock_alpha = target_node.is_some_and(|n| n.lock_alpha);
+                let existing = target_node
                     .and_then(|n| n.tiles())
                     .cloned()
                     .unwrap_or_default();
+                let existing_media = target_node
+                    .and_then(|n| n.media_tiles.as_ref())
+                    .map(|m| (**m).clone())
+                    .unwrap_or_default();
+
+                let mut all_color_coords = touched;
+                let mut diffusion_ran = false;
+                if self.tool != ActiveTool::Liquify
+                    && self.tool != ActiveTool::Blur
+                    && (self.brush_water_diffusion > 1e-4
+                        || self.brush_granulation > 1e-4
+                        || self.brush_backrun_strength > 1e-4)
+                {
+                    if let Some(roi) = media_bounds
+                        .and_then(|b| Self::rect_to_clamped_u32(b, self.canvas_w, self.canvas_h))
+                    {
+                        let params = self.media_physics_params();
+                        let sel_ref = (!self.selection.is_empty()).then_some(&self.selection);
+                        let mut diffused_color = HashSet::new();
+                        {
+                            let pool = self.router.store().pool();
+                            let base_color = |coord: TileCoord| -> Option<TileBuffer> {
+                                existing
+                                    .get(&coord)
+                                    .and_then(|tid| pool.get(*tid))
+                                    .map(|arc| (*arc).clone())
+                            };
+                            let base_media = |coord: TileCoord| -> Option<TileBuffer> {
+                                existing_media
+                                    .get(&coord)
+                                    .and_then(|tid| pool.get(*tid))
+                                    .map(|arc| (*arc).clone())
+                            };
+                            let gpu_ref = self.gpu_engine.as_deref();
+                            diffuse_watercolor_tiles_with_solver(
+                                &mut smudge_tiles,
+                                &mut media_tiles,
+                                &base_color,
+                                &base_media,
+                                roi,
+                                (self.canvas_w, self.canvas_h),
+                                &params,
+                                None,
+                                lock_alpha,
+                                sel_ref,
+                                &mut diffused_color,
+                                &mut media_touched,
+                                |color_buf, wet_buf, paper_buf, w, h, p, la| {
+                                    Self::solve_watercolor_buffers_with_gpu(
+                                        gpu_ref, color_buf, wet_buf, paper_buf, w, h, p, la,
+                                    );
+                                },
+                            );
+                        }
+                        all_color_coords.extend(diffused_color);
+                        diffusion_ran = true;
+                    }
+                }
+
                 let mut deltas = Vec::new();
-                for coord in touched {
+                for coord in all_color_coords {
                     let Some(mut buf) = smudge_tiles.remove(&coord) else {
                         continue;
                     };
@@ -13506,7 +14142,23 @@ impl StudioController {
                         });
                     }
                 }
-                if !deltas.is_empty() {
+                let mut media_deltas = Vec::new();
+                for coord in media_touched {
+                    let Some(buf) = media_tiles.remove(&coord) else {
+                        continue;
+                    };
+                    let before = existing_media.get(&coord).copied();
+                    let after = self.router.store_mut().pool_mut().insert(buf);
+                    if before != after {
+                        media_deltas.push(TileDelta {
+                            coord,
+                            before,
+                            after,
+                        });
+                    }
+                }
+
+                if !deltas.is_empty() || !media_deltas.is_empty() {
                     let label = match self.tool {
                         ActiveTool::Watercolor => "水彩混色笔迹",
                         ActiveTool::Blur => "模糊柔化",
@@ -13514,23 +14166,57 @@ impl StudioController {
                         ActiveTool::Smudge => "涂抹笔迹",
                         _ => "混色笔迹",
                     };
-                    let _ = self.router.store_mut().commit(
-                        "main",
-                        label,
-                        AuthorKind::Human,
-                        KernelCommand::PatchRasterTiles {
+                    let cmd = match (deltas.is_empty(), media_deltas.is_empty()) {
+                        (false, false) => KernelCommand::Transaction {
+                            label: label.to_owned(),
+                            author: AuthorKind::Human,
+                            commands: vec![
+                                KernelCommand::PatchRasterTiles {
+                                    layer_id: smudge_target_layer,
+                                    deltas,
+                                    source_meta: None,
+                                },
+                                KernelCommand::PatchLayerMediaTiles {
+                                    layer_id: smudge_target_layer,
+                                    deltas: media_deltas.clone(),
+                                },
+                            ],
+                        },
+                        (false, true) => KernelCommand::PatchRasterTiles {
                             layer_id: smudge_target_layer,
                             deltas,
                             source_meta: None,
                         },
-                    );
+                        (true, false) => KernelCommand::PatchLayerMediaTiles {
+                            layer_id: smudge_target_layer,
+                            deltas: media_deltas.clone(),
+                        },
+                        (true, true) => unreachable!(),
+                    };
+                    let _ = self
+                        .router
+                        .store_mut()
+                        .commit("main", label, AuthorKind::Human, cmd);
                     if self.tool != ActiveTool::Liquify && !recorded_pts.is_empty() {
+                        let media_preset = if self.is_palette_knife_active() {
+                            Some("palette_knife")
+                        } else if self.brush_impasto_depth > 1e-4 {
+                            Some("impasto_oil")
+                        } else if self.brush_water_diffusion > 1e-4 {
+                            Some("wet_watercolor")
+                        } else {
+                            None
+                        };
                         let (preset_id, mix_kind) = match self.tool {
                             ActiveTool::Blur => ("blur", saier_timelapse::RecordedMixKind::Blur),
-                            ActiveTool::Smudge => {
-                                ("smudge", saier_timelapse::RecordedMixKind::Smudge)
-                            }
-                            _ => ("watercolor", saier_timelapse::RecordedMixKind::Watercolor),
+                            ActiveTool::Smudge => (
+                                media_preset.unwrap_or("smudge"),
+                                saier_timelapse::RecordedMixKind::Smudge,
+                            ),
+                            _ => (
+                                media_preset.unwrap_or("watercolor"),
+                                saier_timelapse::RecordedMixKind::Watercolor,
+                            ),
                         };
                         let cfg = self.active_smudge_config();
                         let strength = if self.tool == ActiveTool::Blur {
@@ -13561,7 +14247,7 @@ impl StudioController {
                                     .round() as u8,
                             });
                     }
-                    if self.selection.is_empty() {
+                    if self.selection.is_empty() && !diffusion_ran && media_deltas.is_empty() {
                         self.thumbnails_dirty = true;
                     } else {
                         self.committed_dirty = true;
@@ -13604,6 +14290,11 @@ impl StudioController {
                 } else {
                     let snap_opt = self.router.store().snapshot("main").ok();
                     let custom_tip = self.resolve_active_tip();
+                    let is_mask = self
+                        .live_session
+                        .as_ref()
+                        .is_some_and(LiveStrokeSession::is_mask_mode);
+                    let erase = self.is_erase_active();
                     {
                         let sel_ref = (!self.selection.is_empty()).then_some(&self.selection);
                         if let (Some(snap), Some(session)) = (&snap_opt, &mut self.live_session) {
@@ -13614,6 +14305,17 @@ impl StudioController {
                                 sel_ref,
                                 None,
                                 custom_tip.as_ref(),
+                            );
+                        }
+                    }
+                    if !is_mask {
+                        if let Some(snap) = &snap_opt {
+                            self.stamp_live_media_dabs(
+                                snap,
+                                &dabs,
+                                erase,
+                                custom_tip.as_ref(),
+                                None,
                             );
                         }
                     }
@@ -13680,15 +14382,38 @@ impl StudioController {
             let preset = self.current_preset();
             let preset_id = preset.id.clone();
             let pts = self.stroke_points_count;
-            let _ = session.commit(
-                self.router.store_mut(),
-                "main",
-                AuthorKind::Human,
-                preset_id.clone(),
-                pts,
-            );
-            if was_mask {
-                self.committed_dirty = true;
+            let media_touched = std::mem::take(&mut self.live_media_touched);
+            let media_tiles = std::mem::take(&mut self.live_media_tiles);
+            let media_bounds = self.live_media_bounds.take();
+            let erase = self.is_erase_active();
+            let needs_media_commit = !was_mask
+                && (!media_tiles.is_empty()
+                    || !media_touched.is_empty()
+                    || (!erase
+                        && (self.brush_water_diffusion > 1e-4
+                            || self.brush_granulation > 1e-4
+                            || self.brush_backrun_strength > 1e-4)));
+            if needs_media_commit {
+                self.commit_live_session_with_media(
+                    session,
+                    media_tiles,
+                    media_touched,
+                    media_bounds,
+                    preset_id.clone(),
+                    pts,
+                    erase,
+                );
+            } else {
+                let _ = session.commit(
+                    self.router.store_mut(),
+                    "main",
+                    AuthorKind::Human,
+                    preset_id.clone(),
+                    pts,
+                );
+                if was_mask {
+                    self.committed_dirty = true;
+                }
             }
             let recorded_pts = std::mem::take(&mut self.active_stroke_points);
             self.record_completed_stroke_trajectory(
@@ -13770,6 +14495,7 @@ impl StudioController {
         let Ok(mut session) = LiveStrokeSession::begin(&snap, self.active_layer, erase) else {
             return;
         };
+        self.clear_live_media_state();
         let preset = self.current_preset();
         let mut dg = DabGenerator::new();
         dg.begin_stroke();
@@ -13777,7 +14503,9 @@ impl StudioController {
         let steps = (dist / 2.0).ceil().clamp(2.0, 512.0) as usize;
         let mut line_pts = Vec::with_capacity(steps + 1);
         let mut dirty_dabs: Vec<[f32; 3]> = Vec::new();
+        let mut line_dabs: Vec<BrushDab> = Vec::new();
         let paint_color = self.working_color_from_srgb(self.color);
+        let custom_tip = self.resolve_active_tip();
         {
             let sel_ref = (!self.selection.is_empty()).then_some(&self.selection);
             for i in 0..=steps {
@@ -13792,25 +14520,71 @@ impl StudioController {
                 };
                 line_pts.push(sp);
                 for dab in dg.add_point(&preset, paint_color, sp) {
-                    session.paint_dab_masked(&snap, self.router.store().pool(), &dab, sel_ref);
+                    session.paint_dab_masked_with_assets(
+                        &snap,
+                        self.router.store().pool(),
+                        &dab,
+                        sel_ref,
+                        None,
+                        custom_tip.as_ref(),
+                    );
                     dirty_dabs.push([dab.x, dab.y, dab.radius]);
+                    line_dabs.push(dab);
                 }
             }
             for dab in dg.finish_stroke(&preset, paint_color) {
-                session.paint_dab_masked(&snap, self.router.store().pool(), &dab, sel_ref);
+                session.paint_dab_masked_with_assets(
+                    &snap,
+                    self.router.store().pool(),
+                    &dab,
+                    sel_ref,
+                    None,
+                    custom_tip.as_ref(),
+                );
                 dirty_dabs.push([dab.x, dab.y, dab.radius]);
+                line_dabs.push(dab);
             }
+        }
+        if !line_dabs.is_empty() {
+            self.stamp_live_media_dabs(
+                &snap,
+                &line_dabs,
+                erase,
+                custom_tip.as_ref(),
+                Some(session.scratch_tiles()),
+            );
         }
         for [bx, by, br] in dirty_dabs {
             self.accumulate_dab_dirty(bx, by, br);
         }
-        let _ = session.commit(
-            self.router.store_mut(),
-            "main",
-            AuthorKind::Human,
-            preset.id.clone(),
-            steps + 1,
-        );
+        let media_touched = std::mem::take(&mut self.live_media_touched);
+        let media_tiles = std::mem::take(&mut self.live_media_tiles);
+        let media_bounds = self.live_media_bounds.take();
+        if !media_tiles.is_empty()
+            || !media_touched.is_empty()
+            || (!erase
+                && (self.brush_water_diffusion > 1e-4
+                    || self.brush_granulation > 1e-4
+                    || self.brush_backrun_strength > 1e-4))
+        {
+            self.commit_live_session_with_media(
+                session,
+                media_tiles,
+                media_touched,
+                media_bounds,
+                preset.id.clone(),
+                steps + 1,
+                erase,
+            );
+        } else {
+            let _ = session.commit(
+                self.router.store_mut(),
+                "main",
+                AuthorKind::Human,
+                preset.id.clone(),
+                steps + 1,
+            );
+        }
         self.record_completed_stroke_trajectory(
             self.active_layer.0,
             &preset.id,
@@ -13881,6 +14655,11 @@ impl StudioController {
             layer_meta,
             (!overrides.is_empty()).then_some(overrides),
         );
+        if !self.selection.is_empty() {
+            self.trajectory.set_last_selection_clip(
+                saier_timelapse::RecordedSelectionClip::from_selection_mask(&self.selection),
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -14120,6 +14899,594 @@ impl StudioController {
         }
     }
 
+    /// Returns the built-in optical pigment & physical media brush preset IDs and localized labels.
+    #[must_use]
+    pub fn builtin_media_presets(loc: Locale) -> [(&'static str, &'static str); 5] {
+        [
+            ("pigment_watercolor", loc.pick("光学水彩", "Pigment WC")),
+            ("wet_watercolor", loc.pick("湿水彩晕染", "Wet Watercolor")),
+            ("pigment_oil", loc.pick("光学油画", "Pigment Oil")),
+            ("impasto_oil", loc.pick("厚涂油画", "Impasto Oil")),
+            ("palette_knife", loc.pick("油画刮刀", "Palette Knife")),
+        ]
+    }
+
+    /// Applies all brush parameters (including M9-01 pigment & M9-02 media physics) from `preset`.
+    pub fn apply_brush_preset(&mut self, preset: &BrushPreset) {
+        self.brush_radius = preset.base_radius.clamp(1.0, 256.0);
+        self.brush_opacity = preset.opacity.clamp(0.05, 1.0);
+        self.brush_hardness = preset.hardness.clamp(0.0, 1.0);
+        self.brush_texture = preset.texture_kind;
+        self.brush_texture_strength = preset.texture_strength.clamp(0.0, 1.0);
+        self.brush_roundness = preset.roundness.clamp(0.05, 1.0);
+        self.brush_rotation = preset.rotation;
+        self.brush_angle_follow = preset.angle_follow;
+        self.brush_scatter = preset.scatter.clamp(0.0, 4.0);
+        self.brush_size_jitter = preset.size_jitter.clamp(0.0, 1.0);
+        self.brush_angle_jitter = preset.angle_jitter.clamp(0.0, 1.0);
+        self.brush_min_size = preset.pressure_size.min.clamp(0.0, 1.0);
+        self.brush_min_density = preset.pressure_opacity.min.clamp(0.0, 1.0);
+        self.brush_blending = preset.blending.clamp(0.0, 1.0);
+        self.brush_color_amount = preset.color_amount.clamp(0.0, 1.0);
+        self.brush_keep_opacity = preset.keep_opacity;
+        self.brush_pigment_mix = preset.pigment_mix.clamp(0.0, 1.0);
+        self.brush_pigment_luminance_preserve = preset.pigment_luminance_preserve.clamp(0.0, 1.0);
+        self.brush_water_amount = preset.water_amount.clamp(0.0, 1.0);
+        self.brush_water_diffusion = preset.water_diffusion.clamp(0.0, 1.0);
+        self.brush_granulation = preset.granulation.clamp(0.0, 1.0);
+        self.brush_backrun_strength = preset.backrun_strength.clamp(0.0, 1.0);
+        self.brush_impasto_depth = preset.impasto_depth.clamp(0.0, 1.0);
+        self.brush_impasto_gloss = preset.impasto_gloss.clamp(0.0, 1.0);
+        if preset.dilution > 1e-4
+            || preset.wet_edge > 1e-4
+            || preset.water_amount > 1e-4
+            || preset.blending > 1e-4
+        {
+            self.watercolor_dilution = preset.dilution.clamp(0.0, 1.0);
+            self.watercolor_persistence = preset.persistence.clamp(0.0, 0.98);
+            self.watercolor_wet_edge = preset.wet_edge.clamp(0.0, 1.0);
+        }
+        self.brush_tilt_size = preset.tilt_size.clamp(0.0, 2.0);
+        self.brush_tilt_roundness = preset.tilt_roundness.clamp(0.0, 1.0);
+        self.brush_tilt_angle_follow = preset.tilt_angle_follow.clamp(0.0, 1.0);
+        self.brush_tilt_scatter = preset.tilt_scatter.clamp(0.0, 2.0);
+        self.brush_tilt_texture_density = preset.tilt_texture_density.clamp(0.0, 1.0);
+        self.brush_tilt_overridden = true;
+        self.active_tip_id = preset.tip_id.clone();
+        self.save_active_tool_profile();
+    }
+
+    #[inline]
+    fn has_active_m9_media_brush(&self) -> bool {
+        self.brush_water_amount > 1e-4
+            || self.brush_water_diffusion > 1e-4
+            || self.brush_granulation > 1e-4
+            || self.brush_backrun_strength > 1e-4
+            || self.brush_impasto_depth > 1e-4
+    }
+
+    #[inline]
+    fn is_palette_knife_active(&self) -> bool {
+        (self.tool == ActiveTool::Smudge || self.brush_blending > 0.5)
+            && self.brush_color_amount <= 0.15
+            && self.brush_impasto_depth > 1e-4
+    }
+
+    #[inline]
+    fn media_physics_params(&self) -> MediaPhysicsParams {
+        MediaPhysicsParams {
+            water_amount: self.brush_water_amount.clamp(0.0, 1.0),
+            water_diffusion: self.brush_water_diffusion.clamp(0.0, 1.0),
+            granulation: self.brush_granulation.clamp(0.0, 1.0),
+            backrun_strength: self.brush_backrun_strength.clamp(0.0, 1.0),
+            impasto_depth: self.brush_impasto_depth.clamp(0.0, 1.0),
+            impasto_gloss: self.brush_impasto_gloss.clamp(0.0, 1.0),
+            pigment_mix: self.brush_pigment_mix.clamp(0.0, 1.0),
+            pigment_luminance_preserve: self.brush_pigment_luminance_preserve.clamp(0.0, 1.0),
+            palette_knife: self.is_palette_knife_active(),
+            texture_kind: self.brush_texture,
+            texture_scale: 1.0,
+        }
+    }
+
+    fn clear_live_media_state(&mut self) {
+        self.live_media_tiles.clear();
+        self.live_media_touched.clear();
+        self.live_media_bounds = None;
+    }
+
+    fn clear_media_tile_flags_cache(&mut self) {
+        if let Ok(mut cache) = self.media_tile_flags_cache.lock() {
+            cache.clear();
+        }
+    }
+
+    fn rect_to_clamped_u32(r: Rect, canvas_w: u32, canvas_h: u32) -> Option<RectU32> {
+        if r.width <= 0.0 || r.height <= 0.0 || canvas_w == 0 || canvas_h == 0 {
+            return None;
+        }
+        let x0 = (r.x.floor() as i64).clamp(0, i64::from(canvas_w)) as u32;
+        let y0 = (r.y.floor() as i64).clamp(0, i64::from(canvas_h)) as u32;
+        let x1 = ((r.x + r.width).ceil() as i64).clamp(0, i64::from(canvas_w)) as u32;
+        let y1 = ((r.y + r.height).ceil() as i64).clamp(0, i64::from(canvas_h)) as u32;
+        (x1 > x0 && y1 > y0).then_some(RectU32::new(x0, y0, x1 - x0, y1 - y0))
+    }
+
+    fn stamp_live_media_dabs(
+        &mut self,
+        snap: &DocumentSnapshot,
+        dabs: &[BrushDab],
+        erase: bool,
+        custom_tip: Option<&CustomBrushTip>,
+        extra_color_tiles: Option<&HashMap<TileCoord, TileBuffer>>,
+    ) {
+        if dabs.is_empty() {
+            return;
+        }
+        let Some(node) = snap.node(self.active_layer) else {
+            return;
+        };
+        let has_existing_media = node.media_tiles.is_some() || !self.live_media_tiles.is_empty();
+        if erase && !has_existing_media {
+            return;
+        }
+        let active_paint = !erase
+            && (self.brush_water_amount > 1e-4
+                || self.brush_impasto_depth > 1e-4
+                || self.brush_water_diffusion > 1e-4
+                || self.brush_granulation > 1e-4
+                || self.brush_backrun_strength > 1e-4);
+        if !erase && !active_paint {
+            return;
+        }
+
+        let palette_knife = self.is_palette_knife_active();
+        let should_stamp_media =
+            erase || self.brush_water_amount > 1e-4 || self.brush_impasto_depth > 1e-4;
+        let sel_ref = (!self.selection.is_empty()).then_some(&self.selection);
+        let pool = self.router.store().pool();
+        let lock_alpha = node.lock_alpha;
+        let color_tiles_ref = extra_color_tiles
+            .or_else(|| self.live_session.as_ref().map(|s| s.scratch_tiles()))
+            .or_else(|| (!self.smudge_tiles.is_empty()).then_some(&self.smudge_tiles));
+        let base_color_map = node.tiles();
+        let base_color = |coord: TileCoord| -> Option<TileBuffer> {
+            base_color_map
+                .and_then(|m| m.get(&coord))
+                .and_then(|tid| pool.get(*tid))
+                .map(|arc| (*arc).clone())
+        };
+        let base_media_map = node.media_tiles.as_deref();
+        let base_media = |coord: TileCoord| -> Option<TileBuffer> {
+            base_media_map
+                .and_then(|m| m.get(&coord))
+                .and_then(|tid| pool.get(*tid))
+                .map(|arc| (*arc).clone())
+        };
+
+        for dab in dabs {
+            let pad = dab.radius + 1.0;
+            let dab_rect = Rect {
+                x: dab.x - pad,
+                y: dab.y - pad,
+                width: pad * 2.0,
+                height: pad * 2.0,
+            };
+            self.live_media_bounds = Some(match self.live_media_bounds {
+                Some(b) => b.union(dab_rect),
+                None => dab_rect,
+            });
+            if should_stamp_media {
+                let params = MediaPhysicsParams::from_dab(dab, palette_knife);
+                stamp_media_dab_with_alpha_lock(
+                    &mut self.live_media_tiles,
+                    &base_media,
+                    dab,
+                    &params,
+                    erase,
+                    lock_alpha,
+                    color_tiles_ref,
+                    Some(&base_color),
+                    custom_tip,
+                    None,
+                    sel_ref,
+                    &mut self.live_media_touched,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_live_session_with_media(
+        &mut self,
+        session: LiveStrokeSession,
+        mut media_tiles: HashMap<TileCoord, TileBuffer>,
+        mut media_touched: HashSet<TileCoord>,
+        media_bounds: Option<Rect>,
+        preset_id: String,
+        point_count: usize,
+        erase: bool,
+    ) {
+        let layer_id = session.layer_id;
+        let bounds = session.bounds();
+        let mut color_tiles = session.scratch_tiles().clone();
+        drop(session);
+
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return;
+        };
+        let Some(node) = snap.node(layer_id) else {
+            return;
+        };
+        let lock_alpha = node.lock_alpha;
+        let existing_color = node.tiles().cloned().unwrap_or_default();
+        let existing_media = node
+            .media_tiles
+            .as_ref()
+            .map(|m| (**m).clone())
+            .unwrap_or_default();
+
+        let mut diffusion_ran = false;
+        if !erase
+            && (self.brush_water_diffusion > 1e-4
+                || self.brush_granulation > 1e-4
+                || self.brush_backrun_strength > 1e-4)
+        {
+            if let Some(roi) = media_bounds
+                .or_else(|| (bounds.width > 0.0 && bounds.height > 0.0).then_some(bounds))
+                .and_then(|b| Self::rect_to_clamped_u32(b, self.canvas_w, self.canvas_h))
+            {
+                let params = self.media_physics_params();
+                let sel_ref = (!self.selection.is_empty()).then_some(&self.selection);
+                let mut diffused_color = HashSet::new();
+                {
+                    let pool = self.router.store().pool();
+                    let base_color = |coord: TileCoord| -> Option<TileBuffer> {
+                        existing_color
+                            .get(&coord)
+                            .and_then(|tid| pool.get(*tid))
+                            .map(|arc| (*arc).clone())
+                    };
+                    let base_media = |coord: TileCoord| -> Option<TileBuffer> {
+                        existing_media
+                            .get(&coord)
+                            .and_then(|tid| pool.get(*tid))
+                            .map(|arc| (*arc).clone())
+                    };
+                    let gpu_ref = self.gpu_engine.as_deref();
+                    diffuse_watercolor_tiles_with_solver(
+                        &mut color_tiles,
+                        &mut media_tiles,
+                        &base_color,
+                        &base_media,
+                        roi,
+                        (self.canvas_w, self.canvas_h),
+                        &params,
+                        None,
+                        lock_alpha,
+                        sel_ref,
+                        &mut diffused_color,
+                        &mut media_touched,
+                        |color_buf, wet_buf, paper_buf, w, h, p, la| {
+                            Self::solve_watercolor_buffers_with_gpu(
+                                gpu_ref, color_buf, wet_buf, paper_buf, w, h, p, la,
+                            );
+                        },
+                    );
+                }
+                diffusion_ran = true;
+            }
+        }
+
+        let mut color_coords: Vec<TileCoord> = color_tiles.keys().copied().collect();
+        color_coords.sort();
+        let mut color_deltas = Vec::new();
+        for coord in color_coords {
+            let Some(buf) = color_tiles.remove(&coord) else {
+                continue;
+            };
+            let before = existing_color.get(&coord).copied();
+            let after = self.router.store_mut().pool_mut().insert(buf);
+            if before != after {
+                color_deltas.push(TileDelta {
+                    coord,
+                    before,
+                    after,
+                });
+            }
+        }
+
+        let mut media_coords: Vec<TileCoord> = media_touched.into_iter().collect();
+        media_coords.sort();
+        let mut media_deltas = Vec::new();
+        for coord in media_coords {
+            let Some(buf) = media_tiles.remove(&coord) else {
+                continue;
+            };
+            let before = existing_media.get(&coord).copied();
+            let after = self.router.store_mut().pool_mut().insert(buf);
+            if before != after {
+                media_deltas.push(TileDelta {
+                    coord,
+                    before,
+                    after,
+                });
+            }
+        }
+
+        if color_deltas.is_empty() && media_deltas.is_empty() {
+            return;
+        }
+
+        let label = if erase {
+            format!("Erase stroke ({preset_id})")
+        } else {
+            format!("Brush stroke ({preset_id})")
+        };
+        let source_meta = Some(StrokeMeta {
+            brush_preset_id: preset_id,
+            point_count,
+            bounds,
+        });
+        let had_media_changes = !media_deltas.is_empty();
+        let cmd = match (color_deltas.is_empty(), media_deltas.is_empty()) {
+            (false, false) => KernelCommand::Transaction {
+                label: label.clone(),
+                author: AuthorKind::Human,
+                commands: vec![
+                    KernelCommand::PatchRasterTiles {
+                        layer_id,
+                        deltas: color_deltas,
+                        source_meta,
+                    },
+                    KernelCommand::PatchLayerMediaTiles {
+                        layer_id,
+                        deltas: media_deltas,
+                    },
+                ],
+            },
+            (false, true) => KernelCommand::PatchRasterTiles {
+                layer_id,
+                deltas: color_deltas,
+                source_meta,
+            },
+            (true, false) => KernelCommand::PatchLayerMediaTiles {
+                layer_id,
+                deltas: media_deltas,
+            },
+            (true, true) => unreachable!(),
+        };
+        if self
+            .router
+            .store_mut()
+            .commit("main", label, AuthorKind::Human, cmd)
+            .is_ok()
+            && (diffusion_ran || had_media_changes)
+        {
+            self.committed_dirty = true;
+        }
+    }
+
+    fn build_dry_media_deltas(
+        node: &saier_scene::SceneNode,
+        pool: &mut TilePool,
+    ) -> Vec<TileDelta> {
+        let Some(media_map) = &node.media_tiles else {
+            return Vec::new();
+        };
+        let mut updates = Vec::new();
+        for (&coord, &tid) in media_map.iter() {
+            let Some(buf) = pool.get_unpromoted(tid) else {
+                continue;
+            };
+            if !buf.as_pixels().iter().any(|px| px[MEDIA_CH_WETNESS] > 0) {
+                continue;
+            }
+            let after = dry_media_tile_buffer(&buf).and_then(|dried| pool.insert(dried));
+            if Some(tid) != after {
+                updates.push(TileDelta {
+                    coord,
+                    before: Some(tid),
+                    after,
+                });
+            }
+        }
+        updates
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn solve_watercolor_buffers_with_gpu(
+        gpu_engine: Option<&GpuEngine>,
+        color: &mut [[f32; 4]],
+        wetness: &mut [f32],
+        paper_height: &[f32],
+        width: usize,
+        height: usize,
+        params: &MediaPhysicsParams,
+        lock_alpha: bool,
+    ) {
+        const GPU_DIFFUSION_MIN_PIXELS: usize = 128 * 128;
+        if width.saturating_mul(height) >= GPU_DIFFUSION_MIN_PIXELS {
+            if let Some(gpu) = gpu_engine {
+                if let (Ok(w_u32), Ok(h_u32)) = (u32::try_from(width), u32::try_from(height)) {
+                    if gpu
+                        .diffuse_watercolor_buffers(
+                            color,
+                            wetness,
+                            paper_height,
+                            w_u32,
+                            h_u32,
+                            params,
+                            lock_alpha,
+                        )
+                        .is_ok()
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+        diffuse_watercolor_buffers(
+            color,
+            wetness,
+            paper_height,
+            width,
+            height,
+            params,
+            lock_alpha,
+        );
+    }
+
+    fn dry_active_layer(&mut self) {
+        let loc = self.locale;
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return;
+        };
+        let Some(node) = snap.node(self.active_layer).cloned() else {
+            return;
+        };
+        if node.locked {
+            self.status_message = loc
+                .pick("图层已锁定，无法吹干", "Layer is locked")
+                .to_owned();
+            return;
+        }
+        let deltas = Self::build_dry_media_deltas(&node, self.router.store_mut().pool_mut());
+        if deltas.is_empty() {
+            self.status_message = loc
+                .pick("当前图层已干燥", "Active layer is already dry")
+                .to_owned();
+            return;
+        }
+        let label = loc.pick("吹干图层", "Dry Layer");
+        if let Ok(commit_id) = self.router.store_mut().commit(
+            "main",
+            label,
+            AuthorKind::Human,
+            KernelCommand::PatchLayerMediaTiles {
+                layer_id: self.active_layer,
+                deltas,
+            },
+        ) {
+            if self.timelapse_enabled {
+                self.trajectory
+                    .record_dry_layer(self.active_layer.0, Some(commit_id.0));
+            }
+            self.committed_dirty = true;
+            if self.is_tiled_canvas() {
+                self.tiled_all_dirty = true;
+            }
+            self.status_message = loc.pick("图层已吹干", "Layer dried").to_owned();
+        }
+    }
+
+    fn dry_all_layers(&mut self) {
+        let loc = self.locale;
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return;
+        };
+        let mut commands = Vec::new();
+        let mut dried_layer_ids = Vec::new();
+        for node in snap.nodes.values() {
+            if node.locked
+                || !node.visible
+                || !matches!(node.content, NodeContent::Raster { .. })
+                || node.media_tiles.is_none()
+            {
+                continue;
+            }
+            let deltas = Self::build_dry_media_deltas(node, self.router.store_mut().pool_mut());
+            if !deltas.is_empty() {
+                dried_layer_ids.push(node.id.0);
+                commands.push(KernelCommand::PatchLayerMediaTiles {
+                    layer_id: node.id,
+                    deltas,
+                });
+            }
+        }
+        if commands.is_empty() {
+            self.status_message = loc
+                .pick("所有图层均已干燥", "All layers are already dry")
+                .to_owned();
+            return;
+        }
+        let label = loc.pick("吹干全部图层", "Dry All Layers");
+        if let Ok(commit_id) = self.router.store_mut().commit(
+            "main",
+            label,
+            AuthorKind::Human,
+            KernelCommand::Transaction {
+                label: label.to_owned(),
+                author: AuthorKind::Human,
+                commands,
+            },
+        ) {
+            if self.timelapse_enabled {
+                for lid in dried_layer_ids {
+                    self.trajectory.record_dry_layer(lid, Some(commit_id.0));
+                }
+            }
+            self.committed_dirty = true;
+            if self.is_tiled_canvas() {
+                self.tiled_all_dirty = true;
+            }
+            self.status_message = loc.pick("全部图层已吹干", "All layers dried").to_owned();
+        }
+    }
+
+    fn apply_preview_impasto_lighting(&self, snap: &mut DocumentSnapshot) {
+        if let Some(preview) = self.preview_impasto_lighting {
+            snap.impasto_lighting = preview;
+        }
+    }
+
+    fn effective_impasto_lighting(&self, snap: &DocumentSnapshot) -> ImpastoLighting {
+        self.preview_impasto_lighting
+            .unwrap_or(snap.impasto_lighting)
+    }
+
+    fn set_impasto_lighting(&mut self, lighting: ImpastoLighting) {
+        let loc = self.locale;
+        let sanitized = lighting.sanitized();
+        let had_preview = self.preview_impasto_lighting.take().is_some();
+        if let Ok(snap) = self.router.store().snapshot("main") {
+            if snap.impasto_lighting == sanitized {
+                if had_preview {
+                    self.committed_dirty = true;
+                    if self.is_tiled_canvas() {
+                        self.tiled_all_dirty = true;
+                    }
+                }
+                return;
+            }
+        }
+        let label = loc.pick("调整厚涂光照", "Set Impasto Lighting");
+        if let Ok(commit_id) = self.router.store_mut().commit(
+            "main",
+            label,
+            AuthorKind::Human,
+            KernelCommand::SetImpastoLighting {
+                lighting: sanitized,
+            },
+        ) {
+            self.trajectory_redo_by_commit.clear();
+            if self.timelapse_enabled {
+                self.trajectory
+                    .record_set_impasto_lighting(sanitized, Some(commit_id.0));
+            }
+            self.committed_dirty = true;
+            if self.is_tiled_canvas() {
+                self.tiled_all_dirty = true;
+            }
+            self.status_message = if sanitized.enabled {
+                loc.pick("已更新厚涂光照", "Updated impasto lighting")
+            } else {
+                loc.pick("已关闭厚涂浮雕光照", "Disabled impasto relief shading")
+            }
+            .to_owned();
+        }
+    }
+
     fn current_preset(&self) -> BrushPreset {
         let mut preset = match self.tool {
             ActiveTool::Pencil => BrushPreset::default_pencil(self.brush_radius),
@@ -14165,6 +15532,12 @@ impl StudioController {
         preset.keep_opacity = self.brush_keep_opacity;
         preset.pigment_mix = self.brush_pigment_mix.clamp(0.0, 1.0);
         preset.pigment_luminance_preserve = self.brush_pigment_luminance_preserve.clamp(0.0, 1.0);
+        preset.water_amount = self.brush_water_amount.clamp(0.0, 1.0);
+        preset.water_diffusion = self.brush_water_diffusion.clamp(0.0, 1.0);
+        preset.granulation = self.brush_granulation.clamp(0.0, 1.0);
+        preset.backrun_strength = self.brush_backrun_strength.clamp(0.0, 1.0);
+        preset.impasto_depth = self.brush_impasto_depth.clamp(0.0, 1.0);
+        preset.impasto_gloss = self.brush_impasto_gloss.clamp(0.0, 1.0);
         if self.tool == ActiveTool::Watercolor || self.brush_blending > 0.001 {
             preset.dilution = self.watercolor_dilution;
             preset.persistence = self.watercolor_persistence;
@@ -14242,6 +15615,19 @@ impl StudioController {
                 .abs()
                 > 1e-5)
                 .then(|| self.brush_pigment_luminance_preserve.clamp(0.0, 1.0)),
+            water_amount: ((self.brush_water_amount - base.water_amount).abs() > 1e-5)
+                .then(|| self.brush_water_amount.clamp(0.0, 1.0)),
+            water_diffusion: ((self.brush_water_diffusion - base.water_diffusion).abs() > 1e-5)
+                .then(|| self.brush_water_diffusion.clamp(0.0, 1.0)),
+            granulation: ((self.brush_granulation - base.granulation).abs() > 1e-5)
+                .then(|| self.brush_granulation.clamp(0.0, 1.0)),
+            backrun_strength: ((self.brush_backrun_strength - base.backrun_strength).abs() > 1e-5)
+                .then(|| self.brush_backrun_strength.clamp(0.0, 1.0)),
+            impasto_depth: ((self.brush_impasto_depth - base.impasto_depth).abs() > 1e-5)
+                .then(|| self.brush_impasto_depth.clamp(0.0, 1.0)),
+            impasto_gloss: ((self.brush_impasto_gloss - base.impasto_gloss).abs() > 1e-5)
+                .then(|| self.brush_impasto_gloss.clamp(0.0, 1.0)),
+            palette_knife: self.is_palette_knife_active().then_some(true),
             ..Default::default()
         }
     }
@@ -14685,6 +16071,15 @@ impl StudioController {
             let bw = orig_bounds.width as usize;
             let bh = orig_bounds.height as usize;
             let mut source_rgba = vec![0u16; bw * bh * 4];
+            let mut base_media = HashMap::<TileCoord, TileBuffer>::new();
+            let mut source_media = node.media_tiles.as_ref().map(|m_map| {
+                for (&coord, &tid) in m_map.iter() {
+                    if let Some(buf) = pool.get(tid) {
+                        base_media.insert(coord, (*buf).clone());
+                    }
+                }
+                vec![0u16; bw * bh * 4]
+            });
 
             for py in orig_bounds.y..(orig_bounds.y + orig_bounds.height) {
                 for px in orig_bounds.x..(orig_bounds.x + orig_bounds.width) {
@@ -14707,6 +16102,13 @@ impl StudioController {
                         * 4;
                     source_rgba[idx..idx + 4].copy_from_slice(&raw);
                     tile.set_pixel(lx, ly, [0; 4]);
+                    if let (Some(src_m), Some(m_tile)) =
+                        (source_media.as_mut(), base_media.get_mut(&coord))
+                    {
+                        let m_raw = m_tile.get_pixel(lx, ly);
+                        src_m[idx..idx + 4].copy_from_slice(&m_raw);
+                        m_tile.set_pixel(lx, ly, [0; 4]);
+                    }
                 }
             }
 
@@ -14726,7 +16128,9 @@ impl StudioController {
                 canvas_size: (self.canvas_w, self.canvas_h),
                 orig_bounds,
                 source_rgba,
+                source_media,
                 base_tiles_without_lifted: base_tiles,
+                base_media_without_lifted: base_media,
                 mode: TransformMode::ScaleRotate,
                 corners: init_corners,
                 inv_homography: solve_quad_to_src_homography(
@@ -14848,6 +16252,16 @@ impl StudioController {
                         let tbw = tb.width as usize;
                         let tbh = tb.height as usize;
                         let mut layer_rgba = vec![0u16; tbw * tbh * 4];
+                        let orig_media_tiles = node.media_tiles.as_ref().map(|m| (**m).clone());
+                        let mut base_media = HashMap::<TileCoord, TileBuffer>::new();
+                        let mut layer_media = orig_media_tiles.as_ref().map(|m_map| {
+                            for (&coord, &tid) in m_map.iter() {
+                                if let Some(buf) = pool.get(tid) {
+                                    base_media.insert(coord, (*buf).clone());
+                                }
+                            }
+                            vec![0u16; tbw * tbh * 4]
+                        });
                         for py in tb.y..(tb.y + tb.height) {
                             for px in tb.x..(tb.x + tb.width) {
                                 if has_sel && !self.selection.is_selected(px, py) {
@@ -14867,6 +16281,13 @@ impl StudioController {
                                 let p_idx = ((py - tb.y) as usize) * tbw + ((px - tb.x) as usize);
                                 layer_rgba[p_idx * 4..p_idx * 4 + 4].copy_from_slice(&raw);
                                 tile.set_pixel(lx, ly, [0; 4]);
+                                if let (Some(src_m), Some(m_tile)) =
+                                    (layer_media.as_mut(), base_media.get_mut(&coord))
+                                {
+                                    let m_raw = m_tile.get_pixel(lx, ly);
+                                    src_m[p_idx * 4..p_idx * 4 + 4].copy_from_slice(&m_raw);
+                                    m_tile.set_pixel(lx, ly, [0; 4]);
+                                }
                             }
                         }
                         targets.push(TransformTargetNode {
@@ -14874,8 +16295,11 @@ impl StudioController {
                             kind: TransformTargetKind::Raster {
                                 orig_tiles,
                                 base_tiles_without_lifted: base_tiles,
+                                orig_media_tiles,
+                                base_media_without_lifted: base_media,
                                 target_bounds: tb,
                                 source_rgba: layer_rgba,
+                                source_media: layer_media,
                             },
                         });
                     }
@@ -15063,7 +16487,9 @@ impl StudioController {
                 canvas_size: (self.canvas_w, self.canvas_h),
                 orig_bounds,
                 source_rgba: Vec::new(),
+                source_media: None,
                 base_tiles_without_lifted: HashMap::new(),
+                base_media_without_lifted: HashMap::new(),
                 mode: TransformMode::ScaleRotate,
                 corners: init_corners,
                 inv_homography: solve_quad_to_src_homography(
@@ -15232,8 +16658,14 @@ impl StudioController {
                 .and_then(|n| n.tiles())
                 .cloned()
                 .unwrap_or_default();
+            let existing_media = snap
+                .node(ft.layer_id)
+                .and_then(|n| n.media_tiles.as_deref())
+                .cloned()
+                .unwrap_or_default();
 
             let mut merged_tiles = ft.base_tiles_without_lifted.clone();
+            let mut merged_media = ft.base_media_without_lifted.clone();
             let (x0, y0, x1, y1) = ft.transformed_bounds_doc();
             for py in y0..=y1 {
                 for px in x0..=x1 {
@@ -15260,6 +16692,34 @@ impl StudioController {
                             f32_to_u16(sa + u16_to_f32(dst_raw[3]) * inv),
                         ],
                     );
+                    if let Some(src_m) = &ft.source_media {
+                        let m_lin = sample_rgba_bilinear_linear(
+                            src_m,
+                            ft.orig_bounds.width,
+                            ft.orig_bounds.height,
+                            u,
+                            v,
+                        );
+                        let m_buf = merged_media.entry(coord).or_default();
+                        let dst_m = m_buf.get_pixel(lx, ly);
+                        let mh = f32_to_u16(
+                            u16_to_f32(dst_m[MEDIA_CH_HEIGHT]) * inv + m_lin[MEDIA_CH_HEIGHT] * sa,
+                        );
+                        let mw = f32_to_u16(
+                            u16_to_f32(dst_m[MEDIA_CH_WETNESS]) * inv
+                                + m_lin[MEDIA_CH_WETNESS] * sa,
+                        );
+                        let mg = if mh == 0 {
+                            0
+                        } else {
+                            f32_to_u16(
+                                u16_to_f32(dst_m[MEDIA_CH_GLOSS]) * inv
+                                    + m_lin[MEDIA_CH_GLOSS] * sa,
+                            )
+                        };
+                        let mp = mh.max(mw);
+                        m_buf.set_pixel(lx, ly, [mh, mw, mg, mp]);
+                    }
                 }
             }
 
@@ -15286,17 +16746,63 @@ impl StudioController {
                 }
             }
 
-            if !deltas.is_empty() {
-                let _ = self.router.store_mut().commit(
-                    "main",
-                    self.locale.pick("自由变换", "Free Transform"),
-                    AuthorKind::Human,
-                    KernelCommand::PatchRasterTiles {
-                        layer_id: ft.layer_id,
-                        deltas,
-                        source_meta: None,
-                    },
-                );
+            let mut media_deltas = Vec::new();
+            if ft.source_media.is_some() || !existing_media.is_empty() {
+                let mut m_coords: Vec<TileCoord> = merged_media.keys().copied().collect();
+                for &c in existing_media.keys() {
+                    if !m_coords.contains(&c) {
+                        m_coords.push(c);
+                    }
+                }
+                m_coords.sort();
+                for coord in m_coords {
+                    let before = existing_media.get(&coord).copied();
+                    let after = merged_media
+                        .remove(&coord)
+                        .and_then(|buf| self.router.store_mut().pool_mut().insert(buf));
+                    if before != after {
+                        media_deltas.push(TileDelta {
+                            coord,
+                            before,
+                            after,
+                        });
+                    }
+                }
+            }
+
+            let label = self.locale.pick("自由变换", "Free Transform");
+            let cmd = match (!deltas.is_empty(), !media_deltas.is_empty()) {
+                (true, true) => Some(KernelCommand::Transaction {
+                    label: label.to_owned(),
+                    author: AuthorKind::Human,
+                    commands: vec![
+                        KernelCommand::PatchRasterTiles {
+                            layer_id: ft.layer_id,
+                            deltas,
+                            source_meta: None,
+                        },
+                        KernelCommand::PatchLayerMediaTiles {
+                            layer_id: ft.layer_id,
+                            deltas: media_deltas,
+                        },
+                    ],
+                }),
+                (true, false) => Some(KernelCommand::PatchRasterTiles {
+                    layer_id: ft.layer_id,
+                    deltas,
+                    source_meta: None,
+                }),
+                (false, true) => Some(KernelCommand::PatchLayerMediaTiles {
+                    layer_id: ft.layer_id,
+                    deltas: media_deltas,
+                }),
+                (false, false) => None,
+            };
+            if let Some(cmd) = cmd {
+                let _ = self
+                    .router
+                    .store_mut()
+                    .commit("main", label, AuthorKind::Human, cmd);
                 self.refresh_layer_thumbnails();
             }
         } else {
@@ -15308,10 +16814,14 @@ impl StudioController {
                     TransformTargetKind::Raster {
                         orig_tiles,
                         base_tiles_without_lifted,
+                        orig_media_tiles,
+                        base_media_without_lifted,
                         target_bounds,
                         source_rgba,
+                        source_media,
                     } => {
                         let mut merged_tiles = base_tiles_without_lifted.clone();
+                        let mut merged_media = base_media_without_lifted.clone();
                         for py in y0..=y1 {
                             for px in x0..=x1 {
                                 let [u, v] = ft.doc_to_source_uv(px as f32 + 0.5, py as f32 + 0.5);
@@ -15354,6 +16864,35 @@ impl StudioController {
                                         f32_to_u16(sa + u16_to_f32(dst_raw[3]) * inv),
                                     ],
                                 );
+                                if let Some(src_m) = source_media {
+                                    let m_lin = sample_rgba_bilinear_linear(
+                                        src_m,
+                                        target_bounds.width,
+                                        target_bounds.height,
+                                        tu,
+                                        tv,
+                                    );
+                                    let m_buf = merged_media.entry(coord).or_default();
+                                    let dst_m = m_buf.get_pixel(lx, ly);
+                                    let mh = f32_to_u16(
+                                        u16_to_f32(dst_m[MEDIA_CH_HEIGHT]) * inv
+                                            + m_lin[MEDIA_CH_HEIGHT] * sa,
+                                    );
+                                    let mw = f32_to_u16(
+                                        u16_to_f32(dst_m[MEDIA_CH_WETNESS]) * inv
+                                            + m_lin[MEDIA_CH_WETNESS] * sa,
+                                    );
+                                    let mg = if mh == 0 {
+                                        0
+                                    } else {
+                                        f32_to_u16(
+                                            u16_to_f32(dst_m[MEDIA_CH_GLOSS]) * inv
+                                                + m_lin[MEDIA_CH_GLOSS] * sa,
+                                        )
+                                    };
+                                    let mp = mh.max(mw);
+                                    m_buf.set_pixel(lx, ly, [mh, mw, mg, mp]);
+                                }
                             }
                         }
                         let mut coords: Vec<TileCoord> = merged_tiles.keys().copied().collect();
@@ -15383,6 +16922,36 @@ impl StudioController {
                                 deltas,
                                 source_meta: None,
                             });
+                        }
+                        if let Some(orig_m) = orig_media_tiles {
+                            let mut m_coords: Vec<TileCoord> =
+                                merged_media.keys().copied().collect();
+                            for &c in orig_m.keys() {
+                                if !m_coords.contains(&c) {
+                                    m_coords.push(c);
+                                }
+                            }
+                            m_coords.sort();
+                            let mut media_deltas = Vec::new();
+                            for coord in m_coords {
+                                let before = orig_m.get(&coord).copied();
+                                let after = merged_media
+                                    .remove(&coord)
+                                    .and_then(|buf| self.router.store_mut().pool_mut().insert(buf));
+                                if before != after {
+                                    media_deltas.push(TileDelta {
+                                        coord,
+                                        before,
+                                        after,
+                                    });
+                                }
+                            }
+                            if !media_deltas.is_empty() {
+                                tx_cmds.push(KernelCommand::PatchLayerMediaTiles {
+                                    layer_id: target.node_id,
+                                    deltas: media_deltas,
+                                });
+                            }
                         }
                     }
                     TransformTargetKind::Vector {
@@ -15753,6 +17322,7 @@ impl StudioController {
             canvas_size: snap.canvas_size,
             color_profile: snap.color_profile,
             dpi: snap.dpi,
+            impasto_lighting: self.effective_impasto_lighting(&snap),
         };
         Some(composite_roi(
             &filtered,
@@ -15786,6 +17356,7 @@ impl StudioController {
             canvas_size: snap.canvas_size,
             color_profile: snap.color_profile,
             dpi: snap.dpi,
+            impasto_lighting: self.effective_impasto_lighting(&snap),
         };
         Some(composite_roi(
             &isolated,
@@ -17438,6 +19009,8 @@ impl StudioController {
         *self.router.store_mut() = loaded;
         self.timelapse.clear();
         self.trajectory = TrajectoryRecorder::new();
+        self.trajectory_redo_by_commit.clear();
+        self.preview_impasto_lighting = None;
         self.router.store_mut().add_observer(self.timelapse.clone());
         self.active_layer = top_id;
         self.selected_layers.clear();
@@ -17468,7 +19041,10 @@ impl StudioController {
         self.committed_dirty = true;
         self.layer_thumbnails.clear();
         self.layer_thumb_keys.clear();
+        self.layer_thumbnail_revs.clear();
         self.tile_thumb_contrib_cache.clear();
+        self.clear_media_tile_flags_cache();
+        self.clear_live_media_state();
         self.refresh_layer_thumbnails();
         self.refresh_navigator_thumbnail();
         let captured = self.capture_current_canvas_thumbnail();
@@ -17977,6 +19553,8 @@ impl StudioController {
         self.last_autosave_commit_id = self.last_saved_commit_id;
         self.last_sai2_import_report = None;
         self.trajectory = TrajectoryRecorder::new();
+        self.trajectory_redo_by_commit.clear();
+        self.preview_impasto_lighting = None;
         self.active_proposal_id = None;
         self.reset_document_bridge_state();
         self.sync_canvas_dimensions_from_store();
@@ -18016,6 +19594,7 @@ impl StudioController {
         let nh = new_h.clamp(16, max_dim);
 
         let mut layer_raster_updates = Vec::new();
+        let mut layer_media_updates = Vec::new();
         let mut layer_vector_updates = Vec::new();
         let mut layer_text_updates = Vec::new();
         let mut layer_ruler_updates = Vec::new();
@@ -18118,6 +19697,22 @@ impl StudioController {
                     }
                     _ => {}
                 }
+                if let Some(media_tiles) = &node.media_tiles {
+                    let mut next_media = map_raster(media_tiles, pool, old_w, old_h);
+                    for buf in next_media.values_mut() {
+                        for ly in 0..TILE_SIZE {
+                            for lx in 0..TILE_SIZE {
+                                let mut px = buf.get_pixel(lx, ly);
+                                if px[MEDIA_CH_HEIGHT] == 0 {
+                                    px[MEDIA_CH_GLOSS] = 0;
+                                }
+                                px[3] = px[MEDIA_CH_HEIGHT].max(px[MEDIA_CH_WETNESS]);
+                                buf.set_pixel(lx, ly, px);
+                            }
+                        }
+                    }
+                    layer_media_updates.push((nid, (**media_tiles).clone(), next_media));
+                }
             }
         }
 
@@ -18153,6 +19748,36 @@ impl StudioController {
                     layer_id: nid,
                     deltas,
                     source_meta: None,
+                });
+            }
+        }
+
+        for (nid, old_media, mut next_media) in layer_media_updates {
+            let mut coords: Vec<TileCoord> = next_media.keys().copied().collect();
+            for &c in old_media.keys() {
+                if !coords.contains(&c) {
+                    coords.push(c);
+                }
+            }
+            coords.sort();
+            let mut deltas = Vec::new();
+            for coord in coords {
+                let before = old_media.get(&coord).copied();
+                let after = next_media
+                    .remove(&coord)
+                    .and_then(|buf| self.router.store_mut().pool_mut().insert(buf));
+                if before != after {
+                    deltas.push(TileDelta {
+                        coord,
+                        before,
+                        after,
+                    });
+                }
+            }
+            if !deltas.is_empty() {
+                cmds.push(KernelCommand::PatchLayerMediaTiles {
+                    layer_id: nid,
+                    deltas,
                 });
             }
         }
@@ -19963,6 +21588,9 @@ impl StudioController {
                 );
             }
             self.accumulate_dab_dirty_for_dab(dab);
+        }
+        if self.tool != ActiveTool::Blur {
+            self.stamp_live_media_dabs(&snap, dabs, false, cached_custom_tip.as_ref(), None);
         }
         if let Some(last) = dabs.last() {
             self.last_doc_pos = Some([last.x, last.y]);
@@ -22617,32 +24245,7 @@ impl StudioController {
                     self.custom_tips.insert(tip.id.clone(), tip);
                 }
                 if let Some(first) = decoded.presets.first().cloned() {
-                    self.brush_radius = first.base_radius.clamp(1.0, 256.0);
-                    self.brush_opacity = first.opacity.clamp(0.05, 1.0);
-                    self.brush_hardness = first.hardness.clamp(0.0, 1.0);
-                    self.brush_texture = first.texture_kind;
-                    self.brush_texture_strength = first.texture_strength.clamp(0.0, 1.0);
-                    self.brush_roundness = first.roundness.clamp(0.05, 1.0);
-                    self.brush_rotation = first.rotation;
-                    self.brush_angle_follow = first.angle_follow;
-                    self.brush_scatter = first.scatter.clamp(0.0, 4.0);
-                    self.brush_size_jitter = first.size_jitter.clamp(0.0, 1.0);
-                    self.brush_angle_jitter = first.angle_jitter.clamp(0.0, 1.0);
-                    self.brush_min_size = first.pressure_size.min.clamp(0.0, 1.0);
-                    self.brush_min_density = first.pressure_opacity.min.clamp(0.0, 1.0);
-                    self.brush_blending = first.blending.clamp(0.0, 1.0);
-                    self.brush_color_amount = first.color_amount.clamp(0.0, 1.0);
-                    self.brush_keep_opacity = first.keep_opacity;
-                    self.brush_pigment_mix = first.pigment_mix.clamp(0.0, 1.0);
-                    self.brush_pigment_luminance_preserve =
-                        first.pigment_luminance_preserve.clamp(0.0, 1.0);
-                    self.brush_tilt_size = first.tilt_size.clamp(0.0, 2.0);
-                    self.brush_tilt_roundness = first.tilt_roundness.clamp(0.0, 1.0);
-                    self.brush_tilt_angle_follow = first.tilt_angle_follow.clamp(0.0, 1.0);
-                    self.brush_tilt_scatter = first.tilt_scatter.clamp(0.0, 2.0);
-                    self.brush_tilt_texture_density = first.tilt_texture_density.clamp(0.0, 1.0);
-                    self.brush_tilt_overridden = true;
-                    self.active_tip_id = first.tip_id.clone();
+                    self.apply_brush_preset(&first);
                     self.active_custom_preset_id = Some(first.id.clone());
                     self.custom_presets.retain(|p| p.id != first.id);
                     self.custom_presets.push(first.clone());
@@ -22650,7 +24253,6 @@ impl StudioController {
                     let brush_id = first.id.clone();
                     self.record_brush_preset_in_library(&first, stamp);
                     self.persist_sync_domain(SyncDomain::Brushes, Some(&brush_id));
-                    self.save_active_tool_profile();
                     self.status_message = format!(
                         "{}: {}",
                         loc.pick("已导入笔刷包", "Imported brush package"),
@@ -22918,7 +24520,62 @@ impl StudioController {
                 }
             }
         }
-        if new_tile_bufs.is_empty() {
+        let mut new_media_bufs: Vec<(TileCoord, TileId, TileBuffer)> = Vec::new();
+        if let Some(media_tiles) = &node.media_tiles {
+            for ty in ty0..=ty1 {
+                for tx in tx0..=tx1 {
+                    let coord = TileCoord { x: tx, y: ty };
+                    let Some(&before_tid) = media_tiles.get(&coord) else {
+                        continue;
+                    };
+                    let Some(orig_buf) = self.router.store().pool().get(before_tid) else {
+                        continue;
+                    };
+                    let mut next = (*orig_buf).clone();
+                    let mut touched = false;
+                    for ly in 0..TILE_SIZE {
+                        let py = ty * TILE_SIZE as i32 + ly as i32;
+                        if py < clip.origin_y as i32 || py >= (clip.origin_y + clip.height) as i32 {
+                            continue;
+                        }
+                        for lx in 0..TILE_SIZE {
+                            let px = tx * TILE_SIZE as i32 + lx as i32;
+                            if px < clip.origin_x as i32
+                                || px >= (clip.origin_x + clip.width) as i32
+                            {
+                                continue;
+                            }
+                            let sel_a = if has_sel {
+                                self.selection.alpha_at(px, py)
+                            } else {
+                                1.0
+                            };
+                            if sel_a > 0.0 {
+                                let keep = (1.0 - sel_a).clamp(0.0, 1.0);
+                                let old_px = next.get_pixel(lx, ly);
+                                let h = f32_to_u16(u16_to_f32(old_px[MEDIA_CH_HEIGHT]) * keep);
+                                let w = f32_to_u16(u16_to_f32(old_px[MEDIA_CH_WETNESS]) * keep);
+                                let g = if h == 0 {
+                                    0
+                                } else {
+                                    f32_to_u16(u16_to_f32(old_px[MEDIA_CH_GLOSS]) * keep)
+                                };
+                                let p = h.max(w);
+                                let next_px = [h, w, g, p];
+                                if next_px != old_px {
+                                    next.set_pixel(lx, ly, next_px);
+                                    touched = true;
+                                }
+                            }
+                        }
+                    }
+                    if touched {
+                        new_media_bufs.push((coord, before_tid, next));
+                    }
+                }
+            }
+        }
+        if new_tile_bufs.is_empty() && new_media_bufs.is_empty() {
             return;
         }
         let mut deltas = Vec::with_capacity(new_tile_bufs.len());
@@ -22934,19 +24591,49 @@ impl StudioController {
                 after,
             });
         }
+        let mut media_deltas = Vec::with_capacity(new_media_bufs.len());
+        for (coord, before, buf) in new_media_bufs {
+            let after = self.router.store_mut().pool_mut().insert(buf);
+            if Some(before) != after {
+                media_deltas.push(TileDelta {
+                    coord,
+                    before: Some(before),
+                    after,
+                });
+            }
+        }
+        let label = loc.pick("剪切", "Cut");
+        let cmd = match (!deltas.is_empty(), !media_deltas.is_empty()) {
+            (true, true) => KernelCommand::Transaction {
+                label: label.to_owned(),
+                author: AuthorKind::Human,
+                commands: vec![
+                    KernelCommand::PatchRasterTiles {
+                        layer_id: self.active_layer,
+                        deltas,
+                        source_meta: None,
+                    },
+                    KernelCommand::PatchLayerMediaTiles {
+                        layer_id: self.active_layer,
+                        deltas: media_deltas,
+                    },
+                ],
+            },
+            (true, false) => KernelCommand::PatchRasterTiles {
+                layer_id: self.active_layer,
+                deltas,
+                source_meta: None,
+            },
+            (false, true) => KernelCommand::PatchLayerMediaTiles {
+                layer_id: self.active_layer,
+                deltas: media_deltas,
+            },
+            (false, false) => return,
+        };
         if self
             .router
             .store_mut()
-            .commit(
-                "main",
-                loc.pick("剪切", "Cut"),
-                AuthorKind::Human,
-                KernelCommand::PatchRasterTiles {
-                    layer_id: self.active_layer,
-                    deltas,
-                    source_meta: None,
-                },
-            )
+            .commit("main", label, AuthorKind::Human, cmd)
             .is_ok()
         {
             self.committed_dirty = true;
@@ -23175,6 +24862,22 @@ impl StudioController {
                 clear_mask: false,
                 init_fill_tiles: Some(init_fill),
             }));
+        }
+        if let Some(media_tiles) = &node.media_tiles {
+            let deltas: Vec<TileDelta> = media_tiles
+                .iter()
+                .map(|(&coord, &tid)| TileDelta {
+                    coord,
+                    before: None,
+                    after: Some(tid),
+                })
+                .collect();
+            if !deltas.is_empty() {
+                cmds.push(KernelCommand::PatchLayerMediaTiles {
+                    layer_id: new_id,
+                    deltas,
+                });
+            }
         }
         if self
             .router
@@ -23466,11 +25169,13 @@ impl StudioController {
             || !node.transform.is_identity()
             || !matches!(node.content, NodeContent::Raster { .. })
             || gpu_blend_mode_id(node.blend_mode).is_none()
+            || (self.effective_impasto_lighting(snap).is_active() && node.media_tiles.is_some())
         {
             return false;
         }
         // Only offload when layers above active_layer can be represented cleanly as a single
         // premultiplied Over pass without clipping or adjustment semantics.
+        let lighting_active = self.effective_impasto_lighting(snap).is_active();
         !root.children[(active_idx + 1)..]
             .iter()
             .filter_map(|id| snap.node(*id))
@@ -23479,7 +25184,8 @@ impl StudioController {
                     && n.opacity > 0.0
                     && (n.clipping_mask
                         || n.blend_mode != BlendMode::Normal
-                        || matches!(n.content, NodeContent::Adjustment(_)))
+                        || matches!(n.content, NodeContent::Adjustment(_))
+                        || (lighting_active && n.media_tiles.is_some()))
             })
     }
 
@@ -23628,11 +25334,13 @@ impl StudioController {
                     {
                         continue;
                     }
+                    let lighting_active = self.effective_impasto_lighting(snap).is_active();
                     if node.clipping_mask
                         || node.mask_tiles.is_some()
                         || node.watercolor_fringe > 0.001
                         || node.paper_texture.as_ref().is_some_and(|t| t.is_active())
                         || !node.transform.is_identity()
+                        || (lighting_active && node.media_tiles.is_some())
                     {
                         return None;
                     }
@@ -24474,6 +26182,7 @@ impl StudioController {
             || (!allow_lock_alpha && active_node.lock_alpha)
             || active_node.locked
             || active_node.mask_tiles.is_some()
+            || active_node.media_tiles.is_some()
             || active_node.watercolor_fringe > 0.001
             || active_node
                 .paper_texture
@@ -24505,6 +26214,7 @@ impl StudioController {
             )
             || self.brush_blending > 0.001
             || self.brush_pigment_mix > 1e-4
+            || self.has_active_m9_media_brush()
             || self.brush_radius < 16.0
         {
             return false;
@@ -24519,6 +26229,7 @@ impl StudioController {
             || matches!(self.tool, ActiveTool::Blur | ActiveTool::Liquify)
             || !self.selection.is_empty()
             || self.editing_mask_layer.is_some()
+            || self.has_active_m9_media_brush()
         {
             return false;
         }
@@ -24541,6 +26252,7 @@ impl StudioController {
         self.smudge_sample_tiles.clear();
         self.smudge_touched.clear();
         self.smudge_state = SmudgeState::new();
+        self.clear_live_media_state();
         self.gpu_wet_mix_pending_dabs.clear();
         self.gpu_wet_mix_touched.clear();
         self.gpu_wet_mix_layer = None;
@@ -24825,6 +26537,11 @@ impl StudioController {
         std::mem::swap(&mut self.timelapse, &mut tab.timelapse);
         std::mem::swap(&mut self.trajectory, &mut tab.trajectory);
         std::mem::swap(
+            &mut self.trajectory_redo_by_commit,
+            &mut tab.trajectory_redo_by_commit,
+        );
+        self.preview_impasto_lighting = None;
+        std::mem::swap(
             &mut self.last_saved_commit_id,
             &mut tab.last_saved_commit_id,
         );
@@ -24872,8 +26589,11 @@ impl StudioController {
         self.navigator_dirty_rects.clear();
         self.navigator_needs_full_rebuild = true;
         self.layer_thumb_keys.clear();
+        self.layer_thumbnail_revs.clear();
+        self.clear_media_tile_flags_cache();
         self.free_transform = None;
         self.live_session = None;
+        self.clear_live_media_state();
         self.active_vector_freehand = None;
         self.active_vector_curve.clear();
         self.selected_vector_anchor = None;
@@ -26266,5 +27986,59 @@ mod conflict_and_lock_tests {
         let msg = format_read_lock_error_message(Locale::En, p, &perm);
         assert!(msg.contains("Cannot open project"));
         assert!(!msg.contains("locked by another writer"));
+    }
+
+    #[test]
+    fn can_use_gpu_layer_preview_bypasses_layers_with_media_tiles_when_lighting_active() {
+        let mut ctrl = StudioController::new();
+        ctrl.apply_action(
+            StudioAction::NewCanvas {
+                width: 128,
+                height: 128,
+            },
+            1440.0,
+            900.0,
+        );
+        if ctrl.gpu_engine.is_none() {
+            let Ok(gpu) = GpuEngine::new_headless(saier_gpu::GpuConfig::default()) else {
+                return;
+            };
+            ctrl.gpu_engine = Some(Arc::new(gpu));
+        }
+
+        let snap0 = ctrl.store().snapshot("main").unwrap();
+        assert!(ctrl.can_use_gpu_layer_preview(&snap0));
+
+        ctrl.apply_action(
+            StudioAction::SelectBuiltinBrushPreset("impasto_oil".to_owned()),
+            1440.0,
+            900.0,
+        );
+        ctrl.apply_action(StudioAction::SetRadius(12.0), 1440.0, 900.0);
+        let p0 = ctrl.doc_to_screen(48.0, 64.0);
+        let p1 = ctrl.doc_to_screen(80.0, 64.0);
+        ctrl.begin_pointer(p0[0], p0[1], 1.0, 0.0);
+        ctrl.move_pointer(p1[0], p1[1], 1.0, 16.0);
+        ctrl.end_pointer();
+
+        let snap1 = ctrl.store().snapshot("main").unwrap();
+        assert!(
+            !ctrl.can_use_gpu_layer_preview(&snap1),
+            "active layer with media_tiles must bypass GPU layer preview when impasto lighting is active"
+        );
+
+        ctrl.apply_action(
+            StudioAction::SetImpastoLighting(ImpastoLighting {
+                enabled: false,
+                ..ImpastoLighting::default()
+            }),
+            1440.0,
+            900.0,
+        );
+        let snap2 = ctrl.store().snapshot("main").unwrap();
+        assert!(
+            ctrl.can_use_gpu_layer_preview(&snap2),
+            "disabling impasto lighting re-enables GPU layer preview"
+        );
     }
 }

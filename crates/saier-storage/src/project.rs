@@ -11,9 +11,10 @@ use saier_command::{
     AuthorKind, CommitId, CommitNode, DocumentStore, KernelCommand, StoreCounters,
 };
 use saier_scene::{
-    AdjustmentSpec, Affine2D, BlendMode, ColorProfile, DocumentSnapshot, LayerPaperTexture,
-    NodeContent, NodeId, Rect, RevisionId, RulerLayerSpec, SceneNode, SemanticMeta, TextLayerSpec,
-    TileBuffer, TileCoord, TileEntry, TileId, TilePool, TileResidency, VectorStroke, TILE_SIZE,
+    AdjustmentSpec, Affine2D, BlendMode, ColorProfile, DocumentSnapshot, ImpastoLighting,
+    LayerPaperTexture, NodeContent, NodeId, Rect, RevisionId, RulerLayerSpec, SceneNode,
+    SemanticMeta, TextLayerSpec, TileBuffer, TileCoord, TileEntry, TileId, TilePool, TileResidency,
+    VectorStroke, TILE_SIZE,
 };
 
 use crate::error::StorageError;
@@ -84,6 +85,8 @@ struct PersistedSnapshot {
     color_profile: ColorProfile,
     #[serde(default = "default_canvas_dpi")]
     dpi: f32,
+    #[serde(default)]
+    impasto_lighting: ImpastoLighting,
     nodes: Vec<PersistedNode>,
 }
 
@@ -98,6 +101,7 @@ struct PersistedSnapshotRef<'a> {
     canvas_size: (u32, u32),
     color_profile: ColorProfile,
     dpi: f32,
+    impasto_lighting: ImpastoLighting,
     nodes: Vec<PersistedNodeRef<'a>>,
 }
 
@@ -116,6 +120,8 @@ struct PersistedNode {
     bounds: Rect,
     #[serde(default)]
     mask_tiles: Option<Vec<(TileCoord, TileId)>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    media_tiles: Option<Vec<(TileCoord, TileId)>>,
     #[serde(default = "default_mask_enabled")]
     mask_enabled: bool,
     #[serde(default)]
@@ -144,6 +150,8 @@ struct PersistedNodeRef<'a> {
     transform: Affine2D,
     bounds: Rect,
     mask_tiles: Option<Vec<(TileCoord, TileId)>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    media_tiles: Option<Vec<(TileCoord, TileId)>>,
     mask_enabled: bool,
     watercolor_fringe: f32,
     locked: bool,
@@ -1280,6 +1288,10 @@ fn to_persisted_snapshot_ref(snap: &DocumentSnapshot) -> PersistedSnapshotRef<'_
                 .mask_tiles
                 .as_ref()
                 .map(|m| m.iter().map(|(&k, &v)| (k, v)).collect()),
+            media_tiles: node
+                .media_tiles
+                .as_ref()
+                .map(|m| m.iter().map(|(&k, &v)| (k, v)).collect()),
             mask_enabled: node.mask_enabled,
             watercolor_fringe: node.watercolor_fringe,
             locked: node.locked,
@@ -1314,6 +1326,7 @@ fn to_persisted_snapshot_ref(snap: &DocumentSnapshot) -> PersistedSnapshotRef<'_
         canvas_size: snap.canvas_size,
         color_profile: snap.color_profile,
         dpi: snap.dpi,
+        impasto_lighting: snap.impasto_lighting,
         nodes,
     }
 }
@@ -1355,6 +1368,7 @@ fn from_persisted_snapshot(dto: PersistedSnapshot) -> DocumentSnapshot {
                 transform: pn.transform,
                 bounds: pn.bounds,
                 mask_tiles: pn.mask_tiles.map(|v| Arc::new(v.into_iter().collect())),
+                media_tiles: pn.media_tiles.map(|v| Arc::new(v.into_iter().collect())),
                 mask_enabled: pn.mask_enabled,
                 watercolor_fringe: pn.watercolor_fringe,
                 locked: pn.locked,
@@ -1373,6 +1387,7 @@ fn from_persisted_snapshot(dto: PersistedSnapshot) -> DocumentSnapshot {
         canvas_size: dto.canvas_size,
         color_profile: dto.color_profile,
         dpi: dto.dpi,
+        impasto_lighting: dto.impasto_lighting,
     }
 }
 

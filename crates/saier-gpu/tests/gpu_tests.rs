@@ -2861,6 +2861,7 @@ fn gpu_wet_mix_pigment_4k_250px_perf_overhead() {
                     binary_mode: false,
                     pigment_mix,
                     pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+                    ..BrushDab::default()
                 }
             })
             .collect()
@@ -3138,5 +3139,483 @@ fn gpu_color_management_display_p3_and_cmyk_soft_proof_parity() {
         "gamut warning should visibly mark out-of-gamut blue: warn={:?}, proof={:?}",
         &warn_out[c_idx..c_idx + 4],
         &gpu_proof[c_idx..c_idx + 4]
+    );
+}
+
+#[test]
+fn m9_02_gpu_watercolor_diffusion_matches_cpu_within_tolerance() {
+    use saier_brush::{diffuse_watercolor_buffers, sample_paper_height, MediaPhysicsParams};
+
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => e,
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+
+    let w = 128u32;
+    let h = 128u32;
+    let len = (w * h) as usize;
+
+    let mut base_color = vec![[0.0_f32; 4]; len];
+    let mut base_wet = vec![0.0_f32; len];
+    let mut paper_height = vec![0.0_f32; len];
+
+    for y in 0..h {
+        for x in 0..w {
+            let idx = (y * w + x) as usize;
+            paper_height[idx] = sample_paper_height(
+                x as i32,
+                y as i32,
+                BrushTextureKind::WatercolorColdPress,
+                1.0,
+                None,
+            );
+            if (12..116).contains(&x) && (12..116).contains(&y) {
+                let a = 0.85_f32;
+                base_wet[idx] = 0.85;
+                if x < 64 {
+                    base_color[idx] = [0.95 * a, 0.80 * a, 0.05 * a, a];
+                } else {
+                    base_color[idx] = [0.05 * a, 0.15 * a, 0.90 * a, a];
+                }
+            }
+        }
+    }
+
+    let params = MediaPhysicsParams {
+        water_amount: 0.80,
+        water_diffusion: 0.75,
+        granulation: 0.60,
+        backrun_strength: 0.65,
+        pigment_mix: 1.0,
+        pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+        ..MediaPhysicsParams::default()
+    };
+
+    for lock_alpha in [false, true] {
+        let mut cpu_color = base_color.clone();
+        let mut cpu_wet = base_wet.clone();
+        diffuse_watercolor_buffers(
+            &mut cpu_color,
+            &mut cpu_wet,
+            &paper_height,
+            w as usize,
+            h as usize,
+            &params,
+            lock_alpha,
+        );
+
+        let mut gpu_color = base_color.clone();
+        let mut gpu_wet = base_wet.clone();
+        engine
+            .diffuse_watercolor_buffers(
+                &mut gpu_color,
+                &mut gpu_wet,
+                &paper_height,
+                w,
+                h,
+                &params,
+                lock_alpha,
+            )
+            .expect("GPU watercolor diffusion dispatch");
+
+        let mut max_color_err = 0.0_f32;
+        let mut max_wet_err = 0.0_f32;
+        for idx in 0..len {
+            for ch in 0..4 {
+                max_color_err = max_color_err.max((cpu_color[idx][ch] - gpu_color[idx][ch]).abs());
+            }
+            max_wet_err = max_wet_err.max((cpu_wet[idx] - gpu_wet[idx]).abs());
+        }
+        assert!(
+            max_color_err < 0.005,
+            "GPU/CPU watercolor color parity diff too large (lock_alpha={lock_alpha}): {max_color_err}"
+        );
+        assert!(
+            max_wet_err < 0.005,
+            "GPU/CPU watercolor wetness parity diff too large (lock_alpha={lock_alpha}): {max_wet_err}"
+        );
+
+        // Verify green KM pigment interface band around x = 64.
+        let mut green_interface_count = 0usize;
+        for x in 61..=66u32 {
+            let px = gpu_color[(64 * w + x) as usize];
+            if px[1] > px[0] + 0.02 && px[1] > px[2] + 0.02 {
+                green_interface_count += 1;
+            }
+        }
+        assert!(
+            green_interface_count >= 2,
+            "expected green KM interface band near x=64 (lock_alpha={lock_alpha}), count={green_interface_count}"
+        );
+    }
+
+    // No-op fast path for inactive params / empty dimensions.
+    let mut noop_color = base_color.clone();
+    let mut noop_wet = base_wet.clone();
+    engine
+        .diffuse_watercolor_buffers(
+            &mut noop_color,
+            &mut noop_wet,
+            &paper_height,
+            w,
+            h,
+            &MediaPhysicsParams::default(),
+            false,
+        )
+        .expect("inactive watercolor params should succeed as no-op");
+    assert_eq!(noop_color, base_color);
+    assert_eq!(noop_wet, base_wet);
+}
+
+#[test]
+fn m9_02_gpu_impasto_relief_matches_cpu_within_tolerance() {
+    use saier_scene::{apply_impasto_relief_to_buffer, ImpastoLighting};
+
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => e,
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+
+    let w = 128usize;
+    let h = 128usize;
+    let pad_w = w + 2;
+    let pad_h = h + 2;
+
+    let mut base_color = vec![[0.0_f32; 4]; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            if x < 112 {
+                let a = 0.90_f32;
+                base_color[y * w + x] = [0.45 * a, 0.28 * a, 0.18 * a, a];
+            }
+        }
+    }
+
+    let build_height = |px_i: isize, py_i: isize| -> f32 {
+        let fx = px_i.clamp(0, (w - 1) as isize) as usize;
+        let fy = py_i.clamp(0, (h - 1) as isize) as usize;
+        // Exact flat plateau in [0..24, 0..24] so Sobel gradient is zero -> zero shift.
+        if fx < 24 && fy < 24 {
+            return 0.50;
+        }
+        // Ridge + sinusoidal bristle texture across active area.
+        let dx = fx as f32 - 64.0;
+        let dy = fy as f32 - 64.0;
+        let ridge = (1.0 - (dx * dx + dy * dy).sqrt() / 48.0).clamp(0.0, 1.0);
+        let bristle = 0.18 * (fy as f32 * 0.45).sin() * (fx as f32 * 0.12).cos();
+        (ridge * 0.75 + bristle + 0.15).clamp(0.0, 1.0)
+    };
+    let build_gloss = |px_i: isize, py_i: isize| -> f32 {
+        let fx = px_i.clamp(0, (w - 1) as isize) as f32;
+        let fy = py_i.clamp(0, (h - 1) as isize) as f32;
+        (0.2 + 0.7 * ((fx + fy) / 256.0)).clamp(0.0, 1.0)
+    };
+
+    let mut height_unpadded = vec![0.0_f32; w * h];
+    let mut gloss_unpadded = vec![0.0_f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            height_unpadded[y * w + x] = build_height(x as isize, y as isize);
+            gloss_unpadded[y * w + x] = build_gloss(x as isize, y as isize);
+        }
+    }
+
+    let mut height_padded = vec![0.0_f32; pad_w * pad_h];
+    let mut gloss_padded = vec![0.0_f32; pad_w * pad_h];
+    for py in 0..pad_h {
+        for px in 0..pad_w {
+            height_padded[py * pad_w + px] = build_height(px as isize - 1, py as isize - 1);
+            gloss_padded[py * pad_w + px] = build_gloss(px as isize - 1, py as isize - 1);
+        }
+    }
+
+    let lighting = ImpastoLighting {
+        enabled: true,
+        azimuth_deg: 315.0,
+        elevation_deg: 42.0,
+        strength: 1.35,
+        specular: 0.85,
+    };
+
+    for (label, h_map, g_map) in [
+        ("padded", height_padded.as_slice(), gloss_padded.as_slice()),
+        (
+            "unpadded",
+            height_unpadded.as_slice(),
+            gloss_unpadded.as_slice(),
+        ),
+        (
+            "padded_h_unpadded_g",
+            height_padded.as_slice(),
+            gloss_unpadded.as_slice(),
+        ),
+    ] {
+        let mut cpu_buf = base_color.clone();
+        apply_impasto_relief_to_buffer(&mut cpu_buf, w, h, h_map, g_map, lighting);
+
+        let mut gpu_buf = base_color.clone();
+        engine
+            .apply_impasto_relief_buffer(&mut gpu_buf, w as u32, h as u32, h_map, g_map, lighting)
+            .expect("GPU impasto relief dispatch");
+
+        let mut max_err = 0.0_f32;
+        for idx in 0..(w * h) {
+            for ch in 0..4 {
+                max_err = max_err.max((cpu_buf[idx][ch] - gpu_buf[idx][ch]).abs());
+            }
+        }
+        assert!(
+            max_err <= 1.0 / 255.0,
+            "GPU/CPU impasto parity diff too large ({label}): {max_err}"
+        );
+
+        // Exact zero shift on interior of flat plateau [2..20, 2..20].
+        for y in 2..20 {
+            for x in 2..20 {
+                let idx = y * w + x;
+                assert_eq!(
+                    gpu_buf[idx], base_color[idx],
+                    "flat plateau pixel shifted at ({x}, {y}) ({label})"
+                );
+            }
+        }
+        // Transparent pixels remain [0; 4].
+        for y in 0..h {
+            for x in 112..w {
+                assert_eq!(gpu_buf[y * w + x], [0.0; 4]);
+            }
+        }
+    }
+}
+
+#[test]
+fn m9_02_gpu_media_physics_realtime_benchmark() {
+    use saier_brush::{diffusion_step_count, sample_paper_height, MediaPhysicsParams};
+    use saier_scene::ImpastoLighting;
+    use std::time::Instant;
+
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => e,
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+
+    let w = 512u32;
+    let h = 512u32;
+    let len = (w * h) as usize;
+
+    let mut wc_color = vec![[0.0_f32; 4]; len];
+    let mut wc_wet = vec![0.0_f32; len];
+    let mut paper = vec![0.0_f32; len];
+    let mut height_pad = vec![0.0_f32; ((w + 2) * (h + 2)) as usize];
+    let mut gloss = vec![0.5_f32; len];
+
+    for y in 0..h {
+        for x in 0..w {
+            let idx = (y * w + x) as usize;
+            paper[idx] = sample_paper_height(
+                x as i32,
+                y as i32,
+                BrushTextureKind::WatercolorColdPress,
+                1.0,
+                None,
+            );
+            wc_wet[idx] = 0.8;
+            wc_color[idx] = if x < w / 2 {
+                [0.80, 0.65, 0.05, 0.85]
+            } else {
+                [0.05, 0.15, 0.80, 0.85]
+            };
+            gloss[idx] = (0.25 + 0.6 * ((x + y) as f32 / (w + h) as f32)).clamp(0.0, 1.0);
+        }
+    }
+    for py in 0..(h + 2) {
+        for px in 0..(w + 2) {
+            let fx = px as f32 - 256.0;
+            let fy = py as f32 - 256.0;
+            height_pad[(py * (w + 2) + px) as usize] =
+                (0.5 + 0.4 * (fx * 0.05).sin() * (fy * 0.05).cos()).clamp(0.0, 1.0);
+        }
+    }
+
+    let wc_params = MediaPhysicsParams {
+        water_amount: 0.8,
+        water_diffusion: 0.75,
+        granulation: 0.6,
+        backrun_strength: 0.65,
+        pigment_mix: 1.0,
+        pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+        ..MediaPhysicsParams::default()
+    };
+    assert_eq!(diffusion_step_count(wc_params.water_diffusion), 4);
+    let lighting = ImpastoLighting::default();
+
+    // Warmup both pipelines.
+    {
+        let mut c_warm = wc_color.clone();
+        let mut w_warm = wc_wet.clone();
+        engine
+            .diffuse_watercolor_buffers(&mut c_warm, &mut w_warm, &paper, w, h, &wc_params, false)
+            .unwrap();
+        engine
+            .apply_impasto_relief_buffer(&mut c_warm, w, h, &height_pad, &gloss, lighting)
+            .unwrap();
+    }
+
+    let mut c_bench = wc_color.clone();
+    let mut w_bench = wc_wet.clone();
+    let t_wc = Instant::now();
+    engine
+        .diffuse_watercolor_buffers(&mut c_bench, &mut w_bench, &paper, w, h, &wc_params, false)
+        .unwrap();
+    let wc_ms = t_wc.elapsed().as_secs_f64() * 1000.0;
+
+    let t_imp = Instant::now();
+    engine
+        .apply_impasto_relief_buffer(&mut c_bench, w, h, &height_pad, &gloss, lighting)
+        .unwrap();
+    let imp_ms = t_imp.elapsed().as_secs_f64() * 1000.0;
+
+    println!(
+        "[perf] M9-02 512x512 GPU media physics: watercolor_diffusion(4 steps + gran/backrun)={wc_ms:.2} ms, impasto_relief={imp_ms:.2} ms"
+    );
+
+    assert!(
+        wc_ms < 250.0,
+        "512x512 GPU watercolor diffusion latency too high: {wc_ms:.2} ms"
+    );
+    assert!(
+        imp_ms < 250.0,
+        "512x512 GPU impasto relief latency too high: {imp_ms:.2} ms"
+    );
+    if std::env::var("SAIER_PERF_STRICT").is_ok() {
+        assert!(
+            wc_ms < 40.0,
+            "strict 512x512 GPU watercolor diffusion exceeded 40 ms: {wc_ms:.2} ms"
+        );
+        assert!(
+            imp_ms < 25.0,
+            "strict 512x512 GPU impasto relief exceeded 25 ms: {imp_ms:.2} ms"
+        );
+    }
+}
+
+#[test]
+fn m9_02_gpu_isolated_dab_conserves_alpha_and_matches_cpu() {
+    use saier_brush::{diffuse_watercolor_buffers, MediaPhysicsParams};
+
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => e,
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+
+    let w = 17u32;
+    let h = 17u32;
+    let len = (w * h) as usize;
+    let mut cpu_color = vec![[0.0_f32; 4]; len];
+    let mut cpu_wet = vec![0.0_f32; len];
+    let paper = vec![0.0_f32; len];
+
+    let center = (8 * w + 8) as usize;
+    cpu_color[center] = [0.8, 0.2, 0.1, 1.0];
+    cpu_wet[center] = 1.0;
+
+    let before_alpha: f32 = cpu_color.iter().map(|c| c[3]).sum();
+    let mut gpu_color = cpu_color.clone();
+    let mut gpu_wet = cpu_wet.clone();
+
+    let params = MediaPhysicsParams {
+        water_amount: 1.0,
+        water_diffusion: 1.0,
+        granulation: 0.0,
+        backrun_strength: 0.0,
+        pigment_mix: 0.0,
+        ..MediaPhysicsParams::default()
+    };
+
+    diffuse_watercolor_buffers(
+        &mut cpu_color,
+        &mut cpu_wet,
+        &paper,
+        w as usize,
+        h as usize,
+        &params,
+        false,
+    );
+    engine
+        .diffuse_watercolor_buffers(&mut gpu_color, &mut gpu_wet, &paper, w, h, &params, false)
+        .expect("GPU isolated dab diffusion");
+
+    let gpu_after_alpha: f32 = gpu_color.iter().map(|c| c[3]).sum();
+    assert!(
+        gpu_after_alpha <= before_alpha + 1e-3,
+        "GPU isolated wet pixel must conserve total alpha: before={before_alpha}, after={gpu_after_alpha}"
+    );
+    assert!(
+        gpu_color[center][3] < 1.0,
+        "GPU center pixel must debit outgoing pigment to neighbors (got {})",
+        gpu_color[center][3]
+    );
+    for idx in 0..len {
+        for ch in 0..4 {
+            assert!(
+                (cpu_color[idx][ch] - gpu_color[idx][ch]).abs() < 1e-4,
+                "CPU/GPU isolated dab mismatch at idx={idx}, ch={ch}: cpu={}, gpu={}",
+                cpu_color[idx][ch],
+                gpu_color[idx][ch]
+            );
+        }
+    }
+}
+
+#[test]
+fn m9_02_gpu_media_physics_rejects_oversized_buffers_cleanly() {
+    use saier_brush::MediaPhysicsParams;
+    use saier_scene::ImpastoLighting;
+
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => e,
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+
+    let params = MediaPhysicsParams {
+        water_amount: 0.8,
+        water_diffusion: 0.5,
+        ..MediaPhysicsParams::default()
+    };
+    let mut dummy_color = Vec::new();
+    let mut dummy_wet = Vec::new();
+    let dummy_paper = Vec::new();
+
+    // 65536x65536 * 16 bytes = 64 GiB -> far exceeds max_storage_buffer_binding_size / max_buffer_size.
+    let wc_res = engine.diffuse_watercolor_buffers(
+        &mut dummy_color,
+        &mut dummy_wet,
+        &dummy_paper,
+        65_536,
+        65_536,
+        &params,
+        false,
+    );
+    assert!(
+        matches!(wc_res, Err(GpuError::CanvasDimensionsExceedDeviceLimit { .. })),
+        "expected CanvasDimensionsExceedDeviceLimit for oversized watercolor dispatch, got {wc_res:?}"
+    );
+
+    let imp_res = engine.apply_impasto_relief_buffer(
+        &mut dummy_color,
+        65_536,
+        65_536,
+        &dummy_paper,
+        &dummy_paper,
+        ImpastoLighting::default(),
+    );
+    assert!(
+        matches!(imp_res, Err(GpuError::CanvasDimensionsExceedDeviceLimit { .. })),
+        "expected CanvasDimensionsExceedDeviceLimit for oversized impasto dispatch, got {imp_res:?}"
     );
 }

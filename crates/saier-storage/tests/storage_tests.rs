@@ -1860,3 +1860,169 @@ fn png_chrm_distinguishes_rec2020_from_adobe_rgb_and_display_p3() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn saier_sqlite_roundtrip_preserves_media_tiles_impasto_lighting_and_legacy_defaults() {
+    use saier_command::TileDelta;
+    use saier_scene::{
+        f32_to_u16, ImpastoLighting, TileBuffer, MEDIA_CH_GLOSS, MEDIA_CH_HEIGHT,
+        MEDIA_CH_PRESENCE, MEDIA_CH_WETNESS,
+    };
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("saier-storage-impasto-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let db_path = tmp_dir.join("impasto.saier");
+
+    let mut store = DocumentStore::new(128, 128, ColorProfile::default());
+    let layer_id = store.alloc_node_id();
+    let mut media_buf = TileBuffer::new_empty();
+    media_buf.set_pixel(
+        17,
+        29,
+        [
+            f32_to_u16(0.75),
+            f32_to_u16(0.40),
+            f32_to_u16(0.90),
+            f32_to_u16(0.75),
+        ],
+    );
+    let expected_px = media_buf.get_pixel(17, 29);
+    let media_tid = store.pool_mut().insert(media_buf).unwrap();
+
+    let lighting = ImpastoLighting {
+        enabled: true,
+        azimuth_deg: 210.0,
+        elevation_deg: 48.0,
+        strength: 1.75,
+        specular: 1.2,
+    };
+
+    store
+        .commit(
+            "main",
+            "Setup impasto layer and lighting",
+            AuthorKind::Human,
+            KernelCommand::Transaction {
+                label: "impasto".to_owned(),
+                author: AuthorKind::Human,
+                commands: vec![
+                    KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                        id: layer_id,
+                        parent: NodeId(0),
+                        index: None,
+                        name: "Impasto".to_owned(),
+                        kind: NodeKind::Raster,
+                        semantic: SemanticMeta::default(),
+                    }),
+                    KernelCommand::PatchLayerMediaTiles {
+                        layer_id,
+                        deltas: vec![TileDelta {
+                            coord: TileCoord { x: 0, y: 0 },
+                            before: None,
+                            after: Some(media_tid),
+                        }],
+                    },
+                    KernelCommand::SetImpastoLighting { lighting },
+                ],
+            },
+        )
+        .unwrap();
+
+    {
+        let mut db = SaierProjectDb::open(&db_path).unwrap();
+        db.save_store(&store).unwrap();
+        db.checkpoint_and_close().unwrap();
+    }
+
+    let reloaded = SaierProjectDb::open_readonly(&db_path)
+        .unwrap()
+        .load_store()
+        .unwrap();
+    let snap = reloaded.snapshot("main").unwrap();
+    assert_eq!(snap.impasto_lighting, lighting);
+    let node = snap.node(layer_id).unwrap();
+    let reloaded_tid = node
+        .media_tiles
+        .as_ref()
+        .expect("media_tiles preserved")
+        .get(&TileCoord { x: 0, y: 0 })
+        .copied()
+        .expect("media tile coord preserved");
+    let reloaded_px = reloaded.pool().get(reloaded_tid).unwrap().get_pixel(17, 29);
+    assert_eq!(reloaded_px[MEDIA_CH_HEIGHT], expected_px[MEDIA_CH_HEIGHT]);
+    assert_eq!(reloaded_px[MEDIA_CH_WETNESS], expected_px[MEDIA_CH_WETNESS]);
+    assert_eq!(reloaded_px[MEDIA_CH_GLOSS], expected_px[MEDIA_CH_GLOSS]);
+    assert_eq!(
+        reloaded_px[MEDIA_CH_PRESENCE],
+        expected_px[MEDIA_CH_PRESENCE]
+    );
+
+    // Verify backward compatibility when persisted history JSON omits `impasto_lighting` and `media_tiles`.
+    let legacy_path = tmp_dir.join("legacy_no_impasto.saier");
+    {
+        let mut legacy_store = DocumentStore::new(64, 64, ColorProfile::default());
+        let lid = legacy_store.alloc_node_id();
+        legacy_store
+            .commit(
+                "main",
+                "Layer",
+                AuthorKind::Human,
+                KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                    id: lid,
+                    parent: NodeId(0),
+                    index: None,
+                    name: "Plain".to_owned(),
+                    kind: NodeKind::Raster,
+                    semantic: SemanticMeta::default(),
+                }),
+            )
+            .unwrap();
+        let mut db = SaierProjectDb::open(&legacy_path).unwrap();
+        db.save_store(&legacy_store).unwrap();
+        db.checkpoint_and_close().unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(&legacy_path).unwrap();
+        let blob: Vec<u8> = conn
+            .query_row("SELECT zstd_blob FROM history WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let json = String::from_utf8(zstd::decode_all(blob.as_slice()).unwrap()).unwrap();
+        let mut patched_lines = Vec::new();
+        for line in json.lines() {
+            let mut val: serde_json::Value = serde_json::from_str(line).unwrap();
+            if let Some(snap_obj) = val.get_mut("snapshot").and_then(|s| s.as_object_mut()) {
+                snap_obj.remove("impasto_lighting");
+                if let Some(nodes_arr) = snap_obj.get_mut("nodes").and_then(|n| n.as_array_mut()) {
+                    for n in nodes_arr {
+                        if let Some(n_obj) = n.as_object_mut() {
+                            n_obj.remove("media_tiles");
+                        }
+                    }
+                }
+            }
+            patched_lines.push(serde_json::to_string(&val).unwrap());
+        }
+        let patched_json = format!("{}\n", patched_lines.join("\n"));
+        let recompressed = zstd::encode_all(patched_json.as_bytes(), 6).unwrap();
+        conn.execute(
+            "UPDATE history SET zstd_blob = ?1 WHERE id = 1",
+            rusqlite::params![recompressed],
+        )
+        .unwrap();
+    }
+    let legacy_loaded = SaierProjectDb::open_readonly(&legacy_path)
+        .unwrap()
+        .load_store()
+        .unwrap();
+    let legacy_snap = legacy_loaded.snapshot("main").unwrap();
+    assert_eq!(legacy_snap.impasto_lighting, ImpastoLighting::default());
+    for node in legacy_snap.nodes.values() {
+        assert!(node.media_tiles.is_none());
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

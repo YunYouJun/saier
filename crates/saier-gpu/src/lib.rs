@@ -1,6 +1,7 @@
 //! GPU compute brush and canvas presentation engine backed by `wgpu` + WGSL.
 
 pub mod engine;
+pub mod media;
 pub mod pipeline;
 pub mod preview;
 pub mod telemetry;
@@ -13,6 +14,7 @@ pub use engine::{
     visible_tile_range, GpuColorManagement, GpuEngine, GpuError, GpuLiveDab, PresentFrame,
     PresentRenderer, PresentUniforms, MIP_LOD_BIAS,
 };
+pub use media::GpuMediaPhysicsPipelines;
 pub use pipeline::{GpuConfig, SurfaceDescriptor, SwapchainLatencyMode};
 pub use preview::{
     gpu_blend_mode_id, GpuFilterKind, GpuFilterPreviewSession, GpuFilterSpec, GpuLiquifyDab,

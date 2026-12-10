@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use saier_scene::{
-    compute_tile_bounds, ColorProfile, DocumentSnapshot, NodeContent, NodeId, Rect, RevisionId,
-    SceneNode, SemanticMeta, TileCoord, TileEvictionReport, TileId, TilePool, TilePoolBudget,
-    TilePoolStats, VectorStroke,
+    compute_tile_bounds, ColorProfile, DocumentSnapshot, ImpastoLighting, NodeContent, NodeId,
+    Rect, RevisionId, SceneNode, SemanticMeta, TileCoord, TileEvictionReport, TileId, TilePool,
+    TilePoolBudget, TilePoolStats, VectorStroke,
 };
 
 use crate::command::{
@@ -602,21 +602,25 @@ impl DocumentStore {
         let mut canvas_size = snapshot.canvas_size;
         let mut dpi = snapshot.dpi;
         let mut color_profile = snapshot.color_profile;
+        let mut impasto_lighting = snapshot.impasto_lighting;
         self.apply_command_to_map(
             &mut nodes,
             snapshot.root_id,
             &mut canvas_size,
             &mut dpi,
             &mut color_profile,
+            &mut impasto_lighting,
             command,
         )?;
         snapshot.nodes = Arc::new(nodes);
         snapshot.canvas_size = canvas_size;
         snapshot.dpi = dpi;
         snapshot.color_profile = color_profile;
+        snapshot.impasto_lighting = impasto_lighting;
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_command_to_map(
         &mut self,
         nodes: &mut BTreeMap<NodeId, Arc<SceneNode>>,
@@ -624,6 +628,7 @@ impl DocumentStore {
         canvas_size: &mut (u32, u32),
         dpi: &mut f32,
         color_profile: &mut ColorProfile,
+        impasto_lighting: &mut ImpastoLighting,
         command: &KernelCommand,
     ) -> Result<(), CommandError> {
         match command {
@@ -679,6 +684,33 @@ impl DocumentStore {
                     }
                 }
                 updated.mask_tiles = Some(Arc::new(mask_map));
+                nodes.insert(*layer_id, Arc::new(updated));
+            }
+            KernelCommand::PatchLayerMediaTiles { layer_id, deltas } => {
+                let existing = nodes
+                    .get(layer_id)
+                    .ok_or(CommandError::NodeNotFound(*layer_id))?;
+                let mut updated = (**existing).clone();
+                let mut media_map = updated
+                    .media_tiles
+                    .as_ref()
+                    .map(|m| (**m).clone())
+                    .unwrap_or_default();
+                for delta in deltas {
+                    match delta.after {
+                        Some(tile_id) => {
+                            media_map.insert(delta.coord, tile_id);
+                        }
+                        None => {
+                            media_map.remove(&delta.coord);
+                        }
+                    }
+                }
+                updated.media_tiles = if media_map.is_empty() {
+                    None
+                } else {
+                    Some(Arc::new(media_map))
+                };
                 nodes.insert(*layer_id, Arc::new(updated));
             }
             KernelCommand::MutateVectorStrokes {
@@ -760,6 +792,9 @@ impl DocumentStore {
             } => {
                 *color_profile = *next_profile;
             }
+            KernelCommand::SetImpastoLighting { lighting } => {
+                *impasto_lighting = lighting.sanitized();
+            }
             KernelCommand::Transaction { commands, .. } => {
                 for cmd in commands {
                     self.apply_command_to_map(
@@ -768,6 +803,7 @@ impl DocumentStore {
                         canvas_size,
                         dpi,
                         color_profile,
+                        impasto_lighting,
                         cmd,
                     )?;
                 }
@@ -842,6 +878,7 @@ impl DocumentStore {
                     transform: saier_scene::Affine2D::IDENTITY,
                     bounds: Rect::EMPTY,
                     mask_tiles: None,
+                    media_tiles: None,
                     mask_enabled: true,
                     watercolor_fringe: 0.0,
                     locked: false,

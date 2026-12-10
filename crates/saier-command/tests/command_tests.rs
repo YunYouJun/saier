@@ -1855,3 +1855,618 @@ fn giant_10000x10000_52_layers_105_step_undo_stays_within_tile_budget() {
         "expected transparent demand page-in during undo/redo"
     );
 }
+
+#[test]
+fn patch_layer_media_tiles_and_impasto_lighting_undo_redo_prune_and_gc() {
+    use saier_command::TileDelta;
+    use saier_scene::{
+        f32_to_u16, ImpastoLighting, TileBuffer, MEDIA_CH_HEIGHT, MEDIA_CH_PRESENCE,
+    };
+
+    let (mut store, layer_id) = setup_store_with_layer();
+    assert_eq!(
+        store.snapshot("main").unwrap().impasto_lighting,
+        ImpastoLighting::default()
+    );
+    assert!(store
+        .snapshot("main")
+        .unwrap()
+        .node(layer_id)
+        .unwrap()
+        .media_tiles
+        .is_none());
+
+    // 1. SetImpastoLighting commit, undo, redo.
+    let custom_lighting = ImpastoLighting {
+        enabled: true,
+        azimuth_deg: 135.0,
+        elevation_deg: 55.0,
+        strength: 2.2,
+        specular: 1.1,
+    };
+    store
+        .commit(
+            "main",
+            "Set impasto lighting",
+            AuthorKind::Human,
+            KernelCommand::SetImpastoLighting {
+                lighting: custom_lighting,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store.snapshot("main").unwrap().impasto_lighting,
+        custom_lighting
+    );
+    store.undo("main").unwrap();
+    assert_eq!(
+        store.snapshot("main").unwrap().impasto_lighting,
+        ImpastoLighting::default()
+    );
+    store.redo("main").unwrap();
+    assert_eq!(
+        store.snapshot("main").unwrap().impasto_lighting,
+        custom_lighting
+    );
+
+    // 2. PatchLayerMediaTiles commit, undo, redo, empty-tile pruning to None, and GC.
+    let mut media_a = TileBuffer::new_empty();
+    media_a.set_pixel(
+        10,
+        10,
+        [f32_to_u16(0.8), 0, f32_to_u16(0.5), f32_to_u16(0.8)],
+    );
+    let tid_a = store.pool_mut().insert(media_a).unwrap();
+
+    let mut media_b = TileBuffer::new_empty();
+    media_b.set_pixel(
+        10,
+        10,
+        [f32_to_u16(0.4), 0, f32_to_u16(0.2), f32_to_u16(0.4)],
+    );
+    let tid_b = store.pool_mut().insert(media_b).unwrap();
+
+    let coord = TileCoord { x: 0, y: 0 };
+    store
+        .commit(
+            "main",
+            "Paint media tile A",
+            AuthorKind::Human,
+            KernelCommand::PatchLayerMediaTiles {
+                layer_id,
+                deltas: vec![TileDelta {
+                    coord,
+                    before: None,
+                    after: Some(tid_a),
+                }],
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .snapshot("main")
+            .unwrap()
+            .node(layer_id)
+            .unwrap()
+            .media_tiles
+            .as_ref()
+            .unwrap()
+            .get(&coord)
+            .copied(),
+        Some(tid_a)
+    );
+    assert_eq!(MEDIA_CH_HEIGHT, 0);
+    assert_eq!(MEDIA_CH_PRESENCE, 3);
+
+    store.undo("main").unwrap();
+    assert!(store
+        .snapshot("main")
+        .unwrap()
+        .node(layer_id)
+        .unwrap()
+        .media_tiles
+        .is_none());
+    store.redo("main").unwrap();
+    assert_eq!(
+        store
+            .snapshot("main")
+            .unwrap()
+            .node(layer_id)
+            .unwrap()
+            .media_tiles
+            .as_ref()
+            .unwrap()
+            .get(&coord)
+            .copied(),
+        Some(tid_a)
+    );
+
+    // Replace with tid_b, then clear to None (empty media map prunes to None).
+    store
+        .commit(
+            "main",
+            "Replace media tile",
+            AuthorKind::Human,
+            KernelCommand::PatchLayerMediaTiles {
+                layer_id,
+                deltas: vec![TileDelta {
+                    coord,
+                    before: Some(tid_a),
+                    after: Some(tid_b),
+                }],
+            },
+        )
+        .unwrap();
+    let clear_base = store.head_commit_id("main").unwrap();
+    store
+        .commit(
+            "main",
+            "Clear media tile",
+            AuthorKind::Human,
+            KernelCommand::PatchLayerMediaTiles {
+                layer_id,
+                deltas: vec![TileDelta {
+                    coord,
+                    before: Some(tid_b),
+                    after: None,
+                }],
+            },
+        )
+        .unwrap();
+    assert!(store
+        .snapshot("main")
+        .unwrap()
+        .node(layer_id)
+        .unwrap()
+        .media_tiles
+        .is_none());
+
+    // Roll back & drop unreachable history -> gc_unreachable_tiles reclaims tid_b.
+    let before_base = store.commit_node(clear_base).unwrap().parent.unwrap();
+    store.rollback_branch_to("main", before_base).unwrap();
+    let _ = store.gc_unreachable_tiles();
+    assert!(store.pool().contains(tid_a));
+    assert!(!store.pool().contains(tid_b));
+}
+
+#[test]
+fn three_way_merge_preserves_and_forks_media_tiles() {
+    use saier_command::{MergeStrategy, TileDelta};
+    use saier_scene::{f32_to_u16, SemanticRole, TileBuffer};
+
+    let (mut store, layer_id) = setup_store_with_layer();
+    let c0 = TileCoord { x: 0, y: 0 };
+    let c1 = TileCoord { x: 1, y: 0 };
+
+    let mut base_media = TileBuffer::new_empty();
+    base_media.set_pixel(4, 4, [f32_to_u16(0.2), 0, 0, f32_to_u16(0.2)]);
+    let base_tid = store.pool_mut().insert(base_media).unwrap();
+    store
+        .commit(
+            "main",
+            "Base media",
+            AuthorKind::Human,
+            KernelCommand::PatchLayerMediaTiles {
+                layer_id,
+                deltas: vec![TileDelta {
+                    coord: c0,
+                    before: None,
+                    after: Some(base_tid),
+                }],
+            },
+        )
+        .unwrap();
+
+    // Non-conflicting branch: target modifies c0, proposal modifies c1 and creates a new layer with media_tiles.
+    store.create_branch("proposal_clean", "main").unwrap();
+
+    let mut target_media = TileBuffer::new_empty();
+    target_media.set_pixel(4, 4, [f32_to_u16(0.9), 0, 0, f32_to_u16(0.9)]);
+    let target_tid = store.pool_mut().insert(target_media).unwrap();
+    store
+        .commit(
+            "main",
+            "Target media c0",
+            AuthorKind::Human,
+            KernelCommand::PatchLayerMediaTiles {
+                layer_id,
+                deltas: vec![TileDelta {
+                    coord: c0,
+                    before: Some(base_tid),
+                    after: Some(target_tid),
+                }],
+            },
+        )
+        .unwrap();
+
+    let mut prop_media = TileBuffer::new_empty();
+    prop_media.set_pixel(8, 8, [f32_to_u16(0.7), 0, f32_to_u16(0.5), f32_to_u16(0.7)]);
+    let prop_tid = store.pool_mut().insert(prop_media).unwrap();
+
+    let new_layer_id = store.alloc_node_id();
+    let mut new_layer_media = TileBuffer::new_empty();
+    new_layer_media.set_pixel(12, 12, [f32_to_u16(0.6), 0, 0, f32_to_u16(0.6)]);
+    let new_layer_mtid = store.pool_mut().insert(new_layer_media).unwrap();
+
+    store
+        .commit(
+            "proposal_clean",
+            "Proposal media c1 + new layer",
+            AuthorKind::Agent {
+                agent_id: "ai".to_owned(),
+            },
+            KernelCommand::Transaction {
+                label: "prop".to_owned(),
+                author: AuthorKind::Agent {
+                    agent_id: "ai".to_owned(),
+                },
+                commands: vec![
+                    KernelCommand::PatchLayerMediaTiles {
+                        layer_id,
+                        deltas: vec![TileDelta {
+                            coord: c1,
+                            before: None,
+                            after: Some(prop_tid),
+                        }],
+                    },
+                    KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                        id: new_layer_id,
+                        parent: NodeId(0),
+                        index: None,
+                        name: "Impasto New".to_owned(),
+                        kind: NodeKind::Raster,
+                        semantic: SemanticMeta::default(),
+                    }),
+                    KernelCommand::PatchLayerMediaTiles {
+                        layer_id: new_layer_id,
+                        deltas: vec![TileDelta {
+                            coord: c0,
+                            before: None,
+                            after: Some(new_layer_mtid),
+                        }],
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+    let report = store
+        .merge_proposal("proposal_clean", "main", MergeStrategy::FailOnConflict)
+        .unwrap();
+    assert!(report.merged_layers.contains(&layer_id));
+    assert!(report.created_layers.contains(&new_layer_id));
+
+    let merged_snap = store.snapshot("main").unwrap();
+    let merged_media = merged_snap
+        .node(layer_id)
+        .unwrap()
+        .media_tiles
+        .as_ref()
+        .unwrap();
+    assert_eq!(merged_media.get(&c0).copied(), Some(target_tid));
+    assert_eq!(merged_media.get(&c1).copied(), Some(prop_tid));
+    assert_eq!(
+        merged_snap
+            .node(new_layer_id)
+            .unwrap()
+            .media_tiles
+            .as_ref()
+            .unwrap()
+            .get(&c0)
+            .copied(),
+        Some(new_layer_mtid)
+    );
+
+    // Conflicting media_tiles on c0 with ForkConflictingLayerToAiDraft preserves media_tiles on fork.
+    store.create_branch("proposal_conflict", "main").unwrap();
+    let mut t2 = TileBuffer::new_empty();
+    t2.set_pixel(4, 4, [f32_to_u16(0.33), 0, 0, f32_to_u16(0.33)]);
+    let t2_tid = store.pool_mut().insert(t2).unwrap();
+    store
+        .commit(
+            "main",
+            "Target conflict c0",
+            AuthorKind::Human,
+            KernelCommand::PatchLayerMediaTiles {
+                layer_id,
+                deltas: vec![TileDelta {
+                    coord: c0,
+                    before: Some(target_tid),
+                    after: Some(t2_tid),
+                }],
+            },
+        )
+        .unwrap();
+
+    let mut p2 = TileBuffer::new_empty();
+    p2.set_pixel(
+        4,
+        4,
+        [f32_to_u16(0.95), 0, f32_to_u16(0.8), f32_to_u16(0.95)],
+    );
+    let p2_tid = store.pool_mut().insert(p2).unwrap();
+    store
+        .commit(
+            "proposal_conflict",
+            "Proposal conflict c0",
+            AuthorKind::Agent {
+                agent_id: "ai".to_owned(),
+            },
+            KernelCommand::PatchLayerMediaTiles {
+                layer_id,
+                deltas: vec![TileDelta {
+                    coord: c0,
+                    before: Some(target_tid),
+                    after: Some(p2_tid),
+                }],
+            },
+        )
+        .unwrap();
+
+    let fork_report = store
+        .merge_proposal(
+            "proposal_conflict",
+            "main",
+            MergeStrategy::ForkConflictingLayerToAiDraft,
+        )
+        .unwrap();
+    assert_eq!(fork_report.forked_conflict_layers.len(), 1);
+    let fork_id = fork_report.forked_conflict_layers[0];
+    let after_fork = store.snapshot("main").unwrap();
+    let fork_node = after_fork.node(fork_id).unwrap();
+    assert_eq!(fork_node.semantic.role, SemanticRole::AiDraft);
+    assert_eq!(
+        fork_node.media_tiles.as_ref().unwrap().get(&c0).copied(),
+        Some(p2_tid)
+    );
+}
+
+#[test]
+fn three_way_merge_keeps_raster_and_media_tile_pairs_consistent() {
+    use saier_command::{MergeStrategy, TileDelta};
+    use saier_scene::{f32_to_u16, NodeContent, SemanticRole, TileBuffer};
+
+    let c0 = TileCoord { x: 0, y: 0 };
+    let c1 = TileCoord { x: 1, y: 0 };
+
+    // Scenario A: Target paints dry raster on c0 (no media on c0); proposal paints impasto
+    // raster + media on c0 (conflict on raster only, since t_media == b_media == None) and
+    // non-conflicting impasto raster + media on c1.
+    let (mut store, layer_id) = setup_store_with_layer();
+    let mut base_color = TileBuffer::new_empty();
+    base_color.set_pixel(1, 1, [u16::MAX, 0, 0, u16::MAX]);
+    let base_ctid = store.pool_mut().insert(base_color).unwrap();
+    store
+        .commit(
+            "main",
+            "Base c0",
+            AuthorKind::Human,
+            KernelCommand::PatchRasterTiles {
+                layer_id,
+                deltas: vec![TileDelta {
+                    coord: c0,
+                    before: None,
+                    after: Some(base_ctid),
+                }],
+                source_meta: None,
+            },
+        )
+        .unwrap();
+
+    store.create_branch("prop_prefer_target", "main").unwrap();
+    store.create_branch("prop_fork", "main").unwrap();
+    store.create_branch("prop_prefer_prop", "main").unwrap();
+
+    let mut target_color = TileBuffer::new_empty();
+    target_color.set_pixel(2, 2, [0, u16::MAX, 0, u16::MAX]);
+    let target_ctid = store.pool_mut().insert(target_color).unwrap();
+    store
+        .commit(
+            "main",
+            "Target dry stroke c0",
+            AuthorKind::Human,
+            KernelCommand::PatchRasterTiles {
+                layer_id,
+                deltas: vec![TileDelta {
+                    coord: c0,
+                    before: Some(base_ctid),
+                    after: Some(target_ctid),
+                }],
+                source_meta: None,
+            },
+        )
+        .unwrap();
+
+    let mut prop_color_c0 = TileBuffer::new_empty();
+    prop_color_c0.set_pixel(3, 3, [0, 0, u16::MAX, u16::MAX]);
+    let prop_ctid0 = store.pool_mut().insert(prop_color_c0).unwrap();
+    let mut prop_media_c0 = TileBuffer::new_empty();
+    prop_media_c0.set_pixel(3, 3, [f32_to_u16(0.8), 0, f32_to_u16(0.6), f32_to_u16(0.8)]);
+    let prop_mtid0 = store.pool_mut().insert(prop_media_c0).unwrap();
+
+    let mut prop_color_c1 = TileBuffer::new_empty();
+    prop_color_c1.set_pixel(4, 4, [u16::MAX, u16::MAX, 0, u16::MAX]);
+    let prop_ctid1 = store.pool_mut().insert(prop_color_c1).unwrap();
+    let mut prop_media_c1 = TileBuffer::new_empty();
+    prop_media_c1.set_pixel(4, 4, [f32_to_u16(0.5), 0, f32_to_u16(0.5), f32_to_u16(0.5)]);
+    let prop_mtid1 = store.pool_mut().insert(prop_media_c1).unwrap();
+
+    for branch in ["prop_prefer_target", "prop_fork"] {
+        store
+            .commit(
+                branch,
+                "Proposal impasto c0 + c1",
+                AuthorKind::Agent {
+                    agent_id: "ai".to_owned(),
+                },
+                KernelCommand::Transaction {
+                    label: "impasto".to_owned(),
+                    author: AuthorKind::Agent {
+                        agent_id: "ai".to_owned(),
+                    },
+                    commands: vec![
+                        KernelCommand::PatchRasterTiles {
+                            layer_id,
+                            deltas: vec![
+                                TileDelta {
+                                    coord: c0,
+                                    before: Some(base_ctid),
+                                    after: Some(prop_ctid0),
+                                },
+                                TileDelta {
+                                    coord: c1,
+                                    before: None,
+                                    after: Some(prop_ctid1),
+                                },
+                            ],
+                            source_meta: None,
+                        },
+                        KernelCommand::PatchLayerMediaTiles {
+                            layer_id,
+                            deltas: vec![
+                                TileDelta {
+                                    coord: c0,
+                                    before: None,
+                                    after: Some(prop_mtid0),
+                                },
+                                TileDelta {
+                                    coord: c1,
+                                    before: None,
+                                    after: Some(prop_mtid1),
+                                },
+                            ],
+                        },
+                    ],
+                },
+            )
+            .unwrap();
+    }
+
+    // 1. PreferTarget: c0 keeps target color AND no proposal media on c0; c1 gets both color & media.
+    let pt_report = store
+        .merge_proposal("prop_prefer_target", "main", MergeStrategy::PreferTarget)
+        .unwrap();
+    assert!(pt_report.skipped_conflict_tiles.contains(&(layer_id, c0)));
+    let snap_pt = store.snapshot("main").unwrap();
+    let node_pt = snap_pt.node(layer_id).unwrap();
+    if let NodeContent::Raster { tiles } = &node_pt.content {
+        assert_eq!(tiles.get(&c0).copied(), Some(target_ctid));
+        assert_eq!(tiles.get(&c1).copied(), Some(prop_ctid1));
+    } else {
+        panic!("expected raster layer");
+    }
+    let media_pt = node_pt.media_tiles.as_ref().unwrap();
+    assert_eq!(
+        media_pt.get(&c0).copied(),
+        None,
+        "PreferTarget must not apply proposal media onto raster-conflicted tile c0"
+    );
+    assert_eq!(media_pt.get(&c1).copied(), Some(prop_mtid1));
+
+    // Rollback main to before PreferTarget merge for ForkConflictingLayerToAiDraft test.
+    let target_head_before = store
+        .commit_node(pt_report.merge_commit)
+        .unwrap()
+        .parent
+        .unwrap();
+    store
+        .rollback_branch_to("main", target_head_before)
+        .unwrap();
+
+    // 2. ForkConflictingLayerToAiDraft: proposal c0 color + media land ONLY on forked AI Draft layer;
+    //    original layer keeps target c0 color + no c0 media, and gets non-conflicting c1 color + media.
+    let fork_report = store
+        .merge_proposal(
+            "prop_fork",
+            "main",
+            MergeStrategy::ForkConflictingLayerToAiDraft,
+        )
+        .unwrap();
+    assert_eq!(fork_report.forked_conflict_layers.len(), 1);
+    let fork_id = fork_report.forked_conflict_layers[0];
+    let snap_fork = store.snapshot("main").unwrap();
+    let orig_node = snap_fork.node(layer_id).unwrap();
+    let fork_node = snap_fork.node(fork_id).unwrap();
+    assert_eq!(fork_node.semantic.role, SemanticRole::AiDraft);
+
+    if let NodeContent::Raster { tiles } = &orig_node.content {
+        assert_eq!(tiles.get(&c0).copied(), Some(target_ctid));
+        assert_eq!(tiles.get(&c1).copied(), Some(prop_ctid1));
+    } else {
+        panic!("expected raster layer");
+    }
+    let orig_media = orig_node.media_tiles.as_ref().unwrap();
+    assert_eq!(
+        orig_media.get(&c0).copied(),
+        None,
+        "original layer must not receive proposal media for forked conflicting tile c0"
+    );
+    assert_eq!(orig_media.get(&c1).copied(), Some(prop_mtid1));
+
+    if let NodeContent::Raster { tiles } = &fork_node.content {
+        assert_eq!(tiles.get(&c0).copied(), Some(prop_ctid0));
+        assert_eq!(tiles.get(&c1).copied(), None);
+    } else {
+        panic!("expected raster fork layer");
+    }
+    let fork_media = fork_node.media_tiles.as_ref().unwrap();
+    assert_eq!(fork_media.get(&c0).copied(), Some(prop_mtid0));
+    assert_eq!(fork_media.get(&c1).copied(), None);
+
+    // 3. PreferProposal: when target had media on c0 and proposal painted dry on c0 (p_media == None),
+    //    PreferProposal clears target's media on c0 so color & media remain paired.
+    store
+        .rollback_branch_to("main", target_head_before)
+        .unwrap();
+    let mut target_media_c0 = TileBuffer::new_empty();
+    target_media_c0.set_pixel(2, 2, [f32_to_u16(0.9), 0, 0, f32_to_u16(0.9)]);
+    let target_mtid0 = store.pool_mut().insert(target_media_c0).unwrap();
+    store
+        .commit(
+            "main",
+            "Target adds media on c0",
+            AuthorKind::Human,
+            KernelCommand::PatchLayerMediaTiles {
+                layer_id,
+                deltas: vec![TileDelta {
+                    coord: c0,
+                    before: None,
+                    after: Some(target_mtid0),
+                }],
+            },
+        )
+        .unwrap();
+    store
+        .commit(
+            "prop_prefer_prop",
+            "Proposal dry stroke c0",
+            AuthorKind::Agent {
+                agent_id: "ai".to_owned(),
+            },
+            KernelCommand::PatchRasterTiles {
+                layer_id,
+                deltas: vec![TileDelta {
+                    coord: c0,
+                    before: Some(base_ctid),
+                    after: Some(prop_ctid0),
+                }],
+                source_meta: None,
+            },
+        )
+        .unwrap();
+    store
+        .merge_proposal("prop_prefer_prop", "main", MergeStrategy::PreferProposal)
+        .unwrap();
+    let snap_pp = store.snapshot("main").unwrap();
+    let node_pp = snap_pp.node(layer_id).unwrap();
+    if let NodeContent::Raster { tiles } = &node_pp.content {
+        assert_eq!(tiles.get(&c0).copied(), Some(prop_ctid0));
+    } else {
+        panic!("expected raster layer");
+    }
+    assert_eq!(
+        node_pp.media_tiles.as_ref().and_then(|m| m.get(&c0)).copied(),
+        None,
+        "PreferProposal must clear target media on c0 when proposal raster replaced c0 with dry paint"
+    );
+}

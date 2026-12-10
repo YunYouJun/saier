@@ -259,7 +259,7 @@ title: Tasks
 
 ## P13 — 云端房间共享画布
 
-> 目标：把云同步之后的多人共享画布拆成可逐步交付的协作子系统。第一批先完成协议、只读房间和房主绘制广播，再开放多人编辑。Saier 协作后端使用 dedicated `saier-room-api`，不复用已有 YunLeFun `room-api`。
+> 目标：把云同步之后的多人共享画布拆成可逐步交付的协作子系统。第一批先完成协议、只读房间和房主绘制广播，再开放多人编辑。Saier 协作后端使用独立房间 HTTP 服务（`NUXT_PUBLIC_SAIER_ROOMS_API`），不复用其他产品 room API。
 >
 > **进度（2026-07-15）**：✅ P13-00..06 普通共享画布 · ✅ P13-07 权威 Activity 的协议、HTTP transaction authority、outbox/cursor recovery、NoSQL deadline 和本地 realtime gateway/Pictionary UI。新 activity collections、Redis/VPC、双实例 gateway、容量测试和 realtime flags 仍属于独立 production rollout gate，未由本地实现自动部署。
 

@@ -17,8 +17,8 @@ title: Cloud Rooms
 ## Non-Goals
 
 - 不做像素级 CRDT。
-- P13 v1 不要求专用 realtime 后端；先用 `saier-room-api` polling + heartbeat 验证正确性。
-- 不让 `@saier/core`、`@saier/pixi`、`@saier/vue` 依赖 YunLeFun / CloudBase / WebSocket。
+- P13 v1 不要求专用 realtime 后端；先用房间 HTTP API polling + heartbeat 验证正确性。
+- 不让 `@saier/core`、`@saier/pixi`、`@saier/vue` 依赖 YunLeFun / 网络传输 / WebSocket。
 - 不在第一版支持离线多人合并。
 - 不保证不同 brush engine 版本之间无限期 deterministic replay；版本不一致时以 snapshot 重新对齐。
 
@@ -27,7 +27,7 @@ title: Cloud Rooms
 ```mermaid
 flowchart LR
   Client["Site / Electron / Mobile Shell"] --> Adapter["Room Platform Adapter"]
-  Adapter --> Realtime["saier-room-api realtime / polling adapter"]
+  Adapter --> Realtime["Rooms HTTP / WebSocket Adapter"]
   Adapter --> Storage["room-storage snapshot storage"]
   Client --> Painter["Painter Orchestration"]
   Painter --> Core["@saier/core"]
@@ -38,7 +38,7 @@ flowchart LR
 
 平台差异只在 room platform adapter：
 
-- Web：YunLeFun SSO + CloudBase / `saier-room-api`。
+- Web：`@yunlefun/auth`（OAuth 2.1）+ `NUXT_PUBLIC_SAIER_ROOMS_API`（HTTP Bearer）。
 - Electron：同一 Web UI shell，后续可通过 preload adapter 处理本地文件和窗口能力。
 - Capacitor/Ionic：同一 mobile shell，后续可通过 native bridge 处理分享、状态栏、安全区。
 
@@ -178,9 +178,7 @@ Snapshot 的作用不是截图预览，而是某个 room revision 的完整工�
 
 ## Room API Contract
 
-> **迁移状态（Phase C4–C5）**：前端已解除对 CloudBase `saier-room-api` 的 `callFunction` 依赖，统一通过 `site/app/utils/roomsApi.ts` 与 `NUXT_PUBLIC_SAIER_ROOMS_API` 发起 HTTP Bearer JSON 请求；仓库内原 `cloudbase/functions/saier-room-api/`、`cloudbase/run/saier-realtime/` 与安全规则目录已在 Phase C5 移除。以下保留历史契约供自建 HTTP 房间服务对齐参考。
-
-P13 原先以 CloudBase Event Function `saier-room-api` 为房间后端入口，不直接读写房间集合或跨用户 storage key；现由 `NUXT_PUBLIC_SAIER_ROOMS_API` 对应的独立 HTTP Bearer 服务承接同构动作。
+前端统一通过 `site/app/utils/roomsApi.ts` 向 `NUXT_PUBLIC_SAIER_ROOMS_API` 发起标准 HTTP Bearer JSON 请求，不直接读写房间数据库或跨用户对象存储。以下契约供房间 HTTP 服务对齐参考。
 
 ### `createRoomSnapshotUpload`
 
@@ -209,6 +207,9 @@ interface CreateRoomSnapshotUploadResult {
     fileName: string
     reservationId: string
     storageKey: string
+    method?: 'PUT'
+    url?: string
+    headers?: Record<string, string>
   }
   inviteToken?: string
   maxBytes?: number
@@ -216,7 +217,7 @@ interface CreateRoomSnapshotUploadResult {
 }
 ```
 
-浏览器随后用 CloudBase `uploadFile` 上传到 `upload.storageKey`。
+浏览器随后通过 `uploadReservedFile()` 向服务端签发的预签名上传 URL 执行 HTTP `PUT` 上传。
 
 ### `finalizeRoomSnapshotUpload`
 
@@ -250,7 +251,7 @@ interface RoomSessionResult {
 
 ### `finalizeRoomSnapshotText`
 
-小 snapshot 可走函数侧上传 fallback。客户端仍应优先使用 `createRoomSnapshotUpload` 返回的 `upload.storageKey` 调 CloudBase browser SDK `uploadFile`；当 storage CUSTOM write rule 尚未开放或浏览器上传被拒绝，且 snapshot <= 4 MiB 时，可以把 snapshot 文本交给云函数：
+小 snapshot 可走服务端代传 fallback。客户端优先使用 `createRoomSnapshotUpload` 返回的预签名 URL 直传对象存储；当客户端直传失败且 snapshot <= 4 MiB 时，可以把 snapshot 文本交给房间服务代为写入对象存储并完成确认：
 
 ```json
 {
@@ -263,7 +264,7 @@ interface RoomSessionResult {
 }
 ```
 
-服务端用 Node SDK 上传 `fileContent`，再走与 `finalizeRoomSnapshotUpload` 相同的 reservation 校验和 revision `0` snapshot 创建逻辑。这个 fallback 只用于小文件 smoke 和早期生产兼容；大 snapshot 仍需要 storage CUSTOM rule 正常放行或后续签名上传方案。
+服务端写入对象存储后，走与 `finalizeRoomSnapshotUpload` 相同的 reservation 校验和 revision `0` snapshot 创建逻辑。这个 fallback 只用于小文件兼容；大 snapshot 仍依赖预签名直传方案。
 
 ### `joinRoom`
 
@@ -323,7 +324,7 @@ interface JoinRoomResult {
 }
 ```
 
-服务端返回按 revision 升序排列的 ops。P13-02 的实时 transport 先用 polling 验证，再替换成 CloudBase realtime / WebSocket。
+服务端返回按 revision 升序排列的 ops。P13-02 的实时 transport 先用 polling 验证，再扩展为 WebSocket 实时推送。
 
 当前 site data plane 使用 committed tile patch payload：
 
@@ -353,7 +354,7 @@ P13 v1 前端在可写 session 中按固定 op 数和固定时间窗口自动创
 - `CHECKPOINT_OP_INTERVAL = 25`
 - `CHECKPOINT_TIME_WINDOW_MS = 5min`
 
-浏览器 storage 上传失败且 snapshot <= 4 MiB 时，checkpoint 也可以使用 `finalizeSnapshotText` 让云函数通过 Node SDK 上传文本内容；大 snapshot 仍依赖 storage CUSTOM rule 或后续签名上传方案。
+浏览器预签名直传失败且 snapshot <= 4 MiB 时，checkpoint 也可以使用 `finalizeSnapshotText` 由房间服务代为写入对象存储；大 snapshot 仍依赖预签名上传方案。
 
 ### `setMemberRole` / `setRoomMode`
 
@@ -406,7 +407,7 @@ P13 v1 已接入 `updatePresence` heartbeat：前端周期性上报当前工具�
 - B 无编辑权限时不能提交 stroke / layer command。
 - snapshot + ops 恢复后像素 hash 与房主一致。
 - smudge / water 类笔刷在同一 op 顺序下 replay 一致。
-- 真实 smoke teardown：原依赖 CloudBase `mcporter` 的 `pnpm cleanup:yunlefun-test-data` 脚本已在 Phase C5 下线移除，后续按自建 `NUXT_PUBLIC_SAIER_ROOMS_API` 服务的测试数据清理规则按测试账号 UID 清理房间与对象存储。
+- 真实 smoke teardown：按 `NUXT_PUBLIC_SAIER_ROOMS_API` 服务的测试数据清理规则，按测试账号 UID 清理房间与对象存储。
 
 ## Authoritative Room Activities（P13-07 / P14）
 
@@ -414,11 +415,11 @@ P13 v1 已接入 `updatePresence` heartbeat：前端周期性上报当前工具�
 
 ```mermaid
 flowchart LR
-  UI["Pictionary UI"] --> HTTP["saier-room-api"]
-  UI -. "optional realtime" .-> WS["saier-realtime gateway"]
+  UI["Pictionary UI"] --> HTTP["Rooms HTTP API"]
+  UI -. "optional realtime" .-> WS["Realtime WS Gateway"]
   HTTP --> Command["shared command service"]
   WS --> Command
-  Command --> Tx["CloudBase transaction"]
+  Command --> Tx["Database transaction"]
   Tx --> Projection["public projection"]
   Tx --> Secrets["private secrets"]
   Tx --> Events["public eventSeq / canvasSeq"]

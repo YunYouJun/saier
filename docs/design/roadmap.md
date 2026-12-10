@@ -137,7 +137,7 @@ title: Roadmap (P0–P15)
 
 ## P13 — 云端房间共享画布
 
-- **目标**：在 P8 stroke replay、P10 shared storage、P11/P12 shell 和 platform adapter 边界之上，支持云端房间共享画布。先做房间共享观看和房主绘制广播，再逐步开放多人编辑；Saier 协作后端使用 dedicated `saier-room-api`，不复用已有 YunLeFun `room-api`。
+- **目标**：在 P8 stroke replay、P10 shared storage、P11/P12 shell 和 platform adapter 边界之上，支持云端房间共享画布。先做房间共享观看和房主绘制广播，再逐步开放多人编辑；Saier 协作后端使用独立房间 HTTP 服务（`NUXT_PUBLIC_SAIER_ROOMS_API`），不复用其他产品 room API。
 - **范围（优先级）**：
   - [P13-00](./tasks/P13-00-collaboration-protocol)：协作协议与边界。确定 server authoritative operation log、snapshot、presence、权限和重连策略。
   - [P13-01](./tasks/P13-01-room-snapshot-viewer)：房间 snapshot viewer。创建房间、分享链接、加入后只读加载当前画布。
@@ -159,7 +159,7 @@ title: Roadmap (P0–P15)
   - 固定 1024×768 单层 activity canvas，只开放 pen/marker/eraser、颜色和笔径。
   - `realtimeCommittedEvents`、`realtimePreview`、`pictionary`、`redisDeadlineAcceleration` 四个独立 feature flag。
 - **验收**：HTTP/polling 单独可完成整局；答案不出现在公共 API/event/log/outbox；漏通知、Redis 故障、旧 epoch 和多 tab 不改变权威结果；Activity tab 与工程 tab 往返不卸载主 Painter，关闭 Activity tab 后插件资源被释放；主工程 operation log、snapshot revision 和 storage namespace 不变。
-- **发布门槛**：上海 VPC Redis 连通、CloudRun `MinNum >= 2`、滚动 drain、100-room 容量和安全攻击矩阵通过后，才允许逐级开启 realtime flags。
+- **发布门槛**：高可用 Redis 连通、至少 2 个常驻实时网关实例、滚动 drain、100-room 容量和安全攻击矩阵通过后，才允许逐级开启 realtime flags。
 - **不做**：第三方插件市场、游客、分队、语音、全球匹配和公共自定义题库市场。
 
 ## P15 — 快速水印工作台与 PSD 互通 {#p15}

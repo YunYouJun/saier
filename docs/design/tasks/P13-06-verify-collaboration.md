@@ -25,20 +25,17 @@ title: P13-06 · Verify collaboration
 
 ## Implementation Notes
 
-- 仓库内已新增 `test/saier-room-api.test.ts`，覆盖 snapshot room 创建 / viewer 加入 / private 拒绝 / op log revision / `clientOpId` 幂等 / owner 授权 editor / snapshotRequired 恢复。
-- `saier-room-api` 已部署到 `yunlefun-8g7ybcxc7345c490`，`saier_room_*` 集合已创建并应用 client-deny 规则；管理态 smoke 已确认函数加载并拒绝未登录调用。
-- 已新增 gated real smoke：`e2e/site-cloud-room-real.pw.ts`。默认跳过；设置 `SAIER_E2E_YUNLEFUN_REAL=1` 且注入 owner/viewer 凭据后，覆盖真实 CloudBase Auth、`saier-room-api`、snapshot storage、invite link、viewer join、UI import、committed stroke sync、layer command sync、read-only stroke/layer guard、第三会话 snapshot+ops replay 和 canvas hash 一致性。
-- 2026-07-08 已用 `ylf_test_saier_owner` + `ylf_test_saier_viewer` 在生产环境跑通 `syncs room snapshot, strokes, layer commands, read-only guards, and snapshot replay`；验证后已删除本轮 `Saier smoke ...` 房间数据与 `room-storage/saier/` 测试对象，二次 dry-run 确认待清理房间为 0。
-- 测试数据清理已沉淀为 `pnpm cleanup:yunlefun-test-data` 管理命令。默认 dry-run；加 `-- --confirm` 后只清理正式测试账号拥有、且标题以 `Saier smoke ` 开头的房间数据和 `room-storage/saier/{roomId}/` 对象。用户云文件和 quota 清理必须额外加 `--include-user-storage --reset-quotas`。
-- `saier-room-api` 支持 `finalizeRoomSnapshotText` 作为小快照 fallback：浏览器先尝试 `app.uploadFile`，若 storage 写权限拒绝且 snapshot <= 4 MiB，则由云函数使用 Node SDK `fileContent` 上传并 finalize。大快照仍依赖 storage CUSTOM write rule 或后续签名上传方案。
-- P13-06 已以两个真实 YunLeFun auth session 跑浏览器 e2e。后续如果引入新的 realtime transport、语义 replay 或 owner 管理 UI，必须继续扩展这个真实账号矩阵。
+- 仓库内 `test/rooms-api.test.ts` 与 `test/cloud-room-operations.test.ts` 覆盖 HTTP Bearer 房间接口、状态码映射、URL 校验与 committed patch 确定性。
+- 已提供 gated real smoke：`e2e/site-cloud-room-real.pw.ts`。默认跳过；设置 `SAIER_E2E_YUNLEFUN_REAL=1`、`NUXT_PUBLIC_SAIER_ROOMS_API` 且注入 owner/viewer 凭据后，覆盖真实 OAuth 2.1 登录、房间 HTTP 服务、snapshot storage、invite link、viewer join、UI import、committed stroke sync、layer command sync、read-only stroke/layer guard、第三会话 snapshot+ops replay 和 canvas hash 一致性。
+- 房间服务支持 `finalizeRoomSnapshotText` 作为小快照 fallback：浏览器先尝试预签名 PUT 直传（`uploadReservedFile`），若上传失败且 snapshot <= 4 MiB，则由房间服务代为写入对象存储并 finalize。
 - 真实账号必须使用 [YunLeFun Test Accounts](../test-accounts) 里的 `ylf_test_` 前缀 fixture；Playwright 只从 `SAIER_E2E_YUNLEFUN_*` 环境变量读取凭据，密码不得写入仓库或任务文档。
-- `pnpm test:e2e` 目前只能验证桌面 shell 和本地 UI smoke，不能证明云房间生产可用。
+- `pnpm test:e2e` 默认验证桌面 shell 和本地 UI smoke，不会自动触发真实后端房间 smoke。
 
 真实 smoke 本地运行示例：
 
 ```bash
 SAIER_E2E_YUNLEFUN_REAL=1 \
+NUXT_PUBLIC_SAIER_ROOMS_API=https://api.yunle.fun/rooms \
 SAIER_E2E_YUNLEFUN_OWNER_USERNAME=ylf_test_saier_owner \
 SAIER_E2E_YUNLEFUN_OWNER_PASSWORD="$(security find-generic-password -s saier-yunlefun-e2e -a ylf_test_saier_owner -w)" \
 SAIER_E2E_YUNLEFUN_VIEWER_USERNAME=ylf_test_saier_viewer \
@@ -51,7 +48,7 @@ pnpm exec playwright test e2e/site-cloud-room-real.pw.ts --workers=1
 1. 如要做低延迟“正在画”的 ghost preview，新增 presence / realtime transport，并为 `stroke:start` / `stroke:append` 增加真实双账号 e2e。
 2. 如要开放 owner 管理 UI，给 `setMemberRole` / `setRoomMode` 增加 owner 控件和真实双账号 editor 写入 e2e。
 3. 如要把 `stroke:commit` 从 tile patch 优化为语义 `SaierStrokeCommit`，保留 committed patch fallback，并扩展 smudge / watercolor canonical replay 矩阵。
-4. CI 接入真实生产账号前，继续让 `pnpm cleanup:yunlefun-test-data -- --confirm` 保持手工触发，避免误清测试账号现场。
+4. CI 接入真实生产账号前，确保测试数据清理按测试账号 UID 显式触发，避免误清现场。
 
 ## Out of scope
 

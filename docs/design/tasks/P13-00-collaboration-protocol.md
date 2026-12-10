@@ -18,12 +18,12 @@ title: P13-00 · Collaboration protocol
 - [x] D13 明确不做像素级 CRDT，采用 server authoritative ordering + snapshot + operation log。
 - [x] `docs/design/cloud-rooms.md` 记录 room model、operation envelope、stroke commit payload、snapshot / reconnect / presence / security。
 - [x] P13 任务链按“只读加入 → 房主绘制广播 → 命令同步 → 重连快照 → 多人编辑 → 验收”拆分。
-- [x] 协作层边界限定在 site / platform adapter / dedicated `saier-room-api`，不改 `@saier/core` 公共 API。
+- [x] 协作层边界限定在 site / platform adapter / 独立房间 HTTP 服务（`NUXT_PUBLIC_SAIER_ROOMS_API`），不改 `@saier/core` 公共 API。
 - [x] P13 明确复用 P8-03 stroke recording / replay、P10 shared storage 和 P11 shell contract。
 
 ## Out of scope
 
 - 实时后端实现。
-- WebSocket / CloudBase realtime SDK 接入。
+- WebSocket 接入。
 - 多人编辑 UI。
 - 像素级 CRDT 或离线多人合并。

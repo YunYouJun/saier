@@ -64,7 +64,7 @@ Saier Studio 支持在设置中一键切换 **4 套快捷键预设**（定义于
 
 ## 自动更新与关闭开关
 
-桌面端启动时会通过 `studio-latest.json`（优先 jsDelivr CDN，失败自动回退 `raw.githubusercontent.com`）静默检查新版本，并在下载后执行纯 Rust SHA-256 摘要校验。
+桌面端启动时会通过 `https://dl.yunle.fun/saier/studio-latest.json`（优先官方 CDN，过渡期兼容 jsDelivr / `raw.githubusercontent.com` 镜像回退）静默检查新版本，并在下载后执行纯 Rust SHA-256 摘要校验。
 
 如需关闭启动自动检查：
 

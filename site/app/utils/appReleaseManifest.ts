@@ -1,5 +1,6 @@
 export type DesktopPlatform = 'macos' | 'windows' | 'linux' | 'unknown'
 
+export const SAIER_RELEASE_BASE_URL = 'https://dl.yunle.fun/saier'
 export const SAIER_RELEASE_REPO = 'YunYouJun/saier'
 export const SAIER_RELEASE_FILE = 'studio-latest.json'
 export const SAIER_RELEASES_URL = 'https://github.com/YunYouJun/saier/releases'
@@ -39,26 +40,58 @@ export interface AppReleaseManifestV1 {
 }
 
 export interface ReleaseManifestLocation {
-  repo: string
+  baseUrl?: string
+  repo?: string
   branch?: string
   file?: string
+  expectedPrerelease?: boolean
 }
 
 export interface AppReleaseFetchOptions extends ReleaseManifestLocation {
   fetchImpl?: typeof fetch
   signal?: AbortSignal
   timeoutMs?: number
+  totalTimeoutMs?: number
 }
 
 const SHA256_RE = /^[0-9a-f]{64}$/
+// eslint-disable-next-line no-control-regex
+const CONTROL_OR_WHITESPACE_RE = /[\u0000-\u001F\u007F\s]/
+
+export function isSafeHttpUrl(url: unknown): url is string {
+  if (typeof url !== 'string' || url.length === 0 || CONTROL_OR_WHITESPACE_RE.test(url))
+    return false
+  try {
+    const parsed = new URL(url)
+    if (parsed.protocol === 'https:')
+      return url.startsWith('https://') && parsed.hostname.length > 0
+    if (parsed.protocol === 'http:')
+      return parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1'
+    return false
+  }
+  catch {
+    return false
+  }
+}
 
 export function buildReleaseManifestUrls(options: ReleaseManifestLocation): string[] {
   const branch = options.branch ?? 'release-meta'
   const file = options.file ?? 'studio-latest.json'
-  return [
-    `https://cdn.jsdelivr.net/gh/${options.repo}@${branch}/${file}`,
-    `https://raw.githubusercontent.com/${options.repo}/${branch}/${file}`,
-  ]
+  const urls: string[] = []
+
+  const cleanBase = options.baseUrl?.trim().replace(/\/+$/, '')
+  if (cleanBase)
+    urls.push(`${cleanBase}/${file}`)
+
+  const repo = options.repo?.trim()
+  if (repo) {
+    urls.push(
+      `https://cdn.jsdelivr.net/gh/${repo}@${branch}/${file}`,
+      `https://raw.githubusercontent.com/${repo}/${branch}/${file}`,
+    )
+  }
+
+  return [...new Set(urls)]
 }
 
 export function detectDesktopPlatform(userAgent?: string): DesktopPlatform {
@@ -82,7 +115,7 @@ function parseReleaseAsset(input: unknown): AppReleaseAsset | null {
   const raw = input as Record<string, unknown>
   if (
     !isNonEmptyString(raw.name)
-    || !isNonEmptyString(raw.url)
+    || !isSafeHttpUrl(raw.url)
     || typeof raw.size !== 'number'
     || !Number.isFinite(raw.size)
     || raw.size < 0
@@ -110,9 +143,9 @@ export function parseAppReleaseManifest(input: unknown): AppReleaseManifestV1 | 
     || !isNonEmptyString(raw.version)
     || typeof raw.prerelease !== 'boolean'
     || !isNonEmptyString(raw.publishedAt)
-    || !isNonEmptyString(raw.homepage)
-    || !isNonEmptyString(raw.releaseUrl)
-    || !isNonEmptyString(raw.checksumsUrl)
+    || !isSafeHttpUrl(raw.homepage)
+    || !isSafeHttpUrl(raw.releaseUrl)
+    || !isSafeHttpUrl(raw.checksumsUrl)
     || !raw.assets
     || typeof raw.assets !== 'object'
     || Array.isArray(raw.assets)
@@ -126,6 +159,9 @@ export function parseAppReleaseManifest(input: unknown): AppReleaseManifestV1 | 
     if (parsed)
       assets[key] = parsed
   }
+
+  if (Object.keys(assets).length === 0)
+    return null
 
   return {
     schemaVersion: 1,
@@ -234,29 +270,53 @@ export async function fetchAppReleaseManifest(
     return null
 
   const urls = buildReleaseManifestUrls(options)
-  const timeoutMs = options.timeoutMs ?? 6000
+  if (urls.length === 0)
+    return null
 
-  for (const url of urls) {
-    const controller = options.signal ? null : new AbortController()
-    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null
+  const file = options.file ?? SAIER_RELEASE_FILE
+  const expectedPrerelease = options.expectedPrerelease ?? (!file.toLowerCase().includes('prerelease') ? false : undefined)
+  const perRequestTimeoutMs = options.timeoutMs ?? 6000
+  const totalTimeoutMs = options.totalTimeoutMs ?? 8000
+  const deadline = Date.now() + totalTimeoutMs
+
+  for (let i = 0; i < urls.length; i += 1) {
+    const url = urls[i]
+    if (!url || options.signal?.aborted)
+      break
+    const remainingMs = deadline - Date.now()
+    if (remainingMs <= 0)
+      break
+
+    const remainingUrls = urls.length - i
+    const fairBudgetMs = Math.max(1, Math.floor(remainingMs / remainingUrls))
+    const attemptTimeoutMs = Math.min(perRequestTimeoutMs, fairBudgetMs)
+    const controller = new AbortController()
+    const onAbort = () => controller.abort(options.signal?.reason)
+    if (options.signal)
+      options.signal.addEventListener('abort', onAbort, { once: true })
+    const timer = setTimeout(() => controller.abort(), attemptTimeoutMs)
+
     try {
       const response = await fetcher(url, {
         headers: { accept: 'application/json' },
-        signal: options.signal ?? controller?.signal,
+        signal: controller.signal,
       })
       if (!response.ok)
         continue
       const data: unknown = await response.json()
       const parsed = parseAppReleaseManifest(data)
-      if (parsed)
-        return parsed
+      if (!parsed)
+        continue
+      if (expectedPrerelease !== undefined && parsed.prerelease !== expectedPrerelease)
+        continue
+      return parsed
     }
     catch {
       // Try next fallback URL cleanly.
     }
     finally {
-      if (timer)
-        clearTimeout(timer)
+      clearTimeout(timer)
+      options.signal?.removeEventListener('abort', onAbort)
     }
   }
   return null

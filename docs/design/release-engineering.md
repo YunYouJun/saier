@@ -2,7 +2,7 @@
 
 > **Scope**: Applies to `Saier Studio` and reusable across YunLeFun desktop/CLI applications distributed alongside web editions.
 
-This document standardizes how multi-platform desktop builds, release tags, static landing-page download manifests, media encoder dependencies, and unsigned MVP onboarding are structured so new apps or new versions require zero landing-page rebuilds or brittle URL hardcoding.
+This document standardizes how multi-platform desktop builds, release tags, object-storage CDN distribution (`https://dl.yunle.fun`), static landing-page download manifests, media encoder dependencies, and unsigned MVP onboarding are structured so new apps or new versions require zero landing-page rebuilds or brittle URL hardcoding.
 
 ---
 
@@ -10,55 +10,110 @@ This document standardizes how multi-platform desktop builds, release tags, stat
 
 Separate npm library releases from desktop/native binary releases by tag namespace:
 
-| Track                | Tag pattern                       | Triggered workflow                     | Purpose                                                       |
-| -------------------- | --------------------------------- | -------------------------------------- | ------------------------------------------------------------- |
-| Web / npm packages   | `v*` (e.g. `v0.1.6`)              | `.github/workflows/release.yml`        | Publishes `@saier/*` & `saier` to npm                         |
-| Native desktop / CLI | `<app>-v*` (e.g. `studio-v0.1.0`) | `.github/workflows/studio-release.yml` | Builds macOS / Windows / CLI bundles & updates `release-meta` |
+| Track                | Tag pattern                       | Triggered workflow                     | Purpose                                                                 |
+| -------------------- | --------------------------------- | -------------------------------------- | ----------------------------------------------------------------------- |
+| Web / npm packages   | `v*` (e.g. `v0.1.6`)              | `.github/workflows/release.yml`        | Publishes `@saier/*` & `saier` to npm                                   |
+| Native desktop / CLI | `<app>-v*` (e.g. `studio-v0.1.0`) | `.github/workflows/studio-release.yml` | Builds macOS / Windows / CLI bundles, publishes to R2 + GitHub Releases |
 
-**Pre-release rule**: Always inspect the stripped SemVer version (`version = tag.removeprefix("studio-v")`), **not** the raw tag string, when deciding `prerelease`: `"-" in version` correctly treats `studio-v0.1.0` as stable (`false`) and `studio-v0.2.0-beta.1` as prerelease (`true`).
+- **Workflow trigger isolation**: `.github/workflows/studio-release.yml` triggers only on `studio-v*` tags (never `v*`), and `publish-release` runs only on `push` to `refs/tags/studio-v*` in `YunYouJun/saier` (`workflow_dispatch` builds artifacts for verification without publishing production pointers).
+- **Job-level serialization**: `publish-release` uses `concurrency: { group: studio-release-publish, cancel-in-progress: false }` to prevent concurrent tag runs from racing on channel pointer updates or canceling an in-flight upload (avoid pushing more than two release tags back-to-back because GitHub Actions retains at most one pending job per concurrency group).
+- **Strict SemVer 2.0.0 pre-release rule**: `scripts/generate-release-manifest.ts` (`parseSemVer` / `isPrereleaseVersion`) strips `studio-v` / `v` first, then strips `+build` metadata, and finally splits `-prerelease`. That prevents build tags such as `studio-v1.2.3+build-1` from being misclassified as pre-releases.
 
 ---
 
-## 2. Manifest Contract (`app-release-manifest.v1`) & `release-meta` Branch
+## 2. Manifest Contract (`app-release-manifest.v1`) & `https://dl.yunle.fun/saier/` Architecture
 
 Never hardcode `/releases/latest/download/...` on repositories that also publish `v*` npm releases (GitHub switches `latest` to npm tags whenever an npm release occurs).
 
-Instead, `publish-release` runs `scripts/generate-release-manifest.py` against the collected `release-assets/` directory and writes:
+### Object Storage Layout (`https://dl.yunle.fun/saier/`)
 
-1. `SHA256SUMS.txt` (sorted SHA-256 digests)
-2. `studio-latest.json` (conforming to `schemas/app-release-manifest.v1.json`)
+Primary binary and manifest distribution lives in Cloudflare R2 behind the custom domain `https://dl.yunle.fun`:
 
-Both files are attached to the GitHub Release **and** committed to the orphan `release-meta` branch:
+```text
+saier/
+  studio-latest.json                  # Floating stable pointer (Cache-Control: public, max-age=300, stale-while-revalidate=60)
+  studio-prerelease.json              # Floating prerelease pointer (Cache-Control: public, max-age=300, stale-while-revalidate=60)
+  studio-v0.1.0/                      # Immutable per-tag directory (Cache-Control: public, max-age=31536000, immutable, no-transform)
+    Saier-Studio-macos-arm64.dmg
+    Saier-Studio-macos-arm64.zip
+    Saier-Studio-windows-x86_64.zip
+    saier-studio-cli-linux-x86_64.tar.gz
+    saier-studio-cli-windows-x86_64.zip
+    saier-studio-blender-bridge.zip
+    SHA256SUMS.txt
+    studio-latest.json                # Immutable snapshot for studio-v0.1.0
+```
 
-- Stable tag (`studio-v0.1.0`): writes `studio-latest.json` and `SHA256SUMS.txt`
-- Pre-release tag (`studio-v0.2.0-beta.1`): writes `studio-prerelease.json` (leaves `studio-latest.json` untouched)
+Key design invariants implemented by `scripts/generate-release-manifest.ts` and `scripts/publish-release-r2.ts`:
+
+1. **Single channel pointer (no floating `SHA256SUMS.txt`)**: Only `saier/studio-latest.json` (stable) or `saier/studio-prerelease.json` (prerelease) is updated as a floating pointer. `SHA256SUMS.txt` is stored strictly inside the immutable `saier/<tag>/SHA256SUMS.txt` directory and referenced via `manifest.checksumsUrl` so checksum files can never drift out of sync with binaries during concurrent or staggered fetches.
+2. **Immutable overwrite protection**:
+   - All objects under `saier/<tag>/*` are uploaded with `Cache-Control: public, max-age=31536000, immutable, no-transform` using conditional create (`--if-none-match "*"`); `no-transform` prevents Cloudflare CDN compression from stripping `Content-Length` on text files such as `SHA256SUMS.txt`.
+   - On retries, existing objects are checked against local SHA-256 digests (`headObject` + `getObjectSha256` / size & ETag). Identical bytes are skipped idempotently; any mismatch throws `ImmutabilityError` and aborts instead of overwriting a published tag (requiring a new version tag).
+   - For `saier/<tag>/studio-latest.json`, if an equivalent tag manifest already exists on R2 (same tag, version, prerelease flag, `checksumsUrl`, and asset digests), the publisher reuses the remote JSON verbatim—preserving the original `publishedAt` timestamp so retries stay byte-identical.
+3. **Public availability gate before pointer promotion**: Before advancing `studio-latest.json` / `studio-prerelease.json`, `publish-release-r2.ts` sends `HEAD` requests (with short retry backoff) to every public asset URL and `checksumsUrl`, asserting HTTP `200` and matching `Content-Length`. Any failure aborts before touching the channel pointer.
+4. **Monotonic SemVer channel promotion**: Channel pointers are read via `getObjectWithEtag` and compared with `compareSemVer`:
+   - Older versions (`cmp < 0`) never downgrade the pointer (`reason: 'stale-version'`).
+   - Same version + same tag (`cmp === 0`) is idempotently skipped after verifying asset digests.
+   - Newer versions (`cmp > 0`) update the pointer conditionally via `--if-match <etag>` (or `--if-none-match "*"` when creating for the first time) with `Cache-Control: public, max-age=300, stale-while-revalidate=60`.
+5. **Dual-manifest true fallback**: `publish-release` generates two independent manifests with `--require-all-rules`:
+   - `release-assets/studio-latest.json` (GitHub Release download URLs) → attached to the GitHub Release and pushed to the transitional `release-meta` branch.
+   - `r2-meta/studio-latest.json` (`--base-url "https://dl.yunle.fun/saier/${TAG}"`) → uploaded to R2.
+     Because each manifest's `assets.*.url` and `checksumsUrl` point to that channel's own origin, a fallback consumer reading the GitHub manifest truly downloads binaries from GitHub rather than circularly pointing back to R2.
+
+### Cloudflare R2, CORS, Cache Rules & AWS CLI v2 Compatibility
+
+- **R2 Bucket CORS**: Configure the bucket CORS policy with `AllowedOrigins: ["*"]`, `AllowedMethods: ["GET", "HEAD"]`, `AllowedHeaders: ["*"]`, and `ExposeHeaders: ["Content-Length", "Content-Type", "ETag"]` so browser apps (`https://saier.yunle.fun`, `https://www.yunle.fun`, `https://saier.pages.dev`, and localhost previews) can fetch `studio-latest.json` and `SHA256SUMS.txt` without origin lock-in.
+- **Cloudflare Cache Rules**:
+  - Match `http.host eq "dl.yunle.fun"` and path matching `/saier/studio-v*/*`: honor origin `Cache-Control` (`immutable`, 1 year edge + browser TTL).
+  - Match `/saier/studio-latest.json` and `/saier/studio-prerelease.json`: respect origin `Cache-Control` (`max-age=300, stale-while-revalidate=60`) and do **not** override with a multi-day "Cache Everything" edge TTL, ensuring desktop clients and `/download` pick up new releases within ~5 minutes.
+- **AWS CLI v2 compatibility with R2 / S3**: `publish-release-r2.ts` and `.github/workflows/studio-release.yml` enforce:
+  - `AWS_DEFAULT_REGION=auto` (unless explicitly overridden by the caller)
+  - `AWS_REQUEST_CHECKSUM_CALCULATION=when_required`
+  - `AWS_RESPONSE_CHECKSUM_VALIDATION=when_required`
+    This avoids AWS CLI v2 (>= 2.23) sending unsupported flexible trailing checksum headers against Cloudflare R2 and S3-compatible stores.
+
+### GitHub Secrets & Variables
+
+Configure these repository secrets in GitHub (`Settings -> Secrets and variables -> Actions`):
+
+| Name                           | Kind     | Purpose                                                                                       |
+| ------------------------------ | -------- | --------------------------------------------------------------------------------------------- |
+| `RELEASE_S3_ENDPOINT`          | Secret   | R2 S3 API endpoint, e.g. `https://<account_id>.r2.cloudflarestorage.com`                      |
+| `RELEASE_S3_BUCKET`            | Secret   | Target R2 / S3 bucket name                                                                    |
+| `RELEASE_S3_ACCESS_KEY_ID`     | Secret   | Scoped R2 API token Access Key ID (object read/write on the release bucket only)              |
+| `RELEASE_S3_SECRET_ACCESS_KEY` | Secret   | Scoped R2 API token Secret Access Key                                                         |
+| `RELEASE_REQUIRE_R2`           | Variable | Optional (`'true'`): fail if `RELEASE_S3_*` secrets are missing (partial secrets always fail) |
+| `RELEASE_DISABLE_GIT_META`     | Variable | Optional (`'true'`): stop pushing manifests to the transitional `release-meta` branch         |
+
+### Transitional `release-meta` Retirement Plan
+
+During migration, `publish-release` dual-publishes to R2 and the `release-meta` branch (protected by SemVer monotonic checks). Once the first R2 release (`studio-v*`) succeeds and `dl.yunle.fun/saier/studio-latest.json` is verified end-to-end:
+
+1. Confirm `site/` and `crates/saier-studio` updater builds default to `https://dl.yunle.fun/saier/studio-latest.json`.
+2. Set GitHub repository variable `RELEASE_DISABLE_GIT_META=true` (and optionally `RELEASE_REQUIRE_R2=true`).
+3. Delete the legacy `origin/release-meta` branch after old client versions have updated.
+
+### Future Zero-Code Switch to Tencent Cloud COS / EdgeOne
+
+Because `publish-release-r2.ts` uses standard S3 APIs (`aws s3api`) and consumers read `https://dl.yunle.fun/saier/studio-latest.json`, migrating storage/CDN from Cloudflare R2 to Tencent Cloud COS + EdgeOne requires **zero client or landing-page code changes**—swap `RELEASE_S3_ENDPOINT`, `RELEASE_S3_BUCKET`, credentials, and DNS/CDN origin.
+
+> **Precondition for zero-code switching**: The target CDN/origin must preserve the exact public hostname (`dl.yunle.fun`), object path layout (`/saier/<tag>/<asset>` and `/saier/studio-latest.json`), identical artifact bytes/SHA-256 digests, and HTTP response contract (`200` with `Content-Length`, `Content-Type`, CORS headers, and `Cache-Control`).
 
 ### Reusing in Static Landing Pages (`www.yunle.fun/apps/<app>`)
 
-Consume the manifest via jsDelivr first (CDN-cached, no GitHub API 60 req/hr limit) with `raw.githubusercontent.com` as automatic fallback, implemented in `site/app/utils/appReleaseManifest.ts` and `site/app/composables/useAppRelease.ts`:
+Consume `https://dl.yunle.fun/saier/studio-latest.json` first, with transitional `release-meta` mirrors (jsDelivr / `raw.githubusercontent.com`) as fallback, implemented in `site/app/utils/appReleaseManifest.ts` and `site/app/composables/useAppRelease.ts`:
 
-```ts
-import { useAppRelease } from '~/composables/useAppRelease'
-
-const { load, manifest, recommendedAsset, versionLabel } = useAppRelease({
-  repo: 'YunYouJun/saier',
-  branch: 'release-meta',
-  file: 'studio-latest.json',
-})
-```
-
-- Primary CDN URL: `https://cdn.jsdelivr.net/gh/YunYouJun/saier@release-meta/studio-latest.json`
-- Fallback Raw URL: `https://raw.githubusercontent.com/YunYouJun/saier/release-meta/studio-latest.json`
+- Primary CDN URL: `https://dl.yunle.fun/saier/studio-latest.json`
+- Transitional mirror URLs: `https://cdn.jsdelivr.net/gh/YunYouJun/saier@release-meta/studio-latest.json` and `https://raw.githubusercontent.com/YunYouJun/saier/release-meta/studio-latest.json`
 - Fallback UI CTA URL when offline: `https://github.com/YunYouJun/saier/releases`
-
-When migrating binaries to COS / R2 / self-hosted CDN later, only update `--base-url` / `url` inside the manifest generator; landing pages and desktop auto-updaters need zero code changes.
 
 ### Desktop Auto-Updater & Manual Off Switch (`crates/saier-studio/src/updater.rs`)
 
 Saier Studio desktop builds consume `studio-latest.json` natively on startup using zero extra Cargo dependencies:
 
-- **Version propagation**: `scripts/bundle-windows-studio.ps1` and `scripts/bundle-macos-studio.sh` pass `SAIER_STUDIO_VERSION` at compile time (`saier_studio::app_version()`), while `build.rs` embeds it into Windows `VERSIONINFO`.
-- **Silent fetch & SHA-256 verification**: Manifest lookup tries jsDelivr first with `raw.githubusercontent.com` fallback; downloads stream to `<app_data_dir>/updates/<version>/<asset>.part`, verify the manifest's 64-char SHA-256 hex digest with pure-Rust FIPS 180-4 hashing before renaming, and launch the verified `.exe` installer / `.dmg` image on user action.
+- **Version propagation**: `scripts/bundle-windows-studio.ps1`, `scripts/bundle-macos-studio.sh`, and `.github/workflows/studio-release.yml` pass `SAIER_STUDIO_VERSION` at compile time (`saier_studio::app_version()`), while `build.rs` embeds it into Windows `VERSIONINFO`.
+- **Silent fetch & SHA-256 verification**: Manifest lookup tries `https://dl.yunle.fun/saier/studio-latest.json` first (with transitional `release-meta` mirror fallback); downloads stream to `<app_data_dir>/updates/<version>/<asset>.part`, verify the manifest's 64-char SHA-256 hex digest with pure-Rust FIPS 180-4 hashing before renaming, and launch the verified `.exe` installer / `.dmg` image on user action.
 - **Manual off switch**: Users can disable automatic startup update checks in **Settings -> Software Updates** (`auto_check_updates: false` persisted in `<app_data_dir>/preferences.json`) or directly from the update banner (**Disable Auto-Check**), or override via `SAIER_DISABLE_AUTO_UPDATE=1`. Manual **Check for Updates** always remains available on demand.
 
 ---
@@ -103,4 +158,4 @@ Every release body should state first-launch steps clearly until Developer ID / 
 
 1. Verify `CI` and `Rust` workflows pass green on `main`.
 2. Run a `workflow_dispatch` dry-run on `main` to confirm cross-OS builds (especially `windows-studio` and `macos-studio`).
-3. Push the annotated `<app>-vX.Y.Z` tag and confirm both the GitHub Release assets and `release-meta/<manifest>` updated cleanly.
+3. Push the annotated `<app>-vX.Y.Z` tag and confirm R2 (`https://dl.yunle.fun/saier/<tag>/*` + `studio-latest.json`) and GitHub Release assets updated cleanly.

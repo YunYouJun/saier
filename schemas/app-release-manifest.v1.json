@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://saier.yunyoujun.cn/schemas/app-release-manifest.v1.json",
   "title": "Saier App Release Manifest v1",
-  "description": "Cross-project release manifest contract published on the release-meta branch and consumed by static landing pages (www.yunle.fun/apps/<app>) and desktop auto-updaters.",
+  "description": "Cross-project release manifest contract published to object storage (e.g. https://dl.yunle.fun/saier/studio-latest.json, with transitional release-meta branch fallback) and consumed by static landing pages (www.yunle.fun/apps/<app>) and desktop auto-updaters.",
   "type": "object",
   "required": [
     "schemaVersion",

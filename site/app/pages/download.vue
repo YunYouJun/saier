@@ -11,6 +11,7 @@ import {
   formatAssetSize,
   listReleaseDownloads,
   SAIER_HOMEPAGE_URL,
+  SAIER_RELEASE_BASE_URL,
   SAIER_RELEASE_FILE,
   SAIER_RELEASE_REPO,
   SAIER_RELEASES_URL,
@@ -41,6 +42,7 @@ const {
   recommendedAsset,
   versionLabel,
 } = useAppRelease({
+  baseUrl: SAIER_RELEASE_BASE_URL,
   repo: SAIER_RELEASE_REPO,
   file: SAIER_RELEASE_FILE,
 })

@@ -7,6 +7,7 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_MANIFEST_URLS: &[&str] = &[
+    "https://dl.yunle.fun/saier/studio-latest.json",
     "https://cdn.jsdelivr.net/gh/YunYouJun/saier@release-meta/studio-latest.json",
     "https://raw.githubusercontent.com/YunYouJun/saier/release-meta/studio-latest.json",
 ];
@@ -120,19 +121,35 @@ pub enum UpdateJobEvent {
     },
 }
 
+fn resolve_manifest_urls(override_url: Option<&str>) -> (Vec<String>, bool) {
+    if let Some(custom) = override_url {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return (vec![trimmed.to_owned()], false);
+        }
+    }
+    (
+        DEFAULT_MANIFEST_URLS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
+        true,
+    )
+}
+
+fn is_default_manifest_url_list(urls: &[String]) -> bool {
+    urls.len() == DEFAULT_MANIFEST_URLS.len()
+        && urls
+            .iter()
+            .zip(DEFAULT_MANIFEST_URLS.iter())
+            .all(|(a, b)| a == b)
+}
+
 /// Returns the manifest URLs to query in priority order.
 #[must_use]
 pub fn manifest_urls() -> Vec<String> {
-    if let Ok(custom) = std::env::var("SAIER_UPDATE_MANIFEST_URL") {
-        let trimmed = custom.trim();
-        if !trimmed.is_empty() {
-            return vec![trimmed.to_owned()];
-        }
-    }
-    DEFAULT_MANIFEST_URLS
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect()
+    let custom = std::env::var("SAIER_UPDATE_MANIFEST_URL").ok();
+    resolve_manifest_urls(custom.as_deref()).0
 }
 
 /// Returns `true` when automatic update checks are disabled via `SAIER_DISABLE_AUTO_UPDATE`.
@@ -206,6 +223,9 @@ pub fn parse_release_manifest(raw: &str) -> Result<ReleaseManifestV1, String> {
             && is_safe_http_url(&asset.url)
             && is_valid_sha256_hex(&asset.sha256)
     });
+    if manifest.assets.is_empty() {
+        return Err("manifest contains no valid release assets".to_owned());
+    }
     Ok(manifest)
 }
 
@@ -499,19 +519,50 @@ pub fn fetch_url_text(url: &str) -> Result<String, String> {
     }
 }
 
-/// Fetches and validates the first reachable release manifest from `urls`.
-pub fn fetch_manifest(urls: &[String]) -> Result<ReleaseManifestV1, String> {
+fn url_expects_prerelease(url: &str) -> bool {
+    let base = url.split(['?', '#']).next().unwrap_or(url);
+    base.ends_with("-prerelease.json")
+}
+
+pub(crate) fn fetch_manifest_with<F>(
+    urls: &[String],
+    enforce_stable_channel: bool,
+    mut fetcher: F,
+) -> Result<ReleaseManifestV1, String>
+where
+    F: FnMut(&str) -> Result<String, String>,
+{
     if urls.is_empty() {
         return Err("no update manifest URLs configured".to_owned());
     }
     let mut last_err = String::from("no manifest URL succeeded");
     for url in urls {
-        match fetch_url_text(url).and_then(|raw| parse_release_manifest(&raw)) {
+        if !is_safe_http_url(url) {
+            last_err = format!("refused unsafe update URL: {url}");
+            continue;
+        }
+        let allow_prerelease = !enforce_stable_channel || url_expects_prerelease(url);
+        let result = fetcher(url)
+            .and_then(|raw| parse_release_manifest(&raw))
+            .and_then(|manifest| {
+                if !allow_prerelease && manifest.prerelease {
+                    Err("manifest is marked prerelease on a stable channel".to_owned())
+                } else {
+                    Ok(manifest)
+                }
+            });
+        match result {
             Ok(manifest) => return Ok(manifest),
             Err(err) => last_err = err,
         }
     }
     Err(last_err)
+}
+
+/// Fetches and validates the first reachable release manifest from `urls`.
+pub fn fetch_manifest(urls: &[String]) -> Result<ReleaseManifestV1, String> {
+    let enforce_stable_channel = is_default_manifest_url_list(urls);
+    fetch_manifest_with(urls, enforce_stable_channel, fetch_url_text)
 }
 
 pub(crate) fn download_url_to_path_with_timeout(
@@ -853,5 +904,183 @@ mod tests {
         assert_eq!(format_byte_size(512), "512 B");
         assert_eq!(format_byte_size(2048), "2.0 KB");
         assert_eq!(format_byte_size(10 * 1024 * 1024), "10.0 MB");
+    }
+
+    #[test]
+    fn default_manifest_urls_follow_priority_order_and_pass_safety_check() {
+        assert_eq!(
+            DEFAULT_MANIFEST_URLS,
+            &[
+                "https://dl.yunle.fun/saier/studio-latest.json",
+                "https://cdn.jsdelivr.net/gh/YunYouJun/saier@release-meta/studio-latest.json",
+                "https://raw.githubusercontent.com/YunYouJun/saier/release-meta/studio-latest.json",
+            ]
+        );
+        for url in DEFAULT_MANIFEST_URLS {
+            assert!(is_safe_http_url(url), "expected safe URL: {url}");
+        }
+        assert!(is_safe_http_url("http://127.0.0.1:8080/studio-latest.json"));
+        assert!(is_safe_http_url("http://localhost:3000/studio-latest.json"));
+        assert!(!is_safe_http_url("javascript:alert(1)"));
+        assert!(!is_safe_http_url("data:text/plain,hello"));
+        assert!(!is_safe_http_url(
+            "http://dl.yunle.fun/saier/studio-latest.json"
+        ));
+        assert!(!is_safe_http_url(
+            "https://dl.yunle.fun/saier/studio latest.json"
+        ));
+    }
+
+    #[test]
+    fn parse_release_manifest_rejects_empty_assets_and_unsafe_urls() {
+        let empty_assets = r#"{
+  "schemaVersion": 1,
+  "product": "Saier Studio",
+  "tag": "studio-v0.2.0",
+  "version": "0.2.0",
+  "prerelease": false,
+  "publishedAt": "2026-12-08T00:00:00Z",
+  "homepage": "https://www.yunle.fun/apps/saier",
+  "releaseUrl": "https://github.com/YunYouJun/saier/releases/tag/studio-v0.2.0",
+  "checksumsUrl": "https://github.com/YunYouJun/saier/releases/download/studio-v0.2.0/SHA256SUMS.txt",
+  "assets": {}
+}"#;
+        assert!(parse_release_manifest(empty_assets).is_err());
+
+        let only_unsafe_assets = format!(
+            r#"{{
+  "schemaVersion": 1,
+  "product": "Saier Studio",
+  "tag": "studio-v0.2.0",
+  "version": "0.2.0",
+  "prerelease": false,
+  "publishedAt": "2026-12-08T00:00:00Z",
+  "homepage": "https://www.yunle.fun/apps/saier",
+  "releaseUrl": "https://github.com/YunYouJun/saier/releases/tag/studio-v0.2.0",
+  "checksumsUrl": "https://github.com/YunYouJun/saier/releases/download/studio-v0.2.0/SHA256SUMS.txt",
+  "assets": {{
+    "jsAsset": {{
+      "name": "Saier.exe",
+      "url": "javascript:alert(1)",
+      "size": 100,
+      "sha256": "{SAMPLE_SHA256}"
+    }},
+    "httpAsset": {{
+      "name": "Saier.dmg",
+      "url": "http://example.com/Saier.dmg",
+      "size": 100,
+      "sha256": "{SAMPLE_SHA256}"
+    }}
+  }}
+}}"#
+        );
+        assert!(parse_release_manifest(&only_unsafe_assets).is_err());
+
+        let js_homepage = sample_manifest_json()
+            .replace("https://www.yunle.fun/apps/saier", "javascript:alert(1)");
+        assert!(parse_release_manifest(&js_homepage).is_err());
+
+        let http_checksums = sample_manifest_json().replace(
+            "https://github.com/YunYouJun/saier/releases/download/studio-v0.2.0/SHA256SUMS.txt",
+            "http://example.com/SHA256SUMS.txt",
+        );
+        assert!(parse_release_manifest(&http_checksums).is_err());
+    }
+
+    #[test]
+    fn fetch_manifest_with_falls_back_on_corrupt_empty_and_prerelease_contamination() {
+        let urls: Vec<String> = DEFAULT_MANIFEST_URLS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+
+        let empty_assets_json = r#"{
+  "schemaVersion": 1,
+  "product": "Saier Studio",
+  "tag": "studio-v0.2.0",
+  "version": "0.2.0",
+  "prerelease": false,
+  "publishedAt": "2026-12-08T00:00:00Z",
+  "homepage": "https://www.yunle.fun/apps/saier",
+  "releaseUrl": "https://github.com/YunYouJun/saier/releases/tag/studio-v0.2.0",
+  "checksumsUrl": "https://github.com/YunYouJun/saier/releases/download/studio-v0.2.0/SHA256SUMS.txt",
+  "assets": {}
+}"#
+        .to_owned();
+
+        let mut queried = Vec::new();
+        let res = fetch_manifest_with(&urls, true, |url| {
+            queried.push(url.to_owned());
+            if url.contains("dl.yunle.fun") {
+                Ok("{corrupt-json".to_owned())
+            } else if url.contains("cdn.jsdelivr.net") {
+                Ok(empty_assets_json.clone())
+            } else {
+                Ok(sample_manifest_json())
+            }
+        })
+        .expect("should fall back to third URL");
+        assert_eq!(res.version, "0.2.0");
+        assert_eq!(queried, urls);
+
+        let prerelease_contaminated =
+            sample_manifest_json().replace("\"prerelease\": false", "\"prerelease\": true");
+        let mut queried_pre = Vec::new();
+        let res_pre = fetch_manifest_with(&urls, true, |url| {
+            queried_pre.push(url.to_owned());
+            if url.contains("dl.yunle.fun") {
+                Ok(prerelease_contaminated.clone())
+            } else {
+                Ok(sample_manifest_json())
+            }
+        })
+        .expect("should reject prerelease on stable URL and fall back");
+        assert!(!res_pre.prerelease);
+        assert_eq!(queried_pre, urls[..2]);
+
+        let prerelease_urls = vec!["https://dl.yunle.fun/saier/studio-prerelease.json".to_owned()];
+        let pre_ok = fetch_manifest_with(&prerelease_urls, true, |_| {
+            Ok(prerelease_contaminated.clone())
+        })
+        .expect("prerelease channel accepts prerelease manifest");
+        assert!(pre_ok.prerelease);
+    }
+
+    #[test]
+    fn custom_override_manifest_url_allows_prerelease_even_when_named_studio_latest() {
+        let (default_urls, default_enforce_stable) = resolve_manifest_urls(None);
+        assert!(default_enforce_stable);
+        assert!(is_default_manifest_url_list(&default_urls));
+
+        let prerelease_manifest = sample_manifest_json()
+            .replace(
+                "\"tag\": \"studio-v0.2.0\"",
+                "\"tag\": \"studio-v0.2.0-rc.1\"",
+            )
+            .replace("\"version\": \"0.2.0\"", "\"version\": \"0.2.0-rc.1\"")
+            .replace("\"prerelease\": false", "\"prerelease\": true");
+
+        // Built-in default list still rejects prerelease on stable URLs.
+        let default_err = fetch_manifest_with(&default_urls, default_enforce_stable, |_| {
+            Ok(prerelease_manifest.clone())
+        })
+        .expect_err("default stable channel must reject prerelease manifest");
+        assert!(default_err.contains("prerelease on a stable channel"));
+
+        // Explicit SAIER_UPDATE_MANIFEST_URL override (even if filename is studio-latest.json)
+        // disables stable-channel rejection so prerelease builds/snapshots can be tested.
+        let custom_url =
+            "https://github.com/YunYouJun/saier/releases/download/studio-v0.2.0-rc.1/studio-latest.json";
+        let (custom_urls, custom_enforce_stable) = resolve_manifest_urls(Some(custom_url));
+        assert!(!custom_enforce_stable);
+        assert!(!is_default_manifest_url_list(&custom_urls));
+        assert_eq!(custom_urls, vec![custom_url.to_owned()]);
+
+        let custom_ok = fetch_manifest_with(&custom_urls, custom_enforce_stable, |_| {
+            Ok(prerelease_manifest.clone())
+        })
+        .expect("explicit custom manifest URL must allow prerelease manifest");
+        assert!(custom_ok.prerelease);
+        assert_eq!(custom_ok.tag, "studio-v0.2.0-rc.1");
     }
 }

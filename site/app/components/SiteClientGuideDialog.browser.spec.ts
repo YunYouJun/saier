@@ -133,8 +133,13 @@ describe('site client guide dialog', () => {
     const { close, el } = mountDialog(fetchMock)
 
     await vi.waitFor(() => {
-      expect(fetchMock).toHaveBeenCalledTimes(2)
+      expect(fetchMock).toHaveBeenCalledTimes(3)
     })
+    expect(fetchMock.mock.calls.map(call => call[0])).toEqual([
+      'https://dl.yunle.fun/saier/studio-latest.json',
+      'https://cdn.jsdelivr.net/gh/YunYouJun/saier@release-meta/studio-latest.json',
+      'https://raw.githubusercontent.com/YunYouJun/saier/release-meta/studio-latest.json',
+    ])
     await nextTick()
 
     const primaryCta = el.querySelector<HTMLAnchorElement>('.site-client-guide__primary')

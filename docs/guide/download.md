@@ -8,12 +8,12 @@ title: 客户端下载 (Saier Studio)
 
 ## 官方下载入口
 
-| 入口                  | 地址                                                                          | 说明                                                                                           |
-| --------------------- | ----------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| **Web 客户端下载页**  | <https://saier.yunle.fun/download>                                            | 自动检测系统并展示当前版本的直链下载、文件大小与 SHA-256 摘要                                  |
-| **云乐坊应用主页**    | <https://www.yunle.fun/apps/saier>                                            | 产品介绍、更新亮点与推荐安装包入口                                                             |
-| **GitHub Releases**   | <https://github.com/YunYouJun/saier/releases>                                 | 查看所有 `studio-v*` 正式/预览版本、Release Notes 与完整资产列表                               |
-| **自动更新清单 JSON** | `https://cdn.jsdelivr.net/gh/YunYouJun/saier@release-meta/studio-latest.json` | `app-release-manifest.v1` 标准元数据（含 `raw.githubusercontent.com` 回退与 `SHA256SUMS.txt`） |
+| 入口                  | 地址                                            | 说明                                                                                                           |
+| --------------------- | ----------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| **Web 客户端下载页**  | <https://saier.yunle.fun/download>              | 自动检测系统并展示当前版本的直链下载、文件大小与 SHA-256 摘要                                                  |
+| **云乐坊应用主页**    | <https://www.yunle.fun/apps/saier>              | 产品介绍、更新亮点与推荐安装包入口                                                                             |
+| **自动更新清单 JSON** | `https://dl.yunle.fun/saier/studio-latest.json` | `app-release-manifest.v1` 主分发清单（Cloudflare R2 CDN 直连，并附各版本 `SHA256SUMS.txt` 与 GitHub 镜像回退） |
+| **GitHub Releases**   | <https://github.com/YunYouJun/saier/releases>   | 查看所有 `studio-v*` 正式/预览版本、Release Notes 与完整备用资产列表                                           |
 
 ::: tip 提示
 本仓库同时发布 npm 库（tag `v*`）与原生桌面端（tag `studio-v*`），请通过上方的下载页、Release Manifest 或 `studio-v*` 标签页获取桌面安装包，避免直接使用 `/releases/latest` 被 npm 发版覆盖。

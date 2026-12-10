@@ -1356,7 +1356,11 @@ fn imports_liwk_vector_strokes_and_pers_perspective_rulers() {
 
     // Vector layer composites visibly and supports vector editing operations
     let rgba = composite_roi(&snap, outcome.store.pool(), RectU32::new(0, 0, 64, 64));
-    assert!(rgba.chunks_exact(4).any(|px| px[0] > 180 && px[3] > 200));
+    assert!(rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|px| px[0] > 180 && px[3] > 200));
 
     let mut next_id = 500u64;
     let after_erase = erase_vector_strokes_at(
@@ -1579,7 +1583,9 @@ fn codex_m8_fixes_vector_budget_alpha_lock_pressure_arc_length_ruler_fallback_an
     );
     assert!(
         locked_rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|px| px[0] > 180 && px[3] > 200),
         "alpha-locked liwk layer must render existing strokes visibly"
     );

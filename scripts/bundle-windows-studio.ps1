@@ -6,7 +6,8 @@ param(
     [switch]$Installer,
     [switch]$Run,
     [string]$Version = '',
-    [string]$Sdl3Dir = ''
+    [string]$Sdl3Dir = '',
+    [string]$Sdl3Version = '3.4.22'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -56,20 +57,7 @@ try {
 
     if (-not $sdlLibDir) {
         New-Item -ItemType Directory -Force -Path $sdlCacheRoot | Out-Null
-        $zipUrl = $null
-        try {
-            $headers = @{ 'User-Agent' = 'saier-windows-bundler' }
-            $releaseInfo = Invoke-RestMethod -Uri 'https://api.github.com/repos/libsdl-org/SDL/releases/latest' -Headers $headers -TimeoutSec 15
-            $asset = $releaseInfo.assets | Where-Object { $_.name -match '^SDL3-devel-.*-VC\.zip$' } | Select-Object -First 1
-            if ($asset) {
-                $zipUrl = $asset.browser_download_url
-            }
-        } catch {
-            Write-Warning "GitHub API lookup failed ($($_.Exception.Message)); falling back to pinned SDL3 3.4.22 VC archive."
-        }
-        if (-not $zipUrl) {
-            $zipUrl = 'https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-devel-3.4.22-VC.zip'
-        }
+        $zipUrl = "https://github.com/libsdl-org/SDL/releases/download/release-$Sdl3Version/SDL3-devel-$Sdl3Version-VC.zip"
 
         $zipPath = Join-Path $sdlCacheRoot 'sdl3-vc.zip'
         Write-Host "Downloading SDL3 VC package: $zipUrl"

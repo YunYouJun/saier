@@ -2202,7 +2202,7 @@ fn nv12_bt709_conversion_and_bitrate_scaling_are_exact() {
     rgba8_to_nv12_bt709(&black, 4, 4, &mut nv12);
     assert_eq!(nv12.len(), 24);
     assert!(nv12[..16].iter().all(|&y| y == 16));
-    for uv in nv12[16..].chunks_exact(2) {
+    for uv in nv12[16..].as_chunks::<2>().0 {
         assert_eq!(uv, &[128, 128]);
     }
 
@@ -2210,7 +2210,7 @@ fn nv12_bt709_conversion_and_bitrate_scaling_are_exact() {
     let white = vec![255u8; 4 * 4 * 4];
     rgba8_to_nv12_bt709(&white, 4, 4, &mut nv12);
     assert!(nv12[..16].iter().all(|&y| y == 235));
-    for uv in nv12[16..].chunks_exact(2) {
+    for uv in nv12[16..].as_chunks::<2>().0 {
         assert_eq!(uv, &[128, 128]);
     }
 
@@ -2364,7 +2364,7 @@ fn windows_media_foundation_exports_valid_faststart_h264_mp4_1080p_and_4k() {
         let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
         for (y, row) in buf.chunks_exact_mut((w as usize) * 4).enumerate() {
             let cy = (y as u32).wrapping_add(u32::from(phase)) as u8;
-            for (x, px) in row.chunks_exact_mut(4).enumerate() {
+            for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 px[0] = (x as u32).wrapping_add(u32::from(phase)) as u8;
                 px[1] = cy;
                 px[2] = 220u8.saturating_sub(phase.wrapping_mul(10));
@@ -2421,7 +2421,7 @@ fn windows_media_foundation_exports_valid_faststart_h264_mp4_1080p_and_4k() {
     let mut png_bytes_vec = Vec::with_capacity(60);
     for idx in 0..60u8 {
         let mut rgba = vec![idx.wrapping_mul(4); 64 * 64 * 4];
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
         let mut buf = Vec::new();

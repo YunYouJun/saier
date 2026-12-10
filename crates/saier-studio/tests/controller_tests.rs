@@ -4831,7 +4831,9 @@ fn import_sai2_vector_ruler_selection_and_thumbnail_invalidation() {
         .expect("RedFill thumbnail should render");
     assert!(
         thumb
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|px| px[0] > 200 && px[1] < 25 && px[2] < 25 && px[3] > 200),
         "thumbnail cache should be invalidated on same-size import"
     );
@@ -5180,11 +5182,15 @@ fn m6_03_filter_selection_invalidation_thin_stroke_downsample_undo_transform_and
         512,
     );
     let stroke_px_count = thin_screen
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|px| px[3] > 0 && px[0] < 245)
         .count();
     let base_dark_count = base_screen
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|px| px[3] > 0 && px[0] < 245)
         .count();
     assert!(

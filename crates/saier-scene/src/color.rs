@@ -323,7 +323,7 @@ pub fn reencode_srgb_rgba8_to_gamut(rgba: &mut [u8], gamut: ColorGamut) {
     if matches!(gamut, ColorGamut::Srgb | ColorGamut::DisplayP3) {
         return;
     }
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         px[0] = linear_to_encoded_u8_gamut(srgb_u8_to_linear(px[0]), gamut);
         px[1] = linear_to_encoded_u8_gamut(srgb_u8_to_linear(px[1]), gamut);
         px[2] = linear_to_encoded_u8_gamut(srgb_u8_to_linear(px[2]), gamut);
@@ -537,7 +537,9 @@ fn parse_desc_tag(tag_bytes: &[u8]) -> Option<String> {
             let str_off = read_be_u32(tag_bytes, 24)? as usize;
             let raw = tag_bytes.get(str_off..(str_off + str_len).min(tag_bytes.len()))?;
             let units: Vec<u16> = raw
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| u16::from_be_bytes([c[0], c[1]]))
                 .collect();
             let text = String::from_utf16_lossy(&units)

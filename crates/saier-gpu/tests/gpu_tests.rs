@@ -3029,7 +3029,7 @@ fn gpu_color_management_display_p3_and_cmyk_soft_proof_parity() {
 
     // Neon green in Display P3 [0, 255, 0] -> outside sRGB; DisplayP3 output passes it intact while sRGB output clamps/shifts red channel upward.
     let mut rgba = vec![0u8; (cw * ch * 4) as usize];
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         px[0] = 0;
         px[1] = 255;
         px[2] = 0;
@@ -3077,7 +3077,7 @@ fn gpu_color_management_display_p3_and_cmyk_soft_proof_parity() {
         ..SoftProofConfig::default()
     };
     let mut blue_rgba = vec![0u8; (cw * ch * 4) as usize];
-    for px in blue_rgba.chunks_exact_mut(4) {
+    for px in blue_rgba.as_chunks_mut::<4>().0 {
         px[0] = 0;
         px[1] = 60;
         px[2] = 255;

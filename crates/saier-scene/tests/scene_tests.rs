@@ -1234,7 +1234,7 @@ fn area_downsampler_preserves_offset_thin_lineart_and_is_halo_free() {
         }
     }
     let edge_down = downsample_rgba8_area(&edge, 32, 32, 16, 16);
-    for px in edge_down.chunks_exact(4) {
+    for px in edge_down.as_chunks::<4>().0 {
         if px[3] > 0 {
             assert!(
                 px[0] >= 254 && px[1] >= 254 && px[2] >= 254,
@@ -1252,7 +1252,7 @@ fn area_downsampler_preserves_offset_thin_lineart_and_is_halo_free() {
     let mut tiles = BTreeMap::new();
     tiles.insert(TileCoord { x: 0, y: 0 }, pool.insert(tile).unwrap());
     let thumb = build_tiles_thumbnail_rgba8_area(&tiles, &pool, 256, 256, 48, 48);
-    let covered = thumb.chunks_exact(4).filter(|p| p[3] > 0).count();
+    let covered = thumb.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
     assert!(
         covered >= 35,
         "1px diagonal dropped in layer thumbnail: covered={covered}"

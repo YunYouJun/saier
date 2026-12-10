@@ -1159,7 +1159,12 @@ fn dabs_dirty_bounds(dabs: &[GpuLiveDab], canvas_w: u32, canvas_h: u32) -> Optio
 fn premultiply_srgb_rgba8(rgba: &[u8], out: &mut Vec<u8>) {
     out.clear();
     out.resize(rgba.len(), 0);
-    for (src, dst) in rgba.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+    for (src, dst) in rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<4>().0.iter_mut())
+    {
         let a = src[3];
         if a == 255 {
             dst.copy_from_slice(src);
@@ -3772,7 +3777,7 @@ impl PresentRenderer {
             let start = row * padded_bpr as usize;
             let row_slice = &mapped[start..start + unpadded_bpr as usize];
             if is_bgra {
-                for px in row_slice.chunks_exact(4) {
+                for px in row_slice.as_chunks::<4>().0 {
                     rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
                 }
             } else {

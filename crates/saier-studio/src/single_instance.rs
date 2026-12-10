@@ -808,9 +808,22 @@ mod tests {
         assert!(rel_resolved.ends_with("Cargo.toml"));
         assert!(!rel_resolved.to_string_lossy().starts_with(r"\\?\"));
 
-        let verbatim = Path::new(r"\\?\C:\Art\..\Paint\demo.saier");
-        let resolved = resolve_open_path_for_forwarding(verbatim);
-        assert_eq!(resolved, PathBuf::from(r"C:\Paint\demo.saier"));
+        #[cfg(target_os = "windows")]
+        {
+            let verbatim = Path::new(r"\\?\C:\Art\..\Paint\demo.saier");
+            let resolved = resolve_open_path_for_forwarding(verbatim);
+            assert_eq!(resolved, PathBuf::from(r"C:\Paint\demo.saier"));
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let nested = Path::new("/Art/../Paint/demo.saier");
+            let resolved = resolve_open_path_for_forwarding(nested);
+            assert_eq!(resolved, PathBuf::from("/Paint/demo.saier"));
+            assert_eq!(
+                normalize_path_lexically(Path::new(r"\\?\C:\Paint\demo.saier")),
+                PathBuf::from(r"C:\Paint\demo.saier")
+            );
+        }
     }
 
     #[cfg(target_os = "windows")]

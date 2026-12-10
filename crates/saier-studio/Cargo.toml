@@ -30,5 +30,5 @@ serde_json.workspace = true
 skrifa.workspace = true
 wgpu.workspace = true
 
-[build-dependencies]
+[target.'cfg(target_os = "windows")'.build-dependencies]
 png.workspace = true

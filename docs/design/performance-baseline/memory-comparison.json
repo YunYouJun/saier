@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "methodology": {
-    "description": "Standardized scenarios for comparing painting app memory usage across launches, blank 4K canvases, and multi-layer active drawing sessions.",
+    "description": "Sample desktop process memory under standardized 4096² workloads. The headless self-check and browser engine estimate use their own workload definitions.",
     "metricDefinition": "Resident Set Size (RSS) on macOS/Linux or Working Set on Windows, plus engine-reported tile/undo allocation where available.",
     "caveats": [
       "Community reference values are rough typical ranges reported across OS versions, hardware, and brush/undo configurations — not same-machine benchmarks.",
@@ -29,6 +29,19 @@
         "canvas": "4096 x 4096",
         "layers": 20,
         "description": "4096x4096 canvas with 20 layers, mixed blending modes/masks, and timelapse/trajectory recording enabled."
+      },
+      {
+        "id": "web-4k-engine-burst",
+        "label": "Web 4K Engine Stroke Burst",
+        "canvas": "4096 x 4096",
+        "layers": 1,
+        "description": "32 deterministic strokes, four touched tiles and a 25-step undo cap. Surface and undo buffer estimates are reported separately from browser memory."
+      },
+      {
+        "id": "headless-self-check-8k",
+        "label": "Saier Headless 8K Self-Check",
+        "canvas": "8192 x 8192",
+        "description": "Peak for the full CLI self-check, including GPU initialization, painting, brush and document operations, canvas capture, timelapse and project save/reload."
       }
     ]
   },
@@ -87,9 +100,9 @@
   "saierReference": {
     "studioDesktop": {
       "app": "Saier Studio (Rust + wgpu)",
-      "installerSize": "~9.6 MB macOS .dmg / ~8.7 MB Windows .zip / ~4.1 MB CLI",
+      "installerSize": "~9.6 MB macOS SDL3 .dmg / ~8.7 MB Windows .zip / ~4.1 MB CLI",
       "tileFormat": "Sparse 256x256 RGBA16F (512 KiB/tile allocated on touch)",
-      "status": "Windows headless self-check peak Working Set recorded (208.67 MiB on 8192x8192 Vulkan/RTX 4080); interactive GUI S1/S2/S3 scenarios remain capturable via `pnpm perf:memory --sample-process <pid|name> --save`."
+      "status": "A local Apple Silicon SDL3 build has a measured S1 desktop baseline. The headless 8K self-check was measured on Apple Silicon Metal and Windows Vulkan. Candidate builds, the SwiftUI shell, and interactive S2/S3 scenarios still need measurements."
     },
     "webCore": {
       "app": "Saier Web (@saier/core + PixiJS v8)",
@@ -101,7 +114,7 @@
     {
       "id": "web-4096-baseline-2026-07-06",
       "app": "Saier Web (@saier/core tiled engine)",
-      "scenario": "S2-active-4k-10layers",
+      "scenario": "web-4k-engine-burst",
       "sourceType": "measured-engine-only",
       "capturedAt": "2026-07-06T08:29:40.721Z",
       "platform": "Windows NT 10.0 x64 (Chromium 149)",
@@ -115,7 +128,7 @@
     {
       "id": "saier-studio-self-check-2026-12-10",
       "app": "Saier Studio (headless self-check)",
-      "scenario": "S1-idle-4k",
+      "scenario": "headless-self-check-8k",
       "sourceType": "measured-process-rss",
       "capturedAt": "2026-12-10T12:19:05.248Z",
       "platform": "win32 10.0.22631 (x64)",
@@ -124,6 +137,35 @@
       "peakMiB": 208.67,
       "wallMs": 2021,
       "notes": "Measured via Win32 K32GetProcessMemoryInfo PeakWorkingSetSize (8192x8192 Vulkan, NVIDIA GeForce RTX 4080)."
+    },
+    {
+      "id": "saier-studio-self-check-darwin-2026-12-11",
+      "app": "Saier Studio (headless self-check)",
+      "scenario": "headless-self-check-8k",
+      "sourceType": "measured-process-rss",
+      "capturedAt": "2026-12-11T11:31:00.071Z",
+      "platform": "darwin 25.6.0 (arm64)",
+      "cpuModel": "Apple M1 Pro",
+      "totalRamGiB": 32,
+      "peakMiB": 2582.61,
+      "wallMs": 1605,
+      "notes": "Measured via /usr/bin/time -l (8192×8192, Metal, Apple M1 Pro). Local release binary from Dec 9, 2026 (SHA-256 prefix 69a7cad927fa), Apple M1 Pro / 32 GiB, macOS 26.6.2."
+    },
+    {
+      "id": "saier-studio-sdl3-egui-0.1.0-darwin-S1-idle-4k-2026-12-11",
+      "app": "Saier Studio (SDL3/egui 0.1.0)",
+      "scenario": "S1-idle-4k",
+      "sourceType": "measured-process-rss",
+      "capturedAt": "2026-12-11T11:30:29.263Z",
+      "platform": "darwin 25.6.0 (arm64)",
+      "cpuModel": "Apple M1 Pro",
+      "totalRamGiB": 32,
+      "sampleCount": 20,
+      "matchedProcesses": 1,
+      "minMiB": 415.92,
+      "medianMiB": 415.94,
+      "peakMiB": 563.8,
+      "notes": "Existing local Saier.app 0.1.0 (binary SHA-256 prefix 8fafc709e576a), macOS 26.6.2. One blank raster layer was saved as a 4096×4096 project by the same build and opened at startup. 5 s settle followed by one PID sampled at 500 ms intervals for 10 s. Preferences and automatic updates disabled. The active 4096×4096 canvas was confirmed after sampling via the local bridge PNG."
     }
   ]
 }

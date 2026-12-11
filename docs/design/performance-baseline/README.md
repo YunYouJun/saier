@@ -27,15 +27,17 @@ To track and compare RSS / Working Set memory footprints across Saier and mainst
 - `memory-comparison.json` — structured dataset holding standardized scenario definitions, clearly-labeled community rough reference ranges (`community-estimate`), and recorded measurements (`measured`).
 - [`memory-report.md`](./memory-report.md) — generated Markdown summary report.
 
+The 8K headless self-check includes GPU initialization, painting, capture and project I/O. The harness builds the binary before timing it, or it can time a specific prebuilt executable via `--bin`. Record the exact version and shell for each desktop measurement.
+
 Common commands:
 
 ```bash
 # Regenerate memory-report.md from memory-comparison.json
 pnpm perf:memory --report
 
-# Sample a live process RSS / Working Set over 10s and save to the report
-pnpm perf:memory --sample-process saier-studio --app "Saier Studio" --scenario S1-idle-4k --duration 10 --save
+# Open a blank 4096×4096 canvas, wait 5s, and replace 12345 with the desktop app PID
+pnpm perf:memory --sample-process 12345 --app "Saier Studio" --scenario S1-idle-4k --duration 10 --save
 
-# Measure Saier Studio headless self-check peak RSS (macOS/Linux)
-pnpm perf:memory --run-saier-self-check --save
+# Measure a prebuilt headless binary's 8K self-check peak RSS / Working Set
+pnpm perf:memory --run-saier-self-check --bin target/release/saier-studio --save
 ```

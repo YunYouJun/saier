@@ -3411,9 +3411,11 @@ pub struct StudioController {
     left_dock_width: Option<f32>,
     right_dock_width: Option<f32>,
     auto_check_updates: bool,
+    prefer_macos_native_update_asset: bool,
     skipped_update_version: Option<String>,
     update_state: UpdateState,
     update_banner_dismissed: bool,
+    update_show_error_banner: bool,
     update_job_rx: Option<std::sync::mpsc::Receiver<UpdateJobEvent>>,
     pending_update_installer_on_quit: Option<PathBuf>,
     recent_files: Vec<String>,
@@ -3896,9 +3898,11 @@ impl StudioController {
             left_dock_width: None,
             right_dock_width: None,
             auto_check_updates: true,
+            prefer_macos_native_update_asset: false,
             skipped_update_version: None,
             update_state: UpdateState::Idle,
             update_banner_dismissed: false,
+            update_show_error_banner: false,
             update_job_rx: None,
             pending_update_installer_on_quit: None,
             recent_files: Vec::new(),
@@ -6099,6 +6103,24 @@ impl StudioController {
         self.update_job_rx.is_some()
     }
 
+    /// Configures whether macOS update checks should prefer native SwiftUI (`macosNativeArm64*`) assets.
+    pub fn set_prefer_macos_native_update_asset(&mut self, prefer: bool) {
+        self.prefer_macos_native_update_asset = prefer;
+    }
+
+    /// Synchronizes `auto_check_updates` in memory without rewriting `preferences.json`
+    /// (used when broadcasting an app-level preference change across secondary windows).
+    pub fn sync_auto_check_updates_in_memory(&mut self, enabled: bool) {
+        self.auto_check_updates = enabled;
+    }
+
+    /// Synchronizes `skipped_update_version` in memory without rewriting `preferences.json`.
+    pub fn sync_skipped_update_version_in_memory(&mut self, version: String) {
+        self.skipped_update_version = Some(version);
+        self.update_banner_dismissed = true;
+        self.update_show_error_banner = false;
+    }
+
     /// Returns `true` when automatic startup update checks are enabled by user preference and environment.
     #[must_use]
     pub fn should_auto_check_updates(&self) -> bool {
@@ -6126,7 +6148,58 @@ impl StudioController {
             Err(std::sync::mpsc::TryRecvError::Empty) => false,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.update_job_rx = None;
-                false
+                let show_err = matches!(
+                    self.update_state,
+                    UpdateState::Downloading(_) | UpdateState::Checking { manual: true }
+                );
+                let msg = self
+                    .locale
+                    .pick("更新后台任务异常中断", "Update worker exited unexpectedly")
+                    .to_owned();
+                if show_err {
+                    self.update_state = UpdateState::Failed(msg.clone());
+                    self.update_banner_dismissed = false;
+                    self.update_show_error_banner = true;
+                    self.status_message = msg;
+                } else {
+                    self.update_state = UpdateState::Idle;
+                }
+                true
+            }
+        }
+    }
+
+    /// Starts a background update check against explicit manifest URLs (also used in deterministic loopback tests).
+    pub fn start_update_check_with_urls(&mut self, manual: bool, urls: Vec<String>) {
+        if self.update_job_rx.is_some() {
+            return;
+        }
+        let loc = self.locale;
+        self.update_state = UpdateState::Checking { manual };
+        self.update_show_error_banner = false;
+        if manual {
+            self.status_message = loc
+                .pick("正在检查更新…", "Checking for updates…")
+                .to_owned();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.update_job_rx = Some(rx);
+        if let Err(err) = std::thread::Builder::new()
+            .name("saier-update-check".to_owned())
+            .spawn(move || {
+                let result = updater::fetch_manifest(&urls);
+                let _ = tx.send(UpdateJobEvent::CheckFinished { manual, result });
+            })
+        {
+            self.update_job_rx = None;
+            let msg = format!("spawn update check thread failed: {err}");
+            if manual {
+                self.update_state = UpdateState::Failed(msg.clone());
+                self.update_banner_dismissed = false;
+                self.update_show_error_banner = true;
+                self.status_message = msg;
+            } else {
+                self.update_state = UpdateState::Idle;
             }
         }
     }
@@ -6153,13 +6226,15 @@ impl StudioController {
                             published_at: manifest.published_at.clone(),
                             release_url: manifest.release_url.clone(),
                             homepage: manifest.homepage.clone(),
-                            asset: updater::pick_platform_asset(
+                            asset: updater::pick_platform_asset_for_shell(
                                 &manifest,
                                 TargetPlatform::current(),
+                                self.prefer_macos_native_update_asset,
                             ),
                         };
                         self.update_state = UpdateState::Available(info);
                         self.update_banner_dismissed = false;
+                        self.update_show_error_banner = false;
                         self.status_message = format!(
                             "{} v{}",
                             loc.pick("发现新版本", "Update available"),
@@ -6169,12 +6244,14 @@ impl StudioController {
                         self.update_state = UpdateState::UpToDate {
                             checked_version: current.to_owned(),
                         };
+                        self.update_show_error_banner = false;
                         self.status_message = format!(
                             "{} (v{current})",
                             loc.pick("当前已是最新版本", "Already up to date")
                         );
                     } else {
                         self.update_state = UpdateState::Idle;
+                        self.update_show_error_banner = false;
                     }
                 }
                 Err(err) => {
@@ -6182,8 +6259,11 @@ impl StudioController {
                         self.status_message =
                             format!("{}: {err}", loc.pick("检查更新失败", "Update check failed"));
                         self.update_state = UpdateState::Failed(err);
+                        self.update_banner_dismissed = false;
+                        self.update_show_error_banner = true;
                     } else {
                         self.update_state = UpdateState::Idle;
+                        self.update_show_error_banner = false;
                     }
                 }
             },
@@ -6195,9 +6275,13 @@ impl StudioController {
                         installer_path,
                     };
                     self.update_banner_dismissed = false;
+                    self.update_show_error_banner = false;
                     self.status_message = format!(
                         "{} v{}",
-                        loc.pick("更新已下载并校验完成", "Update downloaded and verified"),
+                        loc.pick(
+                            "更新已下载并完成校验",
+                            "Update downloaded (SHA-256 verified)"
+                        ),
                         ver
                     );
                 }
@@ -6207,31 +6291,15 @@ impl StudioController {
                         loc.pick("下载更新失败", "Update download failed")
                     );
                     self.update_state = UpdateState::Failed(err);
+                    self.update_banner_dismissed = false;
+                    self.update_show_error_banner = true;
                 }
             },
         }
     }
 
     fn start_update_check(&mut self, manual: bool) {
-        if self.update_job_rx.is_some() {
-            return;
-        }
-        let loc = self.locale;
-        self.update_state = UpdateState::Checking { manual };
-        if manual {
-            self.status_message = loc
-                .pick("正在检查更新…", "Checking for updates…")
-                .to_owned();
-        }
-        let urls = updater::manifest_urls();
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.update_job_rx = Some(rx);
-        let _ = std::thread::Builder::new()
-            .name("saier-update-check".to_owned())
-            .spawn(move || {
-                let result = updater::fetch_manifest(&urls);
-                let _ = tx.send(UpdateJobEvent::CheckFinished { manual, result });
-            });
+        self.start_update_check_with_urls(manual, updater::manifest_urls());
     }
 
     fn start_update_download(&mut self) {
@@ -6245,7 +6313,22 @@ impl StudioController {
             return;
         };
         let loc = self.locale;
+        if !updater::is_safe_version_path_segment(&info.latest_version) {
+            let err = format!(
+                "refused unsafe update version path segment '{}'",
+                info.latest_version
+            );
+            self.status_message = format!(
+                "{}: {err}",
+                loc.pick("下载更新失败", "Update download failed")
+            );
+            self.update_state = UpdateState::Failed(err);
+            self.update_banner_dismissed = false;
+            self.update_show_error_banner = true;
+            return;
+        }
         self.update_state = UpdateState::Downloading(info.clone());
+        self.update_show_error_banner = false;
         self.status_message = format!(
             "{} v{}…",
             loc.pick("正在下载更新", "Downloading update"),
@@ -6254,12 +6337,23 @@ impl StudioController {
         let dest_dir = updates_cache_dir().join(&info.latest_version);
         let (tx, rx) = std::sync::mpsc::channel();
         self.update_job_rx = Some(rx);
-        let _ = std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("saier-update-download".to_owned())
             .spawn(move || {
                 let result = updater::download_and_verify_asset(&asset, &dest_dir);
                 let _ = tx.send(UpdateJobEvent::DownloadFinished { info, result });
-            });
+            })
+        {
+            self.update_job_rx = None;
+            let msg = format!("spawn update download thread failed: {err}");
+            self.status_message = format!(
+                "{}: {msg}",
+                loc.pick("下载更新失败", "Update download failed")
+            );
+            self.update_state = UpdateState::Failed(msg);
+            self.update_banner_dismissed = false;
+            self.update_show_error_banner = true;
+        }
     }
 
     /// Advances timelapse / trajectory replay animation while playing.
@@ -7883,12 +7977,13 @@ impl StudioController {
                 skipped_version: self.skipped_update_version.clone(),
                 state: self.update_state.clone(),
                 show_banner: !self.update_banner_dismissed
-                    && matches!(
+                    && (matches!(
                         self.update_state,
                         UpdateState::Available(_)
                             | UpdateState::Downloading(_)
                             | UpdateState::ReadyToInstall { .. }
-                    ),
+                    ) || (self.update_show_error_banner
+                        && matches!(self.update_state, UpdateState::Failed(_)))),
             },
             pending_crash_summary: self
                 .pending_crash_report
@@ -9800,21 +9895,18 @@ impl StudioController {
                 plugin_id,
                 action_id,
             } => {
+                self.clear_filter_preview();
                 let sel_clone = (!self.selection.is_empty()).then(|| self.selection.clone());
                 let mut host = PluginHost::new(
                     self.router.store_mut(),
                     self.active_layer,
                     sel_clone.as_ref(),
-                    &mut self.brush_texture,
-                    &mut self.brush_texture_strength,
-                    &mut self.watercolor_dilution,
-                    &mut self.watercolor_persistence,
                 );
                 let res = self.plugins.execute(&plugin_id, &action_id, &mut host);
-                let req_tool = host.requested_tool_id();
+                let staged_pack = host.pending_brush_pack();
                 let committed = host.did_commit_tiles();
-                if let Some(tool_id) = req_tool {
-                    let next_tool = match tool_id {
+                if let Some(pack) = staged_pack {
+                    let next_tool = match pack.tool_id {
                         "watercolor" => ActiveTool::Watercolor,
                         "pencil" => ActiveTool::Pencil,
                         "marker" => ActiveTool::Marker,
@@ -9822,16 +9914,17 @@ impl StudioController {
                         _ => ActiveTool::Pen,
                     };
                     if next_tool != self.tool {
-                        let tex = self.brush_texture;
-                        let tex_s = self.brush_texture_strength;
-                        let dil = self.watercolor_dilution;
-                        let per = self.watercolor_persistence;
+                        // Save the outgoing tool profile BEFORE mutating any brush fields.
                         self.save_active_tool_profile();
                         self.tool = next_tool;
                         self.load_tool_profile(next_tool);
-                        self.brush_texture = tex;
-                        self.brush_texture_strength = tex_s;
+                    }
+                    self.brush_texture = pack.texture;
+                    self.brush_texture_strength = pack.strength;
+                    if let Some(dil) = pack.dilution {
                         self.watercolor_dilution = dil;
+                    }
+                    if let Some(per) = pack.persistence {
                         self.watercolor_persistence = per;
                     }
                     self.save_active_tool_profile();
@@ -11204,10 +11297,12 @@ impl StudioController {
             }
             StudioAction::DismissUpdateBanner => {
                 self.update_banner_dismissed = true;
+                self.update_show_error_banner = false;
             }
             StudioAction::SkipUpdateVersion(ver) => {
                 self.skipped_update_version = Some(ver.clone());
                 self.update_banner_dismissed = true;
+                self.update_show_error_banner = false;
                 self.save_user_preferences_if_loaded();
                 self.status_message =
                     format!("{} v{ver}", loc.pick("已跳过更新版本", "Skipped update"));

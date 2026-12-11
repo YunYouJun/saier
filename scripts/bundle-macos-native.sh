@@ -17,9 +17,11 @@ PROFILE="debug"
 SWIFT_CONFIG="debug"
 CARGO_FLAGS=()
 DO_BUILD=1
+BUILD_ONLY=0
 DO_OPEN=0
 DO_ZIP=0
 DO_DMG=0
+CANONICAL_NAME=0
 VERSION_OVERRIDE=""
 
 while [[ $# -gt 0 ]]; do
@@ -38,12 +40,24 @@ while [[ $# -gt 0 ]]; do
       DO_BUILD=0
       shift
       ;;
+    --build-only)
+      BUILD_ONLY=1
+      shift
+      ;;
     --zip)
       DO_ZIP=1
       shift
       ;;
     --dmg)
       DO_DMG=1
+      shift
+      ;;
+    --canonical-name)
+      CANONICAL_NAME=1
+      shift
+      ;;
+    --notarize)
+      MACOS_NOTARIZE=1
       shift
       ;;
     --version)
@@ -56,7 +70,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     *)
       echo "Unknown option: $1" >&2
-      echo "Usage: $0 [--release] [--open] [--no-build] [--zip] [--dmg] [--version <ver>]" >&2
+      echo "Usage: $0 [--release] [--open] [--no-build] [--build-only] [--zip] [--dmg] [--canonical-name] [--notarize] [--version <ver>]" >&2
       exit 2
       ;;
   esac
@@ -64,6 +78,8 @@ done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source=scripts/lib-macos-codesign.sh
+source "$SCRIPT_DIR/lib-macos-codesign.sh"
 cd "$REPO_ROOT"
 
 if [[ -n "$VERSION_OVERRIDE" ]]; then
@@ -85,6 +101,13 @@ if [[ "$DO_BUILD" -eq 1 ]]; then
   SAIER_STUDIO_VERSION="$VERSION" cargo build -p saier-studio-ffi ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"}
   SAIER_FFI_LIB_DIR="$FFI_LIB_DIR" swift build --package-path "$REPO_ROOT/apps/macos" -c "$SWIFT_CONFIG"
 fi
+
+if [[ "$BUILD_ONLY" -eq 1 ]]; then
+  echo "Completed native macOS build (--build-only)."
+  exit 0
+fi
+
+BUNDLE_SHORT_VERSION="$(saier_derive_bundle_short_version "$VERSION")"
 
 SWIFT_BIN_DIR="$(SAIER_FFI_LIB_DIR="$FFI_LIB_DIR" swift build --package-path "$REPO_ROOT/apps/macos" -c "$SWIFT_CONFIG" --show-bin-path)"
 BIN_PATH="$SWIFT_BIN_DIR/SaierMac"
@@ -202,9 +225,9 @@ ${ICON_NAME_PLIST}
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>${VERSION}</string>
+  <string>${BUNDLE_SHORT_VERSION}</string>
   <key>CFBundleVersion</key>
-  <string>${VERSION}</string>
+  <string>${BUNDLE_SHORT_VERSION}</string>
   <key>LSHasLocalizedDisplayName</key>
   <true/>
   <key>LSMinimumSystemVersion</key>
@@ -281,13 +304,23 @@ plutil -lint "$ZH_LPROJ_DIR/InfoPlist.strings"
 plutil -lint "$EN_LPROJ_DIR/InfoPlist.strings"
 
 CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
+ENTITLEMENTS_PLIST="${ENTITLEMENTS_PLIST:-$SCRIPT_DIR/macos-entitlements.plist}"
 ARCHIVE_SUFFIX=""
-if [[ "$CODESIGN_IDENTITY" == "-" ]]; then
+if [[ "$CODESIGN_IDENTITY" == "-" && "$CANONICAL_NAME" -eq 0 ]]; then
   ARCHIVE_SUFFIX="-adhoc"
 fi
 
-if command -v codesign >/dev/null 2>&1; then
-  codesign --force --deep --sign "$CODESIGN_IDENTITY" "$APP_DIR"
+saier_sign_app_bundle "$APP_DIR" "$CODESIGN_IDENTITY" "$ENTITLEMENTS_PLIST"
+
+IS_DEV_SIGNED=0
+if saier_is_developer_id_signing "$CODESIGN_IDENTITY"; then
+  IS_DEV_SIGNED=1
+fi
+
+DO_NOTARIZE=0
+if saier_should_notarize "$CODESIGN_IDENTITY"; then
+  DO_NOTARIZE=1
+  saier_notarize_and_staple_app "$APP_DIR" "$TMP_DIR"
 fi
 
 touch "$APP_DIR"
@@ -295,7 +328,7 @@ LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchS
 if [[ -x "$LSREGISTER" ]]; then
   "$LSREGISTER" -f "$APP_DIR" >/dev/null 2>&1 || true
 fi
-echo "Bundled native macOS app at: $APP_DIR (signature: ${CODESIGN_IDENTITY})"
+echo "Bundled native macOS app at: $APP_DIR (signature: ${CODESIGN_IDENTITY}, notarized: ${DO_NOTARIZE})"
 
 ARCH="$(uname -m)"
 DIST_DIR="$REPO_ROOT/dist"
@@ -305,24 +338,39 @@ fi
 
 if [[ "$DO_ZIP" -eq 1 ]]; then
   ZIP_PATH="$DIST_DIR/Saier-Native-macos-${ARCH}${ARCHIVE_SUFFIX}.zip"
-  rm -f "$ZIP_PATH"
-  ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$ZIP_PATH"
+  ZIP_STAGE="$TMP_DIR/zip-stage"
+  rm -rf "$ZIP_STAGE" "$ZIP_PATH"
+  mkdir -p "$ZIP_STAGE"
+  cp -R "$APP_DIR" "$ZIP_STAGE/Saier.app"
+  ditto -c -k --sequesterRsrc --keepParent "$ZIP_STAGE/Saier.app" "$ZIP_PATH"
+  if [[ "$IS_DEV_SIGNED" -eq 1 ]]; then
+    saier_verify_packaged_zip "$ZIP_PATH" "$TMP_DIR" "$DO_NOTARIZE"
+  fi
   echo "Packaged macOS native zip at: $ZIP_PATH"
 fi
 
 if [[ "$DO_DMG" -eq 1 ]]; then
   DMG_PATH="$DIST_DIR/Saier-Native-macos-${ARCH}${ARCHIVE_SUFFIX}.dmg"
   DMG_STAGE="$TMP_DIR/dmg-stage"
+  rm -rf "$DMG_STAGE" "$DMG_PATH"
   mkdir -p "$DMG_STAGE"
   cp -R "$APP_DIR" "$DMG_STAGE/Saier.app"
   ln -s /Applications "$DMG_STAGE/Applications"
-  rm -f "$DMG_PATH"
   hdiutil create -volname "Saier" -srcfolder "$DMG_STAGE" -ov -format ULFO "$DMG_PATH" >/dev/null
+  saier_sign_dmg "$DMG_PATH" "$CODESIGN_IDENTITY"
+  if [[ "$DO_NOTARIZE" -eq 1 ]]; then
+    saier_notarize_and_staple_dmg "$DMG_PATH" "$TMP_DIR"
+  fi
+  if [[ "$IS_DEV_SIGNED" -eq 1 ]]; then
+    saier_verify_packaged_dmg "$DMG_PATH" "$TMP_DIR" "$DO_NOTARIZE"
+  fi
   echo "Packaged macOS native dmg at: $DMG_PATH"
 fi
 
+saier_emit_verified_signing_status "$IS_DEV_SIGNED" "$DO_NOTARIZE"
+
 if [[ ( "$DO_ZIP" -eq 1 || "$DO_DMG" -eq 1 ) && "$CODESIGN_IDENTITY" == "-" ]]; then
-  echo "Note: ad-hoc signed (-adhoc) archives are for local testing only; set CODESIGN_IDENTITY and notarize for public distribution."
+  echo "Note: ad-hoc signed archives are for local testing / unsigned MVP only; set CODESIGN_IDENTITY and Apple notary credentials for public distribution."
 fi
 
 if [[ "$DO_OPEN" -eq 1 ]]; then

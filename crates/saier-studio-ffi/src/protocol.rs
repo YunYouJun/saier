@@ -17,11 +17,13 @@ use saier_studio::controller::{
 use saier_studio::filters::poster_gradient_map_spec;
 use saier_studio::i18n::Locale;
 use saier_studio::keymap::{KeyChord, KeyCodeName, KeymapPreset};
+use saier_studio::plugin::PluginCapability;
 use saier_studio::prefs::{
     DockSide, FloatingPanelRect, SplitViewMode, StudioPanelId, StylusBackendPref, WorkspacePreset,
 };
 use saier_studio::rulers::{RulerMode, SymmetryMode};
 use saier_studio::text_edit::TextEditKeyAction;
+use saier_studio::updater::{format_byte_size, UpdateState};
 use serde::{Deserialize, Serialize};
 
 const fn default_true() -> bool {
@@ -291,6 +293,41 @@ pub struct MacWorkspaceLayout {
     pub panels: Vec<MacPanelState>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct MacPluginActionView {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MacPluginView {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub author: String,
+    pub description: String,
+    pub capabilities: Vec<String>,
+    pub enabled: bool,
+    pub actions: Vec<MacPluginActionView>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MacUpdateView {
+    pub current_version: String,
+    pub auto_check_updates: bool,
+    pub status: String,
+    pub latest_version: Option<String>,
+    pub tag: Option<String>,
+    pub published_at: Option<String>,
+    pub release_url: Option<String>,
+    pub asset_name: Option<String>,
+    pub asset_size_label: Option<String>,
+    pub installer_path: Option<String>,
+    pub error: Option<String>,
+    pub show_banner: bool,
+}
+
 /// JSON-serializable state snapshot consumed by the macOS SwiftUI thin shell.
 #[derive(Clone, Debug, Serialize)]
 pub struct MacStudioSnapshot {
@@ -496,6 +533,8 @@ pub struct MacStudioSnapshot {
     pub impasto_lighting_specular: f32,
     pub has_dryable_wet_media: bool,
     pub workspace_layout: MacWorkspaceLayout,
+    pub plugins: Vec<MacPluginView>,
+    pub update: MacUpdateView,
 }
 
 /// JSON-deserializable commands dispatched from the macOS SwiftUI thin shell.
@@ -1411,6 +1450,28 @@ pub enum MacStudioCommand {
         name: String,
     },
     ResetWorkspaceLayout,
+    MaybeStartStartupUpdateCheck,
+    SetAutoCheckUpdates {
+        enabled: bool,
+        #[serde(default = "default_true")]
+        persist: bool,
+    },
+    CheckForUpdates,
+    DownloadUpdate,
+    LaunchDownloadedUpdate,
+    DismissUpdateBanner,
+    SkipUpdateVersion {
+        version: String,
+        #[serde(default = "default_true")]
+        persist: bool,
+    },
+    RunPluginAction {
+        plugin_id: String,
+        action_id: String,
+    },
+    TogglePluginEnabled {
+        plugin_id: String,
+    },
 }
 
 /// Projects [`StudioViewModel`] and controller state into a [`MacStudioSnapshot`].
@@ -1934,6 +1995,131 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
                     }),
                 })
                 .collect(),
+        },
+        plugins: vm
+            .plugins
+            .into_iter()
+            .map(|(manifest, enabled)| MacPluginView {
+                id: manifest.id,
+                name: manifest.name,
+                version: manifest.version,
+                author: manifest.author,
+                description: manifest.description,
+                capabilities: manifest
+                    .capabilities
+                    .into_iter()
+                    .map(|cap| {
+                        match cap {
+                            PluginCapability::RasterFilter => "raster_filter",
+                            PluginCapability::BrushPack => "brush_pack",
+                            PluginCapability::ThemePack => "theme_pack",
+                            PluginCapability::CommandMacro => "command_macro",
+                        }
+                        .to_owned()
+                    })
+                    .collect(),
+                enabled,
+                actions: manifest
+                    .actions
+                    .into_iter()
+                    .map(|act| MacPluginActionView {
+                        id: act.id,
+                        label: act.label,
+                        description: act.description,
+                    })
+                    .collect(),
+            })
+            .collect(),
+        update: {
+            let u = vm.update;
+            let (
+                status,
+                latest_version,
+                tag,
+                published_at,
+                release_url,
+                asset_name,
+                asset_size_label,
+                installer_path,
+                error,
+            ) = match u.state {
+                UpdateState::Idle => ("idle", None, None, None, None, None, None, None, None),
+                UpdateState::Checking { .. } => {
+                    ("checking", None, None, None, None, None, None, None, None)
+                }
+                UpdateState::UpToDate { checked_version } => (
+                    "up_to_date",
+                    Some(checked_version),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+                UpdateState::Available(info) => (
+                    "available",
+                    Some(info.latest_version),
+                    Some(info.tag),
+                    Some(info.published_at),
+                    Some(info.release_url),
+                    info.asset.as_ref().map(|a| a.name.clone()),
+                    info.asset.as_ref().map(|a| format_byte_size(a.size)),
+                    None,
+                    None,
+                ),
+                UpdateState::Downloading(info) => (
+                    "downloading",
+                    Some(info.latest_version),
+                    Some(info.tag),
+                    Some(info.published_at),
+                    Some(info.release_url),
+                    info.asset.as_ref().map(|a| a.name.clone()),
+                    info.asset.as_ref().map(|a| format_byte_size(a.size)),
+                    None,
+                    None,
+                ),
+                UpdateState::ReadyToInstall {
+                    info,
+                    installer_path,
+                } => (
+                    "ready_to_install",
+                    Some(info.latest_version),
+                    Some(info.tag),
+                    Some(info.published_at),
+                    Some(info.release_url),
+                    info.asset.as_ref().map(|a| a.name.clone()),
+                    info.asset.as_ref().map(|a| format_byte_size(a.size)),
+                    Some(installer_path.display().to_string()),
+                    None,
+                ),
+                UpdateState::Failed(err) => (
+                    "failed",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(err),
+                ),
+            };
+            MacUpdateView {
+                current_version: u.current_version.to_owned(),
+                auto_check_updates: u.auto_check_updates,
+                status: status.to_owned(),
+                latest_version,
+                tag,
+                published_at,
+                release_url,
+                asset_name,
+                asset_size_label,
+                installer_path,
+                error,
+                show_banner: u.show_banner,
+            }
         },
     }
 }
@@ -3114,6 +3300,38 @@ pub fn apply_mac_command(
             StudioAction::DeleteCustomWorkspace(name)
         }
         MacStudioCommand::ResetWorkspaceLayout => StudioAction::ResetWorkspaceLayout,
+        MacStudioCommand::MaybeStartStartupUpdateCheck => {
+            ctrl.maybe_start_startup_update_check();
+            return true;
+        }
+        MacStudioCommand::SetAutoCheckUpdates { enabled, persist } => {
+            if !persist {
+                ctrl.sync_auto_check_updates_in_memory(enabled);
+                return true;
+            }
+            StudioAction::SetAutoCheckUpdates(enabled)
+        }
+        MacStudioCommand::CheckForUpdates => StudioAction::CheckForUpdates,
+        MacStudioCommand::DownloadUpdate => StudioAction::DownloadUpdate,
+        MacStudioCommand::LaunchDownloadedUpdate => StudioAction::LaunchDownloadedUpdate,
+        MacStudioCommand::DismissUpdateBanner => StudioAction::DismissUpdateBanner,
+        MacStudioCommand::SkipUpdateVersion { version, persist } => {
+            if !persist {
+                ctrl.sync_skipped_update_version_in_memory(version);
+                return true;
+            }
+            StudioAction::SkipUpdateVersion(version)
+        }
+        MacStudioCommand::RunPluginAction {
+            plugin_id,
+            action_id,
+        } => StudioAction::RunPluginAction {
+            plugin_id,
+            action_id,
+        },
+        MacStudioCommand::TogglePluginEnabled { plugin_id } => {
+            StudioAction::TogglePluginEnabled(plugin_id)
+        }
     };
     ctrl.apply_action(action, vw, vh);
     true
@@ -4065,5 +4283,242 @@ mod tests {
                 "untouched layer {id} thumbnail_rev must remain unchanged"
             );
         }
+    }
+
+    #[test]
+    fn snapshot_and_commands_bridge_plugins_and_update_lifecycle() {
+        let mut ctrl = test_controller();
+        ctrl.set_prefer_macos_native_update_asset(true);
+
+        let snap0 = build_snapshot(&ctrl, 1);
+        assert!(
+            snap0.plugins.iter().any(|p| p.id == "sai2_line_extract"
+                && p.enabled
+                && p.actions.iter().any(|a| a.id == "luminance_to_alpha")),
+            "built-in sai2_line_extract plugin must be exposed to macOS shell"
+        );
+        assert_eq!(snap0.update.status, "idle");
+        assert!(snap0.update.auto_check_updates);
+
+        // Toggle plugin enabled state via FFI command
+        let toggle_cmd: MacStudioCommand = serde_json::from_str(
+            r#"{"type":"toggle_plugin_enabled","plugin_id":"sai2_line_extract"}"#,
+        )
+        .unwrap();
+        assert!(apply_mac_command(
+            &mut ctrl,
+            toggle_cmd.clone(),
+            800.0,
+            600.0
+        ));
+        let snap1 = build_snapshot(&ctrl, 2);
+        let plug1 = snap1
+            .plugins
+            .iter()
+            .find(|p| p.id == "sai2_line_extract")
+            .unwrap();
+        assert!(!plug1.enabled);
+
+        // Re-enable and paint a stroke, then run luminance_to_alpha via FFI
+        assert!(apply_mac_command(&mut ctrl, toggle_cmd, 800.0, 600.0));
+        let reset_cmd: MacStudioCommand = serde_json::from_str(r#"{"type":"reset_view"}"#).unwrap();
+        assert!(apply_mac_command(&mut ctrl, reset_cmd, 800.0, 600.0));
+        ctrl.begin_pointer(400.0, 300.0, 1.0, 10.0);
+        ctrl.move_pointer(420.0, 310.0, 1.0, 20.0);
+        ctrl.end_pointer();
+
+        // Lock active layer -> plugin pixel transform must fail cleanly without committing
+        let active_id = build_snapshot(&ctrl, 3).active_layer_id.unwrap();
+        let lock_cmd: MacStudioCommand = serde_json::from_str(&format!(
+            r#"{{"type":"set_layer_locked","id":{active_id},"locked":true}}"#
+        ))
+        .unwrap();
+        let unlock_cmd: MacStudioCommand = serde_json::from_str(&format!(
+            r#"{{"type":"set_layer_locked","id":{active_id},"locked":false}}"#
+        ))
+        .unwrap();
+        assert!(apply_mac_command(&mut ctrl, lock_cmd, 800.0, 600.0));
+        let head_locked = ctrl.store().head_commit_id("main").unwrap();
+        let run_cmd: MacStudioCommand = serde_json::from_str(
+            r#"{"type":"run_plugin_action","plugin_id":"sai2_line_extract","action_id":"luminance_to_alpha"}"#,
+        )
+        .unwrap();
+        assert!(apply_mac_command(&mut ctrl, run_cmd.clone(), 800.0, 600.0));
+        assert_eq!(ctrl.store().head_commit_id("main").unwrap(), head_locked);
+
+        // Unlock -> plugin runs and commits an undoable step
+        assert!(apply_mac_command(&mut ctrl, unlock_cmd, 800.0, 600.0));
+        let head_unlocked = ctrl.store().head_commit_id("main").unwrap();
+        assert!(apply_mac_command(&mut ctrl, run_cmd, 800.0, 600.0));
+        assert_ne!(ctrl.store().head_commit_id("main").unwrap(), head_unlocked);
+
+        // Update auto-check toggle & simulated release manifest preferring macosNativeArm64Dmg
+        let disable_auto: MacStudioCommand =
+            serde_json::from_str(r#"{"type":"set_auto_check_updates","enabled":false}"#).unwrap();
+        assert!(apply_mac_command(&mut ctrl, disable_auto, 800.0, 600.0));
+        assert!(!build_snapshot(&ctrl, 4).update.auto_check_updates);
+
+        let manifest_json = format!(
+            r#"{{
+                "schemaVersion": 1,
+                "product": "Saier Studio",
+                "tag": "studio-v99.0.0",
+                "version": "99.0.0",
+                "prerelease": false,
+                "publishedAt": "2026-12-11T00:00:00Z",
+                "homepage": "https://www.yunle.fun/apps/saier",
+                "releaseUrl": "https://github.com/YunYouJun/saier/releases/tag/studio-v99.0.0",
+                "checksumsUrl": "https://dl.yunle.fun/saier/studio-v99.0.0/SHA256SUMS.txt",
+                "assets": {{
+                    "macosNativeArm64Dmg": {{
+                        "name": "Saier-Native-macos-arm64.dmg",
+                        "url": "https://dl.yunle.fun/saier/studio-v99.0.0/Saier-Native-macos-arm64.dmg",
+                        "size": 11534336,
+                        "sha256": "{0}"
+                    }},
+                    "macosArm64Dmg": {{
+                        "name": "Saier-Studio-macos-arm64.dmg",
+                        "url": "https://dl.yunle.fun/saier/studio-v99.0.0/Saier-Studio-macos-arm64.dmg",
+                        "size": 10000000,
+                        "sha256": "{1}"
+                    }}
+                }}
+            }}"#,
+            "a".repeat(64),
+            "b".repeat(64)
+        );
+        let parsed = saier_studio::updater::parse_release_manifest(&manifest_json).unwrap();
+        ctrl.handle_update_job_event(saier_studio::updater::UpdateJobEvent::CheckFinished {
+            manual: true,
+            result: Ok(parsed),
+        });
+        let snap_upd = build_snapshot(&ctrl, 5);
+        assert_eq!(snap_upd.update.status, "available");
+        assert_eq!(snap_upd.update.latest_version.as_deref(), Some("99.0.0"));
+        assert!(snap_upd.update.show_banner);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        assert_eq!(
+            snap_upd.update.asset_name.as_deref(),
+            Some("Saier-Native-macos-arm64.dmg")
+        );
+
+        let dismiss: MacStudioCommand =
+            serde_json::from_str(r#"{"type":"dismiss_update_banner"}"#).unwrap();
+        assert!(apply_mac_command(&mut ctrl, dismiss, 800.0, 600.0));
+        assert!(!build_snapshot(&ctrl, 6).update.show_banner);
+    }
+
+    #[test]
+    fn async_update_worker_polls_loopback_manifest_and_plugin_preserves_outgoing_tool() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+
+        let mut ctrl = test_controller();
+        ctrl.set_prefer_macos_native_update_asset(true);
+
+        // 1. Outgoing Pen tool has texture=None; running watercolor brush-pack must NOT overwrite Pen's profile
+        assert_eq!(build_snapshot(&ctrl, 1).tool, "pen");
+        assert_eq!(build_snapshot(&ctrl, 1).brush_texture, "none");
+        let run_pack: MacStudioCommand = serde_json::from_str(
+            r#"{"type":"run_plugin_action","plugin_id":"saier_studio_pack","action_id":"preset_cold_press_watercolor"}"#,
+        )
+        .unwrap();
+        assert!(apply_mac_command(&mut ctrl, run_pack, 800.0, 600.0));
+        let snap_wc = build_snapshot(&ctrl, 2);
+        assert_eq!(snap_wc.tool, "watercolor");
+        assert_eq!(snap_wc.brush_texture, "watercolor_cold_press");
+        let back_to_pen: MacStudioCommand =
+            serde_json::from_str(r#"{"type":"select_tool","tool":"pen"}"#).unwrap();
+        assert!(apply_mac_command(&mut ctrl, back_to_pen, 800.0, 600.0));
+        assert_eq!(
+            build_snapshot(&ctrl, 3).brush_texture,
+            "none",
+            "outgoing Pen profile must remain untouched after brush-pack plugin switches tool"
+        );
+
+        // 2. Real loopback HTTP server + async background worker + poll_background_jobs()
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener
+            .set_nonblocking(true)
+            .expect("set nonblocking loopback listener");
+        let addr = listener.local_addr().unwrap();
+        let body = format!(
+            r#"{{
+                "schemaVersion": 1,
+                "product": "Saier Studio",
+                "tag": "studio-v99.1.0",
+                "version": "99.1.0",
+                "prerelease": false,
+                "publishedAt": "2026-12-11T00:00:00Z",
+                "homepage": "https://www.yunle.fun/apps/saier",
+                "releaseUrl": "https://github.com/YunYouJun/saier/releases/tag/studio-v99.1.0",
+                "checksumsUrl": "https://dl.yunle.fun/saier/studio-v99.1.0/SHA256SUMS.txt",
+                "assets": {{
+                    "macosNativeArm64Dmg": {{
+                        "name": "Saier-Native-macos-arm64.dmg",
+                        "url": "https://dl.yunle.fun/saier/studio-v99.1.0/Saier-Native-macos-arm64.dmg",
+                        "size": 11534336,
+                        "sha256": "{}"
+                    }}
+                }}
+            }}"#,
+            "c".repeat(64)
+        );
+        let stop_server = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_server_bg = std::sync::Arc::clone(&stop_server);
+        let server_thread = std::thread::spawn(move || {
+            let server_deadline = Instant::now() + Duration::from_secs(5);
+            while !stop_server_bg.load(std::sync::atomic::Ordering::Relaxed)
+                && Instant::now() < server_deadline
+            {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        let mut req_buf = [0u8; 1024];
+                        let _ = stream.read(&mut req_buf);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                        break;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let url = format!("http://{addr}/studio-latest.json");
+        ctrl.start_update_check_with_urls(true, vec![url]);
+        assert_eq!(build_snapshot(&ctrl, 4).update.status, "checking");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut finished = false;
+        while Instant::now() < deadline {
+            if ctrl.poll_background_jobs() {
+                finished = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        stop_server.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = server_thread.join();
+        assert!(
+            finished,
+            "async update check worker should complete via poll_background_jobs"
+        );
+
+        let snap_done = build_snapshot(&ctrl, 5);
+        assert_eq!(snap_done.update.status, "available");
+        assert_eq!(snap_done.update.latest_version.as_deref(), Some("99.1.0"));
+        assert!(snap_done.update.show_banner);
     }
 }

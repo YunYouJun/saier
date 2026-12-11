@@ -659,6 +659,102 @@ describe('app release manifest standard v1', () => {
     expect(listed.extras.map(entry => entry.key)).toEqual(['linuxX64Cli', 'blenderExtension'])
   })
 
+  it('prefers macosNativeArm64Dmg over SDL3 macosArm64Dmg and keeps SDL3 bundle in extras', () => {
+    const manifest = parseAppReleaseManifest({
+      schemaVersion: 1,
+      product: 'Saier Studio',
+      tag: 'studio-v0.3.0',
+      version: '0.3.0',
+      prerelease: false,
+      publishedAt: '2026-12-11T00:00:00Z',
+      homepage: 'https://www.yunle.fun/apps/saier',
+      releaseUrl: 'https://github.com/YunYouJun/saier/releases/tag/studio-v0.3.0',
+      checksumsUrl: 'https://github.com/YunYouJun/saier/releases/download/studio-v0.3.0/SHA256SUMS.txt',
+      assets: {
+        macosNativeArm64Dmg: {
+          name: 'Saier-Native-macos-arm64.dmg',
+          url: 'https://example.com/Saier-Native-macos-arm64.dmg',
+          size: 11_000_000,
+          sha256: '1'.repeat(64),
+        },
+        macosNativeArm64Zip: {
+          name: 'Saier-Native-macos-arm64.zip',
+          url: 'https://example.com/Saier-Native-macos-arm64.zip',
+          size: 10_800_000,
+          sha256: '2'.repeat(64),
+        },
+        macosArm64Dmg: {
+          name: 'Saier-Studio-macos-arm64.dmg',
+          url: 'https://example.com/Saier-Studio-macos-arm64.dmg',
+          size: 10_000_000,
+          sha256: 'a'.repeat(64),
+        },
+        macosArm64Zip: {
+          name: 'Saier-Studio-macos-arm64.zip',
+          url: 'https://example.com/Saier-Studio-macos-arm64.zip',
+          size: 9_800_000,
+          sha256: 'd'.repeat(64),
+        },
+        windowsX64Installer: {
+          name: 'Saier-Studio-windows-x86_64-setup.exe',
+          url: 'https://example.com/Saier-Studio-windows-x86_64-setup.exe',
+          size: 8_900_000,
+          sha256: 'c'.repeat(64),
+        },
+      },
+    })
+
+    expect(manifest).not.toBeNull()
+    expect(pickRecommendedAsset(manifest!, 'macos')?.name).toBe('Saier-Native-macos-arm64.dmg')
+    const listed = listReleaseDownloads(manifest!)
+    expect(listed.desktop.map(entry => entry.key)).toEqual(['macosArm64', 'macosSdlArm64', 'windowsX64'])
+    expect(listed.desktop[0]?.shell).toBe('native')
+    expect(listed.desktop[0]?.asset.name).toBe('Saier-Native-macos-arm64.dmg')
+    expect(listed.desktop[0]?.secondaryAsset?.name).toBe('Saier-Native-macos-arm64.zip')
+    expect(listed.desktop[1]?.shell).toBe('sdl3')
+    expect(listed.desktop[1]?.asset.name).toBe('Saier-Studio-macos-arm64.dmg')
+    expect(listed.desktop[1]?.secondaryAsset?.name).toBe('Saier-Studio-macos-arm64.zip')
+    expect(listed.extras).toEqual([])
+
+    // Native ZIP-only manifest still surfaces as native macOS primary and keeps SDL3 ZIP in desktop list
+    const zipOnlyManifest = parseAppReleaseManifest({
+      schemaVersion: 1,
+      product: 'Saier Studio',
+      tag: 'studio-v0.3.1',
+      version: '0.3.1',
+      prerelease: false,
+      publishedAt: '2026-12-11T00:00:00Z',
+      homepage: 'https://www.yunle.fun/apps/saier',
+      releaseUrl: 'https://github.com/YunYouJun/saier/releases/tag/studio-v0.3.1',
+      checksumsUrl: 'https://github.com/YunYouJun/saier/releases/download/studio-v0.3.1/SHA256SUMS.txt',
+      assets: {
+        macosNativeArm64Zip: {
+          name: 'Saier-Native-macos-arm64.zip',
+          url: 'https://example.com/Saier-Native-macos-arm64.zip',
+          size: 10_800_000,
+          sha256: '2'.repeat(64),
+        },
+        macosArm64Zip: {
+          name: 'Saier-Studio-macos-arm64.zip',
+          url: 'https://example.com/Saier-Studio-macos-arm64.zip',
+          size: 9_800_000,
+          sha256: 'd'.repeat(64),
+        },
+      },
+    })
+    expect(zipOnlyManifest).not.toBeNull()
+    expect(pickRecommendedAsset(zipOnlyManifest!, 'macos')?.name).toBe('Saier-Native-macos-arm64.zip')
+    const zipListed = listReleaseDownloads(zipOnlyManifest!)
+    expect(zipListed.desktop.map(entry => entry.key)).toEqual(['macosArm64', 'macosSdlArm64'])
+    expect(zipListed.desktop[0]?.shell).toBe('native')
+    expect(zipListed.desktop[0]?.format).toBe('ZIP')
+    expect(zipListed.desktop[0]?.secondaryAsset).toBeUndefined()
+    expect(zipListed.desktop[1]?.shell).toBe('sdl3')
+    expect(zipListed.desktop[1]?.format).toBe('ZIP')
+    expect(zipListed.desktop[1]?.secondaryAsset).toBeUndefined()
+    expect(zipListed.extras).toEqual([])
+  })
+
   it('reuses cached manifest in useAppRelease and refreshes on force or maxAgeMs expiration', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-12-08T12:00:00Z'))

@@ -80,10 +80,13 @@ struct WorkspaceView: View {
                             .padding(14)
                         }
 
-                        if snap.autosaveAvailable || snap.pendingCrashSummary != nil || snap.externalConflictPath != nil || snap.backgroundJobLabel != nil || model.cloudTransferStatus != nil || model.cloudTransferError != nil {
+                        if snap.autosaveAvailable || snap.pendingCrashSummary != nil || snap.externalConflictPath != nil || snap.backgroundJobLabel != nil || model.cloudTransferStatus != nil || model.cloudTransferError != nil || registry.currentUpdateState.showBanner {
                             VStack {
                                 HStack {
                                     VStack(alignment: .leading, spacing: MacSpacing.sm) {
+                                        if registry.currentUpdateState.showBanner {
+                                            UpdateBannerView(registry: registry, isZh: model.isZh)
+                                        }
                                         if snap.autosaveAvailable || snap.pendingCrashSummary != nil || snap.externalConflictPath != nil {
                                             RecoveryBannerView(model: model)
                                         }

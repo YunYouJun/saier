@@ -1,7 +1,7 @@
 name: Studio Release
 
 permissions:
-  contents: write
+  contents: read
 
 on:
   push:
@@ -36,9 +36,138 @@ jobs:
           path: dist/saier-studio-blender-bridge.zip
           if-no-files-found: error
 
+  macos-native:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    outputs:
+      signed: ${{ steps.bundle.outputs.signed }}
+      notarized: ${{ steps.bundle.outputs.notarized }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve and validate release version
+        id: ver
+        shell: bash
+        env:
+          EVENT_REF: ${{ github.ref }}
+          EVENT_REF_NAME: ${{ github.ref_name }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          if [[ "$EVENT_REF" == refs/tags/* ]]; then
+            RAW_TAG="$EVENT_REF_NAME"
+          else
+            RAW_TAG="${INPUT_RELEASE_TAG:-0.1.0}"
+          fi
+          CLEAN="${RAW_TAG#studio-v}"
+          CLEAN="${CLEAN#v}"
+          SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if [[ "$CLEAN" == *$'\n'* || "$CLEAN" == *$'\r'* || ! "$CLEAN" =~ $SEMVER_RE ]]; then
+            echo "Error: invalid SemVer version resolved from release input: '$RAW_TAG'" >&2
+            exit 1
+          fi
+          printf 'version=%s\n' "$CLEAN" >> "$GITHUB_OUTPUT"
+
+      - name: Build flagship native SwiftUI binary (no signing secrets)
+        env:
+          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
+        run: bash scripts/bundle-macos-native.sh --release --build-only --version "$RELEASE_VERSION"
+
+      - name: Configure macOS Developer ID signing & notarization
+        id: signing
+        shell: bash
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          REQUIRE_MACOS_SIGNING: ${{ vars.RELEASE_REQUIRE_MACOS_SIGNING }}
+        run: bash scripts/ci-macos-keychain.sh setup
+
+      - name: Sign, notarize, and package flagship SaierNative.app (.zip + .dmg)
+        id: bundle
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
+          CODESIGN_IDENTITY: ${{ steps.signing.outputs.identity }}
+          CODESIGN_KEYCHAIN: ${{ steps.signing.outputs.keychain }}
+          MACOS_NOTARIZE: ${{ steps.signing.outputs.notarized }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          SAIER_SIGNING_RESULT_OUT="$GITHUB_OUTPUT" \
+            bash scripts/bundle-macos-native.sh --release --no-build --zip --dmg --canonical-name --version "$RELEASE_VERSION"
+
+      - name: Cleanup ephemeral macOS signing keychain
+        if: always()
+        shell: bash
+        env:
+          CODESIGN_KEYCHAIN: ${{ steps.signing.outputs.keychain }}
+          CODESIGN_SIGNING_DIR: ${{ steps.signing.outputs.signing_dir }}
+        run: bash scripts/ci-macos-keychain.sh cleanup
+
+      - name: Verify no Homebrew/local dylib links remain
+        run: |
+          otool -L target/bundle/SaierNative.app/Contents/MacOS/SaierMac
+          if otool -L target/bundle/SaierNative.app/Contents/MacOS/SaierMac | grep -qE '(/opt/homebrew/|/usr/local/)'; then
+            echo "Unbundled Homebrew/local dylib reference detected in SaierMac"
+            exit 1
+          fi
+
+      - name: Record macOS Native SwiftUI size metrics
+        shell: bash
+        env:
+          VERIFIED_SIGNED: ${{ steps.bundle.outputs.signed }}
+          VERIFIED_NOTARIZED: ${{ steps.bundle.outputs.notarized }}
+        run: |
+          {
+            echo '### macOS Native SwiftUI (`SaierNative.app` · arm64) Size Metrics'
+            echo ''
+            printf -- '- Developer ID Signed: `%s` · Notarized: `%s`\n' "$VERIFIED_SIGNED" "$VERIFIED_NOTARIZED"
+            echo ''
+            echo '| Artifact | Size |'
+            echo '| :--- | ---: |'
+            for f in target/bundle/SaierNative.app/Contents/MacOS/SaierMac dist/Saier-Native-macos-*.dmg dist/Saier-Native-macos-*.zip; do
+              [[ -f "$f" ]] || continue
+              sz="$(stat -f%z "$f")"
+              mb="$(awk "BEGIN { printf \"%.2f MB\", $sz / (1024*1024) }")"
+              printf '| `%s` | %s (%s bytes) |\n' "$(basename "$f")" "$mb" "$sz"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload macOS Native SwiftUI bundles
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-native
+          path: |
+            dist/Saier-Native-macos-*.zip
+            dist/Saier-Native-macos-*.dmg
+          if-no-files-found: error
+
   macos-studio:
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
+    outputs:
+      signed: ${{ steps.bundle.outputs.signed }}
+      notarized: ${{ steps.bundle.outputs.notarized }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -55,24 +184,74 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Resolve release version
+      - name: Resolve and validate release version
         id: ver
         shell: bash
         env:
+          EVENT_REF: ${{ github.ref }}
+          EVENT_REF_NAME: ${{ github.ref_name }}
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
-          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            RAW_TAG="${GITHUB_REF_NAME}"
-            CLEAN="${RAW_TAG#studio-v}"
-            CLEAN="${CLEAN#v}"
-            echo "version=$CLEAN" >> "$GITHUB_OUTPUT"
+          if [[ "$EVENT_REF" == refs/tags/* ]]; then
+            RAW_TAG="$EVENT_REF_NAME"
           else
-            FALLBACK="${INPUT_RELEASE_TAG:-0.1.0}"
-            echo "version=$FALLBACK" >> "$GITHUB_OUTPUT"
+            RAW_TAG="${INPUT_RELEASE_TAG:-0.1.0}"
           fi
+          CLEAN="${RAW_TAG#studio-v}"
+          CLEAN="${CLEAN#v}"
+          SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if [[ "$CLEAN" == *$'\n'* || "$CLEAN" == *$'\r'* || ! "$CLEAN" =~ $SEMVER_RE ]]; then
+            echo "Error: invalid SemVer version resolved from release input: '$RAW_TAG'" >&2
+            exit 1
+          fi
+          printf 'version=%s\n' "$CLEAN" >> "$GITHUB_OUTPUT"
 
-      - name: Build and bundle self-contained Saier.app (.zip + .dmg)
-        run: bash scripts/bundle-macos-studio.sh --release --zip --dmg --version "${{ steps.ver.outputs.version }}"
+      - name: Build macOS SDL3 Studio binary (no signing secrets)
+        env:
+          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
+        run: bash scripts/bundle-macos-studio.sh --release --build-only --version "$RELEASE_VERSION"
+
+      - name: Configure macOS Developer ID signing & notarization
+        id: signing
+        shell: bash
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          REQUIRE_MACOS_SIGNING: ${{ vars.RELEASE_REQUIRE_MACOS_SIGNING }}
+        run: bash scripts/ci-macos-keychain.sh setup
+
+      - name: Sign, notarize, and package self-contained Saier.app (.zip + .dmg)
+        id: bundle
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
+          CODESIGN_IDENTITY: ${{ steps.signing.outputs.identity }}
+          CODESIGN_KEYCHAIN: ${{ steps.signing.outputs.keychain }}
+          MACOS_NOTARIZE: ${{ steps.signing.outputs.notarized }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          SAIER_SIGNING_RESULT_OUT="$GITHUB_OUTPUT" \
+            bash scripts/bundle-macos-studio.sh --release --no-build --zip --dmg --version "$RELEASE_VERSION"
+
+      - name: Cleanup ephemeral macOS signing keychain
+        if: always()
+        shell: bash
+        env:
+          CODESIGN_KEYCHAIN: ${{ steps.signing.outputs.keychain }}
+          CODESIGN_SIGNING_DIR: ${{ steps.signing.outputs.signing_dir }}
+        run: bash scripts/ci-macos-keychain.sh cleanup
 
       - name: Verify no Homebrew dylib links remain
         run: |
@@ -81,6 +260,27 @@ jobs:
             echo "Unbundled Homebrew/local dylib reference detected"
             exit 1
           fi
+
+      - name: Record macOS SDL3 Studio size metrics
+        shell: bash
+        env:
+          VERIFIED_SIGNED: ${{ steps.bundle.outputs.signed }}
+          VERIFIED_NOTARIZED: ${{ steps.bundle.outputs.notarized }}
+        run: |
+          {
+            echo '### macOS SDL3/egui (`Saier.app` · arm64) Size Metrics'
+            echo ''
+            printf -- '- Developer ID Signed: `%s` · Notarized: `%s`\n' "$VERIFIED_SIGNED" "$VERIFIED_NOTARIZED"
+            echo ''
+            echo '| Artifact | Size |'
+            echo '| :--- | ---: |'
+            for f in target/bundle/Saier.app/Contents/MacOS/saier-studio dist/Saier-Studio-macos-*.dmg dist/Saier-Studio-macos-*.zip; do
+              [[ -f "$f" ]] || continue
+              sz="$(stat -f%z "$f")"
+              mb="$(awk "BEGIN { printf \"%.2f MB\", $sz / (1024*1024) }")"
+              printf '| `%s` | %s (%s bytes) |\n' "$(basename "$f")" "$mb" "$sz"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload macOS Studio bundles
         uses: actions/upload-artifact@v4
@@ -108,19 +308,25 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Resolve release version
+      - name: Resolve and validate release version
         id: ver
         shell: pwsh
+        env:
+          EVENT_REF: ${{ github.ref }}
+          EVENT_REF_NAME: ${{ github.ref_name }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
-          if ("${{ github.ref }}" -like "refs/tags/*") {
-            $raw = "${{ github.ref_name }}"
-            $clean = $raw -replace '^studio-v', '' -replace '^v', ''
-            "version=$clean" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          if ($env:EVENT_REF -like "refs/tags/*") {
+            $raw = $env:EVENT_REF_NAME
           } else {
-            $ver = "${{ inputs.release_tag }}"
-            if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "0.1.0" }
-            "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            $raw = if ([string]::IsNullOrWhiteSpace($env:INPUT_RELEASE_TAG)) { "0.1.0" } else { $env:INPUT_RELEASE_TAG }
           }
+          $clean = $raw -replace '^studio-v', '' -replace '^v', ''
+          $semverRe = '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if ($clean -match '[\r\n]' -or $clean -notmatch $semverRe) {
+            throw "Invalid SemVer version resolved from release input: '$raw'"
+          }
+          "version=$clean" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Ensure NSIS (makensis) is available
         shell: pwsh
@@ -135,7 +341,29 @@ jobs:
         shell: pwsh
         env:
           SAIER_STUDIO_VERSION: ${{ steps.ver.outputs.version }}
-        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/bundle-windows-studio.ps1 -Release -Zip -Installer -Version "${{ steps.ver.outputs.version }}"
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/bundle-windows-studio.ps1 -Release -Zip -Installer -Version $env:SAIER_STUDIO_VERSION
+
+      - name: Record Windows x64 Studio size metrics
+        shell: pwsh
+        run: |
+          $lines = @(
+            '### Windows x64 (`saier-studio.exe`) Size Metrics'
+            ''
+            '| Artifact | Size |'
+            '| :--- | ---: |'
+          )
+          foreach ($path in @(
+            'target\release\saier-studio.exe',
+            'dist\Saier-Studio-windows-x86_64.zip',
+            'dist\Saier-Studio-windows-x86_64-setup.exe'
+          )) {
+            if (Test-Path $path) {
+              $item = Get-Item $path
+              $mb = [math]::Round($item.Length / 1MB, 2)
+              $lines += "| ``$($item.Name)`` | $mb MB ($($item.Length) bytes) |"
+            }
+          }
+          $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
       - name: Upload Windows Studio bundles
         uses: actions/upload-artifact@v4
@@ -193,8 +421,10 @@ jobs:
           if-no-files-found: error
 
   publish-release:
-    needs: [blender-extension, macos-studio, windows-studio, headless-cli]
+    needs: [blender-extension, macos-native, macos-studio, windows-studio, headless-cli]
     if: github.event_name == 'push' && github.repository == 'YunYouJun/saier' && startsWith(github.ref, 'refs/tags/studio-v')
+    permissions:
+      contents: write
     concurrency:
       group: studio-release-publish
       cancel-in-progress: false
@@ -255,6 +485,8 @@ jobs:
             --product "Saier Studio" \
             --homepage "https://www.yunle.fun/apps/saier" \
             --published-at "$PUBLISHED_AT" \
+            --asset-rule "macosNativeArm64Dmg=Saier-Native-macos-*.dmg" \
+            --asset-rule "macosNativeArm64Zip=Saier-Native-macos-*.zip" \
             --asset-rule "macosArm64Dmg=Saier-Studio-macos-*.dmg" \
             --asset-rule "macosArm64Zip=Saier-Studio-macos-*.zip" \
             --asset-rule "windowsX64Installer=Saier-Studio-windows-x86_64-setup.exe" \
@@ -282,6 +514,8 @@ jobs:
             --manifest-out r2-meta/studio-latest.json \
             --checksums-out r2-meta/SHA256SUMS.txt \
             --published-at "$PUBLISHED_AT" \
+            --asset-rule "macosNativeArm64Dmg=Saier-Native-macos-*.dmg" \
+            --asset-rule "macosNativeArm64Zip=Saier-Native-macos-*.zip" \
             --asset-rule "macosArm64Dmg=Saier-Studio-macos-*.dmg" \
             --asset-rule "macosArm64Zip=Saier-Studio-macos-*.zip" \
             --asset-rule "windowsX64Installer=Saier-Studio-windows-x86_64-setup.exe" \
@@ -296,20 +530,28 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
+          MACOS_NATIVE_NOTARIZED: ${{ needs.macos-native.outputs.notarized }}
+          MACOS_STUDIO_NOTARIZED: ${{ needs.macos-studio.outputs.notarized }}
         run: |
+          if [[ "$MACOS_NATIVE_NOTARIZED" == "true" && "$MACOS_STUDIO_NOTARIZED" == "true" ]]; then
+            MACOS_LAUNCH_NOTE='- **macOS Gatekeeper**: Signed with Apple Developer ID (Hardened Runtime) and notarized + stapled by Apple — opens directly without Gatekeeper warnings.'
+          else
+            MACOS_LAUNCH_NOTE='- **macOS Gatekeeper (Unsigned MVP)**: If macOS blocks opening `Saier.app`, right-click -> **Open** (or go to **System Settings -> Privacy & Security -> Open Anyway**), or run `xattr -cr /Applications/Saier.app`.'
+          fi
           NOTES="$(printf '%s\n' \
             '### Saier Studio Desktop & CLI Downloads' \
             '' \
             '- **Official Homepage**: https://www.yunle.fun/apps/saier' \
-            '- **macOS (Apple Silicon `arm64`)**: `Saier-Studio-macos-arm64.dmg` / `.zip` (`Saier.app`, self-contained with bundled `SDL3`)' \
+            '- **macOS Flagship Native (`arm64`, SwiftUI + Metal, Recommended)**: `Saier-Native-macos-arm64.dmg` / `.zip` (`Saier.app`, macOS 15+)' \
+            '- **macOS Cross-Platform Shell (`arm64`, SDL3 + egui)**: `Saier-Studio-macos-arm64.dmg` / `.zip` (`Saier.app`, self-contained with bundled `SDL3`)' \
             '- **Windows (`x86_64`)**: `Saier-Studio-windows-x86_64-setup.exe` (NSIS installer with `.saier` / `.saierbrush` / `.psd` / `.sai2` associations) & `Saier-Studio-windows-x86_64.zip` (portable `saier-studio.exe` + `SDL3.dll`)' \
             '- **Headless CLI / MCP Server**: `saier-studio-cli-*`' \
             '- **Blender 5.2 Bridge Extension**: `saier-studio-blender-bridge.zip`' \
             "- **Release Manifest**: \`https://github.com/${REPO}/releases/download/${TAG}/studio-latest.json\` (attached below)" \
             '' \
-            '### First-Launch Notes (Unsigned MVP Build)' \
+            '### First-Launch Notes' \
             '' \
-            '- **macOS Gatekeeper**: If macOS blocks opening `Saier.app`, right-click -> **Open** (or go to **System Settings -> Privacy & Security -> Open Anyway**), or run `xattr -cr /Applications/Saier.app`.' \
+            "$MACOS_LAUNCH_NOTE" \
             '- **Windows SmartScreen**: Extract the entire `.zip` archive (keeping `saier-studio.exe` and `SDL3.dll` in the same folder), then click **More info -> Run anyway** if SmartScreen prompts.')"
           IS_PRERELEASE="$(node scripts/publish-release-github.ts is-prerelease --tag "$TAG")"
           PRERELEASE_FLAG=()

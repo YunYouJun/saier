@@ -125,16 +125,25 @@ const desktopCards = computed(() => {
 
   return downloads.value.desktop.map((entry) => {
     const isMac = entry.platform === 'macos'
+    const isMacSdlAlt = entry.key === 'macosSdlArm64'
+    const macTitle = isMacSdlAlt
+      ? (isZh.value ? 'macOS 跨平台壳 (SDL3 / egui)' : 'macOS Cross-Platform (SDL3 / egui)')
+      : entry.shell === 'native'
+        ? (isZh.value ? 'macOS 原生旗舰版 (macOS 15+)' : 'macOS Native Flagship (macOS 15+)')
+        : (props.labels.macosLabel ?? 'macOS (Apple Silicon)')
+    const macSubtitle = entry.shell === 'native'
+      ? (isZh.value ? '旗舰原生 Saier.app（SwiftUI + Metal · macOS 15+）' : 'Flagship native Saier.app (SwiftUI + Metal · macOS 15+)')
+      : (props.labels.macosSubtitle ?? 'Self-contained Saier.app (Rust + wgpu Metal + bundled SDL3)')
     return {
       ...entry,
       title: isMac
-        ? (props.labels.macosLabel ?? 'macOS (Apple Silicon)')
+        ? macTitle
         : (props.labels.windowsLabel ?? 'Windows (x86_64)'),
       subtitle: isMac
-        ? (props.labels.macosSubtitle ?? 'Native Metal / SwiftUI & self-contained .dmg / .zip')
+        ? macSubtitle
         : (props.labels.windowsSubtitle ?? 'Portable desktop archive (saier-studio.exe + SDL3.dll)'),
       icon: isMac ? 'i-ph-apple-logo' : 'i-ph-windows-logo',
-      recommended: entry.platform === platform,
+      recommended: entry.platform === platform && !isMacSdlAlt,
     }
   })
 })
@@ -145,7 +154,11 @@ const extraLinks = computed(() => {
 
   return downloads.value.extras.map((entry) => {
     let label = entry.asset.name
-    if (entry.key === 'linuxX64Cli')
+    if (entry.key === 'macosSdlArm64')
+      label = isZh.value ? `macOS SDL3 / egui (${entry.format})` : `macOS SDL3 / egui (${entry.format})`
+    else if (entry.key === 'macosSdlArm64Zip')
+      label = isZh.value ? 'macOS SDL3 / egui (ZIP)' : 'macOS SDL3 / egui (ZIP)'
+    else if (entry.key === 'linuxX64Cli')
       label = props.labels.linuxCliLabel ?? 'Linux x64 CLI / MCP'
     else if (entry.key === 'windowsX64Cli')
       label = props.labels.windowsCliLabel ?? 'Windows x64 CLI / MCP'

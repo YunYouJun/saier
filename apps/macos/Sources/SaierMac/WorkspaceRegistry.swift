@@ -12,10 +12,109 @@ final class WorkspaceRegistry {
     var windows: [UUID: StudioModel] = [:]
     var windowOrder: [UUID] = []
     var activeWindowID: UUID?
+    var updateOwnerWindowID: UUID?
+    /// Preserves completed update check / verified download state when the originating window closes.
+    var preservedUpdateState: MacUpdateView?
 
     @ObservationIgnored var openNewWorkspaceWindow: (() -> Void)?
     @ObservationIgnored private var pendingOpenedURLs: [URL] = []
+    @ObservationIgnored private var hasTriggeredStartupUpdateCheck = false
     @ObservationIgnored lazy var floatingPanels = FloatingPanelManager(registry: self)
+
+    /// Single app-level coordinator owning update checks, downloads, and status across all windows.
+    var updateCoordinator: StudioModel? {
+        if let updateOwnerWindowID, let owner = windows[updateOwnerWindowID] {
+            return owner
+        }
+        return activeModel
+    }
+
+    var currentUpdateState: MacUpdateView {
+        if let owner = updateCoordinator {
+            let live = owner.snapshot.update
+            if live.status != "idle" {
+                return live
+            }
+            if var preserved = preservedUpdateState {
+                preserved.autoCheckUpdates = live.autoCheckUpdates
+                preserved.currentVersion = live.currentVersion
+                return preserved
+            }
+            return live
+        }
+        return preservedUpdateState ?? MacUpdateView()
+    }
+
+    func triggerStartupUpdateCheckIfNeeded(using model: StudioModel, windowID: UUID) {
+        if updateOwnerWindowID == nil || windows[updateOwnerWindowID!] == nil {
+            updateOwnerWindowID = windowID
+        }
+        guard !hasTriggeredStartupUpdateCheck else { return }
+        hasTriggeredStartupUpdateCheck = true
+        updateCoordinator?.maybeStartStartupUpdateCheck()
+    }
+
+    func setAutoCheckUpdatesAll(_ enabled: Bool) {
+        let primary = updateCoordinator
+        primary?.setAutoCheckUpdates(enabled, persist: true)
+        for id in windowOrder {
+            if let model = windows[id], model !== primary {
+                model.setAutoCheckUpdates(enabled, persist: false)
+            }
+        }
+        preservedUpdateState?.autoCheckUpdates = enabled
+    }
+
+    func checkForUpdates() {
+        guard let coord = updateCoordinator, !currentUpdateState.isBusy else { return }
+        preservedUpdateState = nil
+        coord.checkForUpdates()
+    }
+
+    func downloadUpdate() {
+        guard let coord = updateCoordinator, !currentUpdateState.isBusy else { return }
+        if coord.snapshot.update.status == "available" {
+            preservedUpdateState = nil
+            coord.downloadUpdate()
+        } else {
+            // Re-run check on surviving coordinator when state came from a closed window.
+            preservedUpdateState = nil
+            coord.checkForUpdates()
+        }
+    }
+
+    func launchDownloadedUpdate() {
+        if let coord = updateCoordinator, coord.snapshot.update.status == "ready_to_install" {
+            coord.launchDownloadedUpdate()
+            return
+        }
+        if let path = preservedUpdateState?.installerPath,
+           FileManager.default.fileExists(atPath: path)
+        {
+            let url = URL(fileURLWithPath: path)
+            if url.pathExtension.lowercased() == "dmg" {
+                NSWorkspace.shared.open(url)
+            } else {
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            }
+        }
+    }
+
+    func dismissUpdateBanner() {
+        preservedUpdateState?.showBanner = false
+        updateCoordinator?.dismissUpdateBanner()
+    }
+
+    func skipUpdateVersion(_ version: String) {
+        preservedUpdateState?.showBanner = false
+        let primary = updateCoordinator
+        primary?.skipUpdateVersion(version, persist: true)
+        for id in windowOrder {
+            if let model = windows[id], model !== primary {
+                model.skipUpdateVersion(version, persist: false)
+            }
+        }
+    }
 
     var activeModel: StudioModel? {
         if let activeWindowID, let model = windows[activeWindowID] {
@@ -70,10 +169,23 @@ final class WorkspaceRegistry {
 
     func unregister(id: UUID) {
         guard let removed = windows.removeValue(forKey: id) else { return }
+        let removedWasUpdateOwner = (updateOwnerWindowID == id)
+        let removedUpdateState = removed.snapshot.update
         windowOrder.removeAll { $0 == id }
         removed.shutdown()
         if activeWindowID == id {
             activeWindowID = windowOrder.last
+        }
+        if removedWasUpdateOwner {
+            updateOwnerWindowID = activeWindowID ?? windowOrder.last
+            if removedUpdateState.isBusy {
+                hasTriggeredStartupUpdateCheck = false
+                if let nextOwnerID = updateOwnerWindowID, let nextOwner = windows[nextOwnerID] {
+                    triggerStartupUpdateCheckIfNeeded(using: nextOwner, windowID: nextOwnerID)
+                }
+            } else if removedUpdateState.status != "idle" {
+                preservedUpdateState = removedUpdateState
+            }
         }
         floatingPanels.syncWithActiveModel()
     }

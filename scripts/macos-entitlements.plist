@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!--
+    Hardened Runtime entitlements for Saier Studio (macOS Developer ID distribution).
+    Intentionally kept minimal:
+    - Library Validation remains ENABLED (no third-party unsigned dylib loading per ADR D20).
+    - No JIT / unsigned executable memory entitlements are required by Rust/wgpu/Metal or SwiftUI.
+  -->
+</dict>
+</plist>

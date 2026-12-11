@@ -34,8 +34,11 @@ saier/
   studio-latest.json                  # Floating stable pointer (Cache-Control: public, max-age=300, stale-while-revalidate=60)
   studio-prerelease.json              # Floating prerelease pointer (Cache-Control: public, max-age=300, stale-while-revalidate=60)
   studio-v0.1.0/                      # Immutable per-tag directory (Cache-Control: public, max-age=31536000, immutable, no-transform)
-    Saier-Studio-macos-arm64.dmg
+    Saier-Native-macos-arm64.dmg      # Flagship macOS SwiftUI + Metal shell (packaged as Saier.app; local stage: SaierNative.app)
+    Saier-Native-macos-arm64.zip
+    Saier-Studio-macos-arm64.dmg      # Cross-platform macOS SDL3 + egui shell (Saier.app)
     Saier-Studio-macos-arm64.zip
+    Saier-Studio-windows-x86_64-setup.exe
     Saier-Studio-windows-x86_64.zip
     saier-studio-cli-linux-x86_64.tar.gz
     saier-studio-cli-windows-x86_64.zip
@@ -127,10 +130,12 @@ Desktop runtime latency and numerical correctness take priority over shaving the
    - Use `lto = "fat"` and `codegen-units = 1` for cross-crate inlining and smaller dead-stripped binaries.
    - Use `strip = "symbols"` to trim symbol tables cleanly.
    - Keep default unwinding (`panic = "unwind"`, do **not** use `panic = "abort"`) so future parser/plugin recovery boundaries remain possible.
-2. **macOS Bundling (`scripts/bundle-macos-studio.sh`)**:
-   - Bundle `SDL3` inside `Contents/Frameworks/` via `@executable_path/../Frameworks/libSDL3.0.dylib` and verify `otool -L` reports zero `/opt/homebrew/` or `/usr/local/` references.
+2. **macOS Bundling (`scripts/bundle-macos-native.sh` & `scripts/bundle-macos-studio.sh`)**:
+   - **Flagship SwiftUI + Metal (`SaierNative.app`)**: Built via `scripts/bundle-macos-native.sh --release --zip --dmg --canonical-name` (`macos-native` CI job), linking `saier-studio-ffi` statically into `SaierMac` with zero Homebrew/local dylib dependencies (`otool -L` gated in CI) and packaged into `Saier-Native-macos-arm64.dmg` / `.zip` (`macosNativeArm64Dmg` / `macosNativeArm64Zip` in `studio-latest.json`). Native SwiftUI auto-updater prefers `macosNativeArm64*` assets.
+   - **Cross-Platform SDL3 + egui (`Saier.app`)**: Bundle `SDL3` inside `Contents/Frameworks/` via `@executable_path/../Frameworks/libSDL3.0.dylib` and verify `otool -L` reports zero `/opt/homebrew/` or `/usr/local/` references.
    - Package DMG with `-format ULFO` (LZFSE, supported macOS 10.11+) for faster mount decompression and smaller `.dmg` size without touching app bits.
    - Wrap `xcrun actool` `.icon` compilation with a clean fallback to `AppIcon.icns` so older Xcode runners do not abort.
+   - CI records exact executable and final package sizes separately for `macos-native` (SwiftUI), `macos-studio` (SDL3), and `windows-studio` in `$GITHUB_STEP_SUMMARY`.
 3. **Windows Bundling**:
    - Link official MSVC `SDL3-devel-*-VC.zip` (`lib\x64\SDL3.lib`) and ship `saier-studio.exe` + `SDL3.dll` via `scripts/bundle-windows-studio.ps1`, emitting both a portable `.zip` and a per-user NSIS installer (`Saier-Studio-windows-x86_64-setup.exe` with `.saier`, `.saierbrush`, and `.psd` associations).
 
@@ -147,15 +152,63 @@ Never bundle static `ffmpeg` (`libx264` GPL, 30–80 MB per OS) inside default i
 
 ---
 
-## 5. Unsigned MVP Launch Guidance & Pre-Tag Checklist
+## 5. Apple Developer ID Signing & Notarization
 
-Every release body should state first-launch steps clearly until Developer ID / Authenticode signing is enabled:
+Both `scripts/bundle-macos-native.sh` (`SaierNative.app`) and `scripts/bundle-macos-studio.sh` (`Saier.app`) share `scripts/lib-macos-codesign.sh` and `scripts/macos-entitlements.plist` (minimal Hardened Runtime with Library Validation enabled; no JIT or unsigned dylib loading).
 
-- **macOS Gatekeeper**: Right-click `Saier.app` -> **Open** (or **System Settings -> Privacy & Security -> Open Anyway**), or run `xattr -cr /Applications/Saier.app`.
+### Signing & Notarization Pipeline Order
+
+1. **Inside-out signing**: Every nested `.dylib` / `.framework` under `Contents/Frameworks/` is signed first with `--options runtime --timestamp`, followed by the outer `.app` bundle using `--entitlements scripts/macos-entitlements.plist`, then verified with `codesign --verify --deep --strict`.
+2. **App notarization & stapling**: The signed `.app` is zipped temporarily and submitted via `xcrun notarytool submit --wait`, then stapled (`xcrun stapler staple`) and Gatekeeper-verified (`spctl --assess --type exec`).
+3. **Final `.zip` & `.dmg` packaging**:
+   - The `.zip` archive is created **after** stapling the `.app` so offline unzip preserves the notarization ticket.
+   - The `.dmg` disk image is created from the stapled `.app`, signed with Developer ID, notarized via `notarytool`, stapled, and verified (`spctl --assess --type open --context context:primary-signature`).
+
+### GitHub Actions Secrets & Variables (`studio-release.yml`)
+
+`macos-native` and `macos-studio` jobs invoke `scripts/ci-macos-keychain.sh setup` (creating an ephemeral keychain in `$RUNNER_TEMP` and deleting it unconditionally in an `if: always()` cleanup step).
+
+| Kind     | Name                                                         | Required for Signing | Description                                                                                                              |
+| :------- | :----------------------------------------------------------- | :------------------- | :----------------------------------------------------------------------------------------------------------------------- |
+| Secret   | `MACOS_CERT_P12_BASE64`                                      | Yes                  | Base64-encoded `Developer ID Application` `.p12` certificate (`base64 -i cert.p12 \| tr -d '\n'`)                        |
+| Secret   | `MACOS_CERT_PASSWORD`                                        | Yes                  | Password protecting the exported `.p12`                                                                                  |
+| Secret   | `MACOS_SIGN_IDENTITY`                                        | Optional             | Explicit identity string (e.g. `Developer ID Application: Name (TEAMID)`); auto-detected from imported `.p12` if omitted |
+| Secret   | `APPLE_API_KEY_P8_BASE64`                                    | Recommended          | Base64-encoded App Store Connect API Key `.p8` (preferred for CI)                                                        |
+| Secret   | `APPLE_API_KEY_ID`                                           | Recommended          | App Store Connect API Key ID                                                                                             |
+| Secret   | `APPLE_API_ISSUER_ID`                                        | Recommended          | App Store Connect Issuer UUID                                                                                            |
+| Secret   | `APPLE_ID` / `APPLE_TEAM_ID` / `APPLE_APP_SPECIFIC_PASSWORD` | Fallback             | Alternative notarytool auth when App Store Connect API Key is not used                                                   |
+| Variable | `RELEASE_REQUIRE_MACOS_SIGNING`                              | Optional (`true`)    | Set to `true` to fail release builds if Developer ID signing or notarization secrets are missing                         |
+
+### Local Signed & Notarized Build
+
+Store a local notary profile once:
+
+```bash
+xcrun notarytool store-credentials "saier-notary" \
+  --key /path/to/AuthKey_XXXXXXXXXX.p8 \
+  --key-id XXXXXXXXXX \
+  --issuer xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
+```
+
+Then build, sign, notarize, and staple locally:
+
+```bash
+CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
+NOTARY_KEYCHAIN_PROFILE="saier-notary" \
+bash scripts/bundle-macos-native.sh --release --zip --dmg --canonical-name --notarize
+```
+
+---
+
+## 6. Unsigned MVP Fallback & Pre-Tag Checklist
+
+When Developer ID / Authenticode secrets are not yet configured, release builds fall back gracefully to ad-hoc signing and publish first-launch instructions:
+
+- **macOS Gatekeeper (Unsigned MVP)**: Right-click `Saier.app` -> **Open** (or **System Settings -> Privacy & Security -> Open Anyway**), or run `xattr -cr /Applications/Saier.app`.
 - **Windows SmartScreen**: Extract the full `.zip` (keep `saier-studio.exe` and `SDL3.dll` in the same folder) and choose **More info -> Run anyway**.
 
 **Before pushing an `<app>-vX.Y.Z` tag**:
 
 1. Verify `CI` and `Rust` workflows pass green on `main`.
-2. Run a `workflow_dispatch` dry-run on `main` to confirm cross-OS builds (especially `windows-studio` and `macos-studio`).
+2. Run a `workflow_dispatch` dry-run on `main` to confirm cross-OS builds (`macos-native`, `macos-studio`, `windows-studio`, `headless-cli`) and verify Developer ID signing + notarization status in the job summary.
 3. Push the annotated `<app>-vX.Y.Z` tag and confirm R2 (`https://dl.yunle.fun/saier/<tag>/*` + `studio-latest.json`) and GitHub Release assets updated cleanly.

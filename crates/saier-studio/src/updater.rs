@@ -3,8 +3,11 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
+
+static DOWNLOAD_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const DEFAULT_MANIFEST_URLS: &[&str] = &[
     "https://dl.yunle.fun/saier/studio-latest.json",
@@ -188,6 +191,22 @@ fn is_valid_asset_name(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 
+/// Validates that a version string is a strict SemVer 2.0.0 string and safe as a single path segment.
+#[must_use]
+pub fn is_safe_version_path_segment(version: &str) -> bool {
+    if version.is_empty()
+        || version == "."
+        || version == ".."
+        || version.contains("..")
+        || version.contains('/')
+        || version.contains('\\')
+        || version.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    SemVer::parse(version).is_some()
+}
+
 fn is_valid_sha256_hex(hex: &str) -> bool {
     hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -208,6 +227,12 @@ pub fn parse_release_manifest(raw: &str) -> Result<ReleaseManifestV1, String> {
         || manifest.release_url.trim().is_empty()
     {
         return Err("manifest missing required fields".to_owned());
+    }
+    if !is_safe_version_path_segment(&manifest.version) {
+        return Err(format!(
+            "manifest version '{}' is not a valid safe SemVer string",
+            manifest.version
+        ));
     }
     if !is_safe_http_url(&manifest.release_url) {
         return Err("manifest releaseUrl is not a safe HTTP(S) URL".to_owned());
@@ -268,7 +293,25 @@ impl SemVer {
             .or_else(|| trimmed.strip_prefix('v'))
             .or_else(|| trimmed.strip_prefix('V'))
             .unwrap_or(trimmed);
-        let without_build = stripped.split('+').next()?;
+        let (without_build, build_str) = match stripped.split_once('+') {
+            Some((before, build)) => {
+                if build.is_empty() {
+                    return None;
+                }
+                for ident in build.split('.') {
+                    if ident.is_empty()
+                        || !ident
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    {
+                        return None;
+                    }
+                }
+                (before, Some(build))
+            }
+            None => (stripped, None),
+        };
+        let _ = build_str;
         let (core, pre_str) = match without_build.split_once('-') {
             Some((c, p)) => {
                 if p.is_empty() {
@@ -279,10 +322,19 @@ impl SemVer {
             None => (without_build, None),
         };
 
+        let parse_core_num = |part: &str| -> Option<u64> {
+            if part.is_empty()
+                || !part.bytes().all(|b| b.is_ascii_digit())
+                || (part.len() > 1 && part.starts_with('0'))
+            {
+                return None;
+            }
+            part.parse::<u64>().ok()
+        };
         let mut core_parts = core.split('.');
-        let major = core_parts.next()?.parse::<u64>().ok()?;
-        let minor = core_parts.next()?.parse::<u64>().ok()?;
-        let patch = core_parts.next()?.parse::<u64>().ok()?;
+        let major = parse_core_num(core_parts.next()?)?;
+        let minor = parse_core_num(core_parts.next()?)?;
+        let patch = parse_core_num(core_parts.next()?)?;
         if core_parts.next().is_some() {
             return None;
         }
@@ -290,12 +342,16 @@ impl SemVer {
         let mut prerelease = Vec::new();
         if let Some(pre) = pre_str {
             for ident in pre.split('.') {
-                if ident.is_empty() {
+                if ident.is_empty()
+                    || !ident
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                {
                     return None;
                 }
                 if ident.bytes().all(|b| b.is_ascii_digit()) {
                     if ident.len() > 1 && ident.starts_with('0') {
-                        prerelease.push(PrereleaseIdent::Alpha(ident.to_owned()));
+                        return None;
                     } else if let Ok(num) = ident.parse::<u64>() {
                         prerelease.push(PrereleaseIdent::Numeric(num));
                     } else {
@@ -350,16 +406,24 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     cand > cur
 }
 
-/// Selects the recommended downloadable artifact for `platform`.
+/// Selects the recommended downloadable artifact for `platform` and shell without cross-shell
+/// or cross-architecture downgrades (returning `None` so callers fall back to `releaseUrl`).
 #[must_use]
-pub fn pick_platform_asset(
+pub fn pick_platform_asset_for_shell(
     manifest: &ReleaseManifestV1,
     platform: TargetPlatform,
+    prefer_macos_native: bool,
 ) -> Option<ReleaseAsset> {
     let keys: &[&str] = match platform {
         TargetPlatform::WindowsX64 => &["windowsX64Installer", "windowsX64Zip", "windowsX64Cli"],
+        TargetPlatform::MacosArm64 if prefer_macos_native => {
+            &["macosNativeArm64Dmg", "macosNativeArm64Zip"]
+        }
         TargetPlatform::MacosArm64 => &["macosArm64Dmg", "macosArm64Zip"],
-        TargetPlatform::MacosX64 => &["macosX64Dmg", "macosArm64Dmg", "macosArm64Zip"],
+        TargetPlatform::MacosX64 if prefer_macos_native => {
+            &["macosNativeX64Dmg", "macosNativeX64Zip"]
+        }
+        TargetPlatform::MacosX64 => &["macosX64Dmg", "macosX64Zip"],
         TargetPlatform::LinuxX64 => &["linuxX64AppImage", "linuxX64Cli"],
         TargetPlatform::Other => &[],
     };
@@ -369,6 +433,15 @@ pub fn pick_platform_asset(
         }
     }
     None
+}
+
+/// Selects the recommended downloadable artifact for `platform` (SDL3 cross-platform default).
+#[must_use]
+pub fn pick_platform_asset(
+    manifest: &ReleaseManifestV1,
+    platform: TargetPlatform,
+) -> Option<ReleaseAsset> {
+    pick_platform_asset_for_shell(manifest, platform, false)
 }
 
 /// Formats byte sizes cleanly into `B`, `KB`, or `MB`.
@@ -663,7 +736,229 @@ fn download_url_to_path(url: &str, dest: &Path) -> Result<(), String> {
     download_url_to_path_with_timeout(url, dest, 300)
 }
 
-/// Downloads `asset` into `dest_dir` and verifies its SHA-256 digest before returning the final path.
+#[cfg(any(target_os = "macos", test))]
+fn parse_codesign_team_id(output: &str) -> Option<String> {
+    for line in output.lines() {
+        if let Some(rest) = line.strip_prefix("TeamIdentifier=") {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("not set") {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RunningAppSigningState {
+    DeveloperId(String),
+    AdHocOrUnsigned,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn classify_codesign_output(success: bool, output: &str) -> Result<RunningAppSigningState, String> {
+    if !success {
+        if output
+            .to_ascii_lowercase()
+            .contains("code object is not signed at all")
+        {
+            return Ok(RunningAppSigningState::AdHocOrUnsigned);
+        }
+        return Err(format!(
+            "failed to inspect running app code signature: {}",
+            output.trim()
+        ));
+    }
+    if let Some(team) = parse_codesign_team_id(output) {
+        return Ok(RunningAppSigningState::DeveloperId(team));
+    }
+    let has_adhoc_marker = output.lines().any(|line| {
+        line.trim().eq_ignore_ascii_case("Signature=adhoc")
+            || line.trim().eq_ignore_ascii_case("TeamIdentifier=not set")
+    });
+    if has_adhoc_marker {
+        return Ok(RunningAppSigningState::AdHocOrUnsigned);
+    }
+    Err("unable to determine running app Developer ID or ad-hoc signing status".to_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn codesign_team_id_for_path(path: &Path) -> Option<String> {
+    let out = Command::new("/usr/bin/codesign")
+        .args(["-dvv"])
+        .arg(path)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    // codesign prints signature metadata to stderr.
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    parse_codesign_team_id(&text)
+}
+
+#[cfg(target_os = "macos")]
+fn inspect_running_app_signing_state() -> Result<RunningAppSigningState, String> {
+    let current_exe =
+        std::env::current_exe().map_err(|e| format!("failed to locate running executable: {e}"))?;
+    let out = Command::new("/usr/bin/codesign")
+        .args(["-dvv"])
+        .arg(&current_exe)
+        .output()
+        .map_err(|e| format!("failed to invoke codesign for running app: {e}"))?;
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    classify_codesign_output(out.status.success(), &text)
+}
+
+/// On Developer-ID-signed macOS builds, verifies that a downloaded `.dmg` or `.zip` matches the
+/// running app's Apple Team ID, contains no unexpected zip payloads, and passes Gatekeeper assessment.
+fn verify_downloaded_artifact_publisher(path: &Path, asset_name: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let expected_team = match inspect_running_app_signing_state()? {
+            RunningAppSigningState::AdHocOrUnsigned => {
+                // Positively confirmed ad-hoc / unsigned local or MVP build: SHA-256 verification only.
+                return Ok(());
+            }
+            RunningAppSigningState::DeveloperId(team) => team,
+        };
+        let lower_name = asset_name.to_ascii_lowercase();
+        if lower_name.ends_with(".dmg") {
+            let verify_out = Command::new("/usr/bin/codesign")
+                .args(["--verify", "--verbose=2"])
+                .arg(path)
+                .output()
+                .map_err(|e| format!("failed to run codesign verify: {e}"))?;
+            if !verify_out.status.success() {
+                return Err("downloaded DMG failed Apple code signature verification".to_owned());
+            }
+            let Some(actual_team) = codesign_team_id_for_path(path) else {
+                return Err(
+                    "downloaded DMG is missing a Developer ID TeamIdentifier signature".to_owned(),
+                );
+            };
+            if actual_team != expected_team {
+                return Err(format!(
+                    "downloaded DMG TeamIdentifier '{actual_team}' does not match app publisher '{expected_team}'"
+                ));
+            }
+            let spctl_out = Command::new("/usr/sbin/spctl")
+                .args([
+                    "--assess",
+                    "--type",
+                    "open",
+                    "--context",
+                    "context:primary-signature",
+                ])
+                .arg(path)
+                .output()
+                .map_err(|e| format!("failed to run spctl assessment: {e}"))?;
+            if !spctl_out.status.success() {
+                return Err(
+                    "downloaded DMG failed macOS Gatekeeper / notarization assessment".to_owned(),
+                );
+            }
+        } else if lower_name.ends_with(".zip") {
+            let seq = DOWNLOAD_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let verify_dir =
+                std::env::temp_dir().join(format!("saier-verify-zip-{}-{seq}", std::process::id()));
+            let _ = fs::remove_dir_all(&verify_dir);
+            fs::create_dir_all(&verify_dir)
+                .map_err(|e| format!("failed to create zip verification dir: {e}"))?;
+            let verify_res = (|| -> Result<(), String> {
+                let ditto_out = Command::new("/usr/bin/ditto")
+                    .args(["-x", "-k"])
+                    .arg(path)
+                    .arg(&verify_dir)
+                    .output()
+                    .map_err(|e| format!("failed to extract zip for signature check: {e}"))?;
+                if !ditto_out.status.success() {
+                    return Err("failed to extract downloaded zip for verification".to_owned());
+                }
+                let entries: Vec<PathBuf> = fs::read_dir(&verify_dir)
+                    .map_err(|e| format!("read zip verify dir failed: {e}"))?
+                    .filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_none_or(|n| n != "__MACOSX")
+                    })
+                    .collect();
+                if entries.len() != 1 {
+                    return Err(format!(
+                        "downloaded zip must contain exactly one .app bundle (found {} top-level entries)",
+                        entries.len()
+                    ));
+                }
+                let app_bundle = &entries[0];
+                if !app_bundle.is_dir()
+                    || !app_bundle
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+                {
+                    return Err("downloaded zip top-level entry is not a .app bundle".to_owned());
+                }
+                let verify_out = Command::new("/usr/bin/codesign")
+                    .args(["--verify", "--deep", "--strict", "--verbose=2"])
+                    .arg(app_bundle)
+                    .output()
+                    .map_err(|e| format!("failed to run codesign verify: {e}"))?;
+                if !verify_out.status.success() {
+                    return Err(
+                        "downloaded app bundle failed Apple code signature verification".to_owned(),
+                    );
+                }
+                let Some(actual_team) = codesign_team_id_for_path(app_bundle) else {
+                    return Err(
+                        "downloaded app bundle is missing a Developer ID TeamIdentifier".to_owned(),
+                    );
+                };
+                if actual_team != expected_team {
+                    return Err(format!(
+                        "downloaded app TeamIdentifier '{actual_team}' does not match app publisher '{expected_team}'"
+                    ));
+                }
+                let spctl_out = Command::new("/usr/sbin/spctl")
+                    .args(["--assess", "--type", "exec"])
+                    .arg(app_bundle)
+                    .output()
+                    .map_err(|e| format!("failed to run spctl assessment: {e}"))?;
+                if !spctl_out.status.success() {
+                    return Err(
+                        "downloaded app bundle failed macOS Gatekeeper / notarization assessment"
+                            .to_owned(),
+                    );
+                }
+                Ok(())
+            })();
+            let _ = fs::remove_dir_all(&verify_dir);
+            verify_res?;
+        } else {
+            return Err(format!(
+                "refused unsupported macOS update artifact format '{asset_name}'"
+            ));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (path, asset_name);
+    }
+    Ok(())
+}
+
+/// Downloads `asset` into `dest_dir` and verifies its SHA-256 digest (and macOS publisher
+/// signature when running a Developer-ID-signed build) before returning the final path.
 pub fn download_and_verify_asset(asset: &ReleaseAsset, dest_dir: &Path) -> Result<PathBuf, String> {
     if !is_valid_asset_name(&asset.name) {
         return Err(format!("invalid release asset filename '{}'", asset.name));
@@ -681,13 +976,16 @@ pub fn download_and_verify_asset(asset: &ReleaseAsset, dest_dir: &Path) -> Resul
     let final_path = dest_dir.join(&asset.name);
     if final_path.is_file() {
         if let Ok(existing_hash) = sha256_file_hex(&final_path) {
-            if existing_hash == asset.sha256 {
+            if existing_hash == asset.sha256
+                && verify_downloaded_artifact_publisher(&final_path, &asset.name).is_ok()
+            {
                 return Ok(final_path);
             }
         }
     }
 
-    let part_path = dest_dir.join(format!("{}.part", asset.name));
+    let seq = DOWNLOAD_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let part_path = dest_dir.join(format!(".part.{}.{seq}.{}", std::process::id(), asset.name));
     let _ = fs::remove_file(&part_path);
 
     if let Err(err) = download_url_to_path(&asset.url, &part_path) {
@@ -708,6 +1006,11 @@ pub fn download_and_verify_asset(asset: &ReleaseAsset, dest_dir: &Path) -> Resul
             "SHA-256 mismatch for {}: expected {}, got {actual_hash}",
             asset.name, asset.sha256
         ));
+    }
+
+    if let Err(err) = verify_downloaded_artifact_publisher(&part_path, &asset.name) {
+        let _ = fs::remove_file(&part_path);
+        return Err(err);
     }
 
     if final_path.exists() {
@@ -863,6 +1166,69 @@ mod tests {
         let mac_asset = pick_platform_asset(&parsed, TargetPlatform::MacosArm64).unwrap();
         assert_eq!(mac_asset.name, "Saier-Studio-macos-arm64.dmg");
         assert!(pick_platform_asset(&parsed, TargetPlatform::Other).is_none());
+
+        let mut with_native = parsed.clone();
+        with_native.assets.insert(
+            "macosNativeArm64Dmg".to_owned(),
+            ReleaseAsset {
+                name: "Saier-Native-macos-arm64.dmg".to_owned(),
+                url: "https://dl.yunle.fun/saier/studio-v0.2.0/Saier-Native-macos-arm64.dmg"
+                    .to_owned(),
+                size: 11_000_000,
+                sha256: "b".repeat(64),
+            },
+        );
+        let native_mac =
+            pick_platform_asset_for_shell(&with_native, TargetPlatform::MacosArm64, true).unwrap();
+        assert_eq!(native_mac.name, "Saier-Native-macos-arm64.dmg");
+        let sdl_mac =
+            pick_platform_asset_for_shell(&with_native, TargetPlatform::MacosArm64, false).unwrap();
+        assert_eq!(sdl_mac.name, "Saier-Studio-macos-arm64.dmg");
+        // Native macOS shell must never downgrade to the SDL3 bundle in-place.
+        assert!(pick_platform_asset_for_shell(&parsed, TargetPlatform::MacosArm64, true).is_none());
+        // Intel macOS must never be offered an arm64 binary.
+        assert!(
+            pick_platform_asset_for_shell(&with_native, TargetPlatform::MacosX64, true).is_none()
+        );
+        assert!(
+            pick_platform_asset_for_shell(&with_native, TargetPlatform::MacosX64, false).is_none()
+        );
+
+        // Manifest version must be a strict single-segment SemVer (reject path traversal / bad build metadata).
+        assert!(is_safe_version_path_segment("0.2.0"));
+        assert!(is_safe_version_path_segment("0.2.0-rc.1+build.42"));
+        assert!(!is_safe_version_path_segment("0.2.0+../../evil"));
+        assert!(!is_safe_version_path_segment("01.2.0"));
+        assert!(!is_safe_version_path_segment("0.2.0-01"));
+        assert!(!is_safe_version_path_segment("../0.2.0"));
+        assert!(!is_safe_version_path_segment("0.2.0/evil"));
+        let traversal_version = sample_manifest_json().replace(
+            "\"version\": \"0.2.0\"",
+            "\"version\": \"0.2.0+../../evil\"",
+        );
+        assert!(parse_release_manifest(&traversal_version).is_err());
+
+        assert_eq!(
+            parse_codesign_team_id(
+                "Authority=Developer ID Application: Test\nTeamIdentifier=ABC123DEF4\n"
+            ),
+            Some("ABC123DEF4".to_owned())
+        );
+        assert_eq!(parse_codesign_team_id("TeamIdentifier=not set\n"), None);
+        assert_eq!(
+            classify_codesign_output(true, "TeamIdentifier=ABC123DEF4\n"),
+            Ok(RunningAppSigningState::DeveloperId("ABC123DEF4".to_owned()))
+        );
+        assert_eq!(
+            classify_codesign_output(true, "Signature=adhoc\nTeamIdentifier=not set\n"),
+            Ok(RunningAppSigningState::AdHocOrUnsigned)
+        );
+        assert_eq!(
+            classify_codesign_output(false, "/tmp/app: code object is not signed at all\n"),
+            Ok(RunningAppSigningState::AdHocOrUnsigned)
+        );
+        assert!(classify_codesign_output(false, "codesign: permission denied").is_err());
+        assert!(classify_codesign_output(true, "Format=Mach-O thin\n").is_err());
 
         let wrong_schema =
             sample_manifest_json().replace("\"schemaVersion\": 1", "\"schemaVersion\": 2");

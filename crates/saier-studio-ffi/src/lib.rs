@@ -72,6 +72,7 @@ pub struct SaierStudioHandle {
 impl SaierStudioHandle {
     fn new_internal() -> Self {
         let mut ctrl = StudioController::new_with_locale(Locale::detect_system());
+        ctrl.set_prefer_macos_native_update_asset(true);
         ctrl.init_desktop_session_with_options(true);
         ctrl.refresh_layer_thumbnails();
         ctrl.refresh_navigator_thumbnail();

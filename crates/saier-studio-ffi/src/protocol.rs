@@ -1525,6 +1525,7 @@ pub enum MacStudioCommand {
     },
     CheckForUpdates,
     DownloadUpdate,
+    ReleaseUntitledCanvasNumbers,
     LaunchDownloadedUpdate,
     DismissUpdateBanner,
     SkipUpdateVersion {
@@ -3401,6 +3402,10 @@ pub fn apply_mac_command(
         }
         MacStudioCommand::CheckForUpdates => StudioAction::CheckForUpdates,
         MacStudioCommand::DownloadUpdate => StudioAction::DownloadUpdate,
+        MacStudioCommand::ReleaseUntitledCanvasNumbers => {
+            ctrl.release_untitled_canvas_numbers();
+            return true;
+        }
         MacStudioCommand::LaunchDownloadedUpdate => StudioAction::LaunchDownloadedUpdate,
         MacStudioCommand::DismissUpdateBanner => StudioAction::DismissUpdateBanner,
         MacStudioCommand::SkipUpdateVersion { version, persist } => {

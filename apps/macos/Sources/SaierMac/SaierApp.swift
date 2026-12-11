@@ -926,10 +926,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag {
-            registry.openNewWorkspaceWindow?()
-        }
-        return true
+        guard !flag, let openWindow = registry.openNewWorkspaceWindow else { return true }
+        openWindow()
+        // SwiftUI would otherwise open a second workspace for the same reopen event.
+        return false
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

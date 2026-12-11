@@ -4,7 +4,7 @@ pub mod protocol;
 
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::slice;
-use std::sync::{atomic::AtomicU64, Arc, LazyLock};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "macos")]
@@ -13,7 +13,7 @@ use saier_gpu::{GpuEngine, PresentRenderer};
 use saier_scene::NodeId;
 use saier_studio::controller::{
     publish_staged_project_checked, ActiveTool, SaveConflictPolicy, StudioAction, StudioController,
-    NAV_SIZE, THUMB_SIZE,
+    UntitledCanvasNumbers, NAV_SIZE, THUMB_SIZE,
 };
 use saier_studio::cursor::CanvasNavState;
 use saier_studio::i18n::Locale;
@@ -71,8 +71,8 @@ pub struct SaierStudioHandle {
 
 impl SaierStudioHandle {
     fn new_internal() -> Self {
-        static UNTITLED_NUMBERS: LazyLock<Arc<AtomicU64>> =
-            LazyLock::new(|| Arc::new(AtomicU64::new(1)));
+        static UNTITLED_NUMBERS: LazyLock<Arc<UntitledCanvasNumbers>> =
+            LazyLock::new(|| Arc::new(UntitledCanvasNumbers::default()));
         let mut ctrl = StudioController::new_with_untitled_numbers(
             Locale::detect_system(),
             UNTITLED_NUMBERS.clone(),
@@ -1510,7 +1510,7 @@ mod tests {
     }
 
     #[test]
-    fn ffi_untitled_numbers_advance_across_windows_and_tabs() {
+    fn ffi_untitled_numbers_are_unique_and_reusable_across_windows_and_tabs() {
         let _env_guard = FFI_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _data_guard = IsolatedAppDataDirGuard::enter("untitled_numbers");
         let mut first = SaierStudioHandle::new_internal();
@@ -1542,6 +1542,37 @@ mod tests {
         assert_eq!(number_at(&second, 0), initial + 1);
         assert_eq!(number_at(&first, 1), initial + 2);
         assert_eq!(number_at(&second, 1), initial + 3);
+
+        assert!(apply_mac_command(
+            &mut first.ctrl,
+            MacStudioCommand::CloseDocumentTab { index: 1 },
+            first.logical_w,
+            first.logical_h,
+        ));
+        assert!(apply_mac_command(
+            &mut second.ctrl,
+            MacStudioCommand::NewDocumentTab {
+                width: 64,
+                height: 64,
+            },
+            second.logical_w,
+            second.logical_h,
+        ));
+        assert_eq!(number_at(&second, 2), initial + 2);
+        assert_eq!(number_at(&second, 1), initial + 3);
+
+        drop(first);
+        let reopened = SaierStudioHandle::new_internal();
+        assert_eq!(number_at(&reopened, 0), initial);
+
+        assert!(apply_mac_command(
+            &mut second.ctrl,
+            MacStudioCommand::ReleaseUntitledCanvasNumbers,
+            second.logical_w,
+            second.logical_h,
+        ));
+        let next = SaierStudioHandle::new_internal();
+        assert_eq!(number_at(&next, 0), initial + 1);
     }
 
     #[test]

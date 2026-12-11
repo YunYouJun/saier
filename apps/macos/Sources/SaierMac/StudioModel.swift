@@ -1578,6 +1578,7 @@ final class StudioModel {
         onFocusFloatingPanel = nil
         autosaveTimer?.invalidate()
         cloudWatcherBox.invalidate()
+        dispatch(["type": "release_untitled_canvas_numbers"])
         detachedUpdateCompletion = completion
         startBackgroundPolling()
     }

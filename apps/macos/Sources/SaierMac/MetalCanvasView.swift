@@ -99,7 +99,7 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
         }
         if window != nil && !attached {
             syncLayerMetricsAndAttach(renderImmediately: true)
-        } else if modelChanged {
+        } else if modelChanged || next.snapshot.aiCleanupRunning || next.snapshot.proposalInkingAnimProgress != nil {
             requestRender()
         }
         syncImeCoordinatesIfNeeded()

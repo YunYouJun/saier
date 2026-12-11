@@ -50,8 +50,8 @@ title: Studio Pro Roadmap (M5–M10)
 | `M9-01`  | M9 · 次世代物理笔刷与色彩     | 6 波段光谱 Kubelka-Munk 光学混色笔刷引擎（CPU + GPU + 预设）       | M6-02                | ✅ 已完成 |
 | `M9-02`  | M9 · 次世代物理笔刷与色彩     | 真实水彩干湿纸面扩散与厚涂堆积（Impasto / Water Diffusion）        | M9-01                | ✅ 已完成 |
 | `M9-03`  | M9 · 次世代物理笔刷与色彩     | 动态笔刷色彩动力学与双笔刷（Color Dynamics / Dual Brush）          | M6-02                | ✅ 已完成 |
-| `M10-01` | M10 · AI 清稿勾线与大模型协同 | 外部多模态大模型 / 本机 Agent 清稿勾线工作流（ROI + 影子分支预览） | M4 MCP / MVCC        | ⬜ 待开始 |
-| `M10-02` | M10 · AI 清稿勾线与大模型协同 | 清稿结果矢量化与原生笔刷重绘（`Raster → VectorLayer` + 压感拟合）  | M10-01 / M4 矢量线稿 | ⬜ 待开始 |
+| `M10-01` | M10 · AI 清稿勾线与大模型协同 | 外部多模态大模型 / 本机 Agent 清稿勾线工作流（ROI + 影子分支预览） | M4 MCP / MVCC        | ✅ 已完成 |
+| `M10-02` | M10 · AI 清稿勾线与大模型协同 | 清稿结果矢量化与原生笔刷重绘（`Raster → VectorLayer` + 压感拟合）  | M10-01 / M4 矢量线稿 | ✅ 已完成 |
 
 ---
 
@@ -280,8 +280,9 @@ title: Studio Pro Roadmap (M5–M10)
 
 > **核心策略**：优先面向**外部多模态 / 图像编辑大模型与本机 Agent（如 Codex / Antigravity / 自定义 API / ComfyUI）**设计统一 Provider 接口，充分利用大模型在草稿语义理解、杂线甄别与结构整理上的上限，同时确保 `Saier Studio` 基础安装包保持极致轻量（绝不内置数百 MB 权重文件）。所有结果必须**隔离预览、可回退、可继续二次手绘编辑**，不覆盖原草稿。
 
-#### `M10-01` 外部多模态大模型 / 本机 Agent 清稿勾线工作流（ROI + 影子分支预览） `⬜ 待开始`
+#### `M10-01` 外部多模态大模型 / 本机 Agent 清稿勾线工作流（ROI + 影子分支预览） `✅ 已完成`
 
+- **状态**：✅ 已完成（2026-12-11：新增零外部 Cargo 依赖的 `crates/saier-studio/src/ai_cleanup.rs`，默认关闭可选开启 `AiAssistPrefs`（`enabled = false`，零未授权外发、不把 API Key 写入配置/工程/日志）；落地系统原生凭据托管（macOS Keychain `security -i` / Windows Win32 `CredReadW`/`CredWriteW` / Linux `secret-tool` + `GEMINI_API_KEY` 环境变量兜底）；抽象统一 `CleanupProvider` 与 `HttpTransport`（管道流式 `curl` + `0o600` 临时头配置文件 + 30ms 取消轮询），内置 **Gemini（`gemini-nano-banana-3` 原生 RGBA 透明背景 + `1K/2K/4K` + Visual Thinking / `gemini-nano-banana-2.1` / 自定义 Base URL）**、**本机 Codex CLI（`--ephemeral --ignore-user-config --ignore-rules -s read-only -c model_reasoning_effort="low"` 结构化矢量笔触输出，实测 ~13s 完成）** 及确定性 **`MockCleanupProvider`**；实现智能选区/草稿包围盒 + 18% 上下文外扩 + 无畸变纵横比填充 + 纯 Rust Sobel 边缘粗精互相关 ±12px 自动防漂移对齐 + 原生 Alpha/亮度转透明净化；在 `saier-gpu` (`canvas_present.wgsl`) 落地 120Hz 原生 GPU **红蓝叠图对比（`PROPOSAL_MODE_RED_BLUE`：青蓝草稿 + 朱红 AI 新线稿 + 叠合加深）** 并通过双格式 GPU 像素读回测试；在 `StudioController`、`desktop.rs`、`saier-studio-ffi` 及 SDL3 egui + macOS 原生 SwiftUI 双桌面壳完成可选设置页、AI 清稿面板、非阻塞进度胶囊/ROI 高亮、红蓝/叠加/卷帘对比条、像素偏移微调与单步 `Transaction` 验收）
 - **目标范围**：
   - 抽象统一的「清稿推理 Provider」协议，支持按用户自带配置（BYOK）接入云端/局域网图像编辑多模态大模型（如支持图生图/线稿精修的模型端点）以及本机已登录 Agent 协同（通过 `saier-mcp` 对接 Codex / Antigravity 等工具）。
   - 支持**跟随画师设定与线风偏好**：将画师当前的笔刷特征（笔刷类型、基础线宽、二值/柔边/铅笔质感）、线稿风格约束（如赛璐璐严格闭口、外粗内细、交点闭塞卡点、保留手绘松弛感）以及自然语言补充要求注入清稿上下文；当选区周边已有画师手勾线稿时，借助 ROI 外扩上下文让大模型直接对齐画师本人的笔触习惯续勾。
@@ -293,8 +294,9 @@ title: Studio Pro Roadmap (M5–M10)
   - 局部 ROI 贴回无偏移、透明背景提取干净；不配置任何 AI Provider 时对基础安装包体积、冷启动与离线绘画体验零影响。
 - **明确不做**：不将大型神经网络推理运行时或本地权重内置到 `Saier Studio` 主安装包（后续若有纯离线轻量模型需求，仅作为同接口的可选外置插件按需挂载）。
 
-#### `M10-02` 清稿结果矢量化与原生笔刷重绘（`Raster → VectorLayer` + 压感拟合） `⬜ 待开始`
+#### `M10-02` 清稿结果矢量化与原生笔刷重绘（`Raster → VectorLayer` + 压感拟合） `✅ 已完成`
 
+- **状态**：✅ 已完成（2026-12-11：在 `crates/saier-brush/src/vectorize.rs` 实现零第三方依赖、100% 确定性的纯 Rust 线稿矢量化管线：Felzenszwalb-Huttenlocher 精确可分离 2D 欧氏距离变换（EDT）测局部线宽 + Zhang-Suen 骨架细化 + 交叉点（T/X-junction）切向连续性续连合并 + 宽度感知 RDP 简化与尖角 `corner` 标记 + 局部线宽→压感 `[0.12..1.0]` 拟合 + 按「主外轮廓 → 内部结构 → 细节短线」的画师笔顺排序；在 `StudioController` 及双桌面壳打通 **Proposal 一键「转为矢量重绘」** 与 **图层菜单离线「矢量化栅格图层（当前笔刷重绘）」**，并内置可选 1.8s **逐笔勾线演示动画（支持点击/空格秒跳过、重播及可选写入 `saier-timelapse` 轨迹）**；同步在 `crates/saier-mcp` 与 `schemas/mcp-tools.v1.json` 暴露 `raster_vectorize_to_layer` 原语（MCP 原生工具增至 22 个），通过 `saier-brush`、`saier-mcp`、`saier-studio`、`saier-studio-ffi` 与 macOS SwiftUI 全量测试）
 - **目标范围**：
   - 在 `saier-brush` 新增确定性纯 Rust 线稿矢量化后处理管线：对 AI 清稿产出的透明栅格线稿（或普通手绘栅格线稿）执行去噪、中心线骨架提取、Catmull-Rom 曲线简化拟合与局部线宽 → 笔压/起收笔包络映射。
   - 将清稿结果直接转为 Saier 原生可编辑 `VectorLayer`，**强制用画师当前选定的真实笔刷预设（含笔尖纹理、纸纹、二值/抗锯齿、压感曲线与颜色）重新渲染**，确保 AI 清稿与画师手绘线条质感 100% 统一；事后可随时零成本切换笔刷预设或缩放整体线宽（无需重跑 AI），并无缝衔接锚点拖拽、局部笔压调整、CSP 风格交点橡皮与 `smart_flood_fill` 闭口铺底色。
@@ -309,20 +311,22 @@ title: Studio Pro Roadmap (M5–M10)
 
 > 原则：**只宣传已落地并经过验收的能力，不提前对外写未实现特性占位**；每当对应里程碑验收通过后，同步更新 `docs/guide/comparisons.md`、`docs/en/guide/comparisons.md`、`docs/guide/studio-guide.md`、`docs/en/guide/studio-guide.md` 与 `README*.md`。
 
-| 里程碑          | 超越 SAI2 的对外展示要点                                                                                            | 联动状态  |
-| :-------------- | :------------------------------------------------------------------------------------------------------------------ | :-------- |
-| `M5-01`         | Mipmap 金字塔 + 物理像素级旋转/缩小细线稿抗锯齿                                                                     | ✅ 已同步 |
-| `M5-02`         | 画布内直接拖拽透视消失点 / 地平线 / 椭圆尺手柄（且支持单步 Undo）                                                   | ✅ 已同步 |
-| `M5-03`         | 完整笔锋倾斜角（Tilt / Azimuth）侧锋动力学                                                                          | ✅ 已同步 |
-| `M6-01`         | GPU Tile Atlas + 三级 LZ4 压缩与磁盘换出，10000×10000 多层超低内存占位                                              | ✅ 已同步 |
-| `M6-02`         | 纹理 / 自定义位图笔尖与 200px+ 大尺寸湿画混色 GPU Compute 化                                                        | ✅ 已同步 |
-| `M6-03`         | 重型滤镜与液化 / 透视 / 4×4 网格变形实时 GPU 预览                                                                   | ✅ 已同步 |
-| `M7-01`         | Windows 原生 `wintab32.dll` + Windows Ink 高频历史点双栈热切换 + 系统圈/水波纹自动屏蔽                              | ✅ 已同步 |
-| `M7-02`         | 画布内直接编辑文字（光标/拖拽选区/IME Preedit/可变字重/旋转缩放手柄）                                               | ✅ 已同步 |
-| `M7-03`         | 全链路色彩管理（PNG/JPEG/PSD ICC v2/v4 导入导出 + Display P3 真渲染 + 实时 CMYK 软打样与色域溢出警告）              | ✅ 已同步 |
-| `M7-04`         | Windows 零 FFmpeg 捆绑、MediaFoundation 原生硬件 MP4 纯净延时导出（体量仍维持 ~9 MB）                               | ✅ 已同步 |
-| `M7-05`         | Windows 毫秒级 COM 文件对话框 + 完整 Alpha 透明系统剪贴板互通（告别拷贝变黑/白底）                                  | ✅ 已同步 |
-| `M8-01 / M8-02` | `.sai2` 原生工程只读导入（栅格层/分组/蒙版/21 种混合模式/`liwk` 矢量线稿/`pers` 透视尺 + 兼容性报告；不覆盖写回）   | ✅ 已同步 |
-| `M9-01`         | 6 波段光谱 Kubelka-Munk 光学颜料混色引擎（CPU + GPU 同构、零专有 LUT、黄+蓝自然混绿）                               | ✅ 已同步 |
-| `M9-02`         | 真实水彩干湿纸面扩散（毛细晕染 / 凹谷沉淀 / 水痕回流 / 吹干图层）与非破坏性厚涂法线浮雕（含刮刀与实时可调光照）     | ✅ 已同步 |
-| `M9-03`         | 动态笔刷色彩动力学（随机/压感/速度/前背景色混色抖动）与双笔刷（CPU/GPU 主副双笔尖 4 模式裁剪与 `.saierbrush` 往返） | ✅ 已同步 |
+| 里程碑          | 超越 SAI2 的对外展示要点                                                                                                                           | 联动状态  |
+| :-------------- | :------------------------------------------------------------------------------------------------------------------------------------------------- | :-------- |
+| `M5-01`         | Mipmap 金字塔 + 物理像素级旋转/缩小细线稿抗锯齿                                                                                                    | ✅ 已同步 |
+| `M5-02`         | 画布内直接拖拽透视消失点 / 地平线 / 椭圆尺手柄（且支持单步 Undo）                                                                                  | ✅ 已同步 |
+| `M5-03`         | 完整笔锋倾斜角（Tilt / Azimuth）侧锋动力学                                                                                                         | ✅ 已同步 |
+| `M6-01`         | GPU Tile Atlas + 三级 LZ4 压缩与磁盘换出，10000×10000 多层超低内存占位                                                                             | ✅ 已同步 |
+| `M6-02`         | 纹理 / 自定义位图笔尖与 200px+ 大尺寸湿画混色 GPU Compute 化                                                                                       | ✅ 已同步 |
+| `M6-03`         | 重型滤镜与液化 / 透视 / 4×4 网格变形实时 GPU 预览                                                                                                  | ✅ 已同步 |
+| `M7-01`         | Windows 原生 `wintab32.dll` + Windows Ink 高频历史点双栈热切换 + 系统圈/水波纹自动屏蔽                                                             | ✅ 已同步 |
+| `M7-02`         | 画布内直接编辑文字（光标/拖拽选区/IME Preedit/可变字重/旋转缩放手柄）                                                                              | ✅ 已同步 |
+| `M7-03`         | 全链路色彩管理（PNG/JPEG/PSD ICC v2/v4 导入导出 + Display P3 真渲染 + 实时 CMYK 软打样与色域溢出警告）                                             | ✅ 已同步 |
+| `M7-04`         | Windows 零 FFmpeg 捆绑、MediaFoundation 原生硬件 MP4 纯净延时导出（体量仍维持 ~9 MB）                                                              | ✅ 已同步 |
+| `M7-05`         | Windows 毫秒级 COM 文件对话框 + 完整 Alpha 透明系统剪贴板互通（告别拷贝变黑/白底）                                                                 | ✅ 已同步 |
+| `M8-01 / M8-02` | `.sai2` 原生工程只读导入（栅格层/分组/蒙版/21 种混合模式/`liwk` 矢量线稿/`pers` 透视尺 + 兼容性报告；不覆盖写回）                                  | ✅ 已同步 |
+| `M9-01`         | 6 波段光谱 Kubelka-Munk 光学颜料混色引擎（CPU + GPU 同构、零专有 LUT、黄+蓝自然混绿）                                                              | ✅ 已同步 |
+| `M9-02`         | 真实水彩干湿纸面扩散（毛细晕染 / 凹谷沉淀 / 水痕回流 / 吹干图层）与非破坏性厚涂法线浮雕（含刮刀与实时可调光照）                                    | ✅ 已同步 |
+| `M9-03`         | 动态笔刷色彩动力学（随机/压感/速度/前背景色混色抖动）与双笔刷（CPU/GPU 主副双笔尖 4 模式裁剪与 `.saierbrush` 往返）                                | ✅ 已同步 |
+| `M10-01`        | 默认关闭、零权重体积的可选 AI 清稿勾线工作流（统一 Provider：Gemini Nano Banana 3 原生透明线稿 + 本机 Codex CLI + 120Hz GPU 红蓝对比与防漂移对齐） | ✅ 已同步 |
+| `M10-02`        | 纯 Rust 确定性线稿矢量化（EDT 测宽 + 骨架细化 + 交叉点续连 + 压感拟合）、当前笔刷重绘、逐笔勾线演示与 `raster_vectorize_to_layer` MCP 原语         | ✅ 已同步 |

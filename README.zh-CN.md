@@ -11,7 +11,7 @@
 
 **云绘（Saier）**是一个双路线的开源数字绘画平台：
 
-- **桌面端旗舰 · `Saier Studio`（Rust + `wgpu`）**：约 **9 MB 级** 原生桌面客户端，专为高帧率数位板手绘、60s `.saier` 自动保存、`0.25px` 轨迹录制、21 工具 MCP AI 协绘与 Blender 5.2 实时桥接打造。
+- **桌面端旗舰 · `Saier Studio`（Rust + `wgpu`）**：约 **9 MB 级** 原生桌面客户端，专为高帧率数位板手绘、60s `.saier` 自动保存、`0.25px` 轨迹录制、22 工具 MCP AI 协绘（含可选 AI 清稿勾线与离线线稿矢量化）与 Blender 5.2 实时桥接打造。
 - **独立 Web 引擎 & SDK · `Saier Web` & `saier`（TypeScript + PixiJS v8）**：独立的浏览器绘画运行时，专注零安装在线试画、快速水印工作台、OAuth 2.1 云房间互动，以及可嵌入其他 Web 应用的 `@saier/*` 开源 npm SDK。
 
 ## Links
@@ -43,7 +43,7 @@
 ### 原生端核心特性
 
 - **约 9 MB 极致轻量体积（零 Electron / 零内置 FFmpeg）**：基于纯 Rust LTO 编译（`macOS .dmg` 约 **9.6 MB** / `Windows .zip` 约 **8.7 MB** / NSIS `setup.exe` 约 **4.5 MB** / 无头 MCP CLI 约 **4.0–4.1 MB** / Blender 桥接仅 **10 KB**），内置 `SDL3` 而不打包 Electron/Chromium 或静态 FFmpeg（延时导出采用 `FFmpeg → macOS avconvert / Windows MediaFoundation 原生硬件 H.264 MP4 → 内置 QuickTime .mov` 三级回退），冷启动极快。
-- **原生 MCP 协议 · 21 个工具直控画布**：内置无头 JSON-RPC 2.0 MCP Server（`saier-studio mcp-stdio`），无需第三方插件即可直连 Claude Desktop / Cursor / Codex CLI；AI 始终在 MVCC `proposal/*` 影子分支作画，不锁人类 `main` 主画布，配合**分屏卷帘 / 叠加对比**、**单步 `Cmd/Ctrl+Z` 整包撤回**与纯净延时过滤，协同安全可控。
+- **原生 MCP 协议 · 22 个工具直控画布 + 可选 AI 清稿与线稿矢量化**：内置无头 JSON-RPC 2.0 MCP Server（`saier-studio mcp-stdio`，含 `raster_vectorize_to_layer`），直连 Claude Desktop / Cursor / Codex CLI；同时提供默认关闭、零模型权重的**可选 AI 清稿勾线**（统一接入 Gemini Nano Banana 3 原生透明线稿与本机 Codex CLI，API Key 托管系统钥匙串），配合 **120Hz GPU 红蓝对比 / 叠加 / 分屏卷帘**、防漂移对齐、**纯 Rust 确定性线稿矢量化与当前笔刷重绘 / 逐笔勾线演示**、单步 `Cmd/Ctrl+Z` 整包撤回与纯净延时过滤，不锁 `main` 主画布、绝不覆盖原草稿。
 - **GPU Tile Atlas、Mipmap 抗锯齿与三级 LZ4 换出**：Linear 16-bit `256×256` CoW 稀疏瓦片池配合 GPU Tile Atlas 与 `CpuResident → CompressedLz4 → Evicted` 三级内存分页（支持 10,000×10,000+ 多图层画布突破单纹理上限），并内置增量 Mipmap 金字塔抗锯齿，缩小或旋转画布时细线稿依然锐利无摩尔纹。
 - **光学颜料混色、真实水彩扩散、厚涂浮雕（Impasto）与色彩动力学 / 双笔刷**：CPU 与 GPU 同构的 **6 波段光谱 Kubelka-Munk 光学颜料混色**（零专有 LUT，黄+蓝自然混绿）、纸纹驱动的**真实水彩干湿毛细扩散 / 凹谷沉淀 / 水痕回流与一键吹干图层**、非破坏性 3D 法线**厚涂油画与刮刀浮雕光照**、确定性**色彩动力学（随机/压感/速度/前背景色混色抖动）与 CPU/GPU 双笔刷（4 种混合模式 + `.saierbrush` 往返）**，配合完整笔锋倾斜角（Tilt / Azimuth）动力学、SAI2 双模防抖（`0–15` + `S-1..S-7` 牵引绳）、GPU Compute 加速的纹理/200px+ 湿画混色笔刷及 `.myb` / `.abr` / `.saierbrush` 生态。
 - **专业绘画工具链与画布直编**：11 种滤镜与液化 / 透视 / 4×4 网格变形实时 GPU 预览；透视尺 / 椭圆尺画布直接拖拽手柄；画布内直接编辑文字（系统 IME Preedit、可变字重、旋转缩放手柄）；参考图浮窗、逐帧动画洋葱皮、封闭填色与矢量交点擦除。

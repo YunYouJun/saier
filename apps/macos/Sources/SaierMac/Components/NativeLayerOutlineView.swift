@@ -8,6 +8,7 @@ private extension NSPasteboard.PasteboardType {
 /// Callback surface for `NativeLayerOutlineView`.
 struct LayerOutlineActions {
     let onSelect: (UInt64) -> Void
+    let onSelectOpacity: (UInt64) -> Void
     let onToggleVisible: (UInt64, Bool) -> Void
     let onToggleGroupCollapsed: (UInt64) -> Void
     let onRename: (UInt64, String) -> Void
@@ -16,6 +17,30 @@ struct LayerOutlineActions {
     let onMergeDown: (UInt64) -> Void
     let onClear: (UInt64) -> Void
     let onDelete: (UInt64) -> Void
+
+    init(
+        onSelect: @escaping (UInt64) -> Void,
+        onSelectOpacity: @escaping (UInt64) -> Void = { _ in },
+        onToggleVisible: @escaping (UInt64, Bool) -> Void,
+        onToggleGroupCollapsed: @escaping (UInt64) -> Void,
+        onRename: @escaping (UInt64, String) -> Void,
+        onReorder: @escaping (UInt64, UInt64, Bool) -> Bool,
+        onDuplicate: @escaping (UInt64) -> Void,
+        onMergeDown: @escaping (UInt64) -> Void,
+        onClear: @escaping (UInt64) -> Void,
+        onDelete: @escaping (UInt64) -> Void
+    ) {
+        self.onSelect = onSelect
+        self.onSelectOpacity = onSelectOpacity
+        self.onToggleVisible = onToggleVisible
+        self.onToggleGroupCollapsed = onToggleGroupCollapsed
+        self.onRename = onRename
+        self.onReorder = onReorder
+        self.onDuplicate = onDuplicate
+        self.onMergeDown = onMergeDown
+        self.onClear = onClear
+        self.onDelete = onDelete
+    }
 }
 
 /// High-performance native AppKit layer outline backed by a pooled `NSTableView` (`.inset` style).
@@ -75,6 +100,7 @@ struct NativeLayerOutlineView: NSViewRepresentable {
 
         scrollView.documentView = tableView
 
+        coordinator.isFiltered = !state.filterQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         coordinator.apply(
             layers: state.layers,
             thumbnails: state.thumbnails,
@@ -89,6 +115,7 @@ struct NativeLayerOutlineView: NSViewRepresentable {
         _ = state.updateGeneration
         let coordinator = context.coordinator
         coordinator.actions = actions
+        coordinator.isFiltered = !state.filterQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         coordinator.apply(
             layers: state.layers,
             thumbnails: state.thumbnails,
@@ -102,6 +129,7 @@ struct NativeLayerOutlineView: NSViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         var actions: LayerOutlineActions
+        var isFiltered: Bool = false
         weak var tableView: LayerOutlineTableView?
 
         private(set) var layers: [MacLayerItem] = []
@@ -206,7 +234,7 @@ struct NativeLayerOutlineView: NSViewRepresentable {
         }
 
         func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> (any NSPasteboardWriting)? {
-            guard layers.indices.contains(row) else { return nil }
+            guard !isFiltered, layers.indices.contains(row) else { return nil }
             let item = NSPasteboardItem()
             item.setString(String(layers[row].id), forType: .saierLayerId)
             return item
@@ -218,7 +246,7 @@ struct NativeLayerOutlineView: NSViewRepresentable {
             proposedRow row: Int,
             proposedDropOperation dropOperation: NSTableView.DropOperation
         ) -> NSDragOperation {
-            guard info.draggingPasteboard.string(forType: .saierLayerId) != nil else {
+            guard !isFiltered, info.draggingPasteboard.string(forType: .saierLayerId) != nil else {
                 return []
             }
             // Always present crisp insertion line above a row (or below the final row).
@@ -344,11 +372,27 @@ struct NativeLayerOutlineView: NSViewRepresentable {
             }
         }
 
+        func handleCommandClick(atRow row: Int) {
+            guard layers.indices.contains(row) else { return }
+            actions.onSelectOpacity(layers[row].id)
+        }
+
         func makeContextMenu(forRow row: Int) -> NSMenu? {
             guard layers.indices.contains(row) else { return nil }
             let item = layers[row]
             let menu = NSMenu()
             menu.autoenablesItems = false
+
+            let selectOpacityItem = NSMenuItem(
+                title: L10n.pick(isZh, "载入透明选区 (⌘点击)", "Select Layer Opacity (⌘Click)"),
+                action: #selector(contextSelectOpacity(_:)),
+                keyEquivalent: ""
+            )
+            selectOpacityItem.target = self
+            selectOpacityItem.representedObject = item.id
+            menu.addItem(selectOpacityItem)
+
+            menu.addItem(.separator())
 
             let renameItem = NSMenuItem(
                 title: L10n.pick(isZh, "重命名", "Rename"),
@@ -400,6 +444,12 @@ struct NativeLayerOutlineView: NSViewRepresentable {
             return menu
         }
 
+        @objc private func contextSelectOpacity(_ sender: NSMenuItem) {
+            if let id = sender.representedObject as? UInt64 {
+                actions.onSelectOpacity(id)
+            }
+        }
+
         @objc private func contextRename(_ sender: NSMenuItem) {
             if let row = sender.representedObject as? Int {
                 beginRename(atRow: row)
@@ -437,6 +487,18 @@ struct NativeLayerOutlineView: NSViewRepresentable {
 @MainActor
 final class LayerOutlineTableView: NSTableView {
     weak var coordinator: NativeLayerOutlineView.Coordinator?
+
+    override func mouseDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.command) {
+            let pt = convert(event.locationInWindow, from: nil)
+            let row = self.row(at: pt)
+            if row >= 0, let coordinator {
+                coordinator.handleCommandClick(atRow: row)
+                return
+            }
+        }
+        super.mouseDown(with: event)
+    }
 
     override func menu(for event: NSEvent) -> NSMenu? {
         let pt = convert(event.locationInWindow, from: nil)

@@ -213,6 +213,38 @@ fn over_linear_premul(dst: vec3<f32>, src: vec4<f32>, surface_is_srgb: u32) -> v
     );
 }
 
+fn eval_red_blue_comparison(
+    committed: vec4<f32>,
+    live_stroke: vec4<f32>,
+    overlay: vec4<f32>,
+    proposal: vec4<f32>,
+    proposal_opacity: f32,
+    surface_is_srgb: u32,
+) -> vec3<f32> {
+    let paper_srgb = vec3<f32>(0.985, 0.988, 0.995);
+    var base_col = select(paper_srgb, srgb_to_linear_vec3(paper_srgb), surface_is_srgb != 0u);
+    base_col = over_linear_premul(base_col, committed, surface_is_srgb);
+    base_col = over_linear_premul(base_col, live_stroke, surface_is_srgb);
+    base_col = over_linear_premul(base_col, overlay, surface_is_srgb);
+
+    let clamped_base = clamp(base_col, vec3<f32>(0.0), vec3<f32>(1.0));
+    let base_srgb = select(clamped_base, linear_to_srgb_vec3(clamped_base), surface_is_srgb != 0u);
+    let draft_ink = clamp(1.0 - dot(base_srgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+    let cyan_blue = vec3<f32>(0.12, 0.52, 0.98);
+    let draft_tinted = mix(paper_srgb, cyan_blue, clamp(draft_ink * 0.85, 0.0, 1.0));
+
+    let ai_a = clamp(proposal.a * clamp(proposal_opacity, 0.0, 1.0), 0.0, 1.0);
+    let vermilion_magenta = vec3<f32>(0.98, 0.16, 0.36);
+    var rb_srgb = mix(draft_tinted, vermilion_magenta, ai_a);
+    if (draft_ink > 0.15 && ai_a > 0.15) {
+        let overlap = min(draft_ink, ai_a);
+        let plum = vec3<f32>(0.28, 0.14, 0.42);
+        rb_srgb = mix(rb_srgb, plum, clamp(overlap * 0.75, 0.0, 0.85));
+    }
+
+    return select(rb_srgb, srgb_to_linear_vec3(rb_srgb), surface_is_srgb != 0u);
+}
+
 fn magnified_pixel_aa_uv(doc_px: vec2<f32>, tex_size: vec2<f32>, phys_zoom: f32) -> vec2<f32> {
     let shifted = doc_px - vec2<f32>(0.5);
     let f = fract(shifted);
@@ -488,7 +520,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     if (u.show_proposal != 0u && u.split_x >= 0.0) {
         if (in.uv.x >= u.split_x) {
-            color = over_linear_premul(color, proposal, u.surface_is_srgb);
+            if (u.show_proposal == 2u) {
+                color = eval_red_blue_comparison(
+                    committed,
+                    live_stroke,
+                    overlay,
+                    proposal,
+                    u.proposal_opacity,
+                    u.surface_is_srgb
+                );
+            } else {
+                color = over_linear_premul(color, proposal, u.surface_is_srgb);
+            }
         } else {
             color = over_linear_premul(color, committed, u.surface_is_srgb);
             color = over_linear_premul(color, live_stroke, u.surface_is_srgb);
@@ -497,6 +540,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (abs(in.uv.x - u.split_x) * u.viewport_size.x < 1.5) {
             color = vec3<f32>(0.376, 0.647, 0.980); // #60a5fa sky accent
         }
+    } else if (u.show_proposal == 2u) {
+        color = eval_red_blue_comparison(
+            committed,
+            live_stroke,
+            overlay,
+            proposal,
+            u.proposal_opacity,
+            u.surface_is_srgb
+        );
     } else {
         color = over_linear_premul(color, committed, u.surface_is_srgb);
         color = over_linear_premul(color, live_stroke, u.surface_is_srgb);

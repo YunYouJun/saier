@@ -219,6 +219,13 @@ struct LiveDabUniforms {
 
 const _: () = assert!(std::mem::size_of::<LiveDabUniforms>() == 48);
 
+/// Proposal presentation mode: proposal layer hidden.
+pub const PROPOSAL_MODE_OFF: u32 = 0;
+/// Proposal presentation mode: normal alpha-blended / split-curtain proposal overlay.
+pub const PROPOSAL_MODE_NORMAL: u32 = 1;
+/// Proposal presentation mode: Red/Blue lineart comparison (cyan-blue draft vs vermilion-magenta proposal).
+pub const PROPOSAL_MODE_RED_BLUE: u32 = 2;
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct PresentUniforms {
@@ -3841,6 +3848,12 @@ impl PresentRenderer {
             out_height.max(1),
         );
         rgba
+    }
+
+    /// Headless helper uploading straight-alpha sRGB RGBA8 bytes to `proposal_tex` for testing.
+    #[doc(hidden)]
+    pub fn upload_proposal_for_test(&mut self, queue: &wgpu::Queue, rgba: &[u8]) {
+        self.upload_layer_full(queue, LayerSlot::Proposal, rgba);
     }
 
     /// Headless helper presenting the existing GPU textures without overwriting `committed_tex`.

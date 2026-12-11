@@ -5,12 +5,17 @@ struct WorkspaceView: View {
     var registry: WorkspaceRegistry
     @Bindable var model: StudioModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var liveLeftDockWidth: CGFloat? = nil
+    @State private var liveRightDockWidth: CGFloat? = nil
 
     private let stabilizerPresets: [UInt8] = [0, 3, 5, 8, 12, 15, 20]
 
     var body: some View {
         let isZh = model.isZh
         let snap = model.snapshot
+        let layout = snap.workspaceLayout
+        let leftDockWidth = liveLeftDockWidth ?? CGFloat(min(360, max(220, layout.leftDockWidth)))
+        let rightDockWidth = liveRightDockWidth ?? CGFloat(min(380, max(240, layout.rightDockWidth)))
 
         VStack(spacing: 0) {
             if !model.isImmersive && snap.tabs.count > 1 {
@@ -19,9 +24,25 @@ struct WorkspaceView: View {
             }
 
             HStack(spacing: 0) {
-                if !model.isImmersive {
+                if !model.isImmersive && layout.toolStripSide != "right" {
                     ToolRailView(model: model)
                     Divider()
+                }
+
+                if !model.isImmersive && layout.showLeftDock {
+                    StudioDockColumn(model: model, side: "left")
+                        .frame(width: leftDockWidth)
+                    StudioDockResizeDivider(
+                        side: "left",
+                        width: leftDockWidth,
+                        minWidth: 220,
+                        maxWidth: 360,
+                        onLiveChange: { liveLeftDockWidth = $0 },
+                        onCommit: { finalWidth in
+                            liveLeftDockWidth = nil
+                            model.setDockMetrics(leftWidth: Float(finalWidth))
+                        }
+                    )
                 }
 
                 VStack(spacing: 0) {
@@ -131,6 +152,9 @@ struct WorkspaceView: View {
                                             .accessibilityElement(children: .combine)
                                             .accessibilityLabel(jobLabel)
                                         }
+                                        if snap.aiCleanupRunning {
+                                            AiCleanupProgressPill(model: model)
+                                        }
                                     }
                                     Spacer()
                                 }
@@ -163,12 +187,37 @@ struct WorkspaceView: View {
                             }
                             .padding(.bottom, MacSpacing.lg)
                         }
+
+                        if model.showQuickAccessMenu {
+                            QuickAccessRadialMenu(model: model)
+                        }
                     }
 
                     if !model.isImmersive {
                         Divider()
                         StatusFooterBar(model: model)
                     }
+                }
+
+                if !model.isImmersive && layout.showRightDock {
+                    StudioDockResizeDivider(
+                        side: "right",
+                        width: rightDockWidth,
+                        minWidth: 240,
+                        maxWidth: 380,
+                        onLiveChange: { liveRightDockWidth = $0 },
+                        onCommit: { finalWidth in
+                            liveRightDockWidth = nil
+                            model.setDockMetrics(rightWidth: Float(finalWidth))
+                        }
+                    )
+                    StudioDockColumn(model: model, side: "right")
+                        .frame(width: rightDockWidth)
+                }
+
+                if !model.isImmersive && layout.toolStripSide == "right" {
+                    Divider()
+                    ToolRailView(model: model)
                 }
             }
         }
@@ -183,15 +232,6 @@ struct WorkspaceView: View {
         )
         .navigationTitle(model.documentTitle)
         .navigationSubtitle(model.documentSubtitle)
-        .inspector(
-            isPresented: Binding(
-                get: { !model.isImmersive && model.isInspectorPresented },
-                set: { model.isInspectorPresented = $0 }
-            )
-        ) {
-            InspectorContainerView(model: model)
-                .inspectorColumnWidth(min: 256, ideal: 272, max: 320)
-        }
         .toolbar {
             if !model.isImmersive {
                 ToolbarItemGroup(placement: .navigation) {
@@ -426,19 +466,139 @@ struct WorkspaceView: View {
                     .accessibilityLabel(L10n.pick(isZh, "外观模式", "Appearance"))
                     .accessibilityValue(L10n.appearanceLabel(isZh: isZh, mode: snap.themeMode))
 
-                    Button {
-                        model.isInspectorPresented.toggle()
-                    } label: {
-                        Image(systemName: "sidebar.right")
+                    Toggle(
+                        isOn: Binding(
+                            get: { layout.showLeftDock },
+                            set: { _ in model.toggleLeftDock() }
+                        )
+                    ) {
+                        Image(systemName: "sidebar.leading")
                     }
-                    .help(L10n.pick(isZh, "显示/隐藏检查器 (⌥⌘I)", "Toggle Inspector (⌥⌘I)"))
-                    .accessibilityLabel(L10n.pick(isZh, "显示或隐藏右侧检查器", "Toggle Right Inspector"))
-                    .accessibilityValue(model.isInspectorPresented ? L10n.pick(isZh, "已展开", "Shown") : L10n.pick(isZh, "已收起", "Hidden"))
+                    .toggleStyle(.button)
+                    .help(L10n.pick(isZh, "显示/隐藏左侧停靠栏 (⌥⌘1)", "Toggle Left Dock (⌥⌘1)"))
+                    .accessibilityLabel(L10n.pick(isZh, "显示或隐藏左侧停靠栏", "Toggle Left Dock"))
+                    .accessibilityValue(layout.showLeftDock ? L10n.pick(isZh, "已展开", "Shown") : L10n.pick(isZh, "已收起", "Hidden"))
+
+                    Menu {
+                        Section(L10n.pick(isZh, "工作区预设", "Workspace Presets")) {
+                            ForEach(WorkspacePresetID.allCases) { preset in
+                                Button {
+                                    model.setWorkspacePreset(preset)
+                                } label: {
+                                    if layout.preset == preset.rawValue && layout.activeCustomWorkspace == nil {
+                                        Label(preset.title(isZh: isZh), systemImage: "checkmark")
+                                    } else {
+                                        Text(preset.title(isZh: isZh))
+                                    }
+                                }
+                            }
+                        }
+
+                        if !layout.customWorkspaces.isEmpty {
+                            Divider()
+                            Section(L10n.pick(isZh, "自定义工作区", "Custom Workspaces")) {
+                                ForEach(layout.customWorkspaces, id: \.self) { name in
+                                    Menu {
+                                        Button(L10n.pick(isZh, "应用", "Apply")) {
+                                            model.applyCustomWorkspace(name: name)
+                                        }
+                                        Button(L10n.pick(isZh, "删除", "Delete"), role: .destructive) {
+                                            model.deleteCustomWorkspace(name: name)
+                                        }
+                                    } label: {
+                                        if layout.activeCustomWorkspace == name {
+                                            Label(name, systemImage: "checkmark")
+                                        } else {
+                                            Text(name)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Divider()
+
+                        Button(L10n.pick(isZh, "保存当前工作区…", "Save Current Workspace…")) {
+                            model.showSaveWorkspaceSheet = true
+                        }
+
+                        Button(L10n.pick(isZh, "重置工作区布局", "Reset Workspace Layout")) {
+                            model.resetWorkspaceLayout()
+                        }
+
+                        Divider()
+
+                        Section(L10n.pick(isZh, "面板", "Panels")) {
+                            ForEach(StudioPanelID.allCases) { panelId in
+                                let st = model.panelState(panelId)
+                                Menu(panelId.title(isZh: isZh)) {
+                                    Button(
+                                        st.hidden
+                                            ? L10n.pick(isZh, "显示面板", "Show Panel")
+                                            : L10n.pick(isZh, "隐藏面板", "Hide Panel")
+                                    ) {
+                                        model.togglePanelHidden(panelId)
+                                    }
+                                    Button(
+                                        st.floating
+                                            ? L10n.pick(isZh, "停靠回侧栏", "Dock to Sidebar")
+                                            : L10n.pick(isZh, "弹出为浮窗", "Pop Out Floating")
+                                    ) {
+                                        model.togglePanelFloating(panelId)
+                                    }
+                                    if !st.floating {
+                                        Button(
+                                            st.side == "left"
+                                                ? L10n.pick(isZh, "移至右侧停靠栏", "Move to Right Dock")
+                                                : L10n.pick(isZh, "移至左侧停靠栏", "Move to Left Dock")
+                                        ) {
+                                            model.togglePanelSide(panelId)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "rectangle.3.group")
+                    }
+                    .help(L10n.pick(isZh, "工作区布局与面板管理", "Workspace Layout & Panels"))
+                    .accessibilityLabel(L10n.pick(isZh, "工作区布局", "Workspace Layout"))
+
+                    Toggle(isOn: $model.showQuickAccessMenu) {
+                        Image(systemName: "dial.medium")
+                    }
+                    .toggleStyle(.button)
+                    .help(L10n.pick(isZh, "快捷轮盘菜单 (⇧⌘K)", "Quick Access Menu (⇧⌘K)"))
+                    .accessibilityLabel(L10n.pick(isZh, "快捷轮盘菜单", "Quick Access Menu"))
+
+                    Toggle(
+                        isOn: Binding(
+                            get: { layout.showRightDock },
+                            set: { _ in model.toggleRightDock() }
+                        )
+                    ) {
+                        Image(systemName: "sidebar.trailing")
+                    }
+                    .toggleStyle(.button)
+                    .help(L10n.pick(isZh, "显示/隐藏右侧停靠栏 (⌥⌘2)", "Toggle Right Dock (⌥⌘2)"))
+                    .accessibilityLabel(L10n.pick(isZh, "显示或隐藏右侧停靠栏", "Toggle Right Dock"))
+                    .accessibilityValue(layout.showRightDock ? L10n.pick(isZh, "已展开", "Shown") : L10n.pick(isZh, "已收起", "Hidden"))
                 }
             }
         }
         .sheet(isPresented: $model.showResizeSheet) {
             CanvasResizeSheet(model: model)
+        }
+        .sheet(isPresented: $model.showSaveWorkspaceSheet) {
+            SaveCustomWorkspaceSheet(model: model)
+        }
+        .sheet(isPresented: $model.showAiCleanupSheet) {
+            AiCleanupSheet(model: model)
+        }
+        .onChange(of: snap.workspaceLayout) { _, _ in
+            if registry.activeModel === model {
+                registry.floatingPanels.syncWithActiveModel()
+            }
         }
         .preferredColorScheme(model.preferredColorScheme)
         .macMotionAnimation(model.isImmersive, reduceMotion: reduceMotion)

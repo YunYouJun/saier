@@ -7,13 +7,19 @@ use saier_scene::{
     RenderingIntent, RulerLayerKind, SelectionOp, SoftProofProfile, TextAlign, TextLayerSpec,
     TextOrientation,
 };
+use saier_studio::ai_cleanup::{
+    AiCleanupProviderKind, CleanupLineStyle, CleanupStage, CredentialSource, GeminiImageSize,
+    ProposalCompareMode,
+};
 use saier_studio::controller::{
     ActiveTool, ReplaySource, StudioAction, StudioController, StudioViewModel, TransformMode,
 };
 use saier_studio::filters::poster_gradient_map_spec;
 use saier_studio::i18n::Locale;
 use saier_studio::keymap::{KeyChord, KeyCodeName, KeymapPreset};
-use saier_studio::prefs::{SplitViewMode, StylusBackendPref};
+use saier_studio::prefs::{
+    DockSide, FloatingPanelRect, SplitViewMode, StudioPanelId, StylusBackendPref, WorkspacePreset,
+};
 use saier_studio::rulers::{RulerMode, SymmetryMode};
 use saier_studio::text_edit::TextEditKeyAction;
 use serde::{Deserialize, Serialize};
@@ -252,6 +258,39 @@ pub struct MacCustomTipItem {
     pub name: String,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct MacFloatingPanelRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MacPanelState {
+    pub id: String,
+    pub side: String,
+    pub collapsed: bool,
+    pub floating: bool,
+    pub hidden: bool,
+    pub floating_rect: Option<MacFloatingPanelRect>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MacWorkspaceLayout {
+    pub preset: String,
+    pub active_custom_workspace: Option<String>,
+    pub custom_workspaces: Vec<String>,
+    pub tool_strip_side: String,
+    pub show_left_dock: bool,
+    pub show_right_dock: bool,
+    pub left_dock_width: f32,
+    pub right_dock_width: f32,
+    pub left_split_ratio: f32,
+    pub right_split_ratio: f32,
+    pub panels: Vec<MacPanelState>,
+}
+
 /// JSON-serializable state snapshot consumed by the macOS SwiftUI thin shell.
 #[derive(Clone, Debug, Serialize)]
 pub struct MacStudioSnapshot {
@@ -357,6 +396,37 @@ pub struct MacStudioSnapshot {
     pub proposal_opacity: f32,
     pub proposal_split_mode: bool,
     pub proposal_split_x: f32,
+    pub ai_assist_enabled: bool,
+    pub ai_provider: String,
+    pub ai_gemini_model: String,
+    pub ai_gemini_base_url: String,
+    pub ai_gemini_image_size: String,
+    pub ai_gemini_thinking: bool,
+    pub ai_gemini_key_source: String,
+    pub ai_codex_model: String,
+    pub ai_codex_executable: String,
+    pub ai_line_style: String,
+    pub ai_auto_align: bool,
+    pub ai_privacy_acknowledged: bool,
+    pub ai_show_inking_animation: bool,
+    pub ai_timelapse_record_strokes: bool,
+    pub ai_cleanup_running: bool,
+    pub ai_cleanup_stage: Option<String>,
+    pub ai_cleanup_status_text: Option<String>,
+    pub ai_cleanup_roi: Option<[u32; 4]>,
+    pub ai_cleanup_roi_screen: Option<[[f32; 2]; 4]>,
+    pub ai_cleanup_error: Option<String>,
+    pub proposal_compare_mode: String,
+    pub proposal_is_ai_cleanup: bool,
+    pub proposal_is_vector: bool,
+    pub proposal_had_native_alpha: bool,
+    pub proposal_force_luma_alpha: bool,
+    pub proposal_nudge_x: i32,
+    pub proposal_nudge_y: i32,
+    pub proposal_auto_offset: [i32; 2],
+    pub proposal_notes: Option<String>,
+    pub proposal_inking_anim_progress: Option<f32>,
+    pub proposal_vector_stroke_count: usize,
     pub timelapse_recording: bool,
     pub hover_trajectory_enabled: bool,
     pub timelapse_frames: usize,
@@ -425,6 +495,7 @@ pub struct MacStudioSnapshot {
     pub impasto_lighting_strength: f32,
     pub impasto_lighting_specular: f32,
     pub has_dryable_wet_media: bool,
+    pub workspace_layout: MacWorkspaceLayout,
 }
 
 /// JSON-deserializable commands dispatched from the macOS SwiftUI thin shell.
@@ -790,6 +861,72 @@ pub enum MacStudioCommand {
     ProposalAccept,
     ProposalFork,
     ProposalReject,
+    // M10: AI Lineart Cleanup & Vectorization
+    SetAiAssistEnabled {
+        enabled: bool,
+    },
+    SetAiCleanupProvider {
+        provider: String,
+    },
+    SetAiGeminiModel {
+        model: String,
+    },
+    SetAiGeminiBaseUrl {
+        base_url: String,
+    },
+    SetAiGeminiImageSize {
+        size: String,
+    },
+    SetAiGeminiThinking {
+        enabled: bool,
+    },
+    SetAiCodexModel {
+        model: String,
+    },
+    SetAiCodexExecutable {
+        path: String,
+    },
+    SetAiLineStyle {
+        style: String,
+    },
+    SetAiAutoAlign {
+        enabled: bool,
+    },
+    SetAiShowInkingAnimation {
+        enabled: bool,
+    },
+    SetAiTimelapseRecordStrokes {
+        enabled: bool,
+    },
+    AcknowledgeAiPrivacy,
+    SaveGeminiApiKey {
+        api_key: String,
+    },
+    DeleteGeminiApiKey,
+    RefreshAiCredentialStatus,
+    StartAiLineartCleanup {
+        prompt: String,
+        #[serde(default)]
+        style: Option<String>,
+        #[serde(default)]
+        provider: Option<String>,
+    },
+    CancelAiLineartCleanup,
+    ProposalSetCompareMode {
+        mode: String,
+    },
+    ProposalNudgeOffset {
+        dx: i32,
+        dy: i32,
+    },
+    ProposalResetOffset,
+    ProposalSetForceLumaAlpha {
+        enabled: bool,
+    },
+    ProposalVectorizeWithCurrentBrush,
+    ProposalReplayInkingAnimation,
+    ProposalSkipInkingAnimation,
+    VectorizeActiveLayer,
     // M3: Timelapse & Replay
     ToggleTimelapseRecording,
     ToggleHoverTrajectory,
@@ -1218,6 +1355,62 @@ pub enum MacStudioCommand {
     SetProofRenderingIntent {
         intent: String,
     },
+    SetWorkspacePreset {
+        preset: String,
+    },
+    ToggleLeftDock,
+    ToggleRightDock,
+    SetDockVisibility {
+        left: Option<bool>,
+        right: Option<bool>,
+    },
+    TogglePanelSide {
+        panel: String,
+    },
+    DockPanelToSide {
+        panel: String,
+        side: String,
+    },
+    TogglePanelCollapsed {
+        panel: String,
+    },
+    SetPanelFloating {
+        panel: String,
+        floating: bool,
+    },
+    TogglePanelFloating {
+        panel: String,
+    },
+    SetPanelHidden {
+        panel: String,
+        hidden: bool,
+    },
+    TogglePanelHidden {
+        panel: String,
+    },
+    SetDockMetrics {
+        left_width: Option<f32>,
+        right_width: Option<f32>,
+        left_split_ratio: Option<f32>,
+        right_split_ratio: Option<f32>,
+    },
+    SetFloatingPanelRect {
+        panel: String,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    },
+    SaveCustomWorkspace {
+        name: String,
+    },
+    ApplyCustomWorkspace {
+        name: String,
+    },
+    DeleteCustomWorkspace {
+        name: String,
+    },
+    ResetWorkspaceLayout,
 }
 
 /// Projects [`StudioViewModel`] and controller state into a [`MacStudioSnapshot`].
@@ -1553,6 +1746,50 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
         proposal_opacity: vm.proposal_opacity,
         proposal_split_mode: vm.proposal_split_mode,
         proposal_split_x: vm.proposal_split_x,
+        ai_assist_enabled: vm.ai_assist.enabled,
+        ai_provider: ai_provider_to_str(vm.ai_assist.provider).to_owned(),
+        ai_gemini_model: vm.ai_assist.gemini_model,
+        ai_gemini_base_url: vm.ai_assist.gemini_base_url,
+        ai_gemini_image_size: vm.ai_assist.gemini_image_size.as_api_str().to_owned(),
+        ai_gemini_thinking: vm.ai_assist.gemini_thinking,
+        ai_gemini_key_source: credential_source_to_str(vm.ai_gemini_key_source).to_owned(),
+        ai_codex_model: vm.ai_assist.codex_model,
+        ai_codex_executable: vm.ai_assist.codex_executable,
+        ai_line_style: cleanup_line_style_to_str(vm.ai_assist.line_style).to_owned(),
+        ai_auto_align: vm.ai_assist.auto_align,
+        ai_privacy_acknowledged: vm.ai_assist.privacy_acknowledged,
+        ai_show_inking_animation: vm.ai_assist.show_inking_animation,
+        ai_timelapse_record_strokes: vm.ai_assist.timelapse_record_strokes,
+        ai_cleanup_running: vm.ai_cleanup_running,
+        ai_cleanup_stage: vm
+            .ai_cleanup_stage
+            .map(|s| cleanup_stage_to_str(s).to_owned()),
+        ai_cleanup_status_text: vm.ai_cleanup_status_text,
+        ai_cleanup_roi: vm.ai_cleanup_roi.map(|r| [r.x, r.y, r.width, r.height]),
+        ai_cleanup_roi_screen: vm.ai_cleanup_roi.map(|r| {
+            let x0 = r.x as f32;
+            let y0 = r.y as f32;
+            let x1 = (r.x + r.width) as f32;
+            let y1 = (r.y + r.height) as f32;
+            [
+                ctrl.doc_to_screen(x0, y0),
+                ctrl.doc_to_screen(x1, y0),
+                ctrl.doc_to_screen(x1, y1),
+                ctrl.doc_to_screen(x0, y1),
+            ]
+        }),
+        ai_cleanup_error: vm.ai_cleanup_error,
+        proposal_compare_mode: proposal_compare_mode_to_str(vm.proposal_compare_mode).to_owned(),
+        proposal_is_ai_cleanup: vm.proposal_is_ai_cleanup,
+        proposal_is_vector: vm.proposal_is_vector,
+        proposal_had_native_alpha: vm.proposal_had_native_alpha,
+        proposal_force_luma_alpha: vm.proposal_force_luma_alpha,
+        proposal_nudge_x: vm.proposal_nudge_x,
+        proposal_nudge_y: vm.proposal_nudge_y,
+        proposal_auto_offset: [vm.proposal_auto_offset.0, vm.proposal_auto_offset.1],
+        proposal_notes: vm.proposal_notes,
+        proposal_inking_anim_progress: vm.proposal_inking_anim_progress,
+        proposal_vector_stroke_count: vm.proposal_vector_stroke_count,
         timelapse_recording: vm.timelapse_recording,
         hover_trajectory_enabled: vm.hover_trajectory_enabled,
         timelapse_frames: vm.timelapse_frames,
@@ -1668,6 +1905,36 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
         impasto_lighting_strength: vm.impasto_lighting.strength,
         impasto_lighting_specular: vm.impasto_lighting.specular,
         has_dryable_wet_media: vm.has_dryable_wet_media,
+        workspace_layout: MacWorkspaceLayout {
+            preset: vm.workspace_layout.preset.as_str().to_owned(),
+            active_custom_workspace: vm.active_custom_workspace.clone(),
+            custom_workspaces: vm.custom_workspaces.clone(),
+            tool_strip_side: vm.workspace_layout.tool_strip_side.as_str().to_owned(),
+            show_left_dock: vm.show_left_dock,
+            show_right_dock: vm.show_right_dock,
+            left_dock_width: vm.workspace_layout.left_dock_width,
+            right_dock_width: vm.workspace_layout.right_dock_width,
+            left_split_ratio: vm.workspace_layout.left_split_ratio,
+            right_split_ratio: vm.workspace_layout.right_split_ratio,
+            panels: StudioPanelId::ALL
+                .into_iter()
+                .map(|panel| MacPanelState {
+                    id: panel.as_str().to_owned(),
+                    side: vm.workspace_layout.panel_side(panel).as_str().to_owned(),
+                    collapsed: vm.workspace_layout.is_collapsed(panel),
+                    floating: vm.workspace_layout.is_floating(panel),
+                    hidden: vm.workspace_layout.is_hidden(panel),
+                    floating_rect: vm.workspace_layout.floating_rect(panel).map(|r| {
+                        MacFloatingPanelRect {
+                            x: r.x,
+                            y: r.y,
+                            width: r.width,
+                            height: r.height,
+                        }
+                    }),
+                })
+                .collect(),
+        },
     }
 }
 
@@ -2019,6 +2286,94 @@ pub fn apply_mac_command(
         MacStudioCommand::ProposalAccept => StudioAction::ProposalAccept,
         MacStudioCommand::ProposalFork => StudioAction::ProposalFork,
         MacStudioCommand::ProposalReject => StudioAction::ProposalReject,
+        MacStudioCommand::SetAiAssistEnabled { enabled } => {
+            StudioAction::SetAiAssistEnabled(enabled)
+        }
+        MacStudioCommand::SetAiCleanupProvider { provider } => {
+            let Some(p) = str_to_ai_provider(&provider) else {
+                return false;
+            };
+            StudioAction::SetAiCleanupProvider(p)
+        }
+        MacStudioCommand::SetAiGeminiModel { model } => StudioAction::SetAiGeminiModel(model),
+        MacStudioCommand::SetAiGeminiBaseUrl { base_url } => {
+            StudioAction::SetAiGeminiBaseUrl(base_url)
+        }
+        MacStudioCommand::SetAiGeminiImageSize { size } => {
+            let Some(sz) = str_to_gemini_image_size(&size) else {
+                return false;
+            };
+            StudioAction::SetAiGeminiImageSize(sz)
+        }
+        MacStudioCommand::SetAiGeminiThinking { enabled } => {
+            StudioAction::SetAiGeminiThinking(enabled)
+        }
+        MacStudioCommand::SetAiCodexModel { model } => StudioAction::SetAiCodexModel(model),
+        MacStudioCommand::SetAiCodexExecutable { path } => StudioAction::SetAiCodexExecutable(path),
+        MacStudioCommand::SetAiLineStyle { style } => {
+            let Some(s) = str_to_cleanup_line_style(&style) else {
+                return false;
+            };
+            StudioAction::SetAiLineStyle(s)
+        }
+        MacStudioCommand::SetAiAutoAlign { enabled } => StudioAction::SetAiAutoAlign(enabled),
+        MacStudioCommand::SetAiShowInkingAnimation { enabled } => {
+            StudioAction::SetAiShowInkingAnimation(enabled)
+        }
+        MacStudioCommand::SetAiTimelapseRecordStrokes { enabled } => {
+            StudioAction::SetAiTimelapseRecordStrokes(enabled)
+        }
+        MacStudioCommand::AcknowledgeAiPrivacy => StudioAction::AcknowledgeAiPrivacy,
+        MacStudioCommand::SaveGeminiApiKey { api_key } => StudioAction::SaveGeminiApiKey(api_key),
+        MacStudioCommand::DeleteGeminiApiKey => StudioAction::DeleteGeminiApiKey,
+        MacStudioCommand::RefreshAiCredentialStatus => StudioAction::RefreshAiCredentialStatus,
+        MacStudioCommand::StartAiLineartCleanup {
+            prompt,
+            style,
+            provider,
+        } => {
+            let parsed_style = match style {
+                Some(s) => match str_to_cleanup_line_style(&s) {
+                    Some(v) => Some(v),
+                    None => return false,
+                },
+                None => None,
+            };
+            let parsed_provider = match provider {
+                Some(p) => match str_to_ai_provider(&p) {
+                    Some(v) => Some(v),
+                    None => return false,
+                },
+                None => None,
+            };
+            StudioAction::StartAiLineartCleanup {
+                prompt,
+                style: parsed_style,
+                provider: parsed_provider,
+            }
+        }
+        MacStudioCommand::CancelAiLineartCleanup => StudioAction::CancelAiLineartCleanup,
+        MacStudioCommand::ProposalSetCompareMode { mode } => {
+            let Some(m) = str_to_proposal_compare_mode(&mode) else {
+                return false;
+            };
+            StudioAction::ProposalSetCompareMode(m)
+        }
+        MacStudioCommand::ProposalNudgeOffset { dx, dy } => {
+            StudioAction::ProposalNudgeOffset { dx, dy }
+        }
+        MacStudioCommand::ProposalResetOffset => StudioAction::ProposalResetOffset,
+        MacStudioCommand::ProposalSetForceLumaAlpha { enabled } => {
+            StudioAction::ProposalSetForceLumaAlpha(enabled)
+        }
+        MacStudioCommand::ProposalVectorizeWithCurrentBrush => {
+            StudioAction::ProposalVectorizeWithCurrentBrush
+        }
+        MacStudioCommand::ProposalReplayInkingAnimation => {
+            StudioAction::ProposalReplayInkingAnimation
+        }
+        MacStudioCommand::ProposalSkipInkingAnimation => StudioAction::ProposalSkipInkingAnimation,
+        MacStudioCommand::VectorizeActiveLayer => StudioAction::VectorizeActiveLayer,
         // M3: Timelapse & Replay
         MacStudioCommand::ToggleTimelapseRecording => StudioAction::ToggleTimelapseRecording,
         MacStudioCommand::ToggleHoverTrajectory => StudioAction::ToggleHoverTrajectory,
@@ -2668,6 +3023,97 @@ pub fn apply_mac_command(
             };
             StudioAction::SetProofRenderingIntent(i)
         }
+        MacStudioCommand::SetWorkspacePreset { preset } => {
+            let Some(p) = WorkspacePreset::from_str(&preset) else {
+                return false;
+            };
+            StudioAction::SetWorkspacePreset(p)
+        }
+        MacStudioCommand::ToggleLeftDock => StudioAction::ToggleLeftDock,
+        MacStudioCommand::ToggleRightDock => StudioAction::ToggleRightDock,
+        MacStudioCommand::SetDockVisibility { left, right } => {
+            StudioAction::SetDockVisibility { left, right }
+        }
+        MacStudioCommand::TogglePanelSide { panel } => {
+            let Some(p) = StudioPanelId::from_str(&panel) else {
+                return false;
+            };
+            StudioAction::TogglePanelSide(p)
+        }
+        MacStudioCommand::DockPanelToSide { panel, side } => {
+            let (Some(p), Some(s)) = (StudioPanelId::from_str(&panel), DockSide::from_str(&side))
+            else {
+                return false;
+            };
+            StudioAction::DockPanelToSide { panel: p, side: s }
+        }
+        MacStudioCommand::TogglePanelCollapsed { panel } => {
+            let Some(p) = StudioPanelId::from_str(&panel) else {
+                return false;
+            };
+            StudioAction::TogglePanelCollapsed(p)
+        }
+        MacStudioCommand::SetPanelFloating { panel, floating } => {
+            let Some(p) = StudioPanelId::from_str(&panel) else {
+                return false;
+            };
+            StudioAction::SetPanelFloating { panel: p, floating }
+        }
+        MacStudioCommand::TogglePanelFloating { panel } => {
+            let Some(p) = StudioPanelId::from_str(&panel) else {
+                return false;
+            };
+            StudioAction::TogglePanelFloating(p)
+        }
+        MacStudioCommand::SetPanelHidden { panel, hidden } => {
+            let Some(p) = StudioPanelId::from_str(&panel) else {
+                return false;
+            };
+            StudioAction::SetPanelHidden { panel: p, hidden }
+        }
+        MacStudioCommand::TogglePanelHidden { panel } => {
+            let Some(p) = StudioPanelId::from_str(&panel) else {
+                return false;
+            };
+            StudioAction::TogglePanelHidden(p)
+        }
+        MacStudioCommand::SetDockMetrics {
+            left_width,
+            right_width,
+            left_split_ratio,
+            right_split_ratio,
+        } => StudioAction::SetDockMetrics {
+            left_width,
+            right_width,
+            left_split_ratio,
+            right_split_ratio,
+        },
+        MacStudioCommand::SetFloatingPanelRect {
+            panel,
+            x,
+            y,
+            width,
+            height,
+        } => {
+            let Some(p) = StudioPanelId::from_str(&panel) else {
+                return false;
+            };
+            StudioAction::SetFloatingPanelRect {
+                panel: p,
+                rect: FloatingPanelRect {
+                    x,
+                    y,
+                    width,
+                    height,
+                },
+            }
+        }
+        MacStudioCommand::SaveCustomWorkspace { name } => StudioAction::SaveCustomWorkspace(name),
+        MacStudioCommand::ApplyCustomWorkspace { name } => StudioAction::ApplyCustomWorkspace(name),
+        MacStudioCommand::DeleteCustomWorkspace { name } => {
+            StudioAction::DeleteCustomWorkspace(name)
+        }
+        MacStudioCommand::ResetWorkspaceLayout => StudioAction::ResetWorkspaceLayout,
     };
     ctrl.apply_action(action, vw, vh);
     true
@@ -3147,6 +3593,93 @@ pub fn str_to_rendering_intent(name: &str) -> Option<RenderingIntent> {
         "relative_colorimetric" => Some(RenderingIntent::RelativeColorimetric),
         "perceptual" => Some(RenderingIntent::Perceptual),
         _ => None,
+    }
+}
+
+#[must_use]
+pub const fn ai_provider_to_str(provider: AiCleanupProviderKind) -> &'static str {
+    match provider {
+        AiCleanupProviderKind::Gemini => "gemini",
+        AiCleanupProviderKind::Codex => "codex",
+    }
+}
+
+#[must_use]
+pub fn str_to_ai_provider(name: &str) -> Option<AiCleanupProviderKind> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "gemini" => Some(AiCleanupProviderKind::Gemini),
+        "codex" => Some(AiCleanupProviderKind::Codex),
+        _ => None,
+    }
+}
+
+#[must_use]
+pub fn str_to_gemini_image_size(name: &str) -> Option<GeminiImageSize> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "1k" | "size1k" | "size_1k" => Some(GeminiImageSize::Size1K),
+        "2k" | "size2k" | "size_2k" => Some(GeminiImageSize::Size2K),
+        "4k" | "size4k" | "size_4k" => Some(GeminiImageSize::Size4K),
+        _ => None,
+    }
+}
+
+#[must_use]
+pub const fn cleanup_line_style_to_str(style: CleanupLineStyle) -> &'static str {
+    match style {
+        CleanupLineStyle::CelClosed => "cel_closed",
+        CleanupLineStyle::MangaDynamic => "manga_dynamic",
+        CleanupLineStyle::SketchPencil => "sketch_pencil",
+        CleanupLineStyle::KeepHandDrawn => "keep_hand_drawn",
+    }
+}
+
+#[must_use]
+pub fn str_to_cleanup_line_style(name: &str) -> Option<CleanupLineStyle> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "cel_closed" => Some(CleanupLineStyle::CelClosed),
+        "manga_dynamic" => Some(CleanupLineStyle::MangaDynamic),
+        "sketch_pencil" => Some(CleanupLineStyle::SketchPencil),
+        "keep_hand_drawn" => Some(CleanupLineStyle::KeepHandDrawn),
+        _ => None,
+    }
+}
+
+#[must_use]
+pub const fn proposal_compare_mode_to_str(mode: ProposalCompareMode) -> &'static str {
+    match mode {
+        ProposalCompareMode::Overlay => "overlay",
+        ProposalCompareMode::Split => "split",
+        ProposalCompareMode::RedBlue => "red_blue",
+    }
+}
+
+#[must_use]
+pub fn str_to_proposal_compare_mode(name: &str) -> Option<ProposalCompareMode> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "overlay" => Some(ProposalCompareMode::Overlay),
+        "split" => Some(ProposalCompareMode::Split),
+        "red_blue" => Some(ProposalCompareMode::RedBlue),
+        _ => None,
+    }
+}
+
+#[must_use]
+pub const fn cleanup_stage_to_str(stage: CleanupStage) -> &'static str {
+    match stage {
+        CleanupStage::PreparingRoi => "preparing_roi",
+        CleanupStage::CallingProvider => "calling_provider",
+        CleanupStage::AligningAndExtracting => "aligning_and_extracting",
+        CleanupStage::Vectorizing => "vectorizing",
+        CleanupStage::Done => "done",
+    }
+}
+
+#[must_use]
+pub const fn credential_source_to_str(source: CredentialSource) -> &'static str {
+    match source {
+        CredentialSource::Keychain => "keychain",
+        CredentialSource::Environment => "environment",
+        CredentialSource::None => "none",
     }
 }
 

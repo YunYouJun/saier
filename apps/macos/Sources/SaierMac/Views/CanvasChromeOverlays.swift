@@ -416,6 +416,26 @@ struct CanvasOverlayView: View {
                     context.stroke(caretPath, with: .color(Color.accentColor), lineWidth: 1.8)
                 }
             }
+
+            // 8. AI Lineart Cleanup ROI highlight
+            if snap.aiCleanupRunning,
+               let roiCorners = snap.aiCleanupRoiScreen,
+               roiCorners.count == 4,
+               roiCorners.allSatisfy({ $0.count == 2 }) {
+                var roiPath = Path()
+                roiPath.move(to: CGPoint(x: CGFloat(roiCorners[0][0]), y: CGFloat(roiCorners[0][1])))
+                roiPath.addLine(to: CGPoint(x: CGFloat(roiCorners[1][0]), y: CGFloat(roiCorners[1][1])))
+                roiPath.addLine(to: CGPoint(x: CGFloat(roiCorners[2][0]), y: CGFloat(roiCorners[2][1])))
+                roiPath.addLine(to: CGPoint(x: CGFloat(roiCorners[3][0]), y: CGFloat(roiCorners[3][1])))
+                roiPath.closeSubpath()
+
+                context.fill(roiPath, with: .color(Color.cyan.opacity(0.06)))
+                context.stroke(
+                    roiPath,
+                    with: .color(Color.cyan.opacity(0.85)),
+                    style: StrokeStyle(lineWidth: 1.5, dash: [6, 4])
+                )
+            }
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
@@ -1141,6 +1161,36 @@ struct RecoveryBannerView: View {
     }
 }
 
+struct AiCleanupProgressPill: View {
+    var model: StudioModel
+
+    var body: some View {
+        let isZh = model.isZh
+        let snap = model.snapshot
+        let statusText = snap.aiCleanupStatusText
+            ?? L10n.pick(isZh, "正在执行 AI 清稿…", "Running AI lineart cleanup…")
+
+        HStack(spacing: MacSpacing.sm) {
+            ProgressView()
+                .controlSize(.small)
+            Text(statusText)
+                .font(MacTypography.captionMedium)
+                .lineLimit(1)
+            Button(L10n.cancel(isZh: isZh)) {
+                model.cancelAiLineartCleanup()
+            }
+            .buttonStyle(.borderless)
+            .font(MacTypography.captionMedium)
+            .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, MacSpacing.md)
+        .padding(.vertical, MacSpacing.xs)
+        .macFloatingSurface(in: Capsule())
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(statusText)
+    }
+}
+
 struct AiProposalFloatingBar: View {
     var model: StudioModel
 
@@ -1148,78 +1198,205 @@ struct AiProposalFloatingBar: View {
         let isZh = model.isZh
         let snap = model.snapshot
 
-        HStack(spacing: 10) {
-            Label(L10n.pick(isZh, "AI 提案预览", "AI Proposal"), systemImage: "sparkles")
+        VStack(spacing: 6) {
+            HStack(spacing: 8) {
+                Label(
+                    snap.proposalIsVector
+                        ? L10n.pick(isZh, "矢量提案", "Vector Proposal")
+                        : L10n.pick(isZh, "AI 提案预览", "AI Proposal"),
+                    systemImage: "sparkles"
+                )
                 .font(MacTypography.captionMedium)
                 .foregroundStyle(Color.accentColor)
 
-            Divider()
-                .frame(height: 16)
+                Divider()
+                    .frame(height: 16)
 
-            HStack(spacing: MacSpacing.xs) {
-                Text(L10n.pick(isZh, "透明度", "Opacity"))
-                    .font(MacTypography.caption)
-                    .foregroundStyle(.secondary)
-                Slider(
-                    value: Binding(
-                        get: { Double(snap.proposalOpacity) },
-                        set: { model.setProposalOpacity(Float($0)) }
-                    ),
-                    in: 0...1
-                )
+                Picker(
+                    L10n.pick(isZh, "对比模式", "Compare"),
+                    selection: Binding(
+                        get: { snap.proposalCompareMode },
+                        set: { model.setProposalCompareMode($0) }
+                    )
+                ) {
+                    Text(L10n.pick(isZh, "红蓝", "Red/Blue")).tag("red_blue")
+                    Text(L10n.pick(isZh, "叠加", "Overlay")).tag("overlay")
+                    Text(L10n.pick(isZh, "卷帘", "Split")).tag("split")
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
                 .controlSize(.small)
-                .frame(width: 76)
-                .accessibilityLabel(L10n.pick(isZh, "AI 提案叠加透明度", "AI Proposal Opacity"))
-            }
+                .frame(width: 146)
 
-            Toggle(
-                L10n.pick(isZh, "分屏", "Split"),
-                isOn: Binding(
-                    get: { snap.proposalSplitMode },
-                    set: { model.setProposalSplitMode($0) }
-                )
-            )
-            .toggleStyle(.button)
-            .controlSize(.small)
-            .font(MacTypography.caption)
+                if snap.proposalCompareMode == "split" {
+                    Slider(
+                        value: Binding(
+                            get: { Double(snap.proposalSplitX) },
+                            set: { model.setProposalSplitX(Float($0)) }
+                        ),
+                        in: 0.05...0.95
+                    )
+                    .controlSize(.small)
+                    .frame(width: 72)
+                    .accessibilityLabel(L10n.pick(isZh, "卷帘分割位置", "Split Divider Position"))
+                } else {
+                    HStack(spacing: MacSpacing.xs) {
+                        Text(L10n.pick(isZh, "透明度", "Opacity"))
+                            .font(MacTypography.caption)
+                            .foregroundStyle(.secondary)
+                        Slider(
+                            value: Binding(
+                                get: { Double(snap.proposalOpacity) },
+                                set: { model.setProposalOpacity(Float($0)) }
+                            ),
+                            in: 0...1
+                        )
+                        .controlSize(.small)
+                        .frame(width: 68)
+                        .accessibilityLabel(L10n.pick(isZh, "AI 提案叠加透明度", "AI Proposal Opacity"))
+                    }
+                }
 
-            if snap.proposalSplitMode {
-                Slider(
-                    value: Binding(
-                        get: { Double(snap.proposalSplitX) },
-                        set: { model.setProposalSplitX(Float($0)) }
-                    ),
-                    in: 0.05...0.95
-                )
+                Divider()
+                    .frame(height: 16)
+
+                if snap.proposalIsAiCleanup && !snap.proposalIsVector {
+                    Button {
+                        model.vectorizeProposalWithCurrentBrush()
+                    } label: {
+                        Label(
+                            L10n.pick(isZh, "转矢量重绘", "Vectorize"),
+                            systemImage: "scribble.variable"
+                        )
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .tint(.indigo)
+                }
+
+                Button(L10n.pick(isZh, "采纳", "Accept")) {
+                    model.acceptProposal()
+                }
+                .buttonStyle(.borderedProminent)
                 .controlSize(.small)
-                .frame(width: 72)
-                .accessibilityLabel(L10n.pick(isZh, "分屏分割位置", "Split Divider Position"))
+
+                Button(L10n.pick(isZh, "分叉层", "Fork")) {
+                    model.forkProposal()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button(L10n.pick(isZh, "拒绝", "Reject"), role: .destructive) {
+                    model.rejectProposal()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
 
-            Divider()
-                .frame(height: 16)
+            if snap.proposalIsAiCleanup {
+                HStack(spacing: 8) {
+                    if !snap.proposalIsVector {
+                        HStack(spacing: 2) {
+                            Text(L10n.pick(isZh, "微调", "Nudge"))
+                                .font(MacTypography.caption)
+                                .foregroundStyle(.secondary)
+                            Button { model.nudgeProposalOffset(dx: -1, dy: 0) } label: {
+                                Image(systemName: "arrow.left")
+                            }
+                            .buttonStyle(.borderless)
+                            .controlSize(.mini)
+                            Button { model.nudgeProposalOffset(dx: 0, dy: -1) } label: {
+                                Image(systemName: "arrow.up")
+                            }
+                            .buttonStyle(.borderless)
+                            .controlSize(.mini)
+                            Button { model.nudgeProposalOffset(dx: 0, dy: 1) } label: {
+                                Image(systemName: "arrow.down")
+                            }
+                            .buttonStyle(.borderless)
+                            .controlSize(.mini)
+                            Button { model.nudgeProposalOffset(dx: 1, dy: 0) } label: {
+                                Image(systemName: "arrow.right")
+                            }
+                            .buttonStyle(.borderless)
+                            .controlSize(.mini)
 
-            Button(L10n.pick(isZh, "采纳", "Accept")) {
-                model.acceptProposal()
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
+                            Text("(\(snap.proposalNudgeX), \(snap.proposalNudgeY))")
+                                .font(MacTypography.monoCode)
+                                .foregroundStyle(.secondary)
+                            if snap.proposalNudgeX != 0 || snap.proposalNudgeY != 0 {
+                                Button(L10n.pick(isZh, "归零", "Reset")) {
+                                    model.resetProposalOffset()
+                                }
+                                .buttonStyle(.borderless)
+                                .controlSize(.mini)
+                            }
+                        }
 
-            Button(L10n.pick(isZh, "分叉层", "Fork")) {
-                model.forkProposal()
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+                        Divider()
+                            .frame(height: 12)
 
-            Button(L10n.pick(isZh, "拒绝", "Reject"), role: .destructive) {
-                model.rejectProposal()
+                        Toggle(
+                            L10n.pick(isZh, "去白底", "Remove White BG"),
+                            isOn: Binding(
+                                get: { snap.proposalForceLumaAlpha },
+                                set: { model.setProposalForceLumaAlpha($0) }
+                            )
+                        )
+                        .toggleStyle(.checkbox)
+                        .controlSize(.mini)
+                        .font(MacTypography.caption)
+                    } else {
+                        Text(
+                            L10n.pick(
+                                isZh,
+                                "\(snap.proposalVectorStrokeCount) 笔矢量",
+                                "\(snap.proposalVectorStrokeCount) vector strokes"
+                            )
+                        )
+                        .font(MacTypography.captionMedium)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(.primary.opacity(0.08), in: Capsule())
+
+                        if let animProgress = snap.proposalInkingAnimProgress {
+                            ProgressView(value: Double(animProgress))
+                                .frame(width: 72)
+                                .controlSize(.small)
+                            Button(L10n.pick(isZh, "跳过动画", "Skip")) {
+                                model.skipProposalInkingAnimation()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        } else if snap.proposalVectorStrokeCount > 0 {
+                            Button {
+                                model.replayProposalInkingAnimation()
+                            } label: {
+                                Label(
+                                    L10n.pick(isZh, "重播勾线", "Replay Inking"),
+                                    systemImage: "play.fill"
+                                )
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
+
+                    if let notes = snap.proposalNotes, !notes.isEmpty {
+                        Divider()
+                            .frame(height: 12)
+                        Text(notes)
+                            .font(MacTypography.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
         }
         .padding(.horizontal, MacSpacing.md)
         .padding(.vertical, MacSpacing.sm)
-        .macFloatingSurface(in: Capsule())
+        .macFloatingSurface(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 }
 

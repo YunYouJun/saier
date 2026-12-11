@@ -22,8 +22,13 @@ struct SettingsView: View {
                     .tabItem {
                         Label(L10n.pick(isZh, "同步与资源库", "Sync & Library"), systemImage: "icloud")
                     }
+
+                AiAssistSettingsTab(model: model)
+                    .tabItem {
+                        Label(L10n.pick(isZh, "AI 协同", "AI Assist"), systemImage: "sparkles")
+                    }
             }
-            .frame(width: 520, height: 470)
+            .frame(width: 540, height: 500)
             .padding(MacSpacing.lg)
             .preferredColorScheme(model.preferredColorScheme)
         } else {
@@ -414,5 +419,289 @@ private struct SyncLibrarySettingsTab: View {
             }
         }
         .formStyle(.grouped)
+    }
+}
+
+private struct AiAssistSettingsTab: View {
+    var model: StudioModel
+
+    @State private var geminiModelDraft: String = ""
+    @State private var geminiBaseUrlDraft: String = ""
+    @State private var geminiApiKeyDraft: String = ""
+    @State private var codexModelDraft: String = ""
+    @State private var codexExecDraft: String = ""
+
+    private let geminiPresets: [String] = [
+        "gemini-nano-banana-3",
+        "gemini-2.5-flash-image",
+        "gemini-3-pro-image-preview",
+    ]
+
+    private func syncDrafts() {
+        let snap = model.snapshot
+        if geminiModelDraft.isEmpty || geminiModelDraft != snap.aiGeminiModel {
+            geminiModelDraft = snap.aiGeminiModel
+        }
+        if geminiBaseUrlDraft.isEmpty || geminiBaseUrlDraft != snap.aiGeminiBaseUrl {
+            geminiBaseUrlDraft = snap.aiGeminiBaseUrl
+        }
+        if codexModelDraft != snap.aiCodexModel {
+            codexModelDraft = snap.aiCodexModel
+        }
+        if codexExecDraft != snap.aiCodexExecutable {
+            codexExecDraft = snap.aiCodexExecutable
+        }
+    }
+
+    var body: some View {
+        let isZh = model.isZh
+        let snap = model.snapshot
+
+        Form {
+            Section {
+                Toggle(
+                    L10n.pick(isZh, "启用 AI 清稿勾线协同", "Enable AI Lineart Assist"),
+                    isOn: Binding(
+                        get: { snap.aiAssistEnabled },
+                        set: { model.setAiAssistEnabled($0) }
+                    )
+                )
+
+                if !snap.aiAssistEnabled {
+                    Text(
+                        L10n.pick(
+                            isZh,
+                            "默认关闭。开启后可使用 Gemini 或本地 Codex CLI 对草稿选区进行非破坏性清稿勾线，并将结果作为分支提案对比、微调或转为矢量笔刷重绘。所有离线功能（含「矢量化栅格图层」）始终可用。",
+                            "Off by default. When enabled, use Gemini or local Codex CLI for non-destructive lineart cleanup on your draft ROI, then compare, nudge, or re-ink as vector strokes. Offline tools (including Vectorize Raster Layer) are always available."
+                        )
+                    )
+                    .font(MacTypography.caption)
+                    .foregroundStyle(.secondary)
+                }
+            }
+
+            if snap.aiAssistEnabled {
+                Section(L10n.pick(isZh, "模型提供方", "Provider")) {
+                    Picker(
+                        L10n.pick(isZh, "提供方", "Provider"),
+                        selection: Binding(
+                            get: { snap.aiProvider },
+                            set: { model.setAiCleanupProvider($0) }
+                        )
+                    ) {
+                        Text("Gemini (Nano Banana 3)").tag("gemini")
+                        Text("Codex CLI").tag("codex")
+                    }
+
+                    if snap.aiProvider == "gemini" {
+                        Picker(
+                            L10n.pick(isZh, "预设模型", "Preset Model"),
+                            selection: Binding(
+                                get: { geminiPresets.contains(snap.aiGeminiModel) ? snap.aiGeminiModel : "__custom__" },
+                                set: { next in
+                                    if next != "__custom__" {
+                                        geminiModelDraft = next
+                                        model.setAiGeminiModel(next)
+                                    }
+                                }
+                            )
+                        ) {
+                            ForEach(geminiPresets, id: \.self) { m in
+                                Text(m).tag(m)
+                            }
+                            Text(L10n.pick(isZh, "自定义…", "Custom…")).tag("__custom__")
+                        }
+
+                        HStack(spacing: MacSpacing.xs) {
+                            TextField(
+                                L10n.pick(isZh, "模型 ID", "Model ID"),
+                                text: $geminiModelDraft
+                            )
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit {
+                                model.setAiGeminiModel(geminiModelDraft)
+                            }
+                            if geminiModelDraft != snap.aiGeminiModel {
+                                Button(L10n.pick(isZh, "应用", "Apply")) {
+                                    model.setAiGeminiModel(geminiModelDraft)
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+
+                        Picker(
+                            L10n.pick(isZh, "输出分辨率", "Output Size"),
+                            selection: Binding(
+                                get: { snap.aiGeminiImageSize },
+                                set: { model.setAiGeminiImageSize($0) }
+                            )
+                        ) {
+                            Text("1K").tag("1K")
+                            Text("2K").tag("2K")
+                            Text("4K").tag("4K")
+                        }
+                        .pickerStyle(.segmented)
+
+                        Toggle(
+                            L10n.pick(isZh, "视觉思考 (Medium / 关闭为 Minimal)", "Visual Thinking (Medium; off = Minimal)"),
+                            isOn: Binding(
+                                get: { snap.aiGeminiThinking },
+                                set: { model.setAiGeminiThinking($0) }
+                            )
+                        )
+
+                        HStack(spacing: MacSpacing.xs) {
+                            TextField(
+                                L10n.pick(isZh, "Base URL", "Base URL"),
+                                text: $geminiBaseUrlDraft
+                            )
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit {
+                                model.setAiGeminiBaseUrl(geminiBaseUrlDraft)
+                            }
+                            if geminiBaseUrlDraft != snap.aiGeminiBaseUrl {
+                                Button(L10n.pick(isZh, "应用", "Apply")) {
+                                    model.setAiGeminiBaseUrl(geminiBaseUrlDraft)
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: MacSpacing.xs) {
+                            HStack {
+                                Text(L10n.pick(isZh, "Gemini API 密钥", "Gemini API Key"))
+                                Spacer()
+                                keySourceBadge(source: snap.aiGeminiKeySource, isZh: isZh)
+                            }
+
+                            HStack(spacing: MacSpacing.xs) {
+                                SecureField(
+                                    L10n.pick(isZh, "输入 API Key 存入钥匙串…", "Enter API Key to store in Keychain…"),
+                                    text: $geminiApiKeyDraft
+                                )
+                                .textFieldStyle(.roundedBorder)
+
+                                Button(L10n.pick(isZh, "存入钥匙串", "Save to Keychain")) {
+                                    let trimmed = geminiApiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    guard !trimmed.isEmpty else { return }
+                                    model.saveGeminiApiKey(trimmed)
+                                    geminiApiKeyDraft = ""
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .disabled(geminiApiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                                if snap.aiGeminiKeySource == "keychain" {
+                                    Button(L10n.pick(isZh, "移除", "Remove"), role: .destructive) {
+                                        model.deleteGeminiApiKey()
+                                    }
+                                    .controlSize(.small)
+                                }
+                            }
+                        }
+                    } else {
+                        HStack(spacing: MacSpacing.xs) {
+                            TextField(
+                                L10n.pick(isZh, "Codex 模型（留空使用默认）", "Codex Model (empty = default)"),
+                                text: $codexModelDraft
+                            )
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit {
+                                model.setAiCodexModel(codexModelDraft)
+                            }
+                            if codexModelDraft != snap.aiCodexModel {
+                                Button(L10n.pick(isZh, "应用", "Apply")) {
+                                    model.setAiCodexModel(codexModelDraft)
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+
+                        HStack(spacing: MacSpacing.xs) {
+                            TextField(
+                                L10n.pick(isZh, "Codex 可执行文件路径（留空走 PATH）", "Codex Executable (empty = PATH)"),
+                                text: $codexExecDraft
+                            )
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit {
+                                model.setAiCodexExecutable(codexExecDraft)
+                            }
+                            if codexExecDraft != snap.aiCodexExecutable {
+                                Button(L10n.pick(isZh, "应用", "Apply")) {
+                                    model.setAiCodexExecutable(codexExecDraft)
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                }
+
+                Section(L10n.pick(isZh, "清稿与预览选项", "Cleanup & Preview")) {
+                    Picker(
+                        L10n.pick(isZh, "默认线稿风格", "Default Line Style"),
+                        selection: Binding(
+                            get: { snap.aiLineStyle },
+                            set: { model.setAiLineStyle($0) }
+                        )
+                    ) {
+                        Text(L10n.pick(isZh, "赛璐璐闭合线 (Cel)", "Cel Closed")).tag("cel_closed")
+                        Text(L10n.pick(isZh, "日漫张力线 (Manga)", "Manga Dynamic")).tag("manga_dynamic")
+                        Text(L10n.pick(isZh, "铅笔素描感 (Sketch)", "Sketch Pencil")).tag("sketch_pencil")
+                        Text(L10n.pick(isZh, "忠实保留手绘笔触", "Keep Hand-Drawn")).tag("keep_hand_drawn")
+                    }
+
+                    Toggle(
+                        L10n.pick(isZh, "自动对齐偏移补偿 (Anti-Drift)", "Auto-Align Anti-Drift"),
+                        isOn: Binding(
+                            get: { snap.aiAutoAlign },
+                            set: { model.setAiAutoAlign($0) }
+                        )
+                    )
+
+                    Toggle(
+                        L10n.pick(isZh, "矢量化后播放逐笔勾线动画", "Animate Stroke-by-Stroke Inking"),
+                        isOn: Binding(
+                            get: { snap.aiShowInkingAnimation },
+                            set: { model.setAiShowInkingAnimation($0) }
+                        )
+                    )
+
+                    Toggle(
+                        L10n.pick(isZh, "采纳矢量结果时记录延时轨迹", "Record Vector Strokes in Timelapse"),
+                        isOn: Binding(
+                            get: { snap.aiTimelapseRecordStrokes },
+                            set: { model.setAiTimelapseRecordStrokes($0) }
+                        )
+                    )
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear {
+            syncDrafts()
+            model.refreshAiCredentialStatus()
+        }
+        .onChange(of: snap.aiGeminiModel) { _, _ in syncDrafts() }
+        .onChange(of: snap.aiGeminiBaseUrl) { _, _ in syncDrafts() }
+        .onChange(of: snap.aiCodexModel) { _, _ in syncDrafts() }
+        .onChange(of: snap.aiCodexExecutable) { _, _ in syncDrafts() }
+    }
+
+    @ViewBuilder
+    private func keySourceBadge(source: String, isZh: Bool) -> some View {
+        let (label, color): (String, Color) = switch source {
+        case "keychain":
+            (L10n.pick(isZh, "钥匙串已配置", "Keychain"), MacSurfaceRole.statusPositive)
+        case "environment":
+            (L10n.pick(isZh, "环境变量", "Environment"), .blue)
+        default:
+            (L10n.pick(isZh, "未配置", "Not Set"), .orange)
+        }
+        Text(label)
+            .font(MacTypography.captionMedium)
+            .foregroundStyle(color)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.14), in: Capsule())
     }
 }

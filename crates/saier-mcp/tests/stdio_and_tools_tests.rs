@@ -155,7 +155,7 @@ fn mcp_stdio_server_full_session_and_all_tools() {
     assert_eq!(responses.len(), 12);
     assert_eq!(
         responses[1]["result"]["tools"].as_array().unwrap().len(),
-        21
+        22
     );
 
     // Check canvas_capture_view returned a valid 128x128 PNG image block.

@@ -54,10 +54,23 @@ final class FloatingPanelManager: NSObject, NSWindowDelegate {
     private var referencePanel: FloatingUtilityPanel?
     private var splitPreviewPanel: FloatingUtilityPanel?
     private var filterPanel: FloatingUtilityPanel?
+    private var corePanels: [StudioPanelID: FloatingUtilityPanel] = [:]
 
     private var didPositionReference = false
     private var didPositionSplit = false
     private var didPositionFilter = false
+    private weak var corePanelModel: StudioModel?
+    private var didPositionCore: Set<StudioPanelID> = []
+    private var observedCoreRects: [StudioPanelID: MacFloatingPanelRect] = [:]
+    private var appliedCoreRects: [StudioPanelID: MacFloatingPanelRect] = [:]
+    private var isApplyingWorkspaceFrame = false
+    private struct PanelOwner: Hashable {
+        let model: ObjectIdentifier
+        let panel: StudioPanelID
+    }
+
+    private var pendingRectPersistTasks: [PanelOwner: Task<Void, Never>] = [:]
+    private var pendingCoreRects: [PanelOwner: MacFloatingPanelRect] = [:]
 
     init(registry: WorkspaceRegistry) {
         self.registry = registry
@@ -68,6 +81,14 @@ final class FloatingPanelManager: NSObject, NSWindowDelegate {
         referencePanel?.orderOut(nil)
         splitPreviewPanel?.orderOut(nil)
         filterPanel?.orderOut(nil)
+        for panel in corePanels.values {
+            panel.orderOut(nil)
+        }
+    }
+
+    func focusFloatingPanel(_ id: StudioPanelID) {
+        syncWithActiveModel()
+        corePanels[id]?.orderFront(nil)
     }
 
     func syncWithActiveModel() {
@@ -133,15 +154,161 @@ final class FloatingPanelManager: NSObject, NSWindowDelegate {
         } else {
             filterPanel?.orderOut(nil)
         }
+
+        // 4. Detachable Core Panels (Color, Brush, Navigator, Layers)
+        if corePanelModel !== model {
+            corePanelModel = model
+            observedCoreRects.removeAll()
+            appliedCoreRects.removeAll()
+            didPositionCore.removeAll()
+        }
+        for (index, panelId) in StudioPanelID.allCases.enumerated() {
+            let state = model.panelState(panelId)
+            if state.floating && !state.hidden {
+                let panel = ensureCorePanel(panelId)
+                panel.title = panelId.title(isZh: isZh)
+                panel.appearance = appearance
+                let owner = PanelOwner(model: ObjectIdentifier(model), panel: panelId)
+                if let pendingRect = pendingCoreRects[owner], appliedCoreRects[panelId] == nil {
+                    // The workspace became active again before its pending frame was saved.
+                    if let savedRect = state.floatingRect {
+                        observedCoreRects[panelId] = savedRect
+                    }
+                    didPositionCore.insert(panelId)
+                    applyWorkspaceFrame(pendingRect, to: panel, panelId: panelId, host: model.hostWindow)
+                } else if let savedRect = state.floatingRect {
+                    let observed = observedCoreRects.updateValue(savedRect, forKey: panelId)
+                    if !Self.rectsRoughlyEqual(observed, savedRect) {
+                        didPositionCore.insert(panelId)
+                        if !Self.rectsRoughlyEqual(appliedCoreRects[panelId], savedRect) {
+                            cancelCorePanelRectPersist(owner)
+                            applyWorkspaceFrame(savedRect, to: panel, panelId: panelId, host: model.hostWindow)
+                        }
+                    }
+                } else if observedCoreRects.removeValue(forKey: panelId) != nil || !didPositionCore.contains(panelId) {
+                    didPositionCore.insert(panelId)
+                    cancelCorePanelRectPersist(owner)
+                    let onLeft = (panelId == .colorWheel || panelId == .brushProps)
+                    let yOffset = CGFloat((index % 2) * 240)
+                    isApplyingWorkspaceFrame = true
+                    positionPanelIfDefault(
+                        panel, relativeTo: model.hostWindow, yOffset: yOffset,
+                        onLeft: onLeft, useSavedFrame: false
+                    )
+                    isApplyingWorkspaceFrame = false
+                    let f = panel.frame
+                    let initialRect = MacFloatingPanelRect(
+                        x: Float(f.origin.x),
+                        y: Float(f.origin.y),
+                        width: Float(f.size.width),
+                        height: Float(f.size.height)
+                    )
+                    appliedCoreRects[panelId] = initialRect
+                    model.setFloatingPanelRect(
+                        panelId,
+                        x: initialRect.x,
+                        y: initialRect.y,
+                        width: initialRect.width,
+                        height: initialRect.height
+                    )
+                }
+                if !panel.isVisible {
+                    panel.orderFront(nil)
+                }
+            } else {
+                corePanels[panelId]?.orderOut(nil)
+            }
+        }
+    }
+
+    private static func rectsRoughlyEqual(_ lhs: MacFloatingPanelRect?, _ rhs: MacFloatingPanelRect) -> Bool {
+        guard let lhs else { return false }
+        return abs(lhs.x - rhs.x) < 1.0
+            && abs(lhs.y - rhs.y) < 1.0
+            && abs(lhs.width - rhs.width) < 1.0
+            && abs(lhs.height - rhs.height) < 1.0
+    }
+
+    private func applyWorkspaceFrame(
+        _ rect: MacFloatingPanelRect,
+        to panel: FloatingUtilityPanel,
+        panelId: StudioPanelID,
+        host: NSWindow?
+    ) {
+        let minW = panel.minSize.width
+        let minH = panel.minSize.height
+        let width = max(minW, CGFloat(rect.width))
+        let height = max(minH, CGFloat(rect.height))
+        var origin = NSPoint(x: CGFloat(rect.x), y: CGFloat(rect.y))
+
+        let targetRect = NSRect(origin: origin, size: NSSize(width: width, height: height))
+        let targetScreen = NSScreen.screens.first(where: { $0.visibleFrame.intersects(targetRect) })
+            ?? host?.screen
+            ?? NSScreen.main
+        if let visible = targetScreen?.visibleFrame {
+            let clampedW = min(width, max(minW, visible.width - 16))
+            let clampedH = min(height, max(minH, visible.height - 16))
+            let maxX = max(visible.minX, visible.maxX - clampedW)
+            let maxY = max(visible.minY, visible.maxY - clampedH)
+            origin.x = min(max(origin.x, visible.minX), maxX)
+            origin.y = min(max(origin.y, visible.minY), maxY)
+            let finalFrame = NSRect(origin: origin, size: NSSize(width: clampedW, height: clampedH))
+            isApplyingWorkspaceFrame = true
+            panel.setFrame(finalFrame, display: true)
+            isApplyingWorkspaceFrame = false
+        } else {
+            isApplyingWorkspaceFrame = true
+            panel.setFrame(targetRect, display: true)
+            isApplyingWorkspaceFrame = false
+        }
+        appliedCoreRects[panelId] = rect
+    }
+
+    private func scheduleCorePanelRectPersist(for sender: NSWindow) {
+        guard !isApplyingWorkspaceFrame, sender.isVisible else { return }
+        guard let model = corePanelModel,
+              let (panelId, _) = corePanels.first(where: { $0.value === sender }) else { return }
+        let f = sender.frame
+        let nextRect = MacFloatingPanelRect(
+            x: Float(f.origin.x),
+            y: Float(f.origin.y),
+            width: Float(f.size.width),
+            height: Float(f.size.height)
+        )
+        guard !Self.rectsRoughlyEqual(appliedCoreRects[panelId], nextRect) else { return }
+        appliedCoreRects[panelId] = nextRect
+        let owner = PanelOwner(model: ObjectIdentifier(model), panel: panelId)
+        pendingRectPersistTasks[owner]?.cancel()
+        pendingCoreRects[owner] = nextRect
+        pendingRectPersistTasks[owner] = Task { @MainActor [weak self, weak model] in
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled, let self else { return }
+            self.pendingRectPersistTasks[owner] = nil
+            self.pendingCoreRects[owner] = nil
+            guard let model, model.panelState(panelId).floating else { return }
+            model.setFloatingPanelRect(
+                panelId,
+                x: nextRect.x,
+                y: nextRect.y,
+                width: nextRect.width,
+                height: nextRect.height
+            )
+        }
+    }
+
+    private func cancelCorePanelRectPersist(_ owner: PanelOwner) {
+        pendingRectPersistTasks.removeValue(forKey: owner)?.cancel()
+        pendingCoreRects[owner] = nil
     }
 
     private func positionPanelIfDefault(
         _ panel: FloatingUtilityPanel,
         relativeTo host: NSWindow?,
         yOffset: CGFloat,
-        onLeft: Bool
+        onLeft: Bool,
+        useSavedFrame: Bool = true
     ) {
-        guard !panel.didRestoreSavedFrame, let host else { return }
+        guard !useSavedFrame || !panel.didRestoreSavedFrame, let host else { return }
         let frame = panel.frame
         let hostFrame = host.frame
         let visible = (host.screen ?? NSScreen.main)?.visibleFrame ?? hostFrame
@@ -204,6 +371,34 @@ final class FloatingPanelManager: NSObject, NSWindowDelegate {
         return panel
     }
 
+    private func ensureCorePanel(_ id: StudioPanelID) -> FloatingUtilityPanel {
+        if let existing = corePanels[id] { return existing }
+        let isZh = registry.activeModel?.isZh ?? false
+        let panel = FloatingUtilityPanel(
+            title: id.title(isZh: isZh),
+            defaultSize: id.defaultPanelSize,
+            minSize: id.minPanelSize,
+            autosaveName: "SaierMac.FloatingPanel.\(id.rawValue)"
+        )
+        panel.delegate = self
+        let host = NSHostingView(rootView: FloatingCorePanelHost(registry: registry, panel: panel, panelId: id))
+        panel.contentView = host
+        corePanels[id] = panel
+        return panel
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        if let win = notification.object as? NSWindow {
+            scheduleCorePanelRectPersist(for: win)
+        }
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        if let win = notification.object as? NSWindow {
+            scheduleCorePanelRectPersist(for: win)
+        }
+    }
+
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         sender.orderOut(nil)
         guard let model = registry.activeModel else { return false }
@@ -213,6 +408,8 @@ final class FloatingPanelManager: NSObject, NSWindowDelegate {
             model.setSplitViewMode("off")
         } else if sender === filterPanel, model.showFilterPanel {
             model.setShowFilterPanel(false)
+        } else if let (panelId, _) = corePanels.first(where: { $0.value === sender }) {
+            model.setPanelHidden(panelId, hidden: true)
         }
         return false
     }
@@ -444,6 +641,75 @@ private struct FilterAdjustmentsPanelHost: View {
         if let model = registry.activeModel {
             FilterAdjustmentsPanelContent(model: model)
                 .preferredColorScheme(model.preferredColorScheme)
+        }
+    }
+}
+
+private struct FloatingCorePanelHost: View {
+    var registry: WorkspaceRegistry
+    weak var panel: FloatingUtilityPanel?
+    let panelId: StudioPanelID
+    @State private var alwaysOnTop = true
+
+    var body: some View {
+        if let model = registry.activeModel {
+            let isZh = model.isZh
+            VStack(spacing: 0) {
+                HStack(spacing: MacSpacing.xs) {
+                    Image(systemName: panelId.symbol)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Text(panelId.title(isZh: isZh))
+                        .font(MacTypography.sectionHeader)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+
+                    Button {
+                        model.dockPanel(panelId, to: "left")
+                    } label: {
+                        Image(systemName: "sidebar.left")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .help(L10n.pick(isZh, "停靠到左侧栏", "Dock to Left"))
+                    .accessibilityLabel(L10n.pick(isZh, "停靠到左侧栏", "Dock to Left"))
+
+                    Button {
+                        model.dockPanel(panelId, to: "right")
+                    } label: {
+                        Image(systemName: "sidebar.right")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .help(L10n.pick(isZh, "停靠到右侧栏", "Dock to Right"))
+                    .accessibilityLabel(L10n.pick(isZh, "停靠到右侧栏", "Dock to Right"))
+
+                    Button {
+                        alwaysOnTop.toggle()
+                        panel?.isAlwaysOnTop = alwaysOnTop
+                    } label: {
+                        Image(systemName: alwaysOnTop ? "pin.fill" : "pin")
+                            .font(.system(size: 11))
+                            .foregroundStyle(alwaysOnTop ? Color.accentColor : .secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .help(L10n.pick(isZh, "置顶悬浮", "Always on Top"))
+                    .accessibilityLabel(L10n.pick(isZh, "窗口置顶悬浮", "Keep Panel Always on Top"))
+                }
+                .padding(.horizontal, MacSpacing.sm)
+                .frame(height: 26)
+                .background(MacSurfaceRole.tabStripBackground)
+
+                Divider()
+
+                StudioPanelBody(model: model, panelIdRaw: panelId.rawValue)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(MacSurfaceRole.railBackground)
+            .preferredColorScheme(model.preferredColorScheme)
         }
     }
 }

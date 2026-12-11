@@ -7,10 +7,11 @@ use base64::Engine as _;
 use thiserror::Error;
 
 use saier_brush::{
-    erase_vector_strokes_at, rasterize_dab_into_tile, sample_catmull_rom,
-    sample_catmull_rom_with_pressures, sample_path_with_corners, sample_polyline_with_pressures,
-    touched_tile_range_for_dab, BrushDab, BrushPreset, BrushTextureKind, DabGenerator,
-    PressureEnvelope, StrokePoint,
+    erase_vector_strokes_at, rasterize_dab_into_tile, rasterize_vector_strokes_to_tiles_bounded,
+    sample_catmull_rom, sample_catmull_rom_with_pressures, sample_path_with_corners,
+    sample_polyline_with_pressures, touched_tile_range_for_dab, try_vectorize_tiles_to_strokes,
+    BrushDab, BrushPreset, BrushTextureKind, DabGenerator, PressureEnvelope, StrokePoint,
+    VectorRasterLimits, VectorizeOptions,
 };
 use saier_command::{
     AuthorKind, CommandError, DocumentStore, KernelCommand, MergeReport, MergeStrategy, NodeKind,
@@ -43,10 +44,11 @@ use crate::tools::{
     ProjectIoResult, ProposalBeginParams, ProposalBeginResult, ProposalCommitParams,
     ProposalDiscardParams, ProposalDiscardResult, RasterApplyPatchParams, RasterApplyPatchResult,
     RasterDrawStrokesParams, RasterDrawStrokesResult, RasterFillShapeParams, RasterFillShapeResult,
-    RecordingConfigureParams, RecordingExportKind, RecordingExportParams, RecordingExportResult,
-    RecordingGetStatusParams, RecordingStatusResult, SceneGetOutlineParams, SceneQueryPointParams,
-    SmartFloodFillParams, SmartFloodFillResult, StrokePointInput, VectorDrawStrokesParams,
-    VectorDrawStrokesResult, VectorEraseIntersectionParams, VectorEraseIntersectionResult,
+    RasterVectorizeToLayerParams, RasterVectorizeToLayerResult, RecordingConfigureParams,
+    RecordingExportKind, RecordingExportParams, RecordingExportResult, RecordingGetStatusParams,
+    RecordingStatusResult, SceneGetOutlineParams, SceneQueryPointParams, SmartFloodFillParams,
+    SmartFloodFillResult, StrokePointInput, VectorDrawStrokesParams, VectorDrawStrokesResult,
+    VectorEraseIntersectionParams, VectorEraseIntersectionResult,
 };
 
 /// Errors returned by [`McpToolRouter`].
@@ -489,6 +491,44 @@ impl McpToolRouter {
                 }
             },
             {
+                "name": "raster_vectorize_to_layer",
+                "description": "Deterministically vectorizes raster lineart in a layer or ROI into a new Vector layer placed right above the source layer.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["source_layer_id"],
+                    "properties": {
+                        "branch": { "type": "string", "default": "main" },
+                        "source_layer_id": { "type": "integer", "minimum": 1 },
+                        "target_layer_name": { "type": "string", "default": "Vectorized Lineart" },
+                        "roi": {
+                            "type": "object",
+                            "required": ["x", "y", "width", "height"],
+                            "properties": {
+                                "x": { "type": "integer", "minimum": 0 },
+                                "y": { "type": "integer", "minimum": 0 },
+                                "width": { "type": "integer", "minimum": 1 },
+                                "height": { "type": "integer", "minimum": 1 }
+                            }
+                        },
+                        "brush_preset_id": { "type": "string", "default": "pen" },
+                        "color": {
+                            "type": "array",
+                            "items": { "type": "number", "minimum": 0, "maximum": 1 },
+                            "minItems": 4,
+                            "maxItems": 4,
+                            "default": [0.0, 0.0, 0.0, 1.0]
+                        },
+                        "color_space": { "type": "string", "enum": ["srgb", "linear"], "default": "srgb" },
+                        "alpha_threshold": { "type": "integer", "minimum": 0, "maximum": 255, "default": 32 },
+                        "use_luminance": { "type": "boolean", "default": false },
+                        "rdp_epsilon": { "type": "number", "minimum": 0, "default": 1.1 },
+                        "min_stroke_length_px": { "type": "number", "minimum": 0, "default": 4.0 },
+                        "max_stroke_width_px": { "type": "number", "exclusiveMinimum": 0, "default": 28.0 },
+                        "hide_source_layer": { "type": "boolean", "default": false }
+                    }
+                }
+            },
+            {
                 "name": "recording_get_status",
                 "description": "Inspects timelapse frame stats, trajectory stroke stats, and optional stroke payload or zstd blob.",
                 "inputSchema": {
@@ -681,6 +721,10 @@ impl McpToolRouter {
             "raster_fill_shape" => {
                 let p: RasterFillShapeParams = serde_json::from_value(params)?;
                 Ok(serde_json::to_value(self.raster_fill_shape(p)?)?)
+            }
+            "raster_vectorize_to_layer" => {
+                let p: RasterVectorizeToLayerParams = serde_json::from_value(params)?;
+                Ok(serde_json::to_value(self.raster_vectorize_to_layer(p)?)?)
             }
             "recording_get_status" => {
                 let p: RecordingGetStatusParams = serde_json::from_value(params)?;
@@ -1473,6 +1517,203 @@ impl McpToolRouter {
             filled_pixel_count: output.filled_pixel_count,
             touched_tile_count,
             ignored_seed_count: output.ignored_seed_count,
+        })
+    }
+
+    pub fn raster_vectorize_to_layer(
+        &mut self,
+        params: RasterVectorizeToLayerParams,
+    ) -> Result<RasterVectorizeToLayerResult, McpError> {
+        if params.brush_preset_id.trim().is_empty() {
+            return Err(McpError::Validation(
+                "brush_preset_id must not be empty".to_owned(),
+            ));
+        }
+        if !params.rdp_epsilon.is_finite() || params.rdp_epsilon < 0.0 {
+            return Err(McpError::Validation(
+                "rdp_epsilon must be finite and >= 0.0".to_owned(),
+            ));
+        }
+        if !params.min_stroke_length_px.is_finite() || params.min_stroke_length_px < 0.0 {
+            return Err(McpError::Validation(
+                "min_stroke_length_px must be finite and >= 0.0".to_owned(),
+            ));
+        }
+        if !params.max_stroke_width_px.is_finite() || params.max_stroke_width_px <= 0.0 {
+            return Err(McpError::Validation(
+                "max_stroke_width_px must be finite and > 0.0".to_owned(),
+            ));
+        }
+
+        let snap = self.store.snapshot(&params.branch)?;
+        let node = snap
+            .node(params.source_layer_id)
+            .ok_or(CommandError::NodeNotFound(params.source_layer_id))?;
+        let source_tiles = match &node.content {
+            NodeContent::Raster { tiles } => tiles,
+            _ => {
+                return Err(CommandError::InvalidNodeKind {
+                    id: params.source_layer_id,
+                    expected: "Raster",
+                }
+                .into());
+            }
+        };
+
+        let (canvas_w, canvas_h) = snap.canvas_size;
+        let roi = match params.roi {
+            Some(r) => {
+                let x0 = r.x.min(canvas_w);
+                let y0 = r.y.min(canvas_h);
+                let x1 = r.x.saturating_add(r.width).min(canvas_w);
+                let y1 = r.y.saturating_add(r.height).min(canvas_h);
+                RectU32::new(x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))
+            }
+            None => {
+                let mut min_x = canvas_w;
+                let mut min_y = canvas_h;
+                let mut max_x = 0u32;
+                let mut max_y = 0u32;
+                let tile_sz = TILE_SIZE as i32;
+                for coord in source_tiles.keys() {
+                    let (ox, oy) = coord.pixel_origin();
+                    let tx0 = ox.max(0) as u32;
+                    let ty0 = oy.max(0) as u32;
+                    let tx1 = ox.saturating_add(tile_sz).max(0) as u32;
+                    let ty1 = oy.saturating_add(tile_sz).max(0) as u32;
+                    let cx0 = tx0.min(canvas_w);
+                    let cy0 = ty0.min(canvas_h);
+                    let cx1 = tx1.min(canvas_w);
+                    let cy1 = ty1.min(canvas_h);
+                    if cx1 > cx0 && cy1 > cy0 {
+                        min_x = min_x.min(cx0);
+                        min_y = min_y.min(cy0);
+                        max_x = max_x.max(cx1);
+                        max_y = max_y.max(cy1);
+                    }
+                }
+                if max_x > min_x && max_y > min_y {
+                    RectU32::new(min_x, min_y, max_x - min_x, max_y - min_y)
+                } else {
+                    RectU32::new(0, 0, 0, 0)
+                }
+            }
+        };
+
+        let linear_color = params.color_space.to_linear_rgba(params.color);
+        let opts = VectorizeOptions {
+            alpha_threshold: params.alpha_threshold,
+            use_luminance: params.use_luminance,
+            min_stroke_length_px: params.min_stroke_length_px,
+            rdp_epsilon: params.rdp_epsilon,
+            max_stroke_width_px: params.max_stroke_width_px,
+            brush_preset_id: params.brush_preset_id,
+            color: linear_color,
+            ..Default::default()
+        };
+
+        let vec_result =
+            try_vectorize_tiles_to_strokes(source_tiles, self.store.pool(), roi, &opts)
+                .map_err(|e| McpError::Validation(e.to_string()))?;
+        let stroke_count = vec_result.strokes.len();
+        if stroke_count == 0 {
+            return Err(McpError::Validation(
+                "no vectorizable strokes found in the specified ROI".to_owned(),
+            ));
+        }
+        let raster_limits = VectorRasterLimits::for_lineart_conversion(canvas_w, canvas_h);
+        let rasterized =
+            rasterize_vector_strokes_to_tiles_bounded(&vec_result.strokes, false, raster_limits)
+                .map_err(|err| {
+                    McpError::Validation(format!("vector raster budget exceeded: {err:?}"))
+                })?;
+        let rasterized: BTreeMap<_, _> = rasterized.into_iter().collect();
+        let mut tile_deltas = Vec::new();
+        for (coord, buf) in rasterized {
+            if let Some(after) = self.store.pool_mut().insert(buf) {
+                tile_deltas.push(TileDelta {
+                    coord,
+                    before: None,
+                    after: Some(after),
+                });
+            }
+        }
+
+        let ops: Vec<VectorOp> = vec_result
+            .strokes
+            .into_iter()
+            .map(VectorOp::AddStroke)
+            .collect();
+
+        let new_layer_id = self.store.alloc_node_id();
+        let parent_id = node.parent.unwrap_or(snap.root_id);
+        let insert_index = snap
+            .node(parent_id)
+            .and_then(|p| {
+                p.children
+                    .iter()
+                    .position(|&id| id == params.source_layer_id)
+            })
+            .map(|pos| pos + 1);
+        let target_name = params
+            .target_layer_name
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Vectorized Lineart".to_owned());
+
+        let mut commands = vec![KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+            id: new_layer_id,
+            parent: parent_id,
+            index: insert_index,
+            name: target_name,
+            kind: NodeKind::Vector,
+            semantic: SemanticMeta {
+                role: saier_scene::SemanticRole::LineArt,
+                tags: Vec::new(),
+                notes: None,
+            },
+        })];
+
+        if !ops.is_empty() || !tile_deltas.is_empty() {
+            commands.push(KernelCommand::MutateVectorStrokes {
+                layer_id: new_layer_id,
+                ops,
+                tile_deltas,
+            });
+        }
+
+        if params.hide_source_layer {
+            commands.push(KernelCommand::MutateSceneTree(TreeOp::SetNodeProps {
+                node_id: params.source_layer_id,
+                patch: NodePropsPatch {
+                    visible: Some(false),
+                    ..Default::default()
+                },
+            }));
+        }
+
+        let author = AuthorKind::Agent {
+            agent_id: "mcp".to_owned(),
+        };
+        let commit_id = self.store.commit(
+            &params.branch,
+            "Vectorize raster lineart to vector layer",
+            author.clone(),
+            KernelCommand::Transaction {
+                label: "Vectorize raster lineart to vector layer".to_owned(),
+                author,
+                commands,
+            },
+        )?;
+        self.sync_branch_all_layer_meta(&params.branch);
+
+        Ok(RasterVectorizeToLayerResult {
+            branch: params.branch,
+            layer_id: new_layer_id,
+            commit_id,
+            stroke_count,
+            foreground_pixels: vec_result.foreground_pixels,
+            skeleton_pixels: vec_result.skeleton_pixels,
+            merged_junctions: vec_result.merged_junctions,
         })
     }
 
@@ -3910,5 +4151,195 @@ fn merge_brush_stroke_schema_props(tool: &mut serde_json::Value) {
         for (k, v) in map {
             props.insert(k.clone(), v.clone());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use saier_scene::ColorProfile;
+
+    #[test]
+    fn tool_definitions_includes_raster_vectorize_to_layer() {
+        let defs = McpToolRouter::tool_definitions();
+        let tools = defs.as_array().expect("tool_definitions must be an array");
+        assert!(tools
+            .iter()
+            .any(|t| t["name"] == "raster_vectorize_to_layer"));
+    }
+
+    #[test]
+    fn raster_vectorize_to_layer_e2e_proposal_commit_and_undo() {
+        let store = DocumentStore::new(128, 128, ColorProfile::default());
+        let mut router = McpToolRouter::new(store);
+
+        let proposal = router
+            .dispatch(
+                "proposal_begin",
+                serde_json::json!({
+                    "proposal_id": "vec-1",
+                    "title": "Vectorize lineart"
+                }),
+            )
+            .unwrap();
+        let branch = proposal["branch"].as_str().unwrap().to_owned();
+        assert_eq!(branch, "proposal/vec-1");
+
+        let created = router
+            .dispatch(
+                "layer_mutate",
+                serde_json::json!({
+                    "branch": branch,
+                    "action": "create",
+                    "name": "Ink Raster",
+                    "kind": "raster",
+                    "semantic_role": "LineArt"
+                }),
+            )
+            .unwrap();
+        let source_layer_id = created["node_id"].as_u64().unwrap();
+
+        // Draw a clear cross on the raster layer.
+        router
+            .dispatch(
+                "raster_draw_strokes",
+                serde_json::json!({
+                    "branch": branch,
+                    "layer_id": source_layer_id,
+                    "brush_preset": "pen",
+                    "radius": 2.5,
+                    "color": [0.0, 0.0, 0.0, 1.0],
+                    "keypoints": [[16.0, 64.0], [112.0, 64.0]]
+                }),
+            )
+            .unwrap();
+        router
+            .dispatch(
+                "raster_draw_strokes",
+                serde_json::json!({
+                    "branch": branch,
+                    "layer_id": source_layer_id,
+                    "brush_preset": "pen",
+                    "radius": 2.5,
+                    "color": [0.0, 0.0, 0.0, 1.0],
+                    "keypoints": [[64.0, 16.0], [64.0, 112.0]]
+                }),
+            )
+            .unwrap();
+
+        let vec_res = router
+            .dispatch(
+                "raster_vectorize_to_layer",
+                serde_json::json!({
+                    "branch": branch,
+                    "source_layer_id": source_layer_id,
+                    "hide_source_layer": true
+                }),
+            )
+            .unwrap();
+
+        let vec_layer_id = NodeId(vec_res["layer_id"].as_u64().unwrap());
+        let stroke_count = vec_res["stroke_count"].as_u64().unwrap();
+        assert!(stroke_count >= 1, "expected at least 1 vectorized stroke");
+        assert!(vec_res["foreground_pixels"].as_u64().unwrap() > 0);
+        assert!(vec_res["skeleton_pixels"].as_u64().unwrap() > 0);
+
+        // Verify the created Vector layer on the proposal branch has strokes, non-empty tiles,
+        // is positioned right above source_layer_id, and source_layer_id is hidden.
+        let prop_snap = router.store().snapshot(&branch).unwrap();
+        let vec_node = prop_snap.node(vec_layer_id).unwrap();
+        assert_eq!(vec_node.name, "Vectorized Lineart");
+        match &vec_node.content {
+            NodeContent::Vector {
+                strokes,
+                cached_tiles,
+            } => {
+                assert_eq!(strokes.len(), stroke_count as usize);
+                assert!(
+                    !cached_tiles.is_empty(),
+                    "expected non-empty rasterized tiles"
+                );
+            }
+            other => panic!("expected Vector node, got {other:?}"),
+        }
+        assert!(!prop_snap.node(NodeId(source_layer_id)).unwrap().visible);
+        let root_children = &prop_snap.node(prop_snap.root_id).unwrap().children;
+        let src_pos = root_children
+            .iter()
+            .position(|&id| id == NodeId(source_layer_id))
+            .unwrap();
+        assert_eq!(root_children.get(src_pos + 1), Some(&vec_layer_id));
+
+        // Commit proposal to main.
+        router
+            .dispatch(
+                "proposal_commit",
+                serde_json::json!({
+                    "proposal_id": "vec-1",
+                    "strategy": "FailOnConflict"
+                }),
+            )
+            .unwrap();
+        let main_snap = router.store().snapshot("main").unwrap();
+        assert!(main_snap.node(vec_layer_id).is_some());
+
+        // Undo and redo on main cleanly.
+        let undo_res = router
+            .dispatch("history_undo", serde_json::json!({ "branch": "main" }))
+            .unwrap();
+        assert_eq!(undo_res["applied_steps"].as_u64().unwrap(), 1);
+        assert!(router
+            .store()
+            .snapshot("main")
+            .unwrap()
+            .node(vec_layer_id)
+            .is_none());
+
+        let redo_res = router
+            .dispatch("history_redo", serde_json::json!({ "branch": "main" }))
+            .unwrap();
+        assert_eq!(redo_res["applied_steps"].as_u64().unwrap(), 1);
+        assert!(router
+            .store()
+            .snapshot("main")
+            .unwrap()
+            .node(vec_layer_id)
+            .is_some());
+    }
+
+    #[test]
+    fn raster_vectorize_to_layer_blank_roi_errors_without_hiding_source() {
+        let mut router = McpToolRouter::new(DocumentStore::new(
+            128,
+            128,
+            saier_scene::ColorProfile::default(),
+        ));
+        let created = router
+            .dispatch(
+                "layer_mutate",
+                serde_json::json!({
+                    "branch": "main",
+                    "action": "create",
+                    "name": "Blank Raster",
+                    "kind": "raster",
+                    "semantic_role": "LineArt"
+                }),
+            )
+            .unwrap();
+        let source_layer_id = created["node_id"].as_u64().unwrap();
+        let res = router.dispatch(
+            "raster_vectorize_to_layer",
+            serde_json::json!({
+                "branch": "main",
+                "source_layer_id": source_layer_id,
+                "hide_source_layer": true
+            }),
+        );
+        assert!(res.is_err(), "blank ROI should return a validation error");
+        let snap = router.store().snapshot("main").unwrap();
+        assert!(
+            snap.node(NodeId(source_layer_id)).unwrap().visible,
+            "source layer must remain visible when no strokes were generated"
+        );
     }
 }

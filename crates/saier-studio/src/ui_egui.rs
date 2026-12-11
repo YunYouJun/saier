@@ -16,6 +16,9 @@ use saier_scene::{
     RulerLayerKind, SelectionOp, SemanticRole, SoftProofProfile, TextAlign, TextLayerSpec,
     TextOrientation,
 };
+use saier_studio::ai_cleanup::{
+    AiCleanupProviderKind, CleanupLineStyle, CredentialSource, GeminiImageSize, ProposalCompareMode,
+};
 use saier_studio::controller::{
     ActivePopover, ActiveTool, LiveStrokeOverlayData, ReplaySource, SampleSourceMode, StudioAction,
     StudioController, StudioViewModel, TransformMode, VideoEncoderBackend, NAV_SIZE, THUMB_SIZE,
@@ -133,8 +136,13 @@ pub struct UiRuntimeState {
     pub right_dock_width: Option<f32>,
     pub left_dock_split_ratio: f32,
     pub right_dock_split_ratio: f32,
-    pub left_lower_tab: Option<StudioPanelId>,
-    pub right_lower_tab: Option<StudioPanelId>,
+    pub last_synced_layout_metrics: Option<(f32, f32, f32, f32)>,
+    pub dock_layout_epoch: u64,
+    pub(crate) observed_floating_rects:
+        HashMap<StudioPanelId, Option<saier_studio::prefs::FloatingPanelRect>>,
+    pub(crate) submitted_floating_rects:
+        HashMap<StudioPanelId, saier_studio::prefs::FloatingPanelRect>,
+    pub(crate) floating_panel_epochs: HashMap<StudioPanelId, u64>,
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub open_menu_mnemonic: Option<TopMenuMnemonic>,
     #[cfg_attr(target_os = "macos", allow(dead_code))]
@@ -196,10 +204,13 @@ impl Default for UiRuntimeState {
             welcome_search: String::new(),
             left_dock_width: None,
             right_dock_width: None,
-            left_dock_split_ratio: 0.38,
-            right_dock_split_ratio: 0.26,
-            left_lower_tab: None,
-            right_lower_tab: None,
+            left_dock_split_ratio: 0.42,
+            right_dock_split_ratio: 0.28,
+            last_synced_layout_metrics: None,
+            dock_layout_epoch: 0,
+            observed_floating_rects: HashMap::new(),
+            submitted_floating_rects: HashMap::new(),
+            floating_panel_epochs: HashMap::new(),
             open_menu_mnemonic: None,
             show_menu_mnemonics: false,
         }
@@ -602,6 +613,42 @@ fn dock_swap_button(
     resp.on_hover_text(hover_text)
 }
 
+fn dock_float_button(
+    ui: &mut Ui,
+    color: Color32,
+    hover_bg: Color32,
+    hover_text: &str,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(20.0, 18.0), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        if resp.hovered() {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(4), hover_bg);
+        }
+        let c = rect.center();
+        let stroke = Stroke::new(1.2, color);
+        let box_rect = Rect::from_center_size(c + Vec2::new(-1.0, 1.0), Vec2::new(8.0, 7.0));
+        ui.painter().rect_stroke(
+            box_rect,
+            CornerRadius::same(1),
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+        let top_right = Pos2::new(c.x + 4.5, c.y - 4.0);
+        ui.painter()
+            .line_segment([c + Vec2::new(-0.5, 0.5), top_right], stroke);
+        ui.painter().line_segment(
+            [Pos2::new(top_right.x - 3.0, top_right.y), top_right],
+            stroke,
+        );
+        ui.painter().line_segment(
+            [Pos2::new(top_right.x, top_right.y + 3.0), top_right],
+            stroke,
+        );
+    }
+    resp.on_hover_text(hover_text)
+}
+
 fn paint_horizontal_scroll_right_fade(
     ui: &Ui,
     inner_rect: Rect,
@@ -736,32 +783,93 @@ pub fn render_ui(
             render_left_tool_strip(ui, &p, vm, state, &mut actions);
         });
 
+    let layout_metrics = (
+        vm.workspace_layout.left_dock_width,
+        vm.workspace_layout.right_dock_width,
+        vm.workspace_layout.left_split_ratio,
+        vm.workspace_layout.right_split_ratio,
+    );
+    let mut dock_geometry_restored = false;
+    if state.last_synced_layout_metrics != Some(layout_metrics) {
+        let external_left_change = state
+            .left_dock_width
+            .is_some_and(|w| (w - layout_metrics.0).abs() >= 1.0);
+        let external_right_change = state
+            .right_dock_width
+            .is_some_and(|w| (w - layout_metrics.1).abs() >= 1.0);
+        if external_left_change || external_right_change {
+            state.dock_layout_epoch = state.dock_layout_epoch.wrapping_add(1);
+            dock_geometry_restored = true;
+        }
+        state.left_dock_width = Some(layout_metrics.0);
+        state.right_dock_width = Some(layout_metrics.1);
+        state.left_dock_split_ratio = layout_metrics.2;
+        state.right_dock_split_ratio = layout_metrics.3;
+        state.last_synced_layout_metrics = Some(layout_metrics);
+    }
+
+    let pointer_any_down = ctx.input(|i| i.pointer.any_down());
+
     // 4. Left Dock
     if vm.show_left_dock {
-        let left_resp = egui::Panel::left("saier_left_studio")
-            .default_size(state.left_dock_width.unwrap_or(252.0).clamp(224.0, 340.0))
-            .min_size(224.0)
-            .max_size(340.0)
+        let left_resp = egui::Panel::left(("saier_left_studio", state.dock_layout_epoch))
+            .default_size(
+                state
+                    .left_dock_width
+                    .unwrap_or(vm.workspace_layout.left_dock_width)
+                    .clamp(220.0, 360.0),
+            )
+            .min_size(220.0)
+            .max_size(360.0)
             .resizable(true)
             .frame(dock_frame(&p, 8, ppp))
             .show(ui, |ui| {
                 render_dock_column(ui, &p, vm, state, DockSide::Left, &mut actions);
             });
-        state.left_dock_width = Some(left_resp.response.rect.width().clamp(224.0, 340.0));
+        let left_w = left_resp.response.rect.width().clamp(220.0, 360.0);
+        state.left_dock_width = Some(left_w);
+        if !dock_geometry_restored
+            && !pointer_any_down
+            && (left_w - vm.workspace_layout.left_dock_width).abs() >= 1.0
+        {
+            actions.push(StudioAction::SetDockMetrics {
+                left_width: Some(left_w),
+                right_width: None,
+                left_split_ratio: None,
+                right_split_ratio: None,
+            });
+        }
     }
 
     // 5. Right Dock
     if vm.show_right_dock {
-        let right_resp = egui::Panel::right("saier_right_studio")
-            .default_size(state.right_dock_width.unwrap_or(276.0).clamp(248.0, 360.0))
-            .min_size(248.0)
-            .max_size(360.0)
+        let right_resp = egui::Panel::right(("saier_right_studio", state.dock_layout_epoch))
+            .default_size(
+                state
+                    .right_dock_width
+                    .unwrap_or(vm.workspace_layout.right_dock_width)
+                    .clamp(240.0, 380.0),
+            )
+            .min_size(240.0)
+            .max_size(380.0)
             .resizable(true)
             .frame(dock_frame(&p, 8, ppp))
             .show(ui, |ui| {
                 render_dock_column(ui, &p, vm, state, DockSide::Right, &mut actions);
             });
-        state.right_dock_width = Some(right_resp.response.rect.width().clamp(248.0, 360.0));
+        let right_w = right_resp.response.rect.width().clamp(240.0, 380.0);
+        state.right_dock_width = Some(right_w);
+        if !dock_geometry_restored
+            && !pointer_any_down
+            && (right_w - vm.workspace_layout.right_dock_width).abs() >= 1.0
+        {
+            actions.push(StudioAction::SetDockMetrics {
+                left_width: None,
+                right_width: Some(right_w),
+                left_split_ratio: None,
+                right_split_ratio: None,
+            });
+        }
     }
 
     // 5b. Side-by-Side Split Preview / Mirror / Reference Pane
@@ -790,6 +898,13 @@ pub fn render_ui(
     draw_perspective_overlay(&ctx, &p, vm, canvas_rect);
     draw_ruler_and_symmetry_overlay(&ctx, &p, vm, canvas_rect);
     draw_selection_overlay(&ctx, &p, vm, canvas_rect);
+    if vm.ai_cleanup_running {
+        draw_ai_cleanup_roi_overlay(&ctx, vm, canvas_rect);
+        ctx.request_repaint();
+    }
+    if vm.proposal_inking_anim_progress.is_some() {
+        ctx.request_repaint();
+    }
     draw_vector_overlay(&ctx, &p, vm, canvas_rect);
     draw_gradient_preview_overlay(&ctx, &p, vm, canvas_rect);
     draw_transform_overlay(&ctx, &p, vm, canvas_rect, &mut actions);
@@ -799,6 +914,9 @@ pub fn render_ui(
     draw_stabilizer_guide(&ctx, &p, vm, canvas_rect);
     draw_eyedropper_loupe(&ctx, &p, vm);
     draw_canvas_hud_badge(&ctx, &p, vm, canvas_rect);
+
+    // 6b. Floating Panels (skipped in immersive/zen mode)
+    render_floating_panels(&ctx, &p, vm, state, canvas_rect, &mut actions);
 
     // 7. Stacked Bottom Contextual Bars & Popover Menus
     let mut bottom_offset = -34.0_f32;
@@ -812,6 +930,9 @@ pub fn render_ui(
     if vm.replay_mode {
         render_replay_bar(&ctx, &p, vm, bottom_offset, &mut actions);
     }
+    if vm.ai_cleanup_running {
+        render_ai_cleanup_progress_capsule(&ctx, &p, vm, &mut actions);
+    }
 
     match vm.active_popover {
         ActivePopover::Actions => {
@@ -822,6 +943,9 @@ pub fn render_ui(
         }
         ActivePopover::BlenderBridge => {
             render_blender_bridge_popover(&ctx, &p, vm, &mut actions);
+        }
+        ActivePopover::AiCleanup => {
+            render_ai_cleanup_popover(&ctx, &p, vm, &mut actions);
         }
         ActivePopover::Shortcuts => {
             crate::ui_menu::render_shortcuts_modal(&ctx, &p, vm, state, &mut actions);
@@ -1251,6 +1375,29 @@ fn render_top_toolbar(
                             {
                                 actions
                                     .push(StudioAction::TogglePopover(ActivePopover::BlenderBridge));
+                            }
+                            if vm.ai_assist.enabled
+                                && icon_pill_button(
+                                    ui,
+                                    Vec2::splat(25.0),
+                                    IconKind::Sparkles,
+                                    vm.active_popover == ActivePopover::AiCleanup,
+                                    if vm.ai_cleanup_running {
+                                        p.accent
+                                    } else {
+                                        p.text_primary
+                                    },
+                                    p.control_hover,
+                                    p.accent_fill,
+                                    p.accent,
+                                    loc.pick(
+                                        "AI 线稿清稿与矢量重绘",
+                                        "AI Lineart Cleanup & Vector Re-ink",
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                actions.push(StudioAction::TogglePopover(ActivePopover::AiCleanup));
                             }
 
                             ui.separator();
@@ -2126,33 +2273,36 @@ fn render_brush_properties_section(
 
     ui.add_space(6.0);
 
-    // SAI2 Quick Brush Size Dot Matrix (2 / 4 / 8 / 16 / 32 / 64 px)
+    // SAI2 Quick Brush Size Dot Matrix (3 / 6 / 10 / 16 / 24 / 40 / 64 / 100 / 160 px)
     ui.label(
         RichText::new(loc.pick("笔刷尺寸预设", "Quick Brush Sizes"))
             .size(10.5)
             .color(p.text_muted),
     );
-    let dot_size = ((inner_w - 22.0) / 6.0).floor().clamp(24.0, 34.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+    let dot_size = ((inner_w - 28.0) / 9.0).floor().clamp(18.0, 26.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::splat(3.0);
         for (px, dot_r) in [
-            (2.0_f32, 2.0_f32),
-            (4.0, 3.0),
-            (8.0, 4.2),
-            (16.0, 6.0),
-            (32.0, 7.8),
-            (64.0, 9.6),
+            (3.0_f32, 1.8_f32),
+            (6.0, 2.5),
+            (10.0, 3.2),
+            (16.0, 4.0),
+            (24.0, 5.0),
+            (40.0, 6.0),
+            (64.0, 7.2),
+            (100.0, 8.4),
+            (160.0, 9.6),
         ] {
             let active = (vm.brush_radius - px).abs() < 0.75;
             let (rect, resp) = ui.allocate_exact_size(Vec2::splat(dot_size), egui::Sense::click());
             ui.painter().rect_filled(
                 rect,
-                CornerRadius::same(6),
+                CornerRadius::same(5),
                 if active { p.accent_fill } else { p.control_bg },
             );
             ui.painter().rect_stroke(
                 rect,
-                CornerRadius::same(6),
+                CornerRadius::same(5),
                 stroke_control(p, active, resp.hovered(), ui.ctx().pixels_per_point()),
                 egui::StrokeKind::Inside,
             );
@@ -3540,6 +3690,16 @@ fn render_dock_section_header(
             if dock_swap_button(ui, p.text_muted, p.ghost_hover, swap_tip).clicked() {
                 actions.push(StudioAction::TogglePanelSide(panel));
             }
+            if dock_float_button(
+                ui,
+                p.text_muted,
+                p.ghost_hover,
+                loc.pick("弹出浮动窗口", "Float Panel"),
+            )
+            .clicked()
+            {
+                actions.push(StudioAction::TogglePanelFloating(panel));
+            }
         });
     });
 }
@@ -3584,7 +3744,7 @@ fn render_dock_splitter(
     default_ratio: f32,
     usable_h: f32,
     top_h: f32,
-) {
+) -> bool {
     let w = ui.available_width().max(1.0);
     let (_, rect) = ui.allocate_space(Vec2::new(w, 8.0));
     let resp = ui
@@ -3596,7 +3756,7 @@ fn render_dock_splitter(
         .on_hover_cursor(egui::CursorIcon::ResizeVertical);
     if resp.dragged() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
-        *ratio = ((top_h + resp.drag_delta().y) / usable_h.max(1.0)).clamp(0.15, 0.80);
+        *ratio = ((top_h + resp.drag_delta().y) / usable_h.max(1.0)).clamp(0.16, 0.82);
     }
     if resp.double_clicked() {
         *ratio = default_ratio;
@@ -3618,6 +3778,7 @@ fn render_dock_splitter(
         ui.painter()
             .rect_filled(grip_rect, CornerRadius::same(2), grip_col);
     }
+    resp.drag_stopped() || resp.double_clicked()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3657,97 +3818,6 @@ fn render_dock_slot(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_dock_lower_tab_bar(
-    ui: &mut Ui,
-    p: &ThemePalette,
-    vm: &StudioViewModel,
-    state: &mut UiRuntimeState,
-    side: DockSide,
-    rest: &[StudioPanelId],
-    active_lower: StudioPanelId,
-    actions: &mut Vec<StudioAction>,
-) {
-    let loc = vm.locale;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        for &tab_panel in rest {
-            let is_active = tab_panel == active_lower;
-            let btn = pill_button(
-                RichText::new(panel_title(loc, tab_panel))
-                    .size(10.5)
-                    .color(if is_active { p.accent } else { p.text_primary }),
-                p,
-                is_active,
-            );
-            if ui.add(btn).clicked() {
-                match side {
-                    DockSide::Left => state.left_lower_tab = Some(tab_panel),
-                    DockSide::Right => state.right_lower_tab = Some(tab_panel),
-                }
-            }
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let swap_tip = match vm.workspace_layout.panel_side(active_lower) {
-                DockSide::Left => loc.pick("移至右侧停靠栏", "Move to Right Dock"),
-                DockSide::Right => loc.pick("移至左侧停靠栏", "Move to Left Dock"),
-            };
-            if dock_swap_button(ui, p.text_muted, p.ghost_hover, swap_tip).clicked() {
-                actions.push(StudioAction::TogglePanelSide(active_lower));
-            }
-            if chevron_toggle_button(
-                ui,
-                vm.workspace_layout.is_collapsed(active_lower),
-                p.text_muted,
-                p.ghost_hover,
-                loc.pick("折叠 / 展开面板", "Collapse / Expand"),
-            )
-            .clicked()
-            {
-                actions.push(StudioAction::TogglePanelCollapsed(active_lower));
-            }
-        });
-    });
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_dock_lower_tabbed_slot(
-    ui: &mut Ui,
-    p: &ThemePalette,
-    vm: &StudioViewModel,
-    state: &mut UiRuntimeState,
-    side: DockSide,
-    rest: &[StudioPanelId],
-    active_lower: StudioPanelId,
-    slot_h: f32,
-    item_spacing_y: f32,
-    actions: &mut Vec<StudioAction>,
-) {
-    let avail_w = ui.available_width().max(1.0);
-    let slot_h = slot_h.max(0.0);
-    ui.allocate_ui_with_layout(
-        Vec2::new(avail_w, slot_h),
-        egui::Layout::top_down(egui::Align::LEFT),
-        |ui| {
-            ui.spacing_mut().item_spacing.y = item_spacing_y;
-            let clip = ui.max_rect().intersect(ui.clip_rect());
-            ui.set_clip_rect(clip);
-            render_dock_lower_tab_bar(ui, p, vm, state, side, rest, active_lower, actions);
-            if !vm.workspace_layout.is_collapsed(active_lower) {
-                ui.add_space(2.0);
-                let scroll_h = ui.available_height().max(32.0);
-                ScrollArea::vertical()
-                    .id_salt((side, active_lower, "slot_scroll"))
-                    .auto_shrink([false, false])
-                    .max_height(scroll_h)
-                    .show(ui, |ui| {
-                        render_dock_panel_body(ui, p, vm, state, active_lower, actions);
-                    });
-            }
-        },
-    );
-}
-
 fn render_dock_column(
     ui: &mut Ui,
     p: &ThemePalette,
@@ -3781,12 +3851,76 @@ fn render_dock_column(
         return;
     }
 
+    const COLLAPSED_HEIGHT: f32 = 28.0;
+    const SPLITTER_HEIGHT: f32 = 8.0;
+
     let item_spacing_y = ui.spacing().item_spacing.y;
     ui.spacing_mut().item_spacing.y = 0.0;
     let total_h = ui.available_height().max(0.0);
+    let top = panels[0];
+    let rest = &panels[1..];
+    let top_collapsed = vm.workspace_layout.is_collapsed(top);
+    let lower_collapsed = rest
+        .iter()
+        .filter(|&&panel| vm.workspace_layout.is_collapsed(panel))
+        .count();
+    let lower_expanded = rest.len() - lower_collapsed;
+    let lower_headers_h = lower_collapsed as f32 * COLLAPSED_HEIGHT;
 
-    if panels.len() == 1 {
-        let panel = panels[0];
+    let (default_ratio, ratio_state, splitter_id) = match side {
+        DockSide::Left => (0.42, state.left_dock_split_ratio, "left_dock_splitter"),
+        DockSide::Right => (0.28, state.right_dock_split_ratio, "right_dock_splitter"),
+    };
+    let mut ratio = ratio_state;
+    let show_splitter = !top_collapsed && lower_expanded > 0;
+    let (top_h, lower_expanded_h) = if top_collapsed {
+        (
+            COLLAPSED_HEIGHT,
+            (total_h - COLLAPSED_HEIGHT - lower_headers_h).max(0.0),
+        )
+    } else if lower_expanded == 0 {
+        ((total_h - lower_headers_h).max(0.0), 0.0)
+    } else {
+        compute_dock_slot_heights(
+            (total_h - lower_headers_h).max(0.0),
+            ratio,
+            SPLITTER_HEIGHT,
+            148.0,
+            160.0,
+        )
+    };
+
+    render_dock_slot(ui, p, vm, state, side, top, top_h, item_spacing_y, actions);
+    if show_splitter {
+        let splitter_committed = render_dock_splitter(
+            ui,
+            p,
+            splitter_id,
+            &mut ratio,
+            default_ratio,
+            top_h + lower_expanded_h,
+            top_h,
+        );
+        match side {
+            DockSide::Left => state.left_dock_split_ratio = ratio,
+            DockSide::Right => state.right_dock_split_ratio = ratio,
+        }
+        if splitter_committed {
+            actions.push(StudioAction::SetDockMetrics {
+                left_width: None,
+                right_width: None,
+                left_split_ratio: (side == DockSide::Left).then_some(ratio),
+                right_split_ratio: (side == DockSide::Right).then_some(ratio),
+            });
+        }
+    }
+
+    for &panel in rest {
+        let height = if vm.workspace_layout.is_collapsed(panel) {
+            COLLAPSED_HEIGHT
+        } else {
+            lower_expanded_h / lower_expanded as f32
+        };
         render_dock_slot(
             ui,
             p,
@@ -3794,180 +3928,154 @@ fn render_dock_column(
             state,
             side,
             panel,
-            total_h,
+            height,
             item_spacing_y,
             actions,
         );
+    }
+}
+
+fn render_floating_panels(
+    ctx: &egui::Context,
+    p: &ThemePalette,
+    vm: &StudioViewModel,
+    state: &mut UiRuntimeState,
+    canvas_rect: Rect,
+    actions: &mut Vec<StudioAction>,
+) {
+    let loc = vm.locale;
+    let floating = vm.workspace_layout.floating_panels();
+    if floating.is_empty() {
         return;
     }
+    let pointer_any_down = ctx.input(|i| i.pointer.any_down());
 
-    let default_ratio = match side {
-        DockSide::Left => 0.38,
-        DockSide::Right => 0.26,
-    };
-    let mut ratio = match side {
-        DockSide::Left => state.left_dock_split_ratio,
-        DockSide::Right => state.right_dock_split_ratio,
-    };
-    let splitter_id = match side {
-        DockSide::Left => "left_dock_splitter",
-        DockSide::Right => "right_dock_splitter",
-    };
+    for (idx, panel) in floating.into_iter().enumerate() {
+        let saved = vm.workspace_layout.floating_rect(panel);
+        let previous = state.observed_floating_rects.insert(panel, saved);
+        let rect_restored = previous.is_some_and(|prev| prev != saved)
+            && match state.submitted_floating_rects.remove(&panel) {
+                Some(submitted) => saved != Some(submitted),
+                None => true,
+            };
+        let epoch = state.floating_panel_epochs.entry(panel).or_default();
+        if rect_restored {
+            *epoch = epoch.wrapping_add(1);
+        }
+        let epoch = *epoch;
+        let default_w = match panel {
+            StudioPanelId::ColorWheel => 248.0,
+            StudioPanelId::BrushProps => 268.0,
+            StudioPanelId::Navigator => 256.0,
+            StudioPanelId::Layers => 280.0,
+        };
+        let default_h = match panel {
+            StudioPanelId::ColorWheel => 280.0,
+            StudioPanelId::BrushProps => 380.0,
+            StudioPanelId::Navigator => 220.0,
+            StudioPanelId::Layers => 340.0,
+        };
+        let offset = (idx as f32) * 26.0;
+        let default_pos = saved.map_or_else(
+            || {
+                Pos2::new(
+                    (canvas_rect.min.x + 24.0 + offset)
+                        .min((canvas_rect.max.x - default_w).max(16.0)),
+                    (canvas_rect.min.y + 24.0 + offset)
+                        .min((canvas_rect.max.y - default_h).max(48.0)),
+                )
+            },
+            |r| Pos2::new(r.x, r.y),
+        );
+        let default_size = saved.map_or_else(
+            || Vec2::new(default_w, default_h),
+            |r| Vec2::new(r.width, r.height),
+        );
 
-    if panels.len() == 2 {
-        let [top, bottom] = [panels[0], panels[1]];
-        let top_collapsed = vm.workspace_layout.is_collapsed(top);
-        let bottom_collapsed = vm.workspace_layout.is_collapsed(bottom);
-        match (top_collapsed, bottom_collapsed) {
-            (false, false) => {
-                let splitter_h = 8.0;
-                let usable_h = (total_h - splitter_h).max(0.0);
-                let (top_h, bottom_h) =
-                    compute_dock_slot_heights(total_h, ratio, splitter_h, 148.0, 160.0);
-                render_dock_slot(ui, p, vm, state, side, top, top_h, item_spacing_y, actions);
-                render_dock_splitter(
-                    ui,
-                    p,
-                    splitter_id,
-                    &mut ratio,
-                    default_ratio,
-                    usable_h,
-                    top_h,
-                );
-                match side {
-                    DockSide::Left => state.left_dock_split_ratio = ratio,
-                    DockSide::Right => state.right_dock_split_ratio = ratio,
-                }
-                render_dock_slot(
-                    ui,
-                    p,
-                    vm,
-                    state,
-                    side,
-                    bottom,
-                    bottom_h,
-                    item_spacing_y,
-                    actions,
-                );
-            }
-            (true, false) => {
-                render_dock_section_header(ui, p, vm, top, actions);
-                ui.add_space(2.0);
+        let mut open = true;
+        let win_resp = egui::Window::new(panel_title(loc, panel))
+            .id(egui::Id::unique((
+                "saier_floating_panel",
+                panel.as_str(),
+                epoch,
+            )))
+            .open(&mut open)
+            .default_pos(default_pos)
+            .default_size(default_size)
+            .min_width(200.0)
+            .min_height(140.0)
+            .resizable(true)
+            .collapsible(true)
+            .frame(dock_frame(p, 8, ctx.pixels_per_point()))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if ui
+                        .small_button(RichText::new(loc.pick("停靠左", "Dock Left")).size(10.0))
+                        .clicked()
+                    {
+                        actions.push(StudioAction::DockPanelToSide {
+                            panel,
+                            side: DockSide::Left,
+                        });
+                    }
+                    if ui
+                        .small_button(RichText::new(loc.pick("停靠右", "Dock Right")).size(10.0))
+                        .clicked()
+                    {
+                        actions.push(StudioAction::DockPanelToSide {
+                            panel,
+                            side: DockSide::Right,
+                        });
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button(RichText::new("×").size(11.0))
+                            .on_hover_text(loc.pick("隐藏面板", "Hide Panel"))
+                            .clicked()
+                        {
+                            actions.push(StudioAction::SetPanelHidden {
+                                panel,
+                                hidden: true,
+                            });
+                        }
+                    });
+                });
                 ui.separator();
-                ui.add_space(2.0);
-                let bottom_h = ui.available_height().max(32.0);
-                render_dock_slot(
-                    ui,
-                    p,
-                    vm,
-                    state,
-                    side,
-                    bottom,
-                    bottom_h,
-                    item_spacing_y,
-                    actions,
-                );
-            }
-            (false, true) => {
-                let collapsed_footer_h = 28.0;
-                let top_h = (total_h - collapsed_footer_h).max(32.0);
-                render_dock_slot(ui, p, vm, state, side, top, top_h, item_spacing_y, actions);
-                ui.add_space(2.0);
-                ui.separator();
-                ui.add_space(2.0);
-                render_dock_section_header(ui, p, vm, bottom, actions);
-            }
-            (true, true) => {
-                render_dock_section_header(ui, p, vm, top, actions);
-                ui.add_space(2.0);
-                ui.separator();
-                ui.add_space(2.0);
-                render_dock_section_header(ui, p, vm, bottom, actions);
-            }
-        }
-        return;
-    }
+                egui::ScrollArea::vertical()
+                    .id_salt(("floating_scroll", panel.as_str()))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        render_dock_panel_body(ui, p, vm, state, panel, actions);
+                    });
+            });
 
-    // 3+ panels: Top Slot + Lower Tabbed Slot
-    let top = panels[0];
-    let rest = &panels[1..];
-    let saved_lower = match side {
-        DockSide::Left => state.left_lower_tab,
-        DockSide::Right => state.right_lower_tab,
-    };
-    let active_lower = saved_lower
-        .filter(|id| rest.contains(id))
-        .unwrap_or(rest[0]);
-    let top_collapsed = vm.workspace_layout.is_collapsed(top);
-    let bottom_collapsed = vm.workspace_layout.is_collapsed(active_lower);
-
-    match (top_collapsed, bottom_collapsed) {
-        (false, false) => {
-            let splitter_h = 8.0;
-            let usable_h = (total_h - splitter_h).max(0.0);
-            let (top_h, bottom_h) =
-                compute_dock_slot_heights(total_h, ratio, splitter_h, 148.0, 160.0);
-            render_dock_slot(ui, p, vm, state, side, top, top_h, item_spacing_y, actions);
-            render_dock_splitter(
-                ui,
-                p,
-                splitter_id,
-                &mut ratio,
-                default_ratio,
-                usable_h,
-                top_h,
-            );
-            match side {
-                DockSide::Left => state.left_dock_split_ratio = ratio,
-                DockSide::Right => state.right_dock_split_ratio = ratio,
+        if !open {
+            actions.push(StudioAction::SetPanelHidden {
+                panel,
+                hidden: true,
+            });
+        } else if let Some(inner) = win_resp {
+            let rect = inner.response.rect;
+            let current = saier_studio::prefs::FloatingPanelRect {
+                x: rect.min.x,
+                y: rect.min.y,
+                width: rect.width(),
+                height: rect.height(),
+            };
+            let changed = saved.is_none_or(|prev| {
+                (prev.x - current.x).abs() >= 1.0
+                    || (prev.y - current.y).abs() >= 1.0
+                    || (prev.width - current.width).abs() >= 1.0
+                    || (prev.height - current.height).abs() >= 1.0
+            });
+            if !rect_restored && changed && !pointer_any_down {
+                state.submitted_floating_rects.insert(panel, current);
+                actions.push(StudioAction::SetFloatingPanelRect {
+                    panel,
+                    rect: current,
+                });
             }
-            render_dock_lower_tabbed_slot(
-                ui,
-                p,
-                vm,
-                state,
-                side,
-                rest,
-                active_lower,
-                bottom_h,
-                item_spacing_y,
-                actions,
-            );
-        }
-        (true, false) => {
-            render_dock_section_header(ui, p, vm, top, actions);
-            ui.add_space(2.0);
-            ui.separator();
-            ui.add_space(2.0);
-            let bottom_h = ui.available_height().max(32.0);
-            render_dock_lower_tabbed_slot(
-                ui,
-                p,
-                vm,
-                state,
-                side,
-                rest,
-                active_lower,
-                bottom_h,
-                item_spacing_y,
-                actions,
-            );
-        }
-        (false, true) => {
-            let collapsed_footer_h = 28.0;
-            let top_h = (total_h - collapsed_footer_h).max(32.0);
-            render_dock_slot(ui, p, vm, state, side, top, top_h, item_spacing_y, actions);
-            ui.add_space(2.0);
-            ui.separator();
-            ui.add_space(2.0);
-            render_dock_lower_tab_bar(ui, p, vm, state, side, rest, active_lower, actions);
-        }
-        (true, true) => {
-            render_dock_section_header(ui, p, vm, top, actions);
-            ui.add_space(2.0);
-            ui.separator();
-            ui.add_space(2.0);
-            render_dock_lower_tab_bar(ui, p, vm, state, side, rest, active_lower, actions);
         }
     }
 }
@@ -6264,6 +6372,105 @@ fn render_replay_bar(
         });
 }
 
+fn doc_pt_to_screen(vm: &StudioViewModel, dx: f32, dy: f32) -> Pos2 {
+    let zoom = vm.zoom.max(0.05);
+    let cx = (vm.canvas_width as f32) * 0.5;
+    let cy = (vm.canvas_height as f32) * 0.5;
+    let mut fx = dx - cx;
+    let fy = dy - cy;
+    if vm.flip_h {
+        fx = -fx;
+    }
+    let (s, c) = vm.rotation_rad.sin_cos();
+    let rx = fx * c - fy * s;
+    let ry = fx * s + fy * c;
+    Pos2::new(
+        vm.canvas_bounds_screen[0] + (cx + rx) * zoom,
+        vm.canvas_bounds_screen[1] + (cy + ry) * zoom,
+    )
+}
+
+fn draw_ai_cleanup_roi_overlay(ctx: &egui::Context, vm: &StudioViewModel, canvas_rect: Rect) {
+    let Some(roi) = vm.ai_cleanup_roi else {
+        return;
+    };
+    if roi.width == 0 || roi.height == 0 {
+        return;
+    }
+    let painter = ctx
+        .layer_painter(LayerId::new(
+            Order::Foreground,
+            Id::unique("saier_ai_cleanup_roi_overlay"),
+        ))
+        .with_clip_rect(canvas_rect);
+
+    let x0 = roi.x as f32;
+    let y0 = roi.y as f32;
+    let x1 = (roi.x + roi.width) as f32;
+    let y1 = (roi.y + roi.height) as f32;
+    let pts = vec![
+        doc_pt_to_screen(vm, x0, y0),
+        doc_pt_to_screen(vm, x1, y0),
+        doc_pt_to_screen(vm, x1, y1),
+        doc_pt_to_screen(vm, x0, y1),
+    ];
+    let phase = -((ctx.input(|i| i.time) * 20.0) as f32).rem_euclid(12.0);
+    let pulse = 0.65 + 0.35 * ((ctx.input(|i| i.time) * 3.5).sin() as f32);
+    let cyan = Color32::from_rgba_unmultiplied(6, 182, 212, (pulse * 220.0).round() as u8);
+    let dark_stroke = Stroke::new(1.5, Color32::from_black_alpha(150));
+    let cyan_stroke = Stroke::new(1.5, cyan);
+
+    painter.add(Shape::closed_line(pts.clone(), dark_stroke));
+    stroke_dashed_polyline(
+        &painter,
+        &pts,
+        true,
+        6.0,
+        6.0,
+        phase,
+        cyan_stroke,
+        canvas_rect,
+    );
+}
+
+fn render_ai_cleanup_progress_capsule(
+    ctx: &egui::Context,
+    p: &ThemePalette,
+    vm: &StudioViewModel,
+    actions: &mut Vec<StudioAction>,
+) {
+    let loc = vm.locale;
+    let pulse = 0.55 + 0.45 * ((ctx.input(|i| i.time) * 4.5).sin() as f32);
+    let cyan = Color32::from_rgba_unmultiplied(6, 182, 212, (pulse * 255.0).round() as u8);
+
+    Area::new(Id::unique("saier_ai_cleanup_progress_capsule"))
+        .order(Order::Foreground)
+        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 74.0))
+        .show(ctx, |ui| {
+            floating_pill_frame(p, (12, 6), 14).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot_rect.center(), 4.5, cyan);
+
+                    let status = vm
+                        .ai_cleanup_status_text
+                        .as_deref()
+                        .unwrap_or_else(|| loc.pick("AI 正在清稿中...", "AI cleanup running..."));
+                    ui.label(RichText::new(status).size(11.5).strong());
+
+                    if ui
+                        .small_button(RichText::new(loc.pick("取消", "Cancel")).size(11.0))
+                        .clicked()
+                    {
+                        actions.push(StudioAction::CancelAiLineartCleanup);
+                    }
+                });
+            });
+        });
+}
+
 fn render_ai_proposal_bar(
     ctx: &egui::Context,
     p: &ThemePalette,
@@ -6272,80 +6479,210 @@ fn render_ai_proposal_bar(
     actions: &mut Vec<StudioAction>,
 ) {
     let loc = vm.locale;
+    let compare_mode = vm.proposal_compare_mode;
     Area::new(Id::unique("saier_ai_proposal_bar"))
         .order(Order::Foreground)
         .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, offset_y))
         .show(ctx, |ui| {
             floating_pill_frame(p, (14, 7), 12).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.label(
-                        RichText::new(loc.pick("✨ AI 提案待验收", "✨ AI Proposal"))
-                            .strong()
-                            .color(p.accent),
-                    );
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 7.0;
+                        ui.label(
+                            RichText::new(loc.pick("✨ AI 提案待验收", "✨ AI Proposal"))
+                                .strong()
+                                .color(p.accent),
+                        );
 
-                    ui.separator();
+                        ui.separator();
 
-                    if ui
-                        .selectable_label(!vm.proposal_split_mode, loc.pick("叠加对比", "Overlay"))
-                        .clicked()
-                    {
-                        actions.push(StudioAction::ProposalSetSplitMode(false));
-                    }
-                    if ui
-                        .selectable_label(vm.proposal_split_mode, loc.pick("分屏卷帘", "Split"))
-                        .clicked()
-                    {
-                        actions.push(StudioAction::ProposalSetSplitMode(true));
-                    }
-
-                    if vm.proposal_split_mode {
-                        let mut sx = vm.proposal_split_x;
                         if ui
-                            .add(egui::Slider::new(&mut sx, 0.05..=0.95).show_value(false))
-                            .changed()
+                            .selectable_label(
+                                compare_mode == ProposalCompareMode::RedBlue,
+                                loc.pick("红蓝对比", "Red/Blue"),
+                            )
+                            .clicked()
                         {
-                            actions.push(StudioAction::ProposalSetSplitX(sx));
+                            actions.push(StudioAction::ProposalSetCompareMode(
+                                ProposalCompareMode::RedBlue,
+                            ));
                         }
-                    } else {
-                        let mut alpha = vm.proposal_opacity;
                         if ui
-                            .add(egui::Slider::new(&mut alpha, 0.0..=1.0).show_value(false))
-                            .changed()
+                            .selectable_label(
+                                compare_mode == ProposalCompareMode::Overlay,
+                                loc.pick("叠加", "Overlay"),
+                            )
+                            .clicked()
                         {
-                            actions.push(StudioAction::ProposalSetOpacity(alpha));
+                            actions.push(StudioAction::ProposalSetCompareMode(
+                                ProposalCompareMode::Overlay,
+                            ));
                         }
-                    }
+                        if ui
+                            .selectable_label(
+                                compare_mode == ProposalCompareMode::Split,
+                                loc.pick("卷帘", "Split"),
+                            )
+                            .clicked()
+                        {
+                            actions.push(StudioAction::ProposalSetCompareMode(
+                                ProposalCompareMode::Split,
+                            ));
+                        }
 
-                    ui.separator();
+                        if compare_mode == ProposalCompareMode::Split {
+                            let mut sx = vm.proposal_split_x;
+                            if ui
+                                .add(egui::Slider::new(&mut sx, 0.05..=0.95).show_value(false))
+                                .changed()
+                            {
+                                actions.push(StudioAction::ProposalSetSplitX(sx));
+                            }
+                        } else {
+                            let mut alpha = vm.proposal_opacity;
+                            if ui
+                                .add(egui::Slider::new(&mut alpha, 0.0..=1.0).show_value(false))
+                                .changed()
+                            {
+                                actions.push(StudioAction::ProposalSetOpacity(alpha));
+                            }
+                        }
 
-                    let accept_btn = egui::Button::new(
-                        RichText::new(loc.pick("采纳 (Enter)", "Accept (Enter)"))
-                            .strong()
-                            .color(p.on_accent),
-                    )
-                    .fill(p.accent);
-                    if DialogButtonOrder::current().primary_on_right() {
-                        if ui.button(loc.pick("放弃 (Esc)", "Discard (Esc)")).clicked() {
-                            actions.push(StudioAction::ProposalReject);
+                        ui.separator();
+
+                        let accept_btn = egui::Button::new(
+                            RichText::new(loc.pick("采纳 (Enter)", "Accept (Enter)"))
+                                .strong()
+                                .color(p.on_accent),
+                        )
+                        .fill(p.accent);
+                        if DialogButtonOrder::current().primary_on_right() {
+                            if ui.button(loc.pick("放弃 (Esc)", "Discard (Esc)")).clicked() {
+                                actions.push(StudioAction::ProposalReject);
+                            }
+                            if ui.button(loc.pick("分叉草稿", "Fork")).clicked() {
+                                actions.push(StudioAction::ProposalFork);
+                            }
+                            if ui.add(accept_btn).clicked() {
+                                actions.push(StudioAction::ProposalAccept);
+                            }
+                        } else {
+                            if ui.add(accept_btn).clicked() {
+                                actions.push(StudioAction::ProposalAccept);
+                            }
+                            if ui.button(loc.pick("分叉草稿", "Fork")).clicked() {
+                                actions.push(StudioAction::ProposalFork);
+                            }
+                            if ui.button(loc.pick("放弃 (Esc)", "Discard (Esc)")).clicked() {
+                                actions.push(StudioAction::ProposalReject);
+                            }
                         }
-                        if ui.button(loc.pick("分叉草稿", "Fork")).clicked() {
-                            actions.push(StudioAction::ProposalFork);
-                        }
-                        if ui.add(accept_btn).clicked() {
-                            actions.push(StudioAction::ProposalAccept);
-                        }
-                    } else {
-                        if ui.add(accept_btn).clicked() {
-                            actions.push(StudioAction::ProposalAccept);
-                        }
-                        if ui.button(loc.pick("分叉草稿", "Fork")).clicked() {
-                            actions.push(StudioAction::ProposalFork);
-                        }
-                        if ui.button(loc.pick("放弃 (Esc)", "Discard (Esc)")).clicked() {
-                            actions.push(StudioAction::ProposalReject);
-                        }
+                    });
+
+                    if vm.proposal_is_ai_cleanup {
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if !vm.proposal_is_vector {
+                                ui.label(
+                                    RichText::new(loc.pick("对齐微调:", "Nudge:"))
+                                        .size(11.0)
+                                        .color(p.text_muted),
+                                );
+                                if ui.small_button("←").clicked() {
+                                    actions
+                                        .push(StudioAction::ProposalNudgeOffset { dx: -1, dy: 0 });
+                                }
+                                if ui.small_button("→").clicked() {
+                                    actions
+                                        .push(StudioAction::ProposalNudgeOffset { dx: 1, dy: 0 });
+                                }
+                                if ui.small_button("↑").clicked() {
+                                    actions
+                                        .push(StudioAction::ProposalNudgeOffset { dx: 0, dy: -1 });
+                                }
+                                if ui.small_button("↓").clicked() {
+                                    actions
+                                        .push(StudioAction::ProposalNudgeOffset { dx: 0, dy: 1 });
+                                }
+                                ui.label(
+                                    RichText::new(format!(
+                                        "({}, {})",
+                                        vm.proposal_nudge_x, vm.proposal_nudge_y
+                                    ))
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(p.text_muted),
+                                );
+                                if (vm.proposal_nudge_x != 0 || vm.proposal_nudge_y != 0)
+                                    && ui.small_button(loc.pick("重置", "Reset")).clicked()
+                                {
+                                    actions.push(StudioAction::ProposalResetOffset);
+                                }
+
+                                ui.separator();
+
+                                let mut force_luma = vm.proposal_force_luma_alpha;
+                                if ui
+                                    .checkbox(
+                                        &mut force_luma,
+                                        RichText::new(loc.pick("去白底", "Luma Alpha")).size(11.0),
+                                    )
+                                    .changed()
+                                {
+                                    actions
+                                        .push(StudioAction::ProposalSetForceLumaAlpha(force_luma));
+                                }
+                                let alpha_badge = if vm.proposal_had_native_alpha
+                                    && !vm.proposal_force_luma_alpha
+                                {
+                                    loc.pick("原生透明", "Native Alpha")
+                                } else {
+                                    loc.pick("亮度提纯", "Luma Alpha")
+                                };
+                                ui.label(RichText::new(alpha_badge).size(10.0).color(p.text_muted));
+
+                                ui.separator();
+
+                                let vec_btn = egui::Button::new(
+                                    RichText::new(loc.pick("转为矢量重绘", "Vectorize & Re-ink"))
+                                        .strong()
+                                        .size(11.5)
+                                        .color(p.on_accent),
+                                )
+                                .fill(p.accent);
+                                if ui.add(vec_btn).clicked() {
+                                    actions.push(StudioAction::ProposalVectorizeWithCurrentBrush);
+                                }
+                            } else {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} {}",
+                                        vm.proposal_vector_stroke_count,
+                                        loc.pick("笔矢量笔画", "vector strokes")
+                                    ))
+                                    .size(11.0)
+                                    .color(p.accent),
+                                );
+                                ui.separator();
+                                if let Some(progress) = vm.proposal_inking_anim_progress {
+                                    ui.add(
+                                        egui::ProgressBar::new(progress)
+                                            .desired_width(110.0)
+                                            .show_percentage(),
+                                    );
+                                    if ui.small_button(loc.pick("跳过动画", "Skip")).clicked() {
+                                        actions.push(StudioAction::ProposalSkipInkingAnimation);
+                                    }
+                                } else if ui
+                                    .small_button(loc.pick("重播勾线", "Replay Inking"))
+                                    .clicked()
+                                {
+                                    actions.push(StudioAction::ProposalReplayInkingAnimation);
+                                }
+                            }
+                        });
                     }
                 });
             });
@@ -8138,6 +8475,12 @@ fn render_plugins_keys_popover(
                         ui.add_space(6.0);
                         ui.separator();
 
+                        // 2.8 AI Assist (Optional)
+                        render_ai_assist_settings_section(ui, ctx, p, vm, actions);
+
+                        ui.add_space(6.0);
+                        ui.separator();
+
                         // 3. Plugins
                         ui.label(
                             RichText::new(loc.pick("内置插件扩展机制", "Extensions & Filters"))
@@ -8634,6 +8977,576 @@ fn render_blender_bridge_popover(
                             .size(10.5)
                             .color(p.text_muted),
                         );
+                    });
+            });
+        });
+}
+
+fn ai_line_style_label(loc: Locale, style: CleanupLineStyle) -> &'static str {
+    match style {
+        CleanupLineStyle::CelClosed => loc.pick("赛璐璐闭口", "Cel Closed"),
+        CleanupLineStyle::MangaDynamic => loc.pick("漫画外粗内细", "Manga Dynamic"),
+        CleanupLineStyle::SketchPencil => loc.pick("铅笔精修", "Sketch Pencil"),
+        CleanupLineStyle::KeepHandDrawn => loc.pick("保留手绘感", "Keep Hand-Drawn"),
+    }
+}
+
+fn render_ai_assist_settings_section(
+    ui: &mut Ui,
+    ctx: &egui::Context,
+    p: &ThemePalette,
+    vm: &StudioViewModel,
+    actions: &mut Vec<StudioAction>,
+) {
+    let loc = vm.locale;
+    ui.label(
+        RichText::new(loc.pick("AI 协同（可选）", "AI Assist (Optional)"))
+            .size(11.5)
+            .color(p.accent),
+    );
+
+    let mut ai_enabled = vm.ai_assist.enabled;
+    if ui
+        .checkbox(
+            &mut ai_enabled,
+            RichText::new(loc.pick("启用 AI 线稿清稿协同", "Enable AI Lineart Cleanup Assist"))
+                .size(11.5),
+        )
+        .changed()
+    {
+        actions.push(StudioAction::SetAiAssistEnabled(ai_enabled));
+    }
+
+    if !vm.ai_assist.enabled {
+        ui.label(
+            RichText::new(loc.pick(
+                "默认关闭。保持 Saier 100% 离线运行，不会发起任何外部网络请求。",
+                "Disabled by default. Keeps Saier 100% offline with zero external requests.",
+            ))
+            .size(10.0)
+            .color(p.text_muted),
+        );
+        return;
+    }
+
+    ui.add_space(4.0);
+    card_frame(p, 8).show(ui, |ui| {
+        // Provider selector
+        ui.label(
+            RichText::new(loc.pick("推理后端", "Provider"))
+                .size(11.0)
+                .color(p.text_muted),
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+            if ui
+                .selectable_label(
+                    vm.ai_assist.provider == AiCleanupProviderKind::Gemini,
+                    RichText::new("Gemini (Nano Banana 3)").size(11.0),
+                )
+                .clicked()
+            {
+                actions.push(StudioAction::SetAiCleanupProvider(
+                    AiCleanupProviderKind::Gemini,
+                ));
+            }
+            if ui
+                .selectable_label(
+                    vm.ai_assist.provider == AiCleanupProviderKind::Codex,
+                    RichText::new(loc.pick("Codex (本机 CLI)", "Codex (Local CLI)")).size(11.0),
+                )
+                .clicked()
+            {
+                actions.push(StudioAction::SetAiCleanupProvider(
+                    AiCleanupProviderKind::Codex,
+                ));
+            }
+        });
+
+        ui.add_space(4.0);
+
+        match vm.ai_assist.provider {
+            AiCleanupProviderKind::Gemini => {
+                // Model presets + editable model input
+                ui.label(
+                    RichText::new(loc.pick("Gemini 模型", "Gemini Model"))
+                        .size(10.5)
+                        .color(p.text_muted),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                    for preset in [
+                        "gemini-nano-banana-3",
+                        "gemini-nano-banana-2.1",
+                        "gemini-3.1-flash-image",
+                    ] {
+                        if ui
+                            .selectable_label(
+                                vm.ai_assist.gemini_model == preset,
+                                RichText::new(preset).size(10.0),
+                            )
+                            .clicked()
+                        {
+                            actions.push(StudioAction::SetAiGeminiModel(preset.to_owned()));
+                        }
+                    }
+                });
+                let mut model_buf = vm.ai_assist.gemini_model.clone();
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut model_buf)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("gemini-nano-banana-3"),
+                    )
+                    .changed()
+                {
+                    actions.push(StudioAction::SetAiGeminiModel(model_buf));
+                }
+
+                ui.add_space(4.0);
+                // Resolution selector
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(loc.pick("分辨率:", "Resolution:"))
+                            .size(10.5)
+                            .color(p.text_muted),
+                    );
+                    for (sz, lbl) in [
+                        (GeminiImageSize::Size1K, "1K"),
+                        (GeminiImageSize::Size2K, "2K"),
+                        (GeminiImageSize::Size4K, "4K"),
+                    ] {
+                        if ui
+                            .selectable_label(
+                                vm.ai_assist.gemini_image_size == sz,
+                                RichText::new(lbl).size(10.5),
+                            )
+                            .clicked()
+                        {
+                            actions.push(StudioAction::SetAiGeminiImageSize(sz));
+                        }
+                    }
+                });
+
+                // Thinking toggle
+                let mut thinking = vm.ai_assist.gemini_thinking;
+                if ui
+                    .checkbox(&mut thinking, RichText::new("Visual Thinking").size(10.5))
+                    .changed()
+                {
+                    actions.push(StudioAction::SetAiGeminiThinking(thinking));
+                }
+
+                // Custom Base URL
+                ui.label(
+                    RichText::new(loc.pick("自定义 Base URL", "Custom Base URL"))
+                        .size(10.5)
+                        .color(p.text_muted),
+                );
+                let mut base_url_buf = vm.ai_assist.gemini_base_url.clone();
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut base_url_buf)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("https://generativelanguage.googleapis.com"),
+                    )
+                    .changed()
+                {
+                    actions.push(StudioAction::SetAiGeminiBaseUrl(base_url_buf));
+                }
+
+                ui.add_space(4.0);
+                // Secure API Key input (stored only in egui transient UI memory)
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Gemini API Key")
+                            .size(10.5)
+                            .color(p.text_muted),
+                    );
+                    let (src_lbl, src_col) = match vm.ai_gemini_key_source {
+                        CredentialSource::Keychain => {
+                            (loc.pick("已存钥匙串", "Keychain"), p.success)
+                        }
+                        CredentialSource::Environment => (
+                            loc.pick("Env: GEMINI_API_KEY", "Env: GEMINI_API_KEY"),
+                            p.accent,
+                        ),
+                        CredentialSource::None => {
+                            (loc.pick("未配置", "Not Configured"), p.text_muted)
+                        }
+                    };
+                    ui.label(RichText::new(src_lbl).size(10.0).color(src_col));
+                });
+
+                let key_mem_id = Id::unique("saier_ai_gemini_key_transient");
+                let mut key_buf =
+                    ctx.data_mut(|d| d.get_temp::<String>(key_mem_id).unwrap_or_default());
+                ui.add(
+                    egui::TextEdit::singleline(&mut key_buf)
+                        .password(true)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(loc.pick(
+                            "输入 Gemini API Key（仅存系统钥匙串）",
+                            "Enter Gemini API Key (saved to OS keychain only)",
+                        )),
+                );
+                ui.horizontal(|ui| {
+                    let can_save = !key_buf.trim().is_empty();
+                    if ui
+                        .add_enabled(
+                            can_save,
+                            egui::Button::new(
+                                RichText::new(loc.pick("保存到系统钥匙串", "Save to Keychain"))
+                                    .size(10.5),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        actions.push(StudioAction::SaveGeminiApiKey(key_buf.clone()));
+                        key_buf.clear();
+                    }
+                    if ui
+                        .add_enabled(
+                            vm.ai_gemini_key_source == CredentialSource::Keychain,
+                            egui::Button::new(RichText::new(loc.pick("清除", "Clear")).size(10.5)),
+                        )
+                        .clicked()
+                    {
+                        actions.push(StudioAction::DeleteGeminiApiKey);
+                    }
+                });
+                ctx.data_mut(|d| {
+                    if key_buf.is_empty() {
+                        d.remove::<String>(key_mem_id);
+                    } else {
+                        d.insert_temp(key_mem_id, key_buf);
+                    }
+                });
+            }
+            AiCleanupProviderKind::Codex => {
+                ui.label(
+                    RichText::new(
+                        loc.pick("Codex 模型覆盖（可选）", "Codex Model Override (Optional)"),
+                    )
+                    .size(10.5)
+                    .color(p.text_muted),
+                );
+                let mut codex_model = vm.ai_assist.codex_model.clone();
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut codex_model)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(loc.pick("留空使用默认模型", "Leave empty for default")),
+                    )
+                    .changed()
+                {
+                    actions.push(StudioAction::SetAiCodexModel(codex_model));
+                }
+
+                ui.label(
+                    RichText::new(loc.pick(
+                        "Codex 可执行文件路径（可选）",
+                        "Codex Executable Path (Optional)",
+                    ))
+                    .size(10.5)
+                    .color(p.text_muted),
+                );
+                let mut codex_exe = vm.ai_assist.codex_executable.clone();
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut codex_exe)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("codex"),
+                    )
+                    .changed()
+                {
+                    actions.push(StudioAction::SetAiCodexExecutable(codex_exe));
+                }
+            }
+        }
+
+        ui.add_space(4.0);
+        ui.separator();
+
+        // Shared preferences
+        ui.label(
+            RichText::new(loc.pick("默认勾线风格", "Default Line Style"))
+                .size(10.5)
+                .color(p.text_muted),
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+            for style in [
+                CleanupLineStyle::CelClosed,
+                CleanupLineStyle::MangaDynamic,
+                CleanupLineStyle::SketchPencil,
+                CleanupLineStyle::KeepHandDrawn,
+            ] {
+                if ui
+                    .selectable_label(
+                        vm.ai_assist.line_style == style,
+                        RichText::new(ai_line_style_label(loc, style)).size(10.5),
+                    )
+                    .clicked()
+                {
+                    actions.push(StudioAction::SetAiLineStyle(style));
+                }
+            }
+        });
+
+        let mut auto_align = vm.ai_assist.auto_align;
+        if ui
+            .checkbox(
+                &mut auto_align,
+                RichText::new(loc.pick("自动像素对齐 (±12px)", "Auto-Align (±12px)")).size(10.5),
+            )
+            .changed()
+        {
+            actions.push(StudioAction::SetAiAutoAlign(auto_align));
+        }
+
+        let mut show_anim = vm.ai_assist.show_inking_animation;
+        if ui
+            .checkbox(
+                &mut show_anim,
+                RichText::new(loc.pick("逐笔勾线演示动画", "Animated Inking Preview")).size(10.5),
+            )
+            .changed()
+        {
+            actions.push(StudioAction::SetAiShowInkingAnimation(show_anim));
+        }
+
+        let mut rec_strokes = vm.ai_assist.timelapse_record_strokes;
+        if ui
+            .checkbox(
+                &mut rec_strokes,
+                RichText::new(loc.pick("延时记录矢量笔顺", "Record Vector Strokes in Timelapse"))
+                    .size(10.5),
+            )
+            .changed()
+        {
+            actions.push(StudioAction::SetAiTimelapseRecordStrokes(rec_strokes));
+        }
+    });
+}
+
+fn render_ai_cleanup_popover(
+    ctx: &egui::Context,
+    p: &ThemePalette,
+    vm: &StudioViewModel,
+    actions: &mut Vec<StudioAction>,
+) {
+    let loc = vm.locale;
+    let screen = ctx.content_rect();
+    let pop_w = (screen.width() - 32.0).clamp(320.0, 430.0);
+    let pop_h = clamp_modal_height(screen.height(), 108.0, 260.0, 520.0);
+
+    Area::new(Id::unique("saier_ai_cleanup_popover"))
+        .order(Order::Foreground)
+        .constrain_to(screen)
+        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 66.0))
+        .show(ctx, |ui| {
+            floating_pill_frame(p, (14, 12), 12).show(ui, |ui| {
+                ui.set_width(pop_w);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(loc.pick(
+                            "AI 线稿清稿 · 矢量重绘",
+                            "AI Lineart Cleanup & Vector Re-ink",
+                        ))
+                        .strong()
+                        .size(13.0),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("✕").clicked() {
+                            actions.push(StudioAction::ClosePopovers);
+                        }
+                    });
+                });
+                ui.separator();
+
+                ScrollArea::vertical()
+                    .id_salt("saier_ai_cleanup_scroll")
+                    .max_height(pop_h)
+                    .show(ui, |ui| {
+                        // Badges: Provider + Scope + Active Brush
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                            let provider_badge = match vm.ai_assist.provider {
+                                AiCleanupProviderKind::Gemini => {
+                                    format!("Gemini · {}", vm.ai_assist.gemini_model)
+                                }
+                                AiCleanupProviderKind::Codex => {
+                                    if vm.ai_assist.codex_model.trim().is_empty() {
+                                        "Codex CLI".to_owned()
+                                    } else {
+                                        format!("Codex · {}", vm.ai_assist.codex_model)
+                                    }
+                                }
+                            };
+                            well_frame(p, 6).show(ui, |ui| {
+                                ui.label(RichText::new(provider_badge).size(10.5).color(p.accent));
+                            });
+
+                            let scope_badge = if vm.has_selection {
+                                loc.pick("范围: 选区 ROI", "Scope: Selection ROI")
+                            } else {
+                                loc.pick("范围: 草稿包围盒", "Scope: Draft BBox")
+                            };
+                            well_frame(p, 6).show(ui, |ui| {
+                                ui.label(RichText::new(scope_badge).size(10.5).color(p.text_muted));
+                            });
+
+                            let brush_badge = format!(
+                                "{}: {} ({:.1}px)",
+                                loc.pick("笔刷", "Brush"),
+                                i18n::tool_label(loc, vm.tool),
+                                vm.brush_radius * 2.0
+                            );
+                            well_frame(p, 6).show(ui, |ui| {
+                                ui.label(RichText::new(brush_badge).size(10.5).color(p.text_muted));
+                            });
+                        });
+
+                        ui.add_space(8.0);
+
+                        // Line style selector
+                        ui.label(
+                            RichText::new(loc.pick("清稿线稿风格", "Line Style"))
+                                .size(11.5)
+                                .color(p.accent),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                            for style in [
+                                CleanupLineStyle::CelClosed,
+                                CleanupLineStyle::MangaDynamic,
+                                CleanupLineStyle::SketchPencil,
+                                CleanupLineStyle::KeepHandDrawn,
+                            ] {
+                                if ui
+                                    .selectable_label(
+                                        vm.ai_assist.line_style == style,
+                                        RichText::new(ai_line_style_label(loc, style)).size(11.0),
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(StudioAction::SetAiLineStyle(style));
+                                }
+                            }
+                        });
+
+                        ui.add_space(8.0);
+
+                        // Optional user prompt (transient egui buffer)
+                        ui.label(
+                            RichText::new(loc.pick("补充提示词（可选）", "Prompt (Optional)"))
+                                .size(11.5)
+                                .color(p.accent),
+                        );
+                        let prompt_id = Id::unique("saier_ai_cleanup_prompt_buf");
+                        let mut prompt_buf = ctx.data_mut(|d| {
+                            d.get_temp::<String>(prompt_id).unwrap_or_default()
+                        });
+                        ui.add(
+                            egui::TextEdit::multiline(&mut prompt_buf)
+                                .desired_rows(2)
+                                .desired_width(f32::INFINITY)
+                                .hint_text(loc.pick(
+                                    "例如：强化外轮廓、保持闭口",
+                                    "e.g. Sharpen outer contour, keep gaps closed",
+                                )),
+                        );
+                        ctx.data_mut(|d| {
+                            d.insert_temp(prompt_id, prompt_buf.clone());
+                        });
+
+                        ui.add_space(8.0);
+
+                        if vm.ai_cleanup_running {
+                            card_frame(p, 8).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let status = vm.ai_cleanup_status_text.as_deref().unwrap_or_else(
+                                        || loc.pick("AI 正在清稿中...", "AI cleanup running..."),
+                                    );
+                                    ui.label(RichText::new(status).size(11.5).strong());
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .button(loc.pick("取消", "Cancel"))
+                                                .clicked()
+                                            {
+                                                actions.push(StudioAction::CancelAiLineartCleanup);
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                        } else if !vm.ai_assist.privacy_acknowledged {
+                            card_frame(p, 8).show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(loc.pick("隐私与安全说明", "Privacy Notice"))
+                                        .strong()
+                                        .size(11.5)
+                                        .color(p.accent),
+                                );
+                                ui.label(
+                                    RichText::new(loc.pick(
+                                        "将发送裁剪后的 ROI 草稿（以及同 ROI 内可见的参考线稿层，如有）与风格提示词给所选推理后端；隐藏图层与隐藏分组绝不上传，原始草稿图层不会被覆盖。",
+                                        "Sends only the cropped ROI draft (and any visible reference lineart in the same ROI) plus style prompt to the selected provider; hidden layers/groups are never uploaded and your draft layer is never overwritten.",
+                                    ))
+                                    .size(10.5)
+                                    .color(p.text_muted),
+                                );
+                                ui.add_space(6.0);
+                                let agree_btn = egui::Button::new(
+                                    RichText::new(loc.pick(
+                                        "同意并开始清稿",
+                                        "Agree & Run",
+                                    ))
+                                    .strong()
+                                    .color(p.on_accent),
+                                )
+                                .fill(p.accent);
+                                if ui.add(agree_btn).clicked() {
+                                    actions.push(StudioAction::AcknowledgeAiPrivacy);
+                                    actions.push(StudioAction::StartAiLineartCleanup {
+                                        prompt: prompt_buf,
+                                        style: Some(vm.ai_assist.line_style),
+                                        provider: Some(vm.ai_assist.provider),
+                                    });
+                                }
+                            });
+                        } else {
+                            let run_btn = egui::Button::new(
+                                RichText::new(loc.pick(
+                                    "开始清稿勾线",
+                                    "Run Cleanup",
+                                ))
+                                .strong()
+                                .color(p.on_accent),
+                            )
+                            .fill(p.accent);
+                            if ui.add(run_btn).clicked() {
+                                actions.push(StudioAction::StartAiLineartCleanup {
+                                    prompt: prompt_buf,
+                                    style: Some(vm.ai_assist.line_style),
+                                    provider: Some(vm.ai_assist.provider),
+                                });
+                            }
+                        }
+
+                        if let Some(err) = &vm.ai_cleanup_error {
+                            ui.add_space(6.0);
+                            card_frame(p, 8).show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(err)
+                                        .size(10.5)
+                                        .color(Color32::from_rgb(239, 68, 68)),
+                                );
+                            });
+                        }
                     });
             });
         });

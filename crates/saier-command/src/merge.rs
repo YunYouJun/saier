@@ -180,6 +180,16 @@ pub fn merge_proposal(
                         });
                     }
                 }
+                if let Some(mask) = &prop_node.mask_tiles {
+                    commands.push(KernelCommand::MutateSceneTree(TreeOp::SetLayerMask {
+                        node_id,
+                        enabled: prop_node.mask_enabled,
+                        clear_mask: false,
+                        init_fill_tiles: Some(
+                            mask.iter().map(|(&coord, &id)| (coord, id)).collect(),
+                        ),
+                    }));
+                }
                 created_layers.push(node_id);
             }
             // Existing node present in base, target, and proposal: 3-way merge.

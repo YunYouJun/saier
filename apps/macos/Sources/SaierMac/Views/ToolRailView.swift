@@ -43,8 +43,7 @@ struct ToolRailView: View {
             // Foreground / Background color wells + transparent erase toggle
             VStack(spacing: MacSpacing.sm) {
                 Button {
-                    model.inspectorTab = .color
-                    model.isInspectorPresented = true
+                    model.focusPanel(.colorWheel)
                 } label: {
                     ZStack(alignment: .bottomTrailing) {
                         Circle()

@@ -12,15 +12,16 @@ use saier_command::{
 };
 use saier_scene::{
     AdjustmentSpec, Affine2D, BlendMode, ColorProfile, DocumentSnapshot, ImpastoLighting,
-    LayerPaperTexture, NodeContent, NodeId, Rect, RevisionId, RulerLayerSpec, SceneNode,
-    SemanticMeta, TextLayerSpec, TileBuffer, TileCoord, TileEntry, TileId, TilePool, TileResidency,
-    VectorStroke, TILE_SIZE,
+    LayerBlendSpace, LayerPaperTexture, NodeContent, NodeId, Rect, RevisionId, RulerLayerSpec,
+    SceneNode, SemanticMeta, TextLayerSpec, TileBuffer, TileCoord, TileEntry, TileId, TilePool,
+    TileResidency, VectorStroke, TILE_SIZE,
 };
 
 use crate::error::StorageError;
 use crate::sha256::Sha256;
 
 const FORMAT_VERSION: &str = "saier.native.v2";
+const LEGACY_FORMAT_VERSION: &str = "saier.native.v1";
 
 /// Incremental save statistics returned by [`SaierProjectDb::save_store`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,6 +84,8 @@ struct PersistedSnapshot {
     root_id: NodeId,
     canvas_size: (u32, u32),
     color_profile: ColorProfile,
+    #[serde(default)]
+    layer_blend_space: LayerBlendSpace,
     #[serde(default = "default_canvas_dpi")]
     dpi: f32,
     #[serde(default)]
@@ -100,6 +103,7 @@ struct PersistedSnapshotRef<'a> {
     root_id: NodeId,
     canvas_size: (u32, u32),
     color_profile: ColorProfile,
+    layer_blend_space: LayerBlendSpace,
     dpi: f32,
     impasto_lighting: ImpastoLighting,
     nodes: Vec<PersistedNodeRef<'a>>,
@@ -640,7 +644,8 @@ impl SaierProjectDb {
             |row| row.get(0),
         )?;
         let meta: PersistedMeta = serde_json::from_str(&meta_json)?;
-        if meta.format_version != FORMAT_VERSION {
+        let legacy = meta.format_version == LEGACY_FORMAT_VERSION;
+        if !legacy && meta.format_version != FORMAT_VERSION {
             return Err(StorageError::CorruptData(format!(
                 "unsupported format version: {}",
                 meta.format_version
@@ -673,54 +678,25 @@ impl SaierProjectDb {
         }
         let pool = TilePool::from_entries(meta.next_tile_id, entries);
 
-        let history_zstd: Vec<u8> =
-            self.conn
-                .query_row("SELECT zstd_blob FROM history WHERE id = 1", [], |row| {
-                    row.get(0)
-                })?;
-        let history_decoder = zstd::stream::read::Decoder::new(Cursor::new(history_zstd))?;
-        let mut reader = BufReader::new(history_decoder);
-        let mut commits = HashMap::new();
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let read_bytes = reader.read_line(&mut line)?;
-            if read_bytes == 0 {
-                break;
-            }
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let pc: PersistedCommit = serde_json::from_str(trimmed)?;
-            let mut snapshot = from_persisted_snapshot(pc.snapshot);
-            if !meta.color_managed
-                && matches!(
-                    snapshot.color_profile,
+        let mut commits = if legacy {
+            self.load_legacy_commits()?
+        } else {
+            self.load_compressed_commits()?
+        };
+        if !meta.color_managed {
+            for commit in commits.values_mut() {
+                if matches!(
+                    commit.snapshot.color_profile,
                     ColorProfile::LinearRgba16 {
                         gamut: saier_scene::ColorGamut::DisplayP3
                     }
-                )
-            {
-                // Legacy `.saier` files saved before M7-03 stored DisplayP3 metadata while
-                // treating pixel values as implicit sRGB; normalize every snapshot in the DAG
-                // so reopening preserves its appearance and exports with an sRGB ICC profile.
-                snapshot.color_profile = ColorProfile::LinearRgba16 {
-                    gamut: saier_scene::ColorGamut::Srgb,
-                };
+                ) {
+                    // Older projects stored Display P3 metadata for pixels encoded as sRGB.
+                    commit.snapshot.color_profile = ColorProfile::LinearRgba16 {
+                        gamut: saier_scene::ColorGamut::Srgb,
+                    };
+                }
             }
-            commits.insert(
-                pc.id,
-                CommitNode {
-                    id: pc.id,
-                    parent: pc.parent,
-                    second_parent: pc.second_parent,
-                    label: pc.label,
-                    author: pc.author,
-                    command: pc.command,
-                    snapshot,
-                },
-            );
         }
 
         let mut branches = BTreeMap::new();
@@ -751,6 +727,71 @@ impl SaierProjectDb {
                 next_revision_id: meta.next_revision_id,
             },
         ))
+    }
+
+    fn load_compressed_commits(&self) -> Result<HashMap<CommitId, CommitNode>, StorageError> {
+        let history_zstd: Vec<u8> =
+            self.conn
+                .query_row("SELECT zstd_blob FROM history WHERE id = 1", [], |row| {
+                    row.get(0)
+                })?;
+        let history_decoder = zstd::stream::read::Decoder::new(Cursor::new(history_zstd))?;
+        let mut reader = BufReader::new(history_decoder);
+        let mut commits = HashMap::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let read_bytes = reader.read_line(&mut line)?;
+            if read_bytes == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let pc: PersistedCommit = serde_json::from_str(trimmed)?;
+            commits.insert(
+                pc.id,
+                CommitNode {
+                    id: pc.id,
+                    parent: pc.parent,
+                    second_parent: pc.second_parent,
+                    label: pc.label,
+                    author: pc.author,
+                    command: pc.command,
+                    snapshot: from_persisted_snapshot(pc.snapshot),
+                },
+            );
+        }
+        Ok(commits)
+    }
+
+    fn load_legacy_commits(&self) -> Result<HashMap<CommitId, CommitNode>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT commit_id, parent_id, second_parent_id, label, author_json, command_json, snapshot_json
+             FROM commits",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut commits = HashMap::new();
+        while let Some(row) = rows.next()? {
+            let id = CommitId(row.get::<_, i64>(0)? as u64);
+            let snapshot: String = row.get(6)?;
+            let author: String = row.get(4)?;
+            let command: String = row.get(5)?;
+            commits.insert(
+                id,
+                CommitNode {
+                    id,
+                    parent: row.get::<_, Option<i64>>(1)?.map(|id| CommitId(id as u64)),
+                    second_parent: row.get::<_, Option<i64>>(2)?.map(|id| CommitId(id as u64)),
+                    label: row.get(3)?,
+                    author: serde_json::from_str(&author)?,
+                    command: serde_json::from_str(&command)?,
+                    snapshot: from_persisted_snapshot(serde_json::from_str(&snapshot)?),
+                },
+            );
+        }
+        Ok(commits)
     }
 
     /// Appends a rendered timelapse PNG frame into the project's video track table.
@@ -1325,6 +1366,7 @@ fn to_persisted_snapshot_ref(snap: &DocumentSnapshot) -> PersistedSnapshotRef<'_
         root_id: snap.root_id,
         canvas_size: snap.canvas_size,
         color_profile: snap.color_profile,
+        layer_blend_space: snap.layer_blend_space,
         dpi: snap.dpi,
         impasto_lighting: snap.impasto_lighting,
         nodes,
@@ -1386,6 +1428,7 @@ fn from_persisted_snapshot(dto: PersistedSnapshot) -> DocumentSnapshot {
         nodes: Arc::new(nodes),
         canvas_size: dto.canvas_size,
         color_profile: dto.color_profile,
+        layer_blend_space: dto.layer_blend_space,
         dpi: dto.dpi,
         impasto_lighting: dto.impasto_lighting,
     }
@@ -2319,6 +2362,59 @@ fn project_lock_path(canonical_project_path: &Path) -> Result<PathBuf, StorageEr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opens_legacy_commit_table_without_rewriting_the_project() {
+        let dir = ReadonlyTempDir(next_readonly_temp_dir().unwrap());
+        let path = dir.0.join("legacy.saier");
+        let store = DocumentStore::new(640, 480, ColorProfile::default());
+        let mut db = SaierProjectDb::open(&path).unwrap();
+        db.save_store(&store).unwrap();
+        let history: Vec<u8> = db
+            .conn
+            .query_row("SELECT zstd_blob FROM history WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let rows = zstd::decode_all(history.as_slice()).unwrap();
+        db.conn
+            .execute_batch(
+                "CREATE TABLE commits (
+                    commit_id INTEGER PRIMARY KEY, parent_id INTEGER, second_parent_id INTEGER,
+                    label TEXT NOT NULL, author_json TEXT NOT NULL, command_json TEXT NOT NULL,
+                    snapshot_json TEXT NOT NULL
+                 );
+                 DROP TABLE history;
+                 UPDATE meta SET value = replace(value, 'saier.native.v2', 'saier.native.v1')
+                 WHERE key = 'project_meta';",
+            )
+            .unwrap();
+        for line in std::str::from_utf8(&rows).unwrap().lines() {
+            let commit: serde_json::Value = serde_json::from_str(line).unwrap();
+            db.conn
+                .execute(
+                    "INSERT INTO commits VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    rusqlite::params![
+                        commit["id"].as_i64(),
+                        commit["parent"].as_i64(),
+                        commit["second_parent"].as_i64(),
+                        commit["label"].as_str(),
+                        commit["author"].to_string(),
+                        commit["command"].to_string(),
+                        commit["snapshot"].to_string(),
+                    ],
+                )
+                .unwrap();
+        }
+        db.checkpoint_and_close().unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let loaded = SaierProjectDb::open_readonly(&path)
+            .unwrap()
+            .load_store()
+            .unwrap();
+        assert_eq!(loaded.snapshot("main").unwrap().canvas_size, (640, 480));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
 
     #[test]
     fn sqlite_immutable_uri_handles_windows_verbatim_unc_and_reserved_chars() {

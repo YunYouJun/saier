@@ -26,6 +26,24 @@ pub struct SelectionMask {
     bounds: Option<RectU32>,
 }
 
+/// Sorted intersections of a scanline with a closed, even-odd polygon.
+pub(crate) fn even_odd_crossings(points: &[[f32; 2]], y: f32, out: &mut Vec<f32>) {
+    out.clear();
+    for (&a, &b) in points.iter().zip(points.iter().cycle().skip(1)) {
+        if (a[1] > y) != (b[1] > y) {
+            let (ax, ay, bx, by) = (
+                f64::from(a[0]),
+                f64::from(a[1]),
+                f64::from(b[0]),
+                f64::from(b[1]),
+            );
+            let t = (f64::from(y) - ay) / (by - ay);
+            out.push((ax + t * (bx - ax)) as f32);
+        }
+    }
+    out.sort_unstable_by(f32::total_cmp);
+}
+
 impl SelectionMask {
     /// Creates an empty selection mask matching a document canvas size without allocating pixels.
     #[must_use]
@@ -214,16 +232,7 @@ impl SelectionMask {
 
         for py in y0..=y1 {
             let sy = py as f32 + 0.5;
-            xs.clear();
-            for i in 0..points.len() {
-                let a = points[i];
-                let b = points[(i + 1) % points.len()];
-                if (a[1] <= sy && b[1] > sy) || (b[1] <= sy && a[1] > sy) {
-                    let t = (sy - a[1]) / (b[1] - a[1]);
-                    xs.push(a[0] + t * (b[0] - a[0]));
-                }
-            }
-            xs.sort_by(|a, b| a.total_cmp(b));
+            even_odd_crossings(points, sy, &mut xs);
 
             let row_start = (py as usize) * w;
             for pair in xs.as_chunks::<2>().0 {

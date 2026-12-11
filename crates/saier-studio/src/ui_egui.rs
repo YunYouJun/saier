@@ -23,6 +23,7 @@ use saier_studio::controller::{
     ActivePopover, ActiveTool, LiveStrokeOverlayData, ReplaySource, SampleSourceMode, StudioAction,
     StudioController, StudioViewModel, TransformMode, VideoEncoderBackend, NAV_SIZE, THUMB_SIZE,
 };
+use saier_studio::filters::{poster_gradient_map_spec, GRADIENT_MAP_PRESETS};
 use saier_studio::i18n::{self, Locale};
 use saier_studio::keymap::{KeyCommand, KeyCommandCategory, KeymapPreset};
 use saier_studio::native_dialog::{pick_folder, pick_open_file, pick_save_file};
@@ -79,6 +80,63 @@ const USER_BLEND_MODES: [BlendMode; 21] = [
 ];
 
 const QUICK_STABILIZER_LEVELS: [u8; 9] = [0, 3, 5, 8, 12, 15, 17, 20, 22];
+const MAX_GRADIENT_MAP_STOPS: usize = 64;
+
+type GradientStop = (f32, [f32; 4]);
+
+struct GradientMapEditor {
+    stops: Vec<GradientStop>,
+    selected: usize,
+    dragging: bool,
+    editing_color: bool,
+}
+
+impl GradientMapEditor {
+    fn new(mut stops: Vec<GradientStop>) -> Self {
+        stops.retain(|(pos, color)| pos.is_finite() && color.iter().all(|v| v.is_finite()));
+        for (pos, color) in &mut stops {
+            *pos = pos.clamp(0.0, 1.0);
+            *color = color.map(|v| v.clamp(0.0, 1.0));
+        }
+        if stops.len() < 2 {
+            let black = [0.0, 0.0, 0.0, 1.0];
+            let white = [1.0; 4];
+            stops = stops.first().map_or_else(
+                || vec![(0.0, black), (1.0, white)],
+                |&(_, color)| vec![(0.0, color), (1.0, color)],
+            );
+        }
+        stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+        Self {
+            stops,
+            selected: 0,
+            dragging: false,
+            editing_color: false,
+        }
+    }
+
+    fn move_selected(&mut self, position: f32) {
+        let (_, color) = self.stops.remove(self.selected);
+        self.selected = self.stops.partition_point(|stop| stop.0 <= position);
+        self.stops.insert(self.selected, (position, color));
+    }
+}
+
+struct LayerGradientMapEditor {
+    layer_id: NodeId,
+    document_generation: u64,
+    applied: Vec<GradientStop>,
+    editor: GradientMapEditor,
+    pending: bool,
+    previewing: bool,
+    visible: bool,
+}
+
+fn active_document_generation(vm: &StudioViewModel) -> u64 {
+    vm.tabs
+        .get(vm.active_tab_index)
+        .map_or(0, |tab| tab.document_generation)
+}
 
 /// Persistent desktop UI state across frames (cached textures & brand icon).
 pub struct UiRuntimeState {
@@ -112,6 +170,10 @@ pub struct UiRuntimeState {
     pub filter_grain_amount: f32,
     pub filter_aberration_shift: f32,
     pub filter_halftone_cell: f32,
+    pub(crate) gradient_map_tab_selected: bool,
+    gradient_map_preview_layer: Option<(u64, NodeId)>,
+    filter_gradient_map: GradientMapEditor,
+    layer_gradient_map: Option<LayerGradientMapEditor>,
     pub ref_img_tex: Option<TextureHandle>,
     pub ref_img_rev: u64,
     pub split_preview_tex: Option<TextureHandle>,
@@ -182,6 +244,10 @@ impl Default for UiRuntimeState {
             filter_grain_amount: 0.10,
             filter_aberration_shift: 3.0,
             filter_halftone_cell: 6.0,
+            gradient_map_tab_selected: false,
+            gradient_map_preview_layer: None,
+            filter_gradient_map: GradientMapEditor::new(Vec::new()),
+            layer_gradient_map: None,
             ref_img_tex: None,
             ref_img_rev: 0,
             split_preview_tex: None,
@@ -691,6 +757,35 @@ pub fn render_ui(
     let mut actions = Vec::new();
     let loc = vm.locale;
 
+    if (vm.immersive_mode || vm.active_popover != ActivePopover::Actions)
+        && state.gradient_map_preview_layer.take().is_some()
+    {
+        actions.push(StudioAction::ClearFilterPreview);
+    }
+    let discard_gradient_draft = state.layer_gradient_map.as_ref().is_some_and(|draft| {
+        vm.immersive_mode
+            || draft.document_generation != active_document_generation(vm)
+            || vm.active_layer.as_ref().is_none_or(|active| {
+                active.id != draft.layer_id
+                    || active.locked
+                    || !matches!(
+                        active.adjustment_spec,
+                        Some(AdjustmentSpec::GradientMap { .. })
+                    )
+            })
+    });
+    if discard_gradient_draft
+        && state
+            .layer_gradient_map
+            .take()
+            .is_some_and(|draft| draft.previewing)
+    {
+        actions.push(StudioAction::ClearFilterPreview);
+    }
+    if let Some(draft) = &mut state.layer_gradient_map {
+        draft.visible = false;
+    }
+
     if vm.active_popover != ActivePopover::Shortcuts {
         state.capturing_shortcut = None;
     }
@@ -964,7 +1059,14 @@ pub fn render_ui(
         | ActivePopover::Color
         | ActivePopover::Layers => {}
     }
-
+    if state
+        .layer_gradient_map
+        .as_ref()
+        .is_some_and(|draft| !draft.visible && draft.previewing)
+    {
+        state.layer_gradient_map = None;
+        actions.push(StudioAction::ClearFilterPreview);
+    }
     if vm.autosave_available
         && !matches!(
             vm.active_popover,
@@ -1007,7 +1109,7 @@ fn render_top_toolbar(
     ui: &mut Ui,
     p: &ThemePalette,
     vm: &StudioViewModel,
-    state: &UiRuntimeState,
+    state: &mut UiRuntimeState,
     actions: &mut Vec<StudioAction>,
 ) {
     let loc = vm.locale;
@@ -1097,7 +1199,23 @@ fn render_top_toolbar(
                                 ))
                                 .clicked()
                             {
-                                actions.push(StudioAction::TogglePopover(ActivePopover::Actions));
+                                let switch_tab = state.gradient_map_tab_selected
+                                    && vm.active_popover == ActivePopover::Actions;
+                                state.gradient_map_tab_selected = false;
+                                if !switch_tab {
+                                    actions.push(StudioAction::TogglePopover(ActivePopover::Actions));
+                                }
+                            }
+
+                            if vm.tool == ActiveTool::LassoFill {
+                                let mut feather = vm.lasso_fill_feather_px;
+                                ui.label(loc.pick("羽化", "Feather"));
+                                if ui
+                                    .add(egui::DragValue::new(&mut feather).range(0.0..=32.0).fixed_decimals(0).suffix(" px"))
+                                    .changed()
+                                {
+                                    actions.push(StudioAction::SetLassoFillFeather(feather.round()));
+                                }
                             }
 
                             if icon_pill_button(
@@ -2112,6 +2230,19 @@ fn render_brush_properties_section(
     }
     ui.add_space(4.0);
 
+    if vm.tool == ActiveTool::LassoFill {
+        let mut feather = vm.lasso_fill_feather_px;
+        slider_row(
+            ui,
+            p,
+            loc.pick("羽化", "Feather"),
+            &format!("{feather:.0} px"),
+            &mut feather,
+            0.0..=32.0,
+            |value| actions.push(StudioAction::SetLassoFillFeather(value.round())),
+        );
+    }
+
     let preset_btn_w = ((inner_w - 10.0) / 3.0).floor().max(54.0);
     egui::Grid::new("sai2_brush_presets")
         .num_columns(3)
@@ -2177,6 +2308,8 @@ fn render_brush_properties_section(
                 }
             }
         });
+
+    render_builtin_brush_groups(ui, p, vm, actions);
 
     if !vm.custom_presets.is_empty() {
         ui.add_space(5.0);
@@ -2555,23 +2688,6 @@ fn render_brush_properties_section(
                 |v| actions.push(StudioAction::SetBrushPigmentLuminancePreserve(v)),
             );
         }
-        ui.add_space(2.0);
-        ui.label(
-            RichText::new(loc.pick("物理介质快速预设", "Media & Pigment Presets"))
-                .size(10.5)
-                .color(p.text_muted),
-        );
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
-            for (preset_id, label) in
-                saier_studio::controller::StudioController::builtin_media_presets(loc)
-            {
-                if ui.small_button(RichText::new(label).size(10.0)).clicked() {
-                    actions.push(StudioAction::SelectBuiltinBrushPreset(preset_id.to_owned()));
-                }
-            }
-        });
-
         egui::CollapsingHeader::new(
             RichText::new(loc.pick("水彩物理 (纸面扩散)", "Watercolor Physics"))
                 .size(10.5)
@@ -3377,6 +3493,83 @@ fn render_brush_properties_section(
                     .clicked()
                 {
                     actions.push(StudioAction::SelectLayerOpacity(active.id));
+                }
+            }
+        });
+    }
+}
+
+fn render_builtin_brush_groups(
+    ui: &mut Ui,
+    p: &ThemePalette,
+    vm: &StudioViewModel,
+    actions: &mut Vec<StudioAction>,
+) {
+    type BrushEntry = (&'static str, &'static str, &'static str);
+    let groups: &[(&str, &str, &[BrushEntry])] = &[
+        (
+            "起稿与线稿",
+            "Sketch & Line Art",
+            &[
+                ("sketch_pencil", "软铅起稿笔", "Soft Sketch Pencil"),
+                ("sai_gpen", "赛璐璐 G 笔", "Cel G-Pen"),
+                ("charcoal", "炭笔", "Charcoal"),
+                ("crayon", "蜡笔", "Crayon"),
+            ],
+        ),
+        (
+            "平涂与水彩",
+            "Flat Color & Watercolor",
+            &[
+                (
+                    "sai_watercolor_blend",
+                    "柔边水彩混色笔",
+                    "Soft Blend Watercolor",
+                ),
+                ("pigment_watercolor", "光学水彩", "Pigment Watercolor"),
+                ("wet_watercolor", "湿水彩晕染", "Wet Watercolor"),
+            ],
+        ),
+        (
+            "不透明厚涂",
+            "Opaque & Impasto",
+            &[
+                ("square_gouache", "方头水粉", "Square Gouache"),
+                ("pigment_oil", "光学油画", "Pigment Oil"),
+                ("impasto_oil", "厚涂油画", "Impasto Oil"),
+                ("palette_knife", "油画刮刀", "Palette Knife"),
+                ("bristle", "鬃毛刷", "Bristle"),
+                ("flat_bristle", "扁头鬃毛刷", "Flat Bristle"),
+            ],
+        ),
+        (
+            "双笔刷与特效",
+            "Dual Brushes & Effects",
+            &[
+                ("dry_ink_brush", "枯笔飞白", "Dry Ink Brush"),
+                ("dual_chalk", "双笔刷粉笔", "Dual Chalk"),
+                ("foliage_dynamics", "彩叶动力学", "Foliage"),
+            ],
+        ),
+    ];
+    for &(zh, en, presets) in groups {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(vm.locale.pick(zh, en))
+                .size(10.5)
+                .color(p.text_muted),
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+            for &(id, zh, en) in presets {
+                let active = vm.active_builtin_preset_id.as_deref() == Some(id);
+                let button = egui::Button::selectable(
+                    active,
+                    RichText::new(vm.locale.pick(zh, en)).size(10.0),
+                )
+                .small();
+                if ui.add(button).clicked() {
+                    actions.push(StudioAction::SelectBuiltinBrushPreset(id.to_owned()));
                 }
             }
         });
@@ -4930,6 +5123,69 @@ fn render_layers_section(
                                 white,
                             },
                         });
+                    }
+                }
+                AdjustmentSpec::GradientMap { stops } => {
+                    ui.label(
+                        RichText::new(loc.pick("渐变映射", "Gradient Map"))
+                            .size(11.0)
+                            .color(p.accent),
+                    );
+                    let reset = state
+                        .layer_gradient_map
+                        .as_ref()
+                        .is_none_or(|draft| draft.layer_id != active.id || draft.applied != stops);
+                    if reset {
+                        if state
+                            .layer_gradient_map
+                            .as_ref()
+                            .is_some_and(|draft| draft.previewing)
+                        {
+                            actions.push(StudioAction::ClearFilterPreview);
+                        }
+                        state.layer_gradient_map = Some(LayerGradientMapEditor {
+                            layer_id: active.id,
+                            document_generation: active_document_generation(vm),
+                            editor: GradientMapEditor::new(stops.clone()),
+                            applied: stops,
+                            pending: false,
+                            previewing: false,
+                            visible: true,
+                        });
+                    }
+                    if let Some(draft) = &mut state.layer_gradient_map {
+                        draft.visible = true;
+                        let changed = ui
+                            .add_enabled_ui(!active.locked, |ui| {
+                                render_gradient_map_editor(ui, p, loc, &mut draft.editor)
+                            })
+                            .inner;
+                        draft.pending |= changed;
+                        if changed && (draft.editor.dragging || draft.editor.editing_color) {
+                            actions.push(StudioAction::PreviewGradientMapLayer {
+                                id: active.id,
+                                stops: draft.editor.stops.clone(),
+                            });
+                            draft.previewing = true;
+                        } else if !draft.editor.dragging
+                            && !draft.editor.editing_color
+                            && draft.pending
+                        {
+                            draft.pending = false;
+                            if draft.previewing {
+                                actions.push(StudioAction::ClearFilterPreview);
+                                draft.previewing = false;
+                            }
+                            if draft.applied != draft.editor.stops {
+                                draft.applied.clone_from(&draft.editor.stops);
+                                actions.push(StudioAction::UpdateAdjustmentLayer {
+                                    id: active.id,
+                                    spec: AdjustmentSpec::GradientMap {
+                                        stops: draft.applied.clone(),
+                                    },
+                                });
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -6777,6 +7033,63 @@ fn stroke_dashed_polyline(
     }
 }
 
+fn paint_even_odd_polygon(painter: &egui::Painter, points: &[Pos2], clip: Rect, fill: Color32) {
+    if points.len() < 3 {
+        return;
+    }
+    let mut edges: Vec<_> = points
+        .iter()
+        .copied()
+        .zip(points.iter().copied().cycle().skip(1))
+        .filter(|(a, b)| a.y != b.y)
+        .map(|(a, b)| if a.y < b.y { (a, b) } else { (b, a) })
+        .filter(|(a, b)| b.y > clip.min.y && a.y < clip.max.y)
+        .collect();
+    edges.sort_by(|(a, _), (b, _)| a.y.total_cmp(&b.y));
+    let Some(&(first, _)) = edges.first() else {
+        return;
+    };
+    let bottom = edges
+        .iter()
+        .map(|(_, b)| b.y)
+        .fold(f32::NEG_INFINITY, f32::max)
+        .min(clip.max.y);
+    let top = first.y.max(clip.min.y).floor() as i32;
+    let mut active = Vec::<(Pos2, Pos2)>::new();
+    let mut next = 0;
+    let mut xs = Vec::new();
+    let mut mesh = egui::Mesh::default();
+    for row in top..(bottom.ceil() as i32) {
+        let y = row as f32 + 0.5;
+        while next < edges.len() && edges[next].0.y <= y {
+            active.push(edges[next]);
+            next += 1;
+        }
+        active.retain(|(_, b)| b.y > y);
+        xs.clear();
+        xs.extend(
+            active
+                .iter()
+                .map(|(a, b)| a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y)),
+        );
+        xs.sort_by(f32::total_cmp);
+        for pair in xs.as_chunks::<2>().0 {
+            let left = pair[0].max(clip.min.x);
+            let right = pair[1].min(clip.max.x);
+            if left < right {
+                mesh.add_colored_rect(
+                    Rect::from_min_max(
+                        Pos2::new(left, row as f32),
+                        Pos2::new(right, row as f32 + 1.0),
+                    ),
+                    fill,
+                );
+            }
+        }
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
 fn draw_selection_overlay(
     ctx: &egui::Context,
     p: &ThemePalette,
@@ -6823,8 +7136,20 @@ fn draw_selection_overlay(
 
     // 2. Real-time active drag preview (dashed dual-contrast outline + subtle fill tint + live HUD)
     let is_subtract = vm.active_selection_drag_op == Some(SelectionOp::Subtract);
-    let preview_fill = if is_subtract {
-        Color32::from_rgba_unmultiplied(239, 68, 68, 26)
+    let preview_fill = if vm.active_lasso_fill_mode {
+        if vm.transparent_erase_mode {
+            p.danger.gamma_multiply(0.24)
+        } else {
+            let [r, g, b, _] = vm.color;
+            Color32::from_rgba_unmultiplied(
+                (r * 255.0).round() as u8,
+                (g * 255.0).round() as u8,
+                (b * 255.0).round() as u8,
+                70,
+            )
+        }
+    } else if is_subtract {
+        p.danger.gamma_multiply(0.10)
     } else {
         Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 22)
     };
@@ -6858,11 +7183,7 @@ fn draw_selection_overlay(
             .map(|&[x, y]| Pos2::new(x, y))
             .collect();
         if vm.active_selection_preview_closed {
-            painter.add(Shape::convex_polygon(
-                pts.clone(),
-                preview_fill,
-                Stroke::NONE,
-            ));
+            paint_even_odd_polygon(&painter, &pts, canvas_rect, preview_fill);
             painter.add(Shape::closed_line(pts.clone(), dark_stroke));
             stroke_dashed_polyline(
                 &painter,
@@ -7337,6 +7658,7 @@ fn render_actions_popover(
         .show(ctx, |ui| {
             floating_pill_frame(p, (14, 12), 12).show(ui, |ui| {
                 ui.set_width(pop_w);
+                let mut closed = false;
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(loc.pick("画布与工程文件", "Canvas & Files"))
@@ -7344,12 +7666,40 @@ fn render_actions_popover(
                             .size(13.0),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("✕").clicked() {
-                            actions.push(StudioAction::ClosePopovers);
-                        }
+                        closed = ui.button("✕").clicked();
                     });
                 });
+                if closed {
+                    if state.gradient_map_preview_layer.take().is_some() {
+                        actions.push(StudioAction::ClearFilterPreview);
+                    }
+                    actions.push(StudioAction::ClosePopovers);
+                    return;
+                }
                 ui.separator();
+
+                ui.horizontal(|ui| {
+                    ui.selectable_value(
+                        &mut state.gradient_map_tab_selected,
+                        false,
+                        loc.pick("画布与滤镜", "Canvas & Filters"),
+                    );
+                    ui.selectable_value(
+                        &mut state.gradient_map_tab_selected,
+                        true,
+                        loc.pick("渐变映射", "Gradient Map"),
+                    );
+                });
+                if state.gradient_map_tab_selected {
+                    ScrollArea::vertical()
+                        .id_salt("saier_gradient_map_scroll")
+                        .max_height(pop_h)
+                        .show(ui, |ui| render_gradient_map_filter(ui, p, vm, state, actions));
+                    return;
+                }
+                if state.gradient_map_preview_layer.take().is_some() {
+                    actions.push(StudioAction::ClearFilterPreview);
+                }
 
                 ScrollArea::vertical()
                     .id_salt("saier_actions_scroll")
@@ -9657,6 +10007,270 @@ fn render_document_tabs_bar(
         scroll_out.state.clamped_offset().x,
         p.toolbar_bg,
     );
+}
+
+fn gradient_stop_color(color: [f32; 4]) -> Color32 {
+    let [r, g, b, _] = color.map(|v| (v * 255.0).round() as u8);
+    Color32::from_rgb(r, g, b)
+}
+
+fn gradient_color_at(stops: &[GradientStop], position: f32) -> [f32; 4] {
+    let right = stops.partition_point(|stop| stop.0 <= position);
+    if right == 0 {
+        return stops[0].1;
+    }
+    if right == stops.len() {
+        return stops[right - 1].1;
+    }
+    let (left_pos, left) = stops[right - 1];
+    let (right_pos, right) = stops[right];
+    let blend = (position - left_pos) / (right_pos - left_pos);
+    std::array::from_fn(|i| left[i] + (right[i] - left[i]) * blend)
+}
+
+fn render_gradient_map_editor(
+    ui: &mut Ui,
+    p: &ThemePalette,
+    loc: Locale,
+    editor: &mut GradientMapEditor,
+) -> bool {
+    let previous = editor.stops.clone();
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), 40.0),
+        egui::Sense::click_and_drag(),
+    );
+    let bar = Rect::from_min_max(
+        rect.min + Vec2::new(7.0, 0.0),
+        Pos2::new((rect.max.x - 7.0).max(rect.min.x + 8.0), rect.min.y + 22.0),
+    );
+    let position_at = |x: f32| ((x - bar.min.x) / bar.width()).clamp(0.0, 1.0);
+    let x_at = |position: f32| bar.min.x + bar.width() * position;
+    let select_marker = |editor: &mut GradientMapEditor, at: Pos2| {
+        if at.y < bar.max.y {
+            return false;
+        }
+        let nearest = editor
+            .stops
+            .iter()
+            .enumerate()
+            .map(|(index, &(position, _))| (index, (x_at(position) - at.x).abs()))
+            .filter(|&(_, distance)| distance <= 10.0)
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((index, _)) = nearest {
+            editor.selected = index;
+        }
+        nearest.is_some()
+    };
+    if response.drag_started() {
+        editor.dragging = ui
+            .input(|input| input.pointer.press_origin())
+            .is_some_and(|position| select_marker(editor, position));
+    }
+    if response.dragged() && editor.dragging {
+        if let Some(at) = response.interact_pointer_pos() {
+            editor.move_selected(position_at(at.x));
+        }
+    }
+    if response.drag_stopped() {
+        editor.dragging = false;
+    }
+    if response.clicked() {
+        if let Some(at) = response.interact_pointer_pos() {
+            if bar.contains(at) && editor.stops.len() < MAX_GRADIENT_MAP_STOPS {
+                let position = position_at(at.x);
+                let color = gradient_color_at(&editor.stops, position);
+                editor.selected = editor.stops.partition_point(|stop| stop.0 <= position);
+                editor.stops.insert(editor.selected, (position, color));
+            } else {
+                select_marker(editor, at);
+            }
+        }
+    }
+    response.on_hover_text(loc.pick(
+        "单击色条添加色标，拖动下方色标调整位置",
+        "Click the bar to add a stop. Drag a stop below the bar to move it.",
+    ));
+
+    let mut mesh = egui::Mesh::default();
+    let mut left = (0.0, editor.stops[0].1);
+    for right in editor.stops.iter().copied().chain(std::iter::once((
+        1.0,
+        editor.stops[editor.stops.len() - 1].1,
+    ))) {
+        if right.0 > left.0 {
+            let lx = x_at(left.0);
+            let rx = x_at(right.0);
+            let lc = gradient_stop_color(left.1);
+            let rc = gradient_stop_color(right.1);
+            let i = mesh.vertices.len() as u32;
+            mesh.colored_vertex(Pos2::new(lx, bar.min.y), lc);
+            mesh.colored_vertex(Pos2::new(rx, bar.min.y), rc);
+            mesh.colored_vertex(Pos2::new(rx, bar.max.y), rc);
+            mesh.colored_vertex(Pos2::new(lx, bar.max.y), lc);
+            mesh.add_triangle(i, i + 1, i + 2);
+            mesh.add_triangle(i, i + 2, i + 3);
+        }
+        left = right;
+    }
+    ui.painter().add(Shape::mesh(mesh));
+    ui.painter().rect_stroke(
+        bar,
+        CornerRadius::ZERO,
+        stroke_subtle(p, ui.ctx().pixels_per_point()),
+        egui::StrokeKind::Inside,
+    );
+    for (index, &(pos, rgba)) in editor.stops.iter().enumerate() {
+        let x = x_at(pos);
+        let y = bar.max.y;
+        let selected = index == editor.selected;
+        ui.painter().add(Shape::convex_polygon(
+            vec![
+                Pos2::new(x, y + 1.0),
+                Pos2::new(x + 6.0, y + 7.0),
+                Pos2::new(x + 6.0, y + 16.0),
+                Pos2::new(x - 6.0, y + 16.0),
+                Pos2::new(x - 6.0, y + 7.0),
+            ],
+            gradient_stop_color(rgba),
+            Stroke::new(
+                if selected { 2.0 } else { 1.0 },
+                if selected { p.accent } else { p.border_control },
+            ),
+        ));
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        let popup_id = ui.scope_id().with("gradient_stop_color");
+        let mut color = gradient_stop_color(editor.stops[editor.selected].1);
+        let button = ui
+            .add(egui::Button::new(loc.pick("色标颜色", "Stop Color")).small())
+            .on_hover_text(format!(
+                "#{:02X}{:02X}{:02X}",
+                color.r(),
+                color.g(),
+                color.b()
+            ));
+        egui::Popup::menu(&button)
+            .id(popup_id)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                if egui::widgets::color_picker::color_picker_color32(
+                    ui,
+                    &mut color,
+                    egui::widgets::color_picker::Alpha::Opaque,
+                ) {
+                    editor.stops[editor.selected].1 = [
+                        f32::from(color.r()) / 255.0,
+                        f32::from(color.g()) / 255.0,
+                        f32::from(color.b()) / 255.0,
+                        1.0,
+                    ];
+                }
+            });
+        editor.editing_color = egui::Popup::is_id_open(ui.ctx(), popup_id);
+
+        let mut position_percent = editor.stops[editor.selected].0 * 100.0;
+        let position_edit = ui
+            .add(
+                egui::DragValue::new(&mut position_percent)
+                    .range(0.0..=100.0)
+                    .fixed_decimals(1)
+                    .update_while_editing(false)
+                    .suffix("%"),
+            )
+            .on_hover_text(loc.pick("色标位置", "Stop Position"));
+        if position_edit.changed() {
+            editor.move_selected(position_percent / 100.0);
+        }
+        editor.dragging |= position_edit.dragged();
+        if position_edit.drag_stopped() {
+            editor.dragging = false;
+        }
+        if ui.small_button(loc.pick("反转", "Reverse")).clicked() {
+            editor.stops.reverse();
+            for (position, _) in &mut editor.stops {
+                *position = 1.0 - *position;
+            }
+            editor.selected = editor.stops.len() - 1 - editor.selected;
+        }
+        if ui
+            .add_enabled(
+                editor.stops.len() > 2,
+                egui::Button::new(loc.pick("删除色标", "Delete Stop")).small(),
+            )
+            .clicked()
+        {
+            editor.stops.remove(editor.selected);
+            editor.selected = editor.selected.min(editor.stops.len() - 1);
+        }
+    });
+    egui::ComboBox::from_id_salt("gradient_map_presets")
+        .selected_text(loc.pick("渐变预设", "Gradient Presets"))
+        .show_ui(ui, |ui| {
+            for &(id, zh, en) in GRADIENT_MAP_PRESETS {
+                if ui.selectable_label(false, loc.pick(zh, en)).clicked() {
+                    if let Some(AdjustmentSpec::GradientMap { stops }) =
+                        poster_gradient_map_spec(id)
+                    {
+                        *editor = GradientMapEditor::new(stops);
+                    }
+                }
+            }
+        });
+    previous != editor.stops
+}
+
+fn render_gradient_map_filter(
+    ui: &mut Ui,
+    p: &ThemePalette,
+    vm: &StudioViewModel,
+    state: &mut UiRuntimeState,
+    actions: &mut Vec<StudioAction>,
+) {
+    let loc = vm.locale;
+    let raster_layer = vm
+        .active_layer
+        .as_ref()
+        .filter(|layer| {
+            layer.kind_id == "raster" && !layer.locked && layer.visible && !layer.editing_mask
+        })
+        .map(|layer| layer.id);
+    let changed = render_gradient_map_editor(ui, p, loc, &mut state.filter_gradient_map);
+    if let Some(id) = raster_layer {
+        let target = (active_document_generation(vm), id);
+        if changed || state.gradient_map_preview_layer != Some(target) {
+            actions.push(StudioAction::PreviewGradientMap(
+                state.filter_gradient_map.stops.clone(),
+            ));
+            state.gradient_map_preview_layer = Some(target);
+        }
+    } else if state.gradient_map_preview_layer.take().is_some() {
+        actions.push(StudioAction::ClearFilterPreview);
+    }
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(
+                raster_layer.is_some(),
+                egui::Button::new(loc.pick("应用到当前图层", "Apply to Layer")).small(),
+            )
+            .clicked()
+        {
+            actions.push(StudioAction::ApplyGradientMap(
+                state.filter_gradient_map.stops.clone(),
+            ));
+        }
+        if ui
+            .small_button(loc.pick("新建为调整层", "Add Adjustment Layer"))
+            .clicked()
+        {
+            actions.push(StudioAction::ClearFilterPreview);
+            actions.push(StudioAction::AddAdjustmentLayer(
+                AdjustmentSpec::GradientMap {
+                    stops: state.filter_gradient_map.stops.clone(),
+                },
+            ));
+        }
+    });
 }
 
 fn render_tone_curves_section(

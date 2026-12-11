@@ -40,7 +40,7 @@ Options for --sample-process:
   --save                       Append measurement to memory-comparison.json and regenerate report
 
 Options for --run-saier-self-check:
-  --bin <path>                 Path to prebuilt saier-studio binary (defaults to cargo run --release)
+  --bin <path>                 Path to prebuilt saier-studio binary (otherwise build before measuring)
   --notes <text>               Optional run notes
   --save                       Append measurement to memory-comparison.json and regenerate report
 
@@ -244,18 +244,25 @@ async function runSampleProcess(opts) {
   }
 }
 
-async function runSaierSelfCheckWindows(opts) {
-  if (!opts.bin) {
-    await execFileAsync('cargo', ['build', '--release', '-p', 'saier-studio'], {
-      cwd: REPO_ROOT,
-      maxBuffer: 10 * 1024 * 1024,
-    })
-  }
+async function resolveSelfCheckBinary(binary) {
+  if (binary)
+    return resolve(REPO_ROOT, binary)
 
-  const binPath = opts.bin
-    ? resolve(REPO_ROOT, opts.bin)
-    : resolve(REPO_ROOT, 'target/release/saier-studio.exe')
+  const { stdout } = await execFileAsync(
+    'cargo',
+    ['build', '--release', '-p', 'saier-studio', '--bin', 'saier-studio', '--message-format=json-render-diagnostics'],
+    { cwd: REPO_ROOT, maxBuffer: 10 * 1024 * 1024 },
+  )
+  const messages = stdout.trim().split('\n').map(line => JSON.parse(line))
+  const artifact = messages.findLast(message => (
+    message.reason === 'compiler-artifact' && message.target.name === 'saier-studio' && message.executable
+  ))
+  if (!artifact)
+    throw new Error('Cargo did not report a saier-studio executable.')
+  return artifact.executable
+}
 
+async function runSaierSelfCheckWindows(binPath) {
   const psScript = [
     '$ErrorActionPreference = \'Stop\'',
     'Add-Type -TypeDefinition @"',
@@ -329,38 +336,18 @@ async function runSaierSelfCheckWindows(opts) {
   if (!Number.isFinite(peakBytes) || peakBytes <= 0)
     throw new Error(`Invalid PeakWorkingSetSize from K32GetProcessMemoryInfo: ${psStdout}`)
 
-  const peakMiB = round2(peakBytes / (1024 * 1024))
-  const machine = getMachineMeta()
-  const nowIso = new Date().toISOString()
-
   return {
-    id: `saier-studio-self-check-${nowIso.slice(0, 10)}`,
-    app: 'Saier Studio (headless self-check)',
-    scenario: 'S1-idle-4k',
-    sourceType: 'measured-process-rss',
-    capturedAt: nowIso,
-    platform: machine.platform,
-    cpuModel: machine.cpuModel,
-    totalRamGiB: machine.totalRamGiB,
-    peakMiB,
+    stdout: parsed.stdout,
+    peakMiB: round2(peakBytes / (1024 * 1024)),
     wallMs,
-    notes: opts.notes || `Measured via Win32 K32GetProcessMemoryInfo PeakWorkingSetSize (${String(parsed.stdout ?? '').replace(/\s+/g, ' ').trim().slice(0, 120) || 'self-check completed'}).`,
+    method: 'Win32 K32GetProcessMemoryInfo PeakWorkingSetSize',
   }
 }
 
-async function runSaierSelfCheck(opts) {
-  if (process.platform === 'win32')
-    return runSaierSelfCheckWindows(opts)
-  if (process.platform !== 'darwin' && process.platform !== 'linux')
-    throw new Error('--run-saier-self-check supports macOS, Linux, and Windows.')
-
+async function runSaierSelfCheckUnix(binPath) {
   const timeFlag = process.platform === 'darwin' ? '-l' : '-v'
-  const cmdArgs = opts.bin
-    ? [timeFlag, opts.bin, 'self-check']
-    : [timeFlag, 'cargo', 'run', '--release', '-p', 'saier-studio', '--', 'self-check']
-
   const startedAt = Date.now()
-  const { stdout, stderr } = await execFileAsync('/usr/bin/time', cmdArgs, {
+  const { stdout, stderr } = await execFileAsync('/usr/bin/time', [timeFlag, binPath, 'self-check'], {
     cwd: REPO_ROOT,
     maxBuffer: 10 * 1024 * 1024,
   })
@@ -381,13 +368,31 @@ async function runSaierSelfCheck(opts) {
   if (peakMiB === null)
     throw new Error(`Could not parse maximum resident set size from /usr/bin/time output:\n${stderr}`)
 
+  return { stdout, peakMiB, wallMs, method: `/usr/bin/time ${timeFlag}` }
+}
+
+async function runSaierSelfCheck(opts) {
+  if (!['darwin', 'linux', 'win32'].includes(process.platform))
+    throw new Error('--run-saier-self-check supports macOS, Linux, and Windows.')
+
+  const binary = await resolveSelfCheckBinary(opts.bin)
+  const { stdout, peakMiB, wallMs, method } = await (process.platform === 'win32'
+    ? runSaierSelfCheckWindows(binary)
+    : runSaierSelfCheckUnix(binary))
+  const report = JSON.parse(stdout)
+  const [width, height] = report.canvas_size
+  if (width !== 8192 || height !== 8192 || report.status !== 'ok')
+    throw new Error('Expected a successful 8192×8192 headless self-check.')
+
   const machine = getMachineMeta()
   const nowIso = new Date().toISOString()
+  const details = `8192×8192, ${report.gpu_backend}, ${report.gpu_adapter}`
+  const notes = [`Measured via ${method} (${details}).`, opts.notes].filter(Boolean).join(' ')
 
   return {
-    id: `saier-studio-self-check-${nowIso.slice(0, 10)}`,
+    id: `saier-studio-self-check-${process.platform}-${nowIso.slice(0, 10)}`,
     app: 'Saier Studio (headless self-check)',
-    scenario: 'S1-idle-4k',
+    scenario: 'headless-self-check-8k',
     sourceType: 'measured-process-rss',
     capturedAt: nowIso,
     platform: machine.platform,
@@ -395,7 +400,7 @@ async function runSaierSelfCheck(opts) {
     totalRamGiB: machine.totalRamGiB,
     peakMiB,
     wallMs,
-    notes: opts.notes || `Measured via /usr/bin/time ${timeFlag} (${stdout.trim().slice(0, 120) || 'self-check completed'}).`,
+    notes,
   }
 }
 
@@ -428,7 +433,7 @@ function generateMarkdownReport(data) {
     `\`${s.id}\``,
     s.label,
     s.canvas,
-    String(s.layers),
+    String(s.layers ?? 'Varies'),
     s.description,
   ])
 

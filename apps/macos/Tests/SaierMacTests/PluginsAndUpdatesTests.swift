@@ -120,4 +120,82 @@ final class PluginsAndUpdatesTests: XCTestCase {
             )
         }
     }
+
+    func testLassoFillOverlayAndSpringKeyDispatch() throws {
+        try withIsolatedEnvironment {
+            let model = StudioModel()
+            defer { model.shutdown() }
+            let handle = try XCTUnwrap(model.activeHandle)
+            model.selectTool("pen")
+
+            XCTAssertTrue(model.triggerKeyChord(code: "e", timestampMs: 100))
+            XCTAssertEqual(model.snapshot.tool, "eraser")
+            XCTAssertFalse(model.keyUpCode("e", timestampMs: 180))
+            XCTAssertEqual(model.snapshot.tool, "eraser")
+
+            XCTAssertTrue(model.triggerKeyChord(code: "g", shift: true, timestampMs: 200))
+            XCTAssertEqual(model.snapshot.tool, "lasso_fill")
+            model.setLassoFillFeather(7)
+            XCTAssertEqual(model.snapshot.lassoFillFeatherPx, 7)
+
+            saier_studio_pointer_begin(handle, 600, 400, 1, 210)
+            saier_studio_pointer_move(handle, 660, 400, 1, 216)
+            saier_studio_pointer_move(handle, 660, 460, 1, 225)
+            XCTAssertTrue(model.syncSelectionOverlayFromEngine(force: true))
+            XCTAssertTrue(model.selectionOverlay.activeLassoFillMode)
+            XCTAssertEqual(model.selectionOverlay.activeLassoPreviewScreen.count, 3)
+
+            XCTAssertFalse(model.keyUpCode("g", timestampMs: 230))
+            XCTAssertEqual(model.snapshot.tool, "lasso_fill")
+            saier_studio_pointer_end(handle)
+            model.syncFromEngine(force: true)
+            XCTAssertFalse(model.selectionOverlay.activeLassoFillMode)
+            XCTAssertEqual(model.snapshot.tool, "eraser")
+
+            XCTAssertTrue(model.triggerKeyChord(code: "g", shift: true, timestampMs: 250))
+            XCTAssertTrue(model.releaseSpringTool())
+            XCTAssertEqual(model.snapshot.tool, "eraser")
+        }
+    }
+
+    func testGradientMapLayerAndLegacyPayloadDecode() throws {
+        try withIsolatedEnvironment {
+            let model = StudioModel()
+            defer { model.shutdown() }
+            let handle = try XCTUnwrap(model.activeHandle)
+            let presets = try XCTUnwrap(model.snapshot.gradientMapPresets)
+            XCTAssertEqual(presets.count, 10)
+            let original = try XCTUnwrap(presets.first?.stops)
+            let replacement = try XCTUnwrap(presets.last?.stops)
+            XCTAssertNotEqual(original, replacement)
+
+            model.addGradientMapLayer(original)
+            let layer = try XCTUnwrap(model.snapshot.layers.first(where: \.isActive))
+            XCTAssertEqual(layer.gradientMapStops, original)
+            model.previewGradientMapLayer(layer.id, stops: replacement)
+            XCTAssertEqual(model.snapshot.layers.first(where: \.isActive)?.gradientMapStops, original)
+            model.updateGradientMapLayer(layer.id, stops: replacement)
+            XCTAssertEqual(model.snapshot.layers.first(where: \.isActive)?.gradientMapStops, replacement)
+            model.undo()
+            XCTAssertEqual(model.snapshot.layers.first(where: { $0.id == layer.id })?.gradientMapStops, original)
+
+            let rawSnapshot = try XCTUnwrap(saier_studio_copy_state_json(handle))
+            defer { saier_studio_free_string(rawSnapshot) }
+            let data = Data(String(cString: rawSnapshot).utf8)
+            var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            legacy.removeValue(forKey: "gradient_map_presets")
+            legacy.removeValue(forKey: "active_lasso_fill_mode")
+            legacy.removeValue(forKey: "lasso_fill_feather_px")
+            var layers = try XCTUnwrap(legacy["layers"] as? [[String: Any]])
+            for index in layers.indices {
+                layers[index].removeValue(forKey: "gradient_map_stops")
+            }
+            legacy["layers"] = layers
+            let decoded = try JSONDecoder().decode(MacStudioSnapshot.self, from: JSONSerialization.data(withJSONObject: legacy))
+            XCTAssertNil(decoded.gradientMapPresets)
+            XCTAssertNil(decoded.activeLassoFillMode)
+            XCTAssertNil(decoded.lassoFillFeatherPx)
+            XCTAssertTrue(decoded.layers.allSatisfy { $0.gradientMapStops == nil })
+        }
+    }
 }

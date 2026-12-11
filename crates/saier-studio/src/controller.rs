@@ -31,19 +31,19 @@ use saier_gpu::{
 };
 use saier_mcp::McpToolRouter;
 use saier_scene::{
-    blend_premul_pixel, build_curve_lut, composite_roi, composite_roi_split_around_layer,
-    composite_roi_with_layer_override, composite_roi_with_media_override,
-    composite_roi_with_overrides, compute_fill_spread_field, encoded_u8_to_linear_gamut,
-    eval_fill_spread_alpha, f32_to_u16, finalize_thumbnail_accum, gamut_to_gamut_matrix,
-    linear_to_srgb_f32, linear_to_srgb_u8, mul_mat3, reencode_srgb_rgba8_to_gamut,
-    smart_flood_fill, srgb_u8_to_linear, u16_to_f32, ActiveLayerCompositeCache, AdjustmentSpec,
-    BlendMode, ColorGamut, ColorProfile, DocumentSnapshot, FillSpreadField, FloodFillParams,
-    ImpastoLighting, LayerPaperTexture, NodeContent, NodeId, OutputColorSpace, ParsedIccProfile,
-    Rect, RectU32, RenderingIntent, RulerLayerKind, RulerLayerSpec, SelectionMask, SelectionOp,
-    SemanticMeta, SemanticRole, SoftProofConfig, SoftProofProfile, TextLayerSpec, TextOrientation,
-    TileBuffer, TileCoord, TileId, TilePool, TilePoolBudget, TilePoolStats, TileSource,
-    UnpromotedTileSource, VectorPoint, VectorStroke, MEDIA_CH_GLOSS, MEDIA_CH_HEIGHT,
-    MEDIA_CH_WETNESS, TILE_SIZE,
+    blend_layer_pixel, blend_premul_pixel, build_curve_lut, composite_roi,
+    composite_roi_split_around_layer, composite_roi_with_layer_override,
+    composite_roi_with_media_override, composite_roi_with_overrides, compute_fill_spread_field,
+    encoded_u8_to_linear_gamut, eval_fill_spread_alpha, f32_to_u16, finalize_thumbnail_accum,
+    gamut_to_gamut_matrix, linear_to_srgb_f32, linear_to_srgb_u8, mul_mat3, paint_polygon_union,
+    reencode_srgb_rgba8_to_gamut, smart_flood_fill, srgb_u8_to_linear, u16_to_f32,
+    ActiveLayerCompositeCache, AdjustmentSpec, BlendMode, ColorGamut, ColorProfile,
+    DocumentSnapshot, FillSpreadField, FloodFillParams, ImpastoLighting, LayerPaperTexture,
+    NodeContent, NodeId, OutputColorSpace, ParsedIccProfile, PolygonPaint, Rect, RectU32,
+    RenderingIntent, RulerLayerKind, RulerLayerSpec, SelectionMask, SelectionOp, SemanticMeta,
+    SemanticRole, SoftProofConfig, SoftProofProfile, TextLayerSpec, TextOrientation, TileBuffer,
+    TileCoord, TileId, TilePool, TilePoolBudget, TilePoolStats, TileSource, UnpromotedTileSource,
+    VectorPoint, VectorStroke, MEDIA_CH_GLOSS, MEDIA_CH_HEIGHT, MEDIA_CH_WETNESS, TILE_SIZE,
 };
 use saier_storage::{
     canonical_file_identity, decode_image_file_to_rgba8, decode_image_file_with_icc,
@@ -84,14 +84,15 @@ use crate::diagnostics::{
 };
 use crate::filters::{
     apply_brightness_contrast, apply_chromatic_aberration, apply_drop_shadow, apply_film_grain,
-    apply_gaussian_blur, apply_halftone_dots, apply_hue_saturation, apply_invert_colors,
-    apply_levels, apply_outline_stroke, apply_tone_curves, poster_gradient_map_spec,
+    apply_gaussian_blur, apply_gradient_map, apply_halftone_dots, apply_hue_saturation,
+    apply_invert_colors, apply_levels, apply_outline_stroke, apply_tone_curves,
+    normalize_gradient_stops, poster_gradient_map_spec,
 };
 use crate::i18n::{
     key_command_label, keymap_preset_label, plugin_action_description, plugin_action_label,
     plugin_description, plugin_name, texture_label, theme_display_name, tool_label, Locale,
 };
-use crate::keymap::{KeyChord, KeyCommand, KeymapPreset, KeymapRegistry};
+use crate::keymap::{KeyChord, KeyCodeName, KeyCommand, KeymapPreset, KeymapRegistry};
 use crate::native_dialog::{open_external_url, pick_save_file, reveal_path_in_file_manager};
 use crate::perspective::{
     compute_perspective_guide, split_rgba_by_depth_map, CameraSpec, PerspectiveGuide,
@@ -125,7 +126,9 @@ use crate::text_render::{
     text_point_in_box, text_selection_quads_doc,
 };
 use crate::theme::{ThemeRegistry, ThemeSpec};
-use crate::updater::{self, TargetPlatform, UpdateInfo, UpdateJobEvent, UpdateState};
+use crate::updater::{
+    self, DownloadProgress, TargetPlatform, UpdateInfo, UpdateJobEvent, UpdateState,
+};
 
 pub const CANVAS_W: u32 = 1024;
 pub const CANVAS_H: u32 = 1024;
@@ -158,6 +161,7 @@ pub enum ActiveTool {
     Liquify,
     Eraser,
     FloodFill,
+    LassoFill,
     VectorIntersectionEraser,
     VectorCurve,
     VectorLine,
@@ -175,7 +179,7 @@ pub enum ActiveTool {
 }
 
 impl ActiveTool {
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 26] = [
         Self::Pen,
         Self::BinaryPen,
         Self::Pencil,
@@ -187,6 +191,7 @@ impl ActiveTool {
         Self::Liquify,
         Self::Eraser,
         Self::FloodFill,
+        Self::LassoFill,
         Self::VectorIntersectionEraser,
         Self::VectorCurve,
         Self::VectorLine,
@@ -240,6 +245,7 @@ impl ActiveTool {
             Self::Liquify => "液化",
             Self::Eraser => "橡皮",
             Self::FloodFill => "油漆桶",
+            Self::LassoFill => "套索填色",
             Self::VectorIntersectionEraser => "矢擦",
             Self::VectorCurve => "矢量曲线",
             Self::VectorLine => "矢量折线",
@@ -271,6 +277,7 @@ impl ActiveTool {
             Self::Liquify => "⇧L",
             Self::Eraser => "E",
             Self::FloodFill => "G",
+            Self::LassoFill => "⇧G",
             Self::VectorIntersectionEraser => "V",
             Self::VectorCurve => "O",
             Self::VectorLine => "⇧O",
@@ -302,6 +309,7 @@ impl ActiveTool {
             Self::Liquify => KeyCommand::ToolLiquify,
             Self::Eraser => KeyCommand::ToolEraser,
             Self::FloodFill => KeyCommand::ToolFloodFill,
+            Self::LassoFill => KeyCommand::ToolLassoFill,
             Self::VectorIntersectionEraser => KeyCommand::ToolVectorEraser,
             Self::VectorCurve => KeyCommand::ToolVectorCurve,
             Self::VectorLine => KeyCommand::ToolVectorLine,
@@ -333,6 +341,7 @@ impl ActiveTool {
             Self::Liquify => "liquify",
             Self::Eraser => "eraser",
             Self::FloodFill => "flood-fill",
+            Self::LassoFill => "lasso-fill",
             Self::VectorIntersectionEraser => "vector-eraser",
             Self::VectorCurve => "vector-curve",
             Self::VectorLine => "vector-line",
@@ -538,6 +547,7 @@ pub struct SelectionOverlayView {
     pub active_rect_preview_screen: Option<[[f32; 2]; 4]>,
     pub active_lasso_preview_screen: Vec<[f32; 2]>,
     pub active_selection_preview_closed: bool,
+    pub active_lasso_fill_mode: bool,
     pub active_selection_drag_op: Option<SelectionOp>,
     pub active_selection_size_doc: Option<[u32; 2]>,
 }
@@ -596,6 +606,7 @@ pub struct StudioViewModel {
     pub custom_tips: Vec<CustomTipItem>,
     pub custom_presets: Vec<CustomBrushPresetView>,
     pub active_custom_preset_id: Option<String>,
+    pub active_builtin_preset_id: Option<String>,
     pub tool_icons: Vec<(ActiveTool, String)>,
     pub active_brush_icon: String,
     pub custom_icon_ids: Vec<String>,
@@ -627,6 +638,7 @@ pub struct StudioViewModel {
     pub fill_close_gap_px: u32,
     pub fill_expand_px: i32,
     pub fill_sample_mode: SampleSourceMode,
+    pub lasso_fill_feather_px: f32,
     pub wand_tolerance: f32,
     pub wand_close_gap_px: u32,
     pub wand_contiguous: bool,
@@ -707,6 +719,7 @@ pub struct StudioViewModel {
     pub active_rect_preview_screen: Option<[[f32; 2]; 4]>,
     pub active_lasso_preview_screen: Vec<[f32; 2]>,
     pub active_selection_preview_closed: bool,
+    pub active_lasso_fill_mode: bool,
     pub active_selection_drag_op: Option<SelectionOp>,
     pub active_selection_size_doc: Option<[u32; 2]>,
     pub free_transform_active: bool,
@@ -954,6 +967,7 @@ pub enum StudioAction {
     SetFillTolerance(f32),
     SetFillCloseGap(u32),
     SetFillExpand(i32),
+    SetLassoFillFeather(f32),
     SetFillSampleMode(SampleSourceMode),
     SetWandTolerance(f32),
     SetWandCloseGap(u32),
@@ -1410,6 +1424,12 @@ pub enum StudioAction {
         g: Vec<[f32; 2]>,
         b: Vec<[f32; 2]>,
     },
+    ApplyGradientMap(Vec<(f32, [f32; 4])>),
+    PreviewGradientMap(Vec<(f32, [f32; 4])>),
+    PreviewGradientMapLayer {
+        id: NodeId,
+        stops: Vec<(f32, [f32; 4])>,
+    },
     ToggleReferenceWindow,
     LoadReferenceImage(PathBuf),
     ClearReferenceImage,
@@ -1509,10 +1529,51 @@ struct ClipboardBuffer {
     pixels: Vec<[u16; 4]>,
 }
 
+/// Tracks the numbers reserved by open untitled canvases across related studio controllers.
+#[derive(Default)]
+pub struct UntitledCanvasNumbers(Mutex<BTreeSet<u64>>);
+
+impl UntitledCanvasNumbers {
+    fn reserve(self: &Arc<Self>) -> UntitledCanvasNumber {
+        let mut used = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        let mut number = 1;
+        for &reserved in used.iter() {
+            if reserved != number {
+                break;
+            }
+            number += 1;
+        }
+        used.insert(number);
+        UntitledCanvasNumber {
+            pool: Arc::clone(self),
+            number,
+        }
+    }
+}
+
+struct UntitledCanvasNumber {
+    pool: Arc<UntitledCanvasNumbers>,
+    number: u64,
+}
+
+impl UntitledCanvasNumber {
+    fn title(&self, locale: Locale) -> String {
+        format!("{} {}", locale.pick("未命名", "Untitled"), self.number)
+    }
+}
+
+impl Drop for UntitledCanvasNumber {
+    fn drop(&mut self) {
+        let mut used = self.pool.0.lock().unwrap_or_else(|err| err.into_inner());
+        used.remove(&self.number);
+    }
+}
+
 struct DocumentTabSnapshot {
     id: u64,
     document_generation: u64,
     title: String,
+    untitled_number: Option<UntitledCanvasNumber>,
     canvas_w: u32,
     canvas_h: u32,
     current_project_path: Option<PathBuf>,
@@ -1558,7 +1619,8 @@ impl DocumentTabSnapshot {
     fn placeholder(
         id: u64,
         document_generation: u64,
-        title: String,
+        untitled_number: UntitledCanvasNumber,
+        locale: Locale,
         timelapse_enabled: bool,
     ) -> Self {
         let mut store = DocumentStore::new(
@@ -1573,7 +1635,8 @@ impl DocumentTabSnapshot {
         Self {
             id,
             document_generation,
-            title,
+            title: untitled_number.title(locale),
+            untitled_number: Some(untitled_number),
             canvas_w: 1,
             canvas_h: 1,
             current_project_path: None,
@@ -1605,6 +1668,17 @@ impl DocumentTabSnapshot {
             focused_ruler_layer: None,
             focus_transitions: HashMap::new(),
             last_sai2_import_report: None,
+        }
+    }
+
+    fn set_title_from_path(&mut self, path: &Path) {
+        if let Some(stem) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+        {
+            self.title = stem.to_owned();
+            self.untitled_number = None;
         }
     }
 }
@@ -1718,12 +1792,32 @@ enum SelectionDragState {
         points: Vec<[f32; 2]>,
         op: SelectionOp,
     },
+    LassoFill {
+        points: Vec<[f32; 2]>,
+        layer: NodeId,
+    },
+}
+
+/// Hold-and-release threshold (ms) for spring-loaded temporary tool switching.
+const SPRING_LOAD_HOLD_MS: u64 = 220;
+
+/// Tracks an active spring-loaded tool shortcut (hold to use temporarily, release to snap back).
+#[derive(Debug)]
+struct SpringLoadedToolState {
+    key_code: KeyCodeName,
+    previous_tool: ActiveTool,
+    previous_custom_preset: Option<String>,
+    spring_tool: ActiveTool,
+    pressed_at_ms: u64,
+    used_on_canvas: bool,
+    revert_on_stroke_end: bool,
 }
 
 impl SelectionDragState {
     const fn op(&self) -> SelectionOp {
         match self {
             Self::Rect { op, .. } | Self::Ellipse { op, .. } | Self::Lasso { op, .. } => *op,
+            Self::LassoFill { .. } => SelectionOp::Replace,
         }
     }
 
@@ -1790,7 +1884,7 @@ impl SelectionDragState {
                 *alt_selected_op,
                 *alt_released_since_start,
             ),
-            Self::Lasso { .. } => return None,
+            Self::Lasso { .. } | Self::LassoFill { .. } => return None,
         };
 
         let constrain_square = shift_held && (!shift_selected_op || shift_released_since_start);
@@ -3249,6 +3343,8 @@ pub struct StudioController {
     fill_close_gap_px: u32,
     fill_expand_px: i32,
     fill_sample_mode: SampleSourceMode,
+    lasso_fill_feather_px: f32,
+    spring_loaded_tool: Option<SpringLoadedToolState>,
     wand_tolerance: f32,
     wand_close_gap_px: u32,
     wand_contiguous: bool,
@@ -3273,6 +3369,7 @@ pub struct StudioController {
     show_grid: bool,
     dark_theme: bool,
     immersive_mode: bool,
+    external_chrome_host: bool,
     show_left_dock: bool,
     show_right_dock: bool,
     workspace_layout: WorkspaceLayout,
@@ -3395,6 +3492,7 @@ pub struct StudioController {
     pending_close_tab_id: Option<u64>,
     quit_approved: bool,
     filter_preview: Option<FilterPreviewState>,
+    adjustment_preview: Option<(CommitId, NodeId, AdjustmentSpec)>,
     text_edit: Option<TextEditSession>,
     soft_proof: SoftProofConfig,
     last_active_proof_profile: SoftProofProfile,
@@ -3431,6 +3529,7 @@ pub struct StudioController {
     tabs: Vec<DocumentTabSnapshot>,
     active_tab_index: usize,
     next_tab_id: u64,
+    untitled_numbers: Arc<UntitledCanvasNumbers>,
     gpu_engine: Option<Arc<GpuEngine>>,
     gpu_live_stroke_enabled: bool,
     gpu_live_stroke_active: bool,
@@ -3497,6 +3596,16 @@ impl StudioController {
 
     #[must_use]
     pub fn new_with_locale(locale: Locale) -> Self {
+        Self::new_with_untitled_numbers(locale, Arc::new(UntitledCanvasNumbers::default()))
+    }
+
+    /// Creates a controller whose untitled document titles can share a sequence with other windows.
+    /// Initialize the shared counter to 1 before creating the first window.
+    #[must_use]
+    pub fn new_with_untitled_numbers(
+        locale: Locale,
+        untitled_numbers: Arc<UntitledCanvasNumbers>,
+    ) -> Self {
         let mut store = DocumentStore::new(
             CANVAS_W,
             CANVAS_H,
@@ -3716,6 +3825,8 @@ impl StudioController {
             fill_close_gap_px: 3,
             fill_expand_px: 1,
             fill_sample_mode: SampleSourceMode::LineArt,
+            lasso_fill_feather_px: 0.0,
+            spring_loaded_tool: None,
             wand_tolerance: 0.14,
             wand_close_gap_px: 0,
             wand_contiguous: true,
@@ -3752,6 +3863,7 @@ impl StudioController {
             show_grid: false,
             dark_theme: true,
             immersive_mode: false,
+            external_chrome_host: false,
             show_left_dock: true,
             show_right_dock: true,
             workspace_layout: WorkspaceLayout::default(),
@@ -3882,6 +3994,7 @@ impl StudioController {
             pending_close_tab_id: None,
             quit_approved: false,
             filter_preview: None,
+            adjustment_preview: None,
             text_edit: None,
             soft_proof: SoftProofConfig::default(),
             last_active_proof_profile: SoftProofProfile::JapanColor2001Coated,
@@ -3918,11 +4031,13 @@ impl StudioController {
             tabs: vec![DocumentTabSnapshot::placeholder(
                 1,
                 1,
-                locale.pick("未命名 1", "Untitled 1").to_owned(),
+                untitled_numbers.reserve(),
+                locale,
                 true,
             )],
             active_tab_index: 0,
             next_tab_id: 2,
+            untitled_numbers,
             gpu_engine: None,
             gpu_live_stroke_enabled: false,
             gpu_live_stroke_active: false,
@@ -4117,8 +4232,15 @@ impl StudioController {
         }
     }
 
+    /// Configures whether the host shell renders docks/toolbars outside the canvas viewport
+    /// (for example native macOS SwiftUI layout), so `center_canvas` and `pan_to_doc_point`
+    /// do not double-subtract overlay dock insets from the canvas viewport bounds.
+    pub fn set_external_chrome_host(&mut self, enabled: bool) {
+        self.external_chrome_host = enabled;
+    }
+
     fn workspace_canvas_insets(&self) -> (f32, f32) {
-        if self.immersive_mode {
+        if self.external_chrome_host || self.immersive_mode {
             return (0.0, 0.0);
         }
         let mut left_inset = if self.workspace_layout.tool_strip_side == DockSide::Left {
@@ -4150,8 +4272,16 @@ impl StudioController {
     /// Fits and centers the document cleanly inside the visible central workspace between PC docks.
     pub fn center_canvas(&mut self, viewport_w: f32, viewport_h: f32) {
         let (left_inset, right_inset) = self.workspace_canvas_insets();
-        let top_inset = if self.immersive_mode { 0.0 } else { 88.0 };
-        let bottom_inset = if self.immersive_mode { 0.0 } else { 26.0 };
+        let top_inset = if self.external_chrome_host || self.immersive_mode {
+            0.0
+        } else {
+            88.0
+        };
+        let bottom_inset = if self.external_chrome_host || self.immersive_mode {
+            0.0
+        } else {
+            26.0
+        };
 
         let avail_w = (viewport_w - left_inset - right_inset - 40.0).max(200.0);
         let avail_h = (viewport_h - top_inset - bottom_inset - 40.0).max(200.0);
@@ -4262,6 +4392,8 @@ impl StudioController {
     pub fn cancel_selection_drag(&mut self) -> bool {
         if self.active_selection_drag.take().is_some() {
             self.drawing_active = false;
+            self.stroke_start_doc = None;
+            self.finish_pending_spring_tool_revert();
             return true;
         }
         false
@@ -4453,6 +4585,22 @@ impl StudioController {
             .get(&self.tool)
             .cloned()
             .unwrap_or_else(|| self.tool.default_icon_id().to_owned())
+    }
+
+    fn switch_tool(&mut self, tool: ActiveTool) {
+        if self.tool == tool {
+            return;
+        }
+        if self.drawing_active {
+            self.end_pointer();
+        }
+        if tool != ActiveTool::Text && self.text_edit.is_some() {
+            self.commit_text_edit();
+        }
+        self.save_active_tool_profile();
+        self.tool = tool;
+        self.load_tool_profile(tool);
+        self.active_custom_preset_id = None;
     }
 
     fn save_active_tool_profile(&mut self) {
@@ -5423,7 +5571,11 @@ impl StudioController {
                     .collect();
                 (None, pts, true, Some(drag.op()), Some([w, h]))
             }
-            Some(SelectionDragState::Lasso { points, op }) => {
+            Some(
+                drag @ (SelectionDragState::Lasso { points, .. }
+                | SelectionDragState::LassoFill { points, .. }),
+            ) => {
+                let fill = matches!(drag, SelectionDragState::LassoFill { .. });
                 let size_doc = if points.len() >= 2 {
                     let mut min_x = f32::INFINITY;
                     let mut min_y = f32::INFINITY;
@@ -5452,13 +5604,17 @@ impl StudioController {
                         .iter()
                         .map(|&[dx, dy]| self.doc_to_screen(dx, dy))
                         .collect(),
-                    false,
-                    Some(*op),
+                    fill,
+                    (!fill).then(|| drag.op()),
                     size_doc,
                 )
             }
             None => (None, Vec::new(), false, None, None),
         };
+        let active_lasso_fill_mode = matches!(
+            self.active_selection_drag,
+            Some(SelectionDragState::LassoFill { .. })
+        );
 
         SelectionOverlayView {
             has_selection: !self.selection.is_empty(),
@@ -5467,6 +5623,7 @@ impl StudioController {
             active_rect_preview_screen,
             active_lasso_preview_screen,
             active_selection_preview_closed,
+            active_lasso_fill_mode,
             active_selection_drag_op,
             active_selection_size_doc,
         }
@@ -6136,37 +6293,42 @@ impl StudioController {
 
     /// Polls any in-flight update check or download job; returns `true` if state updated.
     pub fn poll_update_job(&mut self) -> bool {
-        let Some(rx) = self.update_job_rx.as_ref() else {
-            return false;
-        };
-        match rx.try_recv() {
-            Ok(ev) => {
-                self.update_job_rx = None;
-                self.handle_update_job_event(ev);
-                true
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => false,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.update_job_rx = None;
-                let show_err = matches!(
-                    self.update_state,
-                    UpdateState::Downloading(_) | UpdateState::Checking { manual: true }
-                );
-                let msg = self
-                    .locale
-                    .pick("更新后台任务异常中断", "Update worker exited unexpectedly")
-                    .to_owned();
-                if show_err {
-                    self.update_state = UpdateState::Failed(msg.clone());
-                    self.update_banner_dismissed = false;
-                    self.update_show_error_banner = true;
-                    self.status_message = msg;
-                } else {
-                    self.update_state = UpdateState::Idle;
+        use std::sync::mpsc::TryRecvError;
+
+        let mut changed = false;
+        while let Some(rx) = self.update_job_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(event) => {
+                    if !matches!(event, UpdateJobEvent::DownloadProgress(_)) {
+                        self.update_job_rx = None;
+                    }
+                    self.handle_update_job_event(event);
+                    changed = true;
                 }
-                true
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.update_job_rx = None;
+                    let msg = self
+                        .locale
+                        .pick("更新后台任务异常中断", "Update worker exited unexpectedly")
+                        .to_owned();
+                    match &self.update_state {
+                        UpdateState::Downloading { info, .. } => {
+                            self.fail_update_download(info.clone(), msg);
+                        }
+                        UpdateState::Checking { manual: true } => {
+                            self.update_state = UpdateState::Failed(msg.clone());
+                            self.update_banner_dismissed = false;
+                            self.update_show_error_banner = true;
+                            self.status_message = msg;
+                        }
+                        _ => self.update_state = UpdateState::Idle,
+                    }
+                    changed = true;
+                }
             }
         }
+        changed
     }
 
     /// Starts a background update check against explicit manifest URLs (also used in deterministic loopback tests).
@@ -6267,6 +6429,14 @@ impl StudioController {
                     }
                 }
             },
+            UpdateJobEvent::DownloadProgress(progress) => {
+                if let UpdateState::Downloading {
+                    progress: current, ..
+                } = &mut self.update_state
+                {
+                    *current = progress;
+                }
+            }
             UpdateJobEvent::DownloadFinished { info, result } => match result {
                 Ok(installer_path) => {
                     let ver = info.latest_version.clone();
@@ -6285,15 +6455,7 @@ impl StudioController {
                         ver
                     );
                 }
-                Err(err) => {
-                    self.status_message = format!(
-                        "{}: {err}",
-                        loc.pick("下载更新失败", "Update download failed")
-                    );
-                    self.update_state = UpdateState::Failed(err);
-                    self.update_banner_dismissed = false;
-                    self.update_show_error_banner = true;
-                }
+                Err(err) => self.fail_update_download(info, err),
             },
         }
     }
@@ -6302,13 +6464,25 @@ impl StudioController {
         self.start_update_check_with_urls(manual, updater::manifest_urls());
     }
 
+    fn fail_update_download(&mut self, info: UpdateInfo, error: String) {
+        self.status_message = format!(
+            "{}: {error}",
+            self.locale.pick("下载更新失败", "Update download failed")
+        );
+        self.update_state = UpdateState::DownloadFailed { info, error };
+        self.update_banner_dismissed = false;
+    }
+
     fn start_update_download(&mut self) {
         if self.update_job_rx.is_some() {
             return;
         }
-        let UpdateState::Available(info) = self.update_state.clone() else {
+        let (UpdateState::Available(info) | UpdateState::DownloadFailed { info, .. }) =
+            &self.update_state
+        else {
             return;
         };
+        let info = info.clone();
         let Some(asset) = info.asset.clone() else {
             return;
         };
@@ -6318,16 +6492,14 @@ impl StudioController {
                 "refused unsafe update version path segment '{}'",
                 info.latest_version
             );
-            self.status_message = format!(
-                "{}: {err}",
-                loc.pick("下载更新失败", "Update download failed")
-            );
-            self.update_state = UpdateState::Failed(err);
-            self.update_banner_dismissed = false;
-            self.update_show_error_banner = true;
+            self.fail_update_download(info, err);
             return;
         }
-        self.update_state = UpdateState::Downloading(info.clone());
+        self.update_state = UpdateState::Downloading {
+            info: info.clone(),
+            progress: DownloadProgress::Transferring(0),
+        };
+        self.update_banner_dismissed = false;
         self.update_show_error_banner = false;
         self.status_message = format!(
             "{} v{}…",
@@ -6337,22 +6509,25 @@ impl StudioController {
         let dest_dir = updates_cache_dir().join(&info.latest_version);
         let (tx, rx) = std::sync::mpsc::channel();
         self.update_job_rx = Some(rx);
+        let download_info = info.clone();
         if let Err(err) = std::thread::Builder::new()
             .name("saier-update-download".to_owned())
             .spawn(move || {
-                let result = updater::download_and_verify_asset(&asset, &dest_dir);
-                let _ = tx.send(UpdateJobEvent::DownloadFinished { info, result });
+                let result = updater::download_and_verify_asset_with_progress(
+                    &asset,
+                    &dest_dir,
+                    |progress| {
+                        let _ = tx.send(UpdateJobEvent::DownloadProgress(progress));
+                    },
+                );
+                let _ = tx.send(UpdateJobEvent::DownloadFinished {
+                    info: download_info,
+                    result,
+                });
             })
         {
             self.update_job_rx = None;
-            let msg = format!("spawn update download thread failed: {err}");
-            self.status_message = format!(
-                "{}: {msg}",
-                loc.pick("下载更新失败", "Update download failed")
-            );
-            self.update_state = UpdateState::Failed(msg);
-            self.update_banner_dismissed = false;
-            self.update_show_error_banner = true;
+            self.fail_update_download(info, format!("spawn update download thread failed: {err}"));
         }
     }
 
@@ -6371,6 +6546,15 @@ impl StudioController {
     fn prepare_composite(&self, promote_tiles: bool) -> Option<PreparedComposite<'_>> {
         let mut snap = self.router.store().snapshot("main").ok()?;
         self.apply_preview_impasto_lighting(&mut snap);
+        if let Some((base, id, spec)) = &self.adjustment_preview {
+            if *id == self.active_layer
+                && self.router.store().head_commit_id("main").ok() == Some(*base)
+            {
+                if let Some(node) = Arc::make_mut(&mut snap.nodes).get_mut(id) {
+                    Arc::make_mut(node).content = NodeContent::Adjustment(spec.clone());
+                }
+            }
+        }
         let pool = self.router.store().pool();
         let source = if let Some(ft) = &self.free_transform {
             let mut nodes = (*snap.nodes).clone();
@@ -6434,13 +6618,9 @@ impl StudioController {
                 }
             }
             snap = DocumentSnapshot {
-                revision_id: snap.revision_id,
-                root_id: snap.root_id,
                 nodes: Arc::new(nodes),
-                canvas_size: snap.canvas_size,
-                color_profile: snap.color_profile,
-                dpi: snap.dpi,
                 impasto_lighting: self.effective_impasto_lighting(&snap),
+                ..snap
             };
             PreparedTileSource::Override {
                 promote: promote_tiles,
@@ -6524,7 +6704,12 @@ impl StudioController {
         if let Some(te) = &self.text_edit {
             let mut rgba = if te.created_new {
                 let mut base = composite_roi(&prepared.snap, &prepared.source, rect);
-                overlay_provisional_tiles_over_rgba(&te.preview_tiles, rect, &mut base);
+                overlay_provisional_tiles_over_rgba(
+                    &te.preview_tiles,
+                    rect,
+                    &mut base,
+                    prepared.snap.encoded_layer_blend_gamut(),
+                );
                 base
             } else {
                 composite_roi_with_layer_override(
@@ -6750,8 +6935,16 @@ impl StudioController {
     /// Pans the canvas so document coordinate `(doc_x, doc_y)` sits at the center of the central workspace.
     pub fn pan_to_doc_point(&mut self, doc_x: f32, doc_y: f32, viewport_w: f32, viewport_h: f32) {
         let (left_inset, right_inset) = self.workspace_canvas_insets();
-        let top_inset = if self.immersive_mode { 0.0 } else { 88.0 };
-        let bottom_inset = if self.immersive_mode { 0.0 } else { 26.0 };
+        let top_inset = if self.external_chrome_host || self.immersive_mode {
+            0.0
+        } else {
+            88.0
+        };
+        let bottom_inset = if self.external_chrome_host || self.immersive_mode {
+            0.0
+        } else {
+            26.0
+        };
 
         let target_sx = left_inset + (viewport_w - left_inset - right_inset) * 0.5;
         let target_sy = top_inset + (viewport_h - top_inset - bottom_inset) * 0.5;
@@ -6875,7 +7068,12 @@ impl StudioController {
         if let Some(te) = &self.text_edit {
             let mut rgba = if te.created_new {
                 let mut base = composite_roi(&snap, pool, roi);
-                overlay_provisional_tiles_over_rgba(&te.preview_tiles, roi, &mut base);
+                overlay_provisional_tiles_over_rgba(
+                    &te.preview_tiles,
+                    roi,
+                    &mut base,
+                    snap.encoded_layer_blend_gamut(),
+                );
                 base
             } else {
                 composite_roi_with_layer_override(
@@ -7205,6 +7403,7 @@ impl StudioController {
         let active_rect_preview_screen = sel_overlay.active_rect_preview_screen;
         let active_lasso_preview_screen = sel_overlay.active_lasso_preview_screen;
         let active_selection_preview_closed = sel_overlay.active_selection_preview_closed;
+        let active_lasso_fill_mode = sel_overlay.active_lasso_fill_mode;
         let active_selection_drag_op = sel_overlay.active_selection_drag_op;
         let active_selection_size_doc = sel_overlay.active_selection_size_doc;
 
@@ -7672,6 +7871,7 @@ impl StudioController {
                 })
                 .collect(),
             active_custom_preset_id: self.active_custom_preset_id.clone(),
+            active_builtin_preset_id: self.active_builtin_preset_id.clone(),
             tool_icons,
             active_brush_icon,
             custom_icon_ids,
@@ -7703,6 +7903,7 @@ impl StudioController {
             fill_close_gap_px: self.fill_close_gap_px,
             fill_expand_px: self.fill_expand_px,
             fill_sample_mode: self.fill_sample_mode,
+            lasso_fill_feather_px: self.lasso_fill_feather_px,
             wand_tolerance: self.wand_tolerance,
             wand_close_gap_px: self.wand_close_gap_px,
             wand_contiguous: self.wand_contiguous,
@@ -7815,6 +8016,7 @@ impl StudioController {
             active_rect_preview_screen,
             active_lasso_preview_screen,
             active_selection_preview_closed,
+            active_lasso_fill_mode,
             active_selection_drag_op,
             active_selection_size_doc,
             free_transform_active,
@@ -7980,7 +8182,8 @@ impl StudioController {
                     && (matches!(
                         self.update_state,
                         UpdateState::Available(_)
-                            | UpdateState::Downloading(_)
+                            | UpdateState::Downloading { .. }
+                            | UpdateState::DownloadFailed { .. }
                             | UpdateState::ReadyToInstall { .. }
                     ) || (self.update_show_error_banner
                         && matches!(self.update_state, UpdateState::Failed(_)))),
@@ -8122,18 +8325,8 @@ impl StudioController {
         let loc = self.locale;
         match action {
             StudioAction::SelectTool(t) => {
-                if t != self.tool {
-                    if self.drawing_active {
-                        self.end_pointer();
-                    }
-                    if t != ActiveTool::Text && self.text_edit.is_some() {
-                        self.commit_text_edit();
-                    }
-                    self.save_active_tool_profile();
-                    self.tool = t;
-                    self.load_tool_profile(t);
-                    self.active_custom_preset_id = None;
-                }
+                self.spring_loaded_tool = None;
+                self.switch_tool(t);
                 let sc = self
                     .keymap
                     .shortcut_for(t.key_command())
@@ -8355,14 +8548,16 @@ impl StudioController {
                 self.save_active_tool_profile();
             }
             StudioAction::SelectBuiltinBrushPreset(id) => {
+                self.spring_loaded_tool = None;
                 let preset = BrushPreset::from_id(&id, self.brush_radius);
                 let target_tool = match preset.id.as_str() {
-                    "watercolor" | "pigment_watercolor" | "wet_watercolor" => {
-                        ActiveTool::Watercolor
-                    }
+                    "watercolor"
+                    | "pigment_watercolor"
+                    | "wet_watercolor"
+                    | "sai_watercolor_blend" => ActiveTool::Watercolor,
                     "palette_knife" => ActiveTool::Smudge,
-                    "pencil" | "charcoal" | "crayon" => ActiveTool::Pencil,
-                    "marker" => ActiveTool::Marker,
+                    "pencil" | "charcoal" | "crayon" | "sketch_pencil" => ActiveTool::Pencil,
+                    "marker" | "square_gouache" => ActiveTool::Marker,
                     "airbrush" => ActiveTool::Airbrush,
                     _ => ActiveTool::Pen,
                 };
@@ -8421,6 +8616,7 @@ impl StudioController {
                 );
             }
             StudioAction::SelectCustomBrushPreset(id) => {
+                self.spring_loaded_tool = None;
                 if let Some(preset) = self.custom_presets.iter().find(|p| p.id == id).cloned() {
                     self.active_custom_preset_id = Some(preset.id.clone());
                     self.active_builtin_preset_id = None;
@@ -8663,6 +8859,11 @@ impl StudioController {
             }
             StudioAction::SetFillExpand(px) => {
                 self.fill_expand_px = px.clamp(-4, 8);
+            }
+            StudioAction::SetLassoFillFeather(px) => {
+                if px.is_finite() {
+                    self.lasso_fill_feather_px = px.clamp(0.0, 32.0);
+                }
             }
             StudioAction::SetFillSampleMode(mode) => {
                 self.fill_sample_mode = mode;
@@ -9184,16 +9385,23 @@ impl StudioController {
                 );
             }
             StudioAction::LoadProject => {
-                self.load_project_from_path(Path::new(DEFAULT_PROJECT_PATH));
+                self.load_project_from_path_in_viewport(
+                    Path::new(DEFAULT_PROJECT_PATH),
+                    [viewport_w, viewport_h],
+                );
             }
             StudioAction::LoadProjectFrom(path) => {
-                self.load_project_from_path(&path);
+                self.load_project_from_path_in_viewport(&path, [viewport_w, viewport_h]);
             }
             StudioAction::LoadProjectFromStaged {
                 display_path,
                 staged_path,
             } => {
-                self.load_project_from_staged_path(&display_path, &staged_path);
+                self.load_project_from_staged_path(
+                    &display_path,
+                    &staged_path,
+                    [viewport_w, viewport_h],
+                );
             }
             StudioAction::ExportPsd => {
                 self.export_psd_to_path_action(Path::new(DEFAULT_PSD_PATH));
@@ -10451,7 +10659,14 @@ impl StudioController {
                 self.refresh_layer_thumbnails();
                 self.status_message = format!("{} {name}", loc.pick("新建", "Created"));
             }
-            StudioAction::AddAdjustmentLayer(spec) => {
+            StudioAction::AddAdjustmentLayer(mut spec) => {
+                if let AdjustmentSpec::GradientMap { stops } = &mut spec {
+                    let Some(ordered) = normalize_gradient_stops(std::mem::take(stops)) else {
+                        return;
+                    };
+                    *stops = ordered;
+                }
+                self.clear_filter_preview();
                 let id = self.router.store_mut().alloc_node_id();
                 let name = format!("{} {}", loc.pick("调整图层", "Adjustment"), id.0);
                 let _ = self.router.store_mut().commit(
@@ -10474,7 +10689,31 @@ impl StudioController {
                 self.refresh_layer_thumbnails();
                 self.status_message = format!("{} {name}", loc.pick("新建", "Created"));
             }
-            StudioAction::UpdateAdjustmentLayer { id, spec } => {
+            StudioAction::UpdateAdjustmentLayer { id, mut spec } => {
+                if self.adjustment_preview.is_some() {
+                    self.clear_filter_preview();
+                }
+                if let AdjustmentSpec::GradientMap { stops } = &mut spec {
+                    let Some(ordered) = normalize_gradient_stops(std::mem::take(stops)) else {
+                        return;
+                    };
+                    *stops = ordered;
+                    let Ok(snapshot) = self.router.store().snapshot("main") else {
+                        return;
+                    };
+                    let Some(node) = snapshot.node(id) else {
+                        return;
+                    };
+                    if node.locked
+                        || !matches!(
+                            &node.content,
+                            NodeContent::Adjustment(current @ AdjustmentSpec::GradientMap { .. })
+                                if current != &spec
+                        )
+                    {
+                        return;
+                    }
+                }
                 if self
                     .router
                     .store_mut()
@@ -10677,6 +10916,9 @@ impl StudioController {
             }
             StudioAction::MergeLayerDown(id) => self.merge_layer_down(id),
             StudioAction::SelectLayer(id) => {
+                if self.adjustment_preview.is_some() && self.active_layer != id {
+                    self.clear_filter_preview();
+                }
                 self.clear_filter_preview();
                 self.last_stroke_end_doc = None;
                 if self.active_layer != id {
@@ -10700,6 +10942,9 @@ impl StudioController {
                 additive,
                 range,
             } => {
+                if self.adjustment_preview.is_some() {
+                    self.clear_filter_preview();
+                }
                 self.select_layer_multi(id, additive, range);
             }
             StudioAction::SetSelectedLayersVisible(visible) => {
@@ -11182,6 +11427,55 @@ impl StudioController {
                 self.preview_raster_filter(|tiles, pool| {
                     apply_tone_curves(tiles, pool, (cw, ch), sel.as_ref(), &rgb, &r, &g, &b)
                 });
+            }
+            StudioAction::ApplyGradientMap(stops) => {
+                let cw = self.canvas_w;
+                let ch = self.canvas_h;
+                let sel = (!self.selection.is_empty()).then(|| self.selection.clone());
+                self.apply_raster_filter(
+                    loc.pick("渐变映射", "Gradient Map"),
+                    |tiles, pool| apply_gradient_map(tiles, pool, (cw, ch), sel.as_ref(), &stops),
+                );
+            }
+            StudioAction::PreviewGradientMap(stops) => {
+                let cw = self.canvas_w;
+                let ch = self.canvas_h;
+                let sel = (!self.selection.is_empty()).then(|| self.selection.clone());
+                self.preview_raster_filter(|tiles, pool| {
+                    apply_gradient_map(tiles, pool, (cw, ch), sel.as_ref(), &stops)
+                });
+            }
+            StudioAction::PreviewGradientMapLayer { id, stops } => {
+                if self.active_layer != id {
+                    return;
+                }
+                let Some(stops) = normalize_gradient_stops(stops) else {
+                    return;
+                };
+                let Ok(snapshot) = self.router.store().snapshot("main") else {
+                    return;
+                };
+                let Some(node) = snapshot.node(id) else {
+                    return;
+                };
+                if node.locked
+                    || !matches!(
+                        node.content,
+                        NodeContent::Adjustment(AdjustmentSpec::GradientMap { .. })
+                    )
+                {
+                    return;
+                }
+                let spec = AdjustmentSpec::GradientMap { stops };
+                let Ok(base) = self.router.store().head_commit_id("main") else {
+                    return;
+                };
+                let preview = (base, id, spec);
+                if self.adjustment_preview.as_ref() != Some(&preview) {
+                    self.clear_filter_preview();
+                    self.adjustment_preview = Some(preview);
+                    self.committed_dirty = true;
+                }
             }
             StudioAction::ToggleReferenceWindow => {
                 self.ref_image.visible = !self.ref_image.visible;
@@ -13013,6 +13307,7 @@ impl StudioController {
         };
         let clip = upper.clipping_mask;
         let mode = upper.blend_mode;
+        let encoded_gamut = snap.encoded_layer_blend_gamut();
 
         let mut new_bufs: Vec<(TileCoord, Option<_>, TileBuffer)> = Vec::new();
         {
@@ -13057,7 +13352,7 @@ impl StudioController {
                             u16_to_f32(up_px[2]) * scale,
                             u16_to_f32(up_px[3]) * scale,
                         ];
-                        let out = blend_premul_pixel(dn, up, mode);
+                        let out = blend_layer_pixel(dn, up, mode, encoded_gamut);
                         merged.set_pixel(
                             lx,
                             ly,
@@ -13239,6 +13534,11 @@ impl StudioController {
         if !sx.is_finite() || !sy.is_finite() {
             return;
         }
+        if let Some(spring) = &mut self.spring_loaded_tool {
+            if self.tool == spring.spring_tool {
+                spring.used_on_canvas = true;
+            }
+        }
         self.clear_filter_preview();
         if self.inking_replay.is_some() {
             self.skip_inking_animation();
@@ -13403,6 +13703,19 @@ impl StudioController {
             return;
         }
 
+        if self.tool == ActiveTool::LassoFill {
+            if self.lasso_fill_target().is_none() {
+                return;
+            }
+            self.stroke_start_doc = Some([dx, dy]);
+            self.active_selection_drag = Some(SelectionDragState::LassoFill {
+                points: vec![[dx, dy]],
+                layer: self.active_layer,
+            });
+            self.drawing_active = true;
+            return;
+        }
+
         if matches!(
             self.tool,
             ActiveTool::SelectRect | ActiveTool::SelectEllipse | ActiveTool::SelectLasso
@@ -13460,7 +13773,10 @@ impl StudioController {
         self.stroke_start_doc = Some([dx, dy]);
 
         match self.tool {
-            ActiveTool::SelectRect | ActiveTool::SelectEllipse | ActiveTool::SelectLasso => {}
+            ActiveTool::SelectRect
+            | ActiveTool::SelectEllipse
+            | ActiveTool::SelectLasso
+            | ActiveTool::LassoFill => {}
             ActiveTool::MagicWand => {
                 if let Ok(snap) = self.router.store().snapshot("main") {
                     let ref_layers = self.resolve_reference_layers(&snap, self.wand_sample_mode);
@@ -14478,7 +14794,8 @@ impl StudioController {
                         }
                         *last_screen = [sx, sy];
                     }
-                    SelectionDragState::Lasso { points, .. } => {
+                    SelectionDragState::Lasso { points, .. }
+                    | SelectionDragState::LassoFill { points, .. } => {
                         // Preserve authored unclamped vertices so segments exiting and re-entering
                         // the canvas keep exact edge intersections during scanline rasterization.
                         let min_step = (2.0 / self.zoom.max(0.1)).clamp(0.75, 3.0);
@@ -14666,6 +14983,21 @@ impl StudioController {
     }
 
     pub fn end_pointer(&mut self) {
+        self.end_pointer_inner();
+        self.finish_pending_spring_tool_revert();
+    }
+
+    fn finish_pending_spring_tool_revert(&mut self) {
+        if self
+            .spring_loaded_tool
+            .as_ref()
+            .is_some_and(|state| state.revert_on_stroke_end)
+        {
+            self.release_spring_tool();
+        }
+    }
+
+    fn end_pointer_inner(&mut self) {
         if !self.drawing_active {
             return;
         }
@@ -14873,6 +15205,12 @@ impl StudioController {
                     } else if op == SelectionOp::Replace {
                         self.selection.clear();
                     }
+                }
+                SelectionDragState::LassoFill { points, layer } => {
+                    if points.len() >= 3 && *layer == self.active_layer {
+                        self.apply_lasso_fill_polygon(points);
+                    }
+                    return;
                 }
             }
             self.rebuild_selection_contours();
@@ -15940,6 +16278,7 @@ impl StudioController {
                 mask_bounds,
                 mask_rle,
                 mask_alpha_rle: None,
+                instant: false,
             },
         );
         if let Some(node) = snap.node(layer_id) {
@@ -18915,6 +19254,7 @@ impl StudioController {
             KeyCommand::ToolLiquify => StudioAction::SelectTool(ActiveTool::Liquify),
             KeyCommand::ToolEraser => StudioAction::SelectTool(ActiveTool::Eraser),
             KeyCommand::ToolFloodFill => StudioAction::SelectTool(ActiveTool::FloodFill),
+            KeyCommand::ToolLassoFill => StudioAction::SelectTool(ActiveTool::LassoFill),
             KeyCommand::ToolVectorEraser => {
                 StudioAction::SelectTool(ActiveTool::VectorIntersectionEraser)
             }
@@ -19038,6 +19378,247 @@ impl StudioController {
         };
         self.execute_key_command(cmd, viewport_w, viewport_h);
         true
+    }
+
+    /// Resolves a non-repeat [`KeyChord`] key-down event and arms spring-loaded temporary tool
+    /// switching when the chord selects a different tool.
+    pub fn handle_key_down_chord(
+        &mut self,
+        chord: KeyChord,
+        timestamp_ms: u64,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) -> bool {
+        let Some(cmd) = self.keymap.resolve(chord) else {
+            return false;
+        };
+        if !cmd.is_tool_switch() || chord.cmd_or_ctrl || chord.alt || self.text_edit.is_some() {
+            self.execute_key_command(cmd, viewport_w, viewport_h);
+            return true;
+        }
+
+        // The same physical key sometimes arrives again after a focus or input-source change.
+        if self
+            .spring_loaded_tool
+            .as_ref()
+            .is_some_and(|state| state.key_code == chord.code && !state.revert_on_stroke_end)
+        {
+            return true;
+        }
+
+        let previous_tool = self.tool;
+        let previous_custom_preset = self.active_custom_preset_id.clone();
+        self.execute_key_command(cmd, viewport_w, viewport_h);
+        if self.tool != previous_tool {
+            self.spring_loaded_tool = Some(SpringLoadedToolState {
+                key_code: chord.code,
+                previous_tool,
+                previous_custom_preset,
+                spring_tool: self.tool,
+                pressed_at_ms: timestamp_ms,
+                used_on_canvas: false,
+                revert_on_stroke_end: false,
+            });
+        }
+        true
+    }
+
+    /// Handles release of the physical tool key. Returns whether the visible tool changed.
+    pub fn handle_key_up_code(&mut self, code: KeyCodeName, timestamp_ms: u64) -> bool {
+        let Some(state) = &self.spring_loaded_tool else {
+            return false;
+        };
+        if state.key_code != code {
+            return false;
+        }
+        if !state.used_on_canvas
+            && timestamp_ms.saturating_sub(state.pressed_at_ms) < SPRING_LOAD_HOLD_MS
+        {
+            self.spring_loaded_tool = None;
+            return false;
+        }
+        self.release_spring_tool()
+    }
+
+    /// Releases a temporary tool on key-up or focus loss, deferring a switch during a stroke.
+    pub fn release_spring_tool(&mut self) -> bool {
+        let Some(state) = &mut self.spring_loaded_tool else {
+            return false;
+        };
+        if self.tool != state.spring_tool {
+            self.spring_loaded_tool = None;
+            return false;
+        }
+        if self.drawing_active {
+            state.revert_on_stroke_end = true;
+            return false;
+        }
+        let state = self
+            .spring_loaded_tool
+            .take()
+            .expect("active temporary tool");
+        self.switch_tool(state.previous_tool);
+        self.active_custom_preset_id = state
+            .previous_custom_preset
+            .filter(|id| self.custom_presets.iter().any(|preset| preset.id == *id));
+        true
+    }
+
+    fn lasso_fill_target(&mut self) -> Option<DocumentSnapshot> {
+        let snapshot = self.router.store().snapshot("main").ok()?;
+        let node = snapshot.node(self.active_layer)?;
+        let error = if self.editing_mask_layer == Some(self.active_layer) {
+            self.locale.pick(
+                "请切回图层像素后使用套索填色",
+                "Select the layer pixels to use Lasso Fill",
+            )
+        } else if node.locked {
+            self.locale.pick("图层已锁定", "Layer is locked")
+        } else if !desktop_node_effective_visible(&snapshot, self.active_layer) {
+            self.locale
+                .pick("当前图层已隐藏，无法填充", "Active layer is hidden")
+        } else if !matches!(node.content, NodeContent::Raster { .. }) {
+            self.locale.pick(
+                "套索填色仅支持栅格图层",
+                "Lasso Fill requires an active raster layer",
+            )
+        } else {
+            return Some(snapshot);
+        };
+        self.status_message = error.to_owned();
+        None
+    }
+
+    fn apply_lasso_fill_polygon(&mut self, points: &[[f32; 2]]) {
+        let Some(snap) = self.lasso_fill_target() else {
+            return;
+        };
+        let existing = snap.node(self.active_layer).and_then(|node| node.tiles());
+        let Some(existing) = existing else {
+            return;
+        };
+        let erase = self.transparent_erase_mode;
+        let mut fill_color = self.working_color_from_srgb(self.color);
+        fill_color[3] = self.brush_opacity.clamp(0.05, 1.0);
+
+        let polygons: Vec<Vec<[f32; 2]>> = if self.symmetry.mode == SymmetryMode::None {
+            vec![points.to_vec()]
+        } else {
+            let count = expand_symmetry_point([0.0, 0.0], &self.symmetry)
+                .len()
+                .max(1);
+            let mut mirrored = vec![Vec::with_capacity(points.len()); count];
+            for &pt in points {
+                for (mp, target) in expand_symmetry_point(pt, &self.symmetry)
+                    .into_iter()
+                    .zip(mirrored.iter_mut())
+                {
+                    target.push(mp);
+                }
+            }
+            mirrored
+        };
+
+        let Some(output) = paint_polygon_union(
+            &snap,
+            self.router.store().pool(),
+            &PolygonPaint {
+                layer: self.active_layer,
+                polygons: &polygons,
+                color: fill_color,
+                feather_px: self.lasso_fill_feather_px,
+                erase,
+                selection: (!self.selection.is_empty()).then_some(&self.selection),
+                capture_coverage: self.timelapse_enabled,
+            },
+        ) else {
+            self.status_message = self
+                .locale
+                .pick(
+                    "套索范围过大，请缩小后重试",
+                    "Lasso area is too large. Try a smaller region.",
+                )
+                .to_owned();
+            return;
+        };
+        if output.dirty_tiles.is_empty() {
+            return;
+        }
+
+        let deltas = output
+            .dirty_tiles
+            .into_iter()
+            .map(|(coord, buf)| TileDelta {
+                coord,
+                before: existing.get(&coord).copied(),
+                after: self.router.store_mut().pool_mut().insert(buf),
+            })
+            .collect();
+        let label = if erase {
+            self.locale.pick("套索擦除", "Lasso Erase")
+        } else {
+            self.locale.pick("套索填色", "Lasso Fill")
+        };
+        match self.router.store_mut().commit(
+            "main",
+            label,
+            AuthorKind::Human,
+            KernelCommand::PatchRasterTiles {
+                layer_id: self.active_layer,
+                deltas,
+                source_meta: None,
+            },
+        ) {
+            Ok(commit) => {
+                if let Some(coverage) = output.coverage {
+                    self.record_lasso_fill(&snap, commit, erase, fill_color[3], coverage);
+                }
+                let filled = output.filled_pixel_count;
+                self.committed_dirty = true;
+                self.thumbnails_dirty = true;
+                self.status_message = format!("{label} ({filled} px)");
+            }
+            Err(err) => {
+                self.status_message = format!("{label}: {err}");
+            }
+        }
+    }
+
+    fn record_lasso_fill(
+        &mut self,
+        snap: &DocumentSnapshot,
+        commit: CommitId,
+        erase: bool,
+        opacity: f32,
+        coverage: (RectU32, Vec<u8>),
+    ) {
+        let id = self.active_layer;
+        let Some(node) = snap.node(id) else {
+            return;
+        };
+        let [r, g, b, _] = self.color.map(linear_to_srgb_f32);
+        let hover_points = std::mem::take(&mut self.pending_hover_points);
+        self.last_hover_doc_pos = None;
+        if self.hover_trajectory_enabled && hover_points.len() >= 2 {
+            self.trajectory.record_hover_path(&hover_points);
+        }
+        self.trajectory.record_polygon_fill(
+            id.0,
+            desktop_layer_z_index(snap, id),
+            commit.0,
+            [r, g, b, opacity],
+            erase,
+            coverage,
+        );
+        self.trajectory.set_last_layer_meta(RecordedLayerMeta {
+            blend_mode: node.blend_mode,
+            clipping_mask: node.clipping_mask,
+            opacity_u8: (node.opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
+            lock_alpha: node.lock_alpha,
+            visible: desktop_node_effective_visible(snap, id),
+            clip_base: resolve_clip_base_ref(snap, id),
+            ancestor_clip_groups: resolve_ancestor_clip_groups(snap, id),
+        });
     }
 
     fn collect_transform_target_ids(&self, snap: &DocumentSnapshot) -> Result<Vec<NodeId>, String> {
@@ -20457,13 +21038,9 @@ impl StudioController {
         }
         let _ = root;
         let filtered = DocumentSnapshot {
-            revision_id: snap.revision_id,
-            root_id: snap.root_id,
             nodes: Arc::new(nodes),
-            canvas_size: snap.canvas_size,
-            color_profile: snap.color_profile,
-            dpi: snap.dpi,
             impasto_lighting: self.effective_impasto_lighting(&snap),
+            ..snap
         };
         Some(composite_roi(
             &filtered,
@@ -20491,13 +21068,9 @@ impl StudioController {
             *target_mut = Arc::new(n);
         }
         let isolated = DocumentSnapshot {
-            revision_id: snap.revision_id,
-            root_id: snap.root_id,
             nodes: Arc::new(nodes),
-            canvas_size: snap.canvas_size,
-            color_profile: snap.color_profile,
-            dpi: snap.dpi,
             impasto_lighting: self.effective_impasto_lighting(&snap),
+            ..snap
         };
         Some(composite_roi(
             &isolated,
@@ -21693,11 +22266,7 @@ impl StudioController {
                 self.last_loaded_file_fingerprint = Some((pending.io_path.clone(), Some(new_fp)));
                 self.external_conflict_path = None;
                 if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
-                    if let Some(stem) = pending.display_path.file_stem().and_then(|s| s.to_str()) {
-                        if !stem.is_empty() {
-                            tab.title = stem.to_owned();
-                        }
-                    }
+                    tab.set_title_from_path(&pending.display_path);
                 }
                 self.last_saved_commit_id = pending.saved_commit_id;
                 if self.router.store().head_commit_id("main").ok() == pending.saved_commit_id {
@@ -21966,6 +22535,8 @@ impl StudioController {
         display_path: &Path,
         io_path: PathBuf,
         db: SaierProjectDb,
+        viewport: Option<[f32; 2]>,
+        open_in_new_tab: bool,
     ) {
         let loc = self.locale;
         match db.load_store() {
@@ -21978,6 +22549,9 @@ impl StudioController {
                 if !self.validate_canvas_dimensions_for_gpu(snap.canvas_size.0, snap.canvas_size.1)
                 {
                     return;
+                }
+                if let Some([vw, vh]) = viewport.filter(|_| open_in_new_tab) {
+                    self.new_document_tab(snap.canvas_size.0, snap.canvas_size.1, vw, vh);
                 }
                 let loaded_fp = db.source_fingerprint();
                 let loaded_meta = file_meta_tuple(&io_path);
@@ -22000,16 +22574,17 @@ impl StudioController {
                 self.bump_document_generation();
                 self.reset_document_bridge_state();
                 if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
-                    if let Some(stem) = display_path.file_stem().and_then(|s| s.to_str()) {
-                        if !stem.is_empty() {
-                            tab.title = stem.to_owned();
-                        }
-                    }
+                    tab.set_title_from_path(display_path);
                 }
                 self.last_saved_commit_id = self.router.store().head_commit_id("main").ok();
                 self.last_autosave_commit_id = self.last_saved_commit_id;
                 self.last_sai2_import_report = None;
                 self.sync_canvas_dimensions_from_store();
+                if let Some([vw, vh]) = viewport {
+                    self.rotation_rad = 0.0;
+                    self.flip_h = false;
+                    self.center_canvas(vw, vh);
+                }
                 self.committed_dirty = true;
                 self.refresh_layer_thumbnails();
                 self.refresh_navigator_thumbnail();
@@ -22028,7 +22603,12 @@ impl StudioController {
         }
     }
 
-    fn load_project_from_staged_path(&mut self, display_path: &Path, staged_path: &Path) {
+    fn load_project_from_staged_path(
+        &mut self,
+        display_path: &Path,
+        staged_path: &Path,
+        viewport: [f32; 2],
+    ) {
         self.clear_filter_preview();
         let ext = display_path
             .extension()
@@ -22037,16 +22617,31 @@ impl StudioController {
             .unwrap_or_default();
         match ext.as_str() {
             "psd" => {
-                self.import_psd_from_paths_action(display_path, staged_path, false, 1440.0, 900.0);
+                self.import_psd_from_paths_action(
+                    display_path,
+                    staged_path,
+                    false,
+                    viewport[0],
+                    viewport[1],
+                );
                 return;
             }
             "sai2" => {
-                self.import_sai2_from_paths_action(display_path, staged_path, false, 1440.0, 900.0);
+                self.import_sai2_from_paths_action(
+                    display_path,
+                    staged_path,
+                    false,
+                    viewport[0],
+                    viewport[1],
+                );
+                return;
+            }
+            "png" | "jpg" | "jpeg" | "webp" | "bmp" => {
+                self.open_image_as_document(display_path, staged_path, viewport);
                 return;
             }
             _ => {}
         }
-        self.last_sai2_import_report = None;
         let loc = self.locale;
         let io_path = resolve_canonical_project_path(display_path)
             .unwrap_or_else(|_| display_path.to_path_buf());
@@ -22058,15 +22653,27 @@ impl StudioController {
             );
             return;
         };
-        self.load_project_from_open_db(display_path, io_path, db);
+        self.load_project_from_open_db(display_path, io_path, db, Some(viewport), false);
         // Clear disk metadata shortcut because `display_path` could have been replaced between
         // coordinator staging and load completion; next focus check verifies full fingerprint.
         self.last_loaded_file_meta = None;
     }
 
     fn load_project_from_path(&mut self, path: &Path) {
+        self.load_project_from_path_internal(path, None, false);
+    }
+
+    fn load_project_from_path_in_viewport(&mut self, path: &Path, viewport: [f32; 2]) {
+        self.load_project_from_path_internal(path, Some(viewport), false);
+    }
+
+    fn load_project_from_path_internal(
+        &mut self,
+        path: &Path,
+        viewport: Option<[f32; 2]>,
+        open_in_new_tab: bool,
+    ) {
         self.clear_filter_preview();
-        self.last_sai2_import_report = None;
         let loc = self.locale;
         let Ok(io_path) = resolve_canonical_project_path(path) else {
             self.status_message = format!(
@@ -22091,7 +22698,7 @@ impl StudioController {
             );
             return;
         };
-        self.load_project_from_open_db(path, io_path, db);
+        self.load_project_from_open_db(path, io_path, db, viewport, open_in_new_tab);
     }
 
     fn export_psd_to_path_action(&mut self, path: &Path) {
@@ -22165,13 +22772,12 @@ impl StudioController {
         self.bump_document_generation();
         self.reset_document_bridge_state();
         if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
-            if let Some(stem) = display_path.file_stem().and_then(|s| s.to_str()) {
-                if !stem.is_empty() {
-                    tab.title = stem.to_owned();
-                }
-            }
+            tab.set_title_from_path(display_path);
         }
         self.sync_canvas_dimensions_from_store();
+        self.rotation_rad = 0.0;
+        self.flip_h = false;
+        self.center_canvas(viewport[0], viewport[1]);
         if let Some(sel) = imported_selection.filter(|s| !s.is_empty()) {
             self.selection = sel;
         } else {
@@ -22504,9 +23110,14 @@ impl StudioController {
         );
     }
 
-    fn open_image_as_new_tab(&mut self, path: &Path, viewport_w: f32, viewport_h: f32) {
+    fn open_image_as_document(
+        &mut self,
+        display_path: &Path,
+        source_path: &Path,
+        viewport: [f32; 2],
+    ) {
         let loc = self.locale;
-        let decoded = match decode_image_file_with_icc(path) {
+        let decoded = match decode_image_file_with_icc(source_path) {
             Ok(decoded) => decoded,
             Err(e) => {
                 self.status_message = format!(
@@ -22525,7 +23136,7 @@ impl StudioController {
             .icc_profile
             .as_deref()
             .and_then(ParsedIccProfile::parse);
-        let layer_name = path
+        let layer_name = display_path
             .file_stem()
             .and_then(|s| s.to_str())
             .filter(|s| !s.is_empty())
@@ -22576,15 +23187,21 @@ impl StudioController {
         let status = format!(
             "{}: {} ({src_w}×{src_h})",
             loc.pick("已打开图片", "Opened image"),
-            path.display()
+            display_path.display()
         );
-        if self.install_imported_document(store, path, status, None, true, [viewport_w, viewport_h])
-        {
+        if self.install_imported_document(store, display_path, status, None, true, viewport) {
             self.last_sai2_import_report = None;
         }
     }
 
     fn reset_to_new_canvas(&mut self, width: u32, height: u32, viewport_w: f32, viewport_h: f32) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+            if tab.untitled_number.is_none() {
+                let number = self.untitled_numbers.reserve();
+                tab.title = number.title(self.locale);
+                tab.untitled_number = Some(number);
+            }
+        }
         self.clear_filter_preview();
         self.clear_fill_spread();
         remove_tab_autosave_files(
@@ -24911,7 +25528,8 @@ impl StudioController {
         let had_spec = self.gpu_filter_preview_spec.take().is_some();
         let had_session = self.gpu_filter_preview_session.take().is_some();
         self.gpu_filter_preview_dirty = false;
-        if self.filter_preview.take().is_some() || had_spec || had_session {
+        let had_adjustment = self.adjustment_preview.take().is_some();
+        if self.filter_preview.take().is_some() || had_spec || had_session || had_adjustment {
             self.committed_dirty = true;
         }
     }
@@ -27195,59 +27813,64 @@ impl StudioController {
             .autosave_available_path
             .clone()
             .unwrap_or_else(|| self.autosave_session_path.clone());
-        let Ok(db) = SaierProjectDb::open_readonly(&path) else {
+        let recovery = SaierProjectDb::open_readonly(&path).and_then(|db| {
+            let store = db.load_store()?;
+            let snapshot = store
+                .snapshot("main")
+                .map_err(|err| saier_storage::StorageError::CorruptData(err.to_string()))?;
+            Ok((db, store, snapshot))
+        });
+        let Ok((db, loaded, snap)) = recovery else {
             self.status_message = loc
-                .pick("无法读取自动恢复文件", "Failed to read autosave recovery")
+                .pick(
+                    "无法读取自动恢复文件，原件已保留。",
+                    "Could not read the autosave. The file was kept.",
+                )
                 .to_owned();
             return;
         };
-        if let Ok(loaded) = db.load_store() {
-            let Ok(snap) = loaded.snapshot("main") else {
-                self.status_message = loc
-                    .pick("无法读取自动恢复文件", "Failed to read autosave recovery")
-                    .to_owned();
-                return;
-            };
-            if !self.validate_canvas_dimensions_for_gpu(snap.canvas_size.0, snap.canvas_size.1) {
-                return;
-            }
-            if self.has_unsaved_changes() || self.current_project_path.is_some() {
-                self.new_document_tab(self.canvas_w, self.canvas_h, viewport_w, viewport_h);
-            }
-            let top_id = snap
-                .node(snap.root_id)
-                .and_then(|r| r.children.last().copied())
-                .unwrap_or(NodeId(1));
-            self.clear_fill_spread();
-            *self.router.store_mut() = loaded;
-            self.router.store_mut().add_observer(self.timelapse.clone());
-            self.active_layer = top_id;
-            self.selected_layers.clear();
-            self.selected_layers.insert(top_id);
-            self.restore_timelapse_and_trajectory(&db);
-            drop(db);
-            self.current_project_path = None;
-            self.last_loaded_file_fingerprint = None;
-            self.last_loaded_file_meta = None;
-            self.external_conflict_path = None;
-            self.reset_document_bridge_state();
-            self.bump_document_generation();
-            // Mark restored document as unsaved so quit/save prompts remind the user to save it.
-            self.last_saved_commit_id = None;
-            self.last_autosave_commit_id = self.router.store().head_commit_id("main").ok();
-            self.sync_canvas_dimensions_from_store();
-            self.committed_dirty = true;
-            self.refresh_layer_thumbnails();
-            self.refresh_navigator_thumbnail();
-            self.autosave_available_path = None;
-            if path != self.autosave_session_path {
-                // Retain the recovered snapshot on disk until saved, closed, or explicitly discarded.
-                self.restored_recovery_path = Some(path);
-            }
-            self.status_message = loc
-                .pick("已恢复上次自动保存的工程", "Restored autosaved session")
-                .to_owned();
+        if !self.validate_canvas_dimensions_for_gpu(snap.canvas_size.0, snap.canvas_size.1) {
+            return;
         }
+        if self.has_unsaved_changes() || self.current_project_path.is_some() {
+            self.new_document_tab(self.canvas_w, self.canvas_h, viewport_w, viewport_h);
+        }
+        let top_id = snap
+            .node(snap.root_id)
+            .and_then(|r| r.children.last().copied())
+            .unwrap_or(NodeId(1));
+        self.clear_fill_spread();
+        *self.router.store_mut() = loaded;
+        self.router.store_mut().add_observer(self.timelapse.clone());
+        self.active_layer = top_id;
+        self.selected_layers.clear();
+        self.selected_layers.insert(top_id);
+        self.restore_timelapse_and_trajectory(&db);
+        drop(db);
+        self.current_project_path = None;
+        self.last_loaded_file_fingerprint = None;
+        self.last_loaded_file_meta = None;
+        self.external_conflict_path = None;
+        self.reset_document_bridge_state();
+        self.bump_document_generation();
+        // Mark restored document as unsaved so quit/save prompts remind the user to save it.
+        self.last_saved_commit_id = None;
+        self.last_autosave_commit_id = self.router.store().head_commit_id("main").ok();
+        self.sync_canvas_dimensions_from_store();
+        self.rotation_rad = 0.0;
+        self.flip_h = false;
+        self.center_canvas(viewport_w, viewport_h);
+        self.committed_dirty = true;
+        self.refresh_layer_thumbnails();
+        self.refresh_navigator_thumbnail();
+        self.autosave_available_path = None;
+        if path != self.autosave_session_path {
+            // Retain the recovered snapshot on disk until saved, closed, or explicitly discarded.
+            self.restored_recovery_path = Some(path);
+        }
+        self.status_message = loc
+            .pick("已恢复上次自动保存的工程", "Restored autosaved session")
+            .to_owned();
     }
 
     fn record_recent_artwork_with_preview(
@@ -27477,10 +28100,13 @@ impl StudioController {
             "psd" => self.import_psd_from_paths_action(path, path, true, viewport_w, viewport_h),
             "sai2" => self.import_sai2_from_paths_action(path, path, true, viewport_w, viewport_h),
             _ => {
-                if self.has_unsaved_changes() || self.current_project_path.is_some() {
-                    self.new_document_tab(self.canvas_w, self.canvas_h, viewport_w, viewport_h);
-                }
-                self.load_project_from_path(path);
+                let open_in_new_tab =
+                    self.has_unsaved_changes() || self.current_project_path.is_some();
+                self.load_project_from_path_internal(
+                    path,
+                    Some([viewport_w, viewport_h]),
+                    open_in_new_tab,
+                );
             }
         }
 
@@ -27539,7 +28165,7 @@ impl StudioController {
             }
             "saierbrush" => self.import_brush_package_from_path(path),
             "png" | "jpg" | "jpeg" | "webp" | "bmp" => {
-                self.open_image_as_new_tab(path, viewport_w, viewport_h);
+                self.open_image_as_document(path, path, [viewport_w, viewport_h]);
             }
             _ => {
                 self.status_message = format!(
@@ -28412,7 +29038,10 @@ impl StudioController {
     }
 
     fn can_use_gpu_layer_preview(&self, snap: &DocumentSnapshot) -> bool {
-        if self.gpu_engine.is_none() || self.editing_mask_layer.is_some() {
+        if self.gpu_engine.is_none()
+            || self.editing_mask_layer.is_some()
+            || snap.encoded_layer_blend_gamut().is_some()
+        {
             return false;
         }
         let Some(root) = snap.node(snap.root_id) else {
@@ -29430,6 +30059,9 @@ impl StudioController {
     }
 
     fn is_top_normal_raster_layer(&self, snap: &DocumentSnapshot, allow_lock_alpha: bool) -> bool {
+        if snap.encoded_layer_blend_gamut().is_some() {
+            return false;
+        }
         let Some(root) = snap.node(snap.root_id) else {
             return false;
         };
@@ -29892,17 +30524,25 @@ impl StudioController {
         self.refresh_bridge_export_cache();
     }
 
+    /// Releases title numbers when a closed workspace is retained to finish an update.
+    pub fn release_untitled_canvas_numbers(&mut self) {
+        for tab in &mut self.tabs {
+            tab.untitled_number = None;
+        }
+    }
+
     fn new_document_tab(&mut self, width: u32, height: u32, viewport_w: f32, viewport_h: f32) {
+        self.commit_text_edit();
         self.swap_active_with_tab(self.active_tab_index);
-        let tab_num = self.next_tab_id;
+        let tab_id = self.next_tab_id;
         self.next_tab_id += 1;
         let placeholder_gen = self.next_document_generation;
         self.next_document_generation = self.next_document_generation.saturating_add(1);
-        let title = format!("{} {}", self.locale.pick("未命名", "Untitled"), tab_num);
         self.tabs.push(DocumentTabSnapshot::placeholder(
-            tab_num,
+            tab_id,
             placeholder_gen,
-            title,
+            self.untitled_numbers.reserve(),
+            self.locale,
             self.timelapse_enabled,
         ));
         self.active_tab_index = self.tabs.len() - 1;
@@ -30801,21 +31441,25 @@ fn claim_orphaned_recovery_path(own_session_path: &Path) -> Option<PathBuf> {
             let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
-            if let Some(pid) = parse_session_pid(name) {
-                if pid != own_pid && !is_process_alive(pid) && p.is_file() {
-                    candidates.push(p);
-                }
+            let Some(pid) = parse_session_pid(name) else {
+                continue;
+            };
+            if pid == own_pid || is_process_alive(pid) {
+                continue;
+            }
+            if let Some(metadata) = p.metadata().ok().filter(std::fs::Metadata::is_file) {
+                candidates.push((metadata.modified().ok(), p));
             }
         }
     }
-    candidates.sort();
     let legacy = autosave_project_path();
-    if legacy.is_file() {
-        candidates.push(legacy);
+    if let Some(metadata) = legacy.metadata().ok().filter(std::fs::Metadata::is_file) {
+        candidates.push((metadata.modified().ok(), legacy));
     }
+    candidates.sort_unstable_by(|a, b| b.cmp(a));
 
     let mut guard = claimed_recovery_paths().lock().ok()?;
-    for candidate in candidates {
+    for (_, candidate) in candidates {
         if !guard.contains(&candidate) {
             guard.insert(candidate.clone());
             return Some(candidate);
@@ -31182,6 +31826,7 @@ fn overlay_provisional_tiles_over_rgba(
     tiles: &HashMap<TileCoord, TileBuffer>,
     rect: RectU32,
     rgba: &mut [u8],
+    encoded_gamut: Option<ColorGamut>,
 ) {
     if tiles.is_empty() || rect.width == 0 || rect.height == 0 {
         return;
@@ -31220,7 +31865,7 @@ fn overlay_provisional_tiles_over_rgba(
                     srgb_u8_to_linear(rgba[idx + 2]) * da,
                     da,
                 ];
-                let out = blend_premul_pixel(dst, src, BlendMode::Normal);
+                let out = blend_layer_pixel(dst, src, BlendMode::Normal, encoded_gamut);
                 let out_a = out[3].clamp(0.0, 1.0);
                 if out_a > 1e-6 {
                     let inv_a = 1.0 / out_a;
@@ -31272,7 +31917,7 @@ mod conflict_and_lock_tests {
     }
 
     #[test]
-    fn can_use_gpu_layer_preview_bypasses_layers_with_media_tiles_when_lighting_active() {
+    fn gpu_layer_compositing_requires_linear_blending_and_supported_media() {
         let mut ctrl = StudioController::new();
         ctrl.apply_action(
             StudioAction::NewCanvas {
@@ -31291,6 +31936,13 @@ mod conflict_and_lock_tests {
 
         let snap0 = ctrl.store().snapshot("main").unwrap();
         assert!(ctrl.can_use_gpu_layer_preview(&snap0));
+        assert!(ctrl.is_top_normal_raster_layer(&snap0, false));
+        let encoded = DocumentSnapshot {
+            layer_blend_space: saier_scene::LayerBlendSpace::EncodedRgb,
+            ..snap0
+        };
+        assert!(!ctrl.can_use_gpu_layer_preview(&encoded));
+        assert!(!ctrl.is_top_normal_raster_layer(&encoded, false));
 
         ctrl.apply_action(
             StudioAction::SelectBuiltinBrushPreset("impasto_oil".to_owned()),

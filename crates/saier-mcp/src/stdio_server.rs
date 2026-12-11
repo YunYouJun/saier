@@ -34,6 +34,16 @@ struct JsonRpcError {
 pub fn serve_stdio<R: BufRead, W: Write>(
     router: &mut McpToolRouter,
     reader: R,
+    writer: W,
+) -> std::io::Result<()> {
+    serve_stdio_with_version(router, env!("CARGO_PKG_VERSION"), reader, writer)
+}
+
+/// Runs the stdio server using the embedding application's version in the initialize response.
+pub fn serve_stdio_with_version<R: BufRead, W: Write>(
+    router: &mut McpToolRouter,
+    server_version: &str,
+    reader: R,
     mut writer: W,
 ) -> std::io::Result<()> {
     for line_res in reader.lines() {
@@ -65,7 +75,7 @@ pub fn serve_stdio<R: BufRead, W: Write>(
             continue;
         };
 
-        let resp = handle_request(router, id, &req.method, req.params);
+        let resp = handle_request(router, server_version, id, &req.method, req.params);
         write_response(&mut writer, &resp)?;
     }
     Ok(())
@@ -73,6 +83,7 @@ pub fn serve_stdio<R: BufRead, W: Write>(
 
 fn handle_request(
     router: &mut McpToolRouter,
+    server_version: &str,
     id: serde_json::Value,
     method: &str,
     params: serde_json::Value,
@@ -88,7 +99,7 @@ fn handle_request(
                 },
                 "serverInfo": {
                     "name": "saier-mcp",
-                    "version": env!("CARGO_PKG_VERSION")
+                    "version": server_version
                 }
             })),
             error: None,

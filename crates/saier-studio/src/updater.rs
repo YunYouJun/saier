@@ -4,6 +4,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -93,6 +94,12 @@ pub struct UpdateInfo {
     pub asset: Option<ReleaseAsset>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownloadProgress {
+    Transferring(u64),
+    Verifying,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum UpdateState {
     #[default]
@@ -104,12 +111,19 @@ pub enum UpdateState {
         checked_version: String,
     },
     Available(UpdateInfo),
-    Downloading(UpdateInfo),
+    Downloading {
+        info: UpdateInfo,
+        progress: DownloadProgress,
+    },
     ReadyToInstall {
         info: UpdateInfo,
         installer_path: PathBuf,
     },
     Failed(String),
+    DownloadFailed {
+        info: UpdateInfo,
+        error: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -118,6 +132,7 @@ pub enum UpdateJobEvent {
         manual: bool,
         result: Result<ReleaseManifestV1, String>,
     },
+    DownloadProgress(DownloadProgress),
     DownloadFinished {
         info: UpdateInfo,
         result: Result<PathBuf, String>,
@@ -732,10 +747,6 @@ pub(crate) fn download_url_to_path_with_timeout(
     }
 }
 
-fn download_url_to_path(url: &str, dest: &Path) -> Result<(), String> {
-    download_url_to_path_with_timeout(url, dest, 300)
-}
-
 #[cfg(any(target_os = "macos", test))]
 fn parse_codesign_team_id(output: &str) -> Option<String> {
     for line in output.lines() {
@@ -960,6 +971,22 @@ fn verify_downloaded_artifact_publisher(path: &Path, asset_name: &str) -> Result
 /// Downloads `asset` into `dest_dir` and verifies its SHA-256 digest (and macOS publisher
 /// signature when running a Developer-ID-signed build) before returning the final path.
 pub fn download_and_verify_asset(asset: &ReleaseAsset, dest_dir: &Path) -> Result<PathBuf, String> {
+    download_and_verify_asset_inner(asset, dest_dir, None)
+}
+
+pub(crate) fn download_and_verify_asset_with_progress(
+    asset: &ReleaseAsset,
+    dest_dir: &Path,
+    report: impl Fn(DownloadProgress) + Sync,
+) -> Result<PathBuf, String> {
+    download_and_verify_asset_inner(asset, dest_dir, Some(&report))
+}
+
+fn download_and_verify_asset_inner(
+    asset: &ReleaseAsset,
+    dest_dir: &Path,
+    report: Option<&(dyn Fn(DownloadProgress) + Sync)>,
+) -> Result<PathBuf, String> {
     if !is_valid_asset_name(&asset.name) {
         return Err(format!("invalid release asset filename '{}'", asset.name));
     }
@@ -975,6 +1002,9 @@ pub fn download_and_verify_asset(asset: &ReleaseAsset, dest_dir: &Path) -> Resul
 
     let final_path = dest_dir.join(&asset.name);
     if final_path.is_file() {
+        if let Some(report) = report {
+            report(DownloadProgress::Verifying);
+        }
         if let Ok(existing_hash) = sha256_file_hex(&final_path) {
             if existing_hash == asset.sha256
                 && verify_downloaded_artifact_publisher(&final_path, &asset.name).is_ok()
@@ -988,9 +1018,40 @@ pub fn download_and_verify_asset(asset: &ReleaseAsset, dest_dir: &Path) -> Resul
     let part_path = dest_dir.join(format!(".part.{}.{seq}.{}", std::process::id(), asset.name));
     let _ = fs::remove_file(&part_path);
 
-    if let Err(err) = download_url_to_path(&asset.url, &part_path) {
+    let download = if let Some(report) = report {
+        report(DownloadProgress::Transferring(0));
+        // The platform downloader writes directly to the staging file. Sample its length
+        // off the UI thread so the same progress reporting works for curl and PowerShell.
+        std::thread::scope(|scope| {
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+            let stage = part_path.as_path();
+            let _ = std::thread::Builder::new()
+                .name("saier-update-progress".to_owned())
+                .spawn_scoped(scope, move || {
+                    let mut last_bytes = 0;
+                    while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                        done_rx.recv_timeout(Duration::from_millis(250))
+                    {
+                        let bytes = fs::metadata(stage).map_or(0, |metadata| metadata.len());
+                        if bytes != last_bytes {
+                            last_bytes = bytes;
+                            report(DownloadProgress::Transferring(bytes));
+                        }
+                    }
+                });
+            let result = download_url_to_path_with_timeout(&asset.url, stage, 300);
+            drop(done_tx);
+            result
+        })
+    } else {
+        download_url_to_path_with_timeout(&asset.url, &part_path, 300)
+    };
+    if let Err(err) = download {
         let _ = fs::remove_file(&part_path);
         return Err(err);
+    }
+    if let Some(report) = report {
+        report(DownloadProgress::Verifying);
     }
 
     let actual_hash = match sha256_file_hex(&part_path) {
@@ -1263,6 +1324,82 @@ mod tests {
         fs::write(&file_path, &payload).unwrap();
         assert_eq!(sha256_file_hex(&file_path).unwrap(), sha256_bytes(&payload));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_reports_partial_bytes_before_verification() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let chunk = [b'S'; 64 * 1024];
+        let mut payload = chunk.to_vec();
+        payload.extend_from_slice(&chunk);
+        let asset = ReleaseAsset {
+            name: "fixture.bin".into(),
+            url: format!("http://{}/fixture.bin", listener.local_addr().unwrap()),
+            size: payload.len() as u64,
+            sha256: sha256_bytes(&payload),
+        };
+        let dir =
+            std::env::temp_dir().join(format!("saier_update_progress_{}", std::process::id()));
+        let (partial_tx, partial_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "download request timed out");
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(err) => panic!("accept update request: {err}"),
+                }
+            };
+            // Accepted connections can inherit nonblocking mode from the listener on Windows.
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = [0; 4096];
+            assert!(stream.read(&mut request).unwrap() > 0);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                2 * chunk.len()
+            )
+            .unwrap();
+            stream.write_all(&chunk).unwrap();
+            let observed = partial_rx.recv_timeout(Duration::from_secs(5));
+            stream.write_all(&chunk).unwrap();
+            observed
+        });
+        let (verification_tx, verification_rx) = mpsc::channel();
+        let result =
+            download_and_verify_asset_with_progress(&asset, &dir, |progress| match progress {
+                DownloadProgress::Transferring(bytes) if (1..asset.size).contains(&bytes) => {
+                    let _ = partial_tx.send(bytes);
+                }
+                DownloadProgress::Verifying => {
+                    let _ = verification_tx.send(());
+                }
+                DownloadProgress::Transferring(_) => {}
+            });
+        let checksum = result.as_ref().ok().map(|path| sha256_file_hex(path));
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            server.join().unwrap().is_ok(),
+            "no partial progress reported"
+        );
+        assert!(verification_rx.try_recv().is_ok());
+        assert_eq!(checksum, Some(Ok(asset.sha256)));
     }
 
     #[test]

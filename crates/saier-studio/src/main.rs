@@ -39,7 +39,7 @@ use saier_command::{
     AuthorKind, DocumentStore, KernelCommand, LiveStrokeSession, NodeKind, TreeOp,
 };
 use saier_gpu::{GpuConfig, GpuEngine};
-use saier_mcp::{serve_stdio, McpToolRouter, ProjectIoAction, ProjectIoParams};
+use saier_mcp::{serve_stdio_with_version, McpToolRouter, ProjectIoAction, ProjectIoParams};
 use saier_scene::{
     ColorGamut, ColorProfile, NodeId, SemanticMeta, SemanticRole, TileBuffer, TileCoord,
 };
@@ -198,8 +198,9 @@ fn run_mcp_stdio(raw_args: &[String]) {
 
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
-    if let Err(err) = serve_stdio(
+    if let Err(err) = serve_stdio_with_version(
         &mut router,
+        saier_studio::app_version(),
         BufReader::new(stdin.lock()),
         BufWriter::new(stdout.lock()),
     ) {

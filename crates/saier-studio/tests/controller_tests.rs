@@ -4780,8 +4780,8 @@ fn import_sai2_from_action_and_drop_file_updates_document_and_report() {
     let mut layr = Vec::new();
     layr.extend_from_slice(b"layr");
     layr.extend_from_slice(&2u32.to_le_bytes()); // layer_id
-    layr.extend_from_slice(&0u32.to_le_bytes()); // parent_id
-    layr.extend_from_slice(&1u32.to_le_bytes());
+    layr.extend_from_slice(&0u32.to_le_bytes()); // link_group_id
+    layr.extend_from_slice(&0u32.to_le_bytes()); // name_number
     layr.extend_from_slice(b"norm");
     layr.extend_from_slice(&0i32.to_le_bytes());
     layr.extend_from_slice(&0i32.to_le_bytes());
@@ -4919,8 +4919,8 @@ fn import_sai2_vector_ruler_selection_and_thumbnail_invalidation() {
         let mut out = Vec::new();
         out.extend_from_slice(b"layr");
         out.extend_from_slice(&id.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // link_group_id
+        out.extend_from_slice(&0u32.to_le_bytes()); // name_number
         out.extend_from_slice(kind);
         out.extend_from_slice(&0i32.to_le_bytes());
         out.extend_from_slice(&0i32.to_le_bytes());
@@ -6103,6 +6103,43 @@ fn m7_03_icc_import_export_gamut_conversion_and_cmyk_soft_proofing_work() {
     let _ = std::fs::remove_file(&out_png);
     let _ = std::fs::remove_file(&out_jpg);
     let _ = std::fs::remove_file(&out_psd);
+}
+
+#[test]
+fn opening_a_new_tab_commits_pending_text_to_its_original_canvas() {
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Text), 1280.0, 800.0);
+    let [x, y] = ctrl.doc_to_screen(180.0, 240.0);
+    ctrl.begin_pointer(x, y, 1.0, 0.0);
+    ctrl.end_pointer();
+    ctrl.apply_action(
+        StudioAction::TextEditInsert("Original canvas".to_owned()),
+        1280.0,
+        800.0,
+    );
+    assert!(ctrl.is_text_editing());
+
+    ctrl.apply_action(
+        StudioAction::NewDocumentTab {
+            width: 64,
+            height: 64,
+        },
+        1280.0,
+        800.0,
+    );
+    assert!(!ctrl.is_text_editing());
+    assert!(ctrl.view_model().tabs[0].dirty);
+    assert!(ctrl
+        .view_model()
+        .layers
+        .iter()
+        .all(|layer| layer.text_spec.is_none()));
+    ctrl.apply_action(StudioAction::SwitchDocumentTab(0), 1280.0, 800.0);
+    let layers = ctrl.view_model().layers;
+    assert!(layers.iter().any(|layer| layer
+        .text_spec
+        .as_ref()
+        .is_some_and(|spec| spec.text == "Original canvas")));
 }
 
 #[test]
@@ -9092,4 +9129,309 @@ fn ai_cleanup_cancels_on_document_flip_and_controller_drop() {
     assert!(ctrl.ai_cleanup_running());
     drop(ctrl);
     assert!(rx.recv_timeout(Duration::from_secs(4)).unwrap());
+}
+
+#[test]
+fn lasso_fill_respects_selection_symmetry_alpha_lock_and_history() {
+    use saier_scene::{TileBuffer, TileCoord};
+
+    let mut ctrl = StudioController::new();
+    let (w, h) = (800.0, 600.0);
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 96,
+            height: 96,
+        },
+        w,
+        h,
+    );
+    let layer = ctrl.view_model().active_layer.unwrap().id;
+    let pixels = |ctrl: &StudioController| {
+        let snap = ctrl.store().snapshot("main").unwrap();
+        snap.node(layer)
+            .unwrap()
+            .tiles()
+            .unwrap()
+            .get(&TileCoord { x: 0, y: 0 })
+            .and_then(|id| ctrl.store().pool().get(*id))
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(TileBuffer::new_empty)
+    };
+    let drag = |ctrl: &mut StudioController, points: &[[f32; 2]]| {
+        for (i, &[x, y]) in points.iter().enumerate() {
+            let [sx, sy] = ctrl.doc_to_screen(x, y);
+            if i == 0 {
+                ctrl.begin_pointer(sx, sy, 1.0, 0.0);
+            } else {
+                ctrl.move_pointer(sx, sy, 1.0, i as f64 * 16.0);
+            }
+        }
+    };
+    let rect = [[16.0, 12.0], [55.0, 12.0], [55.0, 72.0], [16.0, 72.0]];
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::SelectRect), w, h);
+    drag(&mut ctrl, &[[0.0, 24.0], [96.0, 80.0]]);
+    ctrl.end_pointer();
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::LassoFill), w, h);
+    ctrl.apply_action(StudioAction::SetSymmetryMode(SymmetryMode::Vertical), w, h);
+    ctrl.apply_action(StudioAction::SetColor([0.9, 0.2, 0.1, 1.0]), w, h);
+    ctrl.apply_action(StudioAction::SetOpacity(0.5), w, h);
+    ctrl.apply_action(StudioAction::SetLassoFillFeather(3.0), w, h);
+    let before = ctrl.store().head_commit_id("main").unwrap();
+
+    drag(&mut ctrl, &rect);
+    assert!(ctrl.selection_overlay_view().active_lasso_fill_mode);
+    assert!(ctrl.cancel_selection_drag());
+    ctrl.end_pointer();
+    assert_eq!(ctrl.store().head_commit_id("main").unwrap(), before);
+
+    drag(&mut ctrl, &rect);
+    ctrl.end_pointer();
+    let filled = pixels(&ctrl);
+    assert_eq!(filled.get_pixel(24, 40)[3], 32768);
+    assert_eq!(filled.get_pixel(71, 40), filled.get_pixel(24, 40));
+    assert_eq!(filled.get_pixel(48, 40)[3], 32768);
+    assert_eq!(filled.get_pixel(24, 16), [0; 4]);
+    assert!((1..32768).contains(&filled.get_pixel(15, 40)[3]));
+    assert!(!ctrl.selection_overlay_view().active_lasso_fill_mode);
+
+    ctrl.apply_action(StudioAction::Undo, w, h);
+    assert_eq!(ctrl.store().head_commit_id("main").unwrap(), before);
+    assert!(pixels(&ctrl).is_empty());
+    ctrl.apply_action(StudioAction::Redo, w, h);
+    assert_eq!(pixels(&ctrl), filled);
+
+    ctrl.apply_action(StudioAction::ToggleTransparentColor, w, h);
+    ctrl.apply_action(StudioAction::SetLayerLockAlpha(layer, true), w, h);
+    let locked = ctrl.store().head_commit_id("main").unwrap();
+    drag(&mut ctrl, &rect);
+    ctrl.end_pointer();
+    assert_eq!(ctrl.store().head_commit_id("main").unwrap(), locked);
+
+    ctrl.apply_action(StudioAction::SetLayerLockAlpha(layer, false), w, h);
+    drag(&mut ctrl, &rect);
+    ctrl.end_pointer();
+    assert_eq!(pixels(&ctrl).get_pixel(48, 40)[3], 16384);
+
+    let events = ctrl.trajectory_strokes_for_test();
+    assert_eq!(events.len(), 2);
+    assert!(events[1].erase);
+    assert!(events
+        .iter()
+        .all(|event| event.fill.as_ref().is_some_and(|fill| fill.instant)));
+    let mut trajectory = saier_timelapse::TrajectoryRecorder::new();
+    trajectory.replace_strokes(events.to_vec());
+    let replay = trajectory.render_replay_rgba_with_options(
+        96,
+        96,
+        1.0,
+        saier_timelapse::TrajectoryReplayOptions {
+            paper_rgba: [251, 250, 247, 255],
+            show_cursor: false,
+            include_hover: false,
+            animate_fills: true,
+        },
+    );
+    // Trajectory composites onto paper in encoded RGB. Use the live layer alpha to
+    // check its affected pixels without comparing two different paper compositor paths.
+    let color = events[0].color_srgb;
+    let erased = pixels(&ctrl);
+    for [x, y] in [[24, 40], [71, 40], [48, 40], [24, 16], [15, 40]] {
+        let offset = (y as usize * 96 + x as usize) * 4;
+        let alpha = saier_scene::u16_to_f32(erased.get_pixel(x, y)[3]);
+        let paper = [251_u8, 250, 247];
+        for channel in 0..3 {
+            let expected = (f32::from(color[channel]) * alpha
+                + f32::from(paper[channel]) * (1.0 - alpha))
+                .round() as u8;
+            assert!(replay[offset + channel].abs_diff(expected) <= 2);
+        }
+    }
+
+    ctrl.apply_action(StudioAction::Undo, w, h);
+    assert_eq!(pixels(&ctrl), filled);
+
+    ctrl.apply_action(StudioAction::AddLayerMask(layer), w, h);
+    let masked = ctrl.store().head_commit_id("main").unwrap();
+    drag(&mut ctrl, &rect);
+    assert!(!ctrl.selection_drag_active());
+    ctrl.end_pointer();
+    assert_eq!(ctrl.store().head_commit_id("main").unwrap(), masked);
+    assert_eq!(pixels(&ctrl), filled);
+}
+
+#[test]
+fn spring_tool_tap_hold_use_and_cancel_restore_the_correct_tool() {
+    use saier_studio::keymap::{KeyChord, KeyCodeName};
+
+    let mut ctrl = StudioController::new();
+    let (w, h) = (800.0, 600.0);
+    let eraser = KeyChord::plain(KeyCodeName::E);
+    assert!(ctrl.handle_key_down_chord(eraser, 100, w, h));
+    assert!(!ctrl.handle_key_up_code(KeyCodeName::E, 180));
+    assert_eq!(ctrl.active_tool(), ActiveTool::Eraser);
+
+    let pen = KeyChord::plain(KeyCodeName::B);
+    assert!(ctrl.handle_key_down_chord(pen, 200, w, h));
+    assert!(ctrl.handle_key_up_code(KeyCodeName::B, 420));
+    assert_eq!(ctrl.active_tool(), ActiveTool::Eraser);
+
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), w, h);
+    ctrl.apply_action(StudioAction::SaveCustomBrushPreset, w, h);
+    let original_preset = ctrl.view_model().active_custom_preset_id;
+    assert!(original_preset.is_some());
+    let [sx, sy] = ctrl.doc_to_screen(48.0, 48.0);
+    ctrl.handle_key_down_chord(eraser, 500, w, h);
+    ctrl.begin_pointer(sx, sy, 1.0, 510.0);
+    assert!(!ctrl.handle_key_up_code(KeyCodeName::E, 530));
+    assert_eq!(ctrl.active_tool(), ActiveTool::Eraser);
+    ctrl.end_pointer();
+    assert_eq!(ctrl.active_tool(), ActiveTool::Pen);
+    assert_eq!(ctrl.view_model().active_custom_preset_id, original_preset);
+
+    let lasso = KeyChord::shift(KeyCodeName::G);
+    ctrl.handle_key_down_chord(lasso, 600, w, h);
+    ctrl.begin_pointer(sx, sy, 1.0, 610.0);
+    assert!(!ctrl.handle_key_up_code(KeyCodeName::G, 625));
+    assert!(ctrl.cancel_selection_drag());
+    assert_eq!(ctrl.active_tool(), ActiveTool::Pen);
+
+    ctrl.handle_key_down_chord(eraser, 700, w, h);
+    ctrl.begin_pointer(sx, sy, 1.0, 710.0);
+    ctrl.end_pointer();
+    assert!(ctrl.handle_key_up_code(KeyCodeName::E, 730));
+    assert_eq!(ctrl.active_tool(), ActiveTool::Pen);
+
+    ctrl.handle_key_down_chord(eraser, 800, w, h);
+    assert!(ctrl.release_spring_tool());
+    assert_eq!(ctrl.active_tool(), ActiveTool::Pen);
+}
+
+#[test]
+fn gradient_map_filter_and_adjustment_match_with_transient_preview() {
+    let mut ctrl = StudioController::new();
+    let (w, h) = (800.0, 600.0);
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 64,
+            height: 64,
+        },
+        w,
+        h,
+    );
+    let vm = ctrl.view_model();
+    let paper = vm.layers.last().unwrap().id;
+    let raster = vm.active_layer.unwrap().id;
+    ctrl.apply_action(StudioAction::SetLayerVisible(paper, false), w, h);
+    ctrl.apply_action(StudioAction::SetColor([0.57, 0.42, 0.71, 1.0]), w, h);
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::LassoFill), w, h);
+    let [sx, sy] = ctrl.doc_to_screen(14.0, 14.0);
+    ctrl.begin_pointer(sx, sy, 1.0, 0.0);
+    for (i, (x, y)) in [(48.0, 14.0), (48.0, 48.0), (14.0, 48.0)]
+        .into_iter()
+        .enumerate()
+    {
+        let [sx, sy] = ctrl.doc_to_screen(x, y);
+        ctrl.move_pointer(sx, sy, 1.0, (i + 1) as f64 * 8.0);
+    }
+    ctrl.end_pointer();
+
+    let stops = vec![
+        (1.0, [1.0, 0.85, 0.3, 1.0]),
+        (0.0, [0.02, 0.1, 0.4, 1.0]),
+        (0.4, [0.23, 0.7, 0.55, 1.0]),
+    ];
+    let base = ctrl.composite_committed_rgba().unwrap();
+    let head = ctrl.store().head_commit_id("main").unwrap();
+    ctrl.apply_action(StudioAction::PreviewGradientMap(stops.clone()), w, h);
+    let preview = ctrl.composite_committed_rgba().unwrap();
+    assert_ne!(preview, base);
+    assert_eq!(ctrl.store().head_commit_id("main").unwrap(), head);
+    ctrl.apply_action(StudioAction::ApplyGradientMap(stops.clone()), w, h);
+    assert_eq!(ctrl.composite_committed_rgba().unwrap(), preview);
+    ctrl.apply_action(StudioAction::Undo, w, h);
+    assert_eq!(ctrl.composite_committed_rgba().unwrap(), base);
+
+    ctrl.apply_action(
+        StudioAction::AddAdjustmentLayer(AdjustmentSpec::GradientMap { stops }),
+        w,
+        h,
+    );
+    assert_eq!(ctrl.composite_committed_rgba().unwrap(), preview);
+    let layer = ctrl.view_model().active_layer.unwrap().id;
+    let head = ctrl.store().head_commit_id("main").unwrap();
+    let changed = vec![(0.0, [0.8, 0.0, 0.0, 1.0]), (1.0, [1.0, 0.0, 0.6, 1.0])];
+    ctrl.apply_action(
+        StudioAction::PreviewGradientMapLayer {
+            id: layer,
+            stops: changed.clone(),
+        },
+        w,
+        h,
+    );
+    let live = ctrl.composite_committed_rgba().unwrap();
+    assert_ne!(live, preview);
+    assert_eq!(ctrl.store().head_commit_id("main").unwrap(), head);
+    ctrl.apply_action(StudioAction::SelectLayer(raster), w, h);
+    assert_eq!(ctrl.composite_committed_rgba().unwrap(), preview);
+    ctrl.apply_action(
+        StudioAction::UpdateAdjustmentLayer {
+            id: layer,
+            spec: AdjustmentSpec::GradientMap { stops: changed },
+        },
+        w,
+        h,
+    );
+    assert_eq!(ctrl.composite_committed_rgba().unwrap(), live);
+    ctrl.apply_action(StudioAction::Undo, w, h);
+    assert_eq!(ctrl.composite_committed_rgba().unwrap(), preview);
+}
+
+#[test]
+fn artist_brush_presets_render_distinct_deterministic_strokes() {
+    use std::collections::HashSet;
+
+    let (w, h) = (800.0, 600.0);
+    let render = |id: &str| {
+        let mut ctrl = StudioController::new();
+        ctrl.apply_action(
+            StudioAction::NewCanvas {
+                width: 128,
+                height: 128,
+            },
+            w,
+            h,
+        );
+        let base = ctrl.composite_committed_rgba().unwrap();
+        ctrl.apply_action(StudioAction::SelectBuiltinBrushPreset(id.to_owned()), w, h);
+        assert_eq!(
+            ctrl.view_model().active_builtin_preset_id.as_deref(),
+            Some(id)
+        );
+        let [x, y] = ctrl.doc_to_screen(22.0, 37.0);
+        ctrl.begin_pointer(x, y, 0.35, 0.0);
+        for (i, (x, y, pressure)) in [(47.0, 51.0, 0.85), (76.0, 46.0, 0.6), (102.0, 71.0, 1.0)]
+            .into_iter()
+            .enumerate()
+        {
+            let [x, y] = ctrl.doc_to_screen(x, y);
+            ctrl.move_pointer(x, y, pressure, (i + 1) as f64 * 16.0);
+        }
+        ctrl.end_pointer();
+        let painted = ctrl.composite_committed_rgba().unwrap();
+        assert_ne!(painted, base, "{id} must leave a visible stroke");
+        painted
+    };
+    let mut rendered = HashSet::new();
+    for id in [
+        "sai_gpen",
+        "sai_watercolor_blend",
+        "sketch_pencil",
+        "square_gouache",
+        "dry_ink_brush",
+    ] {
+        let stroke = render(id);
+        assert_eq!(stroke, render(id), "{id} must render deterministically");
+        assert!(rendered.insert(stroke), "{id} must be distinct");
+    }
 }

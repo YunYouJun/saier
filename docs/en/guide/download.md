@@ -4,7 +4,7 @@ title: Download Saier Studio
 
 # Download Saier Studio
 
-**Saier Studio** is the flagship pure-Rust (`wgpu`) native desktop painting application (~9 MB), distinct from the [Saier Web Edition](https://saier.yunle.fun) (TypeScript + PixiJS v8).
+**Saier Studio** is the desktop edition of Saier, with a Rust painting engine and native macOS and Windows apps. The [Saier Web Edition](https://saier.yunle.fun) runs directly in the browser.
 
 ## Official Download Channels
 
@@ -21,17 +21,18 @@ This repository publishes both npm packages (`v*` tags) and native desktop relea
 
 ## Artifacts & Companion Packages
 
-| Platform / Component              | Artifact                                                                     | Approx. Size      | Notes                                                                                                                                                                                                                                       |
-| --------------------------------- | ---------------------------------------------------------------------------- | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **macOS (Apple Silicon `arm64`)** | `Saier-Studio-macos-arm64.dmg`<br>`Saier-Studio-macos-arm64.zip`             | ~9.6 MB / ~9.4 MB | Prebuilt self-contained `Saier.app` (Rust + `wgpu` Metal + `egui` + bundled `libSDL3.0.dylib`, no Homebrew needed); `.dmg` recommended. The native SwiftUI + Metal shell (`apps/macos` → `SaierNative.app`) can be built from source below. |
-| **Windows (`x86_64`)**            | `Saier-Studio-windows-x86_64-setup.exe`<br>`Saier-Studio-windows-x86_64.zip` | ~4.5 MB / ~8.7 MB | `setup.exe` is an NSIS installer with `.saier` / `.saierbrush` / `.psd` / `.sai2` file associations; `.zip` is a portable archive (keep `saier-studio.exe` and `SDL3.dll` in the same folder)                                               |
-| **Linux Headless CLI / MCP**      | `saier-studio-cli-linux-x86_64.tar.gz`                                       | ~4.1 MB           | Headless binary providing `saier-studio mcp-stdio` with 21 native MCP tools                                                                                                                                                                 |
-| **Windows Headless CLI / MCP**    | `saier-studio-cli-windows-x86_64.zip`                                        | ~4.0 MB           | Windows CLI and headless MCP stdio server                                                                                                                                                                                                   |
-| **Blender 5.2 LTS Bridge**        | `saier-studio-blender-bridge.zip`                                            | ~10 KB            | Pure Python stdlib Blender 4.5 / 5.2+ extension for live camera perspective & render pass sync                                                                                                                                              |
+Choose the file for your system from the assets for the intended `studio-v*` release. On Apple Silicon, choose the flagship native edition. Both macOS packages display the app as Saier. Use the download filename to tell the packages apart. If you install both, give one app a distinct filename.
 
-::: info Why is the native installer only ~9 MB?
-Saier Studio compiles via full-LTO pure Rust (`wgpu` + `SDL3` + `egui`) with zero Electron/Chromium runtime bloat and no bundled static FFmpeg binary (timelapse export uses a **local FFmpeg → macOS `avconvert` / Windows MediaFoundation hardware H.264 MP4 → built-in QuickTime `.mov`** 3-tier cascade). You get native tablet latency, hardware H.264 MP4 export without FFmpeg, and 16-bit GPU tile compute in an instant-start ~9 MB download.
-:::
+| Platform / component                      | Artifact                                                                    | Notes                                                                                                                                                                                            |
+| ----------------------------------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **macOS flagship native (Apple Silicon)** | `Saier-Native-macos-arm64.dmg` / `.zip`                                     | macOS 15 or later. SwiftUI, AppKit, and Metal. Local source builds are named `SaierNative.app`.                                                                                                  |
+| **macOS SDL3 edition (Apple Silicon)**    | `Saier-Studio-macos-arm64.dmg` / `.zip`                                     | Shares the egui interface with the Windows edition. Bundles `libSDL3.0.dylib` and runs without Homebrew.                                                                                         |
+| **Windows (`x86_64`)**                    | `Saier-Studio-windows-x86_64-setup.exe` / `Saier-Studio-windows-x86_64.zip` | The NSIS installer registers `.saier`, `.saierbrush`, `.psd`, and `.sai2` file associations. Keep `saier-studio.exe` and `SDL3.dll` in the same directory after extracting the portable archive. |
+| **Linux headless CLI / MCP**              | `saier-studio-cli-linux-x86_64.tar.gz`                                      | Command-line engine with 22 native MCP tools available through `saier-studio mcp-stdio`.                                                                                                         |
+| **Windows headless CLI / MCP**            | `saier-studio-cli-windows-x86_64.zip`                                       | Windows command-line engine and headless MCP server.                                                                                                                                             |
+| **Blender Bridge**                        | `saier-studio-blender-bridge.zip`                                           | Blender 5.2 LTS extension for live camera perspective, depth passes, and masks.                                                                                                                  |
+
+The desktop builds use the Rust painting engine and ship without Electron or a bundled static FFmpeg binary. See the download portal and release manifest for exact sizes and checksums.
 
 ## Verify Checksums (SHA-256)
 
@@ -47,17 +48,10 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing
 Get-FileHash .\Saier-Studio-windows-x86_64.zip -Algorithm SHA256
 ```
 
-## First-Launch Notes (Unsigned MVP Build)
+## Installation and First Launch
 
-Until commercial Apple Developer ID and Windows Authenticode signing are enabled:
-
-- **macOS Gatekeeper**:
-  1. Drag `Saier.app` into `/Applications`;
-  2. Right-click `Saier.app` → **Open** (or **System Settings → Privacy & Security → Open Anyway**);
-  3. Or run in Terminal: `xattr -cr /Applications/Saier.app`.
-- **Windows SmartScreen**:
-  1. Run `Saier-Studio-windows-x86_64-setup.exe`, or extract the entire `Saier-Studio-windows-x86_64.zip` archive into a folder (do **not** launch directly from the ZIP preview; keep `saier-studio.exe` and `SDL3.dll` side by side);
-  2. If SmartScreen prompts, click **More info → Run anyway**.
+- **macOS**: Open the `.dmg` for your chosen edition, drag `Saier.app` to Applications, and double-click the app. For a signed and notarized release, follow the system prompts. For an unnotarized beta shared by the maintainer, verify its source and SHA-256 first. After trying to open it, use **System Settings → Privacy & Security → Open Anyway** to add an exception for that app. If macOS reports that the package is damaged or contains malware, obtain a fresh copy from a trusted source. [Apple’s first-launch instructions](https://support.apple.com/en-us/102445)
+- **Windows**: Run `Saier-Studio-windows-x86_64-setup.exe` or extract the entire portable ZIP before launching `saier-studio.exe`. If SmartScreen prompts for a trusted beta whose checksum you verified, choose **More info → Run anyway**.
 
 ## Build & Run from Source
 

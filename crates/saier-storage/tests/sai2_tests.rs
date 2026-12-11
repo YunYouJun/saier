@@ -2,12 +2,13 @@ use std::collections::BTreeMap;
 
 use saier_brush::{erase_vector_strokes_at, VectorEraseMode};
 use saier_scene::{
-    composite_roi, BlendMode, NodeContent, NodeId, RectU32, RulerLayerKind, TileCoord,
+    composite_roi, BlendMode, ColorGamut, ColorProfile, LayerBlendSpace, NodeContent, NodeId,
+    RectU32, RulerLayerKind, TileCoord,
 };
 use saier_storage::{
     decode_sai2_bytes, decode_sai2_bytes_with_limits, import_sai2_from_path,
     import_sai2_from_path_with_limits, Sai2DecodeLimits, Sai2ImportDiagnosticSeverity,
-    StorageError,
+    SaierProjectDb, StagedProjectDir, StorageError,
 };
 
 struct BitWriter {
@@ -226,7 +227,9 @@ fn encode_intg_solid(width: u32, height: u32, bgra8: [u8; 4]) -> Vec<u8> {
 
 struct LayrBuilder<'a> {
     id: u32,
-    parent_id: u32,
+    link_group_id: u32,
+    name_number: u32,
+    pfid: Option<u32>,
     kind: &'a [u8; 4],
     tile_x: i32,
     tile_y: i32,
@@ -245,8 +248,8 @@ fn build_layr_chunk(spec: &LayrBuilder<'_>) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(b"layr");
     out.extend_from_slice(&spec.id.to_le_bytes());
-    out.extend_from_slice(&spec.parent_id.to_le_bytes());
-    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&spec.link_group_id.to_le_bytes());
+    out.extend_from_slice(&spec.name_number.to_le_bytes());
     out.extend_from_slice(spec.kind);
     out.extend_from_slice(&0i32.to_le_bytes());
     out.extend_from_slice(&0i32.to_le_bytes());
@@ -267,6 +270,12 @@ fn build_layr_chunk(spec: &LayrBuilder<'_>) -> Vec<u8> {
     out.extend_from_slice(b"name");
     out.extend_from_slice(&(name_val.len() as u32).to_le_bytes());
     out.extend_from_slice(&name_val);
+
+    if let Some(parent_id) = spec.pfid {
+        out.extend_from_slice(b"pfid");
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&parent_id.to_le_bytes());
+    }
 
     if let Some((enabled, strength)) = spec.fringe {
         out.extend_from_slice(b"frng");
@@ -340,6 +349,129 @@ fn assemble_sai2_file(
 }
 
 #[test]
+fn imports_linked_layers_with_numbered_names_in_srgb() {
+    let color14 =
+        |bgra: [u8; 4]| bgra.map(|channel| ((u32::from(channel) * 0x4000 + 127) / 255) as u16);
+    let folder = LayrBuilder {
+        id: 1,
+        link_group_id: 0,
+        name_number: 0,
+        pfid: None,
+        kind: b"fold",
+        tile_x: 0,
+        tile_y: 0,
+        tile_w: 1,
+        tile_h: 1,
+        blend: b"norm",
+        opacity: 100,
+        flags: 0x0001_0000,
+        name: "角色",
+        fringe: None,
+        has_texture: false,
+        lmsk: None,
+    };
+    let shadow = LayrBuilder {
+        id: 2,
+        link_group_id: 3,
+        name_number: 0x8000_0004,
+        kind: b"norm",
+        blend: b"mult",
+        flags: 0x0001_0001,
+        name: "图层9",
+        ..folder
+    };
+    let base = LayrBuilder {
+        id: 3,
+        link_group_id: 3,
+        name_number: 9,
+        blend: b"norm",
+        name: "图层",
+        ..shadow
+    };
+    let chunks = [
+        (*b"layr", folder.id, build_layr_chunk(&folder)),
+        (*b"layr", shadow.id, build_layr_chunk(&shadow)),
+        (
+            *b"lpix",
+            shadow.id,
+            encode_sparse_blocks(
+                0,
+                0,
+                1,
+                1,
+                &[(0, 0, BlockFill::Solid(color14([188, 154, 144, 255])))],
+            ),
+        ),
+        (*b"layr", base.id, build_layr_chunk(&base)),
+        (
+            *b"lpix",
+            base.id,
+            encode_sparse_blocks(
+                0,
+                0,
+                1,
+                1,
+                &[(0, 0, BlockFill::Solid(color14([142, 139, 101, 255])))],
+            ),
+        ),
+    ];
+    let bytes = assemble_sai2_file(32, 32, 0, 0, 0, &chunks);
+    let outcome = decode_sai2_bytes(&bytes).unwrap();
+    assert!(!outcome
+        .report
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "orphaned_layer_parent"));
+
+    let snap = outcome.store.snapshot("main").unwrap();
+    assert_eq!(snap.layer_blend_space, LayerBlendSpace::EncodedRgb);
+    assert_eq!(
+        snap.color_profile,
+        ColorProfile::LinearRgba16 {
+            gamut: ColorGamut::Srgb,
+        },
+    );
+    let root = snap.node(snap.root_id).unwrap();
+    assert_eq!(root.children.len(), 1);
+    let folder = snap.node(root.children[0]).unwrap();
+    assert_eq!(folder.name, "角色");
+    assert_eq!(folder.children.len(), 2);
+    assert_eq!(snap.node(folder.children[0]).unwrap().name, "图层9");
+    let shadow = snap.node(folder.children[1]).unwrap();
+    assert_eq!(shadow.name, "图层9 (4)");
+    assert_eq!(shadow.blend_mode, BlendMode::Multiply);
+    let roi = RectU32::new(10, 10, 1, 1);
+    let expected = [57, 84, 105, 255];
+    assert_eq!(composite_roi(&snap, outcome.store.pool(), roi), expected);
+
+    let legacy = saier_scene::DocumentSnapshot {
+        layer_blend_space: LayerBlendSpace::LinearRgb,
+        ..snap
+    };
+    assert_eq!(
+        composite_roi(&legacy, outcome.store.pool(), roi),
+        [54, 82, 103, 255]
+    );
+
+    let staged = StagedProjectDir::create().unwrap();
+    let file = staged.db_path();
+    {
+        let mut db = SaierProjectDb::open(&file).unwrap();
+        db.save_store(&outcome.store).unwrap();
+    }
+    let reopened = SaierProjectDb::open_readonly(&file)
+        .unwrap()
+        .load_store()
+        .unwrap();
+    assert!(reopened
+        .all_commits()
+        .all(|commit| { commit.snapshot.layer_blend_space == LayerBlendSpace::EncodedRgb }));
+    let snap = reopened.snapshot("main").unwrap();
+    assert_eq!(snap.layer_blend_space, LayerBlendSpace::EncodedRgb);
+    assert_eq!(composite_roi(&snap, reopened.pool(), roi), expected);
+}
+
+#[test]
 fn imports_multilayer_sai2_with_depth_folders_lmsk_polarity_solid_blocks_and_stacking() {
     // 11610709 / 65536 * 2.54 ≈ 450.0 DPI.
     // SAI2 lists layers TOP TO BOTTOM, with nesting depth in low byte of flags (no pfid!).
@@ -354,7 +486,9 @@ fn imports_multilayer_sai2_with_depth_folders_lmsk_polarity_solid_blocks_and_sta
             3,
             build_layr_chunk(&LayrBuilder {
                 id: 3,
-                parent_id: 0,
+                link_group_id: 0,
+                name_number: 0,
+                pfid: None,
                 kind: b"fold",
                 tile_x: 0,
                 tile_y: 0,
@@ -381,7 +515,9 @@ fn imports_multilayer_sai2_with_depth_folders_lmsk_polarity_solid_blocks_and_sta
             4,
             build_layr_chunk(&LayrBuilder {
                 id: 4,
-                parent_id: 0,
+                link_group_id: 0,
+                name_number: 0,
+                pfid: None,
                 kind: b"norm",
                 tile_x: 0,
                 tile_y: 0,
@@ -413,7 +549,9 @@ fn imports_multilayer_sai2_with_depth_folders_lmsk_polarity_solid_blocks_and_sta
             5,
             build_layr_chunk(&LayrBuilder {
                 id: 5,
-                parent_id: 0,
+                link_group_id: 0,
+                name_number: 0,
+                pfid: None,
                 kind: b"norm",
                 tile_x: 0,
                 tile_y: 0,
@@ -445,7 +583,9 @@ fn imports_multilayer_sai2_with_depth_folders_lmsk_polarity_solid_blocks_and_sta
             2,
             build_layr_chunk(&LayrBuilder {
                 id: 2,
-                parent_id: 0,
+                link_group_id: 0,
+                name_number: 0,
+                pfid: None,
                 kind: b"norm",
                 tile_x: -1,
                 tile_y: 0,
@@ -553,7 +693,9 @@ fn preserves_opaque_canvas_background_when_enabled() {
             2,
             build_layr_chunk(&LayrBuilder {
                 id: 2,
-                parent_id: 0,
+                link_group_id: 0,
+                name_number: 0,
+                pfid: None,
                 kind: b"norm",
                 tile_x: 0,
                 tile_y: 0,
@@ -645,7 +787,9 @@ fn maps_all_sai2_blend_modes_including_native_aliases_and_emits_diagnostics() {
             id,
             build_layr_chunk(&LayrBuilder {
                 id,
-                parent_id: 0,
+                link_group_id: 0,
+                name_number: 0,
+                pfid: None,
                 kind: b"norm",
                 tile_x: 0,
                 tile_y: 0,
@@ -666,7 +810,9 @@ fn maps_all_sai2_blend_modes_including_native_aliases_and_emits_diagnostics() {
         99,
         build_layr_chunk(&LayrBuilder {
             id: 99,
-            parent_id: 0,
+            link_group_id: 0,
+            name_number: 0,
+            pfid: None,
             kind: b"norm",
             tile_x: 0,
             tile_y: 0,
@@ -723,7 +869,9 @@ fn handles_non_raster_layers_selection_mask_and_folder_intg_fallback() {
             10,
             build_layr_chunk(&LayrBuilder {
                 id: 10,
-                parent_id: 999,
+                link_group_id: 0,
+                name_number: 0,
+                pfid: Some(999),
                 kind: b"liwk",
                 tile_x: 0,
                 tile_y: 0,
@@ -754,7 +902,9 @@ fn handles_non_raster_layers_selection_mask_and_folder_intg_fallback() {
             11,
             build_layr_chunk(&LayrBuilder {
                 id: 11,
-                parent_id: 0,
+                link_group_id: 0,
+                name_number: 0,
+                pfid: None,
                 kind: b"text",
                 tile_x: 0,
                 tile_y: 0,
@@ -805,7 +955,9 @@ fn handles_non_raster_layers_selection_mask_and_folder_intg_fallback() {
             20,
             build_layr_chunk(&LayrBuilder {
                 id: 20,
-                parent_id: 0,
+                link_group_id: 0,
+                name_number: 0,
+                pfid: None,
                 kind: b"fold",
                 tile_x: 0,
                 tile_y: 0,
@@ -825,7 +977,9 @@ fn handles_non_raster_layers_selection_mask_and_folder_intg_fallback() {
             21,
             build_layr_chunk(&LayrBuilder {
                 id: 21,
-                parent_id: 0,
+                link_group_id: 0,
+                name_number: 0,
+                pfid: None,
                 kind: b"liwk",
                 tile_x: 0,
                 tile_y: 0,
@@ -869,7 +1023,9 @@ fn enforces_decode_limits_and_rejects_corrupt_files_without_panic() {
             1,
             build_layr_chunk(&LayrBuilder {
                 id: 1,
-                parent_id: 0,
+                link_group_id: 0,
+                name_number: 0,
+                pfid: None,
                 kind: b"norm",
                 tile_x: 0,
                 tile_y: 0,
@@ -1053,35 +1209,39 @@ fn encode_pers_2p_chunk(vp1: [f32; 2], vp2: [f32; 2], origin: [f32; 2], grid: u3
 #[test]
 fn cycle2_hardening_limits_hierarchy_intg_and_selection_mask() {
     // 1. Deeply nested folders (> 64 levels) return InvalidFormat cleanly (no stack overflow).
-    let mut deep_chunks = Vec::new();
-    for id in 1u32..=70 {
-        let parent_id = if id == 1 { 0 } else { id - 1 };
-        deep_chunks.push((
-            *b"layr",
-            id,
-            build_layr_chunk(&LayrBuilder {
+    for use_explicit_parent in [false, true] {
+        let mut deep_chunks = Vec::new();
+        for id in 1u32..=70 {
+            let depth = if use_explicit_parent { 0 } else { id - 1 };
+            deep_chunks.push((
+                *b"layr",
                 id,
-                parent_id,
-                kind: b"fold",
-                tile_x: 0,
-                tile_y: 0,
-                tile_w: 0,
-                tile_h: 0,
-                blend: b"pass",
-                opacity: 100,
-                flags: 0x0001_0000,
-                name: "F",
-                fringe: None,
-                has_texture: false,
-                lmsk: None,
-            }),
+                build_layr_chunk(&LayrBuilder {
+                    id,
+                    link_group_id: 0,
+                    name_number: 0,
+                    pfid: (use_explicit_parent && id > 1).then_some(id - 1),
+                    kind: b"fold",
+                    tile_x: 0,
+                    tile_y: 0,
+                    tile_w: 0,
+                    tile_h: 0,
+                    blend: b"pass",
+                    opacity: 100,
+                    flags: 0x0001_0000 | depth,
+                    name: "F",
+                    fringe: None,
+                    has_texture: false,
+                    lmsk: None,
+                }),
+            ));
+        }
+        let deep_bytes = assemble_sai2_file(64, 64, 0, 0x00, 0xff808080, &deep_chunks);
+        assert!(matches!(
+            decode_sai2_bytes(&deep_bytes),
+            Err(StorageError::InvalidFormat(message)) if message.contains("folder nesting depth")
         ));
     }
-    let deep_bytes = assemble_sai2_file(64, 64, 0, 0x00, 0xff808080, &deep_chunks);
-    assert!(matches!(
-        decode_sai2_bytes(&deep_bytes),
-        Err(StorageError::InvalidFormat(_))
-    ));
 
     // 2. Empty text layer (no decodable paint, omitted) -> falls back to strict intg.
     let intg = encode_intg_solid(64, 64, [0, 255, 0, 255]);
@@ -1091,7 +1251,9 @@ fn cycle2_hardening_limits_hierarchy_intg_and_selection_mask() {
             1,
             build_layr_chunk(&LayrBuilder {
                 id: 1,
-                parent_id: 0,
+                link_group_id: 0,
+                name_number: 0,
+                pfid: None,
                 kind: b"text",
                 tile_x: 0,
                 tile_y: 0,
@@ -1129,7 +1291,9 @@ fn cycle2_hardening_limits_hierarchy_intg_and_selection_mask() {
             1,
             build_layr_chunk(&LayrBuilder {
                 id: 1,
-                parent_id: 0,
+                link_group_id: 0,
+                name_number: 0,
+                pfid: None,
                 kind: b"norm",
                 tile_x: i32::MIN,
                 tile_y: 0,
@@ -1170,7 +1334,9 @@ fn cycle2_hardening_limits_hierarchy_intg_and_selection_mask() {
             1,
             build_layr_chunk(&LayrBuilder {
                 id: 1,
-                parent_id: 0,
+                link_group_id: 0,
+                name_number: 0,
+                pfid: None,
                 kind: b"norm",
                 tile_x: 0,
                 tile_y: 0,
@@ -1257,7 +1423,9 @@ fn imports_liwk_vector_strokes_and_pers_perspective_rulers() {
             10,
             build_layr_chunk(&LayrBuilder {
                 id: 10,
-                parent_id: 0,
+                link_group_id: 0,
+                name_number: 0,
+                pfid: None,
                 kind: b"liwk",
                 tile_x: 0,
                 tile_y: 0,
@@ -1278,7 +1446,9 @@ fn imports_liwk_vector_strokes_and_pers_perspective_rulers() {
             11,
             build_layr_chunk(&LayrBuilder {
                 id: 11,
-                parent_id: 0,
+                link_group_id: 0,
+                name_number: 0,
+                pfid: None,
                 kind: b"pers",
                 tile_x: 0,
                 tile_y: 0,
@@ -1299,7 +1469,9 @@ fn imports_liwk_vector_strokes_and_pers_perspective_rulers() {
             12,
             build_layr_chunk(&LayrBuilder {
                 id: 12,
-                parent_id: 0,
+                link_group_id: 0,
+                name_number: 0,
+                pfid: None,
                 kind: b"pers",
                 tile_x: 0,
                 tile_y: 0,
@@ -1477,7 +1649,9 @@ fn codex_m8_fixes_vector_budget_alpha_lock_pressure_arc_length_ruler_fallback_an
             1,
             build_layr_chunk(&LayrBuilder {
                 id: 1,
-                parent_id: 0,
+                link_group_id: 0,
+                name_number: 0,
+                pfid: None,
                 kind: b"liwk",
                 tile_x: 0,
                 tile_y: 0,
@@ -1521,7 +1695,9 @@ fn codex_m8_fixes_vector_budget_alpha_lock_pressure_arc_length_ruler_fallback_an
             1,
             build_layr_chunk(&LayrBuilder {
                 id: 1,
-                parent_id: 0,
+                link_group_id: 0,
+                name_number: 0,
+                pfid: None,
                 kind: b"liwk",
                 tile_x: 0,
                 tile_y: 0,
@@ -1556,7 +1732,9 @@ fn codex_m8_fixes_vector_budget_alpha_lock_pressure_arc_length_ruler_fallback_an
             1,
             build_layr_chunk(&LayrBuilder {
                 id: 1,
-                parent_id: 0,
+                link_group_id: 0,
+                name_number: 0,
+                pfid: None,
                 kind: b"liwk",
                 tile_x: 0,
                 tile_y: 0,
@@ -1621,7 +1799,9 @@ fn codex_m8_fixes_vector_budget_alpha_lock_pressure_arc_length_ruler_fallback_an
             1,
             build_layr_chunk(&LayrBuilder {
                 id: 1,
-                parent_id: 0,
+                link_group_id: 0,
+                name_number: 0,
+                pfid: None,
                 kind: b"liwk",
                 tile_x: 0,
                 tile_y: 0,
@@ -1683,7 +1863,9 @@ fn codex_m8_fixes_vector_budget_alpha_lock_pressure_arc_length_ruler_fallback_an
             1,
             build_layr_chunk(&LayrBuilder {
                 id: 1,
-                parent_id: 0,
+                link_group_id: 0,
+                name_number: 0,
+                pfid: None,
                 kind: b"text",
                 tile_x: 0,
                 tile_y: 0,
@@ -1703,7 +1885,9 @@ fn codex_m8_fixes_vector_budget_alpha_lock_pressure_arc_length_ruler_fallback_an
             2,
             build_layr_chunk(&LayrBuilder {
                 id: 2,
-                parent_id: 0,
+                link_group_id: 0,
+                name_number: 0,
+                pfid: None,
                 kind: b"pers",
                 tile_x: 0,
                 tile_y: 0,
@@ -1750,7 +1934,9 @@ fn codex_m8_fixes_vector_budget_alpha_lock_pressure_arc_length_ruler_fallback_an
             1,
             build_layr_chunk(&LayrBuilder {
                 id: 1,
-                parent_id: 0,
+                link_group_id: 0,
+                name_number: 0,
+                pfid: None,
                 kind: b"norm",
                 tile_x: 0,
                 tile_y: 0,
@@ -1822,7 +2008,9 @@ fn codex_p1_p2_sai2_fidelity_work_budget_duplicate_id_linear_srgb_and_templates(
             1,
             build_layr_chunk(&LayrBuilder {
                 id: 1,
-                parent_id: 0,
+                link_group_id: 0,
+                name_number: 0,
+                pfid: None,
                 kind: b"liwk",
                 tile_x: 0,
                 tile_y: 0,
@@ -1860,7 +2048,9 @@ fn codex_p1_p2_sai2_fidelity_work_budget_duplicate_id_linear_srgb_and_templates(
             1,
             build_layr_chunk(&LayrBuilder {
                 id: 1,
-                parent_id: 0,
+                link_group_id: 0,
+                name_number: 0,
+                pfid: None,
                 kind: b"liwk",
                 tile_x: 0,
                 tile_y: 0,
@@ -1904,7 +2094,9 @@ fn codex_p1_p2_sai2_fidelity_work_budget_duplicate_id_linear_srgb_and_templates(
             1,
             build_layr_chunk(&LayrBuilder {
                 id: 1,
-                parent_id: 0,
+                link_group_id: 0,
+                name_number: 0,
+                pfid: None,
                 kind: b"liwk",
                 tile_x: 0,
                 tile_y: 0,
@@ -1957,7 +2149,9 @@ fn codex_p1_p2_sai2_fidelity_work_budget_duplicate_id_linear_srgb_and_templates(
             1,
             build_layr_chunk(&LayrBuilder {
                 id: 1,
-                parent_id: 0,
+                link_group_id: 0,
+                name_number: 0,
+                pfid: None,
                 kind: b"liwk",
                 tile_x: 0,
                 tile_y: 0,
@@ -1997,7 +2191,9 @@ fn codex_p1_p2_sai2_fidelity_work_budget_duplicate_id_linear_srgb_and_templates(
             1,
             build_layr_chunk(&LayrBuilder {
                 id: 1,
-                parent_id: 0,
+                link_group_id: 0,
+                name_number: 0,
+                pfid: None,
                 kind: b"fold",
                 tile_x: 0,
                 tile_y: 0,
@@ -2017,7 +2213,9 @@ fn codex_p1_p2_sai2_fidelity_work_budget_duplicate_id_linear_srgb_and_templates(
             2,
             build_layr_chunk(&LayrBuilder {
                 id: 2,
-                parent_id: 1,
+                link_group_id: 0,
+                name_number: 0,
+                pfid: None,
                 kind: b"norm",
                 tile_x: 0,
                 tile_y: 0,
@@ -2025,7 +2223,7 @@ fn codex_p1_p2_sai2_fidelity_work_budget_duplicate_id_linear_srgb_and_templates(
                 tile_h: 0,
                 blend: b"norm",
                 opacity: 100,
-                flags: 0x0001_0000,
+                flags: 0x0001_0001,
                 name: "EmptySketch",
                 fringe: None,
                 has_texture: false,
@@ -2110,7 +2308,9 @@ fn codex_p1_p2_sai2_fidelity_work_budget_duplicate_id_linear_srgb_and_templates(
             1,
             build_layr_chunk(&LayrBuilder {
                 id: 1,
-                parent_id: 0,
+                link_group_id: 0,
+                name_number: 0,
+                pfid: None,
                 kind: b"liwk",
                 tile_x: 0,
                 tile_y: 0,
@@ -2163,7 +2363,9 @@ fn codex_p1_p2_sai2_fidelity_work_budget_duplicate_id_linear_srgb_and_templates(
                 1,
                 build_layr_chunk(&LayrBuilder {
                     id: 1,
-                    parent_id: 0,
+                    link_group_id: 0,
+                    name_number: 0,
+                    pfid: None,
                     kind: b"liwk",
                     tile_x: 0,
                     tile_y: 0,
@@ -2223,7 +2425,9 @@ fn codex_p1_p2_sai2_fidelity_work_budget_duplicate_id_linear_srgb_and_templates(
                 1,
                 build_layr_chunk(&LayrBuilder {
                     id: 1,
-                    parent_id: 0,
+                    link_group_id: 0,
+                    name_number: 0,
+                    pfid: None,
                     kind: b"liwk",
                     tile_x: 0,
                     tile_y: 0,
@@ -2288,7 +2492,9 @@ fn codex_p1_p2_sai2_fidelity_work_budget_duplicate_id_linear_srgb_and_templates(
                 1,
                 build_layr_chunk(&LayrBuilder {
                     id: 1,
-                    parent_id: 0,
+                    link_group_id: 0,
+                    name_number: 0,
+                    pfid: None,
                     kind: b"liwk",
                     tile_x: 0,
                     tile_y: 0,

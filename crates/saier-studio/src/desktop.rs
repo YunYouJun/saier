@@ -72,6 +72,25 @@ fn win_key_down(vk: i32) -> bool {
     (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0
 }
 
+enum DeferredCanvasKey {
+    Down(KeyChord, u64),
+    Up(KeyCodeName, u64),
+    Repeat(KeyCommand),
+}
+
+impl DeferredCanvasKey {
+    fn apply(self, ctrl: &mut StudioController, vw: f32, vh: f32) -> bool {
+        match self {
+            Self::Down(chord, time_ms) => ctrl.handle_key_down_chord(chord, time_ms, vw, vh),
+            Self::Up(code, time_ms) => ctrl.handle_key_up_code(code, time_ms),
+            Self::Repeat(command) => {
+                ctrl.apply_action(StudioAction::ExecuteKeyCommand(command), vw, vh);
+                true
+            }
+        }
+    }
+}
+
 struct DesktopInputState {
     space_held: bool,
     alt_held: bool,
@@ -94,7 +113,7 @@ struct DesktopInputState {
     pending_wintab_mouse_downs: [Option<PendingWintabMouseDown>; 3],
     last_wintab_tip_press: Option<(f32, f32, u64)>,
     last_wintab_barrel_press: Option<(f32, f32, u64)>,
-    pending_wintab_key_commands: Vec<KeyCommand>,
+    pending_wintab_key_commands: Vec<DeferredCanvasKey>,
     pen_eraser_override_prev_tool: Option<ActiveTool>,
     pen_button_eraser_prev_tool: Option<ActiveTool>,
     active_pen_button: Option<(u8, PenButtonAction)>,
@@ -695,7 +714,8 @@ fn begin_primary_canvas_gesture_with_modifiers(
         ctrl.apply_action(StudioAction::ClosePopovers, vw, vh);
         return;
     }
-    let marquee_selection = ctrl.active_tool().is_marquee_selection_tool();
+    let tool = ctrl.active_tool();
+    let marquee_selection = tool.is_marquee_selection_tool();
     if (mods.ctrl || mods.gui) && mods.alt {
         let start_radius = ctrl.view_model().brush_radius;
         input.resizing_brush = true;
@@ -719,6 +739,7 @@ fn begin_primary_canvas_gesture_with_modifiers(
         ctrl.apply_action(StudioAction::PickColorAtScreen(px, py), vw, vh);
     } else if mods.shift
         && !marquee_selection
+        && !matches!(tool, ActiveTool::LassoFill | ActiveTool::Eyedropper)
         && !ctrl.free_transform_active()
         && ctrl.hit_test_ruler_handle_screen(px, py).is_none()
     {
@@ -894,12 +915,10 @@ fn flush_pending_wintab_key_commands_if_ready(
     }
     let cmds = core::mem::take(&mut input.pending_wintab_key_commands);
     let mut ran = false;
-    for cmd in cmds {
-        if ctrl.has_blocking_modal() {
-            break;
+    for key in cmds {
+        if !ctrl.has_blocking_modal() || matches!(key, DeferredCanvasKey::Up(..)) {
+            ran |= key.apply(ctrl, vw, vh);
         }
-        ctrl.apply_action(StudioAction::ExecuteKeyCommand(cmd), vw, vh);
-        ran = true;
     }
     ran
 }
@@ -1170,6 +1189,9 @@ fn handle_sdl_event(
             ctrl.set_shift_held(false);
             ctrl.set_brush_resize_preview(None);
             ctrl.set_eyedropper_loupe(None);
+            if ctrl.active_tool() == ActiveTool::LassoFill {
+                ctrl.cancel_selection_drag();
+            }
             ctrl.end_pointer();
             release_pen_button_override(input, ctrl, vw, vh);
             restore_pen_eraser_override(input, ctrl, vw, vh);
@@ -1178,6 +1200,7 @@ fn handle_sdl_event(
             input.pending_pen_down_sample = None;
             ctrl.set_pen_tilt(0.0, 0.0);
             let _ = flush_pending_wintab_key_commands_if_ready(vw, vh, ctrl, input);
+            ctrl.release_spring_tool();
             sync_nav_state(input, ctrl);
             pacer.request_redraw();
             input
@@ -1212,6 +1235,7 @@ fn handle_sdl_event(
             keycode: Some(kc),
             keymod,
             repeat,
+            timestamp,
             ..
         } => {
             let prev_nav = (
@@ -1494,12 +1518,17 @@ fn handle_sdl_event(
                                 | KeyCommand::Redo
                         );
                         if !repeat || allow_repeat {
+                            let key = if repeat {
+                                DeferredCanvasKey::Repeat(cmd)
+                            } else {
+                                DeferredCanvasKey::Down(chord, timestamp / 1_000_000)
+                            };
                             if input.pending_wintab_mouse_downs.iter().any(Option::is_some) {
                                 if input.pending_wintab_key_commands.len() < 64 {
-                                    input.pending_wintab_key_commands.push(cmd);
+                                    input.pending_wintab_key_commands.push(key);
                                 }
-                            } else {
-                                ctrl.apply_action(StudioAction::ExecuteKeyCommand(cmd), vw, vh);
+                            } else if key.apply(ctrl, vw, vh) {
+                                pacer.request_redraw();
                             }
                         }
                     } else if !repeat && alt && !cmd_or_ctrl && !shift && !ctrl.is_drawing() {
@@ -1517,6 +1546,7 @@ fn handle_sdl_event(
         Event::KeyUp {
             keycode: Some(kc),
             keymod,
+            timestamp,
             ..
         } => {
             let prev_nav = (
@@ -1569,6 +1599,16 @@ fn handle_sdl_event(
                 )
             {
                 pacer.request_redraw();
+            }
+
+            if let Some(code) = sdl_keycode_to_name(kc) {
+                let key = DeferredCanvasKey::Up(code, timestamp / 1_000_000);
+                if input.pending_wintab_mouse_downs.iter().any(Option::is_some) {
+                    // Releases belong after the deferred pointer gesture and any queued key-down.
+                    input.pending_wintab_key_commands.push(key);
+                } else if key.apply(ctrl, vw, vh) {
+                    pacer.request_redraw();
+                }
             }
 
             let modifiers = current_egui_modifiers(
@@ -2753,11 +2793,9 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
     ctrl.refresh_navigator_thumbnail();
     ctrl.refresh_bridge_export_cache();
 
-    let mut ui_state = UiRuntimeState {
-        left_dock_width: ctrl.left_dock_width_pref(),
-        right_dock_width: ctrl.right_dock_width_pref(),
-        ..UiRuntimeState::default()
-    };
+    let mut ui_state = UiRuntimeState::default();
+    ui_state.left_dock_width = ctrl.left_dock_width_pref();
+    ui_state.right_dock_width = ctrl.right_dock_width_pref();
     sync_ui_textures(&egui_ctx, &mut ui_state, &ctrl);
     let mut last_normal_window_rect: Option<(i32, i32, u32, u32)> = startup_prefs
         .window_geometry
@@ -3072,7 +3110,7 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
             let m = query_window_metrics(&window);
             let menu_vm = ctrl.view_model_for_frame(false);
             for cmd in pending_menu_cmds {
-                if let Some(act) = resolve_menu_command(cmd, &menu_vm, &ui_state) {
+                if let Some(act) = resolve_menu_command(cmd, &menu_vm, &mut ui_state) {
                     ctrl.apply_action(act, m.logical_w, m.logical_h);
                 }
             }
@@ -4804,6 +4842,26 @@ mod tests {
     }
 
     #[test]
+    fn shift_g_held_during_pointer_down_starts_lasso_fill() {
+        let mut ctrl = StudioController::new();
+        let mut input = DesktopInputState {
+            shift_held: true,
+            ..Default::default()
+        };
+        assert!(ctrl.handle_key_down_chord(KeyChord::shift(KeyCodeName::G), 10, 1280.0, 800.0));
+        assert_eq!(ctrl.active_tool(), ActiveTool::LassoFill);
+
+        begin_primary_canvas_gesture(
+            320.0, 240.0, 20.0, 0.75, 1280.0, 800.0, &mut ctrl, &mut input,
+        );
+        assert!(ctrl.selection_drag_active());
+        assert!(!ctrl.handle_key_up_code(KeyCodeName::G, 30));
+        assert!(ctrl.cancel_selection_drag());
+        assert_eq!(ctrl.active_tool(), ActiveTool::Pen);
+        assert!(!ctrl.has_unsaved_changes());
+    }
+
+    #[test]
     fn cancel_egui_mouse_presses_releases_drag_without_jumping_slider() {
         let ctx = egui::Context::default();
         let mut input = DesktopInputState {
@@ -4997,15 +5055,20 @@ mod tests {
         input.pending_wintab_mouse_downs[WintabMouseButton::Left.index()] = Some(pending);
         input
             .pending_wintab_key_commands
-            .push(KeyCommand::ToolEraser);
-        input.pending_wintab_key_commands.push(KeyCommand::Undo);
+            .push(DeferredCanvasKey::Down(KeyChord::plain(KeyCodeName::E), 40));
+        input
+            .pending_wintab_key_commands
+            .push(DeferredCanvasKey::Up(KeyCodeName::E, 90));
+        input
+            .pending_wintab_key_commands
+            .push(DeferredCanvasKey::Repeat(KeyCommand::Undo));
 
         // Shortcuts stay queued while the deferred click is still unresolved.
         assert!(!flush_pending_wintab_key_commands_if_ready(
             1280.0, 720.0, &mut ctrl, &mut input
         ));
         assert_eq!(ctrl.tool(), ActiveTool::Pen);
-        assert_eq!(input.pending_wintab_key_commands.len(), 2);
+        assert_eq!(input.pending_wintab_key_commands.len(), 3);
 
         let resolved = input.pending_wintab_mouse_downs[WintabMouseButton::Left.index()]
             .take()
@@ -5037,7 +5100,7 @@ mod tests {
         );
         input
             .pending_wintab_key_commands
-            .push(KeyCommand::ToolEraser);
+            .push(DeferredCanvasKey::Down(KeyChord::plain(KeyCodeName::E), 60));
 
         let _ = reset_active_pen_state(
             &egui_ctx, &mut ctrl, &mut input, 1280.0, 720.0, 50, true, true,

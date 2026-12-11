@@ -3,11 +3,22 @@ use std::collections::HashMap;
 use saier_brush::BrushTextureKind;
 use saier_command::{AuthorKind, DocumentStore, KernelCommand, TileDelta};
 use saier_scene::{
-    f32_to_u16, u16_to_f32, NodeId, SelectionMask, TileBuffer, TileCoord, TILE_SIZE,
+    f32_to_u16, u16_to_f32, NodeContent, NodeId, SelectionMask, TileBuffer, TileCoord, TILE_SIZE,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::theme::{ThemeRegistry, ThemeSpec};
+
+/// Staged brush-pack preset request emitted by a plugin and applied by the controller
+/// only *after* saving the outgoing tool profile and switching to the target tool.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct BrushPackPresetRequest {
+    pub tool_id: &'static str,
+    pub texture: BrushTextureKind,
+    pub strength: f32,
+    pub dilution: Option<f32>,
+    pub persistence: Option<f32>,
+}
 
 /// Capability class declared by a [`StudioPlugin`] manifest.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -43,41 +54,28 @@ pub struct PluginHost<'a> {
     store: &'a mut DocumentStore,
     active_layer: NodeId,
     selection: Option<&'a SelectionMask>,
-    brush_texture: &'a mut BrushTextureKind,
-    brush_texture_strength: &'a mut f32,
-    watercolor_dilution: &'a mut f32,
-    watercolor_persistence: &'a mut f32,
-    requested_tool_id: Option<&'static str>,
+    pending_brush_pack: Option<BrushPackPresetRequest>,
     committed_tiles: bool,
 }
 
 impl<'a> PluginHost<'a> {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         store: &'a mut DocumentStore,
         active_layer: NodeId,
         selection: Option<&'a SelectionMask>,
-        brush_texture: &'a mut BrushTextureKind,
-        brush_texture_strength: &'a mut f32,
-        watercolor_dilution: &'a mut f32,
-        watercolor_persistence: &'a mut f32,
     ) -> Self {
         Self {
             store,
             active_layer,
             selection,
-            brush_texture,
-            brush_texture_strength,
-            watercolor_dilution,
-            watercolor_persistence,
-            requested_tool_id: None,
+            pending_brush_pack: None,
             committed_tiles: false,
         }
     }
 
     #[must_use]
-    pub const fn requested_tool_id(&self) -> Option<&'static str> {
-        self.requested_tool_id
+    pub const fn pending_brush_pack(&self) -> Option<BrushPackPresetRequest> {
+        self.pending_brush_pack
     }
 
     #[must_use]
@@ -85,7 +83,8 @@ impl<'a> PluginHost<'a> {
         self.committed_tiles
     }
 
-    /// Configures active brush texture & optional watercolor dynamics from a brush-pack plugin.
+    /// Stages a brush-pack preset so the controller can save the outgoing tool profile first,
+    /// switch tools cleanly, and then apply texture/watercolor parameters to the target tool.
     pub fn apply_brush_pack_preset(
         &mut self,
         tool_id: &'static str,
@@ -94,15 +93,13 @@ impl<'a> PluginHost<'a> {
         dilution: Option<f32>,
         persistence: Option<f32>,
     ) {
-        self.requested_tool_id = Some(tool_id);
-        *self.brush_texture = texture;
-        *self.brush_texture_strength = strength.clamp(0.0, 1.0);
-        if let Some(d) = dilution {
-            *self.watercolor_dilution = d.clamp(0.0, 1.0);
-        }
-        if let Some(p) = persistence {
-            *self.watercolor_persistence = p.clamp(0.0, 0.98);
-        }
+        self.pending_brush_pack = Some(BrushPackPresetRequest {
+            tool_id,
+            texture,
+            strength: strength.clamp(0.0, 1.0),
+            dilution: dilution.map(|d| d.clamp(0.0, 1.0)),
+            persistence: persistence.map(|p| p.clamp(0.0, 0.98)),
+        });
     }
 
     /// Applies a per-pixel linear premultiplied filter to the active raster layer (respecting active selection),
@@ -122,7 +119,10 @@ impl<'a> PluginHost<'a> {
         let Some(node) = snap.node(self.active_layer) else {
             return Err("找不到当前活动图层".to_owned());
         };
-        let Some(tiles) = node.tiles() else {
+        if node.locked {
+            return Err("图层已锁定，无法应用滤镜".to_owned());
+        }
+        let NodeContent::Raster { tiles } = &node.content else {
             return Err("当前图层不是栅格图层，请先切换到栅格图层".to_owned());
         };
         if tiles.is_empty() {
@@ -446,5 +446,214 @@ impl StudioPlugin for SaierStudioPackPlugin {
             }
             other => Err(format!("未知插件动作: {other}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use saier_command::{NodeKind, NodePropsPatch, TreeOp};
+    use saier_scene::{f32_to_u16, ColorProfile, NodeContent, SemanticMeta};
+
+    fn make_store_with_white_and_black_pixels() -> (DocumentStore, NodeId) {
+        let mut store = DocumentStore::new(256, 256, ColorProfile::default());
+        let root_id = store.snapshot("main").unwrap().root_id;
+        let layer_id = store.alloc_node_id();
+        store
+            .commit(
+                "main",
+                "create layer",
+                AuthorKind::Human,
+                KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                    id: layer_id,
+                    parent: root_id,
+                    index: None,
+                    name: "Layer 1".to_owned(),
+                    kind: NodeKind::Raster,
+                    semantic: SemanticMeta::default(),
+                }),
+            )
+            .unwrap();
+        let mut buf = TileBuffer::new_empty();
+        // White paper background pixel at (0, 0)
+        buf.set_pixel(0, 0, [f32_to_u16(1.0); 4]);
+        // Black ink pixel at (1, 0)
+        buf.set_pixel(1, 0, [0, 0, 0, f32_to_u16(1.0)]);
+        let tid = store.pool_mut().insert(buf);
+        store
+            .commit(
+                "main",
+                "seed pixels",
+                AuthorKind::Human,
+                KernelCommand::PatchRasterTiles {
+                    layer_id,
+                    deltas: vec![TileDelta {
+                        coord: TileCoord::from_pixel(0, 0),
+                        before: None,
+                        after: tid,
+                    }],
+                    source_meta: None,
+                },
+            )
+            .unwrap();
+        (store, layer_id)
+    }
+
+    #[test]
+    fn plugin_raster_transform_rejects_locked_layer() {
+        let (mut store, layer_id) = make_store_with_white_and_black_pixels();
+        store
+            .commit(
+                "main",
+                "lock layer",
+                AuthorKind::Human,
+                KernelCommand::MutateSceneTree(TreeOp::SetNodeProps {
+                    node_id: layer_id,
+                    patch: NodePropsPatch {
+                        locked: Some(true),
+                        ..Default::default()
+                    },
+                }),
+            )
+            .unwrap();
+        let head_before = store.head_commit_id("main").unwrap();
+
+        let mut registry = PluginRegistry::new();
+        let mut themes = ThemeRegistry::default();
+        register_builtin_plugins(&mut registry, &mut themes);
+
+        let mut host = PluginHost::new(&mut store, layer_id, None);
+        let res = registry.execute("sai2_line_extract", "luminance_to_alpha", &mut host);
+        assert!(res.is_err(), "locked layer must reject plugin pixel writes");
+        assert!(!host.did_commit_tiles());
+        assert_eq!(store.head_commit_id("main").unwrap(), head_before);
+    }
+
+    #[test]
+    fn plugin_raster_transform_rejects_vector_layer_with_cached_tiles() {
+        let mut store = DocumentStore::new(256, 256, ColorProfile::default());
+        let root_id = store.snapshot("main").unwrap().root_id;
+        let vec_id = store.alloc_node_id();
+        store
+            .commit(
+                "main",
+                "create vector layer",
+                AuthorKind::Human,
+                KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                    id: vec_id,
+                    parent: root_id,
+                    index: None,
+                    name: "Vector 1".to_owned(),
+                    kind: NodeKind::Vector,
+                    semantic: SemanticMeta::default(),
+                }),
+            )
+            .unwrap();
+        // Seed a non-empty cached raster tile onto the vector layer so the old `node.tiles()` check
+        // would have scanned and attempted to patch it if the `NodeContent::Raster` guard regressed.
+        let mut cached = TileBuffer::new_empty();
+        cached.set_pixel(0, 0, [f32_to_u16(1.0); 4]);
+        let cached_tid = store.pool_mut().insert(cached);
+        store
+            .commit(
+                "main",
+                "seed vector cached tile",
+                AuthorKind::Human,
+                KernelCommand::MutateVectorStrokes {
+                    layer_id: vec_id,
+                    ops: Vec::new(),
+                    tile_deltas: vec![TileDelta {
+                        coord: TileCoord::from_pixel(0, 0),
+                        before: None,
+                        after: cached_tid,
+                    }],
+                },
+            )
+            .unwrap();
+        let snap_before = store.snapshot("main").unwrap();
+        assert!(
+            snap_before
+                .node(vec_id)
+                .unwrap()
+                .tiles()
+                .is_some_and(|t| !t.is_empty()),
+            "vector layer must have a non-empty cached tile before running plugin"
+        );
+        let head_before = store.head_commit_id("main").unwrap();
+
+        let mut registry = PluginRegistry::new();
+        let mut themes = ThemeRegistry::default();
+        register_builtin_plugins(&mut registry, &mut themes);
+
+        let mut host = PluginHost::new(&mut store, vec_id, None);
+        let res = registry.execute("sai2_line_extract", "luminance_to_alpha", &mut host);
+        assert!(res.is_err(), "vector layer must be rejected upfront");
+        assert!(!host.did_commit_tiles());
+        assert_eq!(store.head_commit_id("main").unwrap(), head_before);
+    }
+
+    #[test]
+    fn brush_pack_plugin_stages_preset_request_without_mutating_outgoing_tool() {
+        let (mut store, layer_id) = make_store_with_white_and_black_pixels();
+        let mut registry = PluginRegistry::new();
+        let mut themes = ThemeRegistry::default();
+        register_builtin_plugins(&mut registry, &mut themes);
+
+        let mut host = PluginHost::new(&mut store, layer_id, None);
+        let res = registry.execute(
+            "saier_studio_pack",
+            "preset_cold_press_watercolor",
+            &mut host,
+        );
+        assert!(res.is_ok());
+        let staged = host.pending_brush_pack().expect("staged preset");
+        assert_eq!(staged.tool_id, "watercolor");
+        assert_eq!(staged.texture, BrushTextureKind::WatercolorColdPress);
+        assert!((staged.strength - 0.55).abs() < 1e-6);
+        assert_eq!(staged.dilution, Some(0.42));
+        assert_eq!(staged.persistence, Some(0.82));
+    }
+
+    #[test]
+    fn luminance_to_alpha_extracts_ink_and_is_undoable() {
+        let (mut store, layer_id) = make_store_with_white_and_black_pixels();
+        let mut registry = PluginRegistry::new();
+        let mut themes = ThemeRegistry::default();
+        register_builtin_plugins(&mut registry, &mut themes);
+
+        let mut host = PluginHost::new(&mut store, layer_id, None);
+        let res = registry.execute("sai2_line_extract", "luminance_to_alpha", &mut host);
+        assert!(res.is_ok(), "expected ok, got {res:?}");
+        assert!(host.did_commit_tiles());
+
+        let snap = store.snapshot("main").unwrap();
+        let NodeContent::Raster { tiles } = &snap.node(layer_id).unwrap().content else {
+            panic!("expected raster layer");
+        };
+        let tid = tiles.get(&TileCoord::from_pixel(0, 0)).copied().unwrap();
+        let buf = store.pool().get(tid).unwrap();
+        assert_eq!(
+            buf.get_pixel(0, 0)[3],
+            0,
+            "white paper must become transparent"
+        );
+        assert_eq!(
+            buf.get_pixel(1, 0)[3],
+            f32_to_u16(1.0),
+            "black ink must remain opaque"
+        );
+
+        let _ = store.undo("main").unwrap();
+        let snap_after_undo = store.snapshot("main").unwrap();
+        let NodeContent::Raster { tiles } = &snap_after_undo.node(layer_id).unwrap().content else {
+            panic!("expected raster layer");
+        };
+        let tid = tiles.get(&TileCoord::from_pixel(0, 0)).copied().unwrap();
+        let buf = store.pool().get(tid).unwrap();
+        assert_eq!(
+            buf.get_pixel(0, 0)[3],
+            f32_to_u16(1.0),
+            "undo must restore white background"
+        );
     }
 }

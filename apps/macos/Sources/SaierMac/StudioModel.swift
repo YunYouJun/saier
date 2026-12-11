@@ -501,6 +501,57 @@ struct MacCustomTipItem: Identifiable, Codable, Equatable, Sendable {
     let name: String
 }
 
+struct MacPluginActionView: Codable, Hashable, Identifiable, Sendable {
+    var id: String = ""
+    var label: String = ""
+    var description: String = ""
+}
+
+struct MacPluginView: Codable, Hashable, Identifiable, Sendable {
+    var id: String = ""
+    var name: String = ""
+    var version: String = ""
+    var author: String = ""
+    var description: String = ""
+    var capabilities: [String] = []
+    var enabled: Bool = true
+    var actions: [MacPluginActionView] = []
+}
+
+struct MacUpdateView: Codable, Equatable, Sendable {
+    var currentVersion: String = "0.1.0"
+    var autoCheckUpdates: Bool = true
+    var status: String = "idle"
+    var latestVersion: String? = nil
+    var tag: String? = nil
+    var publishedAt: String? = nil
+    var releaseUrl: String? = nil
+    var assetName: String? = nil
+    var assetSizeLabel: String? = nil
+    var installerPath: String? = nil
+    var error: String? = nil
+    var showBanner: Bool = false
+
+    var isBusy: Bool {
+        status == "checking" || status == "downloading"
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case currentVersion = "current_version"
+        case autoCheckUpdates = "auto_check_updates"
+        case status
+        case latestVersion = "latest_version"
+        case tag
+        case publishedAt = "published_at"
+        case releaseUrl = "release_url"
+        case assetName = "asset_name"
+        case assetSizeLabel = "asset_size_label"
+        case installerPath = "installer_path"
+        case error
+        case showBanner = "show_banner"
+    }
+}
+
 struct MacStudioSnapshot: Codable, Equatable, Sendable {
     var revision: UInt64 = 0
     var locale: String = "zh-CN"
@@ -709,10 +760,22 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
     var impastoLightingSpecular: Float = 0.65
     var hasDryableWetMedia: Bool = false
     private var workspaceLayoutRaw: MacWorkspaceLayout? = nil
+    private var pluginsRaw: [MacPluginView]? = nil
+    private var updateRaw: MacUpdateView? = nil
 
     var workspaceLayout: MacWorkspaceLayout {
         get { workspaceLayoutRaw ?? .defaultLayout }
         set { workspaceLayoutRaw = newValue }
+    }
+
+    var plugins: [MacPluginView] {
+        get { pluginsRaw ?? [] }
+        set { pluginsRaw = newValue }
+    }
+
+    var update: MacUpdateView {
+        get { updateRaw ?? MacUpdateView() }
+        set { updateRaw = newValue }
     }
 
     enum CodingKeys: String, CodingKey {
@@ -917,6 +980,8 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
         case impastoLightingSpecular = "impasto_lighting_specular"
         case hasDryableWetMedia = "has_dryable_wet_media"
         case workspaceLayoutRaw = "workspace_layout"
+        case pluginsRaw = "plugins"
+        case updateRaw = "update"
     }
 }
 
@@ -1414,7 +1479,8 @@ final class StudioModel {
             || snapshot.aiCleanupRunning
             || snapshot.proposalInkingAnimProgress != nil
             || snapshot.blenderBridge.running
-            || snapshot.blenderBridge.installInProgress else { return }
+            || snapshot.blenderBridge.installInProgress
+            || snapshot.update.isBusy else { return }
         if saier_studio_poll_background(handle) {
             syncFromEngine(force: true)
             onRequestRender?()
@@ -3322,6 +3388,25 @@ final class StudioModel {
     func setSymmetryMode(_ mode: String) { dispatch(["type": "set_symmetry_mode", "mode": mode]) }
     func setSymmetryRadialCount(_ count: UInt8) { dispatch(["type": "set_symmetry_radial_count", "count": Int(count)]) }
     func setRulerMode(_ mode: String) { dispatch(["type": "set_ruler_mode", "mode": mode]) }
+
+    func maybeStartStartupUpdateCheck() { dispatch(["type": "maybe_start_startup_update_check"]) }
+    func setAutoCheckUpdates(_ enabled: Bool, persist: Bool = true) {
+        dispatch(["type": "set_auto_check_updates", "enabled": enabled, "persist": persist])
+    }
+    func checkForUpdates() { dispatch(["type": "check_for_updates"]) }
+    func downloadUpdate() { dispatch(["type": "download_update"]) }
+    func launchDownloadedUpdate() { dispatch(["type": "launch_downloaded_update"]) }
+    func dismissUpdateBanner() { dispatch(["type": "dismiss_update_banner"]) }
+    func skipUpdateVersion(_ version: String, persist: Bool = true) {
+        dispatch(["type": "skip_update_version", "version": version, "persist": persist])
+    }
+
+    func runPluginAction(pluginId: String, actionId: String) {
+        dispatch(["type": "run_plugin_action", "plugin_id": pluginId, "action_id": actionId])
+    }
+    func togglePluginEnabled(_ pluginId: String) {
+        dispatch(["type": "toggle_plugin_enabled", "plugin_id": pluginId])
+    }
 
     func setSelectionOp(_ op: String) { dispatch(["type": "set_selection_op", "op": op]) }
     func selectAll() { dispatch(["type": "select_all"]) }

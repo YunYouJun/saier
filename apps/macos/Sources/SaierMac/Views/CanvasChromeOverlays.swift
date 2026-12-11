@@ -1068,6 +1068,112 @@ struct AnimationTimelineFloatingBar: View {
     }
 }
 
+struct UpdateBannerView: View {
+    var registry: WorkspaceRegistry
+    var isZh: Bool
+
+    var body: some View {
+        let upd = registry.currentUpdateState
+
+        if upd.showBanner {
+            HStack(spacing: MacSpacing.sm) {
+                switch upd.status {
+                case "downloading":
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(
+                        L10n.pick(
+                            isZh,
+                            "正在下载更新 v\(upd.latestVersion ?? "")…",
+                            "Downloading update v\(upd.latestVersion ?? "")…"
+                        )
+                    )
+                    .font(MacTypography.captionMedium)
+                    .lineLimit(1)
+
+                case "ready_to_install":
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(MacSurfaceRole.statusPositive)
+                    Text(
+                        L10n.pick(
+                            isZh,
+                            "更新 v\(upd.latestVersion ?? "") 已下载（SHA-256 校验通过）",
+                            "Update v\(upd.latestVersion ?? "") downloaded (SHA-256 verified)"
+                        )
+                    )
+                    .font(MacTypography.captionMedium)
+                    .lineLimit(1)
+                    Button(L10n.pick(isZh, "打开安装包", "Install Update")) {
+                        registry.launchDownloadedUpdate()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+
+                case "failed":
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(MacSurfaceRole.statusWarning)
+                    Text(upd.error ?? L10n.pick(isZh, "检查更新失败", "Update failed"))
+                        .font(MacTypography.caption)
+                        .lineLimit(1)
+                    Button(L10n.pick(isZh, "重试", "Retry")) {
+                        registry.checkForUpdates()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                default:
+                    Image(systemName: "arrow.down.circle.fill")
+                        .foregroundStyle(Color.accentColor)
+                    let ver = upd.latestVersion ?? ""
+                    let sizeSuffix = upd.assetSizeLabel.map { " (\($0))" } ?? ""
+                    Text(
+                        L10n.pick(
+                            isZh,
+                            "发现新版本 v\(ver)\(sizeSuffix)",
+                            "Update available: v\(ver)\(sizeSuffix)"
+                        )
+                    )
+                    .font(MacTypography.captionMedium)
+                    .lineLimit(1)
+                    if upd.assetName != nil {
+                        Button(L10n.pick(isZh, "下载更新", "Download")) {
+                            registry.downloadUpdate()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    } else if let urlStr = upd.releaseUrl, let url = URL(string: urlStr) {
+                        Button(L10n.pick(isZh, "前往下载", "View Release")) {
+                            NSWorkspace.shared.open(url)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                    if let verStr = upd.latestVersion, !verStr.isEmpty {
+                        Button(L10n.pick(isZh, "跳过此版本", "Skip")) {
+                            registry.skipUpdateVersion(verStr)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+
+                Button {
+                    registry.dismissUpdateBanner()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+                .help(L10n.pick(isZh, "关闭提示", "Dismiss"))
+            }
+            .padding(.horizontal, MacSpacing.md)
+            .padding(.vertical, MacSpacing.sm)
+            .macFloatingSurface(in: Capsule())
+        }
+    }
+}
+
 struct RecoveryBannerView: View {
     var model: StudioModel
 

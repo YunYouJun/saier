@@ -55,6 +55,7 @@ private struct DocumentWindowRootView: View {
             }
             registry.register(id: windowID, model: activeModel)
             activeModel.startAppearanceObservation()
+            registry.triggerStartupUpdateCheckIfNeeded(using: activeModel, windowID: windowID)
         }
     }
 }
@@ -67,6 +68,14 @@ private struct WorkspaceCommands: Commands {
         let model = registry.activeModel
         let isZh = model?.isZh ?? registry.isZh
         let snap = model?.snapshot ?? MacStudioSnapshot()
+
+        CommandGroup(after: .appInfo) {
+            Divider()
+            Button(L10n.pick(isZh, "检查更新…", "Check for Updates…")) {
+                registry.checkForUpdates()
+            }
+            .disabled(registry.updateCoordinator == nil || registry.currentUpdateState.isBusy)
+        }
 
         CommandGroup(replacing: .newItem) {
             Button(L10n.pick(isZh, "新建文档窗口", "New Document Window")) {
@@ -445,6 +454,23 @@ private struct WorkspaceCommands: Commands {
                 model?.applyOutlineStroke(widthPx: 2.0, color: .black)
             }
             .disabled(model == nil)
+
+            if !snap.plugins.isEmpty {
+                Divider()
+                Menu(L10n.pick(isZh, "扩展与线稿动作", "Plugin Actions")) {
+                    ForEach(snap.plugins) { plugin in
+                        Section(plugin.name) {
+                            ForEach(plugin.actions) { action in
+                                Button(action.label) {
+                                    model?.runPluginAction(pluginId: plugin.id, actionId: action.id)
+                                }
+                                .disabled(model == nil || !plugin.enabled)
+                            }
+                        }
+                    }
+                }
+                .disabled(model == nil)
+            }
         }
 
         CommandMenu(L10n.pick(isZh, "视图", "View")) {

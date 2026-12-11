@@ -16,6 +16,7 @@ export interface AppReleaseAsset {
 export interface ReleaseDownloadEntry {
   key: string
   platform: DesktopPlatform | 'addon'
+  shell?: 'native' | 'sdl3'
   format: string
   asset: AppReleaseAsset
   secondaryAsset?: AppReleaseAsset
@@ -183,12 +184,12 @@ export function pickRecommendedAsset(
 ): AppReleaseAsset | null {
   const { assets } = manifest
   if (platform === 'macos')
-    return assets.macosArm64Dmg ?? assets.macosArm64Zip ?? assets.macosX64Dmg ?? null
+    return assets.macosNativeArm64Dmg ?? assets.macosNativeArm64Zip ?? assets.macosArm64Dmg ?? assets.macosArm64Zip ?? assets.macosX64Dmg ?? null
   if (platform === 'windows')
     return assets.windowsX64Installer ?? assets.windowsX64Exe ?? assets.windowsX64Zip ?? assets.windowsArm64Zip ?? null
   if (platform === 'linux')
     return assets.linuxX64AppImage ?? assets.linuxX64Cli ?? null
-  return assets.macosArm64Dmg ?? assets.windowsX64Installer ?? assets.windowsX64Zip ?? null
+  return assets.macosNativeArm64Dmg ?? assets.macosArm64Dmg ?? assets.windowsX64Installer ?? assets.windowsX64Zip ?? null
 }
 
 export function listReleaseDownloads(manifest: AppReleaseManifestV1): ReleaseDownloadsListing {
@@ -196,16 +197,39 @@ export function listReleaseDownloads(manifest: AppReleaseManifestV1): ReleaseDow
   const desktop: ReleaseDownloadEntry[] = []
   const extras: ReleaseDownloadEntry[] = []
 
-  const macPrimary = assets.macosArm64Dmg ?? assets.macosArm64Zip ?? assets.macosX64Dmg
+  const hasNativeMac = Boolean(assets.macosNativeArm64Dmg || assets.macosNativeArm64Zip)
+  const macPrimary = hasNativeMac
+    ? (assets.macosNativeArm64Dmg ?? assets.macosNativeArm64Zip)
+    : (assets.macosArm64Dmg ?? assets.macosArm64Zip ?? assets.macosX64Dmg)
   if (macPrimary) {
-    const macSecondary = assets.macosArm64Dmg && assets.macosArm64Zip ? assets.macosArm64Zip : undefined
+    const macSecondary = hasNativeMac
+      ? (assets.macosNativeArm64Dmg && assets.macosNativeArm64Zip ? assets.macosNativeArm64Zip : undefined)
+      : (assets.macosArm64Dmg && assets.macosArm64Zip ? assets.macosArm64Zip : undefined)
     desktop.push({
       key: 'macosArm64',
       platform: 'macos',
+      shell: hasNativeMac ? 'native' : 'sdl3',
       format: macPrimary.name.endsWith('.dmg') ? 'DMG' : 'ZIP',
       asset: macPrimary,
       ...(macSecondary ? { secondaryAsset: macSecondary } : {}),
     })
+  }
+
+  if (hasNativeMac) {
+    const macSdlPrimary = assets.macosArm64Dmg ?? assets.macosArm64Zip
+    if (macSdlPrimary) {
+      const macSdlSecondary = assets.macosArm64Dmg && assets.macosArm64Zip
+        ? assets.macosArm64Zip
+        : undefined
+      desktop.push({
+        key: 'macosSdlArm64',
+        platform: 'macos',
+        shell: 'sdl3',
+        format: macSdlPrimary.name.endsWith('.dmg') ? 'DMG' : 'ZIP',
+        asset: macSdlPrimary,
+        ...(macSdlSecondary ? { secondaryAsset: macSdlSecondary } : {}),
+      })
+    }
   }
 
   const winPrimary = assets.windowsX64Installer ?? assets.windowsX64Exe ?? assets.windowsX64Zip ?? assets.windowsArm64Zip

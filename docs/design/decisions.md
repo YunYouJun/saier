@@ -344,3 +344,26 @@ export function usePainter(painter: Painter) {
    - **Blender → Saier（Holdout 分层与光影通道）**：支持 Collection **Holdout 精准遮挡拆分**（`FG_*` 自动置于 2D 角色之上）、`ref_plane_depth_norm` 自动对齐深度切分阈值、以及 `Shadow/AO`（`Multiply`）与 `Emission`（`Screen`）光影融合通道回传。
 
 **非目标**：不在 `Saier Studio` 内自研通用 3D 网格光栅器、阴影贴图、材质节点编辑或 3D 骨骼编辑器。
+
+## D20 — 原生应用按需组件与声明式扩展边界 {#d20}
+
+> ✅ **已定（2026-12-11；经 Codex 架构审阅收口）**。执行跟踪见 [Studio Pro Roadmap · M11](./studio-pro-roadmap#m11)。
+
+**背景**：`Saier Studio` 原生主包当前维持极轻体量（约 8–10 MB），而未来离线 AI 模型权重（100 MB–4 GB+）、FFmpeg 全编解码器（30–90 MB）、Blender 3D 运行时（300 MB+）、大型漫画网点/高清纸纹/商业 CJK 字体包与冷门重格式解析器若直接打包进主程序，会彻底破坏轻量原生体验。另一方面，仓内同时维护 macOS 原生 SwiftUI（`apps/macos` + `saier-studio-ffi`）与跨平台 SDL3/egui 双桌面壳，且受 macOS Hardened Runtime / Library Validation 与 Windows SmartScreen 签名约束，不能贸然公开不稳定的进程内 C-ABI 动态库或过早引入重型第三方运行时。
+
+**决策（方案 E：官方按需组件 + 声明式资源/宏 + MCP 外部自动化）**：
+
+1. **拆分「体积瘦身」与「第三方代码插件」两个目标**：
+   - **主包边界**：保留原生笔刷引擎、内置 GPU 实时预览、文档历史与 OS 原生硬件视频编码（`avconvert` / `MediaFoundation`），严禁将百兆级模型权重、GPL 编解码器、重型第三方格式 C/C++ 库或大型素材/字体包塞入默认安装包。
+   - **第一方按需组件（Components）**：重体积功能以独立签名/校验的进程外组件形态按需下载至 `<app_data_dir>/components/`（复用 `.part` 流式下载 + SHA-256 校验、独立签名清单、原子激活与回滚、离线优雅回退），逐步统一托管 `FFmpeg`、`Blender`、未来离线 AI 推理引擎/权重、重格式转换器与大型资产包。
+   - **第三方首发扩展边界**：优先开放零崩溃风险且可跨 Web/原生共享的**声明式资产包**（`.saierbrush`、纸纹、主题、内置滤镜参数预设）、固定 `KernelCommand` 动作宏，以及用户主动启用的 `saier-mcp` 外部自动化协议。
+2. **四条必须遵守的架构红线**：
+   - **派发期固定 MVCC 基线**：异步扩展/组件任务必须在派发时锁死 `(document, base_commit, layer_id, selection, ROI + halo)`；验收时复查图层锁与并发改动，冲突则提示重算或另存新层，并由宿主以单步 `Transaction` 合并支持一键撤销。
+   - **`TilePool` 独占归属宿主**：单张 `256×256` 线性预乘 RGBA `u16` 瓦片占 512 KiB，跨进程/跨边界优先采用 ROI 与有界瓦片批次传输（显式约定端序、行跨度、工作色域与预乘 Alpha），由宿主校验像素后分配 `TileId`；仅在实测证明必要时再引入共享内存（SHM）。
+   - **进程隔离、图层锁与签名各自落地**：进程内动作必须通过与标准滤镜一致的图层锁与可编辑性校验；进程外任务必须限制输出/时长/资源并在取消时回收整棵进程树与临时文件；macOS 走 Developer ID + Hardened Runtime + Notarization，Windows 对安装器与可执行组件做 Authenticode 签名。
+   - **双壳受限原生表单**：Rust 内核仅下发版本化动作与有限参数表单描述（先支持数值、枚举、开关），由 SwiftUI 与 egui 各自以原生控件呈现；焦点与快捷键归宿主，工程文件仅持久化标准图层像素，卸载组件后文档仍可无损打开。
+
+**非目标 / 远期观察项**：
+
+- **不公开进程内稳定 C-ABI 动态库（`.dylib`/`.dll`）给第三方**（macOS 默认 Library Validation 要求同 Team ID 签名，且长期 ABI/内存所有权成本过高）。
+- **暂不引入内嵌脚本引擎（方案 D：Lua/Luau/QuickJS/Python）与第三方自定义 WGSL/WASM 运行时**：先以「固定命令宏 + `saier-mcp`」覆盖画师自动化与极客脚本需求；仅当社区出现大量需要条件循环与即时画布弹窗交互的真实用例，且 8K 画布峰值内存/帧时间 P95/P99 指标达标后，再评估在 D20 同一套 Rust 接口上薄挂轻脚本或 WASM。

@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct SettingsView: View {
@@ -27,8 +28,13 @@ struct SettingsView: View {
                     .tabItem {
                         Label(L10n.pick(isZh, "AI 协同", "AI Assist"), systemImage: "sparkles")
                     }
+
+                ExtensionsAndUpdatesSettingsTab(registry: registry, model: model)
+                    .tabItem {
+                        Label(L10n.pick(isZh, "扩展与更新", "Extensions & Updates"), systemImage: "puzzlepiece.extension")
+                    }
             }
-            .frame(width: 540, height: 500)
+            .frame(width: 580, height: 520)
             .padding(MacSpacing.lg)
             .preferredColorScheme(model.preferredColorScheme)
         } else {
@@ -703,5 +709,170 @@ private struct AiAssistSettingsTab: View {
             .padding(.horizontal, 7)
             .padding(.vertical, 2)
             .background(color.opacity(0.14), in: Capsule())
+    }
+}
+
+private struct ExtensionsAndUpdatesSettingsTab: View {
+    var registry: WorkspaceRegistry
+    var model: StudioModel
+
+    var body: some View {
+        let isZh = model.isZh
+        let snap = model.snapshot
+        let upd = registry.currentUpdateState
+
+        Form {
+            Section(L10n.pick(isZh, "软件更新", "Software Updates")) {
+                LabeledContent(L10n.pick(isZh, "当前版本", "Current Version")) {
+                    Text("v\(upd.currentVersion)")
+                        .font(MacTypography.monoCode)
+                }
+
+                Toggle(
+                    L10n.pick(isZh, "启动时自动检查更新", "Automatically check for updates on launch"),
+                    isOn: Binding(
+                        get: { upd.autoCheckUpdates },
+                        set: { registry.setAutoCheckUpdatesAll($0) }
+                    )
+                )
+
+                LabeledContent(L10n.pick(isZh, "更新状态", "Status")) {
+                    updateStatusView(upd: upd, isZh: isZh)
+                }
+
+                if let err = upd.error, !err.isEmpty, upd.status == "failed" {
+                    Text(err)
+                        .font(MacTypography.caption)
+                        .foregroundStyle(MacSurfaceRole.statusWarning)
+                        .textSelection(.enabled)
+                }
+
+                HStack(spacing: MacSpacing.sm) {
+                    Button(L10n.pick(isZh, "检查更新", "Check Now")) {
+                        registry.checkForUpdates()
+                    }
+                    .disabled(upd.isBusy)
+
+                    if upd.status == "available", upd.assetName != nil {
+                        Button(L10n.pick(isZh, "下载更新", "Download Update")) {
+                            registry.downloadUpdate()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    } else if upd.status == "ready_to_install" {
+                        Button(L10n.pick(isZh, "打开安装包", "Install Update")) {
+                            registry.launchDownloadedUpdate()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+
+                    if let urlStr = upd.releaseUrl, let url = URL(string: urlStr) {
+                        Button(L10n.pick(isZh, "查看发布说明", "Release Notes")) {
+                            NSWorkspace.shared.open(url)
+                        }
+                    }
+                }
+            }
+
+            Section(L10n.pick(isZh, "内置扩展与线稿动作", "Built-in Extensions & Actions")) {
+                if snap.plugins.isEmpty {
+                    Text(L10n.pick(isZh, "暂无可用扩展", "No extensions registered"))
+                        .font(MacTypography.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(snap.plugins) { plugin in
+                        VStack(alignment: .leading, spacing: MacSpacing.xs) {
+                            HStack(alignment: .center, spacing: MacSpacing.sm) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: MacSpacing.xs) {
+                                        Text(plugin.name)
+                                            .font(MacTypography.controlStrong)
+                                        Text("v\(plugin.version)")
+                                            .font(MacTypography.monoCode)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    if !plugin.description.isEmpty {
+                                        Text(plugin.description)
+                                            .font(MacTypography.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer(minLength: 8)
+                                Toggle(
+                                    plugin.name,
+                                    isOn: Binding(
+                                        get: { plugin.enabled },
+                                        set: { _ in model.togglePluginEnabled(plugin.id) }
+                                    )
+                                )
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .accessibilityLabel(plugin.name)
+                            }
+
+                            if !plugin.actions.isEmpty {
+                                HStack(spacing: MacSpacing.xs) {
+                                    ForEach(plugin.actions) { action in
+                                        Button(action.label) {
+                                            model.runPluginAction(pluginId: plugin.id, actionId: action.id)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                        .disabled(!plugin.enabled)
+                                        .help(action.description)
+                                    }
+                                }
+                                .padding(.top, 2)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    @ViewBuilder
+    private func updateStatusView(upd: MacUpdateView, isZh: Bool) -> some View {
+        switch upd.status {
+        case "checking":
+            HStack(spacing: MacSpacing.xs) {
+                ProgressView()
+                    .controlSize(.small)
+                Text(L10n.pick(isZh, "正在检查更新…", "Checking for updates…"))
+                    .font(MacTypography.caption)
+                    .foregroundStyle(.secondary)
+            }
+        case "downloading":
+            HStack(spacing: MacSpacing.xs) {
+                ProgressView()
+                    .controlSize(.small)
+                Text(L10n.pick(isZh, "正在下载并校验 SHA-256…", "Downloading & verifying SHA-256…"))
+                    .font(MacTypography.caption)
+                    .foregroundStyle(.secondary)
+            }
+        case "up_to_date":
+            Text(L10n.pick(isZh, "已是最新版本", "Up to date"))
+                .font(MacTypography.captionMedium)
+                .foregroundStyle(MacSurfaceRole.statusPositive)
+        case "available":
+            let ver = upd.latestVersion ?? ""
+            let size = upd.assetSizeLabel.map { " · \($0)" } ?? ""
+            Text(L10n.pick(isZh, "有新版本 v\(ver)\(size)", "v\(ver) available\(size)"))
+                .font(MacTypography.captionMedium)
+                .foregroundStyle(Color.accentColor)
+        case "ready_to_install":
+            Text(L10n.pick(isZh, "安装包已就绪", "Installer ready"))
+                .font(MacTypography.captionMedium)
+                .foregroundStyle(MacSurfaceRole.statusPositive)
+        case "failed":
+            Text(L10n.pick(isZh, "检查或下载失败", "Failed"))
+                .font(MacTypography.captionMedium)
+                .foregroundStyle(MacSurfaceRole.statusWarning)
+        default:
+            Text(L10n.pick(isZh, "就绪（旗舰 macOS 原生更新通道）", "Ready (Native macOS release channel)"))
+                .font(MacTypography.caption)
+                .foregroundStyle(.secondary)
+        }
     }
 }

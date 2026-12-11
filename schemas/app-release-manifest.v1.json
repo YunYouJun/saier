@@ -62,7 +62,7 @@
     },
     "assets": {
       "type": "object",
-      "description": "Platform-keyed downloadable artifacts (camelCase keys such as macosArm64Dmg, macosArm64Zip, windowsX64Installer, windowsX64Zip, linuxX64Cli, windowsX64Cli, blenderExtension).",
+      "description": "Platform-keyed downloadable artifacts (camelCase keys such as macosNativeArm64Dmg, macosNativeArm64Zip, macosArm64Dmg, macosArm64Zip, windowsX64Installer, windowsX64Zip, linuxX64Cli, windowsX64Cli, blenderExtension).",
       "additionalProperties": {
         "$ref": "#/$defs/ReleaseAsset"
       }

@@ -1529,10 +1529,51 @@ struct ClipboardBuffer {
     pixels: Vec<[u16; 4]>,
 }
 
+/// Tracks the numbers reserved by open untitled canvases across related studio controllers.
+#[derive(Default)]
+pub struct UntitledCanvasNumbers(Mutex<BTreeSet<u64>>);
+
+impl UntitledCanvasNumbers {
+    fn reserve(self: &Arc<Self>) -> UntitledCanvasNumber {
+        let mut used = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        let mut number = 1;
+        for &reserved in used.iter() {
+            if reserved != number {
+                break;
+            }
+            number += 1;
+        }
+        used.insert(number);
+        UntitledCanvasNumber {
+            pool: Arc::clone(self),
+            number,
+        }
+    }
+}
+
+struct UntitledCanvasNumber {
+    pool: Arc<UntitledCanvasNumbers>,
+    number: u64,
+}
+
+impl UntitledCanvasNumber {
+    fn title(&self, locale: Locale) -> String {
+        format!("{} {}", locale.pick("未命名", "Untitled"), self.number)
+    }
+}
+
+impl Drop for UntitledCanvasNumber {
+    fn drop(&mut self) {
+        let mut used = self.pool.0.lock().unwrap_or_else(|err| err.into_inner());
+        used.remove(&self.number);
+    }
+}
+
 struct DocumentTabSnapshot {
     id: u64,
     document_generation: u64,
     title: String,
+    untitled_number: Option<UntitledCanvasNumber>,
     canvas_w: u32,
     canvas_h: u32,
     current_project_path: Option<PathBuf>,
@@ -1578,7 +1619,8 @@ impl DocumentTabSnapshot {
     fn placeholder(
         id: u64,
         document_generation: u64,
-        title: String,
+        untitled_number: UntitledCanvasNumber,
+        locale: Locale,
         timelapse_enabled: bool,
     ) -> Self {
         let mut store = DocumentStore::new(
@@ -1593,7 +1635,8 @@ impl DocumentTabSnapshot {
         Self {
             id,
             document_generation,
-            title,
+            title: untitled_number.title(locale),
+            untitled_number: Some(untitled_number),
             canvas_w: 1,
             canvas_h: 1,
             current_project_path: None,
@@ -1625,6 +1668,17 @@ impl DocumentTabSnapshot {
             focused_ruler_layer: None,
             focus_transitions: HashMap::new(),
             last_sai2_import_report: None,
+        }
+    }
+
+    fn set_title_from_path(&mut self, path: &Path) {
+        if let Some(stem) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+        {
+            self.title = stem.to_owned();
+            self.untitled_number = None;
         }
     }
 }
@@ -3475,7 +3529,7 @@ pub struct StudioController {
     tabs: Vec<DocumentTabSnapshot>,
     active_tab_index: usize,
     next_tab_id: u64,
-    untitled_numbers: Arc<AtomicU64>,
+    untitled_numbers: Arc<UntitledCanvasNumbers>,
     gpu_engine: Option<Arc<GpuEngine>>,
     gpu_live_stroke_enabled: bool,
     gpu_live_stroke_active: bool,
@@ -3542,13 +3596,16 @@ impl StudioController {
 
     #[must_use]
     pub fn new_with_locale(locale: Locale) -> Self {
-        Self::new_with_untitled_numbers(locale, Arc::new(AtomicU64::new(1)))
+        Self::new_with_untitled_numbers(locale, Arc::new(UntitledCanvasNumbers::default()))
     }
 
     /// Creates a controller whose untitled document titles can share a sequence with other windows.
     /// Initialize the shared counter to 1 before creating the first window.
     #[must_use]
-    pub fn new_with_untitled_numbers(locale: Locale, untitled_numbers: Arc<AtomicU64>) -> Self {
+    pub fn new_with_untitled_numbers(
+        locale: Locale,
+        untitled_numbers: Arc<UntitledCanvasNumbers>,
+    ) -> Self {
         let mut store = DocumentStore::new(
             CANVAS_W,
             CANVAS_H,
@@ -3974,7 +4031,8 @@ impl StudioController {
             tabs: vec![DocumentTabSnapshot::placeholder(
                 1,
                 1,
-                Self::allocate_untitled_title(locale, &untitled_numbers),
+                untitled_numbers.reserve(),
+                locale,
                 true,
             )],
             active_tab_index: 0,
@@ -22208,11 +22266,7 @@ impl StudioController {
                 self.last_loaded_file_fingerprint = Some((pending.io_path.clone(), Some(new_fp)));
                 self.external_conflict_path = None;
                 if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
-                    if let Some(stem) = pending.display_path.file_stem().and_then(|s| s.to_str()) {
-                        if !stem.is_empty() {
-                            tab.title = stem.to_owned();
-                        }
-                    }
+                    tab.set_title_from_path(&pending.display_path);
                 }
                 self.last_saved_commit_id = pending.saved_commit_id;
                 if self.router.store().head_commit_id("main").ok() == pending.saved_commit_id {
@@ -22520,11 +22574,7 @@ impl StudioController {
                 self.bump_document_generation();
                 self.reset_document_bridge_state();
                 if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
-                    if let Some(stem) = display_path.file_stem().and_then(|s| s.to_str()) {
-                        if !stem.is_empty() {
-                            tab.title = stem.to_owned();
-                        }
-                    }
+                    tab.set_title_from_path(display_path);
                 }
                 self.last_saved_commit_id = self.router.store().head_commit_id("main").ok();
                 self.last_autosave_commit_id = self.last_saved_commit_id;
@@ -22722,11 +22772,7 @@ impl StudioController {
         self.bump_document_generation();
         self.reset_document_bridge_state();
         if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
-            if let Some(stem) = display_path.file_stem().and_then(|s| s.to_str()) {
-                if !stem.is_empty() {
-                    tab.title = stem.to_owned();
-                }
-            }
+            tab.set_title_from_path(display_path);
         }
         self.sync_canvas_dimensions_from_store();
         self.rotation_rad = 0.0;
@@ -23149,6 +23195,13 @@ impl StudioController {
     }
 
     fn reset_to_new_canvas(&mut self, width: u32, height: u32, viewport_w: f32, viewport_h: f32) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+            if tab.untitled_number.is_none() {
+                let number = self.untitled_numbers.reserve();
+                tab.title = number.title(self.locale);
+                tab.untitled_number = Some(number);
+            }
+        }
         self.clear_filter_preview();
         self.clear_fill_spread();
         remove_tab_autosave_files(
@@ -30471,9 +30524,11 @@ impl StudioController {
         self.refresh_bridge_export_cache();
     }
 
-    fn allocate_untitled_title(locale: Locale, numbers: &AtomicU64) -> String {
-        let number = numbers.fetch_add(1, Ordering::Relaxed);
-        format!("{} {number}", locale.pick("未命名", "Untitled"))
+    /// Releases title numbers when a closed workspace is retained to finish an update.
+    pub fn release_untitled_canvas_numbers(&mut self) {
+        for tab in &mut self.tabs {
+            tab.untitled_number = None;
+        }
     }
 
     fn new_document_tab(&mut self, width: u32, height: u32, viewport_w: f32, viewport_h: f32) {
@@ -30483,11 +30538,11 @@ impl StudioController {
         self.next_tab_id += 1;
         let placeholder_gen = self.next_document_generation;
         self.next_document_generation = self.next_document_generation.saturating_add(1);
-        let title = Self::allocate_untitled_title(self.locale, &self.untitled_numbers);
         self.tabs.push(DocumentTabSnapshot::placeholder(
             tab_id,
             placeholder_gen,
-            title,
+            self.untitled_numbers.reserve(),
+            self.locale,
             self.timelapse_enabled,
         ));
         self.active_tab_index = self.tabs.len() - 1;

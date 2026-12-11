@@ -119,6 +119,16 @@ private struct WorkspaceCommands: Commands {
             }
             .keyboardShortcut("o", modifiers: [.command])
 
+            Button(L10n.pick(isZh, "导入 PaintTool SAI 2 (.sai2)…", "Import PaintTool SAI 2 (.sai2)…")) {
+                model?.importSai2Panel()
+            }
+            .disabled(model == nil)
+
+            Button(L10n.pick(isZh, "导入图片为图层…", "Import Image as Layer…")) {
+                model?.importImageAsLayerPanel()
+            }
+            .disabled(model == nil)
+
             Menu(L10n.pick(isZh, "打开最近使用的项目", "Open Recent")) {
                 if snap.recentArtworks.isEmpty {
                     Text(L10n.pick(isZh, "暂无最近项目", "No Recent Items"))
@@ -167,6 +177,11 @@ private struct WorkspaceCommands: Commands {
             }
             .keyboardShortcut("s", modifiers: [.command])
             .disabled(model == nil)
+
+            Button(L10n.pick(isZh, "保存当前窗口的全部画布", "Save All Canvases in Window")) {
+                model?.saveAllDirtyTabs { _ in }
+            }
+            .disabled(model?.hasAnyUnsavedChanges != true)
 
             Button(L10n.pick(isZh, "另存为…", "Save As…")) {
                 model?.saveProjectAsPanel()
@@ -336,6 +351,9 @@ private struct WorkspaceCommands: Commands {
                     model?.addAdjustmentLayer(kind: "color_balance")
                 }
                 Divider()
+                Button(L10n.pick(isZh, "渐变映射", "Gradient Map")) {
+                    model?.addGradientMapLayer(MacGradientStop.neutral)
+                }
                 Button(L10n.pick(isZh, "渐变映射 · 赛博蓝", "Gradient Map · Cyber Blue")) {
                     model?.applyPosterGradientMapPreset("gradient_map_cyber_blue")
                 }
@@ -896,6 +914,7 @@ private struct WorkspaceCommands: Commands {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var registry: WorkspaceRegistry = WorkspaceRegistry.shared
+    private var isReviewingTermination = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -907,61 +926,110 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag {
-            registry.openNewWorkspaceWindow?()
-        }
-        return true
+        guard !flag, let openWindow = registry.openNewWorkspaceWindow else { return true }
+        openWindow()
+        // SwiftUI would otherwise open a second workspace for the same reopen event.
+        return false
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard registry.anyUnsavedChanges() else {
-            return .terminateNow
+        if isReviewingTermination {
+            return .terminateLater
         }
         let dirty = registry.dirtyModels()
-        let isZh = registry.isZh
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        if dirty.count == 1, let single = dirty.first {
-            alert.messageText = L10n.pick(
-                isZh,
-                "退出前是否保存「\(single.documentTitle)」？",
-                "Save changes to \"\(single.documentTitle)\" before quitting?"
-            )
-            alert.informativeText = L10n.pick(
-                isZh,
-                "如果不保存，自上次保存以来的绘制内容将会丢失。",
-                "Your unsaved changes will be lost if you don't save."
-            )
-        } else {
-            alert.messageText = L10n.pick(
-                isZh,
-                "有 \(dirty.count) 个文档尚未保存，是否保存？",
-                "You have \(dirty.count) documents with unsaved changes."
-            )
-            alert.informativeText = L10n.pick(
-                isZh,
-                "如果不保存，未保存的绘制内容将会丢失。",
-                "Your unsaved changes will be lost if you don't save."
-            )
-        }
-        alert.addButton(withTitle: L10n.pick(isZh, "全部保存", "Save All"))
-        alert.addButton(withTitle: L10n.cancel(isZh: isZh))
-        let dontSaveBtn = alert.addButton(withTitle: L10n.dontSave(isZh: isZh))
-        dontSaveBtn.hasDestructiveAction = true
-        switch alert.runModal() {
-        case .alertFirstButtonReturn:
-            registry.saveAllDirtyModels(dirty) { allSaved in
-                NSApp.reply(toApplicationShouldTerminate: allSaved)
-            }
-            return .terminateLater
-        case .alertThirdButtonReturn:
-            for model in dirty {
-                model.discardOwnedAutosaves()
-            }
+        guard !dirty.isEmpty else {
             return .terminateNow
-        default:
-            return .terminateCancel
         }
+
+        isReviewingTermination = true
+        NSApp.activate(ignoringOtherApps: true)
+
+        if dirty.count == 1, let single = dirty.first {
+            reviewDirtyModelsForTermination([single], usedDestinations: [])
+            return .terminateLater
+        }
+
+        let isZh = registry.isZh
+        let totalUnsavedDocs = dirty.reduce(0) { $0 + max($1.dirtyTabCount, 1) }
+        let anchorWindow = registry.activeModel?.hostWindow ?? dirty.first?.hostWindow ?? NSApp.keyWindow
+        if let anchorWindow {
+            if anchorWindow.isMiniaturized {
+                anchorWindow.deminiaturize(nil)
+            }
+            anchorWindow.makeKeyAndOrderFront(nil)
+        }
+
+        UnsavedChangesPrompt.presentMultiDocumentQuit(
+            documentCount: totalUnsavedDocs,
+            isZh: isZh,
+            anchorWindow: anchorWindow
+        ) { [weak self] action in
+            guard let self else { return }
+            switch action {
+            case .reviewChanges:
+                self.reviewDirtyModelsForTermination(dirty, usedDestinations: [])
+            case .discardChanges:
+                for model in dirty {
+                    model.discardOwnedAutosaves()
+                }
+                self.finishTermination(true)
+            case .cancel:
+                self.finishTermination(false)
+            }
+        }
+        return .terminateLater
+    }
+
+    private func reviewDirtyModelsForTermination(
+        _ remaining: [StudioModel],
+        usedDestinations: Set<String>
+    ) {
+        guard let current = remaining.first else {
+            finishTermination(true)
+            return
+        }
+        let tail = Array(remaining.dropFirst())
+        guard current.hasAnyUnsavedChanges else {
+            reviewDirtyModelsForTermination(tail, usedDestinations: usedDestinations)
+            return
+        }
+
+        let window = current.hostWindow ?? NSApp.keyWindow
+        if let window {
+            if window.isMiniaturized {
+                window.deminiaturize(nil)
+            }
+            window.makeKeyAndOrderFront(nil)
+        }
+
+        UnsavedChangesPrompt.present(
+            context: .quitSingle(title: current.documentTitle, dirtyTabCount: current.dirtyTabCount),
+            isZh: current.isZh,
+            window: window
+        ) { [weak self] action in
+            guard let self else { return }
+            switch action {
+            case .save:
+                current.saveAllDirtyTabs(usedDestinations: usedDestinations) { [weak self] saved, nextDestinations in
+                    guard let self else { return }
+                    if saved {
+                        self.reviewDirtyModelsForTermination(tail, usedDestinations: nextDestinations)
+                    } else {
+                        self.finishTermination(false)
+                    }
+                }
+            case .dontSave:
+                current.discardOwnedAutosaves()
+                self.reviewDirtyModelsForTermination(tail, usedDestinations: usedDestinations)
+            case .cancel:
+                self.finishTermination(false)
+            }
+        }
+    }
+
+    private func finishTermination(_ shouldTerminate: Bool) {
+        isReviewingTermination = false
+        NSApp.reply(toApplicationShouldTerminate: shouldTerminate)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

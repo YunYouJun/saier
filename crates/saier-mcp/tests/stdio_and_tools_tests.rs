@@ -6,7 +6,8 @@ use base64::Engine as _;
 
 use saier_command::{AuthorKind, DocumentStore, KernelCommand, NodeKind, TreeOp};
 use saier_mcp::{
-    decode_png_to_rgba, encode_rgba_to_png, serve_stdio, CanvasCaptureViewParams, McpToolRouter,
+    decode_png_to_rgba, encode_rgba_to_png, serve_stdio, serve_stdio_with_version,
+    CanvasCaptureViewParams, McpToolRouter,
 };
 use saier_scene::{ColorProfile, NodeContent, NodeId, SemanticMeta, SemanticRole};
 use saier_timelapse::{TimelapseConfig, TimelapseRecorder, TrajectoryRecorder};
@@ -138,8 +139,9 @@ fn mcp_stdio_server_full_session_and_all_tools() {
 
     let input_str: String = requests.iter().map(|v| format!("{v}\n")).collect();
     let mut output_buf = Vec::new();
-    serve_stdio(
+    serve_stdio_with_version(
         &mut router,
+        "0.3.0-rc.1",
         Cursor::new(input_str.into_bytes()),
         &mut output_buf,
     )
@@ -153,6 +155,10 @@ fn mcp_stdio_server_full_session_and_all_tools() {
 
     // 12 requests with ids (1 notification omitted).
     assert_eq!(responses.len(), 12);
+    assert_eq!(
+        responses[0]["result"]["serverInfo"]["version"],
+        "0.3.0-rc.1"
+    );
     assert_eq!(
         responses[1]["result"]["tools"].as_array().unwrap().len(),
         22

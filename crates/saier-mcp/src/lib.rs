@@ -7,7 +7,7 @@ pub mod tools;
 
 pub use render::{decode_png_to_rgba, downscale_rgba, draw_bounds_overlay, encode_rgba_to_png};
 pub use router::{McpError, McpToolRouter};
-pub use stdio_server::serve_stdio;
+pub use stdio_server::{serve_stdio, serve_stdio_with_version};
 pub use tools::{
     CanvasCaptureViewParams, CaptureViewResult, LayerKindInput, LayerMutateAction,
     LayerMutateParams, LayerMutateResult, PointerMoveParams, PointerMoveResult, ProjectIoAction,

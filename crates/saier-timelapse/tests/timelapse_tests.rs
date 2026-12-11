@@ -692,6 +692,7 @@ fn trajectory_replay_respects_layer_z_flood_fill_clear_and_commit_removal() {
             mask_bounds: None,
             mask_rle: None,
             mask_alpha_rle: None,
+            instant: false,
         },
     );
 
@@ -803,6 +804,7 @@ fn trajectory_replay_fill_spread_animation_progresses_smoothly() {
             mask_bounds: None,
             mask_rle: None,
             mask_alpha_rle: None,
+            instant: false,
         },
     );
 
@@ -914,6 +916,7 @@ fn recorded_flood_fill_honors_clip_roi_and_isolates_stray_lineart_seed() {
             mask_bounds: None,
             mask_rle: None,
             mask_alpha_rle: None,
+            instant: false,
         },
     );
 
@@ -965,6 +968,7 @@ fn trajectory_replay_honors_clipping_mask_blend_mode_opacity_and_lock_alpha() {
             mask_bounds: None,
             mask_rle: None,
             mask_alpha_rle: None,
+            instant: false,
         },
     );
     traj.set_last_layer_meta(RecordedLayerMeta::default());
@@ -1148,6 +1152,7 @@ fn trajectory_mp4_many_fills_followed_by_strokes_respects_target_duration_and_an
                 mask_bounds: Some([bx, by, 8, 6]),
                 mask_rle: Some(vec![0, 48]),
                 mask_alpha_rle: None,
+                instant: false,
             },
         );
     }

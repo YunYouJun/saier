@@ -1508,6 +1508,7 @@ impl McpToolRouter {
                     mask_bounds,
                     mask_rle,
                     mask_alpha_rle: None,
+                    instant: false,
                 },
             );
         }
@@ -1878,6 +1879,7 @@ impl McpToolRouter {
                         mask_bounds: Some(mask_bounds),
                         mask_rle: Some(mask_rle),
                         mask_alpha_rle,
+                        instant: false,
                     },
                 );
             }

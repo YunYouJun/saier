@@ -236,55 +236,6 @@ ${ICON_NAME_PLIST}
   <true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key>
   <true/>
-  <key>CFBundleDocumentTypes</key>
-  <array>
-    <dict>
-      <key>CFBundleTypeName</key>
-      <string>Saier Project</string>
-      <key>CFBundleTypeRole</key>
-      <string>Editor</string>
-      <key>LSHandlerRank</key>
-      <string>Owner</string>
-      <key>LSItemContentTypes</key>
-      <array>
-        <string>fun.yunle.saier.project</string>
-      </array>
-    </dict>
-    <dict>
-      <key>CFBundleTypeName</key>
-      <string>Raster &amp; Layered Image</string>
-      <key>CFBundleTypeRole</key>
-      <string>Editor</string>
-      <key>LSHandlerRank</key>
-      <string>Alternate</string>
-      <key>LSItemContentTypes</key>
-      <array>
-        <string>public.png</string>
-        <string>public.jpeg</string>
-        <string>com.adobe.photoshop-image</string>
-      </array>
-    </dict>
-  </array>
-  <key>UTExportedTypeDeclarations</key>
-  <array>
-    <dict>
-      <key>UTTypeIdentifier</key>
-      <string>fun.yunle.saier.project</string>
-      <key>UTTypeDescription</key>
-      <string>Saier Painting Project</string>
-      <key>UTTypeConformsTo</key>
-      <array>
-        <string>public.data</string>
-      </array>
-      <key>UTTypeTagSpecification</key>
-      <dict>
-        <key>public.filename-extension</key>
-        <array>
-          <string>saier</string>
-        </array>
-      </dict>
-    </dict>
-  </array>
 </dict>
 </plist>
 EOF
@@ -299,6 +250,7 @@ cat > "$EN_LPROJ_DIR/InfoPlist.strings" <<'EOF'
 "CFBundleDisplayName" = "Saier";
 EOF
 
+/usr/libexec/PlistBuddy -c "Merge \"$SCRIPT_DIR/macos-document-types.plist\"" "$CONTENTS_DIR/Info.plist"
 plutil -lint "$CONTENTS_DIR/Info.plist"
 plutil -lint "$ZH_LPROJ_DIR/InfoPlist.strings"
 plutil -lint "$EN_LPROJ_DIR/InfoPlist.strings"

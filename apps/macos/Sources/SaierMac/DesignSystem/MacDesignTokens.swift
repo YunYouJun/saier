@@ -75,6 +75,10 @@ enum MacSurfaceRole {
     static var statusWarning: Color {
         Color(nsColor: .systemOrange)
     }
+
+    static var statusDanger: Color {
+        Color(nsColor: .systemRed)
+    }
 }
 
 /// Floating chrome surface modifier:

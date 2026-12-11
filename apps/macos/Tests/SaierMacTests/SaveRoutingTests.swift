@@ -32,6 +32,51 @@ final class SaveRoutingTests: XCTestCase {
         try body(rootDir, appDataDir)
     }
 
+    func testOpeningProjectsKeepsExistingTabsAndFocusesAnAlreadyOpenProject() throws {
+        try withIsolatedEnvironment { tmpDir, _ in
+            let writer = StudioModel()
+            defer { writer.shutdown() }
+            let first = tmpDir.appendingPathComponent("first.saier")
+            let second = tmpDir.appendingPathComponent("second.saier")
+            writer.newCanvas(width: 96, height: 64)
+            XCTAssertTrue(writer.dispatch(["type": "save_project_as", "path": first.path]))
+            writer.newCanvas(width: 128, height: 80)
+            XCTAssertTrue(writer.dispatch(["type": "save_project_as", "path": second.path]))
+
+            let model = StudioModel()
+            defer { model.shutdown() }
+            model.openDocumentURLs([first])
+            XCTAssertEqual(model.snapshot.tabs.count, 1)
+            let firstID = try XCTUnwrap(model.snapshot.tabs.first?.id)
+            XCTAssertEqual(model.snapshot.currentProjectPath, first.path)
+            model.openDocumentURLs([second])
+            guard model.snapshot.tabs.count == 2 else {
+                return XCTFail("Opening a second project should keep the first tab")
+            }
+            XCTAssertEqual(model.snapshot.canvasWidth, 128)
+            XCTAssertTrue(model.dispatch(["type": "add_raster_layer"]))
+
+            model.openDocumentURLs([first])
+            XCTAssertEqual(model.snapshot.tabs.count, 2)
+            XCTAssertEqual(model.snapshot.tabs.first(where: \.active)?.id, firstID)
+            XCTAssertEqual(model.snapshot.canvasWidth, 96)
+            XCTAssertTrue(model.snapshot.tabs.contains { $0.title == "second" && $0.dirty })
+
+            let damaged = tmpDir.appendingPathComponent("damaged.saier")
+            try Data("invalid project".utf8).write(to: damaged)
+            model.openDocumentURLs([damaged])
+            XCTAssertEqual(model.snapshot.tabs.count, 2)
+            XCTAssertEqual(model.snapshot.currentProjectPath, first.path)
+
+            let image = tmpDir.appendingPathComponent("reference.png")
+            XCTAssertTrue(writer.dispatch(["type": "export_png_to", "path": image.path]))
+            model.openDocumentURLs([image])
+            XCTAssertEqual(model.snapshot.tabs.count, 3)
+            XCTAssertEqual(model.snapshot.tabs.first(where: \.active)?.title, "reference")
+            XCTAssertEqual(model.snapshot.canvasWidth, 128)
+        }
+    }
+
     func testPendingSavePanelSavesOriginatingTabAfterTabSwitch() throws {
         try withIsolatedEnvironment { tmpDir, _ in
             let model = StudioModel()
@@ -115,7 +160,7 @@ final class SaveRoutingTests: XCTestCase {
             XCTAssertNotNil(pendingComplete)
 
             // Simulate a native Open Files event replacing the clean document in the SAME tab (same tab id, new generation).
-            model.openProjectSafely(path: replacementPath.path)
+            model.openDocumentURLs([replacementPath])
             let replacedTab = try XCTUnwrap(model.snapshot.tabs.first)
             XCTAssertEqual(replacedTab.id, origTab.id)
             XCTAssertNotEqual(replacedTab.documentGeneration, origTab.documentGeneration)
@@ -294,7 +339,7 @@ final class SaveRoutingTests: XCTestCase {
             XCTAssertTrue(model.dispatch(["type": "new_canvas", "width": 512, "height": 512]))
 
             // 2. Open evicted stub: canvas must NOT switch until coordination completes.
-            model.openProjectSafely(path: stubURL.path)
+            model.openDocumentURLs([stubURL])
             XCTAssertEqual(model.cloudTransferStatus?.displayName, "evicted_canvas.saier")
             XCTAssertEqual(model.cloudTransferStatus?.kind, .downloadingDocument)
             XCTAssertEqual(model.snapshot.canvasWidth, 512)
@@ -311,7 +356,7 @@ final class SaveRoutingTests: XCTestCase {
 
             // 3. Cancel in-flight download -> status clears and late completion is ignored.
             XCTAssertTrue(model.dispatch(["type": "new_canvas", "width": 640, "height": 480]))
-            model.openProjectSafely(path: stubURL.path)
+            model.openDocumentURLs([stubURL])
             XCTAssertNotNil(model.cloudTransferStatus)
             model.cancelCloudTransfer()
             XCTAssertNil(model.cloudTransferStatus)
@@ -323,7 +368,7 @@ final class SaveRoutingTests: XCTestCase {
             XCTAssertFalse(FileManager.default.fileExists(atPath: stagedURL2.path))
 
             // 4. If tab becomes dirty while downloading, completion opens into a NEW tab instead of overwriting.
-            model.openProjectSafely(path: stubURL.path)
+            model.openDocumentURLs([stubURL])
             let tabsBefore = model.snapshot.tabs.count
             XCTAssertTrue(model.dispatch(["type": "add_raster_layer"]))
             XCTAssertTrue(model.snapshot.hasUnsavedChanges)

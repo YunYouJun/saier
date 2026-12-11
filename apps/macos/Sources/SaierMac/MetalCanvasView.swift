@@ -43,6 +43,7 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
     private var isPointerInsideCanvas = false
     private var isScrollZoomActive = false
     private var lastCursorPoint: CGPoint = .zero
+    private var pressedShortcutCodes: [UInt16: String] = [:]
 
     private var markedTextLen: Int = 0
     private var markedRangeInternal: NSRange = NSRange(location: NSNotFound, length: 0)
@@ -119,6 +120,24 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
 
     private func ensureOcclusionObserver() {
         guard occlusionObserver == nil, let window else { return }
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(canvasWindowDidResignKey(_:)),
+            name: NSWindow.didResignKeyNotification,
+            object: window
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(canvasWindowDidBecomeKey(_:)),
+            name: NSWindow.didBecomeKeyNotification,
+            object: window
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(canvasWindowDidChangeScreen(_:)),
+            name: NSWindow.didChangeScreenNotification,
+            object: window
+        )
         occlusionObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.didChangeOcclusionStateNotification,
             object: window,
@@ -133,13 +152,35 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
         }
     }
 
+    private func removeWindowObservers() {
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: nil)
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeScreenNotification, object: nil)
+        if let observer = occlusionObserver {
+            NotificationCenter.default.removeObserver(observer)
+            occlusionObserver = nil
+        }
+    }
+
+    @objc private func canvasWindowDidBecomeKey(_ notification: Notification) {
+        if attached {
+            requestRender()
+        }
+    }
+
+    @objc private func canvasWindowDidChangeScreen(_ notification: Notification) {
+        displayLink?.invalidate()
+        displayLink = nil
+        if attached {
+            syncLayerMetricsAndAttach(renderImmediately: true)
+            requestRender()
+        }
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         cancelPendingViewportWork()
-        if let existing = occlusionObserver {
-            NotificationCenter.default.removeObserver(existing)
-            occlusionObserver = nil
-        }
+        removeWindowObservers()
         if window != nil {
             ensureOcclusionObserver()
             ensureDisplayLink()
@@ -226,6 +267,7 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
             return
         }
 
+        var justAttached = false
         if !attached {
             let ptr = Unmanaged.passUnretained(metalLayer).toOpaque()
             attached = saier_studio_attach_metal_layer(
@@ -237,6 +279,7 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
                 logicalH
             )
             if attached {
+                justAttached = true
                 lastMetrics = nextMetrics
                 model.syncFromEngine(force: true)
             }
@@ -245,8 +288,8 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
             saier_studio_resize_viewport(handle, pixelW, pixelH, logicalW, logicalH)
         }
 
-        if renderImmediately {
-            if renderNow() {
+        if renderImmediately || justAttached {
+            if renderNow() || justAttached {
                 requestRender()
             }
         } else {
@@ -315,14 +358,12 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
     }
 
     func detach() {
+        releaseHeldShortcuts()
         cancelPendingViewportWork()
         lastMetrics = nil
         lastPublishedImeRect = nil
         isPointerInsideCanvas = false
-        if let existing = occlusionObserver {
-            NotificationCenter.default.removeObserver(existing)
-            occlusionObserver = nil
-        }
+        removeWindowObservers()
         displayLink?.invalidate()
         displayLink = nil
         guard attached else { return }
@@ -355,12 +396,12 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
         }
     }
 
-    private func isMarqueeSelectionTool(_ tool: String) -> Bool {
-        tool == "select_rect" || tool == "select_ellipse" || tool == "select_lasso" || tool == "magic_wand"
+    private func usesSelectionGeometry(_ tool: String) -> Bool {
+        ["select_rect", "select_ellipse", "select_lasso", "magic_wand", "lasso_fill"].contains(tool)
     }
 
     private func isInteractiveSelectionTool(_ tool: String) -> Bool {
-        isMarqueeSelectionTool(tool) || tool == "selection_pen" || tool == "selection_eraser"
+        usesSelectionGeometry(tool) || tool == "selection_pen" || tool == "selection_eraser"
     }
 
     private func syncModifiers(_ flags: NSEvent.ModifierFlags) {
@@ -404,12 +445,29 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
     }
 
     override func resignFirstResponder() -> Bool {
+        guard super.resignFirstResponder() else { return false }
+        releaseHeldShortcuts()
+        return true
+    }
+
+    @objc private func canvasWindowDidResignKey(_ notification: Notification) {
+        if model.selectionOverlay.activeLassoFillMode {
+            model.cancelSelectionDrag()
+        }
+        releaseHeldShortcuts()
+    }
+
+    private func releaseHeldShortcuts() {
         if spacePressed {
             spacePressed = false
             isPanning = false
             syncModifiers(NSEvent.modifierFlags)
         }
-        return super.resignFirstResponder()
+        guard !pressedShortcutCodes.isEmpty else { return }
+        pressedShortcutCodes.removeAll()
+        if model.releaseSpringTool() {
+            updateCanvasCursor(at: lastCursorPoint)
+        }
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -441,16 +499,17 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
             return
         }
 
-        let marqueeSelectionTool = isMarqueeSelectionTool(model.snapshot.tool)
+        let isSelectionGesture = usesSelectionGeometry(model.snapshot.tool)
 
-        if (!marqueeSelectionTool && event.modifierFlags.contains(.option)) || model.snapshot.tool == "eyedropper" {
+        if !isSelectionGesture && event.modifierFlags.contains(.option) && model.snapshot.tool != "eyedropper" {
             isEyedropperSampling = true
             sampleEyedropper(at: pt)
             return
         }
 
         if event.modifierFlags.contains(.shift)
-            && !marqueeSelectionTool
+            && !isSelectionGesture
+            && model.snapshot.tool != "eyedropper"
             && !model.snapshot.freeTransformActive
             && model.snapshot.textEditOverlay == nil
             && !saier_studio_hit_test_ruler_handle(handle, Float(pt.x), Float(pt.y)) {
@@ -477,11 +536,11 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
             // Fast path: update ONLY the lightweight SelectionOverlayState (~0.1ms) without
             // rebuilding full MacStudioSnapshot or triggering Metal re-render on marquee start.
             model.syncSelectionOverlayFromEngine(force: false)
-            if model.snapshot.tool == "magic_wand" {
+            if !model.selectionOverlay.selectionDragActive {
                 model.syncFromEngine(force: false, refreshImages: false)
             }
         } else {
-            if !model.snapshot.rulerLayers.isEmpty {
+            if !model.snapshot.rulerLayers.isEmpty || model.snapshot.tool == "eyedropper" {
                 model.syncFromEngine(force: false)
             }
             requestRender()
@@ -526,7 +585,9 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
             // zero MacStudioSnapshot decode, zero NSMenu rebuild, and zero Metal re-render!
             model.syncSelectionOverlayFromEngine(force: false)
         } else {
-            if model.snapshot.rulerDragActive {
+            if model.snapshot.tool == "eyedropper" {
+                model.syncFromEngine(force: true, refreshImages: false)
+            } else if model.snapshot.rulerDragActive {
                 model.syncFromEngine(force: false)
             }
             requestRender()
@@ -554,6 +615,7 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
         }
         saier_studio_pointer_end(handle)
         model.syncFromEngine(force: true)
+        updateCanvasCursor(at: localPoint(from: event))
         requestRender()
     }
 
@@ -859,7 +921,9 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
             return
         }
         if event.keyCode == 48 { // Tab
-            model.toggleImmersive()
+            if !event.isARepeat {
+                model.toggleImmersive()
+            }
             return
         }
         guard !cmd, !ctrl else {
@@ -869,12 +933,17 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
 
         let alt = event.modifierFlags.contains(.option)
 
-        if let code = Self.keyCodeName(from: event) {
-            if model.triggerKeyChord(code: code, cmd: false, shift: shift, alt: alt) {
-                updateCanvasCursor(at: .zero)
-                requestRender()
+        if !event.isARepeat, !hasMarkedText(), let code = Self.keyCodeName(from: event) {
+            let timestampMs = UInt64(event.timestamp * 1000.0)
+            if model.triggerKeyChord(code: code, shift: shift, alt: alt, timestampMs: alt ? nil : timestampMs) {
+                if !alt {
+                    pressedShortcutCodes[event.keyCode] = code
+                }
+                updateCanvasCursor(at: lastCursorPoint)
                 return
             }
+        } else if pressedShortcutCodes[event.keyCode] != nil {
+            return
         }
 
         super.keyDown(with: event)
@@ -1000,6 +1069,12 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
     }
 
     override func keyUp(with event: NSEvent) {
+        if let code = pressedShortcutCodes.removeValue(forKey: event.keyCode) {
+            if model.keyUpCode(code, timestampMs: UInt64(event.timestamp * 1000.0)) {
+                updateCanvasCursor(at: lastCursorPoint)
+            }
+            return
+        }
         if event.keyCode == 49 {
             spacePressed = false
             syncModifiers(event.modifierFlags)
@@ -1024,7 +1099,7 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
             return
         }
         let tool = model.snapshot.tool
-        if isMarqueeSelectionTool(tool) || tool == "flood_fill" {
+        if usesSelectionGeometry(tool) || tool == "flood_fill" {
             NSCursor.crosshair.set()
             return
         }

@@ -447,6 +447,7 @@ struct CanvasOverlayView: View {
 /// SwiftUI `TimelineView` hit-testing interference over `MetalCanvasView`.
 struct SelectionOverlayCanvas: NSViewRepresentable {
     var overlay: SelectionOverlayState
+    var lassoFillColor: Color
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeNSView(context: Context) -> SelectionOverlayNSView {
@@ -456,7 +457,7 @@ struct SelectionOverlayCanvas: NSViewRepresentable {
     func updateNSView(_ nsView: SelectionOverlayNSView, context: Context) {
         // Track lightweight SelectionOverlayState updates directly (never touches StudioModel.snapshot).
         let _ = overlay.geometryTick
-        nsView.update(overlay: overlay, reduceMotion: reduceMotion)
+        nsView.update(overlay: overlay, lassoFillColor: NSColor(lassoFillColor), reduceMotion: reduceMotion)
     }
 
     static func dismantleNSView(_ nsView: SelectionOverlayNSView, coordinator: ()) {
@@ -470,6 +471,7 @@ final class SelectionOverlayNSView: NSView {
     private var rectQuad: [[Float]]? = nil
     private var lassoPts: [[Float]] = []
     private var isClosedPreview: Bool = false
+    private var lassoFillPreview: CGColor?
     private var dragOp: String? = nil
     private var sizeDoc: [UInt32]? = nil
     private var selectionDragActive: Bool = false
@@ -495,11 +497,12 @@ final class SelectionOverlayNSView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func update(overlay: SelectionOverlayState, reduceMotion: Bool) {
+    func update(overlay: SelectionOverlayState, lassoFillColor: NSColor, reduceMotion: Bool) {
         committedPath = overlay.committedCGPath
         rectQuad = overlay.activeRectPreviewScreen
         lassoPts = overlay.activeLassoPreviewScreen
         isClosedPreview = overlay.activeSelectionPreviewClosed
+        lassoFillPreview = overlay.activeLassoFillMode ? lassoFillColor.withAlphaComponent(0.28).cgColor : nil
         dragOp = overlay.activeSelectionDragOp
         sizeDoc = overlay.activeSelectionSizeDoc
         selectionDragActive = overlay.selectionDragActive
@@ -618,10 +621,16 @@ final class SelectionOverlayNSView: NSView {
                     path.closeSubpath()
 
                     ctx.saveGState()
+                    if lassoFillPreview != nil && hasCommitted {
+                        ctx.addPath(committedPath)
+                        ctx.clip(using: .evenOdd)
+                    }
                     ctx.addPath(path)
-                    ctx.setFillColor(fillColor)
-                    ctx.fillPath()
+                    ctx.setFillColor(lassoFillPreview ?? fillColor)
+                    ctx.drawPath(using: .eoFill)
+                    ctx.restoreGState()
 
+                    ctx.saveGState()
                     ctx.addPath(path)
                     ctx.setStrokeColor(NSColor.black.withAlphaComponent(0.72).cgColor)
                     ctx.setLineWidth(1.2)
@@ -1073,90 +1082,69 @@ struct UpdateBannerView: View {
     var isZh: Bool
 
     var body: some View {
-        let upd = registry.currentUpdateState
+        let update = registry.currentUpdateState
+        if update.showBanner {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: MacSpacing.sm) {
+                    status(update)
+                    actions(update)
+                }
+                VStack(alignment: .leading, spacing: MacSpacing.xs) {
+                    status(update)
+                    actions(update)
+                }
+            }
+            .padding(.horizontal, MacSpacing.md)
+            .padding(.vertical, MacSpacing.sm)
+            .macFloatingSurface(in: RoundedRectangle(cornerRadius: MacRadius.panel))
+        }
+    }
 
-        if upd.showBanner {
-            HStack(spacing: MacSpacing.sm) {
-                switch upd.status {
-                case "downloading":
-                    ProgressView()
-                        .controlSize(.small)
-                    Text(
-                        L10n.pick(
-                            isZh,
-                            "正在下载更新 v\(upd.latestVersion ?? "")…",
-                            "Downloading update v\(upd.latestVersion ?? "")…"
-                        )
-                    )
-                    .font(MacTypography.captionMedium)
-                    .lineLimit(1)
-
+    @ViewBuilder
+    private func status(_ update: MacUpdateView) -> some View {
+        if update.isDownloading {
+            UpdateDownloadProgressView(update: update, isZh: isZh)
+        } else {
+            HStack(spacing: MacSpacing.xs) {
+                switch update.status {
                 case "ready_to_install":
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundStyle(MacSurfaceRole.statusPositive)
-                    Text(
-                        L10n.pick(
-                            isZh,
-                            "更新 v\(upd.latestVersion ?? "") 已下载（SHA-256 校验通过）",
-                            "Update v\(upd.latestVersion ?? "") downloaded (SHA-256 verified)"
-                        )
-                    )
-                    .font(MacTypography.captionMedium)
-                    .lineLimit(1)
-                    Button(L10n.pick(isZh, "打开安装包", "Install Update")) {
-                        registry.launchDownloadedUpdate()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-
-                case "failed":
+                    let version = update.latestVersion ?? ""
+                    Text(L10n.pick(isZh, "更新 v\(version) 已下载并通过校验", "Update v\(version) downloaded and verified"))
+                case "failed", "download_failed":
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(MacSurfaceRole.statusWarning)
-                    Text(upd.error ?? L10n.pick(isZh, "检查更新失败", "Update failed"))
-                        .font(MacTypography.caption)
-                        .lineLimit(1)
-                    Button(L10n.pick(isZh, "重试", "Retry")) {
-                        registry.checkForUpdates()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-
+                    let message = update.status == "download_failed"
+                        ? L10n.pick(isZh, "更新下载失败", "Update download failed")
+                        : L10n.pick(isZh, "检查更新失败", "Update check failed")
+                    Text(message)
+                        .help(update.error ?? message)
                 default:
                     Image(systemName: "arrow.down.circle.fill")
                         .foregroundStyle(Color.accentColor)
-                    let ver = upd.latestVersion ?? ""
-                    let sizeSuffix = upd.assetSizeLabel.map { " (\($0))" } ?? ""
-                    Text(
-                        L10n.pick(
-                            isZh,
-                            "发现新版本 v\(ver)\(sizeSuffix)",
-                            "Update available: v\(ver)\(sizeSuffix)"
-                        )
-                    )
-                    .font(MacTypography.captionMedium)
-                    .lineLimit(1)
-                    if upd.assetName != nil {
-                        Button(L10n.pick(isZh, "下载更新", "Download")) {
-                            registry.downloadUpdate()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                    } else if let urlStr = upd.releaseUrl, let url = URL(string: urlStr) {
-                        Button(L10n.pick(isZh, "前往下载", "View Release")) {
-                            NSWorkspace.shared.open(url)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                    }
-                    if let verStr = upd.latestVersion, !verStr.isEmpty {
-                        Button(L10n.pick(isZh, "跳过此版本", "Skip")) {
-                            registry.skipUpdateVersion(verStr)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
+                    Text(update.availableLabel(isZh: isZh))
                 }
+            }
+            .font(MacTypography.captionMedium)
+        }
+    }
 
+    private func actions(_ update: MacUpdateView) -> some View {
+        HStack(spacing: MacSpacing.xs) {
+            UpdateActionButtons(registry: registry, update: update, isZh: isZh)
+            if update.status == "failed" {
+                Button(L10n.pick(isZh, "重试检查", "Retry Check")) {
+                    registry.checkForUpdates()
+                }
+                .buttonStyle(.bordered)
+            }
+            if update.isDownloading {
+                Button(L10n.pick(isZh, "隐藏到后台", "Hide Download")) {
+                    registry.dismissUpdateBanner()
+                }
+                .buttonStyle(.bordered)
+            } else {
                 Button {
                     registry.dismissUpdateBanner()
                 } label: {
@@ -1166,11 +1154,111 @@ struct UpdateBannerView: View {
                 .buttonStyle(.borderless)
                 .foregroundStyle(.secondary)
                 .help(L10n.pick(isZh, "关闭提示", "Dismiss"))
+                .accessibilityLabel(L10n.pick(isZh, "关闭提示", "Dismiss"))
             }
-            .padding(.horizontal, MacSpacing.md)
-            .padding(.vertical, MacSpacing.sm)
-            .macFloatingSurface(in: Capsule())
         }
+        .controlSize(.small)
+    }
+}
+
+struct UpdateActionButtons: View {
+    var registry: WorkspaceRegistry
+    var update: MacUpdateView
+    var isZh: Bool
+
+    var body: some View {
+        switch update.status {
+        case "available", "download_failed":
+            if let version = update.latestVersion {
+                Button(L10n.pick(isZh, "跳过此版本", "Skip This Version")) {
+                    registry.skipUpdateVersion(version)
+                }
+                .buttonStyle(.bordered)
+            }
+            if let urlString = update.releaseUrl, let url = URL(string: urlString) {
+                Button(update.assetName == nil
+                    ? L10n.pick(isZh, "查看发布页", "View Release")
+                    : L10n.pick(isZh, "更新日志", "Release Notes")) {
+                    NSWorkspace.shared.open(url)
+                }
+                .buttonStyle(.bordered)
+            }
+            if update.assetName != nil {
+                Button(update.status == "download_failed"
+                    ? L10n.pick(isZh, "重试下载", "Retry Download")
+                    : L10n.pick(isZh, "后台下载", "Download in Background")) {
+                    registry.downloadUpdate()
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        case "ready_to_install":
+            Button(L10n.pick(isZh, "在访达中显示", "Show in Finder")) {
+                registry.revealDownloadedUpdate()
+            }
+            .buttonStyle(.bordered)
+            Button(L10n.pick(isZh, "打开安装包", "Open Installer")) {
+                registry.launchDownloadedUpdate()
+            }
+            .buttonStyle(.borderedProminent)
+        default:
+            EmptyView()
+        }
+    }
+}
+
+struct UpdateDownloadProgressView: View {
+    var update: MacUpdateView
+    var isZh: Bool
+
+    var body: some View {
+        let version = update.latestVersion ?? ""
+        if update.status == "verifying" {
+            HStack(spacing: MacSpacing.xs) {
+                ProgressView()
+                    .controlSize(.small)
+                Text(L10n.pick(isZh, "正在校验安装包…", "Verifying update…"))
+                    .font(MacTypography.caption)
+            }
+        } else {
+            let received = update.downloadedBytes ?? 0
+            let receivedLabel = Self.byteLabel(received)
+            let title = L10n.pick(isZh, "正在下载 v\(version)", "Downloading v\(version)")
+            if let total = update.downloadTotalBytes, total > 0 {
+                let progressLabel = "\(receivedLabel) / \(Self.byteLabel(total))"
+                ProgressView(value: Double(min(received, total)), total: Double(total)) {
+                    Text(title)
+                } currentValueLabel: {
+                    Text(progressLabel)
+                        .monospacedDigit()
+                }
+                .font(MacTypography.caption)
+                .controlSize(.small)
+                .frame(width: 200)
+            } else {
+                HStack(spacing: MacSpacing.xs) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("\(title) · \(receivedLabel)")
+                        .font(MacTypography.caption)
+                        .monospacedDigit()
+                }
+            }
+        }
+    }
+
+    private static func byteLabel(_ bytes: UInt64) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes), countStyle: .file)
+    }
+}
+
+extension MacUpdateView {
+    func availableLabel(isZh: Bool) -> String {
+        let version = latestVersion ?? ""
+        if assetName == nil {
+            return L10n.pick(isZh, "发现 v\(version)，暂未提供原生版安装包", "v\(version) available · Native installer pending")
+        }
+        let size = assetSizeLabel.map { " (\($0))" } ?? ""
+        return L10n.pick(isZh, "发现新版本 v\(version)\(size)", "Update v\(version) available\(size)")
     }
 }
 
@@ -1202,6 +1290,15 @@ struct RecoveryBannerView: View {
                 .padding(.horizontal, MacSpacing.md)
                 .padding(.vertical, MacSpacing.sm)
                 .macFloatingSurface(in: Capsule())
+            }
+
+            if snap.autosaveAvailable, let error = model.autosaveRecoveryError {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .font(MacTypography.caption)
+                    .foregroundStyle(MacSurfaceRole.statusWarning)
+                    .padding(.horizontal, MacSpacing.md)
+                    .padding(.vertical, MacSpacing.sm)
+                    .macFloatingSurface(in: RoundedRectangle(cornerRadius: MacRadius.panel))
             }
 
             if let crashSummary = snap.pendingCrashSummary {

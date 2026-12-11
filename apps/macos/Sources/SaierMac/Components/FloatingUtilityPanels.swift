@@ -640,6 +640,7 @@ private struct FilterAdjustmentsPanelHost: View {
     var body: some View {
         if let model = registry.activeModel {
             FilterAdjustmentsPanelContent(model: model)
+                .id(ObjectIdentifier(model))
                 .preferredColorScheme(model.preferredColorScheme)
         }
     }

@@ -12,9 +12,9 @@ use saier_command::{
     AuthorKind, DocumentStore, KernelCommand, NodeKind, TileDelta, TreeOp, VectorOp,
 };
 use saier_scene::{
-    f32_to_u16, srgb_to_linear_f32, srgb_u8_to_linear, BlendMode, ColorGamut, ColorProfile, NodeId,
-    RulerLayerKind, RulerLayerSpec, SelectionMask, SemanticMeta, SemanticRole, TileBuffer,
-    TileCoord, TileId, VectorPoint, VectorStroke, TILE_SIZE,
+    f32_to_u16, srgb_to_linear_f32, srgb_u8_to_linear, BlendMode, ColorGamut, ColorProfile,
+    LayerBlendSpace, NodeId, RulerLayerKind, RulerLayerSpec, SelectionMask, SemanticMeta,
+    SemanticRole, TileBuffer, TileCoord, TileId, VectorPoint, VectorStroke, TILE_SIZE,
 };
 
 use crate::error::StorageError;
@@ -344,7 +344,10 @@ pub fn decode_sai2_bytes_with_limits(
     let known_ids: HashSet<u32> = parsed_layers.iter().map(|l| l.layer_id).collect();
     for layer in &parsed_layers {
         if matches!(&layer.layer_type, b"mask" | b"sel ") {
-            let target_id = layer.parent_layer_id.unwrap_or(layer.parent_id);
+            let target_id = layer
+                .parent_layer_id
+                .or(layer.explicit_parent_id)
+                .unwrap_or(0);
             if target_id != 0 && known_ids.contains(&target_id) {
                 if let Some(mask_blob) = mpix_by_id
                     .get(&layer.layer_id)
@@ -375,12 +378,13 @@ pub fn decode_sai2_bytes_with_limits(
         }
     }
 
-    let mut store = DocumentStore::new(
+    let mut store = DocumentStore::new_with_layer_blend_space(
         header.width,
         header.height,
         ColorProfile::LinearRgba16 {
-            gamut: ColorGamut::DisplayP3,
+            gamut: ColorGamut::Srgb,
         },
+        LayerBlendSpace::EncodedRgb,
     );
 
     let mut tx_cmds: Vec<KernelCommand> = Vec::new();
@@ -397,7 +401,7 @@ pub fn decode_sai2_bytes_with_limits(
 
     let mut has_omitted_paint_layer = false;
 
-    for mut layer in parsed_layers {
+    for layer in parsed_layers {
         if matches!(&layer.layer_type, b"mask" | b"sel ") {
             continue;
         }
@@ -408,11 +412,9 @@ pub fn decode_sai2_bytes_with_limits(
         {
             folder_stack.pop();
         }
-        if layer.parent_id == 0 && layer.nesting_depth > 0 {
-            if let Some(&(_, folder_id)) = folder_stack.last() {
-                layer.parent_id = folder_id;
-            }
-        }
+        let parent_sai_id = layer
+            .explicit_parent_id
+            .unwrap_or_else(|| folder_stack.last().map_or(0, |&(_, folder_id)| folder_id));
         if matches!(&layer.layer_type, b"fold" | b"lset") {
             folder_stack.push((layer.nesting_depth, layer.layer_id));
         }
@@ -493,7 +495,7 @@ pub fn decode_sai2_bytes_with_limits(
                 let nid = store.alloc_node_id();
                 import_candidates.push(PreparedLayer {
                     sai_id: layer.layer_id,
-                    parent_sai_id: layer.parent_id,
+                    parent_sai_id,
                     node_id: nid,
                     kind: PreparedKind::Raster(deltas),
                     name: fallback_layer_name(&layer.name, "SAI2 图层", layer.layer_id),
@@ -526,7 +528,7 @@ pub fn decode_sai2_bytes_with_limits(
                 let nid = store.alloc_node_id();
                 import_candidates.push(PreparedLayer {
                     sai_id: layer.layer_id,
-                    parent_sai_id: layer.parent_id,
+                    parent_sai_id,
                     node_id: nid,
                     kind: PreparedKind::Group,
                     name: fallback_layer_name(&layer.name, "SAI2 图层组", layer.layer_id),
@@ -646,7 +648,7 @@ pub fn decode_sai2_bytes_with_limits(
                         let nid = store.alloc_node_id();
                         import_candidates.push(PreparedLayer {
                             sai_id: layer.layer_id,
-                            parent_sai_id: layer.parent_id,
+                            parent_sai_id,
                             node_id: nid,
                             kind: PreparedKind::Vector {
                                 strokes,
@@ -703,7 +705,7 @@ pub fn decode_sai2_bytes_with_limits(
                             let nid = store.alloc_node_id();
                             import_candidates.push(PreparedLayer {
                                 sai_id: layer.layer_id,
-                                parent_sai_id: layer.parent_id,
+                                parent_sai_id,
                                 node_id: nid,
                                 kind: PreparedKind::Raster(deltas),
                                 name: fallback_layer_name(&layer.name, "SAI2 图层", layer.layer_id),
@@ -740,7 +742,7 @@ pub fn decode_sai2_bytes_with_limits(
                         let nid = store.alloc_node_id();
                         import_candidates.push(PreparedLayer {
                             sai_id: layer.layer_id,
-                            parent_sai_id: layer.parent_id,
+                            parent_sai_id,
                             node_id: nid,
                             kind: PreparedKind::Ruler(spec),
                             name: fallback_layer_name(&layer.name, "SAI2 透视尺", layer.layer_id),
@@ -819,7 +821,7 @@ pub fn decode_sai2_bytes_with_limits(
                     let nid = store.alloc_node_id();
                     import_candidates.push(PreparedLayer {
                         sai_id: layer.layer_id,
-                        parent_sai_id: layer.parent_id,
+                        parent_sai_id,
                         node_id: nid,
                         kind: PreparedKind::Raster(deltas),
                         name: fallback_layer_name(&layer.name, "SAI2 图层", layer.layer_id),
@@ -1473,7 +1475,8 @@ struct LmskDescriptor {
 
 struct ParsedSai2Layer {
     layer_id: u32,
-    parent_id: u32,
+    _link_group_id: u32,
+    explicit_parent_id: Option<u32>,
     parent_layer_id: Option<u32>,
     layer_type: [u8; 4],
     tile_x: i32,
@@ -1657,8 +1660,9 @@ fn parse_layr_chunk(blob: &[u8]) -> Result<ParsedSai2Layer, StorageError> {
     }
 
     let layer_id = read_u32_le(blob, 4)?;
-    let mut parent_id = read_u32_le(blob, 8)?;
-    let _sub_flags = read_u32_le(blob, 12)?;
+    // Linked layers can belong to different folders. Folder nesting comes from flags or pfid.
+    let link_group_id = read_u32_le(blob, 8)?;
+    let name_number = read_u32_le(blob, 12)?;
     let layer_type = [blob[16], blob[17], blob[18], blob[19]];
     let _origin_x = read_i32_le(blob, 20)?;
     let _origin_y = read_i32_le(blob, 24)?;
@@ -1685,6 +1689,7 @@ fn parse_layr_chunk(blob: &[u8]) -> Result<ParsedSai2Layer, StorageError> {
     let selection_source = (flags & 0x0010_0000) != 0;
     let mut mask_enabled = (flags & 0x0020_0000) == 0;
 
+    let mut explicit_parent_id = None;
     let mut parent_layer_id = None;
     let mut mask_bounds = None;
     let mut lmsk = None;
@@ -1725,7 +1730,7 @@ fn parse_layr_chunk(blob: &[u8]) -> Result<ParsedSai2Layer, StorageError> {
                 if val.len() >= 4 {
                     let pid = read_u32_le(val, 0)?;
                     if pid != 0 {
-                        parent_id = pid;
+                        explicit_parent_id = Some(pid);
                     }
                 }
             }
@@ -1817,7 +1822,8 @@ fn parse_layr_chunk(blob: &[u8]) -> Result<ParsedSai2Layer, StorageError> {
 
     Ok(ParsedSai2Layer {
         layer_id,
-        parent_id,
+        _link_group_id: link_group_id,
+        explicit_parent_id,
         parent_layer_id,
         layer_type,
         tile_x,
@@ -1837,8 +1843,21 @@ fn parse_layr_chunk(blob: &[u8]) -> Result<ParsedSai2Layer, StorageError> {
         lmsk,
         watercolor_fringe,
         has_layer_texture,
-        name,
+        name: format_sai2_layer_name(&name, name_number),
     })
+}
+
+fn format_sai2_layer_name(raw: &str, name_number: u32) -> String {
+    const COPY_FLAG: u32 = 1 << 31;
+    let name = raw.trim();
+    let number = name_number & !COPY_FLAG;
+    if name.is_empty() || number == 0 {
+        name.to_owned()
+    } else if name_number & COPY_FLAG != 0 {
+        format!("{name} ({number})")
+    } else {
+        format!("{name}{number}")
+    }
 }
 
 fn decode_sai2_name(val: &[u8]) -> String {

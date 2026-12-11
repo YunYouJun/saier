@@ -43,6 +43,7 @@ struct MacLayerItem: Identifiable, Codable, Equatable, Sendable {
     let rulerIsFocused: Bool
     let hasWetMedia: Bool
     let hasImpastoMedia: Bool
+    let gradientMapStops: [MacGradientStop]?
     let thumbnailRev: UInt64
 
     enum CodingKeys: String, CodingKey {
@@ -82,6 +83,7 @@ struct MacLayerItem: Identifiable, Codable, Equatable, Sendable {
         case rulerIsFocused = "ruler_is_focused"
         case hasWetMedia = "has_wet_media"
         case hasImpastoMedia = "has_impasto_media"
+        case gradientMapStops = "gradient_map_stops"
         case thumbnailRev = "thumbnail_rev"
     }
 
@@ -123,8 +125,27 @@ struct MacLayerItem: Identifiable, Codable, Equatable, Sendable {
         rulerIsFocused = try c.decode(Bool.self, forKey: .rulerIsFocused)
         hasWetMedia = try c.decode(Bool.self, forKey: .hasWetMedia)
         hasImpastoMedia = try c.decode(Bool.self, forKey: .hasImpastoMedia)
+        gradientMapStops = try c.decodeIfPresent([MacGradientStop].self, forKey: .gradientMapStops)
         thumbnailRev = try c.decodeIfPresent(UInt64.self, forKey: .thumbnailRev) ?? 0
     }
+}
+
+struct MacGradientStop: Codable, Equatable, Sendable {
+    var position: Float
+    var color: [Float]
+
+    var commandPayload: [String: Any] { ["position": position, "color": color] }
+
+    static let neutral: [Self] = [
+        Self(position: 0, color: [0, 0, 0, 1]),
+        Self(position: 1, color: [1, 1, 1, 1]),
+    ]
+}
+
+struct MacGradientMapPreset: Identifiable, Codable, Equatable, Sendable {
+    let id: String
+    let label: String
+    let stops: [MacGradientStop]
 }
 
 struct MacRulerHandleOverlay: Codable, Equatable, Sendable {
@@ -528,12 +549,18 @@ struct MacUpdateView: Codable, Equatable, Sendable {
     var releaseUrl: String? = nil
     var assetName: String? = nil
     var assetSizeLabel: String? = nil
+    var downloadedBytes: UInt64? = nil
+    var downloadTotalBytes: UInt64? = nil
     var installerPath: String? = nil
     var error: String? = nil
     var showBanner: Bool = false
 
     var isBusy: Bool {
-        status == "checking" || status == "downloading"
+        status == "checking" || isDownloading
+    }
+
+    var isDownloading: Bool {
+        status == "downloading" || status == "verifying"
     }
 
     enum CodingKeys: String, CodingKey {
@@ -546,6 +573,8 @@ struct MacUpdateView: Codable, Equatable, Sendable {
         case releaseUrl = "release_url"
         case assetName = "asset_name"
         case assetSizeLabel = "asset_size_label"
+        case downloadedBytes = "downloaded_bytes"
+        case downloadTotalBytes = "download_total_bytes"
         case installerPath = "installer_path"
         case error
         case showBanner = "show_banner"
@@ -710,6 +739,10 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
     var activeRectPreviewScreen: [[Float]]? = nil
     var activeLassoPreviewScreen: [[Float]]? = nil
     var activeSelectionPreviewClosed: Bool? = nil
+    var activeLassoFillMode: Bool? = nil
+    var lassoFillFeatherPx: Float? = nil
+    var gradientMapPresets: [MacGradientMapPreset]? = nil
+    var activeBuiltinPresetId: String? = nil
     var activeSelectionDragOp: String? = nil
     var activeSelectionSizeDoc: [UInt32]? = nil
 
@@ -936,6 +969,10 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
         case activeRectPreviewScreen = "active_rect_preview_screen"
         case activeLassoPreviewScreen = "active_lasso_preview_screen"
         case activeSelectionPreviewClosed = "active_selection_preview_closed"
+        case activeLassoFillMode = "active_lasso_fill_mode"
+        case lassoFillFeatherPx = "lasso_fill_feather_px"
+        case gradientMapPresets = "gradient_map_presets"
+        case activeBuiltinPresetId = "active_builtin_preset_id"
         case activeSelectionDragOp = "active_selection_drag_op"
         case activeSelectionSizeDoc = "active_selection_size_doc"
         case freeTransformActive = "free_transform_active"
@@ -1005,6 +1042,7 @@ struct ToolDescriptor: Identifiable, Hashable {
         ToolDescriptor(id: "blur", nameZh: "模糊笔", nameEn: "Blur", symbol: "drop.halffull", shortcut: "⇧R", section: 0),
         ToolDescriptor(id: "eraser", nameZh: "橡皮", nameEn: "Eraser", symbol: "eraser", shortcut: "E", section: 1),
         ToolDescriptor(id: "flood_fill", nameZh: "油漆桶", nameEn: "Fill", symbol: "drop.fill", shortcut: "G", section: 1),
+        ToolDescriptor(id: "lasso_fill", nameZh: "套索填色", nameEn: "Lasso Fill", symbol: "lasso.badge.sparkles", shortcut: "⇧G", section: 1),
         ToolDescriptor(id: "eyedropper", nameZh: "吸管", nameEn: "Eyedropper", symbol: "eyedropper", shortcut: "I", section: 1),
         ToolDescriptor(id: "select_rect", nameZh: "矩形选区", nameEn: "Rect Select", symbol: "rectangle.dashed", shortcut: "U", section: 2),
         ToolDescriptor(id: "select_ellipse", nameZh: "椭圆选区", nameEn: "Ellipse Select", symbol: "circle.dashed", shortcut: "⇧U", section: 2),
@@ -1115,6 +1153,7 @@ struct MacSelectionOverlayPayload: Codable, Equatable, Sendable {
     var activeRectPreviewScreen: [[Float]]? = nil
     var activeLassoPreviewScreen: [[Float]] = []
     var activeSelectionPreviewClosed: Bool = false
+    var activeLassoFillMode: Bool? = nil
     var activeSelectionDragOp: String? = nil
     var activeSelectionSizeDoc: [UInt32]? = nil
 
@@ -1126,6 +1165,7 @@ struct MacSelectionOverlayPayload: Codable, Equatable, Sendable {
         case activeRectPreviewScreen = "active_rect_preview_screen"
         case activeLassoPreviewScreen = "active_lasso_preview_screen"
         case activeSelectionPreviewClosed = "active_selection_preview_closed"
+        case activeLassoFillMode = "active_lasso_fill_mode"
         case activeSelectionDragOp = "active_selection_drag_op"
         case activeSelectionSizeDoc = "active_selection_size_doc"
     }
@@ -1140,6 +1180,7 @@ final class SelectionOverlayState {
     var activeRectPreviewScreen: [[Float]]? = nil
     var activeLassoPreviewScreen: [[Float]] = []
     var activeSelectionPreviewClosed: Bool = false
+    var activeLassoFillMode: Bool = false
     var activeSelectionDragOp: String? = nil
     var activeSelectionSizeDoc: [UInt32]? = nil
     /// Monotonic counter incremented on every geometry update so the overlay redraws immediately.
@@ -1168,6 +1209,7 @@ final class SelectionOverlayState {
         activeRectPreviewScreen = payload.activeRectPreviewScreen
         activeLassoPreviewScreen = payload.activeLassoPreviewScreen
         activeSelectionPreviewClosed = payload.activeSelectionPreviewClosed
+        activeLassoFillMode = payload.activeLassoFillMode ?? false
         activeSelectionDragOp = payload.activeSelectionDragOp
         activeSelectionSizeDoc = payload.activeSelectionSizeDoc
         geometryTick &+= 1
@@ -1190,6 +1232,7 @@ final class SelectionOverlayState {
         activeRectPreviewScreen = snap.activeRectPreviewScreen
         activeLassoPreviewScreen = snap.resolvedActiveLassoPreviewScreen
         activeSelectionPreviewClosed = snap.isActiveSelectionPreviewClosed
+        activeLassoFillMode = snap.activeLassoFillMode ?? false
         activeSelectionDragOp = snap.activeSelectionDragOp
         activeSelectionSizeDoc = snap.activeSelectionSizeDoc
         geometryTick &+= 1
@@ -1337,6 +1380,7 @@ final class StudioModel {
     var splitPreviewImage: CGImage? = nil
     var cloudTransferStatus: CloudTransferStatus? = nil
     var cloudTransferError: String? = nil
+    var autosaveRecoveryError: String? = nil
     var isImmersive: Bool = false {
         didSet { notifyPanelSyncIfNeeded() }
     }
@@ -1378,6 +1422,7 @@ final class StudioModel {
     @ObservationIgnored var debugLayerThumbnailCopyCount: Int = 0
     @ObservationIgnored private var appearanceObserver: NSKeyValueObservation?
     @ObservationIgnored private var bgPollTimer: Timer?
+    @ObservationIgnored private var detachedUpdateCompletion: ((MacUpdateView) -> Void)?
     @ObservationIgnored private var autosaveTimer: Timer?
     @ObservationIgnored private var isDestroyed = false
 
@@ -1387,6 +1432,31 @@ final class StudioModel {
 
     var hasAnyUnsavedChanges: Bool {
         snapshot.hasUnsavedChanges || snapshot.tabs.contains(where: { $0.dirty })
+    }
+
+    var dirtyTabCount: Int {
+        let count = snapshot.tabs.filter(\.dirty).count
+        if count > 0 { return count }
+        return snapshot.hasUnsavedChanges ? 1 : 0
+    }
+
+    static func resolvedNSAppearance(for themeMode: String) -> NSAppearance? {
+        switch themeMode {
+        case "dark":
+            return NSAppearance(named: .darkAqua)
+        case "light":
+            return NSAppearance(named: .aqua)
+        default:
+            return nil
+        }
+    }
+
+    static func syncAppAppearance(for themeMode: String) {
+        guard let app = NSApp else { return }
+        let target = resolvedNSAppearance(for: themeMode)
+        if app.appearance?.name != target?.name {
+            app.appearance = target
+        }
     }
 
     var isZh: Bool {
@@ -1452,13 +1522,7 @@ final class StudioModel {
                 }
             }
         }
-        if bgPollTimer == nil {
-            bgPollTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.pollBackgroundIfActive()
-                }
-            }
-        }
+        startBackgroundPolling()
         if autosaveTimer == nil {
             autosaveTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
@@ -1473,8 +1537,27 @@ final class StudioModel {
         saier_studio_autosave_if_dirty(handle)
     }
 
+    private func startBackgroundPolling() {
+        guard bgPollTimer == nil else { return }
+        bgPollTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.pollBackgroundIfActive()
+            }
+        }
+    }
+
     private func pollBackgroundIfActive() {
         guard let handle = activeHandle else { return }
+        if let completion = detachedUpdateCompletion {
+            if snapshot.update.isBusy, saier_studio_poll_background(handle) {
+                syncFromEngine(force: true, refreshImages: false)
+            }
+            if !snapshot.update.isBusy {
+                detachedUpdateCompletion = nil
+                completion(snapshot.update)
+            }
+            return
+        }
         guard snapshot.backgroundJobLabel != nil
             || snapshot.aiCleanupRunning
             || snapshot.proposalInkingAnimProgress != nil
@@ -1487,6 +1570,19 @@ final class StudioModel {
         }
     }
 
+    func finishUpdateAfterWindowCloses(_ completion: @escaping (MacUpdateView) -> Void) {
+        onBeforeShutdown?()
+        onBeforeShutdown = nil
+        onRequestRender = nil
+        onStateChanged = nil
+        onFocusFloatingPanel = nil
+        autosaveTimer?.invalidate()
+        cloudWatcherBox.invalidate()
+        dispatch(["type": "release_untitled_canvas_numbers"])
+        detachedUpdateCompletion = completion
+        startBackgroundPolling()
+    }
+
     func shutdown() {
         guard !isDestroyed else { return }
         onBeforeShutdown?()
@@ -1494,6 +1590,7 @@ final class StudioModel {
         onRequestRender = nil
         onStateChanged = nil
         onFocusFloatingPanel = nil
+        detachedUpdateCompletion = nil
         isDestroyed = true
         cloudWatcherBox.invalidate()
         cloudTransferStatus = nil
@@ -1509,6 +1606,8 @@ final class StudioModel {
 
     func syncSystemAppearance() {
         guard activeHandle != nil else { return }
+        Self.syncAppAppearance(for: snapshot.themeMode)
+        guard NSApp?.appearance == nil else { return }
         let match = NSApplication.shared.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])
         let prefersLight = match != .darkAqua
         dispatch(["type": "set_system_appearance", "prefers_light": prefersLight])
@@ -1525,7 +1624,11 @@ final class StudioModel {
             workspaceLayout: snapshot.workspaceLayout
         )
         if force || sig != lastPanelSyncSignature {
+            let themeChanged = force || sig.themeMode != lastPanelSyncSignature?.themeMode
             lastPanelSyncSignature = sig
+            if themeChanged {
+                Self.syncAppAppearance(for: sig.themeMode)
+            }
             onStateChanged?()
         }
     }
@@ -1870,7 +1973,7 @@ final class StudioModel {
     }
 
     @discardableResult
-    func dispatch(_ payload: [String: Any]) -> Bool {
+    func dispatch(_ payload: [String: Any], refreshOnFailure: Bool = true) -> Bool {
         guard let handle = activeHandle,
               let data = try? JSONSerialization.data(withJSONObject: payload),
               let json = String(data: data, encoding: .utf8) else {
@@ -1879,7 +1982,9 @@ final class StudioModel {
         let ok = json.withCString { cStr in
             saier_studio_dispatch_command_json(handle, cStr)
         }
-        syncFromEngine(force: true)
+        if ok || refreshOnFailure {
+            syncFromEngine(force: true)
+        }
         if ok {
             onRequestRender?()
         }
@@ -1889,6 +1994,7 @@ final class StudioModel {
     // MARK: - High-level Intent Helpers
 
     func selectTool(_ tool: String) { dispatch(["type": "select_tool", "tool": tool]) }
+    func setLassoFillFeather(_ px: Float) { dispatch(["type": "set_lasso_fill_feather", "px": px]) }
     func setBrushRadius(_ value: Float) { dispatch(["type": "set_brush_radius", "value": value]) }
     func setBrushOpacity(_ value: Float) { dispatch(["type": "set_brush_opacity", "value": value]) }
     func setBrushHardness(_ value: Float) { dispatch(["type": "set_brush_hardness", "value": value]) }
@@ -1922,6 +2028,7 @@ final class StudioModel {
     func toggleGrid() { dispatch(["type": "toggle_grid"]) }
     func toggleTheme() { dispatch(["type": "toggle_theme"]) }
     func setThemeMode(_ mode: String) {
+        Self.syncAppAppearance(for: mode)
         let match = NSApplication.shared.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])
         let prefersLight = match != .darkAqua
         dispatch(["type": "set_theme_mode", "mode": mode, "prefers_light": prefersLight])
@@ -2230,27 +2337,18 @@ final class StudioModel {
             newCanvas(width: width, height: height)
             return
         }
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = L10n.pick(
-            isZh,
-            "新建画布前是否保存「\(documentTitle)」？",
-            "Save changes to \"\(documentTitle)\" before replacing with a new canvas?"
-        )
-        alert.informativeText = L10n.pick(
-            isZh,
-            "在当前窗口新建画布将替换当前标签页内容，未保存的绘制内容将会丢失。",
-            "Creating a new canvas in this window replaces the active tab. Your unsaved edits will be lost if you don't save."
-        )
-        alert.addButton(withTitle: L10n.save(isZh: isZh))
-        alert.addButton(withTitle: L10n.cancel(isZh: isZh))
-        let dontSaveBtn = alert.addButton(withTitle: L10n.dontSave(isZh: isZh))
-        dontSaveBtn.hasDestructiveAction = true
+        let targetWindow = hostWindow ?? NSApp.keyWindow
+        guard targetWindow?.attachedSheet == nil else { return }
 
         let targetTab = snapshot.tabs.first(where: { $0.active })
         let targetTabId = targetTab?.id
         let targetDocGen = targetTab?.documentGeneration
-        let handleResponse: @MainActor (NSApplication.ModalResponse) -> Void = { [weak self] response in
+
+        UnsavedChangesPrompt.present(
+            context: .replaceForNewCanvas(title: documentTitle),
+            isZh: isZh,
+            window: targetWindow
+        ) { [weak self] action in
             guard let self else { return }
             let activateTarget: @MainActor (Bool) -> Bool = { requireClean in
                 guard let targetTabId else {
@@ -2268,32 +2366,24 @@ final class StudioModel {
                 }
                 return true
             }
-            switch response {
-            case .alertFirstButtonReturn:
+            switch action {
+            case .save:
                 self.saveProject(tabId: targetTabId) { [weak self] saved in
                     guard let self, saved, activateTarget(true) else { return }
                     self.newCanvas(width: width, height: height)
                 }
-            case .alertThirdButtonReturn:
+            case .dontSave:
                 guard activateTarget(false) else { return }
                 self.newCanvas(width: width, height: height)
-            default:
+            case .cancel:
                 break
             }
         }
-
-        if let window = hostWindow ?? NSApp.keyWindow {
-            alert.beginSheetModal(for: window) { response in
-                Task { @MainActor in
-                    handleResponse(response)
-                }
-            }
-        } else {
-            handleResponse(alert.runModal())
-        }
     }
 
-    private static let documentReplacingExtensions: Set<String> = ["saier", "sqlite", "db", "psd", "sai2"]
+    private static let projectContainerExtensions: Set<String> = ["saier", "sqlite", "db"]
+    private static let documentReplacingExtensions = projectContainerExtensions.union(["psd", "sai2"])
+    private static let imageDocumentExtensions: Set<String> = ["png", "jpg", "jpeg", "webp", "bmp"]
 
     static func canonicalPathKey(_ path: String) -> String {
         let fm = FileManager.default
@@ -2349,28 +2439,31 @@ final class StudioModel {
             return
         }
         let ext = URL(fileURLWithPath: displayPath).pathExtension.lowercased()
-        if ext == "psd" || ext == "sai2" {
-            dispatch(["type": "drop_file", "path": displayPath])
-        } else {
+        if Self.projectContainerExtensions.contains(ext) {
             dispatch(["type": "load_project_from", "path": displayPath])
+        } else {
+            dispatch(["type": "open_external_file", "path": displayPath])
         }
     }
 
-    private func loadDocumentReplacingActiveTab(path: String) {
-        loadOrHydrateDocument(path: path, inNewTab: false)
-    }
-
-    private func loadOrHydrateDocument(path: String, inNewTab: Bool) {
+    private func loadOrHydrateDocument(
+        path: String,
+        openInNewTab: Bool = false,
+        replacingActiveTab: Bool = false
+    ) {
         let url = URL(fileURLWithPath: path)
         let state = cloudCoordinator.inspect(url)
         if case let .local(localURL) = state {
-            if inNewTab {
-                newDocumentTab()
+            if replacingActiveTab {
+                dispatchOpenDocument(displayPath: localURL.path, stagedPath: nil)
+            } else {
+                dispatch(["type": "open_external_file", "path": localURL.path])
             }
-            dispatchOpenDocument(displayPath: localURL.path, stagedPath: nil)
             return
         }
 
+        let inNewTab = openInNewTab || (!replacingActiveTab
+            && (snapshot.hasUnsavedChanges || snapshot.currentProjectPath != nil))
         if !inNewTab {
             cloudWatcherBox.cancelAllDocumentTransfers()
         }
@@ -2465,6 +2558,7 @@ final class StudioModel {
     }
 
     private func syncCloudWatchers(for decoded: MacStudioSnapshot) {
+        guard detachedUpdateCompletion == nil else { return }
         if cloudWatcherBox.watchedProjectPath != decoded.currentProjectPath {
             cloudWatcherBox.projectPresenter?.stop()
             cloudWatcherBox.projectPresenter = nil
@@ -2533,97 +2627,49 @@ final class StudioModel {
         }
     }
 
-    func openProjectSafely(path: String) {
-        guard snapshot.hasUnsavedChanges else {
-            loadDocumentReplacingActiveTab(path: path)
-            return
-        }
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = L10n.pick(
-            isZh,
-            "打开项目前是否保存「\(documentTitle)」？",
-            "Save changes to \"\(documentTitle)\" before opening?"
-        )
-        alert.informativeText = L10n.pick(
-            isZh,
-            "打开该文档将替换当前画布标签页，未保存的更改将会丢失。",
-            "Opening this document replaces the active tab. Your unsaved edits will be lost if you don't save."
-        )
-        alert.addButton(withTitle: L10n.save(isZh: isZh))
-        alert.addButton(withTitle: L10n.cancel(isZh: isZh))
-        let dontSaveBtn = alert.addButton(withTitle: L10n.dontSave(isZh: isZh))
-        dontSaveBtn.hasDestructiveAction = true
-
-        let targetTab = snapshot.tabs.first(where: { $0.active })
-        let targetTabId = targetTab?.id
-        let targetDocGen = targetTab?.documentGeneration
-        let handleResponse: @MainActor (NSApplication.ModalResponse) -> Void = { [weak self] response in
-            guard let self else { return }
-            let activateTarget: @MainActor (Bool) -> Bool = { requireClean in
-                guard let targetTabId else {
-                    return !requireClean || !self.snapshot.hasUnsavedChanges
-                }
-                guard let idx = self.snapshot.tabs.firstIndex(where: { $0.id == targetTabId }) else {
-                    return false
-                }
-                let tab = self.snapshot.tabs[idx]
-                if requireClean && (tab.dirty || (targetDocGen != nil && tab.documentGeneration != targetDocGen)) {
-                    return false
-                }
-                if !tab.active {
-                    self.switchDocumentTab(idx)
-                }
-                return true
+    func openDocumentURLs(_ urls: [URL]) {
+        for (index, url) in urls.enumerated() {
+            let ext = cloudCoordinator.logicalExtension(for: url)
+            if Self.documentReplacingExtensions.contains(ext) || Self.imageDocumentExtensions.contains(ext) {
+                loadOrHydrateDocument(path: url.path, openInNewTab: index > 0)
+            } else {
+                dispatch(["type": "open_external_file", "path": url.path])
             }
-            switch response {
-            case .alertFirstButtonReturn:
-                self.saveProject(tabId: targetTabId) { [weak self] saved in
-                    guard let self, saved else { return }
-                    if !activateTarget(true) {
-                        // User made new edits while async save ran: open in a new tab instead of discarding.
-                        self.loadOrHydrateDocument(path: path, inNewTab: true)
-                        return
-                    }
-                    self.loadDocumentReplacingActiveTab(path: path)
-                }
-            case .alertThirdButtonReturn:
-                guard activateTarget(false) else { return }
-                self.loadDocumentReplacingActiveTab(path: path)
-            default:
-                break
-            }
-        }
-
-        if let window = hostWindow ?? NSApp.keyWindow {
-            alert.beginSheetModal(for: window) { response in
-                Task { @MainActor in
-                    handleResponse(response)
-                }
-            }
-        } else {
-            handleResponse(alert.runModal())
         }
     }
 
     func openProjectPanel() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
         var types: [UTType] = [.png, .jpeg]
         if let saierType = UTType(filenameExtension: "saier") { types.insert(saierType, at: 0) }
         if let psdType = UTType(filenameExtension: "psd") { types.append(psdType) }
         if let sai2Type = UTType(filenameExtension: "sai2") { types.append(sai2Type) }
-        panel.allowedContentTypes = types
+        openProjectPanel(allowedContentTypes: types)
+    }
+
+    func importSai2Panel() {
+        let sai2Type = UTType(filenameExtension: "sai2")
+            ?? UTType(importedAs: "jp.systemax.sai2", conformingTo: .data)
+        openProjectPanel(allowedContentTypes: [sai2Type])
+    }
+
+    private func openProjectPanel(allowedContentTypes: [UTType]) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = allowedContentTypes
         presentPanel(panel) { [weak self] url in
-            guard let self else { return }
-            let ext = self.cloudCoordinator.logicalExtension(for: url)
-            if Self.documentReplacingExtensions.contains(ext) {
-                self.openProjectSafely(path: url.path)
-            } else {
-                self.dispatch(["type": "import_image_as_layer", "path": url.path])
-            }
+            self?.openDocumentURLs(panel.urls.isEmpty ? [url] : panel.urls)
+        }
+    }
+
+    func importImageAsLayerPanel() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.png, .jpeg]
+        presentPanel(panel) { [weak self] url in
+            self?.dispatch(["type": "import_image_as_layer", "path": url.path])
         }
     }
 
@@ -3116,37 +3162,32 @@ final class StudioModel {
 
     func closeDocumentTabWithConfirmation(_ index: Int) {
         guard snapshot.tabs.indices.contains(index) else { return }
+        guard snapshot.tabs.count > 1 else {
+            closeCurrentWindowWithConfirmation()
+            return
+        }
         let tab = snapshot.tabs[index]
         guard tab.dirty else {
             closeDocumentTab(index)
             return
         }
-        switchDocumentTab(index)
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = L10n.pick(
-            isZh,
-            "关闭前是否保存「\(tab.title)」？",
-            "Save changes to \"\(tab.title)\" before closing?"
-        )
-        alert.informativeText = L10n.pick(
-            isZh,
-            "如果不保存，此标签页未保存的绘制内容将会丢失。",
-            "Your unsaved edits in this tab will be lost if you don't save."
-        )
-        alert.addButton(withTitle: L10n.save(isZh: isZh))
-        alert.addButton(withTitle: L10n.cancel(isZh: isZh))
-        let dontSaveBtn = alert.addButton(withTitle: L10n.dontSave(isZh: isZh))
-        dontSaveBtn.hasDestructiveAction = true
+        let targetWindow = hostWindow ?? NSApp.keyWindow
+        guard targetWindow?.attachedSheet == nil else { return }
 
+        switchDocumentTab(index)
         let targetTabId = tab.id
-        let handleResponse: @MainActor (NSApplication.ModalResponse) -> Void = { [weak self] response in
+
+        UnsavedChangesPrompt.present(
+            context: .closeTab(title: tab.title),
+            isZh: isZh,
+            window: targetWindow
+        ) { [weak self] action in
             guard let self else { return }
             guard let resolvedIndex = self.snapshot.tabs.firstIndex(where: { $0.id == targetTabId }) else {
                 return
             }
-            switch response {
-            case .alertFirstButtonReturn:
+            switch action {
+            case .save:
                 if !self.snapshot.tabs[resolvedIndex].active {
                     self.switchDocumentTab(resolvedIndex)
                 }
@@ -3159,21 +3200,11 @@ final class StudioModel {
                     }
                     self.closeDocumentTab(closeIdx)
                 }
-            case .alertThirdButtonReturn:
+            case .dontSave:
                 self.closeDocumentTab(resolvedIndex)
-            default:
+            case .cancel:
                 break
             }
-        }
-
-        if let window = hostWindow ?? NSApp.keyWindow {
-            alert.beginSheetModal(for: window) { response in
-                Task { @MainActor in
-                    handleResponse(response)
-                }
-            }
-        } else {
-            handleResponse(alert.runModal())
         }
     }
 
@@ -3183,39 +3214,26 @@ final class StudioModel {
             window.close()
             return
         }
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = L10n.pick(
-            isZh,
-            "关闭前是否保存「\(documentTitle)」？",
-            "Save changes to \"\(documentTitle)\" before closing?"
-        )
-        alert.informativeText = L10n.pick(
-            isZh,
-            "如果不保存，此文档窗口未保存的绘制内容将会丢失。",
-            "Your unsaved edits in this window will be lost if you don't save."
-        )
-        alert.addButton(withTitle: L10n.save(isZh: isZh))
-        alert.addButton(withTitle: L10n.cancel(isZh: isZh))
-        let dontSaveBtn = alert.addButton(withTitle: L10n.dontSave(isZh: isZh))
-        dontSaveBtn.hasDestructiveAction = true
+        guard window.attachedSheet == nil else { return }
 
-        alert.beginSheetModal(for: window) { [weak self, weak window] response in
-            Task { @MainActor in
-                guard let self, let window else { return }
-                switch response {
-                case .alertFirstButtonReturn:
-                    self.saveAllDirtyTabs { saved in
-                        if saved {
-                            window.close()
-                        }
+        UnsavedChangesPrompt.present(
+            context: .closeWindow(title: documentTitle, dirtyTabCount: dirtyTabCount),
+            isZh: isZh,
+            window: window
+        ) { [weak self, weak window] action in
+            guard let self, let window else { return }
+            switch action {
+            case .save:
+                self.saveAllDirtyTabs { saved in
+                    if saved {
+                        window.close()
                     }
-                case .alertThirdButtonReturn:
-                    self.discardOwnedAutosaves()
-                    window.close()
-                default:
-                    break
                 }
+            case .dontSave:
+                self.discardOwnedAutosaves()
+                window.close()
+            case .cancel:
+                break
             }
         }
     }
@@ -3395,7 +3413,6 @@ final class StudioModel {
     }
     func checkForUpdates() { dispatch(["type": "check_for_updates"]) }
     func downloadUpdate() { dispatch(["type": "download_update"]) }
-    func launchDownloadedUpdate() { dispatch(["type": "launch_downloaded_update"]) }
     func dismissUpdateBanner() { dispatch(["type": "dismiss_update_banner"]) }
     func skipUpdateVersion(_ version: String, persist: Bool = true) {
         dispatch(["type": "skip_update_version", "version": version, "persist": persist])
@@ -3473,6 +3490,26 @@ final class StudioModel {
         dispatch(["type": "clear_filter_preview"])
     }
 
+    func applyGradientMap(_ stops: [MacGradientStop]) {
+        dispatch(["type": "apply_gradient_map", "stops": stops.map(\.commandPayload)])
+    }
+
+    func previewGradientMap(_ stops: [MacGradientStop]) {
+        dispatch(["type": "preview_gradient_map", "stops": stops.map(\.commandPayload)])
+    }
+
+    func addGradientMapLayer(_ stops: [MacGradientStop]) {
+        dispatch(["type": "add_gradient_map_layer", "stops": stops.map(\.commandPayload)])
+    }
+
+    func updateGradientMapLayer(_ id: UInt64, stops: [MacGradientStop]) {
+        dispatch(["type": "update_gradient_map_layer", "id": id, "stops": stops.map(\.commandPayload)])
+    }
+
+    func previewGradientMapLayer(_ id: UInt64, stops: [MacGradientStop]) {
+        dispatch(["type": "preview_gradient_map_layer", "id": id, "stops": stops.map(\.commandPayload)])
+    }
+
     func flipCanvasDocumentHorizontal() { dispatch(["type": "flip_canvas_document_horizontal"]) }
     func flipCanvasDocumentVertical() { dispatch(["type": "flip_canvas_document_vertical"]) }
     func rotateCanvasDocument90Cw() { dispatch(["type": "rotate_canvas_document_90_cw"]) }
@@ -3487,8 +3524,21 @@ final class StudioModel {
 
     // MARK: - P0/P1 Recovery, Transform, Brush Dynamics, Curve, Animation & Split Preview
 
-    func restoreAutosave() { dispatch(["type": "restore_autosave"]) }
-    func discardAutosave() { dispatch(["type": "discard_autosave"]) }
+    func restoreAutosave() {
+        let dispatched = dispatch(["type": "restore_autosave"])
+        guard snapshot.autosaveAvailable else {
+            autosaveRecoveryError = nil
+            return
+        }
+        autosaveRecoveryError = dispatched && !snapshot.statusMessage.isEmpty
+            ? snapshot.statusMessage
+            : L10n.pick(isZh, "无法恢复自动保存的工程。", "Could not restore the autosaved project.")
+    }
+
+    func discardAutosave() {
+        dispatch(["type": "discard_autosave"])
+        autosaveRecoveryError = nil
+    }
     func discardOwnedAutosaves() { dispatch(["type": "discard_owned_autosaves"]) }
     func dismissCrashNotice() { dispatch(["type": "dismiss_crash_notice"]) }
     func checkExternalFileChanges() { dispatch(["type": "check_external_file_changes"]) }
@@ -3539,7 +3589,7 @@ final class StudioModel {
         if let target = snapshot.externalConflictPath ?? snapshot.currentProjectPath,
            cloudCoordinator.inspect(URL(fileURLWithPath: target)).requiresCoordination
         {
-            loadOrHydrateDocument(path: target, inNewTab: false)
+            loadOrHydrateDocument(path: target, replacingActiveTab: true)
             return
         }
         dispatch(["type": "resolve_conflict_reload"])
@@ -3603,27 +3653,16 @@ final class StudioModel {
     }
 
     func handleDroppedURLs(_ urls: [URL]) {
-        var docPaths: [String] = []
+        var documentURLs: [URL] = []
         for url in urls {
             let ext = cloudCoordinator.logicalExtension(for: url)
             if Self.documentReplacingExtensions.contains(ext) {
-                docPaths.append(url.path)
+                documentURLs.append(url)
             } else {
                 dispatch(["type": "drop_file", "path": url.path])
             }
         }
-        guard !docPaths.isEmpty else { return }
-        if docPaths.count == 1, let path = docPaths.first {
-            openProjectSafely(path: path)
-            return
-        }
-        for (idx, path) in docPaths.enumerated() {
-            if idx == 0 && !snapshot.hasUnsavedChanges && snapshot.currentProjectPath == nil {
-                loadOrHydrateDocument(path: path, inNewTab: false)
-            } else {
-                loadOrHydrateDocument(path: path, inNewTab: true)
-            }
-        }
+        openDocumentURLs(documentURLs)
     }
 
     func beginFreeTransform() { dispatch(["type": "begin_free_transform"]) }
@@ -3812,12 +3851,7 @@ final class StudioModel {
     func cropToSelection() { dispatch(["type": "crop_to_selection"]) }
 
     func openRecentArtwork(path: String) {
-        let ext = cloudCoordinator.logicalExtension(for: URL(fileURLWithPath: path))
-        if Self.documentReplacingExtensions.contains(ext) {
-            openProjectSafely(path: path)
-        } else {
-            dispatch(["type": "import_image_as_layer", "path": path])
-        }
+        openDocumentURLs([URL(fileURLWithPath: path)])
     }
 
     func clearRecentArtworks() { dispatch(["type": "clear_recent_artworks"]) }
@@ -3848,13 +3882,31 @@ final class StudioModel {
     }
 
     @discardableResult
-    func triggerKeyChord(code: String, cmd: Bool = false, shift: Bool = false, alt: Bool = false) -> Bool {
-        dispatch([
+    func triggerKeyChord(
+        code: String,
+        cmd: Bool = false,
+        shift: Bool = false,
+        alt: Bool = false,
+        timestampMs: UInt64? = nil
+    ) -> Bool {
+        var payload: [String: Any] = [
             "type": "trigger_key_chord",
             "code": code,
             "cmd": cmd,
             "shift": shift,
             "alt": alt,
-        ])
+        ]
+        if let timestampMs { payload["timestamp_ms"] = timestampMs }
+        return dispatch(payload, refreshOnFailure: false)
+    }
+
+    @discardableResult
+    func keyUpCode(_ code: String, timestampMs: UInt64) -> Bool {
+        dispatch(["type": "key_up_code", "code": code, "timestamp_ms": timestampMs], refreshOnFailure: false)
+    }
+
+    @discardableResult
+    func releaseSpringTool() -> Bool {
+        dispatch(["type": "release_spring_tool"], refreshOnFailure: false)
     }
 }

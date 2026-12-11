@@ -19,42 +19,12 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  blender-extension:
+  release-version:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Package Blender 5.2 LTS extension
-        run: bash scripts/package-blender-addon.sh
-
-      - name: Upload Blender extension artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: blender-extension
-          path: dist/saier-studio-blender-bridge.zip
-          if-no-files-found: error
-
-  macos-native:
-    runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 5
     outputs:
-      signed: ${{ steps.bundle.outputs.signed }}
-      notarized: ${{ steps.bundle.outputs.notarized }}
+      version: ${{ steps.ver.outputs.version }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.1
-          components: rustfmt, clippy
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
-
       - name: Resolve and validate release version
         id: ver
         shell: bash
@@ -77,9 +47,46 @@ jobs:
           fi
           printf 'version=%s\n' "$CLEAN" >> "$GITHUB_OUTPUT"
 
+  blender-extension:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Package Blender 5.2 LTS extension
+        run: bash scripts/package-blender-addon.sh
+
+      - name: Upload Blender extension artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: blender-extension
+          path: dist/saier-studio-blender-bridge.zip
+          if-no-files-found: error
+
+  macos-native:
+    needs: release-version
+    runs-on: macos-latest
+    timeout-minutes: 45
+    outputs:
+      signed: ${{ steps.bundle.outputs.signed }}
+      notarized: ${{ steps.bundle.outputs.notarized }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
       - name: Build flagship native SwiftUI binary (no signing secrets)
         env:
-          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
+          RELEASE_VERSION: ${{ needs.release-version.outputs.version }}
         run: bash scripts/bundle-macos-native.sh --release --build-only --version "$RELEASE_VERSION"
 
       - name: Configure macOS Developer ID signing & notarization
@@ -102,7 +109,7 @@ jobs:
         id: bundle
         shell: bash
         env:
-          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
+          RELEASE_VERSION: ${{ needs.release-version.outputs.version }}
           CODESIGN_IDENTITY: ${{ steps.signing.outputs.identity }}
           CODESIGN_KEYCHAIN: ${{ steps.signing.outputs.keychain }}
           MACOS_NOTARIZE: ${{ steps.signing.outputs.notarized }}
@@ -163,6 +170,7 @@ jobs:
           if-no-files-found: error
 
   macos-studio:
+    needs: release-version
     runs-on: macos-latest
     timeout-minutes: 45
     outputs:
@@ -184,31 +192,9 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Resolve and validate release version
-        id: ver
-        shell: bash
-        env:
-          EVENT_REF: ${{ github.ref }}
-          EVENT_REF_NAME: ${{ github.ref_name }}
-          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
-        run: |
-          if [[ "$EVENT_REF" == refs/tags/* ]]; then
-            RAW_TAG="$EVENT_REF_NAME"
-          else
-            RAW_TAG="${INPUT_RELEASE_TAG:-0.1.0}"
-          fi
-          CLEAN="${RAW_TAG#studio-v}"
-          CLEAN="${CLEAN#v}"
-          SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
-          if [[ "$CLEAN" == *$'\n'* || "$CLEAN" == *$'\r'* || ! "$CLEAN" =~ $SEMVER_RE ]]; then
-            echo "Error: invalid SemVer version resolved from release input: '$RAW_TAG'" >&2
-            exit 1
-          fi
-          printf 'version=%s\n' "$CLEAN" >> "$GITHUB_OUTPUT"
-
       - name: Build macOS SDL3 Studio binary (no signing secrets)
         env:
-          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
+          RELEASE_VERSION: ${{ needs.release-version.outputs.version }}
         run: bash scripts/bundle-macos-studio.sh --release --build-only --version "$RELEASE_VERSION"
 
       - name: Configure macOS Developer ID signing & notarization
@@ -231,7 +217,7 @@ jobs:
         id: bundle
         shell: bash
         env:
-          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
+          RELEASE_VERSION: ${{ needs.release-version.outputs.version }}
           CODESIGN_IDENTITY: ${{ steps.signing.outputs.identity }}
           CODESIGN_KEYCHAIN: ${{ steps.signing.outputs.keychain }}
           MACOS_NOTARIZE: ${{ steps.signing.outputs.notarized }}
@@ -292,6 +278,7 @@ jobs:
           if-no-files-found: error
 
   windows-studio:
+    needs: release-version
     runs-on: windows-latest
     timeout-minutes: 35
     steps:
@@ -308,26 +295,6 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Resolve and validate release version
-        id: ver
-        shell: pwsh
-        env:
-          EVENT_REF: ${{ github.ref }}
-          EVENT_REF_NAME: ${{ github.ref_name }}
-          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
-        run: |
-          if ($env:EVENT_REF -like "refs/tags/*") {
-            $raw = $env:EVENT_REF_NAME
-          } else {
-            $raw = if ([string]::IsNullOrWhiteSpace($env:INPUT_RELEASE_TAG)) { "0.1.0" } else { $env:INPUT_RELEASE_TAG }
-          }
-          $clean = $raw -replace '^studio-v', '' -replace '^v', ''
-          $semverRe = '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
-          if ($clean -match '[\r\n]' -or $clean -notmatch $semverRe) {
-            throw "Invalid SemVer version resolved from release input: '$raw'"
-          }
-          "version=$clean" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-
       - name: Ensure NSIS (makensis) is available
         shell: pwsh
         run: |
@@ -340,7 +307,7 @@ jobs:
       - name: Build and bundle Windows Saier Studio (.zip + NSIS setup.exe)
         shell: pwsh
         env:
-          SAIER_STUDIO_VERSION: ${{ steps.ver.outputs.version }}
+          SAIER_STUDIO_VERSION: ${{ needs.release-version.outputs.version }}
         run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/bundle-windows-studio.ps1 -Release -Zip -Installer -Version $env:SAIER_STUDIO_VERSION
 
       - name: Record Windows x64 Studio size metrics
@@ -375,6 +342,7 @@ jobs:
           if-no-files-found: error
 
   headless-cli:
+    needs: release-version
     strategy:
       matrix:
         include:
@@ -399,7 +367,26 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build headless saier-studio (MCP + Blender Bridge)
+        env:
+          SAIER_STUDIO_VERSION: ${{ needs.release-version.outputs.version }}
         run: cargo build --release -p saier-studio
+
+      - name: Verify MCP server version
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.release-version.outputs.version }}
+          RUNNER_PLATFORM: ${{ runner.os }}
+        run: |
+          binary=target/release/saier-studio
+          if [[ "$RUNNER_PLATFORM" == Windows ]]; then
+            binary="$binary.exe"
+          fi
+          response=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize"}' | "$binary" mcp-stdio)
+          expected=$(printf '"version":"%s"' "$RELEASE_VERSION")
+          if [[ "$response" != *"$expected"* ]]; then
+            echo "MCP initialize did not report release version $RELEASE_VERSION" >&2
+            exit 1
+          fi
 
       - name: Package CLI binary
         shell: bash
@@ -536,7 +523,7 @@ jobs:
           if [[ "$MACOS_NATIVE_NOTARIZED" == "true" && "$MACOS_STUDIO_NOTARIZED" == "true" ]]; then
             MACOS_LAUNCH_NOTE='- **macOS Gatekeeper**: Signed with Apple Developer ID (Hardened Runtime) and notarized + stapled by Apple — opens directly without Gatekeeper warnings.'
           else
-            MACOS_LAUNCH_NOTE='- **macOS Gatekeeper (Unsigned MVP)**: If macOS blocks opening `Saier.app`, right-click -> **Open** (or go to **System Settings -> Privacy & Security -> Open Anyway**), or run `xattr -cr /Applications/Saier.app`.'
+            MACOS_LAUNCH_NOTE='- **macOS Gatekeeper (Unnotarized build)**: Follow the [installation guide](https://docs.saier.yunle.fun/en/guide/download#installation-and-first-launch) to verify the package before opening it.'
           fi
           NOTES="$(printf '%s\n' \
             '### Saier Studio Desktop & CLI Downloads' \

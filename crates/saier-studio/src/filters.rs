@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 
 use saier_command::TileDelta;
 use saier_scene::{
-    build_curve_lut, f32_to_u16, linear_to_srgb_f32, linear_to_srgb_u8, sample_curve_lut,
-    srgb_to_linear_f32, srgb_u8_to_linear, u16_to_f32, AdjustmentSpec, RectU32, SelectionMask,
-    TileBuffer, TileCoord, TileId, TilePool, TILE_SIZE,
+    build_curve_lut, evaluate_gradient_map, f32_to_u16, linear_to_srgb_f32, linear_to_srgb_u8,
+    sample_curve_lut, srgb_to_linear_f32, srgb_u8_to_linear, u16_to_f32, AdjustmentSpec, RectU32,
+    SelectionMask, TileBuffer, TileCoord, TileId, TilePool, TILE_SIZE,
 };
 
 #[inline]
@@ -214,6 +214,41 @@ pub fn apply_invert_colors(
     map_layer_pixels(tiles, pool, canvas_size, selection, |[r, g, b]| {
         [1.0 - r, 1.0 - g, 1.0 - b]
     })
+}
+
+/// Applies a custom multi-stop Gradient Map to `tiles`, matching `AdjustmentSpec::GradientMap`.
+pub fn apply_gradient_map(
+    tiles: &BTreeMap<TileCoord, TileId>,
+    pool: &mut TilePool,
+    canvas_size: (u32, u32),
+    selection: Option<&SelectionMask>,
+    stops: &[(f32, [f32; 4])],
+) -> Vec<TileDelta> {
+    let Some(stops) = normalize_gradient_stops(stops.to_vec()) else {
+        return Vec::new();
+    };
+    map_layer_pixels(tiles, pool, canvas_size, selection, |rgb| {
+        evaluate_gradient_map(&stops, rgb)
+    })
+}
+
+/// Validates and orders stops supplied by either desktop editor.
+pub(crate) fn normalize_gradient_stops(
+    mut stops: Vec<(f32, [f32; 4])>,
+) -> Option<Vec<(f32, [f32; 4])>> {
+    if !(2..=256).contains(&stops.len())
+        || stops
+            .iter()
+            .any(|(p, c)| !p.is_finite() || c.iter().any(|v| !v.is_finite()))
+    {
+        return None;
+    }
+    for (position, color) in &mut stops {
+        *position = position.clamp(0.0, 1.0);
+        *color = color.map(|component| component.clamp(0.0, 1.0));
+    }
+    stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Some(stops)
 }
 
 /// Applies RGB + per-channel Tone Curves LUTs to `tiles`.
@@ -956,6 +991,20 @@ const fn hex_srgb(r: u8, g: u8, b: u8) -> [f32; 4] {
     ]
 }
 
+/// Localized labels and IDs shared by the desktop Gradient Map editors.
+pub const GRADIENT_MAP_PRESETS: &[(&str, &str, &str)] = &[
+    ("gradient_map_cyber_blue", "赛博蓝", "Cyber Blue"),
+    ("gradient_map_retro_warm", "复古暖调", "Retro Warm"),
+    ("gradient_map_angel_cyan", "天使青", "Angel Cyan"),
+    ("gradient_map_mono_print", "单色印刷", "Mono Print"),
+    ("gradient_map_acid_pop", "酸性波普", "Acid Pop"),
+    ("gradient_map_skin_warm", "暖肤色", "Warm Skin"),
+    ("gradient_map_sunset_glow", "落日余晖", "Sunset Glow"),
+    ("gradient_map_twilight_dusk", "暮光", "Twilight Dusk"),
+    ("gradient_map_anime_cool", "清冷动画", "Cool Anime"),
+    ("gradient_map_sepia_film", "棕褐胶片", "Sepia Film"),
+];
+
 /// Curated poster-grade `GradientMap` presets for converting 3D white models into stylized anime/graphic palettes.
 #[must_use]
 pub fn poster_gradient_map_spec(preset: &str) -> Option<AdjustmentSpec> {
@@ -999,6 +1048,47 @@ pub fn poster_gradient_map_spec(preset: &str) -> Option<AdjustmentSpec> {
                 (0.45, hex_srgb(236, 72, 153)),
                 (0.80, hex_srgb(190, 242, 100)),
                 (1.00, hex_srgb(255, 255, 255)),
+            ],
+        }),
+        "gradient_map_skin_warm" | "skin_warm" => Some(AdjustmentSpec::GradientMap {
+            stops: vec![
+                (0.00, hex_srgb(58, 28, 36)),
+                (0.32, hex_srgb(168, 76, 70)),
+                (0.66, hex_srgb(238, 174, 146)),
+                (0.92, hex_srgb(255, 232, 214)),
+                (1.00, hex_srgb(255, 249, 244)),
+            ],
+        }),
+        "gradient_map_sunset_glow" | "sunset_glow" => Some(AdjustmentSpec::GradientMap {
+            stops: vec![
+                (0.00, hex_srgb(28, 18, 52)),
+                (0.35, hex_srgb(156, 44, 88)),
+                (0.70, hex_srgb(246, 134, 72)),
+                (1.00, hex_srgb(255, 244, 198)),
+            ],
+        }),
+        "gradient_map_twilight_dusk" | "twilight_dusk" => Some(AdjustmentSpec::GradientMap {
+            stops: vec![
+                (0.00, hex_srgb(16, 20, 46)),
+                (0.40, hex_srgb(74, 62, 142)),
+                (0.75, hex_srgb(168, 132, 212)),
+                (1.00, hex_srgb(244, 232, 255)),
+            ],
+        }),
+        "gradient_map_anime_cool" | "anime_cool" => Some(AdjustmentSpec::GradientMap {
+            stops: vec![
+                (0.00, hex_srgb(24, 34, 68)),
+                (0.42, hex_srgb(88, 126, 178)),
+                (0.78, hex_srgb(196, 224, 242)),
+                (1.00, hex_srgb(252, 254, 255)),
+            ],
+        }),
+        "gradient_map_sepia_film" | "sepia_film" => Some(AdjustmentSpec::GradientMap {
+            stops: vec![
+                (0.00, hex_srgb(34, 22, 16)),
+                (0.45, hex_srgb(138, 96, 62)),
+                (0.82, hex_srgb(224, 192, 148)),
+                (1.00, hex_srgb(252, 244, 228)),
             ],
         }),
         _ => None,

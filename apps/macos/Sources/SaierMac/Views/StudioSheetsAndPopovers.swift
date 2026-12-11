@@ -203,6 +203,9 @@ struct FilterAdjustmentsPanelContent: View {
         CGPoint(x: 1.0, y: 1.0),
     ]
     @State private var activeCurveDrag: Int? = nil
+    @State private var gradientStops = MacGradientStop.neutral
+
+    private static let gradientMode = 11
 
     private let filterModes: [(Int, String, String, String)] = [
         (0, "色相/饱和", "Hue/Sat", "paintpalette"),
@@ -216,6 +219,7 @@ struct FilterAdjustmentsPanelContent: View {
         (8, "纸纹噪点", "Grain", "sparkles"),
         (9, "色散", "Aberration", "camera.filters"),
         (10, "半调网点", "Halftone", "circle.grid.3x3"),
+        (Self.gradientMode, "渐变映射", "Gradient Map", "rectangle.lefthalf.inset.filled"),
     ]
 
     private func clearPreviewIfNeeded() {
@@ -244,6 +248,8 @@ struct FilterAdjustmentsPanelContent: View {
             model.applyFilmGrain(amount: Float(grainAmount), monochrome: grainMonochrome)
         case 9:
             model.applyChromaticAberration(shiftPx: Float(aberrationShift), radial: aberrationRadial)
+        case Self.gradientMode:
+            model.applyGradientMap(gradientStops)
         default:
             model.applyHalftoneDots(cellSize: Float(halftoneCell), contrast: Float(halftoneContrast), angleDeg: Float(halftoneAngle))
         }
@@ -271,13 +277,15 @@ struct FilterAdjustmentsPanelContent: View {
             model.previewFilmGrain(amount: Float(grainAmount), monochrome: grainMonochrome)
         case 9:
             model.previewChromaticAberration(shiftPx: Float(aberrationShift), radial: aberrationRadial)
+        case Self.gradientMode:
+            model.previewGradientMap(gradientStops)
         default:
             model.previewHalftoneDots(cellSize: Float(halftoneCell), contrast: Float(halftoneContrast), angleDeg: Float(halftoneAngle))
         }
     }
 
     private func refreshLivePreviewIfEnabled() {
-        guard livePreview else { return }
+        guard livePreview, model.showFilterPanel else { return }
         previewCurrentFilter()
     }
 
@@ -308,6 +316,8 @@ struct FilterAdjustmentsPanelContent: View {
             aberrationShift = 3.0; aberrationRadial = false
         case 10:
             halftoneCell = 6.0; halftoneContrast = 0.75; halftoneAngle = 30.0
+        case Self.gradientMode:
+            gradientStops = MacGradientStop.neutral
         default:
             break
         }
@@ -316,207 +326,238 @@ struct FilterAdjustmentsPanelContent: View {
 
     var body: some View {
         let isZh = model.isZh
+        let activeLayer = model.snapshot.layers.first(where: \.isActive)
+        let canFilter = activeLayer?.kindId == "raster" && activeLayer?.locked == false
+        let isGradientMode = selectedMode == Self.gradientMode
 
         VStack(alignment: .leading, spacing: MacSpacing.md) {
             HStack(alignment: .top, spacing: MacSpacing.md) {
-                VStack(alignment: .leading, spacing: 3) {
-                    ForEach(filterModes, id: \.0) { mode in
-                        let selected = selectedMode == mode.0
-                        Button {
-                            clearPreviewIfNeeded()
-                            selectedMode = mode.0
-                            refreshLivePreviewIfEnabled()
-                        } label: {
-                            HStack(spacing: MacSpacing.xs) {
-                                Image(systemName: mode.3)
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(selected ? Color.accentColor : .secondary)
-                                    .frame(width: 14)
-                                Text(L10n.pick(isZh, mode.1, mode.2))
-                                    .font(selected ? MacTypography.captionMedium : MacTypography.caption)
-                                Spacer(minLength: 0)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 3) {
+                        ForEach(filterModes, id: \.0) { mode in
+                            let selected = selectedMode == mode.0
+                            Button {
+                                clearPreviewIfNeeded()
+                                selectedMode = mode.0
+                                refreshLivePreviewIfEnabled()
+                            } label: {
+                                HStack(spacing: MacSpacing.xs) {
+                                    Image(systemName: mode.3)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(selected ? Color.accentColor : .secondary)
+                                        .frame(width: 14)
+                                    Text(L10n.pick(isZh, mode.1, mode.2))
+                                        .font(selected ? MacTypography.captionMedium : MacTypography.caption)
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.horizontal, MacSpacing.sm)
+                                .padding(.vertical, 5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: MacRadius.sm, style: .continuous)
+                                        .fill(selected ? Color.accentColor.opacity(0.14) : Color.clear)
+                                )
                             }
-                            .padding(.horizontal, MacSpacing.sm)
-                            .padding(.vertical, 5)
-                            .background(
-                                RoundedRectangle(cornerRadius: MacRadius.sm, style: .continuous)
-                                    .fill(selected ? Color.accentColor.opacity(0.14) : Color.clear)
-                            )
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(selected ? [.isSelected] : [])
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(selected ? [.isSelected] : [])
                     }
                 }
-                .frame(width: 112)
+                .frame(width: 118)
 
                 Divider()
 
-                VStack(alignment: .leading, spacing: 10) {
-                    switch selectedMode {
-                    case 0:
-                        ScrubbableSliderRow(title: L10n.pick(isZh, "色相", "Hue"), value: hueDeg, range: -180...180, unit: "°", isZh: isZh) {
-                            hueDeg = $0; refreshLivePreviewIfEnabled()
-                        }
-                        ScrubbableSliderRow(title: L10n.pick(isZh, "饱和度", "Saturation"), value: satDelta * 100, range: -100...100, unit: "%", isZh: isZh) {
-                            satDelta = $0 / 100.0; refreshLivePreviewIfEnabled()
-                        }
-                        ScrubbableSliderRow(title: L10n.pick(isZh, "明度", "Lightness"), value: lightDelta * 100, range: -100...100, unit: "%", isZh: isZh) {
-                            lightDelta = $0 / 100.0; refreshLivePreviewIfEnabled()
-                        }
-                    case 1:
-                        ScrubbableSliderRow(title: L10n.pick(isZh, "亮度", "Brightness"), value: brightness * 100, range: -100...100, unit: "%", isZh: isZh) {
-                            brightness = $0 / 100.0; refreshLivePreviewIfEnabled()
-                        }
-                        ScrubbableSliderRow(title: L10n.pick(isZh, "对比度", "Contrast"), value: contrast * 100, range: -100...100, unit: "%", isZh: isZh) {
-                            contrast = $0 / 100.0; refreshLivePreviewIfEnabled()
-                        }
-                    case 2:
-                        GeometryReader { geo in
-                            let w = geo.size.width
-                            let h = geo.size.height
-                            ZStack {
-                                RoundedRectangle(cornerRadius: MacRadius.md, style: .continuous)
-                                    .fill(MacSurfaceRole.textWellBackground)
-                                Canvas { context, size in
-                                    var grid = Path()
-                                    for i in 1..<4 {
-                                        let t = CGFloat(i) / 4.0
-                                        grid.move(to: CGPoint(x: size.width * t, y: 0))
-                                        grid.addLine(to: CGPoint(x: size.width * t, y: size.height))
-                                        grid.move(to: CGPoint(x: 0, y: size.height * t))
-                                        grid.addLine(to: CGPoint(x: size.width, y: size.height * t))
-                                    }
-                                    context.stroke(grid, with: .color(.primary.opacity(0.08)), lineWidth: 0.75)
-
-                                    let pts = curvePoints.map { CGPoint(x: $0.x * size.width, y: (1.0 - $0.y) * size.height) }
-                                    if pts.count >= 2 {
-                                        var p = Path()
-                                        p.move(to: pts[0])
-                                        for pt in pts.dropFirst() {
-                                            p.addLine(to: pt)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        switch selectedMode {
+                        case 0:
+                            ScrubbableSliderRow(title: L10n.pick(isZh, "色相", "Hue"), value: hueDeg, range: -180...180, unit: "°", isZh: isZh) {
+                                hueDeg = $0; refreshLivePreviewIfEnabled()
+                            }
+                            ScrubbableSliderRow(title: L10n.pick(isZh, "饱和度", "Saturation"), value: satDelta * 100, range: -100...100, unit: "%", isZh: isZh) {
+                                satDelta = $0 / 100.0; refreshLivePreviewIfEnabled()
+                            }
+                            ScrubbableSliderRow(title: L10n.pick(isZh, "明度", "Lightness"), value: lightDelta * 100, range: -100...100, unit: "%", isZh: isZh) {
+                                lightDelta = $0 / 100.0; refreshLivePreviewIfEnabled()
+                            }
+                        case 1:
+                            ScrubbableSliderRow(title: L10n.pick(isZh, "亮度", "Brightness"), value: brightness * 100, range: -100...100, unit: "%", isZh: isZh) {
+                                brightness = $0 / 100.0; refreshLivePreviewIfEnabled()
+                            }
+                            ScrubbableSliderRow(title: L10n.pick(isZh, "对比度", "Contrast"), value: contrast * 100, range: -100...100, unit: "%", isZh: isZh) {
+                                contrast = $0 / 100.0; refreshLivePreviewIfEnabled()
+                            }
+                        case 2:
+                            GeometryReader { geo in
+                                let w = geo.size.width
+                                let h = geo.size.height
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: MacRadius.md, style: .continuous)
+                                        .fill(MacSurfaceRole.textWellBackground)
+                                    Canvas { context, size in
+                                        var grid = Path()
+                                        for i in 1..<4 {
+                                            let t = CGFloat(i) / 4.0
+                                            grid.move(to: CGPoint(x: size.width * t, y: 0))
+                                            grid.addLine(to: CGPoint(x: size.width * t, y: size.height))
+                                            grid.move(to: CGPoint(x: 0, y: size.height * t))
+                                            grid.addLine(to: CGPoint(x: size.width, y: size.height * t))
                                         }
-                                        context.stroke(p, with: .color(Color.accentColor), lineWidth: 2)
-                                        for pt in pts {
-                                            let dot = Path(ellipseIn: CGRect(x: pt.x - 4.5, y: pt.y - 4.5, width: 9, height: 9))
-                                            context.fill(dot, with: .color(.white))
-                                            context.stroke(dot, with: .color(Color.accentColor), lineWidth: 1.8)
+                                        context.stroke(grid, with: .color(.primary.opacity(0.08)), lineWidth: 0.75)
+
+                                        let pts = curvePoints.map { CGPoint(x: $0.x * size.width, y: (1.0 - $0.y) * size.height) }
+                                        if pts.count >= 2 {
+                                            var p = Path()
+                                            p.move(to: pts[0])
+                                            for pt in pts.dropFirst() {
+                                                p.addLine(to: pt)
+                                            }
+                                            context.stroke(p, with: .color(Color.accentColor), lineWidth: 2)
+                                            for pt in pts {
+                                                let dot = Path(ellipseIn: CGRect(x: pt.x - 4.5, y: pt.y - 4.5, width: 9, height: 9))
+                                                context.fill(dot, with: .color(.white))
+                                                context.stroke(dot, with: .color(Color.accentColor), lineWidth: 1.8)
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            .overlay(
-                                RoundedRectangle(cornerRadius: MacRadius.md, style: .continuous)
-                                    .strokeBorder(.primary.opacity(0.14), lineWidth: 0.5)
-                            )
-                            .contentShape(Rectangle())
-                            .gesture(
-                                DragGesture(minimumDistance: 0)
-                                    .onChanged { val in
-                                        let nx = min(1.0, max(0.0, val.location.x / max(1, w)))
-                                        let ny = min(1.0, max(0.0, 1.0 - val.location.y / max(1, h)))
-                                        if activeCurveDrag == nil {
-                                            var best = 0
-                                            var bestD = CGFloat.infinity
-                                            for (i, p) in curvePoints.enumerated() {
-                                                let d = hypot(p.x - nx, p.y - ny)
-                                                if d < bestD {
-                                                    bestD = d
-                                                    best = i
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: MacRadius.md, style: .continuous)
+                                        .strokeBorder(.primary.opacity(0.14), lineWidth: 0.5)
+                                )
+                                .contentShape(Rectangle())
+                                .gesture(
+                                    DragGesture(minimumDistance: 0)
+                                        .onChanged { val in
+                                            let nx = min(1.0, max(0.0, val.location.x / max(1, w)))
+                                            let ny = min(1.0, max(0.0, 1.0 - val.location.y / max(1, h)))
+                                            if activeCurveDrag == nil {
+                                                var best = 0
+                                                var bestD = CGFloat.infinity
+                                                for (i, p) in curvePoints.enumerated() {
+                                                    let d = hypot(p.x - nx, p.y - ny)
+                                                    if d < bestD {
+                                                        bestD = d
+                                                        best = i
+                                                    }
                                                 }
+                                                activeCurveDrag = best
                                             }
-                                            activeCurveDrag = best
+                                            guard let idx = activeCurveDrag else { return }
+                                            if idx == 0 {
+                                                curvePoints[0] = CGPoint(x: 0, y: ny)
+                                            } else if idx == curvePoints.count - 1 {
+                                                curvePoints[idx] = CGPoint(x: 1, y: ny)
+                                            } else {
+                                                let lo = curvePoints[idx - 1].x + 0.04
+                                                let hi = curvePoints[idx + 1].x - 0.04
+                                                curvePoints[idx] = CGPoint(x: min(hi, max(lo, nx)), y: ny)
+                                            }
                                         }
-                                        guard let idx = activeCurveDrag else { return }
-                                        if idx == 0 {
-                                            curvePoints[0] = CGPoint(x: 0, y: ny)
-                                        } else if idx == curvePoints.count - 1 {
-                                            curvePoints[idx] = CGPoint(x: 1, y: ny)
-                                        } else {
-                                            let lo = curvePoints[idx - 1].x + 0.04
-                                            let hi = curvePoints[idx + 1].x - 0.04
-                                            curvePoints[idx] = CGPoint(x: min(hi, max(lo, nx)), y: ny)
+                                        .onEnded { _ in
+                                            activeCurveDrag = nil
+                                            refreshLivePreviewIfEnabled()
                                         }
+                                )
+                            }
+                            .frame(height: 150)
+                            .accessibilityLabel(L10n.pick(isZh, "色调曲线编辑器", "Tone Curve Editor"))
+                        case 3:
+                            ScrubbableSliderRow(title: L10n.pick(isZh, "黑场", "Black"), value: levelsBlack, range: 0...0.85, decimals: 2, isZh: isZh) {
+                                levelsBlack = $0; refreshLivePreviewIfEnabled()
+                            }
+                            ScrubbableSliderRow(title: L10n.pick(isZh, "灰场 Gamma", "Gamma"), value: levelsGamma, range: 0.2...3.0, decimals: 2, isZh: isZh) {
+                                levelsGamma = $0; refreshLivePreviewIfEnabled()
+                            }
+                            ScrubbableSliderRow(title: L10n.pick(isZh, "白场", "White"), value: levelsWhite, range: max(levelsBlack + 0.05, 0.15)...1.0, decimals: 2, isZh: isZh) {
+                                levelsWhite = $0; refreshLivePreviewIfEnabled()
+                            }
+                        case 4:
+                            ScrubbableSliderRow(title: L10n.pick(isZh, "模糊半径", "Blur Radius"), value: blurRadius, range: 0.5...24.0, unit: " px", decimals: 1, isZh: isZh) {
+                                blurRadius = $0; refreshLivePreviewIfEnabled()
+                            }
+                        case 5:
+                            ScrubbableSliderRow(title: L10n.pick(isZh, "描边宽度", "Outline Width"), value: outlineWidth, range: 1...24, unit: " px", decimals: 0, isZh: isZh) {
+                                outlineWidth = $0; refreshLivePreviewIfEnabled()
+                            }
+                            ColorPicker(L10n.pick(isZh, "描边颜色", "Outline Color"), selection: $outlineColor, supportsOpacity: false)
+                                .font(MacTypography.controlCompact)
+                                .onChange(of: outlineColor) { _, _ in refreshLivePreviewIfEnabled() }
+                        case 6:
+                            Text(L10n.pick(isZh, "将当前栅格图层颜色反转（受选区限制）。", "Inverts colors on the active raster layer (respects selection)."))
+                                .font(MacTypography.controlCompact)
+                                .foregroundStyle(.secondary)
+                                .padding(.vertical, MacSpacing.sm)
+                        case 7:
+                            ScrubbableSliderRow(title: L10n.pick(isZh, "水平偏移", "Offset X"), value: shadowOffsetX, range: -32...32, unit: " px", decimals: 0, isZh: isZh) {
+                                shadowOffsetX = $0; refreshLivePreviewIfEnabled()
+                            }
+                            ScrubbableSliderRow(title: L10n.pick(isZh, "垂直偏移", "Offset Y"), value: shadowOffsetY, range: -32...32, unit: " px", decimals: 0, isZh: isZh) {
+                                shadowOffsetY = $0; refreshLivePreviewIfEnabled()
+                            }
+                            ScrubbableSliderRow(title: L10n.pick(isZh, "柔边模糊", "Blur"), value: shadowBlur, range: 0...24, unit: " px", decimals: 1, isZh: isZh) {
+                                shadowBlur = $0; refreshLivePreviewIfEnabled()
+                            }
+                            ColorPicker(L10n.pick(isZh, "投影颜色", "Shadow Color"), selection: $shadowColor, supportsOpacity: false)
+                                .font(MacTypography.controlCompact)
+                                .onChange(of: shadowColor) { _, _ in refreshLivePreviewIfEnabled() }
+                        case 8:
+                            ScrubbableSliderRow(title: L10n.pick(isZh, "颗粒强度", "Grain"), value: grainAmount * 100, range: 1...40, unit: "%", decimals: 0, isZh: isZh) {
+                                grainAmount = $0 / 100.0; refreshLivePreviewIfEnabled()
+                            }
+                            Toggle(L10n.pick(isZh, "单色纸纹", "Monochrome"), isOn: $grainMonochrome)
+                                .font(MacTypography.controlCompact)
+                                .onChange(of: grainMonochrome) { _, _ in refreshLivePreviewIfEnabled() }
+                        case 9:
+                            ScrubbableSliderRow(title: L10n.pick(isZh, "红蓝错位", "Shift"), value: aberrationShift, range: -16...16, unit: " px", decimals: 1, isZh: isZh) {
+                                aberrationShift = $0; refreshLivePreviewIfEnabled()
+                            }
+                            Toggle(L10n.pick(isZh, "径向色散", "Radial"), isOn: $aberrationRadial)
+                                .font(MacTypography.controlCompact)
+                                .onChange(of: aberrationRadial) { _, _ in refreshLivePreviewIfEnabled() }
+                        case Self.gradientMode:
+                            GradientMapEditorView(
+                                stops: gradientStops,
+                                presets: model.snapshot.gradientMapPresets ?? [],
+                                isZh: isZh,
+                                onPreview: { stops in
+                                    if livePreview, model.showFilterPanel {
+                                        model.previewGradientMap(stops)
                                     }
-                                    .onEnded { _ in
-                                        activeCurveDrag = nil
-                                        refreshLivePreviewIfEnabled()
-                                    }
+                                },
+                                onCancelPreview: refreshLivePreviewIfEnabled,
+                                onCommit: { stops in
+                                    gradientStops = stops
+                                    refreshLivePreviewIfEnabled()
+                                }
                             )
+                            Button(L10n.pick(isZh, "新建渐变映射调整层", "New Gradient Map Layer")) {
+                                clearPreviewIfNeeded()
+                                model.addGradientMapLayer(gradientStops)
+                                model.setShowFilterPanel(false)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        default:
+                            ScrubbableSliderRow(title: L10n.pick(isZh, "网点大小", "Cell Size"), value: halftoneCell, range: 3...24, unit: " px", decimals: 1, isZh: isZh) {
+                                halftoneCell = $0; refreshLivePreviewIfEnabled()
+                            }
+                            ScrubbableSliderRow(title: L10n.pick(isZh, "网点对比", "Contrast"), value: halftoneContrast * 100, range: 10...100, unit: "%", decimals: 0, isZh: isZh) {
+                                halftoneContrast = $0 / 100.0; refreshLivePreviewIfEnabled()
+                            }
+                            ScrubbableSliderRow(title: L10n.pick(isZh, "网屏角度", "Angle"), value: halftoneAngle, range: 0...90, unit: "°", decimals: 0, isZh: isZh) {
+                                halftoneAngle = $0; refreshLivePreviewIfEnabled()
+                            }
                         }
-                        .frame(height: 150)
-                        .accessibilityLabel(L10n.pick(isZh, "色调曲线编辑器", "Tone Curve Editor"))
-                    case 3:
-                        ScrubbableSliderRow(title: L10n.pick(isZh, "黑场", "Black"), value: levelsBlack, range: 0...0.85, decimals: 2, isZh: isZh) {
-                            levelsBlack = $0; refreshLivePreviewIfEnabled()
-                        }
-                        ScrubbableSliderRow(title: L10n.pick(isZh, "灰场 Gamma", "Gamma"), value: levelsGamma, range: 0.2...3.0, decimals: 2, isZh: isZh) {
-                            levelsGamma = $0; refreshLivePreviewIfEnabled()
-                        }
-                        ScrubbableSliderRow(title: L10n.pick(isZh, "白场", "White"), value: levelsWhite, range: max(levelsBlack + 0.05, 0.15)...1.0, decimals: 2, isZh: isZh) {
-                            levelsWhite = $0; refreshLivePreviewIfEnabled()
-                        }
-                    case 4:
-                        ScrubbableSliderRow(title: L10n.pick(isZh, "模糊半径", "Blur Radius"), value: blurRadius, range: 0.5...24.0, unit: " px", decimals: 1, isZh: isZh) {
-                            blurRadius = $0; refreshLivePreviewIfEnabled()
-                        }
-                    case 5:
-                        ScrubbableSliderRow(title: L10n.pick(isZh, "描边宽度", "Outline Width"), value: outlineWidth, range: 1...24, unit: " px", decimals: 0, isZh: isZh) {
-                            outlineWidth = $0; refreshLivePreviewIfEnabled()
-                        }
-                        ColorPicker(L10n.pick(isZh, "描边颜色", "Outline Color"), selection: $outlineColor, supportsOpacity: false)
-                            .font(MacTypography.controlCompact)
-                            .onChange(of: outlineColor) { _, _ in refreshLivePreviewIfEnabled() }
-                    case 6:
-                        Text(L10n.pick(isZh, "将当前栅格图层颜色反转（受选区限制）。", "Inverts colors on the active raster layer (respects selection)."))
-                            .font(MacTypography.controlCompact)
-                            .foregroundStyle(.secondary)
-                            .padding(.vertical, MacSpacing.sm)
-                    case 7:
-                        ScrubbableSliderRow(title: L10n.pick(isZh, "水平偏移", "Offset X"), value: shadowOffsetX, range: -32...32, unit: " px", decimals: 0, isZh: isZh) {
-                            shadowOffsetX = $0; refreshLivePreviewIfEnabled()
-                        }
-                        ScrubbableSliderRow(title: L10n.pick(isZh, "垂直偏移", "Offset Y"), value: shadowOffsetY, range: -32...32, unit: " px", decimals: 0, isZh: isZh) {
-                            shadowOffsetY = $0; refreshLivePreviewIfEnabled()
-                        }
-                        ScrubbableSliderRow(title: L10n.pick(isZh, "柔边模糊", "Blur"), value: shadowBlur, range: 0...24, unit: " px", decimals: 1, isZh: isZh) {
-                            shadowBlur = $0; refreshLivePreviewIfEnabled()
-                        }
-                        ColorPicker(L10n.pick(isZh, "投影颜色", "Shadow Color"), selection: $shadowColor, supportsOpacity: false)
-                            .font(MacTypography.controlCompact)
-                            .onChange(of: shadowColor) { _, _ in refreshLivePreviewIfEnabled() }
-                    case 8:
-                        ScrubbableSliderRow(title: L10n.pick(isZh, "颗粒强度", "Grain"), value: grainAmount * 100, range: 1...40, unit: "%", decimals: 0, isZh: isZh) {
-                            grainAmount = $0 / 100.0; refreshLivePreviewIfEnabled()
-                        }
-                        Toggle(L10n.pick(isZh, "单色纸纹", "Monochrome"), isOn: $grainMonochrome)
-                            .font(MacTypography.controlCompact)
-                            .onChange(of: grainMonochrome) { _, _ in refreshLivePreviewIfEnabled() }
-                    case 9:
-                        ScrubbableSliderRow(title: L10n.pick(isZh, "红蓝错位", "Shift"), value: aberrationShift, range: -16...16, unit: " px", decimals: 1, isZh: isZh) {
-                            aberrationShift = $0; refreshLivePreviewIfEnabled()
-                        }
-                        Toggle(L10n.pick(isZh, "径向色散", "Radial"), isOn: $aberrationRadial)
-                            .font(MacTypography.controlCompact)
-                            .onChange(of: aberrationRadial) { _, _ in refreshLivePreviewIfEnabled() }
-                    default:
-                        ScrubbableSliderRow(title: L10n.pick(isZh, "网点大小", "Cell Size"), value: halftoneCell, range: 3...24, unit: " px", decimals: 1, isZh: isZh) {
-                            halftoneCell = $0; refreshLivePreviewIfEnabled()
-                        }
-                        ScrubbableSliderRow(title: L10n.pick(isZh, "网点对比", "Contrast"), value: halftoneContrast * 100, range: 10...100, unit: "%", decimals: 0, isZh: isZh) {
-                            halftoneContrast = $0 / 100.0; refreshLivePreviewIfEnabled()
-                        }
-                        ScrubbableSliderRow(title: L10n.pick(isZh, "网屏角度", "Angle"), value: halftoneAngle, range: 0...90, unit: "°", decimals: 0, isZh: isZh) {
-                            halftoneAngle = $0; refreshLivePreviewIfEnabled()
-                        }
+                        Spacer(minLength: 0)
                     }
-                    Spacer(minLength: 0)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
             Divider()
 
-            HStack {
+            HStack(spacing: MacSpacing.xs) {
                 Toggle(
                     L10n.pick(isZh, "实时预览", "Live Preview"),
                     isOn: $livePreview
@@ -524,6 +565,7 @@ struct FilterAdjustmentsPanelContent: View {
                 .toggleStyle(.checkbox)
                 .controlSize(.small)
                 .font(MacTypography.caption)
+                .disabled(isGradientMode && !canFilter)
                 .onChange(of: livePreview) { _, enabled in
                     if enabled {
                         refreshLivePreviewIfEnabled()
@@ -548,12 +590,13 @@ struct FilterAdjustmentsPanelContent: View {
                 .controlSize(.small)
                 .keyboardShortcut(.cancelAction)
 
-                Button(L10n.apply(isZh: isZh)) {
+                Button(isGradientMode ? L10n.pick(isZh, "应用到图层", "Apply to Layer") : L10n.apply(isZh: isZh)) {
                     applyCurrentFilter()
                     model.setShowFilterPanel(false)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
+                .disabled(isGradientMode && !canFilter)
                 .keyboardShortcut(.defaultAction)
             }
         }
@@ -561,6 +604,20 @@ struct FilterAdjustmentsPanelContent: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onDisappear {
             clearPreviewIfNeeded()
+        }
+        .onChange(of: model.showFilterPanel) { _, visible in
+            if visible {
+                refreshLivePreviewIfEnabled()
+            } else {
+                clearPreviewIfNeeded()
+            }
+        }
+        .onChange(of: activeLayer?.id) { _, _ in
+            guard model.showFilterPanel else { return }
+            clearPreviewIfNeeded()
+            if !isGradientMode || canFilter {
+                refreshLivePreviewIfEnabled()
+            }
         }
     }
 }

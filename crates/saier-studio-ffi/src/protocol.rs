@@ -14,7 +14,7 @@ use saier_studio::ai_cleanup::{
 use saier_studio::controller::{
     ActiveTool, ReplaySource, StudioAction, StudioController, StudioViewModel, TransformMode,
 };
-use saier_studio::filters::poster_gradient_map_spec;
+use saier_studio::filters::{poster_gradient_map_spec, GRADIENT_MAP_PRESETS};
 use saier_studio::i18n::Locale;
 use saier_studio::keymap::{KeyChord, KeyCodeName, KeymapPreset};
 use saier_studio::plugin::PluginCapability;
@@ -23,11 +23,39 @@ use saier_studio::prefs::{
 };
 use saier_studio::rulers::{RulerMode, SymmetryMode};
 use saier_studio::text_edit::TextEditKeyAction;
-use saier_studio::updater::{format_byte_size, UpdateState};
+use saier_studio::updater::{format_byte_size, DownloadProgress, UpdateState};
 use serde::{Deserialize, Serialize};
 
 const fn default_true() -> bool {
     true
+}
+
+/// One position and encoded RGBA color in a desktop Gradient Map.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct MacGradientStop {
+    pub position: f32,
+    pub color: [f32; 4],
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MacGradientPreset {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub stops: Vec<MacGradientStop>,
+}
+
+fn mac_gradient_stops(stops: &[(f32, [f32; 4])]) -> Vec<MacGradientStop> {
+    stops
+        .iter()
+        .map(|&(position, color)| MacGradientStop { position, color })
+        .collect()
+}
+
+fn gradient_stops(stops: Vec<MacGradientStop>) -> Vec<(f32, [f32; 4])> {
+    stops
+        .into_iter()
+        .map(|stop| (stop.position, stop.color))
+        .collect()
 }
 
 /// Flattened, UI-ready projection of a single layer row for native frontends.
@@ -69,6 +97,7 @@ pub struct MacLayerItem {
     pub ruler_is_focused: bool,
     pub has_wet_media: bool,
     pub has_impasto_media: bool,
+    pub gradient_map_stops: Option<Vec<MacGradientStop>>,
     pub thumbnail_rev: u64,
 }
 
@@ -227,6 +256,7 @@ pub struct MacSelectionOverlay {
     pub active_rect_preview_screen: Option<[[f32; 2]; 4]>,
     pub active_lasso_preview_screen: Vec<[f32; 2]>,
     pub active_selection_preview_closed: bool,
+    pub active_lasso_fill_mode: bool,
     pub active_selection_drag_op: Option<String>,
     pub active_selection_size_doc: Option<[u32; 2]>,
 }
@@ -246,6 +276,7 @@ pub fn build_selection_overlay(
         active_rect_preview_screen: ov.active_rect_preview_screen,
         active_lasso_preview_screen: ov.active_lasso_preview_screen,
         active_selection_preview_closed: ov.active_selection_preview_closed,
+        active_lasso_fill_mode: ov.active_lasso_fill_mode,
         active_selection_drag_op: ov
             .active_selection_drag_op
             .map(|op| selection_op_to_str(op).to_owned()),
@@ -323,6 +354,8 @@ pub struct MacUpdateView {
     pub release_url: Option<String>,
     pub asset_name: Option<String>,
     pub asset_size_label: Option<String>,
+    pub downloaded_bytes: Option<u64>,
+    pub download_total_bytes: Option<u64>,
     pub installer_path: Option<String>,
     pub error: Option<String>,
     pub show_banner: bool,
@@ -394,6 +427,7 @@ pub struct MacStudioSnapshot {
     pub watercolor_wet_edge: f32,
     pub smudge_sample_all_layers: bool,
     pub custom_presets: Vec<MacCustomBrushPreset>,
+    pub active_builtin_preset_id: Option<String>,
     pub active_custom_preset_id: Option<String>,
     pub pressure_curve_points: [[f32; 2]; 4],
     pub keymap_preset: String,
@@ -489,6 +523,9 @@ pub struct MacStudioSnapshot {
     pub active_rect_preview_screen: Option<[[f32; 2]; 4]>,
     pub active_lasso_preview_screen: Vec<[f32; 2]>,
     pub active_selection_preview_closed: bool,
+    pub active_lasso_fill_mode: bool,
+    pub lasso_fill_feather_px: f32,
+    pub gradient_map_presets: Vec<MacGradientPreset>,
     pub active_selection_drag_op: Option<String>,
     pub active_selection_size_doc: Option<[u32; 2]>,
     pub free_transform_active: bool,
@@ -824,6 +861,9 @@ pub enum MacStudioCommand {
     LoadProjectFrom {
         path: String,
     },
+    OpenExternalFile {
+        path: String,
+    },
     LoadProjectFromStaged {
         display_path: String,
         staged_path: String,
@@ -1075,6 +1115,26 @@ pub enum MacStudioCommand {
     },
     ApplyInvertColors,
     PreviewInvertColors,
+    SetLassoFillFeather {
+        px: f32,
+    },
+    ApplyGradientMap {
+        stops: Vec<MacGradientStop>,
+    },
+    PreviewGradientMap {
+        stops: Vec<MacGradientStop>,
+    },
+    PreviewGradientMapLayer {
+        id: u64,
+        stops: Vec<MacGradientStop>,
+    },
+    AddGradientMapLayer {
+        stops: Vec<MacGradientStop>,
+    },
+    UpdateGradientMapLayer {
+        id: u64,
+        stops: Vec<MacGradientStop>,
+    },
     ApplyToneCurves {
         rgb: Vec<[f32; 2]>,
     },
@@ -1212,7 +1272,14 @@ pub enum MacStudioCommand {
         shift: bool,
         #[serde(default)]
         alt: bool,
+        #[serde(default)]
+        timestamp_ms: Option<u64>,
     },
+    KeyUpCode {
+        code: String,
+        timestamp_ms: u64,
+    },
+    ReleaseSpringTool {},
     CommitActiveVectorCurve,
     CancelActiveVectorCurve,
     RasterizeVectorLayer {
@@ -1458,6 +1525,7 @@ pub enum MacStudioCommand {
     },
     CheckForUpdates,
     DownloadUpdate,
+    ReleaseUntitledCanvasNumbers,
     LaunchDownloadedUpdate,
     DismissUpdateBanner,
     SkipUpdateVersion {
@@ -1542,6 +1610,10 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
             ruler_is_focused: vm.focused_ruler_layer == Some(l.id),
             has_wet_media: l.has_wet_media,
             has_impasto_media: l.has_impasto_media,
+            gradient_map_stops: match &l.adjustment_spec {
+                Some(AdjustmentSpec::GradientMap { stops }) => Some(mac_gradient_stops(stops)),
+                _ => None,
+            },
             thumbnail_rev: ctrl.layer_thumbnail_revision(l.id),
         })
         .collect();
@@ -1768,6 +1840,7 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
         watercolor_wet_edge: vm.watercolor_wet_edge,
         smudge_sample_all_layers: vm.smudge_sample_all_layers,
         custom_presets,
+        active_builtin_preset_id: vm.active_builtin_preset_id,
         active_custom_preset_id: vm.active_custom_preset_id,
         pressure_curve_points: vm.global_pressure_curve.points,
         keymap_preset: keymap_preset_to_str(vm.keymap_preset).to_owned(),
@@ -1880,6 +1953,21 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
         active_rect_preview_screen: vm.active_rect_preview_screen,
         active_lasso_preview_screen: vm.active_lasso_preview_screen,
         active_selection_preview_closed: vm.active_selection_preview_closed,
+        active_lasso_fill_mode: vm.active_lasso_fill_mode,
+        lasso_fill_feather_px: vm.lasso_fill_feather_px,
+        gradient_map_presets: GRADIENT_MAP_PRESETS
+            .iter()
+            .filter_map(|&(id, zh, en)| {
+                let AdjustmentSpec::GradientMap { stops } = poster_gradient_map_spec(id)? else {
+                    return None;
+                };
+                Some(MacGradientPreset {
+                    id,
+                    label: vm.locale.pick(zh, en),
+                    stops: mac_gradient_stops(&stops),
+                })
+            })
+            .collect(),
         active_selection_drag_op: vm
             .active_selection_drag_op
             .map(|op| selection_op_to_str(op).to_owned()),
@@ -2032,92 +2120,55 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
             .collect(),
         update: {
             let u = vm.update;
-            let (
-                status,
-                latest_version,
-                tag,
-                published_at,
-                release_url,
-                asset_name,
-                asset_size_label,
-                installer_path,
-                error,
-            ) = match u.state {
-                UpdateState::Idle => ("idle", None, None, None, None, None, None, None, None),
-                UpdateState::Checking { .. } => {
-                    ("checking", None, None, None, None, None, None, None, None)
+            let (status, info, version, installer_path, error, downloaded_bytes) = match &u.state {
+                UpdateState::Idle => ("idle", None, None, None, None, None),
+                UpdateState::Checking { .. } => ("checking", None, None, None, None, None),
+                UpdateState::UpToDate { checked_version } => {
+                    ("up_to_date", None, Some(checked_version), None, None, None)
                 }
-                UpdateState::UpToDate { checked_version } => (
-                    "up_to_date",
-                    Some(checked_version),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                ),
-                UpdateState::Available(info) => (
-                    "available",
-                    Some(info.latest_version),
-                    Some(info.tag),
-                    Some(info.published_at),
-                    Some(info.release_url),
-                    info.asset.as_ref().map(|a| a.name.clone()),
-                    info.asset.as_ref().map(|a| format_byte_size(a.size)),
-                    None,
-                    None,
-                ),
-                UpdateState::Downloading(info) => (
-                    "downloading",
-                    Some(info.latest_version),
-                    Some(info.tag),
-                    Some(info.published_at),
-                    Some(info.release_url),
-                    info.asset.as_ref().map(|a| a.name.clone()),
-                    info.asset.as_ref().map(|a| format_byte_size(a.size)),
-                    None,
-                    None,
-                ),
+                UpdateState::Available(info) => ("available", Some(info), None, None, None, None),
+                UpdateState::Downloading { info, progress } => match progress {
+                    DownloadProgress::Transferring(bytes) => {
+                        ("downloading", Some(info), None, None, None, Some(*bytes))
+                    }
+                    DownloadProgress::Verifying => {
+                        ("verifying", Some(info), None, None, None, None)
+                    }
+                },
                 UpdateState::ReadyToInstall {
                     info,
                     installer_path,
                 } => (
                     "ready_to_install",
-                    Some(info.latest_version),
-                    Some(info.tag),
-                    Some(info.published_at),
-                    Some(info.release_url),
-                    info.asset.as_ref().map(|a| a.name.clone()),
-                    info.asset.as_ref().map(|a| format_byte_size(a.size)),
+                    Some(info),
+                    None,
                     Some(installer_path.display().to_string()),
                     None,
+                    None,
                 ),
-                UpdateState::Failed(err) => (
-                    "failed",
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(err),
-                ),
+                UpdateState::Failed(err) => ("failed", None, None, None, Some(err), None),
+                UpdateState::DownloadFailed { info, error } => {
+                    ("download_failed", Some(info), None, None, Some(error), None)
+                }
             };
+            let asset = info.and_then(|info| info.asset.as_ref());
+            let asset_size = asset.map(|asset| asset.size).filter(|size| *size > 0);
             MacUpdateView {
-                current_version: u.current_version.to_owned(),
+                current_version: u.current_version,
                 auto_check_updates: u.auto_check_updates,
                 status: status.to_owned(),
-                latest_version,
-                tag,
-                published_at,
-                release_url,
-                asset_name,
-                asset_size_label,
+                latest_version: version
+                    .or_else(|| info.map(|info| &info.latest_version))
+                    .cloned(),
+                tag: info.map(|info| info.tag.clone()),
+                published_at: info.map(|info| info.published_at.clone()),
+                release_url: info.map(|info| info.release_url.clone()),
+                asset_name: asset.map(|asset| asset.name.clone()),
+                asset_size_label: asset_size.map(format_byte_size),
+                downloaded_bytes,
+                download_total_bytes: asset_size,
                 installer_path,
-                error,
+                error: error.cloned(),
                 show_banner: u.show_banner,
             }
         },
@@ -2398,6 +2449,9 @@ pub fn apply_mac_command(
         }
         MacStudioCommand::LoadProjectFrom { path } => {
             StudioAction::LoadProjectFrom(PathBuf::from(path))
+        }
+        MacStudioCommand::OpenExternalFile { path } => {
+            StudioAction::OpenExternalFile(PathBuf::from(path))
         }
         MacStudioCommand::LoadProjectFromStaged {
             display_path,
@@ -2687,6 +2741,32 @@ pub fn apply_mac_command(
         }
         MacStudioCommand::ApplyInvertColors => StudioAction::ApplyInvertColors,
         MacStudioCommand::PreviewInvertColors => StudioAction::PreviewInvertColors,
+        MacStudioCommand::SetLassoFillFeather { px } => StudioAction::SetLassoFillFeather(px),
+        MacStudioCommand::ApplyGradientMap { stops } => {
+            StudioAction::ApplyGradientMap(gradient_stops(stops))
+        }
+        MacStudioCommand::PreviewGradientMap { stops } => {
+            StudioAction::PreviewGradientMap(gradient_stops(stops))
+        }
+        MacStudioCommand::PreviewGradientMapLayer { id, stops } => {
+            StudioAction::PreviewGradientMapLayer {
+                id: NodeId(id),
+                stops: gradient_stops(stops),
+            }
+        }
+        MacStudioCommand::AddGradientMapLayer { stops } => {
+            StudioAction::AddAdjustmentLayer(AdjustmentSpec::GradientMap {
+                stops: gradient_stops(stops),
+            })
+        }
+        MacStudioCommand::UpdateGradientMapLayer { id, stops } => {
+            StudioAction::UpdateAdjustmentLayer {
+                id: NodeId(id),
+                spec: AdjustmentSpec::GradientMap {
+                    stops: gradient_stops(stops),
+                },
+            }
+        }
         MacStudioCommand::ApplyToneCurves { rgb } => StudioAction::ApplyToneCurves {
             rgb,
             r: vec![[0.0, 0.0], [1.0, 1.0]],
@@ -2865,6 +2945,7 @@ pub fn apply_mac_command(
             cmd,
             shift,
             alt,
+            timestamp_ms,
         } => {
             let Some(key_code) = str_to_key_code_name(&code) else {
                 return false;
@@ -2875,8 +2956,16 @@ pub fn apply_mac_command(
                 shift,
                 alt,
             };
-            return ctrl.handle_key_chord(chord, vw, vh);
+            return match timestamp_ms {
+                Some(ms) => ctrl.handle_key_down_chord(chord, ms, vw, vh),
+                None => ctrl.handle_key_chord(chord, vw, vh),
+            };
         }
+        MacStudioCommand::KeyUpCode { code, timestamp_ms } => {
+            return str_to_key_code_name(&code)
+                .is_some_and(|code| ctrl.handle_key_up_code(code, timestamp_ms));
+        }
+        MacStudioCommand::ReleaseSpringTool {} => return ctrl.release_spring_tool(),
         MacStudioCommand::CommitActiveVectorCurve => StudioAction::CommitActiveVectorCurve,
         MacStudioCommand::CancelActiveVectorCurve => StudioAction::CancelActiveVectorCurve,
         MacStudioCommand::RasterizeVectorLayer { id } => {
@@ -3313,6 +3402,10 @@ pub fn apply_mac_command(
         }
         MacStudioCommand::CheckForUpdates => StudioAction::CheckForUpdates,
         MacStudioCommand::DownloadUpdate => StudioAction::DownloadUpdate,
+        MacStudioCommand::ReleaseUntitledCanvasNumbers => {
+            ctrl.release_untitled_canvas_numbers();
+            return true;
+        }
         MacStudioCommand::LaunchDownloadedUpdate => StudioAction::LaunchDownloadedUpdate,
         MacStudioCommand::DismissUpdateBanner => StudioAction::DismissUpdateBanner,
         MacStudioCommand::SkipUpdateVersion { version, persist } => {
@@ -3351,6 +3444,7 @@ pub const fn tool_to_str(tool: ActiveTool) -> &'static str {
         ActiveTool::Liquify => "liquify",
         ActiveTool::Eraser => "eraser",
         ActiveTool::FloodFill => "flood_fill",
+        ActiveTool::LassoFill => "lasso_fill",
         ActiveTool::VectorIntersectionEraser => "vector_eraser",
         ActiveTool::VectorCurve => "vector_curve",
         ActiveTool::VectorLine => "vector_line",
@@ -3382,6 +3476,7 @@ pub fn str_to_tool(name: &str) -> Option<ActiveTool> {
         "liquify" => Some(ActiveTool::Liquify),
         "eraser" => Some(ActiveTool::Eraser),
         "flood_fill" => Some(ActiveTool::FloodFill),
+        "lasso_fill" => Some(ActiveTool::LassoFill),
         "vector_eraser" => Some(ActiveTool::VectorIntersectionEraser),
         "vector_curve" => Some(ActiveTool::VectorCurve),
         "vector_line" => Some(ActiveTool::VectorLine),
@@ -3907,6 +4002,59 @@ mod tests {
 
     fn test_controller() -> StudioController {
         StudioController::new_with_locale(Locale::En)
+    }
+
+    #[test]
+    fn native_lasso_spring_and_gradient_map_json_contract() {
+        let mut ctrl = test_controller();
+        let send = |ctrl: &mut StudioController, data| {
+            let cmd = serde_json::from_value::<MacStudioCommand>(data).unwrap();
+            apply_mac_command(ctrl, cmd, 800.0, 600.0)
+        };
+        use serde_json::json;
+        assert!(send(
+            &mut ctrl,
+            json!({"type":"trigger_key_chord","code":"g","shift":true,"timestamp_ms":100})
+        ));
+        assert_eq!(build_snapshot(&ctrl, 1).tool, "lasso_fill");
+        assert!(send(
+            &mut ctrl,
+            json!({"type":"set_lasso_fill_feather","px":90})
+        ));
+        assert_eq!(build_snapshot(&ctrl, 2).lasso_fill_feather_px, 32.0);
+        assert!(send(
+            &mut ctrl,
+            json!({"type":"key_up_code","code":"g","timestamp_ms":400})
+        ));
+        assert_eq!(build_snapshot(&ctrl, 3).tool, "pen");
+
+        let stops = json!([
+            {"position":0.0,"color":[0.0,0.0,0.0,1.0]},
+            {"position":1.0,"color":[1.0,0.5,0.0,1.0]},
+        ]);
+        assert!(send(
+            &mut ctrl,
+            json!({"type":"add_gradient_map_layer","stops":stops})
+        ));
+        let snap = build_snapshot(&ctrl, 4);
+        assert_eq!(snap.gradient_map_presets.len(), 10);
+        let layer = snap.layers.iter().find(|layer| layer.is_active).unwrap();
+        let actual = serde_json::to_value(&layer.gradient_map_stops).unwrap();
+        assert_eq!(actual, stops);
+        let edits = json!([
+            {"position":0.0,"color":[0.0,0.0,1.0,1.0]},
+            {"position":1.0,"color":[1.0,1.0,0.0,1.0]},
+        ]);
+        assert!(send(
+            &mut ctrl,
+            json!({"type":"update_gradient_map_layer","id":layer.id,"stops":edits})
+        ));
+        let snap = build_snapshot(&ctrl, 5);
+        let updated = snap.layers.iter().find(|item| item.id == layer.id).unwrap();
+        assert_eq!(
+            serde_json::to_value(&updated.gradient_map_stops).unwrap(),
+            edits
+        );
     }
 
     #[test]

@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use saier_scene::{AdjustmentSpec, ColorGamut, RenderingIntent, SoftProofConfig, SoftProofProfile};
-use saier_studio::controller::{ActivePopover, StudioAction, StudioViewModel};
+use saier_studio::controller::{ActivePopover, ActiveTool, StudioAction, StudioViewModel};
 use saier_studio::i18n::Locale;
 use saier_studio::keymap::{KeyChord, KeyCodeName, KeyCommand};
 use saier_studio::native_dialog::{pick_open_file, pick_save_file};
@@ -97,8 +97,10 @@ pub enum NativeMenuCommand {
     ContractSelection,
     FeatherSelection,
     SelectActiveLayerOpacity,
+    SelectLassoFillTool,
 
     // Filter
+    OpenGradientMap,
     ApplyInvertColors,
     ApplyGaussianBlur,
     ApplyOutlineStroke,
@@ -423,7 +425,7 @@ impl NativeMenuSyncKey {
 pub fn resolve_menu_command(
     cmd: NativeMenuCommand,
     vm: &StudioViewModel,
-    state: &UiRuntimeState,
+    state: &mut UiRuntimeState,
 ) -> Option<StudioAction> {
     let loc = vm.locale;
     let active_layer = vm.active_layer.as_ref();
@@ -515,7 +517,9 @@ pub fn resolve_menu_command(
         NativeMenuCommand::ToggleTransparentColor => Some(StudioAction::ToggleTransparentColor),
 
         NativeMenuCommand::OpenCanvasActions => {
-            Some(StudioAction::TogglePopover(ActivePopover::Actions))
+            state.gradient_map_tab_selected = false;
+            (vm.active_popover != ActivePopover::Actions)
+                .then_some(StudioAction::TogglePopover(ActivePopover::Actions))
         }
         NativeMenuCommand::CropToSelection => Some(StudioAction::CropToSelection),
         NativeMenuCommand::RotateCanvas90Cw => Some(StudioAction::RotateCanvasDocument90Cw),
@@ -618,7 +622,15 @@ pub fn resolve_menu_command(
         NativeMenuCommand::SelectActiveLayerOpacity => {
             active_layer.map(|l| StudioAction::SelectLayerOpacity(l.id))
         }
+        NativeMenuCommand::SelectLassoFillTool => {
+            Some(StudioAction::SelectTool(ActiveTool::LassoFill))
+        }
 
+        NativeMenuCommand::OpenGradientMap => {
+            state.gradient_map_tab_selected = true;
+            (vm.active_popover != ActivePopover::Actions)
+                .then_some(StudioAction::TogglePopover(ActivePopover::Actions))
+        }
         NativeMenuCommand::ApplyInvertColors => Some(StudioAction::ApplyInvertColors),
         NativeMenuCommand::ApplyGaussianBlur => Some(StudioAction::ApplyGaussianBlur(3.0)),
         NativeMenuCommand::ApplyOutlineStroke => Some(StudioAction::ApplyOutlineStroke {
@@ -1986,6 +1998,15 @@ mod macos_impl {
         );
 
         // 6. Filter / 滤镜
+        b.add_separator(select_menu);
+        b.add_action_item(
+            select_menu,
+            loc.pick("套索填色", "Lasso Fill"),
+            NativeMenuCommand::SelectLassoFillTool,
+            None,
+            true,
+            false,
+        );
         let filter_menu = b.add_submenu_to_parent(main_menu, loc.pick("滤镜", "Filter"));
         let eq = cmd_equiv(vm, &mut b.equivs, KeyCommand::InvertColors);
         b.add_action_item(
@@ -2020,6 +2041,14 @@ mod macos_impl {
                 "Adjustments & Filters Panel...",
             ),
             NativeMenuCommand::OpenCanvasActions,
+            None,
+            true,
+            false,
+        );
+        b.add_action_item(
+            filter_menu,
+            loc.pick("渐变映射...", "Gradient Map..."),
+            NativeMenuCommand::OpenGradientMap,
             None,
             true,
             false,
@@ -2661,7 +2690,7 @@ mod tests {
     fn resolve_menu_command_maps_color_management_variants() {
         let ctrl = StudioController::new();
         let vm = ctrl.view_model_for_frame(false);
-        let state = UiRuntimeState::default();
+        let mut state = UiRuntimeState::default();
 
         assert!(matches!(
             resolve_menu_command(
@@ -2670,7 +2699,7 @@ mod tests {
                     convert_pixels: true,
                 },
                 &vm,
-                &state,
+                &mut state,
             ),
             Some(StudioAction::SetDocumentColorGamut {
                 gamut: ColorGamut::DisplayP3,
@@ -2684,7 +2713,7 @@ mod tests {
                     convert_pixels: false,
                 },
                 &vm,
-                &state,
+                &mut state,
             ),
             Some(StudioAction::SetDocumentColorGamut {
                 gamut: ColorGamut::Rec2020,
@@ -2695,25 +2724,25 @@ mod tests {
             resolve_menu_command(
                 NativeMenuCommand::SetSoftProofProfile(SoftProofProfile::JapanColor2001Coated),
                 &vm,
-                &state,
+                &mut state,
             ),
             Some(StudioAction::SetSoftProofProfile(
                 SoftProofProfile::JapanColor2001Coated
             ))
         ));
         assert!(matches!(
-            resolve_menu_command(NativeMenuCommand::ToggleGamutWarning, &vm, &state),
+            resolve_menu_command(NativeMenuCommand::ToggleGamutWarning, &vm, &mut state),
             Some(StudioAction::ToggleGamutWarning)
         ));
         assert!(matches!(
-            resolve_menu_command(NativeMenuCommand::ToggleSimulatePaperWhite, &vm, &state),
+            resolve_menu_command(NativeMenuCommand::ToggleSimulatePaperWhite, &vm, &mut state),
             Some(StudioAction::ToggleSimulatePaperWhite)
         ));
         assert!(matches!(
             resolve_menu_command(
                 NativeMenuCommand::SetProofRenderingIntent(RenderingIntent::Perceptual),
                 &vm,
-                &state,
+                &mut state,
             ),
             Some(StudioAction::SetProofRenderingIntent(
                 RenderingIntent::Perceptual

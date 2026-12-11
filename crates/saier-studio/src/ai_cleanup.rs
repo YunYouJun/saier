@@ -385,11 +385,9 @@ mod win_cred {
                     cred.credential_blob,
                     cred.credential_blob_size as usize,
                 );
-                if bytes.len() % 2 == 0 {
-                    let units: Vec<u16> = bytes
-                        .chunks_exact(2)
-                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                        .collect();
+                let (pairs, remainder) = bytes.as_chunks::<2>();
+                if remainder.is_empty() {
+                    let units: Vec<u16> = pairs.iter().copied().map(u16::from_le_bytes).collect();
                     String::from_utf16(&units)
                         .ok()
                         .or_else(|| String::from_utf8(bytes.to_vec()).ok())

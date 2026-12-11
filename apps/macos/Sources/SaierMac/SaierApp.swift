@@ -77,6 +77,15 @@ private struct WorkspaceCommands: Commands {
             .disabled(registry.updateCoordinator == nil || registry.currentUpdateState.isBusy)
         }
 
+        fileCommands(model: model, isZh: isZh, snap: snap)
+        editCommands(model: model, isZh: isZh, snap: snap)
+        documentCommands(model: model, isZh: isZh, snap: snap)
+        filterCommands(model: model, isZh: isZh, snap: snap)
+        viewCommands(model: model, isZh: isZh, snap: snap)
+        studioCommands(model: model, isZh: isZh, snap: snap)
+    }
+
+    private func fileCommands(model: StudioModel?, isZh: Bool, snap: MacStudioSnapshot) -> some Commands {
         CommandGroup(replacing: .newItem) {
             Button(L10n.pick(isZh, "新建文档窗口", "New Document Window")) {
                 openWindow(id: "workspace")
@@ -191,7 +200,10 @@ private struct WorkspaceCommands: Commands {
             }
             .disabled(model == nil)
         }
+    }
 
+    @CommandsBuilder
+    private func editCommands(model: StudioModel?, isZh: Bool, snap: MacStudioSnapshot) -> some Commands {
         CommandGroup(replacing: .undoRedo) {
             Button(L10n.pick(isZh, "撤销", "Undo")) {
                 model?.undo()
@@ -257,7 +269,10 @@ private struct WorkspaceCommands: Commands {
             }
             .disabled(model == nil)
         }
+    }
 
+    @CommandsBuilder
+    private func documentCommands(model: StudioModel?, isZh: Bool, snap: MacStudioSnapshot) -> some Commands {
         CommandMenu(L10n.pick(isZh, "图像", "Image")) {
             Button(L10n.pick(isZh, "调整画布尺寸…", "Resize Canvas…")) {
                 model?.showResizeSheet = true
@@ -430,7 +445,9 @@ private struct WorkspaceCommands: Commands {
                 }
             }
         }
+    }
 
+    private func filterCommands(model: StudioModel?, isZh: Bool, snap: MacStudioSnapshot) -> some Commands {
         CommandMenu(L10n.pick(isZh, "滤镜", "Filter")) {
             Button(L10n.pick(isZh, "滤镜与实时调色浮窗…", "Filters & Live Adjustments Panel…")) {
                 model?.showFilterPanel.toggle()
@@ -472,7 +489,9 @@ private struct WorkspaceCommands: Commands {
                 .disabled(model == nil)
             }
         }
+    }
 
+    private func viewCommands(model: StudioModel?, isZh: Bool, snap: MacStudioSnapshot) -> some Commands {
         CommandMenu(L10n.pick(isZh, "视图", "View")) {
             Button(L10n.pick(isZh, "放大", "Zoom In")) {
                 model?.zoomBy(1.25)
@@ -801,7 +820,10 @@ private struct WorkspaceCommands: Commands {
                 }
             }
         }
+    }
 
+    @CommandsBuilder
+    private func studioCommands(model: StudioModel?, isZh: Bool, snap: MacStudioSnapshot) -> some Commands {
         CommandMenu(L10n.pick(isZh, "工具与协同", "Tools & Studio")) {
             ForEach(ToolDescriptor.railTools) { tool in
                 let sc = model?.shortcutLabel(for: tool) ?? tool.shortcut

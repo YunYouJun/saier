@@ -2887,15 +2887,16 @@ fn m9_02_watercolor_diffusion_impasto_lighting_and_dry_layer_replay() {
         &[255, 255, 255, 255]
     );
 
-    // 5. MP4 export streaming path handles M9-02 strokes + DryLayer + SetImpastoLighting cleanly.
+    // 5. Video export handles M9-02 strokes, DryLayer and SetImpastoLighting, including MOV fallback.
     let mp4_path = std::env::temp_dir().join(format!("saier-m902-traj-{}.mp4", std::process::id()));
     let _ = std::fs::remove_file(&mp4_path);
     let report = erased_traj
         .export_trajectory_mp4_with_options(&mp4_path, 128, 128, 128, 1, 15, opts)
         .unwrap();
+    let file_bytes = std::fs::metadata(&report.output_path).unwrap().len();
+    std::fs::remove_file(&report.output_path).unwrap();
     assert!(report.file_bytes > 400);
-    assert!(mp4_path.exists());
-    let _ = std::fs::remove_file(&mp4_path);
+    assert_eq!(file_bytes, report.file_bytes);
 }
 
 #[test]

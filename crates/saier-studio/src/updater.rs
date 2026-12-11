@@ -1359,6 +1359,8 @@ mod tests {
                     Err(err) => panic!("accept update request: {err}"),
                 }
             };
+            // Accepted connections can inherit nonblocking mode from the listener on Windows.
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();

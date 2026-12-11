@@ -14,6 +14,7 @@ pub mod texture;
 pub mod vector_edit;
 pub mod vector_eraser;
 pub mod vector_fit;
+pub mod vectorize;
 
 pub use input::{
     GlobalPressureCurve, PressureCurve, PressureCurvePreset, Stabilizer, StabilizerMode,
@@ -64,4 +65,9 @@ pub use vector_eraser::{erase_vector_strokes_at, VectorEraseMode};
 pub use vector_fit::{
     sample_catmull_rom, sample_catmull_rom_with_closed, sample_catmull_rom_with_pressures,
     sample_path_with_corners, sample_polyline_with_pressures, PressureEnvelope,
+};
+pub use vectorize::{
+    try_vectorize_rgba_to_strokes, try_vectorize_tiles_to_strokes, vectorize_rgba_to_strokes,
+    vectorize_tiles_to_strokes, VectorizeError, VectorizeOptions, VectorizeResult,
+    DEFAULT_MAX_VECTORIZE_PIXELS,
 };

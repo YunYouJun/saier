@@ -8126,3 +8126,970 @@ fn m9_03_mid_stroke_dual_tip_picker_change_and_cpu_wet_foliage_preset_id() {
         "CPU wet recording on foliage_dynamics must preserve preset_id"
     );
 }
+
+#[test]
+fn workspace_layout_legacy_json_floating_panels_and_custom_workspaces() {
+    use saier_studio::prefs::{
+        DockSide, FloatingPanelRect, StudioPanelId, StudioPreferences, WorkspaceLayout,
+        WorkspacePreset,
+    };
+
+    // 1. Legacy WorkspaceLayout JSON without floating/hidden/metrics/floating_rects deserializes cleanly.
+    let legacy_json = r#"{
+        "preset": "CspDualLeft",
+        "tool_strip_side": "Left",
+        "color_side": "Left",
+        "brush_side": "Left",
+        "navigator_side": "Right",
+        "layers_side": "Left",
+        "color_collapsed": true,
+        "brush_collapsed": false,
+        "navigator_collapsed": false,
+        "layers_collapsed": false,
+        "split_view": "Off",
+        "split_grayscale": false
+    }"#;
+    let legacy: WorkspaceLayout = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(legacy.preset, WorkspacePreset::CspDualLeft);
+    assert!(legacy.color_collapsed);
+    assert!(!legacy.is_floating(StudioPanelId::ColorWheel));
+    assert!(!legacy.is_hidden(StudioPanelId::Layers));
+    assert!((legacy.left_dock_width - 256.0).abs() < 1e-3);
+    assert!((legacy.right_dock_width - 276.0).abs() < 1e-3);
+    assert!((legacy.left_split_ratio - 0.42).abs() < 1e-3);
+    assert!((legacy.right_split_ratio - 0.28).abs() < 1e-3);
+    assert!(legacy.floating_rects.is_empty());
+
+    // 2. Controller floating / hiding / docking & auto-showing target dock side.
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::SetDockVisibility {
+            left: Some(false),
+            right: Some(false),
+        },
+        1440.0,
+        900.0,
+    );
+    assert!(!ctrl.view_model().show_left_dock);
+    assert!(!ctrl.view_model().show_right_dock);
+
+    // Float ColorWheel -> hidden/collapsed cleared, appears in floating_panels().
+    ctrl.apply_action(
+        StudioAction::TogglePanelCollapsed(StudioPanelId::ColorWheel),
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SetPanelFloating {
+            panel: StudioPanelId::ColorWheel,
+            floating: true,
+        },
+        1440.0,
+        900.0,
+    );
+    let vm = ctrl.view_model();
+    assert!(vm.workspace_layout.is_floating(StudioPanelId::ColorWheel));
+    assert!(!vm.workspace_layout.is_collapsed(StudioPanelId::ColorWheel));
+    assert_eq!(
+        vm.workspace_layout.floating_panels(),
+        vec![StudioPanelId::ColorWheel]
+    );
+    assert!(!vm
+        .workspace_layout
+        .panels_for_side(DockSide::Left)
+        .contains(&StudioPanelId::ColorWheel));
+
+    // SetFloatingPanelRect stores rect.
+    let rect = FloatingPanelRect {
+        x: 120.0,
+        y: 90.0,
+        width: 260.0,
+        height: 300.0,
+    };
+    ctrl.apply_action(
+        StudioAction::SetFloatingPanelRect {
+            panel: StudioPanelId::ColorWheel,
+            rect,
+        },
+        1440.0,
+        900.0,
+    );
+    assert_eq!(
+        ctrl.view_model()
+            .workspace_layout
+            .floating_rect(StudioPanelId::ColorWheel),
+        Some(rect)
+    );
+
+    // Hide floating panel -> removed from floating_panels().
+    ctrl.apply_action(
+        StudioAction::SetPanelHidden {
+            panel: StudioPanelId::ColorWheel,
+            hidden: true,
+        },
+        1440.0,
+        900.0,
+    );
+    assert!(ctrl
+        .view_model()
+        .workspace_layout
+        .floating_panels()
+        .is_empty());
+
+    // DockPanelToSide -> unfloats, unhides, moves to Right, and auto-shows right dock.
+    ctrl.apply_action(
+        StudioAction::DockPanelToSide {
+            panel: StudioPanelId::ColorWheel,
+            side: DockSide::Right,
+        },
+        1440.0,
+        900.0,
+    );
+    let vm2 = ctrl.view_model();
+    assert!(vm2.show_right_dock);
+    assert!(!vm2.workspace_layout.is_floating(StudioPanelId::ColorWheel));
+    assert!(!vm2.workspace_layout.is_hidden(StudioPanelId::ColorWheel));
+    assert_eq!(
+        vm2.workspace_layout.panel_side(StudioPanelId::ColorWheel),
+        DockSide::Right
+    );
+
+    // 3. Dock metrics clamping + Custom workspace save / apply / delete + Reset.
+    ctrl.apply_action(
+        StudioAction::SetDockMetrics {
+            left_width: Some(999.0),
+            right_width: Some(100.0),
+            left_split_ratio: Some(0.05),
+            right_split_ratio: Some(0.95),
+        },
+        1440.0,
+        900.0,
+    );
+    let vm3 = ctrl.view_model();
+    assert!((vm3.workspace_layout.left_dock_width - 360.0).abs() < 1e-3);
+    assert!((vm3.workspace_layout.right_dock_width - 240.0).abs() < 1e-3);
+    assert!((vm3.workspace_layout.left_split_ratio - 0.18).abs() < 1e-3);
+    assert!((vm3.workspace_layout.right_split_ratio - 0.78).abs() < 1e-3);
+
+    ctrl.apply_action(
+        StudioAction::SaveCustomWorkspace("  Coloring  ".to_owned()),
+        1440.0,
+        900.0,
+    );
+    let vm4 = ctrl.view_model();
+    assert_eq!(vm4.custom_workspaces, vec!["Coloring".to_owned()]);
+    assert_eq!(vm4.active_custom_workspace.as_deref(), Some("Coloring"));
+
+    // Reset layout clears active_custom_workspace & restores defaults.
+    ctrl.apply_action(StudioAction::ResetWorkspaceLayout, 1440.0, 900.0);
+    let vm5 = ctrl.view_model();
+    assert_eq!(vm5.active_custom_workspace, None);
+    assert!(vm5.show_left_dock);
+    assert!(vm5.show_right_dock);
+    assert!((vm5.workspace_layout.left_dock_width - 256.0).abs() < 1e-3);
+
+    // Apply custom workspace restores saved layout & dock visibility.
+    ctrl.apply_action(
+        StudioAction::ApplyCustomWorkspace("Coloring".to_owned()),
+        1440.0,
+        900.0,
+    );
+    let vm6 = ctrl.view_model();
+    assert_eq!(vm6.active_custom_workspace.as_deref(), Some("Coloring"));
+    assert!(!vm6.show_left_dock);
+    assert!((vm6.workspace_layout.left_dock_width - 360.0).abs() < 1e-3);
+
+    // Delete custom workspace removes it and clears active_custom_workspace.
+    ctrl.apply_action(
+        StudioAction::DeleteCustomWorkspace("Coloring".to_owned()),
+        1440.0,
+        900.0,
+    );
+    let vm7 = ctrl.view_model();
+    assert!(vm7.custom_workspaces.is_empty());
+    assert_eq!(vm7.active_custom_workspace, None);
+
+    // Verify StudioPreferences JSON roundtrip with custom_workspaces.
+    let prefs = StudioPreferences {
+        workspace_layout: vm6.workspace_layout,
+        ..Default::default()
+    };
+    let serialized = serde_json::to_string(&prefs).unwrap();
+    let deserialized: StudioPreferences = serde_json::from_str(&serialized).unwrap();
+    assert_eq!(deserialized.workspace_layout, prefs.workspace_layout);
+}
+
+#[test]
+fn ai_cleanup_disabled_by_default_and_refuses_when_disabled() {
+    use saier_studio::ai_cleanup::{MockCleanupMode, MockCleanupProvider};
+    use std::sync::Arc;
+
+    let mut ctrl = StudioController::new();
+    let vm0 = ctrl.view_model();
+    assert!(!vm0.ai_assist.enabled);
+    assert!(!vm0.ai_cleanup_running);
+
+    ctrl.apply_action(
+        StudioAction::StartAiLineartCleanup {
+            prompt: "clean".to_owned(),
+            style: None,
+            provider: None,
+        },
+        1440.0,
+        900.0,
+    );
+    let vm1 = ctrl.view_model();
+    assert!(!vm1.ai_cleanup_running);
+    assert!(vm1.ai_cleanup_error.is_some());
+    assert!(vm1.active_proposal_id.is_none());
+
+    ctrl.start_ai_cleanup_with_provider(
+        Arc::new(MockCleanupProvider {
+            mode: MockCleanupMode::RasterWithShift(0, 0),
+        }),
+        "clean".to_owned(),
+        None,
+    );
+    assert!(!ctrl.ai_cleanup_running());
+    assert!(ctrl.view_model().active_proposal_id.is_none());
+}
+
+fn draw_test_sketch_stroke(ctrl: &mut StudioController) {
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetRadius(4.0), 1440.0, 900.0);
+    ctrl.begin_pointer(620.0, 400.0, 0.8, 0.0);
+    ctrl.move_pointer(720.0, 450.0, 0.9, 16.0);
+    ctrl.move_pointer(820.0, 500.0, 0.85, 32.0);
+    ctrl.end_pointer();
+}
+
+fn wait_for_ai_cleanup_completion(ctrl: &mut StudioController) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        ctrl.poll_background_jobs();
+        if !ctrl.ai_cleanup_running() && ctrl.view_model().active_proposal_id.is_some() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("timed out waiting for mock AI cleanup proposal");
+}
+
+#[test]
+fn ai_cleanup_raster_flow_red_blue_nudge_luma_accept_and_undo() {
+    use saier_studio::ai_cleanup::{MockCleanupMode, MockCleanupProvider, ProposalCompareMode};
+    use std::sync::Arc;
+
+    let mut ctrl = StudioController::new();
+    draw_test_sketch_stroke(&mut ctrl);
+    let layers_before = ctrl.view_model().layers.len();
+
+    ctrl.apply_action(StudioAction::SetAiAssistEnabled(true), 1440.0, 900.0);
+    ctrl.start_ai_cleanup_with_provider(
+        Arc::new(MockCleanupProvider {
+            mode: MockCleanupMode::RasterWithShift(3, -2),
+        }),
+        "clean anime lineart".to_owned(),
+        None,
+    );
+    wait_for_ai_cleanup_completion(&mut ctrl);
+
+    let vm1 = ctrl.view_model();
+    assert!(vm1.active_proposal_id.is_some());
+    assert!(vm1.proposal_is_ai_cleanup);
+    assert!(!vm1.proposal_is_vector);
+    assert_eq!(vm1.proposal_compare_mode, ProposalCompareMode::RedBlue);
+    assert!(!vm1.proposal_split_mode);
+    assert_eq!(
+        ctrl.present_uniforms(1440.0, 900.0).show_proposal,
+        saier_gpu::PROPOSAL_MODE_RED_BLUE
+    );
+
+    // Red/Blue mode isolates ONLY the AI proposal layer (corner pixels must be transparent).
+    let isolated = ctrl.composite_proposal_rgba().expect("proposal rgba");
+    assert_eq!(&isolated[0..4], &[0, 0, 0, 0]);
+    assert!(isolated.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
+
+    // Alignment nudge & reset work without re-calling AI.
+    ctrl.apply_action(
+        StudioAction::ProposalNudgeOffset { dx: 2, dy: -1 },
+        1440.0,
+        900.0,
+    );
+    let vm2 = ctrl.view_model();
+    assert_eq!(vm2.proposal_nudge_x, 2);
+    assert_eq!(vm2.proposal_nudge_y, -1);
+
+    ctrl.apply_action(StudioAction::ProposalResetOffset, 1440.0, 900.0);
+    let vm3 = ctrl.view_model();
+    assert_eq!(vm3.proposal_nudge_x, 0);
+    assert_eq!(vm3.proposal_nudge_y, 0);
+
+    // Force luma-to-alpha toggle.
+    ctrl.apply_action(StudioAction::ProposalSetForceLumaAlpha(true), 1440.0, 900.0);
+    assert!(ctrl.view_model().proposal_force_luma_alpha);
+
+    // Accept commits 1 new layer in 1 Undo step.
+    ctrl.apply_action(StudioAction::ProposalAccept, 1440.0, 900.0);
+    let vm4 = ctrl.view_model();
+    assert!(vm4.active_proposal_id.is_none());
+    assert_eq!(vm4.layers.len(), layers_before + 1);
+    assert_eq!(
+        ctrl.present_uniforms(1440.0, 900.0).show_proposal,
+        saier_gpu::PROPOSAL_MODE_OFF
+    );
+
+    ctrl.apply_action(StudioAction::Undo, 1440.0, 900.0);
+    assert_eq!(ctrl.view_model().layers.len(), layers_before);
+}
+
+#[test]
+fn ai_cleanup_raster_vectorize_with_current_brush_and_inking_animation() {
+    use saier_studio::ai_cleanup::{MockCleanupMode, MockCleanupProvider};
+    use std::sync::Arc;
+
+    let mut ctrl = StudioController::new();
+    draw_test_sketch_stroke(&mut ctrl);
+    let layers_before = ctrl.view_model().layers.len();
+
+    ctrl.apply_action(StudioAction::SetAiAssistEnabled(true), 1440.0, 900.0);
+    ctrl.start_ai_cleanup_with_provider(
+        Arc::new(MockCleanupProvider {
+            mode: MockCleanupMode::RasterWithShift(0, 0),
+        }),
+        "clean".to_owned(),
+        None,
+    );
+    wait_for_ai_cleanup_completion(&mut ctrl);
+
+    let tip_alpha = vec![255, 0, 0, 255];
+    ctrl.register_custom_tip_for_test(
+        saier_brush::CustomBrushTip::new("reink-tip", "Re-ink tip", 2, 2, tip_alpha.clone())
+            .unwrap(),
+    );
+
+    ctrl.apply_action(
+        StudioAction::ProposalVectorizeWithCurrentBrush,
+        1440.0,
+        900.0,
+    );
+    let vm1 = ctrl.view_model();
+    assert!(vm1.proposal_is_vector);
+    assert!(vm1.proposal_vector_stroke_count >= 1);
+    assert!(vm1.proposal_inking_anim_progress.is_some());
+    assert!(ctrl.has_active_ai_animation());
+
+    let p0 = vm1.proposal_inking_anim_progress.unwrap();
+    assert!(ctrl.tick_inking_preview(0.4));
+    let p1 = ctrl.view_model().proposal_inking_anim_progress.unwrap();
+    assert!(p1 > p0);
+
+    ctrl.apply_action(StudioAction::ProposalSkipInkingAnimation, 1440.0, 900.0);
+    assert!(!ctrl.has_active_ai_animation());
+    assert!(ctrl.view_model().proposal_inking_anim_progress.is_none());
+
+    ctrl.apply_action(StudioAction::ProposalAccept, 1440.0, 900.0);
+    let vm2 = ctrl.view_model();
+    assert!(vm2.active_proposal_id.is_none());
+    assert_eq!(vm2.layers.len(), layers_before + 1);
+    let active_id = vm2.active_layer.expect("active layer").id;
+    let snap = ctrl.store().snapshot("main").expect("main snap");
+    match &snap.node(active_id).expect("new vector node").content {
+        NodeContent::Vector { strokes, .. } => {
+            assert!(!strokes.is_empty());
+            assert!(strokes.iter().all(|stroke| {
+                matches!(
+                    stroke.style.as_ref().and_then(|style| style.tip.as_ref()),
+                    Some(saier_scene::VectorStrokeTip::Bitmap { width: 2, height: 2, alpha })
+                        if alpha.as_ref() == &tip_alpha
+                )
+            }));
+        }
+        other => panic!("expected Vector layer, got {other:?}"),
+    }
+}
+
+#[test]
+fn ai_cleanup_vector_provider_animated_preview_accept_and_undo() {
+    use saier_studio::ai_cleanup::{MockCleanupMode, MockCleanupProvider, ProposalCompareMode};
+    use std::sync::Arc;
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 128,
+            height: 128,
+        },
+        1440.0,
+        900.0,
+    );
+    let [sx, sy] = ctrl.doc_to_screen(32.0, 40.0);
+    ctrl.begin_pointer(sx, sy, 1.0, 0.0);
+    ctrl.end_pointer();
+    let layers_before = ctrl.view_model().layers.len();
+
+    ctrl.apply_action(StudioAction::SetAiAssistEnabled(true), 1440.0, 900.0);
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::SelectEllipse),
+        1440.0,
+        900.0,
+    );
+    let [x0, y0] = ctrl.doc_to_screen(16.0, 24.0);
+    let [x1, y1] = ctrl.doc_to_screen(48.0, 56.0);
+    ctrl.begin_pointer(x0, y0, 1.0, 0.0);
+    ctrl.move_pointer(x1, y1, 1.0, 16.0);
+    ctrl.end_pointer();
+    ctrl.start_ai_cleanup_with_provider(
+        Arc::new(MockCleanupProvider {
+            mode: MockCleanupMode::VectorStrokes,
+        }),
+        "trace vector".to_owned(),
+        None,
+    );
+    wait_for_ai_cleanup_completion(&mut ctrl);
+
+    let vm1 = ctrl.view_model();
+    assert!(vm1.proposal_is_vector);
+    assert_eq!(vm1.proposal_vector_stroke_count, 1);
+    assert_eq!(vm1.proposal_compare_mode, ProposalCompareMode::RedBlue);
+    assert!(ctrl.has_active_ai_animation());
+
+    // Advance animation to completion.
+    assert!(ctrl.tick_inking_preview(2.5));
+    assert!(!ctrl.has_active_ai_animation());
+
+    ctrl.apply_action(StudioAction::ProposalAccept, 1440.0, 900.0);
+    assert_eq!(ctrl.view_model().layers.len(), layers_before + 1);
+    let layer = ctrl.view_model().active_layer.unwrap().id;
+    let canvas_width = ctrl.store().snapshot("main").unwrap().canvas_size.0;
+    let mask_alpha = |ctrl: &StudioController, x: u32, y: u32| {
+        let snap = ctrl.store().snapshot("main").unwrap();
+        let node = snap.node(layer).unwrap();
+        let mask = node
+            .mask_tiles
+            .as_ref()
+            .expect("selection mask persists after merge");
+        assert!(node.mask_enabled);
+        mask.get(&saier_scene::TileCoord::from_pixel(x as i32, y as i32))
+            .and_then(|id| ctrl.store().pool().get(*id))
+            .map_or(0, |tile| {
+                tile.get_pixel(x % saier_scene::TILE_SIZE, y % saier_scene::TILE_SIZE)[3]
+            })
+    };
+    assert_eq!(mask_alpha(&ctrl, 17, 25), 0);
+    assert_eq!(mask_alpha(&ctrl, 32, 40), u16::MAX);
+
+    ctrl.apply_action(StudioAction::FlipCanvasDocumentHorizontal, 1440.0, 900.0);
+    assert_eq!(mask_alpha(&ctrl, canvas_width - 1 - 32, 40), u16::MAX);
+    assert_eq!(mask_alpha(&ctrl, 32, 40), 0);
+    ctrl.apply_action(StudioAction::Undo, 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::Undo, 1440.0, 900.0);
+    assert_eq!(ctrl.view_model().layers.len(), layers_before);
+}
+
+#[test]
+fn vectorize_active_layer_creates_new_vector_layer_with_single_undo() {
+    let mut ctrl = StudioController::new();
+    draw_test_sketch_stroke(&mut ctrl);
+    let vm0 = ctrl.view_model();
+    let layers_before = vm0.layers.len();
+    let source_layer_id = vm0.active_layer.expect("active layer").id;
+
+    ctrl.apply_action(StudioAction::VectorizeActiveLayer, 1440.0, 900.0);
+    let vm1 = ctrl.view_model();
+    assert_eq!(vm1.layers.len(), layers_before + 1);
+    let new_layer_id = vm1.active_layer.expect("new vector layer").id;
+    assert_ne!(new_layer_id, source_layer_id);
+
+    let snap = ctrl.store().snapshot("main").expect("main snap");
+    assert!(matches!(
+        snap.node(source_layer_id).expect("source").content,
+        NodeContent::Raster { .. }
+    ));
+    match &snap.node(new_layer_id).expect("vectorized").content {
+        NodeContent::Vector { strokes, .. } => assert!(!strokes.is_empty()),
+        other => panic!("expected Vector layer, got {other:?}"),
+    }
+
+    ctrl.apply_action(StudioAction::Undo, 1440.0, 900.0);
+    assert_eq!(ctrl.view_model().layers.len(), layers_before);
+}
+
+#[test]
+#[ignore = "requires live Gemini API key in OS keychain or GEMINI_API_KEY"]
+fn live_gemini_nano_banana_3_cleanup_and_vectorize_smoke() {
+    use saier_studio::ai_cleanup::{
+        get_gemini_api_key, AiCleanupProviderKind, CleanupLineStyle, GeminiImageSize,
+        ProposalCompareMode,
+    };
+
+    assert!(
+        get_gemini_api_key().is_some(),
+        "Gemini API key must be set in OS Keychain or GEMINI_API_KEY"
+    );
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewDocumentTab {
+            width: 512,
+            height: 512,
+        },
+        1200.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SetAiAssistEnabled(true), 1200.0, 900.0);
+    ctrl.apply_action(StudioAction::AcknowledgeAiPrivacy, 1200.0, 900.0);
+    ctrl.apply_action(
+        StudioAction::SetAiCleanupProvider(AiCleanupProviderKind::Gemini),
+        1200.0,
+        900.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SetAiGeminiModel("gemini-nano-banana-3".to_owned()),
+        1200.0,
+        900.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SetAiGeminiImageSize(GeminiImageSize::Size1K),
+        1200.0,
+        900.0,
+    );
+
+    // Draw a simple rough cat-head sketch on the active raster layer.
+    ctrl.apply_action(StudioAction::SetColor([0.1, 0.1, 0.15, 1.0]), 1200.0, 900.0);
+    ctrl.apply_action(StudioAction::SetRadius(4.0), 1200.0, 900.0);
+    let draw_poly = |c: &mut StudioController, pts: &[(f32, f32)]| {
+        if pts.len() < 2 {
+            return;
+        }
+        let [sx0, sy0] = c.doc_to_screen(pts[0].0, pts[0].1);
+        c.begin_pointer(sx0, sy0, 0.85, 0.0);
+        for (i, &(x, y)) in pts.iter().enumerate().skip(1) {
+            let [sx, sy] = c.doc_to_screen(x, y);
+            c.move_pointer(sx, sy, 0.85, (i as f64) * 8.0);
+        }
+        c.end_pointer();
+    };
+    let mut head = Vec::new();
+    for i in 0..=24 {
+        let t = (i as f32) / 24.0 * std::f32::consts::TAU;
+        head.push((256.0 + t.cos() * 110.0, 280.0 + t.sin() * 95.0));
+    }
+    draw_poly(&mut ctrl, &head);
+    draw_poly(&mut ctrl, &[(175.0, 215.0), (165.0, 125.0), (225.0, 185.0)]);
+    draw_poly(&mut ctrl, &[(337.0, 215.0), (347.0, 125.0), (287.0, 185.0)]);
+    draw_poly(&mut ctrl, &[(215.0, 265.0), (225.0, 275.0)]);
+    draw_poly(&mut ctrl, &[(297.0, 265.0), (287.0, 275.0)]);
+
+    ctrl.apply_action(
+        StudioAction::StartAiLineartCleanup {
+            prompt: "Clean crisp anime cat head lineart, closed contours".to_owned(),
+            style: Some(CleanupLineStyle::CelClosed),
+            provider: Some(AiCleanupProviderKind::Gemini),
+        },
+        1200.0,
+        900.0,
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while ctrl.ai_cleanup_running() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Gemini Nano Banana 3 cleanup timed out"
+        );
+        let _ = ctrl.poll_background_jobs();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = ctrl.poll_background_jobs();
+
+    let vm = ctrl.view_model();
+    assert!(
+        vm.ai_cleanup_error.is_none(),
+        "Gemini Nano Banana 3 failed: {:?}",
+        vm.ai_cleanup_error
+    );
+    assert!(vm.active_proposal_id.is_some(), "proposal should be active");
+    assert_eq!(vm.proposal_compare_mode, ProposalCompareMode::RedBlue);
+    println!(
+        "LIVE GEMINI OK: had_native_alpha={}, auto_offset={:?}, notes={:?}",
+        vm.proposal_had_native_alpha, vm.proposal_auto_offset, vm.proposal_notes
+    );
+
+    ctrl.apply_action(
+        StudioAction::ProposalVectorizeWithCurrentBrush,
+        1200.0,
+        900.0,
+    );
+    let vm_vec = ctrl.view_model();
+    assert!(vm_vec.proposal_is_vector);
+    assert!(
+        vm_vec.proposal_vector_stroke_count >= 1,
+        "expected >= 1 vectorized strokes"
+    );
+    println!(
+        "LIVE M10-02 VECTORIZE OK: strokes={}",
+        vm_vec.proposal_vector_stroke_count
+    );
+
+    ctrl.apply_action(StudioAction::ProposalSkipInkingAnimation, 1200.0, 900.0);
+    ctrl.apply_action(StudioAction::ProposalAccept, 1200.0, 900.0);
+    assert!(ctrl.view_model().active_proposal_id.is_none());
+}
+
+#[test]
+#[ignore = "requires live local codex CLI login"]
+fn live_codex_cleanup_vector_smoke() {
+    use saier_studio::ai_cleanup::{AiCleanupProviderKind, CleanupLineStyle, ProposalCompareMode};
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewDocumentTab {
+            width: 512,
+            height: 512,
+        },
+        1200.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SetAiAssistEnabled(true), 1200.0, 900.0);
+    ctrl.apply_action(StudioAction::AcknowledgeAiPrivacy, 1200.0, 900.0);
+    ctrl.apply_action(
+        StudioAction::SetAiCleanupProvider(AiCleanupProviderKind::Codex),
+        1200.0,
+        900.0,
+    );
+
+    draw_test_sketch_stroke(&mut ctrl);
+
+    ctrl.apply_action(
+        StudioAction::StartAiLineartCleanup {
+            prompt: "Trace the rough stroke cleanly with 1-3 smooth vector strokes".to_owned(),
+            style: Some(CleanupLineStyle::CelClosed),
+            provider: Some(AiCleanupProviderKind::Codex),
+        },
+        1200.0,
+        900.0,
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while ctrl.ai_cleanup_running() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Codex cleanup timed out"
+        );
+        let _ = ctrl.poll_background_jobs();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = ctrl.poll_background_jobs();
+
+    let vm = ctrl.view_model();
+    assert!(
+        vm.ai_cleanup_error.is_none(),
+        "Codex cleanup failed: {:?}",
+        vm.ai_cleanup_error
+    );
+    assert!(vm.proposal_is_vector);
+    assert!(vm.proposal_vector_stroke_count >= 1);
+    assert_eq!(vm.proposal_compare_mode, ProposalCompareMode::RedBlue);
+    println!(
+        "LIVE CODEX OK: vector_strokes={}, notes={:?}",
+        vm.proposal_vector_stroke_count, vm.proposal_notes
+    );
+
+    ctrl.apply_action(StudioAction::ProposalSkipInkingAnimation, 1200.0, 900.0);
+    ctrl.apply_action(StudioAction::ProposalAccept, 1200.0, 900.0);
+    assert!(ctrl.view_model().active_proposal_id.is_none());
+}
+
+#[test]
+fn codex_review_m10_privacy_hidden_group_bounded_preview_and_click_skip_consume() {
+    use saier_studio::ai_cleanup::{
+        CleanupOutput, CleanupProgress, CleanupProvider, CleanupRequest, MockCleanupMode,
+        MockCleanupProvider, ProposalCompareMode,
+    };
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    struct InspectingProvider {
+        saw_existing_ink: Arc<Mutex<Option<bool>>>,
+    }
+    impl CleanupProvider for InspectingProvider {
+        fn kind(&self) -> saier_studio::ai_cleanup::AiCleanupProviderKind {
+            saier_studio::ai_cleanup::AiCleanupProviderKind::Gemini
+        }
+        fn run(
+            &self,
+            req: &CleanupRequest,
+            _cancel: &AtomicBool,
+            _on_progress: &mut dyn FnMut(CleanupProgress),
+        ) -> Result<CleanupOutput, String> {
+            *self.saw_existing_ink.lock().unwrap() = Some(req.existing_ink_context_rgba.is_some());
+            MockCleanupProvider {
+                mode: MockCleanupMode::VectorStrokes,
+            }
+            .run(req, _cancel, _on_progress)
+        }
+    }
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(StudioAction::SetAiAssistEnabled(true), 800.0, 600.0);
+    ctrl.apply_action(StudioAction::AcknowledgeAiPrivacy, 800.0, 600.0);
+    ctrl.apply_action(StudioAction::SetAiShowInkingAnimation(true), 800.0, 600.0);
+
+    // Draw a visible draft stroke on layer 1.
+    draw_test_sketch_stroke(&mut ctrl);
+    let draft_layer = ctrl.view_model().active_layer.unwrap().id;
+
+    // Create a hidden group containing a visible "LineArt" child with pixels.
+    ctrl.apply_action(StudioAction::AddGroupLayer, 800.0, 600.0);
+    let group_id = ctrl.view_model().active_layer.unwrap().id;
+    ctrl.apply_action(StudioAction::AddRasterLayer, 800.0, 600.0);
+    let secret_ink_id = ctrl.view_model().active_layer.unwrap().id;
+    ctrl.apply_action(
+        StudioAction::RenameLayer {
+            id: secret_ink_id,
+            name: "Hidden LineArt".to_owned(),
+        },
+        800.0,
+        600.0,
+    );
+    draw_test_sketch_stroke(&mut ctrl);
+    ctrl.apply_action(
+        StudioAction::MoveLayerIntoGroup {
+            layer_id: secret_ink_id,
+            group_id,
+        },
+        800.0,
+        600.0,
+    );
+    // Hide the parent group while leaving the child's own `visible = true`.
+    ctrl.apply_action(StudioAction::SetLayerVisible(group_id, false), 800.0, 600.0);
+    ctrl.apply_action(StudioAction::SelectLayer(draft_layer), 800.0, 600.0);
+
+    let saw_ink = Arc::new(Mutex::new(None));
+    let provider = Arc::new(InspectingProvider {
+        saw_existing_ink: Arc::clone(&saw_ink),
+    });
+    ctrl.apply_action(StudioAction::SelectLayer(secret_ink_id), 800.0, 600.0);
+    ctrl.start_ai_cleanup_with_provider(provider.clone(), String::new(), None);
+    assert!(!ctrl.ai_cleanup_running());
+    assert!(ctrl.view_model().ai_cleanup_error.is_some());
+    assert_eq!(*saw_ink.lock().unwrap(), None);
+    ctrl.apply_action(StudioAction::SelectLayer(draft_layer), 800.0, 600.0);
+    ctrl.start_ai_cleanup_with_provider(provider, String::new(), None);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while ctrl.ai_cleanup_running() {
+        assert!(std::time::Instant::now() < deadline);
+        let _ = ctrl.poll_background_jobs();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let _ = ctrl.poll_background_jobs();
+    assert_eq!(
+        *saw_ink.lock().unwrap(),
+        Some(false),
+        "lineart inside a hidden group must never be uploaded as reference context"
+    );
+
+    // Bounded overview preview rendering must return exact requested dimensions.
+    assert_eq!(
+        ctrl.view_model().proposal_compare_mode,
+        ProposalCompareMode::RedBlue
+    );
+    let overview = ctrl
+        .composite_proposal_rgba_for_size(128, 128)
+        .expect("bounded overview proposal rgba");
+    assert_eq!(overview.len(), 128 * 128 * 4);
+
+    // Clicking the canvas during active inking animation skips playback and consumes the click
+    // without starting a drawing stroke on the draft layer.
+    assert!(ctrl.has_active_ai_animation());
+    let head_before_click = ctrl.store().head_commit_id("main").unwrap();
+    ctrl.begin_pointer(400.0, 300.0, 0.8, 100.0);
+    assert!(!ctrl.has_active_ai_animation());
+    assert!(
+        !ctrl.is_drawing(),
+        "skip click must not start a brush stroke"
+    );
+    ctrl.end_pointer();
+    assert_eq!(
+        ctrl.store().head_commit_id("main").unwrap(),
+        head_before_click,
+        "skip click must not mutate main branch"
+    );
+}
+
+#[test]
+fn ai_cleanup_rejects_blank_draft_and_oversized_roi() {
+    use saier_studio::ai_cleanup::{MockCleanupMode, MockCleanupProvider};
+    use std::sync::Arc;
+
+    let provider = Arc::new(MockCleanupProvider {
+        mode: MockCleanupMode::RasterWithShift(0, 0),
+    });
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(StudioAction::SetAiAssistEnabled(true), 1440.0, 900.0);
+    draw_test_sketch_stroke(&mut ctrl);
+    ctrl.apply_action(StudioAction::AddRasterLayer, 1440.0, 900.0);
+    for _ in 0..2 {
+        ctrl.start_ai_cleanup_with_provider(provider.clone(), String::new(), None);
+        assert!(!ctrl.ai_cleanup_running());
+        assert!(ctrl.view_model().ai_cleanup_error.is_some());
+        ctrl.apply_action(StudioAction::SelectAll, 1440.0, 900.0);
+    }
+
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 5000,
+            height: 5000,
+        },
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SelectAll, 1440.0, 900.0);
+    ctrl.start_ai_cleanup_with_provider(provider, String::new(), None);
+    assert!(!ctrl.ai_cleanup_running());
+    let error = ctrl.view_model().ai_cleanup_error.unwrap();
+    assert!(
+        error.contains("pixel budget") || error.contains("像素预算"),
+        "{error}"
+    );
+}
+
+#[test]
+fn ai_cleanup_keeps_original_ellipse_through_nudge_and_preview_downsampling() {
+    use saier_studio::ai_cleanup::ProposalCompareMode;
+    use saier_studio::ai_cleanup::{
+        CleanupOutput, CleanupProgress, CleanupProvider, CleanupRequest,
+    };
+    use std::sync::{atomic::AtomicBool, Arc};
+    struct SolidProvider;
+    impl CleanupProvider for SolidProvider {
+        fn kind(&self) -> saier_studio::ai_cleanup::AiCleanupProviderKind {
+            saier_studio::ai_cleanup::AiCleanupProviderKind::Gemini
+        }
+
+        fn run(
+            &self,
+            req: &CleanupRequest,
+            _cancel: &AtomicBool,
+            _progress: &mut dyn FnMut(CleanupProgress),
+        ) -> Result<CleanupOutput, String> {
+            Ok(CleanupOutput::Raster {
+                raw_context_rgba: [0, 0, 0, 255].repeat((req.context_w * req.context_h) as usize),
+                context_w: req.context_w,
+                context_h: req.context_h,
+                core_offset_x: req.core_offset_x,
+                core_offset_y: req.core_offset_y,
+                cleaned_rgba: [0, 0, 0, 255].repeat((req.core_w * req.core_h) as usize),
+                width: req.core_w,
+                height: req.core_h,
+                had_native_alpha: true,
+                auto_offset: (0, 0),
+                notes: None,
+            })
+        }
+    }
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 128,
+            height: 128,
+        },
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SetAiAssistEnabled(true), 1440.0, 900.0);
+    let snap = ctrl.store().snapshot("main").unwrap();
+    let base = snap
+        .nodes
+        .values()
+        .find(|node| node.semantic.role == saier_scene::SemanticRole::Background)
+        .unwrap();
+    ctrl.apply_action(StudioAction::SetLayerVisible(base.id, false), 1440.0, 900.0);
+    let [mid_x, mid_y] = ctrl.doc_to_screen(50.0, 50.0);
+    ctrl.begin_pointer(mid_x, mid_y, 1.0, 0.0);
+    ctrl.end_pointer();
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::SelectEllipse),
+        1440.0,
+        900.0,
+    );
+    let [x0, y0] = ctrl.doc_to_screen(20.0, 20.0);
+    let [x1, y1] = ctrl.doc_to_screen(80.0, 80.0);
+    ctrl.begin_pointer(x0, y0, 1.0, 0.0);
+    ctrl.move_pointer(x1, y1, 1.0, 16.0);
+    ctrl.end_pointer();
+    ctrl.start_ai_cleanup_with_provider(Arc::new(SolidProvider), String::new(), None);
+    ctrl.apply_action(StudioAction::Deselect, 1440.0, 900.0);
+    wait_for_ai_cleanup_completion(&mut ctrl);
+
+    for _ in 0..2 {
+        let preview = ctrl.composite_proposal_rgba_for_size(128, 128).unwrap();
+        assert_eq!(preview[(26 * 128 + 26) * 4 + 3], 0);
+        assert_eq!(preview[(50 * 128 + 50) * 4 + 3], 255);
+        ctrl.apply_action(
+            StudioAction::ProposalNudgeOffset { dx: 1, dy: 0 },
+            1440.0,
+            900.0,
+        );
+    }
+    // The selected ellipse contributes partial coverage to a reduced pixel
+    // even though the center of that source footprint is unselected.
+    for mode in [
+        ProposalCompareMode::RedBlue,
+        ProposalCompareMode::Overlay,
+        ProposalCompareMode::Split,
+    ] {
+        ctrl.apply_action(StudioAction::ProposalSetCompareMode(mode), 1440.0, 900.0);
+        let overview = ctrl.composite_proposal_rgba_for_size(4, 4).unwrap();
+        assert!((1..255).contains(&overview[3]), "{mode:?}");
+    }
+}
+
+#[test]
+fn ai_cleanup_cancels_on_document_flip_and_controller_drop() {
+    use saier_studio::ai_cleanup::{
+        CleanupOutput, CleanupProgress, CleanupProvider, CleanupRequest,
+    };
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    };
+    use std::time::{Duration, Instant};
+
+    struct WaitingProvider(mpsc::Sender<bool>);
+    impl CleanupProvider for WaitingProvider {
+        fn kind(&self) -> saier_studio::ai_cleanup::AiCleanupProviderKind {
+            saier_studio::ai_cleanup::AiCleanupProviderKind::Gemini
+        }
+
+        fn run(
+            &self,
+            _req: &CleanupRequest,
+            cancel: &AtomicBool,
+            _progress: &mut dyn FnMut(CleanupProgress),
+        ) -> Result<CleanupOutput, String> {
+            let end = Instant::now() + Duration::from_secs(3);
+            while !cancel.load(Ordering::Relaxed) && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.0.send(cancel.load(Ordering::Relaxed)).unwrap();
+            Err("cancelled".to_owned())
+        }
+    }
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(StudioAction::SetAiAssistEnabled(true), 1440.0, 900.0);
+    draw_test_sketch_stroke(&mut ctrl);
+    let (tx, rx) = mpsc::channel();
+    ctrl.start_ai_cleanup_with_provider(Arc::new(WaitingProvider(tx.clone())), String::new(), None);
+    assert!(ctrl.ai_cleanup_running());
+    ctrl.apply_action(StudioAction::FlipCanvasDocumentHorizontal, 1440.0, 900.0);
+    assert!(!ctrl.ai_cleanup_running());
+    assert!(rx.recv_timeout(Duration::from_secs(4)).unwrap());
+
+    ctrl.start_ai_cleanup_with_provider(Arc::new(WaitingProvider(tx)), String::new(), None);
+    assert!(ctrl.ai_cleanup_running());
+    drop(ctrl);
+    assert!(rx.recv_timeout(Duration::from_secs(4)).unwrap());
+}

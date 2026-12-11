@@ -1,12 +1,13 @@
 use std::collections::HashMap;
 
-use saier_scene::{TileBuffer, TileCoord, VectorPoint, VectorStroke, TILE_SIZE};
+use saier_scene::{TileBuffer, TileCoord, VectorPoint, VectorStroke, VectorStrokeTip, TILE_SIZE};
 
 use crate::input::StrokePoint;
 use crate::stroke::{
-    rasterize_dab_into_tile, touched_tiles_for_dab, BrushDab, BrushPreset, DabGenerator,
+    rasterize_dab_into_tile_with_tip, touched_tile_range_for_dab, BrushDab, BrushPreset,
+    DabGenerator,
 };
-use crate::texture::BrushTextureKind;
+use crate::texture::{BrushTextureKind, CustomBrushTip};
 
 /// Deterministic Ramer-Douglas-Peucker polyline simplification preserving endpoints and pressure.
 #[must_use]
@@ -201,6 +202,9 @@ pub fn preset_for_vector_stroke(stroke: &VectorStroke) -> BrushPreset {
             preset.rotation = rotation;
             preset.angle_follow = false;
         }
+        if let Some(follow) = style.angle_follow {
+            preset.angle_follow = follow;
+        }
         if let Some(v) = style.tilt_size.filter(|v| v.is_finite()) {
             preset.tilt_size = v.clamp(0.0, 2.0);
         }
@@ -229,6 +233,23 @@ pub struct VectorRasterLimits {
     pub max_work_pixels: u64,
     /// Optional inclusive `(min_tx, min_ty, max_tx, max_ty)` tile bounds.
     pub allowed_tile_bounds: Option<(i32, i32, i32, i32)>,
+}
+
+impl VectorRasterLimits {
+    /// Limits conversion to the destination canvas and at most 256 MiB of scratch tiles.
+    #[must_use]
+    pub fn for_lineart_conversion(width: u32, height: u32) -> Self {
+        Self {
+            max_tiles: 512,
+            max_work_pixels: 128_000_000,
+            allowed_tile_bounds: Some((
+                0,
+                0,
+                (width.saturating_sub(1) / TILE_SIZE) as i32,
+                (height.saturating_sub(1) / TILE_SIZE) as i32,
+            )),
+        }
+    }
 }
 
 impl Default for VectorRasterLimits {
@@ -273,23 +294,29 @@ pub fn rasterize_vector_strokes_to_tiles_bounded(
     for stroke in strokes {
         let mut preset = preset_for_vector_stroke(stroke);
         let samples = evaluate_vector_stroke_samples(&stroke.points, 6);
-        let opt_max_ratio = stroke
+        preset.pressure_size.max = stroke
             .style
             .as_ref()
             .and_then(|s| s.pressure_size_max)
             .filter(|v| v.is_finite() && *v > 0.0)
-            .map(|v| v.clamp(0.1, 5.0));
-        let p_scale = if let Some(max_ratio) = opt_max_ratio {
-            preset.pressure_size.max = max_ratio;
-            1.0
-        } else {
-            // Preserve legacy Saier native vector stroke response continuously across all anchors.
-            preset.pressure_size.max = 2.5;
-            1.0
+            .map_or(2.5, |v| v.clamp(0.1, 5.0));
+        let tip = stroke.style.as_ref().and_then(|style| style.tip.as_ref());
+        let bitmap = match tip {
+            Some(VectorStrokeTip::Bitmap {
+                width,
+                height,
+                alpha,
+            }) => CustomBrushTip::new("", "", *width, *height, alpha.as_ref().clone()),
+            _ => None,
         };
-
+        let tip = match tip {
+            Some(VectorStrokeTip::Builtin { id }) => CustomBrushTip::builtin_by_id_cached(id),
+            _ => bitmap.as_ref(),
+        };
         let stroke_lock_alpha = lock_alpha || stroke.lock_alpha();
-        let max_dab_pad = (preset.base_radius * preset.pressure_size.max.max(1.0) + 4.0) as f64;
+        let tip_pad = if tip.is_some() { 1.45 } else { 1.0 };
+        let max_dab_pad =
+            (preset.base_radius * preset.pressure_size.max.max(1.0) * tip_pad + 4.0) as f64;
         let px_bounds = limits
             .allowed_tile_bounds
             .map(|(min_tx, min_ty, max_tx, max_ty)| {
@@ -315,6 +342,7 @@ pub fn rasterize_vector_strokes_to_tiles_bounded(
                         &mut work_pixels,
                         limits,
                         stroke_lock_alpha,
+                        tip,
                     )?;
                     active = false;
                 }
@@ -337,6 +365,7 @@ pub fn rasterize_vector_strokes_to_tiles_bounded(
                                     &mut work_pixels,
                                     limits,
                                     stroke_lock_alpha,
+                                    tip,
                                 )?;
                             }
                             dg.begin_stroke();
@@ -345,7 +374,6 @@ pub fn rasterize_vector_strokes_to_tiles_bounded(
                                 &prev,
                                 pt,
                                 t0 as f32,
-                                p_scale,
                                 ((i - 1) as f64 + t0) * 4.0,
                             );
                             emit_stroke_dabs(
@@ -354,13 +382,13 @@ pub fn rasterize_vector_strokes_to_tiles_bounded(
                                 &mut work_pixels,
                                 limits,
                                 stroke_lock_alpha,
+                                tip,
                             )?;
                         }
                         let exit = interpolate_stroke_point(
                             &prev,
                             pt,
                             t1 as f32,
-                            p_scale,
                             ((i - 1) as f64 + t1) * 4.0,
                         );
                         emit_stroke_dabs(
@@ -369,6 +397,7 @@ pub fn rasterize_vector_strokes_to_tiles_bounded(
                             &mut work_pixels,
                             limits,
                             stroke_lock_alpha,
+                            tip,
                         )?;
                         if t1 < 1.0 {
                             emit_stroke_dabs(
@@ -377,6 +406,7 @@ pub fn rasterize_vector_strokes_to_tiles_bounded(
                                 &mut work_pixels,
                                 limits,
                                 stroke_lock_alpha,
+                                tip,
                             )?;
                             active = false;
                         }
@@ -387,6 +417,7 @@ pub fn rasterize_vector_strokes_to_tiles_bounded(
                             &mut work_pixels,
                             limits,
                             stroke_lock_alpha,
+                            tip,
                         )?;
                         active = false;
                     }
@@ -414,7 +445,7 @@ pub fn rasterize_vector_strokes_to_tiles_bounded(
             let sp = StrokePoint {
                 x: pt.x,
                 y: pt.y,
-                pressure: (pt.pressure * p_scale).clamp(0.0, 1.0),
+                pressure: pt.pressure.clamp(0.0, 1.0),
                 tilt_x: pt.tilt_x,
                 tilt_y: pt.tilt_y,
                 time_ms: (i as f64) * 4.0,
@@ -425,6 +456,7 @@ pub fn rasterize_vector_strokes_to_tiles_bounded(
                 &mut work_pixels,
                 limits,
                 stroke_lock_alpha,
+                tip,
             )?;
             prev_pt = Some(*pt);
         }
@@ -436,6 +468,7 @@ pub fn rasterize_vector_strokes_to_tiles_bounded(
                 &mut work_pixels,
                 limits,
                 stroke_lock_alpha,
+                tip,
             )?;
         }
     }
@@ -448,56 +481,57 @@ fn emit_stroke_dabs(
     work_pixels: &mut u64,
     limits: VectorRasterLimits,
     lock_alpha: bool,
+    tip: Option<&CustomBrushTip>,
 ) -> Result<(), VectorRasterBudgetError> {
-    let tile_size = i32::try_from(TILE_SIZE).unwrap_or(256);
+    let tile_size = i64::from(TILE_SIZE);
     for dab in dabs {
-        let pad = dab.radius.max(0.5) + 2.0;
-        let d_min_x = (dab.x - pad).floor() as i64;
-        let d_max_x = (dab.x + pad).ceil() as i64;
-        let d_min_y = (dab.y - pad).floor() as i64;
-        let d_max_y = (dab.y + pad).ceil() as i64;
+        let rotation_pad = if tip.is_some() && dab.rotation.abs() > 1e-4 {
+            1.45
+        } else {
+            1.0
+        };
+        let pad = (dab.radius.max(0.5) * rotation_pad).ceil() as i64 + 1;
+        let d_min_x = i64::from(dab.x.floor() as i32) - pad;
+        let d_max_x = i64::from(dab.x.ceil() as i32) + pad + 1;
+        let d_min_y = i64::from(dab.y.floor() as i32) - pad;
+        let d_max_y = i64::from(dab.y.ceil() as i32) + pad + 1;
+        let (min_tx, max_tx, min_ty, max_ty) = touched_tile_range_for_dab(&dab);
+        let (left, top, right, bottom) = limits
+            .allowed_tile_bounds
+            .unwrap_or((min_tx, min_ty, max_tx, max_ty));
 
-        for coord in touched_tiles_for_dab(&dab) {
-            if let Some((min_tx, min_ty, max_tx, max_ty)) = limits.allowed_tile_bounds {
-                if coord.x < min_tx || coord.x > max_tx || coord.y < min_ty || coord.y > max_ty {
-                    continue;
-                }
-            }
+        let coords = (min_ty.max(top)..=max_ty.min(bottom))
+            .flat_map(|y| (min_tx.max(left)..=max_tx.min(right)).map(move |x| TileCoord { x, y }));
+        for coord in coords {
             if !scratch.contains_key(&coord) && scratch.len() >= limits.max_tiles {
                 return Err(VectorRasterBudgetError::TileLimitExceeded(
                     scratch.len().saturating_add(1),
                 ));
             }
-            let t_x0 = i64::from(coord.x) * i64::from(tile_size);
-            let t_y0 = i64::from(coord.y) * i64::from(tile_size);
+            let t_x0 = i64::from(coord.x) * tile_size;
+            let t_y0 = i64::from(coord.y) * tile_size;
             let ix0 = d_min_x.max(t_x0);
-            let ix1 = d_max_x.min(t_x0 + i64::from(tile_size));
+            let ix1 = d_max_x.min(t_x0 + tile_size);
             let iy0 = d_min_y.max(t_y0);
-            let iy1 = d_max_y.min(t_y0 + i64::from(tile_size));
+            let iy1 = d_max_y.min(t_y0 + tile_size);
             let area = u64::try_from((ix1 - ix0).max(1) * (iy1 - iy0).max(1)).unwrap_or(1);
             *work_pixels = work_pixels.saturating_add(area);
             if *work_pixels > limits.max_work_pixels {
                 return Err(VectorRasterBudgetError::WorkLimitExceeded(*work_pixels));
             }
             let buf = scratch.entry(coord).or_default();
-            rasterize_dab_into_tile(buf, coord, &dab, false, lock_alpha);
+            rasterize_dab_into_tile_with_tip(buf, coord, &dab, false, lock_alpha, None, None, tip);
         }
     }
     Ok(())
 }
 
-fn interpolate_stroke_point(
-    a: &VectorPoint,
-    b: &VectorPoint,
-    t: f32,
-    p_scale: f32,
-    time_ms: f64,
-) -> StrokePoint {
+fn interpolate_stroke_point(a: &VectorPoint, b: &VectorPoint, t: f32, time_ms: f64) -> StrokePoint {
     let u = t.clamp(0.0, 1.0);
     StrokePoint {
         x: a.x + (b.x - a.x) * u,
         y: a.y + (b.y - a.y) * u,
-        pressure: ((a.pressure + (b.pressure - a.pressure) * u) * p_scale).clamp(0.0, 1.0),
+        pressure: (a.pressure + (b.pressure - a.pressure) * u).clamp(0.0, 1.0),
         tilt_x: a.tilt_x + (b.tilt_x - a.tilt_x) * u,
         tilt_y: a.tilt_y + (b.tilt_y - a.tilt_y) * u,
         time_ms,

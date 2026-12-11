@@ -45,6 +45,10 @@ final class WorkspaceRegistry {
                 self.floatingPanels.syncWithActiveModel()
             }
         }
+        model.onFocusFloatingPanel = { [weak self, weak model] panelId in
+            guard let self, let model, self.activeModel === model else { return }
+            self.floatingPanels.focusFloatingPanel(panelId)
+        }
         if activeWindowID == nil || !alreadyRegistered {
             activeWindowID = id
         }

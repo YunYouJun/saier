@@ -9,6 +9,7 @@ pub const APP_DISPLAY_NAME: &str = APP_NAME_ZH;
 /// Reverse-DNS application identifier for OS app metadata.
 pub const APP_IDENTIFIER: &str = "fun.yunle.saier";
 
+pub mod ai_cleanup;
 pub mod blender_runtime;
 pub mod bridge;
 pub mod controller;

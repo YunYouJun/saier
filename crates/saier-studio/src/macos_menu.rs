@@ -75,6 +75,7 @@ pub enum NativeMenuCommand {
     DuplicateActiveLayer,
     MergeActiveLayerDown,
     RasterizeActiveVectorLayer,
+    VectorizeActiveLayer,
     AddActiveLayerMask,
     ToggleActiveLayerMaskEnabled,
     ToggleEditActiveLayerMask,
@@ -138,6 +139,7 @@ pub enum NativeMenuCommand {
     ToggleAnimationTimeline,
     ToggleReplayMode,
     ToggleBlenderBridge,
+    ToggleAiCleanup,
     SelectTheme(String),
     ToggleTheme,
     SetLocale(Locale),
@@ -325,6 +327,8 @@ pub struct NativeMenuSyncKey {
     animation_enabled: bool,
     replay_mode: bool,
     blender_open: bool,
+    ai_assist_enabled: bool,
+    ai_cleanup_open: bool,
     recent_artworks: Vec<(String, String, bool, bool)>,
     plugins: Vec<PluginMenuSnapshot>,
     chords: Vec<Option<KeyChord>>,
@@ -388,6 +392,8 @@ impl NativeMenuSyncKey {
             animation_enabled: vm.animation.enabled,
             replay_mode: vm.replay_mode,
             blender_open: vm.active_popover == ActivePopover::BlenderBridge,
+            ai_assist_enabled: vm.ai_assist.enabled,
+            ai_cleanup_open: vm.active_popover == ActivePopover::AiCleanup,
             recent_artworks: vm
                 .recent_artworks
                 .iter()
@@ -572,6 +578,7 @@ pub fn resolve_menu_command(
         NativeMenuCommand::RasterizeActiveVectorLayer => {
             active_layer.map(|l| StudioAction::RasterizeVectorLayer(l.id))
         }
+        NativeMenuCommand::VectorizeActiveLayer => Some(StudioAction::VectorizeActiveLayer),
         NativeMenuCommand::AddActiveLayerMask => {
             active_layer.map(|l| StudioAction::AddLayerMask(l.id))
         }
@@ -670,6 +677,9 @@ pub fn resolve_menu_command(
         NativeMenuCommand::ToggleReplayMode => Some(StudioAction::ToggleReplayMode),
         NativeMenuCommand::ToggleBlenderBridge => {
             Some(StudioAction::TogglePopover(ActivePopover::BlenderBridge))
+        }
+        NativeMenuCommand::ToggleAiCleanup => {
+            Some(StudioAction::TogglePopover(ActivePopover::AiCleanup))
         }
         NativeMenuCommand::SelectTheme(id) => Some(StudioAction::SelectTheme(id)),
         NativeMenuCommand::ToggleTheme => Some(StudioAction::ToggleTheme),
@@ -1795,6 +1805,17 @@ mod macos_impl {
             vm.active_layer_is_vector && active.is_some(),
             false,
         );
+        b.add_action_item(
+            layer_menu,
+            loc.pick(
+                "矢量化栅格图层（当前笔刷重绘）",
+                "Vectorize Raster Layer (Re-ink)",
+            ),
+            NativeMenuCommand::VectorizeActiveLayer,
+            None,
+            !vm.active_layer_is_vector && active.is_some(),
+            false,
+        );
         if let Some(l) = active {
             b.add_separator(layer_menu);
             let mask_menu = b.add_submenu_to_parent(layer_menu, loc.pick("图层蒙版", "Layer Mask"));
@@ -2404,6 +2425,16 @@ mod macos_impl {
             true,
             vm.active_popover == ActivePopover::BlenderBridge,
         );
+        if vm.ai_assist.enabled {
+            b.add_action_item(
+                window_menu,
+                loc.pick("AI 线稿清稿...", "AI Lineart Cleanup..."),
+                NativeMenuCommand::ToggleAiCleanup,
+                None,
+                true,
+                vm.active_popover == ActivePopover::AiCleanup,
+            );
+        }
         b.add_separator(window_menu);
         let theme_menu = b.add_submenu_to_parent(window_menu, loc.pick("界面皮肤", "Theme / Skin"));
         for (id, name, _dark) in &vm.available_themes {

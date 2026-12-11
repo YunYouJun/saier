@@ -15,7 +15,7 @@ use saier_studio::platform_ux::clamp_modal_height;
 #[cfg(not(target_os = "macos"))]
 use saier_studio::platform_ux::TopMenuMnemonic;
 #[cfg(not(target_os = "macos"))]
-use saier_studio::prefs::{SplitViewMode, WorkspacePreset};
+use saier_studio::prefs::{SplitViewMode, StudioPanelId, WorkspacePreset};
 #[cfg(not(target_os = "macos"))]
 use saier_studio::rulers::{RulerMode, SymmetryMode};
 
@@ -643,6 +643,17 @@ pub(crate) fn render_menu_bar(
                         actions.push(StudioAction::RasterizeVectorLayer(l.id));
                     }
                 }
+                if menu_cmd_button(
+                    ui,
+                    loc.pick(
+                        "矢量化栅格图层（当前笔刷重绘）",
+                        "Vectorize Raster Layer (Re-ink)",
+                    ),
+                    "",
+                    !vm.active_layer_is_vector && active.is_some(),
+                ) {
+                    actions.push(StudioAction::VectorizeActiveLayer);
+                }
 
                 ui.separator();
 
@@ -1152,9 +1163,47 @@ pub(crate) fn render_menu_bar(
                     actions.push(StudioAction::ToggleRightDock);
                 }
                 ui.menu_button(
+                    RichText::new(loc.pick("面板显示与浮动", "Panels")).size(12.0),
+                    |ui| {
+                        ui.set_min_width(210.0);
+                        for panel in StudioPanelId::ALL {
+                            let label = match panel {
+                                StudioPanelId::ColorWheel => loc.pick("色彩轮", "Color Wheel"),
+                                StudioPanelId::BrushProps => loc.pick("笔刷与工具", "Brush & Tool"),
+                                StudioPanelId::Navigator => loc.pick("导航视图", "Navigator"),
+                                StudioPanelId::Layers => loc.pick("图层管理", "Layers"),
+                            };
+                            let visible = !vm.workspace_layout.is_hidden(panel);
+                            let floating = vm.workspace_layout.is_floating(panel);
+                            ui.menu_button(RichText::new(label).size(12.0), |ui| {
+                                ui.set_min_width(170.0);
+                                if menu_check_button(
+                                    ui,
+                                    loc.pick("显示面板", "Show Panel"),
+                                    visible,
+                                    "",
+                                ) {
+                                    actions.push(StudioAction::SetPanelHidden {
+                                        panel,
+                                        hidden: visible,
+                                    });
+                                }
+                                if menu_check_button(
+                                    ui,
+                                    loc.pick("浮动窗口", "Floating Window"),
+                                    floating,
+                                    "",
+                                ) {
+                                    actions.push(StudioAction::TogglePanelFloating(panel));
+                                }
+                            });
+                        }
+                    },
+                );
+                ui.menu_button(
                     RichText::new(loc.pick("工作区布局预设", "Workspace Layout")).size(12.0),
                     |ui| {
-                        ui.set_min_width(180.0);
+                        ui.set_min_width(195.0);
                         for (preset, label) in [
                             (
                                 WorkspacePreset::Sai2Classic,
@@ -1176,11 +1225,84 @@ pub(crate) fn render_menu_bar(
                             if menu_check_button(
                                 ui,
                                 label,
-                                vm.workspace_layout.preset == preset,
+                                vm.active_custom_workspace.is_none()
+                                    && vm.workspace_layout.preset == preset,
                                 "",
                             ) {
                                 actions.push(StudioAction::SetWorkspacePreset(preset));
                             }
+                        }
+                        if !vm.custom_workspaces.is_empty() {
+                            ui.separator();
+                            for name in &vm.custom_workspaces {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    if menu_check_button(
+                                        ui,
+                                        name,
+                                        vm.active_custom_workspace.as_deref()
+                                            == Some(name.as_str()),
+                                        "",
+                                    ) {
+                                        actions
+                                            .push(StudioAction::ApplyCustomWorkspace(name.clone()));
+                                    }
+                                    if ui
+                                        .small_button(RichText::new("×").size(10.5))
+                                        .on_hover_text(
+                                            loc.pick("删除自定义工作区", "Delete Workspace"),
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.push(StudioAction::DeleteCustomWorkspace(
+                                            name.clone(),
+                                        ));
+                                    }
+                                });
+                            }
+                        }
+                        ui.separator();
+                        let draft_id = egui::Id::unique("saier_custom_workspace_name_draft");
+                        let mut draft_name = ui
+                            .ctx()
+                            .data_mut(|d| d.get_temp::<String>(draft_id).unwrap_or_default());
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut draft_name)
+                                    .desired_width(132.0)
+                                    .hint_text(loc.pick("工作区名称…", "Workspace name…")),
+                            );
+                            let can_save = !draft_name.trim().is_empty();
+                            let submit_enter =
+                                resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if (ui
+                                .add_enabled(
+                                    can_save,
+                                    egui::Button::new(
+                                        RichText::new(loc.pick("保存", "Save")).size(11.0),
+                                    ),
+                                )
+                                .clicked()
+                                || (submit_enter && can_save))
+                                && can_save
+                            {
+                                actions.push(StudioAction::SaveCustomWorkspace(
+                                    draft_name.trim().to_owned(),
+                                ));
+                                draft_name.clear();
+                                ui.close();
+                            }
+                        });
+                        ui.ctx().data_mut(|d| d.insert_temp(draft_id, draft_name));
+                        ui.separator();
+                        if menu_cmd_button(
+                            ui,
+                            loc.pick("重置工作区布局", "Reset Workspace Layout"),
+                            "",
+                            true,
+                        ) {
+                            actions.push(StudioAction::ResetWorkspaceLayout);
                         }
                     },
                 );
@@ -1260,6 +1382,16 @@ pub(crate) fn render_menu_bar(
                     "",
                 ) {
                     actions.push(StudioAction::TogglePopover(ActivePopover::BlenderBridge));
+                }
+                if vm.ai_assist.enabled
+                    && menu_check_button(
+                        ui,
+                        loc.pick("AI 线稿清稿...", "AI Lineart Cleanup..."),
+                        vm.active_popover == ActivePopover::AiCleanup,
+                        "",
+                    )
+                {
+                    actions.push(StudioAction::TogglePopover(ActivePopover::AiCleanup));
                 }
                 ui.separator();
                 ui.menu_button(

@@ -361,6 +361,141 @@ struct MacTextEditOverlay: Codable, Equatable, Sendable {
     }
 }
 
+struct MacFloatingPanelRect: Codable, Equatable, Sendable {
+    var x: Float
+    var y: Float
+    var width: Float
+    var height: Float
+}
+
+struct MacPanelState: Identifiable, Codable, Equatable, Sendable {
+    var id: String
+    var side: String
+    var collapsed: Bool
+    var floating: Bool
+    var hidden: Bool
+    var floatingRect: MacFloatingPanelRect?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case side
+        case collapsed
+        case floating
+        case hidden
+        case floatingRect = "floating_rect"
+    }
+}
+
+struct MacWorkspaceLayout: Codable, Equatable, Sendable {
+    var preset: String
+    var activeCustomWorkspace: String?
+    var customWorkspaces: [String]
+    var toolStripSide: String
+    var showLeftDock: Bool
+    var showRightDock: Bool
+    var leftDockWidth: Float
+    var rightDockWidth: Float
+    var leftSplitRatio: Float
+    var rightSplitRatio: Float
+    var panels: [MacPanelState]
+
+    enum CodingKeys: String, CodingKey {
+        case preset
+        case activeCustomWorkspace = "active_custom_workspace"
+        case customWorkspaces = "custom_workspaces"
+        case toolStripSide = "tool_strip_side"
+        case showLeftDock = "show_left_dock"
+        case showRightDock = "show_right_dock"
+        case leftDockWidth = "left_dock_width"
+        case rightDockWidth = "right_dock_width"
+        case leftSplitRatio = "left_split_ratio"
+        case rightSplitRatio = "right_split_ratio"
+        case panels
+    }
+
+    static let defaultLayout = MacWorkspaceLayout(
+        preset: WorkspacePresetID.sai2Classic.rawValue,
+        activeCustomWorkspace: nil,
+        customWorkspaces: [],
+        toolStripSide: "left",
+        showLeftDock: true,
+        showRightDock: true,
+        leftDockWidth: 268,
+        rightDockWidth: 276,
+        leftSplitRatio: 0.42,
+        rightSplitRatio: 0.28,
+        panels: [
+            MacPanelState(id: StudioPanelID.colorWheel.rawValue, side: "left", collapsed: false, floating: false, hidden: false, floatingRect: nil),
+            MacPanelState(id: StudioPanelID.brushProps.rawValue, side: "left", collapsed: false, floating: false, hidden: false, floatingRect: nil),
+            MacPanelState(id: StudioPanelID.navigator.rawValue, side: "right", collapsed: false, floating: false, hidden: false, floatingRect: nil),
+            MacPanelState(id: StudioPanelID.layers.rawValue, side: "right", collapsed: false, floating: false, hidden: false, floatingRect: nil),
+        ]
+    )
+}
+
+enum StudioPanelID: String, CaseIterable, Identifiable, Sendable {
+    case colorWheel = "color_wheel"
+    case brushProps = "brush_props"
+    case navigator = "navigator"
+    case layers = "layers"
+
+    var id: String { rawValue }
+
+    func title(isZh: Bool) -> String {
+        switch self {
+        case .colorWheel: return L10n.pick(isZh, "色彩轮", "Color Wheel")
+        case .brushProps: return L10n.pick(isZh, "笔刷与工具", "Brush & Tool")
+        case .navigator: return L10n.pick(isZh, "导航器", "Navigator")
+        case .layers: return L10n.pick(isZh, "图层", "Layers")
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .colorWheel: return "paintpalette"
+        case .brushProps: return "paintbrush.pointed"
+        case .navigator: return "safari"
+        case .layers: return "square.3.layers.3d"
+        }
+    }
+
+    var defaultPanelSize: NSSize {
+        switch self {
+        case .colorWheel: return NSSize(width: 280, height: 420)
+        case .brushProps: return NSSize(width: 288, height: 480)
+        case .navigator: return NSSize(width: 268, height: 220)
+        case .layers: return NSSize(width: 292, height: 460)
+        }
+    }
+
+    var minPanelSize: NSSize {
+        switch self {
+        case .colorWheel: return NSSize(width: 244, height: 320)
+        case .brushProps: return NSSize(width: 250, height: 320)
+        case .navigator: return NSSize(width: 220, height: 180)
+        case .layers: return NSSize(width: 250, height: 280)
+        }
+    }
+}
+
+enum WorkspacePresetID: String, CaseIterable, Identifiable, Sendable {
+    case sai2Classic = "sai2_classic"
+    case cspDualLeft = "csp_dual_left"
+    case leftHanded = "left_handed"
+    case minimalFocus = "minimal_focus"
+
+    var id: String { rawValue }
+
+    func title(isZh: Bool) -> String {
+        switch self {
+        case .sai2Classic: return L10n.pick(isZh, "SAI2 经典双栏", "SAI2 Classic")
+        case .cspDualLeft: return L10n.pick(isZh, "CSP 左侧双栏", "CSP Dual Left")
+        case .leftHanded: return L10n.pick(isZh, "左手绘画模式", "Left-Handed")
+        case .minimalFocus: return L10n.pick(isZh, "极简专注画布", "Minimal Focus")
+        }
+    }
+}
+
 struct MacCustomTipItem: Identifiable, Codable, Equatable, Sendable {
     let id: String
     let name: String
@@ -468,6 +603,37 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
     var proposalOpacity: Float = 0.85
     var proposalSplitMode: Bool = false
     var proposalSplitX: Float = 0.5
+    var aiAssistEnabled: Bool = false
+    var aiProvider: String = "gemini"
+    var aiGeminiModel: String = "gemini-nano-banana-3"
+    var aiGeminiBaseUrl: String = "https://generativelanguage.googleapis.com"
+    var aiGeminiImageSize: String = "2K"
+    var aiGeminiThinking: Bool = true
+    var aiGeminiKeySource: String = "none"
+    var aiCodexModel: String = ""
+    var aiCodexExecutable: String = ""
+    var aiLineStyle: String = "cel_closed"
+    var aiAutoAlign: Bool = true
+    var aiPrivacyAcknowledged: Bool = false
+    var aiShowInkingAnimation: Bool = true
+    var aiTimelapseRecordStrokes: Bool = false
+    var aiCleanupRunning: Bool = false
+    var aiCleanupStage: String? = nil
+    var aiCleanupStatusText: String? = nil
+    var aiCleanupRoi: [UInt32]? = nil
+    var aiCleanupRoiScreen: [[Float]]? = nil
+    var aiCleanupError: String? = nil
+    var proposalCompareMode: String = "overlay"
+    var proposalIsAiCleanup: Bool = false
+    var proposalIsVector: Bool = false
+    var proposalHadNativeAlpha: Bool = false
+    var proposalForceLumaAlpha: Bool = false
+    var proposalNudgeX: Int32 = 0
+    var proposalNudgeY: Int32 = 0
+    var proposalAutoOffset: [Int32] = [0, 0]
+    var proposalNotes: String? = nil
+    var proposalInkingAnimProgress: Float? = nil
+    var proposalVectorStrokeCount: Int = 0
     var timelapseRecording: Bool = true
     var hoverTrajectoryEnabled: Bool = true
     var timelapseFrames: Int = 0
@@ -542,6 +708,12 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
     var impastoLightingStrength: Float = 1.0
     var impastoLightingSpecular: Float = 0.65
     var hasDryableWetMedia: Bool = false
+    private var workspaceLayoutRaw: MacWorkspaceLayout? = nil
+
+    var workspaceLayout: MacWorkspaceLayout {
+        get { workspaceLayoutRaw ?? .defaultLayout }
+        set { workspaceLayoutRaw = newValue }
+    }
 
     enum CodingKeys: String, CodingKey {
         case revision
@@ -645,6 +817,37 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
         case proposalOpacity = "proposal_opacity"
         case proposalSplitMode = "proposal_split_mode"
         case proposalSplitX = "proposal_split_x"
+        case aiAssistEnabled = "ai_assist_enabled"
+        case aiProvider = "ai_provider"
+        case aiGeminiModel = "ai_gemini_model"
+        case aiGeminiBaseUrl = "ai_gemini_base_url"
+        case aiGeminiImageSize = "ai_gemini_image_size"
+        case aiGeminiThinking = "ai_gemini_thinking"
+        case aiGeminiKeySource = "ai_gemini_key_source"
+        case aiCodexModel = "ai_codex_model"
+        case aiCodexExecutable = "ai_codex_executable"
+        case aiLineStyle = "ai_line_style"
+        case aiAutoAlign = "ai_auto_align"
+        case aiPrivacyAcknowledged = "ai_privacy_acknowledged"
+        case aiShowInkingAnimation = "ai_show_inking_animation"
+        case aiTimelapseRecordStrokes = "ai_timelapse_record_strokes"
+        case aiCleanupRunning = "ai_cleanup_running"
+        case aiCleanupStage = "ai_cleanup_stage"
+        case aiCleanupStatusText = "ai_cleanup_status_text"
+        case aiCleanupRoi = "ai_cleanup_roi"
+        case aiCleanupRoiScreen = "ai_cleanup_roi_screen"
+        case aiCleanupError = "ai_cleanup_error"
+        case proposalCompareMode = "proposal_compare_mode"
+        case proposalIsAiCleanup = "proposal_is_ai_cleanup"
+        case proposalIsVector = "proposal_is_vector"
+        case proposalHadNativeAlpha = "proposal_had_native_alpha"
+        case proposalForceLumaAlpha = "proposal_force_luma_alpha"
+        case proposalNudgeX = "proposal_nudge_x"
+        case proposalNudgeY = "proposal_nudge_y"
+        case proposalAutoOffset = "proposal_auto_offset"
+        case proposalNotes = "proposal_notes"
+        case proposalInkingAnimProgress = "proposal_inking_anim_progress"
+        case proposalVectorStrokeCount = "proposal_vector_stroke_count"
         case timelapseRecording = "timelapse_recording"
         case hoverTrajectoryEnabled = "hover_trajectory_enabled"
         case timelapseFrames = "timelapse_frames"
@@ -713,22 +916,7 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
         case impastoLightingStrength = "impasto_lighting_strength"
         case impastoLightingSpecular = "impasto_lighting_specular"
         case hasDryableWetMedia = "has_dryable_wet_media"
-    }
-}
-
-enum InspectorTab: String, CaseIterable, Identifiable {
-    case brush
-    case color
-    case layers
-
-    var id: String { rawValue }
-
-    func title(isZh: Bool) -> String {
-        switch self {
-        case .brush: return isZh ? "笔刷" : "Brush"
-        case .color: return isZh ? "色彩" : "Color"
-        case .layers: return isZh ? "图层" : "Layers"
-        }
+        case workspaceLayoutRaw = "workspace_layout"
     }
 }
 
@@ -1007,21 +1195,38 @@ final class ViewportHudState {
 @MainActor
 @Observable
 final class LayerListState {
+    private var allLayers: [MacLayerItem] = []
     var layers: [MacLayerItem] = []
     var thumbnails: [UInt64: CGImage] = [:]
     var thumbnailRevs: [UInt64: UInt64] = [:]
     var isZh: Bool = true
+    var filterQuery: String = ""
     var updateGeneration: UInt64 = 0
 
+    private static func filter(_ items: [MacLayerItem], query: String) -> [MacLayerItem] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return items }
+        let lowered = trimmed.lowercased()
+        return items.filter { $0.name.lowercased().contains(lowered) }
+    }
+
     func syncLayers(_ nextLayers: [MacLayerItem], isZh nextIsZh: Bool) {
-        guard layers != nextLayers || isZh != nextIsZh else { return }
-        if layers != nextLayers {
-            layers = nextLayers
-        }
-        if isZh != nextIsZh {
-            isZh = nextIsZh
-        }
+        let filtered = Self.filter(nextLayers, query: filterQuery)
+        guard allLayers != nextLayers || layers != filtered || isZh != nextIsZh else { return }
+        allLayers = nextLayers
+        layers = filtered
+        isZh = nextIsZh
         updateGeneration &+= 1
+    }
+
+    func syncFilter(_ nextQuery: String) {
+        guard filterQuery != nextQuery else { return }
+        filterQuery = nextQuery
+        let filtered = Self.filter(allLayers, query: nextQuery)
+        if layers != filtered {
+            layers = filtered
+            updateGeneration &+= 1
+        }
     }
 
     func updateThumbnails(_ nextThumbnails: [UInt64: CGImage], revs: [UInt64: UInt64]) {
@@ -1053,6 +1258,7 @@ final class StudioModel {
         let refVisible: Bool
         let splitMode: String
         let showFilterPanel: Bool
+        let workspaceLayout: MacWorkspaceLayout
     }
 
     private let handleBox = StudioHandleBox()
@@ -1066,8 +1272,6 @@ final class StudioModel {
     var splitPreviewImage: CGImage? = nil
     var cloudTransferStatus: CloudTransferStatus? = nil
     var cloudTransferError: String? = nil
-    var isInspectorPresented: Bool = true
-    var inspectorTab: InspectorTab = .layers
     var isImmersive: Bool = false {
         didSet { notifyPanelSyncIfNeeded() }
     }
@@ -1076,6 +1280,12 @@ final class StudioModel {
     }
     var showResizeSheet: Bool = false
     var showBlenderPopover: Bool = false
+    var showQuickAccessMenu: Bool = false
+    var showSaveWorkspaceSheet: Bool = false
+    var showAiCleanupSheet: Bool = false
+    var layerSearchQuery: String = "" {
+        didSet { layerListState.syncFilter(layerSearchQuery) }
+    }
 
     @ObservationIgnored weak var hostWindow: NSWindow?
     @ObservationIgnored var cloudCoordinator: any CloudDocumentCoordinating = LiveCloudDocumentCoordinator()
@@ -1084,6 +1294,7 @@ final class StudioModel {
     @ObservationIgnored var panelPresenter: ((NSSavePanel, @escaping @MainActor () -> Void, @escaping @MainActor (URL) -> Void) -> Void)?
     @ObservationIgnored var onRequestRender: (() -> Void)?
     @ObservationIgnored var onStateChanged: (() -> Void)?
+    @ObservationIgnored var onFocusFloatingPanel: ((StudioPanelID) -> Void)?
     @ObservationIgnored var onBeforeShutdown: (() -> Void)?
     @ObservationIgnored private var syncedRevision: UInt64 = 0
     @ObservationIgnored private var syncedViewportRevision: UInt64 = 0
@@ -1200,6 +1411,8 @@ final class StudioModel {
     private func pollBackgroundIfActive() {
         guard let handle = activeHandle else { return }
         guard snapshot.backgroundJobLabel != nil
+            || snapshot.aiCleanupRunning
+            || snapshot.proposalInkingAnimProgress != nil
             || snapshot.blenderBridge.running
             || snapshot.blenderBridge.installInProgress else { return }
         if saier_studio_poll_background(handle) {
@@ -1214,6 +1427,7 @@ final class StudioModel {
         onBeforeShutdown = nil
         onRequestRender = nil
         onStateChanged = nil
+        onFocusFloatingPanel = nil
         isDestroyed = true
         cloudWatcherBox.invalidate()
         cloudTransferStatus = nil
@@ -1241,7 +1455,8 @@ final class StudioModel {
             themeMode: snapshot.themeMode,
             refVisible: snapshot.refImage.visible,
             splitMode: snapshot.splitPreview.mode,
-            showFilterPanel: showFilterPanel
+            showFilterPanel: showFilterPanel,
+            workspaceLayout: snapshot.workspaceLayout
         )
         if force || sig != lastPanelSyncSignature {
             lastPanelSyncSignature = sig
@@ -1652,6 +1867,136 @@ final class StudioModel {
         showFilterPanel = show
     }
     func setLocale(_ tag: String) { dispatch(["type": "set_locale", "locale": tag]) }
+
+    // MARK: - Workspace Layout & Dock Management
+
+    var workspaceLayout: MacWorkspaceLayout {
+        snapshot.workspaceLayout
+    }
+
+    func panelState(_ id: StudioPanelID) -> MacPanelState {
+        workspaceLayout.panels.first(where: { $0.id == id.rawValue })
+            ?? MacPanelState(id: id.rawValue, side: "left", collapsed: false, floating: false, hidden: false, floatingRect: nil)
+    }
+
+    func dockedPanels(on side: String) -> [MacPanelState] {
+        workspaceLayout.panels.filter { !$0.hidden && !$0.floating && $0.side == side }
+    }
+
+    var floatingPanels: [MacPanelState] {
+        workspaceLayout.panels.filter { !$0.hidden && $0.floating }
+    }
+
+    func setWorkspacePreset(_ preset: WorkspacePresetID) {
+        dispatch(["type": "set_workspace_preset", "preset": preset.rawValue])
+    }
+
+    func toggleLeftDock() {
+        dispatch(["type": "toggle_left_dock"])
+    }
+
+    func toggleRightDock() {
+        dispatch(["type": "toggle_right_dock"])
+    }
+
+    func setDockVisibility(left: Bool? = nil, right: Bool? = nil) {
+        var cmd: [String: Any] = ["type": "set_dock_visibility"]
+        if let left { cmd["left"] = left }
+        if let right { cmd["right"] = right }
+        dispatch(cmd)
+    }
+
+    func togglePanelSide(_ id: StudioPanelID) {
+        dispatch(["type": "toggle_panel_side", "panel": id.rawValue])
+    }
+
+    func dockPanel(_ id: StudioPanelID, to side: String) {
+        dispatch(["type": "dock_panel_to_side", "panel": id.rawValue, "side": side])
+    }
+
+    func togglePanelCollapsed(_ id: StudioPanelID) {
+        dispatch(["type": "toggle_panel_collapsed", "panel": id.rawValue])
+    }
+
+    func setPanelFloating(_ id: StudioPanelID, floating: Bool) {
+        dispatch(["type": "set_panel_floating", "panel": id.rawValue, "floating": floating])
+    }
+
+    func togglePanelFloating(_ id: StudioPanelID) {
+        dispatch(["type": "toggle_panel_floating", "panel": id.rawValue])
+    }
+
+    func setPanelHidden(_ id: StudioPanelID, hidden: Bool) {
+        dispatch(["type": "set_panel_hidden", "panel": id.rawValue, "hidden": hidden])
+    }
+
+    func togglePanelHidden(_ id: StudioPanelID) {
+        dispatch(["type": "toggle_panel_hidden", "panel": id.rawValue])
+    }
+
+    func setDockMetrics(
+        leftWidth: Float? = nil,
+        rightWidth: Float? = nil,
+        leftSplitRatio: Float? = nil,
+        rightSplitRatio: Float? = nil
+    ) {
+        var cmd: [String: Any] = ["type": "set_dock_metrics"]
+        if let leftWidth { cmd["left_width"] = leftWidth }
+        if let rightWidth { cmd["right_width"] = rightWidth }
+        if let leftSplitRatio { cmd["left_split_ratio"] = leftSplitRatio }
+        if let rightSplitRatio { cmd["right_split_ratio"] = rightSplitRatio }
+        dispatch(cmd)
+    }
+
+    func setFloatingPanelRect(_ id: StudioPanelID, x: Float, y: Float, width: Float, height: Float) {
+        dispatch([
+            "type": "set_floating_panel_rect",
+            "panel": id.rawValue,
+            "x": x,
+            "y": y,
+            "width": width,
+            "height": height,
+        ])
+    }
+
+    func saveCustomWorkspace(name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        dispatch(["type": "save_custom_workspace", "name": trimmed])
+    }
+
+    func applyCustomWorkspace(name: String) {
+        dispatch(["type": "apply_custom_workspace", "name": name])
+    }
+
+    func deleteCustomWorkspace(name: String) {
+        dispatch(["type": "delete_custom_workspace", "name": name])
+    }
+
+    func resetWorkspaceLayout() {
+        dispatch(["type": "reset_workspace_layout"])
+    }
+
+    func focusPanel(_ id: StudioPanelID) {
+        let state = panelState(id)
+        if state.hidden {
+            setPanelHidden(id, hidden: false)
+        }
+        let updated = panelState(id)
+        if updated.collapsed {
+            togglePanelCollapsed(id)
+        }
+        if updated.floating {
+            notifyPanelSyncIfNeeded(force: true)
+            onFocusFloatingPanel?(id)
+        } else {
+            if updated.side == "left", !workspaceLayout.showLeftDock {
+                setDockVisibility(left: true, right: nil)
+            } else if updated.side == "right", !workspaceLayout.showRightDock {
+                setDockVisibility(left: nil, right: true)
+            }
+        }
+    }
 
     func addRasterLayer() { dispatch(["type": "add_raster_layer"]) }
     func addVectorLayer() { dispatch(["type": "add_vector_layer"]) }
@@ -2816,6 +3161,56 @@ final class StudioModel {
     func acceptProposal() { dispatch(["type": "proposal_accept"]) }
     func forkProposal() { dispatch(["type": "proposal_fork"]) }
     func rejectProposal() { dispatch(["type": "proposal_reject"]) }
+
+    // MARK: - M10 AI Lineart Cleanup & Vectorization
+
+    func setAiAssistEnabled(_ enabled: Bool) { dispatch(["type": "set_ai_assist_enabled", "enabled": enabled]) }
+    func setAiCleanupProvider(_ provider: String) { dispatch(["type": "set_ai_cleanup_provider", "provider": provider]) }
+    func setAiGeminiModel(_ model: String) { dispatch(["type": "set_ai_gemini_model", "model": model]) }
+    func setAiGeminiBaseUrl(_ baseUrl: String) { dispatch(["type": "set_ai_gemini_base_url", "base_url": baseUrl]) }
+    func setAiGeminiImageSize(_ size: String) { dispatch(["type": "set_ai_gemini_image_size", "size": size]) }
+    func setAiGeminiThinking(_ enabled: Bool) { dispatch(["type": "set_ai_gemini_thinking", "enabled": enabled]) }
+    func setAiCodexModel(_ model: String) { dispatch(["type": "set_ai_codex_model", "model": model]) }
+    func setAiCodexExecutable(_ path: String) { dispatch(["type": "set_ai_codex_executable", "path": path]) }
+    func setAiLineStyle(_ style: String) { dispatch(["type": "set_ai_line_style", "style": style]) }
+    func setAiAutoAlign(_ enabled: Bool) { dispatch(["type": "set_ai_auto_align", "enabled": enabled]) }
+    func setAiShowInkingAnimation(_ enabled: Bool) { dispatch(["type": "set_ai_show_inking_animation", "enabled": enabled]) }
+    func setAiTimelapseRecordStrokes(_ enabled: Bool) { dispatch(["type": "set_ai_timelapse_record_strokes", "enabled": enabled]) }
+    func acknowledgeAiPrivacy() { dispatch(["type": "acknowledge_ai_privacy"]) }
+    func saveGeminiApiKey(_ apiKey: String) { dispatch(["type": "save_gemini_api_key", "api_key": apiKey]) }
+    func deleteGeminiApiKey() { dispatch(["type": "delete_gemini_api_key"]) }
+    func refreshAiCredentialStatus() { dispatch(["type": "refresh_ai_credential_status"]) }
+
+    func startAiLineartCleanup(prompt: String, style: String? = nil, provider: String? = nil) {
+        var payload: [String: Any] = ["type": "start_ai_lineart_cleanup", "prompt": prompt]
+        if let style { payload["style"] = style }
+        if let provider { payload["provider"] = provider }
+        if dispatch(payload) {
+            onRequestRender?()
+        }
+    }
+
+    func cancelAiLineartCleanup() { dispatch(["type": "cancel_ai_lineart_cleanup"]) }
+    func setProposalCompareMode(_ mode: String) { dispatch(["type": "proposal_set_compare_mode", "mode": mode]) }
+    func nudgeProposalOffset(dx: Int32, dy: Int32) {
+        dispatch(["type": "proposal_nudge_offset", "dx": Int(dx), "dy": Int(dy)])
+    }
+    func resetProposalOffset() { dispatch(["type": "proposal_reset_offset"]) }
+    func setProposalForceLumaAlpha(_ enabled: Bool) {
+        dispatch(["type": "proposal_set_force_luma_alpha", "enabled": enabled])
+    }
+    func vectorizeProposalWithCurrentBrush() {
+        if dispatch(["type": "proposal_vectorize_with_current_brush"]) {
+            onRequestRender?()
+        }
+    }
+    func replayProposalInkingAnimation() {
+        if dispatch(["type": "proposal_replay_inking_animation"]) {
+            onRequestRender?()
+        }
+    }
+    func skipProposalInkingAnimation() { dispatch(["type": "proposal_skip_inking_animation"]) }
+    func vectorizeActiveLayer() { dispatch(["type": "vectorize_active_layer"]) }
 
     func toggleTimelapseRecording() { dispatch(["type": "toggle_timelapse_recording"]) }
     func toggleHoverTrajectory() { dispatch(["type": "toggle_hover_trajectory"]) }

@@ -395,6 +395,40 @@
         "feather_px": { "type": "number", "minimum": 0, "default": 0.0 }
       }
     },
+    "raster_vectorize_to_layer": {
+      "type": "object",
+      "required": ["source_layer_id"],
+      "properties": {
+        "branch": { "type": "string", "default": "main" },
+        "source_layer_id": { "type": "integer", "minimum": 1 },
+        "target_layer_name": { "type": "string", "default": "Vectorized Lineart" },
+        "roi": {
+          "type": "object",
+          "required": ["x", "y", "width", "height"],
+          "properties": {
+            "x": { "type": "integer", "minimum": 0 },
+            "y": { "type": "integer", "minimum": 0 },
+            "width": { "type": "integer", "minimum": 1 },
+            "height": { "type": "integer", "minimum": 1 }
+          }
+        },
+        "brush_preset_id": { "type": "string", "default": "pen" },
+        "color": {
+          "type": "array",
+          "items": { "type": "number", "minimum": 0, "maximum": 1 },
+          "minItems": 4,
+          "maxItems": 4,
+          "default": [0.0, 0.0, 0.0, 1.0]
+        },
+        "color_space": { "$ref": "#/$defs/ColorSpaceInput" },
+        "alpha_threshold": { "type": "integer", "minimum": 0, "maximum": 255, "default": 32 },
+        "use_luminance": { "type": "boolean", "default": false },
+        "rdp_epsilon": { "type": "number", "minimum": 0, "default": 1.1 },
+        "min_stroke_length_px": { "type": "number", "minimum": 0, "default": 4.0 },
+        "max_stroke_width_px": { "type": "number", "exclusiveMinimum": 0, "default": 28.0 },
+        "hide_source_layer": { "type": "boolean", "default": false }
+      }
+    },
     "recording_get_status": {
       "type": "object",
       "properties": {

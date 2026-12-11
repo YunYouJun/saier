@@ -343,6 +343,17 @@ private struct WorkspaceCommands: Commands {
                 }
                 .keyboardShortcut("e", modifiers: [.command])
 
+                let activeLayer = snap.layers.first(where: { $0.id == activeId })
+                if activeLayer?.kindId == "vector" {
+                    Button(L10n.pick(isZh, "栅格化矢量图层", "Rasterize Vector Layer")) {
+                        model?.rasterizeVectorLayer(activeId)
+                    }
+                }
+                Button(L10n.pick(isZh, "矢量化栅格图层（当前笔刷重绘）", "Vectorize Raster Layer (Re-ink)")) {
+                    model?.vectorizeActiveLayer()
+                }
+                .disabled(activeLayer?.kindId != "raster")
+
                 Button(L10n.pick(isZh, "添加图层蒙版", "Add Layer Mask")) {
                     model?.addLayerMask(activeId)
                 }
@@ -607,10 +618,104 @@ private struct WorkspaceCommands: Commands {
             }
             .disabled(model == nil)
 
-            Button(L10n.pick(isZh, "显示/隐藏右侧检查器", "Toggle Inspector")) {
-                model?.isInspectorPresented.toggle()
+            Button(L10n.pick(isZh, "显示/隐藏左侧停靠栏", "Toggle Left Dock")) {
+                model?.toggleLeftDock()
             }
-            .keyboardShortcut("i", modifiers: [.command, .option])
+            .keyboardShortcut("1", modifiers: [.command, .option])
+            .disabled(model == nil)
+
+            Button(L10n.pick(isZh, "显示/隐藏右侧停靠栏", "Toggle Right Dock")) {
+                model?.toggleRightDock()
+            }
+            .keyboardShortcut("2", modifiers: [.command, .option])
+            .disabled(model == nil)
+
+            Button(L10n.pick(isZh, "快捷轮盘菜单", "Quick Access Menu")) {
+                model?.showQuickAccessMenu.toggle()
+            }
+            .keyboardShortcut("k", modifiers: [.command, .shift])
+            .disabled(model == nil)
+
+            Menu(L10n.pick(isZh, "工作区布局", "Workspace")) {
+                let layout = snap.workspaceLayout
+                Section(L10n.pick(isZh, "预设", "Presets")) {
+                    ForEach(WorkspacePresetID.allCases) { preset in
+                        Button {
+                            model?.setWorkspacePreset(preset)
+                        } label: {
+                            if layout.preset == preset.rawValue && layout.activeCustomWorkspace == nil {
+                                Label(preset.title(isZh: isZh), systemImage: "checkmark")
+                            } else {
+                                Text(preset.title(isZh: isZh))
+                            }
+                        }
+                    }
+                }
+
+                if !layout.customWorkspaces.isEmpty {
+                    Divider()
+                    Section(L10n.pick(isZh, "自定义工作区", "Custom Workspaces")) {
+                        ForEach(layout.customWorkspaces, id: \.self) { name in
+                            Menu {
+                                Button(L10n.pick(isZh, "应用", "Apply")) {
+                                    model?.applyCustomWorkspace(name: name)
+                                }
+                                Button(L10n.pick(isZh, "删除", "Delete"), role: .destructive) {
+                                    model?.deleteCustomWorkspace(name: name)
+                                }
+                            } label: {
+                                if layout.activeCustomWorkspace == name {
+                                    Label(name, systemImage: "checkmark")
+                                } else {
+                                    Text(name)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Divider()
+
+                Button(L10n.pick(isZh, "保存当前工作区…", "Save Current Workspace…")) {
+                    model?.showSaveWorkspaceSheet = true
+                }
+
+                Button(L10n.pick(isZh, "重置工作区布局", "Reset Workspace Layout")) {
+                    model?.resetWorkspaceLayout()
+                }
+            }
+            .disabled(model == nil)
+
+            Menu(L10n.pick(isZh, "面板", "Panels")) {
+                ForEach(StudioPanelID.allCases) { panelId in
+                    let st = model?.panelState(panelId)
+                    Menu(panelId.title(isZh: isZh)) {
+                        Button(
+                            (st?.hidden ?? false)
+                                ? L10n.pick(isZh, "显示", "Show")
+                                : L10n.pick(isZh, "隐藏", "Hide")
+                        ) {
+                            model?.togglePanelHidden(panelId)
+                        }
+                        Button(
+                            (st?.floating ?? false)
+                                ? L10n.pick(isZh, "停靠回侧栏", "Dock to Sidebar")
+                                : L10n.pick(isZh, "弹出为浮窗", "Pop Out Floating")
+                        ) {
+                            model?.togglePanelFloating(panelId)
+                        }
+                        if !(st?.floating ?? false) {
+                            Button(
+                                (st?.side ?? "left") == "left"
+                                    ? L10n.pick(isZh, "移至右侧停靠栏", "Move to Right Dock")
+                                    : L10n.pick(isZh, "移至左侧停靠栏", "Move to Left Dock")
+                            ) {
+                                model?.togglePanelSide(panelId)
+                            }
+                        }
+                    }
+                }
+            }
             .disabled(model == nil)
 
             Button(L10n.pick(isZh, "沉浸画布模式", "Toggle Immersive Mode")) {
@@ -697,6 +802,13 @@ private struct WorkspaceCommands: Commands {
                 model?.toggleAnimationTimeline()
             }
             .disabled(model == nil)
+
+            if snap.aiAssistEnabled {
+                Button(L10n.pick(isZh, "AI 清稿勾线…", "AI Lineart Cleanup…")) {
+                    model?.showAiCleanupSheet = true
+                }
+                .disabled(model == nil || snap.aiCleanupRunning)
+            }
 
             Button(L10n.pick(isZh, "AI 提案分支对比演示", "Demo AI Proposal Branch")) {
                 model?.triggerDemoAiProposal()

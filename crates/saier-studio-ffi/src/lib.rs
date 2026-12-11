@@ -267,6 +267,8 @@ impl SaierStudioHandle {
                     || self.ctrl.has_active_fill_spread()
                     || self.ctrl.is_replay_playing()
                     || self.ctrl.is_animation_playing()
+                    || self.ctrl.ai_cleanup_running()
+                    || self.ctrl.has_active_ai_animation()
                     || self.ctrl.tiled_streaming_pending;
             }
             wgpu::CurrentSurfaceTexture::Outdated
@@ -304,6 +306,12 @@ impl SaierStudioHandle {
         self.ctrl.tick_fill_spread(dt_secs);
 
         let mut rev_bumped = self.ctrl.tick_animation(dt_secs);
+        if self.ctrl.poll_background_jobs() {
+            rev_bumped = true;
+        }
+        if self.ctrl.tick_inking_preview(dt_secs) {
+            rev_bumped = true;
+        }
         if canvas_textures_ready && frame.is_tiled_atlas_mode() {
             let was_committed_dirty = self.ctrl.committed_dirty;
             let pre_uniforms = self.ctrl.present_uniforms(self.logical_w, self.logical_h);
@@ -366,7 +374,8 @@ impl SaierStudioHandle {
             self.ctrl.overlay_dirty = false;
         }
         if canvas_textures_ready && self.ctrl.proposal_dirty {
-            if let Some(rgba) = self.ctrl.composite_proposal_rgba() {
+            let (pw, ph) = frame.overview_size();
+            if let Some(rgba) = self.ctrl.composite_proposal_rgba_for_size(pw, ph) {
                 frame.upload_proposal(&gs.gpu.queue, &rgba);
             }
             self.ctrl.proposal_dirty = false;
@@ -425,6 +434,8 @@ impl SaierStudioHandle {
             || self.ctrl.is_replay_playing()
             || self.ctrl.is_animation_playing()
             || self.ctrl.has_active_fill_spread()
+            || self.ctrl.ai_cleanup_running()
+            || self.ctrl.has_active_ai_animation()
             || self.ctrl.committed_dirty
             || self.ctrl.has_live_dirty()
             || self.ctrl.has_pending_gpu_live_dabs()
@@ -2590,6 +2601,170 @@ mod tests {
             saier_studio_pointer_move(handle, 530.0, 310.0, 1.0, 136.0);
             assert!(saier_studio_get_selection_overlay_revision(handle) > ov_rev_sp);
             saier_studio_pointer_end(handle);
+
+            run_cmd(handle, r#"{"type":"discard_owned_autosaves"}"#);
+            saier_studio_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn ffi_workspace_layout_floating_and_custom_workspaces_roundtrip() {
+        let _env_guard = FFI_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _data_guard = IsolatedAppDataDirGuard::enter("workspace_layout");
+        std::env::set_var("SAIER_DISABLE_PREFS", "1");
+
+        let handle = saier_studio_create();
+        assert!(!handle.is_null());
+
+        unsafe {
+            unsafe fn run_cmd(h: *mut SaierStudioHandle, json: &str) -> bool {
+                let c = CString::new(json).unwrap();
+                unsafe { saier_studio_dispatch_command_json(h, c.as_ptr()) }
+            }
+            unsafe fn read_snapshot(h: *const SaierStudioHandle) -> serde_json::Value {
+                let ptr = unsafe { saier_studio_copy_state_json(h) };
+                assert!(!ptr.is_null());
+                let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+                unsafe { saier_studio_free_string(ptr) };
+                serde_json::from_str(&s).unwrap()
+            }
+
+            let snap0 = read_snapshot(handle);
+            assert_eq!(snap0["workspace_layout"]["preset"], "sai2_classic");
+            assert_eq!(snap0["workspace_layout"]["show_left_dock"], true);
+            assert_eq!(snap0["workspace_layout"]["show_right_dock"], true);
+            assert_eq!(
+                snap0["workspace_layout"]["panels"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                4
+            );
+
+            // Preset & dock visibility toggles
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"set_workspace_preset","preset":"left_handed"}"#
+            ));
+            let snap1 = read_snapshot(handle);
+            assert_eq!(snap1["workspace_layout"]["preset"], "left_handed");
+            assert_eq!(snap1["workspace_layout"]["tool_strip_side"], "right");
+
+            assert!(run_cmd(handle, r#"{"type":"toggle_left_dock"}"#));
+            assert!(run_cmd(handle, r#"{"type":"toggle_right_dock"}"#));
+            let snap2 = read_snapshot(handle);
+            assert_eq!(snap2["workspace_layout"]["show_left_dock"], false);
+            assert_eq!(snap2["workspace_layout"]["show_right_dock"], false);
+
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"set_dock_visibility","left":true,"right":false}"#
+            ));
+            let snap3 = read_snapshot(handle);
+            assert_eq!(snap3["workspace_layout"]["show_left_dock"], true);
+            assert_eq!(snap3["workspace_layout"]["show_right_dock"], false);
+
+            // Panel floating, rect, hidden, dock_panel_to_side, collapsed, side toggle
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"set_panel_floating","panel":"layers","floating":true}"#
+            ));
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"set_floating_panel_rect","panel":"layers","x":140.0,"y":80.0,"width":280.0,"height":360.0}"#
+            ));
+            let snap4 = read_snapshot(handle);
+            let layers_panel = snap4["workspace_layout"]["panels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["id"] == "layers")
+                .unwrap();
+            assert_eq!(layers_panel["floating"], true);
+            assert_eq!(layers_panel["floating_rect"]["x"], 140.0);
+            assert_eq!(layers_panel["floating_rect"]["width"], 280.0);
+
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"toggle_panel_hidden","panel":"layers"}"#
+            ));
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"set_panel_hidden","panel":"layers","hidden":false}"#
+            ));
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"toggle_panel_floating","panel":"layers"}"#
+            ));
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"dock_panel_to_side","panel":"layers","side":"right"}"#
+            ));
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"toggle_panel_side","panel":"navigator"}"#
+            ));
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"toggle_panel_collapsed","panel":"navigator"}"#
+            ));
+
+            // Dock metrics & custom workspaces
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"set_dock_metrics","left_width":300.0,"right_width":320.0,"left_split_ratio":0.5,"right_split_ratio":0.35}"#
+            ));
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"save_custom_workspace","name":"My Inking"}"#
+            ));
+            let snap5 = read_snapshot(handle);
+            assert_eq!(
+                snap5["workspace_layout"]["active_custom_workspace"],
+                "My Inking"
+            );
+            assert_eq!(
+                snap5["workspace_layout"]["custom_workspaces"],
+                serde_json::json!(["My Inking"])
+            );
+            assert_eq!(snap5["workspace_layout"]["left_dock_width"], 300.0);
+
+            assert!(run_cmd(handle, r#"{"type":"reset_workspace_layout"}"#));
+            let snap6 = read_snapshot(handle);
+            assert!(snap6["workspace_layout"]["active_custom_workspace"].is_null());
+            assert_eq!(snap6["workspace_layout"]["preset"], "sai2_classic");
+
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"apply_custom_workspace","name":"My Inking"}"#
+            ));
+            let snap7 = read_snapshot(handle);
+            assert_eq!(
+                snap7["workspace_layout"]["active_custom_workspace"],
+                "My Inking"
+            );
+            assert_eq!(snap7["workspace_layout"]["left_dock_width"], 300.0);
+
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"delete_custom_workspace","name":"My Inking"}"#
+            ));
+            let snap8 = read_snapshot(handle);
+            assert!(snap8["workspace_layout"]["active_custom_workspace"].is_null());
+            assert_eq!(
+                snap8["workspace_layout"]["custom_workspaces"],
+                serde_json::json!([])
+            );
+
+            // Invalid panel/preset/side strings are rejected cleanly
+            assert!(!run_cmd(
+                handle,
+                r#"{"type":"set_workspace_preset","preset":"unknown_preset"}"#
+            ));
+            assert!(!run_cmd(
+                handle,
+                r#"{"type":"dock_panel_to_side","panel":"invalid","side":"left"}"#
+            ));
 
             run_cmd(handle, r#"{"type":"discard_owned_autosaves"}"#);
             saier_studio_destroy(handle);

@@ -249,6 +249,22 @@ fn default_feather_px() -> f32 {
     0.0
 }
 
+fn default_alpha_threshold() -> u8 {
+    32
+}
+
+fn default_rdp_epsilon() -> f32 {
+    1.1
+}
+
+fn default_min_stroke_length_px() -> f32 {
+    4.0
+}
+
+fn default_max_stroke_width_px() -> f32 {
+    28.0
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VectorDrawStrokesParams {
     #[serde(default = "default_main_branch")]
@@ -384,6 +400,46 @@ pub struct RasterApplyPatchResult {
     pub applied_width: u32,
     pub applied_height: u32,
     pub touched_tile_count: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RasterVectorizeToLayerParams {
+    #[serde(default = "default_main_branch")]
+    pub branch: String,
+    pub source_layer_id: NodeId,
+    #[serde(default)]
+    pub target_layer_name: Option<String>,
+    #[serde(default)]
+    pub roi: Option<RectU32>,
+    #[serde(default = "default_brush_preset")]
+    pub brush_preset_id: String,
+    #[serde(default = "default_stroke_color")]
+    pub color: [f32; 4],
+    #[serde(default)]
+    pub color_space: ColorSpaceInput,
+    #[serde(default = "default_alpha_threshold")]
+    pub alpha_threshold: u8,
+    #[serde(default)]
+    pub use_luminance: bool,
+    #[serde(default = "default_rdp_epsilon")]
+    pub rdp_epsilon: f32,
+    #[serde(default = "default_min_stroke_length_px")]
+    pub min_stroke_length_px: f32,
+    #[serde(default = "default_max_stroke_width_px")]
+    pub max_stroke_width_px: f32,
+    #[serde(default)]
+    pub hide_source_layer: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RasterVectorizeToLayerResult {
+    pub branch: String,
+    pub layer_id: NodeId,
+    pub commit_id: CommitId,
+    pub stroke_count: usize,
+    pub foreground_pixels: usize,
+    pub skeleton_pixels: usize,
+    pub merged_junctions: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -1,43 +1,150 @@
 import AppKit
 import SwiftUI
 
-struct InspectorContainerView: View {
-    @Bindable var model: StudioModel
+// MARK: - Standalone Panel Views (Docked & Floating)
+
+struct BrushPanelView: View {
+    var model: StudioModel
+
+    var body: some View {
+        ScrollView(.vertical, showsIndicators: true) {
+            BrushInspectorView(model: model)
+                .padding(MacSpacing.md)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+struct ColorPanelView: View {
+    var model: StudioModel
+
+    var body: some View {
+        ScrollView(.vertical, showsIndicators: true) {
+            ColorInspectorView(model: model)
+                .padding(MacSpacing.md)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+struct NavigatorPanelView: View {
+    var model: StudioModel
 
     var body: some View {
         let isZh = model.isZh
-        VStack(spacing: 0) {
-            Picker("", selection: $model.inspectorTab) {
-                ForEach(InspectorTab.allCases) { tab in
-                    Text(tab.title(isZh: isZh)).tag(tab)
+        let snap = model.snapshot
+
+        VStack(alignment: .leading, spacing: MacSpacing.sm) {
+            HStack {
+                Text(L10n.pick(isZh, "画布导航", "Canvas Navigator"))
+                    .font(MacTypography.sectionHeader)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("\(snap.canvasWidth)×\(snap.canvasHeight)")
+                    .font(MacTypography.monoValue)
+                    .foregroundStyle(.tertiary)
+            }
+
+            ZStack {
+                CheckerboardBackground(cellSize: 6)
+                    .clipShape(RoundedRectangle(cornerRadius: MacRadius.sm, style: .continuous))
+                if let nav = model.navigatorImage {
+                    Image(decorative: nav, scale: 1.0)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .clipShape(RoundedRectangle(cornerRadius: MacRadius.xs, style: .continuous))
+                        .padding(MacSpacing.xs)
                 }
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .padding(.horizontal, MacSpacing.md)
-            .padding(.top, 10)
-            .padding(.bottom, MacSpacing.sm)
-            .accessibilityLabel(L10n.pick(isZh, "检查器标签", "Inspector Tabs"))
+            .frame(minHeight: 96, maxHeight: .infinity)
+            .overlay(
+                RoundedRectangle(cornerRadius: MacRadius.sm, style: .continuous)
+                    .strokeBorder(.primary.opacity(0.12), lineWidth: 0.5)
+            )
+            .accessibilityLabel(L10n.pick(isZh, "画布导航缩略图", "Canvas Navigator Preview"))
 
-            Divider()
+            HStack(spacing: MacSpacing.xs) {
+                Button {
+                    model.zoomBy(0.8)
+                } label: {
+                    Image(systemName: "minus.magnifyingglass")
+                        .font(.system(size: 11))
+                }
+                .buttonStyle(.borderless)
+                .help(L10n.pick(isZh, "缩小 (⌘-)", "Zoom Out (⌘-)"))
+                .accessibilityLabel(L10n.pick(isZh, "缩小", "Zoom Out"))
 
-            switch model.inspectorTab {
-            case .brush:
-                ScrollView(.vertical, showsIndicators: true) {
-                    BrushInspectorView(model: model)
-                        .padding(MacSpacing.md)
+                NavigatorZoomReadout(viewportHud: model.viewportHud)
+
+                Button {
+                    model.zoomBy(1.25)
+                } label: {
+                    Image(systemName: "plus.magnifyingglass")
+                        .font(.system(size: 11))
                 }
-            case .color:
-                ScrollView(.vertical, showsIndicators: true) {
-                    ColorInspectorView(model: model)
-                        .padding(MacSpacing.md)
+                .buttonStyle(.borderless)
+                .help(L10n.pick(isZh, "放大 (⌘+)", "Zoom In (⌘+)"))
+                .accessibilityLabel(L10n.pick(isZh, "放大", "Zoom In"))
+
+                Button {
+                    model.zoomActualPixels()
+                } label: {
+                    Text("100%")
+                        .font(MacTypography.micro)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
                 }
-            case .layers:
-                LayersInspectorView(model: model)
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .help(L10n.pick(isZh, "实际像素 (⌘0)", "Actual Pixels (⌘0)"))
+                .accessibilityLabel(L10n.pick(isZh, "实际像素 100%", "Actual Pixels 100%"))
+
+                Spacer(minLength: 2)
+
+                Button {
+                    model.resetView()
+                } label: {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.system(size: 11))
+                }
+                .buttonStyle(.borderless)
+                .help(L10n.pick(isZh, "适应屏幕 (⌘1)", "Fit to Window (⌘1)"))
+                .accessibilityLabel(L10n.pick(isZh, "适应屏幕居中", "Fit to Window"))
+
+                Button {
+                    model.toggleFlipHorizontal()
+                } label: {
+                    Image(systemName: "arrow.left.and.right.righttriangle.left.righttriangle.right")
+                        .font(.system(size: 11))
+                        .foregroundStyle(snap.flipH ? Color.accentColor : .secondary)
+                }
+                .buttonStyle(.borderless)
+                .help(L10n.pick(isZh, "水平镜像 (H)", "Flip Horizontal (H)"))
+                .accessibilityLabel(L10n.pick(isZh, "水平镜像预览", "Flip View Horizontal"))
+
+                Button {
+                    model.resetRotation()
+                } label: {
+                    Text("0°")
+                        .font(MacTypography.micro)
+                        .foregroundStyle(abs(model.viewportHud.rotationDeg) > 0.5 ? Color.accentColor : .secondary)
+                }
+                .buttonStyle(.borderless)
+                .help(L10n.pick(isZh, "重置画布旋转", "Reset Rotation (0°)"))
+                .accessibilityLabel(L10n.pick(isZh, "重置画布旋转", "Reset Canvas Rotation"))
             }
         }
-        .frame(minWidth: 256, idealWidth: 272, maxWidth: 320)
-        .background(MacSurfaceRole.railBackground)
+        .padding(MacSpacing.md)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+struct LayersPanelView: View {
+    var model: StudioModel
+
+    var body: some View {
+        LayersInspectorView(model: model)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -155,6 +262,15 @@ private struct BrushInspectorView: View {
 
                 Divider()
             }
+
+            BrushSizePresetDotsGrid(
+                currentDiameter: Double(snap.brushRadius * 2.0),
+                isZh: isZh
+            ) { diameter in
+                model.setBrushRadius(Float(diameter * 0.5))
+            }
+
+            Divider()
 
             LazyVGrid(columns: columns, spacing: MacSpacing.xs) {
                 ForEach(ToolDescriptor.brushFamilyTools) { tool in
@@ -843,6 +959,76 @@ private struct BrushInspectorView: View {
     }
 }
 
+private struct BrushSizePresetDotsGrid: View {
+    let currentDiameter: Double
+    let isZh: Bool
+    let onSelectDiameter: (Double) -> Void
+
+    private let presets: [Double] = [3, 6, 10, 16, 24, 40, 64, 100, 160]
+    private let columns = Array(repeating: GridItem(.flexible(), spacing: MacSpacing.xxs), count: 5)
+
+    private var closestPreset: Double? {
+        presets.min(by: { abs($0 - currentDiameter) < abs($1 - currentDiameter) })
+    }
+
+    private func dotDiameter(for px: Double) -> CGFloat {
+        // Log-scaled proportional indicator between 3pt and 20pt.
+        let t = (log2(px) - log2(3.0)) / (log2(160.0) - log2(3.0))
+        return CGFloat(3.0 + max(0, min(1, t)) * 17.0)
+    }
+
+    var body: some View {
+        let activePreset = closestPreset
+        VStack(alignment: .leading, spacing: MacSpacing.xs) {
+            HStack {
+                Text(L10n.pick(isZh, "笔刷尺寸预设", "Size Presets"))
+                    .font(MacTypography.sectionHeader)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("\(Int(currentDiameter.rounded())) px")
+                    .font(MacTypography.monoValue)
+                    .foregroundStyle(.secondary)
+            }
+
+            LazyVGrid(columns: columns, spacing: MacSpacing.xxs) {
+                ForEach(presets, id: \.self) { size in
+                    let isSelected = activePreset == size && abs(currentDiameter - size) <= max(1.5, size * 0.22)
+                    Button {
+                        onSelectDiameter(size)
+                    } label: {
+                        VStack(spacing: 2) {
+                            ZStack {
+                                Circle()
+                                    .fill(isSelected ? Color.accentColor : Color.primary.opacity(0.72))
+                                    .frame(width: dotDiameter(for: size), height: dotDiameter(for: size))
+                            }
+                            .frame(height: 22)
+
+                            Text("\(Int(size))")
+                                .font(.system(size: 9.5, weight: isSelected ? .semibold : .regular).monospacedDigit())
+                                .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 3)
+                        .background(
+                            RoundedRectangle(cornerRadius: MacRadius.xs, style: .continuous)
+                                .fill(isSelected ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.04))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: MacRadius.xs, style: .continuous)
+                                .strokeBorder(isSelected ? Color.accentColor.opacity(0.4) : .clear, lineWidth: 0.75)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help("\(Int(size)) px")
+                    .accessibilityLabel(L10n.pick(isZh, "笔刷尺寸 \(Int(size)) 像素", "Brush size \(Int(size)) px"))
+                    .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Color Inspector
 
 private struct ColorInspectorView: View {
@@ -1001,7 +1187,7 @@ private struct ColorInspectorView: View {
                 Divider()
                 SwatchGridSection(
                     title: L10n.pick(isZh, "最近使用", "Recent Colors"),
-                    colors: snap.recentColors,
+                    colors: Array(snap.recentColors.prefix(12)),
                     isZh: isZh
                 ) { rgba in
                     model.setColorRGBA(rgba)
@@ -1017,6 +1203,10 @@ private struct ColorInspectorView: View {
                     model.setColorRGBA(rgba)
                 }
             }
+
+            Divider()
+
+            IntermediateColorMixerSection(model: model)
 
             Divider()
 
@@ -1303,6 +1493,128 @@ private struct SwatchGridSection: View {
     }
 }
 
+private struct IntermediateColorMixerSection: View {
+    var model: StudioModel
+    @State private var corners: [[Float]] = [
+        [0.92, 0.24, 0.24, 1.0],
+        [0.96, 0.80, 0.22, 1.0],
+        [0.18, 0.38, 0.88, 1.0],
+        [0.97, 0.97, 0.98, 1.0],
+    ]
+
+    private func colorFromRGBA(_ rgba: [Float]) -> Color {
+        guard rgba.count >= 3 else { return .black }
+        return Color(.sRGB, red: Double(rgba[0]), green: Double(rgba[1]), blue: Double(rgba[2]), opacity: 1.0)
+    }
+
+    private func mixedRGBA(row: Int, col: Int) -> [Float] {
+        let u = Float(col) / 4.0
+        let v = Float(row) / 4.0
+        let tl = corners[0]
+        let tr = corners[1]
+        let bl = corners[2]
+        let br = corners[3]
+        func lerp(_ a: Float, _ b: Float, _ t: Float) -> Float { a + (b - a) * t }
+        let r = lerp(lerp(tl[0], tr[0], u), lerp(bl[0], br[0], u), v)
+        let g = lerp(lerp(tl[1], tr[1], u), lerp(bl[1], br[1], u), v)
+        let b = lerp(lerp(tl[2], tr[2], u), lerp(bl[2], br[2], u), v)
+        return [r, g, b, 1.0]
+    }
+
+    private func captureActiveColor(into index: Int) {
+        let c = model.snapshot.color
+        guard c.count >= 3 else { return }
+        corners[index] = [c[0], c[1], c[2], 1.0]
+    }
+
+    var body: some View {
+        let isZh = model.isZh
+        VStack(alignment: .leading, spacing: MacSpacing.xs) {
+            HStack {
+                Text(L10n.pick(isZh, "中间色混合器", "Intermediate Color Mixer"))
+                    .font(MacTypography.sectionHeader)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(L10n.pick(isZh, "点击格子取色", "Click cell to pick"))
+                    .font(MacTypography.micro)
+                    .foregroundStyle(.tertiary)
+            }
+
+            HStack(spacing: MacSpacing.xs) {
+                VStack(spacing: 0) {
+                    cornerButton(index: 0, isZh: isZh)
+                    Spacer(minLength: 4)
+                    cornerButton(index: 2, isZh: isZh)
+                }
+
+                VStack(spacing: 2) {
+                    ForEach(0..<5, id: \.self) { row in
+                        HStack(spacing: 2) {
+                            ForEach(0..<5, id: \.self) { col in
+                                let rgba = mixedRGBA(row: row, col: col)
+                                Button {
+                                    model.setColorRGBA(rgba)
+                                } label: {
+                                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                                        .fill(colorFromRGBA(rgba))
+                                        .frame(height: 16)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(L10n.pick(isZh, "混合色格 \(row + 1)-\(col + 1)", "Mixed color cell \(row + 1)-\(col + 1)"))
+                            }
+                        }
+                    }
+                }
+                .padding(3)
+                .background(
+                    RoundedRectangle(cornerRadius: MacRadius.sm, style: .continuous)
+                        .fill(MacSurfaceRole.controlWellBackground)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: MacRadius.sm, style: .continuous)
+                        .strokeBorder(.primary.opacity(0.12), lineWidth: 0.5)
+                )
+
+                VStack(spacing: 0) {
+                    cornerButton(index: 1, isZh: isZh)
+                    Spacer(minLength: 4)
+                    cornerButton(index: 3, isZh: isZh)
+                }
+            }
+        }
+    }
+
+    private func cornerButton(index: Int, isZh: Bool) -> some View {
+        VStack(spacing: 2) {
+            Button {
+                model.setColorRGBA(corners[index])
+            } label: {
+                RoundedRectangle(cornerRadius: MacRadius.xs, style: .continuous)
+                    .fill(colorFromRGBA(corners[index]))
+                    .frame(width: 20, height: 20)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: MacRadius.xs, style: .continuous)
+                            .strokeBorder(.primary.opacity(0.22), lineWidth: 0.75)
+                    )
+            }
+            .buttonStyle(.plain)
+            .help(L10n.pick(isZh, "使用角点颜色", "Use corner color"))
+
+            Button {
+                captureActiveColor(into: index)
+            } label: {
+                Image(systemName: "eyedropper")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 20, height: 14)
+            }
+            .buttonStyle(.plain)
+            .help(L10n.pick(isZh, "将当前前景色设为该角点", "Set corner to active color"))
+            .accessibilityLabel(L10n.pick(isZh, "设置角点 \(index + 1) 颜色", "Set corner \(index + 1) color"))
+        }
+    }
+}
+
 // MARK: - Layers Inspector
 
 private struct LayersInspectorView: View {
@@ -1345,8 +1657,7 @@ private struct LayersInspectorView: View {
 }
 
 private struct LayersInspectorControlsSection: View {
-    var model: StudioModel
-    @State private var navigatorExpanded = true
+    @Bindable var model: StudioModel
     @State private var draftRulerAngle: (UInt64, Float)? = nil
     @State private var isEditingRulerAngle = false
     @State private var isEditingImpastoLighting = false
@@ -1359,87 +1670,6 @@ private struct LayersInspectorControlsSection: View {
         let activeLayer = snap.layers.first(where: { $0.isActive })
 
         VStack(alignment: .leading, spacing: MacSpacing.md) {
-            // Navigator preview
-            DisclosureGroup(isExpanded: $navigatorExpanded) {
-                VStack(spacing: MacSpacing.sm) {
-                    ZStack {
-                        CheckerboardBackground(cellSize: 6)
-                            .clipShape(RoundedRectangle(cornerRadius: MacRadius.sm, style: .continuous))
-                        if let nav = model.navigatorImage {
-                            Image(decorative: nav, scale: 1.0)
-                                .resizable()
-                                .aspectRatio(contentMode: .fit)
-                                .clipShape(RoundedRectangle(cornerRadius: MacRadius.xs, style: .continuous))
-                                .padding(MacSpacing.xs)
-                        }
-                    }
-                    .frame(height: 112)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: MacRadius.sm, style: .continuous)
-                            .strokeBorder(.primary.opacity(0.12), lineWidth: 0.5)
-                    )
-                    .accessibilityLabel(L10n.pick(isZh, "画布导航缩略图", "Canvas Navigator Preview"))
-
-                    HStack(spacing: MacSpacing.xs) {
-                        Button {
-                            model.zoomBy(0.8)
-                        } label: {
-                            Image(systemName: "minus.magnifyingglass")
-                                .font(.system(size: 11))
-                        }
-                        .buttonStyle(.borderless)
-                        .accessibilityLabel(L10n.pick(isZh, "缩小", "Zoom Out"))
-
-                        NavigatorZoomReadout(viewportHud: model.viewportHud)
-
-                        Button {
-                            model.zoomBy(1.25)
-                        } label: {
-                            Image(systemName: "plus.magnifyingglass")
-                                .font(.system(size: 11))
-                        }
-                        .buttonStyle(.borderless)
-                        .accessibilityLabel(L10n.pick(isZh, "放大", "Zoom In"))
-
-                        Spacer()
-
-                        Button {
-                            model.toggleFlipHorizontal()
-                        } label: {
-                            Image(systemName: "arrow.left.and.right.righttriangle.left.righttriangle.right")
-                                .font(.system(size: 11))
-                                .foregroundStyle(snap.flipH ? Color.accentColor : .secondary)
-                        }
-                        .buttonStyle(.borderless)
-                        .help(L10n.pick(isZh, "水平镜像 (H)", "Flip Horizontal (H)"))
-                        .accessibilityLabel(L10n.pick(isZh, "水平镜像预览", "Flip View Horizontal"))
-
-                        Button {
-                            model.resetView()
-                        } label: {
-                            Image(systemName: "arrow.up.left.and.arrow.down.right")
-                                .font(.system(size: 11))
-                        }
-                        .buttonStyle(.borderless)
-                        .help(L10n.pick(isZh, "适应屏幕", "Fit View"))
-                        .accessibilityLabel(L10n.pick(isZh, "适应屏幕居中", "Fit to Window"))
-                    }
-                }
-                .padding(.top, MacSpacing.xs)
-            } label: {
-                HStack {
-                    Text(L10n.pick(isZh, "导航器", "Navigator"))
-                        .font(MacTypography.sectionHeader)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text("\(snap.canvasWidth)×\(snap.canvasHeight)")
-                        .font(MacTypography.monoValue)
-                        .foregroundStyle(.tertiary)
-                }
-            }
-
-            Divider()
-
             // Layer Creation Bar
             HStack(spacing: MacSpacing.xs) {
                 Text(L10n.pick(isZh, "图层", "Layers"))
@@ -1500,6 +1730,40 @@ private struct LayersInspectorControlsSection: View {
                 .help(L10n.pick(isZh, "新建图层组", "New Group"))
                 .accessibilityLabel(L10n.pick(isZh, "新建图层组", "New Layer Group"))
             }
+
+            // Compact Layer Search / Filter Field
+            HStack(spacing: MacSpacing.xs) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                TextField(
+                    L10n.pick(isZh, "搜索图层…", "Filter layers…"),
+                    text: $model.layerSearchQuery
+                )
+                .textFieldStyle(.plain)
+                .font(MacTypography.caption)
+                if !model.layerSearchQuery.isEmpty {
+                    Button {
+                        model.layerSearchQuery = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L10n.pick(isZh, "清除图层搜索", "Clear layer filter"))
+                }
+            }
+            .padding(.horizontal, MacSpacing.sm)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: MacRadius.sm, style: .continuous)
+                    .fill(MacSurfaceRole.controlWellBackground)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: MacRadius.sm, style: .continuous)
+                    .strokeBorder(.primary.opacity(0.10), lineWidth: 0.5)
+            )
 
             // Active Layer Properties
             if let layer = activeLayer {
@@ -2239,6 +2503,7 @@ private struct NativeLayerOutlineSection: View {
             state: model.layerListState,
             actions: LayerOutlineActions(
                 onSelect: { model.selectLayer($0) },
+                onSelectOpacity: { model.selectLayerOpacity($0) },
                 onToggleVisible: { model.setLayerVisible($0, visible: $1) },
                 onToggleGroupCollapsed: { model.toggleGroupCollapsed($0) },
                 onRename: { model.renameLayer($0, name: $1) },

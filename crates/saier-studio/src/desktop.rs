@@ -42,20 +42,21 @@ use saier_studio::frame_pacing::{
 use saier_studio::i18n::Locale;
 use saier_studio::keymap::{KeyChord, KeyCodeName, KeyCommand};
 use saier_studio::platform_ux::TopMenuMnemonic;
-use saier_studio::pointer_filter::{
-    ActivePointerSource, PenMotionAction, PointerGuard, RectBounds,
-};
-use saier_studio::prefs::{PenButtonAction, StudioPreferences, WindowGeometryPrefs};
 #[cfg(target_os = "windows")]
-use saier_studio::stylus_backend::ActiveStylusDriver;
+use saier_studio::pointer_filter::ActivePointerSource;
+use saier_studio::pointer_filter::{PenMotionAction, PointerGuard, RectBounds};
+use saier_studio::prefs::{PenButtonAction, StudioPreferences, WindowGeometryPrefs};
 #[cfg(not(target_os = "windows"))]
 use saier_studio::stylus_backend::StylusRuntimeInfo;
 use saier_studio::stylus_backend::{
-    mouse_press_matches_recent_wintab_barrel, resolve_post_barrel_contact,
-    sample_screen_px_to_logical, step_driver_switch_tip_suppression,
-    wintab_sample_matches_pending_mouse, DeferredMouseKeyUp, DeferredMouseModifiers,
-    PendingWintabMouseDown, TabletButtonTracker, TipSuppressionMode, WindowsTabletEvent,
+    mouse_press_matches_recent_wintab_barrel, resolve_post_barrel_contact, DeferredMouseKeyUp,
+    DeferredMouseModifiers, PendingWintabMouseDown, TabletButtonTracker, TipSuppressionMode,
     WintabMouseButton,
+};
+#[cfg(target_os = "windows")]
+use saier_studio::stylus_backend::{
+    sample_screen_px_to_logical, step_driver_switch_tip_suppression,
+    wintab_sample_matches_pending_mouse, ActiveStylusDriver, WindowsTabletEvent,
 };
 use saier_studio::text_edit::TextEditKeyAction;
 use saier_studio::APP_IDENTIFIER;
@@ -454,6 +455,7 @@ fn reset_pen_for_driver_switch(
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn should_process_native_hover(
     last_hover: Option<[f32; 2]>,
     x: f32,
@@ -1221,6 +1223,10 @@ fn handle_sdl_event(
             );
             let wants_kb = egui_ctx.egui_wants_keyboard_input();
             if kc == Keycode::Space && !wants_kb && !ctrl.is_text_editing() {
+                if !repeat && ctrl.has_active_ai_animation() {
+                    ctrl.apply_action(StudioAction::ProposalSkipInkingAnimation, vw, vh);
+                    pacer.request_redraw();
+                }
                 input.space_held = true;
             }
             input.alt_held = keymod.intersects(Mod::LALTMOD | Mod::RALTMOD)
@@ -2805,6 +2811,8 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
             || last_replay_playing
             || last_anim_playing
             || ctrl.has_active_fill_spread()
+            || ctrl.ai_cleanup_running()
+            || ctrl.has_active_ai_animation()
             || ctrl.has_pending_background_job()
             || ctrl.committed_dirty
             || ctrl.has_live_dirty()
@@ -3161,6 +3169,8 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
             || last_replay_playing
             || last_anim_playing
             || ctrl.has_active_fill_spread()
+            || ctrl.ai_cleanup_running()
+            || ctrl.has_active_ai_animation()
             || ctrl.has_pending_background_job()
             || ctrl.committed_dirty
             || ctrl.has_live_dirty()
@@ -3290,6 +3300,9 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
         if ctrl.tick_animation(dt_secs) {
             pacer.request_redraw();
         }
+        if ctrl.tick_inking_preview(dt_secs) {
+            pacer.request_redraw();
+        }
 
         let mut dirty_rects_uploaded: Vec<(u32, u32, u32, u32)> = Vec::new();
         let committed_flushed =
@@ -3365,7 +3378,8 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
             ctrl.overlay_dirty = false;
         }
         if canvas_textures_ready && ctrl.proposal_dirty {
-            if let Some(rgba) = ctrl.composite_proposal_rgba() {
+            let (pw, ph) = frame.overview_size();
+            if let Some(rgba) = ctrl.composite_proposal_rgba_for_size(pw, ph) {
                 frame.upload_proposal(&gpu.queue, &rgba);
             }
             ctrl.proposal_dirty = false;
@@ -3444,6 +3458,7 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
             && !last_replay_playing
             && !last_anim_playing
             && !ctrl.has_active_fill_spread()
+            && !ctrl.has_active_ai_animation()
             && !last_has_selection
             && ctrl.active_popover() == ActivePopover::None;
 
@@ -3691,6 +3706,8 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
             || ctrl.needs_gpu_live_clear()
             || ctrl.overlay_dirty
             || ctrl.proposal_dirty
+            || ctrl.ai_cleanup_running()
+            || ctrl.has_active_ai_animation()
             || ctrl.tiled_streaming_pending
         {
             pacer.request_redraw();

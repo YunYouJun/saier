@@ -11,6 +11,7 @@ use saier_gpu::{
     mip_level_count_for_size, propagate_dirty_mip_rect, viewport_samples_nonzero_mip,
     FrameTelemetry, GpuConfig, GpuEngine, GpuError, GpuFilterSpec, GpuLiquifyDab, GpuLiveDab,
     GpuTransformUniformData, PendingLiquifyTile, PresentUniforms, TileAtlasManager,
+    PROPOSAL_MODE_RED_BLUE,
 };
 use saier_scene::{
     f32_to_u16, linear_to_srgb_f32, srgb_to_linear_f32, u16_to_f32, BlendMode, RectU32,
@@ -4223,4 +4224,93 @@ fn m9_03_binary_mode_half_strength_dual_brush_matches_across_cpu_and_gpu() {
             .map_or(0, |t| t.get_pixel(128, 128)[3]),
         0
     );
+}
+
+#[test]
+fn present_renderer_red_blue_proposal_mode_tints_draft_cyan_and_proposal_red() {
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => e,
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+
+    let cw = 64u32;
+    let ch = 64u32;
+    let mut committed = vec![0u8; (cw * ch * 4) as usize];
+    let mut proposal = vec![0u8; (cw * ch * 4) as usize];
+
+    for y in 8..56u32 {
+        let draft_idx = ((y * cw + 16) * 4) as usize;
+        committed[draft_idx] = 16;
+        committed[draft_idx + 1] = 16;
+        committed[draft_idx + 2] = 16;
+        committed[draft_idx + 3] = 255;
+
+        let prop_idx = ((y * cw + 20) * 4) as usize;
+        proposal[prop_idx] = 20;
+        proposal[prop_idx + 1] = 20;
+        proposal[prop_idx + 2] = 20;
+        proposal[prop_idx + 3] = 255;
+    }
+    for y in 28..36u32 {
+        let overlap_idx = ((y * cw + 16) * 4) as usize;
+        proposal[overlap_idx] = 20;
+        proposal[overlap_idx + 1] = 20;
+        proposal[overlap_idx + 2] = 20;
+        proposal[overlap_idx + 3] = 255;
+    }
+
+    let luma = |px: &[u8]| -> f32 {
+        0.2126 * f32::from(px[0]) + 0.7152 * f32::from(px[1]) + 0.0722 * f32::from(px[2])
+    };
+
+    for format in [
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        wgpu::TextureFormat::Rgba8Unorm,
+    ] {
+        let mut renderer = engine.create_present_renderer(format, cw, ch).unwrap();
+        renderer.upload_proposal_for_test(&engine.queue, &proposal);
+
+        let mut uniforms = centered_uniforms(cw, ch, cw, ch, 1.0, 0.0);
+        uniforms.show_proposal = PROPOSAL_MODE_RED_BLUE;
+        uniforms.proposal_opacity = 1.0;
+        uniforms.split_x = -1.0;
+
+        let (out, _) = renderer.render_committed_offscreen_for_test(
+            &engine.device,
+            &engine.queue,
+            &committed,
+            None,
+            &uniforms,
+            cw,
+            ch,
+        );
+
+        let px = |x: u32, y: u32| -> &[u8] {
+            let idx = ((y * cw + x) * 4) as usize;
+            &out[idx..idx + 4]
+        };
+
+        let draft_px = px(16, 12);
+        let prop_px = px(20, 12);
+        let bg_px = px(40, 40);
+        let overlap_px = px(16, 32);
+
+        assert!(
+            i32::from(draft_px[2]) > i32::from(draft_px[0]) + 40,
+            "[{format:?}] expected cyan-blue draft pixel at (16,12), got {draft_px:?}"
+        );
+        assert!(
+            i32::from(prop_px[0]) > i32::from(prop_px[2]) + 40,
+            "[{format:?}] expected vermilion-red proposal pixel at (20,12), got {prop_px:?}"
+        );
+        assert!(
+            bg_px[0] > 230 && bg_px[1] > 230 && bg_px[2] > 230,
+            "[{format:?}] expected near-white paper background at (40,40), got {bg_px:?}"
+        );
+        assert!(
+            luma(overlap_px) < luma(draft_px) && luma(overlap_px) < luma(prop_px),
+            "[{format:?}] expected overlap pixel {overlap_px:?} to be darker than draft {draft_px:?} and proposal {prop_px:?}"
+        );
+    }
 }

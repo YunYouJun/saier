@@ -1,0 +1,153 @@
+import CSaierStudioFFI
+import Foundation
+import XCTest
+@testable import SaierMac
+
+@MainActor
+final class WorkspaceLayoutTests: XCTestCase {
+    private func withIsolatedEnvironment(_ body: () throws -> Void) throws {
+        let rootDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("saier-swift-workspace-\(UUID().uuidString)")
+        let appDataDir = rootDir.appendingPathComponent("app-data")
+        try FileManager.default.createDirectory(at: appDataDir, withIntermediateDirectories: true)
+
+        let prevDataDir = ProcessInfo.processInfo.environment["SAIER_APP_DATA_DIR"]
+        let prevDisablePrefs = ProcessInfo.processInfo.environment["SAIER_DISABLE_PREFS"]
+        setenv("SAIER_APP_DATA_DIR", appDataDir.path, 1)
+        setenv("SAIER_DISABLE_PREFS", "1", 1)
+
+        defer {
+            if let prevDataDir {
+                setenv("SAIER_APP_DATA_DIR", prevDataDir, 1)
+            } else {
+                unsetenv("SAIER_APP_DATA_DIR")
+            }
+            if let prevDisablePrefs {
+                setenv("SAIER_DISABLE_PREFS", prevDisablePrefs, 1)
+            } else {
+                unsetenv("SAIER_DISABLE_PREFS")
+            }
+            try? FileManager.default.removeItem(at: rootDir)
+        }
+
+        try body()
+    }
+
+    func testWorkspaceLayoutDecodesFromFFIAndFallsBackOnLegacySnapshot() throws {
+        try withIsolatedEnvironment {
+            let model = StudioModel()
+            defer { model.shutdown() }
+            guard let handle = model.activeHandle else {
+                XCTFail("Expected active studio handle")
+                return
+            }
+            guard let cStr = saier_studio_copy_state_json(handle) else {
+                XCTFail("Expected non-null snapshot JSON")
+                return
+            }
+            defer { saier_studio_free_string(cStr) }
+            let rawData = Data(String(cString: cStr).utf8)
+
+            // Full FFI snapshot decode
+            let decodedFull = try JSONDecoder().decode(MacStudioSnapshot.self, from: rawData)
+            XCTAssertEqual(decodedFull.workspaceLayout.preset, "sai2_classic")
+            XCTAssertEqual(decodedFull.workspaceLayout.toolStripSide, "left")
+            XCTAssertTrue(decodedFull.workspaceLayout.showLeftDock)
+            XCTAssertTrue(decodedFull.workspaceLayout.showRightDock)
+            XCTAssertEqual(decodedFull.workspaceLayout.panels.count, 4)
+
+            // Legacy snapshot without workspace_layout key falls back cleanly to defaultLayout
+            var dict = try XCTUnwrap(JSONSerialization.jsonObject(with: rawData) as? [String: Any])
+            dict.removeValue(forKey: "workspace_layout")
+            let legacyData = try JSONSerialization.data(withJSONObject: dict)
+            let decodedLegacy = try JSONDecoder().decode(MacStudioSnapshot.self, from: legacyData)
+            XCTAssertEqual(decodedLegacy.workspaceLayout, MacWorkspaceLayout.defaultLayout)
+        }
+    }
+
+    func testWorkspacePresetsPanelsMetricsCustomWorkspacesAndLayerOpacityRoundtrip() throws {
+        try withIsolatedEnvironment {
+            let model = StudioModel()
+            defer { model.shutdown() }
+
+            // Default SAI2 Classic
+            XCTAssertEqual(model.workspaceLayout.preset, "sai2_classic")
+            XCTAssertEqual(model.dockedPanels(on: "left").map(\.id), ["color_wheel", "brush_props"])
+            XCTAssertEqual(model.dockedPanels(on: "right").map(\.id), ["navigator", "layers"])
+
+            // Switch to CSP Dual Left
+            model.setWorkspacePreset(.cspDualLeft)
+            XCTAssertEqual(model.workspaceLayout.preset, "csp_dual_left")
+            XCTAssertEqual(model.dockedPanels(on: "left").map(\.id), ["color_wheel", "brush_props", "layers"])
+            XCTAssertFalse(model.workspaceLayout.showRightDock)
+
+            // Switch to Left-Handed
+            model.setWorkspacePreset(.leftHanded)
+            XCTAssertEqual(model.workspaceLayout.preset, "left_handed")
+            XCTAssertEqual(model.workspaceLayout.toolStripSide, "right")
+
+            // Switch to Minimal Focus
+            model.setWorkspacePreset(.minimalFocus)
+            XCTAssertEqual(model.workspaceLayout.preset, "minimal_focus")
+            XCTAssertFalse(model.workspaceLayout.showLeftDock)
+            XCTAssertFalse(model.workspaceLayout.showRightDock)
+
+            // Reset back to SAI2 Classic
+            model.resetWorkspaceLayout()
+            XCTAssertEqual(model.workspaceLayout.preset, "sai2_classic")
+            XCTAssertTrue(model.workspaceLayout.showLeftDock)
+            XCTAssertTrue(model.workspaceLayout.showRightDock)
+
+            // Float, hide, unhide/focus, and dock back
+            model.togglePanelFloating(.colorWheel)
+            XCTAssertTrue(model.panelState(.colorWheel).floating)
+            XCTAssertEqual(model.floatingPanels.map(\.id), ["color_wheel"])
+
+            model.setPanelHidden(.colorWheel, hidden: true)
+            XCTAssertTrue(model.panelState(.colorWheel).hidden)
+            XCTAssertTrue(model.floatingPanels.isEmpty)
+
+            model.focusPanel(.colorWheel)
+            XCTAssertFalse(model.panelState(.colorWheel).hidden)
+
+            model.dockPanel(.colorWheel, to: "right")
+            XCTAssertFalse(model.panelState(.colorWheel).floating)
+            XCTAssertEqual(model.panelState(.colorWheel).side, "right")
+
+            // Collapse & expand
+            model.togglePanelCollapsed(.navigator)
+            XCTAssertTrue(model.panelState(.navigator).collapsed)
+            model.focusPanel(.navigator)
+            XCTAssertFalse(model.panelState(.navigator).collapsed)
+
+            // Dock metrics update
+            model.setDockMetrics(leftWidth: 310, rightWidth: 324, leftSplitRatio: 0.55, rightSplitRatio: 0.35)
+            XCTAssertEqual(model.workspaceLayout.leftDockWidth, 310, accuracy: 0.5)
+            XCTAssertEqual(model.workspaceLayout.rightDockWidth, 324, accuracy: 0.5)
+            XCTAssertEqual(model.workspaceLayout.leftSplitRatio, 0.55, accuracy: 0.01)
+            XCTAssertEqual(model.workspaceLayout.rightSplitRatio, 0.35, accuracy: 0.01)
+
+            // Custom workspaces save / apply / delete
+            model.saveCustomWorkspace(name: "Inking Setup")
+            XCTAssertTrue(model.workspaceLayout.customWorkspaces.contains("Inking Setup"))
+            XCTAssertEqual(model.workspaceLayout.activeCustomWorkspace, "Inking Setup")
+
+            model.setWorkspacePreset(.minimalFocus)
+            XCTAssertNil(model.workspaceLayout.activeCustomWorkspace)
+
+            model.applyCustomWorkspace(name: "Inking Setup")
+            XCTAssertEqual(model.workspaceLayout.activeCustomWorkspace, "Inking Setup")
+            XCTAssertEqual(model.workspaceLayout.leftDockWidth, 310, accuracy: 0.5)
+
+            model.deleteCustomWorkspace(name: "Inking Setup")
+            XCTAssertFalse(model.workspaceLayout.customWorkspaces.contains("Inking Setup"))
+
+            // Select layer opacity
+            if let activeLayer = model.snapshot.layers.first(where: { $0.isActive }) {
+                model.selectLayerOpacity(activeLayer.id)
+            } else {
+                XCTFail("Expected an active layer")
+            }
+        }
+    }
+}

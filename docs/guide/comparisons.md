@@ -9,7 +9,7 @@ title: 主流绘画软件对比
 1. **真跨平台覆盖（Web + macOS + Windows + Linux CLI）** —— 既能在浏览器零安装即开即画，也能离线运行原生桌面客户端；
 2. **约 9 MB 极致体积与 Rust + `wgpu` 原生性能** —— 告别动辄数百 MB 至数 GB 的 Electron / 商业套件运行时；
 3. **macOS 原生桌面 UI 深度适配** —— 同时提供预构建 Metal GPU 桌面版（`Saier.app`）与基于 SwiftUI + AppKit + `CAMetalLayer` 的原生 macOS 桌面壳（`SaierNative.app`）；
-4. **原生 21 工具 MCP AI 协绘 + 0.25px 轨迹录制** —— 无需外接插件即可让 AI 在影子分支作画，并支持零 FFmpeg 捆绑的极小体积纯净延时视频导出。
+4. **原生 22 工具 MCP AI 协绘 + 可选 AI 清稿与线稿矢量化 + 0.25px 轨迹录制** —— 无需外接插件即可让 AI 在影子分支作画，提供默认关闭的轻量可选 AI 清稿勾线（Gemini Nano Banana 3 原生透明线稿 / 本机 Codex + GPU 红蓝对比）与纯 Rust 线稿矢量化重绘，并支持零 FFmpeg 捆绑的极小体积纯净延时视频导出。
 
 ---
 
@@ -24,7 +24,7 @@ title: 主流绘画软件对比
 | **核心渲染与画意手感**       | Rust + `wgpu`（16-bit 线性稀疏瓦片 + **GPU Tile Atlas + 三级 LZ4 换出** + **Mipmap 细线稿抗锯齿**）+ Web PixiJS v8；内置 **SAI2 双模防抖（`S-1..S-7` 牵引绳）**、**6 波段光谱 Kubelka-Munk 光学颜料混色**、**真实水彩干湿纸面扩散与厚涂法线浮雕（Impasto）**、**色彩动力学（随机/压感/速度/前背景抖动）与 CPU/GPU 双笔刷**、Tilt/Azimuth 侧锋动力学、GPU 加速 200px+ 湿画与纸纹、4 套快捷键预设 | 轻量化 CPU 线条与经典的防抖/混色笔感                         | 漫画网点、矢量图层擦除、3D 人偶与庞大笔刷/素材市场       | 行业标准的商业影像后期、智能对象、CMYK 印前与海量非破坏性滤镜     | 极其丰富的 C++ 笔刷引擎与 CMYK/HDR 等专业影视印刷管线             | 极流畅的 Metal 触控手绘与直观笔刷库                              |
 | **色彩管理与工程迁移**       | **ICC v2/v4（PNG/JPEG/PSD）导入导出 + 原生 Display P3 + 实时 CMYK 软打样/色域警告**；支持 **`.sai2` 原生只读导入**（栅格/分组/蒙版/21 混合模式/`liwk` 矢量线稿/`pers` 透视尺）、多图层 PSD 读写、画布直编文字与透视/椭圆尺手柄；底层仍为线性 RGB（非原生 CMYK 通道编辑）                                                                                                                        | 仅支持有限 sRGB / 基础 PSD，无原生 Display P3 与 CMYK 软打样 | 支持 ICC / CMYK 预览，工程为专有 `.clip`                 | 完整 ICC 与原生 CMYK 分色、多风格富文本排版                       | 完整 ICC、原生 CMYK/LAB 与 HDR 管线                               | 支持 Display P3 / CMYK 新建画布，跨平台导出受 iPadOS 限制        |
 | **轨迹录制与视频导出**       | **Commit 驱动纯净后台录制 + `0.25px` 增量轨迹 + `zstd` 压缩**；三级极简导出（FFmpeg → macOS `avconvert` / Windows MediaFoundation H.264 MP4 → 内置纯 Rust `.mov`），Web 端支持 `stroke-log.v1` 语义回放                                                                                                                                                                                         | 无原生延时录像与轨迹导出                                     | 内置缩时摄影（文件体积随长会话显著增大）                 | 依赖外部录屏或时间轴视频帧导出，无轻量级画师延时                  | 内置 Recorder Docker（导出帧序列，合成视频通常需外部配置 FFmpeg） | 内置无遮挡纯净延时（30s / 完整版）                               |
-| **原生 AI 协同与 3D 桥接**   | **内置无头 `saier-studio mcp-stdio`（21 个原生工具）** + MVCC `proposal/*` 影子分支分屏验收 + 单步 `Cmd/Ctrl+Z` 撤回 + **10 KB Blender 5.2 Bridge**                                                                                                                                                                                                                                             | 无原生 AI 协议与 3D 相机桥接                                 | 内置 3D 人偶/场景素材库，无引擎级原生 MCP 协议           | 集成云端 Firefly 生成式填充，无面向本地 Agent 的开放 MCP 影子分支 | 依赖第三方 Python 插件调用外部生成模型，无引擎级 MVCC 影子分支    | 无原生 MCP 与外部桌面 Agent 协同协议                             |
+| **原生 AI 协同与 3D 桥接**   | **内置无头 `saier-studio mcp-stdio`（22 个原生工具，含 `raster_vectorize_to_layer`）** + MVCC `proposal/*` 影子分支（**120Hz GPU 红蓝对比 / 叠加 / 分屏卷帘**）+ 默认关闭的可选 AI 清稿（Gemini Nano Banana 3 / 本机 Codex）与纯 Rust 线稿矢量化重绘/逐笔演示 + 单步 `Cmd/Ctrl+Z` 撤回 + **10 KB Blender 5.2 Bridge**                                                                           | 无原生 AI 协议与 3D 相机桥接                                 | 内置 3D 人偶/场景素材库，无引擎级原生 MCP 协议           | 集成云端 Firefly 生成式填充，无面向本地 Agent 的开放 MCP 影子分支 | 依赖第三方 Python 插件调用外部生成模型，无引擎级 MVCC 影子分支    | 无原生 MCP 与外部桌面 Agent 协同协议                             |
 | **授权与 Web 嵌入**          | **MPL-2.0 开源**，直接提供 `saier` / `@saier/*` npm SDK 可嵌入任意 Web/Vue/React 应用                                                                                                                                                                                                                                                                                                           | 闭源商业授权（买断制，核心作者独立维护）                     | 闭源商业授权（买断版与订阅制并行，大版本升级需付费）     | 闭源订阅制商业软件（Creative Cloud 持续订阅）                     | GPL-3.0 开源桌面应用（未提供浏览器端独立 JS/TS 运行时 SDK）       | 闭源商业 App（一次性买断）                                       |
 
 ---
@@ -40,7 +40,7 @@ title: 主流绘画软件对比
   1. **`.sai2` 原生工程只读直开，零迁移成本**：支持直接拖放或打开 `.sai2` 源文件，解析栅格图层、分组、蒙版、不透明度、锁透明、水彩边缘、21 种混合模式、钢笔矢量线稿（`liwk`）与透视/椭圆/平行尺规（`pers`）并附带结构化兼容性报告（为保护原工程安全保持只读导入，不写回覆盖 `.sai2`，后续可保存为 `.saier` 或导出 `.psd`）；
   2. **原生跨越 macOS 与 Web + 原生延时**：Apple Silicon Mac 与现代浏览器开箱即用，告别虚拟机；内置 Commit 驱动无遮挡延时与零 FFmpeg 硬件 MP4 导出；
   3. **画布视觉、大画布 GPU 架构与次世代物理媒介质感**：引入 **Mipmap 金字塔** 解决缩小/旋转下细线稿锯齿闪烁，支持**画布内直接拖拽透视/椭圆尺手柄**与单步撤回、完整 **Tilt/Azimuth 倾斜角侧锋动力学**、**色彩动力学（随机/压感/速度/前背景色混色抖动）与 CPU/GPU 同构双笔刷（4 种混合模式 + `.saierbrush` 自定义副笔尖往返）**、CPU/GPU 同构 **6 波段光谱 Kubelka-Munk 光学混色**（黄+蓝自然混绿）、**真实水彩干湿纸面毛细扩散/凹谷沉淀/水痕回流（含一键吹干图层）与非破坏性厚涂法线浮雕光照（含油画与刮刀预设）**、**GPU Tile Atlas + 三级 LZ4 压缩换出**（10,000×10,000+ 多层大画布不触单纹理上限）、**画布直编文字（IME Preedit / 旋转缩放手柄）** 以及 **ICC v2/v4 / Display P3 / CMYK 软打样**；
-  4. **现代 Windows 原生体验与工程安全**：支持 `wintab32.dll` + Windows Ink 高频双栈切换、Win32 COM 原生文件对话框、全透明 PNG/`CF_DIBV5` 系统剪贴板互贴（告别跨软件复制丢 Alpha 变黑/白底）、单实例标签页打开、SQLite WAL `.saier` 60 秒后台自动保存、`.myb` / `.abr` / `.saierbrush` 导入与 21 工具 MCP AI 协同。
+  4. **现代 Windows 原生体验与工程安全**：支持 `wintab32.dll` + Windows Ink 高频双栈切换、Win32 COM 原生文件对话框、全透明 PNG/`CF_DIBV5` 系统剪贴板互贴（告别跨软件复制丢 Alpha 变黑/白底）、单实例标签页打开、SQLite WAL `.saier` 60 秒后台自动保存、`.myb` / `.abr` / `.saierbrush` 导入、纯 Rust 离线栅格线稿矢量化重绘，以及 22 工具 MCP AI 协同与可选 AI 清稿勾线。
 
 ### 2. 对比 Procreate：走出单一平板生态，把“纯画布体验”带到全桌面与浏览器
 
@@ -71,7 +71,7 @@ title: 主流绘画软件对比
   1. **极致轻量化与零订阅开放协议**：`Saier Studio` 只有约 **9 MB** 体量，采用 **MPL-2.0 开源协议**，没有版本升级买断/订阅门槛；同时同样内置了 **矢量线稿交点擦除**、**画布直拽透视/椭圆尺手柄**、**画布内直编文字**、**6 波段光谱 Kubelka-Munk 光学混色** 与 **GPU Tile Atlas + 200px+ 湿画/液化/网格变形实时预览**；
   2. **低阻力日常迁徙**：桌面端内置 **CSP 快捷键预设**、`.abr` / `.myb` 笔刷导入、`.sai2` 原生只读导入以及 **多图层 PSD + ICC/Display P3 + CMYK 软打样** —— 你可以用云绘快速完成草图、线稿或纯净延时录制，再无缝导入 CSP 贴网点或排版；
   3. **轻巧开放的 3D 辅助**：云绘用 **~10 KB 的 Blender 5.2 实时桥接插件**直接把专业 3D 相机、地平线与深度图同步到画布，不把庞大 3D 渲染器塞进安装包；
-  4. **浏览器可嵌入 + 原生 MCP**：提供零安装 Web 端与开源 npm SDK，并在底层内置不抢鼠标的 21 工具 MCP AI 协绘。
+  4. **浏览器可嵌入 + 原生 MCP**：提供零安装 Web 端与开源 npm SDK，并在底层内置不抢鼠标的 22 工具 MCP AI 协绘与离线纯 Rust 线稿矢量化重绘。
 
 ### 5. 对比 Adobe Photoshop：剥离印前与影像后期包袱，回归纯粹手绘与 AI 原生协绘
 

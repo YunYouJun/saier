@@ -641,3 +641,185 @@ struct CanvasResizeSheet: View {
         }
     }
 }
+
+struct AiCleanupSheet: View {
+    var model: StudioModel
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var promptText: String = ""
+    @State private var selectedStyle: String = "cel_closed"
+    @State private var privacyConfirmed: Bool = false
+
+    var body: some View {
+        let isZh = model.isZh
+        let snap = model.snapshot
+        let needsKey = snap.aiProvider == "gemini" && snap.aiGeminiKeySource == "none"
+        let canRun = !snap.aiCleanupRunning && (snap.aiPrivacyAcknowledged || privacyConfirmed) && !needsKey
+
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: MacSpacing.sm) {
+                Label(
+                    L10n.pick(isZh, "AI 清稿勾线", "AI Lineart Cleanup"),
+                    systemImage: "sparkles"
+                )
+                .font(MacTypography.panelTitle)
+
+                Spacer()
+
+                Text(snap.aiProvider == "codex" ? "Codex CLI" : "Gemini")
+                    .font(MacTypography.captionMedium)
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+            }
+
+            VStack(alignment: .leading, spacing: MacSpacing.xs) {
+                HStack(spacing: MacSpacing.sm) {
+                    Text(L10n.pick(isZh, "处理范围", "ROI Scope"))
+                        .font(MacTypography.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if snap.hasSelection {
+                        let sizeLabel = snap.activeSelectionSizeDoc.map { "\($0[0])×\($0[1]) px" } ?? ""
+                        Label(
+                            L10n.pick(isZh, "当前选区 \(sizeLabel)", "Selection ROI \(sizeLabel)"),
+                            systemImage: "selection.pin.in.out"
+                        )
+                        .font(MacTypography.captionMedium)
+                    } else {
+                        Label(
+                            L10n.pick(isZh, "草稿图层有效内容边界", "Draft Layer Bounds"),
+                            systemImage: "square.dashed"
+                        )
+                        .font(MacTypography.captionMedium)
+                    }
+                }
+
+                HStack(spacing: MacSpacing.sm) {
+                    Text(L10n.pick(isZh, "当前笔刷", "Active Brush"))
+                        .font(MacTypography.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Circle()
+                        .fill(model.primaryColor)
+                        .frame(width: 10, height: 10)
+                        .overlay(Circle().strokeBorder(.primary.opacity(0.25), lineWidth: 0.5))
+                    Text("\(snap.tool) · \(String(format: "%.1f", snap.brushRadius)) px")
+                        .font(MacTypography.monoCode)
+                }
+            }
+            .padding(MacSpacing.sm)
+            .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: MacRadius.md, style: .continuous))
+
+            VStack(alignment: .leading, spacing: MacSpacing.xs) {
+                Text(L10n.pick(isZh, "线稿风格", "Line Style"))
+                    .font(MacTypography.caption)
+                    .foregroundStyle(.secondary)
+                Picker(
+                    L10n.pick(isZh, "线稿风格", "Line Style"),
+                    selection: $selectedStyle
+                ) {
+                    Text(L10n.pick(isZh, "赛璐璐闭合线", "Cel Closed")).tag("cel_closed")
+                    Text(L10n.pick(isZh, "日漫张力线", "Manga Dynamic")).tag("manga_dynamic")
+                    Text(L10n.pick(isZh, "铅笔素描感", "Sketch Pencil")).tag("sketch_pencil")
+                    Text(L10n.pick(isZh, "保留手绘笔触", "Keep Hand-Drawn")).tag("keep_hand_drawn")
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
+
+            VStack(alignment: .leading, spacing: MacSpacing.xs) {
+                Text(L10n.pick(isZh, "补充提示词（可选）", "Custom Prompt (Optional)"))
+                    .font(MacTypography.caption)
+                    .foregroundStyle(.secondary)
+                TextField(
+                    L10n.pick(isZh, "例如：闭合外轮廓、保留睫毛细节、减少杂线…", "e.g., clean closed outer contour, keep eyelash detail…"),
+                    text: $promptText
+                )
+                .textFieldStyle(.roundedBorder)
+            }
+
+            if needsKey {
+                HStack(spacing: MacSpacing.xs) {
+                    Image(systemName: "key.slash")
+                        .foregroundStyle(.orange)
+                    Text(
+                        L10n.pick(
+                            isZh,
+                            "未检测到 Gemini API 密钥。请先在「设置 → AI 协同」中存入钥匙串或设置环境变量。",
+                            "No Gemini API key found. Configure it in Settings → AI Assist or via environment variable."
+                        )
+                    )
+                    .font(MacTypography.caption)
+                    .foregroundStyle(.secondary)
+                }
+                .padding(MacSpacing.sm)
+                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: MacRadius.sm, style: .continuous))
+            }
+
+            if !snap.aiPrivacyAcknowledged {
+                VStack(alignment: .leading, spacing: MacSpacing.xs) {
+                    Toggle(
+                        isOn: $privacyConfirmed
+                    ) {
+                        Text(
+                            L10n.pick(
+                                isZh,
+                                "确认将当前 ROI 草稿区域图像（及同 ROI 内可见参考线稿，如有；隐藏图层与隐藏分组绝不上传）发送至所选 AI 服务方进行清稿（结果将以非破坏性分支提案返回）。",
+                                "Confirm sending the current ROI draft image (and any visible reference lineart in the same ROI; hidden layers/groups are never uploaded) to the selected AI provider for cleanup (returned as a non-destructive branch proposal)."
+                            )
+                        )
+                        .font(MacTypography.caption)
+                    }
+                    .controlSize(.small)
+                }
+                .padding(MacSpacing.sm)
+                .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: MacRadius.sm, style: .continuous))
+            }
+
+            if let err = snap.aiCleanupError, !err.isEmpty {
+                HStack(alignment: .top, spacing: MacSpacing.xs) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                    Text(err)
+                        .font(MacTypography.caption)
+                        .foregroundStyle(.red)
+                        .lineLimit(4)
+                }
+                .padding(MacSpacing.sm)
+                .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: MacRadius.sm, style: .continuous))
+            }
+
+            HStack {
+                Spacer()
+                Button(L10n.cancel(isZh: isZh), role: .cancel) {
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+
+                Button(L10n.pick(isZh, "开始清稿", "Run Cleanup")) {
+                    if !snap.aiPrivacyAcknowledged && privacyConfirmed {
+                        model.acknowledgeAiPrivacy()
+                    }
+                    model.setAiLineStyle(selectedStyle)
+                    model.startAiLineartCleanup(
+                        prompt: promptText.trimmingCharacters(in: .whitespacesAndNewlines),
+                        style: selectedStyle,
+                        provider: nil
+                    )
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(!canRun)
+            }
+        }
+        .padding(18)
+        .frame(width: 440)
+        .onAppear {
+            selectedStyle = snap.aiLineStyle
+            privacyConfirmed = snap.aiPrivacyAcknowledged
+        }
+    }
+}

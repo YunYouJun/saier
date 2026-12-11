@@ -17,6 +17,20 @@ pub struct VectorPoint {
     pub corner: bool,
 }
 
+/// Self-contained brush tip used when rerasterizing an editable vector stroke.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum VectorStrokeTip {
+    Builtin {
+        id: String,
+    },
+    Bitmap {
+        width: u32,
+        height: u32,
+        alpha: Arc<Vec<u8>>,
+    },
+}
+
 /// Optional brush parameter overrides & per-stroke alpha-lock state preserved on a [`VectorStroke`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct VectorStrokeStyle {
@@ -58,6 +72,10 @@ pub struct VectorStrokeStyle {
     pub lock_alpha: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pressure_size_max: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tip: Option<VectorStrokeTip>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angle_follow: Option<bool>,
 }
 
 impl VectorStrokeStyle {
@@ -82,6 +100,8 @@ impl VectorStrokeStyle {
             && !self.tilt_dynamics_v2
             && !self.lock_alpha
             && self.pressure_size_max.is_none()
+            && self.tip.is_none()
+            && self.angle_follow.is_none()
     }
 }
 

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -5,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use saier_brush::GlobalPressureCurve;
 
+use crate::ai_cleanup::AiAssistPrefs;
 use crate::i18n::Locale;
 use crate::keymap::{KeymapOverride, KeymapPreset};
 
@@ -57,15 +59,73 @@ impl DockSide {
             Self::Right => Self::Left,
         }
     }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+
+    #[must_use]
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "left" => Some(Self::Left),
+            "right" => Some(Self::Right),
+            _ => None,
+        }
+    }
 }
 
 /// Dockable studio panel sections in the desktop workspace.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum StudioPanelId {
     ColorWheel,
     BrushProps,
     Navigator,
     Layers,
+}
+
+impl StudioPanelId {
+    pub const ALL: [Self; 4] = [
+        Self::ColorWheel,
+        Self::BrushProps,
+        Self::Navigator,
+        Self::Layers,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ColorWheel => "color_wheel",
+            Self::BrushProps => "brush_props",
+            Self::Navigator => "navigator",
+            Self::Layers => "layers",
+        }
+    }
+
+    #[must_use]
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "color_wheel" => Some(Self::ColorWheel),
+            "brush_props" => Some(Self::BrushProps),
+            "navigator" => Some(Self::Navigator),
+            "layers" => Some(Self::Layers),
+            _ => None,
+        }
+    }
+}
+
+/// Geometry of a detached floating studio panel window in logical pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FloatingPanelRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
 }
 
 /// Built-in studio workspace layout presets.
@@ -78,6 +138,30 @@ pub enum WorkspacePreset {
     MinimalFocus,
 }
 
+impl WorkspacePreset {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sai2Classic => "sai2_classic",
+            Self::CspDualLeft => "csp_dual_left",
+            Self::LeftHanded => "left_handed",
+            Self::MinimalFocus => "minimal_focus",
+        }
+    }
+
+    #[must_use]
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "sai2_classic" => Some(Self::Sai2Classic),
+            "csp_dual_left" => Some(Self::CspDualLeft),
+            "left_handed" => Some(Self::LeftHanded),
+            "minimal_focus" => Some(Self::MinimalFocus),
+            _ => None,
+        }
+    }
+}
+
 /// Side-by-side split view mode docked beside the main canvas.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SplitViewMode {
@@ -88,8 +172,8 @@ pub enum SplitViewMode {
     ReferencePane,
 }
 
-/// Persistent panel dock side, collapse states, and split reference pane configuration.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Persistent panel dock side, collapse states, floating states, dock metrics, and split reference pane configuration.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceLayout {
     #[serde(default)]
     pub preset: WorkspacePreset,
@@ -112,6 +196,32 @@ pub struct WorkspaceLayout {
     #[serde(default)]
     pub layers_collapsed: bool,
     #[serde(default)]
+    pub color_floating: bool,
+    #[serde(default)]
+    pub brush_floating: bool,
+    #[serde(default)]
+    pub navigator_floating: bool,
+    #[serde(default)]
+    pub layers_floating: bool,
+    #[serde(default)]
+    pub color_hidden: bool,
+    #[serde(default)]
+    pub brush_hidden: bool,
+    #[serde(default)]
+    pub navigator_hidden: bool,
+    #[serde(default)]
+    pub layers_hidden: bool,
+    #[serde(default = "default_left_dock_width")]
+    pub left_dock_width: f32,
+    #[serde(default = "default_right_dock_width")]
+    pub right_dock_width: f32,
+    #[serde(default = "default_left_split_ratio")]
+    pub left_split_ratio: f32,
+    #[serde(default = "default_right_split_ratio")]
+    pub right_split_ratio: f32,
+    #[serde(default)]
+    pub floating_rects: BTreeMap<StudioPanelId, FloatingPanelRect>,
+    #[serde(default)]
     pub split_view: SplitViewMode,
     #[serde(default)]
     pub split_grayscale: bool,
@@ -119,6 +229,22 @@ pub struct WorkspaceLayout {
 
 const fn default_dock_right() -> DockSide {
     DockSide::Right
+}
+
+const fn default_left_dock_width() -> f32 {
+    256.0
+}
+
+const fn default_right_dock_width() -> f32 {
+    276.0
+}
+
+const fn default_left_split_ratio() -> f32 {
+    0.42
+}
+
+const fn default_right_split_ratio() -> f32 {
+    0.28
 }
 
 impl Default for WorkspaceLayout {
@@ -130,81 +256,84 @@ impl Default for WorkspaceLayout {
 impl WorkspaceLayout {
     /// Returns the layout configuration and `(show_left_dock, show_right_dock)` visibility for `preset`.
     #[must_use]
-    pub const fn from_preset(preset: WorkspacePreset) -> (Self, bool, bool) {
+    pub fn from_preset(preset: WorkspacePreset) -> (Self, bool, bool) {
+        let base = Self {
+            preset,
+            tool_strip_side: DockSide::Left,
+            color_side: DockSide::Left,
+            brush_side: DockSide::Left,
+            navigator_side: DockSide::Right,
+            layers_side: DockSide::Right,
+            color_collapsed: false,
+            brush_collapsed: false,
+            navigator_collapsed: false,
+            layers_collapsed: false,
+            color_floating: false,
+            brush_floating: false,
+            navigator_floating: false,
+            layers_floating: false,
+            color_hidden: false,
+            brush_hidden: false,
+            navigator_hidden: false,
+            layers_hidden: false,
+            left_dock_width: default_left_dock_width(),
+            right_dock_width: default_right_dock_width(),
+            left_split_ratio: default_left_split_ratio(),
+            right_split_ratio: default_right_split_ratio(),
+            floating_rects: BTreeMap::new(),
+            split_view: SplitViewMode::Off,
+            split_grayscale: false,
+        };
         match preset {
-            WorkspacePreset::Sai2Classic => (
-                Self {
-                    preset,
-                    tool_strip_side: DockSide::Left,
-                    color_side: DockSide::Left,
-                    brush_side: DockSide::Left,
-                    navigator_side: DockSide::Right,
-                    layers_side: DockSide::Right,
-                    color_collapsed: false,
-                    brush_collapsed: false,
-                    navigator_collapsed: false,
-                    layers_collapsed: false,
-                    split_view: SplitViewMode::Off,
-                    split_grayscale: false,
-                },
-                true,
-                true,
-            ),
+            WorkspacePreset::Sai2Classic => (base, true, true),
             WorkspacePreset::CspDualLeft => (
                 Self {
-                    preset,
-                    tool_strip_side: DockSide::Left,
-                    color_side: DockSide::Left,
-                    brush_side: DockSide::Left,
-                    navigator_side: DockSide::Right,
                     layers_side: DockSide::Left,
-                    color_collapsed: false,
-                    brush_collapsed: false,
-                    navigator_collapsed: false,
-                    layers_collapsed: false,
-                    split_view: SplitViewMode::Off,
-                    split_grayscale: false,
+                    ..base
                 },
                 true,
                 false,
             ),
             WorkspacePreset::LeftHanded => (
                 Self {
-                    preset,
                     tool_strip_side: DockSide::Right,
                     color_side: DockSide::Right,
                     brush_side: DockSide::Right,
                     navigator_side: DockSide::Left,
                     layers_side: DockSide::Left,
-                    color_collapsed: false,
-                    brush_collapsed: false,
-                    navigator_collapsed: false,
-                    layers_collapsed: false,
-                    split_view: SplitViewMode::Off,
-                    split_grayscale: false,
+                    ..base
                 },
                 true,
                 true,
             ),
-            WorkspacePreset::MinimalFocus => (
-                Self {
-                    preset,
-                    tool_strip_side: DockSide::Left,
-                    color_side: DockSide::Left,
-                    brush_side: DockSide::Left,
-                    navigator_side: DockSide::Right,
-                    layers_side: DockSide::Right,
-                    color_collapsed: false,
-                    brush_collapsed: false,
-                    navigator_collapsed: false,
-                    layers_collapsed: false,
-                    split_view: SplitViewMode::Off,
-                    split_grayscale: false,
-                },
-                false,
-                false,
-            ),
+            WorkspacePreset::MinimalFocus => (base, false, false),
         }
+    }
+
+    /// Clamps dock widths and split ratios to valid finite ranges.
+    #[must_use]
+    pub fn sanitized(mut self) -> Self {
+        self.left_dock_width = if self.left_dock_width.is_finite() {
+            self.left_dock_width.clamp(220.0, 360.0)
+        } else {
+            default_left_dock_width()
+        };
+        self.right_dock_width = if self.right_dock_width.is_finite() {
+            self.right_dock_width.clamp(240.0, 380.0)
+        } else {
+            default_right_dock_width()
+        };
+        self.left_split_ratio = if self.left_split_ratio.is_finite() {
+            self.left_split_ratio.clamp(0.18, 0.82)
+        } else {
+            default_left_split_ratio()
+        };
+        self.right_split_ratio = if self.right_split_ratio.is_finite() {
+            self.right_split_ratio.clamp(0.16, 0.78)
+        } else {
+            default_right_split_ratio()
+        };
+        self
     }
 
     #[must_use]
@@ -217,15 +346,19 @@ impl WorkspaceLayout {
         }
     }
 
+    pub fn set_panel_side(&mut self, panel: StudioPanelId, side: DockSide) {
+        match panel {
+            StudioPanelId::ColorWheel => self.color_side = side,
+            StudioPanelId::BrushProps => self.brush_side = side,
+            StudioPanelId::Navigator => self.navigator_side = side,
+            StudioPanelId::Layers => self.layers_side = side,
+        }
+    }
+
     /// Moves `panel` to the opposite dock and returns its new [`DockSide`].
     pub fn toggle_panel_side(&mut self, panel: StudioPanelId) -> DockSide {
         let next = self.panel_side(panel).opposite();
-        match panel {
-            StudioPanelId::ColorWheel => self.color_side = next,
-            StudioPanelId::BrushProps => self.brush_side = next,
-            StudioPanelId::Navigator => self.navigator_side = next,
-            StudioPanelId::Layers => self.layers_side = next,
-        }
+        self.set_panel_side(panel, next);
         next
     }
 
@@ -239,28 +372,147 @@ impl WorkspaceLayout {
         }
     }
 
-    pub fn toggle_collapsed(&mut self, panel: StudioPanelId) {
+    pub fn set_collapsed(&mut self, panel: StudioPanelId, collapsed: bool) {
         match panel {
-            StudioPanelId::ColorWheel => self.color_collapsed = !self.color_collapsed,
-            StudioPanelId::BrushProps => self.brush_collapsed = !self.brush_collapsed,
-            StudioPanelId::Navigator => self.navigator_collapsed = !self.navigator_collapsed,
-            StudioPanelId::Layers => self.layers_collapsed = !self.layers_collapsed,
+            StudioPanelId::ColorWheel => self.color_collapsed = collapsed,
+            StudioPanelId::BrushProps => self.brush_collapsed = collapsed,
+            StudioPanelId::Navigator => self.navigator_collapsed = collapsed,
+            StudioPanelId::Layers => self.layers_collapsed = collapsed,
         }
+    }
+
+    pub fn toggle_collapsed(&mut self, panel: StudioPanelId) {
+        let next = !self.is_collapsed(panel);
+        self.set_collapsed(panel, next);
+    }
+
+    #[must_use]
+    pub const fn is_floating(&self, panel: StudioPanelId) -> bool {
+        match panel {
+            StudioPanelId::ColorWheel => self.color_floating,
+            StudioPanelId::BrushProps => self.brush_floating,
+            StudioPanelId::Navigator => self.navigator_floating,
+            StudioPanelId::Layers => self.layers_floating,
+        }
+    }
+
+    pub fn set_floating(&mut self, panel: StudioPanelId, floating: bool) {
+        match panel {
+            StudioPanelId::ColorWheel => self.color_floating = floating,
+            StudioPanelId::BrushProps => self.brush_floating = floating,
+            StudioPanelId::Navigator => self.navigator_floating = floating,
+            StudioPanelId::Layers => self.layers_floating = floating,
+        }
+    }
+
+    pub fn toggle_floating(&mut self, panel: StudioPanelId) -> bool {
+        let next = !self.is_floating(panel);
+        self.set_floating(panel, next);
+        next
+    }
+
+    #[must_use]
+    pub const fn is_hidden(&self, panel: StudioPanelId) -> bool {
+        match panel {
+            StudioPanelId::ColorWheel => self.color_hidden,
+            StudioPanelId::BrushProps => self.brush_hidden,
+            StudioPanelId::Navigator => self.navigator_hidden,
+            StudioPanelId::Layers => self.layers_hidden,
+        }
+    }
+
+    pub fn set_hidden(&mut self, panel: StudioPanelId, hidden: bool) {
+        match panel {
+            StudioPanelId::ColorWheel => self.color_hidden = hidden,
+            StudioPanelId::BrushProps => self.brush_hidden = hidden,
+            StudioPanelId::Navigator => self.navigator_hidden = hidden,
+            StudioPanelId::Layers => self.layers_hidden = hidden,
+        }
+    }
+
+    pub fn toggle_hidden(&mut self, panel: StudioPanelId) -> bool {
+        let next = !self.is_hidden(panel);
+        self.set_hidden(panel, next);
+        next
     }
 
     #[must_use]
     pub fn panels_for_side(&self, side: DockSide) -> Vec<StudioPanelId> {
-        let ordered = [
-            StudioPanelId::ColorWheel,
-            StudioPanelId::BrushProps,
-            StudioPanelId::Navigator,
-            StudioPanelId::Layers,
-        ];
-        ordered
+        StudioPanelId::ALL
             .into_iter()
-            .filter(|&p| self.panel_side(p) == side)
+            .filter(|&p| self.panel_side(p) == side && !self.is_floating(p) && !self.is_hidden(p))
             .collect()
     }
+
+    #[must_use]
+    pub fn floating_panels(&self) -> Vec<StudioPanelId> {
+        StudioPanelId::ALL
+            .into_iter()
+            .filter(|&p| self.is_floating(p) && !self.is_hidden(p))
+            .collect()
+    }
+
+    pub fn dock_panel(&mut self, panel: StudioPanelId, side: DockSide) {
+        self.set_panel_side(panel, side);
+        self.set_floating(panel, false);
+        self.set_hidden(panel, false);
+        self.set_collapsed(panel, false);
+    }
+
+    #[must_use]
+    pub fn floating_rect(&self, panel: StudioPanelId) -> Option<FloatingPanelRect> {
+        self.floating_rects.get(&panel).copied()
+    }
+
+    pub fn set_floating_rect(&mut self, panel: StudioPanelId, rect: FloatingPanelRect) {
+        if rect.x.is_finite()
+            && rect.y.is_finite()
+            && rect.width.is_finite()
+            && rect.height.is_finite()
+        {
+            self.floating_rects.insert(
+                panel,
+                FloatingPanelRect {
+                    x: rect.x,
+                    y: rect.y,
+                    width: rect.width.max(160.0),
+                    height: rect.height.max(120.0),
+                },
+            );
+        }
+    }
+
+    pub fn set_dock_metrics(
+        &mut self,
+        left_width: Option<f32>,
+        right_width: Option<f32>,
+        left_split_ratio: Option<f32>,
+        right_split_ratio: Option<f32>,
+    ) {
+        if let Some(w) = left_width.filter(|v| v.is_finite()) {
+            self.left_dock_width = w.clamp(220.0, 360.0);
+        }
+        if let Some(w) = right_width.filter(|v| v.is_finite()) {
+            self.right_dock_width = w.clamp(240.0, 380.0);
+        }
+        if let Some(r) = left_split_ratio.filter(|v| v.is_finite()) {
+            self.left_split_ratio = r.clamp(0.18, 0.82);
+        }
+        if let Some(r) = right_split_ratio.filter(|v| v.is_finite()) {
+            self.right_split_ratio = r.clamp(0.16, 0.78);
+        }
+    }
+}
+
+/// User-saved named workspace layout snapshot.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CustomWorkspacePreset {
+    pub name: String,
+    pub layout: WorkspaceLayout,
+    #[serde(default = "default_true")]
+    pub show_left_dock: bool,
+    #[serde(default = "default_true")]
+    pub show_right_dock: bool,
 }
 
 const fn default_pen_button_1() -> PenButtonAction {
@@ -475,6 +727,10 @@ pub struct StudioPreferences {
     #[serde(default)]
     pub workspace_layout: WorkspaceLayout,
     #[serde(default)]
+    pub custom_workspaces: Vec<CustomWorkspacePreset>,
+    #[serde(default)]
+    pub active_custom_workspace: Option<String>,
+    #[serde(default)]
     pub window_geometry: Option<WindowGeometryPrefs>,
     #[serde(default)]
     pub left_dock_width: Option<f32>,
@@ -490,6 +746,8 @@ pub struct StudioPreferences {
     pub library_migrated: bool,
     #[serde(default)]
     pub stylus_backend: StylusBackendPref,
+    #[serde(default)]
+    pub ai_assist: AiAssistPrefs,
 }
 
 impl Default for StudioPreferences {
@@ -512,6 +770,8 @@ impl Default for StudioPreferences {
             pen_button_1: PenButtonAction::Eyedropper,
             pen_button_2: PenButtonAction::PanCanvas,
             workspace_layout: WorkspaceLayout::default(),
+            custom_workspaces: Vec::new(),
+            active_custom_workspace: None,
             window_geometry: None,
             left_dock_width: None,
             right_dock_width: None,
@@ -520,6 +780,7 @@ impl Default for StudioPreferences {
             sync_library_dir: None,
             library_migrated: false,
             stylus_backend: StylusBackendPref::Auto,
+            ai_assist: AiAssistPrefs::default(),
         }
     }
 }

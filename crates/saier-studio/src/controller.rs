@@ -1,7 +1,7 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
 use saier_brush::{
     apply_blur_dab, apply_liquify_dab, apply_mixing_dab_with_dual_tip, diffuse_watercolor_buffers,
@@ -11,10 +11,11 @@ use saier_brush::{
     rasterize_vector_strokes_to_tiles_bounded, simplify_polyline_rdp,
     split_vector_stroke_at_anchor, stamp_media_dab_with_tips_and_alpha_lock,
     touched_tile_range_for_dab, touched_tile_range_for_disk, transform_tilt_to_doc,
-    transform_vector_stroke, BrushDab, BrushPreset, BrushTextureKind, CustomBrushTip, DabGenerator,
-    DualBrushBlendMode, GlobalPressureCurve, LiquifyMode, LiquifyParams, MediaPhysicsParams,
-    PressureCurvePreset, SmudgeConfig, SmudgeState, Stabilizer, StrokePoint, StrokePredictor,
-    VectorEraseMode, VectorRasterLimits, DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+    transform_vector_stroke, try_vectorize_rgba_to_strokes, try_vectorize_tiles_to_strokes,
+    BrushDab, BrushPreset, BrushTextureKind, CustomBrushTip, DabGenerator, DualBrushBlendMode,
+    GlobalPressureCurve, LiquifyMode, LiquifyParams, MediaPhysicsParams, PressureCurvePreset,
+    SmudgeConfig, SmudgeState, Stabilizer, StrokePoint, StrokePredictor, VectorEraseMode,
+    VectorRasterLimits, VectorizeOptions, DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
 };
 use saier_command::{
     AuthorKind, CommitId, DocumentStore, KernelCommand, LiveStrokeSession, NodeKind,
@@ -33,15 +34,16 @@ use saier_scene::{
     blend_premul_pixel, build_curve_lut, composite_roi, composite_roi_split_around_layer,
     composite_roi_with_layer_override, composite_roi_with_media_override,
     composite_roi_with_overrides, compute_fill_spread_field, encoded_u8_to_linear_gamut,
-    eval_fill_spread_alpha, f32_to_u16, gamut_to_gamut_matrix, linear_to_srgb_f32,
-    linear_to_srgb_u8, mul_mat3, reencode_srgb_rgba8_to_gamut, smart_flood_fill, srgb_u8_to_linear,
-    u16_to_f32, ActiveLayerCompositeCache, AdjustmentSpec, BlendMode, ColorGamut, ColorProfile,
-    DocumentSnapshot, FillSpreadField, FloodFillParams, ImpastoLighting, LayerPaperTexture,
-    NodeContent, NodeId, OutputColorSpace, ParsedIccProfile, Rect, RectU32, RenderingIntent,
-    RulerLayerKind, RulerLayerSpec, SelectionMask, SelectionOp, SemanticMeta, SemanticRole,
-    SoftProofConfig, SoftProofProfile, TextLayerSpec, TextOrientation, TileBuffer, TileCoord,
-    TileId, TilePool, TilePoolBudget, TilePoolStats, TileSource, UnpromotedTileSource, VectorPoint,
-    VectorStroke, MEDIA_CH_GLOSS, MEDIA_CH_HEIGHT, MEDIA_CH_WETNESS, TILE_SIZE,
+    eval_fill_spread_alpha, f32_to_u16, finalize_thumbnail_accum, gamut_to_gamut_matrix,
+    linear_to_srgb_f32, linear_to_srgb_u8, mul_mat3, reencode_srgb_rgba8_to_gamut,
+    smart_flood_fill, srgb_u8_to_linear, u16_to_f32, ActiveLayerCompositeCache, AdjustmentSpec,
+    BlendMode, ColorGamut, ColorProfile, DocumentSnapshot, FillSpreadField, FloodFillParams,
+    ImpastoLighting, LayerPaperTexture, NodeContent, NodeId, OutputColorSpace, ParsedIccProfile,
+    Rect, RectU32, RenderingIntent, RulerLayerKind, RulerLayerSpec, SelectionMask, SelectionOp,
+    SemanticMeta, SemanticRole, SoftProofConfig, SoftProofProfile, TextLayerSpec, TextOrientation,
+    TileBuffer, TileCoord, TileId, TilePool, TilePoolBudget, TilePoolStats, TileSource,
+    UnpromotedTileSource, VectorPoint, VectorStroke, MEDIA_CH_GLOSS, MEDIA_CH_HEIGHT,
+    MEDIA_CH_WETNESS, TILE_SIZE,
 };
 use saier_storage::{
     canonical_file_identity, decode_image_file_to_rgba8, decode_image_file_with_icc,
@@ -59,6 +61,14 @@ use saier_timelapse::{
     TrajectoryReplayOptions,
 };
 
+use crate::ai_cleanup::{
+    compute_cleanup_roi, crop_shifted_rgba_subrect, delete_gemini_api_key,
+    extract_clean_transparent_lineart, gemini_credential_source, get_gemini_api_key,
+    set_gemini_api_key, AiAssistPrefs, AiCleanupProviderKind, BrushStyleContext, CleanupLineStyle,
+    CleanupOutput, CleanupProgress, CleanupProvider, CleanupRequest, CleanupStage,
+    CodexCleanupProvider, CredentialSource, GeminiCleanupProvider, GeminiImageSize,
+    ProposalCompareMode, SystemCurlTransport,
+};
 use crate::blender_runtime::{self, BlenderInstallation};
 use crate::bridge::{
     configured_bridge_port, BridgeDecodedSync, BridgeExportSnapshot, BridgePassKind, BridgeServer,
@@ -89,9 +99,9 @@ use crate::perspective::{
 use crate::plugin::{register_builtin_plugins, PluginHost, PluginManifest, PluginRegistry};
 use crate::prefs::{
     autosave_dir, autosave_project_path, default_local_library_dir, recent_paths_equal,
-    recent_thumbnail_key, recent_thumbnails_dir, updates_cache_dir, DockSide, PenButtonAction,
-    RecentArtworkEntry, SplitViewMode, StudioPanelId, StudioPreferences, StylusBackendPref,
-    WindowGeometryPrefs, WorkspaceLayout, WorkspacePreset,
+    recent_thumbnail_key, recent_thumbnails_dir, updates_cache_dir, CustomWorkspacePreset,
+    DockSide, FloatingPanelRect, PenButtonAction, RecentArtworkEntry, SplitViewMode, StudioPanelId,
+    StudioPreferences, StylusBackendPref, WindowGeometryPrefs, WorkspaceLayout, WorkspacePreset,
 };
 use crate::rulers::{
     apply_ruler_handle_drag, build_ruler_guide_rays_doc, compute_ruler_handles_doc,
@@ -352,6 +362,7 @@ pub enum ActivePopover {
     Actions,
     PluginsAndKeys,
     BlenderBridge,
+    AiCleanup,
     Shortcuts,
     About,
     Welcome,
@@ -641,6 +652,8 @@ pub struct StudioViewModel {
     pub show_right_dock: bool,
     pub show_layers_panel: bool,
     pub workspace_layout: WorkspaceLayout,
+    pub custom_workspaces: Vec<String>,
+    pub active_custom_workspace: Option<String>,
     pub active_popover: ActivePopover,
     pub timelapse_frames: usize,
     pub timelapse_bytes: usize,
@@ -659,6 +672,24 @@ pub struct StudioViewModel {
     pub proposal_opacity: f32,
     pub proposal_split_mode: bool,
     pub proposal_split_x: f32,
+    pub ai_assist: AiAssistPrefs,
+    pub ai_gemini_key_source: CredentialSource,
+    pub proposal_compare_mode: ProposalCompareMode,
+    pub ai_cleanup_running: bool,
+    pub ai_cleanup_stage: Option<CleanupStage>,
+    pub ai_cleanup_status_text: Option<String>,
+    pub ai_cleanup_roi: Option<RectU32>,
+    pub ai_cleanup_error: Option<String>,
+    pub proposal_is_ai_cleanup: bool,
+    pub proposal_is_vector: bool,
+    pub proposal_had_native_alpha: bool,
+    pub proposal_force_luma_alpha: bool,
+    pub proposal_nudge_x: i32,
+    pub proposal_nudge_y: i32,
+    pub proposal_auto_offset: (i32, i32),
+    pub proposal_notes: Option<String>,
+    pub proposal_inking_anim_progress: Option<f32>,
+    pub proposal_vector_stroke_count: usize,
     pub layers: Vec<LayerItemView>,
     pub active_layer: Option<LayerItemView>,
     pub status_message: String,
@@ -1178,6 +1209,39 @@ pub enum StudioAction {
     ProposalAccept,
     ProposalFork,
     ProposalReject,
+    SetAiAssistEnabled(bool),
+    SetAiCleanupProvider(AiCleanupProviderKind),
+    SetAiGeminiModel(String),
+    SetAiGeminiBaseUrl(String),
+    SetAiGeminiImageSize(GeminiImageSize),
+    SetAiGeminiThinking(bool),
+    SetAiCodexModel(String),
+    SetAiCodexExecutable(String),
+    SetAiLineStyle(CleanupLineStyle),
+    SetAiAutoAlign(bool),
+    SetAiShowInkingAnimation(bool),
+    SetAiTimelapseRecordStrokes(bool),
+    AcknowledgeAiPrivacy,
+    SaveGeminiApiKey(String),
+    DeleteGeminiApiKey,
+    RefreshAiCredentialStatus,
+    StartAiLineartCleanup {
+        prompt: String,
+        style: Option<CleanupLineStyle>,
+        provider: Option<AiCleanupProviderKind>,
+    },
+    CancelAiLineartCleanup,
+    ProposalSetCompareMode(ProposalCompareMode),
+    ProposalNudgeOffset {
+        dx: i32,
+        dy: i32,
+    },
+    ProposalResetOffset,
+    ProposalSetForceLumaAlpha(bool),
+    ProposalVectorizeWithCurrentBrush,
+    ProposalReplayInkingAnimation,
+    ProposalSkipInkingAnimation,
+    VectorizeActiveLayer,
     AddRasterLayer,
     AddVectorLayer,
     AddGroupLayer,
@@ -1383,8 +1447,40 @@ pub enum StudioAction {
         action: PenButtonAction,
     },
     SetWorkspacePreset(WorkspacePreset),
+    SetDockVisibility {
+        left: Option<bool>,
+        right: Option<bool>,
+    },
     TogglePanelSide(StudioPanelId),
+    DockPanelToSide {
+        panel: StudioPanelId,
+        side: DockSide,
+    },
     TogglePanelCollapsed(StudioPanelId),
+    SetPanelFloating {
+        panel: StudioPanelId,
+        floating: bool,
+    },
+    TogglePanelFloating(StudioPanelId),
+    SetPanelHidden {
+        panel: StudioPanelId,
+        hidden: bool,
+    },
+    TogglePanelHidden(StudioPanelId),
+    SetDockMetrics {
+        left_width: Option<f32>,
+        right_width: Option<f32>,
+        left_split_ratio: Option<f32>,
+        right_split_ratio: Option<f32>,
+    },
+    SetFloatingPanelRect {
+        panel: StudioPanelId,
+        rect: FloatingPanelRect,
+    },
+    SaveCustomWorkspace(String),
+    ApplyCustomWorkspace(String),
+    DeleteCustomWorkspace(String),
+    ResetWorkspaceLayout,
     SetSplitViewMode(SplitViewMode),
     ToggleSplitGrayscale,
     SetOnboardingStep(u8),
@@ -1525,6 +1621,65 @@ struct BgJobResult {
     message: String,
     refresh_backend: bool,
     refresh_blender: bool,
+}
+
+enum AiCleanupEvent {
+    Progress(CleanupProgress),
+    Completed {
+        output: CleanupOutput,
+        core_roi: RectU32,
+        source_layer_id: NodeId,
+    },
+    Failed(String),
+    Cancelled,
+}
+
+struct AiCleanupJob {
+    rx: mpsc::Receiver<AiCleanupEvent>,
+    cancel: Arc<AtomicBool>,
+    origin_document_generation: u64,
+    selection_coverage: Option<Vec<u8>>,
+    roi: RectU32,
+    stage: Option<CleanupStage>,
+    status_text: Option<String>,
+}
+
+impl Drop for AiCleanupJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+struct ActiveAiProposalMeta {
+    proposal_layer_id: NodeId,
+    source_layer_id: NodeId,
+    core_roi: RectU32,
+    selection_coverage: Option<Vec<u8>>,
+    raw_context_rgba: Option<Vec<u8>>,
+    context_w: u32,
+    context_h: u32,
+    core_offset_x: u32,
+    core_offset_y: u32,
+    had_native_alpha: bool,
+    force_luma_alpha: bool,
+    auto_offset: (i32, i32),
+    nudge_x: i32,
+    nudge_y: i32,
+    vector_strokes: Vec<VectorStroke>,
+    is_vector: bool,
+    notes: Option<String>,
+}
+
+struct InkingReplayState {
+    proposal_layer_id: NodeId,
+    full_strokes: Vec<VectorStroke>,
+    /// Transient preview tiles rendered during stroke-by-stroke playback so intermediate
+    /// animation frames never create commits or bloat saved `.saier` project history.
+    preview_tiles: HashMap<TileCoord, TileBuffer>,
+    elapsed_secs: f32,
+    duration_secs: f32,
+    last_rendered_count: usize,
+    last_partial_bucket: usize,
 }
 
 fn make_fresh_timelapse(enabled: bool) -> Arc<TimelapseRecorder> {
@@ -3121,6 +3276,8 @@ pub struct StudioController {
     show_left_dock: bool,
     show_right_dock: bool,
     workspace_layout: WorkspaceLayout,
+    custom_workspaces: Vec<CustomWorkspacePreset>,
+    active_custom_workspace: Option<String>,
     active_popover: ActivePopover,
     cursor_screen_pos: Option<[f32; 2]>,
     eyedropper_loupe: Option<([f32; 2], [f32; 4])>,
@@ -3186,6 +3343,14 @@ pub struct StudioController {
     proposal_opacity: f32,
     proposal_split_mode: bool,
     proposal_split_x: f32,
+    proposal_compare_mode: ProposalCompareMode,
+    ai_assist: AiAssistPrefs,
+    ai_gemini_key_source: CredentialSource,
+    ai_cleanup_job: Option<AiCleanupJob>,
+    ai_cleanup_last_error: Option<String>,
+    ai_proposal_meta: Option<ActiveAiProposalMeta>,
+    inking_replay: Option<InkingReplayState>,
+    next_proposal_seq: u64,
     selection: SelectionMask,
     selection_op: SelectionOp,
     selection_loops_doc: Vec<Vec<[f32; 2]>>,
@@ -3588,6 +3753,8 @@ impl StudioController {
             show_left_dock: true,
             show_right_dock: true,
             workspace_layout: WorkspaceLayout::default(),
+            custom_workspaces: Vec::new(),
+            active_custom_workspace: None,
             active_popover: ActivePopover::None,
             cursor_screen_pos: None,
             eyedropper_loupe: None,
@@ -3653,6 +3820,14 @@ impl StudioController {
             proposal_opacity: 0.7,
             proposal_split_mode: false,
             proposal_split_x: 0.5,
+            proposal_compare_mode: ProposalCompareMode::Overlay,
+            ai_assist: AiAssistPrefs::default(),
+            ai_gemini_key_source: CredentialSource::None,
+            ai_cleanup_job: None,
+            ai_cleanup_last_error: None,
+            ai_proposal_meta: None,
+            inking_replay: None,
+            next_proposal_seq: 1,
             selection: SelectionMask::new_empty(CANVAS_W, CANVAS_H),
             selection_op: SelectionOp::Replace,
             selection_loops_doc: Vec::new(),
@@ -3873,6 +4048,9 @@ impl StudioController {
     }
 
     fn bump_document_generation(&mut self) -> u64 {
+        self.ai_cleanup_job = None;
+        self.inking_replay = None;
+        self.ai_proposal_meta = None;
         let gen_id = self.next_document_generation;
         self.next_document_generation = self.next_document_generation.saturating_add(1);
         self.document_generation = gen_id;
@@ -3950,10 +4128,10 @@ impl StudioController {
             0.0
         };
         if self.show_left_dock {
-            left_inset += self.left_dock_width.unwrap_or(252.0).clamp(224.0, 340.0);
+            left_inset += self.workspace_layout.left_dock_width;
         }
         if self.show_right_dock {
-            right_inset += self.right_dock_width.unwrap_or(276.0).clamp(248.0, 360.0);
+            right_inset += self.workspace_layout.right_dock_width;
         }
         if self.workspace_layout.split_view != SplitViewMode::Off {
             if self.workspace_layout.tool_strip_side == DockSide::Right {
@@ -5909,6 +6087,9 @@ impl StudioController {
                 }
             }
         }
+        if self.poll_ai_cleanup_job() {
+            changed = true;
+        }
         changed
     }
 
@@ -6501,33 +6682,111 @@ impl StudioController {
         self.router.store()
     }
 
-    /// Renders active proposal pixels if an AI proposal branch is open.
+    /// Renders active proposal pixels if an AI proposal branch is open, bounded safely
+    /// to avoid giant dense allocations on large tiled canvases.
     #[must_use]
     pub fn composite_proposal_rgba(&self) -> Option<Vec<u8>> {
+        let (tw, th) = if (u64::from(self.canvas_w) * u64::from(self.canvas_h)) <= 16_777_216 {
+            (self.canvas_w, self.canvas_h)
+        } else {
+            compute_overview_dimensions(self.canvas_w, self.canvas_h, OVERVIEW_MAX_DIM)
+        };
+        self.composite_proposal_rgba_for_size(tw, th)
+    }
+
+    /// Renders active proposal pixels directly into a bounded `(target_w, target_h)` RGBA8 buffer
+    /// matching the GPU proposal/overview texture size (`O(target_w * target_h)` memory).
+    #[must_use]
+    pub fn composite_proposal_rgba_for_size(
+        &self,
+        target_w: u32,
+        target_h: u32,
+    ) -> Option<Vec<u8>> {
+        const MAX_PROPOSAL_PREVIEW_PIXELS: u64 = 16_777_216;
         let pid = self.active_proposal_id.as_ref()?;
         let branch = format!("proposal/{pid}");
-        let snap = self.router.store().snapshot(&branch).ok()?;
+        let mut snap = self.router.store().snapshot(&branch).ok()?;
+        let pool = self.router.store().pool();
+
+        let (tw, th) = if target_w == 0 || target_h == 0 {
+            return None;
+        } else if u64::from(target_w).saturating_mul(u64::from(target_h))
+            > MAX_PROPOSAL_PREVIEW_PIXELS
+        {
+            compute_overview_dimensions(target_w, target_h, OVERVIEW_MAX_DIM)
+        } else {
+            (target_w, target_h)
+        };
+
+        let is_exact_canvas = tw == self.canvas_w && th == self.canvas_h;
+        let replay_override = self
+            .inking_replay
+            .as_ref()
+            .map(|r| (r.proposal_layer_id, &r.preview_tiles));
+
+        // A replay replaces the committed vector cache. The ordinary live-stroke
+        // compositor treats an override as a patch and falls back to committed tiles.
+        if let Some((layer_id, _)) = replay_override {
+            if let Some(node) = Arc::make_mut(&mut snap.nodes).get_mut(&layer_id) {
+                if let NodeContent::Vector { cached_tiles, .. } = &mut Arc::make_mut(node).content {
+                    *cached_tiles = Arc::default();
+                }
+            }
+        }
+        if self.proposal_compare_mode == ProposalCompareMode::RedBlue {
+            if let Some(meta) = &self.ai_proposal_meta {
+                let root = Arc::make_mut(&mut snap.nodes).get_mut(&snap.root_id)?;
+                Arc::make_mut(root).children = vec![meta.proposal_layer_id];
+                if is_exact_canvas {
+                    return Some(composite_roi_with_layer_override(
+                        &snap,
+                        pool,
+                        RectU32::new(0, 0, self.canvas_w, self.canvas_h),
+                        replay_override,
+                    ));
+                }
+            }
+        }
+
+        if !is_exact_canvas {
+            return Some(Self::composite_proposal_overview(
+                &snap,
+                pool,
+                tw,
+                th,
+                replay_override,
+            ));
+        }
+
+        let roi = RectU32::new(0, 0, self.canvas_w, self.canvas_h);
+        if let Some((layer_id, tiles)) = replay_override {
+            let mut rgba =
+                composite_roi_with_layer_override(&snap, pool, roi, Some((layer_id, tiles)));
+            if self.animation.enabled && self.animation.onion_skin_enabled {
+                self.blend_onion_skin_overlay(&snap, &mut rgba);
+            }
+            return Some(rgba);
+        }
         if let Some(session) = &self.live_session {
             if session.is_mask_mode() {
                 return Some(composite_roi_with_overrides(
                     &snap,
-                    self.router.store().pool(),
-                    RectU32::new(0, 0, self.canvas_w, self.canvas_h),
+                    pool,
+                    roi,
                     None,
                     Some((session.layer_id, session.scratch_tiles())),
                 ));
             }
         }
         if let Some(te) = &self.text_edit {
-            let roi = RectU32::new(0, 0, self.canvas_w, self.canvas_h);
             let mut rgba = if te.created_new {
-                let mut base = composite_roi(&snap, self.router.store().pool(), roi);
+                let mut base = composite_roi(&snap, pool, roi);
                 overlay_provisional_tiles_over_rgba(&te.preview_tiles, roi, &mut base);
                 base
             } else {
                 composite_roi_with_layer_override(
                     &snap,
-                    self.router.store().pool(),
+                    pool,
                     roi,
                     Some((te.layer_id, &te.preview_tiles)),
                 )
@@ -6543,8 +6802,8 @@ impl StudioController {
             {
                 let mut rgba = composite_roi_with_layer_override(
                     &snap,
-                    self.router.store().pool(),
-                    RectU32::new(0, 0, self.canvas_w, self.canvas_h),
+                    pool,
+                    roi,
                     Some((fp.layer_id, &fp.override_tiles)),
                 );
                 if self.animation.enabled && self.animation.onion_skin_enabled {
@@ -6553,17 +6812,186 @@ impl StudioController {
                 return Some(rgba);
             }
         }
-        Some(composite_roi(
-            &snap,
-            self.router.store().pool(),
-            RectU32::new(0, 0, self.canvas_w, self.canvas_h),
-        ))
-        .map(|mut rgba| {
+        Some(composite_roi(&snap, pool, roi)).map(|mut rgba| {
             if self.animation.enabled && self.animation.onion_skin_enabled {
                 self.blend_onion_skin_overlay(&snap, &mut rgba);
             }
             rgba
         })
+    }
+
+    fn composite_proposal_overview(
+        snap: &DocumentSnapshot,
+        pool: &TilePool,
+        width: u32,
+        height: u32,
+        replay: Option<(NodeId, &HashMap<TileCoord, TileBuffer>)>,
+    ) -> Vec<u8> {
+        let (canvas_w, canvas_h) = snap.canvas_size;
+        let mut accum = vec![[0.0_f32; 4]; width as usize * height as usize];
+        if canvas_w == 0 || canvas_h == 0 {
+            return finalize_thumbnail_accum(&accum);
+        }
+        let scale_x = f64::from(width) / f64::from(canvas_w);
+        let scale_y = f64::from(height) / f64::from(canvas_h);
+
+        // Collect only source tiles that can contribute alpha. Composite each tile
+        // through the scene renderer so masks, clipping, and layer blends are applied
+        // before each source pixel contributes its area to the overview.
+        let mut can_cache_solid_tiles = true;
+        let mut tile_maps = Vec::new();
+        let mut coords = BTreeSet::new();
+        let mut pending = vec![snap.root_id];
+        while let Some(id) = pending.pop() {
+            let Some(node) = snap.node(id) else { continue };
+            if !node.visible || node.opacity <= 0.0 {
+                continue;
+            }
+            pending.extend(node.children.iter().copied());
+            can_cache_solid_tiles &= node.transform.is_identity()
+                && !(matches!(node.content, NodeContent::Group)
+                    && node.mask_enabled
+                    && node.mask_tiles.is_some())
+                && node.watercolor_fringe <= 0.001
+                && !node
+                    .paper_texture
+                    .as_ref()
+                    .is_some_and(|texture| texture.is_active())
+                && !(snap.impasto_lighting.is_active() && node.media_tiles.is_some())
+                && !matches!(node.content, NodeContent::Adjustment(_));
+            if let Some(tiles) = node.tiles() {
+                tile_maps.push((id, tiles));
+            }
+            let stored = node
+                .tiles()
+                .into_iter()
+                .flat_map(|tiles| tiles.keys().copied());
+            let overrides = replay
+                .filter(|(layer, _)| *layer == id)
+                .into_iter()
+                .flat_map(|(_, tiles)| tiles.keys().copied());
+            for coord in stored.chain(overrides) {
+                if node.transform.is_identity() {
+                    coords.insert(coord);
+                    continue;
+                }
+                let (x, y) = coord.pixel_origin();
+                let size = TILE_SIZE as f32;
+                // Bilinear sampling can contribute just outside the source tile.
+                let (x0, y0, x1, y1) = [
+                    (-1.0, -1.0),
+                    (size + 1.0, -1.0),
+                    (-1.0, size + 1.0),
+                    (size + 1.0, size + 1.0),
+                ]
+                .into_iter()
+                .map(|(dx, dy)| node.transform.transform_point(x as f32 + dx, y as f32 + dy))
+                .fold(
+                    (
+                        f32::INFINITY,
+                        f32::INFINITY,
+                        f32::NEG_INFINITY,
+                        f32::NEG_INFINITY,
+                    ),
+                    |(x0, y0, x1, y1), (x, y)| (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
+                );
+                let min_tx = (x0.floor().clamp(0.0, canvas_w as f32) as u32 / TILE_SIZE) as i32;
+                let min_ty = (y0.floor().clamp(0.0, canvas_h as f32) as u32 / TILE_SIZE) as i32;
+                let max_tx =
+                    (x1.ceil().clamp(0.0, canvas_w as f32) as u32).div_ceil(TILE_SIZE) as i32;
+                let max_ty =
+                    (y1.ceil().clamp(0.0, canvas_h as f32) as u32).div_ceil(TILE_SIZE) as i32;
+                for ty in min_ty..max_ty {
+                    for tx in min_tx..max_tx {
+                        coords.insert(TileCoord { x: tx, y: ty });
+                    }
+                }
+            }
+        }
+
+        let mut solid_tiles = HashMap::new();
+        let mut accumulate = |rect: RectU32, pixel: [u8; 4]| {
+            if pixel[3] == 0 {
+                return;
+            }
+            let x0 = f64::from(rect.x) * scale_x;
+            let x1 = f64::from(rect.x + rect.width) * scale_x;
+            let y0 = f64::from(rect.y) * scale_y;
+            let y1 = f64::from(rect.y + rect.height) * scale_y;
+            let alpha = f32::from(pixel[3]) / 255.0;
+            let rgb = [pixel[0], pixel[1], pixel[2]].map(srgb_u8_to_linear);
+            for dy in y0.floor() as u32..(y1.ceil() as u32).min(height) {
+                let wy = y1.min(f64::from(dy + 1)) - y0.max(f64::from(dy));
+                for dx in x0.floor() as u32..(x1.ceil() as u32).min(width) {
+                    let wx = x1.min(f64::from(dx + 1)) - x0.max(f64::from(dx));
+                    let weight = alpha * (wx * wy) as f32;
+                    let out = &mut accum[dy as usize * width as usize + dx as usize];
+                    for (out, channel) in out[..3].iter_mut().zip(rgb) {
+                        *out += channel * weight;
+                    }
+                    out[3] += weight;
+                }
+            }
+        };
+        for coord in coords {
+            let (x, y) = coord.pixel_origin();
+            if x < 0 || y < 0 || x as u32 >= canvas_w || y as u32 >= canvas_h {
+                continue;
+            }
+            let (x, y) = (x as u32, y as u32);
+            let tile_w = TILE_SIZE.min(canvas_w - x);
+            let tile_h = TILE_SIZE.min(canvas_h - y);
+
+            // Paper commonly reuses one opaque tile across the entire canvas.
+            // Compute a solid tile's scene color once and cover its entire area.
+            if can_cache_solid_tiles && replay.is_none_or(|(_, tiles)| !tiles.contains_key(&coord))
+            {
+                let mut sources = tile_maps
+                    .iter()
+                    .filter_map(|(id, tiles)| tiles.get(&coord).copied().map(|tile| (*id, tile)));
+                if let (Some(key), None) = (sources.next(), sources.next()) {
+                    let solid = *solid_tiles.entry(key).or_insert_with(|| {
+                        let node = snap.node(key.0)?;
+                        if node.mask_enabled && node.mask_tiles.is_some() {
+                            return None;
+                        }
+                        let tile = pool.get(key.1)?;
+                        let pixels = tile.as_pixels();
+                        if !pixels.iter().all(|pixel| *pixel == pixels[0]) {
+                            return None;
+                        }
+                        let rgba = composite_roi(snap, pool, RectU32::new(x, y, 1, 1));
+                        rgba.try_into().ok()
+                    });
+                    if let Some(pixel) = solid {
+                        accumulate(RectU32::new(x, y, tile_w, tile_h), pixel);
+                        continue;
+                    }
+                }
+            }
+
+            // A one-pixel halo preserves scene effects that read neighboring pixels.
+            // Half-tile bands stay below the compositor's per-call thread threshold.
+            for row in (0..tile_h).step_by(TILE_SIZE as usize / 2) {
+                let band_y = y + row;
+                let band_h = (TILE_SIZE / 2).min(tile_h - row);
+                let left = x.saturating_sub(1);
+                let top = band_y.saturating_sub(1);
+                let right = (x + tile_w + 1).min(canvas_w);
+                let bottom = (band_y + band_h + 1).min(canvas_h);
+                let roi = RectU32::new(left, top, right - left, bottom - top);
+                let rgba = composite_roi_with_layer_override(snap, pool, roi, replay);
+                let pixels = rgba.as_chunks::<4>().0;
+                for py in band_y..band_y + band_h {
+                    let offset = ((py - top) * roi.width + x - left) as usize;
+                    for (dx, &pixel) in pixels[offset..offset + tile_w as usize].iter().enumerate()
+                    {
+                        accumulate(RectU32::new(x + dx as u32, py, 1, 1), pixel);
+                    }
+                }
+            }
+        }
+        finalize_thumbnail_accum(&accum)
     }
 
     /// Builds GPU present uniforms for the current viewport state.
@@ -6575,12 +7003,23 @@ impl StudioController {
             pan: self.pan,
             zoom: self.zoom,
             proposal_opacity: self.proposal_opacity,
-            split_x: if self.proposal_split_mode {
+            split_x: if self.active_proposal_id.is_some()
+                && self.proposal_compare_mode == ProposalCompareMode::Split
+            {
                 self.proposal_split_x
             } else {
                 -1.0
             },
-            show_proposal: u32::from(self.active_proposal_id.is_some()),
+            show_proposal: if self.active_proposal_id.is_some() {
+                match self.proposal_compare_mode {
+                    ProposalCompareMode::RedBlue => saier_gpu::PROPOSAL_MODE_RED_BLUE,
+                    ProposalCompareMode::Overlay | ProposalCompareMode::Split => {
+                        saier_gpu::PROPOSAL_MODE_NORMAL
+                    }
+                }
+            } else {
+                saier_gpu::PROPOSAL_MODE_OFF
+            },
             dark_theme: u32::from(self.themes.active().is_dark),
             rotation_rad: self.rotation_rad,
             flip_h: u32::from(self.flip_h),
@@ -7195,6 +7634,12 @@ impl StudioController {
             show_right_dock: self.show_right_dock,
             show_layers_panel: self.show_right_dock,
             workspace_layout: self.workspace_layout.clone(),
+            custom_workspaces: self
+                .custom_workspaces
+                .iter()
+                .map(|c| c.name.clone())
+                .collect(),
+            active_custom_workspace: self.active_custom_workspace.clone(),
             active_popover: self.active_popover,
             timelapse_frames: tl.recorded_frames,
             timelapse_bytes: tl.compressed_bytes,
@@ -7211,8 +7656,47 @@ impl StudioController {
             background_job_label: self.bg_job_label.clone(),
             active_proposal_id: self.active_proposal_id.clone(),
             proposal_opacity: self.proposal_opacity,
-            proposal_split_mode: self.proposal_split_mode,
+            proposal_split_mode: self.proposal_compare_mode == ProposalCompareMode::Split,
             proposal_split_x: self.proposal_split_x,
+            ai_assist: self.ai_assist.clone(),
+            ai_gemini_key_source: self.ai_gemini_key_source,
+            proposal_compare_mode: self.proposal_compare_mode,
+            ai_cleanup_running: self.ai_cleanup_job.is_some(),
+            ai_cleanup_stage: self.ai_cleanup_job.as_ref().and_then(|j| j.stage),
+            ai_cleanup_status_text: self
+                .ai_cleanup_job
+                .as_ref()
+                .and_then(|j| j.status_text.clone()),
+            ai_cleanup_roi: self.ai_cleanup_job.as_ref().map(|j| j.roi),
+            ai_cleanup_error: self.ai_cleanup_last_error.clone(),
+            proposal_is_ai_cleanup: self.ai_proposal_meta.is_some(),
+            proposal_is_vector: self.ai_proposal_meta.as_ref().is_some_and(|m| m.is_vector),
+            proposal_had_native_alpha: self
+                .ai_proposal_meta
+                .as_ref()
+                .is_some_and(|m| m.had_native_alpha),
+            proposal_force_luma_alpha: self
+                .ai_proposal_meta
+                .as_ref()
+                .is_some_and(|m| m.force_luma_alpha),
+            proposal_nudge_x: self.ai_proposal_meta.as_ref().map_or(0, |m| m.nudge_x),
+            proposal_nudge_y: self.ai_proposal_meta.as_ref().map_or(0, |m| m.nudge_y),
+            proposal_auto_offset: self
+                .ai_proposal_meta
+                .as_ref()
+                .map_or((0, 0), |m| m.auto_offset),
+            proposal_notes: self.ai_proposal_meta.as_ref().and_then(|m| m.notes.clone()),
+            proposal_inking_anim_progress: self.inking_replay.as_ref().map(|r| {
+                if r.duration_secs > 1e-6 {
+                    (r.elapsed_secs / r.duration_secs).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                }
+            }),
+            proposal_vector_stroke_count: self
+                .ai_proposal_meta
+                .as_ref()
+                .map_or(0, |m| m.vector_strokes.len()),
             layers,
             active_layer: active_layer_view,
             status_message: self.status_message.clone(),
@@ -8326,6 +8810,7 @@ impl StudioController {
                     }
                     self.hovered_ruler_handle = None;
                     self.preview_impasto_lighting = None;
+                    self.invalidate_cleanup_after_history_step(undone_head);
                     if let Some(cid) = undone_head {
                         let removed = self.trajectory.remove_by_commit_id(cid.0);
                         if !removed.is_empty() {
@@ -8368,6 +8853,7 @@ impl StudioController {
                         }
                     }
                     let new_head = self.router.store().head_commit_id("main").ok();
+                    self.invalidate_cleanup_after_history_step(new_head);
                     let leader_after = self
                         .router
                         .store()
@@ -8537,6 +9023,11 @@ impl StudioController {
                 } else {
                     if pop == ActivePopover::Welcome {
                         self.hydrate_recent_thumbnails();
+                    } else if matches!(
+                        pop,
+                        ActivePopover::PluginsAndKeys | ActivePopover::AiCleanup
+                    ) {
+                        self.ai_gemini_key_source = gemini_credential_source();
                     }
                     pop
                 };
@@ -9575,56 +10066,152 @@ impl StudioController {
             }
             StudioAction::TriggerDemoAiProposal => self.trigger_demo_ai_proposal(),
             StudioAction::ProposalSetOpacity(a) => self.proposal_opacity = a.clamp(0.0, 1.0),
-            StudioAction::ProposalSetSplitMode(on) => self.proposal_split_mode = on,
+            StudioAction::ProposalSetSplitMode(on) => {
+                self.proposal_compare_mode = if on {
+                    ProposalCompareMode::Split
+                } else {
+                    ProposalCompareMode::Overlay
+                };
+                self.proposal_split_mode = on;
+                self.proposal_dirty = true;
+            }
             StudioAction::ProposalSetSplitX(x) => self.proposal_split_x = x.clamp(0.05, 0.95),
-            StudioAction::ProposalAccept => {
-                if let Some(pid) = self.active_proposal_id.take() {
-                    let _ = self.router.dispatch(
-                        "proposal_commit",
-                        serde_json::json!({
-                            "proposal_id": pid,
-                            "strategy": "FailOnConflict"
-                        }),
-                    );
-                    self.committed_dirty = true;
-                    self.refresh_layer_thumbnails();
+            StudioAction::ProposalAccept => self.accept_active_proposal(),
+            StudioAction::ProposalFork => self.fork_active_proposal(),
+            StudioAction::ProposalReject => self.reject_active_proposal(),
+            StudioAction::SetAiAssistEnabled(on) => {
+                self.ai_assist.enabled = on;
+                if on && self.ai_gemini_key_source == CredentialSource::None {
+                    self.ai_gemini_key_source = gemini_credential_source();
+                }
+                self.persist_ai_preferences();
+            }
+            StudioAction::SetAiCleanupProvider(p) => {
+                self.ai_assist.provider = p;
+                self.persist_ai_preferences();
+            }
+            StudioAction::SetAiGeminiModel(m) => {
+                self.ai_assist.gemini_model = m.trim().to_owned();
+                self.persist_ai_preferences();
+            }
+            StudioAction::SetAiGeminiBaseUrl(u) => {
+                self.ai_assist.gemini_base_url = u.trim().to_owned();
+                self.persist_ai_preferences();
+            }
+            StudioAction::SetAiGeminiImageSize(sz) => {
+                self.ai_assist.gemini_image_size = sz;
+                self.persist_ai_preferences();
+            }
+            StudioAction::SetAiGeminiThinking(on) => {
+                self.ai_assist.gemini_thinking = on;
+                self.persist_ai_preferences();
+            }
+            StudioAction::SetAiCodexModel(m) => {
+                self.ai_assist.codex_model = m.trim().to_owned();
+                self.persist_ai_preferences();
+            }
+            StudioAction::SetAiCodexExecutable(exe) => {
+                self.ai_assist.codex_executable = exe.trim().to_owned();
+                self.persist_ai_preferences();
+            }
+            StudioAction::SetAiLineStyle(style) => {
+                self.ai_assist.line_style = style;
+                self.persist_ai_preferences();
+            }
+            StudioAction::SetAiAutoAlign(on) => {
+                self.ai_assist.auto_align = on;
+                self.persist_ai_preferences();
+            }
+            StudioAction::SetAiShowInkingAnimation(on) => {
+                self.ai_assist.show_inking_animation = on;
+                self.persist_ai_preferences();
+            }
+            StudioAction::SetAiTimelapseRecordStrokes(on) => {
+                self.ai_assist.timelapse_record_strokes = on;
+                self.persist_ai_preferences();
+            }
+            StudioAction::AcknowledgeAiPrivacy => {
+                self.ai_assist.privacy_acknowledged = true;
+                self.persist_ai_preferences();
+            }
+            StudioAction::SaveGeminiApiKey(key) => match set_gemini_api_key(&key) {
+                Ok(()) => {
+                    self.ai_gemini_key_source = gemini_credential_source();
+                    self.ai_cleanup_last_error = None;
                     self.status_message = loc
                         .pick(
-                            "AI 提案已原子合并至主画布 (Ctrl/Cmd+Z 可一键撤回)",
-                            "AI proposal merged (Cmd/Ctrl+Z to undo)",
+                            "已安全保存 Gemini API 密钥到系统凭据库",
+                            "Saved Gemini API key to OS credential store",
                         )
                         .to_owned();
                 }
-            }
-            StudioAction::ProposalFork => {
-                if let Some(pid) = self.active_proposal_id.take() {
-                    let _ = self.router.dispatch(
-                        "proposal_commit",
-                        serde_json::json!({
-                            "proposal_id": pid,
-                            "strategy": "ForkConflictingLayerToAiDraft"
-                        }),
-                    );
-                    self.committed_dirty = true;
-                    self.refresh_layer_thumbnails();
+                Err(err) => {
+                    self.status_message = err;
+                }
+            },
+            StudioAction::DeleteGeminiApiKey => match delete_gemini_api_key() {
+                Ok(()) => {
+                    self.ai_gemini_key_source = gemini_credential_source();
                     self.status_message = loc
                         .pick(
-                            "AI 提案已安全分叉为 AI 草稿层",
-                            "AI proposal forked as AI Draft layer",
+                            "已从系统凭据库移除 Gemini API 密钥",
+                            "Removed Gemini API key from OS credential store",
                         )
                         .to_owned();
                 }
-            }
-            StudioAction::ProposalReject => {
-                if let Some(pid) = self.active_proposal_id.take() {
-                    let _ = self.router.dispatch(
-                        "proposal_discard",
-                        serde_json::json!({ "proposal_id": pid }),
-                    );
-                    self.status_message = loc
-                        .pick("已放弃 AI 提案并回收孤立瓦片", "Discarded AI proposal")
-                        .to_owned();
+                Err(err) => {
+                    self.status_message = err;
                 }
+            },
+            StudioAction::RefreshAiCredentialStatus => {
+                self.ai_gemini_key_source = gemini_credential_source();
+            }
+            StudioAction::StartAiLineartCleanup {
+                prompt,
+                style,
+                provider,
+            } => {
+                self.start_ai_lineart_cleanup(prompt, style, provider);
+            }
+            StudioAction::CancelAiLineartCleanup => {
+                self.cancel_ai_lineart_cleanup();
+            }
+            StudioAction::ProposalSetCompareMode(mode) => {
+                self.proposal_compare_mode = mode;
+                self.proposal_split_mode = mode == ProposalCompareMode::Split;
+                self.proposal_dirty = true;
+            }
+            StudioAction::ProposalNudgeOffset { dx, dy } => {
+                if let Some(meta) = self.ai_proposal_meta.as_mut() {
+                    meta.nudge_x = meta.nudge_x.saturating_add(dx);
+                    meta.nudge_y = meta.nudge_y.saturating_add(dy);
+                    self.reapply_ai_raster_proposal();
+                }
+            }
+            StudioAction::ProposalResetOffset => {
+                if let Some(meta) = self.ai_proposal_meta.as_mut() {
+                    meta.nudge_x = 0;
+                    meta.nudge_y = 0;
+                    self.reapply_ai_raster_proposal();
+                }
+            }
+            StudioAction::ProposalSetForceLumaAlpha(force) => {
+                if let Some(meta) = self.ai_proposal_meta.as_mut() {
+                    meta.force_luma_alpha = force;
+                    self.reapply_ai_raster_proposal();
+                }
+            }
+            StudioAction::ProposalVectorizeWithCurrentBrush => {
+                self.vectorize_proposal_with_current_brush();
+            }
+            StudioAction::ProposalReplayInkingAnimation => {
+                self.replay_inking_animation();
+            }
+            StudioAction::ProposalSkipInkingAnimation => {
+                self.skip_inking_animation();
+            }
+            StudioAction::VectorizeActiveLayer => {
+                self.vectorize_active_layer();
             }
             StudioAction::AddRasterLayer => {
                 let id = self.router.store_mut().alloc_node_id();
@@ -10753,6 +11340,7 @@ impl StudioController {
                 self.workspace_layout = layout;
                 self.show_left_dock = show_left;
                 self.show_right_dock = show_right;
+                self.active_custom_workspace = None;
                 self.center_canvas(viewport_w, viewport_h);
                 self.status_message = format!(
                     "{}: {}",
@@ -10766,9 +11354,28 @@ impl StudioController {
                 );
                 self.save_user_preferences_if_loaded();
             }
+            StudioAction::SetDockVisibility { left, right } => {
+                if let Some(show) = left {
+                    self.show_left_dock = show;
+                }
+                if let Some(show) = right {
+                    self.show_right_dock = show;
+                }
+                self.save_user_preferences_if_loaded();
+            }
             StudioAction::TogglePanelSide(panel) => {
                 let new_side = self.workspace_layout.toggle_panel_side(panel);
+                self.workspace_layout.set_floating(panel, false);
+                self.workspace_layout.set_hidden(panel, false);
                 match new_side {
+                    DockSide::Left => self.show_left_dock = true,
+                    DockSide::Right => self.show_right_dock = true,
+                }
+                self.save_user_preferences_if_loaded();
+            }
+            StudioAction::DockPanelToSide { panel, side } => {
+                self.workspace_layout.dock_panel(panel, side);
+                match side {
                     DockSide::Left => self.show_left_dock = true,
                     DockSide::Right => self.show_right_dock = true,
                 }
@@ -10776,6 +11383,163 @@ impl StudioController {
             }
             StudioAction::TogglePanelCollapsed(panel) => {
                 self.workspace_layout.toggle_collapsed(panel);
+                self.save_user_preferences_if_loaded();
+            }
+            StudioAction::SetPanelFloating { panel, floating } => {
+                if floating {
+                    self.workspace_layout.set_floating(panel, true);
+                    self.workspace_layout.set_hidden(panel, false);
+                    self.workspace_layout.set_collapsed(panel, false);
+                } else {
+                    let side = self.workspace_layout.panel_side(panel);
+                    self.workspace_layout.dock_panel(panel, side);
+                    match side {
+                        DockSide::Left => self.show_left_dock = true,
+                        DockSide::Right => self.show_right_dock = true,
+                    }
+                }
+                self.save_user_preferences_if_loaded();
+            }
+            StudioAction::TogglePanelFloating(panel) => {
+                let next = !self.workspace_layout.is_floating(panel);
+                if next {
+                    self.workspace_layout.set_floating(panel, true);
+                    self.workspace_layout.set_hidden(panel, false);
+                    self.workspace_layout.set_collapsed(panel, false);
+                } else {
+                    let side = self.workspace_layout.panel_side(panel);
+                    self.workspace_layout.dock_panel(panel, side);
+                    match side {
+                        DockSide::Left => self.show_left_dock = true,
+                        DockSide::Right => self.show_right_dock = true,
+                    }
+                }
+                self.save_user_preferences_if_loaded();
+            }
+            StudioAction::SetPanelHidden { panel, hidden } => {
+                self.workspace_layout.set_hidden(panel, hidden);
+                if !hidden && !self.workspace_layout.is_floating(panel) {
+                    match self.workspace_layout.panel_side(panel) {
+                        DockSide::Left => self.show_left_dock = true,
+                        DockSide::Right => self.show_right_dock = true,
+                    }
+                }
+                self.save_user_preferences_if_loaded();
+            }
+            StudioAction::TogglePanelHidden(panel) => {
+                let next = !self.workspace_layout.is_hidden(panel);
+                self.workspace_layout.set_hidden(panel, next);
+                if !next && !self.workspace_layout.is_floating(panel) {
+                    match self.workspace_layout.panel_side(panel) {
+                        DockSide::Left => self.show_left_dock = true,
+                        DockSide::Right => self.show_right_dock = true,
+                    }
+                }
+                self.save_user_preferences_if_loaded();
+            }
+            StudioAction::SetDockMetrics {
+                left_width,
+                right_width,
+                left_split_ratio,
+                right_split_ratio,
+            } => {
+                let before = self.workspace_layout.clone();
+                self.workspace_layout.set_dock_metrics(
+                    left_width,
+                    right_width,
+                    left_split_ratio,
+                    right_split_ratio,
+                );
+                if let Some(w) = left_width.filter(|v| v.is_finite()) {
+                    self.left_dock_width = Some(w.clamp(224.0, 340.0));
+                }
+                if let Some(w) = right_width.filter(|v| v.is_finite()) {
+                    self.right_dock_width = Some(w.clamp(248.0, 360.0));
+                }
+                if self.workspace_layout != before {
+                    self.save_user_preferences_if_loaded();
+                }
+            }
+            StudioAction::SetFloatingPanelRect { panel, rect } => {
+                let before = self.workspace_layout.floating_rect(panel);
+                self.workspace_layout.set_floating_rect(panel, rect);
+                if self.workspace_layout.floating_rect(panel) != before {
+                    self.save_user_preferences_if_loaded();
+                }
+            }
+            StudioAction::SaveCustomWorkspace(name) => {
+                let trimmed = name.trim().to_owned();
+                if !trimmed.is_empty() {
+                    let entry = CustomWorkspacePreset {
+                        name: trimmed.clone(),
+                        layout: self.workspace_layout.clone(),
+                        show_left_dock: self.show_left_dock,
+                        show_right_dock: self.show_right_dock,
+                    };
+                    if let Some(existing) = self
+                        .custom_workspaces
+                        .iter_mut()
+                        .find(|c| c.name == trimmed)
+                    {
+                        *existing = entry;
+                    } else {
+                        if self.custom_workspaces.len() >= 16 {
+                            self.custom_workspaces.remove(0);
+                        }
+                        self.custom_workspaces.push(entry);
+                    }
+                    self.active_custom_workspace = Some(trimmed.clone());
+                    self.status_message =
+                        format!("{}: {trimmed}", loc.pick("已保存工作区", "Saved workspace"));
+                    self.save_user_preferences_if_loaded();
+                }
+            }
+            StudioAction::ApplyCustomWorkspace(name) => {
+                let trimmed = name.trim();
+                if let Some(preset) = self
+                    .custom_workspaces
+                    .iter()
+                    .find(|c| c.name == trimmed)
+                    .cloned()
+                {
+                    self.workspace_layout = preset.layout.sanitized();
+                    self.show_left_dock = preset.show_left_dock;
+                    self.show_right_dock = preset.show_right_dock;
+                    self.active_custom_workspace = Some(preset.name.clone());
+                    self.center_canvas(viewport_w, viewport_h);
+                    self.status_message =
+                        format!("{}: {}", loc.pick("工作区布局", "Workspace"), preset.name);
+                    self.save_user_preferences_if_loaded();
+                }
+            }
+            StudioAction::DeleteCustomWorkspace(name) => {
+                let trimmed = name.trim();
+                let prev_len = self.custom_workspaces.len();
+                self.custom_workspaces.retain(|c| c.name != trimmed);
+                if self.active_custom_workspace.as_deref() == Some(trimmed) {
+                    self.active_custom_workspace = None;
+                }
+                if self.custom_workspaces.len() != prev_len {
+                    self.save_user_preferences_if_loaded();
+                }
+            }
+            StudioAction::ResetWorkspaceLayout => {
+                let split_view = self.workspace_layout.split_view;
+                let split_grayscale = self.workspace_layout.split_grayscale;
+                let (mut layout, show_left, show_right) =
+                    WorkspaceLayout::from_preset(WorkspacePreset::Sai2Classic);
+                layout.split_view = split_view;
+                layout.split_grayscale = split_grayscale;
+                self.workspace_layout = layout;
+                self.show_left_dock = show_left;
+                self.show_right_dock = show_right;
+                self.left_dock_width = None;
+                self.right_dock_width = None;
+                self.active_custom_workspace = None;
+                self.center_canvas(viewport_w, viewport_h);
+                self.status_message = loc
+                    .pick("已重置工作区布局", "Workspace layout reset")
+                    .to_owned();
                 self.save_user_preferences_if_loaded();
             }
             StudioAction::SetSplitViewMode(mode) => {
@@ -12381,6 +13145,10 @@ impl StudioController {
             return;
         }
         self.clear_filter_preview();
+        if self.inking_replay.is_some() {
+            self.skip_inking_animation();
+            return;
+        }
         if self.active_fill_spread.is_some() {
             self.clear_fill_spread();
             self.committed_dirty = true;
@@ -16047,6 +16815,80 @@ impl StudioController {
         preset
     }
 
+    /// Captures the effective active brush parameters (preset family fallback, opacity, hardness,
+    /// texture, shape, and tilt overrides) so raster-to-vector re-inking preserves the artist's brush.
+    fn active_reink_brush_params(
+        &self,
+    ) -> (String, Option<f32>, Option<saier_scene::VectorStrokeStyle>) {
+        let preset = self.current_preset();
+        let resolved_id = match preset.id.as_str() {
+            "pen" | "pencil" | "marker" | "airbrush" | "calligraphy" | "watercolor" | "bristle"
+            | "flat_bristle" | "charcoal" | "crayon" | "binary" | "g_pen" | "round_pen"
+            | "mapping_pen" | "ink" => preset.id.clone(),
+            _ => match self.tool {
+                ActiveTool::Pencil => "pencil".to_owned(),
+                ActiveTool::Marker => "marker".to_owned(),
+                ActiveTool::Watercolor => "watercolor".to_owned(),
+                ActiveTool::Airbrush => "airbrush".to_owned(),
+                ActiveTool::BinaryPen => "binary".to_owned(),
+                _ => "pen".to_owned(),
+            },
+        };
+        let base = BrushPreset::from_id(&resolved_id, self.brush_radius);
+        let tex_kind_str = preset.texture_kind.id();
+        let base_tex_str = base.texture_kind.id();
+        let tip = self
+            .custom_tips
+            .get(&preset.tip_id)
+            .map(|tip| saier_scene::VectorStrokeTip::Bitmap {
+                width: tip.width,
+                height: tip.height,
+                alpha: Arc::new(tip.alpha.clone()),
+            })
+            .or_else(|| {
+                CustomBrushTip::builtin_by_id_cached(&preset.tip_id)
+                    .map(|tip| saier_scene::VectorStrokeTip::Builtin { id: tip.id.clone() })
+            });
+        let style = saier_scene::VectorStrokeStyle {
+            tip,
+            angle_follow: Some(preset.angle_follow),
+            hardness: ((preset.hardness - base.hardness).abs() > 1e-3).then_some(preset.hardness),
+            texture_kind: (tex_kind_str != base_tex_str).then(|| tex_kind_str.to_owned()),
+            texture_strength: ((preset.texture_strength - base.texture_strength).abs() > 1e-3)
+                .then_some(preset.texture_strength),
+            texture_scale: ((preset.texture_scale - base.texture_scale).abs() > 1e-3)
+                .then_some(preset.texture_scale),
+            texture_edge_only: ((preset.texture_edge_only - base.texture_edge_only).abs() > 1e-3)
+                .then_some(preset.texture_edge_only),
+            wet_edge: ((preset.wet_edge - base.wet_edge).abs() > 1e-3).then_some(preset.wet_edge),
+            dilution: ((preset.dilution - base.dilution).abs() > 1e-3).then_some(preset.dilution),
+            size_jitter: ((preset.size_jitter - base.size_jitter).abs() > 1e-3)
+                .then_some(preset.size_jitter),
+            scatter: ((preset.scatter - base.scatter).abs() > 1e-3).then_some(preset.scatter),
+            roundness: ((preset.roundness - base.roundness).abs() > 1e-3)
+                .then_some(preset.roundness),
+            rotation: ((preset.rotation - base.rotation).abs() > 1e-3).then_some(preset.rotation),
+            tilt_size: ((self.brush_tilt_size - base.tilt_size).abs() > 1e-3)
+                .then_some(self.brush_tilt_size),
+            tilt_roundness: ((self.brush_tilt_roundness - base.tilt_roundness).abs() > 1e-3)
+                .then_some(self.brush_tilt_roundness),
+            tilt_angle_follow: ((self.brush_tilt_angle_follow - base.tilt_angle_follow).abs()
+                > 1e-3)
+                .then_some(self.brush_tilt_angle_follow),
+            tilt_scatter: ((self.brush_tilt_scatter - base.tilt_scatter).abs() > 1e-3)
+                .then_some(self.brush_tilt_scatter),
+            tilt_texture_density: ((self.brush_tilt_texture_density - base.tilt_texture_density)
+                .abs()
+                > 1e-3)
+                .then_some(self.brush_tilt_texture_density),
+            tilt_dynamics_v2: true,
+            ..Default::default()
+        };
+        let opacity = ((self.brush_opacity - base.opacity).abs() > 1e-3)
+            .then_some(self.brush_opacity.clamp(0.01, 1.0));
+        (resolved_id, opacity, (!style.is_default()).then_some(style))
+    }
+
     fn active_vector_stroke_style(
         &self,
         preset_id: &str,
@@ -16335,6 +17177,1602 @@ impl StudioController {
                 "AI Proposal ready · Enter to accept, Esc to discard",
             )
             .to_owned();
+    }
+
+    fn persist_ai_preferences(&self) {
+        if self.prefs_loaded && std::env::var_os("SAIER_DISABLE_PREFS").is_none() {
+            self.save_user_preferences();
+        }
+    }
+
+    /// Returns `true` when an async AI lineart cleanup job is currently running.
+    #[must_use]
+    pub const fn ai_cleanup_running(&self) -> bool {
+        self.ai_cleanup_job.is_some()
+    }
+
+    /// Returns `true` when an animated stroke-by-stroke AI inking preview is playing.
+    #[must_use]
+    pub const fn has_active_ai_animation(&self) -> bool {
+        self.inking_replay.is_some()
+    }
+
+    /// Advances the animated stroke-by-stroke AI inking preview by `dt_secs` using transient
+    /// preview tiles only (never creating intermediate commits in the proposal branch DAG).
+    pub fn tick_inking_preview(&mut self, dt_secs: f32) -> bool {
+        let Some(mut replay) = self.inking_replay.take() else {
+            return false;
+        };
+        if self.active_proposal_id.is_none() {
+            return false;
+        }
+        replay.elapsed_secs = (replay.elapsed_secs + dt_secs.max(0.0)).min(replay.duration_secs);
+        let progress = if replay.duration_secs > 1e-6 {
+            (replay.elapsed_secs / replay.duration_secs).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if progress >= 1.0 {
+            self.proposal_dirty = true;
+            return true;
+        }
+
+        let total = replay.full_strokes.len();
+        let scaled = progress * (total as f32);
+        let full_count = (scaled.floor() as usize).min(total);
+        let frac = scaled - (full_count as f32);
+        let partial_bucket = (frac * 12.0).floor() as usize;
+        let needs_update = full_count != replay.last_rendered_count
+            || partial_bucket != replay.last_partial_bucket;
+
+        if needs_update {
+            let mut visible_strokes = Vec::with_capacity(full_count + 1);
+            visible_strokes.extend(replay.full_strokes.iter().take(full_count).cloned());
+            if full_count < total {
+                let active = &replay.full_strokes[full_count];
+                let n_pts = active.points.len();
+                if n_pts >= 2 {
+                    let take_pts = (((n_pts as f32) * frac).ceil() as usize).clamp(2, n_pts);
+                    let mut partial = active.clone();
+                    partial.points = Arc::new(active.points[..take_pts].to_vec());
+                    visible_strokes.push(partial);
+                }
+            }
+            if let Ok(scratch) = Self::rasterize_vector_strokes_bounded_dims(
+                &visible_strokes,
+                self.canvas_w,
+                self.canvas_h,
+            ) {
+                replay.preview_tiles = scratch;
+            }
+            replay.last_rendered_count = full_count;
+            replay.last_partial_bucket = partial_bucket;
+            self.proposal_dirty = true;
+        }
+
+        self.inking_replay = Some(replay);
+        true
+    }
+
+    /// Starts an async AI lineart cleanup job using the supplied [`CleanupProvider`].
+    ///
+    /// Both production providers (`GeminiCleanupProvider` / `CodexCleanupProvider`)
+    /// and deterministic test providers (`MockCleanupProvider`) run through this
+    /// exact same pipeline.
+    pub fn start_ai_cleanup_with_provider(
+        &mut self,
+        provider: Arc<dyn CleanupProvider>,
+        prompt: String,
+        style: Option<CleanupLineStyle>,
+    ) {
+        let loc = self.locale;
+        if !self.ai_assist.enabled {
+            self.set_ai_cleanup_error(loc.pick(
+                "请先在设置中启用 AI 辅助功能",
+                "Enable AI Assist in Settings first",
+            ));
+            return;
+        }
+
+        self.ai_cleanup_job = None;
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return;
+        };
+        if !desktop_node_visible_through_ancestors(&snap, self.active_layer, true) {
+            self.set_ai_cleanup_error(loc.pick(
+                "请先显示草稿图层及其所在分组",
+                "Show the draft layer and its groups before cleanup",
+            ));
+            return;
+        }
+
+        let no_ink = loc.pick(
+            "草稿图层的清线区域内没有笔迹",
+            "The cleanup region contains no ink on the draft layer",
+        );
+        let pool = self.router.store().pool();
+        let Some(plan) =
+            compute_cleanup_roi(&snap, pool, self.active_layer, self.selection.bounds())
+        else {
+            self.set_ai_cleanup_error(no_ink);
+            return;
+        };
+
+        const MAX_CLEANUP_CONTEXT_PIXELS: u64 = 16_777_216;
+        if u64::from(plan.context_roi.width) * u64::from(plan.context_roi.height)
+            > MAX_CLEANUP_CONTEXT_PIXELS
+        {
+            self.set_ai_cleanup_error(loc.pick(
+                "清线区域超出像素预算，请缩小选区",
+                "Cleanup region exceeds the pixel budget. Select a smaller area.",
+            ));
+            return;
+        }
+
+        let to_srgb = Self::cleanup_gamut_conversion(snap.color_profile.gamut(), ColorGamut::Srgb);
+        let draft_context_rgba = Self::extract_single_layer_roi_rgba(
+            &snap,
+            pool,
+            self.active_layer,
+            plan.context_roi,
+            to_srgb.as_ref(),
+        );
+        let core = plan.core_roi;
+        let core_offset_x = core.x - plan.context_roi.x;
+        let core_offset_y = core.y - plan.context_roi.y;
+        let selection_coverage = (!self.selection.is_empty()).then(|| {
+            (core.y..core.y + core.height)
+                .flat_map(|y| (core.x..core.x + core.width).map(move |x| (x, y)))
+                .map(|(x, y)| (self.selection.alpha_at(x as i32, y as i32) * 255.0).round() as u8)
+                .collect::<Vec<_>>()
+        });
+        let has_draft_ink = (0..core.height).any(|y| {
+            (0..core.width).any(|x| {
+                let idx = ((y + core_offset_y) as usize * plan.context_roi.width as usize
+                    + (x + core_offset_x) as usize)
+                    * 4;
+                draft_context_rgba[idx + 3] > 0
+                    && selection_coverage
+                        .as_ref()
+                        .is_none_or(|mask| mask[y as usize * core.width as usize + x as usize] > 0)
+            })
+        });
+        if !has_draft_ink {
+            self.set_ai_cleanup_error(no_ink);
+            return;
+        }
+
+        let mut existing_ink_context_rgba = None;
+        for node in snap.nodes.values() {
+            if node.id == self.active_layer
+                || !desktop_node_visible_through_ancestors(&snap, node.id, true)
+            {
+                continue;
+            }
+            let lower_name = node.name.to_ascii_lowercase();
+            let looks_like_ink = node.semantic.role == SemanticRole::LineArt
+                || lower_name.contains("line")
+                || lower_name.contains("ink")
+                || node.name.contains("线稿");
+            if !looks_like_ink {
+                continue;
+            }
+            let candidate = Self::extract_single_layer_roi_rgba(
+                &snap,
+                self.router.store().pool(),
+                node.id,
+                plan.context_roi,
+                to_srgb.as_ref(),
+            );
+            if candidate.as_chunks::<4>().0.iter().any(|px| px[3] > 0) {
+                existing_ink_context_rgba = Some(candidate);
+                break;
+            }
+        }
+
+        let preset = self.current_preset();
+        let brush = BrushStyleContext {
+            preset_id: preset.id.clone(),
+            preset_name: preset.name.clone(),
+            radius_px: self.brush_radius,
+            color_srgb: self.color,
+            color_linear: Some(self.working_color_from_srgb(self.color)),
+            is_binary: self.tool == ActiveTool::BinaryPen || preset.id == "binary",
+            has_pencil_texture: self.brush_texture != BrushTextureKind::None
+                && self.brush_texture_strength > 0.01,
+            hardness: self.brush_hardness,
+        };
+
+        let req = CleanupRequest {
+            draft_context_rgba,
+            context_w: plan.context_roi.width,
+            context_h: plan.context_roi.height,
+            core_offset_x,
+            core_offset_y,
+            core_w: plan.core_roi.width,
+            core_h: plan.core_roi.height,
+            core_roi_doc: plan.core_roi,
+            existing_ink_context_rgba,
+            brush,
+            style: style.unwrap_or(self.ai_assist.line_style),
+            user_prompt: prompt,
+            auto_align: self.ai_assist.auto_align,
+            force_luminance_to_alpha: false,
+        };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::channel::<AiCleanupEvent>();
+        let source_layer_id = self.active_layer;
+        let core_roi = plan.core_roi;
+        let origin_document_generation = self.document_generation;
+
+        self.ai_cleanup_last_error = None;
+        self.ai_cleanup_job = Some(AiCleanupJob {
+            rx,
+            cancel,
+            origin_document_generation,
+            selection_coverage,
+            roi: core_roi,
+            stage: Some(CleanupStage::PreparingRoi),
+            status_text: Some(
+                loc.pick(
+                    "正在准备 AI 清线区域...",
+                    "Preparing AI lineart cleanup ROI...",
+                )
+                .to_owned(),
+            ),
+        });
+
+        std::thread::spawn(move || {
+            let mut on_progress = |prog: CleanupProgress| {
+                let _ = tx.send(AiCleanupEvent::Progress(prog));
+            };
+            match provider.run(&req, &cancel_worker, &mut on_progress) {
+                Ok(output) => {
+                    if cancel_worker.load(Ordering::Relaxed) {
+                        let _ = tx.send(AiCleanupEvent::Cancelled);
+                    } else {
+                        let _ = tx.send(AiCleanupEvent::Completed {
+                            output,
+                            core_roi,
+                            source_layer_id,
+                        });
+                    }
+                }
+                Err(err) => {
+                    if cancel_worker.load(Ordering::Relaxed) {
+                        let _ = tx.send(AiCleanupEvent::Cancelled);
+                    } else {
+                        let _ = tx.send(AiCleanupEvent::Failed(err));
+                    }
+                }
+            }
+        });
+    }
+
+    fn start_ai_lineart_cleanup(
+        &mut self,
+        prompt: String,
+        style: Option<CleanupLineStyle>,
+        provider_override: Option<AiCleanupProviderKind>,
+    ) {
+        let loc = self.locale;
+        if !self.ai_assist.enabled {
+            let msg = loc
+                .pick(
+                    "请先在设置中启用 AI 辅助功能",
+                    "Enable AI Assist in Settings first",
+                )
+                .to_owned();
+            self.ai_cleanup_last_error = Some(msg.clone());
+            self.status_message = msg;
+            return;
+        }
+        if !self.ai_assist.privacy_acknowledged {
+            self.set_ai_cleanup_error(loc.pick(
+                "请先确认 AI 清线的数据发送范围",
+                "Confirm the AI cleanup data-sharing scope before continuing",
+            ));
+            return;
+        }
+        let kind = provider_override.unwrap_or(self.ai_assist.provider);
+        let provider: Arc<dyn CleanupProvider> = match kind {
+            AiCleanupProviderKind::Gemini => {
+                let Some(api_key) = get_gemini_api_key() else {
+                    let msg = loc
+                        .pick(
+                            "缺少 Gemini API 密钥，请先在 AI 设置中配置或设置 GEMINI_API_KEY",
+                            "Gemini API key missing — configure it in AI Settings or GEMINI_API_KEY",
+                        )
+                        .to_owned();
+                    self.ai_cleanup_last_error = Some(msg.clone());
+                    self.status_message = msg;
+                    return;
+                };
+                Arc::new(GeminiCleanupProvider {
+                    api_key,
+                    model: self.ai_assist.gemini_model.clone(),
+                    base_url: self.ai_assist.gemini_base_url.clone(),
+                    image_size: self.ai_assist.gemini_image_size,
+                    thinking: self.ai_assist.gemini_thinking,
+                    transport: Arc::new(SystemCurlTransport),
+                })
+            }
+            AiCleanupProviderKind::Codex => Arc::new(CodexCleanupProvider {
+                executable: (!self.ai_assist.codex_executable.trim().is_empty())
+                    .then(|| self.ai_assist.codex_executable.clone()),
+                model: (!self.ai_assist.codex_model.trim().is_empty())
+                    .then(|| self.ai_assist.codex_model.clone()),
+                working_dir: None,
+            }),
+        };
+        self.start_ai_cleanup_with_provider(provider, prompt, style);
+    }
+
+    fn set_ai_cleanup_error(&mut self, error: &str) {
+        self.ai_cleanup_last_error = Some(error.to_owned());
+        self.status_message = error.to_owned();
+    }
+
+    fn cancel_ai_lineart_cleanup(&mut self) {
+        if self.ai_cleanup_job.take().is_some() {
+            self.status_message = self
+                .locale
+                .pick("已取消 AI 清线任务", "Cancelled AI lineart cleanup")
+                .to_owned();
+        }
+    }
+
+    fn invalidate_cleanup_coordinates(&mut self) {
+        self.ai_cleanup_job = None;
+        if self.ai_proposal_meta.is_some() {
+            self.discard_active_proposal_internal();
+        }
+    }
+
+    fn invalidate_cleanup_after_history_step(&mut self, commit: Option<CommitId>) {
+        if self.ai_cleanup_job.is_none() && self.ai_proposal_meta.is_none() {
+            return;
+        }
+        let command = commit
+            .and_then(|id| self.router.store().commit_node(id))
+            .map(|node| &node.command);
+        let invalidates = |cmd: &KernelCommand| {
+            matches!(
+                cmd,
+                KernelCommand::SetCanvasSize { .. } | KernelCommand::SetColorProfile { .. }
+            )
+        };
+        if command.is_some_and(|cmd| match cmd {
+            KernelCommand::Transaction { commands, .. } => commands.iter().any(invalidates),
+            _ => invalidates(cmd),
+        }) {
+            self.invalidate_cleanup_coordinates();
+        }
+    }
+
+    fn poll_ai_cleanup_job(&mut self) -> bool {
+        let mut events = Vec::new();
+        let mut disconnected = false;
+        let origin_doc_gen = if let Some(job) = self.ai_cleanup_job.as_ref() {
+            loop {
+                match job.rx.try_recv() {
+                    Ok(ev) => events.push(ev),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+            job.origin_document_generation
+        } else {
+            return false;
+        };
+
+        if origin_doc_gen != self.document_generation {
+            self.ai_cleanup_job = None;
+            return true;
+        }
+
+        let mut changed = false;
+        for ev in events {
+            match ev {
+                AiCleanupEvent::Progress(prog) => {
+                    if let Some(job) = self.ai_cleanup_job.as_mut() {
+                        job.stage = Some(prog.stage);
+                        job.status_text = Some(prog.message);
+                    }
+                    changed = true;
+                }
+                AiCleanupEvent::Completed {
+                    output,
+                    core_roi,
+                    source_layer_id,
+                } => {
+                    let selection_coverage = self
+                        .ai_cleanup_job
+                        .take()
+                        .and_then(|mut job| job.selection_coverage.take());
+                    self.finish_ai_cleanup_proposal(
+                        output,
+                        core_roi,
+                        source_layer_id,
+                        selection_coverage,
+                    );
+                    changed = true;
+                    break;
+                }
+                AiCleanupEvent::Failed(err) => {
+                    self.ai_cleanup_job = None;
+                    self.ai_cleanup_last_error = Some(err.clone());
+                    self.status_message = err;
+                    changed = true;
+                    break;
+                }
+                AiCleanupEvent::Cancelled => {
+                    self.ai_cleanup_job = None;
+                    self.status_message = self
+                        .locale
+                        .pick("已取消 AI 清线任务", "Cancelled AI lineart cleanup")
+                        .to_owned();
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if disconnected && self.ai_cleanup_job.is_some() {
+            self.ai_cleanup_job = None;
+            changed = true;
+        }
+        changed
+    }
+
+    fn discard_active_proposal_internal(&mut self) {
+        self.inking_replay = None;
+        self.ai_proposal_meta = None;
+        if let Some(pid) = self.active_proposal_id.take() {
+            let _ = self.router.dispatch(
+                "proposal_discard",
+                serde_json::json!({ "proposal_id": pid }),
+            );
+        }
+        self.proposal_compare_mode = ProposalCompareMode::Overlay;
+        self.proposal_split_mode = false;
+        self.proposal_dirty = true;
+    }
+
+    fn finish_ai_cleanup_proposal(
+        &mut self,
+        output: CleanupOutput,
+        core_roi: RectU32,
+        source_layer_id: NodeId,
+        selection_coverage: Option<Vec<u8>>,
+    ) {
+        self.discard_active_proposal_internal();
+
+        let seq = self.next_proposal_seq;
+        self.next_proposal_seq = self.next_proposal_seq.saturating_add(1);
+        let proposal_id = format!("ai-cleanup-{seq}");
+        let branch = format!("proposal/{proposal_id}");
+
+        if self
+            .router
+            .dispatch(
+                "proposal_begin",
+                serde_json::json!({
+                    "proposal_id": proposal_id,
+                    "title": "AI Lineart Cleanup"
+                }),
+            )
+            .is_err()
+        {
+            return;
+        }
+
+        let Ok(snap) = self.router.store().snapshot(&branch) else {
+            self.discard_active_proposal_internal();
+            return;
+        };
+        let parent_id = snap
+            .node(source_layer_id)
+            .and_then(|n| n.parent)
+            .unwrap_or(snap.root_id);
+        let insert_idx = snap
+            .node(parent_id)
+            .and_then(|p| p.children.iter().position(|&c| c == source_layer_id))
+            .map(|i| i + 1);
+        let proposal_layer_id = self.router.store_mut().alloc_node_id();
+
+        match output {
+            CleanupOutput::Raster {
+                raw_context_rgba,
+                context_w,
+                context_h,
+                core_offset_x,
+                core_offset_y,
+                mut cleaned_rgba,
+                width,
+                height,
+                had_native_alpha,
+                auto_offset,
+                notes,
+            } => {
+                Self::apply_cleanup_selection(&mut cleaned_rgba, selection_coverage.as_deref());
+                let deltas = Self::rgba8_rect_to_tile_deltas(
+                    self.router.store_mut().pool_mut(),
+                    core_roi,
+                    &cleaned_rgba,
+                    width,
+                    height,
+                    None,
+                    snap.color_profile.gamut(),
+                );
+                let mut cmds = vec![KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                    id: proposal_layer_id,
+                    parent: parent_id,
+                    index: insert_idx,
+                    name: self.locale.pick("AI 清线", "AI Lineart").to_owned(),
+                    kind: NodeKind::Raster,
+                    semantic: SemanticMeta {
+                        role: SemanticRole::LineArt,
+                        ..Default::default()
+                    },
+                })];
+                if !deltas.is_empty() {
+                    cmds.push(KernelCommand::PatchRasterTiles {
+                        layer_id: proposal_layer_id,
+                        deltas,
+                        source_meta: None,
+                    });
+                }
+                if self
+                    .router
+                    .store_mut()
+                    .commit(
+                        &branch,
+                        "AI Lineart Cleanup",
+                        AuthorKind::Agent {
+                            agent_id: "ai-cleanup".to_owned(),
+                        },
+                        KernelCommand::Transaction {
+                            label: "AI Lineart Cleanup".to_owned(),
+                            author: AuthorKind::Agent {
+                                agent_id: "ai-cleanup".to_owned(),
+                            },
+                            commands: cmds,
+                        },
+                    )
+                    .is_err()
+                {
+                    let _ = self.router.dispatch(
+                        "proposal_discard",
+                        serde_json::json!({ "proposal_id": proposal_id }),
+                    );
+                    return;
+                }
+
+                self.ai_proposal_meta = Some(ActiveAiProposalMeta {
+                    proposal_layer_id,
+                    source_layer_id,
+                    core_roi,
+                    selection_coverage,
+                    raw_context_rgba: Some(raw_context_rgba),
+                    context_w,
+                    context_h,
+                    core_offset_x,
+                    core_offset_y,
+                    had_native_alpha,
+                    force_luma_alpha: false,
+                    auto_offset,
+                    nudge_x: 0,
+                    nudge_y: 0,
+                    vector_strokes: Vec::new(),
+                    is_vector: false,
+                    notes,
+                });
+                self.inking_replay = None;
+            }
+            CleanupOutput::Vector { strokes, notes } => {
+                let mut normalized_strokes = Vec::with_capacity(strokes.len());
+                for mut st in strokes {
+                    st.id = self.router.store_mut().alloc_stroke_id();
+                    normalized_strokes.push(st);
+                }
+
+                let Ok(mut scratch) = rasterize_vector_strokes_to_tiles_bounded(
+                    &normalized_strokes,
+                    false,
+                    VectorRasterLimits::for_lineart_conversion(self.canvas_w, self.canvas_h),
+                ) else {
+                    let _ = self.router.dispatch(
+                        "proposal_discard",
+                        serde_json::json!({ "proposal_id": proposal_id }),
+                    );
+                    let msg = self
+                        .locale
+                        .pick(
+                            "AI 矢量清线结果超出渲染预算，已中止预览",
+                            "AI vector cleanup exceeded raster budget",
+                        )
+                        .to_owned();
+                    self.ai_cleanup_last_error = Some(msg.clone());
+                    self.status_message = msg;
+                    return;
+                };
+
+                let mut tile_deltas = Vec::new();
+                for (coord, buf) in scratch.drain() {
+                    if let Some(after) = self.router.store_mut().pool_mut().insert(buf) {
+                        tile_deltas.push(TileDelta {
+                            coord,
+                            before: None,
+                            after: Some(after),
+                        });
+                    }
+                }
+                let ops: Vec<VectorOp> = normalized_strokes
+                    .iter()
+                    .cloned()
+                    .map(VectorOp::AddStroke)
+                    .collect();
+
+                let mut cmds = vec![KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                    id: proposal_layer_id,
+                    parent: parent_id,
+                    index: insert_idx,
+                    name: self
+                        .locale
+                        .pick("AI 矢量清线", "AI Vector Lineart")
+                        .to_owned(),
+                    kind: NodeKind::Vector,
+                    semantic: SemanticMeta {
+                        role: SemanticRole::LineArt,
+                        ..Default::default()
+                    },
+                })];
+                if let Some(mask) = self.cleanup_vector_mask(
+                    proposal_layer_id,
+                    core_roi,
+                    selection_coverage.as_deref(),
+                ) {
+                    cmds.push(mask);
+                }
+                if !ops.is_empty() || !tile_deltas.is_empty() {
+                    cmds.push(KernelCommand::MutateVectorStrokes {
+                        layer_id: proposal_layer_id,
+                        ops,
+                        tile_deltas,
+                    });
+                }
+                if self
+                    .router
+                    .store_mut()
+                    .commit(
+                        &branch,
+                        "AI Vector Lineart",
+                        AuthorKind::Agent {
+                            agent_id: "ai-cleanup".to_owned(),
+                        },
+                        KernelCommand::Transaction {
+                            label: "AI Vector Lineart".to_owned(),
+                            author: AuthorKind::Agent {
+                                agent_id: "ai-cleanup".to_owned(),
+                            },
+                            commands: cmds,
+                        },
+                    )
+                    .is_err()
+                {
+                    let _ = self.router.dispatch(
+                        "proposal_discard",
+                        serde_json::json!({ "proposal_id": proposal_id }),
+                    );
+                    return;
+                }
+
+                self.ai_proposal_meta = Some(ActiveAiProposalMeta {
+                    proposal_layer_id,
+                    source_layer_id,
+                    core_roi,
+                    selection_coverage,
+                    raw_context_rgba: None,
+                    context_w: 0,
+                    context_h: 0,
+                    core_offset_x: 0,
+                    core_offset_y: 0,
+                    had_native_alpha: true,
+                    force_luma_alpha: false,
+                    auto_offset: (0, 0),
+                    nudge_x: 0,
+                    nudge_y: 0,
+                    vector_strokes: normalized_strokes.clone(),
+                    is_vector: true,
+                    notes,
+                });
+
+                if self.ai_assist.show_inking_animation && !normalized_strokes.is_empty() {
+                    self.inking_replay = Some(InkingReplayState {
+                        proposal_layer_id,
+                        full_strokes: normalized_strokes,
+                        preview_tiles: HashMap::new(),
+                        elapsed_secs: 0.0,
+                        duration_secs: 1.8,
+                        last_rendered_count: usize::MAX,
+                        last_partial_bucket: usize::MAX,
+                    });
+                } else {
+                    self.inking_replay = None;
+                }
+            }
+        }
+
+        self.active_proposal_id = Some(proposal_id);
+        self.proposal_compare_mode = ProposalCompareMode::RedBlue;
+        self.proposal_split_mode = false;
+        self.proposal_dirty = true;
+        if self.inking_replay.is_some() {
+            self.tick_inking_preview(0.016);
+        }
+        self.status_message = self
+            .locale
+            .pick(
+                "AI 清线提案已就绪 (红蓝对比) · Enter 采纳 / Esc 放弃",
+                "AI lineart cleanup ready (Red/Blue compare) · Enter to accept, Esc to discard",
+            )
+            .to_owned();
+    }
+
+    fn accept_active_proposal(&mut self) {
+        self.skip_inking_animation();
+        let Some(pid) = self.active_proposal_id.clone() else {
+            return;
+        };
+        if let Err(err) = self.router.dispatch(
+            "proposal_commit",
+            serde_json::json!({
+                "proposal_id": pid,
+                "strategy": "FailOnConflict"
+            }),
+        ) {
+            let msg = format!(
+                "{}: {err}",
+                self.locale.pick(
+                    "AI 提案合并失败（预览已保留，可放弃或分叉）",
+                    "AI proposal merge failed (preview preserved)"
+                )
+            );
+            self.ai_cleanup_last_error = Some(msg.clone());
+            self.status_message = msg;
+            self.proposal_dirty = true;
+            return;
+        }
+        self.active_proposal_id = None;
+        let meta = self.ai_proposal_meta.take();
+        if let Some(m) = meta {
+            if self.ai_assist.timelapse_record_strokes && !m.vector_strokes.is_empty() {
+                self.record_ai_vector_strokes_to_trajectory(m.proposal_layer_id, &m.vector_strokes);
+            }
+            if let Ok(snap) = self.router.store().snapshot("main") {
+                if snap.node(m.proposal_layer_id).is_some() {
+                    self.active_layer = m.proposal_layer_id;
+                    self.selected_layers.clear();
+                    self.selected_layers.insert(m.proposal_layer_id);
+                }
+            }
+        }
+        self.proposal_compare_mode = ProposalCompareMode::Overlay;
+        self.proposal_split_mode = false;
+        self.committed_dirty = true;
+        self.proposal_dirty = true;
+        self.refresh_layer_thumbnails();
+        self.status_message = self
+            .locale
+            .pick(
+                "AI 提案已原子合并至主画布 (Ctrl/Cmd+Z 可一键撤回)",
+                "AI proposal merged (Cmd/Ctrl+Z to undo)",
+            )
+            .to_owned();
+    }
+
+    fn fork_active_proposal(&mut self) {
+        self.skip_inking_animation();
+        let Some(pid) = self.active_proposal_id.clone() else {
+            return;
+        };
+        if let Err(err) = self.router.dispatch(
+            "proposal_commit",
+            serde_json::json!({
+                "proposal_id": pid,
+                "strategy": "ForkConflictingLayerToAiDraft"
+            }),
+        ) {
+            let msg = format!(
+                "{}: {err}",
+                self.locale.pick(
+                    "AI 提案分叉失败（预览已保留）",
+                    "AI proposal fork failed (preview preserved)"
+                )
+            );
+            self.ai_cleanup_last_error = Some(msg.clone());
+            self.status_message = msg;
+            self.proposal_dirty = true;
+            return;
+        }
+        self.active_proposal_id = None;
+        self.ai_proposal_meta = None;
+        self.proposal_compare_mode = ProposalCompareMode::Overlay;
+        self.proposal_split_mode = false;
+        self.committed_dirty = true;
+        self.proposal_dirty = true;
+        self.refresh_layer_thumbnails();
+        self.status_message = self
+            .locale
+            .pick(
+                "AI 提案已安全分叉为 AI 草稿层",
+                "AI proposal forked as AI Draft layer",
+            )
+            .to_owned();
+    }
+
+    fn reject_active_proposal(&mut self) {
+        self.discard_active_proposal_internal();
+        self.status_message = self
+            .locale
+            .pick("已放弃 AI 提案并回收孤立瓦片", "Discarded AI proposal")
+            .to_owned();
+    }
+
+    fn record_ai_vector_strokes_to_trajectory(
+        &mut self,
+        layer_id: NodeId,
+        strokes: &[VectorStroke],
+    ) {
+        if !self.timelapse_enabled {
+            return;
+        }
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return;
+        };
+        let layer_meta = snap.node(layer_id).map(|node| RecordedLayerMeta {
+            blend_mode: node.blend_mode,
+            clipping_mask: node.clipping_mask,
+            opacity_u8: (node.opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
+            lock_alpha: node.lock_alpha,
+            visible: desktop_node_effective_visible(&snap, layer_id),
+            clip_base: resolve_clip_base_ref(&snap, layer_id),
+            ancestor_clip_groups: resolve_ancestor_clip_groups(&snap, layer_id),
+        });
+        let commit_id = self.router.store().head_commit_id("main").ok().map(|c| c.0);
+        let mut t_ms = 0.0_f64;
+        for st in strokes {
+            let pts: Vec<StrokePoint> = st
+                .points
+                .iter()
+                .map(|p| {
+                    let pt = StrokePoint {
+                        x: p.x,
+                        y: p.y,
+                        pressure: p.pressure,
+                        tilt_x: p.tilt_x,
+                        tilt_y: p.tilt_y,
+                        time_ms: t_ms,
+                    };
+                    t_ms += 8.0;
+                    pt
+                })
+                .collect();
+            let color_srgb = [
+                linear_to_srgb_f32(st.color[0]),
+                linear_to_srgb_f32(st.color[1]),
+                linear_to_srgb_f32(st.color[2]),
+                st.color[3].clamp(0.0, 1.0),
+            ];
+            let hardness = st.style.as_ref().and_then(|s| s.hardness).unwrap_or(0.9);
+            self.trajectory.record_stroke_complete(
+                layer_id.0,
+                None,
+                commit_id,
+                &st.brush_preset_id,
+                color_srgb,
+                (st.width * 0.5).max(0.25),
+                st.opacity.unwrap_or(1.0),
+                hardness,
+                false,
+                &pts,
+                layer_meta.clone(),
+                None,
+            );
+        }
+    }
+
+    fn reapply_ai_raster_proposal(&mut self) {
+        let Some(pid) = self.active_proposal_id.clone() else {
+            return;
+        };
+        let Some(meta) = self.ai_proposal_meta.as_ref() else {
+            return;
+        };
+        if meta.is_vector {
+            return;
+        }
+        let Some(raw_ctx) = meta.raw_context_rgba.as_deref() else {
+            return;
+        };
+        let w = meta.core_roi.width;
+        let h = meta.core_roi.height;
+        let (extracted_ctx, _) = extract_clean_transparent_lineart(
+            raw_ctx,
+            meta.context_w,
+            meta.context_h,
+            meta.force_luma_alpha,
+        );
+        let total_dx = meta.auto_offset.0.saturating_add(meta.nudge_x);
+        let total_dy = meta.auto_offset.1.saturating_add(meta.nudge_y);
+        let mut shifted = crop_shifted_rgba_subrect(
+            &extracted_ctx,
+            meta.context_w,
+            meta.context_h,
+            meta.core_offset_x,
+            meta.core_offset_y,
+            w,
+            h,
+            total_dx,
+            total_dy,
+        );
+
+        Self::apply_cleanup_selection(&mut shifted, meta.selection_coverage.as_deref());
+
+        let branch = format!("proposal/{pid}");
+        let Ok(snap) = self.router.store().snapshot(&branch) else {
+            return;
+        };
+        let existing_tiles = snap
+            .node(meta.proposal_layer_id)
+            .and_then(|n| n.tiles())
+            .map(|t| t.as_ref());
+        let deltas = Self::rgba8_rect_to_tile_deltas(
+            self.router.store_mut().pool_mut(),
+            meta.core_roi,
+            &shifted,
+            w,
+            h,
+            existing_tiles,
+            snap.color_profile.gamut(),
+        );
+        if !deltas.is_empty() {
+            let _ = self.router.store_mut().commit(
+                &branch,
+                "Adjust AI Lineart Proposal",
+                AuthorKind::Agent {
+                    agent_id: "ai-cleanup".to_owned(),
+                },
+                KernelCommand::PatchRasterTiles {
+                    layer_id: meta.proposal_layer_id,
+                    deltas,
+                    source_meta: None,
+                },
+            );
+        }
+        self.proposal_dirty = true;
+    }
+
+    fn vectorize_proposal_with_current_brush(&mut self) {
+        let Some(pid) = self.active_proposal_id.clone() else {
+            return;
+        };
+        let Some((
+            core_roi,
+            selection_coverage,
+            raw_ctx,
+            context_w,
+            context_h,
+            core_offset_x,
+            core_offset_y,
+            force_luma,
+            auto_off,
+            nudge_x,
+            nudge_y,
+            old_layer_id,
+            source_layer_id,
+            notes,
+        )) = self.ai_proposal_meta.as_ref().and_then(|m| {
+            m.raw_context_rgba.as_ref().map(|r| {
+                (
+                    m.core_roi,
+                    m.selection_coverage.clone(),
+                    r.clone(),
+                    m.context_w,
+                    m.context_h,
+                    m.core_offset_x,
+                    m.core_offset_y,
+                    m.force_luma_alpha,
+                    m.auto_offset,
+                    m.nudge_x,
+                    m.nudge_y,
+                    m.proposal_layer_id,
+                    m.source_layer_id,
+                    m.notes.clone(),
+                )
+            })
+        })
+        else {
+            return;
+        };
+
+        let (extracted_ctx, _) =
+            extract_clean_transparent_lineart(&raw_ctx, context_w, context_h, force_luma);
+        let mut aligned = crop_shifted_rgba_subrect(
+            &extracted_ctx,
+            context_w,
+            context_h,
+            core_offset_x,
+            core_offset_y,
+            core_roi.width,
+            core_roi.height,
+            auto_off.0.saturating_add(nudge_x),
+            auto_off.1.saturating_add(nudge_y),
+        );
+
+        Self::apply_cleanup_selection(&mut aligned, selection_coverage.as_deref());
+
+        let (brush_preset_id, opacity, style) = self.active_reink_brush_params();
+        let opts = VectorizeOptions {
+            brush_preset_id,
+            color: self.working_color_from_srgb(self.color),
+            opacity,
+            style,
+            origin_x: core_roi.x as f32,
+            origin_y: core_roi.y as f32,
+            max_stroke_width_px: (self.brush_radius * 2.5).max(4.0),
+            min_stroke_width_px: (self.brush_radius * 0.4).clamp(0.5, 4.0),
+            ..Default::default()
+        };
+        let res =
+            match try_vectorize_rgba_to_strokes(&aligned, core_roi.width, core_roi.height, &opts) {
+                Ok(res) => res,
+                Err(err) => {
+                    let msg = format!(
+                        "{}: {err}",
+                        self.locale.pick(
+                            "矢量化超出区域像素预算（原提案已保留）",
+                            "Vectorization exceeded ROI pixel budget (proposal preserved)"
+                        )
+                    );
+                    self.ai_cleanup_last_error = Some(msg.clone());
+                    self.status_message = msg;
+                    return;
+                }
+            };
+        if res.strokes.is_empty() {
+            self.status_message = self
+                .locale
+                .pick(
+                    "未检测到可矢量化的前景线条",
+                    "No foreground strokes detected to vectorize",
+                )
+                .to_owned();
+            return;
+        }
+
+        let mut strokes = Vec::with_capacity(res.strokes.len());
+        for mut st in res.strokes {
+            st.id = self.router.store_mut().alloc_stroke_id();
+            strokes.push(st);
+        }
+
+        // Validate and rasterize the full vector stroke set BEFORE replacing the raster proposal
+        // so a dense/oversized result never destroys the user's raster preview.
+        let Ok(mut scratch) = rasterize_vector_strokes_to_tiles_bounded(
+            &strokes,
+            false,
+            VectorRasterLimits::for_lineart_conversion(self.canvas_w, self.canvas_h),
+        ) else {
+            let msg = self
+                .locale
+                .pick(
+                    "矢量笔触超出渲染预算，已保留原栅格提案",
+                    "Vector stroke rendering exceeded budget (raster proposal preserved)",
+                )
+                .to_owned();
+            self.ai_cleanup_last_error = Some(msg.clone());
+            self.status_message = msg;
+            return;
+        };
+
+        let branch = format!("proposal/{pid}");
+        let Ok(snap) = self.router.store().snapshot(&branch) else {
+            return;
+        };
+        let parent_id = snap
+            .node(old_layer_id)
+            .and_then(|n| n.parent)
+            .unwrap_or(snap.root_id);
+        let insert_idx = snap
+            .node(parent_id)
+            .and_then(|p| p.children.iter().position(|&c| c == old_layer_id));
+        let new_layer_id = self.router.store_mut().alloc_node_id();
+
+        let mut tile_deltas = Vec::new();
+        for (coord, buf) in scratch.drain() {
+            if let Some(after) = self.router.store_mut().pool_mut().insert(buf) {
+                tile_deltas.push(TileDelta {
+                    coord,
+                    before: None,
+                    after: Some(after),
+                });
+            }
+        }
+        let ops: Vec<VectorOp> = strokes.iter().cloned().map(VectorOp::AddStroke).collect();
+
+        let mut cmds = vec![
+            KernelCommand::MutateSceneTree(TreeOp::DeleteNode {
+                node_id: old_layer_id,
+            }),
+            KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                id: new_layer_id,
+                parent: parent_id,
+                index: insert_idx,
+                name: self
+                    .locale
+                    .pick("AI 矢量清线", "AI Vector Lineart")
+                    .to_owned(),
+                kind: NodeKind::Vector,
+                semantic: SemanticMeta {
+                    role: SemanticRole::LineArt,
+                    ..Default::default()
+                },
+            }),
+            KernelCommand::MutateVectorStrokes {
+                layer_id: new_layer_id,
+                ops,
+                tile_deltas,
+            },
+        ];
+        if let Some(mask) =
+            self.cleanup_vector_mask(new_layer_id, core_roi, selection_coverage.as_deref())
+        {
+            cmds.push(mask);
+        }
+        if self
+            .router
+            .store_mut()
+            .commit(
+                &branch,
+                "Vectorize AI Proposal",
+                AuthorKind::Agent {
+                    agent_id: "ai-cleanup".to_owned(),
+                },
+                KernelCommand::Transaction {
+                    label: "Vectorize AI Proposal".to_owned(),
+                    author: AuthorKind::Agent {
+                        agent_id: "ai-cleanup".to_owned(),
+                    },
+                    commands: cmds,
+                },
+            )
+            .is_err()
+        {
+            return;
+        }
+
+        self.ai_proposal_meta = Some(ActiveAiProposalMeta {
+            proposal_layer_id: new_layer_id,
+            source_layer_id,
+            core_roi,
+            selection_coverage,
+            raw_context_rgba: Some(raw_ctx),
+            context_w,
+            context_h,
+            core_offset_x,
+            core_offset_y,
+            had_native_alpha: true,
+            force_luma_alpha: force_luma,
+            auto_offset: auto_off,
+            nudge_x,
+            nudge_y,
+            vector_strokes: strokes.clone(),
+            is_vector: true,
+            notes,
+        });
+
+        if self.ai_assist.show_inking_animation {
+            self.inking_replay = Some(InkingReplayState {
+                proposal_layer_id: new_layer_id,
+                full_strokes: strokes,
+                preview_tiles: HashMap::new(),
+                elapsed_secs: 0.0,
+                duration_secs: 1.8,
+                last_rendered_count: usize::MAX,
+                last_partial_bucket: usize::MAX,
+            });
+            self.tick_inking_preview(0.016);
+        } else {
+            self.inking_replay = None;
+        }
+        self.proposal_dirty = true;
+        self.status_message = self
+            .locale
+            .pick(
+                "已使用当前笔刷转为可编辑矢量线稿",
+                "Vectorized proposal with current brush",
+            )
+            .to_owned();
+    }
+
+    fn replay_inking_animation(&mut self) {
+        if self.active_proposal_id.is_none() {
+            return;
+        }
+        let Some((layer_id, strokes)) = self.ai_proposal_meta.as_ref().and_then(|m| {
+            (!m.vector_strokes.is_empty()).then(|| (m.proposal_layer_id, m.vector_strokes.clone()))
+        }) else {
+            return;
+        };
+        self.inking_replay = Some(InkingReplayState {
+            proposal_layer_id: layer_id,
+            full_strokes: strokes,
+            preview_tiles: HashMap::new(),
+            elapsed_secs: 0.0,
+            duration_secs: 1.8,
+            last_rendered_count: usize::MAX,
+            last_partial_bucket: usize::MAX,
+        });
+        self.tick_inking_preview(0.016);
+        self.proposal_dirty = true;
+    }
+
+    fn skip_inking_animation(&mut self) {
+        if self.inking_replay.take().is_some() {
+            self.proposal_dirty = true;
+        }
+    }
+
+    fn vectorize_active_layer(&mut self) {
+        let loc = self.locale;
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return;
+        };
+        let Some(node) = snap.node(self.active_layer) else {
+            return;
+        };
+        if node.locked {
+            self.status_message = loc.pick("图层已锁定", "Layer is locked").to_owned();
+            return;
+        }
+        let NodeContent::Raster { tiles } = &node.content else {
+            self.status_message = loc
+                .pick(
+                    "请先选择一个栅格图层进行矢量化",
+                    "Select a raster layer to vectorize",
+                )
+                .to_owned();
+            return;
+        };
+        let Some(plan) = compute_cleanup_roi(
+            &snap,
+            self.router.store().pool(),
+            self.active_layer,
+            self.selection.bounds(),
+        ) else {
+            self.status_message = loc
+                .pick(
+                    "当前图层没有可矢量化的笔迹",
+                    "No ink on active layer to vectorize",
+                )
+                .to_owned();
+            return;
+        };
+        let (brush_preset_id, opacity, style) = self.active_reink_brush_params();
+        let opts = VectorizeOptions {
+            auto_detect_opaque_background: true,
+            brush_preset_id,
+            color: self.working_color_from_srgb(self.color),
+            opacity,
+            style,
+            max_stroke_width_px: (self.brush_radius * 2.5).max(4.0),
+            min_stroke_width_px: (self.brush_radius * 0.4).clamp(0.5, 4.0),
+            ..Default::default()
+        };
+        let res = match try_vectorize_tiles_to_strokes(
+            tiles.as_ref(),
+            self.router.store().pool(),
+            plan.core_roi,
+            &opts,
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                self.status_message = format!(
+                    "{}: {err}",
+                    loc.pick(
+                        "矢量化超出区域像素预算，请先框选较小选区",
+                        "Vectorize ROI exceeds pixel budget; select a smaller area"
+                    )
+                );
+                return;
+            }
+        };
+        if res.strokes.is_empty() {
+            self.status_message = loc
+                .pick(
+                    "当前图层未检测到可矢量化的线条",
+                    "No strokes detected on active layer to vectorize",
+                )
+                .to_owned();
+            return;
+        }
+
+        let mut strokes = Vec::with_capacity(res.strokes.len());
+        for mut st in res.strokes {
+            st.id = self.router.store_mut().alloc_stroke_id();
+            strokes.push(st);
+        }
+
+        let Ok(mut scratch) = rasterize_vector_strokes_to_tiles_bounded(
+            &strokes,
+            false,
+            VectorRasterLimits::for_lineart_conversion(self.canvas_w, self.canvas_h),
+        ) else {
+            return;
+        };
+
+        let mut tile_deltas = Vec::new();
+        for (coord, buf) in scratch.drain() {
+            if let Some(after) = self.router.store_mut().pool_mut().insert(buf) {
+                tile_deltas.push(TileDelta {
+                    coord,
+                    before: None,
+                    after: Some(after),
+                });
+            }
+        }
+
+        let parent_id = node.parent.unwrap_or(snap.root_id);
+        let insert_idx = snap
+            .node(parent_id)
+            .and_then(|p| p.children.iter().position(|&c| c == self.active_layer))
+            .map(|i| i + 1);
+        let new_id = self.router.store_mut().alloc_node_id();
+        let new_name = format!("{} ({})", node.name, loc.pick("矢量", "Vector"));
+        let ops: Vec<VectorOp> = strokes.into_iter().map(VectorOp::AddStroke).collect();
+
+        let cmds = vec![
+            KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                id: new_id,
+                parent: parent_id,
+                index: insert_idx,
+                name: new_name,
+                kind: NodeKind::Vector,
+                semantic: node.semantic.clone(),
+            }),
+            KernelCommand::MutateVectorStrokes {
+                layer_id: new_id,
+                ops,
+                tile_deltas,
+            },
+        ];
+
+        let label = loc
+            .pick("栅格图层矢量化", "Vectorize Active Layer")
+            .to_owned();
+        if self
+            .router
+            .store_mut()
+            .commit(
+                "main",
+                label.clone(),
+                AuthorKind::Human,
+                KernelCommand::Transaction {
+                    label,
+                    author: AuthorKind::Human,
+                    commands: cmds,
+                },
+            )
+            .is_ok()
+        {
+            self.active_layer = new_id;
+            self.selected_layers.clear();
+            self.selected_layers.insert(new_id);
+            self.committed_dirty = true;
+            self.refresh_layer_thumbnails();
+            self.status_message = loc
+                .pick(
+                    "已将当前栅格图层矢量化为新矢量图层",
+                    "Vectorized active layer into a new Vector layer",
+                )
+                .to_owned();
+        }
+    }
+
+    fn cleanup_gamut_conversion(src: ColorGamut, dst: ColorGamut) -> Option<[[f32; 3]; 3]> {
+        (src != dst).then(|| gamut_to_gamut_matrix(src, dst))
+    }
+
+    fn cleanup_vector_mask(
+        &mut self,
+        layer: NodeId,
+        roi: RectU32,
+        coverage: Option<&[u8]>,
+    ) -> Option<KernelCommand> {
+        let coverage = coverage?;
+        let mut tiles: BTreeMap<TileCoord, TileBuffer> = BTreeMap::new();
+        for (i, &alpha) in coverage
+            .iter()
+            .enumerate()
+            .filter(|(_, alpha)| **alpha != 0)
+        {
+            let x = roi.x + (i % roi.width as usize) as u32;
+            let y = roi.y + (i / roi.width as usize) as u32;
+            let coord = TileCoord::from_pixel(x as i32, y as i32);
+            tiles.entry(coord).or_default().set_pixel(
+                x % TILE_SIZE,
+                y % TILE_SIZE,
+                [0, 0, 0, u16::from(alpha) * 257],
+            );
+        }
+        let pool = self.router.store_mut().pool_mut();
+        let init_fill_tiles = tiles
+            .into_iter()
+            .filter_map(|(coord, tile)| pool.insert(tile).map(|id| (coord, id)))
+            .collect();
+        Some(KernelCommand::MutateSceneTree(TreeOp::SetLayerMask {
+            node_id: layer,
+            enabled: true,
+            clear_mask: false,
+            init_fill_tiles: Some(init_fill_tiles),
+        }))
+    }
+
+    fn apply_cleanup_selection(rgba: &mut [u8], selection: Option<&[u8]>) {
+        if let Some(mask) = selection {
+            for (px, &coverage) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(mask) {
+                px[3] = ((u16::from(px[3]) * u16::from(coverage) + 127) / 255) as u8;
+            }
+        }
+    }
+
+    fn extract_single_layer_roi_rgba(
+        snap: &DocumentSnapshot,
+        pool: &TilePool,
+        layer_id: NodeId,
+        roi: RectU32,
+        conversion: Option<&[[f32; 3]; 3]>,
+    ) -> Vec<u8> {
+        let w = roi.width as usize;
+        let h = roi.height as usize;
+        let mut out = vec![0u8; w.saturating_mul(h).saturating_mul(4)];
+        if w == 0 || h == 0 {
+            return out;
+        }
+        let Some(node) = snap.node(layer_id) else {
+            return out;
+        };
+        let Some(tiles) = node.tiles() else {
+            return out;
+        };
+        let layer_opacity = node.opacity.clamp(0.0, 1.0);
+        if layer_opacity <= 0.0 {
+            return out;
+        }
+        let roi_x1 = roi.x.saturating_add(roi.width);
+        let roi_y1 = roi.y.saturating_add(roi.height);
+        for (coord, tile_id) in tiles.iter() {
+            let Some(tile) = pool.get(*tile_id) else {
+                continue;
+            };
+            if tile.is_empty() {
+                continue;
+            }
+            let (ox, oy) = coord.pixel_origin();
+            let tx1 = ox + TILE_SIZE as i32;
+            let ty1 = oy + TILE_SIZE as i32;
+            if tx1 <= roi.x as i32
+                || ty1 <= roi.y as i32
+                || ox >= roi_x1 as i32
+                || oy >= roi_y1 as i32
+            {
+                continue;
+            }
+            let x_start = (ox.max(roi.x as i32)) as u32;
+            let y_start = (oy.max(roi.y as i32)) as u32;
+            let x_end = (tx1.min(roi_x1 as i32)) as u32;
+            let y_end = (ty1.min(roi_y1 as i32)) as u32;
+            let pixels = tile.as_pixels();
+            for dy in y_start..y_end {
+                let ly = (dy as i32 - oy) as usize;
+                let row_off = ly * (TILE_SIZE as usize);
+                let out_y = (dy - roi.y) as usize;
+                for dx in x_start..x_end {
+                    let lx = (dx as i32 - ox) as usize;
+                    let px = pixels[row_off + lx];
+                    let a_lin = u16_to_f32(px[3]);
+                    if a_lin <= 1e-6 {
+                        continue;
+                    }
+                    let inv_a = 1.0 / a_lin;
+                    let rgb = [px[0], px[1], px[2]].map(|v| u16_to_f32(v) * inv_a);
+                    let rgb = conversion.map_or(rgb, |matrix| mul_mat3(matrix, rgb));
+                    let [r, g, b] = rgb.map(linear_to_srgb_u8);
+                    let a = ((a_lin * layer_opacity).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    if a == 0 {
+                        continue;
+                    }
+                    let out_idx = (out_y * w + (dx - roi.x) as usize) * 4;
+                    out[out_idx] = r;
+                    out[out_idx + 1] = g;
+                    out[out_idx + 2] = b;
+                    out[out_idx + 3] = a;
+                }
+            }
+        }
+        out
+    }
+
+    fn rgba8_rect_to_tile_deltas(
+        pool: &mut TilePool,
+        rect: RectU32,
+        rgba: &[u8],
+        w: u32,
+        h: u32,
+        existing: Option<&BTreeMap<TileCoord, TileId>>,
+        gamut: ColorGamut,
+    ) -> Vec<TileDelta> {
+        let conversion = Self::cleanup_gamut_conversion(ColorGamut::Srgb, gamut);
+        let mut scratch: HashMap<TileCoord, TileBuffer> = HashMap::new();
+        let copy_w = rect.width.min(w);
+        let copy_h = rect.height.min(h);
+        if copy_w > 0 && copy_h > 0 && rgba.len() >= (w as usize) * (h as usize) * 4 {
+            for ly in 0..copy_h {
+                let doc_y = rect.y + ly;
+                let ty = (doc_y / TILE_SIZE) as i32;
+                let tile_ly = doc_y % TILE_SIZE;
+                for lx in 0..copy_w {
+                    let src_idx = ((ly as usize) * (w as usize) + (lx as usize)) * 4;
+                    let a_u8 = rgba[src_idx + 3];
+                    if a_u8 == 0 {
+                        continue;
+                    }
+                    let doc_x = rect.x + lx;
+                    let tx = (doc_x / TILE_SIZE) as i32;
+                    let tile_lx = doc_x % TILE_SIZE;
+                    let coord = TileCoord { x: tx, y: ty };
+                    let buf = scratch.entry(coord).or_default();
+                    let a = f32::from(a_u8) / 255.0;
+                    let rgb = [rgba[src_idx], rgba[src_idx + 1], rgba[src_idx + 2]]
+                        .map(srgb_u8_to_linear);
+                    let rgb = conversion
+                        .as_ref()
+                        .map_or(rgb, |matrix| mul_mat3(matrix, rgb));
+                    let [r, g, b] = rgb.map(|v| v.clamp(0.0, 1.0) * a);
+                    buf.set_pixel(
+                        tile_lx,
+                        tile_ly,
+                        [f32_to_u16(r), f32_to_u16(g), f32_to_u16(b), f32_to_u16(a)],
+                    );
+                }
+            }
+        }
+
+        let mut deltas = Vec::new();
+        let mut all_coords: HashSet<TileCoord> = scratch.keys().copied().collect();
+        if let Some(ex) = existing {
+            all_coords.extend(ex.keys().copied());
+        }
+        let mut sorted: Vec<TileCoord> = all_coords.into_iter().collect();
+        sorted.sort();
+        for coord in sorted {
+            let before = existing.and_then(|ex| ex.get(&coord).copied());
+            let after = scratch.remove(&coord).and_then(|buf| pool.insert(buf));
+            if before != after {
+                deltas.push(TileDelta {
+                    coord,
+                    before,
+                    after,
+                });
+            }
+        }
+        deltas
     }
 
     fn rebuild_selection_contours(&mut self) {
@@ -20164,6 +22602,11 @@ impl StudioController {
         self.trajectory_redo_by_commit.clear();
         self.preview_impasto_lighting = None;
         self.active_proposal_id = None;
+        self.ai_cleanup_job = None;
+        self.ai_proposal_meta = None;
+        self.inking_replay = None;
+        self.proposal_compare_mode = ProposalCompareMode::Overlay;
+        self.proposal_split_mode = false;
         self.reset_document_bridge_state();
         self.sync_canvas_dimensions_from_store();
         self.reset_gpu_live_stroke();
@@ -20202,6 +22645,7 @@ impl StudioController {
         let nh = new_h.clamp(16, max_dim);
 
         let mut layer_raster_updates = Vec::new();
+        let mut layer_mask_updates = Vec::new();
         let mut layer_media_updates = Vec::new();
         let mut layer_vector_updates = Vec::new();
         let mut layer_text_updates = Vec::new();
@@ -20305,6 +22749,13 @@ impl StudioController {
                     }
                     _ => {}
                 }
+                if let Some(mask_tiles) = &node.mask_tiles {
+                    layer_mask_updates.push((
+                        nid,
+                        node.mask_enabled,
+                        map_raster(mask_tiles, pool, old_w, old_h),
+                    ));
+                }
                 if let Some(media_tiles) = &node.media_tiles {
                     let mut next_media = map_raster(media_tiles, pool, old_w, old_h);
                     for buf in next_media.values_mut() {
@@ -20358,6 +22809,21 @@ impl StudioController {
                     source_meta: None,
                 });
             }
+        }
+
+        for (node_id, enabled, tiles) in layer_mask_updates {
+            let pool = self.router.store_mut().pool_mut();
+            let mut init_fill_tiles: Vec<_> = tiles
+                .into_iter()
+                .filter_map(|(coord, buf)| pool.insert(buf).map(|id| (coord, id)))
+                .collect();
+            init_fill_tiles.sort_unstable_by_key(|(coord, _)| *coord);
+            cmds.push(KernelCommand::MutateSceneTree(TreeOp::SetLayerMask {
+                node_id,
+                enabled,
+                clear_mask: false,
+                init_fill_tiles: Some(init_fill_tiles),
+            }));
         }
 
         for (nid, old_media, mut next_media) in layer_media_updates {
@@ -20496,6 +22962,7 @@ impl StudioController {
             )
             .is_ok()
         {
+            self.invalidate_cleanup_coordinates();
             self.sync_canvas_dimensions_from_store();
             self.committed_dirty = true;
             self.refresh_layer_thumbnails();
@@ -21060,14 +23527,22 @@ impl StudioController {
         let NodeContent::Vector { strokes, .. } = &node.content else {
             return;
         };
-        let canonical = BrushPreset::from_id(&preset_id, 1.0).id;
+        let preset = BrushPreset::from_id(&preset_id, 1.0);
+        let tip = CustomBrushTip::builtin_by_id_cached(&preset.tip_id)
+            .map(|tip| saier_scene::VectorStrokeTip::Builtin { id: tip.id.clone() });
         let target_set: HashSet<u64> = target_ids.into_iter().collect();
         let mut updated = Vec::with_capacity(strokes.len());
         let mut ops = Vec::new();
         for st in strokes.iter() {
             if target_set.contains(&st.id) {
                 let mut next = st.clone();
-                next.brush_preset_id = canonical.clone();
+                next.brush_preset_id.clone_from(&preset.id);
+                if let Some(style) = &mut next.style {
+                    if style.tip.is_some() || style.angle_follow.is_some() {
+                        style.tip.clone_from(&tip);
+                        style.angle_follow = Some(preset.angle_follow);
+                    }
+                }
                 ops.push(VectorOp::ReplaceStroke(next.clone()));
                 updated.push(next);
             } else {
@@ -23334,6 +25809,7 @@ impl StudioController {
             )
             .is_ok()
         {
+            self.invalidate_cleanup_coordinates();
             self.committed_dirty = true;
             self.refresh_layer_thumbnails();
             self.refresh_navigator_thumbnail();
@@ -23600,7 +26076,21 @@ impl StudioController {
         self.stylus_backend = prefs.stylus_backend;
         self.stylus_runtime_info = StylusRuntimeInfo::for_current_platform(self.stylus_backend);
         crate::stylus_backend::apply_sdl_stylus_hints(self.stylus_backend);
-        self.workspace_layout = prefs.workspace_layout;
+        self.workspace_layout = prefs.workspace_layout.sanitized();
+        self.custom_workspaces = prefs
+            .custom_workspaces
+            .into_iter()
+            .filter(|c| !c.name.trim().is_empty())
+            .take(16)
+            .map(|mut c| {
+                c.name = c.name.trim().to_owned();
+                c.layout = c.layout.sanitized();
+                c
+            })
+            .collect();
+        self.active_custom_workspace = prefs
+            .active_custom_workspace
+            .filter(|name| self.custom_workspaces.iter().any(|c| &c.name == name));
         self.blender_custom_path = prefs
             .blender_executable_path
             .map(|p| p.trim().to_owned())
@@ -23608,6 +26098,10 @@ impl StudioController {
         if self.blender_custom_path.is_some() {
             self.blender_install =
                 blender_runtime::detect_blender_fast(self.blender_custom_path.as_deref());
+        }
+        self.ai_assist = prefs.ai_assist;
+        if self.ai_assist.enabled && std::env::var_os("SAIER_DISABLE_PREFS").is_none() {
+            self.ai_gemini_key_source = gemini_credential_source();
         }
 
         if std::env::var_os("SAIER_DISABLE_PREFS").is_none() {
@@ -23648,6 +26142,8 @@ impl StudioController {
             pen_button_2: self.pen_button_2,
             stylus_backend: self.stylus_backend,
             workspace_layout: self.workspace_layout.clone(),
+            custom_workspaces: self.custom_workspaces.clone(),
+            active_custom_workspace: self.active_custom_workspace.clone(),
             window_geometry: self.window_geometry.clone(),
             left_dock_width: self.left_dock_width,
             right_dock_width: self.right_dock_width,
@@ -23658,6 +26154,7 @@ impl StudioController {
                 .as_ref()
                 .map(|p| p.to_string_lossy().into_owned()),
             library_migrated: self.library_migrated,
+            ai_assist: self.ai_assist.clone(),
         }
     }
 
@@ -27171,6 +29668,9 @@ impl StudioController {
         if idx >= self.tabs.len() {
             return;
         }
+        self.ai_cleanup_job = None;
+        self.inking_replay = None;
+        self.ai_proposal_meta = None;
         self.clear_fill_spread();
         let tab = &mut self.tabs[idx];
         std::mem::swap(&mut self.canvas_w, &mut tab.canvas_w);
@@ -27274,6 +29774,11 @@ impl StudioController {
         self.selected_vector_anchor = None;
         self.selected_vector_strokes.clear();
         self.active_proposal_id = None;
+        self.ai_cleanup_job = None;
+        self.ai_proposal_meta = None;
+        self.inking_replay = None;
+        self.proposal_compare_mode = ProposalCompareMode::Overlay;
+        self.proposal_split_mode = false;
         self.filter_preview = None;
         self.clear_fill_spread();
         self.active_layer_cache.invalidate();
@@ -28242,6 +30747,14 @@ fn cleanup_reserved_empty_file(path: &Path, expected_identity: Option<&ProjectFi
 }
 
 fn desktop_node_effective_visible(snap: &DocumentSnapshot, node_id: NodeId) -> bool {
+    desktop_node_visible_through_ancestors(snap, node_id, false)
+}
+
+fn desktop_node_visible_through_ancestors(
+    snap: &DocumentSnapshot,
+    node_id: NodeId,
+    require_opacity: bool,
+) -> bool {
     let mut visited = HashSet::new();
     let mut cur = Some(node_id);
     while let Some(nid) = cur {
@@ -28251,7 +30764,7 @@ fn desktop_node_effective_visible(snap: &DocumentSnapshot, node_id: NodeId) -> b
         let Some(node) = snap.node(nid) else {
             return false;
         };
-        if !node.visible {
+        if !node.visible || (require_opacity && node.opacity <= 0.0) {
             return false;
         }
         cur = node.parent;

@@ -21,17 +21,18 @@ title: 客户端下载 (Saier Studio)
 
 ## 安装包与配套组件说明
 
-| 平台 / 组件                       | 产物文件名                                                                   | 参考体积           | 说明                                                                                                                                                                                                               |
-| --------------------------------- | ---------------------------------------------------------------------------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **macOS (Apple Silicon `arm64`)** | `Saier-Studio-macos-arm64.dmg`<br>`Saier-Studio-macos-arm64.zip`             | 约 9.6 MB / 9.4 MB | 预构建自包含 `Saier.app`（Rust + `wgpu` Metal + `egui` + 已捆绑 `libSDL3.0.dylib`，无需 Homebrew）；`.dmg` 为推荐磁盘镜像。原生 SwiftUI + Metal 壳（`apps/macos` → `SaierNative.app`）可通过下方源码命令运行与打包 |
-| **Windows (`x86_64`)**            | `Saier-Studio-windows-x86_64-setup.exe`<br>`Saier-Studio-windows-x86_64.zip` | 约 4.5 MB / 8.7 MB | `setup.exe` 为 NSIS 安装包（自动注册 `.saier` / `.saierbrush` / `.psd` / `.sai2` 关联）；`.zip` 为便携压缩包，解压后保持 `saier-studio.exe` 与 `SDL3.dll` 在同一目录即可运行                                       |
-| **Linux Headless CLI / MCP**      | `saier-studio-cli-linux-x86_64.tar.gz`                                       | 约 4.1 MB          | 无窗口纯引擎二进制，提供 `saier-studio mcp-stdio` 等 21 个原生 MCP 工具                                                                                                                                            |
-| **Windows Headless CLI / MCP**    | `saier-studio-cli-windows-x86_64.zip`                                        | 约 4.0 MB          | Windows 命令行与无头 MCP stdio Server                                                                                                                                                                              |
-| **Blender 5.2 LTS Bridge**        | `saier-studio-blender-bridge.zip`                                            | 约 10 KB           | 安装到 Blender 5.2+ 的纯 Python 标准库扩展，用于实时同步相机透视与渲染深度/遮罩通道                                                                                                                                |
+在目标 `studio-v*` 版本的资产列表中，按系统选择下列安装包。macOS 推荐选旗舰原生版。两个 macOS 包内的 App 都显示为「云绘 / Saier」，请通过下载文件名区分，在同一台 Mac 上保留两版时也可为其中一个 App 改名。
 
-::: info 为什么原生客户端只有 ~9 MB？
-Saier Studio 全量基于纯 Rust LTO 编译（`wgpu` + `SDL3` + `egui`），不打包 Electron / Chromium 运行时，也不内置数十 MB 的静态 FFmpeg 二进制（延时导出采用 **本机 FFmpeg → macOS `avconvert` / Windows MediaFoundation 原生硬件 MP4 → 内置 QuickTime `.mov`** 三级回退），因此在提供硬件级压感、免 FFmpeg 硬件 MP4 直出与 16-bit GPU 瓦片计算的同时保持了毫秒级冷启动与极小安装包体积。
-:::
+| 平台 / 组件                           | 产物文件名                                                                  | 说明                                                                                                                                   |
+| ------------------------------------- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| **macOS 旗舰原生版（Apple Silicon）** | `Saier-Native-macos-arm64.dmg` / `.zip`                                     | macOS 15 或更新版本，SwiftUI + AppKit + Metal。源码构建的 App 名为 `SaierNative.app`。                                                 |
+| **macOS SDL3 版（Apple Silicon）**    | `Saier-Studio-macos-arm64.dmg` / `.zip`                                     | 与 Windows 版共用 egui 界面。包内已附带 `libSDL3.0.dylib`，无需安装 Homebrew。                                                         |
+| **Windows (`x86_64`)**                | `Saier-Studio-windows-x86_64-setup.exe` / `Saier-Studio-windows-x86_64.zip` | NSIS 安装包注册 `.saier` / `.saierbrush` / `.psd` / `.sai2` 文件关联。便携版解压后将 `saier-studio.exe` 与 `SDL3.dll` 保留在同一目录。 |
+| **Linux 无头 CLI / MCP**              | `saier-studio-cli-linux-x86_64.tar.gz`                                      | 命令行引擎，运行 `saier-studio mcp-stdio` 可使用 22 个原生 MCP 工具。                                                                  |
+| **Windows 无头 CLI / MCP**            | `saier-studio-cli-windows-x86_64.zip`                                       | Windows 命令行引擎与无头 MCP 服务。                                                                                                    |
+| **Blender Bridge**                    | `saier-studio-blender-bridge.zip`                                           | Blender 5.2 LTS 桥接扩展，可实时同步相机透视与深度、遮罩通道。                                                                         |
+
+桌面安装包均使用 Rust 绘画引擎，不打包 Electron 或静态 FFmpeg。各版本的大小和校验值以下载页与发行清单为准。
 
 ## 校验安装包完整性（SHA-256）
 
@@ -47,17 +48,10 @@ shasum -a 256 -c SHA256SUMS.txt --ignore-missing
 Get-FileHash .\Saier-Studio-windows-x86_64.zip -Algorithm SHA256
 ```
 
-## 首次启动说明（未签名 MVP 构建）
+## 安装与首次启动
 
-在正式启用 Apple Developer ID 与 Windows Authenticode 代码签名前，系统安全提示可按以下方式放行：
-
-- **macOS Gatekeeper**：
-  1. 将 `Saier.app` 拖入 `/Applications`；
-  2. 右键 `Saier.app` → **打开**，或在 **系统设置 → 隐私与安全性** 中点击 **仍要打开**；
-  3. 或在终端执行：`xattr -cr /Applications/Saier.app`。
-- **Windows SmartScreen**：
-  1. 推荐直接运行 `Saier-Studio-windows-x86_64-setup.exe` 安装；若使用便携版 `Saier-Studio-windows-x86_64.zip`，请完整解压到普通目录（**不要**直接在压缩包预览窗口中双击 `.exe`，须确保 `saier-studio.exe` 与 `SDL3.dll` 位于同一文件夹）；
-  2. 若弹出 SmartScreen 拦截，点击 **更多信息 → 仍要运行**。
+- **macOS**：打开与所选版本对应的 `.dmg`，将 `Saier.app` 拖到「应用程序」，再双击打开。已签名并公证的发行包按系统提示确认即可。若你收到维护者提供的未公证内测包，先核对来源和 SHA-256。尝试打开后，可在「系统设置 → 隐私与安全性」中选择「仍要打开」，只为该 App 添加例外。遇到提示文件损坏或被识别为恶意软件时，请从可信入口重新获取安装包。[Apple 的首次启动说明](https://support.apple.com/zh-cn/102445)
+- **Windows**：运行 `Saier-Studio-windows-x86_64-setup.exe`，或完整解压便携包后运行 `saier-studio.exe`。若可信且校验通过的内测包触发 SmartScreen，选择「更多信息 → 仍要运行」。
 
 ## 从源码构建与运行
 

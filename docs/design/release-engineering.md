@@ -204,7 +204,7 @@ bash scripts/bundle-macos-native.sh --release --zip --dmg --canonical-name --not
 
 When Developer ID / Authenticode secrets are not yet configured, release builds fall back gracefully to ad-hoc signing and publish first-launch instructions:
 
-- **macOS Gatekeeper (Unsigned MVP)**: Right-click `Saier.app` -> **Open** (or **System Settings -> Privacy & Security -> Open Anyway**), or run `xattr -cr /Applications/Saier.app`.
+- **macOS Gatekeeper (unnotarized builds)**: Follow the [download guide](/en/guide/download#installation-and-first-launch) to verify the package before opening it.
 - **Windows SmartScreen**: Extract the full `.zip` (keep `saier-studio.exe` and `SDL3.dll` in the same folder) and choose **More info -> Run anyway**.
 
 **Before pushing an `<app>-vX.Y.Z` tag**:

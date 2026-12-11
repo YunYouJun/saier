@@ -265,6 +265,7 @@ cat > "$EN_LPROJ_DIR/InfoPlist.strings" <<'EOF'
 "CFBundleDisplayName" = "Saier";
 EOF
 
+/usr/libexec/PlistBuddy -c "Merge \"$SCRIPT_DIR/macos-document-types.plist\"" "$CONTENTS_DIR/Info.plist"
 plutil -lint "$CONTENTS_DIR/Info.plist"
 plutil -lint "$ZH_LPROJ_DIR/InfoPlist.strings"
 plutil -lint "$EN_LPROJ_DIR/InfoPlist.strings"

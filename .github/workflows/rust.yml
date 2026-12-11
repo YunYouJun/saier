@@ -10,6 +10,7 @@ on:
       - 'schemas/**'
       - scripts/bundle-macos-native.sh
       - scripts/bundle-macos-studio.sh
+      - scripts/macos-document-types.plist
       - scripts/bundle-windows-studio.ps1
       - scripts/test-windows-studio.ps1
       - scripts/windows-installer.nsi
@@ -27,6 +28,7 @@ on:
       - 'schemas/**'
       - scripts/bundle-macos-native.sh
       - scripts/bundle-macos-studio.sh
+      - scripts/macos-document-types.plist
       - scripts/bundle-windows-studio.ps1
       - scripts/test-windows-studio.ps1
       - scripts/windows-installer.nsi

@@ -536,7 +536,7 @@ jobs:
           if [[ "$MACOS_NATIVE_NOTARIZED" == "true" && "$MACOS_STUDIO_NOTARIZED" == "true" ]]; then
             MACOS_LAUNCH_NOTE='- **macOS Gatekeeper**: Signed with Apple Developer ID (Hardened Runtime) and notarized + stapled by Apple — opens directly without Gatekeeper warnings.'
           else
-            MACOS_LAUNCH_NOTE='- **macOS Gatekeeper (Unsigned MVP)**: If macOS blocks opening `Saier.app`, right-click -> **Open** (or go to **System Settings -> Privacy & Security -> Open Anyway**), or run `xattr -cr /Applications/Saier.app`.'
+            MACOS_LAUNCH_NOTE='- **macOS Gatekeeper (Unnotarized build)**: Follow the [installation guide](https://docs.saier.yunle.fun/en/guide/download#installation-and-first-launch) to verify the package before opening it.'
           fi
           NOTES="$(printf '%s\n' \
             '### Saier Studio Desktop & CLI Downloads' \

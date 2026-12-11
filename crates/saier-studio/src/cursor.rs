@@ -211,6 +211,7 @@ pub fn resolve_canvas_cursor(input: &CanvasCursorInput) -> Option<StudioCursor> 
     Some(match input.tool {
         ActiveTool::Eyedropper => StudioCursor::Eyedropper,
         ActiveTool::FloodFill => StudioCursor::FillBucket,
+        ActiveTool::LassoFill => StudioCursor::Lasso,
         ActiveTool::MagicWand => StudioCursor::MagicWand,
         ActiveTool::SelectLasso => StudioCursor::Lasso,
         ActiveTool::Text => StudioCursor::IBeam,

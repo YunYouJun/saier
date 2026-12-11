@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
+use crate::selection::{even_odd_crossings, SelectionMask};
 use crate::snapshot::DocumentSnapshot;
 use crate::tile::{linear_to_srgb_u8, u16_to_f32, TileBuffer, TileSource};
 use crate::types::{NodeId, RectU32, TileCoord, TILE_SIZE};
@@ -927,61 +928,109 @@ fn is_enclosed_pocket(
     barrier_hits >= 2
 }
 
-fn point_in_polygon_even_odd(px: f32, py: f32, poly: &[[f32; 2]]) -> bool {
-    let mut inside = false;
-    let n = poly.len();
-    let mut j = n - 1;
-    for i in 0..n {
-        let [xi, yi] = poly[i];
-        let [xj, yj] = poly[j];
-        if (yi > py) != (yj > py) {
-            let x_intersect = (xj - xi) * (py - yi) / (yj - yi) + xi;
-            if px < x_intersect {
-                inside = !inside;
-            }
-        }
-        j = i;
+fn separable_box_blur_cov(mut coverage: Vec<f32>, w: usize, h: usize, radius: usize) -> Vec<f32> {
+    let mut scratch = vec![0.0; coverage.len()];
+    for (src, dst) in coverage.chunks_exact(w).zip(scratch.chunks_exact_mut(w)) {
+        blur_coverage_line(src, dst, 1, w, radius);
     }
-    inside
+    for x in 0..w {
+        blur_coverage_line(&scratch[x..], &mut coverage[x..], w, h, radius);
+    }
+    coverage
 }
 
-fn separable_box_blur_cov(src: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
-    if radius == 0 || w == 0 || h == 0 {
-        return src.to_vec();
-    }
-    let mut horiz = vec![0.0_f32; w * h];
-    let r = radius as isize;
-    for y in 0..h {
-        let row = y * w;
-        for x in 0..w {
-            let x0 = (x as isize - r).max(0) as usize;
-            let x1 = (x as isize + r).min(w as isize - 1) as usize;
-            let mut sum = 0.0_f32;
-            for xi in x0..=x1 {
-                sum += src[row + xi];
-            }
-            horiz[row + x] = sum / ((x1 - x0 + 1) as f32);
+fn blur_coverage_line(src: &[f32], dst: &mut [f32], step: usize, len: usize, radius: usize) {
+    let mut start = 0;
+    let mut end = radius.min(len - 1);
+    let mut sum: f64 = (0..=end).map(|i| f64::from(src[i * step])).sum();
+    for index in 0..len {
+        let first = index.saturating_sub(radius);
+        let last = (index + radius).min(len - 1);
+        while start < first {
+            sum -= f64::from(src[start * step]);
+            start += 1;
         }
-    }
-    let mut out = vec![0.0_f32; w * h];
-    for y in 0..h {
-        let y0 = (y as isize - r).max(0) as usize;
-        let y1 = (y as isize + r).min(h as isize - 1) as usize;
-        let count = (y1 - y0 + 1) as f32;
-        for x in 0..w {
-            let mut sum = 0.0_f32;
-            for yi in y0..=y1 {
-                sum += horiz[yi * w + x];
-            }
-            out[y * w + x] = sum / count;
+        while end < last {
+            end += 1;
+            sum += f64::from(src[end * step]);
         }
+        dst[index * step] = (sum / (end - start + 1) as f64) as f32;
     }
-    out
 }
 
-/// Directly rasterizes a closed polygon onto `params.target_layer` with 2x2 supersampled
-/// anti-aliasing and optional edge feathering, returning dirty tiles plus a BFS spread field
-/// for trajectory animation.
+fn polygon_coverage(
+    polygon: &[[f32; 2]],
+    (canvas_w, canvas_h): (u32, u32),
+    feather_px: f32,
+) -> Option<(RectU32, Vec<f32>)> {
+    const MAX_VERTICES: usize = 50_000;
+    const MAX_PIXELS: u64 = 80_000_000;
+    const MAX_SCANLINE_WORK: u64 = 120_000_000;
+
+    if !feather_px.is_finite() || feather_px < 0.0 || polygon.len() > MAX_VERTICES {
+        return None;
+    }
+    let empty = || (RectU32::new(0, 0, 0, 0), Vec::new());
+    if canvas_w == 0 || canvas_h == 0 || polygon.len() < 3 {
+        return Some(empty());
+    }
+
+    let mut min = [f32::INFINITY; 2];
+    let mut max = [f32::NEG_INFINITY; 2];
+    for p in polygon {
+        for axis in 0..2 {
+            if !p[axis].is_finite() {
+                return None;
+            }
+            min[axis] = min[axis].min(p[axis]);
+            max[axis] = max[axis].max(p[axis]);
+        }
+    }
+
+    let feather_px = feather_px.min(64.0);
+    let pad = f64::from(feather_px.ceil()) + 1.0;
+    let x0 = (f64::from(min[0]).floor() - pad).clamp(0.0, f64::from(canvas_w)) as u32;
+    let y0 = (f64::from(min[1]).floor() - pad).clamp(0.0, f64::from(canvas_h)) as u32;
+    let x1 = (f64::from(max[0]).ceil() + pad).clamp(0.0, f64::from(canvas_w)) as u32;
+    let y1 = (f64::from(max[1]).ceil() + pad).clamp(0.0, f64::from(canvas_h)) as u32;
+    if x0 >= x1 || y0 >= y1 {
+        return Some(empty());
+    }
+
+    let bbox = RectU32::new(x0, y0, x1 - x0, y1 - y0);
+    let w = bbox.width as usize;
+    let h = bbox.height as usize;
+    if (w as u64) * (h as u64) > MAX_PIXELS
+        || (h as u64) * (polygon.len() as u64) > MAX_SCANLINE_WORK
+    {
+        return None;
+    }
+
+    let mut coverage = vec![0.0_f32; w * h];
+    let mut crossings = Vec::new();
+    for (row, values) in coverage.chunks_exact_mut(w).enumerate() {
+        for dy in [0.25, 0.75] {
+            even_odd_crossings(polygon, (y0 as usize + row) as f32 + dy, &mut crossings);
+            for &[left, right] in crossings.as_chunks::<2>().0 {
+                for dx in [0.25, 0.75] {
+                    let first = (f64::from(left) - f64::from(x0) - dx).ceil() as usize;
+                    let last = (f64::from(right) - f64::from(x0) - dx).ceil() as usize;
+                    for value in &mut values[first.min(w)..last.min(w)] {
+                        *value += 0.25;
+                    }
+                }
+            }
+        }
+    }
+    if feather_px > 0.0 {
+        let radius = feather_px.round().clamp(1.0, 32.0) as usize;
+        coverage = separable_box_blur_cov(coverage, w, h, radius);
+    }
+    Some((bbox, coverage))
+}
+
+/// Directly rasterizes a closed polygon with 2x2 anti-aliasing and optional feathering.
+/// The spread field is used by trajectory animation.
 #[must_use]
 pub fn rasterize_filled_polygon<T: TileSource>(
     snapshot: &DocumentSnapshot,
@@ -989,23 +1038,14 @@ pub fn rasterize_filled_polygon<T: TileSource>(
     params: &FillShapeParams,
 ) -> Option<FloodFillOutput> {
     let target_node = snapshot.node(params.target_layer)?;
-    let existing_tiles = match &target_node.content {
-        crate::node::NodeContent::Raster { tiles } => tiles,
-        _ => return None,
+    let crate::node::NodeContent::Raster {
+        tiles: existing_tiles,
+    } = &target_node.content
+    else {
+        return None;
     };
-
-    const MAX_POLYGON_VERTICES: usize = 50_000;
-    const MAX_POLYGON_FEATHER_PX: f32 = 64.0;
-    const MAX_POLYGON_RASTER_WORK: u64 = 250_000_000;
-
-    let (canvas_w, canvas_h) = snapshot.canvas_size;
-    if !params.feather_px.is_finite()
-        || params.feather_px < 0.0
-        || params.polygon.len() > MAX_POLYGON_VERTICES
-    {
-        return None;
-    }
-    if canvas_w == 0 || canvas_h == 0 || params.polygon.len() < 3 {
+    let (bbox, cov) = polygon_coverage(&params.polygon, snapshot.canvas_size, params.feather_px)?;
+    if cov.is_empty() {
         return Some(FloodFillOutput {
             dirty_tiles: BTreeMap::new(),
             filled_pixel_count: 0,
@@ -1013,68 +1053,9 @@ pub fn rasterize_filled_polygon<T: TileSource>(
             ignored_seed_count: 0,
             effective_roi: None,
         });
-    }
-
-    let mut min_xf = f32::INFINITY;
-    let mut min_yf = f32::INFINITY;
-    let mut max_xf = f32::NEG_INFINITY;
-    let mut max_yf = f32::NEG_INFINITY;
-    for &[x, y] in &params.polygon {
-        if !x.is_finite() || !y.is_finite() {
-            return None;
-        }
-        min_xf = min_xf.min(x);
-        min_yf = min_yf.min(y);
-        max_xf = max_xf.max(x);
-        max_yf = max_yf.max(y);
-    }
-
-    let feather = params.feather_px.clamp(0.0, MAX_POLYGON_FEATHER_PX);
-    let pad = f64::from(feather.ceil()) + 1.0;
-    let x0 = (f64::from(min_xf).floor() - pad).clamp(0.0, f64::from(canvas_w)) as u32;
-    let y0 = (f64::from(min_yf).floor() - pad).clamp(0.0, f64::from(canvas_h)) as u32;
-    let x1 = (f64::from(max_xf).ceil() + pad).clamp(0.0, f64::from(canvas_w)) as u32;
-    let y1 = (f64::from(max_yf).ceil() + pad).clamp(0.0, f64::from(canvas_h)) as u32;
-    if x0 >= x1 || y0 >= y1 {
-        return Some(FloodFillOutput {
-            dirty_tiles: BTreeMap::new(),
-            filled_pixel_count: 0,
-            spread: None,
-            ignored_seed_count: 0,
-            effective_roi: None,
-        });
-    }
-
-    let bbox = RectU32::new(x0, y0, x1 - x0, y1 - y0);
-    let area = u64::from(bbox.width).saturating_mul(u64::from(bbox.height));
-    if area.saturating_mul(params.polygon.len() as u64) > MAX_POLYGON_RASTER_WORK {
-        return None;
     }
     let w = bbox.width as usize;
     let h = bbox.height as usize;
-    let mut cov = vec![0.0_f32; w * h];
-    const SUB: [f32; 2] = [0.25, 0.75];
-
-    for ly in 0..h {
-        let base_y = (y0 as f32) + (ly as f32);
-        for lx in 0..w {
-            let base_x = (x0 as f32) + (lx as f32);
-            let mut hits = 0u32;
-            for sy in SUB {
-                for sx in SUB {
-                    if point_in_polygon_even_odd(base_x + sx, base_y + sy, &params.polygon) {
-                        hits += 1;
-                    }
-                }
-            }
-            cov[ly * w + lx] = (hits as f32) * 0.25;
-        }
-    }
-
-    if feather > 0.0 {
-        let rad = feather.round().clamp(1.0, 32.0) as usize;
-        cov = separable_box_blur_cov(&cov, w, h, rad);
-    }
 
     let mut dirty_tiles: HashMap<TileCoord, TileBuffer> = HashMap::new();
     let mut filled_pixel_count = 0usize;
@@ -1104,14 +1085,9 @@ pub fn rasterize_filled_polygon<T: TileSource>(
                 .map(|arc_buf| (*arc_buf).clone())
                 .unwrap_or_default()
         });
-        let cov_f = f32::from(q) / 255.0;
-        let px_col = [
-            params.color[0],
-            params.color[1],
-            params.color[2],
-            (params.color[3] * cov_f).clamp(0.0, 1.0),
-        ];
-        buf.blend_pixel_over(lx, ly, px_col, lock_alpha);
+        let mut color = params.color;
+        color[3] *= f32::from(q) / 255.0;
+        buf.blend_pixel_over(lx, ly, color, lock_alpha);
     }
 
     let mut spread = if filled_pixel_count > 0 {
@@ -1159,4 +1135,134 @@ pub fn rasterize_filled_polygon<T: TileSource>(
         ignored_seed_count: 0,
         effective_roi: Some(bbox),
     })
+}
+
+/// Desktop polygon paint parameters, with an optional soft selection clip.
+pub struct PolygonPaint<'a> {
+    pub layer: NodeId,
+    pub polygons: &'a [Vec<[f32; 2]>],
+    pub color: [f32; 4],
+    pub feather_px: f32,
+    pub erase: bool,
+    pub selection: Option<&'a SelectionMask>,
+    pub capture_coverage: bool,
+}
+
+/// Result of a polygon paint operation and its optional trajectory mask.
+#[derive(Default)]
+pub struct PolygonPaintOutput {
+    pub dirty_tiles: BTreeMap<TileCoord, TileBuffer>,
+    pub filled_pixel_count: usize,
+    pub coverage: Option<(RectU32, Vec<u8>)>,
+}
+
+/// Blends the maximum polygon coverage once per pixel, including where mirrored polygons overlap.
+#[must_use]
+pub fn paint_polygon_union(
+    snapshot: &DocumentSnapshot,
+    pool: &impl TileSource,
+    params: &PolygonPaint<'_>,
+) -> Option<PolygonPaintOutput> {
+    const TILE_PIXELS: usize = (TILE_SIZE * TILE_SIZE) as usize;
+    const MAX_COVERAGE_TILES: usize = 80_000_000 / TILE_PIXELS;
+    let node = snapshot.node(params.layer)?;
+    let existing = node.tiles()?;
+    if node.lock_alpha && params.erase {
+        return Some(PolygonPaintOutput::default());
+    }
+    let mut coverage_by_tile: BTreeMap<TileCoord, Vec<u8>> = BTreeMap::new();
+    for polygon in params.polygons {
+        let (bbox, coverage) = polygon_coverage(polygon, snapshot.canvas_size, params.feather_px)?;
+        for (i, coverage) in coverage.into_iter().enumerate() {
+            let x = bbox.x as i32 + (i % bbox.width as usize) as i32;
+            let y = bbox.y as i32 + (i / bbox.width as usize) as i32;
+            let mask = params
+                .selection
+                .map_or(1.0, |selection| selection.alpha_at(x, y));
+            let alpha = (coverage * mask * 255.0).round() as u8;
+            if alpha == 0 {
+                continue;
+            }
+            let coord = TileCoord::from_pixel(x, y);
+            if (node.lock_alpha || params.erase) && !existing.contains_key(&coord) {
+                continue;
+            }
+            let (ox, oy) = coord.pixel_origin();
+            let index = (y - oy) as usize * TILE_SIZE as usize + (x - ox) as usize;
+            let tile = coverage_by_tile
+                .entry(coord)
+                .or_insert_with(|| vec![0; TILE_PIXELS]);
+            tile[index] = tile[index].max(alpha);
+            if coverage_by_tile.len() > MAX_COVERAGE_TILES {
+                return None;
+            }
+        }
+    }
+    let mut output = PolygonPaintOutput::default();
+    let mut min = [u32::MAX; 2];
+    let mut max = [0; 2];
+    for (&coord, coverage) in &mut coverage_by_tile {
+        let before = existing.get(&coord).and_then(|id| pool.get_tile(*id));
+        let mut buffer = before.as_deref().cloned().unwrap_or_default();
+        let (ox, oy) = coord.pixel_origin();
+        let mut touched = 0;
+        for (i, alpha) in coverage.iter_mut().enumerate() {
+            let q = *alpha;
+            if q == 0 {
+                continue;
+            }
+            let x = i as u32 % TILE_SIZE;
+            let y = i as u32 / TILE_SIZE;
+            let original = buffer.get_pixel(x, y);
+            let mut color = params.color;
+            color[3] *= f32::from(q) / 255.0;
+            if params.erase {
+                buffer.erase_pixel(x, y, color[3]);
+            } else {
+                buffer.blend_pixel_over(x, y, color, node.lock_alpha);
+            }
+            if buffer.get_pixel(x, y) == original {
+                *alpha = 0;
+                continue;
+            }
+            touched += 1;
+            if params.capture_coverage {
+                let px = ox as u32 + x;
+                let py = oy as u32 + y;
+                min[0] = min[0].min(px);
+                min[1] = min[1].min(py);
+                max[0] = max[0].max(px + 1);
+                max[1] = max[1].max(py + 1);
+            }
+        }
+        if touched != 0 {
+            output.dirty_tiles.insert(coord, buffer);
+            output.filled_pixel_count += touched;
+        }
+    }
+    if params.capture_coverage && output.filled_pixel_count > 0 {
+        let bounds = RectU32::new(min[0], min[1], max[0] - min[0], max[1] - min[1]);
+        let area = u64::from(bounds.width) * u64::from(bounds.height);
+        if area <= 80_000_000 {
+            let mut coverage = vec![0; area as usize];
+            for (&coord, values) in &coverage_by_tile {
+                if !output.dirty_tiles.contains_key(&coord) {
+                    continue;
+                }
+                let (ox, oy) = coord.pixel_origin();
+                let x0 = bounds.x.max(ox as u32);
+                let x1 = (bounds.x + bounds.width).min(ox as u32 + TILE_SIZE);
+                let y0 = bounds.y.max(oy as u32);
+                let y1 = (bounds.y + bounds.height).min(oy as u32 + TILE_SIZE);
+                let width = (x1 - x0) as usize;
+                for y in y0..y1 {
+                    let src = ((y - oy as u32) * TILE_SIZE + x0 - ox as u32) as usize;
+                    let dst = ((y - bounds.y) * bounds.width + x0 - bounds.x) as usize;
+                    coverage[dst..dst + width].copy_from_slice(&values[src..src + width]);
+                }
+            }
+            output.coverage = Some((bounds, coverage));
+        }
+    }
+    Some(output)
 }

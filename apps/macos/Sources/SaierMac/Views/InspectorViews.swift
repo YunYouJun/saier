@@ -152,6 +152,7 @@ struct LayersPanelView: View {
 
 private struct BrushInspectorView: View {
     var model: StudioModel
+    @State private var builtinPresetsExpanded = true
 
     private let columns = [
         GridItem(.flexible(), spacing: MacSpacing.xs),
@@ -263,6 +264,38 @@ private struct BrushInspectorView: View {
                 Divider()
             }
 
+            if snap.tool == "lasso_fill" {
+                ScrubbableSliderRow(
+                    title: L10n.pick(isZh, "羽化", "Feather"),
+                    value: Double(snap.lassoFillFeatherPx ?? 0),
+                    range: 0...32,
+                    unit: " px",
+                    isZh: isZh
+                ) { model.setLassoFillFeather(Float($0)) }
+
+                ScrubbableSliderRow(
+                    title: L10n.pick(isZh, "不透明度", "Opacity"),
+                    value: Double(snap.brushOpacity * 100),
+                    range: 5...100,
+                    unit: "%",
+                    isZh: isZh
+                ) { model.setBrushOpacity(Float($0 / 100)) }
+
+                Toggle(L10n.pick(isZh, "透明擦除", "Transparent Erase"), isOn: Binding(
+                    get: { snap.transparentEraseMode },
+                    set: { _ in model.toggleTransparentErase() }
+                ))
+                .toggleStyle(.checkbox)
+                .controlSize(.small)
+                .font(MacTypography.caption)
+            } else {
+                brushControls(snap, isZh: isZh)
+            }
+        }
+    }
+
+    private func brushControls(_ snap: MacStudioSnapshot, isZh: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
             BrushSizePresetDotsGrid(
                 currentDiameter: Double(snap.brushRadius * 2.0),
                 isZh: isZh
@@ -306,6 +339,18 @@ private struct BrushInspectorView: View {
                     .accessibilityAddTraits(active ? [.isSelected] : [])
                 }
             }
+
+            Divider()
+
+            DisclosureGroup(L10n.pick(isZh, "内置笔刷预设", "Built-in Brush Presets"), isExpanded: $builtinPresetsExpanded) {
+                BuiltinBrushPresetGrid(
+                    isZh: isZh,
+                    activePresetId: snap.activeBuiltinPresetId,
+                    onSelect: model.selectBuiltinBrushPreset
+                )
+                .padding(.top, MacSpacing.xs)
+            }
+            .font(MacTypography.sectionHeader)
 
             Divider()
 
@@ -633,31 +678,6 @@ private struct BrushInspectorView: View {
                             ) { model.setBrushPigmentLuminancePreserve(Float($0 / 100.0)) }
                         }
 
-                        VStack(alignment: .leading, spacing: MacSpacing.xs) {
-                            Text(L10n.pick(isZh, "物理介质快速预设", "Media & Pigment Presets"))
-                                .font(MacTypography.caption)
-                                .foregroundStyle(.secondary)
-                            let mediaPresets: [(id: String, zh: String, en: String)] = [
-                                ("pigment_watercolor", "光学水彩", "Pigment WC"),
-                                ("wet_watercolor", "湿水彩晕染", "Wet Watercolor"),
-                                ("pigment_oil", "光学油画", "Pigment Oil"),
-                                ("impasto_oil", "厚涂油画", "Impasto Oil"),
-                                ("palette_knife", "油画刮刀", "Palette Knife"),
-                                ("foliage_dynamics", "彩叶动力学", "Foliage"),
-                                ("dual_chalk", "双笔刷粉笔", "Dual Chalk"),
-                            ]
-                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: MacSpacing.xs)], spacing: MacSpacing.xs) {
-                                ForEach(mediaPresets, id: \.id) { preset in
-                                    Button(L10n.pick(isZh, preset.zh, preset.en)) {
-                                        model.selectBuiltinBrushPreset(preset.id)
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
-                                    .font(MacTypography.micro)
-                                }
-                            }
-                        }
-
                         DisclosureGroup(L10n.pick(isZh, "水彩物理 (纸面扩散)", "Watercolor Physics")) {
                             VStack(alignment: .leading, spacing: MacSpacing.xs) {
                                 ScrubbableSliderRow(
@@ -955,6 +975,83 @@ private struct BrushInspectorView: View {
                 .padding(.top, MacSpacing.xs)
             }
             .font(MacTypography.sectionHeader)
+        }
+    }
+}
+
+private struct BuiltinBrushPresetGrid: View {
+    var isZh: Bool
+    var activePresetId: String?
+    var onSelect: (String) -> Void
+    @State private var groupIndex = 0
+
+    private typealias Preset = (id: String, zh: String, en: String)
+    private let groups: [(zh: String, en: String, presets: [Preset])] = [
+        ("起稿与线稿", "Sketch & Line Art", [
+            ("sai_gpen", "赛璐璐 G 笔", "Cel G-Pen"),
+            ("sketch_pencil", "软铅起稿笔", "Soft Sketch Pencil"),
+            ("pen", "勾线笔", "Pen"),
+            ("pencil", "铅笔", "Pencil"),
+            ("charcoal", "炭笔", "Charcoal"),
+            ("crayon", "蜡笔", "Crayon"),
+        ]),
+        ("平涂与水彩", "Flat Color & Watercolor", [
+            ("sai_watercolor_blend", "柔边水彩混色笔", "SAI2 Soft Blend"),
+            ("marker", "马克笔", "Marker"),
+            ("airbrush", "喷枪", "Airbrush"),
+            ("watercolor", "水彩", "Watercolor"),
+            ("pigment_watercolor", "光学水彩", "Pigment Watercolor"),
+            ("wet_watercolor", "湿水彩晕染", "Wet Watercolor"),
+        ]),
+        ("厚涂", "Opaque & Impasto", [
+            ("square_gouache", "方头水粉", "Square Gouache"),
+            ("pigment_oil", "光学油画", "Pigment Oil"),
+            ("impasto_oil", "厚涂油画", "Impasto Oil"),
+            ("palette_knife", "油画刮刀", "Palette Knife"),
+            ("bristle", "鬃毛笔", "Bristle"),
+            ("flat_bristle", "平头鬃毛笔", "Flat Bristle"),
+        ]),
+        ("双笔刷与特效", "Dual Brushes & Effects", [
+            ("dry_ink_brush", "枯笔飞白", "Dry Ink Brush"),
+            ("dual_chalk", "双笔刷粉笔", "Dual Chalk"),
+            ("foliage_dynamics", "彩叶动力学", "Foliage"),
+        ]),
+    ]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: MacSpacing.sm) {
+            Picker(L10n.pick(isZh, "笔刷分组", "Brush Group"), selection: $groupIndex) {
+                ForEach(groups.indices, id: \.self) { index in
+                    Text(L10n.pick(isZh, groups[index].zh, groups[index].en)).tag(index)
+                }
+            }
+            .labelsHidden()
+            .controlSize(.small)
+
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: MacSpacing.xxs) {
+                ForEach(groups[groupIndex].presets, id: \.id) { preset in
+                    let label = L10n.pick(isZh, preset.zh, preset.en)
+                    let selected = preset.id == activePresetId
+                    Button {
+                        onSelect(preset.id)
+                    } label: {
+                        Text(label)
+                            .font(MacTypography.caption)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(selected ? Color.accentColor : nil)
+                    .controlSize(.small)
+                    .help(label)
+                    .accessibilityAddTraits(selected ? [.isSelected] : [])
+                }
+            }
+        }
+        .onChange(of: activePresetId, initial: true) { _, next in
+            if let next, let index = groups.firstIndex(where: { $0.presets.contains(where: { $0.id == next }) }) {
+                groupIndex = index
+            }
         }
     }
 }
@@ -1657,6 +1754,12 @@ private struct LayersInspectorView: View {
 }
 
 private struct LayersInspectorControlsSection: View {
+    private struct GradientEditorID: Hashable {
+        let tabID: UInt64
+        let documentGeneration: UInt64
+        let layerID: UInt64
+    }
+
     @Bindable var model: StudioModel
     @State private var draftRulerAngle: (UInt64, Float)? = nil
     @State private var isEditingRulerAngle = false
@@ -1668,6 +1771,7 @@ private struct LayersInspectorControlsSection: View {
         let isZh = model.isZh
         let snap = model.snapshot
         let activeLayer = snap.layers.first(where: { $0.isActive })
+        let activeTab = snap.tabs.first(where: \.active)
 
         VStack(alignment: .leading, spacing: MacSpacing.md) {
             // Layer Creation Bar
@@ -1798,6 +1902,42 @@ private struct LayersInspectorControlsSection: View {
                         isZh: isZh
                     ) { next in
                         model.setLayerOpacity(layer.id, opacity: Float(next / 100.0))
+                    }
+
+                    if let stops = layer.gradientMapStops, let activeTab {
+                        let isCurrentDocument = {
+                            let currentTab = model.snapshot.tabs.first(where: \.active)
+                            return currentTab?.id == activeTab.id
+                                && currentTab?.documentGeneration == activeTab.documentGeneration
+                        }
+                        VStack(alignment: .leading, spacing: MacSpacing.sm) {
+                            Text(L10n.pick(isZh, "渐变映射", "Gradient Map"))
+                                .font(MacTypography.sectionHeader)
+                            GradientMapEditorView(
+                                stops: stops,
+                                presets: snap.gradientMapPresets ?? [],
+                                isZh: isZh,
+                                coalesceColorEdits: true,
+                                onPreview: { next in
+                                    guard isCurrentDocument() else { return }
+                                    model.previewGradientMapLayer(layer.id, stops: next)
+                                },
+                                onCancelPreview: {
+                                    guard isCurrentDocument() else { return }
+                                    model.clearFilterPreview()
+                                },
+                                onCommit: { next in
+                                    guard isCurrentDocument() else { return }
+                                    model.updateGradientMapLayer(layer.id, stops: next)
+                                }
+                            )
+                            .disabled(layer.locked)
+                        }
+                        .id(GradientEditorID(
+                            tabID: activeTab.id,
+                            documentGeneration: activeTab.documentGeneration,
+                            layerID: layer.id
+                        ))
                     }
 
                     HStack(spacing: MacSpacing.sm) {

@@ -596,6 +596,9 @@ pub struct RecordedFillOp {
     pub mask_rle: Option<Vec<u32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mask_alpha_rle: Option<Vec<[u32; 2]>>,
+    /// Applies an authored mask at once, including disjoint islands without spread seeds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub instant: bool,
 }
 
 /// RLE-encodes per-pixel fractional alpha coverage `[0..=255]` as `[alpha_u8, run_length]` pairs.
@@ -950,7 +953,7 @@ impl RecordedStroke {
             || self.impasto_lighting.is_some()
         {
             1
-        } else if self.fill.is_some() && animate_fills {
+        } else if self.fill.as_ref().is_some_and(|fill| !fill.instant) && animate_fills {
             8
         } else {
             self.point_count()
@@ -1506,6 +1509,49 @@ impl TrajectoryRecorder {
         color_srgb: [f32; 4],
         fill: RecordedFillOp,
     ) {
+        self.record_fill(layer_id, layer_z, commit_id, color_srgb, fill, false);
+    }
+
+    /// Appends an authored polygon fill or erase using its selection-clipped coverage.
+    pub fn record_polygon_fill(
+        &mut self,
+        layer_id: u64,
+        layer_z: Option<i32>,
+        commit_id: u64,
+        color_srgb: [f32; 4],
+        erase: bool,
+        (bounds, coverage): (RectU32, Vec<u8>),
+    ) {
+        self.record_fill(
+            layer_id,
+            layer_z,
+            Some(commit_id),
+            color_srgb,
+            RecordedFillOp {
+                seeds: vec![[bounds.x + bounds.width / 2, bounds.y + bounds.height / 2]],
+                reference_layers: Vec::new(),
+                tolerance_u8: 0,
+                close_gap_px: 0,
+                expand_px: 0,
+                clip_roi: None,
+                mask_bounds: Some([bounds.x, bounds.y, bounds.width, bounds.height]),
+                mask_rle: None,
+                mask_alpha_rle: Some(encode_fill_alpha_rle(&coverage)),
+                instant: true,
+            },
+            erase,
+        );
+    }
+
+    fn record_fill(
+        &mut self,
+        layer_id: u64,
+        layer_z: Option<i32>,
+        commit_id: Option<u64>,
+        color_srgb: [f32; 4],
+        fill: RecordedFillOp,
+        erase: bool,
+    ) {
         let Some(&[sx, sy]) = fill.seeds.first() else {
             return;
         };
@@ -1523,7 +1569,7 @@ impl TrajectoryRecorder {
             radius_q: 100,
             opacity_u8: 255,
             hardness_u8: 255,
-            erase: false,
+            erase,
             hover: false,
             fill: Some(fill),
             mix_op: None,
@@ -2270,15 +2316,7 @@ impl TrajectoryRecorder {
                             stroke.layer_meta.as_ref(),
                             spread.bounds,
                         );
-                        canvas.apply_flood_fill_progress(
-                            stroke.layer_id,
-                            stroke.layer_z,
-                            stroke.layer_meta.as_ref(),
-                            stroke.color_srgb,
-                            &spread,
-                            &base_rect,
-                            fill_t,
-                        );
+                        canvas.apply_flood_fill_progress(stroke, &spread, &base_rect, fill_t);
                     }
                     if let Some(&[sx, sy]) = fill.seeds.first() {
                         let pos = [sx as f32, sy as f32];
@@ -2591,15 +2629,7 @@ impl TrajectoryRecorder {
                     );
                     if !opts.animate_fills || !pacer.fill_crosses_emit(unit_end) {
                         current_unit = unit_end;
-                        canvas.apply_flood_fill_progress(
-                            stroke.layer_id,
-                            stroke.layer_z,
-                            stroke.layer_meta.as_ref(),
-                            stroke.color_srgb,
-                            &spread,
-                            &base_rect,
-                            1.0,
-                        );
+                        canvas.apply_flood_fill_progress(stroke, &spread, &base_rect, 1.0);
                     } else {
                         let steps = adaptive_fill_steps(&spread);
                         let mut last_applied_t = 0.0_f32;
@@ -2607,15 +2637,7 @@ impl TrajectoryRecorder {
                             let t = (step as f32) / (steps as f32);
                             current_unit = unit_base + (step * units) / steps;
                             if pacer.should_emit(current_unit) {
-                                canvas.apply_flood_fill_progress(
-                                    stroke.layer_id,
-                                    stroke.layer_z,
-                                    stroke.layer_meta.as_ref(),
-                                    stroke.color_srgb,
-                                    &spread,
-                                    &base_rect,
-                                    t,
-                                );
+                                canvas.apply_flood_fill_progress(stroke, &spread, &base_rect, t);
                                 last_applied_t = t;
                                 let cs = CursorOverlayState {
                                     pos,
@@ -2641,15 +2663,7 @@ impl TrajectoryRecorder {
                             }
                         }
                         if last_applied_t < 0.999 {
-                            canvas.apply_flood_fill_progress(
-                                stroke.layer_id,
-                                stroke.layer_z,
-                                stroke.layer_meta.as_ref(),
-                                stroke.color_srgb,
-                                &spread,
-                                &base_rect,
-                                1.0,
-                            );
+                            canvas.apply_flood_fill_progress(stroke, &spread, &base_rect, 1.0);
                         }
                         current_unit = unit_end;
                     }
@@ -2844,15 +2858,7 @@ impl TrajectoryRecorder {
                     );
                     if !opts.animate_fills || !pacer.fill_crosses_emit(unit_end) {
                         current_unit = unit_end;
-                        canvas.apply_flood_fill_progress(
-                            stroke.layer_id,
-                            stroke.layer_z,
-                            stroke.layer_meta.as_ref(),
-                            stroke.color_srgb,
-                            &spread,
-                            &base_rect,
-                            1.0,
-                        );
+                        canvas.apply_flood_fill_progress(stroke, &spread, &base_rect, 1.0);
                     } else {
                         let steps = adaptive_fill_steps(&spread);
                         let mut last_applied_t = 0.0_f32;
@@ -2860,15 +2866,7 @@ impl TrajectoryRecorder {
                             let t = (step as f32) / (steps as f32);
                             current_unit = unit_base + (step * units) / steps;
                             if pacer.should_emit(current_unit) {
-                                canvas.apply_flood_fill_progress(
-                                    stroke.layer_id,
-                                    stroke.layer_z,
-                                    stroke.layer_meta.as_ref(),
-                                    stroke.color_srgb,
-                                    &spread,
-                                    &base_rect,
-                                    t,
-                                );
+                                canvas.apply_flood_fill_progress(stroke, &spread, &base_rect, t);
                                 last_applied_t = t;
                                 let cs = CursorOverlayState {
                                     pos,
@@ -2892,15 +2890,7 @@ impl TrajectoryRecorder {
                             }
                         }
                         if last_applied_t < 0.999 {
-                            canvas.apply_flood_fill_progress(
-                                stroke.layer_id,
-                                stroke.layer_z,
-                                stroke.layer_meta.as_ref(),
-                                stroke.color_srgb,
-                                &spread,
-                                &base_rect,
-                                1.0,
-                            );
+                            canvas.apply_flood_fill_progress(stroke, &spread, &base_rect, 1.0);
                         }
                         current_unit = unit_end;
                     }
@@ -3870,7 +3860,8 @@ impl ReplayCanvas {
                 let cw_us = cw as usize;
                 let ch_us = ch as usize;
                 let total = bw_us.saturating_mul(bh as usize);
-                if total > 0 && total <= 64_000_000 {
+                let max_area = if fill.instant { 80_000_000 } else { 64_000_000 };
+                if total > 0 && total <= max_area {
                     let raw_cov = decode_fill_alpha_rle(alpha_rle, total);
                     let mut coverage = vec![0u8; cw_us * ch_us];
                     let mut filled = vec![false; cw_us * ch_us];
@@ -3892,6 +3883,17 @@ impl ReplayCanvas {
                     }
                     if !filled.iter().any(|&v| v) {
                         return None;
+                    }
+                    if fill.instant {
+                        return Some(FillSpreadField {
+                            bounds: RectU32::new(bx, by, cw, ch),
+                            distances: filled
+                                .into_iter()
+                                .map(|visible| if visible { 0 } else { u16::MAX })
+                                .collect(),
+                            max_dist: 0,
+                            coverage: Some(coverage),
+                        });
                     }
                     let mut local_seeds: Vec<(usize, usize)> = fill
                         .seeds
@@ -4110,17 +4112,16 @@ impl ReplayCanvas {
         out
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn apply_flood_fill_progress(
         &mut self,
-        layer_id: u64,
-        layer_z: Option<i32>,
-        layer_meta: Option<&RecordedLayerMeta>,
-        color_srgb: [u8; 4],
+        stroke: &RecordedStroke,
         spread: &FillSpreadField,
         base_rect_rgba: &[u8],
         progress_01: f32,
     ) {
+        let color_srgb = stroke.color_srgb;
+        let layer_meta = stroke.layer_meta.as_ref();
+        let instant = stroke.fill.as_ref().is_some_and(|fill| fill.instant);
         if color_srgb[3] == 0 {
             return;
         }
@@ -4128,7 +4129,7 @@ impl ReplayCanvas {
         let bw = spread.bounds.width as usize;
         let bh = spread.bounds.height as usize;
         let lock_alpha = layer_meta.is_some_and(|m| m.lock_alpha);
-        let layer = self.ensure_layer_mut(layer_id, layer_z, layer_meta);
+        let layer = self.ensure_layer_mut(stroke.layer_id, stroke.layer_z, layer_meta);
 
         let sr = f32::from(color_srgb[0]);
         let sg = f32::from(color_srgb[1]);
@@ -4163,8 +4164,35 @@ impl ReplayCanvas {
                 if lock_alpha && da <= 1e-4 {
                     continue;
                 }
+                if stroke.erase {
+                    if !lock_alpha {
+                        let alpha = (da * (1.0 - sa) * 255.0).round() as u8;
+                        let pixel = &mut layer.rgba[dst_base..dst_base + 4];
+                        pixel.copy_from_slice(&base_rect_rgba[src_base..src_base + 4]);
+                        pixel[3] = alpha;
+                        if alpha == 0 {
+                            pixel.fill(0);
+                        }
+                    }
+                    continue;
+                }
                 let inv = 1.0 - sa;
                 let out_a = if lock_alpha { da } else { sa + da * inv };
+                if instant && out_a > 1e-4 {
+                    let (src_weight, dst_weight) = if lock_alpha {
+                        (sa, inv)
+                    } else {
+                        (sa / out_a, da * inv / out_a)
+                    };
+                    for channel in 0..3 {
+                        let src = srgb_u8_to_linear(color_srgb[channel]);
+                        let dst = srgb_u8_to_linear(base_rect_rgba[src_base + channel]);
+                        layer.rgba[dst_base + channel] =
+                            linear_to_srgb_u8(src * src_weight + dst * dst_weight);
+                    }
+                    layer.rgba[dst_base + 3] = (out_a * 255.0).round() as u8;
+                    continue;
+                }
                 if out_a > 1e-4 {
                     let crest = if animate_crest && k > 0.08 && k < 0.88 {
                         (1.0 - (2.0 * k - 1.0).abs()) * 22.0

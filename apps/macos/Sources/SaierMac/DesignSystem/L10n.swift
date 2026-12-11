@@ -31,8 +31,20 @@ enum L10n {
         pick(isZh, "保存", "Save")
     }
 
+    static func saveAll(isZh: Bool) -> String {
+        pick(isZh, "全部保存", "Save All")
+    }
+
     static func dontSave(isZh: Bool) -> String {
         pick(isZh, "不保存", "Don't Save")
+    }
+
+    static func reviewChanges(isZh: Bool) -> String {
+        pick(isZh, "检查更改…", "Review Changes…")
+    }
+
+    static func discardChanges(isZh: Bool) -> String {
+        pick(isZh, "放弃更改", "Discard Changes")
     }
 
     static func appearanceLabel(isZh: Bool, mode: String) -> String {

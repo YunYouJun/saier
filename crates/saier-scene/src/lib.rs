@@ -18,15 +18,17 @@ pub use color::{
     PreparedIccTransform,
 };
 pub use compositor::{
-    apply_impasto_relief_to_buffer, blend_premul_pixel, build_curve_lut, composite_roi,
-    composite_roi_split_around_layer, composite_roi_with_grid, composite_roi_with_layer_override,
-    composite_roi_with_media_override, composite_roi_with_overrides, sample_curve_lut,
+    apply_impasto_relief_to_buffer, blend_layer_pixel, blend_premul_pixel, build_curve_lut,
+    composite_roi, composite_roi_split_around_layer, composite_roi_with_grid,
+    composite_roi_with_layer_override, composite_roi_with_media_override,
+    composite_roi_with_overrides, evaluate_gradient_map, sample_curve_lut,
     sample_layer_paper_texture_factor, ActiveLayerCompositeCache,
 };
 pub use flood_fill::{
     compute_fill_spread_field, compute_flood_fill_mask_rgba, eval_fill_spread_alpha,
-    rasterize_filled_polygon, smart_flood_fill, FillShapeParams, FillSpreadField,
-    FloodFillMaskResult, FloodFillOutput, FloodFillParams,
+    paint_polygon_union, rasterize_filled_polygon, smart_flood_fill, FillShapeParams,
+    FillSpreadField, FloodFillMaskResult, FloodFillOutput, FloodFillParams, PolygonPaint,
+    PolygonPaintOutput,
 };
 pub use lz4::{
     compress_block, compress_tile_buffer, decompress_block, decompress_tile_buffer, Lz4Error,
@@ -47,7 +49,7 @@ pub use tile::{
     TILE_CPU_BYTES,
 };
 pub use types::{
-    Affine2D, BlendMode, ColorGamut, ColorProfile, ImpastoLighting, NodeId, OutputColorSpace, Rect,
-    RectU32, RenderingIntent, RevisionId, SemanticMeta, SemanticRole, SoftProofConfig,
-    SoftProofProfile, TileCoord, TileId, TILE_SIZE,
+    Affine2D, BlendMode, ColorGamut, ColorProfile, ImpastoLighting, LayerBlendSpace, NodeId,
+    OutputColorSpace, Rect, RectU32, RenderingIntent, RevisionId, SemanticMeta, SemanticRole,
+    SoftProofConfig, SoftProofProfile, TileCoord, TileId, TILE_SIZE,
 };

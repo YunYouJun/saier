@@ -740,7 +740,7 @@ private struct ExtensionsAndUpdatesSettingsTab: View {
                     updateStatusView(upd: upd, isZh: isZh)
                 }
 
-                if let err = upd.error, !err.isEmpty, upd.status == "failed" {
+                if let err = upd.error, !err.isEmpty {
                     Text(err)
                         .font(MacTypography.caption)
                         .foregroundStyle(MacSurfaceRole.statusWarning)
@@ -753,23 +753,7 @@ private struct ExtensionsAndUpdatesSettingsTab: View {
                     }
                     .disabled(upd.isBusy)
 
-                    if upd.status == "available", upd.assetName != nil {
-                        Button(L10n.pick(isZh, "下载更新", "Download Update")) {
-                            registry.downloadUpdate()
-                        }
-                        .buttonStyle(.borderedProminent)
-                    } else if upd.status == "ready_to_install" {
-                        Button(L10n.pick(isZh, "打开安装包", "Install Update")) {
-                            registry.launchDownloadedUpdate()
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
-
-                    if let urlStr = upd.releaseUrl, let url = URL(string: urlStr) {
-                        Button(L10n.pick(isZh, "查看发布说明", "Release Notes")) {
-                            NSWorkspace.shared.open(url)
-                        }
-                    }
+                    UpdateActionButtons(registry: registry, update: upd, isZh: isZh)
                 }
             }
 
@@ -843,30 +827,26 @@ private struct ExtensionsAndUpdatesSettingsTab: View {
                     .font(MacTypography.caption)
                     .foregroundStyle(.secondary)
             }
-        case "downloading":
-            HStack(spacing: MacSpacing.xs) {
-                ProgressView()
-                    .controlSize(.small)
-                Text(L10n.pick(isZh, "正在下载并校验 SHA-256…", "Downloading & verifying SHA-256…"))
-                    .font(MacTypography.caption)
-                    .foregroundStyle(.secondary)
-            }
+        case "downloading", "verifying":
+            UpdateDownloadProgressView(update: upd, isZh: isZh)
         case "up_to_date":
             Text(L10n.pick(isZh, "已是最新版本", "Up to date"))
                 .font(MacTypography.captionMedium)
                 .foregroundStyle(MacSurfaceRole.statusPositive)
         case "available":
-            let ver = upd.latestVersion ?? ""
-            let size = upd.assetSizeLabel.map { " · \($0)" } ?? ""
-            Text(L10n.pick(isZh, "有新版本 v\(ver)\(size)", "v\(ver) available\(size)"))
+            Text(upd.availableLabel(isZh: isZh))
                 .font(MacTypography.captionMedium)
                 .foregroundStyle(Color.accentColor)
         case "ready_to_install":
             Text(L10n.pick(isZh, "安装包已就绪", "Installer ready"))
                 .font(MacTypography.captionMedium)
                 .foregroundStyle(MacSurfaceRole.statusPositive)
+        case "download_failed":
+            Text(L10n.pick(isZh, "更新下载失败", "Update download failed"))
+                .font(MacTypography.captionMedium)
+                .foregroundStyle(MacSurfaceRole.statusWarning)
         case "failed":
-            Text(L10n.pick(isZh, "检查或下载失败", "Failed"))
+            Text(L10n.pick(isZh, "检查更新失败", "Update check failed"))
                 .font(MacTypography.captionMedium)
                 .foregroundStyle(MacSurfaceRole.statusWarning)
         default:

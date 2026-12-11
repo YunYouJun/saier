@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use crate::color::{encoded_to_linear_gamut, linear_to_encoded_gamut};
 use crate::node::{AdjustmentSpec, NodeContent, SceneNode};
 use crate::snapshot::DocumentSnapshot;
 use crate::tile::{
@@ -7,7 +8,8 @@ use crate::tile::{
     TileBuffer, TilePool, TileSource, MEDIA_CH_GLOSS, MEDIA_CH_HEIGHT,
 };
 use crate::types::{
-    Affine2D, BlendMode, ImpastoLighting, NodeId, RectU32, RevisionId, TileCoord, TILE_SIZE,
+    Affine2D, BlendMode, ColorGamut, ImpastoLighting, NodeId, RectU32, RevisionId, TileCoord,
+    TILE_SIZE,
 };
 
 type LayerTileOverride<'a> = (NodeId, &'a HashMap<TileCoord, TileBuffer>);
@@ -287,6 +289,7 @@ pub struct ActiveLayerCompositeCache {
     above_ids: Vec<NodeId>,
     active_opacity: f32,
     active_blend_mode: BlendMode,
+    encoded_gamut: Option<ColorGamut>,
     valid: bool,
 }
 
@@ -302,6 +305,7 @@ impl Default for ActiveLayerCompositeCache {
             above_ids: Vec::new(),
             active_opacity: 1.0,
             active_blend_mode: BlendMode::Normal,
+            encoded_gamut: None,
             valid: false,
         }
     }
@@ -338,7 +342,10 @@ impl ActiveLayerCompositeCache {
         pool: &TilePool,
         active_layer: NodeId,
     ) {
-        if self.is_valid_for(snapshot.revision_id, active_layer, snapshot.canvas_size) {
+        let encoded_gamut = snapshot.encoded_layer_blend_gamut();
+        if self.is_valid_for(snapshot.revision_id, active_layer, snapshot.canvas_size)
+            && self.encoded_gamut == encoded_gamut
+        {
             return;
         }
         self.valid = false;
@@ -447,6 +454,7 @@ impl ActiveLayerCompositeCache {
         self.below_has_content = has_visible_below;
         self.active_opacity = active_node.opacity.clamp(0.0, 1.0);
         self.active_blend_mode = active_node.blend_mode;
+        self.encoded_gamut = encoded_gamut;
         self.valid = true;
     }
 
@@ -464,6 +472,7 @@ impl ActiveLayerCompositeCache {
             || self.revision_id.0 != snapshot.revision_id.0
             || self.width != snapshot.canvas_size.0
             || self.height != snapshot.canvas_size.1
+            || self.encoded_gamut != snapshot.encoded_layer_blend_gamut()
         {
             return None;
         }
@@ -497,6 +506,7 @@ impl ActiveLayerCompositeCache {
                 roi,
                 self.active_opacity,
                 &mut acc,
+                self.encoded_gamut,
             );
         } else {
             let mut layer_buf = vec![[0.0_f32; 4]; pixel_count];
@@ -508,7 +518,13 @@ impl ActiveLayerCompositeCache {
                 self.active_opacity,
                 &mut layer_buf,
             );
-            blend_buffer_onto(&mut acc, &layer_buf, self.active_blend_mode, None);
+            blend_buffer_onto(
+                &mut acc,
+                &layer_buf,
+                self.active_blend_mode,
+                None,
+                self.encoded_gamut,
+            );
         }
 
         if !self.above_ids.is_empty() {
@@ -568,6 +584,7 @@ fn composite_child_slice<T: TileSource>(
     media_override: Option<LayerTileOverride<'_>>,
 ) {
     let mut clip_base_alpha: Option<Vec<f32>> = None;
+    let encoded_gamut = snapshot.encoded_layer_blend_gamut();
 
     for (idx, &child_id) in child_ids.iter().enumerate() {
         let Some(child) = snapshot.node(child_id) else {
@@ -669,6 +686,7 @@ fn composite_child_slice<T: TileSource>(
                         roi,
                         child.opacity.clamp(0.0, 1.0),
                         acc,
+                        encoded_gamut,
                     );
                     clip_base_alpha = None;
                     continue;
@@ -688,7 +706,7 @@ fn composite_child_slice<T: TileSource>(
             } else {
                 None
             };
-            blend_buffer_onto(acc, &layer_buf, child.blend_mode, None);
+            blend_buffer_onto(acc, &layer_buf, child.blend_mode, None, encoded_gamut);
         } else {
             if !child.visible || child.opacity <= 0.0 {
                 continue;
@@ -705,7 +723,7 @@ fn composite_child_slice<T: TileSource>(
                         mask_override,
                         media_override,
                     );
-                    blend_buffer_onto(acc, &layer_buf, child.blend_mode, None);
+                    blend_buffer_onto(acc, &layer_buf, child.blend_mode, None, encoded_gamut);
                     continue;
                 }
             };
@@ -718,7 +736,13 @@ fn composite_child_slice<T: TileSource>(
                 mask_override,
                 media_override,
             );
-            blend_buffer_onto(acc, &layer_buf, child.blend_mode, Some(mask_alpha));
+            blend_buffer_onto(
+                acc,
+                &layer_buf,
+                child.blend_mode,
+                Some(mask_alpha),
+                encoded_gamut,
+            );
         }
     }
 }
@@ -730,6 +754,7 @@ fn blend_tiles_normal_onto_roi<T: TileSource>(
     roi: RectU32,
     opacity: f32,
     acc: &mut [[f32; 4]],
+    encoded_gamut: Option<ColorGamut>,
 ) {
     if (tiles.is_empty() && override_tiles.is_none_or(HashMap::is_empty))
         || roi.width == 0
@@ -783,12 +808,8 @@ fn blend_tiles_normal_onto_roi<T: TileSource>(
                     if px[3] == 0 {
                         continue;
                     }
-                    let sa = u16_to_f32(px[3]) * opacity;
-                    let inv_sa = 1.0 - sa;
-                    d[0] = u16_to_f32(px[0]) * opacity + d[0] * inv_sa;
-                    d[1] = u16_to_f32(px[1]) * opacity + d[1] * inv_sa;
-                    d[2] = u16_to_f32(px[2]) * opacity + d[2] * inv_sa;
-                    d[3] = sa + d[3] * inv_sa;
+                    let src = px.map(|channel| u16_to_f32(channel) * opacity);
+                    *d = blend_layer_pixel(*d, src, BlendMode::Normal, encoded_gamut);
                 }
             }
         }
@@ -1632,36 +1653,7 @@ fn apply_adjustment_to_buffer(
                     (sb + shadows[2] * ws + midtones[2] * wm + highlights[2] * wh).clamp(0.0, 1.0),
                 ]
             }
-            AdjustmentSpec::GradientMap { stops } => {
-                let lum = (0.2126 * sr + 0.7152 * sg + 0.0722 * sb).clamp(0.0, 1.0);
-                if stops.is_empty() {
-                    [lum, lum, lum]
-                } else if stops.len() == 1 {
-                    let c = stops[0].1;
-                    [c[0], c[1], c[2]]
-                } else {
-                    let mut chosen = [stops[0].1[0], stops[0].1[1], stops[0].1[2]];
-                    if lum >= stops[stops.len() - 1].0 {
-                        let c = stops[stops.len() - 1].1;
-                        chosen = [c[0], c[1], c[2]];
-                    } else {
-                        for pair in stops.windows(2) {
-                            let (p0, c0) = pair[0];
-                            let (p1, c1) = pair[1];
-                            if lum >= p0 && lum <= p1 {
-                                let t = ((lum - p0) / (p1 - p0).max(1e-5)).clamp(0.0, 1.0);
-                                chosen = [
-                                    c0[0] + (c1[0] - c0[0]) * t,
-                                    c0[1] + (c1[1] - c0[1]) * t,
-                                    c0[2] + (c1[2] - c0[2]) * t,
-                                ];
-                                break;
-                            }
-                        }
-                    }
-                    chosen
-                }
-            }
+            AdjustmentSpec::GradientMap { stops } => evaluate_gradient_map(stops, [sr, sg, sb]),
             AdjustmentSpec::Curves { rgb, r, g, b } => {
                 let lut_rgb = build_curve_lut(rgb);
                 let lut_r = build_curve_lut(r);
@@ -1683,6 +1675,28 @@ fn apply_adjustment_to_buffer(
         px[2] += (lb - px[2]) * w;
     }
     let _ = srgb_u8_to_linear(0);
+}
+
+/// Maps an encoded RGB color through the ordered stops of a Gradient Map adjustment.
+#[must_use]
+pub fn evaluate_gradient_map(stops: &[(f32, [f32; 4])], [r, g, b]: [f32; 3]) -> [f32; 3] {
+    let lum = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0);
+    let rgb = |c: [f32; 4]| [c[0], c[1], c[2]];
+    let Some(&(_, first)) = stops.first() else {
+        return [lum; 3];
+    };
+    let &(last_pos, last) = &stops[stops.len() - 1];
+    if lum >= last_pos {
+        return rgb(last);
+    }
+    for pair in stops.windows(2) {
+        let [(p0, c0), (p1, c1)] = [pair[0], pair[1]];
+        if lum >= p0 && lum <= p1 {
+            let t = ((lum - p0) / (p1 - p0).max(1e-5)).clamp(0.0, 1.0);
+            return std::array::from_fn(|channel| c0[channel] + (c1[channel] - c0[channel]) * t);
+        }
+    }
+    rgb(first)
 }
 
 /// Evaluates normalized `[x, y]` control points into a 256-entry tone curve lookup table
@@ -1877,6 +1891,7 @@ fn blend_buffer_onto(
     src: &[[f32; 4]],
     mode: BlendMode,
     clip_mask_alpha: Option<&[f32]>,
+    encoded_gamut: Option<ColorGamut>,
 ) {
     for (idx, (d, &s_raw)) in dst.iter_mut().zip(src.iter()).enumerate() {
         let mask_a = clip_mask_alpha.map_or(1.0, |m| m[idx].clamp(0.0, 1.0));
@@ -1889,8 +1904,53 @@ fn blend_buffer_onto(
             s_raw[2] * mask_a,
             s_raw[3] * mask_a,
         ];
-        *d = blend_premul_pixel(*d, s, mode);
+        *d = blend_layer_pixel(*d, s, mode, encoded_gamut);
     }
+}
+
+/// Blends linear premultiplied pixels using the document's layer transfer encoding, when present.
+/// The result is linear and premultiplied so it can go back into the scene or a raster tile.
+#[inline]
+#[must_use]
+pub fn blend_layer_pixel(
+    dst: [f32; 4],
+    src: [f32; 4],
+    mode: BlendMode,
+    encoded_gamut: Option<ColorGamut>,
+) -> [f32; 4] {
+    let Some(gamut) = encoded_gamut else {
+        return blend_premul_pixel(dst, src, mode);
+    };
+    if src[3] <= 0.0 {
+        return dst;
+    }
+    if mode == BlendMode::Erase {
+        return blend_premul_pixel(dst, src, mode);
+    }
+    if matches!(mode, BlendMode::Normal | BlendMode::PassThrough)
+        && (src[3] >= 1.0 || dst[3] <= 0.0)
+    {
+        return src;
+    }
+    let dst = map_premul_rgb(dst, |v| linear_to_encoded_gamut(v, gamut));
+    let src = map_premul_rgb(src, |v| linear_to_encoded_gamut(v, gamut));
+    map_premul_rgb(blend_premul_pixel(dst, src, mode), |v| {
+        encoded_to_linear_gamut(v, gamut)
+    })
+}
+
+#[inline]
+fn map_premul_rgb([r, g, b, a]: [f32; 4], transfer: impl Fn(f32) -> f32) -> [f32; 4] {
+    if a <= 0.0 {
+        return [0.0; 4];
+    }
+    let inv_a = a.recip();
+    [
+        transfer(r * inv_a) * a,
+        transfer(g * inv_a) * a,
+        transfer(b * inv_a) * a,
+        a,
+    ]
 }
 
 pub fn blend_premul_pixel(dst: [f32; 4], src: [f32; 4], mode: BlendMode) -> [f32; 4] {

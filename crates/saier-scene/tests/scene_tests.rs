@@ -4,9 +4,10 @@ use std::sync::Arc;
 use saier_scene::{
     build_tiles_thumbnail_rgba8_area, composite_roi, composite_roi_with_grid,
     composite_roi_with_layer_override, compute_tile_bounds, downsample_rgba8_area,
-    downsample_rgba8_area_subrect, f32_to_u16, Affine2D, BlendMode, ColorGamut, ColorProfile,
-    DocumentSnapshot, NodeContent, NodeId, Rect, RectU32, RevisionId, SceneNode, SelectionMask,
-    SelectionOp, SemanticMeta, SemanticRole, TileBuffer, TileCoord, TilePool, TILE_SIZE,
+    downsample_rgba8_area_subrect, f32_to_u16, ActiveLayerCompositeCache, Affine2D, BlendMode,
+    ColorGamut, ColorProfile, DocumentSnapshot, LayerBlendSpace, NodeContent, NodeId, Rect,
+    RectU32, RevisionId, SceneNode, SelectionMask, SelectionOp, SemanticMeta, SemanticRole,
+    TileBuffer, TileCoord, TilePool, TILE_SIZE,
 };
 
 #[test]
@@ -603,6 +604,7 @@ fn composite_roi_with_layer_override_matches_committed_snapshot() {
     // Override NodeId(2)'s tile (0,0) by erasing pixel (16, 16)
     let mut erased_tile = top_tile;
     erased_tile.erase_pixel(16, 16, 1.0);
+    erased_tile.erase_pixel(11, 10, 0.5);
     let mut overrides = HashMap::new();
     overrides.insert(TileCoord { x: 0, y: 0 }, erased_tile);
 
@@ -617,6 +619,29 @@ fn composite_roi_with_layer_override_matches_committed_snapshot() {
     assert!(live_rgba[revealed_idx + 1] > 200);
     assert!(live_rgba[red_idx] > 230);
     assert!(live_rgba[red_idx + 1] < 20);
+
+    let mut cache = ActiveLayerCompositeCache::new();
+    cache.ensure_valid(&snap, &pool, NodeId(2));
+    assert_eq!(
+        cache.composite_live_roi(&snap, &pool, roi, Some(&overrides)),
+        Some(live_rgba.clone())
+    );
+
+    snap.layer_blend_space = LayerBlendSpace::EncodedRgb;
+    assert!(cache
+        .composite_live_roi(&snap, &pool, roi, Some(&overrides))
+        .is_none());
+    let encoded =
+        composite_roi_with_layer_override(&snap, &pool, roi, Some((NodeId(2), &overrides)));
+    let edge_green_idx = (2 * 16 + 3) * 4 + 1;
+    assert_eq!(encoded[edge_green_idx], 122);
+    assert_eq!(live_rgba[edge_green_idx], 179);
+
+    cache.ensure_valid(&snap, &pool, NodeId(2));
+    assert_eq!(
+        cache.composite_live_roi(&snap, &pool, roi, Some(&overrides)),
+        Some(encoded)
+    );
 }
 
 #[test]

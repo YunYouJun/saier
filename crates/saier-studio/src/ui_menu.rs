@@ -6,6 +6,8 @@ use egui::{
 
 #[cfg(not(target_os = "macos"))]
 use saier_scene::{AdjustmentSpec, ColorGamut, RenderingIntent, SoftProofProfile};
+#[cfg(not(target_os = "macos"))]
+use saier_studio::controller::ActiveTool;
 use saier_studio::controller::{ActivePopover, StudioAction, StudioViewModel};
 use saier_studio::i18n::{self, Locale};
 use saier_studio::keymap::{KeyCommand, KeyCommandCategory, KeymapPreset, CANVAS_GESTURES};
@@ -451,6 +453,7 @@ pub(crate) fn render_menu_bar(
                     "",
                     true,
                 ) {
+                    state.gradient_map_tab_selected = false;
                     actions.push(StudioAction::TogglePopover(ActivePopover::Actions));
                 }
                 if menu_cmd_button(
@@ -818,6 +821,15 @@ pub(crate) fn render_menu_bar(
                         actions.push(StudioAction::SelectLayerOpacity(l.id));
                     }
                 }
+                ui.separator();
+                if menu_cmd_button(
+                    ui,
+                    loc.pick("套索填色", "Lasso Fill"),
+                    &sc(KeyCommand::ToolLassoFill),
+                    true,
+                ) {
+                    actions.push(StudioAction::SelectTool(ActiveTool::LassoFill));
+                }
             },
         );
 
@@ -867,7 +879,16 @@ pub(crate) fn render_menu_bar(
                     "",
                     true,
                 ) {
-                    actions.push(StudioAction::TogglePopover(ActivePopover::Actions));
+                    state.gradient_map_tab_selected = false;
+                    if vm.active_popover != ActivePopover::Actions {
+                        actions.push(StudioAction::TogglePopover(ActivePopover::Actions));
+                    }
+                }
+                if menu_cmd_button(ui, loc.pick("渐变映射...", "Gradient Map..."), "", true) {
+                    state.gradient_map_tab_selected = true;
+                    if vm.active_popover != ActivePopover::Actions {
+                        actions.push(StudioAction::TogglePopover(ActivePopover::Actions));
+                    }
                 }
                 if !vm.plugins.is_empty() {
                     ui.separator();

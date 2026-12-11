@@ -4,7 +4,7 @@ pub mod protocol;
 
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::slice;
-use std::sync::Arc;
+use std::sync::{atomic::AtomicU64, Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "macos")]
@@ -71,7 +71,13 @@ pub struct SaierStudioHandle {
 
 impl SaierStudioHandle {
     fn new_internal() -> Self {
-        let mut ctrl = StudioController::new_with_locale(Locale::detect_system());
+        static UNTITLED_NUMBERS: LazyLock<Arc<AtomicU64>> =
+            LazyLock::new(|| Arc::new(AtomicU64::new(1)));
+        let mut ctrl = StudioController::new_with_untitled_numbers(
+            Locale::detect_system(),
+            UNTITLED_NUMBERS.clone(),
+        );
+        ctrl.set_external_chrome_host(true);
         ctrl.set_prefer_macos_native_update_asset(true);
         ctrl.init_desktop_session_with_options(true);
         ctrl.refresh_layer_thumbnails();
@@ -1501,6 +1507,41 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    #[test]
+    fn ffi_untitled_numbers_advance_across_windows_and_tabs() {
+        let _env_guard = FFI_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _data_guard = IsolatedAppDataDirGuard::enter("untitled_numbers");
+        let mut first = SaierStudioHandle::new_internal();
+        let mut second = SaierStudioHandle::new_internal();
+        let number_at = |studio: &SaierStudioHandle, index: usize| {
+            build_snapshot(&studio.ctrl, studio.state_revision).tabs[index]
+                .title
+                .split_whitespace()
+                .last()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        };
+        let initial = number_at(&first, 0);
+        assert_eq!(number_at(&second, 0), initial + 1);
+
+        for studio in [&mut first, &mut second] {
+            assert!(apply_mac_command(
+                &mut studio.ctrl,
+                MacStudioCommand::NewDocumentTab {
+                    width: 64,
+                    height: 64,
+                },
+                studio.logical_w,
+                studio.logical_h,
+            ));
+        }
+        assert_eq!(number_at(&first, 0), initial);
+        assert_eq!(number_at(&second, 0), initial + 1);
+        assert_eq!(number_at(&first, 1), initial + 2);
+        assert_eq!(number_at(&second, 1), initial + 3);
     }
 
     #[test]

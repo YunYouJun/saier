@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use crate::node::{NodeContent, SceneNode};
 use crate::tile::{linear_to_srgb_u8, u16_to_f32, TileBuffer, TileSource};
 use crate::types::{
-    Affine2D, BlendMode, ColorProfile, ImpastoLighting, NodeId, Rect, RevisionId, SemanticMeta,
-    SemanticRole, TileCoord, TileId, TILE_SIZE,
+    Affine2D, BlendMode, ColorGamut, ColorProfile, ImpastoLighting, LayerBlendSpace, NodeId, Rect,
+    RevisionId, SemanticMeta, SemanticRole, TileCoord, TileId, TILE_SIZE,
 };
 
 /// Lightweight JSON projection of a node stripped of pixel buffers and tile maps.
@@ -55,6 +55,7 @@ pub struct DocumentSnapshot {
     pub nodes: Arc<BTreeMap<NodeId, Arc<SceneNode>>>,
     pub canvas_size: (u32, u32),
     pub color_profile: ColorProfile,
+    pub layer_blend_space: LayerBlendSpace,
     pub dpi: f32,
     pub impasto_lighting: ImpastoLighting,
 }
@@ -95,8 +96,18 @@ impl DocumentSnapshot {
             nodes: Arc::new(nodes),
             canvas_size: (width, height),
             color_profile,
+            layer_blend_space: LayerBlendSpace::default(),
             dpi: 300.0,
             impasto_lighting: ImpastoLighting::default(),
+        }
+    }
+
+    /// Returns the gamut whose transfer function is used when compositing layers in encoded RGB.
+    #[must_use]
+    pub const fn encoded_layer_blend_gamut(&self) -> Option<ColorGamut> {
+        match self.layer_blend_space {
+            LayerBlendSpace::LinearRgb => None,
+            LayerBlendSpace::EncodedRgb => Some(self.color_profile.gamut()),
         }
     }
 

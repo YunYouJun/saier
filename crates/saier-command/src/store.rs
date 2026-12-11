@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use saier_scene::{
-    compute_tile_bounds, ColorProfile, DocumentSnapshot, ImpastoLighting, NodeContent, NodeId,
-    Rect, RevisionId, SceneNode, SemanticMeta, TileCoord, TileEvictionReport, TileId, TilePool,
-    TilePoolBudget, TilePoolStats, VectorStroke,
+    compute_tile_bounds, ColorProfile, DocumentSnapshot, ImpastoLighting, LayerBlendSpace,
+    NodeContent, NodeId, Rect, RevisionId, SceneNode, SemanticMeta, TileCoord, TileEvictionReport,
+    TileId, TilePool, TilePoolBudget, TilePoolStats, VectorStroke,
 };
 
 use crate::command::{
@@ -76,7 +76,19 @@ impl DocumentStore {
     /// Creates a new document store initialized with a `"main"` branch at commit `0`.
     #[must_use]
     pub fn new(width: u32, height: u32, color_profile: ColorProfile) -> Self {
-        let snapshot = DocumentSnapshot::new_empty(width, height, color_profile);
+        Self::new_with_layer_blend_space(width, height, color_profile, LayerBlendSpace::default())
+    }
+
+    /// Creates a document with the layer blending space required by its source format.
+    #[must_use]
+    pub fn new_with_layer_blend_space(
+        width: u32,
+        height: u32,
+        color_profile: ColorProfile,
+        layer_blend_space: LayerBlendSpace,
+    ) -> Self {
+        let mut snapshot = DocumentSnapshot::new_empty(width, height, color_profile);
+        snapshot.layer_blend_space = layer_blend_space;
         let root_commit = CommitId(0);
         let commit_node = CommitNode {
             id: root_commit,

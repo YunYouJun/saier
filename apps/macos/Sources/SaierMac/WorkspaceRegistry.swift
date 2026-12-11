@@ -13,6 +13,7 @@ final class WorkspaceRegistry {
     var windowOrder: [UUID] = []
     var activeWindowID: UUID?
     var updateOwnerWindowID: UUID?
+    private var detachedUpdateOwner: StudioModel?
     /// Preserves completed update check / verified download state when the originating window closes.
     var preservedUpdateState: MacUpdateView?
 
@@ -23,6 +24,9 @@ final class WorkspaceRegistry {
 
     /// Single app-level coordinator owning update checks, downloads, and status across all windows.
     var updateCoordinator: StudioModel? {
+        if let detachedUpdateOwner {
+            return detachedUpdateOwner
+        }
         if let updateOwnerWindowID, let owner = windows[updateOwnerWindowID] {
             return owner
         }
@@ -73,7 +77,7 @@ final class WorkspaceRegistry {
 
     func downloadUpdate() {
         guard let coord = updateCoordinator, !currentUpdateState.isBusy else { return }
-        if coord.snapshot.update.status == "available" {
+        if coord.snapshot.update.status == "available" || coord.snapshot.update.status == "download_failed" {
             preservedUpdateState = nil
             coord.downloadUpdate()
         } else {
@@ -84,20 +88,29 @@ final class WorkspaceRegistry {
     }
 
     func launchDownloadedUpdate() {
-        if let coord = updateCoordinator, coord.snapshot.update.status == "ready_to_install" {
-            coord.launchDownloadedUpdate()
-            return
-        }
-        if let path = preservedUpdateState?.installerPath,
-           FileManager.default.fileExists(atPath: path)
-        {
-            let url = URL(fileURLWithPath: path)
-            if url.pathExtension.lowercased() == "dmg" {
-                NSWorkspace.shared.open(url)
-            } else {
-                NSWorkspace.shared.activateFileViewerSelecting([url])
+        guard let url = downloadedUpdateURL() else { return }
+        NSWorkspace.shared.open(url, configuration: .init()) { _, error in
+            if let error {
+                Task { @MainActor in
+                    _ = NSApplication.shared.presentError(error)
+                }
             }
         }
+    }
+
+    func revealDownloadedUpdate() {
+        guard let url = downloadedUpdateURL() else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    private func downloadedUpdateURL() -> URL? {
+        let update = currentUpdateState
+        guard update.status == "ready_to_install", let path = update.installerPath else { return nil }
+        guard FileManager.default.fileExists(atPath: path) else {
+            NSApplication.shared.presentError(CocoaError(.fileNoSuchFile, userInfo: [NSFilePathErrorKey: path]))
+            return nil
+        }
+        return URL(fileURLWithPath: path)
     }
 
     func dismissUpdateBanner() {
@@ -154,7 +167,7 @@ final class WorkspaceRegistry {
         if !pendingOpenedURLs.isEmpty {
             let urls = pendingOpenedURLs
             pendingOpenedURLs.removeAll()
-            model.handleDroppedURLs(urls)
+            model.openDocumentURLs(urls)
         }
         floatingPanels.syncWithActiveModel()
     }
@@ -169,23 +182,27 @@ final class WorkspaceRegistry {
 
     func unregister(id: UUID) {
         guard let removed = windows.removeValue(forKey: id) else { return }
-        let removedWasUpdateOwner = (updateOwnerWindowID == id)
+        let removedWasUpdateOwner = (updateOwnerWindowID == id && detachedUpdateOwner == nil)
         let removedUpdateState = removed.snapshot.update
         windowOrder.removeAll { $0 == id }
-        removed.shutdown()
         if activeWindowID == id {
             activeWindowID = windowOrder.last
         }
         if removedWasUpdateOwner {
             updateOwnerWindowID = activeWindowID ?? windowOrder.last
             if removedUpdateState.isBusy {
-                hasTriggeredStartupUpdateCheck = false
-                if let nextOwnerID = updateOwnerWindowID, let nextOwner = windows[nextOwnerID] {
-                    triggerStartupUpdateCheckIfNeeded(using: nextOwner, windowID: nextOwnerID)
+                detachedUpdateOwner = removed
+                removed.finishUpdateAfterWindowCloses { [weak self, weak removed] state in
+                    self?.preservedUpdateState = state
+                    self?.detachedUpdateOwner = nil
+                    removed?.shutdown()
                 }
             } else if removedUpdateState.status != "idle" {
                 preservedUpdateState = removedUpdateState
             }
+        }
+        if detachedUpdateOwner !== removed {
+            removed.shutdown()
         }
         floatingPanels.syncWithActiveModel()
     }
@@ -263,12 +280,12 @@ final class WorkspaceRegistry {
     func routeOpenedURLs(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
         if let active = activeModel, active.hostWindow?.attachedSheet == nil {
-            active.handleDroppedURLs(urls)
+            active.openDocumentURLs(urls)
             active.hostWindow?.makeKeyAndOrderFront(nil)
             return
         }
         if let available = windowOrder.compactMap({ windows[$0] }).first(where: { $0.hostWindow?.attachedSheet == nil }) {
-            available.handleDroppedURLs(urls)
+            available.openDocumentURLs(urls)
             available.hostWindow?.makeKeyAndOrderFront(nil)
             return
         }
@@ -278,6 +295,8 @@ final class WorkspaceRegistry {
 
     func shutdownAll() {
         floatingPanels.hideAll()
+        detachedUpdateOwner?.shutdown()
+        detachedUpdateOwner = nil
         let ids = windowOrder
         windowOrder.removeAll()
         activeWindowID = nil

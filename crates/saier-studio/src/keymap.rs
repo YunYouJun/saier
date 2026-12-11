@@ -340,6 +340,7 @@ pub enum KeyCommand {
     ToolLiquify,
     ToolEraser,
     ToolFloodFill,
+    ToolLassoFill,
     ToolVectorEraser,
     ToolVectorCurve,
     ToolVectorLine,
@@ -454,6 +455,7 @@ impl KeyCommand {
         Self::ToolLiquify,
         Self::ToolEraser,
         Self::ToolFloodFill,
+        Self::ToolLassoFill,
         Self::ToolVectorEraser,
         Self::ToolVectorCurve,
         Self::ToolVectorLine,
@@ -522,6 +524,7 @@ impl KeyCommand {
             | Self::ToolLiquify
             | Self::ToolEraser
             | Self::ToolFloodFill
+            | Self::ToolLassoFill
             | Self::ToolVectorEraser
             | Self::ToolVectorCurve
             | Self::ToolVectorLine
@@ -553,6 +556,7 @@ impl KeyCommand {
             Self::ToolLiquify => "工具: 液化",
             Self::ToolEraser => "工具: 橡皮",
             Self::ToolFloodFill => "工具: 油漆桶",
+            Self::ToolLassoFill => "工具: 套索填色",
             Self::ToolVectorEraser => "工具: 矢擦",
             Self::ToolVectorCurve => "工具: 矢量曲线",
             Self::ToolVectorLine => "工具: 矢量折线",
@@ -623,6 +627,7 @@ impl KeyCommand {
             Self::ToolLiquify => "Tool: Liquify",
             Self::ToolEraser => "Tool: Eraser",
             Self::ToolFloodFill => "Tool: Paint Bucket",
+            Self::ToolLassoFill => "Tool: Lasso Fill",
             Self::ToolVectorEraser => "Tool: Vector Eraser",
             Self::ToolVectorCurve => "Tool: Vector Curve",
             Self::ToolVectorLine => "Tool: Vector Line",
@@ -677,6 +682,12 @@ impl KeyCommand {
             Self::CancelModal => "Cancel Transform / Selection / Popover",
             Self::ToggleTheme => "Toggle Light / Dark Theme",
         }
+    }
+
+    /// Returns `true` for tool-switching commands eligible for spring-loaded hold-and-release.
+    #[must_use]
+    pub const fn is_tool_switch(self) -> bool {
+        matches!(self.category(), KeyCommandCategory::Tools)
     }
 }
 
@@ -798,6 +809,7 @@ impl KeymapRegistry {
                     (KeyChord::shift(KeyCodeName::R), KeyCommand::ToolBlur),
                     (KeyChord::plain(KeyCodeName::E), KeyCommand::ToolEraser),
                     (KeyChord::plain(KeyCodeName::G), KeyCommand::ToolFloodFill),
+                    (KeyChord::shift(KeyCodeName::G), KeyCommand::ToolLassoFill),
                     (
                         KeyChord::plain(KeyCodeName::V),
                         KeyCommand::ToolVectorEraser,
@@ -832,6 +844,7 @@ impl KeymapRegistry {
                     (KeyChord::shift(KeyCodeName::R), KeyCommand::ToolBlur),
                     (KeyChord::plain(KeyCodeName::E), KeyCommand::ToolEraser),
                     (KeyChord::plain(KeyCodeName::G), KeyCommand::ToolFloodFill),
+                    (KeyChord::shift(KeyCodeName::G), KeyCommand::ToolLassoFill),
                     (KeyChord::plain(KeyCodeName::I), KeyCommand::ToolEyedropper),
                     (KeyChord::plain(KeyCodeName::M), KeyCommand::ToolSelectRect),
                     (KeyChord::plain(KeyCodeName::L), KeyCommand::ToolSelectLasso),
@@ -848,6 +861,7 @@ impl KeymapRegistry {
                     (KeyChord::plain(KeyCodeName::J), KeyCommand::ToolSmudge),
                     (KeyChord::plain(KeyCodeName::E), KeyCommand::ToolEraser),
                     (KeyChord::plain(KeyCodeName::G), KeyCommand::ToolFloodFill),
+                    (KeyChord::shift(KeyCodeName::G), KeyCommand::ToolLassoFill),
                     (KeyChord::plain(KeyCodeName::I), KeyCommand::ToolEyedropper),
                     (KeyChord::plain(KeyCodeName::M), KeyCommand::ToolSelectRect),
                     (KeyChord::plain(KeyCodeName::L), KeyCommand::ToolSelectLasso),
@@ -859,6 +873,7 @@ impl KeymapRegistry {
                     (KeyChord::plain(KeyCodeName::B), KeyCommand::ToolPen),
                     (KeyChord::plain(KeyCodeName::E), KeyCommand::ToolEraser),
                     (KeyChord::plain(KeyCodeName::G), KeyCommand::ToolFloodFill),
+                    (KeyChord::shift(KeyCodeName::G), KeyCommand::ToolLassoFill),
                     (KeyChord::plain(KeyCodeName::I), KeyCommand::ToolEyedropper),
                     (KeyChord::plain(KeyCodeName::M), KeyCommand::ToolSelectRect),
                     (KeyChord::plain(KeyCodeName::L), KeyCommand::ToolSelectLasso),
@@ -1054,5 +1069,11 @@ pub const CANVAS_GESTURES: &[CanvasGestureDoc] = &[
         chord_en: "Mouse Wheel / Shift + Wheel",
         desc_zh: "定点缩放画布 / 水平滚动",
         desc_en: "Zoom at Cursor / Horizontal Pan",
+    },
+    CanvasGestureDoc {
+        chord_zh: "长按工具键 (如 E / G / L / I)",
+        chord_en: "Hold Tool Key (e.g. E / G / L / I)",
+        desc_zh: "临时切换工具，松开自动切回原工具",
+        desc_en: "Spring-Loaded Temporary Tool Switch",
     },
 ];

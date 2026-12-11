@@ -280,6 +280,7 @@ pub enum IconKind {
     Liquify,
     Eraser,
     FloodFill,
+    LassoFill,
     VectorEraser,
     VectorCurve,
     VectorLine,
@@ -464,6 +465,7 @@ pub fn icon_kind_from_id(id: &str) -> Option<IconKind> {
         "liquify" => Some(IconKind::Liquify),
         "eraser" => Some(IconKind::Eraser),
         "flood-fill" => Some(IconKind::FloodFill),
+        "lasso-fill" => Some(IconKind::LassoFill),
         "vector-eraser" => Some(IconKind::VectorEraser),
         "vector-curve" => Some(IconKind::VectorCurve),
         "vector-line" => Some(IconKind::VectorLine),
@@ -545,6 +547,7 @@ pub const fn tool_icon(tool: ActiveTool) -> IconKind {
         ActiveTool::Liquify => IconKind::Liquify,
         ActiveTool::Eraser => IconKind::Eraser,
         ActiveTool::FloodFill => IconKind::FloodFill,
+        ActiveTool::LassoFill => IconKind::LassoFill,
         ActiveTool::VectorIntersectionEraser => IconKind::VectorEraser,
         ActiveTool::VectorCurve => IconKind::VectorCurve,
         ActiveTool::VectorLine => IconKind::VectorLine,
@@ -1087,6 +1090,25 @@ pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, color: Color32,
                     stroke,
                 );
             }
+        }
+        IconKind::LassoFill => {
+            let loop_pts = vec![
+                pt(-0.72, -0.10),
+                pt(-0.42, -0.68),
+                pt(0.32, -0.72),
+                pt(0.75, -0.20),
+                pt(0.55, 0.38),
+                pt(-0.20, 0.45),
+            ];
+            let fill = Color32::from_rgba_unmultiplied(
+                color.r(),
+                color.g(),
+                color.b(),
+                (u16::from(color.a()) * 90 / 255) as u8,
+            );
+            painter.add(Shape::convex_polygon(loop_pts, fill, stroke));
+            painter.circle_filled(pt(-0.22, 0.55), s * 0.16, color);
+            painter.line_segment([pt(-0.22, 0.71), pt(-0.22, 0.90)], stroke);
         }
         IconKind::SelectLasso => {
             painter.add(Shape::closed_line(

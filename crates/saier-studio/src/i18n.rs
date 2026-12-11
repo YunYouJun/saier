@@ -211,6 +211,7 @@ pub const fn tool_label(locale: Locale, tool: ActiveTool) -> &'static str {
             ActiveTool::Liquify => "Liquify",
             ActiveTool::Eraser => "Eraser",
             ActiveTool::FloodFill => "Bucket",
+            ActiveTool::LassoFill => "Lasso Fill",
             ActiveTool::VectorIntersectionEraser => "Vec Eraser",
             ActiveTool::VectorCurve => "Curve",
             ActiveTool::VectorLine => "Line",

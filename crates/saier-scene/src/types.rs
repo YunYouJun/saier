@@ -241,6 +241,16 @@ impl Default for ColorProfile {
     }
 }
 
+/// Color representation used when combining layers. Raster tiles are always stored in linear RGB.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerBlendSpace {
+    #[default]
+    LinearRgb,
+    /// Blend using the transfer function of the working gamut, as in PaintTool SAI 2's sRGB documents.
+    EncodedRgb,
+}
+
 /// Layer compositing blend mode.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum BlendMode {

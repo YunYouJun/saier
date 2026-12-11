@@ -18,7 +18,7 @@ struct WorkspaceView: View {
         let rightDockWidth = liveRightDockWidth ?? CGFloat(min(380, max(240, layout.rightDockWidth)))
 
         VStack(spacing: 0) {
-            if !model.isImmersive && snap.tabs.count > 1 {
+            if !model.isImmersive && !snap.tabs.isEmpty {
                 DocumentTabStrip(model: model, tabs: snap.tabs)
                 Divider()
             }
@@ -52,7 +52,10 @@ struct WorkspaceView: View {
 
                         CanvasOverlayView(model: model)
 
-                        SelectionOverlayCanvas(overlay: model.selectionOverlay)
+                        SelectionOverlayCanvas(
+                            overlay: model.selectionOverlay,
+                            lassoFillColor: model.snapshot.transparentEraseMode ? MacSurfaceRole.statusDanger : model.primaryColor
+                        )
                             .allowsHitTesting(false)
                             .accessibilityHidden(true)
 
@@ -615,83 +618,98 @@ private struct DocumentTabStrip: View {
 
     var body: some View {
         let isZh = model.isZh
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: MacSpacing.xxs) {
-                ForEach(tabs) { tab in
-                    let isHovered = hoveredTabId == tab.id
-                    HStack(spacing: MacSpacing.xs) {
-                        Button {
-                            model.switchDocumentTab(tab.index)
-                        } label: {
-                            HStack(spacing: MacSpacing.xxs) {
-                                Text(tab.title)
-                                    .font(tab.active ? MacTypography.captionMedium : MacTypography.caption)
-                                    .lineLimit(1)
-                            }
-                        }
-                        .buttonStyle(.plain)
-
-                        if tab.active || isHovered || tab.dirty {
-                            Button {
-                                model.closeDocumentTabWithConfirmation(tab.index)
-                            } label: {
-                                Group {
-                                    if tab.dirty && !isHovered {
-                                        Circle()
-                                            .fill(Color.accentColor)
-                                            .frame(width: 6, height: 6)
-                                    } else {
-                                        Image(systemName: "xmark")
-                                            .font(.system(size: 9, weight: .semibold))
-                                            .foregroundStyle(.secondary)
+        HStack(spacing: 0) {
+            ScrollViewReader { scroll in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: MacSpacing.xxs) {
+                        ForEach(tabs) { tab in
+                            let isHovered = hoveredTabId == tab.id
+                            HStack(spacing: MacSpacing.xs) {
+                                Button {
+                                    model.switchDocumentTab(tab.index)
+                                } label: {
+                                    HStack(spacing: MacSpacing.xxs) {
+                                        Text(tab.title)
+                                            .font(tab.active ? MacTypography.captionMedium : MacTypography.caption)
+                                            .lineLimit(1)
+                                            .frame(maxWidth: 220, alignment: .leading)
                                     }
                                 }
-                                .frame(width: 14, height: 14)
+                                .buttonStyle(.plain)
+                                .help(tab.title)
+
+                                if tab.active || isHovered || tab.dirty {
+                                    Button {
+                                        model.closeDocumentTabWithConfirmation(tab.index)
+                                    } label: {
+                                        Group {
+                                            if tab.dirty && !isHovered {
+                                                Circle()
+                                                    .fill(Color.accentColor)
+                                                    .frame(width: 6, height: 6)
+                                            } else {
+                                                Image(systemName: "xmark")
+                                                    .font(.system(size: 9, weight: .semibold))
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                        .frame(width: 14, height: 14)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help(L10n.pick(isZh, "关闭标签页", "Close Tab"))
+                                }
                             }
-                            .buttonStyle(.plain)
-                            .help(L10n.pick(isZh, "关闭标签页", "Close Tab"))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(
+                                RoundedRectangle(cornerRadius: MacRadius.sm, style: .continuous)
+                                    .fill(
+                                        tab.active
+                                            ? MacSurfaceRole.controlWellBackground
+                                            : (isHovered ? Color.primary.opacity(0.05) : Color.clear)
+                                    )
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: MacRadius.sm, style: .continuous)
+                                    .strokeBorder(tab.active ? Color.primary.opacity(0.12) : .clear, lineWidth: 0.5)
+                            )
+                            .onHover { hovering in
+                                hoveredTabId = hovering ? tab.id : (hoveredTabId == tab.id ? nil : hoveredTabId)
+                            }
+                            .accessibilityElement(children: .combine)
+                            .accessibilityLabel(tab.title)
+                            .accessibilityValue(tab.dirty ? L10n.pick(isZh, "未保存", "Unsaved") : "")
+                            .accessibilityAddTraits(tab.active ? [.isButton, .isSelected] : [.isButton])
+                            .accessibilityAction(named: L10n.pick(isZh, "关闭标签", "Close Tab")) {
+                                model.closeDocumentTabWithConfirmation(tab.index)
+                            }
                         }
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4)
-                    .background(
-                        RoundedRectangle(cornerRadius: MacRadius.sm, style: .continuous)
-                            .fill(
-                                tab.active
-                                    ? MacSurfaceRole.controlWellBackground
-                                    : (isHovered ? Color.primary.opacity(0.05) : Color.clear)
-                            )
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: MacRadius.sm, style: .continuous)
-                            .strokeBorder(tab.active ? Color.primary.opacity(0.12) : .clear, lineWidth: 0.5)
-                    )
-                    .onHover { hovering in
-                        hoveredTabId = hovering ? tab.id : (hoveredTabId == tab.id ? nil : hoveredTabId)
-                    }
-                    .accessibilityElement(children: .combine)
-                    .accessibilityLabel(tab.title)
-                    .accessibilityValue(tab.dirty ? L10n.pick(isZh, "未保存", "Unsaved") : "")
-                    .accessibilityAddTraits(tab.active ? [.isButton, .isSelected] : [.isButton])
-                    .accessibilityAction(named: L10n.pick(isZh, "关闭标签", "Close Tab")) {
-                        model.closeDocumentTabWithConfirmation(tab.index)
+                }
+                .onChange(of: tabs.first(where: \.active)?.id, initial: true) { _, activeID in
+                    if let activeID {
+                        scroll.scrollTo(activeID, anchor: .center)
                     }
                 }
-
-                Button {
-                    model.newDocumentTab()
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 24, height: 22)
-                }
-                .buttonStyle(.plain)
-                .help(L10n.pick(isZh, "新建画布标签 (⌘T)", "New Tab (⌘T)"))
-                .accessibilityLabel(L10n.pick(isZh, "新建画布标签", "New Canvas Tab"))
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4)
+
+            Divider()
+                .padding(.vertical, MacSpacing.xs)
+
+            Button {
+                model.newDocumentTab()
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, height: 22)
+            }
+            .buttonStyle(.plain)
+            .help(L10n.pick(isZh, "新建画布标签 (⌘T)", "New Tab (⌘T)"))
+            .accessibilityLabel(L10n.pick(isZh, "新建画布标签", "New Canvas Tab"))
+            .padding(.horizontal, MacSpacing.xs)
         }
         .frame(height: 30)
         .background(MacSurfaceRole.tabStripBackground)

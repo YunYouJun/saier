@@ -825,10 +825,181 @@ impl BrushPreset {
         }
     }
 
+    /// Snappy anime / manga Cel G-Pen preset tuned for crisp tapered linework.
+    #[must_use]
+    pub fn default_sai_gpen(radius: f32) -> Self {
+        Self {
+            id: "sai_gpen".to_owned(),
+            name: "Cel G-Pen".to_owned(),
+            base_radius: radius.max(0.5),
+            spacing: 0.07,
+            hardness: 0.95,
+            opacity: 1.0,
+            pressure_size: PressureCurve {
+                gamma: 0.85,
+                min: 0.04,
+                max: 1.0,
+            },
+            pressure_opacity: PressureCurve {
+                gamma: 0.9,
+                min: 0.88,
+                max: 1.0,
+            },
+            tip_id: "round-hard".to_owned(),
+            ..Self::default_pen(radius)
+        }
+    }
+
+    /// Soft watercolor preset for blending skin tones and shading.
+    #[must_use]
+    pub fn default_sai_watercolor_blend(radius: f32) -> Self {
+        Self {
+            id: "sai_watercolor_blend".to_owned(),
+            name: "Soft Watercolor Blend".to_owned(),
+            base_radius: radius.max(1.5),
+            spacing: 0.11,
+            hardness: 0.38,
+            opacity: 0.82,
+            pressure_size: PressureCurve {
+                gamma: 1.0,
+                min: 0.45,
+                max: 1.0,
+            },
+            pressure_opacity: PressureCurve {
+                gamma: 1.15,
+                min: 0.12,
+                max: 0.95,
+            },
+            tip_id: "round-soft".to_owned(),
+            blending: 0.72,
+            color_amount: 0.65,
+            dilution: 0.42,
+            persistence: 0.58,
+            wet_edge: 0.08,
+            pigment_mix: 0.35,
+            ..Self::default_pen(radius)
+        }
+    }
+
+    /// Light graphite sketching pencil for loose thumbnails, gestures, and clean underdrawings.
+    #[must_use]
+    pub fn default_sketch_pencil(radius: f32) -> Self {
+        Self {
+            id: "sketch_pencil".to_owned(),
+            name: "Soft Sketch Pencil".to_owned(),
+            base_radius: radius.max(0.8),
+            spacing: 0.13,
+            hardness: 0.52,
+            opacity: 0.55,
+            pressure_size: PressureCurve {
+                gamma: 1.05,
+                min: 0.30,
+                max: 1.0,
+            },
+            pressure_opacity: PressureCurve {
+                gamma: 1.25,
+                min: 0.10,
+                max: 0.88,
+            },
+            texture_kind: BrushTextureKind::PaperGrain,
+            texture_strength: 0.55,
+            texture_scale: 0.9,
+            tip_id: "pencil-grain".to_owned(),
+            roundness: 0.78,
+            angle_follow: true,
+            tilt_size: 1.10,
+            tilt_roundness: 0.70,
+            tilt_angle_follow: 1.0,
+            tilt_scatter: 0.20,
+            tilt_texture_density: 0.75,
+            ..Self::default_pen(radius)
+        }
+    }
+
+    /// Painterly flat-edge gouache / concept-art square brush with subtle optical mixing.
+    #[must_use]
+    pub fn default_square_gouache(radius: f32) -> Self {
+        Self {
+            id: "square_gouache".to_owned(),
+            name: "Square Gouache".to_owned(),
+            base_radius: radius.max(2.0),
+            spacing: 0.10,
+            hardness: 0.86,
+            opacity: 0.92,
+            pressure_size: PressureCurve {
+                gamma: 1.0,
+                min: 0.45,
+                max: 1.0,
+            },
+            pressure_opacity: PressureCurve {
+                gamma: 1.1,
+                min: 0.25,
+                max: 1.0,
+            },
+            texture_kind: BrushTextureKind::CanvasWeave,
+            texture_strength: 0.24,
+            texture_scale: 1.1,
+            tip_id: "flat_bristle".to_owned(),
+            roundness: 0.42,
+            angle_follow: true,
+            blending: 0.45,
+            color_amount: 0.85,
+            dilution: 0.12,
+            persistence: 0.42,
+            pigment_mix: 0.55,
+            tilt_roundness: 0.45,
+            tilt_angle_follow: 1.0,
+            ..Self::default_pen(radius)
+        }
+    }
+
+    /// Expressive dry bristle ink brush with dual-tip paper break texture.
+    #[must_use]
+    pub fn default_dry_ink_brush(radius: f32) -> Self {
+        Self {
+            id: "dry_ink_brush".to_owned(),
+            name: "Dry Ink Brush".to_owned(),
+            base_radius: radius.max(1.5),
+            spacing: 0.10,
+            hardness: 0.82,
+            opacity: 0.90,
+            pressure_size: PressureCurve {
+                gamma: 0.9,
+                min: 0.18,
+                max: 1.0,
+            },
+            pressure_opacity: PressureCurve {
+                gamma: 1.1,
+                min: 0.30,
+                max: 1.0,
+            },
+            texture_kind: BrushTextureKind::CharcoalGrain,
+            texture_strength: 0.58,
+            texture_scale: 1.0,
+            tip_id: "bristle".to_owned(),
+            roundness: 0.58,
+            angle_follow: true,
+            size_jitter: 0.10,
+            dual_tip_id: Some("speckle".to_owned()),
+            dual_tip_scale: 0.95,
+            dual_tip_scatter: 0.25,
+            dual_tip_strength: 0.45,
+            dual_tip_blend: DualBrushBlendMode::Multiply,
+            ..Self::default_pen(radius)
+        }
+    }
+
     /// Resolves a preset by identifier with fallback to a default pen.
     #[must_use]
     pub fn from_id(id: &str, radius: f32) -> Self {
         match id {
+            "sai_gpen" | "sai-gpen" | "gpen" => Self::default_sai_gpen(radius),
+            "sai_watercolor_blend" | "sai-watercolor-blend" | "sai_blend" => {
+                Self::default_sai_watercolor_blend(radius)
+            }
+            "sketch_pencil" | "sketch-pencil" => Self::default_sketch_pencil(radius),
+            "square_gouache" | "square-gouache" | "gouache" => Self::default_square_gouache(radius),
+            "dry_ink_brush" | "dry-ink-brush" | "dry_ink" => Self::default_dry_ink_brush(radius),
             "airbrush" | "soft" => Self::default_airbrush(radius),
             "pencil" => Self::default_pencil(radius),
             "charcoal" => Self::default_charcoal(radius),

@@ -44,7 +44,7 @@ painter.history.redo()
 
 ### 环境要求
 
-- **Web / SDK**：Node.js >= 20 与 pnpm（仓库固定 `pnpm@11`）
+- **Web / SDK**：Node.js >= 24.11 与 pnpm（仓库固定 `pnpm@12`）
 - **原生桌面端（可选）**：Rust 工具链（`rust-version = "1.95"`）、`sdl3` + `pkg-config`（跨平台桌面端）；macOS 原生壳还需 Xcode / Swift 工具链
 
 ### 安装依赖与启动

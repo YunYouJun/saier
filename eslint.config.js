@@ -16,6 +16,8 @@ export default antfu(
   },
   {
     rules: {
+      // Keep compact coordinate arrays and brush presets readable under config v10.
+      'antfu/reasonable-newline': 'off',
       // Shared cross-workspace dependencies live in `pnpm-workspace.yaml` catalog,
       // while single-package dependencies stay declared locally in their own manifest.
       // `json-valid-catalog` still validates every `catalog:` reference.

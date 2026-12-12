@@ -203,7 +203,7 @@ function parseNonNegIntArg(flag: string, raw: string | undefined): number {
     throw new Error(`Invalid --${flag} token count (expected non-negative integer): ${raw}`)
   const parsed = Number(trimmed)
   if (!Number.isSafeInteger(parsed))
-    throw new Error(`--${flag} exceeds safe integer range: ${raw}`)
+    throw new TypeError(`--${flag} exceeds safe integer range: ${raw}`)
   return parsed
 }
 

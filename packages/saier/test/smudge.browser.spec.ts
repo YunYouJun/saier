@@ -141,7 +141,7 @@ function readSurfacePixel(painter: Painter, x: number, y: number): Uint8ClampedA
   if (!layerId)
     throw new Error('missing active layer')
   if (!(painter.surface instanceof PixiTileTextureBackend))
-    throw new Error('surface pixel tests require tiled backend')
+    throw new TypeError('surface pixel tests require tiled backend')
   return painter.surface.getSurface(layerId).readRegion({ x, y, width: 1, height: 1 })
 }
 

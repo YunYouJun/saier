@@ -49,6 +49,7 @@
   },
   "devDependencies": {
     "@iconify-json/ph": "catalog:",
+    "vite": "catalog:",
     "vue": "catalog:",
     "vue-tsc": "catalog:"
   }

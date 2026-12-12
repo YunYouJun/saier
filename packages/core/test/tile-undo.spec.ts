@@ -15,7 +15,7 @@ function dab(overrides: Partial<BrushDab> = {}): BrushDab {
 
 function tilePatches(value: unknown): TilePatch[] {
   if (!Array.isArray(value))
-    throw new Error('expected TilePatch[]')
+    throw new TypeError('expected TilePatch[]')
   return value
 }
 

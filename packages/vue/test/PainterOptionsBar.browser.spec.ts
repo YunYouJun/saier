@@ -165,7 +165,7 @@ function buttonByLabel(root: ParentNode, label: string): HTMLButtonElement {
   const button = [...root.querySelectorAll('button')]
     .find(item => item.getAttribute('aria-label') === label)
   if (!(button instanceof HTMLButtonElement))
-    throw new Error(`missing button: ${label}`)
+    throw new TypeError(`missing button: ${label}`)
   return button
 }
 
@@ -173,7 +173,7 @@ function buttonByText(root: ParentNode, text: string): HTMLButtonElement {
   const button = [...root.querySelectorAll('button')]
     .find(item => item.textContent?.includes(text))
   if (!(button instanceof HTMLButtonElement))
-    throw new Error(`missing button text: ${text}`)
+    throw new TypeError(`missing button text: ${text}`)
   return button
 }
 

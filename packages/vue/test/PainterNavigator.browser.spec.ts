@@ -72,7 +72,7 @@ function mountNavigator(viewport = createViewport()): MountedNavigator {
 function navigatorSurface(root: ParentNode): HTMLButtonElement {
   const element = root.querySelector('.painter-navigator__surface')
   if (!(element instanceof HTMLButtonElement))
-    throw new Error('missing navigator surface')
+    throw new TypeError('missing navigator surface')
   vi.spyOn(element, 'getBoundingClientRect').mockReturnValue({
     bottom: 120,
     height: 100,

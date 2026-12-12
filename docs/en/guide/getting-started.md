@@ -44,7 +44,7 @@ See the [`examples/`](https://github.com/YunYouJun/saier/tree/main/examples) dir
 
 ### Prerequisites
 
-- **Web / SDK**: Node.js >= 20 and pnpm (this repo pins `pnpm@11`)
+- **Web / SDK**: Node.js >= 24.11 and pnpm (this repo pins `pnpm@12`)
 - **Native Studio (optional)**: Rust toolchain (`rust-version = "1.95"`), `sdl3` + `pkg-config` (cross-platform desktop), plus Xcode / Swift toolchain on macOS for `apps/macos`
 
 ### Install & Run

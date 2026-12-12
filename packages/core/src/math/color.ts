@@ -17,7 +17,7 @@ export function hexToRGBA(hex: string): RGBA {
 
   const int = Number.parseInt(h, 16)
   if (Number.isNaN(int))
-    throw new Error(`Invalid hex color: ${hex}`)
+    throw new TypeError(`Invalid hex color: ${hex}`)
 
   if (h.length === 6) {
     return {

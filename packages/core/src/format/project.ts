@@ -262,7 +262,7 @@ function assertProjectFile(project: SaierProjectFile): void {
 
 function normalizePositiveInteger(value: number, label: string): number {
   if (!Number.isFinite(value))
-    throw new Error(`${label} must be finite`)
+    throw new TypeError(`${label} must be finite`)
   const next = Math.round(value)
   if (next <= 0)
     throw new Error(`${label} must be positive`)

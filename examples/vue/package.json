@@ -16,12 +16,12 @@
     "vue": "catalog:"
   },
   "devDependencies": {
-    "@advjs/gui": "^0.1.0-beta.1",
+    "@advjs/gui": "^0.1.4",
     "@unocss/reset": "catalog:",
     "@vitejs/plugin-vue": "catalog:",
     "typescript": "catalog:",
     "unocss": "catalog:",
-    "unplugin-auto-import": "^21.0.0",
+    "unplugin-auto-import": "^21.1.0",
     "unplugin-vue-components": "catalog:",
     "vite": "catalog:",
     "vue-tsc": "catalog:"

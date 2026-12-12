@@ -38,6 +38,7 @@ logs
 # Swift / macOS Native Shell
 /apps/macos/.build/
 /apps/macos/.swiftpm/
+*.provisionprofile
 
 # Python cache
 __pycache__/

@@ -172,12 +172,28 @@ Both `scripts/bundle-macos-native.sh` (`SaierNative.app`) and `scripts/bundle-ma
 | :------- | :----------------------------------------------------------- | :------------------- | :----------------------------------------------------------------------------------------------------------------------- |
 | Secret   | `MACOS_CERT_P12_BASE64`                                      | Yes                  | Base64-encoded `Developer ID Application` `.p12` certificate (`base64 -i cert.p12 \| tr -d '\n'`)                        |
 | Secret   | `MACOS_CERT_PASSWORD`                                        | Yes                  | Password protecting the exported `.p12`                                                                                  |
+| Secret   | `SAIER_MACOS_PROFILE_BASE64`                                 | Native sign-in only  | Base64-encoded Developer ID profile for the native app with Associated Domains enabled                                   |
 | Secret   | `MACOS_SIGN_IDENTITY`                                        | Optional             | Explicit identity string (e.g. `Developer ID Application: Name (TEAMID)`); auto-detected from imported `.p12` if omitted |
 | Secret   | `APPLE_API_KEY_P8_BASE64`                                    | Recommended          | Base64-encoded App Store Connect API Key `.p8` (preferred for CI)                                                        |
 | Secret   | `APPLE_API_KEY_ID`                                           | Recommended          | App Store Connect API Key ID                                                                                             |
 | Secret   | `APPLE_API_ISSUER_ID`                                        | Recommended          | App Store Connect Issuer UUID                                                                                            |
 | Secret   | `APPLE_ID` / `APPLE_TEAM_ID` / `APPLE_APP_SPECIFIC_PASSWORD` | Fallback             | Alternative notarytool auth when App Store Connect API Key is not used                                                   |
 | Variable | `RELEASE_REQUIRE_MACOS_SIGNING`                              | Optional (`true`)    | Set to `true` to fail release builds if Developer ID signing or notarization secrets are missing                         |
+
+### Native YunLeFun sign-in {#native-login}
+
+Only the SwiftUI app needs this optional [account integration](./yunlefun-account#rollout). Enable Associated Domains for the explicit App ID `fun.yunle.saier.native` and create a [Developer ID distribution profile](https://developer.apple.com/documentation/technotes/tn3125-inside-code-signing-provisioning-profiles) for the signing certificate. Check that the signed application identifier matches the `webcredentials.apps` entry in `site/public/.well-known/apple-app-site-association`. The configured team is `QT792GAY4C`. Verify the [domain association](https://developer.apple.com/documentation/xcode/supporting-associated-domains) before enabling sign-in.
+
+For a local Developer ID build, set `SAIER_MACOS_PROFILE` to the absolute path of the `.provisionprofile` outside the checkout. CI passes `SAIER_MACOS_PROFILE_BASE64` only to the native packaging step. The script checks the profile, adds `webcredentials:saier.yunle.fun` and the app and team identifiers to a temporary copy of the base entitlements, embeds the profile, then verifies the signing team. Invalid profiles fail packaging. Omitting the profile keeps the standard guest build.
+
+Before release, check the embedded profile and signed entitlements, then complete the [signed app checklist](./yunlefun-account#rollout).
+
+```bash
+APP=target/bundle/SaierNative.app
+test -s "$APP/Contents/embedded.provisionprofile"
+codesign --verify --deep --strict "$APP"
+codesign -d --entitlements - "$APP"
+```
 
 ### Local Signed & Notarized Build
 

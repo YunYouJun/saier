@@ -28,7 +28,7 @@ export const pwa: ModuleOptions = {
       '**/*ActivityPlugin.*.css',
     ],
     globPatterns: ['**/*.{js,css,html,txt,png,ico,svg}'],
-    navigateFallbackDenylist: [/^\/api\//],
+    navigateFallbackDenylist: [/^\/api\//, /^\/auth\/macos\//],
     navigateFallback: '/',
     cleanupOutdatedCaches: true,
     runtimeCaching: [

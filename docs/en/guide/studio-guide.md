@@ -39,6 +39,12 @@ Saier Studio lets you switch between **4 built-in shortcut presets** (`KeymapPre
 | Free Transform / Select All / Deselect                        | `⌘T` / `Ctrl+T`, `⌘A` / `Ctrl+A`, `⌘D` / `Ctrl+D` |
 | Immersive Pure Canvas / Toggle Left & Right Docks             | `Tab` / `F5` · `F6`                               |
 
+## Sign in to YunLeFun on Native macOS
+
+Press `⌘,` and open **Settings → Account & Sync**. In builds with sign-in enabled, choose **Sign In with YunLeFun** and approve access in the system browser. All windows share one account. From the same panel you can refresh your profile, switch accounts, or sign out on this Mac. Signing out leaves browser sessions and other devices alone.
+
+Signing in does not upload your work or enable member AI. If your build lacks the associated domain for sign-in, you can still paint, save local projects, export, and look up operations as a guest.
+
 ## Straighten the Canvas and Find Operations
 
 To straighten the canvas, press the default key `R` while the canvas has focus or click `0°` in the Navigator. In the native macOS app, you can also choose **View → Reset Rotation**. Press `⌘1` in the native app to fit and center the canvas as well.

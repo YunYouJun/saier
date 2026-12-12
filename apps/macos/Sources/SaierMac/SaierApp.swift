@@ -5,10 +5,12 @@ import SwiftUI
 struct SaierApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var registry = WorkspaceRegistry.shared
+    @State private var account = SaierAccountStore()
 
     var body: some Scene {
         WindowGroup(registry.isZh ? "云绘" : "Saier", id: "workspace") {
             DocumentWindowRootView(registry: registry, appDelegate: appDelegate)
+                .task { await account.initialize() }
         }
         .windowStyle(.titleBar)
         .windowToolbarStyle(.unified(showsTitle: true))
@@ -18,7 +20,8 @@ struct SaierApp: App {
         }
 
         Settings {
-            SettingsView(registry: registry)
+            SettingsView(registry: registry, account: account)
+                .task { await account.initialize() }
         }
     }
 }

@@ -682,6 +682,67 @@ fn selection_expand_contract_feather_paint_disk_and_from_layer_alpha() {
 }
 
 #[test]
+fn watercolor_fringe_matches_across_tiles_bands_and_single_pixel_samples() {
+    let mut pool = TilePool::new();
+    let mut left = TileBuffer::new_empty();
+    for y in 0..64 {
+        for x in 0..256 {
+            left.set_pixel(x, y, [u16::MAX; 4]);
+        }
+    }
+    let mut snap = DocumentSnapshot::new_empty(512, 128, ColorProfile::default());
+    let root_id = snap.root_id;
+    let nodes = Arc::make_mut(&mut snap.nodes);
+    let mut group = (**nodes.get(&root_id).unwrap()).clone();
+    Arc::make_mut(nodes.get_mut(&root_id).unwrap()).children = vec![NodeId(1)];
+    group.id = NodeId(1);
+    group.parent = Some(root_id);
+    let mut raster = group.clone();
+    group.children = vec![NodeId(2)];
+    raster.id = NodeId(2);
+    raster.parent = Some(group.id);
+    raster.blend_mode = BlendMode::Normal;
+    let tiles = BTreeMap::from([(TileCoord { x: 0, y: 0 }, pool.insert(left.clone()).unwrap())]);
+    raster.bounds = compute_tile_bounds(&tiles);
+    raster.content = NodeContent::Raster {
+        tiles: Arc::new(tiles),
+    };
+    let adjacent = HashMap::from([(TileCoord { x: 1, y: 0 }, left)]);
+    for (layer, parent, offset) in [(1., 0., 0.), (0., 1., 0.), (1., 0.5, 0.5)] {
+        raster.watercolor_fringe = layer;
+        group.watercolor_fringe = parent;
+        raster.transform.0[4] = offset;
+        let nodes = Arc::make_mut(&mut snap.nodes);
+        nodes.insert(group.id, Arc::new(group.clone()));
+        nodes.insert(raster.id, Arc::new(raster.clone()));
+        let full = composite_roi(&snap, &pool, RectU32::new(0, 0, 512, 128));
+        let tile = composite_roi(&snap, &pool, RectU32::new(0, 0, 256, 64));
+        for y in 0..64 {
+            assert_eq!(
+                &tile[y * 1024..(y + 1) * 1024],
+                &full[y * 2048..y * 2048 + 1024]
+            );
+        }
+        for (x, y) in [(0, 0), (255, 30), (256, 30), (12, 63), (255, 63)] {
+            let sample = composite_roi(&snap, &pool, RectU32::new(x, y, 1, 1));
+            let i = ((y * 512 + x) * 4) as usize;
+            assert_eq!(sample, full[i..i + 4]);
+        }
+        assert!(full[255 * 4] < 255 && full[63 * 2048 + 12 * 4] < 255);
+        if offset == 0. {
+            assert_eq!(full[0], 255);
+            let live = composite_roi_with_layer_override(
+                &snap,
+                &pool,
+                RectU32::new(255, 30, 1, 1),
+                Some((raster.id, &adjacent)),
+            );
+            assert_eq!(live, [255; 4]);
+        }
+    }
+}
+
+#[test]
 fn hsl_blends_passthrough_adjustment_mask_fringe_and_transform() {
     use saier_scene::AdjustmentSpec;
 

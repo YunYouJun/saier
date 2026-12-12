@@ -165,7 +165,17 @@ const fn quantize_active_unorm8(v: f32) -> u32 {
     }
 }
 
+const _: () = assert!(std::mem::offset_of!(GpuLiveDab, dilution) == 44);
+
 impl GpuLiveDab {
+    /// Wet mixing dilutes the bucket once, so its stamp can carry pressure in this slot.
+    pub(crate) fn from_wet_mix_dab(dab: &BrushDab) -> Self {
+        Self {
+            dilution: dab.pressure.clamp(0.0, 1.0),
+            ..Self::from_brush_dab(dab)
+        }
+    }
+
     /// Packs a document-space [`BrushDab`] into an 80-byte GPU instance record.
     #[must_use]
     pub const fn from_brush_dab(dab: &BrushDab) -> Self {

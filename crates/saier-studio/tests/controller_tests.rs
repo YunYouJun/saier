@@ -716,6 +716,64 @@ fn filters_rulers_symmetry_and_perspective_deform_work_end_to_end() {
 }
 
 #[test]
+fn group_fringe_refreshes_tile_edges_during_paint_erase_and_fill() {
+    use StudioAction as A;
+    let mut ctrl = StudioController::new();
+    let set = |ctrl: &mut StudioController, action| ctrl.apply_action(action, 1440., 900.);
+    set(
+        &mut ctrl,
+        A::NewCanvas {
+            width: 512,
+            height: 192,
+        },
+    );
+    set(&mut ctrl, A::AddGroupLayer);
+    let group_id = ctrl.view_model().active_layer.unwrap().id;
+    set(
+        &mut ctrl,
+        A::SetLayerWatercolorFringe {
+            id: group_id,
+            fringe: 1.,
+        },
+    );
+    set(&mut ctrl, A::AddRasterLayer);
+    let layer_id = ctrl.view_model().active_layer.unwrap().id;
+    set(&mut ctrl, A::MoveLayerIntoGroup { layer_id, group_id });
+    set(&mut ctrl, A::SelectLayer(layer_id));
+    ctrl.set_gpu_live_stroke_enabled(false);
+    ctrl.sync_committed_cache_full().unwrap();
+    for (tool, radius) in [(ActiveTool::Pen, 40.), (ActiveTool::Eraser, 16.)] {
+        set(&mut ctrl, A::SelectTool(tool));
+        set(&mut ctrl, A::SetColor([0.9, 0.2, 0.1, 1.]));
+        set(&mut ctrl, A::SetHardness(1.));
+        set(&mut ctrl, A::SetRadius(radius));
+        let [x, y] = ctrl.doc_to_screen(256. - radius, 96.);
+        ctrl.begin_pointer(x, y, 1., 0.);
+        let updates = ctrl.flush_live_dirty_rects();
+        assert!(updates.iter().any(|(rect, _)| rect.x == 256));
+        ctrl.end_pointer();
+        ctrl.flush_live_dirty_rects();
+        assert!(ctrl.committed_rgba_cache() == ctrl.composite_committed_rgba().unwrap());
+    }
+    // Constrain a fill to one side of the tile boundary. The display wave
+    // must also refresh the adjacent column, without enlarging the selection.
+    set(&mut ctrl, A::SelectTool(ActiveTool::SelectRect));
+    let [x, y] = ctrl.doc_to_screen(256., 60.);
+    let [u, v] = ctrl.doc_to_screen(300., 136.);
+    ctrl.begin_pointer(x, y, 1., 20.);
+    ctrl.move_pointer(u, v, 1., 28.);
+    ctrl.end_pointer();
+    set(&mut ctrl, A::SelectTool(ActiveTool::FloodFill));
+    let [x, y] = ctrl.doc_to_screen(275., 96.);
+    ctrl.begin_pointer(x, y, 1., 40.);
+    ctrl.end_pointer();
+    assert!(ctrl.tick_fill_spread(1.));
+    let updates = ctrl.flush_live_dirty_rects();
+    assert_eq!(updates[0].0.x, 255);
+    assert!(ctrl.committed_rgba_cache() == ctrl.composite_committed_rgba().unwrap());
+}
+
+#[test]
 fn hierarchical_groups_adjustments_masks_and_watercolor_fringe() {
     let mut ctrl = StudioController::new();
     ctrl.apply_action(
@@ -9433,5 +9491,178 @@ fn artist_brush_presets_render_distinct_deterministic_strokes() {
         let stroke = render(id);
         assert_eq!(stroke, render(id), "{id} must render deterministically");
         assert!(rendered.insert(stroke), "{id} must be distinct");
+    }
+}
+
+#[test]
+fn pressure_mix_follows_tool_profiles_and_can_activate_a_dry_pen() {
+    use saier_studio::controller::BrushPressureMix;
+
+    let mut ctrl = StudioController::new();
+    let (w, h) = (800.0, 600.0);
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 128,
+            height: 128,
+        },
+        w,
+        h,
+    );
+    ctrl.set_gpu_live_stroke_enabled(false);
+    assert!(!ctrl.view_model().can_adjust_pressure_mix);
+    ctrl.apply_action(
+        StudioAction::SelectBuiltinBrushPreset("sai_watercolor_blend".into()),
+        w,
+        h,
+    );
+    let initial = ctrl.view_model().brush_pressure_mix;
+    assert_eq!(initial, BrushPressureMix::simple(0.65));
+    assert_eq!(initial.summary(), (0.65, false));
+    let custom = BrushPressureMix {
+        color_load: 0.12,
+        blending: 0.72,
+        dilution: 0.4,
+    };
+    ctrl.apply_action(StudioAction::SetBrushPressureMix(custom), w, h);
+    let vm = ctrl.view_model();
+    assert!(vm.can_adjust_pressure_mix);
+    assert_eq!(vm.brush_pressure_mix.summary(), (0.72, true));
+    let preset = ctrl.current_preset_for_test();
+    assert_eq!(preset.pressure_color_load, custom.color_load);
+    assert_eq!(preset.pressure_blending, custom.blending);
+    assert_eq!(preset.pressure_dilution, custom.dilution);
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Smudge), w, h);
+    assert!(!ctrl.view_model().can_adjust_pressure_mix);
+    assert_eq!(ctrl.active_smudge_config_for_test().pressure_blending, 0.0);
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Watercolor), w, h);
+    assert_eq!(ctrl.view_model().brush_pressure_mix, custom);
+    ctrl.apply_action(
+        StudioAction::SelectBuiltinBrushPreset("watercolor".into()),
+        w,
+        h,
+    );
+    assert_eq!(
+        ctrl.view_model().brush_pressure_mix,
+        BrushPressureMix::default()
+    );
+
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), w, h);
+    ctrl.apply_action(StudioAction::SetBrushBlending(0.0), w, h);
+    ctrl.apply_action(StudioAction::SetBrushPressureMix(custom), w, h);
+    assert!(ctrl.view_model().can_adjust_pressure_mix);
+    let [x, y] = ctrl.doc_to_screen(64.0, 64.0);
+    ctrl.begin_pointer(x, y, 0.35, 0.0);
+    ctrl.end_pointer();
+    let mix = ctrl
+        .trajectory_strokes_for_test()
+        .last()
+        .unwrap()
+        .mix_op
+        .unwrap();
+    assert_eq!(mix.blending_u8, 0);
+    assert_eq!(mix.pressure_blending_u8, 184);
+}
+
+#[test]
+fn pressure_mix_freezes_at_pen_down_and_replays_variable_pressure() {
+    use saier_studio::controller::BrushPressureMix;
+    use saier_timelapse::{TrajectoryRecorder, TrajectoryReplayOptions};
+
+    let paint = |change_mid_stroke: bool, enabled: bool, base_color: bool| {
+        let mut ctrl = StudioController::new();
+        let (w, h) = (800.0, 600.0);
+        ctrl.apply_action(
+            StudioAction::NewCanvas {
+                width: 128,
+                height: 128,
+            },
+            w,
+            h,
+        );
+        let paper = ctrl.composite_committed_rgba().unwrap()[..4]
+            .try_into()
+            .unwrap();
+        if base_color {
+            ctrl.apply_action(StudioAction::SetRadius(90.0), w, h);
+            ctrl.apply_action(StudioAction::SetHardness(1.0), w, h);
+            ctrl.apply_action(StudioAction::SetOpacity(1.0), w, h);
+            ctrl.apply_action(StudioAction::SetColor([0.95, 0.42, 0.15, 1.0]), w, h);
+            let [cx, cy] = ctrl.doc_to_screen(64.0, 64.0);
+            ctrl.begin_pointer(cx, cy, 1.0, 0.0);
+            ctrl.end_pointer();
+        }
+        ctrl.set_gpu_live_stroke_enabled(false);
+        ctrl.apply_action(
+            StudioAction::SelectBuiltinBrushPreset("sai_watercolor_blend".into()),
+            w,
+            h,
+        );
+        ctrl.apply_action(StudioAction::SetRadius(18.0), w, h);
+        ctrl.apply_action(StudioAction::SetStabilizerLevel(0), w, h);
+        ctrl.apply_action(StudioAction::SetColor([0.1, 0.3, 0.8, 1.0]), w, h);
+        if !enabled {
+            ctrl.apply_action(
+                StudioAction::SetBrushPressureMix(BrushPressureMix::default()),
+                w,
+                h,
+            );
+        }
+        let [x, y] = ctrl.doc_to_screen(24.0, 64.0);
+        ctrl.begin_pointer(x, y, 0.2, 0.0);
+        if change_mid_stroke {
+            ctrl.apply_action(
+                StudioAction::SetBrushPressureMix(BrushPressureMix::default()),
+                w,
+                h,
+            );
+            ctrl.apply_action(StudioAction::SetBrushColorAmount(0.0), w, h);
+            ctrl.apply_action(StudioAction::SetWatercolorDilution(1.0), w, h);
+            ctrl.apply_action(StudioAction::SetBrushPigmentMix(0.0), w, h);
+            ctrl.apply_action(StudioAction::SetBrushBlending(0.0), w, h);
+        }
+        for (i, pressure) in [0.4, 0.8, 1.0, 0.6, 0.2].into_iter().enumerate() {
+            let [x, y] = ctrl.doc_to_screen(40.0 + i as f32 * 16.0, 64.0);
+            ctrl.move_pointer(x, y, pressure, (i + 1) as f64 * 16.0);
+        }
+        ctrl.end_pointer();
+        let mut rec = TrajectoryRecorder::new();
+        rec.replace_strokes(ctrl.trajectory_strokes_for_test().to_vec());
+        let encoded = rec.encode_zstd().unwrap();
+        rec.replace_strokes(TrajectoryRecorder::decode_zstd(&encoded).unwrap());
+        let mix = rec.strokes().last().unwrap().mix_op.unwrap();
+        let live = ctrl.composite_committed_rgba().unwrap();
+        let replay = rec.render_replay_rgba_with_options(
+            128,
+            128,
+            1.0,
+            TrajectoryReplayOptions {
+                paper_rgba: paper,
+                show_cursor: false,
+                include_hover: false,
+                animate_fills: false,
+            },
+        );
+        (mix, live, replay)
+    };
+    for base_color in [false, true] {
+        let (mix, live, replay) = paint(false, true, base_color);
+        let (edited_mix, edited_live, edited_replay) = paint(true, true, base_color);
+        assert_eq!(mix, edited_mix);
+        assert_eq!(mix.pressure_color_load_u8, 166);
+        assert_eq!(mix.pressure_blending_u8, 124);
+        assert_eq!(mix.pressure_dilution_u8, 75);
+        assert!(live == edited_live && replay == edited_replay);
+        let (_, old_live, old_replay) = paint(false, false, base_color);
+        assert!(live != old_live && replay != old_replay);
+        // Compare the painted centerline, allowing for 8-bit trajectory and replay quantization.
+        let max_error = (24..=104)
+            .flat_map(|x| (0..3).map(move |ch| (64 * 128 + x) * 4 + ch))
+            .map(|i| live[i].abs_diff(replay[i]))
+            .max()
+            .unwrap();
+        assert!(
+            max_error <= 6,
+            "max centerline error = {max_error}, base={base_color}"
+        );
     }
 }

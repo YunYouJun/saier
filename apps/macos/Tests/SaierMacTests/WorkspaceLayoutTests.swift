@@ -65,6 +65,45 @@ final class WorkspaceLayoutTests: XCTestCase {
         }
     }
 
+    func testLayerWatercolorFringeRoundTripAndUndo() throws {
+        try withIsolatedEnvironment {
+            let model = StudioModel()
+            defer { model.shutdown() }
+            let layer = try XCTUnwrap(model.snapshot.layers.first(where: { $0.isActive }))
+            model.setLayerWatercolorFringe(layer.id, fringe: 0.75)
+            XCTAssertEqual(model.snapshot.layers.first(where: { $0.id == layer.id })?.watercolorFringe, 0.75)
+            model.undo()
+            XCTAssertEqual(model.snapshot.layers.first(where: { $0.id == layer.id })?.watercolorFringe, layer.watercolorFringe)
+        }
+    }
+
+    func testPressureMixInspectorRoundTrip() throws {
+        try withIsolatedEnvironment {
+            let model = StudioModel()
+            defer { model.shutdown() }
+            model.selectBuiltinBrushPreset("sai_watercolor_blend")
+            let initial = try XCTUnwrap(model.snapshot.brushPressureMix)
+            XCTAssertEqual(initial.strength, 0.65, accuracy: 0.0001)
+            XCTAssertFalse(initial.custom)
+            model.setBrushPressureMix(colorLoad: 0.3, blending: 0.8, dilution: 0.1)
+            let custom = try XCTUnwrap(model.snapshot.brushPressureMix)
+            XCTAssertTrue(custom.custom)
+            XCTAssertEqual(custom.colorLoad, 0.3)
+            XCTAssertEqual(custom.blending, 0.8)
+            XCTAssertEqual(custom.dilution, 0.1)
+            model.selectTool("smudge")
+            XCTAssertNil(model.snapshot.brushPressureMix)
+            model.selectTool("watercolor")
+            XCTAssertEqual(model.snapshot.brushPressureMix, custom)
+            model.setBrushPressureMixSimple(0.6)
+            let linked = try XCTUnwrap(model.snapshot.brushPressureMix)
+            XCTAssertFalse(linked.custom)
+            XCTAssertEqual(linked.colorLoad, 0.6, accuracy: 0.0001)
+            XCTAssertEqual(linked.blending, 0.45, accuracy: 0.0001)
+            XCTAssertEqual(linked.dilution, 0.27, accuracy: 0.0001)
+        }
+    }
+
     func testWorkspacePresetsPanelsMetricsCustomWorkspacesAndLayerOpacityRoundtrip() throws {
         try withIsolatedEnvironment {
             let model = StudioModel()

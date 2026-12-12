@@ -51,9 +51,18 @@ struct WetMixParamsGpu {
     dual_tip_size: [u32; 2],
     _pad3: u32,
     _pad4: u32,
+    pressure_color_load: f32,
+    pressure_blending: f32,
+    pressure_dilution: f32,
+    _pad5: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<WetMixParamsGpu>() == 112);
+const _: () = {
+    assert!(std::mem::size_of::<WetMixParamsGpu>() == 128);
+    assert!(std::mem::offset_of!(WetMixParamsGpu, pressure_color_load) == 112);
+    assert!(std::mem::offset_of!(WetMixParamsGpu, pressure_blending) == 116);
+    assert!(std::mem::offset_of!(WetMixParamsGpu, pressure_dilution) == 120);
+};
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
@@ -69,7 +78,7 @@ struct WetMixStepUniform {
     stamp_y1: i32,
     blit_count: u32,
     blit_base: u32,
-    _pad1: u32,
+    watercolor_fringe: f32,
 }
 
 const _: () = assert!(std::mem::size_of::<WetMixStepUniform>() == 48);
@@ -494,6 +503,7 @@ pub struct GpuWetMixSession {
     canvas_h: u32,
     grid_w: u32,
     grid_h: u32,
+    watercolor_fringe: f32,
     max_slots: u32,
     sample_all: bool,
     config: SmudgeConfig,
@@ -612,6 +622,10 @@ impl GpuWetMixSession {
             dual_tip_size,
             _pad3: 0,
             _pad4: 0,
+            pressure_color_load: config.pressure_color_load.clamp(0.0, 1.0),
+            pressure_blending: config.pressure_blending.clamp(0.0, 1.0),
+            pressure_dilution: config.pressure_dilution.clamp(0.0, 1.0),
+            _pad5: 0,
         };
         let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("saier-wet-mix-params"),
@@ -719,6 +733,7 @@ impl GpuWetMixSession {
             canvas_h: ch,
             grid_w,
             grid_h,
+            watercolor_fringe: 0.0,
             max_slots,
             sample_all,
             config,
@@ -894,6 +909,17 @@ impl GpuWetMixSession {
     #[must_use]
     pub const fn max_slots(&self) -> u32 {
         self.max_slots
+    }
+
+    /// Apply a layer edge only to the preview. Brush sampling and readback stay unshaded.
+    pub fn set_watercolor_fringe(&mut self, strength: f32) {
+        self.watercolor_fringe = strength.clamp(0.0, 1.0);
+    }
+
+    /// Whether preview pixels need a second ring of alpha samples.
+    #[must_use]
+    pub fn has_watercolor_fringe(&self) -> bool {
+        self.watercolor_fringe > 0.001
     }
 
     /// Returns `true` if `coord` already resides in the GPU tile pool.
@@ -1406,7 +1432,7 @@ impl GpuWetMixSession {
         }
 
         let dab_base = self.dab_used;
-        let gpu_dabs: Vec<GpuLiveDab> = dabs.iter().map(GpuLiveDab::from_brush_dab).collect();
+        let gpu_dabs: Vec<GpuLiveDab> = dabs.iter().map(GpuLiveDab::from_wet_mix_dab).collect();
         self.write_or_stage(
             encoder,
             stage_on_encoder,
@@ -1466,7 +1492,7 @@ impl GpuWetMixSession {
                 stamp_y1: sy1,
                 blit_count: 0,
                 blit_base: 0,
-                _pad1: 0,
+                watercolor_fringe: 0.0,
             };
             let off = i * self.pipelines.step_stride;
             step_bytes[off..off + std::mem::size_of::<WetMixStepUniform>()]
@@ -1572,7 +1598,7 @@ impl GpuWetMixSession {
                     stamp_y1: 0,
                     blit_count: blit_entries.len() as u32,
                     blit_base: blit_base as u32,
-                    _pad1: 0,
+                    watercolor_fringe: self.watercolor_fringe,
                 };
                 self.write_or_stage(
                     encoder,

@@ -68,13 +68,8 @@ pub enum TileResidency {
 #[inline]
 #[must_use]
 pub fn f32_to_u16(value: f32) -> u16 {
-    if value <= 0.0 {
-        0
-    } else if value >= 1.0 {
-        65535
-    } else {
-        (value * 65535.0 + 0.5) as u16
-    }
+    // Rust's float-to-integer cast saturates at both ends and maps NaN to zero.
+    (value * 65535.0 + 0.5) as u16
 }
 
 /// Converts 16-bit unsigned integer back to normalized linear `[0.0, 1.0]`.
@@ -94,8 +89,14 @@ pub fn linear_to_srgb_u8(linear: f32) -> u8 {
     if linear >= 1.0 {
         return 255;
     }
-    let idx = (linear * 65535.0 + 0.5) as usize;
-    init_linear_to_srgb_lut()[idx.min(65535)]
+    linear_to_srgb_encoder()(linear)
+}
+
+/// Resolve the shared LUT once per batch, outside the compositor's pixel loop.
+#[inline]
+pub(crate) fn linear_to_srgb_encoder() -> impl Fn(f32) -> u8 {
+    let lut = init_linear_to_srgb_lut();
+    move |linear| lut[usize::from(f32_to_u16(linear))]
 }
 
 /// Decodes an sRGB byte to a normalized linear component in `[0.0, 1.0]` via LUT.

@@ -19,6 +19,7 @@ struct MacLayerItem: Identifiable, Codable, Equatable, Sendable {
     let lockAlpha: Bool
     let locked: Bool
     let selectionSource: Bool
+    let watercolorFringe: Float
     let paperTextureKind: String?
     let paperTextureStrength: Float
     let isActive: Bool
@@ -59,6 +60,7 @@ struct MacLayerItem: Identifiable, Codable, Equatable, Sendable {
         case lockAlpha = "lock_alpha"
         case locked
         case selectionSource = "selection_source"
+        case watercolorFringe = "watercolor_fringe"
         case paperTextureKind = "paper_texture_kind"
         case paperTextureStrength = "paper_texture_strength"
         case isActive = "is_active"
@@ -101,6 +103,7 @@ struct MacLayerItem: Identifiable, Codable, Equatable, Sendable {
         lockAlpha = try c.decode(Bool.self, forKey: .lockAlpha)
         locked = try c.decode(Bool.self, forKey: .locked)
         selectionSource = try c.decode(Bool.self, forKey: .selectionSource)
+        watercolorFringe = try c.decodeIfPresent(Float.self, forKey: .watercolorFringe) ?? 0
         paperTextureKind = try c.decodeIfPresent(String.self, forKey: .paperTextureKind)
         paperTextureStrength = try c.decode(Float.self, forKey: .paperTextureStrength)
         isActive = try c.decode(Bool.self, forKey: .isActive)
@@ -581,6 +584,14 @@ struct MacUpdateView: Codable, Equatable, Sendable {
     }
 }
 
+struct MacBrushPressureMix: Codable, Equatable, Sendable {
+    var colorLoad: Float
+    var blending: Float
+    var dilution: Float
+    var strength: Float
+    var custom: Bool
+}
+
 struct MacStudioSnapshot: Codable, Equatable, Sendable {
     var revision: UInt64 = 0
     var locale: String = "zh-CN"
@@ -611,6 +622,7 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
     var brushMinSize: Float = 0.05
     var brushMinDensity: Float = 0.65
     var brushBlending: Float = 0.0
+    var brushPressureMix: MacBrushPressureMix?
     var brushKeepOpacity: Bool = false
     var brushPigmentMix: Float = 0
     var brushPigmentLuminancePreserve: Float = 0.85
@@ -841,6 +853,7 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
         case brushMinSize = "brush_min_size"
         case brushMinDensity = "brush_min_density"
         case brushBlending = "brush_blending"
+        case brushPressureMix = "brush_pressure_mix"
         case brushKeepOpacity = "brush_keep_opacity"
         case brushPigmentMix = "brush_pigment_mix"
         case brushPigmentLuminancePreserve = "brush_pigment_luminance_preserve"
@@ -2192,6 +2205,9 @@ final class StudioModel {
     }
     func toggleGroupCollapsed(_ id: UInt64) { dispatch(["type": "toggle_group_collapsed", "id": id]) }
     func setLayerVisible(_ id: UInt64, visible: Bool) { dispatch(["type": "set_layer_visible", "id": id, "visible": visible]) }
+    func setLayerWatercolorFringe(_ id: UInt64, fringe: Float) {
+        dispatch(["type": "set_layer_watercolor_fringe", "id": id, "fringe": fringe])
+    }
     func setLayerOpacity(_ id: UInt64, opacity: Float) { dispatch(["type": "set_layer_opacity", "id": id, "opacity": opacity]) }
     func setLayerBlendMode(_ id: UInt64, mode: String) { dispatch(["type": "set_layer_blend_mode", "id": id, "blend_mode": mode]) }
     func setLayerLockAlpha(_ id: UInt64, locked: Bool) { dispatch(["type": "set_layer_lock_alpha", "id": id, "locked": locked]) }
@@ -3685,6 +3701,15 @@ final class StudioModel {
     func setBrushMinSize(_ value: Float) { dispatch(["type": "set_brush_min_size", "value": value]) }
     func setBrushMinDensity(_ value: Float) { dispatch(["type": "set_brush_min_density", "value": value]) }
     func setBrushBlending(_ value: Float) { dispatch(["type": "set_brush_blending", "value": value]) }
+    func setBrushPressureMixSimple(_ value: Float) {
+        dispatch(["type": "set_brush_pressure_mix_simple", "value": value])
+    }
+    func setBrushPressureMix(colorLoad: Float, blending: Float, dilution: Float) {
+        dispatch([
+            "type": "set_brush_pressure_mix",
+            "color_load": colorLoad, "blending": blending, "dilution": dilution,
+        ])
+    }
     func setBrushKeepOpacity(_ enabled: Bool) { dispatch(["type": "set_brush_keep_opacity", "enabled": enabled]) }
     func setBrushPigmentMix(_ value: Float) { dispatch(["type": "set_brush_pigment_mix", "value": value]) }
     func setBrushPigmentLuminancePreserve(_ value: Float) { dispatch(["type": "set_brush_pigment_luminance_preserve", "value": value]) }

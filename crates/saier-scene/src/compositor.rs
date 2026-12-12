@@ -199,18 +199,26 @@ fn composite_child_slice_rgba8<T: TileSource + Sync>(
         }
     }
 
-    let mut linear_acc = vec![[0.0_f32; 4]; pixel_count];
+    // The tiled overview requests thousands of independent 1x1 samples.
+    let mut single = [[0.0_f32; 4]];
+    let mut heap;
+    let linear_acc = if pixel_count == 1 {
+        &mut single[..]
+    } else {
+        heap = vec![[0.0_f32; 4]; pixel_count];
+        &mut heap[..]
+    };
     composite_child_slice(
         snapshot,
         pool,
         child_ids,
         roi,
-        &mut linear_acc,
+        linear_acc,
         layer_override,
         mask_override,
         media_override,
     );
-    linear_acc_to_srgb_into(&linear_acc, roi, grid_step_px, &mut out);
+    linear_acc_to_srgb_into(linear_acc, roi, grid_step_px, &mut out);
     out
 }
 
@@ -825,23 +833,30 @@ fn render_node_linear<T: TileSource>(
     mask_override: Option<LayerTileOverride<'_>>,
     media_override: Option<LayerTileOverride<'_>>,
 ) -> Vec<[f32; 4]> {
-    let pixel_count = (roi.width as usize) * (roi.height as usize);
-    let mut buf = vec![[0.0_f32; 4]; pixel_count];
     let opacity = node.opacity.clamp(0.0, 1.0);
     if !node.visible || opacity <= 0.0 {
-        return buf;
+        return vec![[0.0; 4]; roi.width as usize * roi.height as usize];
     }
 
+    // Read through the same transforms, child stack and live overrides on both
+    // sides of a tile or parallel band. Only the canvas edge clamps neighbours.
+    let fringe = node.watercolor_fringe > 0.001;
+    let sample_roi = if fringe {
+        roi.with_pixel_border(snapshot.canvas_size)
+    } else {
+        roi
+    };
+    let mut buf = vec![[0.0; 4]; sample_roi.width as usize * sample_roi.height as usize];
     if let Some(tiles) = node.tiles() {
         let override_tiles = layer_override.and_then(|(oid, map)| (oid == node.id).then_some(map));
         if node.transform.is_identity() {
-            sample_tiles_into_roi(tiles, override_tiles, pool, roi, opacity, &mut buf);
+            sample_tiles_into_roi(tiles, override_tiles, pool, sample_roi, opacity, &mut buf);
         } else {
             sample_tiles_transformed_into_roi(
                 tiles,
                 override_tiles,
                 pool,
-                roi,
+                sample_roi,
                 opacity,
                 node.transform,
                 &mut buf,
@@ -852,7 +867,7 @@ fn render_node_linear<T: TileSource>(
             snapshot,
             pool,
             node.id,
-            roi,
+            sample_roi,
             &mut buf,
             layer_override,
             mask_override,
@@ -868,13 +883,8 @@ fn render_node_linear<T: TileSource>(
         }
     }
 
-    if node.watercolor_fringe > 0.001 {
-        apply_watercolor_fringe(
-            &mut buf,
-            roi.width as usize,
-            roi.height as usize,
-            node.watercolor_fringe.clamp(0.0, 1.0),
-        );
+    if fringe {
+        apply_watercolor_fringe(&mut buf, sample_roi, roi, node.watercolor_fringe.min(1.0));
     }
 
     if let Some(tex) = &node.paper_texture {
@@ -1493,27 +1503,29 @@ fn apply_layer_paper_texture(
     }
 }
 
-fn apply_watercolor_fringe(buf: &mut [[f32; 4]], width: usize, height: usize, fringe: f32) {
-    if width < 2 || height < 2 || fringe <= 0.001 {
-        return;
-    }
-    let alphas: Vec<f32> = buf.iter().map(|p| p[3]).collect();
+fn apply_watercolor_fringe(buf: &mut Vec<[f32; 4]>, sampled: RectU32, roi: RectU32, fringe: f32) {
+    let stride = sampled.width as usize;
+    let x0 = (roi.x - sampled.x) as usize;
+    let y0 = (roi.y - sampled.y) as usize;
+    let width = roi.width as usize;
+    let height = roi.height as usize;
     let strength = fringe * 0.65;
-    for y in 0..height {
-        let y_up = y.saturating_sub(1);
-        let y_dn = (y + 1).min(height - 1);
-        for x in 0..width {
-            let idx = y * width + x;
-            let a = alphas[idx];
+    // Alpha is immutable during shading. Read it in place instead of allocating
+    // a second full-size plane, even for a single-pixel navigator sample.
+    for y in y0..y0 + height {
+        let up = y.saturating_sub(1) * stride;
+        let down = (y + 1).min(sampled.height as usize - 1) * stride;
+        let row = y * stride;
+        for x in x0..x0 + width {
+            let idx = row + x;
+            let a = buf[idx][3];
             if a <= 1e-4 {
                 continue;
             }
-            let x_lt = x.saturating_sub(1);
-            let x_rt = (x + 1).min(width - 1);
-            let neighbor_min = alphas[y * width + x_lt]
-                .min(alphas[y * width + x_rt])
-                .min(alphas[y_up * width + x])
-                .min(alphas[y_dn * width + x]);
+            let neighbor_min = buf[row + x.saturating_sub(1)][3]
+                .min(buf[row + (x + 1).min(stride - 1)][3])
+                .min(buf[up + x][3])
+                .min(buf[down + x][3]);
             let edge = (a - neighbor_min).clamp(0.0, 1.0);
             if edge > 1e-4 {
                 let darken = (1.0 - edge * strength).clamp(0.25, 1.0);
@@ -1522,6 +1534,13 @@ fn apply_watercolor_fringe(buf: &mut [[f32; 4]], width: usize, height: usize, fr
                 buf[idx][2] *= darken;
             }
         }
+    }
+    if sampled != roi {
+        for y in 0..height {
+            let start = (y0 + y) * stride + x0;
+            buf.copy_within(start..start + width, y * width);
+        }
+        buf.truncate(width * height);
     }
 }
 

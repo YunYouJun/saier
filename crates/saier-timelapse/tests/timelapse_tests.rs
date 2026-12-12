@@ -1692,6 +1692,9 @@ fn codex2_tilted_stroke_and_ruler_clip_base_and_mix_op_replay() {
         hardness_u8: 128,
         persistence_u8: 128,
         blending_u8: 128,
+        pressure_color_load_u8: 0,
+        pressure_blending_u8: 0,
+        pressure_dilution_u8: 0,
         dilution_u8: 0,
         keep_opacity: false,
         color_amount_u8: 255,
@@ -1826,6 +1829,81 @@ fn trajectory_preserves_legacy_tilt_mode_vs_v2_overrides() {
 }
 
 #[test]
+fn legacy_soft_blend_record_ignores_new_preset_pressure_defaults() {
+    use saier_timelapse::{
+        RecordedMixKind, RecordedMixOp, TrajectoryRecorder, TrajectoryReplayOptions,
+    };
+    let mut rec = TrajectoryRecorder::new();
+    let start = StrokePoint {
+        x: 16.0,
+        y: 32.0,
+        pressure: 0.2,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        time_ms: 0.0,
+    };
+    rec.record_stroke(
+        1,
+        "sai_watercolor_blend",
+        [0.2, 0.1, 0.8, 1.0],
+        12.0,
+        0.9,
+        0.4,
+        false,
+        &[
+            start,
+            StrokePoint {
+                x: 48.0,
+                pressure: 0.8,
+                time_ms: 24.0,
+                ..start
+            },
+        ],
+    );
+    let old = RecordedMixOp {
+        kind: RecordedMixKind::Watercolor,
+        strength_u8: 210,
+        hardness_u8: 96,
+        persistence_u8: 148,
+        blending_u8: 184,
+        dilution_u8: 107,
+        color_amount_u8: 166,
+        keep_opacity: false,
+        pressure_color_load_u8: 0,
+        pressure_blending_u8: 0,
+        pressure_dilution_u8: 0,
+    };
+    rec.set_last_mix_op(old);
+    let render = |r: &TrajectoryRecorder| {
+        r.render_replay_rgba_with_options(
+            64,
+            64,
+            1.0,
+            TrajectoryReplayOptions {
+                show_cursor: false,
+                ..TrajectoryReplayOptions::default()
+            },
+        )
+    };
+    let baseline = render(&rec);
+    let mut legacy = serde_json::to_value(rec.strokes()).unwrap();
+    legacy[0]["mix_op"]
+        .as_object_mut()
+        .unwrap()
+        .retain(|key, _| !key.starts_with("pressure_"));
+    rec.replace_strokes(serde_json::from_value(legacy).unwrap());
+    assert_eq!(rec.strokes()[0].mix_op, Some(old));
+    assert!(render(&rec) == baseline);
+    rec.set_last_mix_op(RecordedMixOp {
+        pressure_color_load_u8: 166,
+        pressure_blending_u8: 124,
+        pressure_dilution_u8: 75,
+        ..old
+    });
+    assert!(render(&rec) != baseline);
+}
+
+#[test]
 fn trajectory_replay_respects_watercolor_color_amount_and_legacy_default() {
     use saier_timelapse::{
         RecordedMixKind, RecordedMixOp, TrajectoryRecorder, TrajectoryReplayOptions,
@@ -1873,6 +1951,9 @@ fn trajectory_replay_respects_watercolor_color_amount_and_legacy_default() {
         hardness_u8: 128,
         persistence_u8: 200,
         blending_u8: 200,
+        pressure_color_load_u8: 0,
+        pressure_blending_u8: 0,
+        pressure_dilution_u8: 0,
         dilution_u8: 0,
         keep_opacity: false,
         color_amount_u8: 0,
@@ -2027,6 +2108,9 @@ fn trajectory_replay_pigment_mix_regular_and_watercolor_yield_green_transitions(
         hardness_u8: 128,
         persistence_u8: 185,
         blending_u8: 165,
+        pressure_color_load_u8: 0,
+        pressure_blending_u8: 0,
+        pressure_dilution_u8: 0,
         dilution_u8: 0,
         keep_opacity: false,
         color_amount_u8: 192,
@@ -2101,6 +2185,9 @@ fn trajectory_replay_wet_mix_pigment_single_dab_matches_linear_mixing() {
         hardness_u8: 128,
         persistence_u8: 185,
         blending_u8: 165,
+        pressure_color_load_u8: 0,
+        pressure_blending_u8: 0,
+        pressure_dilution_u8: 0,
         dilution_u8: 0,
         keep_opacity: false,
         color_amount_u8: 192,
@@ -2147,6 +2234,7 @@ fn trajectory_replay_wet_mix_pigment_single_dab_matches_linear_mixing() {
         pigment_mix: wc_preset.pigment_mix,
         pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
         paint_load: [blue_lin[0], blue_lin[1], blue_lin[2], color_amount],
+        ..SmudgeConfig::default()
     };
     let mut state = SmudgeState::default();
     for dab in &dabs {

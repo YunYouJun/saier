@@ -8,7 +8,11 @@ struct ScrubbableSliderRow: View {
     let unit: String
     let decimals: Int
     let isZh: Bool
+    let commitOnRelease: Bool
     let onChange: (Double) -> Void
+
+    @State private var draftValue: Double?
+    @State private var isTracking = false
 
     @State private var dragStartValue: Double? = nil
     @State private var isEditingText = false
@@ -23,6 +27,7 @@ struct ScrubbableSliderRow: View {
         unit: String = "",
         decimals: Int = 0,
         isZh: Bool = false,
+        commitOnRelease: Bool = false,
         onChange: @escaping (Double) -> Void
     ) {
         self.title = title
@@ -31,11 +36,19 @@ struct ScrubbableSliderRow: View {
         self.unit = unit
         self.decimals = decimals
         self.isZh = isZh
+        self.commitOnRelease = commitOnRelease
         self.onChange = onChange
     }
 
+    private func finishDrag() {
+        if let draftValue, draftValue != value {
+            onChange(draftValue)
+        }
+        draftValue = nil
+    }
+
     private var formattedNumber: String {
-        String(format: "%.\(decimals)f", value)
+        String(format: "%.\(decimals)f", draftValue ?? value)
     }
 
     private var formattedValue: String {
@@ -131,9 +144,10 @@ struct ScrubbableSliderRow: View {
                                     let span = range.upperBound - range.lowerBound
                                     let delta = (gesture.translation.width / 140.0) * span
                                     let next = min(range.upperBound, max(range.lowerBound, base + delta))
-                                    onChange(next)
+                                    if commitOnRelease { draftValue = next } else { onChange(next) }
                                 }
                                 .onEnded { _ in
+                                    finishDrag()
                                     dragStartValue = nil
                                 }
                         )
@@ -146,10 +160,17 @@ struct ScrubbableSliderRow: View {
 
             Slider(
                 value: Binding(
-                    get: { min(range.upperBound, max(range.lowerBound, value)) },
-                    set: { onChange($0) }
+                    get: { draftValue ?? min(range.upperBound, max(range.lowerBound, value)) },
+                    set: { next in
+                        if isTracking { draftValue = next } else { onChange(next) }
+                    }
                 ),
-                in: range
+                in: range,
+                onEditingChanged: { editing in
+                    guard commitOnRelease else { return }
+                    isTracking = editing
+                    if !editing { finishDrag() }
+                }
             )
             .controlSize(.small)
             .accessibilityLabel(title)

@@ -12,7 +12,8 @@ use saier_studio::ai_cleanup::{
     ProposalCompareMode,
 };
 use saier_studio::controller::{
-    ActiveTool, ReplaySource, StudioAction, StudioController, StudioViewModel, TransformMode,
+    ActiveTool, BrushPressureMix, ReplaySource, StudioAction, StudioController, StudioViewModel,
+    TransformMode,
 };
 use saier_studio::filters::{poster_gradient_map_spec, GRADIENT_MAP_PRESETS};
 use saier_studio::i18n::Locale;
@@ -73,6 +74,7 @@ pub struct MacLayerItem {
     pub lock_alpha: bool,
     pub locked: bool,
     pub selection_source: bool,
+    pub watercolor_fringe: f32,
     pub paper_texture_kind: Option<String>,
     pub paper_texture_strength: f32,
     pub is_active: bool,
@@ -361,6 +363,17 @@ pub struct MacUpdateView {
     pub show_banner: bool,
 }
 
+/// Present only for tools that can respond to pressure mixing.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MacBrushPressureMix {
+    pub color_load: f32,
+    pub blending: f32,
+    pub dilution: f32,
+    pub strength: f32,
+    pub custom: bool,
+}
+
 /// JSON-serializable state snapshot consumed by the macOS SwiftUI thin shell.
 #[derive(Clone, Debug, Serialize)]
 pub struct MacStudioSnapshot {
@@ -393,6 +406,7 @@ pub struct MacStudioSnapshot {
     pub brush_min_size: f32,
     pub brush_min_density: f32,
     pub brush_blending: f32,
+    pub brush_pressure_mix: Option<MacBrushPressureMix>,
     pub brush_keep_opacity: bool,
     pub brush_pigment_mix: f32,
     pub brush_pigment_luminance_preserve: f32,
@@ -623,6 +637,14 @@ pub enum MacStudioCommand {
     SetBrushBlending {
         value: f32,
     },
+    SetBrushPressureMixSimple {
+        value: f32,
+    },
+    SetBrushPressureMix {
+        color_load: f32,
+        blending: f32,
+        dilution: f32,
+    },
     SetBrushKeepOpacity {
         enabled: bool,
     },
@@ -820,6 +842,10 @@ pub enum MacStudioCommand {
     SetLayerVisible {
         id: u64,
         visible: bool,
+    },
+    SetLayerWatercolorFringe {
+        id: u64,
+        fringe: f32,
     },
     SetLayerOpacity {
         id: u64,
@@ -1577,6 +1603,7 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
             lock_alpha: l.lock_alpha,
             locked: l.locked,
             selection_source: l.selection_source,
+            watercolor_fringe: l.watercolor_fringe,
             paper_texture_kind: l.paper_texture.as_ref().map(|t| t.kind.clone()),
             paper_texture_strength: l.paper_texture.as_ref().map_or(0.0, |t| t.strength),
             is_active: l.is_active,
@@ -1800,6 +1827,17 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
         brush_min_size: vm.brush_min_size,
         brush_min_density: vm.brush_min_density,
         brush_blending: vm.brush_blending,
+        brush_pressure_mix: vm.can_adjust_pressure_mix.then(|| {
+            let weights = vm.brush_pressure_mix;
+            let (strength, custom) = weights.summary();
+            MacBrushPressureMix {
+                color_load: weights.color_load,
+                blending: weights.blending,
+                dilution: weights.dilution,
+                strength,
+                custom,
+            }
+        }),
         brush_keep_opacity: vm.brush_keep_opacity,
         brush_pigment_mix: vm.brush_pigment_mix,
         brush_pigment_luminance_preserve: vm.brush_pigment_luminance_preserve,
@@ -2215,6 +2253,18 @@ pub fn apply_mac_command(
         MacStudioCommand::SetBrushMinSize { value } => StudioAction::SetBrushMinSize(value),
         MacStudioCommand::SetBrushMinDensity { value } => StudioAction::SetBrushMinDensity(value),
         MacStudioCommand::SetBrushBlending { value } => StudioAction::SetBrushBlending(value),
+        MacStudioCommand::SetBrushPressureMixSimple { value } => {
+            StudioAction::SetBrushPressureMix(BrushPressureMix::simple(value))
+        }
+        MacStudioCommand::SetBrushPressureMix {
+            color_load,
+            blending,
+            dilution,
+        } => StudioAction::SetBrushPressureMix(BrushPressureMix {
+            color_load,
+            blending,
+            dilution,
+        }),
         MacStudioCommand::SetBrushKeepOpacity { enabled } => {
             StudioAction::SetBrushKeepOpacity(enabled)
         }
@@ -2390,6 +2440,12 @@ pub fn apply_mac_command(
         MacStudioCommand::MoveLayerDown { id } => StudioAction::MoveLayerDown(NodeId(id)),
         MacStudioCommand::SetLayerVisible { id, visible } => {
             StudioAction::SetLayerVisible(NodeId(id), visible)
+        }
+        MacStudioCommand::SetLayerWatercolorFringe { id, fringe } => {
+            StudioAction::SetLayerWatercolorFringe {
+                id: NodeId(id),
+                fringe,
+            }
         }
         MacStudioCommand::SetLayerOpacity { id, opacity } => {
             StudioAction::SetLayerOpacity(NodeId(id), opacity)
@@ -4081,6 +4137,37 @@ mod tests {
         assert_eq!(json["soft_proof_gamut_warning"], false);
         assert_eq!(json["soft_proof_simulate_paper_white"], false);
         assert_eq!(json["soft_proof_rendering_intent"], "relative_colorimetric");
+    }
+
+    #[test]
+    fn pressure_mix_commands_preserve_custom_weights_in_snapshot() {
+        let mut ctrl = test_controller();
+        let apply = |ctrl: &mut StudioController, json| {
+            let cmd = serde_json::from_str(json).unwrap();
+            assert!(apply_mac_command(ctrl, cmd, 800.0, 600.0));
+            serde_json::to_value(build_snapshot(ctrl, 1)).unwrap()["brush_pressure_mix"].clone()
+        };
+        let preset = apply(
+            &mut ctrl,
+            r#"{"type":"select_builtin_brush_preset","id":"sai_watercolor_blend"}"#,
+        );
+        assert_eq!(preset["custom"], false);
+        let pro = apply(
+            &mut ctrl,
+            r#"{"type":"set_brush_pressure_mix","color_load":0.5,"blending":2.0,"dilution":-0.5}"#,
+        );
+        assert_eq!(pro["colorLoad"], 0.5);
+        assert_eq!(pro["blending"], 1.0);
+        assert_eq!(pro["dilution"], 0.0);
+        assert_eq!(pro["custom"], true);
+        let simple = apply(
+            &mut ctrl,
+            r#"{"type":"set_brush_pressure_mix_simple","value":0.5}"#,
+        );
+        assert_eq!(simple["strength"], 0.5);
+        assert_eq!(simple["blending"], 0.375);
+        assert_eq!(simple["custom"], false);
+        assert!(apply(&mut ctrl, r#"{"type":"select_tool","tool":"smudge"}"#).is_null());
     }
 
     #[test]

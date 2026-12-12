@@ -305,6 +305,15 @@ pub struct BrushPreset {
     pub wet_edge: f32,
     #[serde(default)]
     pub blending: f32,
+    /// Reduce fresh pigment at light pressure (0 disables the response).
+    #[serde(default)]
+    pub pressure_color_load: f32,
+    /// Increase canvas pickup at light pressure.
+    #[serde(default)]
+    pub pressure_blending: f32,
+    /// Increase dilution at light pressure.
+    #[serde(default)]
+    pub pressure_dilution: f32,
     #[serde(default)]
     pub keep_opacity: bool,
     #[serde(default)]
@@ -407,6 +416,9 @@ impl BrushPreset {
             persistence: 0.0,
             wet_edge: 0.0,
             blending: 0.0,
+            pressure_color_load: 0.0,
+            pressure_blending: 0.0,
+            pressure_dilution: 0.0,
             keep_opacity: false,
             pigment_mix: 0.0,
             pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
@@ -872,6 +884,9 @@ impl BrushPreset {
             },
             tip_id: "round-soft".to_owned(),
             blending: 0.72,
+            pressure_color_load: 0.65,
+            pressure_blending: 0.65 * 0.75,
+            pressure_dilution: 0.65 * 0.45,
             color_amount: 0.65,
             dilution: 0.42,
             persistence: 0.58,
@@ -1028,9 +1043,16 @@ impl BrushPreset {
     }
 }
 
+const fn default_dab_pressure() -> f32 {
+    1.0
+}
+
 /// Single brush stamp in document coordinates.
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BrushDab {
+    /// Interpolated input pressure, independent of size and opacity curves.
+    #[serde(default = "default_dab_pressure")]
+    pub pressure: f32,
     pub x: f32,
     pub y: f32,
     pub radius: f32,
@@ -1086,6 +1108,7 @@ pub struct BrushDab {
 impl Default for BrushDab {
     fn default() -> Self {
         Self {
+            pressure: default_dab_pressure(),
             x: 0.0,
             y: 0.0,
             radius: 4.0,
@@ -1814,6 +1837,7 @@ fn make_dab(
         };
 
     BrushDab {
+        pressure: point.pressure.clamp(0.0, 1.0),
         x,
         y,
         radius,

@@ -30,6 +30,15 @@ pub struct SmudgeConfig {
     /// SAI2 blending pickup weight (`0.0` = pure paint, `1.0` = full canvas pickup mixing).
     #[serde(default = "default_blending")]
     pub blending: f32,
+    /// Reduce fresh pigment at light pressure (0 disables the response).
+    #[serde(default)]
+    pub pressure_color_load: f32,
+    /// Increase canvas pickup at light pressure.
+    #[serde(default)]
+    pub pressure_blending: f32,
+    /// Increase dilution at light pressure.
+    #[serde(default)]
+    pub pressure_dilution: f32,
     /// Water dilution (`0.0..=1.0`) thinning paint load and boosting canvas transparency blending.
     #[serde(default)]
     pub dilution: f32,
@@ -52,11 +61,34 @@ impl Default for SmudgeConfig {
             hardness: 0.45,
             paint_load: [0.0, 0.0, 0.0, 0.0],
             blending: 1.0,
+            pressure_color_load: 0.0,
+            pressure_blending: 0.0,
+            pressure_dilution: 0.0,
             dilution: 0.0,
             keep_opacity: false,
             pigment_mix: 0.0,
             pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
         }
+    }
+}
+
+impl SmudgeConfig {
+    /// Per-dab pickup, dilution and thinned paint load. Keep in sync with wet_mix.wgsl.
+    #[inline]
+    fn effective_mixing(&self, pressure: f32) -> (f32, f32, f32) {
+        let mut blending = self.blending.clamp(0.0, 1.0);
+        let mut dilution = self.dilution.clamp(0.0, 1.0);
+        let mut load = self.paint_load[3].clamp(0.0, 1.0);
+        if self.pressure_color_load > 0.0
+            || self.pressure_blending > 0.0
+            || self.pressure_dilution > 0.0
+        {
+            let light = 1.0 - pressure.clamp(0.0, 1.0);
+            load *= 1.0 - light * self.pressure_color_load.clamp(0.0, 1.0);
+            blending += (1.0 - blending) * (light * self.pressure_blending.clamp(0.0, 1.0));
+            dilution += (1.0 - dilution) * (light * self.pressure_dilution.clamp(0.0, 1.0));
+        }
+        (blending, dilution, load * (1.0 - dilution * 0.65))
     }
 }
 
@@ -309,9 +341,7 @@ pub fn apply_mixing_dab_with_dual_tip(
         (dab.radius * 0.75).max(1.0),
     );
     let p = config.persistence.clamp(0.0, 0.99);
-    let blending = config.blending.clamp(0.0, 1.0);
-    let dilution = config.dilution.clamp(0.0, 1.0);
-    let load_alpha = config.paint_load[3].clamp(0.0, 1.0) * (1.0 - dilution * 0.65);
+    let (blending, dilution, load_alpha) = config.effective_mixing(dab.pressure);
     let load_rgb = if config.paint_load[3] > 1e-4 {
         [dab.color[0], dab.color[1], dab.color[2]]
     } else {
@@ -638,5 +668,39 @@ pub fn apply_blur_dab(
                 tile.set_pixel((doc_x - ox) as u32, (doc_y - oy) as u32, out_px);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pressure_mixing_preserves_full_pressure_and_disabled_response() {
+        let base = SmudgeConfig {
+            blending: 0.4,
+            dilution: 0.2,
+            paint_load: [0.9, 0.1, 0.2, 0.8],
+            ..SmudgeConfig::default()
+        };
+        let dynamic = SmudgeConfig {
+            pressure_color_load: 1.0,
+            pressure_blending: 0.75,
+            pressure_dilution: 0.5,
+            ..base
+        };
+        let full = base.effective_mixing(1.0);
+        assert_eq!(full, base.effective_mixing(0.0));
+        assert_eq!(full, dynamic.effective_mixing(1.0));
+        for (pressure, pickup, water, load) in [(0.0, 0.85, 0.6, 0.0), (0.5, 0.625, 0.4, 0.4)] {
+            let (b, d, a) = dynamic.effective_mixing(pressure);
+            assert!((b - pickup).abs() < 1e-6 && (d - water).abs() < 1e-6);
+            assert!((a - load * (1.0 - water * 0.65)).abs() < 1e-6);
+        }
+        let tiny = SmudgeConfig {
+            pressure_blending: 1e-5,
+            ..base
+        };
+        assert!(tiny.effective_mixing(0.0).0 > full.0);
     }
 }

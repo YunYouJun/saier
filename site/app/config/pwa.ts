@@ -5,7 +5,7 @@ import { appDescription, appName, appShortName } from '../constants/index'
 
 const scope = '/'
 
-export const pwa: ModuleOptions = {
+export const pwa = {
   registerType: 'autoUpdate',
   scope,
   base: scope,
@@ -20,7 +20,7 @@ export const pwa: ModuleOptions = {
     theme_color: '#f8fafc',
     icons: [...appIcon.pwaIcons],
   },
-  workbox: {
+  generateSW: {
     globIgnores: [
       '**/activity-*.*.js',
       '**/activity-*.*.css',
@@ -80,4 +80,4 @@ export const pwa: ModuleOptions = {
     enabled: process.env.VITE_PLUGIN_PWA === 'true',
     navigateFallback: scope,
   },
-}
+} satisfies Partial<ModuleOptions>

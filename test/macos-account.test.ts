@@ -27,7 +27,7 @@ describe('native macOS sign-in on the public site', () => {
   })
 
   it('keeps authorization responses out of the SPA without breaking web sign-in', () => {
-    const denied = (path: string) => pwa.workbox?.navigateFallbackDenylist?.some(pattern => pattern.test(path))
+    const denied = (path: string) => pwa.generateSW?.navigateFallbackDenylist?.some(pattern => pattern.test(path))
     expect(denied(`${callback}?code=test&state=test`)).toBe(true)
     expect(denied('/auth/callback')).toBe(false)
     expect(denied('/auth/storage/callback')).toBe(false)

@@ -134,7 +134,7 @@ async function sampleUnixRssMiB(target) {
     const { stdout } = await execFileAsync('ps', ['-o', 'rss=', '-p', target])
     const kb = Number.parseFloat(stdout.trim())
     if (!Number.isFinite(kb))
-      throw new Error(`Process PID ${target} not found or exited.`)
+      throw new TypeError(`Process PID ${target} not found or exited.`)
     return { totalMiB: round2(kb / 1024), processCount: 1 }
   }
 

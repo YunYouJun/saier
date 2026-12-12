@@ -115,14 +115,14 @@ function buttonByTitle(root: ParentNode, title: string): HTMLButtonElement {
   const button = [...root.querySelectorAll('button')]
     .find(item => item.getAttribute('title') === title)
   if (!(button instanceof HTMLButtonElement))
-    throw new Error(`missing button: ${title}`)
+    throw new TypeError(`missing button: ${title}`)
   return button
 }
 
 function panelHeight(root: ParentNode): number {
   const panel = root.querySelector('.site-cloud-sync__panel')
   if (!(panel instanceof HTMLElement))
-    throw new Error('missing cloud sync panel')
+    throw new TypeError('missing cloud sync panel')
   return panel.getBoundingClientRect().height
 }
 

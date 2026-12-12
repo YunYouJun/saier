@@ -80,7 +80,7 @@ function buttonByTitle(root: ParentNode, title: string): HTMLButtonElement {
   const button = [...root.querySelectorAll('button')]
     .find(item => item.getAttribute('title') === title)
   if (!(button instanceof HTMLButtonElement))
-    throw new Error(`missing button: ${title}`)
+    throw new TypeError(`missing button: ${title}`)
   return button
 }
 

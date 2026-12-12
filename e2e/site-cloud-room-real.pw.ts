@@ -189,7 +189,7 @@ async function callSiteE2eBridge(
       const bridgeRecord = bridge as Record<string, unknown>
       const fn = bridgeRecord[method]
       if (typeof fn !== 'function')
-        throw new Error(`Saier site e2e bridge method is unavailable: ${method}`)
+        throw new TypeError(`Saier site e2e bridge method is unavailable: ${method}`)
 
       return Reflect.apply(fn, bridge, payload === undefined ? [] : [payload]) as Promise<SiteCloudRoomE2eState>
     },

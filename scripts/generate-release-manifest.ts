@@ -132,7 +132,7 @@ export function normalizeVersion(tag: string, tagPrefix = 'studio-v'): string {
  */
 export function parseSemVer(raw: string): ParsedSemVer {
   if (typeof raw !== 'string')
-    throw new Error(`Invalid SemVer version: ${String(raw)}`)
+    throw new TypeError(`Invalid SemVer version: ${String(raw)}`)
 
   let stripped = raw.trim()
   if (stripped.startsWith('studio-v'))
@@ -450,7 +450,7 @@ export async function buildManifest(options: BuildManifestOptions): Promise<Buil
   let resolvedPublishedAt: string
   if (publishedAt !== undefined && publishedAt !== null && publishedAt !== '') {
     if (typeof publishedAt !== 'string' || Number.isNaN(Date.parse(publishedAt)))
-      throw new Error(`Invalid publishedAt ISO-8601 timestamp: '${String(publishedAt)}'`)
+      throw new TypeError(`Invalid publishedAt ISO-8601 timestamp: '${String(publishedAt)}'`)
     resolvedPublishedAt = publishedAt
   }
   else {

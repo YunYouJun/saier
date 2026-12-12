@@ -1,0 +1,15 @@
+{
+  "originHash" : "e315ece657c63b750a52cc26bfd7400276ec8f321be12ee0ad017b0dd353ca32",
+  "pins" : [
+    {
+      "identity" : "ylf",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/YunLeFun/ylf.git",
+      "state" : {
+        "revision" : "66eefa2c2c87a100c0a695f1790f111ecb1bfd83",
+        "version" : "0.5.0"
+      }
+    }
+  ],
+  "version" : 3
+}

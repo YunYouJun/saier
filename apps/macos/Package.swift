@@ -17,6 +17,9 @@ let package = Package(
     products: [
         .executable(name: "SaierMac", targets: ["SaierMac"]),
     ],
+    dependencies: [
+        .package(url: "https://github.com/YunLeFun/ylf.git", exact: "0.5.0"),
+    ],
     targets: [
         .target(
             name: "CSaierStudioFFI",
@@ -25,7 +28,12 @@ let package = Package(
         ),
         .executableTarget(
             name: "SaierMac",
-            dependencies: ["CSaierStudioFFI"],
+            dependencies: [
+                "CSaierStudioFFI",
+                .product(name: "YunleAuth", package: "ylf"),
+                .product(name: "YunleAuthBrowser", package: "ylf"),
+                .product(name: "YunleAccountUI", package: "ylf"),
+            ],
             path: "Sources/SaierMac",
             linkerSettings: [
                 .unsafeFlags(["-L\(ffiLibDir)", "-lsaier_studio_ffi"]),
@@ -47,7 +55,7 @@ let package = Package(
         ),
         .testTarget(
             name: "SaierMacTests",
-            dependencies: ["SaierMac"],
+            dependencies: ["SaierMac", .product(name: "YunleAuth", package: "ylf")],
             path: "Tests/SaierMacTests"
         ),
     ]

@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="referrer" content="no-referrer">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'">
+    <title>云绘 · Saier</title>
+  </head>
+  <body>
+    <h1>请返回云绘</h1>
+    <p>如果客户端未完成登录，请关闭此页，在云绘中重试。请勿分享此页地址。</p>
+    <p lang="en">Return to Saier. If sign-in did not finish, close this page and try again in the app. Keep this URL private.</p>
+  </body>
+</html>

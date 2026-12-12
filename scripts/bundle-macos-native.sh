@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Keep profile data out of the environment of build tools and dependencies.
+PROFILE_BASE64="${SAIER_MACOS_PROFILE_BASE64:-}"
+unset SAIER_MACOS_PROFILE_BASE64
+
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "Error: macOS native bundling is only supported on Darwin." >&2
   exit 1
@@ -257,12 +261,37 @@ plutil -lint "$EN_LPROJ_DIR/InfoPlist.strings"
 
 CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
 ENTITLEMENTS_PLIST="${ENTITLEMENTS_PLIST:-$SCRIPT_DIR/macos-entitlements.plist}"
+if [[ -n "$PROFILE_BASE64" || -n "${SAIER_MACOS_PROFILE:-}" ]]; then
+  if ! saier_is_developer_id_signing "$CODESIGN_IDENTITY"; then
+    echo "Error: the native sign-in profile requires Developer ID signing." >&2
+    exit 1
+  fi
+  if [[ -n "$PROFILE_BASE64" ]]; then
+    printf '%s' "$PROFILE_BASE64" | base64 -D > "$TMP_DIR/saier.provisionprofile"
+    unset PROFILE_BASE64
+    SAIER_MACOS_PROFILE="$TMP_DIR/saier.provisionprofile"
+  fi
+  security cms -D -i "$SAIER_MACOS_PROFILE" -o "$TMP_DIR/profile.plist"
+  python3 "$SCRIPT_DIR/macos-account-entitlements.py" \
+    "$TMP_DIR/profile.plist" "$CONTENTS_DIR/Info.plist" "$ENTITLEMENTS_PLIST" \
+    "$REPO_ROOT/site/public/.well-known/apple-app-site-association" "$TMP_DIR/native-entitlements.plist"
+  cp "$SAIER_MACOS_PROFILE" "$CONTENTS_DIR/embedded.provisionprofile"
+  ENTITLEMENTS_PLIST="$TMP_DIR/native-entitlements.plist"
+fi
 ARCHIVE_SUFFIX=""
 if [[ "$CODESIGN_IDENTITY" == "-" && "$CANONICAL_NAME" -eq 0 ]]; then
   ARCHIVE_SUFFIX="-adhoc"
 fi
 
 saier_sign_app_bundle "$APP_DIR" "$CODESIGN_IDENTITY" "$ENTITLEMENTS_PLIST"
+if [[ -f "$CONTENTS_DIR/embedded.provisionprofile" ]]; then
+  EXPECTED_TEAM="$(/usr/libexec/PlistBuddy -c 'Print :com.apple.developer.team-identifier' "$ENTITLEMENTS_PLIST")"
+  SIGNATURE="$(codesign -dv --verbose=4 "$APP_DIR" 2>&1)"
+  if ! grep -Fxq "TeamIdentifier=$EXPECTED_TEAM" <<< "$SIGNATURE" || ! grep -q '^Authority=Developer ID Application:' <<< "$SIGNATURE"; then
+    echo "Error: the signing identity must be a Developer ID Application certificate for the profile team." >&2
+    exit 1
+  fi
+fi
 
 IS_DEV_SIGNED=0
 if saier_is_developer_id_signing "$CODESIGN_IDENTITY"; then

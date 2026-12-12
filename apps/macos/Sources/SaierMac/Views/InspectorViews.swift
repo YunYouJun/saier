@@ -353,11 +353,17 @@ private struct BrushInspectorView: View {
                 }
                 Toggle(
                     L10n.pick(isZh, "保持不透明度", "Keep Opacity"),
-                    isOn: Binding(get: { snap.brushKeepOpacity }, set: model.setBrushKeepOpacity)
+                    isOn: Binding(
+                        get: { snap.brushKeepOpacity },
+                        set: { model.setBrushKeepOpacity($0) }
+                    )
                 )
                 Toggle(
                     L10n.pick(isZh, "采样所有可见图层", "Sample visible layers"),
-                    isOn: Binding(get: { snap.smudgeSampleAllLayers }, set: model.setSmudgeSampleAllLayers)
+                    isOn: Binding(
+                        get: { snap.smudgeSampleAllLayers },
+                        set: { model.setSmudgeSampleAllLayers($0) }
+                    )
                 )
                 percent("光学颜料混色 (KM)", "Pigment Mix (KM)", snap.brushPigmentMix, model.setBrushPigmentMix)
                 if snap.brushPigmentMix > 0.0001 {

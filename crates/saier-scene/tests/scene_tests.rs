@@ -1533,6 +1533,46 @@ fn lz4_roundtrip_and_tile_buffer_compression_exact() {
 }
 
 #[test]
+fn batch_insert_keeps_sparse_ids_and_persisted_hashes() {
+    let tiles: Vec<_> = [1, 2, 0, 3, 4, 0, 0, 0, 5]
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let mut tile = TileBuffer::new_empty();
+            if seed != 0 {
+                tile.set_pixel(0, 0, [seed, 17, 33, u16::MAX]);
+            }
+            (TileCoord { x: i as i32, y: 1 }, tile)
+        })
+        .collect();
+
+    let mut single = TilePool::new();
+    let expected: Vec<_> = tiles
+        .iter()
+        .map(|(coord, tile)| (*coord, single.insert(tile.clone())))
+        .collect();
+    let mut batch = TilePool::new();
+    let result = batch.insert_tiles(tiles);
+    assert_eq!(result, expected);
+    assert_eq!(batch.len(), 5);
+    for (_, id) in &result {
+        if let Some(id) = *id {
+            assert_eq!(batch.entry_meta(id), single.entry_meta(id));
+            assert!(batch.get(id) == single.get(id));
+        }
+    }
+    // Fixed digests from the original scalar algorithm guard the on-disk format.
+    assert_eq!(
+        batch.entry_meta(result[0].1.unwrap()).unwrap().0,
+        0xfc93e8fc362a20ac
+    );
+    assert_eq!(
+        batch.entry_meta(result[1].1.unwrap()).unwrap().0,
+        0x5acd6a3004867319
+    );
+}
+
+#[test]
 fn tile_pool_three_tier_compression_disk_spill_and_clone_safe_gc() {
     use saier_scene::{TilePoolBudget, TileResidency, TILE_CPU_BYTES};
 

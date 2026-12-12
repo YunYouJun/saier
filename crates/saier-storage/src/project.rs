@@ -1860,9 +1860,8 @@ fn is_transient_windows_sharing_storage_error(err: &StorageError) -> bool {
         StorageError::Sqlite(rusqlite::Error::SqliteFailure(ffi_err, _)) => {
             cfg!(windows)
                 && matches!(
-                    ffi_err.extended_code,
-                    // SQLITE_IOERR / CANTOPEN variants caused by transient sharing violation
-                    10 | 14
+                    ffi_err.extended_code.get(),
+                    rusqlite::ffi::SQLITE_IOERR | rusqlite::ffi::SQLITE_CANTOPEN
                 )
         }
         _ => false,

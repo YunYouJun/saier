@@ -4467,6 +4467,68 @@ fn gpu_textured_live_stroke_and_wet_mix_commit_parity() {
 }
 
 #[test]
+fn gpu_wet_mix_pen_up_refreshes_only_stroke_bounds_and_matches_full_canvas() {
+    use saier_gpu::{GpuConfig, GpuEngine, GpuError};
+    use StudioAction as A;
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => std::sync::Arc::new(e),
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+    let mut ctrl = StudioController::new();
+    let set = |c: &mut StudioController, action| c.apply_action(action, 1440., 900.);
+    set(
+        &mut ctrl,
+        A::NewCanvas {
+            width: 512,
+            height: 384,
+        },
+    );
+    ctrl.set_gpu_engine(engine.clone());
+    ctrl.set_gpu_live_stroke_enabled(true);
+    set(
+        &mut ctrl,
+        A::SelectBuiltinBrushPreset("sai_watercolor_blend".into()),
+    );
+    set(&mut ctrl, A::SetRadius(64.));
+    let id = ctrl.view_model().active_layer.unwrap().id;
+    let mut renderer = engine
+        .create_present_renderer(wgpu::TextureFormat::Bgra8UnormSrgb, 512, 384)
+        .unwrap();
+    for (i, fringe) in [0., 0.75, 1.].into_iter().enumerate() {
+        set(&mut ctrl, A::SetLayerWatercolorFringe { id, fringe });
+        set(
+            &mut ctrl,
+            A::SetColor([0.2, 0.8 - 0.25 * i as f32, 0.5, 1.]),
+        );
+        let before = ctrl.sync_committed_cache_full().unwrap().to_vec();
+        let [x, y] = ctrl.doc_to_screen(252., 253.);
+        let time = i as f64 * 100.;
+        ctrl.begin_pointer(x, y, 0.9, time);
+        assert!(ctrl.is_gpu_wet_mix_active());
+        // Also cover a short stroke fully queued between two presentation frames.
+        if i != 2 {
+            assert!(ctrl.record_gpu_wet_mix_offscreen_for_test(
+                &mut renderer,
+                &engine.device,
+                &engine.queue
+            ));
+        }
+        ctrl.move_pointer(x + 14., y + 5., 1., time + 8.);
+        ctrl.end_pointer();
+        let updates = ctrl.flush_live_dirty_rects();
+        let bytes: usize = updates.iter().map(|(_, rgba)| rgba.len()).sum();
+        assert!(
+            bytes > 0 && bytes < before.len() / 2,
+            "uploaded {bytes} bytes"
+        );
+        let full = ctrl.composite_committed_rgba().unwrap();
+        assert!(before != full);
+        assert!(ctrl.committed_rgba_cache() == full);
+    }
+}
+
+#[test]
 fn gpu_wet_mix_prevents_double_composite_pins_layer_and_supports_250px_color_amount() {
     use saier_gpu::{GpuConfig, GpuEngine, GpuError, PresentUniforms};
     use std::sync::Arc;

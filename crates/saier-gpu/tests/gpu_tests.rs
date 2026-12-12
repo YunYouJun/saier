@@ -1399,23 +1399,31 @@ fn gpu_wet_mix_session_matches_cpu_mixing_parity() {
             );
         }
 
-        let mut gpu_session =
-            engine.begin_wet_mix_session(512, 256, wc_config, false, false, None, Some(&tip));
-        assert!(gpu_session.ensure_tile_uploaded(
-            TileCoord { x: 0, y: 0 },
-            Some(&seed0),
-            None,
-            None
-        ));
-        assert!(gpu_session.ensure_tile_uploaded(
-            TileCoord { x: 1, y: 0 },
-            Some(&seed1),
-            None,
-            None
-        ));
-        gpu_session.submit_dabs(&stroke_dabs[..6]);
-        gpu_session.submit_dabs(&stroke_dabs[6..]);
-        let (gpu_tiles_vec, gpu_state) = gpu_session.finish_and_readback().unwrap();
+        let run_batch = |batch_size| {
+            let mut session =
+                engine.begin_wet_mix_session(512, 256, wc_config, false, false, None, Some(&tip));
+            for (x, seed) in [(0, &seed0), (1, &seed1)] {
+                assert!(session.ensure_tile_uploaded(
+                    TileCoord { x, y: 0 },
+                    Some(seed),
+                    None,
+                    None
+                ));
+            }
+            for batch in stroke_dabs.chunks(batch_size) {
+                session.submit_dabs(batch);
+            }
+            session.finish_and_readback().unwrap()
+        };
+        // Each dab must sample the preceding stamp even when both are in one pass.
+        let (gpu_tiles_vec, gpu_state) = run_batch(6);
+        let (single_tiles, single_state) = run_batch(1);
+        assert_eq!(gpu_state.bucket_rgba, single_state.bucket_rgba);
+        assert_eq!(gpu_tiles_vec.len(), single_tiles.len());
+        for ((coord, batch), (single_coord, single)) in gpu_tiles_vec.iter().zip(&single_tiles) {
+            assert_eq!(coord, single_coord);
+            assert!(batch == single, "batch changed wet-mix pixels at {coord:?}");
+        }
         let gpu_tiles: HashMap<TileCoord, TileBuffer> = gpu_tiles_vec.into_iter().collect();
 
         assert!(gpu_state.initialized && cpu_state.initialized);
@@ -1618,6 +1626,66 @@ fn present_renderer_textured_live_dab_and_wet_mix_blit_succeed() {
         &rendered[idx_t1..idx_t1 + 4]
     );
     let _ = session.finish_and_readback().unwrap();
+}
+
+#[test]
+fn wet_mix_recycled_buffers_match_fresh_empty_paint_and_underlay() {
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => e,
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+    let size = TILE_SIZE;
+    let begin = || {
+        engine.begin_wet_mix_session(
+            size,
+            size,
+            SmudgeConfig::default(),
+            false,
+            false,
+            None,
+            None,
+        )
+    };
+    let coord = TileCoord { x: 0, y: 0 };
+    let mut painted = begin();
+    let active = fill_solid_tile([1., 0., 0., 1.]);
+    let below = [0, 0, 255, 255].repeat((size * size) as usize);
+    assert!(painted.ensure_tile_uploaded(coord, Some(&active), None, Some(&below)));
+    let (tiles, _) = painted.finish_and_readback().unwrap();
+    assert!(tiles[0].1 == active);
+
+    // Check out both sessions before either finishes. Only the first can reuse the pair.
+    let mut renderer = engine
+        .create_present_renderer(wgpu::TextureFormat::Bgra8UnormSrgb, size, size)
+        .unwrap();
+    let uniforms = centered_uniforms(size, size, size, size, 1., 0.);
+    let dab = BrushDab {
+        x: 96.,
+        y: 96.,
+        radius: 24.,
+        opacity: 1.,
+        ..Default::default()
+    };
+    let mut previews = Vec::new();
+    for mut session in [begin(), begin()] {
+        assert!(session.ensure_tile_uploaded(coord, None, None, None));
+        renderer.apply_wet_mix_for_test(&engine.device, &engine.queue, &mut session, &[dab]);
+        let (preview, _) = renderer.render_existing_offscreen_for_test(
+            &engine.device,
+            &engine.queue,
+            &uniforms,
+            size,
+            size,
+        );
+        previews.push(preview);
+        let (tiles, _) = session.finish_and_readback().unwrap();
+        assert!(tiles[0].1 == TileBuffer::new_empty());
+    }
+    assert!(
+        previews[0] == previews[1],
+        "previous underlay leaked into a later stroke"
+    );
 }
 
 #[test]

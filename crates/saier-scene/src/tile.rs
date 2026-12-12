@@ -68,13 +68,8 @@ pub enum TileResidency {
 #[inline]
 #[must_use]
 pub fn f32_to_u16(value: f32) -> u16 {
-    if value <= 0.0 {
-        0
-    } else if value >= 1.0 {
-        65535
-    } else {
-        (value * 65535.0 + 0.5) as u16
-    }
+    // Rust's float-to-integer cast saturates at both ends and maps NaN to zero.
+    (value * 65535.0 + 0.5) as u16
 }
 
 /// Converts 16-bit unsigned integer back to normalized linear `[0.0, 1.0]`.
@@ -94,8 +89,14 @@ pub fn linear_to_srgb_u8(linear: f32) -> u8 {
     if linear >= 1.0 {
         return 255;
     }
-    let idx = (linear * 65535.0 + 0.5) as usize;
-    init_linear_to_srgb_lut()[idx.min(65535)]
+    linear_to_srgb_encoder()(linear)
+}
+
+/// Resolve the shared LUT once per batch, outside the compositor's pixel loop.
+#[inline]
+pub(crate) fn linear_to_srgb_encoder() -> impl Fn(f32) -> u8 {
+    let lut = init_linear_to_srgb_lut();
+    move |linear| lut[usize::from(f32_to_u16(linear))]
 }
 
 /// Decodes an sRGB byte to a normalized linear component in `[0.0, 1.0]` via LUT.
@@ -269,17 +270,27 @@ impl TileBuffer {
     /// Deterministic 64-bit word-packed FNV-1a/SplitMix hash of the tile pixel buffer.
     #[must_use]
     pub fn content_hash(&self) -> u64 {
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for px in &self.pixels {
-            let word = u64::from(px[0])
-                | (u64::from(px[1]) << 16)
-                | (u64::from(px[2]) << 32)
-                | (u64::from(px[3]) << 48);
-            hash ^= word;
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-            hash ^= hash >> 33;
+        Self::content_hashes([self])[0]
+    }
+
+    // Independent accumulators let the CPU overlap the multiply/shift chains
+    // across tiles without changing the persisted hash or spawning worker threads.
+    #[inline]
+    fn content_hashes<const N: usize>(tiles: [&Self; N]) -> [u64; N] {
+        let pixels = tiles.map(|t| t.pixels.as_slice());
+        let mut hashes = [0xcbf2_9ce4_8422_2325_u64; N];
+        for i in 0..Self::PIXEL_COUNT {
+            for (hash, tile) in hashes.iter_mut().zip(&pixels) {
+                let px = tile[i];
+                let word = u64::from(px[0])
+                    | (u64::from(px[1]) << 16)
+                    | (u64::from(px[2]) << 32)
+                    | (u64::from(px[3]) << 48);
+                *hash = (*hash ^ word).wrapping_mul(0x0100_0000_01b3);
+                *hash ^= *hash >> 33;
+            }
         }
-        hash
+        hashes
     }
 }
 
@@ -750,6 +761,38 @@ impl TilePool {
             return None;
         }
         let hash = buffer.content_hash();
+        Some(self.insert_nonempty(buffer, hash))
+    }
+
+    /// Insert painted tiles in order, preserving the sparse result for each coordinate.
+    pub fn insert_tiles(
+        &mut self,
+        tiles: Vec<(TileCoord, TileBuffer)>,
+    ) -> Vec<(TileCoord, Option<TileId>)> {
+        let mut output = Vec::with_capacity(tiles.len());
+        let mut pending = tiles.into_iter();
+        while let Some((a, left)) = pending.next() {
+            let Some((b, right)) = pending.next() else {
+                output.push((a, self.insert(left)));
+                break;
+            };
+            if left.is_empty() {
+                output.push((a, None));
+                output.push((b, self.insert(right)));
+            } else if right.is_empty() {
+                let hash = left.content_hash();
+                output.push((a, Some(self.insert_nonempty(left, hash))));
+                output.push((b, None));
+            } else {
+                let [x, y] = TileBuffer::content_hashes([&left, &right]);
+                output.push((a, Some(self.insert_nonempty(left, x))));
+                output.push((b, Some(self.insert_nonempty(right, y))));
+            }
+        }
+        output
+    }
+
+    fn insert_nonempty(&mut self, buffer: TileBuffer, hash: u64) -> TileId {
         let data = Arc::new(buffer);
         let tick = self.tick();
         let mut inner = self
@@ -769,7 +812,7 @@ impl TilePool {
         );
         inner.cpu_resident_tiles += 1;
         inner.cpu_resident_bytes += TILE_CPU_BYTES;
-        Some(id)
+        id
     }
 
     /// Retrieves a tile's immutable `Arc<TileBuffer>` by [`TileId`].

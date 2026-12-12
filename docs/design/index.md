@@ -18,6 +18,7 @@ title: Design Overview
 > - 想知道**云端房间协作怎么做** → 看 [Cloud Rooms](./cloud-rooms)。
 > - 想知道**原生极致引擎（Rust + wgpu + MCP）怎么搭** → 看 [Native Engine](./native-engine)。
 > - 想知道 **Saier Studio M5–M8 专业深度打磨待办（SAI2 级手感/性能/生态）** → 看 [Studio Pro Roadmap (M5–M8)](./studio-pro-roadmap)。
+> - 想知道**云乐坊统一登录、跨端 SDK 和会员权益如何接入** → 看 [云乐坊统一账号与客户端登录](./yunlefun-account)。
 > - 想知道**YunLeFun 测试账号怎么建、怎么标记、怎么清理** → 看 [YunLeFun Test Accounts](./test-accounts)。
 
 ## 给执行 Agent 的使用约定

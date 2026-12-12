@@ -206,7 +206,7 @@ export async function planGitHubAssetUploads(
   if (!assetsDir)
     throw new Error('assetsDir is required')
   if (!Array.isArray(remoteAssets))
-    throw new Error('remoteAssets must be an array')
+    throw new TypeError('remoteAssets must be an array')
 
   const existingMap = new Map<string, RemoteGitHubAsset>()
   for (const asset of remoteAssets) {
@@ -515,7 +515,7 @@ async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
       const rawRemote = await readFile(resolve(remoteAssetsJson), 'utf8')
       const remoteAssets = JSON.parse(rawRemote) as unknown
       if (!Array.isArray(remoteAssets))
-        throw new Error(`Expected JSON array in '${remoteAssetsJson}'`)
+        throw new TypeError(`Expected JSON array in '${remoteAssetsJson}'`)
 
       const plan = await planGitHubAssetUploads({
         assetsDir,

@@ -100,6 +100,36 @@ final class ViewportSyncTests: XCTestCase {
         }
     }
 
+    func testAssistantResetRotationPreservesViewAndDocumentState() throws {
+        try withIsolatedEnvironment {
+            let model = StudioModel()
+            defer { model.shutdown() }
+            let handle = try XCTUnwrap(model.activeHandle)
+            saier_studio_zoom_at(handle, 400, 300, 1.4)
+            saier_studio_pan_by(handle, 60, -40)
+            model.rotateByDeg(37)
+            model.toggleFlipHorizontal()
+            let zoom = model.viewportHud.zoom
+            let panX = model.viewportHud.panX
+            let panY = model.viewportHud.panY
+            let canUndo = model.snapshot.canUndo
+            let tabs = model.snapshot.tabs
+            XCTAssertEqual(model.viewportHud.rotationDeg, 37, accuracy: 0.01)
+            XCTAssertTrue(model.viewportHud.flipH)
+
+            let topic = try XCTUnwrap(OperationHelpTopic.search("画布旋转了，怎么回正").first)
+            let execute = try XCTUnwrap(topic.execute)
+            XCTAssertTrue(execute(model))
+            XCTAssertEqual(model.viewportHud.rotationDeg, 0, accuracy: 0.01)
+            XCTAssertEqual(model.viewportHud.zoom, zoom)
+            XCTAssertEqual(model.viewportHud.panX, panX)
+            XCTAssertEqual(model.viewportHud.panY, panY)
+            XCTAssertTrue(model.viewportHud.flipH)
+            XCTAssertEqual(model.snapshot.canUndo, canUndo)
+            XCTAssertEqual(model.snapshot.tabs, tabs)
+        }
+    }
+
     func testTabSwitchWithIdenticalDimensionsRefreshesDocumentImagesAndViewport() throws {
         try withIsolatedEnvironment {
             let model = StudioModel()

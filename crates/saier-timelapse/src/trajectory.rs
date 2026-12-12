@@ -693,11 +693,26 @@ pub struct RecordedMixOp {
     pub hardness_u8: u8,
     pub persistence_u8: u8,
     pub blending_u8: u8,
+    #[serde(default)]
+    pub pressure_color_load_u8: u8,
+    #[serde(default)]
+    pub pressure_blending_u8: u8,
+    #[serde(default)]
+    pub pressure_dilution_u8: u8,
     pub dilution_u8: u8,
     #[serde(default)]
     pub keep_opacity: bool,
     #[serde(default = "default_color_amount_u8")]
     pub color_amount_u8: u8,
+}
+
+impl RecordedMixOp {
+    fn uses_pressure_mix(self) -> bool {
+        self.kind == RecordedMixKind::Watercolor
+            && (self.pressure_color_load_u8 != 0
+                || self.pressure_blending_u8 != 0
+                || self.pressure_dilution_u8 != 0)
+    }
 }
 
 /// Single delta-quantized stroke point (`0.25 px` spatial resolution).
@@ -2233,7 +2248,7 @@ impl TrajectoryRecorder {
         progress_01: f32,
         opts: TrajectoryReplayOptions,
     ) -> Vec<u8> {
-        let mut canvas = ReplayCanvas::new(canvas_w, canvas_h);
+        let mut canvas = ReplayCanvas::new(canvas_w, canvas_h, &self.strokes);
         let active: Vec<&RecordedStroke> = self
             .strokes
             .iter()
@@ -2512,7 +2527,7 @@ impl TrajectoryRecorder {
         }
 
         // Zero-dependency path: render scaled frames incrementally & compress to JPEG (~20MB in RAM max)
-        let mut canvas = ReplayCanvas::new(canvas_w, canvas_h);
+        let mut canvas = ReplayCanvas::new(canvas_w, canvas_h, &self.strokes);
         let mut current_unit = 0usize;
         let mut pacer = ReplayFramePacer::new(total_units, target_frames);
         let mut jpeg_frames: Vec<Vec<u8>> = Vec::with_capacity(target_frames + 16);
@@ -2746,7 +2761,7 @@ impl TrajectoryRecorder {
     where
         F: FnMut(&[u8]) -> Result<(), TimelapseError>,
     {
-        let mut canvas = ReplayCanvas::new(canvas_w, canvas_h);
+        let mut canvas = ReplayCanvas::new(canvas_w, canvas_h, &self.strokes);
         let mut current_unit = 0usize;
         let mut frame_idx = 0usize;
         let mut pacer = ReplayFramePacer::new(total_units, target_frames);
@@ -3153,6 +3168,7 @@ fn push_trail(trail: &mut Vec<TrailPoint>, pos: [f32; 2], pen_down: bool) {
 
 struct ReplayLayer {
     z: i32,
+    linear_over_paper: bool,
     blend_mode: BlendMode,
     clipping_mask: bool,
     opacity: f32,
@@ -3167,6 +3183,7 @@ struct ReplayCanvas {
     width: u32,
     height: u32,
     layers: BTreeMap<u64, ReplayLayer>,
+    pressure_mix_layers: HashSet<u64>,
     impasto_lighting: ImpastoLighting,
 }
 
@@ -3372,8 +3389,16 @@ impl<'a> StrokeReplaySession<'a> {
 }
 
 impl ReplayCanvas {
-    fn new(width: u32, height: u32) -> Self {
+    fn new(width: u32, height: u32, strokes: &[RecordedStroke]) -> Self {
+        // Choose once per layer so earlier marks do not change color at the first wet dab.
+        // Keep legacy recordings on their original sRGB paper-compositing path.
+        let pressure_mix_layers = strokes
+            .iter()
+            .filter(|s| s.mix_op.is_some_and(RecordedMixOp::uses_pressure_mix))
+            .map(|s| s.layer_id)
+            .collect();
         Self {
+            pressure_mix_layers,
             width,
             height,
             layers: BTreeMap::new(),
@@ -3426,6 +3451,7 @@ impl ReplayCanvas {
         let len = (self.width as usize) * (self.height as usize) * 4;
         let entry = self.layers.entry(layer_id).or_insert_with(|| ReplayLayer {
             z: layer_z.unwrap_or(layer_id as i32),
+            linear_over_paper: self.pressure_mix_layers.contains(&layer_id),
             blend_mode: BlendMode::Normal,
             clipping_mask: false,
             opacity: 1.0,
@@ -3503,7 +3529,8 @@ impl ReplayCanvas {
             return;
         }
         let lock_alpha = layer_meta.is_some_and(|m| m.lock_alpha);
-        let use_linear_pigment = dab.pigment_mix > 1e-4 || color_is_linear;
+        let use_linear_pigment =
+            dab.pigment_mix > 1e-4 || color_is_linear || mix_op.uses_pressure_mix();
         let layer = self.ensure_layer_mut(layer_id, layer_z, layer_meta);
         let (min_tx, max_tx, min_ty, max_ty) =
             touched_tile_range_for_disk(dab.x, dab.y, dab.radius);
@@ -3589,6 +3616,10 @@ impl ReplayCanvas {
                         f32::from(mix_op.hardness_u8) / 255.0
                     },
                     strength: (f32::from(mix_op.strength_u8) / 255.0).clamp(0.15, 1.0),
+                    // The record is authoritative even when a built-in preset gains new defaults.
+                    pressure_color_load: f32::from(mix_op.pressure_color_load_u8) / 255.0,
+                    pressure_blending: f32::from(mix_op.pressure_blending_u8) / 255.0,
+                    pressure_dilution: f32::from(mix_op.pressure_dilution_u8) / 255.0,
                     blending: f32::from(mix_op.blending_u8) / 255.0,
                     dilution: f32::from(mix_op.dilution_u8) / 255.0,
                     keep_opacity: mix_op.keep_opacity,
@@ -4449,11 +4480,20 @@ impl ReplayCompositeTarget<'_> {
         }
     }
 
-    fn blend_srgb_leaf(&mut self, px_idx: usize, src: &[u8], sa: f32, blend_mode: BlendMode) {
+    fn blend_srgb_leaf(
+        &mut self,
+        px_idx: usize,
+        src: &[u8],
+        sa: f32,
+        blend_mode: BlendMode,
+        linear_over_paper: bool,
+    ) {
         match self {
             Self::RootSrgb(out) => {
                 let dst = &mut out[px_idx * 4..px_idx * 4 + 4];
-                if matches!(blend_mode, BlendMode::Normal | BlendMode::PassThrough) {
+                if (!linear_over_paper || sa >= 1.0)
+                    && matches!(blend_mode, BlendMode::Normal | BlendMode::PassThrough)
+                {
                     blend_srgb_lerp(dst, [src[0], src[1], src[2]], sa);
                 } else {
                     let src_lin = [
@@ -4679,7 +4719,7 @@ fn composite_replay_slice(
             if sa <= 1e-6 {
                 continue;
             }
-            dst.blend_srgb_leaf(px_idx, src, sa, layer.blend_mode);
+            dst.blend_srgb_leaf(px_idx, src, sa, layer.blend_mode, layer.linear_over_paper);
         }
     }
 }

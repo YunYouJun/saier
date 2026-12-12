@@ -199,7 +199,7 @@ export function createPrivateAssetClient(transport: PrivateAssetTransport, fetch
     const headers: Record<string, string> = {}
     for (const [key, value] of Object.entries(headersRecord)) {
       if (typeof value !== 'string')
-        throw new Error('上传请求头值无效')
+        throw new TypeError('上传请求头值无效')
       headers[key] = value
     }
 

@@ -552,6 +552,46 @@ pub struct SelectionOverlayView {
     pub active_selection_size_doc: Option<[u32; 2]>,
 }
 
+/// Independent light-pressure responses. Switching UI modes never changes these weights.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BrushPressureMix {
+    pub color_load: f32,
+    pub blending: f32,
+    pub dilution: f32,
+}
+
+impl BrushPressureMix {
+    /// Link all three responses only when the artist edits the Simple slider.
+    #[must_use]
+    pub fn simple(value: f32) -> Self {
+        let v = value.clamp(0.0, 1.0);
+        Self {
+            color_load: v,
+            blending: 0.75 * v,
+            dilution: 0.45 * v,
+        }
+    }
+
+    /// Display the strongest response and flag custom ratios for the Simple UI.
+    #[must_use]
+    pub fn summary(self) -> (f32, bool) {
+        let value = self.color_load.max(self.blending).max(self.dilution);
+        let linked = Self::simple(value);
+        let custom = (self.color_load - value).abs() > 1e-5
+            || (self.blending - linked.blending).abs() > 1e-5
+            || (self.dilution - linked.dilution).abs() > 1e-5;
+        (value, custom)
+    }
+
+    fn clamped(self) -> Self {
+        Self {
+            color_load: self.color_load.clamp(0.0, 1.0),
+            blending: self.blending.clamp(0.0, 1.0),
+            dilution: self.dilution.clamp(0.0, 1.0),
+        }
+    }
+}
+
 /// Pure read-only UI ViewModel consumed by any thin frontend skin (`egui`, `GPUI`, etc.).
 #[derive(Clone, Debug)]
 pub struct StudioViewModel {
@@ -576,6 +616,8 @@ pub struct StudioViewModel {
     pub brush_min_size: f32,
     pub brush_min_density: f32,
     pub brush_blending: f32,
+    pub brush_pressure_mix: BrushPressureMix,
+    pub can_adjust_pressure_mix: bool,
     pub brush_keep_opacity: bool,
     pub brush_pigment_mix: f32,
     pub brush_pigment_luminance_preserve: f32,
@@ -910,6 +952,7 @@ pub enum StudioAction {
     SetBrushMinSize(f32),
     SetBrushMinDensity(f32),
     SetBrushBlending(f32),
+    SetBrushPressureMix(BrushPressureMix),
     SetBrushColorAmount(f32),
     SetBrushKeepOpacity(bool),
     SetBrushPigmentMix(f32),
@@ -2684,6 +2727,7 @@ struct ToolBrushProfile {
     min_size: f32,
     min_density: f32,
     blending: f32,
+    pressure_mix: BrushPressureMix,
     color_amount: f32,
     keep_opacity: bool,
     pigment_mix: f32,
@@ -2741,6 +2785,7 @@ impl ToolBrushProfile {
                     min_size: 0.35,
                     min_density: 0.15,
                     blending: 0.0,
+                    pressure_mix: BrushPressureMix::default(),
                     color_amount: 1.0,
                     keep_opacity: false,
                     pigment_mix: p.pigment_mix,
@@ -2795,6 +2840,7 @@ impl ToolBrushProfile {
                     min_size: 0.65,
                     min_density: 0.45,
                     blending: 0.0,
+                    pressure_mix: BrushPressureMix::default(),
                     color_amount: 1.0,
                     keep_opacity: false,
                     pigment_mix: p.pigment_mix,
@@ -2849,6 +2895,7 @@ impl ToolBrushProfile {
                     min_size: 0.45,
                     min_density: 0.15,
                     blending: 0.65,
+                    pressure_mix: BrushPressureMix::default(),
                     color_amount: 1.0,
                     keep_opacity: false,
                     pigment_mix: p.pigment_mix,
@@ -2903,6 +2950,7 @@ impl ToolBrushProfile {
                     min_size: 0.50,
                     min_density: 0.05,
                     blending: 0.0,
+                    pressure_mix: BrushPressureMix::default(),
                     color_amount: 1.0,
                     keep_opacity: false,
                     pigment_mix: p.pigment_mix,
@@ -2955,6 +3003,7 @@ impl ToolBrushProfile {
                 min_size: 0.25,
                 min_density: 0.35,
                 blending: 1.0,
+                pressure_mix: BrushPressureMix::default(),
                 color_amount: 1.0,
                 keep_opacity: false,
                 pigment_mix: 0.0,
@@ -3006,6 +3055,7 @@ impl ToolBrushProfile {
                 min_size: 0.30,
                 min_density: 0.30,
                 blending: 0.0,
+                pressure_mix: BrushPressureMix::default(),
                 color_amount: 1.0,
                 keep_opacity: false,
                 pigment_mix: 0.0,
@@ -3057,6 +3107,7 @@ impl ToolBrushProfile {
                 min_size: 0.20,
                 min_density: 0.65,
                 blending: 0.0,
+                pressure_mix: BrushPressureMix::default(),
                 color_amount: 1.0,
                 keep_opacity: false,
                 pigment_mix: 0.0,
@@ -3108,6 +3159,7 @@ impl ToolBrushProfile {
                 min_size: 0.05,
                 min_density: 0.65,
                 blending: 0.0,
+                pressure_mix: BrushPressureMix::default(),
                 color_amount: 1.0,
                 keep_opacity: false,
                 pigment_mix: 0.0,
@@ -3159,6 +3211,7 @@ impl ToolBrushProfile {
                 min_size: 0.05,
                 min_density: 0.65,
                 blending: 0.0,
+                pressure_mix: BrushPressureMix::default(),
                 color_amount: 1.0,
                 keep_opacity: false,
                 pigment_mix: 0.0,
@@ -3193,6 +3246,46 @@ impl ToolBrushProfile {
             },
         }
     }
+}
+
+fn has_watercolor_fringe(snapshot: &DocumentSnapshot, layer: NodeId) -> bool {
+    let mut node = snapshot.node(layer);
+    while let Some(n) = node {
+        if n.watercolor_fringe > 0.001 {
+            return true;
+        }
+        node = n.parent.and_then(|id| snapshot.node(id));
+    }
+    false
+}
+
+// The mask was already recorded. Extend only the visible wave distances by
+// replicating the nearest row/column, reusing the buffer from bottom to top.
+fn extend_fringe_wave(spread: &mut FillSpreadField, canvas: (u32, u32)) {
+    let old = spread.bounds;
+    let bounds = old.with_pixel_border(canvas);
+    if old == bounds || old.width == 0 || old.height == 0 {
+        return;
+    }
+    let w = old.width as usize;
+    let stride = bounds.width as usize;
+    let top = (old.y - bounds.y) as usize;
+    let left = (old.x - bounds.x) as usize;
+    let distances = &mut spread.distances;
+    distances.resize(stride * bounds.height as usize, u16::MAX);
+    for y in (0..bounds.height as usize).rev() {
+        let src = y.saturating_sub(top).min(old.height as usize - 1) * w;
+        let dst = y * stride + left;
+        distances.copy_within(src..src + w, dst);
+        if left > 0 {
+            distances[dst - 1] = distances[dst];
+        }
+        if left + w < stride {
+            distances[dst + w] = distances[dst + w - 1];
+        }
+    }
+    spread.bounds = bounds;
+    spread.coverage = None;
 }
 
 struct ActiveFillSpread {
@@ -3280,6 +3373,7 @@ pub struct StudioController {
     brush_min_size: f32,
     brush_min_density: f32,
     brush_blending: f32,
+    brush_pressure_mix: BrushPressureMix,
     brush_color_amount: f32,
     brush_keep_opacity: bool,
     brush_pigment_mix: f32,
@@ -3538,12 +3632,11 @@ pub struct StudioController {
     gpu_live_pending_dabs: Vec<GpuLiveDab>,
     gpu_wet_mix_session: Option<GpuWetMixSession>,
     gpu_wet_mix_pending_dabs: Vec<BrushDab>,
-    gpu_wet_mix_touched: HashSet<TileCoord>,
     gpu_wet_mix_layer: Option<NodeId>,
     gpu_wet_mix_seed_snapshot: Option<DocumentSnapshot>,
     gpu_wet_mix_baseline: HashMap<TileCoord, Option<TileId>>,
-    gpu_wet_mix_sample_all: bool,
-    gpu_wet_mix_config: SmudgeConfig,
+    stroke_mix_sample_all: bool,
+    stroke_mix_config: SmudgeConfig,
     gpu_filter_preview_spec: Option<(NodeId, Option<CommitId>, GpuFilterSpec)>,
     gpu_filter_preview_session: Option<CachedGpuFilterPreviewSession>,
     gpu_filter_preview_dirty: bool,
@@ -3759,6 +3852,7 @@ impl StudioController {
             brush_min_size: 0.05,
             brush_min_density: 0.65,
             brush_blending: 0.0,
+            brush_pressure_mix: BrushPressureMix::default(),
             brush_color_amount: 1.0,
             brush_keep_opacity: false,
             brush_pigment_mix: 0.0,
@@ -4046,12 +4140,11 @@ impl StudioController {
             gpu_live_pending_dabs: Vec::new(),
             gpu_wet_mix_session: None,
             gpu_wet_mix_pending_dabs: Vec::new(),
-            gpu_wet_mix_touched: HashSet::new(),
             gpu_wet_mix_layer: None,
             gpu_wet_mix_seed_snapshot: None,
             gpu_wet_mix_baseline: HashMap::new(),
-            gpu_wet_mix_sample_all: false,
-            gpu_wet_mix_config: SmudgeConfig::default(),
+            stroke_mix_sample_all: false,
+            stroke_mix_config: SmudgeConfig::default(),
             gpu_filter_preview_spec: None,
             gpu_filter_preview_session: None,
             gpu_filter_preview_dirty: false,
@@ -4625,6 +4718,7 @@ impl StudioController {
                 min_size: self.brush_min_size,
                 min_density: self.brush_min_density,
                 blending: self.brush_blending,
+                pressure_mix: self.brush_pressure_mix,
                 color_amount: self.brush_color_amount,
                 keep_opacity: self.brush_keep_opacity,
                 pigment_mix: self.brush_pigment_mix,
@@ -4681,6 +4775,7 @@ impl StudioController {
             self.brush_min_size = prof.min_size;
             self.brush_min_density = prof.min_density;
             self.brush_blending = prof.blending;
+            self.brush_pressure_mix = prof.pressure_mix;
             self.brush_color_amount = prof.color_amount;
             self.brush_keep_opacity = prof.keep_opacity;
             self.brush_pigment_mix = prof.pigment_mix;
@@ -4769,6 +4864,8 @@ impl StudioController {
     }
 
     fn accumulate_dab_dirty(&mut self, x: f32, y: f32, radius: f32) {
+        // One pixel for tip antialiasing and one for the layer or group fringe.
+        // Both must be included before splitting into tiles, including for erasers.
         let pad = radius.ceil() as i32 + 2;
         let x0 = (x.floor() as i32 - pad).clamp(0, self.canvas_w as i32);
         let y0 = (y.floor() as i32 - pad).clamp(0, self.canvas_h as i32);
@@ -4858,6 +4955,33 @@ impl StudioController {
         }
     }
 
+    // Reuse the full-canvas underlay across live dabs. After a commit the
+    // revision has changed and the final patch is only rendered once, so
+    // rebuilding the underlay here would cost 256 MiB on a 4096² canvas.
+    fn prepare_live_layer_cache(&mut self, snap: &DocumentSnapshot) {
+        let has_live_paint = self.smudge_dirty
+            || self
+                .live_session
+                .as_ref()
+                .is_some_and(|s| !s.is_mask_mode());
+        if has_live_paint
+            && !self.is_tiled_canvas()
+            && self.free_transform.is_none()
+            && !self.replay_mode
+            && self.filter_preview.is_none()
+            && self.text_edit.is_none()
+            && self.live_media_tiles.is_empty()
+        {
+            self.active_layer_cache.ensure_valid(
+                snap,
+                self.router.store().pool(),
+                self.active_layer,
+            );
+        } else {
+            self.active_layer_cache.invalidate();
+        }
+    }
+
     /// Composites only the accumulated per-tile live dirty rects (using the active-layer partition
     /// cache when eligible) and patches the CPU RGBA cache, returning tight sub-rects for GPU upload.
     pub fn flush_live_dirty_rects(&mut self) -> Vec<(RectU32, Vec<u8>)> {
@@ -4872,21 +4996,7 @@ impl StudioController {
             return Vec::new();
         };
         self.apply_preview_impasto_lighting(&mut snap);
-        if !self.is_tiled_canvas()
-            && self.free_transform.is_none()
-            && !self.replay_mode
-            && self.filter_preview.is_none()
-            && self.text_edit.is_none()
-            && self.live_media_tiles.is_empty()
-        {
-            self.active_layer_cache.ensure_valid(
-                &snap,
-                self.router.store().pool(),
-                self.active_layer,
-            );
-        } else {
-            self.active_layer_cache.invalidate();
-        }
+        self.prepare_live_layer_cache(&snap);
         self.ensure_committed_cache_size();
 
         let has_live_media = !self.live_media_tiles.is_empty();
@@ -4974,9 +5084,7 @@ impl StudioController {
                     Some((self.active_layer, &self.live_media_tiles)),
                 )
             } else {
-                self.active_layer_cache
-                    .composite_live_roi(&snap, self.router.store().pool(), rect, None)
-                    .unwrap_or_else(|| composite_roi(&snap, self.router.store().pool(), rect))
+                composite_roi(&snap, self.router.store().pool(), rect)
             };
 
             let expected = (rect.width as usize) * (rect.height as usize) * 4;
@@ -5017,21 +5125,7 @@ impl StudioController {
         let rect = union_rect?;
         let mut snap = self.router.store().snapshot("main").ok()?;
         self.apply_preview_impasto_lighting(&mut snap);
-        if !self.is_tiled_canvas()
-            && self.free_transform.is_none()
-            && !self.replay_mode
-            && self.filter_preview.is_none()
-            && self.text_edit.is_none()
-            && self.live_media_tiles.is_empty()
-        {
-            self.active_layer_cache.ensure_valid(
-                &snap,
-                self.router.store().pool(),
-                self.active_layer,
-            );
-        } else {
-            self.active_layer_cache.invalidate();
-        }
+        self.prepare_live_layer_cache(&snap);
         let has_live_media = !self.live_media_tiles.is_empty();
         let roi_rgba = if let Some(session) = &self.live_session {
             if session.is_mask_mode() {
@@ -5105,9 +5199,7 @@ impl StudioController {
                 Some((self.active_layer, &self.live_media_tiles)),
             )
         } else {
-            self.active_layer_cache
-                .composite_live_roi(&snap, self.router.store().pool(), rect, None)
-                .unwrap_or_else(|| composite_roi(&snap, self.router.store().pool(), rect))
+            composite_roi(&snap, self.router.store().pool(), rect)
         };
 
         let expected = (rect.width as usize) * (rect.height as usize) * 4;
@@ -7817,6 +7909,15 @@ impl StudioController {
             brush_min_size: self.brush_min_size,
             brush_min_density: self.brush_min_density,
             brush_blending: self.brush_blending,
+            brush_pressure_mix: self.brush_pressure_mix,
+            can_adjust_pressure_mix: self.tool == ActiveTool::Watercolor
+                || (matches!(
+                    self.tool,
+                    ActiveTool::Pen
+                        | ActiveTool::Pencil
+                        | ActiveTool::Marker
+                        | ActiveTool::Airbrush
+                ) && self.has_wet_blending()),
             brush_keep_opacity: self.brush_keep_opacity,
             brush_pigment_mix: self.brush_pigment_mix,
             brush_pigment_luminance_preserve: self.brush_pigment_luminance_preserve,
@@ -8399,6 +8500,10 @@ impl StudioController {
             }
             StudioAction::SetBrushBlending(v) => {
                 self.brush_blending = v.clamp(0.0, 1.0);
+                self.save_active_tool_profile();
+            }
+            StudioAction::SetBrushPressureMix(weights) => {
+                self.brush_pressure_mix = weights.clamped();
                 self.save_active_tool_profile();
             }
             StudioAction::SetBrushColorAmount(v) => {
@@ -13939,7 +14044,18 @@ impl StudioController {
                             }
                         }
                         if !deltas.is_empty() {
-                            let before_rgba = output.spread.as_ref().map(|spread| {
+                            // Keep the recorded fill mask exact. Only the display wave
+                            // needs to update pixels just outside the filled region.
+                            let spread_mask = output.spread.as_ref().map(encode_fill_mask_rle);
+                            let mut wave = output.spread.filter(|spread| {
+                                spread.max_dist >= 2
+                                    && !self.replay_mode
+                                    && self.free_transform.is_none()
+                            });
+                            let before_rgba = wave.as_mut().map(|spread| {
+                                if has_watercolor_fringe(&snap, self.active_layer) {
+                                    extend_fringe_wave(spread, snap.canvas_size);
+                                }
                                 composite_roi(&snap, self.router.store().pool(), spread.bounds)
                             });
                             let commit_res = self.router.store_mut().commit(
@@ -13952,7 +14068,6 @@ impl StudioController {
                                     source_meta: None,
                                 },
                             );
-                            let spread_mask = output.spread.as_ref().map(encode_fill_mask_rle);
                             let effective_roi = output.effective_roi;
                             if let Ok(commit_id) = commit_res {
                                 self.record_desktop_flood_fill(
@@ -13969,37 +14084,31 @@ impl StudioController {
                                     spread_mask,
                                 );
                             }
-                            if let (Some(spread), Some(before_rgba)) = (output.spread, before_rgba)
-                            {
-                                if spread.max_dist >= 2
-                                    && !self.replay_mode
-                                    && self.free_transform.is_none()
-                                {
-                                    if let Ok(after_snap) = self.router.store().snapshot("main") {
-                                        let after_rgba = composite_roi(
-                                            &after_snap,
-                                            self.router.store().pool(),
-                                            spread.bounds,
-                                        );
-                                        let duration_secs = (0.11
-                                            + (f32::from(spread.max_dist) / 1200.0))
-                                            .clamp(0.11, 0.24);
-                                        self.active_fill_spread = Some(ActiveFillSpread {
-                                            spread,
-                                            before_rgba,
-                                            after_rgba,
-                                            elapsed_secs: 0.0,
-                                            duration_secs,
-                                        });
-                                        self.tick_fill_spread(0.016);
-                                        self.thumbnails_dirty = true;
-                                        self.status_message = format!(
-                                            "{} ({} px)",
-                                            self.locale.pick("封闭填色完成", "Flood fill complete"),
-                                            output.filled_pixel_count
-                                        );
-                                        return;
-                                    }
+                            if let (Some(spread), Some(before_rgba)) = (wave, before_rgba) {
+                                if let Ok(after_snap) = self.router.store().snapshot("main") {
+                                    let after_rgba = composite_roi(
+                                        &after_snap,
+                                        self.router.store().pool(),
+                                        spread.bounds,
+                                    );
+                                    let duration_secs = (0.11
+                                        + (f32::from(spread.max_dist) / 1200.0))
+                                        .clamp(0.11, 0.24);
+                                    self.active_fill_spread = Some(ActiveFillSpread {
+                                        spread,
+                                        before_rgba,
+                                        after_rgba,
+                                        elapsed_secs: 0.0,
+                                        duration_secs,
+                                    });
+                                    self.tick_fill_spread(0.016);
+                                    self.thumbnails_dirty = true;
+                                    self.status_message = format!(
+                                        "{} ({} px)",
+                                        self.locale.pick("封闭填色完成", "Flood fill complete"),
+                                        output.filled_pixel_count
+                                    );
+                                    return;
                                 }
                             }
                             self.committed_dirty = true;
@@ -14353,7 +14462,7 @@ impl StudioController {
                         return;
                     }
                     if !erase
-                        && self.brush_blending > 0.001
+                        && self.has_wet_blending()
                         && snap
                             .node(self.active_layer)
                             .is_some_and(|n| n.tiles().is_some())
@@ -14841,7 +14950,7 @@ impl StudioController {
         let [sdx, sdy] = self.snap_point_with_active_rulers([dx, dy]);
         self.last_doc_pos = Some([sdx, sdy]);
 
-        if self.gpu_wet_mix_session.is_some() {
+        if self.gpu_wet_mix_session.is_some() || self.smudge_dirty {
             let (tilt_x, tilt_y) = self.doc_tilt();
             let sp = self.stabilizer.push(StrokePoint {
                 x: sdx,
@@ -14853,37 +14962,21 @@ impl StudioController {
             });
             self.stroke_points_count += 1;
             self.active_stroke_points.push(sp);
-            let preset = self.current_preset();
+            let preset = self
+                .pinned_stroke_preset
+                .as_ref()
+                .expect("wet stroke pins its preset at pen-down");
             let paint_color = self.working_color_from_srgb(self.color);
             let secondary_color = Some(self.working_color_from_srgb(self.secondary_color));
             let dabs =
                 self.dab_gen
-                    .add_point_with_secondary(&preset, paint_color, secondary_color, sp);
+                    .add_point_with_secondary(preset, paint_color, secondary_color, sp);
             let sym_dabs = expand_symmetry_dabs(&dabs, &self.symmetry);
-            self.gpu_wet_mix_pending_dabs.extend(sym_dabs);
-            return;
-        }
-
-        if self.smudge_dirty {
-            let (tilt_x, tilt_y) = self.doc_tilt();
-            let sp = self.stabilizer.push(StrokePoint {
-                x: sdx,
-                y: sdy,
-                pressure,
-                tilt_x,
-                tilt_y,
-                time_ms: timestamp_ms,
-            });
-            self.stroke_points_count += 1;
-            self.active_stroke_points.push(sp);
-            let preset = self.current_preset();
-            let paint_color = self.working_color_from_srgb(self.color);
-            let secondary_color = Some(self.working_color_from_srgb(self.secondary_color));
-            let dabs =
-                self.dab_gen
-                    .add_point_with_secondary(&preset, paint_color, secondary_color, sp);
-            let sym_dabs = expand_symmetry_dabs(&dabs, &self.symmetry);
-            self.apply_smudge_dabs(&sym_dabs);
+            if self.gpu_wet_mix_session.is_some() {
+                self.gpu_wet_mix_pending_dabs.extend(sym_dabs);
+            } else {
+                self.apply_smudge_dabs(&sym_dabs);
+            }
             return;
         }
 
@@ -14984,6 +15077,7 @@ impl StudioController {
 
     pub fn end_pointer(&mut self) {
         self.end_pointer_inner();
+        self.clear_pinned_live_tips();
         self.finish_pending_spring_tool_revert();
     }
 
@@ -15006,12 +15100,10 @@ impl StudioController {
 
         if let Some(ft) = &mut self.free_transform {
             ft.drag = None;
-            self.clear_pinned_live_tips();
             return;
         }
         if let Some(te) = &mut self.text_edit {
             te.active_drag = None;
-            self.clear_pinned_live_tips();
             return;
         }
 
@@ -15250,44 +15342,30 @@ impl StudioController {
         }
 
         if self.gpu_wet_mix_session.is_some() {
-            let preset = self.current_preset();
-            let paint_color = self.working_color_from_srgb(self.color);
-            let secondary_color = Some(self.working_color_from_srgb(self.secondary_color));
-            let tail = self.stabilizer.flush_tail();
-            let mut dabs = Vec::new();
-            for pt in tail {
-                self.stroke_points_count += 1;
-                self.active_stroke_points.push(pt);
-                dabs.extend(self.dab_gen.add_point_with_secondary(
-                    &preset,
-                    paint_color,
-                    secondary_color,
-                    pt,
-                ));
-            }
-            dabs.extend(self.dab_gen.finish_stroke_with_secondary(
-                &preset,
-                paint_color,
-                secondary_color,
-            ));
-            if !dabs.is_empty() {
-                let sym_dabs = expand_symmetry_dabs(&dabs, &self.symmetry);
-                self.gpu_wet_mix_pending_dabs.extend(sym_dabs);
-            }
+            self.flush_wet_mix_tail();
             let pending = std::mem::take(&mut self.gpu_wet_mix_pending_dabs);
-            let pending_tiles = self.collect_pending_gpu_wet_mix_tiles(&pending);
+            let pending_tiles = self.collect_pending_gpu_wet_mix_tiles(&pending, false);
             self.dab_gen.end_stroke();
             self.predictor.reset();
             let recorded_pts = std::mem::take(&mut self.active_stroke_points);
-            let cfg = self.gpu_wet_mix_config;
-            let touched = std::mem::take(&mut self.gpu_wet_mix_touched);
             let target_layer = self.gpu_wet_mix_layer.take().unwrap_or(self.active_layer);
             let _seed_snap = self.gpu_wet_mix_seed_snapshot.take();
             let baseline = std::mem::take(&mut self.gpu_wet_mix_baseline);
 
-            if let Some(session) = self.gpu_wet_mix_session.take() {
+            if let Some(mut session) = self.gpu_wet_mix_session.take() {
+                let touched = session.take_stroke_damage();
                 let loc = self.locale;
-                match session.finish_with_tail_readback(pending_tiles, &pending) {
+                let pool = self.router.store().pool();
+                let result = session.finish_tracked_with_tail_readback(
+                    pending_tiles,
+                    &pending,
+                    &touched,
+                    |coord| match baseline.get(&coord)? {
+                        Some(id) => pool.get(*id).map(|tile| (*tile).clone()),
+                        None => Some(TileBuffer::new_empty()),
+                    },
+                );
+                match result {
                     Ok((tiles, final_state)) => {
                         let Ok(snap) = self.router.store().snapshot("main") else {
                             self.committed_dirty = true;
@@ -15339,13 +15417,13 @@ impl StudioController {
                         }
 
                         self.smudge_state = final_state;
-                        let mut deltas = Vec::new();
-                        for (coord, buf) in tiles {
+                        let mut deltas = Vec::with_capacity(tiles.len());
+                        for (coord, after) in self.router.store_mut().pool_mut().insert_tiles(tiles)
+                        {
                             let before = baseline
                                 .get(&coord)
                                 .copied()
                                 .unwrap_or_else(|| existing.get(&coord).copied());
-                            let after = self.router.store_mut().pool_mut().insert(buf);
                             if before != after {
                                 deltas.push(TileDelta {
                                     coord,
@@ -15371,65 +15449,10 @@ impl StudioController {
                                 },
                             ) {
                                 Ok(_) => {
-                                    if !recorded_pts.is_empty() {
-                                        let preset_id = self.resolved_wet_recorded_preset_id();
-                                        let mix_kind = match self.tool {
-                                            ActiveTool::Smudge => {
-                                                saier_timelapse::RecordedMixKind::Smudge
-                                            }
-                                            _ => saier_timelapse::RecordedMixKind::Watercolor,
-                                        };
-                                        self.record_completed_stroke_trajectory(
-                                            target_layer.0,
-                                            &preset_id,
-                                            self.brush_radius,
-                                            self.brush_opacity,
-                                            self.brush_hardness,
-                                            false,
-                                            &recorded_pts,
-                                        );
-                                        self.trajectory.set_last_mix_op(
-                                            saier_timelapse::RecordedMixOp {
-                                                kind: mix_kind,
-                                                strength_u8: (cfg.strength.clamp(0.0, 1.0) * 255.0)
-                                                    .round()
-                                                    as u8,
-                                                hardness_u8: (cfg.hardness.clamp(0.0, 1.0) * 255.0)
-                                                    .round()
-                                                    as u8,
-                                                persistence_u8: (cfg.persistence.clamp(0.0, 1.0)
-                                                    * 255.0)
-                                                    .round()
-                                                    as u8,
-                                                blending_u8: (cfg.blending.clamp(0.0, 1.0) * 255.0)
-                                                    .round()
-                                                    as u8,
-                                                dilution_u8: (cfg.dilution.clamp(0.0, 1.0) * 255.0)
-                                                    .round()
-                                                    as u8,
-                                                keep_opacity: cfg.keep_opacity,
-                                                color_amount_u8: (self
-                                                    .brush_color_amount
-                                                    .clamp(0.0, 1.0)
-                                                    * 255.0)
-                                                    .round()
-                                                    as u8,
-                                            },
-                                        );
-                                    }
-                                    for coord in &touched {
-                                        let (ox, oy) = coord.pixel_origin();
-                                        let x0 = ox.max(0) as u32;
-                                        let y0 = oy.max(0) as u32;
-                                        let x1 = (ox + TILE_SIZE as i32).min(self.canvas_w as i32)
-                                            as u32;
-                                        let y1 = (oy + TILE_SIZE as i32).min(self.canvas_h as i32)
-                                            as u32;
-                                        if x1 > x0 && y1 > y0 {
-                                            let rect = RectU32::new(x0, y0, x1 - x0, y1 - y0);
-                                            self.accumulate_live_dirty(rect);
-                                            self.navigator_dirty_rects.push(rect);
-                                        }
+                                    self.record_wet_stroke(target_layer.0, &recorded_pts);
+                                    for rect in touched.into_values() {
+                                        self.accumulate_live_dirty(rect);
+                                        self.navigator_dirty_rects.push(rect);
                                     }
                                     self.thumbnails_dirty = true;
                                 }
@@ -15568,33 +15591,10 @@ impl StudioController {
         }
 
         if self.smudge_dirty {
-            if self.tool != ActiveTool::Liquify {
-                let preset = self.current_preset();
-                let paint_color = self.working_color_from_srgb(self.color);
-                let secondary_color = Some(self.working_color_from_srgb(self.secondary_color));
-                let tail = self.stabilizer.flush_tail();
-                let mut dabs = Vec::new();
-                for pt in tail {
-                    self.stroke_points_count += 1;
-                    self.active_stroke_points.push(pt);
-                    dabs.extend(self.dab_gen.add_point_with_secondary(
-                        &preset,
-                        paint_color,
-                        secondary_color,
-                        pt,
-                    ));
-                }
-                dabs.extend(self.dab_gen.finish_stroke_with_secondary(
-                    &preset,
-                    paint_color,
-                    secondary_color,
-                ));
-                if !dabs.is_empty() {
-                    let sym_dabs = expand_symmetry_dabs(&dabs, &self.symmetry);
-                    self.apply_smudge_dabs(&sym_dabs);
-                }
-            } else {
+            if self.tool == ActiveTool::Liquify {
                 self.dab_gen.end_stroke();
+            } else {
+                self.flush_wet_mix_tail();
             }
             self.smudge_dirty = false;
             self.smudge_sample_tiles.clear();
@@ -15751,41 +15751,8 @@ impl StudioController {
                         .router
                         .store_mut()
                         .commit("main", label, AuthorKind::Human, cmd);
-                    if self.tool != ActiveTool::Liquify && !recorded_pts.is_empty() {
-                        let preset_id = self.resolved_wet_recorded_preset_id();
-                        let mix_kind = match self.tool {
-                            ActiveTool::Blur => saier_timelapse::RecordedMixKind::Blur,
-                            ActiveTool::Smudge => saier_timelapse::RecordedMixKind::Smudge,
-                            _ => saier_timelapse::RecordedMixKind::Watercolor,
-                        };
-                        let cfg = self.active_smudge_config();
-                        let strength = if self.tool == ActiveTool::Blur {
-                            self.brush_opacity.clamp(0.1, 1.0)
-                        } else {
-                            cfg.strength
-                        };
-                        self.record_completed_stroke_trajectory(
-                            smudge_target_layer.0,
-                            &preset_id,
-                            self.brush_radius,
-                            self.brush_opacity,
-                            self.brush_hardness,
-                            false,
-                            &recorded_pts,
-                        );
-                        self.trajectory
-                            .set_last_mix_op(saier_timelapse::RecordedMixOp {
-                                kind: mix_kind,
-                                strength_u8: (strength.clamp(0.0, 1.0) * 255.0).round() as u8,
-                                hardness_u8: (cfg.hardness.clamp(0.0, 1.0) * 255.0).round() as u8,
-                                persistence_u8: (cfg.persistence.clamp(0.0, 1.0) * 255.0).round()
-                                    as u8,
-                                blending_u8: (cfg.blending.clamp(0.0, 1.0) * 255.0).round() as u8,
-                                dilution_u8: (cfg.dilution.clamp(0.0, 1.0) * 255.0).round() as u8,
-                                keep_opacity: cfg.keep_opacity,
-                                color_amount_u8: (self.brush_color_amount.clamp(0.0, 1.0) * 255.0)
-                                    .round() as u8,
-                            });
+                    if self.tool != ActiveTool::Liquify {
+                        self.record_wet_stroke(smudge_target_layer.0, &recorded_pts);
                     }
                     if self.selection.is_empty() && !diffusion_ran && media_deltas.is_empty() {
                         self.thumbnails_dirty = true;
@@ -15987,7 +15954,6 @@ impl StudioController {
         }
         self.dab_gen.end_stroke();
         self.predictor.reset();
-        self.clear_pinned_live_tips();
     }
 
     /// Commits a straight line stroke from the previous stroke end point to `(sx, sy)` (`Shift`+Click).
@@ -16449,6 +16415,88 @@ impl StudioController {
         self.pinned_live_tips_active = false;
     }
 
+    fn flush_wet_mix_tail(&mut self) {
+        let preset = self
+            .pinned_stroke_preset
+            .as_ref()
+            .expect("wet stroke pins its preset at pen-down");
+        let paint_color = self.working_color_from_srgb(self.color);
+        let secondary_color = Some(self.working_color_from_srgb(self.secondary_color));
+        let tail = self.stabilizer.flush_tail();
+        let mut dabs = Vec::new();
+        for pt in tail {
+            self.stroke_points_count += 1;
+            self.active_stroke_points.push(pt);
+            dabs.extend(self.dab_gen.add_point_with_secondary(
+                preset,
+                paint_color,
+                secondary_color,
+                pt,
+            ));
+        }
+        dabs.extend(self.dab_gen.finish_stroke_with_secondary(
+            preset,
+            paint_color,
+            secondary_color,
+        ));
+        if !dabs.is_empty() {
+            let sym_dabs = expand_symmetry_dabs(&dabs, &self.symmetry);
+            if self.gpu_wet_mix_session.is_some() {
+                self.gpu_wet_mix_pending_dabs.extend(sym_dabs);
+            } else {
+                self.apply_smudge_dabs(&sym_dabs);
+            }
+        }
+    }
+
+    fn record_wet_stroke(&mut self, layer_id: u64, points: &[StrokePoint]) {
+        if points.is_empty() {
+            return;
+        }
+        let cfg = self.stroke_mix_config;
+        let preset_id = self.resolved_wet_recorded_preset_id();
+        let preset = self
+            .pinned_stroke_preset
+            .as_ref()
+            .expect("wet stroke pins its preset at pen-down");
+        let color_amount = preset.color_amount;
+        let (kind, strength) = match self.tool {
+            ActiveTool::Blur => (
+                saier_timelapse::RecordedMixKind::Blur,
+                preset.opacity.clamp(0.1, 1.0),
+            ),
+            ActiveTool::Smudge => (saier_timelapse::RecordedMixKind::Smudge, cfg.strength),
+            _ => (saier_timelapse::RecordedMixKind::Watercolor, cfg.strength),
+        };
+        self.record_completed_stroke_trajectory(
+            layer_id,
+            &preset_id,
+            preset.base_radius,
+            preset.opacity,
+            preset.hardness,
+            false,
+            points,
+        );
+        if !self.timelapse_enabled {
+            return;
+        }
+        let unit = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        self.trajectory
+            .set_last_mix_op(saier_timelapse::RecordedMixOp {
+                kind,
+                strength_u8: unit(strength),
+                hardness_u8: unit(cfg.hardness),
+                persistence_u8: unit(cfg.persistence),
+                blending_u8: unit(cfg.blending),
+                dilution_u8: unit(cfg.dilution),
+                pressure_color_load_u8: unit(cfg.pressure_color_load),
+                pressure_blending_u8: unit(cfg.pressure_blending),
+                pressure_dilution_u8: unit(cfg.pressure_dilution),
+                keep_opacity: cfg.keep_opacity,
+                color_amount_u8: unit(color_amount),
+            });
+    }
+
     fn resolved_wet_recorded_preset_id(&self) -> String {
         if self.tool == ActiveTool::Blur {
             return "blur".to_owned();
@@ -16486,6 +16534,10 @@ impl StudioController {
         }
     }
 
+    fn has_wet_blending(&self) -> bool {
+        self.brush_blending > 0.001 || self.brush_pressure_mix.blending > 0.001
+    }
+
     fn active_smudge_config(&self) -> SmudgeConfig {
         let pigment_mix = self.brush_pigment_mix.clamp(0.0, 1.0);
         let pigment_luminance_preserve = self.brush_pigment_luminance_preserve.clamp(0.0, 1.0);
@@ -16500,6 +16552,7 @@ impl StudioController {
                 pigment_mix,
                 pigment_luminance_preserve,
                 paint_load: [0.0, 0.0, 0.0, 0.0],
+                ..SmudgeConfig::default()
             }
         } else {
             let blending = self.brush_blending.clamp(0.0, 1.0);
@@ -16515,6 +16568,9 @@ impl StudioController {
                 strength: self.brush_opacity.clamp(0.15, 1.0),
                 hardness: self.brush_hardness,
                 blending,
+                pressure_color_load: self.brush_pressure_mix.color_load,
+                pressure_blending: self.brush_pressure_mix.blending,
+                pressure_dilution: self.brush_pressure_mix.dilution,
                 dilution: self.watercolor_dilution,
                 keep_opacity: self.brush_keep_opacity,
                 pigment_mix,
@@ -16554,6 +16610,12 @@ impl StudioController {
         self.brush_min_size = preset.pressure_size.min.clamp(0.0, 1.0);
         self.brush_min_density = preset.pressure_opacity.min.clamp(0.0, 1.0);
         self.brush_blending = preset.blending.clamp(0.0, 1.0);
+        self.brush_pressure_mix = BrushPressureMix {
+            color_load: preset.pressure_color_load,
+            blending: preset.pressure_blending,
+            dilution: preset.pressure_dilution,
+        }
+        .clamped();
         self.brush_color_amount = preset.color_amount.clamp(0.0, 1.0);
         self.brush_keep_opacity = preset.keep_opacity;
         self.brush_pigment_mix = preset.pigment_mix.clamp(0.0, 1.0);
@@ -16589,6 +16651,7 @@ impl StudioController {
             || preset.wet_edge > 1e-4
             || preset.water_amount > 1e-4
             || preset.blending > 1e-4
+            || preset.pressure_blending > 0.001
         {
             self.watercolor_dilution = preset.dilution.clamp(0.0, 1.0);
             self.watercolor_persistence = preset.persistence.clamp(0.0, 0.98);
@@ -17184,6 +17247,9 @@ impl StudioController {
             preset.wet_edge = self.watercolor_wet_edge;
         }
         preset.blending = self.brush_blending;
+        preset.pressure_color_load = self.brush_pressure_mix.color_load;
+        preset.pressure_blending = self.brush_pressure_mix.blending;
+        preset.pressure_dilution = self.brush_pressure_mix.dilution;
         preset.color_amount = self.brush_color_amount;
         preset.keep_opacity = self.brush_keep_opacity;
         preset.pigment_mix = self.brush_pigment_mix.clamp(0.0, 1.0);
@@ -17210,7 +17276,7 @@ impl StudioController {
         };
         preset.dual_tip_strength = self.brush_dual_tip_strength.clamp(0.0, 1.0);
         preset.dual_tip_blend = self.brush_dual_tip_blend;
-        if self.tool == ActiveTool::Watercolor || self.brush_blending > 0.001 {
+        if self.tool == ActiveTool::Watercolor || self.has_wet_blending() {
             preset.dilution = self.watercolor_dilution;
             preset.persistence = self.watercolor_persistence;
         } else if self.tool == ActiveTool::Smudge {
@@ -17367,6 +17433,10 @@ impl StudioController {
         } else {
             None
         };
+        let pigment_mix = pinned.map_or(self.brush_pigment_mix, |p| p.pigment_mix);
+        let pigment_luminance = pinned.map_or(self.brush_pigment_luminance_preserve, |p| {
+            p.pigment_luminance_preserve
+        });
         let active_tip_id = pinned
             .map(|p| p.tip_id.as_str())
             .unwrap_or(self.active_tip_id.as_str());
@@ -17446,13 +17516,12 @@ impl StudioController {
                 .abs()
                 > 1e-3)
                 .then(|| encode_u8_unit(self.brush_tilt_texture_density)),
-            pigment_mix: ((self.brush_pigment_mix - base.pigment_mix).abs() > 1e-5)
-                .then(|| self.brush_pigment_mix.clamp(0.0, 1.0)),
-            pigment_luminance_preserve: ((self.brush_pigment_luminance_preserve
-                - base.pigment_luminance_preserve)
+            pigment_mix: ((pigment_mix - base.pigment_mix).abs() > 1e-5)
+                .then(|| pigment_mix.clamp(0.0, 1.0)),
+            pigment_luminance_preserve: ((pigment_luminance - base.pigment_luminance_preserve)
                 .abs()
                 > 1e-5)
-                .then(|| self.brush_pigment_luminance_preserve.clamp(0.0, 1.0)),
+                .then(|| pigment_luminance.clamp(0.0, 1.0)),
             water_amount: ((self.brush_water_amount - base.water_amount).abs() > 1e-5)
                 .then(|| self.brush_water_amount.clamp(0.0, 1.0)),
             water_diffusion: ((self.brush_water_diffusion - base.water_diffusion).abs() > 1e-5)
@@ -25302,8 +25371,8 @@ impl StudioController {
             return;
         };
         let lock_alpha = node.lock_alpha;
-        let cfg = self.active_smudge_config();
-        let sample_all = self.smudge_sample_all_layers;
+        let cfg = self.stroke_mix_config;
+        let sample_all = self.stroke_mix_sample_all;
 
         let (cached_custom_tip, cached_dual_tip) = self.resolve_live_stroke_tips();
         for dab in dabs {
@@ -28898,18 +28967,16 @@ impl StudioController {
             return false;
         }
         let dabs = std::mem::take(&mut self.gpu_wet_mix_pending_dabs);
-        let pending_tiles = self.collect_pending_gpu_wet_mix_tiles(&dabs);
+        let pending_tiles = self.collect_pending_gpu_wet_mix_tiles(&dabs, true);
         if let Some(session) = &mut self.gpu_wet_mix_session {
             for tile in pending_tiles {
-                if session.ensure_tile_uploaded_with_encoder(
+                session.ensure_tile_uploaded_with_encoder(
                     Some(encoder),
                     tile.coord,
-                    tile.active_tile.as_ref(),
+                    tile.active_tile.as_deref(),
                     tile.sample_tile.as_ref(),
                     tile.below_rgba8.as_deref(),
-                ) {
-                    self.gpu_wet_mix_touched.insert(tile.coord);
-                }
+                );
             }
             frame.apply_gpu_wet_mix(encoder, session, &dabs);
             true
@@ -28930,17 +28997,15 @@ impl StudioController {
             return false;
         }
         let dabs = std::mem::take(&mut self.gpu_wet_mix_pending_dabs);
-        let pending_tiles = self.collect_pending_gpu_wet_mix_tiles(&dabs);
+        let pending_tiles = self.collect_pending_gpu_wet_mix_tiles(&dabs, true);
         if let Some(session) = &mut self.gpu_wet_mix_session {
             for tile in pending_tiles {
-                if session.ensure_tile_uploaded(
+                session.ensure_tile_uploaded(
                     tile.coord,
-                    tile.active_tile.as_ref(),
+                    tile.active_tile.as_deref(),
                     tile.sample_tile.as_ref(),
                     tile.below_rgba8.as_deref(),
-                ) {
-                    self.gpu_wet_mix_touched.insert(tile.coord);
-                }
+                );
             }
             renderer.apply_wet_mix_for_test(device, queue, session, &dabs);
             true
@@ -29001,7 +29066,6 @@ impl StudioController {
         self.gpu_live_stroke_clear_pending = true;
         self.gpu_wet_mix_session = None;
         self.gpu_wet_mix_pending_dabs.clear();
-        self.gpu_wet_mix_touched.clear();
         self.gpu_wet_mix_layer = None;
         self.gpu_wet_mix_seed_snapshot = None;
         self.gpu_wet_mix_baseline.clear();
@@ -30079,7 +30143,6 @@ impl StudioController {
             || active_node.locked
             || active_node.mask_tiles.is_some()
             || active_node.media_tiles.is_some()
-            || active_node.watercolor_fringe > 0.001
             || active_node
                 .paper_texture
                 .as_ref()
@@ -30108,7 +30171,7 @@ impl StudioController {
                     | ActiveTool::Marker
                     | ActiveTool::Airbrush
             )
-            || self.brush_blending > 0.001
+            || self.has_wet_blending()
             || self.brush_pigment_mix > 1e-4
             || self.has_active_m9_media_brush()
             || self.brush_radius < 16.0
@@ -30116,6 +30179,9 @@ impl StudioController {
             return false;
         }
         self.is_top_normal_raster_layer(snap, false)
+            && snap
+                .node(self.active_layer)
+                .is_some_and(|node| node.watercolor_fringe <= 0.001)
     }
 
     fn can_start_gpu_wet_mix(&self, snap: &DocumentSnapshot) -> bool {
@@ -30129,7 +30195,14 @@ impl StudioController {
         {
             return false;
         }
+        // Small fringed strokes stay on CPU to avoid GPU tile setup and readback.
+        // Choose once at pen-down, before pressure scales individual dabs.
+        const FRINGE_GPU_MIN_RADIUS: f32 = 48.0;
         self.is_top_normal_raster_layer(snap, true)
+            && (self.brush_radius >= FRINGE_GPU_MIN_RADIUS
+                || snap
+                    .node(self.active_layer)
+                    .is_some_and(|node| node.watercolor_fringe <= 0.001))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -30150,11 +30223,11 @@ impl StudioController {
         self.smudge_state = SmudgeState::new();
         self.clear_live_media_state();
         self.gpu_wet_mix_pending_dabs.clear();
-        self.gpu_wet_mix_touched.clear();
         self.gpu_wet_mix_layer = None;
         self.gpu_wet_mix_seed_snapshot = None;
-        self.gpu_wet_mix_sample_all = false;
-        self.gpu_wet_mix_config = SmudgeConfig::default();
+        // CPU, GPU and trajectory recording use the same pen-down snapshot.
+        self.stroke_mix_sample_all = self.smudge_sample_all_layers;
+        self.stroke_mix_config = self.active_smudge_config();
         self.gpu_liquify_session = None;
         self.gpu_liquify_layer = None;
         self.gpu_liquify_seed_snapshot = None;
@@ -30206,11 +30279,11 @@ impl StudioController {
         if self.can_start_gpu_wet_mix(snap) {
             if let Some(gpu) = &self.gpu_engine {
                 let lock_alpha = snap.node(self.active_layer).is_some_and(|n| n.lock_alpha);
-                let cfg = self.active_smudge_config();
-                let sample_all = self.smudge_sample_all_layers;
+                let cfg = self.stroke_mix_config;
+                let sample_all = self.stroke_mix_sample_all;
                 let tip = self.resolve_active_tip();
                 let dual_tip = self.resolve_dual_tip();
-                let session = gpu.begin_wet_mix_session_with_dual_tip(
+                let mut session = gpu.begin_wet_mix_session_with_dual_tip(
                     self.canvas_w,
                     self.canvas_h,
                     cfg,
@@ -30220,8 +30293,9 @@ impl StudioController {
                     tip.as_ref(),
                     dual_tip.as_ref(),
                 );
-                self.gpu_wet_mix_config = cfg;
-                self.gpu_wet_mix_sample_all = sample_all;
+                if let Some(node) = snap.node(self.active_layer) {
+                    session.set_watercolor_fringe(node.watercolor_fringe);
+                }
                 self.gpu_wet_mix_layer = Some(self.active_layer);
                 self.gpu_wet_mix_seed_snapshot = Some(snap.clone());
                 self.gpu_wet_mix_session = Some(session);
@@ -30252,8 +30326,12 @@ impl StudioController {
         }
     }
 
-    fn collect_pending_gpu_wet_mix_tiles(&mut self, dabs: &[BrushDab]) -> Vec<PendingWetMixTile> {
-        let Some(session) = &self.gpu_wet_mix_session else {
+    fn collect_pending_gpu_wet_mix_tiles(
+        &mut self,
+        dabs: &[BrushDab],
+        preview: bool,
+    ) -> Vec<PendingWetMixTile> {
+        let Some(session) = &mut self.gpu_wet_mix_session else {
             return Vec::new();
         };
         let target_layer = self.gpu_wet_mix_layer.unwrap_or(self.active_layer);
@@ -30261,12 +30339,31 @@ impl StudioController {
         let grid_h = self.canvas_h.div_ceil(TILE_SIZE) as i32;
         let mut missing = Vec::new();
         let mut seen = HashSet::new();
+        // Trailing dabs are committed without a preview blit. Only the brush
+        // needs its normal working tiles and optional all-layer sample source.
+        let fringe = preview && session.has_watercolor_fringe();
         for dab in dabs {
-            let (min_tx, max_tx, min_ty, max_ty) = touched_tile_range_for_dab(dab);
+            // Dab bounds already include a pixel for the visible edge. Reading
+            // that edge needs one more pixel, which must never enter the patch.
+            let (x0, x1, y0, y1) = touched_tile_range_for_dab(dab);
+            let (min_tx, max_tx, min_ty, max_ty) = if fringe {
+                touched_tile_range_for_dab(&BrushDab {
+                    radius: dab.radius + 1.0,
+                    ..*dab
+                })
+            } else {
+                (x0, x1, y0, y1)
+            };
             for ty in min_ty.max(0)..=max_ty.min(grid_h - 1) {
                 for tx in min_tx.max(0)..=max_tx.min(grid_w - 1) {
                     let coord = TileCoord { x: tx, y: ty };
-                    if seen.insert(coord) && !session.has_tile(coord) {
+                    if (x0..=x1).contains(&tx)
+                        && (y0..=y1).contains(&ty)
+                        && !session.track_dab_damage(coord, dab, self.committed_dirty)
+                    {
+                        continue;
+                    }
+                    if !session.has_tile(coord) && (!fringe || seen.insert(coord)) {
                         missing.push(coord);
                     }
                 }
@@ -30287,18 +30384,19 @@ impl StudioController {
             .and_then(|n| n.tiles())
             .cloned()
             .unwrap_or_default();
-        let has_layers_below = snap
-            .node(snap.root_id)
-            .map(|root| {
-                root.children
-                    .iter()
-                    .take_while(|&&id| id != target_layer)
-                    .filter_map(|id| snap.node(*id))
-                    .any(|n| n.visible && n.opacity > 0.0)
-            })
-            .unwrap_or(false);
+        let has_layers_below = preview
+            && snap
+                .node(snap.root_id)
+                .map(|root| {
+                    root.children
+                        .iter()
+                        .take_while(|&&id| id != target_layer)
+                        .filter_map(|id| snap.node(*id))
+                        .any(|n| n.visible && n.opacity > 0.0)
+                })
+                .unwrap_or(false);
         let pool = self.router.store().pool();
-        let sample_all = self.gpu_wet_mix_sample_all;
+        let sample_all = self.stroke_mix_sample_all;
 
         let mut out = Vec::with_capacity(missing.len());
         for coord in missing {
@@ -30315,9 +30413,7 @@ impl StudioController {
 
             let before_tid = active_tiles.get(&coord).copied();
             self.gpu_wet_mix_baseline.entry(coord).or_insert(before_tid);
-            let active_tile = before_tid
-                .and_then(|tid| pool.get(tid))
-                .map(|arc_buf| (*arc_buf).clone());
+            let active_tile = before_tid.and_then(|tid| pool.get(tid));
 
             let sample_tile = if sample_all {
                 let mut buf = TileBuffer::new_empty();
@@ -30349,24 +30445,14 @@ impl StudioController {
                 None
             };
 
-            // Explicitly mask target_layer's own tile to empty so compositor does NOT fall back to
-            // the active layer and double-composite translucent strokes during GPU preview.
+            // Skip the active layer entirely, including its fringe and neighbour reads.
             let below_rgba8 = if has_layers_below {
-                roi.map(|roi| {
-                    let mut mask_override = HashMap::with_capacity(1);
-                    mask_override.insert(coord, TileBuffer::new_empty());
-                    composite_roi_with_layer_override(
-                        &snap,
-                        pool,
-                        roi,
-                        Some((target_layer, &mask_override)),
-                    )
-                })
+                roi.and_then(|roi| composite_roi_split_around_layer(&snap, pool, roi, target_layer))
+                    .map(|(below, _)| below)
             } else {
                 None
             };
 
-            self.gpu_wet_mix_touched.insert(coord);
             out.push(PendingWetMixTile {
                 coord,
                 active_tile,
@@ -31937,6 +32023,18 @@ mod conflict_and_lock_tests {
         let snap0 = ctrl.store().snapshot("main").unwrap();
         assert!(ctrl.can_use_gpu_layer_preview(&snap0));
         assert!(ctrl.is_top_normal_raster_layer(&snap0, false));
+        let mut fringe = snap0.clone();
+        let nodes = Arc::make_mut(&mut fringe.nodes);
+        Arc::make_mut(nodes.get_mut(&ctrl.active_layer).unwrap()).watercolor_fringe = 0.75;
+        ctrl.set_gpu_live_stroke_enabled(true);
+        ctrl.apply_action(StudioAction::SetRadius(24.0), 1440.0, 900.0);
+        assert!(ctrl.can_start_gpu_live_stroke(&snap0, false));
+        assert!(!ctrl.can_start_gpu_live_stroke(&fringe, false));
+        assert!(ctrl.can_start_gpu_wet_mix(&snap0));
+        assert!(!ctrl.can_start_gpu_wet_mix(&fringe));
+        ctrl.apply_action(StudioAction::SetRadius(48.0), 1440.0, 900.0);
+        assert!(ctrl.can_start_gpu_wet_mix(&fringe));
+        assert!(!ctrl.can_use_gpu_layer_preview(&fringe));
         let encoded = DocumentSnapshot {
             layer_blend_space: saier_scene::LayerBlendSpace::EncodedRgb,
             ..snap0

@@ -1086,6 +1086,9 @@ fn codex_brush_package_preserves_blending_and_keep_opacity() {
     preset.id = "custom_wet_ink".to_owned();
     preset.smudge = 0.0;
     preset.blending = 0.72;
+    preset.pressure_color_load = 0.83;
+    preset.pressure_blending = 0.42;
+    preset.pressure_dilution = 0.17;
     preset.keep_opacity = true;
 
     let json = export_single_preset_package(&preset, None).unwrap();
@@ -1094,6 +1097,14 @@ fn codex_brush_package_preserves_blending_and_keep_opacity() {
     let imp = &decoded.presets[0];
     assert!((imp.blending - 0.72).abs() < 1e-4);
     assert!(imp.keep_opacity);
+    assert!(
+        json.contains("pressureColorLoad")
+            && json.contains("pressureBlending")
+            && json.contains("pressureDilution")
+    );
+    assert_eq!(imp.pressure_color_load, preset.pressure_color_load);
+    assert_eq!(imp.pressure_blending, preset.pressure_blending);
+    assert_eq!(imp.pressure_dilution, preset.pressure_dilution);
 }
 
 #[test]
@@ -1508,6 +1519,7 @@ fn pigment_mix_zero_matches_standard_rgb_and_enabled_yields_green_transitions() 
             keep_opacity: false,
             pigment_mix: 1.0,
             pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+            ..SmudgeConfig::default()
         };
         let mut state = SmudgeState::new();
         for step in 0..3 {
@@ -1584,6 +1596,9 @@ fn legacy_json_without_pigment_fields_deserializes_to_exact_defaults() {
         }]
     }"#;
     let decoded = parse_brush_package_json(legacy_pkg_json).unwrap();
+    assert_eq!(decoded.presets[0].pressure_color_load, 0.0);
+    assert_eq!(decoded.presets[0].pressure_blending, 0.0);
+    assert_eq!(decoded.presets[0].pressure_dilution, 0.0);
     assert_eq!(decoded.presets[0].pigment_mix, 0.0);
     assert_eq!(decoded.presets[0].pigment_luminance_preserve, 0.35);
 
@@ -3204,4 +3219,37 @@ fn m9_03_canonical_dual_tip_strength_binary_consistency() {
     let a = combine_dual_brush_alpha(1.0, 0.0, 0.5, DualBrushBlendMode::Multiply);
     assert!((a - (1.0 - 128.0 / 255.0)).abs() < 1e-7);
     assert!(a < 0.5);
+}
+
+#[test]
+fn wet_dabs_interpolate_pressure_and_legacy_dabs_default_to_full() {
+    let mut legacy = serde_json::to_value(BrushDab::default()).unwrap();
+    legacy.as_object_mut().unwrap().remove("pressure");
+    assert_eq!(
+        serde_json::from_value::<BrushDab>(legacy).unwrap().pressure,
+        1.0
+    );
+    let preset = BrushPreset::default_sai_watercolor_blend(8.0);
+    let mut generator = DabGenerator::new();
+    generator.begin_stroke();
+    let start = StrokePoint {
+        x: 16.0,
+        y: 16.0,
+        pressure: 0.2,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        time_ms: 0.0,
+    };
+    let end = StrokePoint {
+        x: 80.0,
+        pressure: 1.0,
+        time_ms: 8.0,
+        ..start
+    };
+    let mut dabs = generator.add_point(&preset, [1.0; 4], start);
+    dabs.extend(generator.add_point(&preset, [1.0; 4], end));
+    dabs.extend(generator.finish_stroke(&preset, [1.0; 4]));
+    assert_eq!(dabs[0].pressure, 0.2);
+    assert!(dabs.iter().any(|d| (0.4..0.8).contains(&d.pressure)));
+    assert!(dabs.last().unwrap().pressure > 0.9);
 }

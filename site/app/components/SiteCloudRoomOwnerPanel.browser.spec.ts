@@ -123,14 +123,14 @@ function buttonByTitle(root: ParentNode, title: string): HTMLButtonElement {
   const button = [...root.querySelectorAll('button')]
     .find(item => item.getAttribute('title') === title)
   if (!(button instanceof HTMLButtonElement))
-    throw new Error(`missing button: ${title}`)
+    throw new TypeError(`missing button: ${title}`)
   return button
 }
 
 function roleButton(root: ParentNode, userId: string, role: 'editor' | 'viewer'): HTMLButtonElement {
   const button = root.querySelector(`[data-user-id="${userId}"] button[data-role="${role}"]`)
   if (!(button instanceof HTMLButtonElement))
-    throw new Error(`missing role button: ${userId}/${role}`)
+    throw new TypeError(`missing role button: ${userId}/${role}`)
   return button
 }
 

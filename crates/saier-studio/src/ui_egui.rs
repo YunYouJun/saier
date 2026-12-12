@@ -20,8 +20,9 @@ use saier_studio::ai_cleanup::{
     AiCleanupProviderKind, CleanupLineStyle, CredentialSource, GeminiImageSize, ProposalCompareMode,
 };
 use saier_studio::controller::{
-    ActivePopover, ActiveTool, LiveStrokeOverlayData, ReplaySource, SampleSourceMode, StudioAction,
-    StudioController, StudioViewModel, TransformMode, VideoEncoderBackend, NAV_SIZE, THUMB_SIZE,
+    ActivePopover, ActiveTool, BrushPressureMix, LiveStrokeOverlayData, ReplaySource,
+    SampleSourceMode, StudioAction, StudioController, StudioViewModel, TransformMode,
+    VideoEncoderBackend, NAV_SIZE, THUMB_SIZE,
 };
 use saier_studio::filters::{poster_gradient_map_spec, GRADIENT_MAP_PRESETS};
 use saier_studio::i18n::{self, Locale};
@@ -149,6 +150,7 @@ pub struct UiRuntimeState {
     pub custom_brush_icon_textures: HashMap<String, TextureHandle>,
     pub brush_icons_rev: u64,
     pub brush_icon_picker_open: bool,
+    pub wet_mix_pro: bool,
     pub custom_icon_glyph_input: String,
     pub custom_icon_path_input: String,
     pub rename_preset_buf: String,
@@ -223,6 +225,7 @@ impl Default for UiRuntimeState {
             custom_brush_icon_textures: HashMap::new(),
             brush_icons_rev: 0,
             brush_icon_picker_open: false,
+            wet_mix_pro: false,
             custom_icon_glyph_input: String::new(),
             custom_icon_path_input: String::new(),
             rename_preset_buf: String::new(),
@@ -2617,11 +2620,17 @@ fn render_brush_properties_section(
     ) {
         ui.add_space(4.0);
         ui.separator();
-        ui.label(
-            RichText::new(loc.pick("水彩混色参数", "Wet Mixing"))
-                .size(11.0)
-                .color(p.accent),
-        );
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(loc.pick("水彩混色", "Wet Mixing"))
+                    .size(11.0)
+                    .color(p.accent),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.selectable_value(&mut state.wet_mix_pro, true, loc.pick("专业", "Pro"));
+                ui.selectable_value(&mut state.wet_mix_pro, false, loc.pick("极简", "Simple"));
+            });
+        });
         if vm.tool != ActiveTool::Smudge {
             let mut blending = vm.brush_blending;
             slider_row(
@@ -2633,115 +2642,191 @@ fn render_brush_properties_section(
                 0.0..=1.0,
                 |v| actions.push(StudioAction::SetBrushBlending(v)),
             );
+            let mut dilution = vm.watercolor_dilution;
+            slider_row(
+                ui,
+                p,
+                loc.pick("水分", "Dilution"),
+                &format!("{:.0}%", dilution * 100.0),
+                &mut dilution,
+                0.0..=1.0,
+                |v| actions.push(StudioAction::SetWatercolorDilution(v)),
+            );
         }
-        let mut dilution = vm.watercolor_dilution;
-        slider_row(
-            ui,
-            p,
-            loc.pick("水分稀释度", "Dilution"),
-            &format!("{:.0}%", dilution * 100.0),
-            &mut dilution,
-            0.0..=1.0,
-            |v| actions.push(StudioAction::SetWatercolorDilution(v)),
-        );
         let mut persist = vm.watercolor_persistence;
         slider_row(
             ui,
             p,
-            loc.pick("色料滞留 (混色)", "Persistence"),
+            loc.pick("色延伸", "Persistence"),
             &format!("{:.0}%", persist * 100.0),
             &mut persist,
             0.0..=0.98,
             |v| actions.push(StudioAction::SetWatercolorPersistence(v)),
         );
-        if vm.tool == ActiveTool::Watercolor {
-            let mut wet = vm.watercolor_wet_edge;
-            slider_row(
-                ui,
-                p,
-                loc.pick("水彩湿边", "Wet Edge"),
-                &format!("{:.0}%", wet * 100.0),
-                &mut wet,
-                0.0..=1.0,
-                |v| actions.push(StudioAction::SetWatercolorWetEdge(v)),
-            );
+
+        if vm.can_adjust_pressure_mix {
+            let mut mix = vm.brush_pressure_mix;
+            if state.wet_mix_pro {
+                for (label, value) in [
+                    (
+                        loc.pick("压感 → 上色量", "Pressure → Paint"),
+                        &mut mix.color_load,
+                    ),
+                    (
+                        loc.pick("压感 → 混色", "Pressure → Blending"),
+                        &mut mix.blending,
+                    ),
+                    (
+                        loc.pick("压感 → 水分", "Pressure → Dilution"),
+                        &mut mix.dilution,
+                    ),
+                ] {
+                    slider_row(
+                        ui,
+                        p,
+                        label,
+                        &format!("{:.0}%", *value * 100.0),
+                        value,
+                        0.0..=1.0,
+                        |_| {},
+                    );
+                }
+                if mix != vm.brush_pressure_mix {
+                    actions.push(StudioAction::SetBrushPressureMix(mix));
+                }
+            } else {
+                let (mut strength, custom) = mix.summary();
+                let label = if custom {
+                    loc.pick("轻压混色 · 自定义", "Pressure Mix · Custom")
+                } else {
+                    loc.pick("轻压混色", "Pressure Mix")
+                };
+                slider_row(
+                    ui,
+                    p,
+                    label,
+                    &format!("{:.0}%", strength * 100.0),
+                    &mut strength,
+                    0.0..=1.0,
+                    |v| {
+                        actions.push(StudioAction::SetBrushPressureMix(BrushPressureMix::simple(
+                            v,
+                        )))
+                    },
+                );
+            }
         }
-        let mut pigment_mix = vm.brush_pigment_mix;
-        slider_row(
-            ui,
-            p,
-            loc.pick("光学颜料混色 (KM)", "Optical Pigment Mix (KM)"),
-            &format!("{:.0}%", pigment_mix * 100.0),
-            &mut pigment_mix,
-            0.0..=1.0,
-            |v| actions.push(StudioAction::SetBrushPigmentMix(v)),
-        );
-        if vm.brush_pigment_mix > 1e-4 {
-            let mut lum_preserve = vm.brush_pigment_luminance_preserve;
+        if state.wet_mix_pro {
+            let mut keep_op = vm.brush_keep_opacity;
+            if ui
+                .checkbox(
+                    &mut keep_op,
+                    RichText::new(loc.pick("保持不透明度 (Keep Opacity)", "Keep Opacity"))
+                        .size(10.5),
+                )
+                .changed()
+            {
+                actions.push(StudioAction::SetBrushKeepOpacity(keep_op));
+            }
+            let mut sample_all = vm.smudge_sample_all_layers;
+            if ui
+                .checkbox(
+                    &mut sample_all,
+                    RichText::new(loc.pick("混合下层颜色", "Sample All Visible Layers")).size(10.5),
+                )
+                .changed()
+            {
+                actions.push(StudioAction::SetSmudgeSampleAllLayers(sample_all));
+            }
+            if vm.tool == ActiveTool::Watercolor {
+                let mut wet = vm.watercolor_wet_edge;
+                slider_row(
+                    ui,
+                    p,
+                    loc.pick("水彩湿边", "Wet Edge"),
+                    &format!("{:.0}%", wet * 100.0),
+                    &mut wet,
+                    0.0..=1.0,
+                    |v| actions.push(StudioAction::SetWatercolorWetEdge(v)),
+                );
+            }
+            let mut pigment_mix = vm.brush_pigment_mix;
             slider_row(
                 ui,
                 p,
-                loc.pick("光学亮度保持", "Pigment Luminance"),
-                &format!("{:.0}%", lum_preserve * 100.0),
-                &mut lum_preserve,
+                loc.pick("光学颜料混色 (KM)", "Optical Pigment Mix (KM)"),
+                &format!("{:.0}%", pigment_mix * 100.0),
+                &mut pigment_mix,
                 0.0..=1.0,
-                |v| actions.push(StudioAction::SetBrushPigmentLuminancePreserve(v)),
+                |v| actions.push(StudioAction::SetBrushPigmentMix(v)),
             );
+            if vm.brush_pigment_mix > 1e-4 {
+                let mut lum_preserve = vm.brush_pigment_luminance_preserve;
+                slider_row(
+                    ui,
+                    p,
+                    loc.pick("光学亮度保持", "Pigment Luminance"),
+                    &format!("{:.0}%", lum_preserve * 100.0),
+                    &mut lum_preserve,
+                    0.0..=1.0,
+                    |v| actions.push(StudioAction::SetBrushPigmentLuminancePreserve(v)),
+                );
+            }
+            egui::CollapsingHeader::new(
+                RichText::new(loc.pick("水彩物理 (纸面扩散)", "Watercolor Physics"))
+                    .size(10.5)
+                    .color(p.accent),
+            )
+            .default_open(
+                vm.tool == ActiveTool::Watercolor
+                    || vm.brush_water_amount > 1e-4
+                    || vm.brush_water_diffusion > 1e-4
+                    || vm.brush_granulation > 1e-4
+                    || vm.brush_backrun_strength > 1e-4,
+            )
+            .show(ui, |ui| {
+                let mut water_amount = vm.brush_water_amount;
+                slider_row(
+                    ui,
+                    p,
+                    loc.pick("含水量", "Water Amount"),
+                    &format!("{:.0}%", water_amount * 100.0),
+                    &mut water_amount,
+                    0.0..=1.0,
+                    |v| actions.push(StudioAction::SetBrushWaterAmount(v)),
+                );
+                let mut water_diffusion = vm.brush_water_diffusion;
+                slider_row(
+                    ui,
+                    p,
+                    loc.pick("纸面扩散", "Water Diffusion"),
+                    &format!("{:.0}%", water_diffusion * 100.0),
+                    &mut water_diffusion,
+                    0.0..=1.0,
+                    |v| actions.push(StudioAction::SetBrushWaterDiffusion(v)),
+                );
+                let mut granulation = vm.brush_granulation;
+                slider_row(
+                    ui,
+                    p,
+                    loc.pick("纸纹沉淀", "Paper Granulation"),
+                    &format!("{:.0}%", granulation * 100.0),
+                    &mut granulation,
+                    0.0..=1.0,
+                    |v| actions.push(StudioAction::SetBrushGranulation(v)),
+                );
+                let mut backrun = vm.brush_backrun_strength;
+                slider_row(
+                    ui,
+                    p,
+                    loc.pick("水痕回流", "Backrun / Water Ring"),
+                    &format!("{:.0}%", backrun * 100.0),
+                    &mut backrun,
+                    0.0..=1.0,
+                    |v| actions.push(StudioAction::SetBrushBackrunStrength(v)),
+                );
+            });
         }
-        egui::CollapsingHeader::new(
-            RichText::new(loc.pick("水彩物理 (纸面扩散)", "Watercolor Physics"))
-                .size(10.5)
-                .color(p.accent),
-        )
-        .default_open(
-            vm.tool == ActiveTool::Watercolor
-                || vm.brush_water_amount > 1e-4
-                || vm.brush_water_diffusion > 1e-4
-                || vm.brush_granulation > 1e-4
-                || vm.brush_backrun_strength > 1e-4,
-        )
-        .show(ui, |ui| {
-            let mut water_amount = vm.brush_water_amount;
-            slider_row(
-                ui,
-                p,
-                loc.pick("含水量", "Water Amount"),
-                &format!("{:.0}%", water_amount * 100.0),
-                &mut water_amount,
-                0.0..=1.0,
-                |v| actions.push(StudioAction::SetBrushWaterAmount(v)),
-            );
-            let mut water_diffusion = vm.brush_water_diffusion;
-            slider_row(
-                ui,
-                p,
-                loc.pick("纸面扩散", "Water Diffusion"),
-                &format!("{:.0}%", water_diffusion * 100.0),
-                &mut water_diffusion,
-                0.0..=1.0,
-                |v| actions.push(StudioAction::SetBrushWaterDiffusion(v)),
-            );
-            let mut granulation = vm.brush_granulation;
-            slider_row(
-                ui,
-                p,
-                loc.pick("纸纹沉淀", "Paper Granulation"),
-                &format!("{:.0}%", granulation * 100.0),
-                &mut granulation,
-                0.0..=1.0,
-                |v| actions.push(StudioAction::SetBrushGranulation(v)),
-            );
-            let mut backrun = vm.brush_backrun_strength;
-            slider_row(
-                ui,
-                p,
-                loc.pick("水痕回流", "Backrun / Water Ring"),
-                &format!("{:.0}%", backrun * 100.0),
-                &mut backrun,
-                0.0..=1.0,
-                |v| actions.push(StudioAction::SetBrushBackrunStrength(v)),
-            );
-        });
 
         egui::CollapsingHeader::new(
             RichText::new(loc.pick("厚涂浮雕 (油画/刮刀)", "Impasto Relief"))
@@ -2984,26 +3069,6 @@ fn render_brush_properties_section(
                 |deg| actions.push(StudioAction::SetBrushDualTipRotation(deg.to_radians())),
             );
         });
-        let mut keep_op = vm.brush_keep_opacity;
-        if ui
-            .checkbox(
-                &mut keep_op,
-                RichText::new(loc.pick("保持不透明度 (Keep Opacity)", "Keep Opacity")).size(10.5),
-            )
-            .changed()
-        {
-            actions.push(StudioAction::SetBrushKeepOpacity(keep_op));
-        }
-        let mut sample_all = vm.smudge_sample_all_layers;
-        if ui
-            .checkbox(
-                &mut sample_all,
-                RichText::new(loc.pick("混合下层颜色", "Sample All Visible Layers")).size(10.5),
-            )
-            .changed()
-        {
-            actions.push(StudioAction::SetSmudgeSampleAllLayers(sample_all));
-        }
     }
 
     if vm.tool == ActiveTool::FloodFill {
@@ -4779,21 +4844,36 @@ fn render_layers_section(
         });
         // SAI2 Watercolor Edge + Paper Texture + Layer Mask + Folder Nesting Controls
         if !active.is_adjustment {
-            let mut fringe = active.watercolor_fringe;
-            slider_row(
-                ui,
-                p,
-                loc.pick("水彩边缘", "Watercolor Edge"),
-                &format!("{:.0}%", fringe * 100.0),
-                &mut fringe,
-                0.0..=1.0,
-                |v| {
-                    actions.push(StudioAction::SetLayerWatercolorFringe {
-                        id: active.id,
-                        fringe: v,
-                    })
-                },
-            );
+            if active.ruler_spec.is_none() {
+                // Commit once on release: a layer property change rebuilds the composite.
+                let doc = vm
+                    .tabs
+                    .get(vm.active_tab_index)
+                    .map(|t| (t.id, t.document_generation));
+                let key = ui.make_persistent_id(("fringe", doc, active.id));
+                let mut fringe = ui
+                    .data(|d| d.get_temp::<f32>(key))
+                    .unwrap_or(active.watercolor_fringe);
+                let (changed, response) = slider_row_response(
+                    ui,
+                    p,
+                    loc.pick("水彩边缘", "Watercolor Edge"),
+                    &format!("{:.0}%", fringe * 100.0),
+                    &mut fringe,
+                    0.0..=1.0,
+                );
+                if response.dragged() {
+                    ui.data_mut(|d| d.insert_temp(key, fringe));
+                } else {
+                    ui.data_mut(|d| d.remove::<f32>(key));
+                    if (changed || response.drag_stopped()) && fringe != active.watercolor_fringe {
+                        actions.push(StudioAction::SetLayerWatercolorFringe {
+                            id: active.id,
+                            fringe,
+                        });
+                    }
+                }
+            }
             let cur_paper_kind = active
                 .paper_texture
                 .as_ref()

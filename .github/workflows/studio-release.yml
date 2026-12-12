@@ -84,6 +84,9 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
+      - name: Verify native sign-in profile policy (no signing secrets)
+        run: python3 -B test/macos_account_entitlements.py
+
       - name: Build flagship native SwiftUI binary (no signing secrets)
         env:
           RELEASE_VERSION: ${{ needs.release-version.outputs.version }}
@@ -109,6 +112,7 @@ jobs:
         id: bundle
         shell: bash
         env:
+          SAIER_MACOS_PROFILE_BASE64: ${{ secrets.SAIER_MACOS_PROFILE_BASE64 }}
           RELEASE_VERSION: ${{ needs.release-version.outputs.version }}
           CODESIGN_IDENTITY: ${{ steps.signing.outputs.identity }}
           CODESIGN_KEYCHAIN: ${{ steps.signing.outputs.keychain }}

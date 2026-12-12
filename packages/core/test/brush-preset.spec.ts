@@ -117,7 +117,7 @@ describe('brush presets', () => {
 
     expect(Array.isArray(cloned.sizeCurve)).toBe(true)
     if (!Array.isArray(cloned.sizeCurve) || !Array.isArray(preset.sizeCurve))
-      throw new Error('expected point pressure curves')
+      throw new TypeError('expected point pressure curves')
     expect(cloned.sizeCurve).not.toBe(preset.sizeCurve)
     expect(cloned.sizeCurve[0]).not.toBe(preset.sizeCurve[0])
 

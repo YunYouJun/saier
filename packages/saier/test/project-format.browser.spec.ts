@@ -35,7 +35,7 @@ async function createFixture(): Promise<Painter> {
 
 function backend(painter: Painter): PixiTileTextureBackend {
   if (!(painter.surface instanceof PixiTileTextureBackend))
-    throw new Error('expected tiled backend')
+    throw new TypeError('expected tiled backend')
   return painter.surface
 }
 

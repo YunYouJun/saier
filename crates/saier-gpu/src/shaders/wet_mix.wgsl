@@ -19,6 +19,10 @@ struct WetMixParams {
     dual_tip_size: vec2<u32>,
     _pad3: u32,
     _pad4: u32,
+    pressure_color_load: f32,
+    pressure_blending: f32,
+    pressure_dilution: f32,
+    _pad5: u32,
 };
 
 struct WetMixStepUniform {
@@ -33,7 +37,7 @@ struct WetMixStepUniform {
     stamp_y1: i32,
     blit_count: u32,
     blit_base: u32,
-    _pad1: u32,
+    watercolor_fringe: f32,
 };
 
 struct WetMixDab {
@@ -48,7 +52,7 @@ struct WetMixDab {
     roundness: f32,
     rotation: f32,
     wet_edge: f32,
-    dilution: f32,
+    pressure: f32, // GpuLiveDab.dilution in ordinary stamp shaders
     texture_strength: f32,
     texture_scale: f32,
     texture_edge_only: f32,
@@ -245,9 +249,17 @@ fn sample_and_mix_bucket(@builtin(local_invocation_index) tid: u32) {
     }
 
     let p = clamp(params.persistence, 0.0, 0.99);
-    let blending = clamp(params.blending, 0.0, 1.0);
-    let dilution = clamp(params.dilution, 0.0, 1.0);
-    let load_alpha = clamp(params.paint_load.a, 0.0, 1.0) * (1.0 - dilution * 0.65);
+    // Mirrors SmudgeConfig::effective_mixing. Only lane zero runs this per dab.
+    var blending = clamp(params.blending, 0.0, 1.0);
+    var dilution = clamp(params.dilution, 0.0, 1.0);
+    var load = clamp(params.paint_load.a, 0.0, 1.0);
+    if (params.pressure_color_load > 0.0 || params.pressure_blending > 0.0 || params.pressure_dilution > 0.0) {
+        let light = 1.0 - dab.pressure;
+        load *= 1.0 - light * params.pressure_color_load;
+        blending += (1.0 - blending) * (light * params.pressure_blending);
+        dilution += (1.0 - dilution) * (light * params.pressure_dilution);
+    }
+    let load_alpha = load * (1.0 - dilution * 0.65);
     let load_rgb = select(params.paint_load.rgb, vec3<f32>(dab.r, dab.g, dab.b), params.paint_load.a > 1e-4);
 
     var bucket = wet_state_rw.bucket_rgba;
@@ -515,6 +527,17 @@ fn stamp_mixed_dab(@builtin(global_invocation_id) gid: vec3<u32>) {
     working_tiles_rw[px_idx] = pack_u16x4(out_px);
 }
 
+// A missing page is outside the dab and its one-pixel damage border. Preserve
+// the committed pixel there, since an unseeded neighbour need not be empty.
+fn fringe_alpha(x: u32, y: u32) -> f32 {
+    let slot = page_table[(y >> 8u) * params.grid_size.x + (x >> 8u)];
+    if (slot == PAGE_UNMAPPED) {
+        return -1.0;
+    }
+    let idx = slot * 65536u + (y & 255u) * 256u + (x & 255u);
+    return f32(working_tiles_ro[idx].y >> 16u) * (1.0 / 65535.0);
+}
+
 @compute @workgroup_size(16, 16, 1)
 fn blit_wet_mix_to_committed(@builtin(global_invocation_id) gid: vec3<u32>) {
     let list_idx = gid.z;
@@ -525,11 +548,12 @@ fn blit_wet_mix_to_committed(@builtin(global_invocation_id) gid: vec3<u32>) {
     let tx = entry.x;
     let ty = entry.y;
     let slot = entry.z;
-    let lx = gid.x;
-    let ly = gid.y;
-    if (lx >= 256u || ly >= 256u) {
+    let bounds = entry.w;
+    if (gid.x > ((bounds >> 16u) & 255u) || gid.y > (bounds >> 24u)) {
         return;
     }
+    let lx = (bounds & 255u) + gid.x;
+    let ly = ((bounds >> 8u) & 255u) + gid.y;
     let doc_x = tx * 256u + lx;
     let doc_y = ty * 256u + ly;
     if (doc_x >= params.canvas_size.x || doc_y >= params.canvas_size.y) {
@@ -537,7 +561,33 @@ fn blit_wet_mix_to_committed(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let px_idx = slot * 65536u + ly * 256u + lx;
-    let work = unpack_u16x4(working_tiles_ro[px_idx]);
+    var work = unpack_u16x4(working_tiles_ro[px_idx]);
+    if (step.watercolor_fringe > 0.001 && work.a > 1e-4) {
+        var n: f32;
+        if (lx > 0u && ly > 0u && lx < 255u && ly < 255u &&
+            doc_x + 1u < params.canvas_size.x && doc_y + 1u < params.canvas_size.y) {
+            // Alpha occupies the upper half-word. Interior pixels need no page lookups.
+            let packed = min(
+                min(working_tiles_ro[px_idx - 1u].y, working_tiles_ro[px_idx + 1u].y),
+                min(working_tiles_ro[px_idx - 256u].y, working_tiles_ro[px_idx + 256u].y)
+            );
+            n = f32(packed >> 16u) * (1.0 / 65535.0);
+        } else {
+            n = min(
+                min(fringe_alpha(max(doc_x, 1u) - 1u, doc_y),
+                    fringe_alpha(min(doc_x + 1u, params.canvas_size.x - 1u), doc_y)),
+                min(fringe_alpha(doc_x, max(doc_y, 1u) - 1u),
+                    fringe_alpha(doc_x, min(doc_y + 1u, params.canvas_size.y - 1u)))
+            );
+            if (n < 0.0) {
+                return;
+            }
+        }
+        let edge = work.a - n;
+        if (edge > 1e-4) {
+            work = vec4<f32>(work.rgb * (1.0 - edge * (step.watercolor_fringe * 0.65)), work.a);
+        }
+    }
     let below_packed = below_tiles_ro[px_idx];
     let below_a = f32((below_packed >> 24u) & 0xffu) / 255.0;
     var below_lin = vec3<f32>(0.0);

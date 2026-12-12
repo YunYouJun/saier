@@ -5,10 +5,12 @@ import SwiftUI
 struct SaierApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var registry = WorkspaceRegistry.shared
+    @State private var account = SaierAccountStore()
 
     var body: some Scene {
         WindowGroup(registry.isZh ? "云绘" : "Saier", id: "workspace") {
             DocumentWindowRootView(registry: registry, appDelegate: appDelegate)
+                .task { await account.initialize() }
         }
         .windowStyle(.titleBar)
         .windowToolbarStyle(.unified(showsTitle: true))
@@ -18,7 +20,8 @@ struct SaierApp: App {
         }
 
         Settings {
-            SettingsView(registry: registry)
+            SettingsView(registry: registry, account: account)
+                .task { await account.initialize() }
         }
     }
 }
@@ -83,6 +86,14 @@ private struct WorkspaceCommands: Commands {
         filterCommands(model: model, isZh: isZh, snap: snap)
         viewCommands(model: model, isZh: isZh, snap: snap)
         studioCommands(model: model, isZh: isZh, snap: snap)
+
+        CommandGroup(after: .help) {
+            Button(OperationAssistantView.title(isZh: isZh)) {
+                model?.showOperationAssistant = true
+            }
+            .keyboardShortcut("k", modifiers: [.command])
+            .disabled(model == nil)
+        }
     }
 
     private func fileCommands(model: StudioModel?, isZh: Bool, snap: MacStudioSnapshot) -> some Commands {
@@ -124,7 +135,7 @@ private struct WorkspaceCommands: Commands {
             }
             .disabled(model == nil)
 
-            Button(L10n.pick(isZh, "导入图片为图层…", "Import Image as Layer…")) {
+            Button(OperationHelpTopic.importImage.copy(isZh: isZh).title) {
                 model?.importImageAsLayerPanel()
             }
             .disabled(model == nil)
@@ -191,13 +202,13 @@ private struct WorkspaceCommands: Commands {
 
             Divider()
 
-            Button(L10n.pick(isZh, "导出 PNG…", "Export PNG…")) {
+            Button(OperationHelpTopic.exportPNG.copy(isZh: isZh).title) {
                 model?.exportPngPanel()
             }
             .keyboardShortcut("e", modifiers: [.command, .shift])
             .disabled(model == nil)
 
-            Button(L10n.pick(isZh, "导出 PSD…", "Export PSD…")) {
+            Button(OperationHelpTopic.exportPSD.copy(isZh: isZh).title) {
                 model?.exportPsdPanel()
             }
             .disabled(model == nil)
@@ -510,7 +521,7 @@ private struct WorkspaceCommands: Commands {
     }
 
     private func viewCommands(model: StudioModel?, isZh: Bool, snap: MacStudioSnapshot) -> some Commands {
-        CommandMenu(L10n.pick(isZh, "视图", "View")) {
+        CommandMenu(OperationHelpTopic.Menu.view.title(isZh: isZh)) {
             Button(L10n.pick(isZh, "放大", "Zoom In")) {
                 model?.zoomBy(1.25)
             }
@@ -523,13 +534,13 @@ private struct WorkspaceCommands: Commands {
             .keyboardShortcut("-", modifiers: [.command])
             .disabled(model == nil)
 
-            Button(L10n.pick(isZh, "实际像素 (100%)", "Actual Pixels (100%)")) {
+            Button(OperationHelpTopic.actualPixels.copy(isZh: isZh).title) {
                 model?.zoomActualPixels()
             }
             .keyboardShortcut("0", modifiers: [.command])
             .disabled(model == nil)
 
-            Button(L10n.pick(isZh, "适应窗口居中", "Fit to Window")) {
+            Button(OperationHelpTopic.fitToWindow.copy(isZh: isZh).title) {
                 model?.resetView()
             }
             .keyboardShortcut("1", modifiers: [.command])
@@ -537,7 +548,7 @@ private struct WorkspaceCommands: Commands {
 
             Divider()
 
-            Button(L10n.pick(isZh, "水平镜像预览", "Flip View Horizontal")) {
+            Button(OperationHelpTopic.mirror.copy(isZh: isZh).title) {
                 model?.toggleFlipHorizontal()
             }
             .disabled(model == nil)
@@ -548,12 +559,12 @@ private struct WorkspaceCommands: Commands {
             }
             .disabled(model == nil)
 
-            Button(L10n.pick(isZh, "重置旋转角度", "Reset Rotation")) {
+            Button(OperationHelpTopic.resetRotation.copy(isZh: isZh).title) {
                 model?.resetRotation()
             }
             .disabled(model == nil)
 
-            Button(L10n.pick(isZh, "显示/隐藏参考网格", "Toggle Grid")) {
+            Button(OperationHelpTopic.grid.copy(isZh: isZh).title) {
                 model?.toggleGrid()
             }
             .keyboardShortcut("'", modifiers: [.command])

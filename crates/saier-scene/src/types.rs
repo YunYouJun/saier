@@ -106,6 +106,21 @@ pub struct RectU32 {
 }
 
 impl RectU32 {
+    /// Include immediate neighbours inside the canvas, without shrinking a padded tile ROI.
+    #[must_use]
+    pub fn with_pixel_border(self, (w, h): (u32, u32)) -> Self {
+        let x = self.x.saturating_sub(1);
+        let y = self.y.saturating_sub(1);
+        let right = u32::from(self.x.saturating_add(self.width) < w);
+        let bottom = u32::from(self.y.saturating_add(self.height) < h);
+        Self::new(
+            x,
+            y,
+            self.width + (self.x - x) + right,
+            self.height + (self.y - y) + bottom,
+        )
+    }
+
     #[must_use]
     pub const fn new(x: u32, y: u32, width: u32, height: u32) -> Self {
         Self {

@@ -153,6 +153,7 @@ struct LayersPanelView: View {
 private struct BrushInspectorView: View {
     var model: StudioModel
     @State private var builtinPresetsExpanded = true
+    @State private var wetMixPro = false
 
     private let columns = [
         GridItem(.flexible(), spacing: MacSpacing.xs),
@@ -292,6 +293,90 @@ private struct BrushInspectorView: View {
                 brushControls(snap, isZh: isZh)
             }
         }
+    }
+
+    private func wetMixingControls(_ snap: MacStudioSnapshot, isZh: Bool) -> some View {
+        func percent(_ zh: String, _ en: String, _ value: Float, _ change: @escaping (Float) -> Void) -> some View {
+            ScrubbableSliderRow(
+                title: L10n.pick(isZh, zh, en),
+                value: Double(value * 100),
+                range: 0...100,
+                unit: "%",
+                isZh: isZh
+            ) { change(Float($0 / 100)) }
+        }
+
+        return VStack(alignment: .leading, spacing: MacSpacing.sm) {
+            HStack {
+                Text(L10n.pick(isZh, "水彩混色", "Wet Mixing"))
+                    .font(MacTypography.sectionHeader)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: MacSpacing.xxs)
+                Picker(L10n.pick(isZh, "混色设置", "Mixing controls"), selection: $wetMixPro) {
+                    Text(L10n.pick(isZh, "极简", "Simple")).tag(false)
+                    Text(L10n.pick(isZh, "专业", "Pro")).tag(true)
+                }
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+                .labelsHidden()
+                .fixedSize()
+            }
+            if snap.tool != "smudge" {
+                percent("混色", "Blending", snap.brushBlending, model.setBrushBlending)
+                percent("水分", "Dilution", snap.watercolorDilution, model.setWatercolorDilution)
+            }
+            percent("色延伸", "Persistence", snap.watercolorPersistence, model.setWatercolorPersistence)
+
+            if let mix = snap.brushPressureMix {
+                if wetMixPro {
+                    percent("压感 → 上色量", "Pressure → Paint", mix.colorLoad) {
+                        model.setBrushPressureMix(colorLoad: $0, blending: mix.blending, dilution: mix.dilution)
+                    }
+                    percent("压感 → 混色", "Pressure → Blending", mix.blending) {
+                        model.setBrushPressureMix(colorLoad: mix.colorLoad, blending: $0, dilution: mix.dilution)
+                    }
+                    percent("压感 → 水分", "Pressure → Dilution", mix.dilution) {
+                        model.setBrushPressureMix(colorLoad: mix.colorLoad, blending: mix.blending, dilution: $0)
+                    }
+                } else {
+                    percent(
+                        mix.custom ? "轻压混色 · 自定义" : "轻压混色",
+                        mix.custom ? "Pressure Mix · Custom" : "Pressure Mix",
+                        mix.strength, model.setBrushPressureMixSimple
+                    )
+                    .help(L10n.pick(isZh, "轻压时减少上色并增加混色和水分。调整此项会联动三项压感设置。", "Use less paint and pick up more color at light pressure. Editing links all three pressure settings."))
+                }
+            }
+            if wetMixPro {
+                if snap.tool == "watercolor" {
+                    percent("湿边沉淀", "Wet Edge", snap.watercolorWetEdge, model.setWatercolorWetEdge)
+                }
+                Toggle(
+                    L10n.pick(isZh, "保持不透明度", "Keep Opacity"),
+                    isOn: Binding(get: { snap.brushKeepOpacity }, set: model.setBrushKeepOpacity)
+                )
+                Toggle(
+                    L10n.pick(isZh, "采样所有可见图层", "Sample visible layers"),
+                    isOn: Binding(get: { snap.smudgeSampleAllLayers }, set: model.setSmudgeSampleAllLayers)
+                )
+                percent("光学颜料混色 (KM)", "Pigment Mix (KM)", snap.brushPigmentMix, model.setBrushPigmentMix)
+                if snap.brushPigmentMix > 0.0001 {
+                    percent("光学亮度保持", "Pigment Luminance", snap.brushPigmentLuminancePreserve, model.setBrushPigmentLuminancePreserve)
+                }
+                DisclosureGroup(L10n.pick(isZh, "水彩物理 (纸面扩散)", "Watercolor Physics")) {
+                    VStack(alignment: .leading, spacing: MacSpacing.xs) {
+                        percent("含水量", "Water Amount", snap.brushWaterAmount, model.setBrushWaterAmount)
+                        percent("纸面扩散", "Water Diffusion", snap.brushWaterDiffusion, model.setBrushWaterDiffusion)
+                        percent("纸纹沉淀", "Paper Granulation", snap.brushGranulation, model.setBrushGranulation)
+                        percent("水痕回流", "Backrun", snap.brushBackrunStrength, model.setBrushBackrunStrength)
+                    }
+                    .padding(.top, MacSpacing.xxs)
+                }
+            }
+        }
+        .toggleStyle(.switch)
+        .controlSize(.small)
+        .font(MacTypography.caption)
     }
 
     private func brushControls(_ snap: MacStudioSnapshot, isZh: Bool) -> some View {
@@ -457,6 +542,11 @@ private struct BrushInspectorView: View {
             }
 
             Divider()
+
+            if snap.tool == "watercolor" || snap.tool == "smudge" {
+                wetMixingControls(snap, isZh: isZh)
+                Divider()
+            }
 
             DisclosureGroup(L10n.pick(isZh, "绘画辅助", "Drawing Guides")) {
                 VStack(alignment: .leading, spacing: MacSpacing.sm) {
@@ -625,96 +715,9 @@ private struct BrushInspectorView: View {
 
                     if ["pen", "pencil", "marker", "watercolor", "airbrush", "smudge"].contains(snap.tool) {
                         Divider()
-                        if snap.tool != "smudge" {
-                            ScrubbableSliderRow(
-                                title: L10n.pick(isZh, "混色", "Blending"),
-                                value: Double(snap.brushBlending * 100.0),
-                                range: 0...100,
-                                unit: "%",
-                                isZh: isZh
-                            ) { model.setBrushBlending(Float($0 / 100.0)) }
+                        if snap.tool != "watercolor" && snap.tool != "smudge" {
+                            wetMixingControls(snap, isZh: isZh)
                         }
-                        ScrubbableSliderRow(
-                            title: L10n.pick(isZh, "水分稀释", "Dilution"),
-                            value: Double(snap.watercolorDilution * 100.0),
-                            range: 0...100,
-                            unit: "%",
-                            isZh: isZh
-                        ) { model.setWatercolorDilution(Float($0 / 100.0)) }
-
-                        ScrubbableSliderRow(
-                            title: L10n.pick(isZh, "颜料延展", "Persistence"),
-                            value: Double(snap.watercolorPersistence * 100.0),
-                            range: 0...100,
-                            unit: "%",
-                            isZh: isZh
-                        ) { model.setWatercolorPersistence(Float($0 / 100.0)) }
-
-                        if snap.tool == "watercolor" {
-                            ScrubbableSliderRow(
-                                title: L10n.pick(isZh, "湿边沉淀", "Wet Edge"),
-                                value: Double(snap.watercolorWetEdge * 100.0),
-                                range: 0...100,
-                                unit: "%",
-                                isZh: isZh
-                            ) { model.setWatercolorWetEdge(Float($0 / 100.0)) }
-                        }
-
-                        ScrubbableSliderRow(
-                            title: L10n.pick(isZh, "光学颜料混色 (KM)", "Optical Pigment Mix (KM)"),
-                            value: Double(snap.brushPigmentMix * 100.0),
-                            range: 0...100,
-                            unit: "%",
-                            isZh: isZh
-                        ) { model.setBrushPigmentMix(Float($0 / 100.0)) }
-
-                        if snap.brushPigmentMix > 0.0001 {
-                            ScrubbableSliderRow(
-                                title: L10n.pick(isZh, "光学亮度保持", "Pigment Luminance"),
-                                value: Double(snap.brushPigmentLuminancePreserve * 100.0),
-                                range: 0...100,
-                                unit: "%",
-                                isZh: isZh
-                            ) { model.setBrushPigmentLuminancePreserve(Float($0 / 100.0)) }
-                        }
-
-                        DisclosureGroup(L10n.pick(isZh, "水彩物理 (纸面扩散)", "Watercolor Physics")) {
-                            VStack(alignment: .leading, spacing: MacSpacing.xs) {
-                                ScrubbableSliderRow(
-                                    title: L10n.pick(isZh, "含水量", "Water Amount"),
-                                    value: Double(snap.brushWaterAmount * 100.0),
-                                    range: 0...100,
-                                    unit: "%",
-                                    isZh: isZh
-                                ) { model.setBrushWaterAmount(Float($0 / 100.0)) }
-
-                                ScrubbableSliderRow(
-                                    title: L10n.pick(isZh, "纸面扩散", "Water Diffusion"),
-                                    value: Double(snap.brushWaterDiffusion * 100.0),
-                                    range: 0...100,
-                                    unit: "%",
-                                    isZh: isZh
-                                ) { model.setBrushWaterDiffusion(Float($0 / 100.0)) }
-
-                                ScrubbableSliderRow(
-                                    title: L10n.pick(isZh, "纸纹沉淀", "Paper Granulation"),
-                                    value: Double(snap.brushGranulation * 100.0),
-                                    range: 0...100,
-                                    unit: "%",
-                                    isZh: isZh
-                                ) { model.setBrushGranulation(Float($0 / 100.0)) }
-
-                                ScrubbableSliderRow(
-                                    title: L10n.pick(isZh, "水痕回流", "Backrun / Water Ring"),
-                                    value: Double(snap.brushBackrunStrength * 100.0),
-                                    range: 0...100,
-                                    unit: "%",
-                                    isZh: isZh
-                                ) { model.setBrushBackrunStrength(Float($0 / 100.0)) }
-                            }
-                            .padding(.top, MacSpacing.xxs)
-                        }
-                        .font(MacTypography.caption)
 
                         DisclosureGroup(L10n.pick(isZh, "厚涂浮雕 (油画/刮刀)", "Impasto Relief")) {
                             VStack(alignment: .leading, spacing: MacSpacing.xs) {
@@ -873,28 +876,6 @@ private struct BrushInspectorView: View {
                             }
                             .padding(.top, MacSpacing.xxs)
                         }
-                        .font(MacTypography.caption)
-
-                        Toggle(
-                            L10n.pick(isZh, "保持不透明度", "Keep Opacity"),
-                            isOn: Binding(
-                                get: { snap.brushKeepOpacity },
-                                set: { model.setBrushKeepOpacity($0) }
-                            )
-                        )
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                        .font(MacTypography.caption)
-
-                        Toggle(
-                            L10n.pick(isZh, "混色采样所有可见图层", "Sample all visible layers"),
-                            isOn: Binding(
-                                get: { snap.smudgeSampleAllLayers },
-                                set: { model.setSmudgeSampleAllLayers($0) }
-                            )
-                        )
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
                         .font(MacTypography.caption)
                     }
                 }
@@ -1754,7 +1735,7 @@ private struct LayersInspectorView: View {
 }
 
 private struct LayersInspectorControlsSection: View {
-    private struct GradientEditorID: Hashable {
+    private struct LayerEditorID: Hashable {
         let tabID: UInt64
         let documentGeneration: UInt64
         let layerID: UInt64
@@ -1904,6 +1885,24 @@ private struct LayersInspectorControlsSection: View {
                         model.setLayerOpacity(layer.id, opacity: Float(next / 100.0))
                     }
 
+                    if !layer.isAdjustment, layer.kindId != "ruler", let activeTab {
+                        ScrubbableSliderRow(
+                            title: L10n.pick(isZh, "水彩边缘", "Watercolor Edge"),
+                            value: Double(layer.watercolorFringe) * 100,
+                            range: 0...100,
+                            unit: "%",
+                            isZh: isZh,
+                            commitOnRelease: true
+                        ) { next in
+                            model.setLayerWatercolorFringe(layer.id, fringe: Float(next / 100))
+                        }
+                        .id(LayerEditorID(
+                            tabID: activeTab.id,
+                            documentGeneration: activeTab.documentGeneration,
+                            layerID: layer.id
+                        ))
+                    }
+
                     if let stops = layer.gradientMapStops, let activeTab {
                         let isCurrentDocument = {
                             let currentTab = model.snapshot.tabs.first(where: \.active)
@@ -1933,7 +1932,7 @@ private struct LayersInspectorControlsSection: View {
                             )
                             .disabled(layer.locked)
                         }
-                        .id(GradientEditorID(
+                        .id(LayerEditorID(
                             tabID: activeTab.id,
                             documentGeneration: activeTab.documentGeneration,
                             layerID: layer.id

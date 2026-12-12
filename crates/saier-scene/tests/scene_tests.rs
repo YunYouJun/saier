@@ -682,6 +682,67 @@ fn selection_expand_contract_feather_paint_disk_and_from_layer_alpha() {
 }
 
 #[test]
+fn watercolor_fringe_matches_across_tiles_bands_and_single_pixel_samples() {
+    let mut pool = TilePool::new();
+    let mut left = TileBuffer::new_empty();
+    for y in 0..64 {
+        for x in 0..256 {
+            left.set_pixel(x, y, [u16::MAX; 4]);
+        }
+    }
+    let mut snap = DocumentSnapshot::new_empty(512, 128, ColorProfile::default());
+    let root_id = snap.root_id;
+    let nodes = Arc::make_mut(&mut snap.nodes);
+    let mut group = (**nodes.get(&root_id).unwrap()).clone();
+    Arc::make_mut(nodes.get_mut(&root_id).unwrap()).children = vec![NodeId(1)];
+    group.id = NodeId(1);
+    group.parent = Some(root_id);
+    let mut raster = group.clone();
+    group.children = vec![NodeId(2)];
+    raster.id = NodeId(2);
+    raster.parent = Some(group.id);
+    raster.blend_mode = BlendMode::Normal;
+    let tiles = BTreeMap::from([(TileCoord { x: 0, y: 0 }, pool.insert(left.clone()).unwrap())]);
+    raster.bounds = compute_tile_bounds(&tiles);
+    raster.content = NodeContent::Raster {
+        tiles: Arc::new(tiles),
+    };
+    let adjacent = HashMap::from([(TileCoord { x: 1, y: 0 }, left)]);
+    for (layer, parent, offset) in [(1., 0., 0.), (0., 1., 0.), (1., 0.5, 0.5)] {
+        raster.watercolor_fringe = layer;
+        group.watercolor_fringe = parent;
+        raster.transform.0[4] = offset;
+        let nodes = Arc::make_mut(&mut snap.nodes);
+        nodes.insert(group.id, Arc::new(group.clone()));
+        nodes.insert(raster.id, Arc::new(raster.clone()));
+        let full = composite_roi(&snap, &pool, RectU32::new(0, 0, 512, 128));
+        let tile = composite_roi(&snap, &pool, RectU32::new(0, 0, 256, 64));
+        for y in 0..64 {
+            assert_eq!(
+                &tile[y * 1024..(y + 1) * 1024],
+                &full[y * 2048..y * 2048 + 1024]
+            );
+        }
+        for (x, y) in [(0, 0), (255, 30), (256, 30), (12, 63), (255, 63)] {
+            let sample = composite_roi(&snap, &pool, RectU32::new(x, y, 1, 1));
+            let i = ((y * 512 + x) * 4) as usize;
+            assert_eq!(sample, full[i..i + 4]);
+        }
+        assert!(full[255 * 4] < 255 && full[63 * 2048 + 12 * 4] < 255);
+        if offset == 0. {
+            assert_eq!(full[0], 255);
+            let live = composite_roi_with_layer_override(
+                &snap,
+                &pool,
+                RectU32::new(255, 30, 1, 1),
+                Some((raster.id, &adjacent)),
+            );
+            assert_eq!(live, [255; 4]);
+        }
+    }
+}
+
+#[test]
 fn hsl_blends_passthrough_adjustment_mask_fringe_and_transform() {
     use saier_scene::AdjustmentSpec;
 
@@ -1469,6 +1530,46 @@ fn lz4_roundtrip_and_tile_buffer_compression_exact() {
     );
     let restored = decompress_tile_buffer(&compressed_tile).unwrap();
     assert_eq!(restored, tile);
+}
+
+#[test]
+fn batch_insert_keeps_sparse_ids_and_persisted_hashes() {
+    let tiles: Vec<_> = [1, 2, 0, 3, 4, 0, 0, 0, 5]
+        .into_iter()
+        .enumerate()
+        .map(|(i, seed)| {
+            let mut tile = TileBuffer::new_empty();
+            if seed != 0 {
+                tile.set_pixel(0, 0, [seed, 17, 33, u16::MAX]);
+            }
+            (TileCoord { x: i as i32, y: 1 }, tile)
+        })
+        .collect();
+
+    let mut single = TilePool::new();
+    let expected: Vec<_> = tiles
+        .iter()
+        .map(|(coord, tile)| (*coord, single.insert(tile.clone())))
+        .collect();
+    let mut batch = TilePool::new();
+    let result = batch.insert_tiles(tiles);
+    assert_eq!(result, expected);
+    assert_eq!(batch.len(), 5);
+    for (_, id) in &result {
+        if let Some(id) = *id {
+            assert_eq!(batch.entry_meta(id), single.entry_meta(id));
+            assert!(batch.get(id) == single.get(id));
+        }
+    }
+    // Fixed digests from the original scalar algorithm guard the on-disk format.
+    assert_eq!(
+        batch.entry_meta(result[0].1.unwrap()).unwrap().0,
+        0xfc93e8fc362a20ac
+    );
+    assert_eq!(
+        batch.entry_meta(result[1].1.unwrap()).unwrap().0,
+        0x5acd6a3004867319
+    );
 }
 
 #[test]

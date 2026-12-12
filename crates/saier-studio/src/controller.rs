@@ -3632,7 +3632,6 @@ pub struct StudioController {
     gpu_live_pending_dabs: Vec<GpuLiveDab>,
     gpu_wet_mix_session: Option<GpuWetMixSession>,
     gpu_wet_mix_pending_dabs: Vec<BrushDab>,
-    gpu_wet_mix_touched: HashSet<TileCoord>,
     gpu_wet_mix_layer: Option<NodeId>,
     gpu_wet_mix_seed_snapshot: Option<DocumentSnapshot>,
     gpu_wet_mix_baseline: HashMap<TileCoord, Option<TileId>>,
@@ -4141,7 +4140,6 @@ impl StudioController {
             gpu_live_pending_dabs: Vec::new(),
             gpu_wet_mix_session: None,
             gpu_wet_mix_pending_dabs: Vec::new(),
-            gpu_wet_mix_touched: HashSet::new(),
             gpu_wet_mix_layer: None,
             gpu_wet_mix_seed_snapshot: None,
             gpu_wet_mix_baseline: HashMap::new(),
@@ -4957,6 +4955,33 @@ impl StudioController {
         }
     }
 
+    // Reuse the full-canvas underlay across live dabs. After a commit the
+    // revision has changed and the final patch is only rendered once, so
+    // rebuilding the underlay here would cost 256 MiB on a 4096² canvas.
+    fn prepare_live_layer_cache(&mut self, snap: &DocumentSnapshot) {
+        let has_live_paint = self.smudge_dirty
+            || self
+                .live_session
+                .as_ref()
+                .is_some_and(|s| !s.is_mask_mode());
+        if has_live_paint
+            && !self.is_tiled_canvas()
+            && self.free_transform.is_none()
+            && !self.replay_mode
+            && self.filter_preview.is_none()
+            && self.text_edit.is_none()
+            && self.live_media_tiles.is_empty()
+        {
+            self.active_layer_cache.ensure_valid(
+                snap,
+                self.router.store().pool(),
+                self.active_layer,
+            );
+        } else {
+            self.active_layer_cache.invalidate();
+        }
+    }
+
     /// Composites only the accumulated per-tile live dirty rects (using the active-layer partition
     /// cache when eligible) and patches the CPU RGBA cache, returning tight sub-rects for GPU upload.
     pub fn flush_live_dirty_rects(&mut self) -> Vec<(RectU32, Vec<u8>)> {
@@ -4971,21 +4996,7 @@ impl StudioController {
             return Vec::new();
         };
         self.apply_preview_impasto_lighting(&mut snap);
-        if !self.is_tiled_canvas()
-            && self.free_transform.is_none()
-            && !self.replay_mode
-            && self.filter_preview.is_none()
-            && self.text_edit.is_none()
-            && self.live_media_tiles.is_empty()
-        {
-            self.active_layer_cache.ensure_valid(
-                &snap,
-                self.router.store().pool(),
-                self.active_layer,
-            );
-        } else {
-            self.active_layer_cache.invalidate();
-        }
+        self.prepare_live_layer_cache(&snap);
         self.ensure_committed_cache_size();
 
         let has_live_media = !self.live_media_tiles.is_empty();
@@ -5073,9 +5084,7 @@ impl StudioController {
                     Some((self.active_layer, &self.live_media_tiles)),
                 )
             } else {
-                self.active_layer_cache
-                    .composite_live_roi(&snap, self.router.store().pool(), rect, None)
-                    .unwrap_or_else(|| composite_roi(&snap, self.router.store().pool(), rect))
+                composite_roi(&snap, self.router.store().pool(), rect)
             };
 
             let expected = (rect.width as usize) * (rect.height as usize) * 4;
@@ -5116,21 +5125,7 @@ impl StudioController {
         let rect = union_rect?;
         let mut snap = self.router.store().snapshot("main").ok()?;
         self.apply_preview_impasto_lighting(&mut snap);
-        if !self.is_tiled_canvas()
-            && self.free_transform.is_none()
-            && !self.replay_mode
-            && self.filter_preview.is_none()
-            && self.text_edit.is_none()
-            && self.live_media_tiles.is_empty()
-        {
-            self.active_layer_cache.ensure_valid(
-                &snap,
-                self.router.store().pool(),
-                self.active_layer,
-            );
-        } else {
-            self.active_layer_cache.invalidate();
-        }
+        self.prepare_live_layer_cache(&snap);
         let has_live_media = !self.live_media_tiles.is_empty();
         let roi_rgba = if let Some(session) = &self.live_session {
             if session.is_mask_mode() {
@@ -5204,9 +5199,7 @@ impl StudioController {
                 Some((self.active_layer, &self.live_media_tiles)),
             )
         } else {
-            self.active_layer_cache
-                .composite_live_roi(&snap, self.router.store().pool(), rect, None)
-                .unwrap_or_else(|| composite_roi(&snap, self.router.store().pool(), rect))
+            composite_roi(&snap, self.router.store().pool(), rect)
         };
 
         let expected = (rect.width as usize) * (rect.height as usize) * 4;
@@ -15351,20 +15344,20 @@ impl StudioController {
         if self.gpu_wet_mix_session.is_some() {
             self.flush_wet_mix_tail();
             let pending = std::mem::take(&mut self.gpu_wet_mix_pending_dabs);
-            let pending_tiles = self.collect_pending_gpu_wet_mix_tiles(&pending);
+            let pending_tiles = self.collect_pending_gpu_wet_mix_tiles(&pending, false);
             self.dab_gen.end_stroke();
             self.predictor.reset();
             let recorded_pts = std::mem::take(&mut self.active_stroke_points);
-            let touched = std::mem::take(&mut self.gpu_wet_mix_touched);
             let target_layer = self.gpu_wet_mix_layer.take().unwrap_or(self.active_layer);
             let _seed_snap = self.gpu_wet_mix_seed_snapshot.take();
             let baseline = std::mem::take(&mut self.gpu_wet_mix_baseline);
 
-            if let Some(session) = self.gpu_wet_mix_session.take() {
+            if let Some(mut session) = self.gpu_wet_mix_session.take() {
+                let touched = session.take_stroke_damage();
                 let loc = self.locale;
                 match session.finish_with_tail_readback(pending_tiles, &pending) {
                     Ok((mut tiles, final_state)) => {
-                        tiles.retain(|(coord, _)| touched.contains(coord));
+                        tiles.retain(|(coord, _)| touched.contains_key(coord));
                         let Ok(snap) = self.router.store().snapshot("main") else {
                             self.committed_dirty = true;
                             self.status_message = loc
@@ -15448,19 +15441,9 @@ impl StudioController {
                             ) {
                                 Ok(_) => {
                                     self.record_wet_stroke(target_layer.0, &recorded_pts);
-                                    for coord in &touched {
-                                        let (ox, oy) = coord.pixel_origin();
-                                        let x0 = ox.max(0) as u32;
-                                        let y0 = oy.max(0) as u32;
-                                        let x1 = (ox + TILE_SIZE as i32).min(self.canvas_w as i32)
-                                            as u32;
-                                        let y1 = (oy + TILE_SIZE as i32).min(self.canvas_h as i32)
-                                            as u32;
-                                        if x1 > x0 && y1 > y0 {
-                                            let rect = RectU32::new(x0, y0, x1 - x0, y1 - y0);
-                                            self.accumulate_live_dirty(rect);
-                                            self.navigator_dirty_rects.push(rect);
-                                        }
+                                    for rect in touched.into_values() {
+                                        self.accumulate_live_dirty(rect);
+                                        self.navigator_dirty_rects.push(rect);
                                     }
                                     self.thumbnails_dirty = true;
                                 }
@@ -28975,7 +28958,7 @@ impl StudioController {
             return false;
         }
         let dabs = std::mem::take(&mut self.gpu_wet_mix_pending_dabs);
-        let pending_tiles = self.collect_pending_gpu_wet_mix_tiles(&dabs);
+        let pending_tiles = self.collect_pending_gpu_wet_mix_tiles(&dabs, true);
         if let Some(session) = &mut self.gpu_wet_mix_session {
             for tile in pending_tiles {
                 session.ensure_tile_uploaded_with_encoder(
@@ -29005,7 +28988,7 @@ impl StudioController {
             return false;
         }
         let dabs = std::mem::take(&mut self.gpu_wet_mix_pending_dabs);
-        let pending_tiles = self.collect_pending_gpu_wet_mix_tiles(&dabs);
+        let pending_tiles = self.collect_pending_gpu_wet_mix_tiles(&dabs, true);
         if let Some(session) = &mut self.gpu_wet_mix_session {
             for tile in pending_tiles {
                 session.ensure_tile_uploaded(
@@ -29074,7 +29057,6 @@ impl StudioController {
         self.gpu_live_stroke_clear_pending = true;
         self.gpu_wet_mix_session = None;
         self.gpu_wet_mix_pending_dabs.clear();
-        self.gpu_wet_mix_touched.clear();
         self.gpu_wet_mix_layer = None;
         self.gpu_wet_mix_seed_snapshot = None;
         self.gpu_wet_mix_baseline.clear();
@@ -30204,8 +30186,8 @@ impl StudioController {
         {
             return false;
         }
-        // Small fringed strokes update a tight CPU rectangle more cheaply than
-        // dispatching a full-tile preview. Choose once, before pressure scales dabs.
+        // Small fringed strokes stay on CPU to avoid GPU tile setup and readback.
+        // Choose once at pen-down, before pressure scales individual dabs.
         const FRINGE_GPU_MIN_RADIUS: f32 = 48.0;
         self.is_top_normal_raster_layer(snap, true)
             && (self.brush_radius >= FRINGE_GPU_MIN_RADIUS
@@ -30232,7 +30214,6 @@ impl StudioController {
         self.smudge_state = SmudgeState::new();
         self.clear_live_media_state();
         self.gpu_wet_mix_pending_dabs.clear();
-        self.gpu_wet_mix_touched.clear();
         self.gpu_wet_mix_layer = None;
         self.gpu_wet_mix_seed_snapshot = None;
         // CPU, GPU and trajectory recording use the same pen-down snapshot.
@@ -30336,8 +30317,12 @@ impl StudioController {
         }
     }
 
-    fn collect_pending_gpu_wet_mix_tiles(&mut self, dabs: &[BrushDab]) -> Vec<PendingWetMixTile> {
-        let Some(session) = &self.gpu_wet_mix_session else {
+    fn collect_pending_gpu_wet_mix_tiles(
+        &mut self,
+        dabs: &[BrushDab],
+        preview: bool,
+    ) -> Vec<PendingWetMixTile> {
+        let Some(session) = &mut self.gpu_wet_mix_session else {
             return Vec::new();
         };
         let target_layer = self.gpu_wet_mix_layer.unwrap_or(self.active_layer);
@@ -30345,7 +30330,9 @@ impl StudioController {
         let grid_h = self.canvas_h.div_ceil(TILE_SIZE) as i32;
         let mut missing = Vec::new();
         let mut seen = HashSet::new();
-        let fringe = session.has_watercolor_fringe();
+        // Trailing dabs are committed without a preview blit. Only the brush
+        // needs its normal working tiles and optional all-layer sample source.
+        let fringe = preview && session.has_watercolor_fringe();
         for dab in dabs {
             // Dab bounds already include a pixel for the visible edge. Reading
             // that edge needs one more pixel, which must never enter the patch.
@@ -30363,7 +30350,7 @@ impl StudioController {
                     let coord = TileCoord { x: tx, y: ty };
                     if (x0..=x1).contains(&tx)
                         && (y0..=y1).contains(&ty)
-                        && !self.gpu_wet_mix_touched.insert(coord)
+                        && !session.track_dab_damage(coord, dab, self.committed_dirty)
                     {
                         continue;
                     }
@@ -30388,16 +30375,17 @@ impl StudioController {
             .and_then(|n| n.tiles())
             .cloned()
             .unwrap_or_default();
-        let has_layers_below = snap
-            .node(snap.root_id)
-            .map(|root| {
-                root.children
-                    .iter()
-                    .take_while(|&&id| id != target_layer)
-                    .filter_map(|id| snap.node(*id))
-                    .any(|n| n.visible && n.opacity > 0.0)
-            })
-            .unwrap_or(false);
+        let has_layers_below = preview
+            && snap
+                .node(snap.root_id)
+                .map(|root| {
+                    root.children
+                        .iter()
+                        .take_while(|&&id| id != target_layer)
+                        .filter_map(|id| snap.node(*id))
+                        .any(|n| n.visible && n.opacity > 0.0)
+                })
+                .unwrap_or(false);
         let pool = self.router.store().pool();
         let sample_all = self.stroke_mix_sample_all;
 

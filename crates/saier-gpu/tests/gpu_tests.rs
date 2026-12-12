@@ -1668,6 +1668,32 @@ fn wet_mix_fringe_reads_adjacent_pages_without_changing_raw_paint() {
     // White over transparent darkens to linear 0.35 (sRGB 160) only on the inside.
     assert!(red(255, 160).abs_diff(160) <= 2);
     assert_eq!(red(254, 160), 255);
+
+    // Seed a contrasting background. A clipped blit must update both sides
+    // of the seam while leaving pixels outside the dab envelope untouched.
+    let uniforms = centered_uniforms(w, h, w, h, 1., 0.);
+    let black = [0, 0, 0, 255].repeat((w * h) as usize);
+    let _ = renderer.render_committed_offscreen_for_test(
+        &engine.device,
+        &engine.queue,
+        &black,
+        None,
+        &uniforms,
+        w,
+        h,
+    );
+    for x in 0..2 {
+        assert!(session.track_dab_damage(TileCoord { x, y: 0 }, &dab, false));
+    }
+    renderer.apply_wet_mix_for_test(&engine.device, &engine.queue, &mut session, &[dab]);
+    let (cropped, _) =
+        renderer.render_existing_offscreen_for_test(&engine.device, &engine.queue, &uniforms, w, h);
+    let at = |x: usize, y: usize| cropped[(y * w as usize + x) * 4];
+    assert_eq!(at(255, 71), 255);
+    assert_eq!(at(256, 71), 255);
+    assert_eq!(at(243, 80), 0);
+    assert_eq!(at(267, 80), 0);
+    assert_eq!(at(255, 92), 0);
     let (tiles, _) = session.finish_and_readback().unwrap();
     let (_, raw) = tiles.iter().find(|(coord, _)| coord.x == 0).unwrap();
     assert_eq!(raw.get_pixel(255, 160), [u16::MAX; 4]);
@@ -1701,7 +1727,9 @@ fn gpu_wet_mix_grows_past_64_tiles_without_validation_error() {
         'outer: for ty in 0..9i32 {
             for tx in 0..8i32 {
                 let coord = TileCoord { x: tx, y: ty };
-                let active = TileBuffer::new_empty();
+                let mut active = TileBuffer::new_empty();
+                // Tile centres are outside the dab, even on the four adjacent pages.
+                active.set_pixel(128, 128, [tx as u16, ty as u16, 0, u16::MAX]);
                 let sample = sample_all.then(TileBuffer::new_empty);
                 assert!(
                     session.ensure_tile_uploaded(
@@ -1730,6 +1758,13 @@ fn gpu_wet_mix_grows_past_64_tiles_without_validation_error() {
         }]);
         let (out_tiles, _) = session.finish_and_readback().unwrap();
         assert_eq!(out_tiles.len(), uploaded);
+        for (coord, tile) in out_tiles {
+            assert_eq!(
+                tile.get_pixel(128, 128),
+                [coord.x as u16, coord.y as u16, 0, u16::MAX],
+                "lost tile {coord:?} during growth (sample_all={sample_all})"
+            );
+        }
     }
 }
 

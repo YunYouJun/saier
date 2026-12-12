@@ -548,11 +548,12 @@ fn blit_wet_mix_to_committed(@builtin(global_invocation_id) gid: vec3<u32>) {
     let tx = entry.x;
     let ty = entry.y;
     let slot = entry.z;
-    let lx = gid.x;
-    let ly = gid.y;
-    if (lx >= 256u || ly >= 256u) {
+    let bounds = entry.w;
+    if (gid.x > ((bounds >> 16u) & 255u) || gid.y > (bounds >> 24u)) {
         return;
     }
+    let lx = (bounds & 255u) + gid.x;
+    let ly = ((bounds >> 8u) & 255u) + gid.y;
     let doc_x = tx * 256u + lx;
     let doc_y = ty * 256u + ly;
     if (doc_x >= params.canvas_size.x || doc_y >= params.canvas_size.y) {

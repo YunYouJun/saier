@@ -4,7 +4,7 @@ use crate::color::{encoded_to_linear_gamut, linear_to_encoded_gamut};
 use crate::node::{AdjustmentSpec, NodeContent, SceneNode};
 use crate::snapshot::DocumentSnapshot;
 use crate::tile::{
-    linear_to_srgb_f32, linear_to_srgb_u8, srgb_to_linear_f32, srgb_u8_to_linear, u16_to_f32,
+    linear_to_srgb_encoder, linear_to_srgb_f32, srgb_to_linear_f32, srgb_u8_to_linear, u16_to_f32,
     TileBuffer, TilePool, TileSource, MEDIA_CH_GLOSS, MEDIA_CH_HEIGHT,
 };
 use crate::types::{
@@ -229,23 +229,27 @@ fn linear_acc_to_srgb_into(
     grid_step_px: Option<u32>,
     out: &mut [u8],
 ) {
+    let encode = linear_to_srgb_encoder();
+    let rgba = |[r, g, b, a]: [f32; 4]| {
+        let alpha = a.clamp(0.0, 1.0);
+        if alpha > 1e-6 {
+            let inv_a = 1.0 / alpha;
+            [
+                encode(r * inv_a),
+                encode(g * inv_a),
+                encode(b * inv_a),
+                (alpha * 255.0 + 0.5) as u8,
+            ]
+        } else {
+            [0; 4]
+        }
+    };
+    let (out_chunks, _) = out.as_chunks_mut::<4>();
+    let pixels = linear_acc.iter().copied().zip(out_chunks);
     if let Some(step) = grid_step_px.filter(|&s| s > 0) {
         let width = roi.width;
-        let (out_chunks, _) = out.as_chunks_mut::<4>();
-        for (idx, (&px, dst)) in linear_acc.iter().zip(out_chunks.iter_mut()).enumerate() {
-            let alpha = px[3].clamp(0.0, 1.0);
-            let (mut r, mut g, mut b, mut a) = if alpha > 1e-6 {
-                let inv_a = 1.0 / alpha;
-                (
-                    linear_to_srgb_u8(px[0] * inv_a),
-                    linear_to_srgb_u8(px[1] * inv_a),
-                    linear_to_srgb_u8(px[2] * inv_a),
-                    (alpha * 255.0 + 0.5) as u8,
-                )
-            } else {
-                (0, 0, 0, 0)
-            };
-
+        for (idx, (px, dst)) in pixels.enumerate() {
+            let [mut r, mut g, mut b, mut a] = rgba(px);
             let local_x = (idx as u32) % width;
             let local_y = (idx as u32) / width;
             let doc_x = roi.x + local_x;
@@ -257,27 +261,11 @@ fn linear_acc_to_srgb_into(
                 a = a.max(128);
             }
 
-            dst[0] = r;
-            dst[1] = g;
-            dst[2] = b;
-            dst[3] = a;
+            *dst = [r, g, b, a];
         }
     } else {
-        let (out_chunks, _) = out.as_chunks_mut::<4>();
-        for (&px, dst) in linear_acc.iter().zip(out_chunks.iter_mut()) {
-            let alpha = px[3].clamp(0.0, 1.0);
-            if alpha > 1e-6 {
-                let inv_a = 1.0 / alpha;
-                dst[0] = linear_to_srgb_u8(px[0] * inv_a);
-                dst[1] = linear_to_srgb_u8(px[1] * inv_a);
-                dst[2] = linear_to_srgb_u8(px[2] * inv_a);
-                dst[3] = (alpha * 255.0 + 0.5) as u8;
-            } else {
-                dst[0] = 0;
-                dst[1] = 0;
-                dst[2] = 0;
-                dst[3] = 0;
-            }
+        for (px, dst) in pixels {
+            *dst = rgba(px);
         }
     }
 }
@@ -2205,4 +2193,40 @@ fn set_sat(c: [f32; 3], s: f32) -> [f32; 3] {
     }
     out[min_i] = 0.0;
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tile::f32_to_u16;
+
+    #[test]
+    fn batch_srgb_conversion_preserves_every_linear_level_and_grid_pixels() {
+        let linear: Vec<_> = (0..=u16::MAX)
+            .map(|v| [u16_to_f32(v) * 0.5, -0.1, 0.75, 0.5])
+            .collect();
+        // Place the entire region between grid lines to exercise both conversion loops.
+        let roi = RectU32::new(1, 1, 256, 256);
+        let mut out = vec![0; linear.len() * 4];
+        for grid in [None, Some(512)] {
+            out.fill(0);
+            linear_acc_to_srgb_into(&linear, roi, grid, &mut out);
+            for (level, &pixel) in (0..=u16::MAX).zip(out.as_chunks::<4>().0) {
+                let value = u16_to_f32(level);
+                assert_eq!(f32_to_u16(value), level);
+                let red = (linear_to_srgb_f32(value) * 255.0).round() as u8;
+                assert_eq!(pixel, [red, 0, 255, 128], "level {level}");
+            }
+        }
+    }
+
+    #[test]
+    fn linear_quantization_saturates_and_rounds_to_nearest() {
+        for value in [f32::NEG_INFINITY, -1.0, f32::NAN] {
+            assert_eq!(f32_to_u16(value), 0);
+        }
+        assert_eq!(f32_to_u16(0.5), 32768);
+        assert_eq!(f32_to_u16(1.25), u16::MAX);
+        assert_eq!(f32_to_u16(f32::INFINITY), u16::MAX);
+    }
 }

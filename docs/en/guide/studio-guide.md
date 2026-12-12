@@ -39,6 +39,14 @@ Saier Studio lets you switch between **4 built-in shortcut presets** (`KeymapPre
 | Free Transform / Select All / Deselect                        | `⌘T` / `Ctrl+T`, `⌘A` / `Ctrl+A`, `⌘D` / `Ctrl+D` |
 | Immersive Pure Canvas / Toggle Left & Right Docks             | `Tab` / `F5` · `F6`                               |
 
+## Straighten the Canvas and Find Operations
+
+To straighten the canvas, press the default key `R` while the canvas has focus or click `0°` in the Navigator. In the native macOS app, you can also choose **View → Reset Rotation**. Press `⌘1` in the native app to fit and center the canvas as well.
+
+In the native macOS app, open the **Operation Assistant** with `⌘K`, the toolbar question mark, or the Help menu. Type “How do I straighten my canvas?” to find the menu item and shortcut, or click **Run** to reset the angle. The same assistant covers fitting the view, actual pixels, mirroring, the reference grid, importing an image as a layer, and exporting PNG or PSD files.
+
+Local search works offline. For more conversational phrasing, use **Configure DeepSeek** to store your API key in Keychain, then click **Ask DeepSeek**. Saier sends the current question and its built-in operation catalog to DeepSeek Flash to find matching entries. Review the steps in the results or use an available action button.
+
 ---
 
 ## Incremental `.saier` Projects, 60s Autosave, PSD & `.sai2` Read-Only Import

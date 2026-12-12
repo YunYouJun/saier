@@ -1403,6 +1403,7 @@ final class StudioModel {
     var showResizeSheet: Bool = false
     var showBlenderPopover: Bool = false
     var showQuickAccessMenu: Bool = false
+    var showOperationAssistant: Bool = false
     var showSaveWorkspaceSheet: Bool = false
     var showAiCleanupSheet: Bool = false
     var layerSearchQuery: String = "" {
@@ -2032,13 +2033,13 @@ final class StudioModel {
 
     func undo() { dispatch(["type": "undo"]) }
     func redo() { dispatch(["type": "redo"]) }
-    func resetView() { dispatch(["type": "reset_view"]) }
+    @discardableResult func resetView() -> Bool { dispatch(["type": "reset_view"]) }
     func zoomBy(_ factor: Float) { dispatch(["type": "zoom_by", "factor": factor]) }
-    func zoomActualPixels() { dispatch(["type": "zoom_actual_pixels"]) }
-    func toggleFlipHorizontal() { dispatch(["type": "toggle_flip_horizontal"]) }
+    @discardableResult func zoomActualPixels() -> Bool { dispatch(["type": "zoom_actual_pixels"]) }
+    @discardableResult func toggleFlipHorizontal() -> Bool { dispatch(["type": "toggle_flip_horizontal"]) }
     func rotateByDeg(_ deg: Float) { dispatch(["type": "rotate_by_deg", "deg": deg]) }
-    func resetRotation() { dispatch(["type": "reset_rotation"]) }
-    func toggleGrid() { dispatch(["type": "toggle_grid"]) }
+    @discardableResult func resetRotation() -> Bool { dispatch(["type": "reset_rotation"]) }
+    @discardableResult func toggleGrid() -> Bool { dispatch(["type": "toggle_grid"]) }
     func toggleTheme() { dispatch(["type": "toggle_theme"]) }
     func setThemeMode(_ mode: String) {
         Self.syncAppAppearance(for: mode)

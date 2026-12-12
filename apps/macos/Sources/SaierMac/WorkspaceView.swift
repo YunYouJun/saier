@@ -334,6 +334,14 @@ struct WorkspaceView: View {
                 }
 
                 ToolbarItemGroup(placement: .primaryAction) {
+                    Button {
+                        model.showOperationAssistant = true
+                    } label: {
+                        Image(systemName: "questionmark.circle")
+                    }
+                    .help(L10n.pick(isZh, "操作助手 (⌘K)", "Operation Assistant (⌘K)"))
+                    .accessibilityLabel(OperationAssistantView.title(isZh: isZh))
+
                     Toggle(
                         isOn: $model.showFilterPanel
                     ) {
@@ -600,6 +608,9 @@ struct WorkspaceView: View {
         }
         .sheet(isPresented: $model.showAiCleanupSheet) {
             AiCleanupSheet(model: model)
+        }
+        .sheet(isPresented: $model.showOperationAssistant) {
+            OperationAssistantView(model: model)
         }
         .onChange(of: snap.workspaceLayout) { _, _ in
             if registry.activeModel === model {

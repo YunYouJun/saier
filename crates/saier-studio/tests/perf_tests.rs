@@ -592,6 +592,89 @@ fn gpu_wet_mix_4096_250px_meets_realtime_budget() {
     }
 }
 
+// Run alone to avoid other GPU tests skewing the percentiles:
+// SAIER_DISABLE_PREFS=1 cargo test -p saier-studio --test perf_tests gpu_wet_mix_short_strokes -- --ignored --nocapture
+#[test]
+#[ignore = "isolated GPU latency benchmark"]
+fn gpu_wet_mix_short_strokes() {
+    use saier_gpu::{GpuConfig, GpuEngine};
+    use std::sync::Arc;
+    use StudioAction as A;
+
+    let engine = Arc::new(GpuEngine::new_headless(GpuConfig::default()).expect("GPU required"));
+    let mut renderer = engine
+        .create_present_renderer(wgpu::TextureFormat::Bgra8UnormSrgb, 4096, 4096)
+        .unwrap();
+    let set = |c: &mut StudioController, a| c.apply_action(a, 1440., 900.);
+    for fringe in [0., 0.75] {
+        let mut ctrl = StudioController::new();
+        set(
+            &mut ctrl,
+            A::NewCanvas {
+                width: 4096,
+                height: 4096,
+            },
+        );
+        ctrl.set_gpu_engine(engine.clone());
+        ctrl.set_gpu_live_stroke_enabled(true);
+        set(
+            &mut ctrl,
+            A::SelectBuiltinBrushPreset("sai_watercolor_blend".into()),
+        );
+        set(&mut ctrl, A::SetRadius(125.));
+        set(&mut ctrl, A::SetColor([0.2, 0.55, 0.85, 1.]));
+        let id = ctrl.view_model().active_layer.unwrap().id;
+        set(&mut ctrl, A::SetLayerWatercolorFringe { id, fringe });
+        ctrl.sync_committed_cache_full().unwrap();
+
+        let mut samples = Vec::new();
+        for i in 0..36 {
+            let x = 1024. + (i / 3) as f32 * 128.;
+            let y = 768. + (i % 3) as f32 * 192.;
+            let t = i as f64 * 500.;
+            let [sx, sy] = ctrl.doc_to_screen(x, y);
+            let start = Instant::now();
+            ctrl.begin_pointer(sx, sy, 0.62, t);
+            assert!(ctrl.is_gpu_wet_mix_active());
+            for k in 1..=4 {
+                let [sx, sy] = ctrl.doc_to_screen(x + k as f32 * 24., y + k as f32 * 10.);
+                ctrl.move_pointer(sx, sy, 0.68, t + k as f64 * 4.);
+            }
+            assert!(ctrl.record_gpu_wet_mix_offscreen_for_test(
+                &mut renderer,
+                &engine.device,
+                &engine.queue
+            ));
+            // Exclude preview work from the pen-up interval.
+            engine
+                .device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .unwrap();
+            let up = Instant::now();
+            ctrl.end_pointer();
+            let commit = up.elapsed();
+            std::hint::black_box(ctrl.flush_live_dirty_rects());
+            let pen_up = up.elapsed();
+            samples.push([commit, pen_up - commit, pen_up, start.elapsed()]);
+        }
+        assert!(ctrl.committed_rgba_cache() == ctrl.composite_committed_rgba().unwrap());
+        for (column, name) in ["commit", "flush", "pen_up", "stroke"].iter().enumerate() {
+            let mut ms: Vec<_> = samples
+                .iter()
+                .map(|s| s[column].as_secs_f64() * 1000.)
+                .collect();
+            ms.sort_unstable_by(f64::total_cmp);
+            let n = ms.len();
+            let median = (ms[(n - 1) / 2] + ms[n / 2]) / 2.;
+            let p95 = ms[(n * 95).div_ceil(100) - 1];
+            println!("[perf] 4096² 250px fringe={fringe} {name} n={n} median={median:.3}ms p95={p95:.3}ms");
+        }
+    }
+}
+
 #[test]
 fn m6_03_8k_gpu_filter_liquify_and_mesh_warp_preview_benchmark() {
     use saier_gpu::{GpuConfig, GpuEngine, GpuError, PresentUniforms};

@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
@@ -27,7 +27,8 @@ const BELOW_TILE_BYTES: usize = TILE_PIXELS * 4;
 #[derive(Clone, Debug)]
 pub struct PendingWetMixTile {
     pub coord: TileCoord,
-    pub active_tile: Option<TileBuffer>,
+    /// Hold the immutable source until upload without copying its 512 KiB pixels.
+    pub active_tile: Option<Arc<TileBuffer>>,
     pub sample_tile: Option<TileBuffer>,
     pub below_rgba8: Option<Vec<u8>>,
 }
@@ -110,6 +111,8 @@ pub(crate) struct WetMixPipelines {
     blit_pipeline: wgpu::ComputePipeline,
     step_stride: usize,
     dummy_tex_view: wgpu::TextureView,
+    // At most one cleared pair per device (12 MiB). Concurrent strokes never wait.
+    tile_cache: Mutex<Option<(wgpu::Buffer, wgpu::Buffer)>>,
 }
 
 impl WetMixPipelines {
@@ -375,6 +378,7 @@ impl WetMixPipelines {
             blit_pipeline,
             step_stride,
             dummy_tex_view,
+            tile_cache: Mutex::new(None),
         }
     }
 }
@@ -676,32 +680,29 @@ impl GpuWetMixSession {
         });
 
         let cap_slots = INITIAL_WET_MIX_SLOTS.min(max_slots);
-        let working_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("saier-wet-mix-working-tiles"),
-            size: (cap_slots as usize * WORKING_TILE_BYTES) as u64,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let below_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("saier-wet-mix-below-tiles"),
-            size: (cap_slots as usize * BELOW_TILE_BYTES) as u64,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let sample_buf = sample_all.then(|| {
+        let make_buffer = |label, tile_bytes: usize| {
             device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("saier-wet-mix-sample-tiles"),
-                size: (cap_slots as usize * WORKING_TILE_BYTES) as u64,
+                label: Some(label),
+                size: (cap_slots as usize * tile_bytes) as u64,
                 usage: wgpu::BufferUsages::STORAGE
                     | wgpu::BufferUsages::COPY_DST
                     | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             })
+        };
+        let cached = pipelines.tile_cache.try_lock().ok().and_then(|mut cache| {
+            cache.take().filter(|(working, _)| {
+                working.size() == (cap_slots as usize * WORKING_TILE_BYTES) as u64
+            })
         });
+        let (working_buf, below_buf) = cached.unwrap_or_else(|| {
+            (
+                make_buffer("saier-wet-mix-working-tiles", WORKING_TILE_BYTES),
+                make_buffer("saier-wet-mix-below-tiles", BELOW_TILE_BYTES),
+            )
+        });
+        let sample_buf =
+            sample_all.then(|| make_buffer("saier-wet-mix-sample-tiles", WORKING_TILE_BYTES));
 
         let blit_list_cap = MAX_WET_MIX_SLOTS as usize;
         let blit_list_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1074,7 +1075,7 @@ impl GpuWetMixSession {
         let pt_idx = (coord.y as usize) * (self.grid_w as usize) + (coord.x as usize);
 
         // Slots are append-only and growth copies only the occupied prefix.
-        // Fresh wgpu memory reads as zero, so empty inputs need no staging buffer.
+        // New and recycled buffers both start clear. Empty inputs require no upload.
         if let Some(tile) = active_tile {
             self.write_or_stage(
                 encoder.as_deref_mut(),
@@ -1494,27 +1495,25 @@ impl GpuWetMixSession {
         );
         self.step_used += dabs.len();
 
-        for (i, &(wg_x, wg_y)) in stamp_dispatches.iter().enumerate() {
-            let dyn_offset = ((step_base + i) * self.pipelines.step_stride) as u32;
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("saier-wet-mix-sample-pass"),
-                    timestamp_writes: None,
-                });
+        // Each dispatch has its own wgpu usage scope. Keep sample → stamp → sample
+        // ordered while sharing a single compute pass across the entire batch.
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("saier-wet-mix-dabs"),
+                timestamp_writes: None,
+            });
+            for (i, &(wg_x, wg_y)) in stamp_dispatches.iter().enumerate() {
+                let dyn_offset = ((step_base + i) * self.pipelines.step_stride) as u32;
                 pass.set_pipeline(&self.pipelines.sample_pipeline);
                 pass.set_bind_group(0, &self.bg_common, &[dyn_offset]);
                 pass.set_bind_group(1, &self.bg_sample, &[]);
                 pass.dispatch_workgroups(1, 1, 1);
-            }
-            if wg_x > 0 && wg_y > 0 {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("saier-wet-mix-stamp-pass"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.pipelines.stamp_pipeline);
-                pass.set_bind_group(0, &self.bg_common, &[dyn_offset]);
-                pass.set_bind_group(1, &self.bg_stamp, &[]);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
+                if wg_x > 0 && wg_y > 0 {
+                    pass.set_pipeline(&self.pipelines.stamp_pipeline);
+                    pass.set_bind_group(0, &self.bg_common, &[dyn_offset]);
+                    pass.set_bind_group(1, &self.bg_stamp, &[]);
+                    pass.dispatch_workgroups(wg_x, wg_y, 1);
+                }
             }
         }
 
@@ -1676,7 +1675,7 @@ impl GpuWetMixSession {
             let _ = self.ensure_tile_uploaded_with_encoder(
                 Some(&mut enc),
                 pt.coord,
-                pt.active_tile.as_ref(),
+                pt.active_tile.as_deref(),
                 pt.sample_tile.as_ref(),
                 pt.below_rgba8.as_deref(),
             );
@@ -1714,8 +1713,19 @@ impl GpuWetMixSession {
         });
 
         enc.copy_buffer_to_buffer(&self.wet_state_buf, 0, &state_readback, 0, state_bytes);
+        let recycle = self.cap_slots <= INITIAL_WET_MIX_SLOTS && tile_count > 0;
         if let Some(trb) = &tiles_readback {
             enc.copy_buffer_to_buffer(&self.working_buf, 0, trb, 0, tiles_bytes);
+            if recycle {
+                // Only occupied slots can be dirty. Clear after copying the finished paint
+                // and before publishing either buffer to another stroke.
+                enc.clear_buffer(&self.working_buf, 0, Some(tiles_bytes));
+                enc.clear_buffer(
+                    &self.below_buf,
+                    0,
+                    Some((tile_count * BELOW_TILE_BYTES) as u64),
+                );
+            }
         }
         self.queue.submit(Some(enc.finish()));
 
@@ -1775,6 +1785,11 @@ impl GpuWetMixSession {
             trb.unmap();
         }
 
+        if recycle {
+            if let Ok(mut cache) = self.pipelines.tile_cache.try_lock() {
+                *cache = Some((self.working_buf, self.below_buf));
+            }
+        }
         Ok((out_tiles, final_state))
     }
 

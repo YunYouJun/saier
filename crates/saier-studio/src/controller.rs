@@ -28964,7 +28964,7 @@ impl StudioController {
                 session.ensure_tile_uploaded_with_encoder(
                     Some(encoder),
                     tile.coord,
-                    tile.active_tile.as_ref(),
+                    tile.active_tile.as_deref(),
                     tile.sample_tile.as_ref(),
                     tile.below_rgba8.as_deref(),
                 );
@@ -28993,7 +28993,7 @@ impl StudioController {
             for tile in pending_tiles {
                 session.ensure_tile_uploaded(
                     tile.coord,
-                    tile.active_tile.as_ref(),
+                    tile.active_tile.as_deref(),
                     tile.sample_tile.as_ref(),
                     tile.below_rgba8.as_deref(),
                 );
@@ -30404,9 +30404,7 @@ impl StudioController {
 
             let before_tid = active_tiles.get(&coord).copied();
             self.gpu_wet_mix_baseline.entry(coord).or_insert(before_tid);
-            let active_tile = before_tid
-                .and_then(|tid| pool.get(tid))
-                .map(|arc_buf| (*arc_buf).clone());
+            let active_tile = before_tid.and_then(|tid| pool.get(tid));
 
             let sample_tile = if sample_all {
                 let mut buf = TileBuffer::new_empty();

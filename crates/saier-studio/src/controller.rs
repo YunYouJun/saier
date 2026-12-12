@@ -15417,13 +15417,13 @@ impl StudioController {
                         }
 
                         self.smudge_state = final_state;
-                        let mut deltas = Vec::new();
-                        for (coord, buf) in tiles {
+                        let mut deltas = Vec::with_capacity(tiles.len());
+                        for (coord, after) in self.router.store_mut().pool_mut().insert_tiles(tiles)
+                        {
                             let before = baseline
                                 .get(&coord)
                                 .copied()
                                 .unwrap_or_else(|| existing.get(&coord).copied());
-                            let after = self.router.store_mut().pool_mut().insert(buf);
                             if before != after {
                                 deltas.push(TileDelta {
                                     coord,

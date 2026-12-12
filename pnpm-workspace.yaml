@@ -1,64 +1,43 @@
-minimumReleaseAgeExclude:
-  - '@vue/language-core@3.3.7'
-  - vue-tsc@3.3.7
-  - '@yunlefun/auth@0.2.0'
-shellEmulator: true
+minimumReleaseAgeExcludePrune: true
+
 trustPolicy: no-downgrade
 trustPolicyExclude:
   # Required by workbox-build@7.4.1; pnpm 11 flags this prerelease as a provenance downgrade.
   - '@trickfilm400/rollup-plugin-off-main-thread@3.0.0-pre1'
-  # pnpm no-downgrade currently compares semver trust evidence across majors for this legacy transitive version.
-  - semver@6.3.1
+
+shellEmulator: true
+
 packages:
   - apps/mobile
   - docs
   - examples/*
   - packages/*
   - site
+
 overrides:
-  '@vue/compiler-core': 3.5.39
-  '@vue/compiler-dom': 3.5.39
-  '@vue/compiler-sfc': 3.5.39
-  '@vue/compiler-ssr': 3.5.39
-  '@vue/reactivity': 3.5.39
-  '@vue/runtime-core': 3.5.39
-  '@vue/runtime-dom': 3.5.39
-  '@vue/server-renderer': 3.5.39
-  '@vue/shared': 3.5.39
+  # UnoCSS and Vite DevTools share the optional DevFrame agent.
+  '@unocss/inspector@66.14.0>devframe': 1.4.0
+  '@vue/compiler-core': 3.5.47
+  '@vue/compiler-dom': 3.5.47
+  '@vue/compiler-sfc': 3.5.47
+  '@vue/compiler-ssr': 3.5.47
+  '@vue/reactivity': 3.5.47
+  '@vue/runtime-core': 3.5.47
+  '@vue/runtime-dom': 3.5.47
+  '@vue/server-renderer': 3.5.47
+  '@vue/shared': 3.5.47
+  # Keep build tools on patched dependency lines until their upstream ranges catch up.
+  css-what@7: ^8.1.0
+  micromark-extension-math@3>katex: ^0.19.1
+  oxfmt@0.35.0>tinypool: ^2.1.2
+  # Use the patched subset of the published PostCSS ^8.5.13 peer range.
+  postcss-normalize-url@7.0.3>postcss: ^8.5.23
+  readdir-glob@3>minimatch: ^11.0.8
+  tar@7: ^8.0.2
   typescript: 5.9.3
-  vue: 3.5.39
-catalog:
-  '@capacitor/core': ^8.4.1
-  '@capacitor/filesystem': ^8.1.2
-  '@capacitor/share': ^8.0.1
-  '@capacitor/status-bar': ^8.0.2
-  '@iconify-json/ph': ^1.2.2
-  '@iconify-json/ri': ^1.2.10
-  '@iconify-json/svg-spinners': ^1.2.4
-  '@shikijs/vitepress-twoslash': ^4.3.1
-  '@unocss/reset': ^66.7.5
-  '@vitejs/plugin-vue': ^6.0.7
-  '@vueuse/core': ^14.3.0
-  '@yunyoujun/docs': ^0.1.14
-  ag-psd: ^31.0.2
-  axios: ^1.18.1
-  consola: ^3.4.2
-  eslint: ^10.6.0
-  floating-vue: ^5.2.2
-  mitt: ^3.0.1
-  pinia: ^3.0.4
-  pixi.js: ^8.19.0
-  reka-ui: ^2.10.1
-  typescript: ^5.9.3
-  unbuild: ^3.6.1
-  unocss: ^66.7.5
-  unplugin-vue-components: ^32.1.0
-  vite: ^7.3.6
-  vite-plugin-vue-devtools: ^8.1.5
-  vitepress: ^2.0.0-alpha.18
-  vitepress-plugin-group-icons: ^1.7.5
-  vue: ^3.5.39
-  vue-tsc: ^3.3.7
+  vue: 3.5.47
+  workbox-build@7>glob: ^14.0.6
+
 allowBuilds:
   '@parcel/watcher': true
   '@swc/core': true
@@ -68,3 +47,36 @@ allowBuilds:
   msgpackr-extract: false
   simple-git-hooks: false
   vue-demi: true
+
+catalog:
+  '@capacitor/core': ^8.6.3
+  '@capacitor/filesystem': ^8.1.2
+  '@capacitor/share': ^8.0.1
+  '@capacitor/status-bar': ^8.0.2
+  '@iconify-json/ph': ^1.2.2
+  '@iconify-json/ri': ^1.2.10
+  '@iconify-json/svg-spinners': ^1.2.4
+  '@shikijs/vitepress-twoslash': ^4.3.1
+  '@unocss/reset': ^66.14.0
+  '@vitejs/plugin-vue': ^6.1.1
+  '@vueuse/core': ^14.4.0
+  '@yunyoujun/docs': ^0.1.14
+  ag-psd: ^31.0.2
+  axios: ^1.22.0
+  consola: ^3.4.2
+  eslint: ^10.16.0
+  floating-vue: ^5.2.2
+  mitt: ^3.0.1
+  pinia: ^3.0.4
+  pixi.js: ^8.19.0
+  reka-ui: ^2.10.1
+  typescript: ^5.9.3
+  unbuild: ^3.6.1
+  unocss: ^66.14.0
+  unplugin-vue-components: ^32.1.0
+  vite: ^8.4.2
+  vite-plugin-vue-devtools: ^8.2.1
+  vitepress: ^2.0.0-alpha.21
+  vitepress-plugin-group-icons: ^1.7.5
+  vue: ^3.5.47
+  vue-tsc: ^3.4.1

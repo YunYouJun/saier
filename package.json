@@ -77,12 +77,12 @@
     "release:beta": "bumpp --preid beta"
   },
   "devDependencies": {
-    "@antfu/eslint-config": "^9.1.0",
+    "@antfu/eslint-config": "^9.5.1",
     "@playwright/test": "^1.61.1",
     "@types/node": "26.0.1",
     "@types/wicg-file-system-access": "2023.10.7",
     "@vitejs/plugin-vue": "catalog:",
-    "@vitest/browser-playwright": "4.1.10",
+    "@vitest/browser-playwright": "4.1.12",
     "bumpp": "^11.1.0",
     "consola": "catalog:",
     "eslint": "catalog:",
@@ -91,7 +91,7 @@
     "simple-git-hooks": "^2.13.1",
     "typescript": "catalog:",
     "unocss": "catalog:",
-    "vitest": "^4.1.10"
+    "vitest": "^4.1.12"
   },
   "simple-git-hooks": {
     "pre-commit": "pnpm lint-staged"

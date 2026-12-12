@@ -44,11 +44,11 @@
     "publish:beta": "pnpm publish --access public --tag beta"
   },
   "dependencies": {
-    "@ctrl/tinycolor": "^4.2.0",
+    "@ctrl/tinycolor": "^4.3.2",
     "@saier/core": "workspace:*",
     "@saier/pixi": "workspace:*",
     "consola": "catalog:",
-    "hotkeys-js": "^4.0.4",
+    "hotkeys-js": "^4.1.4",
     "mitt": "catalog:",
     "pixi.js": "catalog:"
   },

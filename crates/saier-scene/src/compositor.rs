@@ -4,7 +4,7 @@ use crate::color::{encoded_to_linear_gamut, linear_to_encoded_gamut};
 use crate::node::{AdjustmentSpec, NodeContent, SceneNode};
 use crate::snapshot::DocumentSnapshot;
 use crate::tile::{
-    linear_to_srgb_f32, linear_to_srgb_u8, srgb_to_linear_f32, srgb_u8_to_linear, u16_to_f32,
+    linear_to_srgb_encoder, linear_to_srgb_f32, srgb_to_linear_f32, srgb_u8_to_linear, u16_to_f32,
     TileBuffer, TilePool, TileSource, MEDIA_CH_GLOSS, MEDIA_CH_HEIGHT,
 };
 use crate::types::{
@@ -199,18 +199,26 @@ fn composite_child_slice_rgba8<T: TileSource + Sync>(
         }
     }
 
-    let mut linear_acc = vec![[0.0_f32; 4]; pixel_count];
+    // The tiled overview requests thousands of independent 1x1 samples.
+    let mut single = [[0.0_f32; 4]];
+    let mut heap;
+    let linear_acc = if pixel_count == 1 {
+        &mut single[..]
+    } else {
+        heap = vec![[0.0_f32; 4]; pixel_count];
+        &mut heap[..]
+    };
     composite_child_slice(
         snapshot,
         pool,
         child_ids,
         roi,
-        &mut linear_acc,
+        linear_acc,
         layer_override,
         mask_override,
         media_override,
     );
-    linear_acc_to_srgb_into(&linear_acc, roi, grid_step_px, &mut out);
+    linear_acc_to_srgb_into(linear_acc, roi, grid_step_px, &mut out);
     out
 }
 
@@ -221,23 +229,27 @@ fn linear_acc_to_srgb_into(
     grid_step_px: Option<u32>,
     out: &mut [u8],
 ) {
+    let encode = linear_to_srgb_encoder();
+    let rgba = |[r, g, b, a]: [f32; 4]| {
+        let alpha = a.clamp(0.0, 1.0);
+        if alpha > 1e-6 {
+            let inv_a = 1.0 / alpha;
+            [
+                encode(r * inv_a),
+                encode(g * inv_a),
+                encode(b * inv_a),
+                (alpha * 255.0 + 0.5) as u8,
+            ]
+        } else {
+            [0; 4]
+        }
+    };
+    let (out_chunks, _) = out.as_chunks_mut::<4>();
+    let pixels = linear_acc.iter().copied().zip(out_chunks);
     if let Some(step) = grid_step_px.filter(|&s| s > 0) {
         let width = roi.width;
-        let (out_chunks, _) = out.as_chunks_mut::<4>();
-        for (idx, (&px, dst)) in linear_acc.iter().zip(out_chunks.iter_mut()).enumerate() {
-            let alpha = px[3].clamp(0.0, 1.0);
-            let (mut r, mut g, mut b, mut a) = if alpha > 1e-6 {
-                let inv_a = 1.0 / alpha;
-                (
-                    linear_to_srgb_u8(px[0] * inv_a),
-                    linear_to_srgb_u8(px[1] * inv_a),
-                    linear_to_srgb_u8(px[2] * inv_a),
-                    (alpha * 255.0 + 0.5) as u8,
-                )
-            } else {
-                (0, 0, 0, 0)
-            };
-
+        for (idx, (px, dst)) in pixels.enumerate() {
+            let [mut r, mut g, mut b, mut a] = rgba(px);
             let local_x = (idx as u32) % width;
             let local_y = (idx as u32) / width;
             let doc_x = roi.x + local_x;
@@ -249,27 +261,11 @@ fn linear_acc_to_srgb_into(
                 a = a.max(128);
             }
 
-            dst[0] = r;
-            dst[1] = g;
-            dst[2] = b;
-            dst[3] = a;
+            *dst = [r, g, b, a];
         }
     } else {
-        let (out_chunks, _) = out.as_chunks_mut::<4>();
-        for (&px, dst) in linear_acc.iter().zip(out_chunks.iter_mut()) {
-            let alpha = px[3].clamp(0.0, 1.0);
-            if alpha > 1e-6 {
-                let inv_a = 1.0 / alpha;
-                dst[0] = linear_to_srgb_u8(px[0] * inv_a);
-                dst[1] = linear_to_srgb_u8(px[1] * inv_a);
-                dst[2] = linear_to_srgb_u8(px[2] * inv_a);
-                dst[3] = (alpha * 255.0 + 0.5) as u8;
-            } else {
-                dst[0] = 0;
-                dst[1] = 0;
-                dst[2] = 0;
-                dst[3] = 0;
-            }
+        for (px, dst) in pixels {
+            *dst = rgba(px);
         }
     }
 }
@@ -825,23 +821,30 @@ fn render_node_linear<T: TileSource>(
     mask_override: Option<LayerTileOverride<'_>>,
     media_override: Option<LayerTileOverride<'_>>,
 ) -> Vec<[f32; 4]> {
-    let pixel_count = (roi.width as usize) * (roi.height as usize);
-    let mut buf = vec![[0.0_f32; 4]; pixel_count];
     let opacity = node.opacity.clamp(0.0, 1.0);
     if !node.visible || opacity <= 0.0 {
-        return buf;
+        return vec![[0.0; 4]; roi.width as usize * roi.height as usize];
     }
 
+    // Read through the same transforms, child stack and live overrides on both
+    // sides of a tile or parallel band. Only the canvas edge clamps neighbours.
+    let fringe = node.watercolor_fringe > 0.001;
+    let sample_roi = if fringe {
+        roi.with_pixel_border(snapshot.canvas_size)
+    } else {
+        roi
+    };
+    let mut buf = vec![[0.0; 4]; sample_roi.width as usize * sample_roi.height as usize];
     if let Some(tiles) = node.tiles() {
         let override_tiles = layer_override.and_then(|(oid, map)| (oid == node.id).then_some(map));
         if node.transform.is_identity() {
-            sample_tiles_into_roi(tiles, override_tiles, pool, roi, opacity, &mut buf);
+            sample_tiles_into_roi(tiles, override_tiles, pool, sample_roi, opacity, &mut buf);
         } else {
             sample_tiles_transformed_into_roi(
                 tiles,
                 override_tiles,
                 pool,
-                roi,
+                sample_roi,
                 opacity,
                 node.transform,
                 &mut buf,
@@ -852,7 +855,7 @@ fn render_node_linear<T: TileSource>(
             snapshot,
             pool,
             node.id,
-            roi,
+            sample_roi,
             &mut buf,
             layer_override,
             mask_override,
@@ -868,13 +871,8 @@ fn render_node_linear<T: TileSource>(
         }
     }
 
-    if node.watercolor_fringe > 0.001 {
-        apply_watercolor_fringe(
-            &mut buf,
-            roi.width as usize,
-            roi.height as usize,
-            node.watercolor_fringe.clamp(0.0, 1.0),
-        );
+    if fringe {
+        apply_watercolor_fringe(&mut buf, sample_roi, roi, node.watercolor_fringe.min(1.0));
     }
 
     if let Some(tex) = &node.paper_texture {
@@ -1493,27 +1491,29 @@ fn apply_layer_paper_texture(
     }
 }
 
-fn apply_watercolor_fringe(buf: &mut [[f32; 4]], width: usize, height: usize, fringe: f32) {
-    if width < 2 || height < 2 || fringe <= 0.001 {
-        return;
-    }
-    let alphas: Vec<f32> = buf.iter().map(|p| p[3]).collect();
+fn apply_watercolor_fringe(buf: &mut Vec<[f32; 4]>, sampled: RectU32, roi: RectU32, fringe: f32) {
+    let stride = sampled.width as usize;
+    let x0 = (roi.x - sampled.x) as usize;
+    let y0 = (roi.y - sampled.y) as usize;
+    let width = roi.width as usize;
+    let height = roi.height as usize;
     let strength = fringe * 0.65;
-    for y in 0..height {
-        let y_up = y.saturating_sub(1);
-        let y_dn = (y + 1).min(height - 1);
-        for x in 0..width {
-            let idx = y * width + x;
-            let a = alphas[idx];
+    // Alpha is immutable during shading. Read it in place instead of allocating
+    // a second full-size plane, even for a single-pixel navigator sample.
+    for y in y0..y0 + height {
+        let up = y.saturating_sub(1) * stride;
+        let down = (y + 1).min(sampled.height as usize - 1) * stride;
+        let row = y * stride;
+        for x in x0..x0 + width {
+            let idx = row + x;
+            let a = buf[idx][3];
             if a <= 1e-4 {
                 continue;
             }
-            let x_lt = x.saturating_sub(1);
-            let x_rt = (x + 1).min(width - 1);
-            let neighbor_min = alphas[y * width + x_lt]
-                .min(alphas[y * width + x_rt])
-                .min(alphas[y_up * width + x])
-                .min(alphas[y_dn * width + x]);
+            let neighbor_min = buf[row + x.saturating_sub(1)][3]
+                .min(buf[row + (x + 1).min(stride - 1)][3])
+                .min(buf[up + x][3])
+                .min(buf[down + x][3]);
             let edge = (a - neighbor_min).clamp(0.0, 1.0);
             if edge > 1e-4 {
                 let darken = (1.0 - edge * strength).clamp(0.25, 1.0);
@@ -1522,6 +1522,13 @@ fn apply_watercolor_fringe(buf: &mut [[f32; 4]], width: usize, height: usize, fr
                 buf[idx][2] *= darken;
             }
         }
+    }
+    if sampled != roi {
+        for y in 0..height {
+            let start = (y0 + y) * stride + x0;
+            buf.copy_within(start..start + width, y * width);
+        }
+        buf.truncate(width * height);
     }
 }
 
@@ -2186,4 +2193,40 @@ fn set_sat(c: [f32; 3], s: f32) -> [f32; 3] {
     }
     out[min_i] = 0.0;
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tile::f32_to_u16;
+
+    #[test]
+    fn batch_srgb_conversion_preserves_every_linear_level_and_grid_pixels() {
+        let linear: Vec<_> = (0..=u16::MAX)
+            .map(|v| [u16_to_f32(v) * 0.5, -0.1, 0.75, 0.5])
+            .collect();
+        // Place the entire region between grid lines to exercise both conversion loops.
+        let roi = RectU32::new(1, 1, 256, 256);
+        let mut out = vec![0; linear.len() * 4];
+        for grid in [None, Some(512)] {
+            out.fill(0);
+            linear_acc_to_srgb_into(&linear, roi, grid, &mut out);
+            for (level, &pixel) in (0..=u16::MAX).zip(out.as_chunks::<4>().0) {
+                let value = u16_to_f32(level);
+                assert_eq!(f32_to_u16(value), level);
+                let red = (linear_to_srgb_f32(value) * 255.0).round() as u8;
+                assert_eq!(pixel, [red, 0, 255, 128], "level {level}");
+            }
+        }
+    }
+
+    #[test]
+    fn linear_quantization_saturates_and_rounds_to_nearest() {
+        for value in [f32::NEG_INFINITY, -1.0, f32::NAN] {
+            assert_eq!(f32_to_u16(value), 0);
+        }
+        assert_eq!(f32_to_u16(0.5), 32768);
+        assert_eq!(f32_to_u16(1.25), u16::MAX);
+        assert_eq!(f32_to_u16(f32::INFINITY), u16::MAX);
+    }
 }

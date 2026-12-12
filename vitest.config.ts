@@ -32,10 +32,6 @@ export default defineConfig({
   test: {
     projects: [
       {
-        plugins: [vue()],
-        resolve: {
-          alias,
-        },
         test: {
           name: 'node',
           environment: 'node',
@@ -50,11 +46,7 @@ export default defineConfig({
         },
       },
       {
-        plugins: [vue()],
         optimizeDeps: browserOptimizeDeps,
-        resolve: {
-          alias,
-        },
         test: {
           name: 'browser',
           include: browserTestFiles,

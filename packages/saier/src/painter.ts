@@ -2200,7 +2200,7 @@ function resolvePointerSource(source?: PainterPointerSource): PainterPointerSour
 
 function normalizeDocumentDimension(value: number): number {
   if (!Number.isFinite(value))
-    throw new Error('Document dimensions must be finite numbers')
+    throw new TypeError('Document dimensions must be finite numbers')
   const next = Math.round(value)
   if (next <= 0)
     throw new Error('Document dimensions must be positive')

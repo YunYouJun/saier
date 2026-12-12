@@ -481,7 +481,7 @@ async function validateReleaseInputs(params: {
   }
 
   if (typeof parsed.prerelease !== 'boolean')
-    throw new Error('Manifest prerelease flag must be a boolean')
+    throw new TypeError('Manifest prerelease flag must be a boolean')
   const expectedPrerelease = isPrereleaseVersion(tag)
   if (parsed.prerelease !== expectedPrerelease) {
     throw new Error(

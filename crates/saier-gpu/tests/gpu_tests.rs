@@ -1303,6 +1303,7 @@ fn gpu_wet_mix_session_matches_cpu_mixing_parity() {
         Err(err) => panic!("unexpected GPU init error: {err}"),
     };
 
+    eprintln!("Wet mixing adapter: {}", engine.adapter_name);
     // Pre-seed two adjacent tiles with red on left (0,0) and blue on right (1,0).
     let mut seed0 = TileBuffer::new_empty();
     let mut seed1 = TileBuffer::new_empty();
@@ -1350,6 +1351,7 @@ fn gpu_wet_mix_session_matches_cpu_mixing_parity() {
     };
     let stroke_dabs: Vec<BrushDab> = (0..12)
         .map(|i| BrushDab {
+            pressure: [0.2, 0.6, 1.0, 0.0][i % 4],
             x: 170.0 + (i as f32) * 14.0,
             y: 128.0 + (i as f32) * 2.0,
             radius: 44.0,
@@ -1370,49 +1372,77 @@ fn gpu_wet_mix_session_matches_cpu_mixing_parity() {
         .collect();
 
     // Case 1: Watercolor mixing crossing (0,0) -> (1,0) boundary.
-    let mut cpu_tiles = HashMap::new();
-    cpu_tiles.insert(TileCoord { x: 0, y: 0 }, seed0.clone());
-    cpu_tiles.insert(TileCoord { x: 1, y: 0 }, seed1.clone());
-    let mut cpu_state = SmudgeState::new();
-    for dab in &stroke_dabs {
-        apply_mixing_dab(
-            &mut cpu_tiles,
-            None,
-            &mut cpu_state,
-            &wc_config,
-            dab,
-            false,
-            None,
-            None,
-            Some(&tip),
-        );
-    }
+    for (pressure_color_load, pressure_blending, pressure_dilution) in
+        [(0.0, 0.0, 0.0), (1e-5, 2e-5, 3e-5), (0.85, 0.55, 0.3)]
+    {
+        let wc_config = SmudgeConfig {
+            pressure_color_load,
+            pressure_blending,
+            pressure_dilution,
+            ..wc_config
+        };
+        let mut cpu_tiles = HashMap::new();
+        cpu_tiles.insert(TileCoord { x: 0, y: 0 }, seed0.clone());
+        cpu_tiles.insert(TileCoord { x: 1, y: 0 }, seed1.clone());
+        let mut cpu_state = SmudgeState::new();
+        for dab in &stroke_dabs {
+            apply_mixing_dab(
+                &mut cpu_tiles,
+                None,
+                &mut cpu_state,
+                &wc_config,
+                dab,
+                false,
+                None,
+                None,
+                Some(&tip),
+            );
+        }
 
-    let mut gpu_session =
-        engine.begin_wet_mix_session(512, 256, wc_config, false, false, None, Some(&tip));
-    assert!(gpu_session.ensure_tile_uploaded(TileCoord { x: 0, y: 0 }, Some(&seed0), None, None));
-    assert!(gpu_session.ensure_tile_uploaded(TileCoord { x: 1, y: 0 }, Some(&seed1), None, None));
-    gpu_session.submit_dabs(&stroke_dabs[..6]);
-    gpu_session.submit_dabs(&stroke_dabs[6..]);
-    let (gpu_tiles_vec, gpu_state) = gpu_session.finish_and_readback().unwrap();
-    let gpu_tiles: HashMap<TileCoord, TileBuffer> = gpu_tiles_vec.into_iter().collect();
+        let run_batch = |batch_size| {
+            let mut session =
+                engine.begin_wet_mix_session(512, 256, wc_config, false, false, None, Some(&tip));
+            for (x, seed) in [(0, &seed0), (1, &seed1)] {
+                assert!(session.ensure_tile_uploaded(
+                    TileCoord { x, y: 0 },
+                    Some(seed),
+                    None,
+                    None
+                ));
+            }
+            for batch in stroke_dabs.chunks(batch_size) {
+                session.submit_dabs(batch);
+            }
+            session.finish_and_readback().unwrap()
+        };
+        // Each dab must sample the preceding stamp even when both are in one pass.
+        let (gpu_tiles_vec, gpu_state) = run_batch(6);
+        let (single_tiles, single_state) = run_batch(1);
+        assert_eq!(gpu_state.bucket_rgba, single_state.bucket_rgba);
+        assert_eq!(gpu_tiles_vec.len(), single_tiles.len());
+        for ((coord, batch), (single_coord, single)) in gpu_tiles_vec.iter().zip(&single_tiles) {
+            assert_eq!(coord, single_coord);
+            assert!(batch == single, "batch changed wet-mix pixels at {coord:?}");
+        }
+        let gpu_tiles: HashMap<TileCoord, TileBuffer> = gpu_tiles_vec.into_iter().collect();
 
-    assert!(gpu_state.initialized && cpu_state.initialized);
-    for ch in 0..4 {
-        assert!(
-            (gpu_state.bucket_rgba[ch] - cpu_state.bucket_rgba[ch]).abs() <= 0.02,
-            "bucket mismatch ch={ch}: cpu={:?} gpu={:?}",
-            cpu_state.bucket_rgba,
-            gpu_state.bucket_rgba
-        );
-    }
-    for coord in [TileCoord { x: 0, y: 0 }, TileCoord { x: 1, y: 0 }] {
-        assert_tile_parity(
-            &cpu_tiles[&coord],
-            &gpu_tiles[&coord],
-            768,
-            &format!("wet_mix_wc_{}_{}", coord.x, coord.y),
-        );
+        assert!(gpu_state.initialized && cpu_state.initialized);
+        for ch in 0..4 {
+            assert!(
+                (gpu_state.bucket_rgba[ch] - cpu_state.bucket_rgba[ch]).abs() <= 0.02,
+                "bucket mismatch ch={ch}: cpu={:?} gpu={:?}",
+                cpu_state.bucket_rgba,
+                gpu_state.bucket_rgba
+            );
+        }
+        for coord in [TileCoord { x: 0, y: 0 }, TileCoord { x: 1, y: 0 }] {
+            assert_tile_parity(
+                &cpu_tiles[&coord],
+                &gpu_tiles[&coord],
+                768,
+                &format!("wet_mix_wc_{}_{}", coord.x, coord.y),
+            );
+        }
     }
 
     // Case 2: Pure smudge with keep_opacity + sample_all = true.
@@ -1599,6 +1629,229 @@ fn present_renderer_textured_live_dab_and_wet_mix_blit_succeed() {
 }
 
 #[test]
+fn wet_mix_recycled_buffers_match_fresh_empty_paint_and_underlay() {
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => e,
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+    let size = TILE_SIZE;
+    let begin = || {
+        engine.begin_wet_mix_session(
+            size,
+            size,
+            SmudgeConfig::default(),
+            false,
+            false,
+            None,
+            None,
+        )
+    };
+    let coord = TileCoord { x: 0, y: 0 };
+    let mut painted = begin();
+    let active = fill_solid_tile([1., 0., 0., 1.]);
+    let below = [0, 0, 255, 255].repeat((size * size) as usize);
+    assert!(painted.ensure_tile_uploaded(coord, Some(&active), None, Some(&below)));
+    let (tiles, _) = painted.finish_and_readback().unwrap();
+    assert!(tiles[0].1 == active);
+
+    // Check out both sessions before either finishes. Only the first can reuse the pair.
+    let mut renderer = engine
+        .create_present_renderer(wgpu::TextureFormat::Bgra8UnormSrgb, size, size)
+        .unwrap();
+    let uniforms = centered_uniforms(size, size, size, size, 1., 0.);
+    let dab = BrushDab {
+        x: 96.,
+        y: 96.,
+        radius: 24.,
+        opacity: 1.,
+        ..Default::default()
+    };
+    let mut previews = Vec::new();
+    for mut session in [begin(), begin()] {
+        assert!(session.ensure_tile_uploaded(coord, None, None, None));
+        renderer.apply_wet_mix_for_test(&engine.device, &engine.queue, &mut session, &[dab]);
+        let (preview, _) = renderer.render_existing_offscreen_for_test(
+            &engine.device,
+            &engine.queue,
+            &uniforms,
+            size,
+            size,
+        );
+        previews.push(preview);
+        let (tiles, _) = session.finish_and_readback().unwrap();
+        assert!(tiles[0].1 == TileBuffer::new_empty());
+    }
+    assert!(
+        previews[0] == previews[1],
+        "previous underlay leaked into a later stroke"
+    );
+}
+
+#[test]
+fn wet_mix_tracked_rows_match_full_readback_with_tail_and_partial_bottom_tiles() {
+    use saier_gpu::PendingWetMixTile;
+
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => e,
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+    let begin = || {
+        let config = SmudgeConfig {
+            paint_load: [0.9, 0.15, 0.25, 1.],
+            blending: 0.2,
+            ..Default::default()
+        };
+        engine.begin_wet_mix_session(768, 300, config, false, false, None, None)
+    };
+    let left = TileCoord { x: 0, y: 1 };
+    let neighbour = TileCoord { x: 1, y: 1 };
+    let right = TileCoord { x: 2, y: 1 };
+    let seed = fill_solid_tile([0.2, 0.5, 0.8, 1.]);
+    let first = BrushDab {
+        x: 100.,
+        y: 271.,
+        radius: 7.,
+        opacity: 1.,
+        rotation: 0.5,
+        ..Default::default()
+    };
+    let last = BrushDab {
+        x: 600.,
+        y: 297.,
+        ..first
+    };
+    let pending = || {
+        vec![PendingWetMixTile {
+            coord: right,
+            active_tile: None,
+            sample_tile: None,
+            below_rgba8: None,
+        }]
+    };
+    let preview = || {
+        let mut session = begin();
+        assert!(session.ensure_tile_uploaded(left, Some(&seed), None, None));
+        assert!(session.ensure_tile_uploaded(neighbour, Some(&seed), None, None));
+        session.submit_dabs(&[first]);
+        session
+    };
+    let (full, state) = preview()
+        .finish_with_tail_readback(pending(), &[last])
+        .unwrap();
+    assert_eq!(full.len(), 3);
+    assert!(full[0].1 != seed && full[1].1 == seed);
+    assert!(full[2].1 != TileBuffer::new_empty());
+
+    let mut session = preview();
+    assert!(session.track_dab_damage(left, &first, false));
+    assert!(session.track_dab_damage(right, &last, false));
+    let damage = session.take_stroke_damage();
+    let (tracked, tracked_state) = session
+        .finish_tracked_with_tail_readback(pending(), &[last], &damage, |coord| {
+            if coord == left {
+                Some(seed.clone())
+            } else {
+                assert_eq!(coord, right);
+                Some(TileBuffer::new_empty())
+            }
+        })
+        .unwrap();
+    assert_eq!(tracked.len(), 2);
+    assert!(tracked[0] == full[0] && tracked[1] == full[2]);
+    assert_eq!(tracked_state.bucket_rgba, state.bucket_rgba);
+    assert_eq!(tracked_state.initialized, state.initialized);
+
+    // Missing original rows must not be replaced with transparent pixels.
+    assert!(matches!(
+        preview().finish_tracked_with_tail_readback(pending(), &[last], &damage, |_| None),
+        Err(GpuError::BufferMap(_))
+    ));
+    let (tiles, state) = begin().finish_and_readback().unwrap();
+    assert!(tiles.is_empty() && !state.initialized);
+}
+
+#[test]
+fn wet_mix_fringe_reads_adjacent_pages_without_changing_raw_paint() {
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => e,
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+    let (w, h) = (512, 256);
+    let mut renderer = engine
+        .create_present_renderer(wgpu::TextureFormat::Bgra8UnormSrgb, w, h)
+        .unwrap();
+    let mut session =
+        engine.begin_wet_mix_session(w, h, SmudgeConfig::default(), false, false, None, None);
+    session.set_watercolor_fringe(1.0);
+    let left = fill_solid_tile([1.; 4]);
+    let mut right = TileBuffer::new_empty();
+    for y in 0..128 {
+        for x in 0..64 {
+            right.set_pixel(x, y, [u16::MAX; 4]);
+        }
+    }
+    for (x, tile) in [(0, &left), (1, &right)] {
+        assert!(session.ensure_tile_uploaded(TileCoord { x, y: 0 }, Some(tile), None, None));
+    }
+    let dab = BrushDab {
+        x: 255.,
+        y: 80.,
+        radius: 8.,
+        opacity: 1.,
+        ..Default::default()
+    };
+    renderer.apply_wet_mix_for_test(&engine.device, &engine.queue, &mut session, &[dab]);
+    // Sample document pixel centres at 3x so even the corner is clear of the
+    // viewport's one-screen-pixel canvas border.
+    let (preview, _) = renderer.render_existing_offscreen_for_test(
+        &engine.device,
+        &engine.queue,
+        &centered_uniforms(w, h, 3 * w, 3 * h, 3.0, 0.0),
+        3 * w,
+        3 * h,
+    );
+    let red = |x: usize, y: usize| preview[((3 * y + 1) * (3 * w as usize) + 3 * x + 1) * 4];
+    assert_eq!(red(0, 0), 255);
+    assert_eq!(red(255, 32), 255);
+    assert_eq!(red(256, 32), 255);
+    // White over transparent darkens to linear 0.35 (sRGB 160) only on the inside.
+    assert!(red(255, 160).abs_diff(160) <= 2);
+    assert_eq!(red(254, 160), 255);
+
+    // Seed a contrasting background. A clipped blit must update both sides
+    // of the seam while leaving pixels outside the dab envelope untouched.
+    let uniforms = centered_uniforms(w, h, w, h, 1., 0.);
+    let black = [0, 0, 0, 255].repeat((w * h) as usize);
+    let _ = renderer.render_committed_offscreen_for_test(
+        &engine.device,
+        &engine.queue,
+        &black,
+        None,
+        &uniforms,
+        w,
+        h,
+    );
+    for x in 0..2 {
+        assert!(session.track_dab_damage(TileCoord { x, y: 0 }, &dab, false));
+    }
+    renderer.apply_wet_mix_for_test(&engine.device, &engine.queue, &mut session, &[dab]);
+    let (cropped, _) =
+        renderer.render_existing_offscreen_for_test(&engine.device, &engine.queue, &uniforms, w, h);
+    let at = |x: usize, y: usize| cropped[(y * w as usize + x) * 4];
+    assert_eq!(at(255, 71), 255);
+    assert_eq!(at(256, 71), 255);
+    assert_eq!(at(243, 80), 0);
+    assert_eq!(at(267, 80), 0);
+    assert_eq!(at(255, 92), 0);
+    let (tiles, _) = session.finish_and_readback().unwrap();
+    let (_, raw) = tiles.iter().find(|(coord, _)| coord.x == 0).unwrap();
+    assert_eq!(raw.get_pixel(255, 160), [u16::MAX; 4]);
+}
+
+#[test]
 fn gpu_wet_mix_grows_past_64_tiles_without_validation_error() {
     let engine = match GpuEngine::new_headless(GpuConfig::default()) {
         Ok(e) => e,
@@ -1626,7 +1879,9 @@ fn gpu_wet_mix_grows_past_64_tiles_without_validation_error() {
         'outer: for ty in 0..9i32 {
             for tx in 0..8i32 {
                 let coord = TileCoord { x: tx, y: ty };
-                let active = TileBuffer::new_empty();
+                let mut active = TileBuffer::new_empty();
+                // Tile centres are outside the dab, even on the four adjacent pages.
+                active.set_pixel(128, 128, [tx as u16, ty as u16, 0, u16::MAX]);
                 let sample = sample_all.then(TileBuffer::new_empty);
                 assert!(
                     session.ensure_tile_uploaded(
@@ -1655,6 +1910,13 @@ fn gpu_wet_mix_grows_past_64_tiles_without_validation_error() {
         }]);
         let (out_tiles, _) = session.finish_and_readback().unwrap();
         assert_eq!(out_tiles.len(), uploaded);
+        for (coord, tile) in out_tiles {
+            assert_eq!(
+                tile.get_pixel(128, 128),
+                [coord.x as u16, coord.y as u16, 0, u16::MAX],
+                "lost tile {coord:?} during growth (sample_all={sample_all})"
+            );
+        }
     }
 }
 
@@ -2497,6 +2759,7 @@ fn gpu_wet_mix_pigment_mode_matches_cpu_and_mixes_yellow_blue_to_green() {
         keep_opacity: false,
         pigment_mix: 1.0,
         pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+        ..SmudgeConfig::default()
     };
     let rgb_smudge_cfg = SmudgeConfig {
         pigment_mix: 0.0,
@@ -2586,6 +2849,7 @@ fn gpu_wet_mix_pigment_mode_matches_cpu_and_mixes_yellow_blue_to_green() {
         keep_opacity: false,
         pigment_mix: 1.0,
         pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+        ..SmudgeConfig::default()
     };
     let mut cpu_wc_tiles = HashMap::from([(c0, yellow_tile.clone()), (c1, blue_tile.clone())]);
     let mut cpu_wc_state = SmudgeState::new();
@@ -2820,6 +3084,7 @@ fn gpu_wet_mix_pigment_4k_250px_perf_overhead() {
         keep_opacity: false,
         pigment_mix,
         pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+        ..SmudgeConfig::default()
     };
 
     let seed_session = |session: &mut saier_gpu::GpuWetMixSession| {

@@ -119,6 +119,12 @@ pub struct BrushPackagePresetV1 {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blending: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure_color_load: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure_blending: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure_dilution: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_opacity: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pigment_mix: Option<f32>,
@@ -348,6 +354,9 @@ pub fn parse_brush_package_json(json: &str) -> Result<DecodedBrushPackage, Brush
             dilution: p.dilution.unwrap_or(0.0).clamp(0.0, 1.0),
             persistence: p.persistence.unwrap_or(0.0).clamp(0.0, 1.0),
             wet_edge: p.wet_edge.unwrap_or(0.0).clamp(0.0, 1.0),
+            pressure_color_load: p.pressure_color_load.unwrap_or(0.0).clamp(0.0, 1.0),
+            pressure_blending: p.pressure_blending.unwrap_or(0.0).clamp(0.0, 1.0),
+            pressure_dilution: p.pressure_dilution.unwrap_or(0.0).clamp(0.0, 1.0),
             blending: p.blending.or(p.smudge).unwrap_or(0.0).clamp(0.0, 1.0),
             keep_opacity: p.keep_opacity.unwrap_or(false),
             pigment_mix: p.pigment_mix.unwrap_or(0.0).clamp(0.0, 1.0),
@@ -440,7 +449,10 @@ pub fn export_single_preset_package_with_tips(
             name: preset.name.clone(),
             icon: preset.icon.clone(),
             group: Some("Custom".to_owned()),
-            engine: if preset.smudge > 0.05 || preset.blending > 0.05 {
+            engine: if preset.smudge > 0.05
+                || preset.blending > 0.05
+                || preset.pressure_blending > 0.001
+            {
                 "smudge".to_owned()
             } else {
                 "simple".to_owned()
@@ -464,6 +476,12 @@ pub fn export_single_preset_package_with_tips(
             dilution: (preset.dilution > 0.0).then_some(preset.dilution),
             persistence: (preset.persistence > 0.0).then_some(preset.persistence),
             wet_edge: (preset.wet_edge > 0.0).then_some(preset.wet_edge),
+            pressure_color_load: (preset.pressure_color_load > 0.0)
+                .then_some(preset.pressure_color_load.clamp(0.0, 1.0)),
+            pressure_blending: (preset.pressure_blending > 0.0)
+                .then_some(preset.pressure_blending.clamp(0.0, 1.0)),
+            pressure_dilution: (preset.pressure_dilution > 0.0)
+                .then_some(preset.pressure_dilution.clamp(0.0, 1.0)),
             blending: (preset.blending > 0.0).then_some(preset.blending),
             keep_opacity: preset.keep_opacity.then_some(true),
             pigment_mix: (preset.pigment_mix > 0.0).then_some(preset.pigment_mix.clamp(0.0, 1.0)),

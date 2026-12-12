@@ -1,5 +1,6 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
@@ -8,22 +9,27 @@ use saier_brush::{
     touched_tile_range_for_dab, BrushDab, CustomBrushTexture, CustomBrushTip, SmudgeConfig,
     SmudgeState,
 };
-use saier_scene::{TileBuffer, TileCoord, TILE_SIZE};
+use saier_scene::{RectU32, TileBuffer, TileCoord, TILE_SIZE};
 
 use crate::engine::{GpuError, GpuLiveDab};
 use crate::tile_atlas::PAGE_TABLE_UNMAPPED;
 
-const INITIAL_WET_MIX_SLOTS: u32 = 64;
+// Most strokes start on a handful of pages. Four by four keeps the first
+// dispatch to 12 MiB of working + below storage (20 MiB with all-layer sampling).
+// Longer strokes grow geometrically as they cross tile boundaries.
+const INITIAL_WET_MIX_SLOTS: u32 = 16;
 const MAX_WET_MIX_SLOTS: u32 = 512;
 const TILE_PIXELS: usize = (TILE_SIZE as usize) * (TILE_SIZE as usize);
-const WORKING_TILE_BYTES: usize = TILE_PIXELS * 8;
+const PIXEL_BYTES: usize = std::mem::size_of::<[u16; 4]>();
+const WORKING_TILE_BYTES: usize = TILE_PIXELS * PIXEL_BYTES;
 const BELOW_TILE_BYTES: usize = TILE_PIXELS * 4;
 
 /// CPU tile data staged for lazy upload into a [`GpuWetMixSession`].
 #[derive(Clone, Debug)]
 pub struct PendingWetMixTile {
     pub coord: TileCoord,
-    pub active_tile: Option<TileBuffer>,
+    /// Hold the immutable source until upload without copying its 512 KiB pixels.
+    pub active_tile: Option<Arc<TileBuffer>>,
     pub sample_tile: Option<TileBuffer>,
     pub below_rgba8: Option<Vec<u8>>,
 }
@@ -51,9 +57,18 @@ struct WetMixParamsGpu {
     dual_tip_size: [u32; 2],
     _pad3: u32,
     _pad4: u32,
+    pressure_color_load: f32,
+    pressure_blending: f32,
+    pressure_dilution: f32,
+    _pad5: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<WetMixParamsGpu>() == 112);
+const _: () = {
+    assert!(std::mem::size_of::<WetMixParamsGpu>() == 128);
+    assert!(std::mem::offset_of!(WetMixParamsGpu, pressure_color_load) == 112);
+    assert!(std::mem::offset_of!(WetMixParamsGpu, pressure_blending) == 116);
+    assert!(std::mem::offset_of!(WetMixParamsGpu, pressure_dilution) == 120);
+};
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
@@ -69,7 +84,7 @@ struct WetMixStepUniform {
     stamp_y1: i32,
     blit_count: u32,
     blit_base: u32,
-    _pad1: u32,
+    watercolor_fringe: f32,
 }
 
 const _: () = assert!(std::mem::size_of::<WetMixStepUniform>() == 48);
@@ -85,7 +100,10 @@ struct WetMixStateGpu {
     _pad2: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<WetMixStateGpu>() == 48);
+const STATE_BYTES: u64 = std::mem::size_of::<WetMixStateGpu>() as u64;
+const _: () = assert!(STATE_BYTES == 48);
+// Keep at most one short stroke's staging buffer, even after large canvases.
+const MAX_CACHED_READBACK_BYTES: u64 = STATE_BYTES + 4 * WORKING_TILE_BYTES as u64;
 
 pub(crate) struct WetMixPipelines {
     bgl_common: wgpu::BindGroupLayout,
@@ -97,6 +115,9 @@ pub(crate) struct WetMixPipelines {
     blit_pipeline: wgpu::ComputePipeline,
     step_stride: usize,
     dummy_tex_view: wgpu::TextureView,
+    // At most one cleared pair per device (12 MiB). Concurrent strokes never wait.
+    tile_cache: Mutex<Option<(wgpu::Buffer, wgpu::Buffer)>>,
+    readback_cache: Mutex<Option<wgpu::Buffer>>,
 }
 
 impl WetMixPipelines {
@@ -362,6 +383,8 @@ impl WetMixPipelines {
             blit_pipeline,
             step_stride,
             dummy_tex_view,
+            tile_cache: Mutex::new(None),
+            readback_cache: Mutex::new(None),
         }
     }
 }
@@ -474,11 +497,64 @@ pub(crate) fn stage_r8_texture_copy(
 fn device_max_wet_mix_slots(device: &wgpu::Device) -> u32 {
     let limits = device.limits();
     let max_binding = limits.max_storage_buffer_binding_size as usize;
-    let max_buf = limits.max_buffer_size as usize;
+    let max_buf = limits.max_buffer_size.saturating_sub(STATE_BYTES) as usize;
     let allowed = (max_binding / WORKING_TILE_BYTES)
         .min(max_buf / WORKING_TILE_BYTES)
         .min(MAX_WET_MIX_SLOTS as usize);
-    (allowed as u32).max(INITIAL_WET_MIX_SLOTS)
+    (allowed as u32).max(1)
+}
+
+// Copy whole rows in one command per writable tile, regardless of brush height.
+// Pixel ranges are tile-local. Source offsets refer to the resident GPU slot.
+struct ReadbackBand {
+    coord: TileCoord,
+    pixels: std::ops::Range<usize>,
+    source_offset: u64,
+}
+
+impl ReadbackBand {
+    fn byte_len(&self) -> u64 {
+        (self.pixels.len() * PIXEL_BYTES) as u64
+    }
+}
+
+fn readback_bands(
+    coords: &[TileCoord],
+    canvas_h: u32,
+    damage: Option<&HashMap<TileCoord, RectU32>>,
+) -> Result<Vec<ReadbackBand>, GpuError> {
+    let mut bands = Vec::with_capacity(coords.len());
+    for (slot, &coord) in coords.iter().enumerate() {
+        let pixels = if let Some(damage) = damage {
+            let Some(rect) = damage.get(&coord) else {
+                continue; // Read-only neighbour used for the fringe preview.
+            };
+            let top = coord.y as u32 * TILE_SIZE;
+            let start = rect.y.saturating_sub(top);
+            let bottom = rect.y.saturating_add(rect.height);
+            // The stamp shader can also write padding on the last partial page.
+            let end = if bottom >= canvas_h {
+                TILE_SIZE
+            } else {
+                bottom.saturating_sub(top).min(TILE_SIZE)
+            };
+            if start >= end || rect.height == 0 {
+                return Err(GpuError::BufferMap("invalid wet-mix damage".into()));
+            }
+            (start * TILE_SIZE) as usize..(end * TILE_SIZE) as usize
+        } else {
+            0..TILE_PIXELS
+        };
+        bands.push(ReadbackBand {
+            coord,
+            source_offset: (slot * WORKING_TILE_BYTES + pixels.start * PIXEL_BYTES) as u64,
+            pixels,
+        });
+    }
+    if damage.is_some_and(|d| d.len() != bands.len()) {
+        return Err(GpuError::BufferMap("missing wet-mix working tile".into()));
+    }
+    Ok(bands)
 }
 
 /// Persistent GPU compute session for high-speed 200px+ smudge and watercolor mixing strokes.
@@ -494,6 +570,7 @@ pub struct GpuWetMixSession {
     canvas_h: u32,
     grid_w: u32,
     grid_h: u32,
+    watercolor_fringe: f32,
     max_slots: u32,
     sample_all: bool,
     config: SmudgeConfig,
@@ -516,6 +593,7 @@ pub struct GpuWetMixSession {
     blit_list_cap: usize,
     blit_list_used: usize,
     slot_map: HashMap<TileCoord, u32>,
+    stroke_damage: HashMap<TileCoord, RectU32>,
     slot_coords: Vec<TileCoord>,
     cap_slots: u32,
     capacity_exceeded: bool,
@@ -550,7 +628,7 @@ impl GpuWetMixSession {
         let grid_w = cw.div_ceil(TILE_SIZE).max(1);
         let grid_h = ch.div_ceil(TILE_SIZE).max(1);
         let pt_len = (grid_w as usize).saturating_mul(grid_h as usize).max(1);
-        let max_slots = device_max_wet_mix_slots(&device);
+        let max_slots = device_max_wet_mix_slots(&device).min(grid_w.saturating_mul(grid_h));
 
         let (tip_tex, pending_tip_upload, tip_size, has_tip) = if let Some(tip) = custom_tip {
             let pair = create_r8_texture(&device, "saier-wet-mix-tip", tip.width, tip.height);
@@ -612,6 +690,10 @@ impl GpuWetMixSession {
             dual_tip_size,
             _pad3: 0,
             _pad4: 0,
+            pressure_color_load: config.pressure_color_load.clamp(0.0, 1.0),
+            pressure_blending: config.pressure_blending.clamp(0.0, 1.0),
+            pressure_dilution: config.pressure_dilution.clamp(0.0, 1.0),
+            _pad5: 0,
         };
         let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("saier-wet-mix-params"),
@@ -657,32 +739,29 @@ impl GpuWetMixSession {
         });
 
         let cap_slots = INITIAL_WET_MIX_SLOTS.min(max_slots);
-        let working_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("saier-wet-mix-working-tiles"),
-            size: (cap_slots as usize * WORKING_TILE_BYTES) as u64,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let below_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("saier-wet-mix-below-tiles"),
-            size: (cap_slots as usize * BELOW_TILE_BYTES) as u64,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let sample_buf = sample_all.then(|| {
+        let make_buffer = |label, tile_bytes: usize| {
             device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("saier-wet-mix-sample-tiles"),
-                size: (cap_slots as usize * WORKING_TILE_BYTES) as u64,
+                label: Some(label),
+                size: (cap_slots as usize * tile_bytes) as u64,
                 usage: wgpu::BufferUsages::STORAGE
                     | wgpu::BufferUsages::COPY_DST
                     | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             })
+        };
+        let cached = pipelines.tile_cache.try_lock().ok().and_then(|mut cache| {
+            cache.take().filter(|(working, _)| {
+                working.size() == (cap_slots as usize * WORKING_TILE_BYTES) as u64
+            })
         });
+        let (working_buf, below_buf) = cached.unwrap_or_else(|| {
+            (
+                make_buffer("saier-wet-mix-working-tiles", WORKING_TILE_BYTES),
+                make_buffer("saier-wet-mix-below-tiles", BELOW_TILE_BYTES),
+            )
+        });
+        let sample_buf =
+            sample_all.then(|| make_buffer("saier-wet-mix-sample-tiles", WORKING_TILE_BYTES));
 
         let blit_list_cap = MAX_WET_MIX_SLOTS as usize;
         let blit_list_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -719,6 +798,7 @@ impl GpuWetMixSession {
             canvas_h: ch,
             grid_w,
             grid_h,
+            watercolor_fringe: 0.0,
             max_slots,
             sample_all,
             config,
@@ -741,6 +821,7 @@ impl GpuWetMixSession {
             blit_list_cap,
             blit_list_used: 0,
             slot_map: HashMap::new(),
+            stroke_damage: HashMap::new(),
             slot_coords: Vec::new(),
             cap_slots,
             capacity_exceeded: false,
@@ -896,6 +977,64 @@ impl GpuWetMixSession {
         self.max_slots
     }
 
+    /// Apply a layer edge only to the preview. Brush sampling and readback stay unshaded.
+    pub fn set_watercolor_fringe(&mut self, strength: f32) {
+        self.watercolor_fringe = strength.clamp(0.0, 1.0);
+    }
+
+    /// Whether preview pixels need a second ring of alpha samples.
+    #[must_use]
+    pub fn has_watercolor_fringe(&self) -> bool {
+        self.watercolor_fringe > 0.001
+    }
+
+    /// Accumulate the part of a writable tile covered by this stroke. The
+    /// preview and the final CPU upload use the same document-space bounds.
+    /// Returns true on the first write to this tile (including after a read-only seed).
+    pub fn track_dab_damage(&mut self, coord: TileCoord, dab: &BrushDab, full_tile: bool) -> bool {
+        let (ox, oy) = coord.pixel_origin();
+        let right = (ox + TILE_SIZE as i32).min(self.canvas_w as i32);
+        let bottom = (oy + TILE_SIZE as i32).min(self.canvas_h as i32);
+        let (x0, y0, x1, y1) = if full_tile {
+            (ox, oy, right, bottom)
+        } else {
+            // Match the rotated tip envelope, plus antialiasing and the layer edge.
+            let r = if dab.rotation.abs() > 1e-4 {
+                dab.radius * 1.45
+            } else {
+                dab.radius
+            };
+            let pad = r.ceil() as i32 + 2;
+            (
+                (dab.x.floor() as i32 - pad).max(ox),
+                (dab.y.floor() as i32 - pad).max(oy),
+                (dab.x.ceil() as i32 + pad + 1).min(right),
+                (dab.y.ceil() as i32 + pad + 1).min(bottom),
+            )
+        };
+        if x1 <= x0 || y1 <= y0 {
+            return false;
+        }
+        let mut rect = RectU32::new(x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32);
+        if let Some(prev) = self.stroke_damage.get_mut(&coord) {
+            let right = (prev.x + prev.width).max(rect.x + rect.width);
+            let bottom = (prev.y + prev.height).max(rect.y + rect.height);
+            rect.x = rect.x.min(prev.x);
+            rect.y = rect.y.min(prev.y);
+            rect.width = right - rect.x;
+            rect.height = bottom - rect.y;
+            *prev = rect;
+            return false;
+        }
+        self.stroke_damage.insert(coord, rect);
+        true
+    }
+
+    /// Drain dirty regions at pen-up. Read-only fringe neighbours are excluded.
+    pub fn take_stroke_damage(&mut self) -> HashMap<TileCoord, RectU32> {
+        std::mem::take(&mut self.stroke_damage)
+    }
+
     /// Returns `true` if `coord` already resides in the GPU tile pool.
     #[must_use]
     pub fn has_tile(&self, coord: TileCoord) -> bool {
@@ -908,20 +1047,17 @@ impl GpuWetMixSession {
         &self.slot_coords
     }
 
-    fn pad_below_tile(&self, coord: TileCoord, below_rgba8: Option<&[u8]>) -> Vec<u8> {
-        let Some(below) = below_rgba8 else {
-            return vec![0u8; BELOW_TILE_BYTES];
-        };
+    fn below_tile_bytes<'a>(&self, coord: TileCoord, below: &'a [u8]) -> Option<Cow<'a, [u8]>> {
         let ox = (coord.x as u32) * TILE_SIZE;
         let oy = (coord.y as u32) * TILE_SIZE;
         let vw = (self.canvas_w.saturating_sub(ox)).min(TILE_SIZE) as usize;
         let vh = (self.canvas_h.saturating_sub(oy)).min(TILE_SIZE) as usize;
         let expected = vw * vh * 4;
         if below.len() != expected {
-            return vec![0u8; BELOW_TILE_BYTES];
+            return None;
         }
         if vw == TILE_SIZE as usize && vh == TILE_SIZE as usize {
-            return below.to_vec();
+            return Some(Cow::Borrowed(below));
         }
         let mut padded = vec![0u8; BELOW_TILE_BYTES];
         for row in 0..vh {
@@ -929,7 +1065,7 @@ impl GpuWetMixSession {
             let dst_off = row * (TILE_SIZE as usize) * 4;
             padded[dst_off..dst_off + vw * 4].copy_from_slice(src);
         }
-        padded
+        Some(Cow::Owned(padded))
     }
 
     fn allocate_slot_and_grow(
@@ -990,116 +1126,45 @@ impl GpuWetMixSession {
         if self.slot_map.contains_key(&coord) {
             return true;
         }
-        let use_encoder_copy = encoder.is_some();
         let Some(next_slot) = self.allocate_slot_and_grow(coord, encoder.as_deref_mut()) else {
             return false;
         };
-
-        let work_offset = (next_slot as u64) * (WORKING_TILE_BYTES as u64);
-        let below_offset = (next_slot as u64) * (BELOW_TILE_BYTES as u64);
+        let work_offset = u64::from(next_slot) * WORKING_TILE_BYTES as u64;
+        let below_offset = u64::from(next_slot) * BELOW_TILE_BYTES as u64;
         let pt_idx = (coord.y as usize) * (self.grid_w as usize) + (coord.x as usize);
 
-        if let Some(enc) = encoder {
-            let work_staging = self
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("saier-wet-mix-work-stage"),
-                    contents: &active_tile.map_or_else(
-                        || vec![0u8; WORKING_TILE_BYTES],
-                        |t| bytemuck::cast_slice(t.as_pixels()).to_vec(),
-                    ),
-                    usage: wgpu::BufferUsages::COPY_SRC,
-                });
-            enc.copy_buffer_to_buffer(
-                &work_staging,
-                0,
+        // Slots are append-only and growth copies only the occupied prefix.
+        // New and recycled buffers both start clear. Empty inputs require no upload.
+        if let Some(tile) = active_tile {
+            self.write_or_stage(
+                encoder.as_deref_mut(),
                 &self.working_buf,
                 work_offset,
-                WORKING_TILE_BYTES as u64,
-            );
-
-            if let Some(sample_buf) = &self.sample_buf {
-                let sample_staging =
-                    self.device
-                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                            label: Some("saier-wet-mix-sample-stage"),
-                            contents: &sample_tile.map_or_else(
-                                || vec![0u8; WORKING_TILE_BYTES],
-                                |t| bytemuck::cast_slice(t.as_pixels()).to_vec(),
-                            ),
-                            usage: wgpu::BufferUsages::COPY_SRC,
-                        });
-                enc.copy_buffer_to_buffer(
-                    &sample_staging,
-                    0,
-                    sample_buf,
-                    work_offset,
-                    WORKING_TILE_BYTES as u64,
-                );
-            }
-
-            let below_bytes = self.pad_below_tile(coord, below_rgba8);
-            let below_staging = self
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("saier-wet-mix-below-stage"),
-                    contents: &below_bytes,
-                    usage: wgpu::BufferUsages::COPY_SRC,
-                });
-            enc.copy_buffer_to_buffer(
-                &below_staging,
-                0,
-                &self.below_buf,
-                below_offset,
-                BELOW_TILE_BYTES as u64,
-            );
-
-            let pt_staging = self
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("saier-wet-mix-pt-stage"),
-                    contents: bytemuck::bytes_of(&next_slot),
-                    usage: wgpu::BufferUsages::COPY_SRC,
-                });
-            enc.copy_buffer_to_buffer(&pt_staging, 0, &self.page_table_buf, (pt_idx * 4) as u64, 4);
-        } else {
-            let _ = use_encoder_copy;
-            if let Some(tile) = active_tile {
-                self.queue.write_buffer(
-                    &self.working_buf,
-                    work_offset,
-                    bytemuck::cast_slice(tile.as_pixels()),
-                );
-            } else {
-                let zero_work = vec![0u8; WORKING_TILE_BYTES];
-                self.queue
-                    .write_buffer(&self.working_buf, work_offset, &zero_work);
-            }
-
-            if let Some(sample_buf) = &self.sample_buf {
-                if let Some(st) = sample_tile {
-                    self.queue.write_buffer(
-                        sample_buf,
-                        work_offset,
-                        bytemuck::cast_slice(st.as_pixels()),
-                    );
-                } else {
-                    let zero_work = vec![0u8; WORKING_TILE_BYTES];
-                    self.queue.write_buffer(sample_buf, work_offset, &zero_work);
-                }
-            }
-
-            let below_bytes = self.pad_below_tile(coord, below_rgba8);
-            self.queue
-                .write_buffer(&self.below_buf, below_offset, &below_bytes);
-
-            self.queue.write_buffer(
-                &self.page_table_buf,
-                (pt_idx * 4) as u64,
-                bytemuck::bytes_of(&next_slot),
+                bytemuck::cast_slice(tile.as_pixels()),
             );
         }
-
+        if let (Some(buf), Some(tile)) = (&self.sample_buf, sample_tile) {
+            self.write_or_stage(
+                encoder.as_deref_mut(),
+                buf,
+                work_offset,
+                bytemuck::cast_slice(tile.as_pixels()),
+            );
+        }
+        if let Some(bytes) = below_rgba8.and_then(|data| self.below_tile_bytes(coord, data)) {
+            self.write_or_stage(
+                encoder.as_deref_mut(),
+                &self.below_buf,
+                below_offset,
+                &bytes,
+            );
+        }
+        self.write_or_stage(
+            encoder,
+            &self.page_table_buf,
+            (pt_idx * 4) as u64,
+            bytemuck::bytes_of(&next_slot),
+        );
         true
     }
 
@@ -1317,7 +1382,7 @@ impl GpuWetMixSession {
 
     /// Records GPU wet-mixing passes for `dabs` into `encoder` without blitting to swapchain textures.
     ///
-    /// Returns touched document-space dirty rects `[x, y, width, height]` rounded to tile boundaries.
+    /// Returns touched document-space dirty rects `[x, y, width, height]` or whole tiles if no damage was tracked.
     pub fn record_dabs(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -1341,13 +1406,12 @@ impl GpuWetMixSession {
 
     fn write_or_stage(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
-        stage_on_encoder: bool,
+        encoder: Option<&mut wgpu::CommandEncoder>,
         target: &wgpu::Buffer,
         offset: u64,
         data: &[u8],
     ) {
-        if stage_on_encoder {
+        if let Some(encoder) = encoder {
             let staging = self
                 .device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1406,10 +1470,9 @@ impl GpuWetMixSession {
         }
 
         let dab_base = self.dab_used;
-        let gpu_dabs: Vec<GpuLiveDab> = dabs.iter().map(GpuLiveDab::from_brush_dab).collect();
+        let gpu_dabs: Vec<GpuLiveDab> = dabs.iter().map(GpuLiveDab::from_wet_mix_dab).collect();
         self.write_or_stage(
-            encoder,
-            stage_on_encoder,
+            stage_on_encoder.then_some(&mut *encoder),
             &self.dab_buf,
             (dab_base * std::mem::size_of::<GpuLiveDab>()) as u64,
             bytemuck::cast_slice(&gpu_dabs),
@@ -1466,7 +1529,7 @@ impl GpuWetMixSession {
                 stamp_y1: sy1,
                 blit_count: 0,
                 blit_base: 0,
-                _pad1: 0,
+                watercolor_fringe: 0.0,
             };
             let off = i * self.pipelines.step_stride;
             step_bytes[off..off + std::mem::size_of::<WetMixStepUniform>()]
@@ -1484,35 +1547,32 @@ impl GpuWetMixSession {
         }
 
         self.write_or_stage(
-            encoder,
-            stage_on_encoder,
+            stage_on_encoder.then_some(&mut *encoder),
             &self.step_buf,
             (step_base * self.pipelines.step_stride) as u64,
             &step_bytes,
         );
         self.step_used += dabs.len();
 
-        for (i, &(wg_x, wg_y)) in stamp_dispatches.iter().enumerate() {
-            let dyn_offset = ((step_base + i) * self.pipelines.step_stride) as u32;
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("saier-wet-mix-sample-pass"),
-                    timestamp_writes: None,
-                });
+        // Each dispatch has its own wgpu usage scope. Keep sample → stamp → sample
+        // ordered while sharing a single compute pass across the entire batch.
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("saier-wet-mix-dabs"),
+                timestamp_writes: None,
+            });
+            for (i, &(wg_x, wg_y)) in stamp_dispatches.iter().enumerate() {
+                let dyn_offset = ((step_base + i) * self.pipelines.step_stride) as u32;
                 pass.set_pipeline(&self.pipelines.sample_pipeline);
                 pass.set_bind_group(0, &self.bg_common, &[dyn_offset]);
                 pass.set_bind_group(1, &self.bg_sample, &[]);
                 pass.dispatch_workgroups(1, 1, 1);
-            }
-            if wg_x > 0 && wg_y > 0 {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("saier-wet-mix-stamp-pass"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.pipelines.stamp_pipeline);
-                pass.set_bind_group(0, &self.bg_common, &[dyn_offset]);
-                pass.set_bind_group(1, &self.bg_stamp, &[]);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
+                if wg_x > 0 && wg_y > 0 {
+                    pass.set_pipeline(&self.pipelines.stamp_pipeline);
+                    pass.set_bind_group(0, &self.bg_common, &[dyn_offset]);
+                    pass.set_bind_group(1, &self.bg_stamp, &[]);
+                    pass.dispatch_workgroups(wg_x, wg_y, 1);
+                }
             }
         }
 
@@ -1520,15 +1580,31 @@ impl GpuWetMixSession {
         let mut blit_entries = Vec::with_capacity(touched_coords.len());
         let mut sorted_coords: Vec<TileCoord> = touched_coords.into_iter().collect();
         sorted_coords.sort_unstable_by_key(|c| (c.y, c.x));
+        let mut max_extent = [0u32; 2];
         for coord in sorted_coords {
             let ox = (coord.x as u32) * TILE_SIZE;
             let oy = (coord.y as u32) * TILE_SIZE;
             let vw = (self.canvas_w.saturating_sub(ox)).min(TILE_SIZE);
             let vh = (self.canvas_h.saturating_sub(oy)).min(TILE_SIZE);
             if vw > 0 && vh > 0 {
-                dirty_rects.push([ox, oy, vw, vh]);
+                let rect = self
+                    .stroke_damage
+                    .get(&coord)
+                    .copied()
+                    .unwrap_or(RectU32::new(ox, oy, vw, vh));
+                dirty_rects.push([rect.x, rect.y, rect.width, rect.height]);
                 if let Some(&slot) = self.slot_map.get(&coord) {
-                    blit_entries.push([coord.x as u32, coord.y as u32, slot, 0]);
+                    // The fourth word holds the local offset and inclusive extents.
+                    const _: () = assert!(TILE_SIZE == 256);
+                    let bounds = u32::from_le_bytes([
+                        (rect.x - ox) as u8,
+                        (rect.y - oy) as u8,
+                        (rect.width - 1) as u8,
+                        (rect.height - 1) as u8,
+                    ]);
+                    max_extent[0] = max_extent[0].max(rect.width);
+                    max_extent[1] = max_extent[1].max(rect.height);
+                    blit_entries.push([coord.x as u32, coord.y as u32, slot, bounds]);
                 }
             }
         }
@@ -1550,8 +1626,7 @@ impl GpuWetMixSession {
                 }
                 let blit_base = self.blit_list_used;
                 self.write_or_stage(
-                    encoder,
-                    stage_on_encoder,
+                    stage_on_encoder.then_some(&mut *encoder),
                     &self.blit_list_buf,
                     (blit_base * 16) as u64,
                     bytemuck::cast_slice(&blit_entries),
@@ -1572,11 +1647,10 @@ impl GpuWetMixSession {
                     stamp_y1: 0,
                     blit_count: blit_entries.len() as u32,
                     blit_base: blit_base as u32,
-                    _pad1: 0,
+                    watercolor_fringe: self.watercolor_fringe,
                 };
                 self.write_or_stage(
-                    encoder,
-                    stage_on_encoder,
+                    stage_on_encoder.then_some(&mut *encoder),
                     &self.step_buf,
                     (blit_step_idx * self.pipelines.step_stride) as u64,
                     bytemuck::bytes_of(&blit_uniform),
@@ -1611,8 +1685,11 @@ impl GpuWetMixSession {
                 pass.set_pipeline(&self.pipelines.blit_pipeline);
                 pass.set_bind_group(0, &self.bg_common, &[dyn_offset]);
                 pass.set_bind_group(1, &bg_blit, &[]);
-                let wg_tile = TILE_SIZE / 16;
-                pass.dispatch_workgroups(wg_tile, wg_tile, blit_entries.len() as u32);
+                pass.dispatch_workgroups(
+                    max_extent[0].div_ceil(16),
+                    max_extent[1].div_ceil(16),
+                    blit_entries.len() as u32,
+                );
             }
         }
 
@@ -1636,9 +1713,55 @@ impl GpuWetMixSession {
     /// Stages any un-uploaded `pending_tiles`, executes trailing `dabs`, and reads back all
     /// modified tiles + final [`SmudgeState`] in a single standalone submission with zero `queue.write_*`.
     pub fn finish_with_tail_readback(
+        self,
+        pending_tiles: Vec<PendingWetMixTile>,
+        tail_dabs: &[BrushDab],
+    ) -> Result<(Vec<(TileCoord, TileBuffer)>, SmudgeState), GpuError> {
+        self.finish_readback(pending_tiles, tail_dabs, None, |_| None)
+    }
+
+    /// Read back only the rows of writable tiles touched by a tracked stroke.
+    /// Pass the result of [`Self::take_stroke_damage`] after tracking preview and tail dabs.
+    /// `original` supplies an owned copy of the pen-down tile (empty for a new tile).
+    /// A missing baseline aborts the stroke rather than losing untouched pixels.
+    pub fn finish_tracked_with_tail_readback(
+        self,
+        pending_tiles: Vec<PendingWetMixTile>,
+        tail_dabs: &[BrushDab],
+        damage: &HashMap<TileCoord, RectU32>,
+        original: impl Fn(TileCoord) -> Option<TileBuffer>,
+    ) -> Result<(Vec<(TileCoord, TileBuffer)>, SmudgeState), GpuError> {
+        self.finish_readback(pending_tiles, tail_dabs, Some(damage), original)
+    }
+
+    fn readback_buffer(&self, size: u64) -> wgpu::Buffer {
+        let cached = if size <= MAX_CACHED_READBACK_BYTES {
+            self.pipelines
+                .readback_cache
+                .try_lock()
+                .ok()
+                .and_then(|mut cache| cache.take())
+        } else {
+            None
+        };
+        cached
+            .filter(|buffer| buffer.size() >= size)
+            .unwrap_or_else(|| {
+                self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("saier-wet-mix-readback"),
+                    size,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            })
+    }
+
+    fn finish_readback(
         mut self,
         pending_tiles: Vec<PendingWetMixTile>,
         tail_dabs: &[BrushDab],
+        damage: Option<&HashMap<TileCoord, RectU32>>,
+        original: impl Fn(TileCoord) -> Option<TileBuffer>,
     ) -> Result<(Vec<(TileCoord, TileBuffer)>, SmudgeState), GpuError> {
         if self.capacity_exceeded {
             return Err(GpuError::BufferMap(format!(
@@ -1657,7 +1780,7 @@ impl GpuWetMixSession {
             let _ = self.ensure_tile_uploaded_with_encoder(
                 Some(&mut enc),
                 pt.coord,
-                pt.active_tile.as_ref(),
+                pt.active_tile.as_deref(),
                 pt.sample_tile.as_ref(),
                 pt.below_rgba8.as_deref(),
             );
@@ -1675,88 +1798,112 @@ impl GpuWetMixSession {
             )));
         }
 
-        let state_bytes = std::mem::size_of::<WetMixStateGpu>() as u64;
-        let state_readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("saier-wet-mix-state-readback"),
-            size: state_bytes,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
+        let bands = readback_bands(&self.slot_coords, self.canvas_h, damage)?;
         let tile_count = self.slot_coords.len();
         let tiles_bytes = (tile_count * WORKING_TILE_BYTES) as u64;
-        let tiles_readback = (tile_count > 0).then(|| {
-            self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("saier-wet-mix-tiles-readback"),
-                size: tiles_bytes,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        });
-
-        enc.copy_buffer_to_buffer(&self.wet_state_buf, 0, &state_readback, 0, state_bytes);
-        if let Some(trb) = &tiles_readback {
-            enc.copy_buffer_to_buffer(&self.working_buf, 0, trb, 0, tiles_bytes);
+        let pixel_bytes = bands.iter().map(ReadbackBand::byte_len).sum::<u64>();
+        let size = STATE_BYTES + pixel_bytes;
+        let readback = self.readback_buffer(size);
+        enc.copy_buffer_to_buffer(&self.wet_state_buf, 0, &readback, 0, STATE_BYTES);
+        if pixel_bytes == tiles_bytes && tiles_bytes > 0 {
+            enc.copy_buffer_to_buffer(&self.working_buf, 0, &readback, STATE_BYTES, tiles_bytes);
+        } else {
+            let mut offset = STATE_BYTES;
+            for band in &bands {
+                enc.copy_buffer_to_buffer(
+                    &self.working_buf,
+                    band.source_offset,
+                    &readback,
+                    offset,
+                    band.byte_len(),
+                );
+                offset += band.byte_len();
+            }
         }
-        self.queue.submit(Some(enc.finish()));
+        let recycle = self.cap_slots <= INITIAL_WET_MIX_SLOTS && tile_count > 0;
+        if recycle {
+            // Clear the occupied prefix only after copying the finished paint.
+            enc.clear_buffer(&self.working_buf, 0, Some(tiles_bytes));
+            enc.clear_buffer(
+                &self.below_buf,
+                0,
+                Some((tile_count * BELOW_TILE_BYTES) as u64),
+            );
+        }
 
-        let state_slice = state_readback.slice(..);
-        let (stx, srx) = std::sync::mpsc::channel();
-        state_slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = stx.send(res);
+        // State and pixels share one map. Wait for this stroke, even if another
+        // consumer submits more work to the device while the callback is pending.
+        let (tx, rx) = std::sync::mpsc::channel();
+        enc.map_buffer_on_submit(&readback, wgpu::MapMode::Read, ..size, move |result| {
+            let _ = tx.send(result);
         });
-
-        let tiles_rx = tiles_readback.as_ref().map(|trb| {
-            let slice = trb.slice(..);
-            let (tx, rx) = std::sync::mpsc::channel();
-            slice.map_async(wgpu::MapMode::Read, move |res| {
-                let _ = tx.send(res);
-            });
-            rx
-        });
-
-        let _ = self.device.poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: None,
-        });
-
-        srx.recv()
+        let submission = self.queue.submit(Some(enc.finish()));
+        // Restore untouched rows while the GPU is running the final stamps.
+        let originals: Vec<_> = bands
+            .iter()
+            .map(|band| {
+                if band.pixels.len() == TILE_PIXELS {
+                    None
+                } else {
+                    original(band.coord)
+                }
+            })
+            .collect();
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: None,
+            })
+            .map_err(|e| GpuError::BufferMap(e.to_string()))?;
+        rx.recv()
             .map_err(|e| GpuError::BufferMap(e.to_string()))?
-            .map_err(|e| GpuError::BufferMap(format!("{e:?}")))?;
-        let state_mapped = state_slice
+            .map_err(|e| GpuError::BufferMap(e.to_string()))?;
+        let mapped = readback
+            .slice(..size)
             .get_mapped_range()
-            .map_err(|e| GpuError::BufferMap(format!("{e:?}")))?;
-        let gpu_state: &WetMixStateGpu =
-            bytemuck::from_bytes(&state_mapped[..state_bytes as usize]);
+            .map_err(|e| GpuError::BufferMap(e.to_string()))?;
+        let (state, pixels) = mapped.split_at(STATE_BYTES as usize);
+        let gpu_state: &WetMixStateGpu = bytemuck::from_bytes(state);
         let final_state = SmudgeState {
             bucket_rgba: gpu_state.bucket_rgba,
             initialized: gpu_state.initialized != 0,
         };
-        drop(state_mapped);
-        state_readback.unmap();
+        let mut remaining: &[[u16; 4]] = bytemuck::cast_slice(pixels);
+        let out_tiles = bands
+            .into_iter()
+            .zip(originals)
+            .map(|(band, seed)| {
+                let (rows, rest) = remaining.split_at(band.pixels.len());
+                remaining = rest;
+                let tile = if rows.len() == TILE_PIXELS {
+                    TileBuffer::from_raw_pixels(rows.to_vec()).expect("tile pixel count")
+                } else {
+                    let mut tile = seed.ok_or_else(|| {
+                        GpuError::BufferMap(format!(
+                            "missing original wet-mix tile {:?}",
+                            band.coord
+                        ))
+                    })?;
+                    tile.as_pixels_mut()[band.pixels].copy_from_slice(rows);
+                    tile
+                };
+                Ok((band.coord, tile))
+            })
+            .collect::<Result<Vec<_>, GpuError>>();
+        drop(mapped);
+        readback.unmap();
 
-        let mut out_tiles = Vec::with_capacity(tile_count);
-        if let (Some(trb), Some(rx)) = (&tiles_readback, tiles_rx) {
-            rx.recv()
-                .map_err(|e| GpuError::BufferMap(e.to_string()))?
-                .map_err(|e| GpuError::BufferMap(format!("{e:?}")))?;
-            let mapped = trb
-                .slice(..)
-                .get_mapped_range()
-                .map_err(|e| GpuError::BufferMap(format!("{e:?}")))?;
-            let all_pixels: &[[u16; 4]] = bytemuck::cast_slice(&mapped);
-            for (slot, &coord) in self.slot_coords.iter().enumerate() {
-                let start = slot * TILE_PIXELS;
-                let tile_slice = &all_pixels[start..start + TILE_PIXELS];
-                let buf =
-                    TileBuffer::from_raw_pixels(tile_slice.to_vec()).expect("tile pixel count");
-                out_tiles.push((coord, buf));
+        if size <= MAX_CACHED_READBACK_BYTES {
+            if let Ok(mut cache) = self.pipelines.readback_cache.try_lock() {
+                *cache = Some(readback);
             }
-            drop(mapped);
-            trb.unmap();
         }
-
-        Ok((out_tiles, final_state))
+        if recycle {
+            if let Ok(mut cache) = self.pipelines.tile_cache.try_lock() {
+                *cache = Some((self.working_buf, self.below_buf));
+            }
+        }
+        Ok((out_tiles?, final_state))
     }
 
     /// Performs a single batched pen-up readback of all GPU working tiles and the final [`SmudgeState`].
@@ -1764,5 +1911,36 @@ impl GpuWetMixSession {
         self,
     ) -> Result<(Vec<(TileCoord, TileBuffer)>, SmudgeState), GpuError> {
         self.finish_with_tail_readback(Vec::new(), &[])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wet_mix_readback_copies_only_dirty_rows_across_tile_boundaries() {
+        // A 64x64 dirty rectangle centered on the four-tile intersection.
+        let mut coords = Vec::new();
+        let mut damage = HashMap::new();
+        for y in 0..2 {
+            for x in 0..2 {
+                let coord = TileCoord { x, y };
+                coords.push(coord);
+                damage.insert(
+                    coord,
+                    RectU32::new(224 + x as u32 * 32, 224 + y as u32 * 32, 32, 32),
+                );
+            }
+        }
+        let bands = readback_bands(&coords, 512, Some(&damage)).unwrap();
+        assert_eq!(bands.len(), 4);
+        assert_eq!(
+            bands.iter().map(ReadbackBand::byte_len).sum::<u64>(),
+            256 * 1024
+        );
+        assert_eq!(bands[0].source_offset, (224 * 256 * PIXEL_BYTES) as u64);
+        assert_eq!(bands[2].source_offset, (2 * WORKING_TILE_BYTES) as u64);
+        assert!(readback_bands(&coords[..3], 512, Some(&damage)).is_err());
     }
 }

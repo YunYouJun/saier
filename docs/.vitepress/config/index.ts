@@ -68,6 +68,7 @@ const DESIGN_EN: DefaultTheme.NavItemWithLink[] = [
   { text: 'Release Engineering', link: '/design/release-engineering' },
   { text: 'Browser Compatibility Matrix', link: '/design/browser-compatibility-matrix' },
   { text: 'Public Beta Checklist', link: '/design/public-beta-checklist' },
+  { text: 'YunLeFun Accounts & Client Login', link: '/design/yunlefun-account' },
   { text: 'YunLeFun Test Accounts', link: '/design/test-accounts' },
 ]
 
@@ -76,6 +77,8 @@ const DESIGN_ZH: DefaultTheme.NavItemWithLink[] = DESIGN_EN.map((item) => {
     return { ...item, text: '品牌与色彩' }
   if (item.link === '/design/studio-pro-roadmap')
     return { ...item, text: 'Studio 专业路线图 (M5–M8)' }
+  if (item.link === '/design/yunlefun-account')
+    return { ...item, text: '云乐坊统一账号与客户端登录' }
   return item
 })
 

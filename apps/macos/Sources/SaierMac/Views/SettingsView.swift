@@ -3,6 +3,7 @@ import SwiftUI
 
 struct SettingsView: View {
     var registry: WorkspaceRegistry
+    let account: SaierAccountStore
 
     var body: some View {
         if let model = registry.activeModel {
@@ -19,9 +20,9 @@ struct SettingsView: View {
                         Label(L10n.pick(isZh, "快捷键与通用", "Keymap & General"), systemImage: "keyboard")
                     }
 
-                SyncLibrarySettingsTab(registry: registry, model: model)
+                SyncLibrarySettingsTab(registry: registry, model: model, account: account)
                     .tabItem {
-                        Label(L10n.pick(isZh, "同步与资源库", "Sync & Library"), systemImage: "icloud")
+                        Label(L10n.pick(isZh, "账号与同步", "Account & Sync"), systemImage: "person.crop.circle")
                     }
 
                 AiAssistSettingsTab(model: model)
@@ -40,6 +41,8 @@ struct SettingsView: View {
         } else {
             let isZh = registry.isZh
             VStack(spacing: MacSpacing.md) {
+                Form { AccountSettingsSection(account: account, isZh: isZh) }
+                    .formStyle(.grouped)
                 Image(systemName: "slider.horizontal.3")
                     .font(.system(size: 28))
                     .foregroundStyle(.secondary)
@@ -51,7 +54,7 @@ struct SettingsView: View {
                 }
                 .buttonStyle(.borderedProminent)
             }
-            .frame(width: 420, height: 220)
+            .frame(width: 480, height: 400)
             .padding(MacSpacing.lg)
         }
     }
@@ -333,12 +336,14 @@ private struct GeneralSettingsTab: View {
 private struct SyncLibrarySettingsTab: View {
     var registry: WorkspaceRegistry
     var model: StudioModel
+    let account: SaierAccountStore
 
     var body: some View {
         let isZh = model.isZh
         let snap = model.snapshot
 
         Form {
+            AccountSettingsSection(account: account, isZh: isZh)
             Section(L10n.pick(isZh, "同步资源库文件夹", "Syncable Artist Library Folder")) {
                 LabeledContent(L10n.pick(isZh, "当前位置", "Current Folder")) {
                     Text(

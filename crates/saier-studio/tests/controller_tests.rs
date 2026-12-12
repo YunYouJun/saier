@@ -4525,6 +4525,10 @@ fn gpu_wet_mix_pen_up_refreshes_only_stroke_bounds_and_matches_full_canvas() {
         let full = ctrl.composite_committed_rgba().unwrap();
         assert!(before != full);
         assert!(ctrl.committed_rgba_cache() == full);
+        set(&mut ctrl, A::Undo);
+        assert!(ctrl.composite_committed_rgba().unwrap() == before);
+        set(&mut ctrl, A::Redo);
+        assert!(ctrl.composite_committed_rgba().unwrap() == full);
     }
 }
 

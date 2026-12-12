@@ -15355,9 +15355,18 @@ impl StudioController {
             if let Some(mut session) = self.gpu_wet_mix_session.take() {
                 let touched = session.take_stroke_damage();
                 let loc = self.locale;
-                match session.finish_with_tail_readback(pending_tiles, &pending) {
-                    Ok((mut tiles, final_state)) => {
-                        tiles.retain(|(coord, _)| touched.contains_key(coord));
+                let pool = self.router.store().pool();
+                let result = session.finish_tracked_with_tail_readback(
+                    pending_tiles,
+                    &pending,
+                    &touched,
+                    |coord| match baseline.get(&coord)? {
+                        Some(id) => pool.get(*id).map(|tile| (*tile).clone()),
+                        None => Some(TileBuffer::new_empty()),
+                    },
+                );
+                match result {
+                    Ok((tiles, final_state)) => {
                         let Ok(snap) = self.router.store().snapshot("main") else {
                             self.committed_dirty = true;
                             self.status_message = loc

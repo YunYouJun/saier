@@ -1689,6 +1689,90 @@ fn wet_mix_recycled_buffers_match_fresh_empty_paint_and_underlay() {
 }
 
 #[test]
+fn wet_mix_tracked_rows_match_full_readback_with_tail_and_partial_bottom_tiles() {
+    use saier_gpu::PendingWetMixTile;
+
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => e,
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+    let begin = || {
+        let config = SmudgeConfig {
+            paint_load: [0.9, 0.15, 0.25, 1.],
+            blending: 0.2,
+            ..Default::default()
+        };
+        engine.begin_wet_mix_session(768, 300, config, false, false, None, None)
+    };
+    let left = TileCoord { x: 0, y: 1 };
+    let neighbour = TileCoord { x: 1, y: 1 };
+    let right = TileCoord { x: 2, y: 1 };
+    let seed = fill_solid_tile([0.2, 0.5, 0.8, 1.]);
+    let first = BrushDab {
+        x: 100.,
+        y: 271.,
+        radius: 7.,
+        opacity: 1.,
+        rotation: 0.5,
+        ..Default::default()
+    };
+    let last = BrushDab {
+        x: 600.,
+        y: 297.,
+        ..first
+    };
+    let pending = || {
+        vec![PendingWetMixTile {
+            coord: right,
+            active_tile: None,
+            sample_tile: None,
+            below_rgba8: None,
+        }]
+    };
+    let preview = || {
+        let mut session = begin();
+        assert!(session.ensure_tile_uploaded(left, Some(&seed), None, None));
+        assert!(session.ensure_tile_uploaded(neighbour, Some(&seed), None, None));
+        session.submit_dabs(&[first]);
+        session
+    };
+    let (full, state) = preview()
+        .finish_with_tail_readback(pending(), &[last])
+        .unwrap();
+    assert_eq!(full.len(), 3);
+    assert!(full[0].1 != seed && full[1].1 == seed);
+    assert!(full[2].1 != TileBuffer::new_empty());
+
+    let mut session = preview();
+    assert!(session.track_dab_damage(left, &first, false));
+    assert!(session.track_dab_damage(right, &last, false));
+    let damage = session.take_stroke_damage();
+    let (tracked, tracked_state) = session
+        .finish_tracked_with_tail_readback(pending(), &[last], &damage, |coord| {
+            if coord == left {
+                Some(seed.clone())
+            } else {
+                assert_eq!(coord, right);
+                Some(TileBuffer::new_empty())
+            }
+        })
+        .unwrap();
+    assert_eq!(tracked.len(), 2);
+    assert!(tracked[0] == full[0] && tracked[1] == full[2]);
+    assert_eq!(tracked_state.bucket_rgba, state.bucket_rgba);
+    assert_eq!(tracked_state.initialized, state.initialized);
+
+    // Missing original rows must not be replaced with transparent pixels.
+    assert!(matches!(
+        preview().finish_tracked_with_tail_readback(pending(), &[last], &damage, |_| None),
+        Err(GpuError::BufferMap(_))
+    ));
+    let (tiles, state) = begin().finish_and_readback().unwrap();
+    assert!(tiles.is_empty() && !state.initialized);
+}
+
+#[test]
 fn wet_mix_fringe_reads_adjacent_pages_without_changing_raw_paint() {
     let engine = match GpuEngine::new_headless(GpuConfig::default()) {
         Ok(e) => e,

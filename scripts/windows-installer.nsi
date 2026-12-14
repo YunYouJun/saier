@@ -85,7 +85,9 @@ LangString Sai2TypeDesc ${LANG_SIMPCHINESE} "PaintTool SAI2 工程 (用云绘打
 LangString Sai2TypeDesc ${LANG_ENGLISH} "PaintTool SAI2 Project (Saier)"
 
 Function .onInit
+  IfSilent done
   !insertmacro MUI_LANGDLL_DISPLAY
+  done:
 FunctionEnd
 
 Function un.onInit

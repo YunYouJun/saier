@@ -166,6 +166,8 @@ try {
             '   可通过顶部栏语言按钮或设置面板随时切换 简体中文 / English 界面。'
             '3. Open .saier, .sai2, .saierbrush, .psd, or image files by dragging onto the window or double-clicking in Explorer (single-instance tab routing).'
             '   支持将 .saier / .sai2 工程、.saierbrush 笔刷包、.psd 或图片拖入窗口，或在资源管理器双击自动路由到已打开窗口的新标签页。'
+            '4. Press W for Pressure Watercolor. Use light pressure to pick up color, then press harder to apply pigment.'
+            '   按 W 选择压感水彩，在已有颜色上轻压取色，逐渐加压上色。'
             ''
             'Homepage & releases / 官网与下载: https://www.yunle.fun/apps/saier'
         )

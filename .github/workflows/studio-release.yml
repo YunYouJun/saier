@@ -314,6 +314,51 @@ jobs:
           SAIER_STUDIO_VERSION: ${{ needs.release-version.outputs.version }}
         run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/bundle-windows-studio.ps1 -Release -Zip -Installer -Version $env:SAIER_STUDIO_VERSION
 
+      # The installer changes HKCU file associations. Only run on disposable hosted VMs.
+      - name: Install, launch and compare both Windows packages
+        if: runner.environment == 'github-hosted'
+        shell: python
+        env:
+          RELEASE_VERSION: ${{ needs.release-version.outputs.version }}
+        run: |
+          import filecmp
+          import json
+          import os
+          import subprocess
+          import tempfile
+          import zipfile
+          from pathlib import Path
+
+          version = os.environ["RELEASE_VERSION"]
+          dist = Path("dist").resolve()
+          setup = dist / "Saier-Studio-windows-x86_64-setup.exe"
+          with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as tmp:
+              portable = Path(tmp) / "portable"
+              installed = Path(tmp) / "installed"
+              with zipfile.ZipFile(dist / "Saier-Studio-windows-x86_64.zip") as archive:
+                  archive.extractall(portable)
+              subprocess.run([setup, "/S", f"/D={installed}"], check=True, timeout=90)
+              try:
+                  for name in ("saier-studio.exe", "SDL3.dll", "AppIcon.ico", "README.txt"):
+                      if not (portable / name).stat().st_size or not filecmp.cmp(
+                          portable / name, installed / name, shallow=False
+                      ):
+                          raise RuntimeError(f"Empty or mismatched file: {name}")
+                  for folder in (portable, installed):
+                      result = subprocess.run(
+                          [folder / "saier-studio.exe", "mcp-stdio", "--width", "128", "--height", "128"],
+                          cwd=folder, input=b'{"jsonrpc":"2.0","id":1,"method":"initialize"}\n',
+                          stdout=subprocess.PIPE, check=True, timeout=30,
+                      )
+                      actual = json.loads(result.stdout)["result"]["serverInfo"]["version"]
+                      if actual != version:
+                          raise RuntimeError(f"Expected {version}, got {actual}")
+                      print(f"{folder.name}: Saier Studio {actual} initialized")
+              finally:
+                  subprocess.run([installed / "Uninstall.exe", "/S", f"_?={installed}"], check=True, timeout=90)
+              if (installed / "saier-studio.exe").exists():
+                  raise RuntimeError("Uninstall left the installed executable behind")
+
       - name: Record Windows x64 Studio size metrics
         shell: pwsh
         run: |
@@ -543,7 +588,7 @@ jobs:
             '### First-Launch Notes' \
             '' \
             "$MACOS_LAUNCH_NOTE" \
-            '- **Windows SmartScreen**: Extract the entire `.zip` archive (keeping `saier-studio.exe` and `SDL3.dll` in the same folder), then click **More info -> Run anyway** if SmartScreen prompts.')"
+            '- **Windows**: Verify the download against `SHA256SUMS.txt`. For portable use, extract the entire archive and keep `saier-studio.exe` and `SDL3.dll` in the same folder.')"
           IS_PRERELEASE="$(node scripts/publish-release-github.ts is-prerelease --tag "$TAG")"
           PRERELEASE_FLAG=()
           if [[ "$IS_PRERELEASE" == "true" ]]; then

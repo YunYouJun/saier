@@ -51,7 +51,7 @@ Get-FileHash .\Saier-Studio-windows-x86_64.zip -Algorithm SHA256
 ## 安装与首次启动
 
 - **macOS**：打开与所选版本对应的 `.dmg`，将 `Saier.app` 拖到「应用程序」，再双击打开。已签名并公证的发行包按系统提示确认即可。若你收到维护者提供的未公证内测包，先核对来源和 SHA-256。尝试打开后，可在「系统设置 → 隐私与安全性」中选择「仍要打开」，只为该 App 添加例外。遇到提示文件损坏或被识别为恶意软件时，请从可信入口重新获取安装包。[Apple 的首次启动说明](https://support.apple.com/zh-cn/102445)
-- **Windows**：运行 `Saier-Studio-windows-x86_64-setup.exe`，或完整解压便携包后运行 `saier-studio.exe`。若可信且校验通过的内测包触发 SmartScreen，选择「更多信息 → 仍要运行」。
+- **Windows** 0.4.0 暂未嵌入 Authenticode 签名。安装前请按[代码签名政策（Code signing policy）](https://github.com/YunYouJun/saier/blob/main/CODE_SIGNING.md)核对[下载文件的签名记录](https://github.com/YunYouJun/saier/attestations/80811321)。使用便携版时请将整个 ZIP 解压到同一目录。若核验失败，请停止安装。
 
 ## 从源码构建与运行
 

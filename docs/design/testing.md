@@ -32,7 +32,7 @@ title: Testing & Determinism
 
 在仓库根目录运行 `cargo test -p saier-studio --test controller_tests wacom_ -- --nocapture`。如需查看实际画面，可将环境变量 `SAIER_WACOM_PREVIEW` 设为一个尚不存在的 PNG 文件路径。测试按从上到下的顺序输出 60、120、200、240 Hz 四条笔触。
 
-- 通过 Wintab 归一化函数向 Studio 输入 2048、4096、8192 级整数压力，逐级检查线性校准后的单调性。这项检查仅针对实时输入，轨迹回放仍用 8 位压感。
+- 通过 Wintab 归一化函数向 Studio 输入 2048、4096、8192 级整数压力，逐级检查线性校准后的单调性。另外将 8192 级完整压力扫描写入轨迹，经过 zstd 编解码后逐级比对。新记录按需保存 16 位压感差分，缺失或无效时回退到原有 8 位压感。
 - 用 8192 级模拟笔在 500 ms 内走 272 px，压力从零升到满压再回零。默认水彩使用 `sai2_watercolor`，最低 10% 压力只拾取底色。检查中段连续性、末端泄压和各采样率的 RGBA 变化总量，最大差异须小于最小值的 5%。
 - 原地加压测试关闭防抖以隔离笔印生成，检查单次加压和连续保持同一压力的落色是否相同。macOS 的 `WorkspaceLayoutTests.testDefaultWatercolorUsesCalibratedTabletPressure` 单独验证原生桥接的线性、柔和与硬压曲线。
 

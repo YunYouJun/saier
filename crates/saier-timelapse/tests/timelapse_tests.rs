@@ -4465,3 +4465,56 @@ fn m9_03_binary_mode_dual_tip_cutout_parity() {
     }
     assert!(has_black && has_white);
 }
+
+#[test]
+fn wacom_pressure_roundtrip_preserves_stationary_levels_and_long_hops() {
+    let mut recorder = TrajectoryRecorder::new();
+    let points: Vec<_> = (0..8192)
+        .map(|i| StrokePoint {
+            // The long hop produces continuation deltas, not additional pressure samples.
+            x: if i < 4096 { 16.0 } else { 24_016.0 },
+            y: 24.0,
+            pressure: i as f32 / 8191.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: f64::from(i) * 4.0,
+        })
+        .collect();
+    recorder.record_stroke(
+        1,
+        "sai2_watercolor",
+        [1.; 4],
+        16.,
+        0.82,
+        0.38,
+        false,
+        &points,
+    );
+    let stats = recorder.stats();
+    let bytes = recorder.encode_zstd().unwrap();
+    assert_eq!(stats.total_points, points.len());
+    assert_eq!(stats.compressed_bytes, bytes.len());
+    let mut stroke = TrajectoryRecorder::decode_zstd(&bytes).unwrap().remove(0);
+    assert!(stroke.deltas.len() > points.len());
+    let replay = stroke.to_points();
+    assert_eq!(replay.len(), points.len());
+    for (i, pt) in replay.iter().enumerate() {
+        assert_eq!((pt.pressure * 8191.0).round() as usize, i);
+        assert_eq!(pt.x, points[i].x);
+    }
+    let mut bad = stroke.pressure_deltas.take().unwrap();
+    let legacy = stroke.to_points();
+    assert_eq!(legacy[1].pressure, 0.);
+    bad[4096] = i32::MAX;
+    stroke.pressure_deltas = Some(bad);
+    assert_eq!(stroke.to_points(), legacy);
+    stroke.pressure_deltas = Some(vec![0]);
+    assert_eq!(stroke.to_points(), legacy);
+    recorder.retag_since(0, 55);
+    assert_eq!(
+        recorder.stats().compressed_bytes,
+        recorder.encode_zstd().unwrap().len()
+    );
+    recorder.remove_by_commit_id(55);
+    assert_eq!(recorder.stats().compressed_bytes, 0);
+}

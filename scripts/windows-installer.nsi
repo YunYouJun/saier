@@ -54,8 +54,10 @@ VIAddVersionKey "LegalCopyright" "Copyright (C) YunLeFun (MPL-2.0)"
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
 
+!ifndef IMPORT_UNINSTALLER
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
+!endif
 
 !insertmacro MUI_LANGUAGE "SimpChinese"
 !insertmacro MUI_LANGUAGE "English"
@@ -90,9 +92,11 @@ Function .onInit
   done:
 FunctionEnd
 
+!ifndef IMPORT_UNINSTALLER
 Function un.onInit
   !insertmacro MUI_UNGETLANGUAGE
 FunctionEnd
+!endif
 
 Section "MainApplication" SecMain
   SectionIn RO
@@ -119,7 +123,11 @@ Section "MainApplication" SecMain
   File "${STAGE_DIR}\AppIcon.ico"
   File "${STAGE_DIR}\README.txt"
 
+!ifdef IMPORT_UNINSTALLER
+  File /oname=Uninstall.exe "${IMPORT_UNINSTALLER}"
+!else
   WriteUninstaller "$INSTDIR\Uninstall.exe"
+!endif
 
   ; Start Menu & Desktop shortcuts using localized brand name
   CreateDirectory "$SMPROGRAMS\$(ShortcutName)"
@@ -180,6 +188,11 @@ Section "MainApplication" SecMain
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 SectionEnd
 
+!ifdef EXPORT_UNINSTALLER
+  !uninstfinalize 'copy /Y "%1" "${EXPORT_UNINSTALLER}" >nul' = 0
+!endif
+
+!ifndef IMPORT_UNINSTALLER
 Section "Uninstall"
   Delete "$INSTDIR\saier-studio.exe"
   Delete "$INSTDIR\SDL3.dll"
@@ -219,3 +232,4 @@ Section "Uninstall"
 
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 SectionEnd
+!endif

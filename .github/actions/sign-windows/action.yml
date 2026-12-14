@@ -1,0 +1,57 @@
+name: Sign Windows executables
+description: Submit only Saier-owned EXEs and check every returned signature before packaging.
+inputs:
+  batch:
+    description: Unique signing batch within this run
+    required: true
+  files:
+    description: Root-level EXE path or wildcard
+    required: true
+  token:
+    description: SignPath submitter token
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Upload only the signing inputs
+      id: upload
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: signing-input-${{ inputs.batch }}-${{ github.run_attempt }}
+        path: ${{ inputs.files }}
+        if-no-files-found: error
+        retention-days: 1
+    - name: Request Authenticode signing
+      uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
+      with:
+        api-token: ${{ inputs.token }}
+        organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+        project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+        signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+        artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+        github-artifact-id: ${{ steps.upload.outputs.artifact-id }}
+        wait-for-completion: true
+        wait-for-completion-timeout-in-seconds: 1800
+        output-artifact-directory: ${{ runner.temp }}/signed-${{ inputs.batch }}
+    - name: Require trusted timestamped signatures from the designated publisher
+      shell: pwsh
+      env:
+        INPUT_FILES: ${{ inputs.files }}
+        SIGNED_DIR: ${{ runner.temp }}/signed-${{ inputs.batch }}
+        PUBLISHER: ${{ vars.SIGNPATH_PUBLISHER }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $files = @(Get-ChildItem -Path $env:INPUT_FILES -File)
+        if (!$files.Count -or !$env:PUBLISHER) { throw 'Missing signing inputs or publisher' }
+        foreach ($file in $files) {
+          $signed = Join-Path $env:SIGNED_DIR $file.Name
+          $signature = Get-AuthenticodeSignature -LiteralPath $signed
+          if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode' -or !$signature.TimeStamperCertificate) {
+            throw "Invalid or untimestamped Authenticode signature on $($file.Name)"
+          }
+          $publisher = $signature.SignerCertificate.GetNameInfo('SimpleName', $false)
+          if ($publisher -cne $env:PUBLISHER) { throw "Unexpected signer: $publisher" }
+          Copy-Item -LiteralPath $signed -Destination $file.FullName -Force
+          Write-Host "Verified $($file.Name) signed by $publisher"
+        }

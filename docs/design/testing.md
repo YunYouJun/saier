@@ -28,6 +28,16 @@ title: Testing & Determinism
 - **P2**：一帧内多 dab 合并为**一次** texture 上传（计数器断言）；撤销只触达脏 tile；大画布内存平稳。
 - **P3**：同一组输入点回放，像素稳定（确定性回归）。
 
+## 原生水彩的数位板压感模拟
+
+在仓库根目录运行 `cargo test -p saier-studio --test controller_tests wacom_ -- --nocapture`。如需查看实际画面，可将环境变量 `SAIER_WACOM_PREVIEW` 设为一个尚不存在的 PNG 文件路径。测试按从上到下的顺序输出 60、120、200、240 Hz 四条笔触。
+
+- 通过 Wintab 归一化函数向 Studio 输入 2048、4096、8192 级整数压力，逐级检查线性校准后的单调性。这项检查仅针对实时输入，轨迹回放仍用 8 位压感。
+- 用 8192 级模拟笔在 500 ms 内走 272 px，压力从零升到满压再回零。默认水彩使用 `sai2_watercolor`，最低 10% 压力只拾取底色。检查中段连续性、末端泄压和各采样率的 RGBA 变化总量，最大差异须小于最小值的 5%。
+- 原地加压测试关闭防抖以隔离笔印生成，检查单次加压和连续保持同一压力的落色是否相同。macOS 的 `WorkspaceLayoutTests.testDefaultWatercolorUsesCalibratedTabletPressure` 单独验证原生桥接的线性、柔和与硬压曲线。
+
+这些采样率是测试输入。实际起笔力度、驱动合并事件、笔尖到屏幕的延迟和与 SAI2 的手感差异仍需同一块数位板实测。
+
 ## 性能基准
 
 作为 P1 / P2 的硬指标，持续监控：

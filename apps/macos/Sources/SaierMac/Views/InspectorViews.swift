@@ -983,6 +983,7 @@ private struct BuiltinBrushPresetGrid: View {
             ("crayon", "蜡笔", "Crayon"),
         ]),
         ("平涂与水彩", "Flat Color & Watercolor", [
+            ("sai2_watercolor", "压感水彩", "Pressure Watercolor"),
             ("sai_watercolor_blend", "柔边水彩混色笔", "SAI2 Soft Blend"),
             ("marker", "马克笔", "Marker"),
             ("airbrush", "喷枪", "Airbrush"),

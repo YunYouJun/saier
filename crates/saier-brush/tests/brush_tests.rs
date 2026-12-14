@@ -1086,6 +1086,7 @@ fn codex_brush_package_preserves_blending_and_keep_opacity() {
     preset.id = "custom_wet_ink".to_owned();
     preset.smudge = 0.0;
     preset.blending = 0.72;
+    preset.mix_pressure_floor = 0.1;
     preset.pressure_color_load = 0.83;
     preset.pressure_blending = 0.42;
     preset.pressure_dilution = 0.17;
@@ -1102,6 +1103,7 @@ fn codex_brush_package_preserves_blending_and_keep_opacity() {
             && json.contains("pressureBlending")
             && json.contains("pressureDilution")
     );
+    assert_eq!(imp.mix_pressure_floor, preset.mix_pressure_floor);
     assert_eq!(imp.pressure_color_load, preset.pressure_color_load);
     assert_eq!(imp.pressure_blending, preset.pressure_blending);
     assert_eq!(imp.pressure_dilution, preset.pressure_dilution);
@@ -3252,4 +3254,115 @@ fn wet_dabs_interpolate_pressure_and_legacy_dabs_default_to_full() {
     assert_eq!(dabs[0].pressure, 0.2);
     assert!(dabs.iter().any(|d| (0.4..0.8).contains(&d.pressure)));
     assert!(dabs.last().unwrap().pressure > 0.9);
+}
+
+#[test]
+fn pressure_watercolor_spacing_survives_abrupt_release_and_sparse_sampling() {
+    let preset = BrushPreset::default_sai_watercolor_blend(40.0);
+    let line = |samples: &[(f32, f32)]| {
+        let mut generator = DabGenerator::new();
+        generator.begin_stroke();
+        let mut out = Vec::new();
+        for &(x, pressure) in samples {
+            out.extend(generator.add_point(
+                &preset,
+                [1.0; 4],
+                StrokePoint {
+                    x,
+                    y: 32.0,
+                    pressure,
+                    tilt_x: 0.0,
+                    tilt_y: 0.0,
+                    time_ms: f64::from(x),
+                },
+            ));
+        }
+        out.extend(generator.finish_stroke(&preset, [1.0; 4]));
+        out
+    };
+    let release = line(&[(0., 1.), (8., 1.), (8.2, 0.), (16., 0.), (24., 0.)]);
+    assert!(release.windows(2).all(|pair| pair[1].x - pair[0].x > 3.9));
+    let sparse = line(&[(0., 0.), (128., 1.)]);
+    let dense = line(
+        &(0..=16)
+            .map(|i| (i as f32 * 8., i as f32 / 16.))
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(sparse.len(), dense.len());
+    for (a, b) in sparse.iter().zip(dense) {
+        assert!((a.x - b.x).abs() < 0.001);
+        assert!((a.opacity - b.opacity).abs() < 0.001);
+    }
+}
+
+#[test]
+fn pressure_watercolor_reserves_light_contact_for_pickup_only() {
+    let preset = BrushPreset::from_id("sai2_watercolor", 20.0);
+    let stamp = |pressure| {
+        let mut generator = DabGenerator::new();
+        generator.begin_stroke();
+        generator.add_point(
+            &preset,
+            [1.0; 4],
+            StrokePoint {
+                x: 20.,
+                y: 20.,
+                pressure,
+                tilt_x: 0.,
+                tilt_y: 0.,
+                time_ms: 0.,
+            },
+        )[0]
+    };
+    let light = stamp(0.02);
+    let pickup = stamp(0.1);
+    assert_eq!(light.pressure, 0.);
+    assert_eq!(pickup.pressure, 0.);
+    assert!(pickup.radius > light.radius && pickup.opacity > light.opacity);
+    assert!((stamp(0.55).pressure - 0.5).abs() < 1e-6);
+    assert_eq!(stamp(1.).pressure, 1.);
+}
+
+#[test]
+fn stationary_pressure_rise_paints_before_pen_up_and_slow_release_reaches_zero() {
+    let mut brush = BrushPreset::default_sai2_watercolor(18.);
+    brush.pressure_color_load = 0.85;
+    let mut gen = DabGenerator::new();
+    gen.begin_stroke();
+    let touch = StrokePoint {
+        x: 24.,
+        y: 24.,
+        pressure: 0.,
+        time_ms: 0.,
+        tilt_x: 0.,
+        tilt_y: 0.,
+    };
+    let press = StrokePoint {
+        pressure: 0.65,
+        time_ms: 5.,
+        ..touch
+    };
+    gen.add_point(&brush, [1.; 4], touch);
+    let dabs = gen.add_point(&brush, [1.; 4], press);
+    assert_eq!(dabs.len(), 1);
+    assert!(dabs[0].pressure > 0.5);
+    for i in 1..=32 {
+        let held = StrokePoint {
+            pressure: 0.65 + (i % 2) as f32 / 8191.,
+            time_ms: 5. + i as f64 * 5.,
+            ..press
+        };
+        assert!(gen.add_point(&brush, [1.; 4], held).is_empty());
+    }
+    assert!(gen.finish_stroke(&brush, [1.; 4]).is_empty());
+    let mut stab = saier_brush::Stabilizer::from_sai2_level(3);
+    stab.push(press);
+    let release = StrokePoint {
+        x: 24.25,
+        time_ms: 10.,
+        ..touch
+    };
+    assert!(stab.push(release).pressure > 0.);
+    assert_eq!(stab.flush_pressure_tail().last().unwrap().pressure, 0.);
+    assert!(stab.flush_pressure_tail().is_empty());
 }

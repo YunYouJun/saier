@@ -9732,3 +9732,191 @@ fn pressure_mix_freezes_at_pen_down_and_replays_variable_pressure() {
         );
     }
 }
+
+#[test]
+fn pressure_watercolor_preserves_independent_density_response() {
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::SelectBuiltinBrushPreset("sai_watercolor_blend".into()),
+        800.,
+        600.,
+    );
+    let expected = saier_brush::BrushPreset::default_sai_watercolor_blend(18.);
+    let current = ctrl.current_preset_for_test();
+    assert_eq!(current.pressure_size, expected.pressure_size);
+    assert_eq!(current.pressure_opacity, expected.pressure_opacity);
+    ctrl.apply_action(StudioAction::SetPressureGamma(1.5), 800., 600.);
+    let adjusted = ctrl.current_preset_for_test();
+    assert_eq!(
+        adjusted.pressure_size.gamma,
+        1.5 * expected.pressure_size.gamma
+    );
+    assert_eq!(
+        adjusted.pressure_opacity.gamma,
+        1.5 * expected.pressure_opacity.gamma
+    );
+
+    ctrl.apply_action(
+        StudioAction::SelectBuiltinBrushPreset("sai2_watercolor".into()),
+        800.,
+        600.,
+    );
+    let calibrated = ctrl.current_preset_for_test();
+    assert_eq!(calibrated.pressure_size.min, 0.30);
+    assert_eq!(calibrated.pressure_color_load, 1.0);
+    let [x, y] = ctrl.doc_to_screen(64., 64.);
+    ctrl.begin_pointer(x, y, 0.4, 0.);
+    ctrl.apply_action(StudioAction::SetPressureGamma(1.0), 800., 600.);
+    ctrl.end_pointer();
+    let stroke = ctrl.trajectory_strokes_for_test().last().unwrap();
+    assert!(stroke.brush_overrides.as_ref().unwrap().pressure_spacing);
+    assert_eq!(
+        stroke.brush_overrides.as_ref().unwrap().pressure_curves,
+        Some([calibrated.pressure_size, calibrated.pressure_opacity])
+    );
+}
+
+#[test]
+fn wacom_pressure_sweep_preserves_levels_and_pickup_on_default_watercolor() {
+    use saier_studio::stylus_backend::normalize_wintab_pressure;
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Watercolor), 800., 600.);
+    let preset = ctrl.current_preset_for_test();
+    let mut expected = saier_brush::BrushPreset::default_sai2_watercolor(18.);
+    expected.icon = preset.icon.clone();
+    assert_eq!(preset, expected);
+    for max in [2047, 4095, 8191] {
+        let mut last = -1.;
+        for raw in 0..=max {
+            ctrl.set_pen_pressure(normalize_wintab_pressure(raw, 0, max as i32));
+            let mapped = ctrl.mapped_pen_pressure();
+            assert!(mapped > last, "levels={} raw={raw}", max + 1);
+            assert!((mapped - raw as f32 / max as f32).abs() < 0.00001);
+            last = mapped;
+        }
+    }
+    ctrl.apply_action(StudioAction::SetWatercolorWetEdge(0.42), 800., 600.);
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 800., 600.);
+    ctrl.apply_action(
+        StudioAction::SelectBuiltinBrushPreset("square_gouache".into()),
+        800.,
+        600.,
+    );
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Watercolor), 800., 600.);
+    assert_eq!(ctrl.current_preset_for_test().wet_edge, 0.42);
+}
+
+#[test]
+fn wacom_simulated_default_watercolor_ramps_across_sample_rates() {
+    use saier_studio::stylus_backend::normalize_wintab_pressure;
+    let mut coverage = Vec::new();
+    let mut strips = Vec::new();
+    for hz in [60, 120, 200, 240] {
+        let mut ctrl = StudioController::new();
+        ctrl.apply_action(
+            StudioAction::NewCanvas {
+                width: 320,
+                height: 96,
+            },
+            800.,
+            600.,
+        );
+        ctrl.set_gpu_live_stroke_enabled(false);
+        ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Watercolor), 800., 600.);
+        ctrl.apply_action(StudioAction::SetColor([0.05, 0.18, 0.82, 1.]), 800., 600.);
+        let before = ctrl.composite_committed_rgba().unwrap();
+        let n = hz / 2;
+        for i in 0..=n {
+            let t = i as f32 / n as f32;
+            let raw = ((1.0 - (2.0 * t - 1.0).abs()) * 8191.).round() as u32;
+            ctrl.set_pen_pressure(normalize_wintab_pressure(raw, 0, 8191));
+            let p = ctrl.mapped_pen_pressure();
+            let [x, y] = ctrl.doc_to_screen(24. + 272. * t, 48.);
+            if i == 0 {
+                ctrl.begin_pointer(x, y, p, 0.);
+            } else {
+                ctrl.move_pointer(x, y, p, 1000. * i as f64 / hz as f64);
+            }
+        }
+        ctrl.end_pointer();
+        let after = ctrl.composite_committed_rgba().unwrap();
+        let diff = |x: usize| before[(48 * 320 + x) * 4].abs_diff(after[(48 * 320 + x) * 4]);
+        assert!((70..250).all(|x| diff(x) > 0), "gap at {hz} Hz");
+        assert!(diff(160) > diff(60) && diff(160) > diff(260));
+        let stroke = ctrl.trajectory_strokes_for_test().last().unwrap();
+        let points = stroke.to_points();
+        assert_eq!(points.last().unwrap().pressure, 0.0, "release at {hz} Hz");
+        let ink: u64 = before
+            .iter()
+            .zip(&after)
+            .map(|(a, b)| u64::from(a.abs_diff(*b)))
+            .sum();
+        eprintln!(
+            "simulated 8192 levels {hz} Hz: samples={} ink={ink} center={} tail={}",
+            n + 1,
+            diff(160),
+            diff(296)
+        );
+        assert_eq!(diff(296), 0, "unexpected tail at {hz} Hz");
+        coverage.push(ink);
+        strips.extend_from_slice(&after);
+    }
+    if let Some(path) = std::env::var_os("SAIER_WACOM_PREVIEW") {
+        use std::io::Write;
+        let png = saier_mcp::encode_rgba_to_png(&strips, 320, 96 * coverage.len() as u32).unwrap();
+        std::fs::File::create_new(path)
+            .unwrap()
+            .write_all(&png)
+            .unwrap();
+    }
+    let min = *coverage.iter().min().unwrap();
+    let max = *coverage.iter().max().unwrap();
+    assert!(max - min < min / 20, "coverage spread: {coverage:?}");
+}
+
+#[test]
+fn wacom_stationary_pressure_tap_loads_once_and_replays() {
+    use saier_studio::stylus_backend::normalize_wintab_pressure;
+    let tap = |repeats: usize| {
+        let mut ctrl = StudioController::new();
+        ctrl.apply_action(
+            StudioAction::NewCanvas {
+                width: 96,
+                height: 96,
+            },
+            800.,
+            600.,
+        );
+        ctrl.set_gpu_live_stroke_enabled(false);
+        ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Watercolor), 800., 600.);
+        ctrl.apply_action(StudioAction::SetStabilizerLevel(0), 800., 600.);
+        let before = ctrl.composite_committed_rgba().unwrap();
+        let [x, y] = ctrl.doc_to_screen(48., 48.);
+        ctrl.begin_pointer(x, y, 0., 0.);
+        let p = normalize_wintab_pressure(7240, 0, 8191);
+        for i in 1..=repeats {
+            ctrl.move_pointer(x, y, p, i as f64 * 5.);
+        }
+        ctrl.move_pointer(x, y, 0., (repeats + 1) as f64 * 5.);
+        ctrl.end_pointer();
+        let after = ctrl.composite_committed_rgba().unwrap();
+        let center = (48 * 96 + 48) * 4;
+        assert_ne!(before[center], after[center]);
+        let mut rec = saier_timelapse::TrajectoryRecorder::new();
+        rec.replace_strokes(ctrl.trajectory_strokes_for_test().to_vec());
+        let replay = rec.render_replay_rgba_with_options(
+            96,
+            96,
+            1.,
+            saier_timelapse::TrajectoryReplayOptions {
+                paper_rgba: before[..4].try_into().unwrap(),
+                show_cursor: false,
+                include_hover: false,
+                ..Default::default()
+            },
+        );
+        assert!(after[center].abs_diff(replay[center]) <= 3);
+        after
+    };
+    assert!(tap(1) == tap(32));
+}

@@ -305,6 +305,10 @@ pub struct BrushPreset {
     pub wet_edge: f32,
     #[serde(default)]
     pub blending: f32,
+    /// Lower bound for wet mixing pressure. Below it, a full pressure-load
+    /// response picks up existing paint without adding fresh pigment.
+    #[serde(default)]
+    pub mix_pressure_floor: f32,
     /// Reduce fresh pigment at light pressure (0 disables the response).
     #[serde(default)]
     pub pressure_color_load: f32,
@@ -376,6 +380,14 @@ pub struct BrushPreset {
 }
 
 impl BrushPreset {
+    /// Pressure-mixed brushes adjust spacing at each stamp during a pressure ramp.
+    #[must_use]
+    pub fn uses_pressure_spacing(&self) -> bool {
+        self.pressure_color_load > 0.0
+            || self.pressure_blending > 0.0
+            || self.pressure_dilution > 0.0
+    }
+
     /// Standard crisp ink pen preset.
     #[must_use]
     pub fn default_pen(radius: f32) -> Self {
@@ -416,6 +428,7 @@ impl BrushPreset {
             persistence: 0.0,
             wet_edge: 0.0,
             blending: 0.0,
+            mix_pressure_floor: 0.0,
             pressure_color_load: 0.0,
             pressure_blending: 0.0,
             pressure_dilution: 0.0,
@@ -896,6 +909,33 @@ impl BrushPreset {
         }
     }
 
+    /// Tablet watercolor. Light contact carries canvas color, firm strokes reload pigment.
+    #[must_use]
+    pub fn default_sai2_watercolor(radius: f32) -> Self {
+        Self {
+            id: "sai2_watercolor".to_owned(),
+            name: "Pressure Watercolor".to_owned(),
+            pressure_size: PressureCurve {
+                gamma: 0.9,
+                min: 0.30,
+                max: 1.0,
+            },
+            pressure_opacity: PressureCurve {
+                gamma: 1.1,
+                min: 0.16,
+                max: 1.0,
+            },
+            mix_pressure_floor: 0.10,
+            pressure_color_load: 1.0,
+            pressure_blending: 0.75,
+            pressure_dilution: 0.45,
+            blending: 0.55,
+            color_amount: 0.8,
+            persistence: 0.72,
+            ..Self::default_sai_watercolor_blend(radius)
+        }
+    }
+
     /// Light graphite sketching pencil for loose thumbnails, gestures, and clean underdrawings.
     #[must_use]
     pub fn default_sketch_pencil(radius: f32) -> Self {
@@ -1009,6 +1049,7 @@ impl BrushPreset {
     pub fn from_id(id: &str, radius: f32) -> Self {
         match id {
             "sai_gpen" | "sai-gpen" | "gpen" => Self::default_sai_gpen(radius),
+            "sai2_watercolor" | "sai2-watercolor" => Self::default_sai2_watercolor(radius),
             "sai_watercolor_blend" | "sai-watercolor-blend" | "sai_blend" => {
                 Self::default_sai_watercolor_blend(radius)
             }
@@ -1050,7 +1091,7 @@ const fn default_dab_pressure() -> f32 {
 /// Single brush stamp in document coordinates.
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BrushDab {
-    /// Interpolated input pressure, independent of size and opacity curves.
+    /// Wet mixing pressure after the pickup threshold, independent of size and opacity.
     #[serde(default = "default_dab_pressure")]
     pub pressure: f32,
     pub x: f32,
@@ -1151,6 +1192,9 @@ pub struct DabGenerator {
     p1: Option<StrokePoint>,
     p2: Option<StrokePoint>,
     carry_dist: f32,
+    next_wet_dab: Option<f32>,
+    contact_peak: f32,
+    recorded_spacing: Option<bool>,
     last_angle: f32,
     last_velocity_px_per_ms: f32,
     explicit_seed: bool,
@@ -1167,6 +1211,9 @@ impl Default for DabGenerator {
             p1: None,
             p2: None,
             carry_dist: 0.0,
+            next_wet_dab: None,
+            contact_peak: 0.0,
+            recorded_spacing: None,
             last_angle: 0.0,
             last_velocity_px_per_ms: 0.0,
             explicit_seed: false,
@@ -1183,11 +1230,22 @@ impl DabGenerator {
         Self::default()
     }
 
+    /// Honor the recorded sampling mode even when preset defaults have changed.
+    #[must_use]
+    pub fn for_replay(pressure_spacing: bool) -> Self {
+        Self {
+            recorded_spacing: Some(pressure_spacing),
+            ..Self::default()
+        }
+    }
+
     fn reset_stroke_with_seed(&mut self, seed: u64, explicit: bool) {
         self.p0 = None;
         self.p1 = None;
         self.p2 = None;
         self.carry_dist = 0.0;
+        self.next_wet_dab = None;
+        self.contact_peak = 0.0;
         self.last_angle = 0.0;
         self.last_velocity_px_per_ms = 0.0;
         self.explicit_seed = explicit;
@@ -1250,13 +1308,42 @@ impl DabGenerator {
             ));
             self.p0 = None;
             self.p1 = Some(point);
+            self.contact_peak = point.pressure;
             self.p2 = None;
             self.carry_dist = 0.0;
+            self.next_wet_dab = None;
             return dabs;
         };
 
         let Some(p2) = self.p2 else {
             if (point.x - p1.x).hypot(point.y - p1.y) <= 1e-4 {
+                // A tablet can report contact before pressure rises. Stamp on
+                // crossing the pickup boundary, then only on substantial new
+                // peaks. A held pen must not pool paint at the report rate.
+                if self
+                    .recorded_spacing
+                    .unwrap_or_else(|| preset.uses_pressure_spacing())
+                {
+                    let floor = preset.mix_pressure_floor;
+                    let crossed = self.contact_peak <= floor && point.pressure > floor;
+                    if crossed
+                        || (point.pressure > floor && point.pressure - self.contact_peak >= 0.125)
+                    {
+                        self.contact_peak = point.pressure;
+                        dabs.push(make_dab(
+                            preset,
+                            color,
+                            secondary_color,
+                            point,
+                            self.last_angle,
+                            0.0,
+                            &mut self.rng,
+                            &mut self.color_rng,
+                            &mut self.dual_rng,
+                        ));
+                    }
+                    self.p1 = Some(point);
+                }
                 return dabs;
             }
             self.p2 = Some(point);
@@ -1358,12 +1445,26 @@ impl DabGenerator {
         let vel = seg_len / dt_ms;
         self.last_velocity_px_per_ms = vel;
 
-        let avg_pressure = 0.5 * (prev.pressure + point.pressure);
-        let approx_radius =
-            (preset.base_radius * preset.pressure_size.evaluate(avg_pressure)).max(0.5);
-        let step = (approx_radius * 2.0 * preset.spacing.clamp(0.05, 2.0)).max(0.5);
-
-        let mut dist = step - self.carry_dist;
+        let spacing = preset.spacing.clamp(0.05, 2.0);
+        let step_at = |pressure| {
+            let radius = (preset.base_radius * preset.pressure_size.evaluate(pressure)).max(0.5);
+            (radius * 2.0 * spacing).max(0.5)
+        };
+        // Anchor the next wet stamp to the last emitted pressure. Recomputing a
+        // shorter interval from the next packet can put stamps behind its start.
+        let dynamic = self
+            .recorded_spacing
+            .unwrap_or_else(|| preset.uses_pressure_spacing());
+        let mut step = if dynamic {
+            self.next_wet_dab.unwrap_or_else(|| step_at(prev.pressure))
+        } else {
+            step_at(0.5 * (prev.pressure + point.pressure))
+        };
+        let mut dist = if dynamic {
+            step
+        } else {
+            step - self.carry_dist
+        };
         let mut emitted = 0usize;
         while dist <= seg_len && emitted < MAX_DABS_PER_SEGMENT {
             let t = (dist / seg_len).clamp(0.0, 1.0);
@@ -1386,11 +1487,15 @@ impl DabGenerator {
                 &mut self.color_rng,
                 &mut self.dual_rng,
             ));
+            if dynamic {
+                step = step_at(interp.pressure);
+            }
             dist += step;
             emitted += 1;
         }
 
-        self.carry_dist = if dist <= seg_len {
+        self.next_wet_dab = (dynamic && dist > seg_len).then_some(dist - seg_len);
+        self.carry_dist = if dynamic || dist <= seg_len {
             0.0
         } else {
             seg_len - (dist - step)
@@ -1836,8 +1941,11 @@ fn make_dab(
             (0.0, 1.0, 0.0, [0.0, 0.0], DualBrushBlendMode::Multiply)
         };
 
+    // Map only the mixing channel. Width and density still follow the stylus
+    // throughout the pickup range, and CPU and GPU consume the same value.
+    let floor = preset.mix_pressure_floor.clamp(0.0, 0.99);
     BrushDab {
-        pressure: point.pressure.clamp(0.0, 1.0),
+        pressure: ((point.pressure - floor) / (1.0 - floor)).clamp(0.0, 1.0),
         x,
         y,
         radius,

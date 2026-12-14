@@ -34,6 +34,10 @@ Exact contracts from `crates/saier-mcp`, `crates/saier-brush`, and `crates/saier
 | `charcoal` | `0.14` | `0.38` | `0.92` (`CharcoalGrain`, `texture_edge_only=0.20`, `size_jitter=0.22`, `scatter=0.16`) | Dry grainy sketches, soft textured inner lines, expressive rough tones |
 | `crayon` / `rough_pen` / `rough` | `0.15` | `0.50` | `0.96` (`CharcoalGrain`, `texture_edge_only=0.65`, `size_jitter=0.20`, `scatter=0.14`) | Solid-core fuzzy chibi ink outlines, textured cel contours, rough brush strokes |
 | `watercolor` / `wash` | `0.11` | `0.35` | `0.42` (`WatercolorColdPress`, `wet_edge=0.55`, `dilution=0.25`) | Translucent cold-press pigment washes, soft luminous hair/skin layering |
+| `sai_watercolor_blend` | `0.11` | `0.38` | `0.82` | Soft skin-tone blending with a broad minimum radius |
+| `sai2_watercolor` | `0.11` | `0.38` | `0.82` | Tablet watercolor with lighter pickup strokes and a stronger full-pressure color load |
+
+For these two presets, use `raster_draw_strokes` on the **same raster layer** as the paint you want to pick up. Pass `points[].pressure` or `keypoint_pressures` in [0, 1]. Try [0.08, 0.45, 1, 0.45, 0.08] for a tapered wash. At the default settings, `sai2_watercolor` picks up existing color without adding new pigment through 10% pressure. Start above 10% to paint on blank paper. Each stroke starts with a fresh color bucket. Vector strokes and erasing skip wet pickup.
 
 ### Crucial Per-Dab Opacity Rule
 

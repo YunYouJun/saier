@@ -10,8 +10,8 @@ use saier_brush::{
     erase_vector_strokes_at, rasterize_dab_into_tile, rasterize_vector_strokes_to_tiles_bounded,
     sample_catmull_rom, sample_catmull_rom_with_pressures, sample_path_with_corners,
     sample_polyline_with_pressures, touched_tile_range_for_dab, try_vectorize_tiles_to_strokes,
-    BrushDab, BrushPreset, BrushTextureKind, DabGenerator, PressureEnvelope, StrokePoint,
-    VectorRasterLimits, VectorizeOptions,
+    BrushDab, BrushPreset, BrushTextureKind, DabGenerator, PressureEnvelope, SmudgeConfig,
+    SmudgeState, StrokePoint, VectorRasterLimits, VectorizeOptions,
 };
 use saier_command::{
     AuthorKind, CommandError, DocumentStore, KernelCommand, MergeReport, MergeStrategy, NodeKind,
@@ -199,7 +199,7 @@ impl McpToolRouter {
     pub fn tool_definitions() -> serde_json::Value {
         let mut raster_draw_strokes_tool = serde_json::json!({
             "name": "raster_draw_strokes",
-            "description": "Draws or erases a brush stroke on a raster layer from keypoints or explicit StrokePoints and records it in the trajectory log.",
+            "description": "Draws or erases a brush stroke on a raster layer from keypoints or explicit StrokePoints and records it in the trajectory log. Use sai2_watercolor or sai_watercolor_blend for pressure-driven pickup and pigment mixing on the active layer.",
             "inputSchema": {
                 "type": "object",
                 "required": ["layer_id"],
@@ -2278,8 +2278,33 @@ impl McpToolRouter {
 
         let bounds = compute_stroke_bounds(&stroke_points, &dabs, params.radius);
         let mut scratch: HashMap<TileCoord, TileBuffer> = HashMap::new();
+        let wet = (!params.erase
+            && matches!(
+                preset.id.as_str(),
+                "sai2_watercolor" | "sai_watercolor_blend"
+            ))
+        .then(|| {
+            let mut paint_load = linear_color;
+            paint_load[3] = paint_load[3].clamp(0.15, 1.0) * preset.color_amount;
+            SmudgeConfig {
+                persistence: preset.persistence,
+                strength: preset.opacity.clamp(0.15, 1.0),
+                hardness: preset.hardness,
+                blending: preset.blending,
+                pressure_color_load: preset.pressure_color_load,
+                pressure_blending: preset.pressure_blending,
+                pressure_dilution: preset.pressure_dilution,
+                dilution: preset.dilution,
+                keep_opacity: preset.keep_opacity,
+                pigment_mix: preset.pigment_mix,
+                pigment_luminance_preserve: preset.pigment_luminance_preserve,
+                paint_load,
+            }
+        });
+        let mut bucket = SmudgeState::new();
         for dab in &dabs {
-            for coord in touched_canvas_tiles_for_dab(dab, canvas_size) {
+            let coords = || touched_canvas_tiles_for_dab(dab, canvas_size);
+            for coord in coords() {
                 let buf = scratch.entry(coord).or_insert_with(|| {
                     existing_tiles
                         .get(&coord)
@@ -2287,7 +2312,26 @@ impl McpToolRouter {
                         .map(|arc_buf| (*arc_buf).clone())
                         .unwrap_or_default()
                 });
-                rasterize_dab_into_tile(buf, coord, dab, params.erase, lock_alpha);
+                if wet.is_none() {
+                    rasterize_dab_into_tile(buf, coord, dab, params.erase, lock_alpha);
+                }
+            }
+            // Load all intersecting tiles before pickup, including across tile seams.
+            if let Some(config) = &wet {
+                if let Some(mixed) =
+                    saier_brush::smudge::prepare_mixing_dab(&scratch, &mut bucket, config, dab)
+                {
+                    for coord in coords() {
+                        let buf = scratch.get_mut(&coord).expect("loaded dab tile");
+                        rasterize_dab_into_tile(
+                            buf,
+                            coord,
+                            &mixed,
+                            false,
+                            lock_alpha || config.keep_opacity,
+                        );
+                    }
+                }
             }
         }
 
@@ -2343,6 +2387,18 @@ impl McpToolRouter {
             &stroke_points,
             brush_overrides,
         );
+
+        if recorded_in_trajectory {
+            if let Some(cfg) = &wet {
+                self.trajectory_mut_for_branch(&params.branch)
+                    .set_last_mix_op(saier_timelapse::RecordedMixOp::from_config(
+                        saier_timelapse::RecordedMixKind::Watercolor,
+                        cfg,
+                        cfg.strength,
+                        preset.color_amount,
+                    ));
+            }
+        }
 
         Ok(RasterDrawStrokesResult {
             commit_id,
@@ -4061,7 +4117,10 @@ fn apply_brush_overrides(
         preset.hardness = check_finite_override("hardness", hardness)?.clamp(0.0, 1.0);
     }
 
-    let mut overrides = RecordedBrushOverrides::default();
+    let mut overrides = RecordedBrushOverrides {
+        pressure_spacing: preset.uses_pressure_spacing(),
+        ..Default::default()
+    };
     if let Some(raw_kind) = inputs.texture_kind {
         let kind = parse_brush_texture_kind(raw_kind)?;
         preset.texture_kind = kind;

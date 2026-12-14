@@ -3586,11 +3586,13 @@ fn render_builtin_brush_groups(
             "平涂与水彩",
             "Flat Color & Watercolor",
             &[
+                ("sai2_watercolor", "压感水彩", "Pressure Watercolor"),
                 (
                     "sai_watercolor_blend",
                     "柔边水彩混色笔",
                     "Soft Blend Watercolor",
                 ),
+                ("watercolor", "纸纹水彩", "Cold Press Watercolor"),
                 ("pigment_watercolor", "光学水彩", "Pigment Watercolor"),
                 ("wet_watercolor", "湿水彩晕染", "Wet Watercolor"),
             ],

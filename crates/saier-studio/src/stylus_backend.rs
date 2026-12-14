@@ -521,7 +521,7 @@ pub fn normalize_wintab_pressure(raw: u32, min_p: i32, max_p: i32) -> f32 {
     if max_p <= min_p {
         return 0.0;
     }
-    let norm = (f64::from(raw) - f64::from(min_p)) / f64::from(max_p - min_p);
+    let norm = (f64::from(raw) - f64::from(min_p)) / (f64::from(max_p) - f64::from(min_p));
     norm.clamp(0.0, 1.0) as f32
 }
 

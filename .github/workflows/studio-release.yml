@@ -524,7 +524,7 @@ jobs:
           if-no-files-found: error
 
   publish-release:
-    needs: [blender-extension, macos-native, macos-studio, windows-studio, headless-cli]
+    needs: [release-version, blender-extension, macos-native, macos-studio, windows-studio, headless-cli]
     if: github.event_name == 'push' && github.repository == 'YunYouJun/saier' && startsWith(github.ref, 'refs/tags/studio-v')
     permissions:
       contents: write
@@ -643,6 +643,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
+          WINDOWS_SIGNED: ${{ needs.release-version.outputs.sign_windows }}
           MACOS_NATIVE_NOTARIZED: ${{ needs.macos-native.outputs.notarized }}
           MACOS_STUDIO_NOTARIZED: ${{ needs.macos-studio.outputs.notarized }}
         run: |
@@ -650,6 +651,10 @@ jobs:
             MACOS_LAUNCH_NOTE='- **macOS Gatekeeper**: Signed with Apple Developer ID (Hardened Runtime) and notarized + stapled by Apple — opens directly without Gatekeeper warnings.'
           else
             MACOS_LAUNCH_NOTE='- **macOS Gatekeeper (Unnotarized build)**: Follow the [installation guide](https://docs.saier.yunle.fun/en/guide/download#installation-and-first-launch) to verify the package before opening it.'
+          fi
+          WINDOWS_NOTE='Windows executables are unsigned.'
+          if [[ "$WINDOWS_SIGNED" == true ]]; then
+            WINDOWS_NOTE='Windows application, CLI, installer and uninstaller have verified Authenticode signatures and timestamps.'
           fi
           NOTES="$(printf '%s\n' \
             '### Saier Studio Desktop & CLI Downloads' \
@@ -665,6 +670,7 @@ jobs:
             '### First-Launch Notes' \
             '' \
             "$MACOS_LAUNCH_NOTE" \
+            "- $WINDOWS_NOTE [Code signing policy](https://github.com/YunYouJun/saier/blob/main/CODE_SIGNING.md)" \
             '- **Windows**: Verify the download against `SHA256SUMS.txt`. For portable use, extract the entire archive and keep `saier-studio.exe` and `SDL3.dll` in the same folder.')"
           IS_PRERELEASE="$(node scripts/publish-release-github.ts is-prerelease --tag "$TAG")"
           PRERELEASE_FLAG=()

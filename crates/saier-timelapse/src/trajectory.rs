@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -984,6 +985,10 @@ pub struct RecordedStroke {
     #[serde(default, skip_serializing_if = "is_zero_i8")]
     pub start_tilt_y_i8: i8,
     pub deltas: Vec<TrajectoryPointDelta>,
+    /// First normalized 16-bit pressure followed by signed differences per
+    /// logical point. Continuation hops have no entry. Legacy readers use u8.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure_deltas: Option<Vec<i32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dt_sub_ms: Option<Vec<f32>>,
 }
@@ -1030,7 +1035,8 @@ impl RecordedStroke {
 
     #[must_use]
     pub fn to_points(&self) -> Vec<StrokePoint> {
-        let mut out = Vec::with_capacity(self.point_count());
+        let count = self.point_count();
+        let mut out = Vec::with_capacity(count);
         let mut x_q = self.start_x_q;
         let mut y_q = self.start_y_q;
         let mut time_ms = 0.0_f64;
@@ -1064,6 +1070,19 @@ impl RecordedStroke {
                 tilt_y: f32::from(d.tilt_y_i8) / 127.0,
                 time_ms,
             });
+        }
+        // Validate the extension before replacing any legacy samples.
+        if let Some(deltas) = self.pressure_deltas.as_deref().filter(|d| d.len() == count) {
+            let valid = deltas.iter().try_fold(0_u16, |prev, delta| {
+                u16::try_from(i32::from(prev).checked_add(*delta)?).ok()
+            });
+            if valid.is_some() {
+                let mut value = 0_i32;
+                for (pt, delta) in out.iter_mut().zip(deltas) {
+                    value += delta;
+                    pt.pressure = value as f32 / 65535.0;
+                }
+            }
         }
         out
     }
@@ -1408,8 +1427,7 @@ impl Default for TrajectoryReplayOptions {
 pub struct TrajectoryRecorder {
     strokes: Vec<RecordedStroke>,
     next_seq: u64,
-    cached_raw_bytes: usize,
-    cached_compressed_bytes: usize,
+    cached_stats: OnceLock<TrajectoryStats>,
 }
 
 impl TrajectoryRecorder {
@@ -1418,7 +1436,7 @@ impl TrajectoryRecorder {
         Self::default()
     }
 
-    /// Quantizes and appends a completed stroke, refreshing the cached zstd byte footprint.
+    /// Quantizes and appends a completed stroke.
     #[allow(clippy::too_many_arguments)]
     pub fn record_stroke(
         &mut self,
@@ -1457,8 +1475,7 @@ impl TrajectoryRecorder {
         );
     }
 
-    /// Quantizes and appends a completed stroke along with optional layer and brush metadata,
-    /// triggering only a single compressed-footprint recomputation.
+    /// Quantizes and appends a completed stroke along with optional layer and brush metadata.
     #[allow(clippy::too_many_arguments)]
     pub fn record_stroke_complete(
         &mut self,
@@ -1480,6 +1497,10 @@ impl TrajectoryRecorder {
         };
         let mut prev_x_q = (first.x * 4.0).round() as i32;
         let mut prev_y_q = (first.y * 4.0).round() as i32;
+        let quantize = |p: f32| (p.clamp(0.0, 1.0) * 65535.0).round() as i32;
+        let mut prev_pressure = quantize(first.pressure);
+        let mut pressure_deltas = Vec::with_capacity(points.len());
+        pressure_deltas.push(prev_pressure);
         let mut prev_p_u8 = (first.pressure.clamp(0.0, 1.0) * 255.0).round() as u8;
         let mut prev_tx_i8 = (first.tilt_x.clamp(-1.0, 1.0) * 127.0).round() as i8;
         let mut prev_ty_i8 = (first.tilt_y.clamp(-1.0, 1.0) * 127.0).round() as i8;
@@ -1488,6 +1509,7 @@ impl TrajectoryRecorder {
         let start_x_q = prev_x_q;
         let start_y_q = prev_y_q;
         let start_pressure_u8 = prev_p_u8;
+        let mut high_precision = prev_pressure != i32::from(prev_p_u8) * 257;
         let start_tilt_x_i8 = prev_tx_i8;
         let start_tilt_y_i8 = prev_ty_i8;
 
@@ -1497,6 +1519,7 @@ impl TrajectoryRecorder {
         for (idx, pt) in points.iter().enumerate().skip(1) {
             let x_q = (pt.x * 4.0).round() as i32;
             let y_q = (pt.y * 4.0).round() as i32;
+            let pressure = quantize(pt.pressure);
             let p_u8 = (pt.pressure.clamp(0.0, 1.0) * 255.0).round() as u8;
             let tx_i8 = (pt.tilt_x.clamp(-1.0, 1.0) * 127.0).round() as i8;
             let ty_i8 = (pt.tilt_y.clamp(-1.0, 1.0) * 127.0).round() as i8;
@@ -1506,12 +1529,15 @@ impl TrajectoryRecorder {
             if !is_last
                 && dx == 0
                 && dy == 0
-                && p_u8.abs_diff(prev_p_u8) <= 1
+                && pressure == prev_pressure
                 && tx_i8.abs_diff(prev_tx_i8) <= 1
                 && ty_i8.abs_diff(prev_ty_i8) <= 1
             {
                 continue;
             }
+            pressure_deltas.push(pressure - prev_pressure);
+            high_precision |= pressure != i32::from(p_u8) * 257;
+            prev_pressure = pressure;
             let raw_dt = (pt.time_ms - prev_t).max(0.0);
             let dt_ms = raw_dt.min(f64::from(u16::MAX)).round() as u16;
             if raw_dt < f64::from(u16::MAX) && (raw_dt - raw_dt.round()).abs() > 1e-3 {
@@ -1571,9 +1597,10 @@ impl TrajectoryRecorder {
             start_tilt_x_i8,
             start_tilt_y_i8,
             deltas,
+            pressure_deltas: high_precision.then_some(pressure_deltas),
             dt_sub_ms: has_sub_ms.then_some(sub_dts),
         });
-        self.recompute_sizes();
+        self.cached_stats.take();
     }
 
     /// Appends a reference-layer flood fill event to the trajectory recorder.
@@ -1666,9 +1693,10 @@ impl TrajectoryRecorder {
             start_tilt_x_i8: 0,
             start_tilt_y_i8: 0,
             deltas: Vec::new(),
+            pressure_deltas: None,
             dt_sub_ms: None,
         });
-        self.recompute_sizes();
+        self.cached_stats.take();
     }
 
     /// Appends a layer-clear event to the trajectory recorder.
@@ -1708,9 +1736,10 @@ impl TrajectoryRecorder {
             start_tilt_x_i8: 0,
             start_tilt_y_i8: 0,
             deltas: Vec::new(),
+            pressure_deltas: None,
             dt_sub_ms: None,
         });
-        self.recompute_sizes();
+        self.cached_stats.take();
     }
 
     /// Appends a layer-deletion sentinel to the trajectory recorder.
@@ -1745,9 +1774,10 @@ impl TrajectoryRecorder {
             start_tilt_x_i8: 0,
             start_tilt_y_i8: 0,
             deltas: Vec::new(),
+            pressure_deltas: None,
             dt_sub_ms: None,
         });
-        self.recompute_sizes();
+        self.cached_stats.take();
     }
 
     /// Appends a layer-drying event (`DryLayer`) to the trajectory recorder.
@@ -1782,9 +1812,10 @@ impl TrajectoryRecorder {
             start_tilt_x_i8: 0,
             start_tilt_y_i8: 0,
             deltas: Vec::new(),
+            pressure_deltas: None,
             dt_sub_ms: None,
         });
-        self.recompute_sizes();
+        self.cached_stats.take();
     }
 
     /// Appends an impasto relief lighting update (`SetImpastoLighting`) to the trajectory recorder.
@@ -1823,9 +1854,10 @@ impl TrajectoryRecorder {
             start_tilt_x_i8: 0,
             start_tilt_y_i8: 0,
             deltas: Vec::new(),
+            pressure_deltas: None,
             dt_sub_ms: None,
         });
-        self.recompute_sizes();
+        self.cached_stats.take();
     }
 
     /// Appends `delete_layer` sentinels for any currently live recorded layers that are missing
@@ -1886,7 +1918,7 @@ impl TrajectoryRecorder {
             .find(|s| !s.hover && s.impasto_lighting.is_none())
         {
             last.layer_meta = Some(meta);
-            self.recompute_sizes();
+            self.cached_stats.take();
         }
     }
 
@@ -1904,7 +1936,7 @@ impl TrajectoryRecorder {
                 && s.impasto_lighting.is_none()
         }) {
             last.brush_overrides = Some(overrides);
-            self.recompute_sizes();
+            self.cached_stats.take();
         }
     }
 
@@ -1920,7 +1952,7 @@ impl TrajectoryRecorder {
         }) {
             if dts.len() == last.deltas.len() {
                 last.dt_sub_ms = Some(dts);
-                self.recompute_sizes();
+                self.cached_stats.take();
             }
         }
     }
@@ -1936,7 +1968,7 @@ impl TrajectoryRecorder {
                 && s.impasto_lighting.is_none()
         }) {
             last.selection_clip = clip;
-            self.recompute_sizes();
+            self.cached_stats.take();
         }
     }
 
@@ -1951,7 +1983,7 @@ impl TrajectoryRecorder {
                 && s.impasto_lighting.is_none()
         }) {
             last.mix_op = Some(mix_op);
-            self.recompute_sizes();
+            self.cached_stats.take();
         }
     }
 
@@ -1975,12 +2007,12 @@ impl TrajectoryRecorder {
             }
         }
         if changed {
-            self.recompute_sizes();
+            self.cached_stats.take();
         }
     }
 
     /// Synchronizes `layer_z` and compositing metadata across all layers in a single pass,
-    /// recomputing cached sizes at most once if any stroke changed.
+    /// invalidating the cached sizes only if a stroke changed.
     pub fn sync_all_layer_meta(
         &mut self,
         updates: &HashMap<u64, (Option<i32>, RecordedLayerMeta)>,
@@ -1999,7 +2031,7 @@ impl TrajectoryRecorder {
             }
         }
         if changed {
-            self.recompute_sizes();
+            self.cached_stats.take();
         }
     }
 
@@ -2029,7 +2061,7 @@ impl TrajectoryRecorder {
                     s.commit_id = Some(new_commit_id);
                 }
             }
-            self.recompute_sizes();
+            self.cached_stats.take();
         }
     }
 
@@ -2041,7 +2073,7 @@ impl TrajectoryRecorder {
         for s in &mut self.strokes[start_idx..] {
             s.commit_id = Some(new_commit_id);
         }
-        self.recompute_sizes();
+        self.cached_stats.take();
     }
 
     /// Removes and returns all recorded strokes associated with `commit_id`.
@@ -2057,7 +2089,7 @@ impl TrajectoryRecorder {
         }
         self.strokes = kept;
         if !removed.is_empty() {
-            self.recompute_sizes();
+            self.cached_stats.take();
         }
         removed
     }
@@ -2067,7 +2099,7 @@ impl TrajectoryRecorder {
         if len < self.strokes.len() {
             self.strokes.truncate(len);
             self.next_seq = self.strokes.iter().map(|s| s.seq).max().unwrap_or(0);
-            self.recompute_sizes();
+            self.cached_stats.take();
         }
     }
 
@@ -2160,9 +2192,10 @@ impl TrajectoryRecorder {
             start_tilt_x_i8: 0,
             start_tilt_y_i8: 0,
             deltas,
+            pressure_deltas: None,
             dt_sub_ms: None,
         });
-        self.recompute_sizes();
+        self.cached_stats.take();
         point_count
     }
 
@@ -2198,7 +2231,7 @@ impl TrajectoryRecorder {
     pub fn replace_strokes(&mut self, strokes: Vec<RecordedStroke>) {
         self.next_seq = strokes.iter().map(|s| s.seq).max().unwrap_or(0);
         self.strokes = strokes;
-        self.recompute_sizes();
+        self.cached_stats.take();
     }
 
     /// Clears all recorded strokes and resets byte counters.
@@ -2216,7 +2249,7 @@ impl TrajectoryRecorder {
             added = true;
         }
         if added {
-            self.recompute_sizes();
+            self.cached_stats.take();
         }
     }
 
@@ -2238,16 +2271,22 @@ impl TrajectoryRecorder {
 
     #[must_use]
     pub fn stats(&self) -> TrajectoryStats {
-        let stroke_count = self.strokes.iter().filter(|s| !s.hover).count();
-        let hover_segment_count = self.strokes.len() - stroke_count;
-        let total_points = self.strokes.iter().map(RecordedStroke::point_count).sum();
-        TrajectoryStats {
-            stroke_count,
-            hover_segment_count,
-            total_points,
-            raw_bytes: self.cached_raw_bytes,
-            compressed_bytes: self.cached_compressed_bytes,
-        }
+        // One wet stroke can append a hover, paint, selection and mixing metadata.
+        // Never serialize or compress intermediate states on the pen-up path.
+        *self.cached_stats.get_or_init(|| {
+            if self.strokes.is_empty() {
+                return TrajectoryStats::default();
+            }
+            let stroke_count = self.strokes.iter().filter(|s| !s.hover).count();
+            let json = serde_json::to_vec(&self.strokes).unwrap_or_default();
+            TrajectoryStats {
+                stroke_count,
+                hover_segment_count: self.strokes.len() - stroke_count,
+                total_points: self.strokes.iter().map(RecordedStroke::point_count).sum(),
+                raw_bytes: json.len(),
+                compressed_bytes: zstd::encode_all(json.as_slice(), 6).map_or(0, |z| z.len()),
+            }
+        })
     }
 
     /// Serializes and zstd-compresses all recorded strokes into a tiny binary payload.
@@ -2262,20 +2301,6 @@ impl TrajectoryRecorder {
         let raw = zstd::decode_all(bytes).map_err(TimelapseError::Io)?;
         serde_json::from_slice(&raw)
             .map_err(|e| TimelapseError::Png(format!("decode trajectory: {e}")))
-    }
-
-    fn recompute_sizes(&mut self) {
-        if self.strokes.is_empty() {
-            self.cached_raw_bytes = 0;
-            self.cached_compressed_bytes = 0;
-            return;
-        }
-        if let Ok(json) = serde_json::to_vec(&self.strokes) {
-            self.cached_raw_bytes = json.len();
-            if let Ok(z) = zstd::encode_all(json.as_slice(), 6) {
-                self.cached_compressed_bytes = z.len();
-            }
-        }
     }
 
     /// Deterministically renders a flat RGBA8 frame representing trajectory progress in `0.0..=1.0`.

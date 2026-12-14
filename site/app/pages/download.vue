@@ -424,6 +424,14 @@ async function copySha256(sha: string): Promise<void> {
           <li>{{ text.clientGuide.macosGatekeeperTip }}</li>
           <li>{{ text.clientGuide.windowsSmartScreenTip }}</li>
         </ul>
+        <div class="site-download-page__section-links">
+          <a href="https://github.com/YunYouJun/saier/blob/main/CODE_SIGNING.md" target="_blank" rel="noopener noreferrer">
+            {{ isZh ? '代码签名政策 · Code signing policy' : 'Code signing policy' }}
+          </a>
+          <a v-if="manifest?.tag === 'studio-v0.4.0'" href="https://github.com/YunYouJun/saier/attestations/80811321" target="_blank" rel="noopener noreferrer">
+            {{ isZh ? 'Windows 0.4.0 签名核验记录' : 'Windows 0.4.0 verification record' }}
+          </a>
+        </div>
       </section>
 
       <section class="site-download-page__section">

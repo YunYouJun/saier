@@ -51,7 +51,7 @@ Get-FileHash .\Saier-Studio-windows-x86_64.zip -Algorithm SHA256
 ## Installation and First Launch
 
 - **macOS**: Open the `.dmg` for your chosen edition, drag `Saier.app` to Applications, and double-click the app. For a signed and notarized release, follow the system prompts. For an unnotarized beta shared by the maintainer, verify its source and SHA-256 first. After trying to open it, use **System Settings → Privacy & Security → Open Anyway** to add an exception for that app. If macOS reports that the package is damaged or contains malware, obtain a fresh copy from a trusted source. [Apple’s first-launch instructions](https://support.apple.com/en-us/102445)
-- **Windows**: Run `Saier-Studio-windows-x86_64-setup.exe` or extract the entire portable ZIP before launching `saier-studio.exe`. If SmartScreen prompts for a trusted beta whose checksum you verified, choose **More info → Run anyway**.
+- **Windows** — Windows 0.4.0 has no embedded Authenticode signature. Verify the [signed download record](https://github.com/YunYouJun/saier/attestations/80811321) using the [Code signing policy](https://github.com/YunYouJun/saier/blob/main/CODE_SIGNING.md). Keep the portable executable and SDL3.dll together. Stop if verification fails.
 
 ## Build & Run from Source
 

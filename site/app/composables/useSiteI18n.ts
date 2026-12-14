@@ -581,7 +581,7 @@ const messages: Record<SiteLocale, SiteMessages> = {
       webColumn: 'Web Preview (Iterating)',
       windowsCliLabel: 'Windows x64 CLI / MCP',
       windowsLabel: 'Windows (x86_64)',
-      windowsSmartScreenTip: 'Windows SmartScreen: Extract the full .zip (keep saier-studio.exe and SDL3.dll in the same folder), then click More info → Run anyway.',
+      windowsSmartScreenTip: 'Windows 0.4.0 has no embedded publisher signature. Follow the code signing policy to verify downloads. Extract the entire portable ZIP and keep SDL3.dll beside the app.',
       windowsSubtitle: 'Portable desktop archive (saier-studio.exe + SDL3.dll)',
     },
     downloadPage: {
@@ -1266,7 +1266,7 @@ const messages: Record<SiteLocale, SiteMessages> = {
       webColumn: 'Web 迭代预览版（未正式公开）',
       windowsCliLabel: 'Windows x64 CLI / MCP',
       windowsLabel: 'Windows (x86_64)',
-      windowsSmartScreenTip: 'Windows SmartScreen：完整解压 .zip（保持 saier-studio.exe 与 SDL3.dll 在同一目录），若弹出提示点「更多信息 → 仍要运行」。',
+      windowsSmartScreenTip: 'Windows 0.4.0 暂未嵌入发布者签名。安装前请按签名政策核验下载文件。使用便携版时请完整解压，保留同目录下的 SDL3.dll。',
       windowsSubtitle: '便携桌面压缩包（含 saier-studio.exe 与 SDL3.dll）',
     },
     downloadPage: {

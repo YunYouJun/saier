@@ -216,12 +216,35 @@ bash scripts/bundle-macos-native.sh --release --zip --dmg --canonical-name --not
 
 ---
 
-## 6. Unsigned MVP Fallback & Pre-Tag Checklist
+## 6. Windows signatures and release checks
 
-When Developer ID / Authenticode secrets are not yet configured, release builds fall back gracefully to ad-hoc signing and publish first-launch instructions:
+See the [Code signing policy](https://github.com/YunYouJun/saier/blob/main/CODE_SIGNING.md) for end-user verification. A GitHub attestation covers the named files and their digests. Authenticode covers executable content and identifies the publisher to Windows.
 
-- **macOS Gatekeeper (unnotarized builds)**: Follow the [download guide](/en/guide/download#installation-and-first-launch) to verify the package before opening it.
-- **Windows SmartScreen**: Extract the full `.zip` (keep `saier-studio.exe` and `SDL3.dll` in the same folder) and choose **More info -> Run anyway**.
+### Configure SignPath after approval
+
+1. Apply through the [SignPath Foundation](https://signpath.org/apply). Confirm the [eligibility and approval requirements](https://signpath.org/terms.html), signing roles, multi-factor authentication, system changes during installation, and privacy disclosures with the maintainer.
+2. Connect the [GitHub build integration](https://docs.signpath.io/trusted-build-systems/github) to `YunYouJun/saier`. Restrict production signing to the approved Studio Release workflow, refs and reviewers. Use manual approval. Confirm the permitted rehearsal ref with the provider before enabling the integration.
+3. Configure the SignPath artifact rules for ZIP archives containing only Saier executables at the root. Allow the desktop pair (`saier-studio.exe`, `Uninstall.exe`), the single CLI (`saier-studio.exe`) and the single installer (`Saier-Studio-windows-x86_64-setup.exe`). Enforce the version resource product name `云绘 (Saier Studio)` and a common four-part product version per release. Keep the upstream `SDL3.dll` outside the signing inputs. Require a trusted timestamp.
+4. In [Actions secrets](https://github.com/YunYouJun/saier/settings/secrets/actions), set `SIGNPATH_API_TOKEN` to the submitter credential. Keep the signing key with the provider. Set the following [Actions variables](https://github.com/YunYouJun/saier/settings/variables/actions).
+
+| Variable                               | Value                                                            |
+| -------------------------------------- | ---------------------------------------------------------------- |
+| `SIGNPATH_ORGANIZATION_ID`             | SignPath organization ID                                         |
+| `SIGNPATH_PROJECT_SLUG`                | Approved project slug                                            |
+| `SIGNPATH_SIGNING_POLICY_SLUG`         | Approved signing policy slug                                     |
+| `SIGNPATH_ARTIFACT_CONFIGURATION_SLUG` | Optional configuration slug if the project default is unsuitable |
+| `SIGNPATH_PUBLISHER`                   | Exact certificate simple name confirmed by the provider          |
+| `RELEASE_REQUIRE_WINDOWS_SIGNING`      | `true` to enable signing and require verification                |
+
+Without configuration, CI records the unsigned status. Incomplete configuration or a rejected signing request must stop a signed release. A manual run on `main` also submits requests when signing is enabled. Approve each expected batch within its 30-minute wait period. Check the repo, commit, ref and requested files before approval.
+
+The [two-pass NSIS build](https://nsis.sourceforge.io/Signing_an_Uninstaller_externally) exports the uninstaller before packaging. CI verifies the returned signatures and timestamps, packages the prepared binaries, then signs the installer. It compares the installed application and uninstaller with their prepared files byte for byte. Only final bundles reach the release job. Generate checksums and [build provenance](https://github.com/actions/attest) after all signing. Publish changed bytes under a new tag.
+
+### Verify an existing release
+
+While original GitHub Actions artifacts remain available, maintainers can run `studio-verify.yml` on `main` with the numeric ID of a successful, stable Studio Release tag run. This signs a separate verification record after matching the three Windows artifacts against the build archive digests, GitHub Release metadata and CDN bytes. It preserves the original binaries and makes no retroactive build provenance claim.
+
+### Pre-tag checklist
 
 **Before pushing an `<app>-vX.Y.Z` tag**:
 

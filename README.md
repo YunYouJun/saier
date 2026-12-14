@@ -64,10 +64,9 @@ Built with Rust + `wgpu` (Metal / Vulkan / DX12) for low-latency pen sessions, l
 | **Headless CLI / MCP Server**     | `saier-studio-cli-linux-x86_64.tar.gz` / `windows-x86_64.zip`                | ~4.1 MB / ~4.0 MB | Headless MCP stdio server (`saier-studio mcp-stdio`, 22 native tools)                                                                                                            |
 | **Blender 5.2 LTS Bridge**        | `saier-studio-blender-bridge.zip`                                            | ~10 KB            | Pure Python stdlib extension for live camera perspective, viewport/render passes & bidirectional pull                                                                            |
 
-> **First-Launch Notes (Unsigned MVP Build)**:
->
-> - **macOS Gatekeeper**: Right-click `Saier.app` → **Open** (or **System Settings → Privacy & Security → Open Anyway**), or run `xattr -cr /Applications/Saier.app`.
-> - **Windows SmartScreen**: Extract the full `.zip` (keep `saier-studio.exe` and `SDL3.dll` in the same folder), then click **More info → Run anyway**.
+[Code signing policy](./CODE_SIGNING.md) · [Windows 0.4.0 verification record](https://github.com/YunYouJun/saier/attestations/80811321)
+
+The macOS 0.4.0 packages are signed and notarized. Windows 0.4.0 has a signed download verification record and no embedded Authenticode signature. Verify the file before installation.
 
 ---
 

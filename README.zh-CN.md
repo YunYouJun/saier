@@ -64,10 +64,9 @@
 | **Headless CLI / MCP Server**     | `saier-studio-cli-linux-x86_64.tar.gz` / `windows-x86_64.zip`                | 约 4.1 MB / 4.0 MB | 无头 MCP stdio 服务（`saier-studio mcp-stdio`，21 个原生工具）                                                                                        |
 | **Blender 5.2 LTS Bridge**        | `saier-studio-blender-bridge.zip`                                            | 约 10 KB           | 纯 Python 标准库扩展插件，配合桌面端实时同步白模相机与深度/遮罩通道                                                                                   |
 
-> **首次启动说明（未签名 MVP 构建）**：
->
-> - **macOS Gatekeeper**：若提示无法打开，请右键 `Saier.app` → **打开**（或在 **系统设置 → 隐私与安全性 → 仍要打开**），或执行 `xattr -cr /Applications/Saier.app`。
-> - **Windows SmartScreen**：请完整解压 `.zip`（保持 `saier-studio.exe` 与 `SDL3.dll` 在同一目录），弹出提示时点击 **更多信息 → 仍要运行**。
+[代码签名政策 · Code signing policy](./CODE_SIGNING.md) · [Windows 0.4.0 签名核验记录](https://github.com/YunYouJun/saier/attestations/80811321)
+
+macOS 0.4.0 安装包已签名并通过公证。Windows 0.4.0 提供签名核验记录，暂未嵌入 Authenticode 签名。安装前请先核验下载文件。
 
 ---
 

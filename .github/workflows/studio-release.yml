@@ -24,6 +24,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       version: ${{ steps.ver.outputs.version }}
+      sign_windows: ${{ steps.signing.outputs.enabled }}
     steps:
       - name: Resolve and validate release version
         id: ver
@@ -46,6 +47,33 @@ jobs:
             exit 1
           fi
           printf 'version=%s\n' "$CLEAN" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve Windows signing policy
+        id: signing
+        env:
+          REQUIRED: ${{ vars.RELEASE_REQUIRE_WINDOWS_SIGNING }}
+          ORGANIZATION: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          PROJECT: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          POLICY: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          PUBLISHER: ${{ vars.SIGNPATH_PUBLISHER }}
+        run: |
+          if [[ "$REQUIRED" == true ]]; then
+            [[ -n "$ORGANIZATION" && -n "$PROJECT" && -n "$POLICY" && -n "$PUBLISHER" ]] || {
+              echo "::error::Windows signing is required but SignPath configuration is incomplete"
+              exit 1
+            }
+            if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" != refs/heads/main ]]; then
+              echo "::error::Run signing rehearsals on main"
+              exit 1
+            fi
+            echo 'enabled=true' >> "$GITHUB_OUTPUT"
+          elif [[ -n "$REQUIRED" && "$REQUIRED" != false || -n "$ORGANIZATION$PROJECT$POLICY$PUBLISHER" ]]; then
+            echo "::error::Incomplete signing policy. Set RELEASE_REQUIRE_WINDOWS_SIGNING=true with SignPath configuration."
+            exit 1
+          else
+            echo 'enabled=false' >> "$GITHUB_OUTPUT"
+            echo 'Windows Authenticode is not configured. Windows files will be unsigned.' >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   blender-extension:
     runs-on: ubuntu-latest
@@ -283,8 +311,11 @@ jobs:
 
   windows-studio:
     needs: release-version
+    permissions:
+      actions: read
+      contents: read
     runs-on: windows-latest
-    timeout-minutes: 35
+    timeout-minutes: 95
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -308,11 +339,33 @@ jobs:
             choco install nsis -y --no-progress
           }
 
-      - name: Build and bundle Windows Saier Studio (.zip + NSIS setup.exe)
+      - name: Build Windows Studio and export the NSIS uninstaller
         shell: pwsh
         env:
           SAIER_STUDIO_VERSION: ${{ needs.release-version.outputs.version }}
-        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/bundle-windows-studio.ps1 -Release -Zip -Installer -Version $env:SAIER_STUDIO_VERSION
+        run: ./scripts/bundle-windows-studio.ps1 -Release -Installer -PrepareSigning -Version $env:SAIER_STUDIO_VERSION
+
+      - name: Sign Studio and its uninstaller
+        if: needs.release-version.outputs.sign_windows == 'true'
+        uses: ./.github/actions/sign-windows
+        with:
+          batch: desktop
+          files: dist/signing/desktop/*.exe
+          token: ${{ secrets.SIGNPATH_API_TOKEN }}
+
+      - name: Package the prepared Windows binaries
+        shell: pwsh
+        env:
+          SAIER_STUDIO_VERSION: ${{ needs.release-version.outputs.version }}
+        run: ./scripts/bundle-windows-studio.ps1 -Release -NoBuild -Zip -Installer -UsePreparedBinaries -Version $env:SAIER_STUDIO_VERSION
+
+      - name: Sign the final NSIS installer
+        if: needs.release-version.outputs.sign_windows == 'true'
+        uses: ./.github/actions/sign-windows
+        with:
+          batch: installer
+          files: dist/Saier-Studio-windows-x86_64-setup.exe
+          token: ${{ secrets.SIGNPATH_API_TOKEN }}
 
       # The installer changes HKCU file associations. Only run on disposable hosted VMs.
       - name: Install, launch and compare both Windows packages
@@ -344,6 +397,9 @@ jobs:
                           portable / name, installed / name, shallow=False
                       ):
                           raise RuntimeError(f"Empty or mismatched file: {name}")
+                  for name in ("saier-studio.exe", "Uninstall.exe"):
+                      if not filecmp.cmp(dist / "signing" / "desktop" / name, installed / name, shallow=False):
+                          raise RuntimeError(f"Installer changed the prepared {name}")
                   for folder in (portable, installed):
                       result = subprocess.run(
                           [folder / "saier-studio.exe", "mcp-stdio", "--width", "128", "--height", "128"],
@@ -391,6 +447,9 @@ jobs:
           if-no-files-found: error
 
   headless-cli:
+    permissions:
+      actions: read
+      contents: read
     needs: release-version
     strategy:
       matrix:
@@ -402,7 +461,7 @@ jobs:
             target: windows-x86_64
             ext: zip
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 55
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -419,6 +478,14 @@ jobs:
         env:
           SAIER_STUDIO_VERSION: ${{ needs.release-version.outputs.version }}
         run: cargo build --release -p saier-studio
+
+      - name: Sign the Windows CLI
+        if: runner.os == 'Windows' && needs.release-version.outputs.sign_windows == 'true'
+        uses: ./.github/actions/sign-windows
+        with:
+          batch: cli
+          files: target/release/saier-studio.exe
+          token: ${{ secrets.SIGNPATH_API_TOKEN }}
 
       - name: Verify MCP server version
         shell: bash
@@ -461,6 +528,8 @@ jobs:
     if: github.event_name == 'push' && github.repository == 'YunYouJun/saier' && startsWith(github.ref, 'refs/tags/studio-v')
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     concurrency:
       group: studio-release-publish
       cancel-in-progress: false
@@ -476,8 +545,10 @@ jobs:
           node-version: '24'
 
       - name: Download release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          # Never publish the temporary unsigned SignPath requests.
+          pattern: '{macos-native,macos-studio,windows-studio,headless-cli-*,blender-extension}'
           path: release-assets
           merge-multiple: true
 
@@ -560,6 +631,12 @@ jobs:
             --asset-rule "windowsX64Cli=saier-studio-cli-windows-x86_64.zip" \
             --asset-rule "blenderExtension=saier-studio-blender-bridge.zip" \
             --require-all-rules
+
+      - name: Attest the final packages before publishing
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: release-assets/SHA256SUMS.txt
+          create-storage-record: false
 
       - name: Create or update GitHub Release
         env:

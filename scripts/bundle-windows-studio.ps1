@@ -5,6 +5,8 @@ param(
     [switch]$Zip,
     [switch]$Installer,
     [switch]$Run,
+    [switch]$PrepareSigning,
+    [switch]$UsePreparedBinaries,
     [string]$Version = '',
     [string]$Sdl3Dir = '',
     [string]$Sdl3Version = '3.4.22'
@@ -17,6 +19,12 @@ $RepoRoot = (Resolve-Path (Join-Path $ScriptDir '..')).Path
 Push-Location $RepoRoot
 
 try {
+    if ($PrepareSigning -and (!$Installer -or $Zip -or $UsePreparedBinaries)) {
+        throw 'Use -PrepareSigning with -Installer only'
+    }
+    if ($UsePreparedBinaries -and (!$NoBuild -or !$Installer)) {
+        throw 'Use -UsePreparedBinaries with -NoBuild -Installer'
+    }
     $Profile = if ($Release) { 'release' } else { 'debug' }
 
     if ([string]::IsNullOrWhiteSpace($Version)) {
@@ -120,6 +128,8 @@ try {
     Copy-Item -Path $sdlDll -Destination (Join-Path $targetBinDir 'SDL3.dll') -Force
 
     $distDir = Join-Path $RepoRoot 'dist'
+    $signingDir = Join-Path $distDir 'signing\desktop'
+    $uninstaller = Join-Path $signingDir 'Uninstall.exe'
     $stageDir = Join-Path $distDir 'Saier-Studio-windows-x86_64'
     if ($Zip -or $Installer) {
         if (Test-Path $stageDir) {
@@ -127,7 +137,8 @@ try {
         }
         New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
-        Copy-Item -Path $exePath -Destination (Join-Path $stageDir 'saier-studio.exe') -Force
+        $appBinary = if ($UsePreparedBinaries) { Join-Path $signingDir 'saier-studio.exe' } else { $exePath }
+        Copy-Item -Path $appBinary -Destination (Join-Path $stageDir 'saier-studio.exe') -Force
         Copy-Item -Path $sdlDll -Destination (Join-Path $stageDir 'SDL3.dll') -Force
 
         $icoOut = Join-Path $stageDir 'AppIcon.ico'
@@ -219,17 +230,35 @@ try {
             Remove-Item -Force $installerOut
         }
 
+        # Sign the application and NSIS uninstaller together before creating the final installer.
+        $defines = @()
+        if ($PrepareSigning) {
+            New-Item -ItemType Directory -Force -Path $signingDir | Out-Null
+            Remove-Item -LiteralPath $uninstaller -ErrorAction SilentlyContinue
+            Copy-Item -LiteralPath $exePath -Destination $signingDir -Force
+            $installerOut = Join-Path $distDir 'signing\prepare.exe'
+            $defines += "/DEXPORT_UNINSTALLER=$uninstaller"
+        } elseif ($UsePreparedBinaries) {
+            $defines += "/DIMPORT_UNINSTALLER=$uninstaller"
+        }
+
         & $makensis `
             '/INPUTCHARSET' 'UTF8' `
             "/DAPP_VERSION=$Version" `
             "/DAPP_VI_VERSION=$viVersion" `
             "/DSTAGE_DIR=$stageDir" `
             "/DOUT_FILE=$installerOut" `
+            @defines `
             $nsiPath
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path $installerOut)) {
             throw "NSIS installer build failed with exit code $LASTEXITCODE"
         }
-        Write-Host "Packaged Windows NSIS installer: $installerOut"
+        if ($PrepareSigning) {
+            Remove-Item -LiteralPath $installerOut
+            if (!(Test-Path -LiteralPath $uninstaller -PathType Leaf)) { throw 'NSIS did not export Uninstall.exe' }
+        } else {
+            Write-Host "Packaged Windows NSIS installer: $installerOut"
+        }
     }
 
     if ($Run) {

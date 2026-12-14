@@ -1,0 +1,41 @@
+name: Verify published Windows packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_run_id:
+        description: Successful Studio Release tag run with unexpired Windows artifacts
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository == 'YunYouJun/saier' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - name: Compare original workflow artifacts, GitHub Release and CDN
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_RUN_ID: ${{ inputs.release_run_id }}
+        run: python3 scripts/verify-windows-release.py
+      # This job checked existing binaries. Only the original build can issue SLSA provenance.
+      - name: Sign the verification result with the GitHub Actions identity
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: verified.sha256
+          predicate-type: https://github.com/YunYouJun/saier/attestations/release-verification/v1
+          predicate-path: verification.json
+          create-storage-record: false

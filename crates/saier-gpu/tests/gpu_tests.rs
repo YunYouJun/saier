@@ -1372,9 +1372,12 @@ fn gpu_wet_mix_session_matches_cpu_mixing_parity() {
         .collect();
 
     // Case 1: Watercolor mixing crossing (0,0) -> (1,0) boundary.
-    for (pressure_color_load, pressure_blending, pressure_dilution) in
-        [(0.0, 0.0, 0.0), (1e-5, 2e-5, 3e-5), (0.85, 0.55, 0.3)]
-    {
+    for (pressure_color_load, pressure_blending, pressure_dilution) in [
+        (0.0, 0.0, 0.0),
+        (1e-5, 2e-5, 3e-5),
+        (0.85, 0.55, 0.3),
+        (1.0, 0.75, 0.45),
+    ] {
         let wc_config = SmudgeConfig {
             pressure_color_load,
             pressure_blending,

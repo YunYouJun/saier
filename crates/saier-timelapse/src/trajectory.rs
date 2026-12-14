@@ -9,7 +9,7 @@ use saier_brush::{
     apply_blur_dab, apply_mixing_dab_with_dual_tip, combine_dual_brush_alpha,
     diffuse_watercolor_tiles, dry_media_tile_buffer, touched_tile_range_for_disk, BrushDab,
     BrushPreset, BrushTextureKind, CustomBrushTip, DabGenerator, DualBrushBlendMode,
-    MediaPhysicsParams, SmudgeConfig, SmudgeState, StrokePoint,
+    MediaPhysicsParams, PressureCurve, SmudgeConfig, SmudgeState, StrokePoint,
 };
 use saier_scene::{
     apply_impasto_relief_to_buffer, blend_premul_pixel, compute_fill_spread_field,
@@ -433,6 +433,14 @@ impl RecordedTipBitmap {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RecordedBrushOverrides {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mix_pressure_floor: Option<f32>,
+    /// Older records always used one interval per segment.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pressure_spacing: bool,
+    /// Calibrated size and density at pen-down, when different from the preset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure_curves: Option<[PressureCurve; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub texture_kind: Option<BrushTextureKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub texture_strength_u8: Option<u8>,
@@ -530,7 +538,10 @@ impl RecordedBrushOverrides {
     /// Returns `true` when no override field is set.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.texture_kind.is_none()
+        self.mix_pressure_floor.is_none()
+            && !self.pressure_spacing
+            && self.pressure_curves.is_none()
+            && self.texture_kind.is_none()
             && self.texture_strength_u8.is_none()
             && self.texture_scale_q.is_none()
             && self.texture_edge_only_u8.is_none()
@@ -707,6 +718,29 @@ pub struct RecordedMixOp {
 }
 
 impl RecordedMixOp {
+    /// Capture the same quantized wet stroke parameters for Studio and MCP.
+    pub fn from_config(
+        kind: RecordedMixKind,
+        cfg: &SmudgeConfig,
+        strength: f32,
+        color_amount: f32,
+    ) -> Self {
+        let unit = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        Self {
+            kind,
+            strength_u8: unit(strength),
+            hardness_u8: unit(cfg.hardness),
+            persistence_u8: unit(cfg.persistence),
+            blending_u8: unit(cfg.blending),
+            dilution_u8: unit(cfg.dilution),
+            pressure_color_load_u8: unit(cfg.pressure_color_load),
+            pressure_blending_u8: unit(cfg.pressure_blending),
+            pressure_dilution_u8: unit(cfg.pressure_dilution),
+            keep_opacity: cfg.keep_opacity,
+            color_amount_u8: unit(color_amount),
+        }
+    }
+
     fn uses_pressure_mix(self) -> bool {
         self.kind == RecordedMixKind::Watercolor
             && (self.pressure_color_load_u8 != 0
@@ -1034,10 +1068,23 @@ impl RecordedStroke {
         out
     }
 
+    fn dab_generator(&self) -> DabGenerator {
+        DabGenerator::for_replay(
+            self.brush_overrides
+                .as_ref()
+                .is_some_and(|ov| ov.pressure_spacing),
+        )
+    }
+
     fn build_preset(&self) -> BrushPreset {
         let radius = (f32::from(self.radius_q) / 10.0).max(0.5);
         let mut preset = BrushPreset::from_id(&self.preset_id, radius);
-        preset.opacity = (f32::from(self.opacity_u8) / 255.0).clamp(0.05, 1.0);
+        let opacity_floor = if self.mix_op.is_some_and(RecordedMixOp::uses_pressure_mix) {
+            0.0
+        } else {
+            0.05
+        };
+        preset.opacity = (f32::from(self.opacity_u8) / 255.0).max(opacity_floor);
         preset.hardness = (f32::from(self.hardness_u8) / 255.0).clamp(0.0, 1.0);
         let has_explicit_tilt_override = self.brush_overrides.as_ref().is_some_and(|ov| {
             ov.tilt_size_u8.is_some()
@@ -1051,6 +1098,20 @@ impl RecordedStroke {
             preset.legacy_tilt = true;
         }
         if let Some(ov) = &self.brush_overrides {
+            if let Some(v) = ov.mix_pressure_floor.filter(|v| v.is_finite()) {
+                preset.mix_pressure_floor = v.clamp(0.0, 0.99);
+            }
+            if let Some([size, opacity]) = ov.pressure_curves {
+                let valid = |curve: PressureCurve| {
+                    (0.05..=8.0).contains(&curve.gamma)
+                        && (0.0..=1.0).contains(&curve.min)
+                        && (0.0..=1.0).contains(&curve.max)
+                };
+                if valid(size) && valid(opacity) {
+                    preset.pressure_size = size;
+                    preset.pressure_opacity = opacity;
+                }
+            }
             if let Some(kind) = ov.texture_kind {
                 preset.texture_kind = kind;
             }
@@ -1281,7 +1342,7 @@ impl RecordedStroke {
             return Vec::new();
         }
         let (color, secondary_color, _) = self.resolve_replay_colors(&preset);
-        let mut dg = DabGenerator::new();
+        let mut dg = self.dab_generator();
         dg.begin_stroke();
         let mut out: Vec<[i32; 2]> = Vec::new();
         let mut record_dab = |dab: &BrushDab| {
@@ -3245,7 +3306,7 @@ impl<'a> StrokeReplaySession<'a> {
             .selection_clip
             .as_ref()
             .map(|clip| clip.to_selection_mask(canvas_w, canvas_h));
-        let mut dg = DabGenerator::new();
+        let mut dg = stroke.dab_generator();
         dg.begin_stroke();
         let wc_params = (!stroke.erase
             && (preset.water_diffusion > 1e-4

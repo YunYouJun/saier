@@ -6123,3 +6123,121 @@ fn mcp_external_wal_only_commit_rejects_stale_save_and_preserves_external_edit()
     drop(ext_db);
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn pressure_watercolor_picks_up_color_across_tiles_and_replays() {
+    let seam = saier_scene::TILE_SIZE;
+    let width = seam * 2;
+    let mut router = McpToolRouter::new(DocumentStore::new(width, 96, ColorProfile::default()));
+    let layer = router
+        .dispatch(
+            "layer_mutate",
+            serde_json::json!({
+                "action": "create", "kind": "raster", "name": "Wash"
+            }),
+        )
+        .unwrap()["node_id"]
+        .as_u64()
+        .unwrap();
+    router
+        .dispatch(
+            "raster_fill_shape",
+            serde_json::json!({
+                "layer_id": layer, "smooth": false,
+                "keypoints": [[0,0],[width,0],[width,96],[0,96]],
+                "color": [1.0,0.0,0.0,1.0]
+            }),
+        )
+        .unwrap();
+    for (y, pressure) in [(24, 0.05), (72, 1.0)] {
+        router.dispatch("raster_draw_strokes", serde_json::json!({
+            "layer_id": layer, "brush_preset":"sai2_watercolor", "radius":16.0,
+            "color":[0.0,0.0,1.0,1.0],
+            "points":[{"x":seam-40,"y":y,"pressure":pressure},{"x":seam+40,"y":y,"pressure":pressure}]
+        })).unwrap();
+    }
+    let snap = router.store().snapshot("main").unwrap();
+    let live = saier_scene::composite_roi(
+        &snap,
+        router.store().pool(),
+        saier_scene::RectU32::new(0, 0, width, 96),
+    );
+    let replay = router.trajectory().render_replay_rgba_with_options(
+        width,
+        96,
+        1.0,
+        saier_timelapse::TrajectoryReplayOptions {
+            show_cursor: false,
+            include_hover: false,
+            ..Default::default()
+        },
+    );
+    let mix = router
+        .trajectory()
+        .strokes()
+        .last()
+        .unwrap()
+        .mix_op
+        .unwrap();
+    assert_eq!(mix.pressure_color_load_u8, 255);
+    for x in seam - 8..=seam + 8 {
+        let light = ((24 * width + x) * 4) as usize;
+        let heavy = ((72 * width + x) * 4) as usize;
+        assert!(
+            live[light] > 235 && live[heavy + 2] > live[light + 2] + 80,
+            "light {:?}, heavy {:?}",
+            &live[light..light + 4],
+            &live[heavy..heavy + 4]
+        );
+        for i in [light, heavy] {
+            for c in i..i + 4 {
+                assert!(
+                    live[c].abs_diff(replay[c]) <= 6,
+                    "x={x} live={} replay={}",
+                    live[c],
+                    replay[c]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn transparent_pressure_watercolor_leaves_no_mark_live_or_in_replay() {
+    let mut router = McpToolRouter::new(DocumentStore::new(64, 64, ColorProfile::default()));
+    let layer = router
+        .dispatch(
+            "layer_mutate",
+            serde_json::json!({
+                "action": "create", "kind": "raster", "name": "Wash"
+            }),
+        )
+        .unwrap()["node_id"]
+        .as_u64()
+        .unwrap();
+    for (opacity, alpha) in [(0.0, 1.0), (1.0, 0.0)] {
+        let result = router
+            .dispatch(
+                "raster_draw_strokes",
+                serde_json::json!({
+                    "layer_id": layer, "brush_preset":"sai2_watercolor", "radius":12.0,
+                    "opacity":opacity, "color":[0.0,0.0,1.0,alpha],
+                    "points":[{"x":8,"y":32,"pressure":1.0},{"x":56,"y":32,"pressure":1.0}]
+                }),
+            )
+            .unwrap();
+        assert_eq!(result["touched_tile_count"], 0);
+    }
+    let replay = router.trajectory().render_replay_rgba_with_options(
+        64,
+        64,
+        1.0,
+        saier_timelapse::TrajectoryReplayOptions {
+            show_cursor: false,
+            include_hover: false,
+            paper_rgba: [255; 4],
+            ..Default::default()
+        },
+    );
+    assert!(replay.iter().all(|&v| v == 255));
+}

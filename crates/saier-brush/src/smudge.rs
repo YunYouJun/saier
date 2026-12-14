@@ -73,16 +73,19 @@ impl Default for SmudgeConfig {
 }
 
 impl SmudgeConfig {
+    fn pressure_enabled(&self) -> bool {
+        self.pressure_color_load > 0.0
+            || self.pressure_blending > 0.0
+            || self.pressure_dilution > 0.0
+    }
+
     /// Per-dab pickup, dilution and thinned paint load. Keep in sync with wet_mix.wgsl.
     #[inline]
     fn effective_mixing(&self, pressure: f32) -> (f32, f32, f32) {
         let mut blending = self.blending.clamp(0.0, 1.0);
         let mut dilution = self.dilution.clamp(0.0, 1.0);
         let mut load = self.paint_load[3].clamp(0.0, 1.0);
-        if self.pressure_color_load > 0.0
-            || self.pressure_blending > 0.0
-            || self.pressure_dilution > 0.0
-        {
+        if self.pressure_enabled() {
             let light = 1.0 - pressure.clamp(0.0, 1.0);
             load *= 1.0 - light * self.pressure_color_load.clamp(0.0, 1.0);
             blending += (1.0 - blending) * (light * self.pressure_blending.clamp(0.0, 1.0));
@@ -334,12 +337,40 @@ pub fn apply_mixing_dab_with_dual_tip(
     custom_tip: Option<&CustomBrushTip>,
     dual_tip: Option<&CustomBrushTip>,
 ) {
-    let sampled = sample_tile_disk_color(
-        sample_source.unwrap_or(tiles),
-        dab.x,
-        dab.y,
-        (dab.radius * 0.75).max(1.0),
-    );
+    let Some(mixed_dab) = prepare_mixing_dab(sample_source.unwrap_or(tiles), state, config, dab)
+    else {
+        return;
+    };
+    let effective_lock_alpha = lock_alpha || config.keep_opacity;
+    let (min_tx, max_tx, min_ty, max_ty) = crate::stroke::touched_tile_range_for_dab(&mixed_dab);
+    for ty in min_ty..=max_ty {
+        for tx in min_tx..=max_tx {
+            let coord = TileCoord { x: tx, y: ty };
+            let buf = tiles.entry(coord).or_default();
+            rasterize_dab_into_tile_with_tips(
+                buf,
+                coord,
+                &mixed_dab,
+                false,
+                effective_lock_alpha,
+                selection,
+                custom_texture,
+                custom_tip,
+                dual_tip,
+            );
+        }
+    }
+}
+
+/// Sample and advance one wet stamp without allocating destination tiles.
+/// Rasterize the result before sampling the next stamp, respecting canvas bounds.
+pub fn prepare_mixing_dab(
+    tiles: &HashMap<TileCoord, TileBuffer>,
+    state: &mut SmudgeState,
+    config: &SmudgeConfig,
+    dab: &BrushDab,
+) -> Option<BrushDab> {
+    let sampled = sample_tile_disk_color(tiles, dab.x, dab.y, (dab.radius * 0.75).max(1.0));
     let p = config.persistence.clamp(0.0, 0.99);
     let (blending, dilution, load_alpha) = config.effective_mixing(dab.pressure);
     let load_rgb = if config.paint_load[3] > 1e-4 {
@@ -482,12 +513,14 @@ pub fn apply_mixing_dab_with_dual_tip(
     }
 
     if state.bucket_rgba[3] <= 1e-4 {
-        return;
+        return None;
     }
 
     let mut mixed_dab = *dab;
+    // A pressure-driven taper must reach transparent, including at pen-up.
+    let floor = if config.pressure_enabled() { 0.0 } else { 0.01 };
     mixed_dab.opacity =
-        (state.bucket_rgba[3] * config.strength.clamp(0.0, 1.0) * dab.opacity.max(0.01))
+        (state.bucket_rgba[3] * config.strength.clamp(0.0, 1.0) * dab.opacity.max(floor))
             .clamp(0.0, 1.0);
     // Avoid compounding dab.opacity twice when caller sets dab.opacity == config.strength
     if config.paint_load[3] <= 0.0 {
@@ -504,25 +537,7 @@ pub fn apply_mixing_dab_with_dual_tip(
     mixed_dab.pigment_mix = config.pigment_mix.clamp(0.0, 1.0);
     mixed_dab.pigment_luminance_preserve = config.pigment_luminance_preserve.clamp(0.0, 1.0);
 
-    let effective_lock_alpha = lock_alpha || config.keep_opacity;
-    let (min_tx, max_tx, min_ty, max_ty) = crate::stroke::touched_tile_range_for_dab(&mixed_dab);
-    for ty in min_ty..=max_ty {
-        for tx in min_tx..=max_tx {
-            let coord = TileCoord { x: tx, y: ty };
-            let buf = tiles.entry(coord).or_default();
-            rasterize_dab_into_tile_with_tips(
-                buf,
-                coord,
-                &mixed_dab,
-                false,
-                effective_lock_alpha,
-                selection,
-                custom_texture,
-                custom_tip,
-                dual_tip,
-            );
-        }
-    }
+    Some(mixed_dab)
 }
 
 /// Applies an in-place local softening blur inside a circular dab without dragging pigment.

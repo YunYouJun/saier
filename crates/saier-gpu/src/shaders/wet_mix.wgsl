@@ -253,7 +253,8 @@ fn sample_and_mix_bucket(@builtin(local_invocation_index) tid: u32) {
     var blending = clamp(params.blending, 0.0, 1.0);
     var dilution = clamp(params.dilution, 0.0, 1.0);
     var load = clamp(params.paint_load.a, 0.0, 1.0);
-    if (params.pressure_color_load > 0.0 || params.pressure_blending > 0.0 || params.pressure_dilution > 0.0) {
+    let pressure_enabled = params.pressure_color_load > 0.0 || params.pressure_blending > 0.0 || params.pressure_dilution > 0.0;
+    if (pressure_enabled) {
         let light = 1.0 - dab.pressure;
         load *= 1.0 - light * params.pressure_color_load;
         blending += (1.0 - blending) * (light * params.pressure_blending);
@@ -359,7 +360,7 @@ fn sample_and_mix_bucket(@builtin(local_invocation_index) tid: u32) {
     } else {
         let str_c = clamp(params.strength, 0.0, 1.0);
         let mixed_op = select(
-            clamp(bucket.a * str_c * max(dab.opacity, 0.01), 0.0, 1.0),
+            clamp(bucket.a * str_c * max(dab.opacity, select(0.01, 0.0, pressure_enabled)), 0.0, 1.0),
             clamp(bucket.a * str_c, 0.0, 1.0),
             params.paint_load.a <= 0.0,
         );

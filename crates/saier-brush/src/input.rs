@@ -311,11 +311,25 @@ impl Stabilizer {
 
     /// Generates smooth catch-up points from the stabilized tip to the final raw sample on pen-up.
     pub fn flush_tail(&mut self) -> Vec<StrokePoint> {
+        self.flush_tail_inner(false)
+    }
+
+    /// Follow the last measured pressure while catching up the wet tip. Synthetic
+    /// tapering can otherwise add fresh pigment after the user releases pressure.
+    pub fn flush_pressure_tail(&mut self) -> Vec<StrokePoint> {
+        self.flush_tail_inner(true)
+    }
+
+    fn flush_tail_inner(&mut self, follow_pressure: bool) -> Vec<StrokePoint> {
         let (Some(ink), Some(raw)) = (self.last_out, self.last_raw) else {
             return Vec::new();
         };
         let dist = (raw.x - ink.x).hypot(raw.y - ink.y);
         if dist < 0.75 {
+            if follow_pressure && raw.pressure < ink.pressure {
+                self.last_out = Some(raw);
+                return vec![raw];
+            }
             return Vec::new();
         }
         let steps = match self.mode {
@@ -327,7 +341,11 @@ impl Stabilizer {
         for i in 1..=steps {
             let t = (i as f32) / (steps as f32);
             let ease = 1.0 - (1.0 - t) * (1.0 - t);
-            let p_taper = (ink.pressure * (1.0 - 0.35 * t)).max(0.05);
+            let p_taper = if follow_pressure {
+                ink.pressure + (raw.pressure - ink.pressure) * ease
+            } else {
+                (ink.pressure * (1.0 - 0.35 * t)).max(0.05)
+            };
             tail.push(StrokePoint {
                 x: ink.x + (raw.x - ink.x) * ease,
                 y: ink.y + (raw.y - ink.y) * ease,

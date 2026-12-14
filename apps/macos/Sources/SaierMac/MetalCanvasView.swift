@@ -381,7 +381,7 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
 
     private func effectivePressure(from event: NSEvent) -> Float {
         if event.subtype == .tabletPoint {
-            return max(min(event.pressure, 1.0), 0.01)
+            return saier_studio_map_pen_pressure(model.activeHandle, event.pressure)
         }
         return 0.85
     }

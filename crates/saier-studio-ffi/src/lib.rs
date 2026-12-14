@@ -665,6 +665,24 @@ pub unsafe extern "C" fn saier_studio_pointer_leave(handle: *mut SaierStudioHand
     }
 }
 
+/// Records raw tablet pressure and returns the calibrated value for pointer events.
+/// Mouse fallback pressure bypasses this function.
+///
+/// # Safety
+///
+/// `handle` must either be null or a valid pointer from [`saier_studio_create`].
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_map_pen_pressure(
+    handle: *mut SaierStudioHandle,
+    raw: f32,
+) -> f32 {
+    let Some(studio) = (unsafe { handle.as_mut() }) else {
+        return 0.0;
+    };
+    studio.ctrl.set_pen_pressure(raw);
+    studio.ctrl.mapped_pen_pressure()
+}
+
 /// Feeds stylus tilt angles in degrees (`[-90, 90]`).
 ///
 /// # Safety

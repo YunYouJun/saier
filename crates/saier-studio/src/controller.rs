@@ -2724,9 +2724,11 @@ struct ToolBrushProfile {
     tip_id: String,
     watercolor_dilution: f32,
     watercolor_persistence: f32,
+    watercolor_wet_edge: f32,
     min_size: f32,
     min_density: f32,
     blending: f32,
+    mix_pressure_floor: f32,
     pressure_mix: BrushPressureMix,
     color_amount: f32,
     keep_opacity: bool,
@@ -2782,9 +2784,11 @@ impl ToolBrushProfile {
                     tip_id: "pencil-grain".to_owned(),
                     watercolor_dilution: 0.35,
                     watercolor_persistence: 0.78,
+                    watercolor_wet_edge: 0.18,
                     min_size: 0.35,
                     min_density: 0.15,
                     blending: 0.0,
+                    mix_pressure_floor: 0.0,
                     pressure_mix: BrushPressureMix::default(),
                     color_amount: 1.0,
                     keep_opacity: false,
@@ -2837,9 +2841,11 @@ impl ToolBrushProfile {
                     tip_id: "marker-chisel".to_owned(),
                     watercolor_dilution: 0.35,
                     watercolor_persistence: 0.78,
+                    watercolor_wet_edge: 0.18,
                     min_size: 0.65,
                     min_density: 0.45,
                     blending: 0.0,
+                    mix_pressure_floor: 0.0,
                     pressure_mix: BrushPressureMix::default(),
                     color_amount: 1.0,
                     keep_opacity: false,
@@ -2875,29 +2881,35 @@ impl ToolBrushProfile {
                 }
             }
             ActiveTool::Watercolor => {
-                let p = BrushPreset::default_watercolor(18.0);
+                let p = BrushPreset::default_sai2_watercolor(18.0);
                 Self {
-                    radius: 18.0,
-                    opacity: 0.78,
-                    hardness: 0.45,
-                    texture: BrushTextureKind::WatercolorColdPress,
-                    texture_strength: 0.35,
-                    roundness: 1.0,
-                    rotation: 0.0,
-                    angle_follow: false,
-                    scatter: 0.0,
-                    size_jitter: 0.0,
-                    angle_jitter: 0.0,
+                    radius: p.base_radius,
+                    opacity: p.opacity,
+                    hardness: p.hardness,
+                    texture: p.texture_kind,
+                    texture_strength: p.texture_strength,
+                    roundness: p.roundness,
+                    rotation: p.rotation,
+                    angle_follow: p.angle_follow,
+                    scatter: p.scatter,
+                    size_jitter: p.size_jitter,
+                    angle_jitter: p.angle_jitter,
                     stabilizer_level: 3,
-                    tip_id: "round-soft".to_owned(),
-                    watercolor_dilution: 0.35,
-                    watercolor_persistence: 0.78,
-                    min_size: 0.45,
-                    min_density: 0.15,
-                    blending: 0.65,
-                    pressure_mix: BrushPressureMix::default(),
-                    color_amount: 1.0,
-                    keep_opacity: false,
+                    tip_id: p.tip_id,
+                    watercolor_dilution: p.dilution,
+                    watercolor_persistence: p.persistence,
+                    watercolor_wet_edge: p.wet_edge,
+                    min_size: p.pressure_size.min,
+                    min_density: p.pressure_opacity.min,
+                    blending: p.blending,
+                    mix_pressure_floor: p.mix_pressure_floor,
+                    pressure_mix: BrushPressureMix {
+                        color_load: p.pressure_color_load,
+                        blending: p.pressure_blending,
+                        dilution: p.pressure_dilution,
+                    },
+                    color_amount: p.color_amount,
+                    keep_opacity: p.keep_opacity,
                     pigment_mix: p.pigment_mix,
                     pigment_luminance_preserve: p.pigment_luminance_preserve,
                     water_amount: p.water_amount,
@@ -2926,7 +2938,7 @@ impl ToolBrushProfile {
                     tilt_overridden: false,
                     spacing: Some(p.spacing),
                     seed: p.seed,
-                    active_builtin_preset_id: None,
+                    active_builtin_preset_id: Some(p.id),
                 }
             }
             ActiveTool::Airbrush => {
@@ -2947,9 +2959,11 @@ impl ToolBrushProfile {
                     tip_id: "airbrush-soft".to_owned(),
                     watercolor_dilution: 0.35,
                     watercolor_persistence: 0.78,
+                    watercolor_wet_edge: 0.18,
                     min_size: 0.50,
                     min_density: 0.05,
                     blending: 0.0,
+                    mix_pressure_floor: 0.0,
                     pressure_mix: BrushPressureMix::default(),
                     color_amount: 1.0,
                     keep_opacity: false,
@@ -3000,9 +3014,11 @@ impl ToolBrushProfile {
                 tip_id: "round-soft".to_owned(),
                 watercolor_dilution: 0.35,
                 watercolor_persistence: 0.78,
+                watercolor_wet_edge: 0.18,
                 min_size: 0.25,
                 min_density: 0.35,
                 blending: 1.0,
+                mix_pressure_floor: 0.0,
                 pressure_mix: BrushPressureMix::default(),
                 color_amount: 1.0,
                 keep_opacity: false,
@@ -3052,9 +3068,11 @@ impl ToolBrushProfile {
                 tip_id: "round-soft".to_owned(),
                 watercolor_dilution: 0.0,
                 watercolor_persistence: 0.5,
+                watercolor_wet_edge: 0.18,
                 min_size: 0.30,
                 min_density: 0.30,
                 blending: 0.0,
+                mix_pressure_floor: 0.0,
                 pressure_mix: BrushPressureMix::default(),
                 color_amount: 1.0,
                 keep_opacity: false,
@@ -3104,9 +3122,11 @@ impl ToolBrushProfile {
                 tip_id: "liquify".to_owned(),
                 watercolor_dilution: 0.35,
                 watercolor_persistence: 0.78,
+                watercolor_wet_edge: 0.18,
                 min_size: 0.20,
                 min_density: 0.65,
                 blending: 0.0,
+                mix_pressure_floor: 0.0,
                 pressure_mix: BrushPressureMix::default(),
                 color_amount: 1.0,
                 keep_opacity: false,
@@ -3156,9 +3176,11 @@ impl ToolBrushProfile {
                 tip_id: "round-hard".to_owned(),
                 watercolor_dilution: 0.35,
                 watercolor_persistence: 0.78,
+                watercolor_wet_edge: 0.18,
                 min_size: 0.05,
                 min_density: 0.65,
                 blending: 0.0,
+                mix_pressure_floor: 0.0,
                 pressure_mix: BrushPressureMix::default(),
                 color_amount: 1.0,
                 keep_opacity: false,
@@ -3208,9 +3230,11 @@ impl ToolBrushProfile {
                 tip_id: "round-hard".to_owned(),
                 watercolor_dilution: 0.35,
                 watercolor_persistence: 0.78,
+                watercolor_wet_edge: 0.18,
                 min_size: 0.05,
                 min_density: 0.65,
                 blending: 0.0,
+                mix_pressure_floor: 0.0,
                 pressure_mix: BrushPressureMix::default(),
                 color_amount: 1.0,
                 keep_opacity: false,
@@ -3373,6 +3397,7 @@ pub struct StudioController {
     brush_min_size: f32,
     brush_min_density: f32,
     brush_blending: f32,
+    mix_pressure_floor: f32,
     brush_pressure_mix: BrushPressureMix,
     brush_color_amount: f32,
     brush_keep_opacity: bool,
@@ -3852,6 +3877,7 @@ impl StudioController {
             brush_min_size: 0.05,
             brush_min_density: 0.65,
             brush_blending: 0.0,
+            mix_pressure_floor: 0.0,
             brush_pressure_mix: BrushPressureMix::default(),
             brush_color_amount: 1.0,
             brush_keep_opacity: false,
@@ -4715,9 +4741,11 @@ impl StudioController {
                 tip_id: self.active_tip_id.clone(),
                 watercolor_dilution: self.watercolor_dilution,
                 watercolor_persistence: self.watercolor_persistence,
+                watercolor_wet_edge: self.watercolor_wet_edge,
                 min_size: self.brush_min_size,
                 min_density: self.brush_min_density,
                 blending: self.brush_blending,
+                mix_pressure_floor: self.mix_pressure_floor,
                 pressure_mix: self.brush_pressure_mix,
                 color_amount: self.brush_color_amount,
                 keep_opacity: self.brush_keep_opacity,
@@ -4772,9 +4800,11 @@ impl StudioController {
             self.active_tip_id = prof.tip_id;
             self.watercolor_dilution = prof.watercolor_dilution;
             self.watercolor_persistence = prof.watercolor_persistence;
+            self.watercolor_wet_edge = prof.watercolor_wet_edge;
             self.brush_min_size = prof.min_size;
             self.brush_min_density = prof.min_density;
             self.brush_blending = prof.blending;
+            self.mix_pressure_floor = prof.mix_pressure_floor;
             self.brush_pressure_mix = prof.pressure_mix;
             self.brush_color_amount = prof.color_amount;
             self.brush_keep_opacity = prof.keep_opacity;
@@ -5500,7 +5530,11 @@ impl StudioController {
     }
 
     pub fn set_pen_pressure(&mut self, pressure: f32) {
-        self.pen_pressure = pressure.clamp(0.0, 1.0);
+        self.pen_pressure = if pressure.is_finite() {
+            pressure.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
     }
 
     #[must_use]
@@ -8659,6 +8693,7 @@ impl StudioController {
                     "watercolor"
                     | "pigment_watercolor"
                     | "wet_watercolor"
+                    | "sai2_watercolor"
                     | "sai_watercolor_blend" => ActiveTool::Watercolor,
                     "palette_knife" => ActiveTool::Smudge,
                     "pencil" | "charcoal" | "crayon" | "sketch_pencil" => ActiveTool::Pencil,
@@ -8943,6 +8978,7 @@ impl StudioController {
             }
             StudioAction::SetWatercolorWetEdge(w) => {
                 self.watercolor_wet_edge = w.clamp(0.0, 1.0);
+                self.save_active_tool_profile();
             }
             StudioAction::SetSmudgeSampleAllLayers(on) => {
                 self.smudge_sample_all_layers = on;
@@ -16422,7 +16458,11 @@ impl StudioController {
             .expect("wet stroke pins its preset at pen-down");
         let paint_color = self.working_color_from_srgb(self.color);
         let secondary_color = Some(self.working_color_from_srgb(self.secondary_color));
-        let tail = self.stabilizer.flush_tail();
+        let tail = if preset.uses_pressure_spacing() {
+            self.stabilizer.flush_pressure_tail()
+        } else {
+            self.stabilizer.flush_tail()
+        };
         let mut dabs = Vec::new();
         for pt in tail {
             self.stroke_points_count += 1;
@@ -16480,21 +16520,13 @@ impl StudioController {
         if !self.timelapse_enabled {
             return;
         }
-        let unit = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         self.trajectory
-            .set_last_mix_op(saier_timelapse::RecordedMixOp {
+            .set_last_mix_op(saier_timelapse::RecordedMixOp::from_config(
                 kind,
-                strength_u8: unit(strength),
-                hardness_u8: unit(cfg.hardness),
-                persistence_u8: unit(cfg.persistence),
-                blending_u8: unit(cfg.blending),
-                dilution_u8: unit(cfg.dilution),
-                pressure_color_load_u8: unit(cfg.pressure_color_load),
-                pressure_blending_u8: unit(cfg.pressure_blending),
-                pressure_dilution_u8: unit(cfg.pressure_dilution),
-                keep_opacity: cfg.keep_opacity,
-                color_amount_u8: unit(color_amount),
-            });
+                &cfg,
+                strength,
+                color_amount,
+            ));
     }
 
     fn resolved_wet_recorded_preset_id(&self) -> String {
@@ -16610,6 +16642,7 @@ impl StudioController {
         self.brush_min_size = preset.pressure_size.min.clamp(0.0, 1.0);
         self.brush_min_density = preset.pressure_opacity.min.clamp(0.0, 1.0);
         self.brush_blending = preset.blending.clamp(0.0, 1.0);
+        self.mix_pressure_floor = preset.mix_pressure_floor;
         self.brush_pressure_mix = BrushPressureMix {
             color_load: preset.pressure_color_load,
             blending: preset.pressure_blending,
@@ -17229,8 +17262,14 @@ impl StudioController {
         } else {
             self.brush_texture_strength
         };
-        preset.pressure_size.gamma = self.pressure_gamma;
-        preset.pressure_opacity.gamma = self.pressure_gamma;
+        if self.tool == ActiveTool::Watercolor && self.active_builtin_preset_id.is_some() {
+            // Unit tablet gamma preserves the artist-authored size and density curves.
+            preset.pressure_size.gamma *= self.pressure_gamma;
+            preset.pressure_opacity.gamma *= self.pressure_gamma;
+        } else {
+            preset.pressure_size.gamma = self.pressure_gamma;
+            preset.pressure_opacity.gamma = self.pressure_gamma;
+        }
         if self.pressure_affects_size {
             preset.pressure_size.min = self.brush_min_size.clamp(0.0, 1.0);
         } else {
@@ -17247,6 +17286,7 @@ impl StudioController {
             preset.wet_edge = self.watercolor_wet_edge;
         }
         preset.blending = self.brush_blending;
+        preset.mix_pressure_floor = self.mix_pressure_floor;
         preset.pressure_color_load = self.brush_pressure_mix.color_load;
         preset.pressure_blending = self.brush_pressure_mix.blending;
         preset.pressure_dilution = self.brush_pressure_mix.dilution;
@@ -17502,6 +17542,15 @@ impl StudioController {
             })
             .flatten();
         saier_timelapse::RecordedBrushOverrides {
+            mix_pressure_floor: pinned
+                .filter(|p| p.mix_pressure_floor != base.mix_pressure_floor)
+                .map(|p| p.mix_pressure_floor),
+            pressure_spacing: pinned.is_some_and(BrushPreset::uses_pressure_spacing),
+            pressure_curves: pinned.and_then(|p| {
+                (p.pressure_size != base.pressure_size
+                    || p.pressure_opacity != base.pressure_opacity)
+                    .then_some([p.pressure_size, p.pressure_opacity])
+            }),
             tilt_size_u8: ((self.brush_tilt_size - base.tilt_size).abs() > 1e-3)
                 .then(|| encode_u8_two(self.brush_tilt_size)),
             tilt_roundness_u8: ((self.brush_tilt_roundness - base.tilt_roundness).abs() > 1e-3)

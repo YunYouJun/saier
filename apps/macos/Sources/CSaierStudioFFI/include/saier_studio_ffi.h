@@ -60,6 +60,8 @@ bool saier_studio_hit_test_ruler_handle(
     float sx,
     float sy);
 void saier_studio_pointer_leave(SaierStudioHandle *handle);
+/* Call once per tablet sample before pointer_begin, pointer_move or a straight line. */
+float saier_studio_map_pen_pressure(SaierStudioHandle *handle, float raw);
 void saier_studio_set_pen_tilt(
     SaierStudioHandle *handle,
     float tilt_x_deg,

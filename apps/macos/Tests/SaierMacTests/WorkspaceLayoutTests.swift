@@ -77,6 +77,26 @@ final class WorkspaceLayoutTests: XCTestCase {
         }
     }
 
+    func testDefaultWatercolorUsesCalibratedTabletPressure() throws {
+        try withIsolatedEnvironment {
+            let model = StudioModel()
+            defer { model.shutdown() }
+            model.selectTool("watercolor")
+            let handle = try XCTUnwrap(model.activeHandle)
+            let mix = try XCTUnwrap(model.snapshot.brushPressureMix)
+            XCTAssertEqual(mix.colorLoad, 1)
+            XCTAssertEqual(mix.blending, 0.75)
+            XCTAssertEqual(mix.dilution, 0.45)
+            model.applyPressureCurvePreset("linear")
+            XCTAssertEqual(saier_studio_map_pen_pressure(handle, 0), 0)
+            XCTAssertEqual(saier_studio_map_pen_pressure(handle, 1 / 8191), 1 / 8191, accuracy: 0.000001)
+            model.applyPressureCurvePreset("soft")
+            XCTAssertEqual(saier_studio_map_pen_pressure(handle, 0.25), 0.45, accuracy: 0.001)
+            model.applyPressureCurvePreset("firm")
+            XCTAssertEqual(saier_studio_map_pen_pressure(handle, 0.42), 0.16, accuracy: 0.001)
+        }
+    }
+
     func testPressureMixInspectorRoundTrip() throws {
         try withIsolatedEnvironment {
             let model = StudioModel()

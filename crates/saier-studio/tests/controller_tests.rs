@@ -14,6 +14,53 @@ use saier_studio::scratchpad::ScratchpadState;
 use saier_studio::stylus_backend::{resolve_effective_backend, sdl_stylus_hints};
 use saier_studio::text_edit::TextEditKeyAction;
 
+// Server 2022's inbox software driver loses the device during wet-mix and preview
+// tests. Select WARP explicitly so a missing adapter cannot silently skip these tests.
+fn controller_test_gpu() -> Result<saier_gpu::GpuEngine, saier_gpu::GpuError> {
+    #[cfg(windows)]
+    if let Some(path) = std::env::var_os("SAIER_TEST_WARP_DLL") {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::System::LibraryLoader::{
+            LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+        };
+
+        static LOAD: std::sync::Once = std::sync::Once::new();
+        LOAD.call_once(|| {
+            let path = std::path::Path::new(&path);
+            assert!(path.is_absolute());
+            assert_eq!(path.file_name().unwrap(), "d3d10warp.dll");
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+            // SAFETY: the test runner supplies a verified absolute DLL path. Keep the
+            // module loaded until process exit, including through device teardown.
+            let module = unsafe {
+                LoadLibraryExW(
+                    wide.as_ptr(),
+                    std::ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_SYSTEM32,
+                )
+            };
+            assert!(
+                !module.is_null(),
+                "WARP load failed: {}",
+                std::io::Error::last_os_error()
+            );
+        });
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::DX12;
+        let instance = wgpu::Instance::new(desc);
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            force_fallback_adapter: true,
+            ..Default::default()
+        }))
+        .expect("DX12 WARP adapter required");
+        let info = adapter.get_info();
+        assert_eq!(info.device_type, wgpu::DeviceType::Cpu);
+        assert_eq!(info.driver, "1.0.23.0", "Unexpected WARP driver: {info:?}");
+        return saier_gpu::GpuEngine::from_adapter(adapter);
+    }
+    saier_gpu::GpuEngine::new_headless(saier_gpu::GpuConfig::default())
+}
+
 #[test]
 fn decoupled_studio_controller_handles_actions_headlessly() {
     let mut ctrl = StudioController::new();
@@ -4412,10 +4459,10 @@ fn tiled_10000x10000_studio_controller_paints_and_avoids_dense_cache() {
 #[test]
 fn gpu_textured_live_stroke_and_wet_mix_commit_parity() {
     use saier_brush::BrushTextureKind;
-    use saier_gpu::{GpuConfig, GpuEngine, GpuError};
+    use saier_gpu::GpuError;
     use std::sync::Arc;
 
-    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+    let engine = match controller_test_gpu() {
         Ok(e) => Arc::new(e),
         Err(GpuError::NoAdapter) => return,
         Err(err) => panic!("unexpected GPU init error: {err}"),
@@ -4491,9 +4538,9 @@ fn gpu_textured_live_stroke_and_wet_mix_commit_parity() {
 
 #[test]
 fn gpu_wet_mix_pen_up_refreshes_only_stroke_bounds_and_matches_full_canvas() {
-    use saier_gpu::{GpuConfig, GpuEngine, GpuError};
+    use saier_gpu::GpuError;
     use StudioAction as A;
-    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+    let engine = match controller_test_gpu() {
         Ok(e) => std::sync::Arc::new(e),
         Err(GpuError::NoAdapter) => return,
         Err(err) => panic!("unexpected GPU init error: {err}"),
@@ -4557,10 +4604,10 @@ fn gpu_wet_mix_pen_up_refreshes_only_stroke_bounds_and_matches_full_canvas() {
 
 #[test]
 fn gpu_wet_mix_prevents_double_composite_pins_layer_and_supports_250px_color_amount() {
-    use saier_gpu::{GpuConfig, GpuEngine, GpuError, PresentUniforms};
+    use saier_gpu::{GpuError, PresentUniforms};
     use std::sync::Arc;
 
-    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+    let engine = match controller_test_gpu() {
         Ok(e) => Arc::new(e),
         Err(GpuError::NoAdapter) => return,
         Err(err) => panic!("unexpected GPU init error: {err}"),
@@ -4688,10 +4735,10 @@ fn gpu_wet_mix_prevents_double_composite_pins_layer_and_supports_250px_color_amo
 
 #[test]
 fn select_tool_eyedropper_mid_wet_stroke_commits_and_cleans_up() {
-    use saier_gpu::{GpuConfig, GpuEngine, GpuError};
+    use saier_gpu::GpuError;
     use std::sync::Arc;
 
-    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+    let engine = match controller_test_gpu() {
         Ok(e) => Arc::new(e),
         Err(GpuError::NoAdapter) => return,
         Err(err) => panic!("unexpected GPU init error: {err}"),
@@ -5362,10 +5409,10 @@ fn import_sai2_vector_ruler_selection_and_thumbnail_invalidation() {
 
 #[test]
 fn m6_03_gpu_filter_liquify_and_mesh_warp_preview_lifecycle_and_commit_parity() {
-    use saier_gpu::{GpuConfig, GpuEngine, GpuError};
+    use saier_gpu::GpuError;
     use std::sync::Arc;
 
-    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+    let engine = match controller_test_gpu() {
         Ok(e) => Arc::new(e),
         Err(GpuError::NoAdapter) => return,
         Err(err) => panic!("unexpected GPU init error: {err}"),
@@ -5555,10 +5602,10 @@ fn m6_03_gpu_filter_liquify_and_mesh_warp_preview_lifecycle_and_commit_parity() 
 
 #[test]
 fn m6_03_filter_selection_invalidation_thin_stroke_downsample_undo_transform_and_liquify_bounds() {
-    use saier_gpu::{GpuConfig, GpuEngine, GpuError};
+    use saier_gpu::GpuError;
     use std::sync::Arc;
 
-    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+    let engine = match controller_test_gpu() {
         Ok(e) => Arc::new(e),
         Err(GpuError::NoAdapter) => return,
         Err(err) => panic!("unexpected GPU error: {err}"),
@@ -7819,7 +7866,7 @@ fn m9_03_color_dynamics_uses_secondary_color_and_matches_trajectory_replay() {
 #[test]
 fn m9_03_dual_brush_cpu_gpu_and_saierbrush_package_roundtrip() {
     use saier_brush::{parse_brush_package_json, CustomBrushTip, DualBrushBlendMode};
-    use saier_gpu::{GpuConfig, GpuEngine, GpuError};
+    use saier_gpu::GpuError;
     use std::sync::Arc;
 
     // 1. CPU Dual Brush cutout: dual_chalk (strength=0.78) vs strength=0.0 produce distinct output.
@@ -7876,7 +7923,7 @@ fn m9_03_dual_brush_cpu_gpu_and_saierbrush_package_roundtrip() {
     // 2. GPU live stroke & batch compute paths match CPU dual-brush cutout at exact same radius & stroke.
     let cpu_with_dual_24 = paint_dual_cpu(24.0, 0.78);
     let cpu_no_dual_24 = paint_dual_cpu(24.0, 0.0);
-    if let Ok(engine) = GpuEngine::new_headless(GpuConfig::default()).map(Arc::new) {
+    if let Ok(engine) = controller_test_gpu().map(Arc::new) {
         let mut gpu_ctrl = StudioController::new();
         gpu_ctrl.set_gpu_engine(Arc::clone(&engine));
         gpu_ctrl.set_gpu_live_stroke_enabled(true);
@@ -7926,7 +7973,7 @@ fn m9_03_dual_brush_cpu_gpu_and_saierbrush_package_roundtrip() {
             max_ch_diff <= 2,
             "expected CPU vs GPU dual-brush parity within <=2/255 at radius 24, got max_ch_diff={max_ch_diff}"
         );
-    } else if let Err(err) = GpuEngine::new_headless(GpuConfig::default()) {
+    } else if let Err(err) = controller_test_gpu() {
         assert!(
             matches!(err, GpuError::NoAdapter),
             "unexpected GPU error: {err}"
@@ -9946,7 +9993,7 @@ fn wacom_stationary_pressure_tap_loads_once_and_replays() {
 
 #[test]
 fn watercolor_fringe_radius_clamps_undos_duplicates_and_refreshes_gpu_wet_mix_dirty_cache() {
-    use saier_gpu::{GpuConfig, GpuEngine, GpuError};
+    use saier_gpu::GpuError;
     use StudioAction as A;
 
     let mut ctrl = StudioController::new();
@@ -10026,7 +10073,7 @@ fn watercolor_fringe_radius_clamps_undos_duplicates_and_refreshes_gpu_wet_mix_di
             < 1e-4
     );
 
-    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+    let engine = match controller_test_gpu() {
         Ok(e) => std::sync::Arc::new(e),
         Err(GpuError::NoAdapter) => return,
         Err(err) => panic!("unexpected GPU init error: {err}"),

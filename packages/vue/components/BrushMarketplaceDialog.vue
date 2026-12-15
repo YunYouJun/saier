@@ -14,9 +14,9 @@ import {
   createBrushPackage,
   createDefaultBrushEngineRegistry,
   createRemixPreset,
+  dabSampleRect,
   encodeBrushSharePayload,
   filterMarketplaceEntries,
-  fromCircle,
   isSmudgeBrushEngine,
   parseBrushPackage,
   rasterizeDab,
@@ -332,7 +332,7 @@ function applyTrialDabs(dabs: BrushDab[]): void {
   const smudgeEngine = isSmudgeBrushEngine(trialEngine) ? trialEngine : null
   for (const dab of dabs) {
     if (smudgeEngine) {
-      const sample = trialSurface.sampleRegion(fromCircle(dab.x, dab.y, dab.radius), { dab })
+      const sample = trialSurface.sampleRegion(dabSampleRect(dab), { dab })
       rasterizeDab(trialSurface, smudgeEngine.prepareDab(dab, sample), 'normal')
     }
     else {

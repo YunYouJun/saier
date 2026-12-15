@@ -1,7 +1,9 @@
 import type { BrushDab, CompositeMode, DirtyRect, StrokePatch, TilePatch } from '../types'
-import { clampToSize, empty, fromCircle, isEmpty, union } from '../math'
-import { rasterizeDab } from './rasterizer'
-import { TiledSurface, tileKey } from './TiledSurface'
+import type { TiledSurface, TiledSurfaceDirtySnapshot } from './TiledSurface'
+import { empty, isEmpty, union } from '../math'
+import { dabDirtyBounds, effectiveCoverageAlpha } from './rasterizer'
+import { TiledStrokeAccumulator } from './TiledStrokeAccumulator'
+import { tileKey } from './TiledSurface'
 
 export interface TilePatchRecorderOptions {
   layerId: string
@@ -20,34 +22,34 @@ export class TilePatchRecorder {
   readonly surface: TiledSurface
 
   private readonly before = new Map<string, Uint8Array>()
+  private readonly accumulator: TiledStrokeAccumulator
   private dirty: DirtyRect = empty()
-  private maxAlphaSurface: TiledSurface | null = null
 
   constructor(options: TilePatchRecorderOptions) {
     this.layerId = options.layerId
     this.surface = options.surface
+    this.accumulator = new TiledStrokeAccumulator(options.surface)
   }
 
   beginStroke(): void {
     this.before.clear()
     this.dirty = empty()
-    this.maxAlphaSurface = null
+    this.accumulator.reset()
   }
 
   paintDab(dab: BrushDab, mode: CompositeMode, lockAlpha = false): DirtyRect {
-    const rect = clampToSize(fromCircle(dab.x, dab.y, dab.radius), this.surface.width, this.surface.height)
-    if (isEmpty(rect) || dab.opacity * dab.color.a <= 0)
+    const rect = dabDirtyBounds(dab, this.surface.width, this.surface.height)
+    if (isEmpty(rect) || effectiveCoverageAlpha(dab) <= 0)
       return empty()
 
     this.captureBefore(rect)
-    const dirty = this.paintIntoStrokeSurface(dab, mode, lockAlpha)
+    const dirty = this.accumulator.paintDab(dab, mode, lockAlpha)
     this.dirty = union(this.dirty, dirty)
     return dirty
   }
 
   endStroke(): StrokePatch {
-    if (this.maxAlphaSurface)
-      this.commitMaxAlphaSurface()
+    this.accumulator.flush()
 
     if (this.before.size === 0 || isEmpty(this.dirty)) {
       this.beginStroke()
@@ -95,6 +97,38 @@ export class TilePatchRecorder {
     }
   }
 
+  hasPendingOverlay(): boolean {
+    return this.accumulator.hasPendingOverlay()
+  }
+
+  hasOverlayTile(tileX: number, tileY: number): boolean {
+    return this.accumulator.hasOverlayTile(tileX, tileY)
+  }
+
+  getOverlayBounds(): DirtyRect {
+    return this.accumulator.getOverlayBounds()
+  }
+
+  get overlayAllocatedTileCount(): number {
+    return this.accumulator.overlayAllocatedTileCount
+  }
+
+  flushOverlayDirty(): TiledSurfaceDirtySnapshot {
+    return this.accumulator.flushOverlayDirty()
+  }
+
+  readComposedTileData(
+    tileX: number,
+    tileY: number,
+    scratch?: Uint8ClampedArray,
+  ): Uint8ClampedArray | undefined {
+    return this.accumulator.readComposedTileData(tileX, tileY, scratch)
+  }
+
+  readRegion(rect: DirtyRect): Uint8ClampedArray {
+    return this.accumulator.readRegion(rect)
+  }
+
   private captureBefore(rect: DirtyRect): void {
     for (const coord of this.surface.tilesForRect(rect)) {
       const key = tileKey(coord.tileX, coord.tileY)
@@ -105,44 +139,6 @@ export class TilePatchRecorder {
         toUint8Array(this.surface.cloneTileData(coord.tileX, coord.tileY)),
       )
     }
-  }
-
-  private paintIntoStrokeSurface(dab: BrushDab, mode: CompositeMode, lockAlpha: boolean): DirtyRect {
-    if (mode !== 'normal' || dab.blendMode !== 'max-alpha')
-      return rasterizeDab(this.surface, dab, mode, { lockAlpha })
-
-    if (!this.maxAlphaSurface) {
-      this.maxAlphaSurface = new TiledSurface({
-        width: this.surface.width,
-        height: this.surface.height,
-        tileSize: this.surface.tileSize,
-      })
-    }
-
-    return rasterizeDab(this.maxAlphaSurface, dab, 'normal')
-  }
-
-  private commitMaxAlphaSurface(): void {
-    if (!this.maxAlphaSurface || isEmpty(this.dirty))
-      return
-
-    const rect = this.dirty
-    const source = this.maxAlphaSurface.readRegion(rect)
-    const target = this.surface.readRegion(rect)
-
-    for (let offset = 0; offset < source.length; offset += 4) {
-      const srcAlpha = source[offset + 3]! / 255
-      if (srcAlpha <= 0)
-        continue
-
-      const inv = 1 - srcAlpha
-      target[offset] = toByte(source[offset]! / 255 + (target[offset]! / 255) * inv)
-      target[offset + 1] = toByte(source[offset + 1]! / 255 + (target[offset + 1]! / 255) * inv)
-      target[offset + 2] = toByte(source[offset + 2]! / 255 + (target[offset + 2]! / 255) * inv)
-      target[offset + 3] = toByte(srcAlpha + (target[offset + 3]! / 255) * inv)
-    }
-
-    this.surface.writeRegion(rect, target)
   }
 }
 
@@ -159,8 +155,4 @@ function toUint8Array(data: Uint8ClampedArray): Uint8Array {
 function parseTileKey(key: string): [number, number] {
   const [tileX, tileY] = key.split(',').map(Number)
   return [tileX ?? 0, tileY ?? 0]
-}
-
-function toByte(value: number): number {
-  return Math.round(Math.max(0, Math.min(1, value)) * 255)
 }

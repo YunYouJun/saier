@@ -747,6 +747,8 @@ pub struct StudioPreferences {
     #[serde(default)]
     pub stylus_backend: StylusBackendPref,
     #[serde(default)]
+    pub sai2_compact_brush_panel: bool,
+    #[serde(default)]
     pub ai_assist: AiAssistPrefs,
 }
 
@@ -780,6 +782,7 @@ impl Default for StudioPreferences {
             sync_library_dir: None,
             library_migrated: false,
             stylus_backend: StylusBackendPref::Auto,
+            sai2_compact_brush_panel: false,
             ai_assist: AiAssistPrefs::default(),
         }
     }

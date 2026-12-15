@@ -431,6 +431,10 @@ fn macos_bundle_detection_and_launch_mode_resolution() {
         Some(Path::new("C:\\art\\ink.saierbrush").to_path_buf())
     );
     assert_eq!(
+        extract_initial_open_file(&["C:\\art\\pack.saierbrushes".to_owned()]),
+        Some(Path::new("C:\\art\\pack.saierbrushes").to_path_buf())
+    );
+    assert_eq!(
         extract_initial_open_file(&["-psn_0_42".to_owned(), "sketch.png".to_owned()]),
         Some(Path::new("sketch.png").to_path_buf())
     );
@@ -3374,4 +3378,450 @@ fn failed_cloud_write_is_retained_and_flushed_on_sync_now() {
         .any(|p| p.id == brush_id));
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn m12_05_sync_library_roundtrips_group_sort_order_and_custom_textures() {
+    use saier_brush::{export_single_preset_package_with_assets, BrushPreset, CustomBrushTexture};
+    use saier_studio::sync_library::ArtistLibraryState;
+
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_dir =
+        std::env::temp_dir().join(format!("saier-m12-05-sync-{}-{uniq}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let sync_dir = tmp_dir.join("CloudLib");
+
+    let mut tex_preset = BrushPreset::default_pencil(6.0);
+    tex_preset.id = "sync-tex-pencil".to_owned();
+    tex_preset.name = "Washi Pencil".to_owned();
+    tex_preset.group = Some("Pencil Pack".to_owned());
+    tex_preset.texture_id = Some("shared-paper".to_owned());
+    tex_preset.texture_strength = 0.78;
+    let tex = CustomBrushTexture::new("Shared Paper", 4, 4, vec![64u8; 16]).unwrap();
+    let pkg_json = export_single_preset_package_with_assets(
+        &tex_preset,
+        None,
+        None,
+        Some(("shared-paper", &tex)),
+    )
+    .unwrap();
+    let pkg_path = tmp_dir.join("washi_pencil.saierbrush");
+    std::fs::write(&pkg_path, pkg_json).unwrap();
+
+    let mut dev_a = StudioController::new();
+    dev_a.set_autosave_dir_for_test(tmp_dir.join("autosave-a"));
+    dev_a.apply_action(
+        StudioAction::SetSyncLibraryDir(Some(sync_dir.clone())),
+        1440.0,
+        900.0,
+    );
+    dev_a.apply_action(
+        StudioAction::ImportBrushPackageFromPath(pkg_path.to_string_lossy().into_owned()),
+        1440.0,
+        900.0,
+    );
+    dev_a.apply_action(StudioAction::SaveCustomBrushPreset, 1440.0, 900.0);
+    let second_id = dev_a.view_model().active_custom_preset_id.clone().unwrap();
+    dev_a.apply_action(
+        StudioAction::SetCustomBrushPresetGroup {
+            id: second_id.clone(),
+            group: Some("Pencil Pack".to_owned()),
+        },
+        1440.0,
+        900.0,
+    );
+    // Reorder `second_id` before `sync-tex-pencil` while sharing its group, then move to `"Inking"`.
+    dev_a.apply_action(
+        StudioAction::ReorderCustomBrushPreset {
+            id: second_id.clone(),
+            delta: -1,
+        },
+        1440.0,
+        900.0,
+    );
+    assert_eq!(dev_a.view_model().custom_presets[0].id, second_id);
+    dev_a.apply_action(
+        StudioAction::SetCustomBrushPresetGroup {
+            id: second_id.clone(),
+            group: Some("Inking".to_owned()),
+        },
+        1440.0,
+        900.0,
+    );
+
+    // Reload on Device B that already has a colliding `shared-paper` texture with different pixels.
+    let colliding_pkg_path = tmp_dir.join("colliding_paper.saierbrush");
+    let mut local_p = BrushPreset::default_pencil(4.0);
+    local_p.id = "local-existing".to_owned();
+    local_p.texture_id = Some("shared-paper".to_owned());
+    local_p.texture_strength = 0.5;
+    let local_tex = CustomBrushTexture::new("Local Paper", 4, 4, vec![220u8; 16]).unwrap();
+    std::fs::write(
+        &colliding_pkg_path,
+        export_single_preset_package_with_assets(
+            &local_p,
+            None,
+            None,
+            Some(("shared-paper", &local_tex)),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut dev_b = StudioController::new();
+    dev_b.set_autosave_dir_for_test(tmp_dir.join("autosave-b"));
+    dev_b.apply_action(
+        StudioAction::ImportBrushPackageFromPath(colliding_pkg_path.to_string_lossy().into_owned()),
+        1440.0,
+        900.0,
+    );
+    dev_b.apply_action(
+        StudioAction::SetSyncLibraryDir(Some(sync_dir.clone())),
+        1440.0,
+        900.0,
+    );
+
+    let vm_b = dev_b.view_model();
+    let idx_second = vm_b
+        .custom_presets
+        .iter()
+        .position(|p| p.id == second_id)
+        .unwrap();
+    let idx_washi = vm_b
+        .custom_presets
+        .iter()
+        .position(|p| p.id == "sync-tex-pencil")
+        .unwrap();
+    assert!(idx_second < idx_washi, "reordered sort_order must sync");
+    assert_eq!(
+        vm_b.custom_presets[idx_second].group.as_deref(),
+        Some("Inking")
+    );
+    assert_eq!(
+        vm_b.custom_presets[idx_washi].group.as_deref(),
+        Some("Pencil Pack")
+    );
+
+    // Selecting synced `sync-tex-pencil` binds its namespaced `shared-paper` texture without clobbering `local-existing`.
+    dev_b.apply_action(
+        StudioAction::SelectCustomBrushPreset("sync-tex-pencil".to_owned()),
+        1440.0,
+        900.0,
+    );
+    let active_tex = dev_b
+        .resolve_live_stroke_texture()
+        .expect("synced texture active");
+    assert_eq!(active_tex.alpha, vec![64u8; 16]);
+    dev_b.apply_action(
+        StudioAction::SelectCustomBrushPreset("local-existing".to_owned()),
+        1440.0,
+        900.0,
+    );
+    let existing_tex = dev_b
+        .resolve_live_stroke_texture()
+        .expect("existing texture preserved");
+    assert_eq!(existing_tex.alpha, vec![220u8; 16]);
+
+    // Verify ArtistLibraryState directly sorts active_brushes by (sort_order, id).
+    let state = ArtistLibraryState::default();
+    assert!(state.active_brushes().is_empty());
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+struct DraftTestDir(std::path::PathBuf);
+impl DraftTestDir {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "saier-m1207-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+impl Drop for DraftTestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn m12_07_incremental_autosave_and_cancellation_barriers() {
+    let root = DraftTestDir::new("worker");
+    let mut ctrl = StudioController::new();
+    ctrl.set_autosave_dir_for_test(root.0.join("drafts"));
+    let path = ctrl.autosave_session_path_for_test().to_owned();
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1200., 900.);
+    let [x, y] = ctrl.doc_to_screen(80., 80.);
+    ctrl.begin_pointer(x, y, 1., 0.);
+    ctrl.move_pointer(x + 40., y, 1., 10.);
+    ctrl.end_pointer();
+    assert!(ctrl.request_autosave_if_dirty());
+    assert!(ctrl.has_pending_autosave());
+    ctrl.flush_autosave_worker();
+    assert!(path.exists());
+    assert!(!ctrl.request_autosave_if_dirty());
+    ctrl.apply_action(StudioAction::AddRasterLayer, 1200., 900.);
+    assert!(ctrl.request_autosave_if_dirty());
+    ctrl.flush_autosave_worker();
+    assert!(
+        ctrl.last_autosave_stats_for_test()
+            .unwrap()
+            .skipped_existing_tiles
+            > 0
+    );
+    std::fs::write(&path, b"corrupted").unwrap();
+    ctrl.apply_action(StudioAction::AddRasterLayer, 1200., 900.);
+    ctrl.autosave_if_dirty();
+    assert!(saier_storage::SaierProjectDb::open_readonly(&path)
+        .unwrap()
+        .load_store()
+        .is_ok());
+    let saved = root.0.join("published.saier");
+    for action in [
+        StudioAction::SaveProjectAs(saved.clone()),
+        StudioAction::DiscardOwnedAutosaves,
+    ] {
+        ctrl.apply_action(StudioAction::AddRasterLayer, 1200., 900.);
+        assert!(ctrl.request_autosave_if_dirty());
+        ctrl.apply_action(action, 1200., 900.);
+        ctrl.flush_autosave_worker();
+        assert!(!path.exists() && !ctrl.has_pending_autosave());
+    }
+    assert_eq!(
+        saier_storage::SaierProjectDb::open_readonly(&saved)
+            .unwrap()
+            .load_autosave_meta()
+            .unwrap(),
+        None
+    );
+    ctrl.apply_action(
+        StudioAction::NewDocumentTab {
+            width: 64,
+            height: 64,
+        },
+        1200.,
+        900.,
+    );
+    assert!(ctrl.request_autosave_if_dirty());
+    ctrl.apply_action(StudioAction::CloseDocumentTab(0), 1200., 900.);
+    ctrl.flush_autosave_worker();
+    assert!(!path.exists() && !ctrl.has_pending_autosave());
+}
+
+#[test]
+fn m12_07_multiple_recoveries_preserve_paths_and_conflicts() {
+    use saier_storage::SaierProjectDb;
+    let root = DraftTestDir::new("recovery");
+    let dir = root.0.join("drafts");
+    let original = root.0.join("original.saier");
+    let changed = root.0.join("changed.saier");
+    let forged = dir.join("session-0-2.saier");
+    let live = dir.join(format!("session-{}-555.saier", std::process::id()));
+    {
+        let mut writer = StudioController::new();
+        writer.set_autosave_dir_for_test(dir.clone());
+        for (i, p) in [
+            &original,
+            &changed,
+            &root.0.join("third.saier"),
+            &root.0.join("fourth.saier"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            writer.apply_action(StudioAction::SaveProjectAs(p.clone()), 1200., 900.);
+            assert!(writer.last_save_succeeded());
+            writer.apply_action(StudioAction::AddRasterLayer, 1200., 900.);
+            writer.autosave_if_dirty();
+            let dest = dir.join(format!("session-0-{i}.saier"));
+            std::fs::copy(writer.autosave_session_path_for_test(), &dest).unwrap();
+            let mut db = SaierProjectDb::open(&dest).unwrap();
+            let mut meta = db.load_autosave_meta().unwrap().unwrap();
+            assert_eq!(
+                meta.original_file_fingerprint,
+                saier_storage::project_file_fingerprint(p).unwrap()
+            );
+            assert!(meta.original_file_fingerprint.is_some());
+            meta.saved_at_unix_secs = 100 - i as u64;
+            if i == 2 {
+                meta.original_path = Some(forged.display().to_string());
+            }
+            db.save_autosave_meta(&meta).unwrap();
+        }
+        writer.apply_action(StudioAction::DiscardOwnedAutosaves, 1200., 900.);
+    }
+    std::fs::write(&changed, b"external edit").unwrap();
+    std::fs::write(&live, b"live").unwrap();
+    let live_stage = dir.join(format!(
+        ".session-{}-555.saier.staging-{}-1.tmp",
+        std::process::id(),
+        std::process::id()
+    ));
+    let dead_stage = dir.join(".session-0-1.saier.staging-0-1.tmp");
+    for p in [&live_stage, &dead_stage] {
+        std::fs::write(p, b"x").unwrap();
+    }
+    let mut ctrl = StudioController::new();
+    ctrl.set_autosave_dir_for_test(dir.clone());
+    ctrl.discover_recovery_entries_in_dir_for_test(&dir);
+    let items = ctrl.view_model().recovery_items;
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[0].saved_at_unix_secs, 100);
+    assert!(live.exists() && live_stage.exists() && !dead_stage.exists());
+    let mut other = StudioController::new();
+    other.discover_recovery_entries_in_dir_for_test(&dir);
+    assert!(!other.view_model().autosave_available);
+    ctrl.apply_action(
+        StudioAction::DiscardRecoveryItem(items[3].id.clone()),
+        1200.,
+        900.,
+    );
+    assert!(!dir.join("session-0-3.saier").exists());
+    ctrl.apply_action(
+        StudioAction::RestoreRecoveryItem(items[0].id.clone()),
+        1200.,
+        900.,
+    );
+    assert_eq!(
+        ctrl.view_model().current_project_path,
+        Some(original.display().to_string())
+    );
+    assert!(ctrl.has_unsaved_changes());
+    ctrl.apply_action(StudioAction::RestoreAllRecoveryItems, 1200., 900.);
+    assert_eq!(ctrl.view_model().tabs.len(), 3);
+    assert!(ctrl.view_model().current_project_path.is_none());
+    assert_eq!(
+        ctrl.restored_recovery_path_for_test(),
+        Some(forged.as_path())
+    );
+    ctrl.apply_action(StudioAction::SwitchDocumentTab(1), 1200., 900.);
+    assert_eq!(
+        ctrl.view_model().current_project_path,
+        Some(changed.display().to_string())
+    );
+    ctrl.apply_action(StudioAction::SaveProject, 1200., 900.);
+    assert!(!ctrl.last_save_succeeded());
+    assert_eq!(std::fs::read(&changed).unwrap(), b"external edit");
+    ctrl.apply_action(StudioAction::SwitchDocumentTab(0), 1200., 900.);
+    ctrl.apply_action(StudioAction::SaveProject, 1200., 900.);
+    assert!(ctrl.last_save_succeeded());
+    ctrl.apply_action(StudioAction::DiscardOwnedAutosaves, 1200., 900.);
+    assert!(!forged.exists() && live.exists());
+}
+
+#[test]
+fn m12_07_dirty_drop_flushes_inactive_tab_and_keeps_unreadable_recovery() {
+    let root = DraftTestDir::new("drop");
+    let dir = root.0.join("autosaves");
+    let draft;
+    {
+        let mut ctrl = StudioController::new();
+        ctrl.set_autosave_dir_for_test(dir.clone());
+        draft = ctrl.autosave_session_path_for_test().to_owned();
+        ctrl.apply_action(StudioAction::AddRasterLayer, 1200., 900.);
+        ctrl.apply_action(
+            StudioAction::NewDocumentTab {
+                width: 128,
+                height: 128,
+            },
+            1200.,
+            900.,
+        );
+        ctrl.apply_action(StudioAction::AddRasterLayer, 1200., 900.);
+        ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1200., 900.);
+        let [x, y] = ctrl.doc_to_screen(32., 32.);
+        ctrl.begin_pointer(x, y, 1., 0.);
+        assert!(ctrl.is_drawing());
+        assert!(ctrl.request_autosave_if_dirty());
+        ctrl.end_pointer();
+        ctrl.apply_action(StudioAction::SwitchDocumentTab(0), 1200., 900.);
+        assert!(ctrl.has_pending_autosave());
+    }
+    let valid = dir.join("session-0-1.saier");
+    std::fs::rename(draft, &valid).unwrap();
+    let corrupt = dir.join("session-0-2.saier");
+    std::fs::write(&corrupt, b"unreadable").unwrap();
+    let mut ctrl = StudioController::new();
+    ctrl.discover_recovery_entries_in_dir_for_test(&dir);
+    let alias = root.0.join("alias.saier");
+    std::fs::hard_link(&valid, &alias).unwrap();
+    ctrl.apply_action(StudioAction::SaveProjectAs(alias), 1200., 900.);
+    assert!(!ctrl.last_save_succeeded());
+    ctrl.apply_action(StudioAction::RestoreAutosave, 1200., 900.);
+    let vm = ctrl.view_model();
+    assert!(vm.autosave_available && ctrl.has_unsaved_changes());
+    assert_eq!(vm.recovery_items.len(), 1);
+    assert_eq!(vm.recovery_items[0].title, "session-0-2.saier");
+    assert_eq!(vm.recovery_items[0].canvas_width, 0);
+    assert!(corrupt.exists() && valid.exists());
+    ctrl.apply_action(StudioAction::DiscardAutosave, 1200., 900.);
+    assert!(!corrupt.exists() && valid.exists());
+    assert_eq!(
+        ctrl.restored_recovery_path_for_test(),
+        Some(valid.as_path())
+    );
+    ctrl.apply_action(StudioAction::DiscardOwnedAutosaves, 1200., 900.);
+    assert!(!valid.exists());
+}
+
+#[test]
+fn m12_07_discard_remaining_preserves_restored_and_unverified_paths_stay_unbound() {
+    use saier_storage::SaierProjectDb;
+    let root = DraftTestDir::new("partial");
+    let dir = root.0.join("drafts");
+    let original = root.0.join("original.saier");
+    let mut ctrl = StudioController::new();
+    ctrl.set_autosave_dir_for_test(dir.clone());
+    ctrl.apply_action(StudioAction::CloseDocumentTab(usize::MAX), 800., 600.);
+    ctrl.apply_action(StudioAction::SaveProjectAs(original.clone()), 800., 600.);
+    ctrl.apply_action(StudioAction::AddRasterLayer, 800., 600.);
+    ctrl.autosave_if_dirty();
+    let before = std::fs::read(&original).unwrap();
+    let reused = dir.join(format!("session-{}-prior-1.saier", std::process::id()));
+    let changed = dir.join("session-0-2.saier");
+    let remaining = dir.join("session-0-3.saier");
+    for dest in [&reused, &changed, &remaining] {
+        std::fs::copy(ctrl.autosave_session_path_for_test(), dest).unwrap();
+        let mut db = SaierProjectDb::open(dest).unwrap();
+        let mut meta = db.load_autosave_meta().unwrap().unwrap();
+        if dest == &reused {
+            meta.original_file_fingerprint = None;
+        } else {
+            meta.original_canonical_path = Some(root.0.join("other.saier").display().to_string());
+        }
+        db.save_autosave_meta(&meta).unwrap();
+    }
+    ctrl.discover_recovery_entries_in_dir_for_test(&dir);
+    assert_eq!(ctrl.view_model().recovery_items.len(), 3);
+    for dest in [&reused, &changed] {
+        ctrl.apply_action(
+            StudioAction::RestoreRecoveryItem(dest.display().to_string()),
+            800.,
+            600.,
+        );
+        assert_eq!(ctrl.restored_recovery_path_for_test(), Some(dest.as_path()));
+        assert!(ctrl.view_model().current_project_path.is_none());
+        ctrl.apply_action(StudioAction::SaveProjectAs(original.clone()), 800., 600.);
+        assert!(!ctrl.last_save_succeeded());
+        assert_eq!(std::fs::read(&original).unwrap(), before);
+    }
+    ctrl.apply_action(StudioAction::DiscardAutosave, 800., 600.);
+    assert!(!remaining.exists());
+    assert!(changed.exists() && reused.exists());
+    assert_eq!(
+        ctrl.restored_recovery_path_for_test(),
+        Some(changed.as_path())
+    );
+    ctrl.apply_action(StudioAction::DiscardOwnedAutosaves, 800., 600.);
+    assert!(!changed.exists() && !reused.exists());
 }

@@ -18,10 +18,10 @@ use saier_command::{
     NodePropsPatch, StrokeMeta, TileDelta, TreeOp, VectorOp,
 };
 use saier_scene::{
-    composite_roi_with_grid, rasterize_filled_polygon, smart_flood_fill, srgb_u8_to_linear,
-    DocumentSnapshot, FillShapeParams, FloodFillParams, NodeContent, NodeId, PointHit, Rect,
-    RectU32, SceneOutline, SemanticMeta, TileBuffer, TileCoord, VectorStroke, VectorStrokeStyle,
-    TILE_SIZE,
+    composite_roi_with_grid, rasterize_filled_polygon, resolve_contracted_sample_roi,
+    resolve_working_roi, smart_flood_fill, srgb_u8_to_linear, DocumentSnapshot, FillShapeParams,
+    FloodFillParams, NodeContent, NodeId, PointHit, Rect, RectU32, SceneOutline, SemanticMeta,
+    TileBuffer, TileCoord, VectorStroke, VectorStrokeStyle, TILE_SIZE,
 };
 use saier_storage::{
     resolve_canonical_project_path, ProjectWriteLock, SaierProjectDb, StagedProjectDir,
@@ -1368,6 +1368,7 @@ impl McpToolRouter {
             roundness: params.roundness.map(|_| preset.roundness),
             rotation: params.rotation.map(|_| preset.rotation),
             tilt_dynamics_v2: true,
+            stamp_v2: true,
             lock_alpha,
             ..Default::default()
         };
@@ -1443,6 +1444,7 @@ impl McpToolRouter {
         let linear_color = params.color_space.to_linear_rgba(params.color);
         let srgb_color = params.color_space.to_srgb_rgba(params.color);
         let ref_layer_u64s: Vec<u64> = params.reference_layers.iter().map(|id| id.0).collect();
+        let expand_px = params.expand_px.clamp(-128, 255);
 
         let ff_params = FloodFillParams {
             reference_layers: params.reference_layers,
@@ -1451,9 +1453,33 @@ impl McpToolRouter {
             color: linear_color,
             tolerance: params.tolerance,
             close_gap_px: params.close_gap_px,
-            expand_px: params.expand_px,
+            expand_px,
             roi: params.roi,
         };
+
+        if expand_px < 0 {
+            if let Some(roi) = resolve_working_roi(
+                snap.canvas_size.0,
+                snap.canvas_size.1,
+                &ff_params.seed_points,
+                ff_params.roi,
+            ) {
+                if resolve_contracted_sample_roi(
+                    snap.canvas_size.0,
+                    snap.canvas_size.1,
+                    roi,
+                    expand_px,
+                    ff_params.close_gap_px,
+                    ff_params.roi.is_some(),
+                )
+                .is_none()
+                {
+                    return Err(McpError::Validation(
+                        "flood fill contraction halo exceeds working pixel budget".to_owned(),
+                    ));
+                }
+            }
+        }
 
         let output = smart_flood_fill(&snap, self.store.pool(), &ff_params)
             .ok_or_else(|| McpError::Validation("smart flood fill failed".to_owned()))?;
@@ -1491,6 +1517,7 @@ impl McpToolRouter {
                 Some((b, r)) => (Some(b), Some(r)),
                 None => (None, None),
             };
+            let (expand_px_u8, expand_px_signed) = RecordedFillOp::pack_expand_px(expand_px);
             self.record_trajectory_fill(
                 &params.branch,
                 params.target_layer.0,
@@ -1503,7 +1530,8 @@ impl McpToolRouter {
                     reference_layers: ref_layer_u64s,
                     tolerance_u8: (params.tolerance.clamp(0.0, 1.0) * 255.0).round() as u8,
                     close_gap_px: params.close_gap_px.min(u32::from(u8::MAX)) as u8,
-                    expand_px: params.expand_px.min(u32::from(u8::MAX)) as u8,
+                    expand_px: expand_px_u8,
+                    expand_px_signed,
                     clip_roi: effective_roi.map(|r| [r.x, r.y, r.width, r.height]),
                     mask_bounds,
                     mask_rle,
@@ -1875,6 +1903,7 @@ impl McpToolRouter {
                         tolerance_u8: 0,
                         close_gap_px: 0,
                         expand_px: 0,
+                        expand_px_signed: None,
                         clip_roi: effective_roi.map(|r| [r.x, r.y, r.width, r.height]),
                         mask_bounds: Some(mask_bounds),
                         mask_rle: Some(mask_rle),

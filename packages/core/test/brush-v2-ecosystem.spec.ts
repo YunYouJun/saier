@@ -1,11 +1,16 @@
 import type { BrushInputPoint, BrushPreset, BrushTip, PaperTexture } from '../src'
+import { readFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   AbrParseError,
+  assertTilePatches,
   clearCustomBrushTips,
   clearCustomPaperTextures,
   createBrushEngineFromPreset,
   createBrushPackage,
+  createPressureCurve,
   createRemixPreset,
   decodeBrushSharePayload,
   DEFAULT_BRUSH_PRESETS,
@@ -27,6 +32,8 @@ import {
   SimpleBrushEngine,
   SmudgeEngine,
   TiledSurface,
+  TilePatchRecorder,
+  toBrushPresetSummary,
 } from '../src'
 
 afterEach(() => {
@@ -239,6 +246,23 @@ describe('brush v2 engine, bitmap assets, packages & marketplace', () => {
     const eng = createBrushEngineFromPreset(installed.presets[0]!)
     eng.beginStroke({ color: { r: 0, g: 0, b: 0, a: 1 }, baseSize: 24 })
     expect(eng.addPoint({ x: 20, y: 20, pressure: 0.8, time: 0 })).toHaveLength(1)
+
+    // Preserve binaryMode (both true and false) & SAI2 wet-mix fields across web parse/serialize roundtrip.
+    for (const binFlag of [true, false]) {
+      const binJson = serializeBrushPackage(createBrushPackage([{
+        ...preset,
+        id: 'custom-binary-roundtrip',
+        binaryMode: binFlag,
+        keepOpacity: true,
+        blending: 0.72,
+        pressureBlending: 0.45,
+      }]))
+      const reparsed = parseBrushPackage(binJson)
+      expect(reparsed.presets[0]?.binaryMode).toBe(binFlag)
+      expect(reparsed.presets[0]?.keepOpacity).toBe(true)
+      expect(reparsed.presets[0]?.blending).toBeCloseTo(0.72, 4)
+      expect(reparsed.presets[0]?.pressureBlending).toBeCloseTo(0.45, 4)
+    }
   })
 
   it('extracts uncompressed and PackBits RLE 8-bit grayscale tips from Photoshop .abr v6', () => {
@@ -870,5 +894,1095 @@ describe('brush v2 engine, bitmap assets, packages & marketplace', () => {
     expect(parsedClamped.presets[2]).toMatchObject({
       seed: 0xFFFFFFFF,
     })
+  })
+
+  it('preserves native sortOrder, toolHint, icon, and binaryMode across .saierbrush round trips and summaries', () => {
+    const nativePreset: BrushPreset = {
+      id: 'native-wc-1',
+      name: 'Native Watercolor',
+      icon: 'watercolor',
+      group: 'SAI2 Pack',
+      sortOrder: -2,
+      toolHint: '  WaterColor  ',
+      binaryMode: false,
+      engine: 'simple',
+      tipId: 'round-soft',
+      size: 24,
+      opacity: 0.85,
+      spacing: 0.14,
+      hardness: 0.35,
+    }
+
+    const pkg = createBrushPackage([nativePreset])
+    const serialized = serializeBrushPackage(pkg)
+    const parsed = parseBrushPackage(serialized)
+    expect(parsed.presets[0]).toMatchObject({
+      icon: 'watercolor',
+      group: 'SAI2 Pack',
+      sortOrder: -2,
+      toolHint: 'watercolor',
+      binaryMode: false,
+    })
+
+    const summary = toBrushPresetSummary(parsed.presets[0]!)
+    expect(summary).toMatchObject({
+      icon: 'watercolor',
+      group: 'SAI2 Pack',
+      sortOrder: -2,
+      toolHint: 'watercolor',
+    })
+
+    const reshared = parseBrushPackage(serializeBrushPackage(createBrushPackage(parsed.presets)))
+    expect(reshared.presets[0]?.sortOrder).toBe(-2)
+    expect(reshared.presets[0]?.toolHint).toBe('watercolor')
+    expect(reshared.presets[0]?.icon).toBe('watercolor')
+
+    const clampedJson = JSON.stringify({
+      format: 'saier.brush-package.v1',
+      version: 1,
+      packageId: 'native-meta-edge',
+      name: 'Native Meta Edge',
+      license: 'CC0-1.0',
+      presets: [
+        {
+          id: 'meta-clamped',
+          name: 'Meta Clamped',
+          engine: 'simple',
+          tipId: 'round-soft',
+          size: 16,
+          opacity: 1,
+          spacing: 0.2,
+          hardness: 0.5,
+          sortOrder: 1e20,
+          toolHint: '   ',
+        },
+        {
+          id: 'meta-zero',
+          name: 'Meta Zero',
+          engine: 'simple',
+          tipId: 'round-soft',
+          size: 16,
+          opacity: 1,
+          spacing: 0.2,
+          hardness: 0.5,
+          sortOrder: -0,
+        },
+      ],
+    })
+    const parsedEdge = parseBrushPackage(clampedJson)
+    expect(parsedEdge.presets[0]?.sortOrder).toBe(2147483647)
+    expect('toolHint' in parsedEdge.presets[0]!).toBe(false)
+    expect(Object.is(parsedEdge.presets[1]?.sortOrder, 0)).toBe(true)
+  })
+
+  it('imports Studio Blur packages on the web using smudge engine while preserving blur toolHint', () => {
+    const newAndLegacyBlurPkg = JSON.stringify({
+      format: 'saier.brush-package.v1',
+      version: 1,
+      packageId: 'studio-blur-compat',
+      name: 'Studio Blur Compat',
+      license: 'CC0-1.0',
+      presets: [
+        {
+          id: 'studio-blur-v2',
+          name: 'SAI2 Blur',
+          engine: 'smudge',
+          toolHint: 'blur',
+          tipId: 'round-soft',
+          size: 28,
+          opacity: 0.72,
+          spacing: 0.12,
+          hardness: 0.25,
+          colorAmount: 1,
+        },
+        {
+          id: 'studio-blur-legacy',
+          name: 'SAI2 Blur Legacy',
+          engine: 'blur',
+          tipId: 'round-soft',
+          size: 24,
+          opacity: 0.7,
+          spacing: 0.12,
+          hardness: 0.25,
+        },
+      ],
+    })
+
+    const parsed = parseBrushPackage(newAndLegacyBlurPkg)
+    const controller = new PainterController({ document: new Document({ width: 64, height: 64 }) })
+    const installed = installBrushPackage(parsed, { controller, selectFirst: true })
+    expect(installed.presets).toHaveLength(2)
+
+    for (const preset of installed.presets) {
+      expect(preset.engine).toBe('smudge')
+      expect(preset.toolHint).toBe('blur')
+      expect(toBrushPresetSummary(preset).engineAvailable).toBe(true)
+      const engine = createBrushEngineFromPreset(preset)
+      expect(engine).toBeInstanceOf(SmudgeEngine)
+
+      engine.beginStroke({
+        color: { r: 0.1, g: 0.2, b: 0.9, a: 1 },
+        baseSize: preset.size,
+      })
+      const dabs = engine.addPoint({ x: 16, y: 16, pressure: 0.9, time: 0 })
+      const dab = dabs[0]
+      expect(dab).toBeDefined()
+      const mixed = (engine as SmudgeEngine).prepareDab(dab!, { r: 0.9, g: 0.8, b: 0.1, a: 1 })
+      // Blur fallback has colorAmount=0, so it blends sampled canvas yellow rather than painting foreground blue.
+      expect(mixed.color.r).toBeGreaterThan(0.75)
+      expect(mixed.color.b).toBeLessThan(0.25)
+    }
+  })
+
+  it('signals binary-mode capability and renders crisp 0/255 alpha without AA fringes when binaryMode is true', () => {
+    const pkgJson = JSON.stringify({
+      format: 'saier.brush-package.v1',
+      version: 1,
+      packageId: 'web-binary-parity',
+      name: 'Web Binary Parity',
+      license: 'CC0-1.0',
+      presets: [
+        {
+          id: 'bin-pen',
+          name: 'Pixel Binary',
+          engine: 'simple',
+          tipId: 'round-hard',
+          size: 16,
+          opacity: 1,
+          spacing: 0.25,
+          hardness: 0.75,
+          binaryMode: true,
+        },
+        {
+          id: 'aa-pen',
+          name: 'Soft AA',
+          engine: 'simple',
+          tipId: 'round-hard',
+          size: 16,
+          opacity: 1,
+          spacing: 0.25,
+          hardness: 0.75,
+          binaryMode: false,
+        },
+      ],
+    })
+
+    const parsed = parseBrushPackage(pkgJson)
+    const binPreset = parsed.presets[0]!
+    const softPreset = parsed.presets[1]!
+    expect(binPreset.capabilities).toContain('binary-mode')
+    expect(softPreset.capabilities).not.toContain('binary-mode')
+
+    const binSummary = toBrushPresetSummary(binPreset)
+    expect(binSummary.binaryMode).toBe(true)
+    expect(binSummary.capabilities).toContain('binary-mode')
+
+    const renderAlphaProfile = (preset: BrushPreset) => {
+      const surface = new TiledSurface({ width: 48, height: 48 })
+      const engine = createBrushEngineFromPreset(preset)
+      engine.beginStroke({ color: { r: 0, g: 0, b: 0, a: 1 }, baseSize: 16 })
+      const dabs = [
+        ...engine.addPoint({ x: 24, y: 24, pressure: 1, time: 0 }),
+        ...engine.endStroke(),
+      ]
+      expect(dabs.length).toBeGreaterThan(0)
+      for (const dab of dabs)
+        rasterizeDab(surface, dab, 'normal')
+      const rgba = surface.readRegion({ x: 0, y: 0, width: 48, height: 48 })
+      let opaque = 0
+      let partial = 0
+      for (let i = 3; i < rgba.length; i += 4) {
+        const a = rgba[i]!
+        if (a === 255)
+          opaque++
+        else if (a > 0)
+          partial++
+      }
+      return { opaque, partial }
+    }
+
+    const binProfile = renderAlphaProfile(binPreset)
+    const softProfile = renderAlphaProfile(softPreset)
+    expect(binProfile.opaque).toBeGreaterThan(0)
+    expect(binProfile.partial).toBe(0)
+    expect(softProfile.partial).toBeGreaterThan(0)
+  })
+
+  it('snaps 1 px binary dabs, preserves sizeCurve gamma, and applies blending fallback on web smudge brushes', () => {
+    // 1. 1 px binary dabs snap to exactly one document pixel at floor(x), floor(y).
+    for (const [cx, cy] of [[4, 4], [4, 4.5]] as const) {
+      const surface = new TiledSurface({ width: 16, height: 16 })
+      rasterizeDab(surface, {
+        x: cx,
+        y: cy,
+        radius: 0.5,
+        opacity: 1,
+        binaryMode: true,
+        color: { r: 0, g: 0, b: 0, a: 1 },
+      }, 'normal')
+      const rgba = surface.readRegion({ x: 0, y: 0, width: 16, height: 16 })
+      const paintedCoords: Array<[number, number, number]> = []
+      for (let y = 0; y < 16; y++) {
+        for (let x = 0; x < 16; x++) {
+          const a = rgba[(y * 16 + x) * 4 + 3]!
+          if (a > 0)
+            paintedCoords.push([x, y, a])
+        }
+      }
+      expect(paintedCoords).toEqual([[4, 4, 255]])
+    }
+
+    // 2. Calibrated sizeCurve gamma & blending strength survive .saierbrush web import & execution.
+    const pkg = parseBrushPackage(JSON.stringify({
+      format: 'saier.brush-package.v1',
+      version: 1,
+      packageId: 'round18-parity',
+      name: 'Round18 Parity',
+      license: 'CC0-1.0',
+      presets: [
+        {
+          id: 'gamma-pen',
+          name: 'Gamma Pen',
+          engine: 'simple',
+          tipId: 'round-hard',
+          size: 20,
+          opacity: 1,
+          spacing: 0.25,
+          hardness: 0,
+          minSizeRatio: 0.2,
+          maxSizeRatio: 1,
+          taperIn: 0,
+          sizeCurve: { kind: 'gamma', gamma: 2, min: 0.2, max: 1 },
+        },
+        {
+          id: 'smudge-low',
+          name: 'Low Blend',
+          engine: 'smudge',
+          tipId: 'round-hard',
+          size: 16,
+          opacity: 1,
+          spacing: 0.25,
+          hardness: 0,
+          blending: 0.1,
+          colorAmount: 0,
+          persistence: 0,
+        },
+        {
+          id: 'smudge-high',
+          name: 'High Blend',
+          engine: 'smudge',
+          tipId: 'round-hard',
+          size: 16,
+          opacity: 1,
+          spacing: 0.25,
+          hardness: 0,
+          blending: 0.9,
+          colorAmount: 0,
+          persistence: 0,
+        },
+      ],
+    }))
+
+    const gammaEngine = createBrushEngineFromPreset(pkg.presets[0]!)
+    gammaEngine.beginStroke({ color: { r: 0, g: 0, b: 0, a: 1 }, baseSize: 20 })
+    const gammaDabs = gammaEngine.addPoint({ x: 10, y: 10, pressure: 0.5, time: 0 })
+    expect(gammaDabs[0]?.radius).toBeCloseTo(4, 3)
+
+    const sampleMix = (preset: BrushPreset) => {
+      const eng = createBrushEngineFromPreset(preset) as SmudgeEngine
+      eng.beginStroke({ color: { r: 0, g: 0, b: 0, a: 1 }, baseSize: 16 })
+      const d1 = eng.addPoint({ x: 10, y: 10, pressure: 1, time: 0 })[0]!
+      eng.prepareDab(d1, { r: 1, g: 0, b: 0, a: 1 })
+      const nextDabs = [
+        ...eng.addPoint({ x: 20, y: 10, pressure: 1, time: 16 }),
+        ...eng.endStroke(),
+      ]
+      return eng.prepareDab(nextDabs[0]!, { r: 0, g: 0, b: 1, a: 1 }).color
+    }
+    const lowColor = sampleMix(pkg.presets[1]!)
+    const highColor = sampleMix(pkg.presets[2]!)
+    expect(highColor.b).toBeGreaterThan(lowColor.b + 0.5)
+  })
+
+  it('preserves gamma curve min/max bounds and s-curve kind when importing or evaluating presets on web', () => {
+    const pkg = parseBrushPackage(JSON.stringify({
+      format: 'saier.brush-package.v1',
+      version: 1,
+      packageId: 'round19-curve-bounds',
+      name: 'Round19 Curve Bounds',
+      license: 'CC0-1.0',
+      presets: [
+        {
+          id: 'gamma-bounds-only',
+          name: 'Gamma Bounds Only',
+          engine: 'simple',
+          tipId: 'round-hard',
+          size: 20,
+          opacity: 1,
+          spacing: 0.25,
+          hardness: 0,
+          taperIn: 0,
+          sizeCurve: { kind: 'gamma', gamma: 2, min: 0.1, max: 0.8 },
+          opacityCurve: { kind: 'gamma', gamma: 1.5, min: 0.2, max: 0.7 },
+        },
+      ],
+    }))
+
+    const imported = pkg.presets[0]!
+    expect(imported.minSizeRatio).toBeCloseTo(0.1, 4)
+    expect(imported.maxSizeRatio).toBeCloseTo(0.8, 4)
+    expect(imported.minOpacity).toBeCloseTo(0.2, 4)
+    expect(imported.maxOpacity).toBeCloseTo(0.7, 4)
+
+    const engine = createBrushEngineFromPreset(imported)
+    engine.beginStroke({ color: { r: 0, g: 0, b: 0, a: 1 }, baseSize: 20 })
+    const d0 = engine.addPoint({ x: 10, y: 10, pressure: 0, time: 0 })[0]!
+
+    const d50 = createBrushEngineFromPreset(imported)
+    d50.beginStroke({ color: { r: 0, g: 0, b: 0, a: 1 }, baseSize: 20 })
+    const dabHalf = d50.addPoint({ x: 10, y: 10, pressure: 0.5, time: 0 })[0]!
+
+    const d100 = createBrushEngineFromPreset(imported)
+    d100.beginStroke({ color: { r: 0, g: 0, b: 0, a: 1 }, baseSize: 20 })
+    const dabFull = d100.addPoint({ x: 10, y: 10, pressure: 1, time: 0 })[0]!
+
+    // radius = baseSize/2 * lerp(0.1, 0.8, 0.5^2 = 0.25) = 10 * 0.275 = 2.75
+    expect(d0.radius).toBeCloseTo(1, 3)
+    expect(dabHalf.radius).toBeCloseTo(2.75, 3)
+    expect(dabFull.radius).toBeCloseTo(8, 3)
+    // opacity at p=0 is minOpacity (0.2), at p=0.5 is lerp(0.2, 0.7, 0.5^1.5), at p=1 is maxOpacity (0.7)
+    expect(d0.opacity).toBeCloseTo(0.2, 3)
+    expect(dabHalf.opacity).toBeCloseTo(0.2 + 0.5 * (0.5 ** 1.5), 3)
+    expect(dabFull.opacity).toBeCloseTo(0.7, 3)
+
+    // Direct preset (without going through parseBrushPackage) with s-curve object also honors min/max + s-curve.
+    const directPreset: BrushPreset = {
+      id: 'direct-scurve',
+      name: 'Direct S-Curve',
+      engine: 'simple',
+      tipId: 'round-hard',
+      size: 20,
+      opacity: 1,
+      spacing: 0.25,
+      hardness: 0,
+      taperIn: 0,
+      sizeCurve: { kind: 'gamma', gamma: 2, min: 0.15, max: 0.85 },
+      opacityCurve: { kind: 's-curve', gamma: 1, min: 0.25, max: 0.75 },
+    }
+    const directEngine = createBrushEngineFromPreset(directPreset)
+    directEngine.beginStroke({ color: { r: 0, g: 0, b: 0, a: 1 }, baseSize: 20 })
+    const directQuarter = directEngine.addPoint({ x: 10, y: 10, pressure: 0.25, time: 0 })[0]!
+    expect(directQuarter.radius).toBeCloseTo(10 * (0.15 + 0.7 * 0.0625), 3)
+    expect(directQuarter.opacity).toBeCloseTo(0.25 + 0.5 * 0.125, 3)
+
+    const sCurve = createPressureCurve({ kind: 's-curve', gamma: 1 })
+    expect(sCurve(0.25)).toBeCloseTo(0.125, 4)
+    expect(sCurve(0.5)).toBeCloseTo(0.5, 4)
+    expect(sCurve(0.75)).toBeCloseTo(0.875, 4)
+  })
+
+  it('honors binaryMode in airbrush and calligraphy engines and defaults unlicensed exports to custom', () => {
+    for (const engineKind of ['airbrush', 'calligraphy'] as const) {
+      const preset: BrushPreset = {
+        id: `bin-${engineKind}`,
+        name: `Binary ${engineKind}`,
+        engine: engineKind,
+        tipId: 'round-soft',
+        size: 16,
+        opacity: 1,
+        spacing: 0.25,
+        hardness: 0.6,
+        binaryMode: true,
+        minOpacity: 1,
+        maxOpacity: 1,
+      }
+      expect(inferBrushCapabilities(preset)).toContain('binary-mode')
+      const eng = createBrushEngineFromPreset(preset)
+      eng.beginStroke({ color: { r: 0, g: 0, b: 0, a: 1 }, baseSize: 16 })
+      const dabs = [
+        ...eng.addPoint({ x: 8, y: 24, pressure: 1, time: 0 }),
+        ...eng.addPoint({ x: 24, y: 24, pressure: 1, time: 16 }),
+        ...eng.addPoint({ x: 40, y: 24, pressure: 1, time: 32 }),
+        ...eng.endStroke(),
+      ]
+      expect(dabs.length).toBeGreaterThan(0)
+      expect(dabs.every(d => d.binaryMode === true)).toBe(true)
+
+      const surface = new TiledSurface({ width: 48, height: 48 })
+      for (const d of dabs)
+        rasterizeDab(surface, d, 'normal')
+      const rgba = surface.readRegion({ x: 0, y: 0, width: 48, height: 48 })
+      let opaque = 0
+      let partial = 0
+      for (let i = 3; i < rgba.length; i += 4) {
+        const a = rgba[i]!
+        if (a === 255)
+          opaque++
+        else if (a > 0)
+          partial++
+      }
+      expect(opaque).toBeGreaterThan(0)
+      expect(partial).toBe(0)
+    }
+
+    // Unlicensed presets and imported packages default license to 'custom' rather than 'CC0-1.0'.
+    const unlicensedPkg = createBrushPackage([
+      {
+        id: 'imported-tip',
+        name: 'Imported Tip',
+        engine: 'simple',
+        tipId: 'round-hard',
+        size: 12,
+        opacity: 1,
+        spacing: 0.2,
+        hardness: 0.9,
+      },
+    ])
+    expect(unlicensedPkg.license).toBe('custom')
+    const parsedNoLicense = parseBrushPackage(JSON.stringify({
+      format: 'saier.brush-package.v1',
+      version: 1,
+      packageId: 'no-lic',
+      name: 'No License',
+      license: 'custom',
+      presets: [
+        {
+          id: 'p1',
+          name: 'P1',
+          engine: 'simple',
+          tipId: 'round-hard',
+          size: 10,
+          opacity: 1,
+          spacing: 0.2,
+          hardness: 0.9,
+        },
+      ],
+    }))
+    expect(parsedNoLicense.pkg.license).toBe('custom')
+  })
+
+  it('clamps omitted minimum ratios to curve ceilings and avoids CC0 bleed in mixed exports', () => {
+    for (const engineKind of ['simple', 'smudge'] as const) {
+      const cappedPreset: BrushPreset = {
+        id: `capped-${engineKind}`,
+        name: `Capped ${engineKind}`,
+        engine: engineKind,
+        tipId: 'round-hard',
+        size: 20,
+        opacity: 1,
+        spacing: 0.2,
+        hardness: 0.9,
+        opacityCurve: { kind: 'gamma', gamma: 2, max: 0.5 },
+        sizeCurve: { kind: 'gamma', gamma: 2, max: 0.1 },
+      }
+      const eng = createBrushEngineFromPreset(cappedPreset)
+      eng.beginStroke({ color: { r: 0, g: 0, b: 0, a: 1 }, baseSize: 20 })
+      const dabs = [
+        ...eng.addPoint({ x: 4, y: 12, pressure: 0.1, time: 0 }),
+        ...eng.addPoint({ x: 16, y: 12, pressure: 0.5, time: 16 }),
+        ...eng.addPoint({ x: 28, y: 12, pressure: 1, time: 32 }),
+        ...eng.endStroke(),
+      ]
+      expect(dabs.length).toBeGreaterThan(0)
+      for (const dab of dabs) {
+        expect(dab.opacity).toBeLessThanOrEqual(0.5001)
+        expect(dab.radius).toBeLessThanOrEqual(1.001)
+      }
+    }
+
+    const explicitLinear: BrushPreset = {
+      id: 'explicit-linear-over-pressure',
+      name: 'Explicit Linear',
+      engine: 'simple',
+      tipId: 'round-hard',
+      size: 20,
+      opacity: 1,
+      spacing: 0.5,
+      hardness: 0.9,
+      pressureCurve: { kind: 'gamma', gamma: 2, min: 0.1, max: 0.5 },
+      sizeCurve: 'linear',
+    }
+    const linEng = createBrushEngineFromPreset(explicitLinear)
+    linEng.beginStroke({ color: { r: 0, g: 0, b: 0, a: 1 }, baseSize: 20 })
+    const fullDabs = [
+      ...linEng.addPoint({ x: 10, y: 10, pressure: 1, time: 0 }),
+      ...linEng.addPoint({ x: 50, y: 10, pressure: 1, time: 16 }),
+      ...linEng.addPoint({ x: 90, y: 10, pressure: 1, time: 32 }),
+      ...linEng.endStroke(),
+    ]
+    expect(fullDabs.length).toBeGreaterThan(0)
+    expect(Math.max(...fullDabs.map(d => d.radius))).toBeCloseTo(10, 3)
+
+    const mixedPkg = createBrushPackage([
+      {
+        id: 'cc0-first',
+        name: 'CC0 First',
+        engine: 'simple',
+        tipId: 'round-hard',
+        size: 10,
+        opacity: 1,
+        spacing: 0.2,
+        hardness: 0.9,
+        license: 'CC0-1.0',
+      },
+      {
+        id: 'unlicensed-second',
+        name: 'Unlicensed Second',
+        engine: 'simple',
+        tipId: 'round-hard',
+        size: 10,
+        opacity: 1,
+        spacing: 0.2,
+        hardness: 0.9,
+      },
+    ])
+    expect(mixedPkg.license).toBe('custom')
+    const installed = installBrushPackage(parseBrushPackage(serializeBrushPackage(mixedPkg)))
+    expect(installed.presets[0]!.license).toBe('CC0-1.0')
+    expect(installed.presets[1]!.license).toBe('custom')
+  })
+
+  it('aligns point-list opacity defaults to 0..1 and supports ease-out gamma curves', () => {
+    for (const engineKind of ['simple', 'smudge'] as const) {
+      const pointOpacityPreset: BrushPreset = {
+        id: `point-opacity-${engineKind}`,
+        name: `Point Opacity ${engineKind}`,
+        engine: engineKind,
+        tipId: 'round-hard',
+        size: 16,
+        opacity: 1,
+        spacing: 0.25,
+        hardness: 0.9,
+        opacityCurve: [
+          { x: 0, y: 0 },
+          { x: 0.5, y: 1 },
+          { x: 1, y: 0 },
+        ],
+      }
+      const eng = createBrushEngineFromPreset(pointOpacityPreset)
+      eng.beginStroke({ color: { r: 0, g: 0, b: 0, a: 1 }, baseSize: 16 })
+      const allDabs = [
+        ...eng.addPoint({ x: 4, y: 10, pressure: 0.05, time: 0 }),
+        ...eng.addPoint({ x: 24, y: 10, pressure: 0.5, time: 16 }),
+        ...eng.addPoint({ x: 44, y: 10, pressure: 0.5, time: 32 }),
+        ...eng.addPoint({ x: 64, y: 10, pressure: 1, time: 48 }),
+        ...eng.endStroke(),
+      ]
+      const minOp = Math.min(...allDabs.map(d => d.opacity))
+      const maxOp = Math.max(...allDabs.map(d => d.opacity))
+      expect(minOp).toBeLessThan(0.3)
+      expect(maxOp).toBeGreaterThan(0.7)
+    }
+
+    const explicitOverride: BrushPreset = {
+      id: 'point-opacity-override',
+      name: 'Point Opacity Override',
+      engine: 'simple',
+      tipId: 'round-hard',
+      size: 16,
+      opacity: 1,
+      spacing: 0.25,
+      hardness: 0.9,
+      minOpacity: 0.3,
+      maxOpacity: 0.7,
+      opacityCurve: [
+        { x: 0, y: 0 },
+        { x: 0.5, y: 1 },
+        { x: 1, y: 0 },
+      ],
+    }
+    const ovEng = createBrushEngineFromPreset(explicitOverride)
+    ovEng.beginStroke({ color: { r: 0, g: 0, b: 0, a: 1 }, baseSize: 16 })
+    const ovDabs = [
+      ...ovEng.addPoint({ x: 4, y: 10, pressure: 0, time: 0 }),
+      ...ovEng.addPoint({ x: 24, y: 10, pressure: 0.5, time: 16 }),
+      ...ovEng.addPoint({ x: 44, y: 10, pressure: 1, time: 32 }),
+      ...ovEng.endStroke(),
+    ]
+    for (const d of ovDabs) {
+      expect(d.opacity).toBeGreaterThanOrEqual(0.299)
+      expect(d.opacity).toBeLessThanOrEqual(0.701)
+    }
+
+    const easeOutGamma = createPressureCurve({ kind: 'ease-out', gamma: 2 })
+    expect(easeOutGamma(0.5)).toBeCloseTo(0.75 ** 2, 4)
+  })
+
+  it('applies sizeCurve, opacityCurve, and point-list curves on calligraphy presets and validates easing enum in schema', () => {
+    const calPreset: BrushPreset = {
+      id: 'cal-gamma',
+      name: 'Cal Gamma',
+      engine: 'calligraphy',
+      tipId: 'calligraphy-round',
+      size: 20,
+      opacity: 1,
+      spacing: 0.25,
+      hardness: 0.5,
+      minSizeRatio: 0,
+      maxSizeRatio: 1,
+      minOpacity: 0,
+      maxOpacity: 1,
+      sizeCurve: { kind: 'gamma', gamma: 2 },
+      opacityCurve: { kind: 'gamma', gamma: 2 },
+      calligraphy: { bufferSize: 1 },
+    }
+    const calEng = createBrushEngineFromPreset(calPreset)
+    calEng.beginStroke({ color: { r: 0, g: 0, b: 0, a: 1 }, baseSize: 20 })
+    const calDabs = [
+      ...calEng.addPoint({ x: 8, y: 12, pressure: 0.5, time: 0 }),
+      ...calEng.addPoint({ x: 24, y: 12, pressure: 0.5, time: 16 }),
+    ]
+    expect(calDabs.length).toBeGreaterThan(0)
+    expect(calDabs[0]!.radius).toBeCloseTo(2.5, 4)
+    expect(calDabs[0]!.opacity).toBeCloseTo(0.25, 4)
+
+    const calPointPreset: BrushPreset = {
+      id: 'cal-points',
+      name: 'Cal Points',
+      engine: 'calligraphy',
+      tipId: 'calligraphy-round',
+      size: 20,
+      opacity: 1,
+      spacing: 0.25,
+      hardness: 0.5,
+      sizeCurve: [
+        { x: 0, y: 0 },
+        { x: 0.5, y: 1 },
+        { x: 1, y: 0 },
+      ],
+      calligraphy: { bufferSize: 1 },
+    }
+    const calPtEng = createBrushEngineFromPreset(calPointPreset)
+    calPtEng.beginStroke({ color: { r: 0, g: 0, b: 0, a: 1 }, baseSize: 20 })
+    const peakDabs = calPtEng.addPoint({ x: 8, y: 12, pressure: 0.5, time: 0 })
+    expect(peakDabs[0]!.radius).toBeCloseTo(10, 4)
+
+    const here = dirname(fileURLToPath(import.meta.url))
+    const schema = JSON.parse(readFileSync(resolve(here, '../../../schemas/brush-preset.v2.json'), 'utf8'))
+    const curveEnum = schema.$defs.PressureCurve.oneOf[0].enum as string[]
+    expect(curveEnum).toEqual(expect.arrayContaining(['ease-in', 'ease-out', 'ease-in-out', 's-curve']))
+  })
+
+  it('honors keepOpacity when smudging with an imported wet preset', () => {
+    const json = serializeBrushPackage(createBrushPackage([
+      {
+        id: 'wet-keep-opacity',
+        name: 'Wet Keep Opacity',
+        engine: 'smudge',
+        tipId: 'round-hard',
+        size: 8,
+        opacity: 1,
+        spacing: 0.25,
+        hardness: 0.9,
+        smudge: 0.7,
+        colorAmount: 0,
+        persistence: 0.6,
+        density: 1,
+        dilution: 0,
+        keepOpacity: true,
+      },
+      {
+        id: 'wet-open-opacity',
+        name: 'Wet Open Opacity',
+        engine: 'smudge',
+        tipId: 'round-hard',
+        size: 8,
+        opacity: 1,
+        spacing: 0.25,
+        hardness: 0.9,
+        smudge: 0.7,
+        colorAmount: 0,
+        persistence: 0.6,
+        density: 1,
+        dilution: 0,
+        keepOpacity: false,
+      },
+    ], {
+      packageId: 'wet-keep-opacity-pack',
+      name: 'Wet Keep Opacity Pack',
+    }))
+    const parsed = parseBrushPackage(json)
+    const keepPreset = parsed.presets[0]!
+    const openPreset = parsed.presets[1]!
+    expect(keepPreset.keepOpacity).toBe(true)
+
+    const seedSurface = (): TiledSurface => {
+      const surface = new TiledSurface({ width: 64, height: 32, tileSize: 32 })
+      rasterizeDab(surface, {
+        x: 12,
+        y: 16,
+        radius: 12,
+        opacity: 1,
+        color: { r: 1, g: 0, b: 0, a: 1 },
+        hardness: 1,
+      }, 'normal')
+      return surface
+    }
+
+    const runSmudge = (preset: BrushPreset, useRecorder: boolean): Uint8ClampedArray => {
+      const surface = seedSurface()
+      const recorder = useRecorder ? new TilePatchRecorder({ layerId: 'layer-1', surface }) : null
+      recorder?.beginStroke()
+      const engine = createBrushEngineFromPreset(preset) as SmudgeEngine
+      engine.beginStroke({ color: { r: 0, g: 0, b: 1, a: 1 }, baseSize: 8 })
+      const dabs = [
+        ...engine.addPoint({ x: 10, y: 16, pressure: 1, time: 0 }),
+        ...engine.addPoint({ x: 24, y: 16, pressure: 1, time: 16 }),
+        ...engine.addPoint({ x: 36, y: 16, pressure: 1, time: 32 }),
+        ...engine.endStroke(),
+      ]
+      for (const dab of dabs) {
+        const sample = surface.sampleRegion({ x: Math.floor(dab.x) - 2, y: Math.floor(dab.y) - 2, width: 4, height: 4 })
+        const prepared = engine.prepareDab(dab, sample)
+        expect(Boolean(prepared.keepOpacity)).toBe(Boolean(preset.keepOpacity))
+        if (recorder)
+          recorder.paintDab(prepared, 'normal')
+        else
+          rasterizeDab(surface, prepared, 'normal')
+      }
+      recorder?.endStroke()
+      return surface.readRegion({ x: 0, y: 0, width: 64, height: 32 })
+    }
+
+    for (const useRecorder of [false, true]) {
+      const keepPixels = runSmudge(keepPreset, useRecorder)
+      const openPixels = runSmudge(openPreset, useRecorder)
+
+      const maxAlphaInTransparentZone = (pixels: Uint8ClampedArray): number => {
+        let maxAlpha = 0
+        for (let y = 0; y < 32; y++) {
+          for (let x = 28; x < 44; x++)
+            maxAlpha = Math.max(maxAlpha, pixels[(y * 64 + x) * 4 + 3] ?? 0)
+        }
+        return maxAlpha
+      }
+
+      expect(maxAlphaInTransparentZone(keepPixels)).toBe(0)
+      expect(maxAlphaInTransparentZone(openPixels)).toBeGreaterThan(0)
+    }
+  })
+
+  it('starts calligraphy taper from mapped terminal opacity instead of maxOpacity', () => {
+    const zeroOpacityCurve: BrushPreset = {
+      id: 'cal-zero-opacity-end',
+      name: 'Cal Zero Opacity End',
+      engine: 'calligraphy',
+      tipId: 'calligraphy-round',
+      size: 16,
+      opacity: 1,
+      spacing: 0.25,
+      hardness: 0.8,
+      minOpacity: 0,
+      maxOpacity: 1,
+      opacityCurve: [
+        { x: 0, y: 0 },
+        { x: 1, y: 0 },
+      ],
+      calligraphy: { bufferSize: 1, taperOutSteps: 4 },
+    }
+    const zeroEng = createBrushEngineFromPreset(zeroOpacityCurve)
+    zeroEng.beginStroke({ color: { r: 0, g: 0, b: 0, a: 1 }, baseSize: 16 })
+    zeroEng.addPoint({ x: 8, y: 12, pressure: 0.6, time: 0 })
+    zeroEng.addPoint({ x: 32, y: 12, pressure: 0.8, time: 16 })
+    const zeroEndDabs = zeroEng.endStroke()
+    expect(zeroEndDabs.length).toBeGreaterThan(0)
+    for (const d of zeroEndDabs)
+      expect(d.opacity).toBeCloseTo(0, 6)
+
+    const gammaPreset: BrushPreset = {
+      id: 'cal-gamma-taper',
+      name: 'Cal Gamma Taper',
+      engine: 'calligraphy',
+      tipId: 'calligraphy-round',
+      size: 16,
+      opacity: 1,
+      spacing: 0.25,
+      hardness: 0.8,
+      minOpacity: 0,
+      maxOpacity: 1,
+      opacityCurve: { kind: 'gamma', gamma: 2 },
+      calligraphy: { bufferSize: 1, taperOutSteps: 4 },
+    }
+    const gammaEng = createBrushEngineFromPreset(gammaPreset)
+    gammaEng.beginStroke({ color: { r: 0, g: 0, b: 0, a: 1 }, baseSize: 16 })
+    const startDabs = [
+      ...gammaEng.addPoint({ x: 8, y: 12, pressure: 0.5, time: 0 }),
+      ...gammaEng.addPoint({ x: 32, y: 12, pressure: 0.5, time: 16 }),
+    ]
+    const lastStrokeOpacity = startDabs[startDabs.length - 1]!.opacity
+    expect(lastStrokeOpacity).toBeCloseTo(0.25, 4)
+
+    const endDabs = gammaEng.endStroke()
+    expect(endDabs.length).toBeGreaterThan(0)
+    for (const d of endDabs)
+      expect(d.opacity).toBeLessThanOrEqual(lastStrokeOpacity + 1e-6)
+  })
+
+  it('flushes max-alpha sub-batches on keepOpacity and blendMode transitions without reordering', () => {
+    const surface = new TiledSurface({ width: 64, height: 64, tileSize: 64 })
+    const recorder = new TilePatchRecorder({ layerId: 'layer-1', surface })
+
+    // Sub-case A: max-alpha keepOpacity: false followed by max-alpha keepOpacity: true in one stroke
+    // must not retroactively drop the earlier dab on transparent pixels.
+    recorder.beginStroke()
+    recorder.paintDab({
+      x: 16.5,
+      y: 16.5,
+      radius: 4,
+      opacity: 0.6,
+      color: { r: 0, g: 0, b: 1, a: 1 },
+      hardness: 1,
+      blendMode: 'max-alpha',
+      keepOpacity: false,
+    }, 'normal', false)
+    recorder.paintDab({
+      x: 48.5,
+      y: 16.5,
+      radius: 4,
+      opacity: 0.6,
+      color: { r: 0, g: 1, b: 0, a: 1 },
+      hardness: 1,
+      blendMode: 'max-alpha',
+      keepOpacity: true,
+    }, 'normal', false)
+    // Sub-case B: max-alpha blue at (20.5, 44.5) followed by opaque source-over red at (20.5, 44.5)
+    // must preserve draw order (red stays on top of blue).
+    recorder.paintDab({
+      x: 20.5,
+      y: 44.5,
+      radius: 4,
+      opacity: 0.6,
+      color: { r: 0, g: 0, b: 1, a: 1 },
+      hardness: 1,
+      blendMode: 'max-alpha',
+    }, 'normal', false)
+    recorder.paintDab({
+      x: 20.5,
+      y: 44.5,
+      radius: 4,
+      opacity: 1,
+      color: { r: 1, g: 0, b: 0, a: 1 },
+      hardness: 1,
+      blendMode: 'source-over',
+    }, 'normal', false)
+    recorder.endStroke()
+
+    const earlyPx = surface.readRegion({ x: 16, y: 16, width: 1, height: 1 })
+    expect(earlyPx[3]).toBeGreaterThan(120)
+    expect(earlyPx[2]).toBeGreaterThan(120)
+
+    const lockedEmptyPx = surface.readRegion({ x: 48, y: 16, width: 1, height: 1 })
+    expect(lockedEmptyPx[3]).toBe(0)
+
+    const orderedPx = surface.readRegion({ x: 20, y: 44, width: 1, height: 1 })
+    expect(orderedPx[0]).toBeGreaterThan(200)
+    expect(orderedPx[2]).toBe(0)
+    expect(orderedPx[3]).toBeGreaterThan(200)
+  })
+
+  it('commits sparse max-alpha strokes per tile without materializing empty intervening tiles', () => {
+    const surface = new TiledSurface({ width: 2048, height: 2048, tileSize: 64 })
+    const recorder = new TilePatchRecorder({ layerId: 'sparse', surface })
+
+    recorder.beginStroke()
+    recorder.paintDab({
+      x: 10,
+      y: 10,
+      radius: 4,
+      opacity: 0.5,
+      color: { r: 1, g: 0, b: 0, a: 1 },
+      hardness: 1,
+      blendMode: 'max-alpha',
+    }, 'normal', false)
+    recorder.paintDab({
+      x: 2000,
+      y: 2000,
+      radius: 4,
+      opacity: 0.5,
+      color: { r: 0, g: 0, b: 1, a: 1 },
+      hardness: 1,
+      blendMode: 'max-alpha',
+    }, 'normal', false)
+    const patch = recorder.endStroke()
+
+    expect(surface.allocatedTiles).toHaveLength(2)
+    expect(assertTilePatches(patch)).toHaveLength(2)
+  })
+
+  it('prefers authored blending over smudge fallback when resolving smudge engine options', () => {
+    const sampleTwoDabs = (preset: BrushPreset) => {
+      const engine = createBrushEngineFromPreset(preset) as SmudgeEngine
+      engine.beginStroke({ color: { r: 0, g: 0, b: 1, a: 1 }, baseSize: preset.size })
+      const dabs = [
+        ...engine.addPoint({ x: 10, y: 10, pressure: 1, time: 0 }),
+        ...engine.addPoint({ x: 14, y: 10, pressure: 1, time: 16 }),
+        ...engine.endStroke(),
+      ]
+      expect(dabs.length).toBeGreaterThanOrEqual(2)
+      engine.prepareDab(dabs[0]!, { r: 1, g: 0, b: 0, a: 1 })
+      return engine.prepareDab(dabs[1]!, { r: 0, g: 1, b: 0, a: 1 })
+    }
+
+    // Explicit `blending: 0` overrides a fallback `smudge: 0.75` for non-blur smudge presets.
+    const zeroBlendingDab = sampleTwoDabs({
+      id: 'custom-zero-blending',
+      name: 'Zero Blending',
+      engine: 'smudge',
+      toolHint: 'smudge',
+      tipId: 'round-hard',
+      size: 8,
+      opacity: 1,
+      spacing: 0.25,
+      hardness: 1,
+      smudge: 0.75,
+      blending: 0,
+      persistence: 0,
+      colorAmount: 0,
+    })
+    expect(zeroBlendingDab.color.g).toBe(0)
+
+    // Explicit `blending: 0.8` also takes precedence over `smudge: 0.1`.
+    const explicitBlendingDab = sampleTwoDabs({
+      id: 'custom-high-blending',
+      name: 'High Blending',
+      engine: 'smudge',
+      toolHint: 'smudge',
+      tipId: 'round-hard',
+      size: 8,
+      opacity: 1,
+      spacing: 0.25,
+      hardness: 1,
+      smudge: 0.1,
+      blending: 0.8,
+      persistence: 0,
+      colorAmount: 0,
+    })
+    expect(explicitBlendingDab.color.g).toBeCloseTo(0.8, 5)
+
+    // `toolHint: 'blur'` with `blending: 0 <= 0.05` activates the blur fallback (smudge=0.85, persistence=0.55).
+    const blurFallbackDab = sampleTwoDabs({
+      id: 'custom-blur-fallback',
+      name: 'Blur Fallback',
+      engine: 'smudge',
+      toolHint: 'blur',
+      tipId: 'round-hard',
+      size: 8,
+      opacity: 1,
+      spacing: 0.25,
+      hardness: 1,
+      smudge: 0.75,
+      blending: 0,
+    })
+    expect(blurFallbackDab.color.g).toBeCloseTo(0.85 * (1 - 0.55), 5)
+
+    // Explicit zeros exported from Studio wet brushes (`dilution: 0`, `persistence: 0`) must NOT
+    // fall back to Smudge defaults (`0.15` / `0.82`).
+    const exportedZeroWetPkg = parseBrushPackage({
+      format: 'saier.brush-package.v1',
+      version: 1,
+      packageId: 'exported-zero-wet',
+      name: 'Exported Zero Wet',
+      license: 'CC0-1.0',
+      presets: [
+        {
+          id: 'zero-wet-wc',
+          name: 'Zero Wet WC',
+          engine: 'smudge',
+          tipId: 'round-hard',
+          size: 8,
+          opacity: 1,
+          spacing: 0.25,
+          hardness: 1,
+          blending: 0.5,
+          colorAmount: 0,
+          dilution: 0,
+          persistence: 0,
+        },
+        {
+          id: 'zero-pblend-smudge',
+          name: 'Pressure Smudge',
+          engine: 'smudge',
+          tipId: 'round-hard',
+          size: 8,
+          opacity: 1,
+          spacing: 0.25,
+          hardness: 1,
+          blending: 0,
+          pressureBlending: 0.7,
+          colorAmount: 0,
+          dilution: 0,
+          persistence: 0,
+        },
+      ],
+    })
+    const zwDab = sampleTwoDabs(exportedZeroWetPkg.presets[0]!)
+    expect(zwDab.dilution).toBe(0)
+    // With blending=0.5, persistence=0, sampleInfluence = 0.5*(1-0) = 0.5 -> r=0.5, g=0.5 (not persistence=0.82 -> r=0.91).
+    expect(zwDab.color.r).toBeCloseTo(0.5, 5)
+    expect(zwDab.color.g).toBeCloseTo(0.5, 5)
+
+    const pbDab = sampleTwoDabs(exportedZeroWetPkg.presets[1]!)
+    expect(pbDab.dilution).toBe(0)
+    // With explicit blending=0 and pressure=1 (light=0), dab 1 keeps dab 0's red bucket without green pickup.
+    expect(pbDab.color.r).toBeCloseTo(1, 5)
+    expect(pbDab.color.g).toBeCloseTo(0, 5)
+  })
+
+  it('applies mixPressureFloor and wet-mix pressure dynamics in SmudgeEngine on the web', () => {
+    const pkgJson = serializeBrushPackage(createBrushPackage([{
+      id: 'wc-pressure-dynamics',
+      name: 'WC Pressure Dynamics',
+      engine: 'smudge',
+      toolHint: 'watercolor',
+      tipId: 'round-hard',
+      size: 16,
+      opacity: 1,
+      spacing: 0.25,
+      hardness: 0.5,
+      minOpacity: 1,
+      maxOpacity: 1,
+      blending: 0.5,
+      colorAmount: 0.65,
+      dilution: 0.2,
+      persistence: 0,
+      mixPressureFloor: 0.1,
+      pressureColorLoad: 1,
+      pressureBlending: 0.75,
+      pressureDilution: 0.45,
+    }], { name: 'WC Pressure Pkg' }))
+    const parsed = parseBrushPackage(pkgJson)
+    const preset = parsed.presets[0]!
+
+    const runTwoDabs = (pressure: number) => {
+      const engine = createBrushEngineFromPreset(preset) as SmudgeEngine
+      engine.beginStroke({ color: { r: 0, g: 0, b: 1, a: 1 }, baseSize: preset.size })
+      const dabs = [
+        ...engine.addPoint({ x: 10, y: 10, pressure, time: 0 }),
+        ...engine.addPoint({ x: 14, y: 10, pressure, time: 16 }),
+        ...engine.endStroke(),
+      ]
+      expect(dabs.length).toBeGreaterThanOrEqual(2)
+      const first = engine.prepareDab(dabs[0]!, { r: 1, g: 0, b: 0, a: 1 })
+      const second = engine.prepareDab(dabs[1]!, { r: 0, g: 1, b: 0, a: 1 })
+      return { first, second }
+    }
+
+    // Light pressure below mixPressureFloor (0.08 <= 0.1 -> mixPressure = 0, light = 1):
+    // zero foreground paint deposited (colorAmount = 0), blending elevated (0.875), dilution elevated (0.56).
+    const light = runTwoDabs(0.08)
+    expect(light.first.color.b).toBe(0)
+    expect(light.second.color.b).toBe(0)
+    expect(light.second.color.g).toBeCloseTo(0.875, 5)
+    expect(light.second.color.r).toBeCloseTo(0.125, 5)
+    expect(light.second.dilution).toBeCloseTo(0.56, 5)
+
+    // Full pressure (1.0 -> mixPressure = 1, light = 0):
+    // full authored colorAmount (0.65), blending (0.5), and dilution (0.2).
+    const full = runTwoDabs(1)
+    expect(full.first.color.b).toBeCloseTo(0.65, 5)
+    expect(full.first.color.r).toBeCloseTo(0.35, 5)
+    expect(full.second.color.b).toBeCloseTo(0.65, 5)
+    expect(full.second.color.g).toBeCloseTo(0.5 * 0.35, 5)
+    expect(full.second.dilution).toBeCloseTo(0.2, 5)
   })
 })

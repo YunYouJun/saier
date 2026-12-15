@@ -294,11 +294,7 @@ fn dab_envelope_matches_golden_fixture() {
 
     let mut preset = BrushPreset::default_pen(params.base_radius);
     preset.spacing = params.rust_spacing;
-    preset.pressure_size = PressureCurve {
-        gamma: 1.0,
-        min: params.pressure_min,
-        max: params.pressure_max,
-    };
+    preset.pressure_size = PressureCurve::with_gamma(1.0, params.pressure_min, params.pressure_max);
 
     let mut gen = DabGenerator::new();
     gen.begin_stroke();
@@ -350,11 +346,7 @@ fn constant_pressure_spacing_matches_golden_fixture() {
 
     let mut preset = BrushPreset::default_pen(params.base_radius);
     preset.spacing = params.rust_spacing;
-    preset.pressure_size = PressureCurve {
-        gamma: 1.0,
-        min: params.pressure_min,
-        max: params.pressure_max,
-    };
+    preset.pressure_size = PressureCurve::with_gamma(1.0, params.pressure_min, params.pressure_max);
 
     let mut gen = DabGenerator::new();
     gen.begin_stroke();

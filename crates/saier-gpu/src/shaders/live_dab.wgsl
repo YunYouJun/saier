@@ -133,8 +133,13 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: DabInstance) -> VsOut {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let eff_opacity = clamp(in.pos_rad.w, 0.0, 1.0) * (1.0 - clamp(in.shape_wet.w, 0.0, 1.0));
-    if (eff_opacity <= 0.0 || in.pos_rad.z <= 0.0) {
+    if (in.pos_rad.z <= 0.0) {
+        discard;
+    }
+    let binary_mode = (in.flags & 0x10u) != 0u;
+    let subpixel_scale = select(clamp(in.pos_rad.z / 0.5, 0.0, 1.0), 1.0, binary_mode);
+    let eff_opacity = clamp(in.pos_rad.w, 0.0, 1.0) * (1.0 - clamp(in.shape_wet.w, 0.0, 1.0)) * subpixel_scale;
+    if (eff_opacity <= 0.0) {
         discard;
     }
     let r = max(in.pos_rad.z, 0.5);
@@ -153,9 +158,20 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         ry = d.y * inv_r;
     }
     let ny = ry * inv_roundness;
+    let doc_ix = i32(floor(in.doc_pos.x));
+    let doc_iy = i32(floor(in.doc_pos.y));
 
     var falloff = 0.0;
-    if (u.has_tip != 0u) {
+    let binary_single_pixel = binary_mode && (in.pos_rad.z < 0.75);
+    if (binary_single_pixel) {
+        let anchor_x = i32(floor(in.pos_rad.x));
+        let anchor_y = i32(floor(in.pos_rad.y));
+        if (doc_ix == anchor_x && doc_iy == anchor_y) {
+            falloff = 1.0;
+        } else {
+            discard;
+        }
+    } else if (u.has_tip != 0u) {
         falloff = sample_custom_tip(rx, ny, u.tip_size);
     } else {
         let d2 = rx * rx + ny * ny;
@@ -163,7 +179,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (d2 >= outer * outer) {
             discard;
         }
-        let inner = clamp(in.hard_rgb.x, 0.0, 0.99);
+        let inner = min(clamp(in.hard_rgb.x, 0.0, 0.99), max(1.0 - 0.5 * inv_r, 0.0));
         if (d2 <= inner * inner) {
             falloff = 1.0;
         } else {
@@ -201,10 +217,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         falloff = clamp(center_wash + edge_deposit, 0.0, 1.0);
     }
 
-    let doc_ix = i32(floor(in.doc_pos.x));
-    let doc_iy = i32(floor(in.doc_pos.y));
     let tex_kind = in.flags & 0x0fu;
-    let binary_mode = (in.flags & 0x10u) != 0u;
     let has_tex = (u.has_paper != 0u) || (tex_kind != 0u && in.tex_params.x > 1e-4);
     var tex_mul = 1.0;
     if (has_tex) {
@@ -227,8 +240,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    let raw_alpha = clamp(eff_opacity * falloff * tex_mul, 0.0, 1.0);
-    let alpha = select(raw_alpha, select(0.0, 1.0, raw_alpha >= 0.5), binary_mode);
+    let cov_raw = clamp(falloff * tex_mul, 0.0, 1.0);
+    let cov = select(cov_raw, select(0.0, 1.0, cov_raw >= 0.5), binary_mode);
+    let alpha = clamp(eff_opacity * cov, 0.0, 1.0);
     if (alpha <= 0.0) {
         discard;
     }

@@ -17,6 +17,7 @@ import {
   createDefaultBrushEngineRegistry,
   createDefaultBrushPresetRegistry,
   DEFAULT_BRUSH_PRESET_ID,
+  resolvePresetMixingDefaults,
   toBrushPresetSummary,
 } from '../brush'
 
@@ -389,6 +390,7 @@ export class PainterController {
     if (!preset)
       throw new Error(`Unknown brush preset: ${presetId}`)
 
+    const mixing = resolvePresetMixingDefaults(preset)
     const next = {
       ...this.brushState,
       presetId,
@@ -397,12 +399,12 @@ export class PainterController {
       spacing: normalizeSpacing(preset.spacing),
       hardness: clamp01(preset.hardness),
       flow: normalizeFlow(preset.flow),
-      smudge: normalizeSmudge(preset.smudge),
-      colorAmount: normalizeColorAmount(preset.colorAmount),
-      dilution: normalizeDilution(preset.dilution),
-      persistence: normalizePersistence(preset.persistence),
+      smudge: normalizeSmudge(mixing.smudge),
+      colorAmount: normalizeColorAmount(mixing.colorAmount),
+      dilution: normalizeDilution(mixing.dilution),
+      persistence: normalizePersistence(mixing.persistence),
       wetEdge: normalizeWetEdge(preset.wetEdge),
-      density: normalizeDensity(preset.density),
+      density: normalizeDensity(mixing.density),
       paperTextureId: normalizePaperTextureId(preset.paperTextureId),
       paperTextureStrength: normalizePaperTextureStrength(preset.paperTextureStrength),
       tipId: preset.tipId,
@@ -461,6 +463,7 @@ export class PainterController {
       hardness: this.brushState.hardness,
       flow: this.brushState.flow,
       smudge: this.brushState.smudge,
+      ...(base.blending !== undefined ? { blending: this.brushState.smudge } : {}),
       colorAmount: this.brushState.colorAmount,
       dilution: this.brushState.dilution,
       persistence: this.brushState.persistence,
@@ -740,6 +743,7 @@ function normalizeBrushState(
   const preset = presets.find(item => item.id === brush.presetId)
     ?? presets.find(item => item.id === DEFAULT_BRUSH_PRESET_ID)
     ?? presets[0]!
+  const mixing = resolvePresetMixingDefaults(preset)
 
   return {
     presetId: preset.id,
@@ -749,12 +753,12 @@ function normalizeBrushState(
     spacing: normalizeSpacing(brush.spacing ?? preset.spacing),
     hardness: clamp01(brush.hardness ?? preset.hardness),
     flow: normalizeFlow(brush.flow ?? preset.flow),
-    smudge: normalizeSmudge(brush.smudge ?? preset.smudge),
-    colorAmount: normalizeColorAmount(brush.colorAmount ?? preset.colorAmount),
-    dilution: normalizeDilution(brush.dilution ?? preset.dilution),
-    persistence: normalizePersistence(brush.persistence ?? preset.persistence),
+    smudge: normalizeSmudge(brush.smudge ?? mixing.smudge),
+    colorAmount: normalizeColorAmount(brush.colorAmount ?? mixing.colorAmount),
+    dilution: normalizeDilution(brush.dilution ?? mixing.dilution),
+    persistence: normalizePersistence(brush.persistence ?? mixing.persistence),
     wetEdge: normalizeWetEdge(brush.wetEdge ?? preset.wetEdge),
-    density: normalizeDensity(brush.density ?? preset.density),
+    density: normalizeDensity(brush.density ?? mixing.density),
     paperTextureId: normalizePaperTextureId(brush.paperTextureId ?? preset.paperTextureId),
     paperTextureStrength: normalizePaperTextureStrength(brush.paperTextureStrength ?? preset.paperTextureStrength),
     tipId: brush.tipId ?? preset.tipId,

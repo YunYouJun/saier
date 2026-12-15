@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use saier_scene::{f32_to_u16, u16_to_f32, SelectionMask, TileBuffer, TileCoord, TILE_SIZE};
 
 use crate::pigment::{mix_linear_rgb_with_pigment, DEFAULT_PIGMENT_LUMINANCE_PRESERVE};
-use crate::stroke::{rasterize_dab_into_tile_with_tips, BrushDab};
+use crate::stroke::{rasterize_dab_into_tile_with_version, BrushDab};
 use crate::texture::{CustomBrushTexture, CustomBrushTip};
 
 const fn default_blending() -> f32 {
@@ -337,6 +337,37 @@ pub fn apply_mixing_dab_with_dual_tip(
     custom_tip: Option<&CustomBrushTip>,
     dual_tip: Option<&CustomBrushTip>,
 ) {
+    apply_mixing_dab_with_dual_tip_and_version(
+        tiles,
+        sample_source,
+        state,
+        config,
+        dab,
+        lock_alpha,
+        selection,
+        custom_texture,
+        custom_tip,
+        dual_tip,
+        true,
+    );
+}
+
+/// Executes a unified SAI2-style sequential pigment-mixing dab with explicit `stamp_v2`
+/// control for deterministic historical trajectory replay.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_mixing_dab_with_dual_tip_and_version(
+    tiles: &mut HashMap<TileCoord, TileBuffer>,
+    sample_source: Option<&HashMap<TileCoord, TileBuffer>>,
+    state: &mut SmudgeState,
+    config: &SmudgeConfig,
+    dab: &BrushDab,
+    lock_alpha: bool,
+    selection: Option<&SelectionMask>,
+    custom_texture: Option<&CustomBrushTexture>,
+    custom_tip: Option<&CustomBrushTip>,
+    dual_tip: Option<&CustomBrushTip>,
+    stamp_v2: bool,
+) {
     let Some(mixed_dab) = prepare_mixing_dab(sample_source.unwrap_or(tiles), state, config, dab)
     else {
         return;
@@ -347,7 +378,7 @@ pub fn apply_mixing_dab_with_dual_tip(
         for tx in min_tx..=max_tx {
             let coord = TileCoord { x: tx, y: ty };
             let buf = tiles.entry(coord).or_default();
-            rasterize_dab_into_tile_with_tips(
+            rasterize_dab_into_tile_with_version(
                 buf,
                 coord,
                 &mixed_dab,
@@ -357,6 +388,7 @@ pub fn apply_mixing_dab_with_dual_tip(
                 custom_texture,
                 custom_tip,
                 dual_tip,
+                stamp_v2,
             );
         }
     }
@@ -524,7 +556,11 @@ pub fn prepare_mixing_dab(
             .clamp(0.0, 1.0);
     // Avoid compounding dab.opacity twice when caller sets dab.opacity == config.strength
     if config.paint_load[3] <= 0.0 {
-        mixed_dab.opacity = (state.bucket_rgba[3] * config.strength).clamp(0.0, 1.0);
+        let eff_strength = dab
+            .opacity
+            .clamp(0.0, 1.0)
+            .min(config.strength.clamp(0.0, 1.0));
+        mixed_dab.opacity = (state.bucket_rgba[3] * eff_strength).clamp(0.0, 1.0);
     }
     mixed_dab.color = [
         state.bucket_rgba[0],

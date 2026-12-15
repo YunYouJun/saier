@@ -38,6 +38,10 @@ struct WetMixStepUniform {
     blit_count: u32,
     blit_base: u32,
     watercolor_fringe: f32,
+    watercolor_fringe_radius: f32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 };
 
 struct WetMixDab {
@@ -359,9 +363,10 @@ fn sample_and_mix_bucket(@builtin(local_invocation_index) tid: u32) {
         wet_state_rw.mixed_dab_rgba = vec4<f32>(bucket.rgb, 0.0);
     } else {
         let str_c = clamp(params.strength, 0.0, 1.0);
+        let smudge_str = min(clamp(dab.opacity, 0.0, 1.0), str_c);
         let mixed_op = select(
             clamp(bucket.a * str_c * max(dab.opacity, select(0.01, 0.0, pressure_enabled)), 0.0, 1.0),
-            clamp(bucket.a * str_c, 0.0, 1.0),
+            clamp(bucket.a * smudge_str, 0.0, 1.0),
             params.paint_load.a <= 0.0,
         );
         wet_state_rw.mixed_dab_rgba = vec4<f32>(bucket.rgb, mixed_op);
@@ -415,9 +420,19 @@ fn stamp_mixed_dab(@builtin(global_invocation_id) gid: vec3<u32>) {
         ry = dy * inv_r;
     }
     let ny = ry * inv_roundness;
+    let binary_mode = (dab.flags & 0x10u) != 0u;
+    let binary_single_pixel = binary_mode && (dab.radius < 0.75);
 
     var falloff = 0.0;
-    if (params.has_tip != 0u) {
+    if (binary_single_pixel) {
+        let anchor_x = i32(floor(dab.x));
+        let anchor_y = i32(floor(dab.y));
+        if (doc_x == anchor_x && doc_y == anchor_y) {
+            falloff = 1.0;
+        } else {
+            return;
+        }
+    } else if (params.has_tip != 0u) {
         falloff = sample_custom_tip(rx, ny, params.tip_size);
     } else {
         let d2 = rx * rx + ny * ny;
@@ -425,7 +440,7 @@ fn stamp_mixed_dab(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (d2 >= outer * outer) {
             return;
         }
-        let inner_norm = clamp(dab.hardness, 0.0, 0.99);
+        let inner_norm = min(clamp(dab.hardness, 0.0, 0.99), max(1.0 - 0.5 * inv_r, 0.0));
         if (d2 <= inner_norm * inner_norm) {
             falloff = 1.0;
         } else {
@@ -464,7 +479,6 @@ fn stamp_mixed_dab(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let tex_kind = dab.flags & 0x0fu;
-    let binary_mode = (dab.flags & 0x10u) != 0u;
     let has_tex = (params.has_paper != 0u) || (tex_kind != 0u && dab.texture_strength > 1e-4);
     var tex_mul = 1.0;
     if (has_tex) {
@@ -488,8 +502,10 @@ fn stamp_mixed_dab(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // Dilution is already folded into wet_state.mixed_dab_rgba.a in Pass A.
-    let raw_alpha = clamp(mixed.a * falloff * tex_mul, 0.0, 1.0);
-    let alpha = select(raw_alpha, select(0.0, 1.0, raw_alpha >= 0.5), binary_mode);
+    let subpixel_scale = select(clamp(dab.radius / 0.5, 0.0, 1.0), 1.0, binary_mode);
+    let cov_raw = clamp(falloff * tex_mul, 0.0, 1.0);
+    let cov = select(cov_raw, select(0.0, 1.0, cov_raw >= 0.5), binary_mode);
+    let alpha = clamp(mixed.a * subpixel_scale * cov, 0.0, 1.0);
     if (alpha <= 0.0) {
         return;
     }
@@ -528,8 +544,13 @@ fn stamp_mixed_dab(@builtin(global_invocation_id) gid: vec3<u32>) {
     working_tiles_rw[px_idx] = pack_u16x4(out_px);
 }
 
-// A missing page is outside the dab and its one-pixel damage border. Preserve
-// the committed pixel there, since an unseeded neighbour need not be empty.
+// Keep workgroup storage under WebGPU's 16 KiB floor (`wg_sum`+`wg_count` take 5 KiB):
+// 2 pixels packed as 16-bit ints per `u32` (4,232 B) + horizontal blur strip (2,944 B).
+var<workgroup> wg_fringe_alpha: array<u32, 1058>;
+var<workgroup> wg_fringe_h: array<f32, 736>;
+
+// A missing page is outside the dab and its border halo. Preserve the committed
+// pixel there, since an unseeded neighbour need not be empty.
 fn fringe_alpha(x: u32, y: u32) -> f32 {
     let slot = page_table[(y >> 8u) * params.grid_size.x + (x >> 8u)];
     if (slot == PAGE_UNMAPPED) {
@@ -539,8 +560,34 @@ fn fringe_alpha(x: u32, y: u32) -> f32 {
     return f32(working_tiles_ro[idx].y >> 16u) * (1.0 / 65535.0);
 }
 
+fn encode_fringe_alpha_u16(a: f32) -> u32 {
+    if (a < 0.0) {
+        return 0xffffu;
+    }
+    return u32(clamp(round(a * 65534.0), 0.0, 65534.0));
+}
+
+fn read_wg_fringe_alpha(idx: i32) -> f32 {
+    let word = wg_fringe_alpha[u32(idx) >> 1u];
+    let code = select(word & 0xffffu, word >> 16u, (idx & 1) != 0);
+    return select(f32(code) * (1.0 / 65534.0), -1.0, code == 0xffffu);
+}
+
+fn concentrate_fringe_channel(c_lin: f32, t: f32) -> f32 {
+    let c_clamped = clamp(c_lin, 0.0, 1.0);
+    let enc = linear_to_srgb_channel(c_clamped);
+    let conc_enc = enc * 0.62 * 0.32 + (enc * enc) * 0.88 * 0.68;
+    let out_enc = enc + (conc_enc - enc) * t;
+    return srgb_to_linear_channel(clamp(out_enc, 0.0, 1.0));
+}
+
 @compute @workgroup_size(16, 16, 1)
-fn blit_wet_mix_to_committed(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn blit_wet_mix_to_committed(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(local_invocation_index) lidx: u32,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
     let list_idx = gid.z;
     if (list_idx >= step.blit_count) {
         return;
@@ -550,6 +597,98 @@ fn blit_wet_mix_to_committed(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ty = entry.y;
     let slot = entry.z;
     let bounds = entry.w;
+
+    let max_gx = (bounds >> 16u) & 255u;
+    let max_gy = bounds >> 24u;
+    let min_lx = bounds & 255u;
+    let min_ly = (bounds >> 8u) & 255u;
+    let wg_min_gx = wid.x * 16u;
+    let wg_min_gy = wid.y * 16u;
+    let wg_doc_x0 = tx * 256u + min_lx + wg_min_gx;
+    let wg_doc_y0 = ty * 256u + min_ly + wg_min_gy;
+    if (wg_min_gx > max_gx || wg_min_gy > max_gy ||
+        wg_doc_x0 >= params.canvas_size.x || wg_doc_y0 >= params.canvas_size.y) {
+        return;
+    }
+
+    let has_fringe = step.watercolor_fringe > 0.001;
+    var fringe_r = 1;
+    var fringe_half_mass = 1e-4;
+    var fringe_w: array<f32, 16>;
+    if (has_fringe) {
+        let radius = clamp(step.watercolor_fringe_radius, 1.0, 15.0);
+        fringe_r = clamp(i32(ceil(radius)), 1, 15);
+        let sigma = max(radius * 0.45, 0.45);
+        let inv_2s2 = -0.5 / (sigma * sigma);
+        fringe_w[0] = 1.0;
+        var w_sum = 1.0;
+        for (var k = 1; k <= fringe_r; k = k + 1) {
+            let d = f32(k);
+            let wk = exp(d * d * inv_2s2);
+            fringe_w[k] = wk;
+            w_sum = w_sum + 2.0 * wk;
+        }
+        let inv_sum = 1.0 / w_sum;
+        for (var k = 0; k <= fringe_r; k = k + 1) {
+            fringe_w[k] = fringe_w[k] * inv_sum;
+        }
+        fringe_half_mass = max(0.5 * (1.0 - fringe_w[0]), 1e-4);
+
+        let wg_ox = i32(tx * 256u + (bounds & 255u) + wid.x * 16u);
+        let wg_oy = i32(ty * 256u + ((bounds >> 8u) & 255u) + wid.y * 16u);
+        let pad_w = 16 + 2 * fringe_r;
+        let pad_h = 16 + 2 * fringe_r;
+        let total_pad = pad_w * pad_h;
+        let max_cx = max(i32(params.canvas_size.x) - 1, 0);
+        let max_cy = max(i32(params.canvas_size.y) - 1, 0);
+
+        for (var pair_i = i32(lidx); pair_i * 2 < total_pad; pair_i = pair_i + 256) {
+            let i0 = pair_i * 2;
+            let px0 = i0 % pad_w;
+            let py0 = i0 / pad_w;
+            let sx0 = u32(clamp(wg_ox + px0 - fringe_r, 0, max_cx));
+            let sy0 = u32(clamp(wg_oy + py0 - fringe_r, 0, max_cy));
+            let e0 = encode_fringe_alpha_u16(fringe_alpha(sx0, sy0));
+
+            let i1 = i0 + 1;
+            var e1 = 0u;
+            if (i1 < total_pad) {
+                let px1 = i1 % pad_w;
+                let py1 = i1 / pad_w;
+                let sx1 = u32(clamp(wg_ox + px1 - fringe_r, 0, max_cx));
+                let sy1 = u32(clamp(wg_oy + py1 - fringe_r, 0, max_cy));
+                e1 = encode_fringe_alpha_u16(fringe_alpha(sx1, sy1));
+            }
+            wg_fringe_alpha[pair_i] = e0 | (e1 << 16u);
+        }
+        workgroupBarrier();
+
+        let h_total = 16 * pad_h;
+        for (var i = i32(lidx); i < h_total; i = i + 256) {
+            let hx = i % 16;
+            let hy = i / 16;
+            let base = hy * pad_w + hx + fringe_r;
+            let c = read_wg_fringe_alpha(base);
+            if (c < 0.0) {
+                wg_fringe_h[i] = -1.0;
+            } else {
+                var sum = fringe_w[0] * c;
+                var valid = true;
+                for (var k = 1; k <= fringe_r; k = k + 1) {
+                    let left = read_wg_fringe_alpha(base - k);
+                    let right = read_wg_fringe_alpha(base + k);
+                    if (left < 0.0 || right < 0.0) {
+                        valid = false;
+                        break;
+                    }
+                    sum = sum + fringe_w[k] * (left + right);
+                }
+                wg_fringe_h[i] = select(-1.0, sum, valid);
+            }
+        }
+        workgroupBarrier();
+    }
+
     if (gid.x > ((bounds >> 16u) & 255u) || gid.y > (bounds >> 24u)) {
         return;
     }
@@ -563,30 +702,35 @@ fn blit_wet_mix_to_committed(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let px_idx = slot * 65536u + ly * 256u + lx;
     var work = unpack_u16x4(working_tiles_ro[px_idx]);
-    if (step.watercolor_fringe > 0.001 && work.a > 1e-4) {
-        var n: f32;
-        if (lx > 0u && ly > 0u && lx < 255u && ly < 255u &&
-            doc_x + 1u < params.canvas_size.x && doc_y + 1u < params.canvas_size.y) {
-            // Alpha occupies the upper half-word. Interior pixels need no page lookups.
-            let packed = min(
-                min(working_tiles_ro[px_idx - 1u].y, working_tiles_ro[px_idx + 1u].y),
-                min(working_tiles_ro[px_idx - 256u].y, working_tiles_ro[px_idx + 256u].y)
-            );
-            n = f32(packed >> 16u) * (1.0 / 65535.0);
-        } else {
-            n = min(
-                min(fringe_alpha(max(doc_x, 1u) - 1u, doc_y),
-                    fringe_alpha(min(doc_x + 1u, params.canvas_size.x - 1u), doc_y)),
-                min(fringe_alpha(doc_x, max(doc_y, 1u) - 1u),
-                    fringe_alpha(doc_x, min(doc_y + 1u, params.canvas_size.y - 1u)))
-            );
-            if (n < 0.0) {
+    if (has_fringe && work.a > 1e-4) {
+        let col = i32(lid.x);
+        let cy = i32(lid.y) + fringe_r;
+        let c = wg_fringe_h[cy * 16 + col];
+        if (c < 0.0) {
+            return;
+        }
+        var blur_a = fringe_w[0] * c;
+        for (var k = 1; k <= fringe_r; k = k + 1) {
+            let up = wg_fringe_h[(cy - k) * 16 + col];
+            let down = wg_fringe_h[(cy + k) * 16 + col];
+            if (up < 0.0 || down < 0.0) {
                 return;
             }
+            blur_a = blur_a + fringe_w[k] * (up + down);
         }
-        let edge = work.a - n;
-        if (edge > 1e-4) {
-            work = vec4<f32>(work.rgb * (1.0 - edge * (step.watercolor_fringe * 0.65)), work.a);
+        let edge = clamp((work.a - blur_a) / fringe_half_mass, 0.0, 1.0);
+        let t = clamp(edge * step.watercolor_fringe, 0.0, 1.0);
+        if (t > 1e-4) {
+            let inv_a = 1.0 / work.a;
+            let lr = max(work.r * inv_a, 0.0);
+            let lg = max(work.g * inv_a, 0.0);
+            let lb = max(work.b * inv_a, 0.0);
+            work = vec4<f32>(
+                concentrate_fringe_channel(lr, t) * work.a,
+                concentrate_fringe_channel(lg, t) * work.a,
+                concentrate_fringe_channel(lb, t) * work.a,
+                work.a,
+            );
         }
     }
     let below_packed = below_tiles_ro[px_idx];

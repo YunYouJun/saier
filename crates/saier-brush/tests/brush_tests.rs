@@ -304,33 +304,25 @@ fn vector_rdp_simplification_and_stroke_rasterization_work_deterministically() {
             x: 10.0,
             y: 10.0,
             pressure: 1.0,
-            tilt_x: 0.0,
-            tilt_y: 0.0,
-            corner: false,
+            ..Default::default()
         },
         VectorPoint {
             x: 30.0,
             y: 10.1,
             pressure: 1.0,
-            tilt_x: 0.0,
-            tilt_y: 0.0,
-            corner: false,
+            ..Default::default()
         },
         VectorPoint {
             x: 50.0,
             y: 10.0,
             pressure: 1.0,
-            tilt_x: 0.0,
-            tilt_y: 0.0,
-            corner: false,
+            ..Default::default()
         },
         VectorPoint {
             x: 70.0,
             y: 50.0,
             pressure: 0.6,
-            tilt_x: 0.0,
-            tilt_y: 0.0,
-            corner: false,
+            ..Default::default()
         },
     ];
     let simp = simplify_polyline_rdp(&pts, 1.0);
@@ -961,6 +953,7 @@ fn vector_corner_points_produce_sharp_segments() {
             tilt_x: 0.0,
             tilt_y: 0.0,
             corner: true,
+            ..Default::default()
         },
         VectorPoint {
             x: 100.0,
@@ -969,6 +962,7 @@ fn vector_corner_points_produce_sharp_segments() {
             tilt_x: 0.0,
             tilt_y: 0.0,
             corner: true,
+            ..Default::default()
         },
         VectorPoint {
             x: 100.0,
@@ -977,6 +971,7 @@ fn vector_corner_points_produce_sharp_segments() {
             tilt_x: 0.0,
             tilt_y: 0.0,
             corner: true,
+            ..Default::default()
         },
     ];
     let samples = evaluate_vector_stroke_samples(&sharp, 4);
@@ -1023,6 +1018,7 @@ fn split_and_join_vector_strokes_roundtrip() {
         tilt_x: 0.0,
         tilt_y: 0.0,
         corner: false,
+        ..Default::default()
     };
     let orig = VectorStroke {
         id: 10,
@@ -1060,6 +1056,7 @@ fn transform_vector_stroke_scales_and_translates() {
         tilt_x: 0.0,
         tilt_y: 0.0,
         corner: true,
+        ..Default::default()
     };
     let stroke = VectorStroke {
         id: 7,
@@ -3365,4 +3362,3490 @@ fn stationary_pressure_rise_paints_before_pen_up_and_slow_release_reaches_zero()
     assert!(stab.push(release).pressure > 0.);
     assert_eq!(stab.flush_pressure_tail().last().unwrap().pressure, 0.);
     assert!(stab.flush_pressure_tail().is_empty());
+}
+
+#[test]
+fn m12_02_vector_segment_eraser_cuts_sparse_line_and_trims_endpoint() {
+    use saier_brush::{erase_vector_strokes_at, VectorEraseMode};
+    use saier_scene::{VectorPoint, VectorStroke};
+    use std::sync::Arc;
+
+    let pt = |x: f32, y: f32| VectorPoint {
+        x,
+        y,
+        pressure: 1.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        corner: true,
+        ..Default::default()
+    };
+    let line = VectorStroke {
+        id: 1,
+        brush_preset_id: "pen".to_owned(),
+        color: [0.0, 0.0, 0.0, 1.0],
+        width: 0.0,
+        opacity: None,
+        style: None,
+        points: Arc::new(vec![pt(0.0, 50.0), pt(200.0, 50.0)]),
+    };
+
+    // 1. Erasing the middle of a sparse 2-anchor line cuts it into 2 strokes at disk entry/exit.
+    let mut next_id = 2;
+    let mid_cut = erase_vector_strokes_at(
+        std::slice::from_ref(&line),
+        [100.0, 50.0],
+        15.0,
+        VectorEraseMode::Segment,
+        &mut next_id,
+    );
+    assert_eq!(mid_cut.len(), 2);
+    assert_eq!(mid_cut[0].id, 1);
+    assert_eq!(mid_cut[1].id, 2);
+    assert!((mid_cut[0].points[0].x - 0.0).abs() < 1e-3);
+    assert!((mid_cut[0].points.last().unwrap().x - 85.0).abs() < 1e-2);
+    assert!((mid_cut[1].points[0].x - 115.0).abs() < 1e-2);
+    assert!((mid_cut[1].points.last().unwrap().x - 200.0).abs() < 1e-3);
+
+    // 2. Erasing across one endpoint trims that end cleanly while keeping the surviving tail.
+    let mut next_id_2 = 10;
+    let end_trim = erase_vector_strokes_at(
+        &[line],
+        [5.0, 50.0],
+        15.0,
+        VectorEraseMode::Segment,
+        &mut next_id_2,
+    );
+    assert_eq!(end_trim.len(), 1);
+    assert!((end_trim[0].points[0].x - 20.0).abs() < 1e-2);
+    assert!((end_trim[0].points.last().unwrap().x - 200.0).abs() < 1e-3);
+}
+
+#[test]
+fn m12_02_vector_segment_eraser_cuts_catmull_rom_curve_not_empty_chord() {
+    use saier_brush::{erase_vector_strokes_at, evaluate_vector_stroke_samples, VectorEraseMode};
+    use saier_scene::{VectorPoint, VectorStroke};
+    use std::sync::Arc;
+
+    let pt = |x: f32, y: f32| VectorPoint {
+        x,
+        y,
+        pressure: 1.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        corner: false,
+        ..Default::default()
+    };
+    // Smooth Catmull-Rom arch whose middle segment p1=(60,80)..p2=(140,80) bows upward near y=60
+    // while the straight chord sits in empty space along y=80.
+    let arch = VectorStroke {
+        id: 1,
+        brush_preset_id: "pen".to_owned(),
+        color: [0.0, 0.0, 0.0, 1.0],
+        width: 4.0,
+        opacity: None,
+        style: None,
+        points: Arc::new(vec![
+            pt(20.0, 160.0),
+            pt(60.0, 80.0),
+            pt(140.0, 80.0),
+            pt(180.0, 160.0),
+        ]),
+    };
+
+    let curve = evaluate_vector_stroke_samples(&arch.points, 6);
+    let belly_mid = &curve[curve.len() / 2];
+    assert!(
+        belly_mid.y < 72.0,
+        "expected Catmull-Rom belly to arch well above chord y=80, got y={}",
+        belly_mid.y
+    );
+
+    // 1. Erasing on the empty straight chord must NOT cut or delete the arched stroke.
+    let mut next_id = 10;
+    let chord_miss = erase_vector_strokes_at(
+        std::slice::from_ref(&arch),
+        [100.0, 80.0],
+        4.0,
+        VectorEraseMode::Segment,
+        &mut next_id,
+    );
+    assert_eq!(chord_miss, vec![arch.clone()]);
+
+    let chord_whole_miss = erase_vector_strokes_at(
+        std::slice::from_ref(&arch),
+        [100.0, 80.0],
+        4.0,
+        VectorEraseMode::WholeStroke,
+        &mut next_id,
+    );
+    assert_eq!(chord_whole_miss, vec![arch.clone()]);
+
+    // 2. Erasing on the rendered Catmull-Rom belly splits it into two surviving pieces.
+    let belly_cut = erase_vector_strokes_at(
+        std::slice::from_ref(&arch),
+        [belly_mid.x, belly_mid.y],
+        8.0,
+        VectorEraseMode::Segment,
+        &mut next_id,
+    );
+    assert_eq!(belly_cut.len(), 2);
+    assert!(belly_cut[0].points.iter().all(|p| p.x < belly_mid.x - 4.0));
+    assert!(belly_cut[1].points.iter().all(|p| p.x > belly_mid.x + 4.0));
+
+    // 3. WholeStroke hits the visible curve belly cleanly.
+    let belly_whole = erase_vector_strokes_at(
+        &[arch],
+        [belly_mid.x, belly_mid.y],
+        8.0,
+        VectorEraseMode::WholeStroke,
+        &mut next_id,
+    );
+    assert!(belly_whole.is_empty());
+}
+
+#[test]
+fn m12_02_codex_round3_segment_eraser_grazing_and_partial_cuts_stay_bounded() {
+    use saier_brush::{erase_vector_strokes_at, VectorEraseMode};
+    use saier_scene::{VectorPoint, VectorStroke};
+    use std::sync::Arc;
+
+    let pt = |x: f32, y: f32| VectorPoint {
+        x,
+        y,
+        pressure: 1.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        corner: false,
+        ..Default::default()
+    };
+
+    // 1. Grazing dabs between `r + 0.25*w` and `r + 0.5*w` must leave a 3-point curve untouched.
+    let three_pt = VectorStroke {
+        id: 1,
+        brush_preset_id: "pen".to_owned(),
+        color: [0.0, 0.0, 0.0, 1.0],
+        width: 8.0,
+        opacity: None,
+        style: None,
+        points: Arc::new(vec![pt(0.0, 100.0), pt(60.0, 60.0), pt(120.0, 100.0)]),
+    };
+    let mut strokes = vec![three_pt.clone()];
+    let mut next_id = 100;
+    // erase_radius = 4.0 -> cut threshold = 6.0, hit threshold = 8.0; grazing at dist = 7.0.
+    for i in 0..10 {
+        let gx = 40.0 + i as f32 * 2.0;
+        let gy = 53.0;
+        strokes = erase_vector_strokes_at(
+            &strokes,
+            [gx, gy],
+            4.0,
+            VectorEraseMode::Segment,
+            &mut next_id,
+        );
+    }
+    assert_eq!(strokes, vec![three_pt]);
+
+    // 2. Cutting one span of a 10-point curved stroke across repeated drag dabs must stay bounded
+    //    AND preserve exact curve geometry on untouched spans (no Catmull-Rom tangent bending).
+    let mut ten_pts = Vec::with_capacity(10);
+    for i in 0..10 {
+        let x = i as f32 * 40.0;
+        let y = 100.0 + if i % 2 == 0 { -12.0 } else { 12.0 };
+        ten_pts.push(pt(x, y));
+    }
+    let long_stroke = VectorStroke {
+        id: 2,
+        brush_preset_id: "pen".to_owned(),
+        color: [0.0, 0.0, 0.0, 1.0],
+        width: 4.0,
+        opacity: None,
+        style: None,
+        points: Arc::new(ten_pts),
+    };
+    let orig_samples = saier_brush::evaluate_vector_stroke_samples(&long_stroke.points, 6);
+    let mut partial = vec![long_stroke];
+    for step in 0..15 {
+        let cx = 180.0 + (step as f32) * 1.5;
+        let cy = 100.0;
+        partial = erase_vector_strokes_at(
+            &partial,
+            [cx, cy],
+            8.0,
+            VectorEraseMode::Segment,
+            &mut next_id,
+        );
+    }
+    let total_pts: usize = partial.iter().map(|s| s.points.len()).sum();
+    assert!(
+        total_pts < 32,
+        "repeated segment erasing over one span must remain bounded, got {total_pts} points"
+    );
+    assert_eq!(partial.len(), 2);
+    assert!((partial[0].points[0].x - 0.0).abs() < 1e-4);
+    assert!((partial[1].points.last().unwrap().x - 360.0).abs() < 1e-4);
+    // Untouched smooth anchors preserve their original sparse non-corner flags.
+    assert!(!partial[0].points[1].corner);
+    assert!(!partial[0].points[2].corner);
+    assert!(!partial[0].points[3].corner);
+
+    let left_eval = saier_brush::evaluate_vector_stroke_samples(&partial[0].points, 6);
+    let right_eval = saier_brush::evaluate_vector_stroke_samples(&partial[1].points, 6);
+    // All untouched spans on both sides of the cut (left: x <= 160, right: x >= 200) must stay
+    // bit-accurate (`min_d < 1e-3`) thanks to virtual Catmull-Rom control offsets at cut anchors.
+    for orig_s in &orig_samples {
+        if orig_s.x <= 160.0 {
+            let min_d = left_eval
+                .iter()
+                .map(|p| (p.x - orig_s.x).hypot(p.y - orig_s.y))
+                .fold(f32::INFINITY, f32::min);
+            assert!(
+                min_d < 1e-3,
+                "untouched left curve bent near ({}, {}): min_d={min_d}",
+                orig_s.x,
+                orig_s.y
+            );
+        } else if orig_s.x >= 200.0 {
+            let min_d = right_eval
+                .iter()
+                .map(|p| (p.x - orig_s.x).hypot(p.y - orig_s.y))
+                .fold(f32::INFINITY, f32::min);
+            assert!(
+                min_d < 1e-3,
+                "untouched right curve bent near ({}, {}): min_d={min_d}",
+                orig_s.x,
+                orig_s.y
+            );
+        }
+    }
+
+    // Smooth run separated by a corner vertex keeps its sparse original anchors untouched.
+    let corner_pt = |x: f32, y: f32| VectorPoint {
+        x,
+        y,
+        pressure: 1.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        corner: true,
+        ..Default::default()
+    };
+    let split_corner_stroke = VectorStroke {
+        id: 3,
+        brush_preset_id: "pen".to_owned(),
+        color: [0.0, 0.0, 0.0, 1.0],
+        width: 4.0,
+        opacity: None,
+        style: None,
+        points: Arc::new(vec![
+            pt(0.0, 50.0),
+            pt(40.0, 30.0),
+            corner_pt(80.0, 50.0),
+            pt(120.0, 70.0),
+            pt(160.0, 50.0),
+        ]),
+    };
+    let cut_first_run = erase_vector_strokes_at(
+        &[split_corner_stroke],
+        [20.0, 40.0],
+        6.0,
+        VectorEraseMode::Segment,
+        &mut next_id,
+    );
+    assert_eq!(cut_first_run.len(), 2);
+    let tail_pts = &cut_first_run[1].points;
+    let tail_len = tail_pts.len();
+    assert!((tail_pts[tail_len - 2].x - 120.0).abs() < 1e-4 && !tail_pts[tail_len - 2].corner);
+    assert!((tail_pts[tail_len - 1].x - 160.0).abs() < 1e-4 && !tail_pts[tail_len - 1].corner);
+}
+
+#[test]
+fn m12_02_codex_round4_swept_capsule_eraser_hits_thin_strokes_across_sparse_drag() {
+    use saier_brush::{erase_vector_strokes_along_segment, VectorEraseMode};
+    use saier_scene::{VectorPoint, VectorStroke};
+    use std::sync::Arc;
+
+    let pt = |x: f32, y: f32| VectorPoint {
+        x,
+        y,
+        pressure: 1.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        corner: true,
+        ..Default::default()
+    };
+    let mk = |id: u64, pts: Vec<VectorPoint>| VectorStroke {
+        id,
+        brush_preset_id: "pen".to_owned(),
+        color: [0.0, 0.0, 0.0, 1.0],
+        width: 2.0,
+        opacity: None,
+        style: None,
+        points: Arc::new(pts),
+    };
+
+    // Single sparse 1000px drag jump across a thin 2px vertical stroke at x=500 with radius=1.5px.
+    let thin_vert = mk(1, vec![pt(500.0, 0.0), pt(500.0, 100.0)]);
+    let mut next_id = 10;
+
+    let whole = erase_vector_strokes_along_segment(
+        std::slice::from_ref(&thin_vert),
+        [0.0, 50.0],
+        [1000.0, 50.0],
+        1.5,
+        VectorEraseMode::WholeStroke,
+        &mut next_id,
+    );
+    assert!(
+        whole.is_empty(),
+        "swept WholeStroke must hit thin line at x=500"
+    );
+
+    let seg_cut = erase_vector_strokes_along_segment(
+        &[thin_vert],
+        [0.0, 50.0],
+        [1000.0, 50.0],
+        1.5,
+        VectorEraseMode::Segment,
+        &mut next_id,
+    );
+    assert_eq!(
+        seg_cut.len(),
+        2,
+        "swept Segment must split line cleanly at y=50"
+    );
+    assert!(seg_cut[0].points.last().unwrap().y < 49.0);
+    assert!(seg_cut[1].points.first().unwrap().y > 51.0);
+
+    // UpToIntersection: fast swipe crosses both vertical legs of a U-shape below an intersection bar.
+    let u_shape = mk(
+        2,
+        vec![
+            pt(300.0, 100.0),
+            pt(300.0, 0.0),
+            pt(700.0, 0.0),
+            pt(700.0, 100.0),
+        ],
+    );
+    let crossbar = mk(3, vec![pt(200.0, 20.0), pt(800.0, 20.0)]);
+    let up_to = erase_vector_strokes_along_segment(
+        &[u_shape, crossbar],
+        [0.0, 60.0],
+        [1000.0, 60.0],
+        1.5,
+        VectorEraseMode::UpToIntersection,
+        &mut next_id,
+    );
+    // Remaining U-shape pieces must stop at y=20 (no surviving point at y=100 on either leg).
+    assert!(
+        up_to
+            .iter()
+            .filter(|s| s.id != 3)
+            .all(|s| s.points.iter().all(|p| p.y <= 20.05)),
+        "both crossed legs of U-shape should be trimmed up to y=20 crossbar: {up_to:?}"
+    );
+
+    // Round 5: Sweeps starting at or running parallel to an intersection along one arm
+    // must continue erasing the crossed arm past the crossing while preserving the other arm.
+    let h_line = mk(10, vec![pt(0.0, 50.0), pt(200.0, 50.0)]);
+    let v_cross = mk(11, vec![pt(100.0, 0.0), pt(100.0, 100.0)]);
+    for (seg_start, seg_end, radius) in [
+        ([100.0, 50.0], [150.0, 50.0], 2.0),
+        ([100.0, 52.0], [150.0, 52.0], 4.0),
+    ] {
+        let arm_erased = erase_vector_strokes_along_segment(
+            &[h_line.clone(), v_cross.clone()],
+            seg_start,
+            seg_end,
+            radius,
+            VectorEraseMode::UpToIntersection,
+            &mut next_id,
+        );
+        let surviving_h: Vec<&VectorStroke> = arm_erased.iter().filter(|s| s.id != 11).collect();
+        assert_eq!(
+            surviving_h.len(),
+            1,
+            "expected only left arm to survive: {surviving_h:?}"
+        );
+        assert!((surviving_h[0].points[0].x - 0.0).abs() < 1e-3);
+        assert!((surviving_h[0].points.last().unwrap().x - 100.0).abs() < 1e-2);
+    }
+
+    // Long sweep across a short interior span `[100, 120]` bounded by two crossings.
+    let v_cross_2 = mk(12, vec![pt(120.0, 0.0), pt(120.0, 100.0)]);
+    let mid_span_erased = erase_vector_strokes_along_segment(
+        &[h_line, v_cross, v_cross_2],
+        [100.0, 52.0],
+        [200.0, 52.0],
+        4.0,
+        VectorEraseMode::UpToIntersection,
+        &mut next_id,
+    );
+    let mid_surviving: Vec<&VectorStroke> = mid_span_erased
+        .iter()
+        .filter(|s| s.id != 11 && s.id != 12)
+        .collect();
+    assert_eq!(mid_surviving.len(), 1);
+    assert!((mid_surviving[0].points.last().unwrap().x - 100.0).abs() < 1e-2);
+}
+
+#[test]
+fn m12_02_codex_round6_intersection_eraser_skips_off_sweep_dense_layer() {
+    use saier_brush::{erase_vector_strokes_along_segment, VectorEraseMode};
+    use saier_scene::{VectorPoint, VectorStroke};
+    use std::sync::Arc;
+
+    let pt = |x: f32, y: f32| VectorPoint {
+        x,
+        y,
+        pressure: 1.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        corner: true,
+        ..Default::default()
+    };
+    let mut strokes = Vec::with_capacity(600);
+    for idx in 0..598u64 {
+        let base_y = 200.0 + (idx as f32) * 3.0;
+        let pts: Vec<VectorPoint> = (0..12)
+            .map(|seg| pt(10.0 + (seg as f32) * 20.0, base_y + ((seg % 2) as f32)))
+            .collect();
+        strokes.push(VectorStroke {
+            id: idx + 1,
+            brush_preset_id: "pen".to_owned(),
+            color: [0.0, 0.0, 0.0, 1.0],
+            width: 2.0,
+            opacity: None,
+            style: None,
+            points: Arc::new(pts),
+        });
+    }
+    strokes.push(VectorStroke {
+        id: 1001,
+        brush_preset_id: "pen".to_owned(),
+        color: [0.0, 0.0, 0.0, 1.0],
+        width: 2.0,
+        opacity: None,
+        style: None,
+        points: Arc::new(vec![pt(0.0, 50.0), pt(200.0, 50.0)]),
+    });
+    strokes.push(VectorStroke {
+        id: 1002,
+        brush_preset_id: "pen".to_owned(),
+        color: [0.0, 0.0, 0.0, 1.0],
+        width: 2.0,
+        opacity: None,
+        style: None,
+        points: Arc::new(vec![pt(100.0, 0.0), pt(100.0, 100.0)]),
+    });
+
+    let mut next_id = 5000;
+    let blank_drag = erase_vector_strokes_along_segment(
+        &strokes,
+        [400.0, 50.0],
+        [600.0, 120.0],
+        6.0,
+        VectorEraseMode::UpToIntersection,
+        &mut next_id,
+    );
+    assert_eq!(blank_drag.len(), strokes.len());
+    assert_eq!(blank_drag, strokes);
+
+    let cut_drag = erase_vector_strokes_along_segment(
+        &strokes,
+        [150.0, 40.0],
+        [150.0, 60.0],
+        4.0,
+        VectorEraseMode::UpToIntersection,
+        &mut next_id,
+    );
+    assert_eq!(cut_drag.len(), strokes.len());
+    let trimmed = cut_drag.iter().find(|s| s.id == 1001).unwrap();
+    assert!((trimmed.points[0].x - 0.0).abs() < 1e-3);
+    assert!((trimmed.points.last().unwrap().x - 100.0).abs() < 1e-2);
+}
+
+#[test]
+fn m12_02_codex_round6_emit_tile_bounds_preserves_bit_exact_dab_placement() {
+    use saier_brush::{rasterize_vector_strokes_to_tiles_bounded, VectorRasterLimits};
+    use saier_scene::{VectorPoint, VectorStroke, VectorStrokeStyle};
+    use std::sync::Arc;
+
+    let stroke = VectorStroke {
+        id: 77,
+        brush_preset_id: "crayon".to_owned(),
+        color: [0.15, 0.25, 0.35, 1.0],
+        width: 14.0,
+        opacity: Some(0.85),
+        style: Some(VectorStrokeStyle {
+            texture_kind: Some("paper_grain".to_owned()),
+            texture_strength: Some(0.55),
+            texture_scale: Some(1.3),
+            size_jitter: Some(0.4),
+            scatter: Some(0.35),
+            ..Default::default()
+        }),
+        points: Arc::new(vec![
+            VectorPoint {
+                x: 40.0,
+                y: 90.0,
+                pressure: 0.4,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                corner: false,
+                ..Default::default()
+            },
+            VectorPoint {
+                x: 190.0,
+                y: 120.0,
+                pressure: 0.85,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                corner: false,
+                ..Default::default()
+            },
+            VectorPoint {
+                x: 340.0,
+                y: 150.0,
+                pressure: 0.7,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                corner: false,
+                ..Default::default()
+            },
+        ]),
+    };
+
+    let full = rasterize_vector_strokes_to_tiles_bounded(
+        std::slice::from_ref(&stroke),
+        false,
+        VectorRasterLimits {
+            max_tiles: 64,
+            max_work_pixels: 32_000_000,
+            allowed_tile_bounds: Some((-2, -2, 3, 3)),
+            emit_tile_bounds: None,
+        },
+    )
+    .unwrap();
+    let target = TileCoord { x: 1, y: 0 };
+    assert!(full.contains_key(&TileCoord { x: 0, y: 0 }));
+    let expected_tile = full
+        .get(&target)
+        .expect("stroke must cross into tile (1, 0)");
+
+    let dirty_only = rasterize_vector_strokes_to_tiles_bounded(
+        std::slice::from_ref(&stroke),
+        false,
+        VectorRasterLimits {
+            max_tiles: 64,
+            max_work_pixels: 32_000_000,
+            allowed_tile_bounds: Some((-2, -2, 3, 3)),
+            emit_tile_bounds: Some((1, 0, 1, 0)),
+        },
+    )
+    .unwrap();
+    assert_eq!(dirty_only.len(), 1);
+    let actual_tile = dirty_only
+        .get(&target)
+        .expect("emit_tile_bounds must emit tile (1, 0)");
+    assert_eq!(actual_tile.as_pixels(), expected_tile.as_pixels());
+}
+
+#[test]
+fn m12_02_codex_round8_continuous_intersection_erase_preserves_surviving_arm() {
+    use saier_brush::{erase_vector_strokes_along_segment, VectorEraseMode};
+    use saier_scene::{VectorPoint, VectorStroke};
+    use std::sync::Arc;
+
+    let pt = |x: f32, y: f32| VectorPoint {
+        x,
+        y,
+        pressure: 1.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        corner: true,
+        ..Default::default()
+    };
+    let mk = |id: u64, pts: Vec<VectorPoint>| VectorStroke {
+        id,
+        brush_preset_id: "pen".to_owned(),
+        color: [0.0, 0.0, 0.0, 1.0],
+        width: 2.0,
+        opacity: None,
+        style: None,
+        points: Arc::new(pts),
+    };
+
+    for (arm_pts, cross_pts, step1, step2_near_junction, step3_left_interior, expected_end_y) in [
+        (
+            vec![pt(0.0, 50.0), pt(200.0, 50.0)],
+            vec![pt(100.0, 0.0), pt(100.0, 100.0)],
+            ([140.0, 40.0], [140.0, 60.0]),
+            ([110.0, 50.0], [102.0, 50.0]),
+            ([60.0, 40.0], [60.0, 60.0]),
+            50.0_f32,
+        ),
+        (
+            vec![pt(0.0, 0.0), pt(200.0, 100.0)],
+            vec![pt(125.0, 0.0), pt(75.0, 100.0)],
+            ([140.0, 60.0], [140.0, 80.0]),
+            ([110.0, 55.0], [102.0, 51.0]),
+            ([60.0, 20.0], [60.0, 40.0]),
+            50.0_f32,
+        ),
+    ] {
+        let mut next_id = 100;
+        let arm = mk(1, arm_pts);
+        let cross = mk(2, cross_pts);
+
+        // Step 1 trims the right arm -> surviving left arm ends right at x=100.
+        let s1 = erase_vector_strokes_along_segment(
+            &[arm, cross],
+            step1.0,
+            step1.1,
+            4.0,
+            VectorEraseMode::UpToIntersection,
+            &mut next_id,
+        );
+        let left_arm = s1.iter().find(|s| s.id == 1).unwrap();
+        assert!((left_arm.points.last().unwrap().x - 100.0).abs() < 1e-2);
+        assert!((left_arm.points.last().unwrap().y - expected_end_y).abs() < 1e-2);
+
+        // Step 2 brushes near the crossing from the already-erased side -> left arm must survive!
+        let s2 = erase_vector_strokes_along_segment(
+            &s1,
+            step2_near_junction.0,
+            step2_near_junction.1,
+            4.0,
+            VectorEraseMode::UpToIntersection,
+            &mut next_id,
+        );
+        assert_eq!(
+            s2, s1,
+            "brushing near crossing must not delete surviving arm"
+        );
+
+        // Step 3 sweeps across the interior of the left arm -> left arm must now erase.
+        let s3 = erase_vector_strokes_along_segment(
+            &s2,
+            step3_left_interior.0,
+            step3_left_interior.1,
+            4.0,
+            VectorEraseMode::UpToIntersection,
+            &mut next_id,
+        );
+        assert!(
+            s3.iter().all(|s| s.id != 1),
+            "interior sweep across left arm must erase it: {s3:?}"
+        );
+        assert!(s3.iter().any(|s| s.id == 2));
+    }
+}
+
+#[test]
+fn m12_02_codex_round9_intersection_eraser_click_preserves_far_side_of_junction() {
+    use saier_brush::{
+        erase_vector_strokes_along_segment, erase_vector_strokes_at, VectorEraseMode,
+    };
+    use saier_scene::{VectorPoint, VectorStroke};
+    use std::sync::Arc;
+
+    let pt = |x: f32, y: f32| VectorPoint {
+        x,
+        y,
+        pressure: 1.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        corner: true,
+        ..Default::default()
+    };
+    let mk = |id: u64, pts: Vec<VectorPoint>| VectorStroke {
+        id,
+        brush_preset_id: "pen".to_owned(),
+        color: [0.0, 0.0, 0.0, 1.0],
+        width: 2.0,
+        opacity: None,
+        style: None,
+        points: Arc::new(pts),
+    };
+
+    let horiz = mk(1, vec![pt(0.0, 50.0), pt(40.0, 50.0)]);
+    let vert = mk(2, vec![pt(20.0, 0.0), pt(20.0, 100.0)]);
+
+    // Case 1 (click): 12px eraser clicked at (18, 50) (2px left of crossing at x=20)
+    // must remove [0, 20] and preserve [20, 40].
+    let mut next_id = 100;
+    let clicked = erase_vector_strokes_at(
+        &[horiz.clone(), vert.clone()],
+        [18.0, 50.0],
+        12.0,
+        VectorEraseMode::UpToIntersection,
+        &mut next_id,
+    );
+    let kept_click: Vec<&VectorStroke> = clicked.iter().filter(|s| s.id != 2).collect();
+    assert_eq!(
+        kept_click.len(),
+        1,
+        "expected right half [20,40] to survive click: {kept_click:?}"
+    );
+    assert!((kept_click[0].points[0].x - 20.0).abs() < 1e-2);
+    assert!((kept_click[0].points.last().unwrap().x - 40.0).abs() < 1e-2);
+
+    // Case 2 (non-crossing drag): drag (10, 50) -> (18, 50) with 12px eraser
+    // stays left of crossing and must also preserve [20, 40].
+    let non_crossing = erase_vector_strokes_along_segment(
+        &[horiz.clone(), vert.clone()],
+        [10.0, 50.0],
+        [18.0, 50.0],
+        12.0,
+        VectorEraseMode::UpToIntersection,
+        &mut next_id,
+    );
+    let kept_drag: Vec<&VectorStroke> = non_crossing.iter().filter(|s| s.id != 2).collect();
+    assert_eq!(
+        kept_drag.len(),
+        1,
+        "expected right half [20,40] to survive non-crossing drag: {kept_drag:?}"
+    );
+    assert!((kept_drag[0].points[0].x - 20.0).abs() < 1e-2);
+    assert!((kept_drag[0].points.last().unwrap().x - 40.0).abs() < 1e-2);
+
+    // Case 3 (crossing drag): drag (10, 50) -> (30, 50) traverses both sides and removes both.
+    let crossing = erase_vector_strokes_along_segment(
+        &[horiz, vert],
+        [10.0, 50.0],
+        [30.0, 50.0],
+        4.0,
+        VectorEraseMode::UpToIntersection,
+        &mut next_id,
+    );
+    assert!(crossing.iter().all(|s| s.id == 2), "crossing drag must remove both horizontal spans and preserve vertical stroke: {crossing:?}");
+}
+
+#[test]
+fn m12_02_codex_round9_saierbrush_roundtrips_binary_mode_with_custom_id() {
+    use saier_brush::{export_single_preset_package, parse_brush_package_json, BrushPreset};
+
+    let custom_bin = BrushPreset {
+        id: "brush-dev-12345".to_owned(),
+        name: "Custom Binary Ink".to_owned(),
+        binary_mode: true,
+        ..BrushPreset::default_pen(3.0)
+    };
+    let json = export_single_preset_package(&custom_bin, None).unwrap();
+    assert!(
+        json.contains("\"binaryMode\": true"),
+        "expected explicit binaryMode in package JSON: {json}"
+    );
+    let decoded = parse_brush_package_json(&json).unwrap();
+    assert_eq!(decoded.presets.len(), 1);
+    assert!(decoded.presets[0].binary_mode);
+
+    // Legacy packages without `binaryMode` fall back to binary_mode only for legacy binary IDs.
+    let legacy_bin_json = json
+        .replace(",\n      \"binaryMode\": true", "")
+        .replace("\"brush-dev-12345\"", "\"binary_pen\"");
+    let decoded_legacy_bin = parse_brush_package_json(&legacy_bin_json).unwrap();
+    assert!(decoded_legacy_bin.presets[0].binary_mode);
+
+    let legacy_pen_json = json
+        .replace(",\n      \"binaryMode\": true", "")
+        .replace("\"brush-dev-12345\"", "\"custom_pen\"");
+    let decoded_legacy_pen = parse_brush_package_json(&legacy_pen_json).unwrap();
+    assert!(!decoded_legacy_pen.presets[0].binary_mode);
+
+    // Explicit `binary_mode: false` on a legacy binary ID emits `"binaryMode": false` and round-trips false.
+    let explicit_non_binary = BrushPreset {
+        id: "binary_pen".to_owned(),
+        name: "AA Binary ID".to_owned(),
+        binary_mode: false,
+        ..BrushPreset::default_pen(3.0)
+    };
+    let explicit_false_json = export_single_preset_package(&explicit_non_binary, None).unwrap();
+    assert!(
+        explicit_false_json.contains("\"binaryMode\": false"),
+        "expected explicit binaryMode=false for legacy binary ID: {explicit_false_json}"
+    );
+    let decoded_false = parse_brush_package_json(&explicit_false_json).unwrap();
+    assert!(!decoded_false.presets[0].binary_mode);
+}
+
+#[test]
+fn m12_04_true_1px_and_subpixel_light_pressure_taper() {
+    use saier_brush::{
+        rasterize_dab_into_tile, BrushDab, BrushPreset, DabGenerator, PressureCurve, StrokePoint,
+    };
+    use saier_scene::{TileBuffer, TileCoord};
+
+    // 1. Single 1px-diameter (r=0.5) dab at pixel center paints exact 1px pixel with zero bleed.
+    let coord = TileCoord { x: 0, y: 0 };
+    let mut center_tile = TileBuffer::new_empty();
+    let centered_1px = BrushDab {
+        x: 16.5,
+        y: 16.5,
+        radius: 0.5,
+        opacity: 1.0,
+        hardness: 0.9,
+        color: [0.0, 0.0, 0.0, 1.0],
+        ..BrushDab::default()
+    };
+    rasterize_dab_into_tile(&mut center_tile, coord, &centered_1px, false, false);
+    assert_eq!(center_tile.get_pixel(16, 16)[3], 65535);
+    assert_eq!(center_tile.get_pixel(16, 15)[3], 0);
+    assert_eq!(center_tile.get_pixel(16, 17)[3], 0);
+    assert_eq!(center_tile.get_pixel(15, 16)[3], 0);
+    assert_eq!(center_tile.get_pixel(17, 16)[3], 0);
+
+    // 2. Single 1px-diameter dab straddling y=16.0 splits 50/50 -> integrated column coverage ~1.0px (not bloated 2.0px).
+    let mut split_tile = TileBuffer::new_empty();
+    let straddle_1px = BrushDab {
+        y: 16.0,
+        ..centered_1px
+    };
+    rasterize_dab_into_tile(&mut split_tile, coord, &straddle_1px, false, false);
+    let col_sum: u32 = (14..=18)
+        .map(|y| u32::from(split_tile.get_pixel(16, y)[3]))
+        .sum();
+    assert!(
+        (col_sum as i64 - 65535).abs() <= 4,
+        "expected integrated 1px coverage == 65535, got {col_sum}"
+    );
+    assert_eq!(split_tile.get_pixel(16, 14)[3], 0);
+    assert_eq!(split_tile.get_pixel(16, 17)[3], 0);
+
+    // 3. True 1px swept pen stroke stays 1px tall.
+    let mut pen_1px = BrushPreset::default_pen(0.5);
+    pen_1px.pressure_size = PressureCurve::with_gamma(1.0, 1.0, 1.0);
+    pen_1px.pressure_opacity = PressureCurve::with_gamma(1.0, 1.0, 1.0);
+    let mut gen = DabGenerator::new();
+    gen.begin_stroke();
+    let mut dabs = gen.add_point(
+        &pen_1px,
+        [0.0, 0.0, 0.0, 1.0],
+        StrokePoint {
+            x: 8.5,
+            y: 24.5,
+            pressure: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 0.0,
+        },
+    );
+    dabs.extend(gen.add_point(
+        &pen_1px,
+        [0.0, 0.0, 0.0, 1.0],
+        StrokePoint {
+            x: 40.5,
+            y: 24.5,
+            pressure: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 10.0,
+        },
+    ));
+    dabs.extend(gen.finish_stroke(&pen_1px, [0.0, 0.0, 0.0, 1.0]));
+    let mut line_tile = TileBuffer::new_empty();
+    for dab in &dabs {
+        rasterize_dab_into_tile(&mut line_tile, coord, dab, false, false);
+    }
+    assert_eq!(line_tile.get_pixel(24, 24)[3], 65535);
+    assert_eq!(line_tile.get_pixel(24, 23)[3], 0);
+    assert_eq!(line_tile.get_pixel(24, 25)[3], 0);
+
+    // 4. Light-pressure sub-pixel hairline taper produces r < 0.5 and strictly increasing inked coverage.
+    let gpen = BrushPreset::default_sai_gpen(2.0);
+    let sample_at_pressure = |p: f32| -> (f32, u64) {
+        let mut dg = DabGenerator::new();
+        dg.begin_stroke();
+        let d = dg.add_point(
+            &gpen,
+            [0.0, 0.0, 0.0, 1.0],
+            StrokePoint {
+                x: 32.5,
+                y: 32.5,
+                pressure: p,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: 0.0,
+            },
+        );
+        let mut tb = TileBuffer::new_empty();
+        rasterize_dab_into_tile(&mut tb, coord, &d[0], false, false);
+        let mut alpha_sum = 0u64;
+        for y in 28..=37 {
+            for x in 28..=37 {
+                alpha_sum += u64::from(tb.get_pixel(x, y)[3]);
+            }
+        }
+        (d[0].radius, alpha_sum)
+    };
+    let (r_tiny, sum_tiny) = sample_at_pressure(0.02);
+    let (r_light, sum_light) = sample_at_pressure(0.10);
+    let (r_full, sum_full) = sample_at_pressure(1.0);
+    assert!(
+        (0.05..0.5).contains(&r_tiny),
+        "expected sub-pixel taper radius at p=0.02, got {r_tiny}"
+    );
+    assert!(
+        r_tiny < r_light && r_light < r_full,
+        "radii did not increase cleanly: {r_tiny} < {r_light} < {r_full}"
+    );
+    assert!(
+        sum_tiny > 0 && sum_tiny < sum_light && sum_light < sum_full,
+        "coverage must fade monotonically into hairline tip: {sum_tiny} < {sum_light} < {sum_full}"
+    );
+}
+
+#[test]
+fn m12_04_binary_pen_full_opacity_range_zero_aa() {
+    use saier_brush::{rasterize_dab_into_tile, BrushDab};
+    use saier_scene::{f32_to_u16, TileBuffer, TileCoord};
+
+    let coord = TileCoord { x: 0, y: 0 };
+    let mut painted_counts = Vec::new();
+    for &opacity in &[0.01_f32, 0.25, 0.50, 0.75, 1.0] {
+        let mut tile = TileBuffer::new_empty();
+        let dab = BrushDab {
+            x: 64.5,
+            y: 64.5,
+            radius: 6.0,
+            opacity,
+            hardness: 1.0,
+            binary_mode: true,
+            color: [0.0, 0.0, 0.0, 1.0],
+            ..BrushDab::default()
+        };
+        rasterize_dab_into_tile(&mut tile, coord, &dab, false, false);
+        let expected_u16 = f32_to_u16(opacity);
+        let mut count = 0usize;
+        for y in 50..80 {
+            for x in 50..80 {
+                let a = tile.get_pixel(x, y)[3];
+                if a != 0 {
+                    assert!(
+                        (i32::from(a) - i32::from(expected_u16)).abs() <= 2,
+                        "opacity={opacity}: expected uniform non-AA alpha ~{expected_u16}, got {a} at ({x},{y})"
+                    );
+                    count += 1;
+                }
+            }
+        }
+        assert!(count > 50, "opacity={opacity} should paint visible pixels");
+        painted_counts.push(count);
+    }
+    assert!(
+        painted_counts.windows(2).all(|w| w[0] == w[1]),
+        "binary coverage mask must stay identical across 1%..100% opacity: {painted_counts:?}"
+    );
+
+    // 1x1 true binary pixel at 20% opacity across arbitrary sub-pixel offsets.
+    for &(dx, dy) in &[
+        (10.0_f32, 10.0_f32),
+        (10.0, 10.5),
+        (10.5, 10.0),
+        (10.5, 10.5),
+        (10.99, 10.99),
+    ] {
+        let mut tile_1px = TileBuffer::new_empty();
+        let dab_1px = BrushDab {
+            x: dx,
+            y: dy,
+            radius: 0.5,
+            opacity: 0.20,
+            hardness: 1.0,
+            binary_mode: true,
+            color: [0.0, 0.0, 0.0, 1.0],
+            ..BrushDab::default()
+        };
+        rasterize_dab_into_tile(&mut tile_1px, coord, &dab_1px, false, false);
+        let mut non_zero = Vec::new();
+        for py in 8..=12 {
+            for px in 8..=12 {
+                let a = tile_1px.get_pixel(px, py)[3];
+                if a != 0 {
+                    non_zero.push((px, py, a));
+                }
+            }
+        }
+        assert_eq!(
+            non_zero.len(),
+            1,
+            "1px binary dab at ({dx}, {dy}) must paint exactly 1 pixel, got {non_zero:?}"
+        );
+        assert_eq!(non_zero[0].0, 10);
+        assert_eq!(non_zero[0].1, 10);
+        assert!((i32::from(non_zero[0].2) - i32::from(f32_to_u16(0.20))).abs() <= 2);
+    }
+}
+
+#[test]
+fn m12_04_sai2_classic_8_pack_all_presets_calibrated_and_distinct() {
+    use saier_brush::{
+        apply_blur_dab, rasterize_dab_into_tile, BrushPreset, DabGenerator, StrokePoint,
+    };
+    use saier_scene::{TileBuffer, TileCoord};
+    use std::collections::{HashMap, HashSet};
+
+    let pack = BrushPreset::sai2_classic_pack();
+    assert_eq!(pack.len(), 8);
+    let ids: HashSet<&str> = pack.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(ids.len(), 8, "all 8 preset IDs must be distinct");
+
+    let coord = TileCoord { x: 0, y: 0 };
+    for preset in &pack {
+        let roundtrip = BrushPreset::from_id(&preset.id, preset.base_radius);
+        assert_eq!(roundtrip.id, preset.id);
+        assert_eq!(roundtrip.binary_mode, preset.binary_mode);
+
+        if preset.id == "sai2_blur" {
+            let mut tiles = HashMap::new();
+            let mut t = TileBuffer::new_empty();
+            for y in 40..88 {
+                for x in 40..64 {
+                    t.blend_pixel_over(x, y, [1.0, 0.0, 0.0, 1.0], false);
+                }
+            }
+            tiles.insert(coord, t);
+            apply_blur_dab(
+                &mut tiles,
+                64.0,
+                64.0,
+                preset.base_radius,
+                preset.opacity * preset.pressure_opacity.evaluate(0.8),
+                preset.hardness,
+                false,
+                None,
+            );
+            assert!(tiles[&coord].get_pixel(64, 64)[3] > 0);
+            continue;
+        }
+
+        let mut gen = DabGenerator::new();
+        gen.begin_stroke();
+        let mut dabs = gen.add_point(
+            preset,
+            [0.8, 0.2, 0.2, 1.0],
+            StrokePoint {
+                x: 40.0,
+                y: 64.0,
+                pressure: 0.4,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: 0.0,
+            },
+        );
+        dabs.extend(gen.add_point(
+            preset,
+            [0.8, 0.2, 0.2, 1.0],
+            StrokePoint {
+                x: 96.0,
+                y: 64.0,
+                pressure: 1.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: 16.0,
+            },
+        ));
+        dabs.extend(gen.finish_stroke(preset, [0.8, 0.2, 0.2, 1.0]));
+        assert!(!dabs.is_empty(), "preset {} produced no dabs", preset.id);
+        let mut tile = TileBuffer::new_empty();
+        for dab in &dabs {
+            rasterize_dab_into_tile(&mut tile, coord, dab, false, false);
+        }
+        assert!(
+            tile.get_pixel(64, 64)[3] > 0,
+            "preset {} failed to paint center pixel",
+            preset.id
+        );
+    }
+}
+
+#[test]
+fn m12_04_codex_round10_fast_drag_intersection_eraser_hits_short_span_without_crossing() {
+    use saier_brush::{erase_vector_strokes_along_segment, VectorEraseMode};
+    use saier_scene::{VectorPoint, VectorStroke};
+    use std::sync::Arc;
+
+    let pt = |x: f32, y: f32| VectorPoint {
+        x,
+        y,
+        pressure: 1.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        corner: true,
+        ..Default::default()
+    };
+    let mk = |id: u64, width: f32, pts: Vec<VectorPoint>| VectorStroke {
+        id,
+        brush_preset_id: "pen".to_owned(),
+        color: [0.0, 0.0, 0.0, 1.0],
+        width,
+        opacity: None,
+        style: None,
+        points: Arc::new(pts),
+    };
+
+    // 1. Fast 200px drag 0.75px above horizontal stroke with erase_radius=1.0 must erase 5px span [100, 105].
+    let horiz = mk(1, 1.0, vec![pt(0.0, 50.0), pt(200.0, 50.0)]);
+    let cross_a = mk(2, 1.0, vec![pt(100.0, 0.0), pt(100.0, 100.0)]);
+    let cross_b = mk(3, 1.0, vec![pt(105.0, 0.0), pt(105.0, 100.0)]);
+    let mut next_id = 100;
+    let fast_res = erase_vector_strokes_along_segment(
+        &[horiz, cross_a, cross_b],
+        [0.0, 49.25],
+        [200.0, 49.25],
+        1.0,
+        VectorEraseMode::UpToIntersection,
+        &mut next_id,
+    );
+    let kept_horiz: Vec<&VectorStroke> =
+        fast_res.iter().filter(|s| s.id != 2 && s.id != 3).collect();
+    assert!(
+        kept_horiz.is_empty(),
+        "fast drag over 5px span between crossings must erase all three horizontal spans, got {kept_horiz:?}"
+    );
+
+    // 2. Diagonal non-crossing large-radius drag on the left of a junction still preserves the far side [20, 40].
+    let h_junc = mk(10, 2.0, vec![pt(0.0, 50.0), pt(40.0, 50.0)]);
+    let v_junc = mk(11, 2.0, vec![pt(20.0, 0.0), pt(20.0, 100.0)]);
+    let diag_res = erase_vector_strokes_along_segment(
+        &[h_junc, v_junc],
+        [10.0, 40.0],
+        [18.0, 60.0],
+        12.0,
+        VectorEraseMode::UpToIntersection,
+        &mut next_id,
+    );
+    let kept_diag: Vec<&VectorStroke> = diag_res.iter().filter(|s| s.id != 11).collect();
+    assert_eq!(kept_diag.len(), 1);
+    assert!((kept_diag[0].points[0].x - 20.0).abs() < 1e-2);
+    assert!((kept_diag[0].points.last().unwrap().x - 40.0).abs() < 1e-2);
+}
+
+#[test]
+fn m12_05_codex_round11_segment_eraser_preserves_untouched_smooth_anchors() {
+    use saier_brush::{erase_vector_strokes_along_segment, VectorEraseMode};
+    use saier_scene::{VectorPoint, VectorStroke};
+    use std::sync::Arc;
+
+    let pt = |x: f32, y: f32| VectorPoint {
+        x,
+        y,
+        pressure: 1.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        corner: false,
+        ..Default::default()
+    };
+    let smooth = VectorStroke {
+        id: 1,
+        brush_preset_id: "pen".to_owned(),
+        color: [0.0, 0.0, 0.0, 1.0],
+        width: 2.0,
+        opacity: None,
+        style: None,
+        points: Arc::new(vec![
+            pt(10.0, 50.0),
+            pt(40.0, 30.0),
+            pt(70.0, 70.0),
+            pt(100.0, 30.0),
+            pt(130.0, 50.0),
+            pt(170.0, 50.0),
+        ]),
+    };
+
+    let mut next_id = 100;
+    // Erase across only the trailing span (130..170), leaving anchors 0..=4 untouched.
+    let res = erase_vector_strokes_along_segment(
+        &[smooth],
+        [150.0, 30.0],
+        [150.0, 70.0],
+        4.0,
+        VectorEraseMode::Segment,
+        &mut next_id,
+    );
+    let trimmed = res.iter().find(|s| s.id == 1).expect("left piece survives");
+    assert!(!trimmed.points[0].corner);
+    assert!(!trimmed.points[1].corner);
+    assert!(!trimmed.points[2].corner);
+    assert!(!trimmed.points[3].corner);
+    assert!(!trimmed.points[4].corner);
+    assert!(
+        trimmed.points.len() <= 12,
+        "untouched smooth spans must not be subdivided: len={}",
+        trimmed.points.len()
+    );
+    assert!((trimmed.points[1].x - 40.0).abs() < 1e-4);
+    assert!((trimmed.points[4].x - 130.0).abs() < 1e-4);
+}
+
+#[test]
+fn m12_05_abr_importer_decodes_v1_v6_v10_and_rejects_corrupt_buffers() {
+    use saier_brush::{parse_abr_bytes, AbrExtractOptions, AbrParseError};
+
+    fn push_be_i32(buf: &mut Vec<u8>, v: i32) {
+        buf.extend_from_slice(&v.to_be_bytes());
+    }
+    fn packbits_literal_row(row: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(row.len() + 1);
+        out.push((row.len() - 1) as u8);
+        out.extend_from_slice(row);
+        out
+    }
+
+    // 1. Corrupt / short / unsupported ABR errors.
+    assert_eq!(
+        parse_abr_bytes(&[0, 1], &AbrExtractOptions::default()),
+        Err(AbrParseError::TooShort)
+    );
+    let mut bad_ver = vec![0u8; 16];
+    bad_ver[0..2].copy_from_slice(&99u16.to_be_bytes());
+    assert_eq!(
+        parse_abr_bytes(&bad_ver, &AbrExtractOptions::default()),
+        Err(AbrParseError::UnsupportedVersion(99))
+    );
+    let mut no_samp = vec![0u8; 24];
+    no_samp[0..2].copy_from_slice(&6u16.to_be_bytes());
+    no_samp[2..4].copy_from_slice(&2u16.to_be_bytes());
+    assert_eq!(
+        parse_abr_bytes(&no_samp, &AbrExtractOptions::default()),
+        Err(AbrParseError::MissingSampleSection)
+    );
+
+    // 2. ABR v1 raw 8-bit sampled brush (4x4).
+    let mut v1 = Vec::new();
+    v1.extend_from_slice(&1u16.to_be_bytes());
+    v1.extend_from_slice(&1u16.to_be_bytes()); // count = 1
+    v1.extend_from_slice(&2u16.to_be_bytes()); // sampled brush type 2
+    let mut body_v1 = vec![0u8; 10];
+    push_be_i32(&mut body_v1, 0);
+    push_be_i32(&mut body_v1, 0);
+    push_be_i32(&mut body_v1, 4);
+    push_be_i32(&mut body_v1, 4);
+    body_v1.extend_from_slice(&8i16.to_be_bytes());
+    body_v1.push(0); // uncompressed
+    let v1_pixels: Vec<u8> = (0..16).map(|i| (i as u8) * 16).collect();
+    body_v1.extend_from_slice(&v1_pixels);
+    v1.extend_from_slice(&(body_v1.len() as u32).to_be_bytes());
+    v1.extend_from_slice(&body_v1);
+
+    let res_v1 = parse_abr_bytes(&v1, &AbrExtractOptions::default()).expect("v1 ABR parses");
+    assert_eq!(res_v1.version, 1);
+    assert_eq!(res_v1.tips.len(), 1);
+    assert_eq!(res_v1.presets.len(), 1);
+    assert_eq!(res_v1.tips[0].width, 4);
+    assert_eq!(res_v1.tips[0].height, 4);
+    assert_eq!(res_v1.tips[0].alpha, v1_pixels);
+    assert_eq!(res_v1.presets[0].group.as_deref(), Some("Imported · ABR"));
+
+    // 3. ABR v6 & v10 16-bit PackBits RLE in 8BIMsamp section.
+    let mut samp_entry = vec![0u8; 47];
+    push_be_i32(&mut samp_entry, 0);
+    push_be_i32(&mut samp_entry, 0);
+    push_be_i32(&mut samp_entry, 4);
+    push_be_i32(&mut samp_entry, 4);
+    samp_entry.extend_from_slice(&16i16.to_be_bytes());
+    samp_entry.push(1); // PackBits
+    let mut encoded_rows = Vec::new();
+    let mut row_lens = Vec::new();
+    for y in 0..4u8 {
+        let mut raw_row = Vec::new();
+        for x in 0..4u8 {
+            let val16 = u16::from((y * 4 + x + 1) * 15) << 8;
+            raw_row.extend_from_slice(&val16.to_be_bytes());
+        }
+        let packed = packbits_literal_row(&raw_row);
+        row_lens.push(packed.len() as u16);
+        encoded_rows.extend_from_slice(&packed);
+    }
+    for rl in row_lens {
+        samp_entry.extend_from_slice(&rl.to_be_bytes());
+    }
+    samp_entry.extend_from_slice(&encoded_rows);
+
+    let mut samp_section = Vec::new();
+    samp_section.extend_from_slice(&(samp_entry.len() as u32).to_be_bytes());
+    samp_section.extend_from_slice(&samp_entry);
+    while samp_section.len() % 4 != 0 {
+        samp_section.push(0);
+    }
+
+    for ver in [6u16, 10u16] {
+        let mut abr = Vec::new();
+        abr.extend_from_slice(&ver.to_be_bytes());
+        abr.extend_from_slice(&2u16.to_be_bytes());
+        abr.extend_from_slice(b"8BIMsamp");
+        abr.extend_from_slice(&(samp_section.len() as u32).to_be_bytes());
+        abr.extend_from_slice(&samp_section);
+        let parsed = parse_abr_bytes(&abr, &AbrExtractOptions::default()).expect("8BIMsamp parses");
+        assert_eq!(parsed.version, ver);
+        assert_eq!(parsed.tips.len(), 1);
+        assert_eq!(parsed.tips[0].alpha[0], 15);
+        assert_eq!(parsed.tips[0].alpha[15], 240);
+    }
+}
+
+#[test]
+fn m12_05_sai2_ini_bmp_png_and_path_traversal_safety() {
+    use saier_brush::{
+        decode_bmp_grayscale, decode_sai2_text, normalize_sai2_tip_alpha, parse_sai2_brush_ini,
+        resolve_sai2_asset_relative_path, rgba8_to_grayscale_normalized,
+    };
+
+    // 1. UTF-16LE BOM decoding + percent/ratio parsing.
+    let ini_src = "name = Soft Ink\nTool = Watercolor\nsize = 24px\nminsize = 25%\ndensity = 80\nblending = 45\ndilution = 30%\npersistence = 82\nkeep_opacity = 1\nelemap = bristle_tip\npapertex = cold_paper\ntexture_depth = 65%\n";
+    let mut utf16le = vec![0xFFu8, 0xFEu8];
+    for u in ini_src.encode_utf16() {
+        utf16le.extend_from_slice(&u.to_le_bytes());
+    }
+    let decoded_txt = decode_sai2_text(&utf16le);
+    let parsed = parse_sai2_brush_ini(&decoded_txt, "Fallback", None).expect("SAI2 ini parses");
+    assert_eq!(parsed.preset.name, "Soft Ink");
+    assert!((parsed.preset.base_radius - 12.0).abs() < 1e-4);
+    assert!((parsed.preset.pressure_size.min - 0.25).abs() < 1e-4);
+    assert!((parsed.preset.opacity - 0.80).abs() < 1e-4);
+    assert!((parsed.preset.blending - 0.45).abs() < 1e-4);
+    assert!((parsed.preset.dilution - 0.30).abs() < 1e-4);
+    assert!((parsed.preset.persistence - 0.82).abs() < 1e-4);
+    assert!(parsed.preset.keep_opacity);
+    assert!((parsed.preset.texture_strength - 0.65).abs() < 1e-4);
+    assert_eq!(parsed.tip_asset_ref.as_deref(), Some("bristle_tip"));
+    assert_eq!(parsed.texture_asset_ref.as_deref(), Some("cold_paper"));
+
+    // 2. BMP 24-bit decode (dark ink center on white 4x4 background) & tip alpha inversion.
+    let mut bmp = vec![0u8; 54 + 4 * 12];
+    bmp[0..2].copy_from_slice(b"BM");
+    let total_sz = bmp.len() as u32;
+    bmp[2..6].copy_from_slice(&total_sz.to_le_bytes());
+    bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+    bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+    bmp[18..22].copy_from_slice(&4i32.to_le_bytes());
+    bmp[22..26].copy_from_slice(&4i32.to_le_bytes());
+    bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+    bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+    for y in 0..4usize {
+        for x in 0..4usize {
+            let off = 54 + y * 12 + x * 3;
+            let v = if (1..=2).contains(&x) && (1..=2).contains(&y) {
+                0u8
+            } else {
+                255u8
+            };
+            bmp[off..off + 3].copy_from_slice(&[v, v, v]);
+        }
+    }
+    let (bw, bh, gray) = decode_bmp_grayscale(&bmp, 256).expect("24-bit BMP decodes");
+    assert_eq!((bw, bh), (4, 4));
+    let tip_alpha = normalize_sai2_tip_alpha(bw, bh, &gray);
+    assert_eq!(tip_alpha[0], 0);
+    assert_eq!(tip_alpha[5], 255);
+
+    // 3. PNG-style transparent RGBA8 -> grayscale extraction.
+    let rgba = [
+        0u8, 0, 0, 0, // transparent corner
+        0, 0, 0, 255, // opaque black stroke
+        0, 0, 0, 128, // semi-opaque stroke
+        0, 0, 0, 0,
+    ];
+    let (rw, rh, rgray) = rgba8_to_grayscale_normalized(2, 2, &rgba, 64).expect("RGBA8 normalizes");
+    assert_eq!((rw, rh), (2, 2));
+    assert_eq!(rgray[0], 255);
+    assert_eq!(rgray[1], 0);
+
+    // 4. Path traversal, Windows drive letter, and symlink escape containment.
+    let tmp = std::env::temp_dir().join(format!("saier-sai2-path-sec-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let sai2_root = tmp.join("SAI2");
+    let brushf = sai2_root.join("brushf");
+    let elemap = sai2_root.join("elemap");
+    let outside_dir = tmp.join("Outside");
+    std::fs::create_dir_all(&brushf).unwrap();
+    std::fs::create_dir_all(&elemap).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let valid_tip = elemap.join("bristle_tip.bmp");
+    std::fs::write(&valid_tip, &bmp).unwrap();
+    let secret_outside = outside_dir.join("secret.bmp");
+    std::fs::write(&secret_outside, &bmp).unwrap();
+
+    assert!(
+        resolve_sai2_asset_relative_path(&brushf, "bristle_tip", &["elemap"]).is_some(),
+        "must resolve extensionless sibling elemap asset"
+    );
+    assert!(
+        resolve_sai2_asset_relative_path(&brushf, "../Outside/secret.bmp", &["elemap"]).is_none()
+    );
+    assert!(resolve_sai2_asset_relative_path(&brushf, "/etc/passwd", &["elemap"]).is_none());
+    assert!(
+        resolve_sai2_asset_relative_path(&brushf, r"C:\Windows\secret.bmp", &["elemap"]).is_none()
+    );
+
+    #[cfg(unix)]
+    {
+        let symlink_escape = elemap.join("escape.bmp");
+        std::os::unix::fs::symlink(&secret_outside, &symlink_escape).unwrap();
+        assert!(
+            resolve_sai2_asset_relative_path(&brushf, "escape.bmp", &["elemap"]).is_none(),
+            "canonicalize containment must reject symlinks pointing outside SAI2 root"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn m12_05_multi_preset_saierbrush_preserves_group_sort_and_custom_texture() {
+    use saier_brush::{export_brush_package_with_assets, parse_brush_package_json, BrushPreset};
+
+    let tex = CustomBrushTexture::new("Washi Grain", 4, 4, vec![180u8; 16]).unwrap();
+    let mut p1 = BrushPreset::default_pen(3.0);
+    p1.id = "custom-a".to_owned();
+    p1.name = "Line A".to_owned();
+    p1.group = Some("Inking".to_owned());
+    p1.sort_order = 1;
+
+    let mut p2 = BrushPreset::default_pencil(8.0);
+    p2.id = "custom-b".to_owned();
+    p2.name = "Pencil B".to_owned();
+    p2.group = Some("Sketch".to_owned());
+    p2.sort_order = 2;
+    p2.texture_id = Some("tex-washi".to_owned());
+    p2.texture_strength = 0.72;
+
+    let json =
+        export_brush_package_with_assets("Artist Pack", &[p1, p2], &[], &[("tex-washi", &tex)])
+            .expect("export multi-preset pack with texture");
+    let decoded = parse_brush_package_json(&json).expect("decode multi-preset pack");
+    assert_eq!(decoded.presets.len(), 2);
+    assert_eq!(decoded.presets[0].group.as_deref(), Some("Inking"));
+    assert_eq!(decoded.presets[0].sort_order, 1);
+    assert_eq!(decoded.presets[1].group.as_deref(), Some("Sketch"));
+    assert_eq!(decoded.presets[1].sort_order, 2);
+    assert_eq!(decoded.presets[1].texture_id.as_deref(), Some("tex-washi"));
+    assert_eq!(decoded.texture_ids, vec!["tex-washi".to_owned()]);
+    assert_eq!(decoded.textures.len(), 1);
+    assert_eq!(decoded.textures[0].name, "Washi Grain");
+    assert_eq!(decoded.textures[0].alpha, vec![180u8; 16]);
+}
+
+#[test]
+fn m12_05_codex_round12_abr_v2_long_utf16_name_and_strict_packbits() {
+    use saier_brush::{parse_abr_bytes, AbrExtractOptions, AbrParseError};
+
+    fn push_be_i32(buf: &mut Vec<u8>, v: i32) {
+        buf.extend_from_slice(&v.to_be_bytes());
+    }
+
+    // 1. ABR v2 with 40-char UTF-16BE name (> 64-byte fixed probe window) preserves name & pixels.
+    let brush_name = "My Very Long Photoshop Sampled Brush Tip";
+    assert!(brush_name.len() == 40);
+    let mut units: Vec<u16> = brush_name.encode_utf16().collect();
+    units.push(0); // Photoshop v2 NUL terminator
+    let mut body_v2 = Vec::new();
+    body_v2.extend_from_slice(&[0u8; 4]); // misc
+    body_v2.extend_from_slice(&25u16.to_be_bytes()); // spacing
+    body_v2.extend_from_slice(&(units.len() as u32).to_be_bytes());
+    for u in units {
+        body_v2.extend_from_slice(&u.to_be_bytes());
+    }
+    body_v2.push(1); // antialiasing
+    body_v2.extend_from_slice(&[0u8; 8]); // short bounds (t, l, b, r)
+    push_be_i32(&mut body_v2, 0);
+    push_be_i32(&mut body_v2, 0);
+    push_be_i32(&mut body_v2, 4);
+    push_be_i32(&mut body_v2, 4);
+    body_v2.extend_from_slice(&8i16.to_be_bytes()); // 8-bit
+    body_v2.push(0); // uncompressed
+    let expected_pixels: Vec<u8> = (0..16u8).map(|i| i * 15 + 5).collect();
+    body_v2.extend_from_slice(&expected_pixels);
+
+    let mut abr_v2 = Vec::new();
+    abr_v2.extend_from_slice(&2u16.to_be_bytes());
+    abr_v2.extend_from_slice(&1u16.to_be_bytes());
+    abr_v2.extend_from_slice(&2u16.to_be_bytes());
+    abr_v2.extend_from_slice(&(body_v2.len() as u32).to_be_bytes());
+    abr_v2.extend_from_slice(&body_v2);
+
+    let parsed_v2 =
+        parse_abr_bytes(&abr_v2, &AbrExtractOptions::default()).expect("long-name v2 ABR parses");
+    assert_eq!(parsed_v2.version, 2);
+    assert_eq!(parsed_v2.tips.len(), 1);
+    assert_eq!(parsed_v2.tips[0].name, brush_name);
+    assert_eq!(parsed_v2.presets[0].name, brush_name);
+    assert_eq!(parsed_v2.tips[0].alpha, expected_pixels);
+
+    // 2. Truncated PackBits row (declared row_len exceeds sample end) & short decoded width reject.
+    let build_v6_packbits = |row_lengths: [u16; 4], row_payload: &[u8]| -> Vec<u8> {
+        let mut samp_entry = vec![0u8; 47];
+        push_be_i32(&mut samp_entry, 0);
+        push_be_i32(&mut samp_entry, 0);
+        push_be_i32(&mut samp_entry, 4);
+        push_be_i32(&mut samp_entry, 4);
+        samp_entry.extend_from_slice(&8i16.to_be_bytes());
+        samp_entry.push(1);
+        for rl in row_lengths {
+            samp_entry.extend_from_slice(&rl.to_be_bytes());
+        }
+        samp_entry.extend_from_slice(row_payload);
+        let mut samp_section = Vec::new();
+        samp_section.extend_from_slice(&(samp_entry.len() as u32).to_be_bytes());
+        samp_section.extend_from_slice(&samp_entry);
+        while samp_section.len() % 4 != 0 {
+            samp_section.push(0);
+        }
+        let mut abr = Vec::new();
+        abr.extend_from_slice(&6u16.to_be_bytes());
+        abr.extend_from_slice(&2u16.to_be_bytes());
+        abr.extend_from_slice(b"8BIMsamp");
+        abr.extend_from_slice(&(samp_section.len() as u32).to_be_bytes());
+        abr.extend_from_slice(&samp_section);
+        abr
+    };
+
+    // Row 0 claims 50 encoded bytes past sample_end; only 2 bytes exist.
+    let truncated_abr = build_v6_packbits([50, 2, 2, 2], &[0u8, 255]);
+    assert_eq!(
+        parse_abr_bytes(&truncated_abr, &AbrExtractOptions::default()),
+        Err(AbrParseError::NoReadableTips)
+    );
+
+    // Each row fits cleanly in 2 bytes, but literal run (n=1 -> 2 pixels) is shorter than width=4.
+    let short_width_abr = build_v6_packbits(
+        [3, 3, 3, 3],
+        &[
+            1, 200, 200, // row 0: only 2 bytes for width 4
+            1, 200, 200, // row 1
+            1, 200, 200, // row 2
+            1, 200, 200, // row 3
+        ],
+    );
+    assert_eq!(
+        parse_abr_bytes(&short_width_abr, &AbrExtractOptions::default()),
+        Err(AbrParseError::NoReadableTips)
+    );
+}
+
+#[test]
+fn m12_05_codex_round13_sai2_explicit_percent_and_abr_truncation() {
+    use saier_brush::{parse_abr_bytes, parse_sai2_brush_ini, AbrExtractOptions};
+
+    // 1. Explicit `%` suffix always scales by 1/100 even when numeric value <= 4.0 or <= 16.0.
+    let ini_pct = "\
+name = Percent Precision
+spacing = 2%
+texture = paper.bmp
+texture_scale = 10%
+";
+    let parsed_pct = parse_sai2_brush_ini(ini_pct, "Fallback", None).unwrap();
+    assert!((parsed_pct.preset.spacing - 0.02).abs() < 1e-6);
+    assert!((parsed_pct.preset.texture_scale - 0.1).abs() < 1e-6);
+
+    let ini_mixed = "\
+name = Percent Mixed
+spacing = 25
+texture = paper.bmp
+texture_scale = 250%
+";
+    let parsed_mixed = parse_sai2_brush_ini(ini_mixed, "Fallback", None).unwrap();
+    assert!((parsed_mixed.preset.spacing - 0.25).abs() < 1e-6);
+    assert!((parsed_mixed.preset.texture_scale - 2.5).abs() < 1e-6);
+
+    // 2. ABR v6 & v1 with 35 samples under default 32-tip limit disclose truncation cleanly.
+    let mut samp_section = Vec::new();
+    for i in 0..35u8 {
+        let mut entry = vec![0u8; 47];
+        for v in [0i32, 0, 4, 4] {
+            entry.extend_from_slice(&v.to_be_bytes());
+        }
+        entry.extend_from_slice(&8i16.to_be_bytes());
+        entry.push(0); // uncompressed
+        entry.extend_from_slice(&[200u8.wrapping_add(i); 16]);
+        samp_section.extend_from_slice(&(entry.len() as u32).to_be_bytes());
+        samp_section.extend_from_slice(&entry);
+        while samp_section.len() % 4 != 0 {
+            samp_section.push(0);
+        }
+    }
+    let mut abr_v6 = Vec::new();
+    abr_v6.extend_from_slice(&6u16.to_be_bytes());
+    abr_v6.extend_from_slice(&2u16.to_be_bytes());
+    abr_v6.extend_from_slice(b"8BIMsamp");
+    abr_v6.extend_from_slice(&(samp_section.len() as u32).to_be_bytes());
+    abr_v6.extend_from_slice(&samp_section);
+
+    let res_v6 = parse_abr_bytes(&abr_v6, &AbrExtractOptions::default()).unwrap();
+    assert_eq!(res_v6.tips.len(), 32);
+    assert_eq!(res_v6.truncated_samples, 3);
+    assert!(
+        res_v6
+            .warnings
+            .iter()
+            .any(|w| w.contains("truncated") && w.contains("3")),
+        "expected v6 ABR truncation warning, got {:?}",
+        res_v6.warnings
+    );
+
+    let mut abr_v1 = Vec::new();
+    abr_v1.extend_from_slice(&1u16.to_be_bytes());
+    abr_v1.extend_from_slice(&35u16.to_be_bytes());
+    for i in 0..35u8 {
+        let mut body = vec![0u8; 10];
+        for v in [0i32, 0, 4, 4] {
+            body.extend_from_slice(&v.to_be_bytes());
+        }
+        body.extend_from_slice(&8i16.to_be_bytes());
+        body.push(0);
+        body.extend_from_slice(&[180u8.wrapping_add(i); 16]);
+        abr_v1.extend_from_slice(&2u16.to_be_bytes());
+        abr_v1.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        abr_v1.extend_from_slice(&body);
+    }
+    let res_v1 = parse_abr_bytes(&abr_v1, &AbrExtractOptions::default()).unwrap();
+    assert_eq!(res_v1.tips.len(), 32);
+    assert_eq!(res_v1.truncated_samples, 3);
+    assert!(res_v1
+        .warnings
+        .iter()
+        .any(|w| w.contains("truncated") && w.contains("3")));
+}
+
+#[test]
+fn m12_05_codex_round14_legacy_vector_stamp_ini_zero_strength_and_zero_sort_order() {
+    use std::sync::Arc;
+
+    use saier_brush::{
+        export_brush_package_with_assets, parse_brush_package_json, parse_sai2_brush_ini,
+        rasterize_vector_strokes_to_tiles, BrushPreset,
+    };
+    use saier_scene::{TileCoord, VectorPoint, VectorStroke, VectorStrokeStyle};
+
+    // 1. Legacy vector stroke (`style: None`, `stamp_v2 = false`) preserves pre-M12-04 0.5px floor
+    //    even after adding a new `stamp_v2 = true` stroke to the same vector layer.
+    let legacy_stroke = VectorStroke {
+        id: 1,
+        brush_preset_id: "pen".to_owned(),
+        color: [0.0, 0.0, 0.0, 1.0],
+        width: 1.0,
+        opacity: Some(1.0),
+        style: None,
+        points: Arc::new(vec![
+            VectorPoint {
+                x: 16.0,
+                y: 20.0,
+                pressure: 0.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                corner: false,
+                ..Default::default()
+            },
+            VectorPoint {
+                x: 40.0,
+                y: 20.0,
+                pressure: 0.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                corner: false,
+                ..Default::default()
+            },
+        ]),
+    };
+    let legacy_alone =
+        rasterize_vector_strokes_to_tiles(std::slice::from_ref(&legacy_stroke), false);
+    let legacy_px = |y: u32| -> u16 {
+        legacy_alone
+            .get(&TileCoord { x: 0, y: 0 })
+            .map(|t| (16..40).map(|x| t.get_pixel(x, y)[3]).max().unwrap_or(0))
+            .unwrap_or(0)
+    };
+    let max_legacy = legacy_px(20);
+
+    let v2_same_geom = VectorStroke {
+        id: 2,
+        style: Some(VectorStrokeStyle {
+            stamp_v2: true,
+            ..Default::default()
+        }),
+        points: Arc::new(vec![
+            VectorPoint {
+                x: 16.0,
+                y: 80.0,
+                pressure: 0.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                corner: false,
+                ..Default::default()
+            },
+            VectorPoint {
+                x: 40.0,
+                y: 80.0,
+                pressure: 0.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                corner: false,
+                ..Default::default()
+            },
+        ]),
+        ..legacy_stroke.clone()
+    };
+    let combined = rasterize_vector_strokes_to_tiles(&[legacy_stroke, v2_same_geom], false);
+    let combined_tile = combined.get(&TileCoord { x: 0, y: 0 }).unwrap();
+    let max_legacy_after = (16..40)
+        .map(|x| combined_tile.get_pixel(x, 20)[3])
+        .max()
+        .unwrap_or(0);
+    let max_v2_after = (16..40)
+        .map(|x| combined_tile.get_pixel(x, 80)[3])
+        .max()
+        .unwrap_or(0);
+    assert_eq!(max_legacy_after, max_legacy);
+    assert!(
+        max_legacy_after > max_v2_after * 4,
+        "legacy vector stroke must preserve 0.5px floor vs stamp_v2 subpixel taper: legacy={max_legacy_after}, v2={max_v2_after}"
+    );
+
+    // 2. SAI2 INI explicit `texture_strength = 0` holds regardless of key ordering.
+    let before_ini = "name = Zero First\ntexture_strength = 0\ntexture = paper.bmp\n";
+    let after_ini = "name = Zero After\ntexture = paper.bmp\ntexture_strength = 0\n";
+    let default_ini = "name = Omitted Strength\ntexture = paper.bmp\n";
+    assert_eq!(
+        parse_sai2_brush_ini(before_ini, "Fallback", None)
+            .unwrap()
+            .preset
+            .texture_strength,
+        0.0
+    );
+    assert_eq!(
+        parse_sai2_brush_ini(after_ini, "Fallback", None)
+            .unwrap()
+            .preset
+            .texture_strength,
+        0.0
+    );
+    assert!(
+        (parse_sai2_brush_ini(default_ini, "Fallback", None)
+            .unwrap()
+            .preset
+            .texture_strength
+            - 0.55)
+            .abs()
+            < 1e-6
+    );
+
+    // 3. Zero sort_order is serialized explicitly so `[1, 0]` stays `[1, 0]` on import.
+    let mut p_one = BrushPreset::default_pen(4.0);
+    p_one.id = "ord-1".to_owned();
+    p_one.sort_order = 1;
+    let mut p_zero = BrushPreset::default_pen(4.0);
+    p_zero.id = "ord-0".to_owned();
+    p_zero.sort_order = 0;
+    let json = export_brush_package_with_assets("ZeroSort", &[p_one, p_zero], &[], &[]).unwrap();
+    let decoded = parse_brush_package_json(&json).unwrap();
+    assert_eq!(decoded.presets[0].sort_order, 1);
+    assert_eq!(decoded.presets[1].sort_order, 0);
+}
+
+#[test]
+fn m12_05_codex_round15_blur_package_exports_web_smudge_engine_and_preserves_tool_hint() {
+    use saier_brush::{export_single_preset_package, parse_brush_package_json};
+
+    let mut blur = BrushPreset::default_sai2_blur(14.0);
+    blur.id = "studio-blur-custom".to_owned();
+    blur.name = "Studio Blur".to_owned();
+
+    let json = export_single_preset_package(&blur, None).expect("export blur package");
+    let raw: serde_json::Value = serde_json::from_str(&json).expect("valid package json");
+    let raw_preset = &raw["presets"][0];
+    assert_eq!(
+        raw_preset["engine"].as_str(),
+        Some("smudge"),
+        "exported Studio Blur must use supported web engine 'smudge', got {:?}",
+        raw_preset["engine"]
+    );
+    assert_eq!(raw_preset["toolHint"].as_str(), Some("blur"));
+
+    let reparsed = parse_brush_package_json(&json).expect("reparse blur package");
+    assert_eq!(reparsed.presets[0].tool_hint.as_deref(), Some("blur"));
+}
+
+#[test]
+fn m12_05_codex_round16_transparent_png_tip_ini_pressure_order_and_abr_dims() {
+    use saier_brush::{
+        parse_abr_bytes, parse_sai2_brush_ini, rgba8_to_tip_alpha_normalized, AbrExtractOptions,
+    };
+
+    // 1. Transparent RGBA PNG brush tip with black diagonal reaching corners (0,0) and (3,3)
+    // must preserve its alpha cutout instead of inverting based on dark corners.
+    let mut diag_rgba = vec![0u8; 4 * 4 * 4];
+    for y in 0..4usize {
+        for x in 0..4usize {
+            let idx = (y * 4 + x) * 4;
+            if x == y {
+                diag_rgba[idx..idx + 4].copy_from_slice(&[0, 0, 0, 255]);
+            }
+        }
+    }
+    let (tw, th, tip_alpha) =
+        rgba8_to_tip_alpha_normalized(4, 4, &diag_rgba, 256).expect("transparent tip");
+    assert_eq!((tw, th), (4, 4));
+    for y in 0..4usize {
+        for x in 0..4usize {
+            let expected = if x == y { 255 } else { 0 };
+            assert_eq!(tip_alpha[y * 4 + x], expected, "pixel ({x}, {y}) inverted");
+        }
+    }
+
+    // Opaque black-on-white bitmap still auto-inverts using SAI2 luminance polarity rules.
+    let mut opaque_rgba = vec![255u8; 4 * 4 * 4];
+    let center_idx = (4 + 1) * 4;
+    opaque_rgba[center_idx..center_idx + 4].copy_from_slice(&[0, 0, 0, 255]);
+    let (_, _, opaque_alpha) =
+        rgba8_to_tip_alpha_normalized(4, 4, &opaque_rgba, 256).expect("opaque tip");
+    assert_eq!(opaque_alpha[0], 0);
+    assert_eq!(opaque_alpha[5], 255);
+
+    // 2. INI pressure toggles apply identically regardless of key order relative to min_size / min_density.
+    let ini_a = "name = OrderTest\npressure_size = false\nmin_size = 25%\npressure_density = false\nmin_density = 20%\n";
+    let ini_b = "name = OrderTest\nmin_size = 25%\npressure_size = false\nmin_density = 20%\npressure_density = false\n";
+    let parsed_a = parse_sai2_brush_ini(ini_a, "OrderTest", None).unwrap();
+    let parsed_b = parse_sai2_brush_ini(ini_b, "OrderTest", None).unwrap();
+    assert_eq!(parsed_a.preset.pressure_size, parsed_b.preset.pressure_size);
+    assert_eq!(
+        parsed_a.preset.pressure_opacity,
+        parsed_b.preset.pressure_opacity
+    );
+    assert!((parsed_a.preset.pressure_size.min - 1.0).abs() < 1e-6);
+    assert!((parsed_a.preset.pressure_opacity.min - 1.0).abs() < 1e-6);
+
+    // 3. Synthetic ABR samples with identical alpha bytes but swapped dimensions (4x2 vs 2x4)
+    // produce distinct tip.id and preset.id.
+    let make_abr_v6 = |w: i32, h: i32, pixels: &[u8]| -> Vec<u8> {
+        let mut samp_entry = vec![0u8; 47];
+        samp_entry.extend_from_slice(&0i32.to_be_bytes());
+        samp_entry.extend_from_slice(&0i32.to_be_bytes());
+        samp_entry.extend_from_slice(&h.to_be_bytes()); // bottom
+        samp_entry.extend_from_slice(&w.to_be_bytes()); // right
+        samp_entry.extend_from_slice(&8i16.to_be_bytes());
+        samp_entry.push(0); // uncompressed 8-bit
+        samp_entry.extend_from_slice(pixels);
+
+        let mut samp_section = Vec::new();
+        samp_section.extend_from_slice(&(samp_entry.len() as u32).to_be_bytes());
+        samp_section.extend_from_slice(&samp_entry);
+        while samp_section.len() % 4 != 0 {
+            samp_section.push(0);
+        }
+
+        let mut abr = Vec::new();
+        abr.extend_from_slice(&6u16.to_be_bytes());
+        abr.extend_from_slice(&2u16.to_be_bytes());
+        abr.extend_from_slice(b"8BIMsamp");
+        abr.extend_from_slice(&(samp_section.len() as u32).to_be_bytes());
+        abr.extend_from_slice(&samp_section);
+        abr
+    };
+    let solid = vec![255u8; 8];
+    let opts = AbrExtractOptions {
+        id_prefix: "shape".to_owned(),
+        ..AbrExtractOptions::default()
+    };
+    let res_wide = parse_abr_bytes(&make_abr_v6(4, 2, &solid), &opts).unwrap();
+    let res_tall = parse_abr_bytes(&make_abr_v6(2, 4, &solid), &opts).unwrap();
+    assert_ne!(res_wide.tips[0].id, res_tall.tips[0].id);
+    assert_ne!(res_wide.presets[0].id, res_tall.presets[0].id);
+}
+
+#[test]
+fn m12_05_codex_round17_vector_custom_texture_package_limits_and_ungrouped() {
+    use saier_brush::{
+        export_brush_package_with_assets, parse_brush_package_json,
+        rasterize_vector_strokes_to_tiles, BrushPackageError, CustomBrushTip,
+        MAX_BRUSH_ASSETS_PER_KIND,
+    };
+    use saier_scene::{VectorPoint, VectorStroke, VectorStrokeStyle, VectorStrokeTexture};
+    use std::sync::Arc;
+
+    // 1. Vector stroke rasterization preserves `VectorStrokeStyle::custom_texture`.
+    let checker: Vec<u8> = (0..(4 * 4))
+        .map(|i| if ((i % 4) + (i / 4)) % 2 == 0 { 255 } else { 0 })
+        .collect();
+    let base_stroke = VectorStroke {
+        id: 1,
+        brush_preset_id: "pen".to_owned(),
+        color: [0.0, 0.0, 0.0, 1.0],
+        width: 12.0,
+        opacity: Some(1.0),
+        points: Arc::new(vec![
+            VectorPoint {
+                x: 16.0,
+                y: 32.0,
+                pressure: 1.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                corner: false,
+                ..Default::default()
+            },
+            VectorPoint {
+                x: 48.0,
+                y: 32.0,
+                pressure: 1.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                corner: false,
+                ..Default::default()
+            },
+        ]),
+        style: None,
+    };
+    let mut tex_stroke = base_stroke.clone();
+    tex_stroke.style = Some(VectorStrokeStyle {
+        texture_strength: Some(0.95),
+        texture_scale: Some(1.0),
+        custom_texture: Some(VectorStrokeTexture {
+            width: 4,
+            height: 4,
+            alpha: Arc::new(checker),
+        }),
+        stamp_v2: true,
+        ..Default::default()
+    });
+    let plain_tiles = rasterize_vector_strokes_to_tiles(&[base_stroke], false);
+    let tex_tiles = rasterize_vector_strokes_to_tiles(&[tex_stroke], false);
+    let coord = TileCoord { x: 0, y: 0 };
+    assert_ne!(
+        plain_tiles.get(&coord).unwrap().as_pixels(),
+        tex_tiles.get(&coord).unwrap().as_pixels(),
+        "vector strokes with custom paper texture must modulate rasterized tile pixels"
+    );
+
+    // 2. Portable package limits: >32 tips, >32 textures, >4 MiB JSON, >512px dims.
+    let mut base_preset = BrushPreset::default_pen(8.0);
+    base_preset.id = "ungrouped-pen".to_owned();
+    base_preset.group = None;
+
+    let too_many_tips: Vec<CustomBrushTip> = (0..=MAX_BRUSH_ASSETS_PER_KIND)
+        .map(|i| {
+            CustomBrushTip::new(format!("tip-{i}"), format!("Tip {i}"), 2, 2, vec![255; 4]).unwrap()
+        })
+        .collect();
+    let tip_refs: Vec<&CustomBrushTip> = too_many_tips.iter().collect();
+    assert!(matches!(
+        export_brush_package_with_assets(
+            "TooManyTips",
+            std::slice::from_ref(&base_preset),
+            &tip_refs,
+            &[],
+        ),
+        Err(BrushPackageError::PackageLimitExceeded(_))
+    ));
+
+    let too_many_tex: Vec<(String, CustomBrushTexture)> = (0..=MAX_BRUSH_ASSETS_PER_KIND)
+        .map(|i| {
+            (
+                format!("tex-{i}"),
+                CustomBrushTexture::new(format!("Tex {i}"), 2, 2, vec![128; 4]).unwrap(),
+            )
+        })
+        .collect();
+    let tex_refs: Vec<(&str, &CustomBrushTexture)> = too_many_tex
+        .iter()
+        .map(|(id, t)| (id.as_str(), t))
+        .collect();
+    assert!(matches!(
+        export_brush_package_with_assets(
+            "TooManyTex",
+            std::slice::from_ref(&base_preset),
+            &[],
+            &tex_refs,
+        ),
+        Err(BrushPackageError::PackageLimitExceeded(_))
+    ));
+
+    // Oversized asset (>512px) rejected with InvalidAsset.
+    let mut oversize_tip = CustomBrushTip::new("tiny", "Tiny", 2, 2, vec![255; 4]).unwrap();
+    oversize_tip.width = 513;
+    oversize_tip.height = 1;
+    oversize_tip.alpha = vec![255; 513];
+    assert!(matches!(
+        export_brush_package_with_assets(
+            "OversizeDim",
+            std::slice::from_ref(&base_preset),
+            &[&oversize_tip],
+            &[],
+        ),
+        Err(BrushPackageError::InvalidAsset(_))
+    ));
+
+    // >4 MiB serialized JSON limit: 15 distinct 512x512 raw-gray8-base64 bitmaps (~5.2 MiB base64).
+    let oversized_pkg_tips: Vec<CustomBrushTip> = (0..15)
+        .map(|i| {
+            CustomBrushTip::new(
+                format!("big-tip-{i}"),
+                format!("Big {i}"),
+                512,
+                512,
+                vec![(i * 17) as u8; 512 * 512],
+            )
+            .unwrap()
+        })
+        .collect();
+    let big_refs: Vec<&CustomBrushTip> = oversized_pkg_tips.iter().collect();
+    assert!(matches!(
+        export_brush_package_with_assets(
+            "Over4MiB",
+            std::slice::from_ref(&base_preset),
+            &big_refs,
+            &[],
+        ),
+        Err(BrushPackageError::PackageLimitExceeded(_))
+    ));
+
+    // 3. Preserving Ungrouped (`group: None`) instead of rewriting to `"Custom"`.
+    let json = export_brush_package_with_assets(
+        "UngroupedPack",
+        std::slice::from_ref(&base_preset),
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert!(!json.contains("\"Custom\""));
+    let decoded = parse_brush_package_json(&json).unwrap();
+    assert_eq!(decoded.presets[0].group, None);
+}
+
+#[test]
+fn m12_05_codex_round17_sai2_case_insensitive_asset_resolution_and_non_binary_ini() {
+    use saier_brush::{
+        parse_sai2_brush_ini, pick_unique_case_insensitive_match, resolve_sai2_asset_relative_path,
+    };
+
+    // 1. Pure matching helper: exact preference, unambiguous CI match, ambiguity rejection.
+    assert_eq!(
+        pick_unique_case_insensitive_match("Grain.bmp", ["grain.bmp", "Grain.bmp"]),
+        Some("Grain.bmp")
+    );
+    assert_eq!(
+        pick_unique_case_insensitive_match("GRAIN.BMP", ["Grain.bmp", "Other.bmp"]),
+        Some("Grain.bmp")
+    );
+    assert_eq!(
+        pick_unique_case_insensitive_match("GRAIN.bmp", ["Grain.bmp", "grain.BMP"]),
+        None
+    );
+
+    // 2. Disk resolution handles case-mismatched folder & filename within allowed subtree.
+    let tmp = std::env::temp_dir().join(format!("saier_m12_r17_sai2_ci_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let brush_dir = tmp.join("brushtip");
+    let paper_dir = tmp.join("Papertex");
+    std::fs::create_dir_all(&brush_dir).unwrap();
+    std::fs::create_dir_all(&paper_dir).unwrap();
+    std::fs::write(paper_dir.join("Grain.BMP"), b"stub").unwrap();
+    std::fs::write(tmp.join("outside.bmp"), b"stub").unwrap();
+
+    let resolved_ext =
+        resolve_sai2_asset_relative_path(&brush_dir, "grain.bmp", &["papertex", "papertex"])
+            .unwrap();
+    assert!(resolved_ext
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .eq_ignore_ascii_case("Grain.BMP"));
+    let resolved_no_ext =
+        resolve_sai2_asset_relative_path(&brush_dir, "GRAIN", &["papertex"]).unwrap();
+    assert_eq!(resolved_ext, resolved_no_ext);
+    assert!(
+        resolve_sai2_asset_relative_path(&brush_dir, "../outside.bmp", &["papertex"]).is_none()
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // 3. INI with `type = binary` + `aa_off = 0` resolves as non-binary Pen.
+    let parsed =
+        parse_sai2_brush_ini("type = binary\naa_off = 0\nsize = 6\n", "SoftBinary", None).unwrap();
+    assert!(!parsed.preset.binary_mode);
+    assert_eq!(parsed.preset.tool_hint.as_deref(), Some("pen"));
+}
+
+#[test]
+fn m12_05_codex_round18_pressure_curve_gamma_roundtrip() {
+    use saier_brush::{export_brush_package_with_assets, parse_brush_package_json};
+
+    let blur = BrushPreset::default_sai2_blur(14.0);
+    let mut custom = BrushPreset::default_pen(10.0);
+    custom.id = "custom-gamma-pen".to_owned();
+    custom.name = "Calibrated Pen".to_owned();
+    custom.pressure_size.min = 0.25;
+    custom.pressure_size.max = 1.25;
+    custom.pressure_size.gamma = 1.85;
+    custom.pressure_opacity.min = 0.15;
+    custom.pressure_opacity.max = 0.95;
+    custom.pressure_opacity.gamma = 0.65;
+
+    let json = export_brush_package_with_assets("GammaPack", &[blur, custom], &[], &[]).unwrap();
+    assert!(json.contains("\"sizeCurve\""));
+    assert!(json.contains("\"opacityCurve\""));
+
+    let decoded = parse_brush_package_json(&json).unwrap();
+    assert_eq!(decoded.presets.len(), 2);
+    let reparsed_blur = &decoded.presets[0];
+    assert!(
+        (reparsed_blur.pressure_opacity.gamma - 1.15).abs() < 1e-4,
+        "SAI2 Blur opacity gamma must survive .saierbrush export/import"
+    );
+    let reparsed_custom = &decoded.presets[1];
+    assert!((reparsed_custom.pressure_size.gamma - 1.85).abs() < 1e-4);
+    assert!((reparsed_custom.pressure_size.min - 0.25).abs() < 1e-4);
+    assert!((reparsed_custom.pressure_size.max - 1.25).abs() < 1e-4);
+    assert!((reparsed_custom.pressure_opacity.gamma - 0.65).abs() < 1e-4);
+    assert!((reparsed_custom.pressure_opacity.min - 0.15).abs() < 1e-4);
+    assert!((reparsed_custom.pressure_opacity.max - 0.95).abs() < 1e-4);
+}
+
+#[test]
+fn m12_05_codex_round19_scurve_package_roundtrip_and_evaluation() {
+    use saier_brush::{export_brush_package_with_assets, parse_brush_package_json};
+
+    let json = r#"{
+        "format": "saier.brush-package.v1",
+        "version": 1,
+        "packageId": "scurve-pack",
+        "name": "S-Curve Pack",
+        "license": "CC0-1.0",
+        "presets": [{
+            "id": "scurve-pen",
+            "name": "S-Curve Pen",
+            "engine": "simple",
+            "tipId": "round-hard",
+            "size": 16,
+            "opacity": 1.0,
+            "spacing": 0.12,
+            "hardness": 0.9,
+            "minSizeRatio": 0.0,
+            "maxSizeRatio": 1.0,
+            "minOpacity": 0.0,
+            "maxOpacity": 1.0,
+            "sizeCurve": "s-curve",
+            "opacityCurve": "ease-in-out"
+        }]
+    }"#;
+
+    let decoded = parse_brush_package_json(json).unwrap();
+    let p = &decoded.presets[0];
+    assert!(p.pressure_size.s_curve, "expected size s_curve == true");
+    assert!(
+        p.pressure_opacity.s_curve,
+        "expected opacity s_curve == true"
+    );
+    assert!((p.pressure_size.evaluate(0.25) - 0.125).abs() < 1e-4);
+    assert!((p.pressure_size.evaluate(0.5) - 0.5).abs() < 1e-4);
+    assert!((p.pressure_size.evaluate(0.75) - 0.875).abs() < 1e-4);
+    assert!((p.pressure_opacity.evaluate(0.25) - 0.125).abs() < 1e-4);
+
+    let reexported =
+        export_brush_package_with_assets("SCurve", std::slice::from_ref(p), &[], &[]).unwrap();
+    assert!(
+        reexported.contains("\"sizeCurve\":\"s-curve\"")
+            || reexported.contains("\"sizeCurve\": \"s-curve\""),
+        "reexported .saierbrush must keep s-curve: {reexported}"
+    );
+    let reparsed = parse_brush_package_json(&reexported).unwrap();
+    assert_eq!(reparsed.presets[0].pressure_size, p.pressure_size);
+    assert_eq!(reparsed.presets[0].pressure_opacity, p.pressure_opacity);
+
+    // Also round-trip s_curve + non-unit gamma cleanly.
+    let mut shaped = p.clone();
+    shaped.pressure_size.gamma = 1.6;
+    shaped.pressure_size.min = 0.2;
+    shaped.pressure_size.max = 0.9;
+    let shaped_json =
+        export_brush_package_with_assets("ShapedSCurve", &[shaped.clone()], &[], &[]).unwrap();
+    let reparsed_shaped = parse_brush_package_json(&shaped_json).unwrap();
+    assert!(reparsed_shaped.presets[0].pressure_size.s_curve);
+    assert!((reparsed_shaped.presets[0].pressure_size.gamma - 1.6).abs() < 1e-4);
+    assert!((reparsed_shaped.presets[0].pressure_size.min - 0.2).abs() < 1e-4);
+    assert!((reparsed_shaped.presets[0].pressure_size.max - 0.9).abs() < 1e-4);
+}
+
+#[test]
+fn m12_05_codex_round20_peaked_point_curves_and_non_cc0_import_license() {
+    use saier_brush::{
+        export_brush_package_with_assets, parse_abr_bytes, parse_brush_package_json,
+        parse_sai2_brush_ini, AbrExtractOptions,
+    };
+
+    // 1. Non-monotonic peaked Points curve [0 -> 1 -> 0] preserves mid-pressure peak (never collapses to 0).
+    let json = r#"{
+        "format": "saier.brush-package.v1",
+        "version": 1,
+        "packageId": "peaked-curve",
+        "name": "Peaked Curve",
+        "presets": [{
+            "id": "tent-brush",
+            "name": "Tent Opacity",
+            "engine": "simple",
+            "tipId": "round-hard",
+            "size": 16,
+            "opacity": 1.0,
+            "spacing": 0.12,
+            "hardness": 0.9,
+            "opacityCurve": [
+                { "x": 0.0, "y": 0.0 },
+                { "x": 0.5, "y": 1.0 },
+                { "x": 1.0, "y": 0.0 }
+            ]
+        }]
+    }"#;
+    let decoded = parse_brush_package_json(json).unwrap();
+    assert_eq!(decoded.package.license, "custom");
+    let tent = &decoded.presets[0];
+    assert_eq!(tent.license.as_deref(), Some("custom"));
+    assert!((tent.pressure_opacity.evaluate(0.0) - 0.0).abs() < 1e-4);
+    assert!((tent.pressure_opacity.evaluate(0.25) - 0.5).abs() < 1e-4);
+    assert!((tent.pressure_opacity.evaluate(0.5) - 1.0).abs() < 1e-4);
+    assert!((tent.pressure_opacity.evaluate(0.75) - 0.5).abs() < 1e-4);
+    assert!((tent.pressure_opacity.evaluate(1.0) - 0.0).abs() < 1e-4);
+
+    let reexported =
+        export_brush_package_with_assets("TentPack", std::slice::from_ref(tent), &[], &[]).unwrap();
+    let reparsed = parse_brush_package_json(&reexported).unwrap();
+    assert_eq!(reparsed.presets[0].pressure_opacity, tent.pressure_opacity);
+    assert!((reparsed.presets[0].pressure_opacity.evaluate(0.5) - 1.0).abs() < 1e-4);
+
+    // 2. Imported ABR and SAI2 INI brushes export as "custom" license rather than claiming CC0-1.0.
+    let mut v1_abr = Vec::new();
+    v1_abr.extend_from_slice(&1u16.to_be_bytes());
+    v1_abr.extend_from_slice(&1u16.to_be_bytes());
+    v1_abr.extend_from_slice(&2u16.to_be_bytes());
+    let mut body = vec![0u8; 10];
+    body.extend_from_slice(&0i32.to_be_bytes());
+    body.extend_from_slice(&0i32.to_be_bytes());
+    body.extend_from_slice(&2i32.to_be_bytes());
+    body.extend_from_slice(&2i32.to_be_bytes());
+    body.extend_from_slice(&8i16.to_be_bytes());
+    body.push(0);
+    body.extend_from_slice(&[255, 128, 128, 255]);
+    v1_abr.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    v1_abr.extend_from_slice(&body);
+
+    let abr_res = parse_abr_bytes(&v1_abr, &AbrExtractOptions::default()).unwrap();
+    assert_eq!(abr_res.presets[0].license.as_deref(), Some("custom"));
+    let abr_pkg_json =
+        export_brush_package_with_assets("ImportedABR", &abr_res.presets, &[&abr_res.tips[0]], &[])
+            .unwrap();
+    let abr_pkg = parse_brush_package_json(&abr_pkg_json).unwrap();
+    assert_eq!(abr_pkg.package.license, "custom");
+
+    let sai2_ini = parse_sai2_brush_ini("type = pen\nsize = 12\n", "MySai2Pen", None).unwrap();
+    assert_eq!(sai2_ini.preset.license.as_deref(), Some("custom"));
+
+    // Explicit author license is still preserved verbatim.
+    let mut cc_by = BrushPreset::default_pen(10.0);
+    cc_by.license = Some("CC-BY-4.0".to_owned());
+    let cc_by_json = export_brush_package_with_assets("Attributed", &[cc_by], &[], &[]).unwrap();
+    let cc_by_pkg = parse_brush_package_json(&cc_by_json).unwrap();
+    assert_eq!(cc_by_pkg.package.license, "CC-BY-4.0");
+}
+
+#[test]
+fn m12_05_codex_round21_binary_vector_assets_curves_engine_and_mixed_license() {
+    use saier_brush::{
+        export_brush_package_with_assets, parse_brush_package_json,
+        rasterize_vector_strokes_to_tiles, BrushPackageError, MAX_BRUSH_ASSETS_PER_KIND,
+    };
+    use saier_scene::{
+        TileCoord, VectorPoint, VectorStroke, VectorStrokeStyle, VectorStrokeTexture,
+        VectorStrokeTip,
+    };
+    use std::sync::Arc;
+
+    // 1. Binary vector strokes keep custom bitmap tip shapes & custom paper textures with strictly binary alpha.
+    let mut ring_tip = vec![255u8; 8 * 8];
+    for y in 2..6 {
+        for x in 2..6 {
+            ring_tip[y * 8 + x] = 0;
+        }
+    }
+    let center_dot = vec![VectorPoint {
+        x: 32.0,
+        y: 32.0,
+        pressure: 1.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        corner: false,
+        ..Default::default()
+    }];
+    let mut tip_stroke = VectorStroke {
+        id: 1,
+        brush_preset_id: "binary_pen".to_owned(),
+        color: [0.0, 0.0, 0.0, 1.0],
+        width: 16.0,
+        opacity: Some(1.0),
+        points: Arc::new(center_dot),
+        style: Some(VectorStrokeStyle {
+            stamp_v2: true,
+            tip: Some(VectorStrokeTip::Bitmap {
+                width: 8,
+                height: 8,
+                alpha: Arc::new(ring_tip),
+            }),
+            ..Default::default()
+        }),
+    };
+    let tip_tiles = rasterize_vector_strokes_to_tiles(&[tip_stroke.clone()], false);
+    let tile = tip_tiles.get(&TileCoord { x: 0, y: 0 }).unwrap();
+    let px_at = |x: usize, y: usize| tile.as_pixels()[y * 256 + x][3];
+    assert_eq!(
+        px_at(32, 32),
+        0,
+        "hollow-center bitmap tip must keep center unfilled even in binary mode"
+    );
+    let mut opaque_count = 0usize;
+    for &px in tile.as_pixels() {
+        assert!(px[3] == 0 || px[3] == u16::MAX);
+        if px[3] == u16::MAX {
+            opaque_count += 1;
+        }
+    }
+    assert!(opaque_count > 0);
+
+    // Check binary vector texture modulation against plain binary_pen.
+    tip_stroke.style = Some(VectorStrokeStyle {
+        stamp_v2: true,
+        texture_strength: Some(1.0),
+        texture_scale: Some(1.0),
+        custom_texture: Some(VectorStrokeTexture {
+            width: 2,
+            height: 2,
+            alpha: Arc::new(vec![255, 0, 0, 255]),
+        }),
+        ..Default::default()
+    });
+    let mut plain_stroke = tip_stroke.clone();
+    plain_stroke.style = Some(VectorStrokeStyle {
+        stamp_v2: true,
+        ..Default::default()
+    });
+    let tex_tiles = rasterize_vector_strokes_to_tiles(&[tip_stroke], false);
+    let plain_tiles = rasterize_vector_strokes_to_tiles(&[plain_stroke], false);
+    let tex_tile = tex_tiles.get(&TileCoord { x: 0, y: 0 }).unwrap();
+    for &px in tex_tile.as_pixels() {
+        assert!(px[3] == 0 || px[3] == u16::MAX);
+    }
+    assert_ne!(
+        tex_tile.as_pixels(),
+        plain_tiles
+            .get(&TileCoord { x: 0, y: 0 })
+            .unwrap()
+            .as_pixels(),
+        "binary vector stroke must apply custom_texture modulation"
+    );
+
+    // 2. Explicit sizeCurve/opacityCurve are never overridden by shared pressureCurve points,
+    // and omitted minimum bounds clamp to curve ceiling.
+    let pkg_json = r#"{
+        "format": "saier.brush-package.v1",
+        "version": 1,
+        "packageId": "curves-and-roles",
+        "name": "Curves & Roles",
+        "presets": [
+            {
+                "id": "explicit-linear",
+                "name": "Explicit Linear",
+                "engine": "airbrush",
+                "tipId": "round-hard",
+                "size": 12,
+                "opacity": 1.0,
+                "spacing": 0.2,
+                "hardness": 0.8,
+                "pressureCurve": [
+                    { "x": 0.0, "y": 0.0 },
+                    { "x": 0.5, "y": 1.0 },
+                    { "x": 1.0, "y": 0.2 }
+                ],
+                "sizeCurve": "linear",
+                "opacityCurve": { "kind": "gamma", "gamma": 2.0, "max": 0.3 }
+            },
+            {
+                "id": "legacy-smudge",
+                "name": "Legacy Smudge",
+                "engine": "smudge",
+                "tipId": "round-soft",
+                "size": 18,
+                "opacity": 0.8,
+                "spacing": 0.15,
+                "hardness": 0.5,
+                "colorAmount": 0.0
+            },
+            {
+                "id": "legacy-wc",
+                "name": "Legacy WC",
+                "engine": "smudge",
+                "tipId": "round-soft",
+                "size": 18,
+                "opacity": 0.8,
+                "spacing": 0.15,
+                "hardness": 0.5,
+                "colorAmount": 0.4,
+                "wetEdge": 0.7
+            },
+            {
+                "id": "legacy-cal",
+                "name": "Legacy Cal",
+                "engine": "calligraphy",
+                "tipId": "round-hard",
+                "size": 14,
+                "opacity": 1.0,
+                "spacing": 0.15,
+                "hardness": 0.6
+            }
+        ]
+    }"#;
+    let parsed = parse_brush_package_json(pkg_json).unwrap();
+    let linear = &parsed.presets[0];
+    assert!(linear.pressure_size.points.is_none());
+    assert!((linear.pressure_size.gamma - 1.0).abs() < 1e-4);
+    assert!(linear.pressure_opacity.points.is_none());
+    assert!(linear.pressure_opacity.min <= 0.3 + 1e-6);
+    assert!((linear.pressure_opacity.max - 0.3).abs() < 1e-4);
+    assert_eq!(linear.tool_hint.as_deref(), Some("airbrush"));
+    assert_eq!(parsed.presets[1].tool_hint.as_deref(), Some("smudge"));
+    assert_eq!(parsed.presets[2].tool_hint.as_deref(), Some("watercolor"));
+    assert_eq!(parsed.presets[3].tool_hint.as_deref(), Some("calligraphy"));
+
+    let role_export = export_brush_package_with_assets("Roles", &parsed.presets, &[], &[]).unwrap();
+    let role_val: serde_json::Value = serde_json::from_str(&role_export).unwrap();
+    assert_eq!(role_val["presets"][0]["engine"].as_str(), Some("airbrush"));
+    assert_eq!(
+        role_val["presets"][3]["engine"].as_str(),
+        Some("calligraphy")
+    );
+
+    // 3. Mixed-license exports keep package license neutral "custom" and do not propagate CC0.
+    let mut cc0 = BrushPreset::default_pen(10.0);
+    cc0.id = "cc0-brush".to_owned();
+    cc0.license = Some("CC0-1.0".to_owned());
+    let mut unlicensed = BrushPreset::default_pen(10.0);
+    unlicensed.id = "unlicensed-brush".to_owned();
+    unlicensed.license = None;
+    let mixed_json =
+        export_brush_package_with_assets("MixedPack", &[cc0, unlicensed], &[], &[]).unwrap();
+    let reparsed_mixed = parse_brush_package_json(&mixed_json).unwrap();
+    assert_eq!(reparsed_mixed.package.license, "custom");
+    assert_eq!(
+        reparsed_mixed.presets[0].license.as_deref(),
+        Some("CC0-1.0")
+    );
+    assert_eq!(reparsed_mixed.presets[1].license.as_deref(), Some("custom"));
+
+    // 4. Import enforces MAX_BRUSH_ASSETS_PER_KIND on assets.tips.
+    let too_many_tips: Vec<serde_json::Value> = (0..=MAX_BRUSH_ASSETS_PER_KIND)
+        .map(|i| {
+            serde_json::json!({
+                "id": format!("t-{i}"),
+                "name": format!("T {i}"),
+                "kind": "tip",
+                "width": 1,
+                "height": 1,
+                "sha256": "0",
+                "encoding": "raw-gray8-base64",
+                "data": "/w=="
+            })
+        })
+        .collect();
+    let over_assets = serde_json::json!({
+        "format": "saier.brush-package.v1",
+        "version": 1,
+        "packageId": "over-assets",
+        "name": "Over Assets",
+        "license": "custom",
+        "presets": [{
+            "id": "p",
+            "name": "P",
+            "engine": "simple",
+            "tipId": "round-hard",
+            "size": 10,
+            "opacity": 1.0,
+            "spacing": 0.2,
+            "hardness": 0.9
+        }],
+        "assets": { "tips": too_many_tips }
+    });
+    assert!(matches!(
+        parse_brush_package_json(&over_assets.to_string()),
+        Err(BrushPackageError::PackageLimitExceeded(_))
+    ));
+}
+
+#[test]
+fn m12_05_codex_round22_ease_in_out_web_parity_and_smudge_defaults() {
+    use saier_brush::{export_brush_package_with_assets, parse_brush_package_json};
+
+    // 1. Named easing presets match @saier/core (`ease-in` == p^2, `ease-out` == 1 - (1 - p)^2,
+    // while `soft` == p^0.65 and `firm` == p^1.6 remain distinct).
+    let json = r#"{
+        "format": "saier.brush-package.v1",
+        "version": 1,
+        "packageId": "easing-parity",
+        "name": "Easing Parity",
+        "presets": [
+            {
+                "id": "p-ease-in",
+                "name": "Ease In",
+                "engine": "simple",
+                "tipId": "round-hard",
+                "size": 10,
+                "opacity": 1.0,
+                "spacing": 0.2,
+                "hardness": 0.9,
+                "minSizeRatio": 0.0,
+                "maxSizeRatio": 1.0,
+                "sizeCurve": "ease-in",
+                "opacityCurve": "ease-out",
+                "minOpacity": 0.0,
+                "maxOpacity": 1.0
+            },
+            {
+                "id": "p-soft-firm",
+                "name": "Soft Firm",
+                "engine": "simple",
+                "tipId": "round-hard",
+                "size": 10,
+                "opacity": 1.0,
+                "spacing": 0.2,
+                "hardness": 0.9,
+                "minSizeRatio": 0.0,
+                "maxSizeRatio": 1.0,
+                "sizeCurve": "soft",
+                "opacityCurve": "firm",
+                "minOpacity": 0.0,
+                "maxOpacity": 1.0
+            },
+            {
+                "id": "p-ease-out-gamma",
+                "name": "Ease Out Gamma",
+                "engine": "simple",
+                "tipId": "round-hard",
+                "size": 10,
+                "opacity": 1.0,
+                "spacing": 0.2,
+                "hardness": 0.9,
+                "sizeCurve": { "kind": "ease-out", "gamma": 2.0, "min": 0.0, "max": 1.0 }
+            },
+            {
+                "id": "p-smudge-default",
+                "name": "Smudge Default",
+                "engine": "smudge",
+                "tipId": "round-soft",
+                "size": 16,
+                "opacity": 0.8,
+                "spacing": 0.2,
+                "hardness": 0.5,
+                "colorAmount": 0.0
+            }
+        ]
+    }"#;
+    let parsed = parse_brush_package_json(json).unwrap();
+    let ease_p = &parsed.presets[0];
+    assert!((ease_p.pressure_size.evaluate(0.5) - 0.25).abs() < 1e-4);
+    assert!((ease_p.pressure_opacity.evaluate(0.5) - 0.75).abs() < 1e-4);
+    assert!((ease_p.pressure_opacity.evaluate(0.25) - 0.4375).abs() < 1e-4);
+
+    let sf_p = &parsed.presets[1];
+    assert!((sf_p.pressure_size.evaluate(0.5) - 0.5_f32.powf(0.65)).abs() < 1e-4);
+    assert!((sf_p.pressure_opacity.evaluate(0.5) - 0.5_f32.powf(1.6)).abs() < 1e-4);
+
+    let eg_p = &parsed.presets[2];
+    assert!(eg_p.pressure_size.ease_out);
+    assert!((eg_p.pressure_size.evaluate(0.5) - 0.75_f32.powf(2.0)).abs() < 1e-4);
+
+    let reexported = export_brush_package_with_assets(
+        "EaseOutExport",
+        &[ease_p.clone(), eg_p.clone()],
+        &[],
+        &[],
+    )
+    .unwrap();
+    let val: serde_json::Value = serde_json::from_str(&reexported).unwrap();
+    assert_eq!(val["presets"][0]["opacityCurve"].as_str(), Some("ease-out"));
+    assert_eq!(
+        val["presets"][1]["sizeCurve"]["kind"].as_str(),
+        Some("ease-out")
+    );
+    let reparsed = parse_brush_package_json(&reexported).unwrap();
+    assert_eq!(
+        reparsed.presets[0].pressure_opacity,
+        ease_p.pressure_opacity
+    );
+    assert_eq!(reparsed.presets[1].pressure_size, eg_p.pressure_size);
+
+    // 2. Legacy Web smudge preset omitting `blending`/`smudge` defaults blending to 1.0.
+    assert!((parsed.presets[3].blending - 1.0).abs() < 1e-4);
+}
+
+#[test]
+fn m12_05_codex_round25_smudge_zero_blending_survives_package_roundtrip() {
+    let mut preset = BrushPreset::default_sai2_smudge(14.0);
+    preset.id = "zero-blend-smudge".to_owned();
+    preset.name = "Zero Blend Smudge".to_owned();
+    preset.tool_hint = Some("smudge".to_owned());
+    preset.blending = 0.0;
+    preset.pressure_blending = 0.0;
+
+    let exported = saier_brush::export_brush_package_with_assets(
+        "ZeroBlendPack",
+        std::slice::from_ref(&preset),
+        &[],
+        &[],
+    )
+    .unwrap();
+    let val: serde_json::Value = serde_json::from_str(&exported).unwrap();
+    assert_eq!(val["presets"][0]["engine"].as_str(), Some("smudge"));
+    assert_eq!(val["presets"][0]["blending"].as_f64(), Some(0.0));
+
+    let reparsed = saier_brush::parse_brush_package_json(&exported).unwrap();
+    assert_eq!(reparsed.presets[0].tool_hint.as_deref(), Some("smudge"));
+    assert!(
+        reparsed.presets[0].blending.abs() < 1e-6,
+        "explicit zero blending must survive export/import roundtrip without reverting to 1.0, got {}",
+        reparsed.presets[0].blending
+    );
+}
+
+#[test]
+fn m12_05_codex_round29_abr_warns_on_truncated_samples() {
+    use saier_brush::{parse_abr_bytes, AbrExtractOptions};
+
+    let mut valid_v6_entry = vec![0u8; 47];
+    for v in [0i32, 0, 4, 4] {
+        valid_v6_entry.extend_from_slice(&v.to_be_bytes());
+    }
+    valid_v6_entry.extend_from_slice(&8i16.to_be_bytes());
+    valid_v6_entry.push(0); // uncompressed
+    valid_v6_entry.extend_from_slice(&[220u8; 16]);
+
+    let wrap_v6_samp = |samp_section: Vec<u8>, declared_len: Option<u32>| {
+        let mut abr = Vec::new();
+        abr.extend_from_slice(&6u16.to_be_bytes());
+        abr.extend_from_slice(&2u16.to_be_bytes());
+        abr.extend_from_slice(b"8BIMsamp");
+        abr.extend_from_slice(
+            &declared_len
+                .unwrap_or(samp_section.len() as u32)
+                .to_be_bytes(),
+        );
+        abr.extend_from_slice(&samp_section);
+        abr
+    };
+
+    // (a) Modern v6 valid sample #1 followed by truncated sample #2.
+    let mut samp_trunc = Vec::new();
+    samp_trunc.extend_from_slice(&(valid_v6_entry.len() as u32).to_be_bytes());
+    samp_trunc.extend_from_slice(&valid_v6_entry);
+    while samp_trunc.len() % 4 != 0 {
+        samp_trunc.push(0);
+    }
+    samp_trunc.extend_from_slice(&128u32.to_be_bytes());
+    samp_trunc.extend_from_slice(&[1u8; 10]);
+    let res_trunc = parse_abr_bytes(
+        &wrap_v6_samp(samp_trunc, None),
+        &AbrExtractOptions::default(),
+    )
+    .expect("valid sample #1 still decodes");
+    assert_eq!(res_trunc.tips.len(), 1);
+    assert!(
+        res_trunc
+            .warnings
+            .iter()
+            .any(|w| w.contains("truncated sample #2")),
+        "expected truncated sample warning, got {:?}",
+        res_trunc.warnings
+    );
+
+    // (b) Modern v6 valid sample #1 followed by zero-size sample #2.
+    let mut samp_zero = Vec::new();
+    samp_zero.extend_from_slice(&(valid_v6_entry.len() as u32).to_be_bytes());
+    samp_zero.extend_from_slice(&valid_v6_entry);
+    while samp_zero.len() % 4 != 0 {
+        samp_zero.push(0);
+    }
+    samp_zero.extend_from_slice(&0u32.to_be_bytes());
+    let res_zero = parse_abr_bytes(
+        &wrap_v6_samp(samp_zero, None),
+        &AbrExtractOptions::default(),
+    )
+    .expect("valid sample #1 still decodes");
+    assert_eq!(res_zero.tips.len(), 1);
+    assert!(
+        res_zero
+            .warnings
+            .iter()
+            .any(|w| w.contains("empty sample size")),
+        "expected zero-size sample warning, got {:?}",
+        res_zero.warnings
+    );
+
+    // (c) Modern v6 section header declares more bytes than file provides with cut-off length prefix.
+    let mut samp_sec_trunc = Vec::new();
+    samp_sec_trunc.extend_from_slice(&(valid_v6_entry.len() as u32).to_be_bytes());
+    samp_sec_trunc.extend_from_slice(&valid_v6_entry);
+    while samp_sec_trunc.len() % 4 != 0 {
+        samp_sec_trunc.push(0);
+    }
+    samp_sec_trunc.extend_from_slice(&[0u8, 128]);
+    let res_sec_trunc = parse_abr_bytes(
+        &wrap_v6_samp(
+            samp_sec_trunc.clone(),
+            Some((samp_sec_trunc.len() + 64) as u32),
+        ),
+        &AbrExtractOptions::default(),
+    )
+    .expect("valid sample #1 still decodes");
+    assert_eq!(res_sec_trunc.tips.len(), 1);
+    assert!(
+        res_sec_trunc
+            .warnings
+            .iter()
+            .any(|w| w.contains("truncated 8BIMsamp section")),
+        "expected truncated section warning, got {:?}",
+        res_sec_trunc.warnings
+    );
+
+    // (d) Legacy v1 valid brush #1 followed by truncated brush #2.
+    let mut abr_v1 = Vec::new();
+    abr_v1.extend_from_slice(&1u16.to_be_bytes());
+    abr_v1.extend_from_slice(&2u16.to_be_bytes());
+    let mut body1 = vec![0u8; 10];
+    for v in [0i32, 0, 4, 4] {
+        body1.extend_from_slice(&v.to_be_bytes());
+    }
+    body1.extend_from_slice(&8i16.to_be_bytes());
+    body1.push(0);
+    body1.extend_from_slice(&[200u8; 16]);
+    abr_v1.extend_from_slice(&2u16.to_be_bytes());
+    abr_v1.extend_from_slice(&(body1.len() as u32).to_be_bytes());
+    abr_v1.extend_from_slice(&body1);
+    abr_v1.extend_from_slice(&2u16.to_be_bytes());
+    abr_v1.extend_from_slice(&100u32.to_be_bytes());
+    abr_v1.extend_from_slice(&[0u8; 8]);
+    let res_v1 = parse_abr_bytes(&abr_v1, &AbrExtractOptions::default())
+        .expect("legacy v1 brush #1 still decodes");
+    assert_eq!(res_v1.tips.len(), 1);
+    assert!(
+        res_v1
+            .warnings
+            .iter()
+            .any(|w| w.contains("truncated entry #2")),
+        "expected legacy v1 truncation warning, got {:?}",
+        res_v1.warnings
+    );
+}
+
+#[test]
+fn m12_05_codex_round32_vector_eraser_preserves_untouched_catmull_rom_geometry() {
+    use saier_brush::{
+        erase_vector_strokes_along_segment, evaluate_vector_stroke_samples, join_vector_strokes,
+        transform_vector_stroke, VectorEraseMode,
+    };
+    use saier_scene::{VectorPoint, VectorStroke};
+    use std::sync::Arc;
+
+    let pt = |x: f32, y: f32| VectorPoint {
+        x,
+        y,
+        pressure: 1.0,
+        ..Default::default()
+    };
+    let mk = |id: u64, pts: Vec<VectorPoint>| VectorStroke {
+        id,
+        brush_preset_id: "pen".to_owned(),
+        color: [0.0, 0.0, 0.0, 1.0],
+        width: 2.0,
+        opacity: None,
+        style: None,
+        points: Arc::new(pts),
+    };
+
+    // 1. Wide 90-degree smooth bend where cutting span 2 `(200,0)->(200,200)` used to pull the
+    // untouched span 1 `(100,0)->(200,0)` midpoint off the curve by ~9+ px.
+    let bend = mk(
+        1,
+        vec![
+            pt(0.0, 0.0),
+            pt(100.0, 0.0),
+            pt(200.0, 0.0),
+            pt(200.0, 200.0),
+        ],
+    );
+    let orig_samples = evaluate_vector_stroke_samples(&bend.points, 6);
+    let mut next_id = 100;
+    let erased = erase_vector_strokes_along_segment(
+        &[bend],
+        [180.0, 140.0],
+        [220.0, 140.0],
+        6.0,
+        VectorEraseMode::Segment,
+        &mut next_id,
+    );
+    assert_eq!(erased.len(), 2);
+    assert!(!erased[0].points[0].corner);
+    assert!(!erased[0].points[1].corner);
+    assert!(!erased[0].points[2].corner);
+    let left_eval = evaluate_vector_stroke_samples(&erased[0].points, 6);
+    for (idx, orig_s) in orig_samples.iter().enumerate() {
+        if orig_s.x <= 200.0 && orig_s.y <= 0.0 + 1e-3 && idx <= 12 {
+            let min_d = left_eval
+                .iter()
+                .map(|p| (p.x - orig_s.x).hypot(p.y - orig_s.y))
+                .fold(f32::INFINITY, f32::min);
+            assert!(
+                min_d < 1e-3,
+                "untouched left bend sample {idx} ({}, {}) moved by {min_d}px",
+                orig_s.x,
+                orig_s.y
+            );
+        }
+    }
+
+    // 2. Cutting right next to `(200, 0)` (in sub_idx == 0) still keeps span 1 exact AND makes
+    // sure transform & join preserve virtual control offsets cleanly.
+    let bend2 = mk(
+        2,
+        vec![
+            pt(0.0, 0.0),
+            pt(100.0, 0.0),
+            pt(200.0, 0.0),
+            pt(200.0, 200.0),
+        ],
+    );
+    let cut_near_anchor = erase_vector_strokes_along_segment(
+        &[bend2],
+        [180.0, 12.0],
+        [220.0, 12.0],
+        6.0,
+        VectorEraseMode::Segment,
+        &mut next_id,
+    );
+    assert!(!cut_near_anchor.is_empty());
+    let cut_near_eval = evaluate_vector_stroke_samples(&cut_near_anchor[0].points, 6);
+    for (idx, orig_s) in orig_samples.iter().take(13).enumerate() {
+        let min_d = cut_near_eval
+            .iter()
+            .map(|p| (p.x - orig_s.x).hypot(p.y - orig_s.y))
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            min_d < 1e-3,
+            "near-anchor cut bent untouched left span at sample {idx}: {min_d}px"
+        );
+    }
+
+    // 3. Symmetric right-side untouched span when cutting span 0 `(0, 200) -> (0, 0)` on a 90-degree bend.
+    let rev_bend = mk(
+        3,
+        vec![pt(0.0, 200.0), pt(0.0, 0.0), pt(100.0, 0.0), pt(200.0, 0.0)],
+    );
+    let rev_orig = evaluate_vector_stroke_samples(&rev_bend.points, 6);
+    let rev_erased = erase_vector_strokes_along_segment(
+        &[rev_bend],
+        [-20.0, 140.0],
+        [20.0, 140.0],
+        6.0,
+        VectorEraseMode::Segment,
+        &mut next_id,
+    );
+    assert_eq!(rev_erased.len(), 2);
+    let rev_right_eval = evaluate_vector_stroke_samples(&rev_erased[1].points, 6);
+    for (idx, orig_s) in rev_orig.iter().enumerate().skip(6) {
+        let min_d = rev_right_eval
+            .iter()
+            .map(|p| (p.x - orig_s.x).hypot(p.y - orig_s.y))
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            min_d < 1e-3,
+            "untouched right bend sample {idx} ({}, {}) moved by {min_d}px",
+            orig_s.x,
+            orig_s.y
+        );
+    }
+
+    // 4. Cutting both outer spans on `[0,200]->[100,0]->[200,0]->[300,200]` keeps middle span
+    // `(100,0)->(200,0)` bit-accurate; and a 2-point curved slice `[P1(out), P2(in)]` preserves
+    // full Catmull-Rom curvature.
+    let four = mk(
+        4,
+        vec![
+            pt(0.0, 200.0),
+            pt(100.0, 0.0),
+            pt(200.0, 0.0),
+            pt(300.0, 200.0),
+        ],
+    );
+    let four_orig = evaluate_vector_stroke_samples(&four.points, 6);
+    let left_wiped = erase_vector_strokes_along_segment(
+        std::slice::from_ref(&four),
+        [-20.0, 140.0],
+        [40.0, 140.0],
+        70.0,
+        VectorEraseMode::Segment,
+        &mut next_id,
+    );
+    let both_wiped = erase_vector_strokes_along_segment(
+        &left_wiped,
+        [260.0, 140.0],
+        [320.0, 140.0],
+        70.0,
+        VectorEraseMode::Segment,
+        &mut next_id,
+    );
+    let middle_piece = both_wiped
+        .iter()
+        .find(|s| {
+            s.points
+                .iter()
+                .any(|p| (p.x - 100.0).abs() < 1e-3 && p.y.abs() < 1e-3)
+                && s.points
+                    .iter()
+                    .any(|p| (p.x - 200.0).abs() < 1e-3 && p.y.abs() < 1e-3)
+        })
+        .expect("middle surviving curved piece exists");
+    let mid_eval = evaluate_vector_stroke_samples(&middle_piece.points, 6);
+    for orig_s in &four_orig {
+        if orig_s.x >= 100.0 - 1e-3 && orig_s.x <= 200.0 + 1e-3 {
+            let min_d = mid_eval
+                .iter()
+                .map(|p| (p.x - orig_s.x).hypot(p.y - orig_s.y))
+                .fold(f32::INFINITY, f32::min);
+            assert!(
+                min_d < 1e-3,
+                "middle span sample ({}, {}) lost Catmull-Rom curvature: min_d={min_d}",
+                orig_s.x,
+                orig_s.y
+            );
+        }
+    }
+
+    let two_pt_curved = mk(
+        40,
+        vec![
+            VectorPoint {
+                out_ctrl_offset: Some([-100.0, 200.0]),
+                ..pt(100.0, 0.0)
+            },
+            VectorPoint {
+                in_ctrl_offset: Some([100.0, 200.0]),
+                ..pt(200.0, 0.0)
+            },
+        ],
+    );
+    let two_pt_eval = evaluate_vector_stroke_samples(&two_pt_curved.points, 6);
+    for orig_s in &four_orig {
+        if orig_s.x >= 100.0 - 1e-3 && orig_s.x <= 200.0 + 1e-3 {
+            let min_d = two_pt_eval
+                .iter()
+                .map(|p| (p.x - orig_s.x).hypot(p.y - orig_s.y))
+                .fold(f32::INFINITY, f32::min);
+            assert!(
+                min_d < 1e-3,
+                "2-point curved piece lost Catmull-Rom curvature at ({}, {}): {min_d}",
+                orig_s.x,
+                orig_s.y
+            );
+        }
+    }
+
+    // 5. Transform & reverse-join preserve transformed Catmull-Rom control offsets.
+    let origin = [150.0, 50.0];
+    let xformed = transform_vector_stroke(middle_piece, origin, 25.0, -10.0, 1.5, 0.75, 0.4);
+    let xformed_orig = transform_vector_stroke(&four, origin, 25.0, -10.0, 1.5, 0.75, 0.4);
+    let xformed_mid_eval = evaluate_vector_stroke_samples(&xformed.points, 6);
+    let xformed_orig_eval = evaluate_vector_stroke_samples(&xformed_orig.points, 6);
+    for orig_s in xformed_orig_eval.iter().skip(6).take(7) {
+        let min_d = xformed_mid_eval
+            .iter()
+            .map(|p| (p.x - orig_s.x).hypot(p.y - orig_s.y))
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            min_d < 1e-3,
+            "transformed middle curve drifted by {min_d}px"
+        );
+    }
+
+    let joined_rev = join_vector_strokes(
+        &erased[0],
+        false,
+        &mk(99, vec![pt(0.0, 0.0), pt(-80.0, 40.0)]),
+        false,
+    );
+    assert!(joined_rev.points.iter().all(|p| {
+        p.in_ctrl_offset
+            .is_none_or(|o| o[0].is_finite() && o[1].is_finite())
+            && p.out_ctrl_offset
+                .is_none_or(|o| o[0].is_finite() && o[1].is_finite())
+    }));
+}
+
+#[test]
+fn m12_05_codex_round32_export_wet_brush_preserves_explicit_zero_dilution_and_persistence() {
+    use saier_brush::{export_brush_package_with_assets, parse_brush_package_json, BrushPreset};
+
+    let mut dry_wet = BrushPreset::default_watercolor(12.0);
+    dry_wet.id = "zero-wet-wc".to_owned();
+    dry_wet.name = "Zero Wet WC".to_owned();
+    dry_wet.blending = 0.5;
+    dry_wet.color_amount = 0.5;
+    dry_wet.dilution = 0.0;
+    dry_wet.persistence = 0.0;
+
+    let mut pressure_only = BrushPreset::default_pen(10.0);
+    pressure_only.id = "zero-pblend-smudge".to_owned();
+    pressure_only.name = "Pressure Smudge Only".to_owned();
+    pressure_only.blending = 0.0;
+    pressure_only.smudge = 0.0;
+    pressure_only.pressure_blending = 0.7;
+    pressure_only.dilution = 0.0;
+    pressure_only.persistence = 0.0;
+
+    let blur = BrushPreset::default_sai2_blur(14.0);
+
+    let json = export_brush_package_with_assets(
+        "ExplicitZeroWetPack",
+        &[dry_wet, pressure_only, blur],
+        &[],
+        &[],
+    )
+    .expect("export succeeds");
+    let raw: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+    let presets_json = raw["presets"].as_array().expect("presets array");
+
+    assert_eq!(presets_json[0]["engine"].as_str(), Some("smudge"));
+    assert_eq!(presets_json[0]["dilution"].as_f64(), Some(0.0));
+    assert_eq!(presets_json[0]["persistence"].as_f64(), Some(0.0));
+
+    assert_eq!(presets_json[1]["engine"].as_str(), Some("smudge"));
+    assert_eq!(presets_json[1]["dilution"].as_f64(), Some(0.0));
+    assert_eq!(presets_json[1]["persistence"].as_f64(), Some(0.0));
+    assert_eq!(presets_json[1]["blending"].as_f64(), Some(0.0));
+
+    assert_eq!(presets_json[2]["engine"].as_str(), Some("smudge"));
+    assert_eq!(presets_json[2]["toolHint"].as_str(), Some("blur"));
+    assert!(presets_json[2]["dilution"].is_null());
+    assert!(presets_json[2]["persistence"].is_null());
+    assert!(presets_json[2].get("blending").is_none());
+
+    let parsed = parse_brush_package_json(&json).expect("reparse succeeds");
+    assert_eq!(parsed.presets[0].dilution, 0.0);
+    assert_eq!(parsed.presets[0].persistence, 0.0);
+    assert_eq!(parsed.presets[1].dilution, 0.0);
+    assert_eq!(parsed.presets[1].persistence, 0.0);
+    assert_eq!(parsed.presets[1].blending, 0.0);
+    assert_eq!(parsed.presets[1].pressure_blending, 0.7);
+}
+
+#[test]
+fn m12_05_codex_round33_oversized_point_curve_resamples_full_pressure_domain() {
+    use saier_brush::parse_brush_package_json;
+
+    let size_pts: Vec<serde_json::Value> = (0..1024)
+        .map(|i| {
+            let p = i as f32 / 1023.0;
+            serde_json::json!({ "x": p, "y": p })
+        })
+        .collect();
+    let opacity_pts: Vec<serde_json::Value> = (0..1024)
+        .map(|i| {
+            let p = i as f32 / 1023.0;
+            let y = (1.0 - (p - 0.75).abs() * 4.0).clamp(0.1, 1.0);
+            serde_json::json!({ "x": p, "y": y })
+        })
+        .collect();
+
+    let pkg_json = serde_json::json!({
+        "format": "saier.brush-package.v1",
+        "version": 1,
+        "packageId": "oversized-curve-pkg",
+        "name": "Oversized Curve Pack",
+        "license": "CC0-1.0",
+        "presets": [{
+            "id": "curve-1024",
+            "name": "Curve 1024",
+            "engine": "simple",
+            "tipId": "round-hard",
+            "size": 12.0,
+            "opacity": 1.0,
+            "spacing": 0.25,
+            "hardness": 1.0,
+            "sizeCurve": size_pts,
+            "opacityCurve": opacity_pts
+        }]
+    })
+    .to_string();
+
+    let parsed = parse_brush_package_json(&pkg_json).expect("oversized curve package parses");
+    let preset = &parsed.presets[0];
+    let s_pts = preset.pressure_size.points.as_ref().expect("size points");
+    let o_pts = preset
+        .pressure_opacity
+        .points
+        .as_ref()
+        .expect("opacity points");
+    assert_eq!(s_pts.len(), 256);
+    assert_eq!(o_pts.len(), 256);
+    assert_eq!(s_pts[0], [0.0, 0.0]);
+    assert_eq!(s_pts[255], [1.0, 1.0]);
+
+    for p in [0.0_f32, 0.25, 0.5, 0.75, 1.0] {
+        let out = preset.pressure_size.evaluate(p);
+        assert!(
+            (out - p).abs() < 1e-2,
+            "linear 1024-pt curve must evaluate across full domain at p={p}: got {out}"
+        );
+    }
+    let peak = preset.pressure_opacity.evaluate(0.75);
+    assert!(
+        peak > 0.98,
+        "peak at p=0.75 must be preserved after downsampling: got {peak}"
+    );
+}
+
+#[test]
+fn m12_05_codex_round34_smudge_default_color_amount_and_piecewise_gamma_export() {
+    use saier_brush::{
+        export_single_preset_package, parse_brush_package_json, BrushPreset, PressureCurve,
+    };
+
+    // 1. Omitted `colorAmount` on `engine: "smudge"` defaults to 0.0 (not 1.0) and exports cleanly.
+    let smudge_pkg = serde_json::json!({
+        "format": "saier.brush-package.v1",
+        "version": 1,
+        "packageId": "smudge-default-load",
+        "name": "Smudge Default Load",
+        "license": "CC0-1.0",
+        "presets": [
+            {
+                "id": "smudge-omitted",
+                "name": "Pure Smudge",
+                "engine": "smudge",
+                "tipId": "round-soft",
+                "size": 16.0,
+                "opacity": 1.0,
+                "spacing": 0.25,
+                "hardness": 0.5
+            },
+            {
+                "id": "smudge-explicit",
+                "name": "Paint Mix",
+                "engine": "smudge",
+                "tipId": "round-soft",
+                "size": 16.0,
+                "opacity": 1.0,
+                "spacing": 0.25,
+                "hardness": 0.5,
+                "colorAmount": 0.4
+            },
+            {
+                "id": "simple-omitted",
+                "name": "Simple Pen",
+                "engine": "simple",
+                "tipId": "round-hard",
+                "size": 8.0,
+                "opacity": 1.0,
+                "spacing": 0.2,
+                "hardness": 1.0
+            }
+        ]
+    })
+    .to_string();
+
+    let parsed = parse_brush_package_json(&smudge_pkg).expect("package parses");
+    assert_eq!(parsed.presets[0].tool_hint.as_deref(), Some("smudge"));
+    assert_eq!(parsed.presets[0].color_amount, 0.0);
+    assert!((parsed.presets[1].color_amount - 0.4).abs() < 1e-6);
+    assert_eq!(parsed.presets[2].color_amount, 1.0);
+
+    let reexported = export_single_preset_package(&parsed.presets[0], None).unwrap();
+    let val: serde_json::Value = serde_json::from_str(&reexported).unwrap();
+    assert_eq!(val["presets"][0]["engine"].as_str(), Some("smudge"));
+    assert_eq!(val["presets"][0]["colorAmount"].as_f64(), Some(0.0));
+
+    // 2. Non-unit `gamma` combined with piecewise `points` must bake gamma cleanly on export.
+    let cases = [
+        (2.0_f32, vec![[0.0, 0.0], [1.0, 1.0]]),
+        (2.0_f32, vec![[0.0, 0.0], [0.25, 0.8], [1.0, 1.0]]),
+        (0.25_f32, vec![[0.0, 0.0], [1.0, 1.0]]),
+    ];
+    for (gamma, points) in cases {
+        let mut preset = BrushPreset::default_pen(10.0);
+        preset.pressure_size = PressureCurve {
+            gamma,
+            min: 0.0,
+            max: 1.0,
+            s_curve: false,
+            ease_out: false,
+            points: Some(points),
+        };
+        let exported = export_single_preset_package(&preset, None).expect("export succeeds");
+        let reimported = parse_brush_package_json(&exported).expect("reimport succeeds");
+        let rep = &reimported.presets[0];
+        let rep_pts = rep
+            .pressure_size
+            .points
+            .as_ref()
+            .expect("piecewise points preserved");
+        assert!(
+            rep_pts.len() <= 256,
+            "baked curve length must be <= 256, got {}",
+            rep_pts.len()
+        );
+        for p in [0.0_f32, 0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0] {
+            let expected = preset.pressure_size.evaluate(p);
+            let actual = rep.pressure_size.evaluate(p);
+            assert!(
+                (actual - expected).abs() < 0.01,
+                "gamma={gamma} mismatch at p={p}: expected={expected}, actual={actual}"
+            );
+        }
+    }
+}
+
+#[test]
+fn m12_05_codex_round35_sai2_none_texture_explicit_zero_blending_and_relative_sibling_assets() {
+    use saier_brush::{
+        export_single_preset_package, parse_brush_package_json, parse_sai2_brush_ini,
+        resolve_sai2_asset_relative_path, BrushPreset, BrushTextureKind,
+    };
+    use std::path::Path;
+
+    // 1. SAI2 Pencil with Texture=None (and after prior Texture=) clears inherited PaperGrain & ref.
+    let ini_override = "\
+        Name=Clean Pencil\n\
+        Type=Pencil\n\
+        Diameter=8.0\n\
+        Texture=grain.bmp\n\
+        Texture=None\n\
+        TextureDepth=50\n\
+        elemap=tip.bmp\n\
+        elemap=None\n";
+    let parsed_override =
+        parse_sai2_brush_ini(ini_override, "Clean Pencil", None).expect("ini parses");
+    assert_eq!(parsed_override.texture_asset_ref, None);
+    assert_eq!(parsed_override.tip_asset_ref, None);
+    assert_eq!(parsed_override.preset.texture_kind, BrushTextureKind::None);
+    assert_eq!(parsed_override.preset.texture_id, None);
+    assert_eq!(parsed_override.preset.texture_strength, 0.0);
+
+    let ini_only_none = "Name=NoTex Pencil\nType=Pencil\nDiameter=6.0\nTexture=None\n";
+    let parsed_only_none =
+        parse_sai2_brush_ini(ini_only_none, "NoTex Pencil", None).expect("ini parses");
+    assert_eq!(parsed_only_none.texture_asset_ref, None);
+    assert_eq!(parsed_only_none.preset.texture_kind, BrushTextureKind::None);
+    assert_eq!(parsed_only_none.preset.texture_strength, 0.0);
+
+    // 2. Explicit zero `blending` is preserved on export & reimport even when `smudge` is nonzero,
+    // while `default_sai2_blur` keeps `blending` omitted.
+    let zero_blend_pkg = serde_json::json!({
+        "format": "saier.brush-package.v1",
+        "version": 1,
+        "packageId": "pkg-r35-zero-blend",
+        "name": "Zero Blend",
+        "license": "CC0-1.0",
+        "presets": [{
+            "id": "zero-blend-smudge",
+            "name": "Zero Blend With Legacy Smudge",
+            "engine": "smudge",
+            "tipId": "round-soft",
+            "size": 16.0,
+            "opacity": 1.0,
+            "spacing": 0.25,
+            "hardness": 0.5,
+            "smudge": 0.8,
+            "blending": 0.0,
+            "dilution": 0.0,
+            "persistence": 0.8
+        }]
+    })
+    .to_string();
+    let p_in = parse_brush_package_json(&zero_blend_pkg).expect("parses");
+    assert_eq!(p_in.presets[0].smudge, 0.8);
+    assert_eq!(p_in.presets[0].blending, 0.0);
+    let exported = export_single_preset_package(&p_in.presets[0], None).unwrap();
+    let exported_val: serde_json::Value = serde_json::from_str(&exported).unwrap();
+    assert_eq!(exported_val["presets"][0]["blending"].as_f64(), Some(0.0));
+    let p_reimported = parse_brush_package_json(&exported).expect("reparses");
+    assert_eq!(p_reimported.presets[0].blending, 0.0);
+    assert_eq!(p_reimported.presets[0].smudge, 0.8);
+
+    let blur_exported =
+        export_single_preset_package(&BrushPreset::default_sai2_blur(12.0), None).unwrap();
+    let blur_val: serde_json::Value = serde_json::from_str(&blur_exported).unwrap();
+    assert!(blur_val["presets"][0].get("blending").is_none());
+
+    // 3. Single-component relative `base_dir` (`"src"`, whose `parent()` is `""`) resolves sibling `tests/brush_tests.rs`.
+    let rel_base = Path::new("src");
+    assert_eq!(rel_base.parent(), Some(Path::new("")));
+    let resolved = resolve_sai2_asset_relative_path(rel_base, "brush_tests.rs", &["tests"])
+        .expect("single-component relative dir resolves sibling directory");
+    assert!(resolved.ends_with(Path::new("tests").join("brush_tests.rs")));
+}
+
+#[test]
+fn m12_05_codex_round36_watercolor_default_blending_binary_hint_and_unrelated_ini_rejection() {
+    use saier_brush::{
+        export_single_preset_package, parse_brush_package_json, parse_sai2_brush_ini,
+        Sai2BrushError,
+    };
+
+    // 1. Watercolor inferred from `engine: "smudge"` + `colorAmount: 0.4` (no smudge/blending)
+    // defaults `blending = 1.0` so wet mixing and `engine: "smudge"` survive round-trip.
+    let wc_pkg = serde_json::json!({
+        "format": "saier.brush-package.v1",
+        "version": 1,
+        "packageId": "pkg-r36-wc",
+        "name": "Wet Watercolor",
+        "license": "CC0-1.0",
+        "presets": [
+            {
+                "id": "wc-default-blend",
+                "name": "WC Default Blend",
+                "engine": "smudge",
+                "tipId": "round-soft",
+                "size": 16.0,
+                "opacity": 1.0,
+                "spacing": 0.25,
+                "hardness": 0.5,
+                "colorAmount": 0.4
+            },
+            {
+                "id": "wc-zero-blend",
+                "name": "WC Explicit Zero Blend",
+                "engine": "smudge",
+                "tipId": "round-soft",
+                "size": 16.0,
+                "opacity": 1.0,
+                "spacing": 0.25,
+                "hardness": 0.5,
+                "colorAmount": 0.4,
+                "blending": 0.0
+            }
+        ]
+    })
+    .to_string();
+
+    let parsed_wc = parse_brush_package_json(&wc_pkg).expect("wc package parses");
+    assert_eq!(
+        parsed_wc.presets[0].tool_hint.as_deref(),
+        Some("watercolor")
+    );
+    assert_eq!(parsed_wc.presets[0].blending, 1.0);
+    assert_eq!(parsed_wc.presets[1].blending, 0.0);
+
+    let reexported = export_single_preset_package(&parsed_wc.presets[0], None).unwrap();
+    let val: serde_json::Value = serde_json::from_str(&reexported).unwrap();
+    assert_eq!(val["presets"][0]["engine"].as_str(), Some("smudge"));
+    assert_eq!(val["presets"][0]["blending"].as_f64(), Some(1.0));
+
+    // 2. Binary `toolHint` implies `binary_mode: true` when `binaryMode` is omitted,
+    // while explicit `"binaryMode": false` still overrides.
+    let bin_pkg = serde_json::json!({
+        "format": "saier.brush-package.v1",
+        "version": 1,
+        "packageId": "pkg-r36-bin-hint",
+        "name": "Binary Hint Pack",
+        "license": "CC0-1.0",
+        "presets": [
+            {
+                "id": "custom-ink-nib",
+                "name": "Custom Ink Nib",
+                "engine": "simple",
+                "toolHint": "binary_pen",
+                "tipId": "round-hard",
+                "size": 4.0,
+                "opacity": 1.0,
+                "spacing": 0.25,
+                "hardness": 1.0
+            },
+            {
+                "id": "custom-soft-nib",
+                "name": "Custom Soft Nib",
+                "engine": "simple",
+                "toolHint": "binary_pen",
+                "binaryMode": false,
+                "tipId": "round-hard",
+                "size": 4.0,
+                "opacity": 1.0,
+                "spacing": 0.25,
+                "hardness": 1.0
+            }
+        ]
+    })
+    .to_string();
+    let parsed_bin = parse_brush_package_json(&bin_pkg).expect("bin hint pkg parses");
+    assert!(parsed_bin.presets[0].binary_mode);
+    assert!(!parsed_bin.presets[1].binary_mode);
+
+    // 3. Unrelated `.ini` files lacking recognized brush type or brush parameters are rejected.
+    let unrelated_a = "[Application]\nName=Example\nGroup=Misc\nType=Desktop\n";
+    let unrelated_b = "[Settings]\nTitle=Config\nCategory=General\n";
+    assert!(matches!(
+        parse_sai2_brush_ini(unrelated_a, "Example", None),
+        Err(Sai2BrushError::InvalidIni(_))
+    ));
+    assert!(matches!(
+        parse_sai2_brush_ini(unrelated_b, "Config", None),
+        Err(Sai2BrushError::InvalidIni(_))
+    ));
+}
+
+#[test]
+fn m12_05_codex_round37_vector_stamp_v2_preserves_05px_width_over_preset_floor() {
+    use saier_brush::preset_for_vector_stroke;
+    use saier_scene::{VectorPoint, VectorStroke, VectorStrokeStyle};
+
+    for preset_id in ["sai2_marker", "airbrush", "watercolor"] {
+        let stroke_v2 = VectorStroke {
+            id: 1,
+            brush_preset_id: preset_id.to_owned(),
+            color: [0.0, 0.0, 0.0, 1.0],
+            width: 1.0,
+            opacity: Some(1.0),
+            style: Some(VectorStrokeStyle {
+                stamp_v2: true,
+                ..Default::default()
+            }),
+            points: vec![
+                VectorPoint {
+                    x: 10.0,
+                    y: 10.0,
+                    pressure: 1.0,
+                    ..Default::default()
+                },
+                VectorPoint {
+                    x: 20.0,
+                    y: 10.0,
+                    pressure: 1.0,
+                    ..Default::default()
+                },
+            ]
+            .into(),
+        };
+        let p_v2 = preset_for_vector_stroke(&stroke_v2);
+        assert!(
+            (p_v2.base_radius - 0.5).abs() < 1e-6,
+            "stamp_v2 vector stroke for {preset_id} width=1.0 must have base_radius=0.5, got {}",
+            p_v2.base_radius
+        );
+    }
+
+    let legacy_airbrush = VectorStroke {
+        id: 2,
+        brush_preset_id: "airbrush".to_owned(),
+        color: [0.0, 0.0, 0.0, 1.0],
+        width: 1.0,
+        opacity: Some(1.0),
+        style: None,
+        points: vec![VectorPoint {
+            x: 10.0,
+            y: 10.0,
+            pressure: 1.0,
+            ..Default::default()
+        }]
+        .into(),
+    };
+    let p_legacy = preset_for_vector_stroke(&legacy_airbrush);
+    assert!(p_legacy.legacy_dab_radius);
+    assert!((p_legacy.base_radius - 1.0).abs() < 1e-6);
 }

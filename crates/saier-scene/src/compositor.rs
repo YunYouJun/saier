@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::color::{encoded_to_linear_gamut, linear_to_encoded_gamut};
-use crate::node::{AdjustmentSpec, NodeContent, SceneNode};
+use crate::node::{clamp_watercolor_fringe_radius, AdjustmentSpec, NodeContent, SceneNode};
 use crate::snapshot::DocumentSnapshot;
 use crate::tile::{
     linear_to_srgb_encoder, linear_to_srgb_f32, srgb_to_linear_f32, srgb_u8_to_linear, u16_to_f32,
@@ -812,6 +812,22 @@ fn blend_tiles_normal_onto_roi<T: TileSource>(
     }
 }
 
+/// Renders `node` (raster, vector, text, or nested group) into premultiplied linear RGBA
+/// for `roi`, forcing `visible = true` and disabling `node`'s own layer mask so exporters
+/// such as PSD can write the mask plane separately without baking it twice.
+#[must_use]
+pub fn composite_node_linear_unmasked_roi<T: TileSource>(
+    snapshot: &DocumentSnapshot,
+    pool: &T,
+    node: &SceneNode,
+    roi: RectU32,
+) -> Vec<[f32; 4]> {
+    let mut unmasked = node.clone();
+    unmasked.visible = true;
+    unmasked.mask_enabled = false;
+    render_node_linear(snapshot, pool, &unmasked, roi, None, None, None)
+}
+
 fn render_node_linear<T: TileSource>(
     snapshot: &DocumentSnapshot,
     pool: &T,
@@ -829,8 +845,9 @@ fn render_node_linear<T: TileSource>(
     // Read through the same transforms, child stack and live overrides on both
     // sides of a tile or parallel band. Only the canvas edge clamps neighbours.
     let fringe = node.watercolor_fringe > 0.001;
+    let fringe_radius = clamp_watercolor_fringe_radius(node.watercolor_fringe_radius);
     let sample_roi = if fringe {
-        roi.with_pixel_border(snapshot.canvas_size)
+        roi.with_pixel_margin(fringe_radius.ceil() as u32, snapshot.canvas_size)
     } else {
         roi
     };
@@ -872,7 +889,13 @@ fn render_node_linear<T: TileSource>(
     }
 
     if fringe {
-        apply_watercolor_fringe(&mut buf, sample_roi, roi, node.watercolor_fringe.min(1.0));
+        apply_watercolor_fringe_to_linear_buffer(
+            &mut buf,
+            sample_roi,
+            roi,
+            node.watercolor_fringe.clamp(0.0, 1.0),
+            fringe_radius,
+        );
     }
 
     if let Some(tex) = &node.paper_texture {
@@ -1457,7 +1480,15 @@ pub fn sample_layer_paper_texture_factor(
             let weave = 0.5 * weave_x + 0.5 * weave_y;
             0.6 * weave + 0.4 * smooth_noise(gx, gy, seed)
         }
-        "noise" => hash2(doc_x, doc_y, seed),
+        "noise" => {
+            if (scale - 1.0).abs() <= 1e-4 {
+                hash2(doc_x, doc_y, seed)
+            } else {
+                let sx = ((doc_x as f32) / scale).floor() as i32;
+                let sy = ((doc_y as f32) / scale).floor() as i32;
+                hash2(sx, sy, seed)
+            }
+        }
         _ => 0.65 * smooth_noise(gx, gy, seed) + 0.35 * smooth_noise(gx * 2.2, gy * 2.2, seed + 19),
     };
     (1.0 - strength * 0.55 * (1.0 - grain)).clamp(0.15, 1.0)
@@ -1491,38 +1522,125 @@ fn apply_layer_paper_texture(
     }
 }
 
-fn apply_watercolor_fringe(buf: &mut Vec<[f32; 4]>, sampled: RectU32, roi: RectU32, fringe: f32) {
-    let stride = sampled.width as usize;
-    let x0 = (roi.x - sampled.x) as usize;
-    let y0 = (roi.y - sampled.y) as usize;
+const MAX_WATERCOLOR_FRINGE_KERNEL_RADIUS: usize = 15;
+
+#[inline]
+fn build_watercolor_fringe_kernel(
+    radius: f32,
+) -> (usize, [f32; MAX_WATERCOLOR_FRINGE_KERNEL_RADIUS + 1], f32) {
+    let radius = clamp_watercolor_fringe_radius(radius);
+    let r = (radius.ceil() as usize).clamp(1, MAX_WATERCOLOR_FRINGE_KERNEL_RADIUS);
+    let sigma = (radius * 0.45).max(0.45);
+    let inv_2s2 = -0.5 / (sigma * sigma);
+    let mut w = [0.0_f32; MAX_WATERCOLOR_FRINGE_KERNEL_RADIUS + 1];
+    w[0] = 1.0;
+    let mut sum = 1.0_f32;
+    for (k, slot) in w.iter_mut().enumerate().take(r + 1).skip(1) {
+        let d = k as f32;
+        let v = (d * d * inv_2s2).exp();
+        *slot = v;
+        sum += 2.0 * v;
+    }
+    let inv_sum = 1.0 / sum;
+    for slot in w.iter_mut().take(r + 1) {
+        *slot *= inv_sum;
+    }
+    let half_mass = (0.5 * (1.0 - w[0])).max(1e-4);
+    (r, w, half_mass)
+}
+
+#[inline]
+fn concentrate_fringe_channel(c_lin: f32, t: f32) -> f32 {
+    let c_clamped = c_lin.clamp(0.0, 1.0);
+    let enc = linear_to_srgb_f32(c_clamped);
+    // Beer-Lambert pigment concentration: blend gentle neutral absorption (enc * 0.62) with
+    // self-multiply chroma concentration (enc * enc * 0.88) so bright/skin tones deepen richly
+    // without turning muddy gray.
+    let conc_enc = enc * 0.62 * 0.32 + (enc * enc) * 0.88 * 0.68;
+    let out_enc = enc + (conc_enc - enc) * t;
+    let out_lin = srgb_to_linear_f32(out_enc.clamp(0.0, 1.0));
+    if c_lin > 1.0 {
+        out_lin * c_lin
+    } else {
+        out_lin
+    }
+}
+
+/// Applies radial pigment-concentrating watercolor fringe to a premultiplied linear RGBA buffer
+/// sampled over `sampled` and crops it in-place to `roi`.
+pub fn apply_watercolor_fringe_to_linear_buffer(
+    buf: &mut Vec<[f32; 4]>,
+    sampled: RectU32,
+    roi: RectU32,
+    fringe: f32,
+    radius: f32,
+) {
     let width = roi.width as usize;
     let height = roi.height as usize;
-    let strength = fringe * 0.65;
-    // Alpha is immutable during shading. Read it in place instead of allocating
-    // a second full-size plane, even for a single-pixel navigator sample.
-    for y in y0..y0 + height {
-        let up = y.saturating_sub(1) * stride;
-        let down = (y + 1).min(sampled.height as usize - 1) * stride;
-        let row = y * stride;
-        for x in x0..x0 + width {
-            let idx = row + x;
-            let a = buf[idx][3];
-            if a <= 1e-4 {
-                continue;
+    if width == 0 || height == 0 || sampled.width == 0 || sampled.height == 0 {
+        buf.clear();
+        return;
+    }
+    let stride = sampled.width as usize;
+    let sampled_h = sampled.height as usize;
+    let x0 = roi.x.saturating_sub(sampled.x) as usize;
+    let y0 = roi.y.saturating_sub(sampled.y) as usize;
+    if x0 + width > stride || y0 + height > sampled_h || buf.len() < stride * sampled_h {
+        return;
+    }
+
+    let fringe = fringe.clamp(0.0, 1.0);
+    if fringe > 1e-4 && buf.iter().any(|px| px[3] > 1e-4) {
+        let (r, w, half_mass) = build_watercolor_fringe_kernel(radius);
+        // Pass 1: horizontal 1D Gaussian blur over alpha (only `roi.width` columns needed).
+        let mut h_blur = vec![0.0_f32; sampled_h * width];
+        for sy in 0..sampled_h {
+            let src_row = sy * stride;
+            let dst_row = sy * width;
+            for dx in 0..width {
+                let sx = x0 + dx;
+                let mut sum = w[0] * buf[src_row + sx][3];
+                for (k, &wk) in w.iter().enumerate().take(r + 1).skip(1) {
+                    let left = buf[src_row + sx.saturating_sub(k)][3];
+                    let right = buf[src_row + (sx + k).min(stride - 1)][3];
+                    sum += wk * (left + right);
+                }
+                h_blur[dst_row + dx] = sum;
             }
-            let neighbor_min = buf[row + x.saturating_sub(1)][3]
-                .min(buf[row + (x + 1).min(stride - 1)][3])
-                .min(buf[up + x][3])
-                .min(buf[down + x][3]);
-            let edge = (a - neighbor_min).clamp(0.0, 1.0);
-            if edge > 1e-4 {
-                let darken = (1.0 - edge * strength).clamp(0.25, 1.0);
-                buf[idx][0] *= darken;
-                buf[idx][1] *= darken;
-                buf[idx][2] *= darken;
+        }
+
+        // Pass 2: vertical 1D Gaussian blur + Beer-Lambert pigment-concentrating edge shade.
+        for dy in 0..height {
+            let sy = y0 + dy;
+            let row = sy * stride;
+            for dx in 0..width {
+                let sx = x0 + dx;
+                let idx = row + sx;
+                let a = buf[idx][3];
+                if a <= 1e-4 {
+                    continue;
+                }
+                let mut blur_a = w[0] * h_blur[sy * width + dx];
+                for (k, &wk) in w.iter().enumerate().take(r + 1).skip(1) {
+                    let up = h_blur[sy.saturating_sub(k) * width + dx];
+                    let down = h_blur[(sy + k).min(sampled_h - 1) * width + dx];
+                    blur_a += wk * (up + down);
+                }
+                let edge = ((a - blur_a) / half_mass).clamp(0.0, 1.0);
+                let t = (edge * fringe).clamp(0.0, 1.0);
+                if t > 1e-4 {
+                    let inv_a = 1.0 / a;
+                    let lr = (buf[idx][0] * inv_a).max(0.0);
+                    let lg = (buf[idx][1] * inv_a).max(0.0);
+                    let lb = (buf[idx][2] * inv_a).max(0.0);
+                    buf[idx][0] = concentrate_fringe_channel(lr, t) * a;
+                    buf[idx][1] = concentrate_fringe_channel(lg, t) * a;
+                    buf[idx][2] = concentrate_fringe_channel(lb, t) * a;
+                }
             }
         }
     }
+
     if sampled != roi {
         for y in 0..height {
             let start = (y0 + y) * stride + x0;

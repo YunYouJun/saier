@@ -1,4 +1,5 @@
 import AppKit
+import CSaierStudioFFI
 import SwiftUI
 
 @main
@@ -91,7 +92,7 @@ private struct WorkspaceCommands: Commands {
             Button(OperationAssistantView.title(isZh: isZh)) {
                 model?.showOperationAssistant = true
             }
-            .keyboardShortcut("k", modifiers: [.command])
+            .optionalKeyboardShortcut(SaierMenuShortcuts.resolvedStaticShortcut(code: "k", key: "k", modifiers: [.command], exportPsdShortcut: snap.exportPsdShortcut))
             .disabled(model == nil)
         }
     }
@@ -101,12 +102,12 @@ private struct WorkspaceCommands: Commands {
             Button(L10n.pick(isZh, "新建文档窗口", "New Document Window")) {
                 openWindow(id: "workspace")
             }
-            .keyboardShortcut("n", modifiers: [.command])
+            .optionalKeyboardShortcut(SaierMenuShortcuts.resolvedStaticShortcut(code: "n", key: "n", modifiers: [.command], exportPsdShortcut: snap.exportPsdShortcut))
 
             Button(L10n.pick(isZh, "新建画布标签 (2048×2048)", "New Tab (2048×2048)")) {
                 model?.newDocumentTab(width: 2048, height: 2048)
             }
-            .keyboardShortcut("t", modifiers: [.command])
+            .optionalKeyboardShortcut(SaierMenuShortcuts.resolvedStaticShortcut(code: "t", key: "t", modifiers: [.command], exportPsdShortcut: snap.exportPsdShortcut))
             .disabled(model == nil)
 
             Menu(L10n.pick(isZh, "在当前窗口新建画布", "New Canvas in Window")) {
@@ -128,7 +129,7 @@ private struct WorkspaceCommands: Commands {
                     openWindow(id: "workspace")
                 }
             }
-            .keyboardShortcut("o", modifiers: [.command])
+            .optionalKeyboardShortcut(SaierMenuShortcuts.resolvedStaticShortcut(code: "o", key: "o", modifiers: [.command], exportPsdShortcut: snap.exportPsdShortcut))
 
             Button(L10n.pick(isZh, "导入 PaintTool SAI 2 (.sai2)…", "Import PaintTool SAI 2 (.sai2)…")) {
                 model?.importSai2Panel()
@@ -178,7 +179,7 @@ private struct WorkspaceCommands: Commands {
                     model.closeCurrentWindowWithConfirmation()
                 }
             }
-            .keyboardShortcut("w", modifiers: [.command])
+            .optionalKeyboardShortcut(SaierMenuShortcuts.resolvedStaticShortcut(code: "w", key: "w", modifiers: [.command], exportPsdShortcut: snap.exportPsdShortcut))
             .disabled(model == nil)
 
             Divider()
@@ -186,7 +187,7 @@ private struct WorkspaceCommands: Commands {
             Button(L10n.save(isZh: isZh)) {
                 model?.saveProject()
             }
-            .keyboardShortcut("s", modifiers: [.command])
+            .optionalKeyboardShortcut(SaierMenuShortcuts.resolvedStaticShortcut(code: "s", key: "s", modifiers: [.command], exportPsdShortcut: snap.exportPsdShortcut))
             .disabled(model == nil)
 
             Button(L10n.pick(isZh, "保存当前窗口的全部画布", "Save All Canvases in Window")) {
@@ -197,7 +198,7 @@ private struct WorkspaceCommands: Commands {
             Button(L10n.pick(isZh, "另存为…", "Save As…")) {
                 model?.saveProjectAsPanel()
             }
-            .keyboardShortcut("s", modifiers: [.command, .shift])
+            .optionalKeyboardShortcut(SaierMenuShortcuts.resolvedStaticShortcut(code: "s", key: "s", modifiers: [.command, .shift], exportPsdShortcut: snap.exportPsdShortcut))
             .disabled(model == nil)
 
             Divider()
@@ -205,12 +206,13 @@ private struct WorkspaceCommands: Commands {
             Button(OperationHelpTopic.exportPNG.copy(isZh: isZh).title) {
                 model?.exportPngPanel()
             }
-            .keyboardShortcut("e", modifiers: [.command, .shift])
+            .optionalKeyboardShortcut(SaierMenuShortcuts.resolvedStaticShortcut(code: "e", key: "e", modifiers: [.command, .shift], exportPsdShortcut: snap.exportPsdShortcut))
             .disabled(model == nil)
 
             Button(OperationHelpTopic.exportPSD.copy(isZh: isZh).title) {
                 model?.exportPsdPanel()
             }
+            .optionalKeyboardShortcut(SaierMenuShortcuts.resolvedExportPsdShortcut(snap.exportPsdShortcut))
             .disabled(model == nil)
 
             Menu(L10n.pick(isZh, "导出延时视频", "Export Timelapse")) {
@@ -234,13 +236,13 @@ private struct WorkspaceCommands: Commands {
             Button(L10n.pick(isZh, "撤销", "Undo")) {
                 model?.undo()
             }
-            .keyboardShortcut("z", modifiers: [.command])
+            .optionalKeyboardShortcut(SaierMenuShortcuts.resolvedStaticShortcut(code: "z", key: "z", modifiers: [.command], exportPsdShortcut: snap.exportPsdShortcut))
             .disabled(!(model?.snapshot.canUndo ?? false))
 
             Button(L10n.pick(isZh, "重做", "Redo")) {
                 model?.redo()
             }
-            .keyboardShortcut("z", modifiers: [.command, .shift])
+            .optionalKeyboardShortcut(SaierMenuShortcuts.resolvedStaticShortcut(code: "z", key: "z", modifiers: [.command, .shift], exportPsdShortcut: snap.exportPsdShortcut))
             .disabled(!(model?.snapshot.canRedo ?? false))
         }
 
@@ -248,24 +250,31 @@ private struct WorkspaceCommands: Commands {
             Button(L10n.pick(isZh, "剪切选区", "Cut")) {
                 model?.cutSelection()
             }
-            .keyboardShortcut("x", modifiers: [.command])
+            .optionalKeyboardShortcut(SaierMenuShortcuts.resolvedStaticShortcut(code: "x", key: "x", modifiers: [.command], exportPsdShortcut: snap.exportPsdShortcut))
             .disabled(model == nil)
 
             Button(L10n.pick(isZh, "拷贝选区", "Copy")) {
                 model?.copySelection()
             }
-            .keyboardShortcut("c", modifiers: [.command])
+            .optionalKeyboardShortcut(SaierMenuShortcuts.resolvedStaticShortcut(code: "c", key: "c", modifiers: [.command], exportPsdShortcut: snap.exportPsdShortcut))
             .disabled(model == nil)
 
             Button(L10n.pick(isZh, "粘贴为新图层", "Paste")) {
                 model?.pasteClipboard()
             }
-            .keyboardShortcut("v", modifiers: [.command])
+            .optionalKeyboardShortcut(SaierMenuShortcuts.resolvedStaticShortcut(code: "v", key: "v", modifiers: [.command], exportPsdShortcut: snap.exportPsdShortcut))
             .disabled(model == nil)
 
-            if let activeId = snap.activeLayerId {
-                Button(L10n.pick(isZh, snap.hasSelection ? "清除选区内容" : "清空当前图层", snap.hasSelection ? "Clear Selection" : "Clear Layer")) {
-                    model?.clearLayer(activeId)
+            if snap.activeLayerId != nil {
+                let clearLabel: String = if !snap.selectedVectorStrokeIds.isEmpty {
+                    L10n.pick(isZh, "删除选中矢量路径", "Delete Selected Vector Paths")
+                } else if snap.hasSelection {
+                    L10n.pick(isZh, "清除选区内容", "Clear Selection")
+                } else {
+                    L10n.pick(isZh, "清空当前图层", "Clear Layer")
+                }
+                Button(clearLabel) {
+                    model?.clearActiveLayerOrSelection()
                 }
                 .disabled(model == nil)
             }
@@ -282,7 +291,7 @@ private struct WorkspaceCommands: Commands {
                     model.beginFreeTransform()
                 }
             }
-            .keyboardShortcut("t", modifiers: [.command, .shift])
+            .optionalKeyboardShortcut(SaierMenuShortcuts.resolvedStaticShortcut(code: "t", key: "t", modifiers: [.command, .shift], exportPsdShortcut: snap.exportPsdShortcut))
             .disabled(model == nil)
 
             Button(L10n.pick(isZh, "交换前景色/背景色", "Swap Foreground/Background")) {
@@ -332,7 +341,7 @@ private struct WorkspaceCommands: Commands {
             Button(L10n.pick(isZh, "新建栅格图层", "New Raster Layer")) {
                 model?.addRasterLayer()
             }
-            .keyboardShortcut("n", modifiers: [.command, .shift])
+            .optionalKeyboardShortcut(SaierMenuShortcuts.resolvedStaticShortcut(code: "n", key: "n", modifiers: [.command, .shift], exportPsdShortcut: snap.exportPsdShortcut))
             .disabled(model == nil)
 
             Button(L10n.pick(isZh, "新建矢量图层", "New Vector Layer")) {
@@ -389,12 +398,12 @@ private struct WorkspaceCommands: Commands {
                 Button(L10n.pick(isZh, "复制当前图层", "Duplicate Layer")) {
                     model?.duplicateLayer(activeId)
                 }
-                .keyboardShortcut("j", modifiers: [.command])
+                .optionalKeyboardShortcut(SaierMenuShortcuts.resolvedStaticShortcut(code: "j", key: "j", modifiers: [.command], exportPsdShortcut: snap.exportPsdShortcut))
 
                 Button(L10n.pick(isZh, "向下合并图层", "Merge Down")) {
                     model?.mergeLayerDown(activeId)
                 }
-                .keyboardShortcut("e", modifiers: [.command])
+                .optionalKeyboardShortcut(SaierMenuShortcuts.resolvedStaticShortcut(code: "e", key: "e", modifiers: [.command], exportPsdShortcut: snap.exportPsdShortcut))
 
                 let activeLayer = snap.layers.first(where: { $0.id == activeId })
                 if activeLayer?.kindId == "vector" {
@@ -435,19 +444,19 @@ private struct WorkspaceCommands: Commands {
             Button(L10n.pick(isZh, "全选", "Select All")) {
                 model?.selectAll()
             }
-            .keyboardShortcut("a", modifiers: [.command])
+            .optionalKeyboardShortcut(SaierMenuShortcuts.resolvedStaticShortcut(code: "a", key: "a", modifiers: [.command], exportPsdShortcut: snap.exportPsdShortcut))
             .disabled(model == nil)
 
             Button(L10n.pick(isZh, "取消选区", "Deselect")) {
                 model?.deselect()
             }
-            .keyboardShortcut("d", modifiers: [.command])
+            .optionalKeyboardShortcut(SaierMenuShortcuts.resolvedStaticShortcut(code: "d", key: "d", modifiers: [.command], exportPsdShortcut: snap.exportPsdShortcut))
             .disabled(!(model?.snapshot.hasSelection ?? false))
 
             Button(L10n.pick(isZh, "反选", "Invert Selection")) {
                 model?.invertSelection()
             }
-            .keyboardShortcut("i", modifiers: [.command, .shift])
+            .optionalKeyboardShortcut(SaierMenuShortcuts.resolvedStaticShortcut(code: "i", key: "i", modifiers: [.command, .shift], exportPsdShortcut: snap.exportPsdShortcut))
             .disabled(model == nil)
 
             Divider()
@@ -481,7 +490,7 @@ private struct WorkspaceCommands: Commands {
             Button(L10n.pick(isZh, "滤镜与实时调色浮窗…", "Filters & Live Adjustments Panel…")) {
                 model?.showFilterPanel.toggle()
             }
-            .keyboardShortcut("u", modifiers: [.command])
+            .optionalKeyboardShortcut(SaierMenuShortcuts.resolvedStaticShortcut(code: "u", key: "u", modifiers: [.command], exportPsdShortcut: snap.exportPsdShortcut))
             .disabled(model == nil)
 
             Divider()
@@ -525,25 +534,25 @@ private struct WorkspaceCommands: Commands {
             Button(L10n.pick(isZh, "放大", "Zoom In")) {
                 model?.zoomBy(1.25)
             }
-            .keyboardShortcut("=", modifiers: [.command])
+            .optionalKeyboardShortcut(SaierMenuShortcuts.resolvedStaticShortcut(code: "equals", key: "=", modifiers: [.command], exportPsdShortcut: snap.exportPsdShortcut))
             .disabled(model == nil)
 
             Button(L10n.pick(isZh, "缩小", "Zoom Out")) {
                 model?.zoomBy(0.8)
             }
-            .keyboardShortcut("-", modifiers: [.command])
+            .optionalKeyboardShortcut(SaierMenuShortcuts.resolvedStaticShortcut(code: "minus", key: "-", modifiers: [.command], exportPsdShortcut: snap.exportPsdShortcut))
             .disabled(model == nil)
 
             Button(OperationHelpTopic.actualPixels.copy(isZh: isZh).title) {
                 model?.zoomActualPixels()
             }
-            .keyboardShortcut("0", modifiers: [.command])
+            .optionalKeyboardShortcut(SaierMenuShortcuts.resolvedStaticShortcut(code: "0", key: "0", modifiers: [.command], exportPsdShortcut: snap.exportPsdShortcut))
             .disabled(model == nil)
 
             Button(OperationHelpTopic.fitToWindow.copy(isZh: isZh).title) {
                 model?.resetView()
             }
-            .keyboardShortcut("1", modifiers: [.command])
+            .optionalKeyboardShortcut(SaierMenuShortcuts.resolvedStaticShortcut(code: "1", key: "1", modifiers: [.command], exportPsdShortcut: snap.exportPsdShortcut))
             .disabled(model == nil)
 
             Divider()
@@ -567,7 +576,7 @@ private struct WorkspaceCommands: Commands {
             Button(OperationHelpTopic.grid.copy(isZh: isZh).title) {
                 model?.toggleGrid()
             }
-            .keyboardShortcut("'", modifiers: [.command])
+            .optionalKeyboardShortcut(SaierMenuShortcuts.resolvedStaticShortcut(code: "apostrophe", key: "'", modifiers: [.command], exportPsdShortcut: snap.exportPsdShortcut))
             .disabled(model == nil)
 
             Divider()
@@ -695,19 +704,19 @@ private struct WorkspaceCommands: Commands {
             Button(L10n.pick(isZh, "显示/隐藏左侧停靠栏", "Toggle Left Dock")) {
                 model?.toggleLeftDock()
             }
-            .keyboardShortcut("1", modifiers: [.command, .option])
+            .optionalKeyboardShortcut(SaierMenuShortcuts.resolvedStaticShortcut(code: "1", key: "1", modifiers: [.command, .option], exportPsdShortcut: snap.exportPsdShortcut))
             .disabled(model == nil)
 
             Button(L10n.pick(isZh, "显示/隐藏右侧停靠栏", "Toggle Right Dock")) {
                 model?.toggleRightDock()
             }
-            .keyboardShortcut("2", modifiers: [.command, .option])
+            .optionalKeyboardShortcut(SaierMenuShortcuts.resolvedStaticShortcut(code: "2", key: "2", modifiers: [.command, .option], exportPsdShortcut: snap.exportPsdShortcut))
             .disabled(model == nil)
 
             Button(L10n.pick(isZh, "快捷轮盘菜单", "Quick Access Menu")) {
                 model?.showQuickAccessMenu.toggle()
             }
-            .keyboardShortcut("k", modifiers: [.command, .shift])
+            .optionalKeyboardShortcut(SaierMenuShortcuts.resolvedStaticShortcut(code: "k", key: "k", modifiers: [.command, .shift], exportPsdShortcut: snap.exportPsdShortcut))
             .disabled(model == nil)
 
             Menu(L10n.pick(isZh, "工作区布局", "Workspace")) {
@@ -867,7 +876,7 @@ private struct WorkspaceCommands: Commands {
             Button(L10n.pick(isZh, "独立参考图浮窗", "Reference Image Panel")) {
                 model?.toggleReferenceWindow()
             }
-            .keyboardShortcut("r", modifiers: [.command, .option])
+            .optionalKeyboardShortcut(SaierMenuShortcuts.resolvedStaticShortcut(code: "r", key: "r", modifiers: [.command, .option], exportPsdShortcut: snap.exportPsdShortcut))
             .disabled(model == nil)
 
             Button(L10n.pick(isZh, "Blender 3D 联动", "Blender 3D Bridge")) {
@@ -926,8 +935,29 @@ private struct WorkspaceCommands: Commands {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var registry: WorkspaceRegistry = WorkspaceRegistry.shared
     private var isReviewingTermination = false
+    private var pendingDiscardModels: [StudioModel] = []
+    var presentTerminationPrompt = UnsavedChangesPrompt.present
+    var replyToTermination: @MainActor (Bool) -> Void = { NSApp.reply(toApplicationShouldTerminate: $0) }
+
+    func applicationWillResignActive(_ notification: Notification) {
+        registry.requestAutosaveAllDirty()
+    }
+
+    func applicationWillHide(_ notification: Notification) {
+        registry.requestAutosaveAllDirty()
+    }
+
+    @objc private func workspaceWillSleepOrPowerOff(_ notification: Notification) {
+        registry.flushAutosaveAllDirtySync()
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        saier_studio_install_panic_hook()
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.willPowerOffNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(
+                self, selector: #selector(workspaceWillSleepOrPowerOff(_:)), name: name, object: nil
+            )
+        }
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -980,9 +1010,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case .reviewChanges:
                 self.reviewDirtyModelsForTermination(dirty, usedDestinations: [])
             case .discardChanges:
-                for model in dirty {
-                    model.discardOwnedAutosaves()
-                }
+                self.pendingDiscardModels = dirty
                 self.finishTermination(true)
             case .cancel:
                 self.finishTermination(false)
@@ -991,7 +1019,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return .terminateLater
     }
 
-    private func reviewDirtyModelsForTermination(
+    func reviewDirtyModelsForTermination(
         _ remaining: [StudioModel],
         usedDestinations: Set<String>
     ) {
@@ -1013,10 +1041,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             window.makeKeyAndOrderFront(nil)
         }
 
-        UnsavedChangesPrompt.present(
-            context: .quitSingle(title: current.documentTitle, dirtyTabCount: current.dirtyTabCount),
-            isZh: current.isZh,
-            window: window
+        presentTerminationPrompt(
+            .quitSingle(title: current.documentTitle, dirtyTabCount: current.dirtyTabCount),
+            current.isZh,
+            window
         ) { [weak self] action in
             guard let self else { return }
             switch action {
@@ -1030,7 +1058,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
             case .dontSave:
-                current.discardOwnedAutosaves()
+                self.pendingDiscardModels.append(current)
                 self.reviewDirtyModelsForTermination(tail, usedDestinations: usedDestinations)
             case .cancel:
                 self.finishTermination(false)
@@ -1039,8 +1067,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func finishTermination(_ shouldTerminate: Bool) {
+        if shouldTerminate {
+            for model in pendingDiscardModels { model.discardOwnedAutosaves() }
+        } else {
+            registry.requestAutosaveAllDirty()
+        }
+        pendingDiscardModels.removeAll()
         isReviewingTermination = false
-        NSApp.reply(toApplicationShouldTerminate: shouldTerminate)
+        replyToTermination(shouldTerminate)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -1048,6 +1082,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        registry.flushAutosaveAllDirtySync()
         registry.shutdownAll()
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func optionalKeyboardShortcut(_ shortcut: KeyboardShortcut?) -> some View {
+        if let shortcut {
+            keyboardShortcut(shortcut)
+        } else {
+            self
+        }
     }
 }

@@ -94,6 +94,7 @@ export function extractAbrBrushTips(
           tags: ['imported', 'abr'],
           engine: 'simple',
           tipId: tip.id,
+          license: 'custom',
           size: Math.max(12, Math.min(64, Math.round(Math.max(normalized.width, normalized.height) * 0.25))),
           opacity: 0.92,
           spacing: 0.18,

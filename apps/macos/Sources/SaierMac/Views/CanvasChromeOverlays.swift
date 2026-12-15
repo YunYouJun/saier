@@ -5,6 +5,10 @@ import SwiftUI
 struct CanvasOverlayView: View {
     var model: StudioModel
 
+    static func vectorPressureBadgeText(_ pressure: Float) -> String {
+        String(format: "%.0f%%", max(0, pressure) * 100.0)
+    }
+
     var body: some View {
         let snap = model.snapshot
         Canvas { context, size in
@@ -221,12 +225,36 @@ struct CanvasOverlayView: View {
                 )
             }
 
-            if let guide = snap.stabilizerGuideScreen, guide.count == 2,
-               guide[0].count == 2, guide[1].count == 2 {
-                var p = Path()
-                p.move(to: CGPoint(x: CGFloat(guide[0][0]), y: CGFloat(guide[0][1])))
-                p.addLine(to: CGPoint(x: CGFloat(guide[1][0]), y: CGFloat(guide[1][1])))
-                context.stroke(p, with: .color(Color.accentColor.opacity(0.85)), lineWidth: 1.2)
+            // 3b. Gradient drag direction & radial preview guide
+            if let grad = snap.gradientPreviewScreen, grad.count == 2,
+               grad[0].count == 2, grad[1].count == 2 {
+                let a = CGPoint(x: CGFloat(grad[0][0]), y: CGFloat(grad[0][1]))
+                let b = CGPoint(x: CGFloat(grad[1][0]), y: CGFloat(grad[1][1]))
+                var line = Path()
+                line.move(to: a)
+                line.addLine(to: b)
+                context.stroke(line, with: .color(Color.accentColor), lineWidth: 2.0)
+
+                if snap.gradientRadial {
+                    let radius = hypot(b.x - a.x, b.y - a.y)
+                    if radius > 0.5 {
+                        let ring = Path(
+                            ellipseIn: CGRect(x: a.x - radius, y: a.y - radius, width: radius * 2, height: radius * 2)
+                        )
+                        context.stroke(
+                            ring,
+                            with: .color(Color.accentColor.opacity(0.65)),
+                            style: StrokeStyle(lineWidth: 1.25, dash: [5, 4])
+                        )
+                    }
+                }
+
+                let startDot = Path(ellipseIn: CGRect(x: a.x - 4, y: a.y - 4, width: 8, height: 8))
+                context.fill(startDot, with: .color(Color.accentColor))
+
+                let endRing = Path(ellipseIn: CGRect(x: b.x - 4, y: b.y - 4, width: 8, height: 8))
+                context.stroke(endRing, with: .color(.black.opacity(0.6)), lineWidth: 3.0)
+                context.stroke(endRing, with: .color(.white), lineWidth: 1.5)
             }
 
             // 4. Vector control points & curve preview
@@ -250,6 +278,25 @@ struct CanvasOverlayView: View {
                 let dot = Path(ellipseIn: CGRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2))
                 context.fill(dot, with: .color(selected ? Color.accentColor : .white))
                 context.stroke(dot, with: .color(Color.accentColor), lineWidth: 1.4)
+                if snap.tool == "vector_pressure" && selected {
+                    let label = Text(Self.vectorPressureBadgeText(pt[2]))
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.white)
+                    let resolved = context.resolve(label)
+                    let measured = resolved.measure(in: CGSize(width: 80, height: 24))
+                    let origin = CGPoint(x: cx + 8, y: cy - measured.height - 10)
+                    let pill = Path(
+                        roundedRect: CGRect(
+                            x: origin.x - 4,
+                            y: origin.y - 2,
+                            width: measured.width + 8,
+                            height: measured.height + 4
+                        ),
+                        cornerRadius: 4
+                    )
+                    context.fill(pill, with: .color(Color.black.opacity(0.72)))
+                    context.draw(resolved, at: origin, anchor: .topLeading)
+                }
             }
 
             // 5. Free Transform wireframe, corners, rotation knob, and 4x4 mesh warp handles
@@ -475,6 +522,7 @@ final class SelectionOverlayNSView: NSView {
     private var dragOp: String? = nil
     private var sizeDoc: [UInt32]? = nil
     private var selectionDragActive: Bool = false
+    private var stabilizerGuide: [[Float]]? = nil
     private var reduceMotion: Bool = false
     private var antsTimer: Timer?
 
@@ -506,6 +554,7 @@ final class SelectionOverlayNSView: NSView {
         dragOp = overlay.activeSelectionDragOp
         sizeDoc = overlay.activeSelectionSizeDoc
         selectionDragActive = overlay.selectionDragActive
+        stabilizerGuide = overlay.stabilizerGuideScreen
         self.reduceMotion = reduceMotion
 
         let shouldAnimateAnts = !committedPath.isEmpty && !selectionDragActive && !reduceMotion
@@ -542,7 +591,8 @@ final class SelectionOverlayNSView: NSView {
         let hasCommitted = !committedPath.isEmpty
         let hasRect = rectQuad != nil
         let hasLasso = lassoPts.count >= 2
-        guard hasCommitted || hasRect || hasLasso else { return }
+        let hasStabGuide = stabilizerGuide?.count == 2
+        guard hasCommitted || hasRect || hasLasso || hasStabGuide else { return }
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
 
         let now = reduceMotion ? 0.0 : CACurrentMediaTime()
@@ -753,6 +803,32 @@ final class SelectionOverlayNSView: NSView {
             ctx.restoreGState()
 
             text.draw(at: CGPoint(x: px + padX, y: py + padY), withAttributes: attrs)
+        }
+
+        // 4. 120Hz SAI2 pull-string stabilizer tether (guide[0] = ink dot, guide[1] = cursor ring)
+        if let guide = stabilizerGuide, guide.count == 2,
+           guide[0].count == 2, guide[1].count == 2 {
+            let inkPt = CGPoint(x: CGFloat(guide[0][0]), y: CGFloat(guide[0][1]))
+            let rawPt = CGPoint(x: CGFloat(guide[1][0]), y: CGFloat(guide[1][1]))
+            ctx.saveGState()
+            ctx.move(to: inkPt)
+            ctx.addLine(to: rawPt)
+            ctx.setStrokeColor(accentCG.withAlphaComponent(0.85).cgColor)
+            ctx.setLineWidth(1.2)
+            ctx.strokePath()
+
+            let inkRect = CGRect(x: inkPt.x - 3.5, y: inkPt.y - 3.5, width: 7.0, height: 7.0)
+            ctx.setFillColor(accentCG.cgColor)
+            ctx.fillEllipse(in: inkRect)
+            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.95).cgColor)
+            ctx.setLineWidth(1.2)
+            ctx.strokeEllipse(in: inkRect)
+
+            let rawRect = CGRect(x: rawPt.x - 5.0, y: rawPt.y - 5.0, width: 10.0, height: 10.0)
+            ctx.setStrokeColor(accentCG.withAlphaComponent(0.90).cgColor)
+            ctx.setLineWidth(1.2)
+            ctx.strokeEllipse(in: rawRect)
+            ctx.restoreGState()
         }
     }
 }
@@ -1265,24 +1341,80 @@ extension MacUpdateView {
 struct RecoveryBannerView: View {
     var model: StudioModel
 
+    private func draftLabel(_ item: MacRecoveryItem) -> some View {
+        HStack(spacing: MacSpacing.sm) {
+            Text(item.title).font(MacTypography.captionMedium).help(item.title)
+            if item.canvasWidth > 0 && item.canvasHeight > 0 {
+                Text("\(item.canvasWidth)×\(item.canvasHeight)").font(MacTypography.caption)
+            }
+            if let path = item.originalPath {
+                Text(path).font(MacTypography.caption).foregroundStyle(.secondary)
+                    .truncationMode(.head).frame(maxWidth: 190, alignment: .leading).help(path)
+            }
+        }
+        .lineLimit(1)
+    }
+
     var body: some View {
         let isZh = model.isZh
         let snap = model.snapshot
 
         VStack(alignment: .leading, spacing: MacSpacing.xs) {
-            if snap.autosaveAvailable {
+            if snap.recoveryItems.count > 1 {
+                VStack(spacing: MacSpacing.sm) {
+                    HStack {
+                        Label(L10n.pick(isZh, "恢复草稿", "Recover drafts") + " (\(snap.recoveryItems.count))",
+                              systemImage: "clock.arrow.circlepath")
+                        Spacer()
+                        Button(L10n.pick(isZh, "全部恢复", "Restore All")) { model.restoreAllRecoveryItems() }
+                            .buttonStyle(.borderedProminent)
+                        Button(L10n.pick(isZh, "全部丢弃", "Discard All")) { model.discardAutosave() }
+                    }
+                    Divider()
+                    ScrollView {
+                        VStack(spacing: MacSpacing.xs) {
+                            ForEach(snap.recoveryItems) { item in
+                                HStack {
+                                    draftLabel(item)
+                                    Spacer()
+                                    Button(L10n.pick(isZh, "恢复", "Restore")) { model.restoreRecoveryItem(id: item.id) }
+                                    Button(L10n.pick(isZh, "丢弃", "Discard")) { model.discardRecoveryItem(id: item.id) }
+                                }
+                                .frame(height: 28)
+                            }
+                        }
+                    }
+                    .frame(height: CGFloat(min(5, snap.recoveryItems.count)) * (28 + MacSpacing.xs))
+                }
+                .controlSize(.small)
+                .frame(maxWidth: 620)
+                .padding(MacSpacing.md)
+                .macFloatingSurface(in: RoundedRectangle(cornerRadius: MacRadius.panel))
+            } else if snap.autosaveAvailable || !snap.recoveryItems.isEmpty {
                 HStack(spacing: MacSpacing.sm) {
                     Image(systemName: "clock.arrow.circlepath")
                         .foregroundStyle(Color.accentColor)
-                    Text(L10n.pick(isZh, "检测到上次未保存的自动恢复工程", "Unsaved autosave recovery found"))
-                        .font(MacTypography.captionMedium)
+                    if let item = snap.recoveryItems.first {
+                        draftLabel(item)
+                    } else {
+                        Text(L10n.pick(isZh, "检测到上次未保存的自动恢复工程", "Unsaved autosave recovery found"))
+                            .font(MacTypography.captionMedium)
+                    }
                     Button(L10n.pick(isZh, "恢复", "Restore")) {
-                        model.restoreAutosave()
+                        if let item = snap.recoveryItems.first {
+                            model.restoreRecoveryItem(id: item.id)
+                        } else {
+                            model.restoreAutosave()
+                        }
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-                    Button(L10n.pick(isZh, "忽略", "Discard")) {
-                        model.discardAutosave()
+                    Button(L10n.pick(isZh, "丢弃", "Discard")) {
+                        if let item = snap.recoveryItems.first {
+                            model.discardRecoveryItem(id: item.id)
+                        } else {
+                            model.discardAutosave()
+                        }
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)

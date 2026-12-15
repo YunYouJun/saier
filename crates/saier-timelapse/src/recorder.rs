@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 use serde::{Deserialize, Serialize};
@@ -79,14 +79,65 @@ pub enum TimelapseError {
     Ffmpeg(String),
 }
 
+#[derive(Default)]
+struct FrameLog {
+    completed: u64,
+    frames: Vec<(u64, Arc<TimelapseFrame>)>,
+}
+
+#[derive(Default)]
+struct RecordingEpoch {
+    log: Mutex<FrameLog>,
+    ready: Condvar,
+}
+
+/// Immutable cutoff in one recording. Replacing the recording starts a fresh epoch.
+#[derive(Default, Clone)]
+pub struct TimelapseCapture {
+    epoch: Arc<RecordingEpoch>,
+    enqueued_seq: u64,
+}
+
+impl TimelapseCapture {
+    /// Wait only for captures accepted before this cutoff, including deduplicated frames.
+    pub fn collect(&self) -> Vec<TimelapseFrame> {
+        let log = self
+            .epoch
+            .ready
+            .wait_while(self.epoch.log.lock().unwrap(), |log| {
+                log.completed < self.enqueued_seq
+            })
+            .unwrap();
+        let end = log
+            .frames
+            .partition_point(|(seq, _)| *seq <= self.enqueued_seq);
+        let frames = log.frames[..end].to_vec();
+        drop(log);
+        frames
+            .into_iter()
+            .map(|(_, frame)| (*frame).clone())
+            .collect()
+    }
+}
+
+// Advance even on empty canvases, duplicate pixels and encoding failures.
+struct CaptureCompletion(TimelapseCapture);
+impl Drop for CaptureCompletion {
+    fn drop(&mut self) {
+        let epoch = &self.0.epoch;
+        epoch.log.lock().unwrap().completed = self.0.enqueued_seq;
+        epoch.ready.notify_all();
+    }
+}
+
 enum WorkerMsg {
     Capture {
+        capture: TimelapseCapture,
         commit_id: CommitId,
         author_label: String,
         snapshot: DocumentSnapshot,
         tiles: HashMap<TileId, Arc<TileBuffer>>,
     },
-    Flush(mpsc::Sender<()>),
     ResetState {
         next_seq: u64,
         ack: mpsc::Sender<()>,
@@ -101,7 +152,7 @@ enum WorkerMsg {
 pub struct TimelapseRecorder {
     config: TimelapseConfig,
     tx: mpsc::SyncSender<WorkerMsg>,
-    frames: Arc<Mutex<Vec<TimelapseFrame>>>,
+    capture: Mutex<TimelapseCapture>,
     enabled: Arc<AtomicBool>,
     recorded_frames: Arc<AtomicUsize>,
     dropped_frames: Arc<AtomicUsize>,
@@ -115,12 +166,10 @@ impl TimelapseRecorder {
     pub fn start(config: TimelapseConfig) -> Self {
         let cap = config.queue_capacity.max(2);
         let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(cap);
-        let frames = Arc::new(Mutex::new(Vec::new()));
         let enabled = Arc::new(AtomicBool::new(true));
         let recorded_frames = Arc::new(AtomicUsize::new(0));
         let dropped_frames = Arc::new(AtomicUsize::new(0));
         let compressed_bytes = Arc::new(AtomicUsize::new(0));
-        let frames_ref = Arc::clone(&frames);
         let rec_ref = Arc::clone(&recorded_frames);
         let bytes_ref = Arc::clone(&compressed_bytes);
         let max_dim = config.target_max_dim;
@@ -133,11 +182,13 @@ impl TimelapseRecorder {
                 while let Ok(msg) = rx.recv() {
                     match msg {
                         WorkerMsg::Capture {
+                            capture,
                             commit_id,
                             author_label,
                             snapshot,
                             tiles,
                         } => {
+                            let done = CaptureCompletion(capture);
                             let (cw, ch) = snapshot.canvas_size;
                             if cw == 0 || ch == 0 {
                                 continue;
@@ -189,23 +240,23 @@ impl TimelapseRecorder {
 
                             if let Ok(png_bytes) = encode_png(&scaled, out_w, out_h) {
                                 let byte_len = png_bytes.len();
-                                if let Ok(mut guard) = frames_ref.lock() {
-                                    guard.push(TimelapseFrame {
-                                        seq,
-                                        commit_id,
-                                        author_label,
-                                        width: out_w,
-                                        height: out_h,
-                                        png_bytes,
-                                    });
+                                if let Ok(mut guard) = done.0.epoch.log.lock() {
+                                    guard.frames.push((
+                                        done.0.enqueued_seq,
+                                        Arc::new(TimelapseFrame {
+                                            seq,
+                                            commit_id,
+                                            author_label,
+                                            width: out_w,
+                                            height: out_h,
+                                            png_bytes,
+                                        }),
+                                    ));
                                     seq += 1;
                                     rec_ref.fetch_add(1, Ordering::Relaxed);
                                     bytes_ref.fetch_add(byte_len, Ordering::Relaxed);
                                 }
                             }
-                        }
-                        WorkerMsg::Flush(ack) => {
-                            let _ = ack.send(());
                         }
                         WorkerMsg::ResetState { next_seq, ack } => {
                             last_hash = None;
@@ -221,7 +272,7 @@ impl TimelapseRecorder {
         Self {
             config,
             tx,
-            frames,
+            capture: Mutex::default(),
             enabled,
             recorded_frames,
             dropped_frames,
@@ -249,27 +300,12 @@ impl TimelapseRecorder {
 
     /// Clears all recorded timelapse frames and byte counters after resetting worker state.
     pub fn clear(&self) {
-        let (ack_tx, ack_rx) = mpsc::channel();
-        if self
-            .tx
-            .send(WorkerMsg::ResetState {
-                next_seq: 1,
-                ack: ack_tx,
-            })
-            .is_ok()
-        {
-            let _ = ack_rx.recv();
-        }
-        if let Ok(mut guard) = self.frames.lock() {
-            guard.clear();
-        }
-        self.recorded_frames.store(0, Ordering::Relaxed);
-        self.dropped_frames.store(0, Ordering::Relaxed);
-        self.compressed_bytes.store(0, Ordering::Relaxed);
+        self.replace_frames(Vec::new());
     }
 
     /// Replaces recorded frames (used when restoring a saved `.saier` project or autosave).
     pub fn replace_frames(&self, frames: Vec<TimelapseFrame>) {
+        let mut current = self.capture.lock().unwrap();
         let next_seq = frames.iter().map(|f| f.seq).max().unwrap_or(0) + 1;
         let (ack_tx, ack_rx) = mpsc::channel();
         if self
@@ -284,9 +320,9 @@ impl TimelapseRecorder {
         }
         let total_bytes: usize = frames.iter().map(|f| f.png_bytes.len()).sum();
         let count = frames.len();
-        if let Ok(mut guard) = self.frames.lock() {
-            *guard = frames;
-        }
+        *current = TimelapseCapture::default();
+        current.epoch.log.lock().unwrap().frames =
+            frames.into_iter().map(|f| (0, Arc::new(f))).collect();
         self.recorded_frames.store(count, Ordering::Relaxed);
         self.dropped_frames.store(0, Ordering::Relaxed);
         self.compressed_bytes.store(total_bytes, Ordering::Relaxed);
@@ -310,12 +346,14 @@ impl TimelapseRecorder {
             return None;
         }
         let png_bytes = {
-            let guard = self.frames.lock().ok()?;
+            let capture = self.capture_boundary();
+            let log = capture.epoch.log.lock().ok()?;
+            let guard = &log.frames;
             if guard.is_empty() {
                 return None;
             }
             let idx = ((guard.len() - 1) as f32 * progress_01.clamp(0.0, 1.0)).round() as usize;
-            guard[idx.min(guard.len() - 1)].png_bytes.clone()
+            guard[idx.min(guard.len() - 1)].1.png_bytes.clone()
         };
         let (rgba, w, h) = decode_png_rgba8(&png_bytes).ok()?;
         if w == target_w && h == target_h {
@@ -327,14 +365,13 @@ impl TimelapseRecorder {
 
     /// Waits for all queued frames to finish rendering and returns a snapshot of recorded frames.
     pub fn flush_and_collect(&self) -> Vec<TimelapseFrame> {
-        let (ack_tx, ack_rx) = mpsc::channel();
-        if self.tx.send(WorkerMsg::Flush(ack_tx)).is_ok() {
-            let _ = ack_rx.recv();
-        }
-        self.frames
-            .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default()
+        self.capture_boundary().collect()
+    }
+
+    /// Capture an O(1) boundary without waiting for compositing or PNG encoding.
+    #[must_use]
+    pub fn capture_boundary(&self) -> TimelapseCapture {
+        self.capture.lock().unwrap().clone()
     }
 
     /// Lock-free O(1) stats read safe to call on every 120Hz UI frame.
@@ -459,7 +496,11 @@ impl CommitObserver for TimelapseRecorder {
             AuthorKind::Agent { agent_id } => format!("agent:{agent_id}"),
         };
         let tiles = snapshot.collect_tile_arcs(pool);
+        let mut current = self.capture.lock().unwrap();
+        let mut capture = current.clone();
+        capture.enqueued_seq += 1;
         let msg = WorkerMsg::Capture {
+            capture,
             commit_id,
             author_label,
             snapshot: snapshot.clone(),
@@ -467,6 +508,8 @@ impl CommitObserver for TimelapseRecorder {
         };
         if self.tx.try_send(msg).is_err() {
             self.dropped_frames.fetch_add(1, Ordering::Relaxed);
+        } else {
+            current.enqueued_seq += 1;
         }
     }
 }

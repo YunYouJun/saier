@@ -252,7 +252,7 @@
         "color_space": { "$ref": "#/$defs/ColorSpaceInput" },
         "tolerance": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.1 },
         "close_gap_px": { "type": "integer", "minimum": 0, "default": 0 },
-        "expand_px": { "type": "integer", "minimum": 0, "default": 0 },
+        "expand_px": { "type": "integer", "minimum": -128, "maximum": 255, "default": 0 },
         "roi": {
           "type": "object",
           "required": ["x", "y", "width", "height"],

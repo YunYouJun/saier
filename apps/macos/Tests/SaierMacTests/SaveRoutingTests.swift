@@ -32,6 +32,116 @@ final class SaveRoutingTests: XCTestCase {
         try body(rootDir, appDataDir)
     }
 
+    func testCancelledSecondWindowKeepsBothDrafts() throws {
+        try withIsolatedEnvironment { _, dataDir in
+            let registry = WorkspaceRegistry()
+            defer { registry.shutdownAll() }
+            let models = [StudioModel(), StudioModel()]
+            for model in models {
+                registry.register(id: UUID(), model: model)
+                XCTAssertTrue(model.dispatch(["type": "add_raster_layer"]))
+            }
+            registry.flushAutosaveAllDirtySync()
+            let drafts = dataDir.appendingPathComponent("autosaves")
+            func files() throws -> Set<String> {
+                Set(try FileManager.default.contentsOfDirectory(atPath: drafts.path)
+                    .filter { $0.hasSuffix(".saier") })
+            }
+            let before = try files()
+            XCTAssertEqual(before.count, 2)
+            let delegate = AppDelegate()
+            delegate.registry = registry
+            var replies: [Bool] = []
+            delegate.replyToTermination = { replies.append($0) }
+            var choices: [UnsavedChangesPrompt.Action] = [.dontSave, .cancel, .dontSave, .dontSave]
+            delegate.presentTerminationPrompt = { _, _, _, reply in
+                XCTAssertEqual(try? files(), before)
+                reply(choices.removeFirst())
+            }
+            delegate.reviewDirtyModelsForTermination(models, usedDestinations: [])
+            XCTAssertEqual(replies, [false])
+            XCTAssertEqual(try files(), before)
+            delegate.reviewDirtyModelsForTermination(models, usedDestinations: [])
+            XCTAssertEqual(replies, [false, true])
+            registry.flushAutosaveAllDirtySync()
+            XCTAssertTrue(try files().isEmpty)
+        }
+    }
+
+    func testWorkspaceAutosavePollingAndDiscardOnTermination() throws {
+        try withIsolatedEnvironment { _, dataDir in
+            let registry = WorkspaceRegistry()
+            defer { registry.shutdownAll() }
+            let first = StudioModel()
+            let second = StudioModel()
+            for model in [first, second] {
+                registry.register(id: UUID(), model: model)
+                XCTAssertTrue(model.dispatch(["type": "add_raster_layer"]))
+            }
+            registry.requestAutosaveAllDirty()
+            first.syncFromEngine(force: true)
+            XCTAssertTrue(first.snapshot.autosaveInFlight)
+            drainMainRunLoop(until: { !first.snapshot.autosaveInFlight })
+            XCTAssertFalse(first.snapshot.autosaveInFlight)
+            first.discardOwnedAutosaves()
+            registry.flushAutosaveAllDirtySync()
+            let files = try FileManager.default.contentsOfDirectory(
+                at: dataDir.appendingPathComponent("autosaves"), includingPropertiesForKeys: nil
+            )
+            XCTAssertEqual(files.filter { $0.pathExtension == "saier" }.count, 1)
+            second.discardOwnedAutosaves()
+        }
+    }
+
+    func testAutosaveCompatibilityAndRecovery() throws {
+        try withIsolatedEnvironment { _, dataDir in
+            let legacy = try JSONDecoder().decode(MacStudioSnapshot.self, from: JSONEncoder().encode(MacStudioSnapshot()))
+            XCTAssertTrue(legacy.recoveryItems.isEmpty)
+            XCTAssertFalse(legacy.autosaveInFlight)
+
+            let model = StudioModel()
+            defer { model.shutdown() }
+            let drafts = dataDir.appendingPathComponent("autosaves")
+            func bundles() throws -> [URL] {
+                try FileManager.default.contentsOfDirectory(at: drafts, includingPropertiesForKeys: nil)
+                    .filter { $0.pathExtension == "saier" }
+            }
+            model.newCanvas(width: 96, height: 64)
+            XCTAssertTrue(model.dispatch(["type": "add_raster_layer"]))
+            model.requestAutosaveIfDirty()
+            model.syncFromEngine(force: true)
+            XCTAssertTrue(model.snapshot.autosaveInFlight)
+            model.flushAutosaveSync()
+            XCTAssertFalse(model.snapshot.autosaveInFlight)
+            XCTAssertEqual(try bundles().count, 1)
+            model.discardOwnedAutosaves()
+            model.flushAutosaveSync()
+            XCTAssertTrue(try bundles().isEmpty)
+            XCTAssertTrue(model.dispatch(["type": "add_raster_layer"]))
+            model.flushAutosaveSync()
+            let source = try XCTUnwrap(bundles().first)
+            for i in 1...4 {
+                try FileManager.default.copyItem(at: source, to: drafts.appendingPathComponent("session-0-\(i).saier"))
+            }
+            model.discardOwnedAutosaves()
+            unsetenv("SAIER_DISABLE_PREFS")
+            let recovery = StudioModel()
+            defer { recovery.shutdown() }
+            let items = recovery.snapshot.recoveryItems
+            guard items.count == 4 else { return XCTFail("Expected four recovery items") }
+            recovery.restoreRecoveryItem(id: items[0].id)
+            XCTAssertNil(recovery.autosaveRecoveryError)
+            XCTAssertEqual(recovery.snapshot.canvasWidth, 96)
+            recovery.discardRecoveryItem(id: items[1].id)
+            XCTAssertEqual(recovery.snapshot.recoveryItems.count, 2)
+            recovery.restoreAllRecoveryItems()
+            XCTAssertEqual(recovery.snapshot.tabs.count, 3)
+            XCTAssertTrue(recovery.snapshot.recoveryItems.isEmpty)
+            recovery.discardOwnedAutosaves()
+            XCTAssertTrue(try bundles().isEmpty)
+        }
+    }
+
     func testOpeningProjectsKeepsExistingTabsAndFocusesAnAlreadyOpenProject() throws {
         try withIsolatedEnvironment { tmpDir, _ in
             let writer = StudioModel()
@@ -485,6 +595,61 @@ final class SaveRoutingTests: XCTestCase {
         let deadline = Date().addingTimeInterval(seconds)
         while Date() < deadline {
             RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+    }
+
+    func testM12_05BrushAssetsCompactPanelAndLegacySnapshotDecoding() throws {
+        // 1. Verify backward-compatible decoding when new M12-05 keys are omitted.
+        let legacyPresetJson = Data(#"{"id":"legacy-1","name":"Legacy Pen","radius":4.0,"opacity":0.85}"#.utf8)
+        let decodedPreset = try JSONDecoder().decode(MacCustomBrushPreset.self, from: legacyPresetJson)
+        XCTAssertEqual(decodedPreset.id, "legacy-1")
+        XCTAssertNil(decodedPreset.group)
+        XCTAssertEqual(decodedPreset.sortOrder, 0)
+        XCTAssertFalse(decodedPreset.binaryMode)
+
+        var baseSnap = MacStudioSnapshot()
+        baseSnap.customPresets = [decodedPreset]
+        let baseData = try JSONEncoder().encode(baseSnap)
+        var rawObj = try XCTUnwrap(JSONSerialization.jsonObject(with: baseData) as? [String: Any])
+        rawObj.removeValue(forKey: "custom_textures")
+        rawObj.removeValue(forKey: "active_custom_texture_id")
+        rawObj.removeValue(forKey: "sai2_compact_brush_panel")
+        let legacySnapData = try JSONSerialization.data(withJSONObject: rawObj)
+        let decodedSnap = try JSONDecoder().decode(MacStudioSnapshot.self, from: legacySnapData)
+        XCTAssertNil(decodedSnap.customTextures)
+        XCTAssertNil(decodedSnap.activeCustomTextureId)
+        XCTAssertNil(decodedSnap.sai2CompactBrushPanel)
+        XCTAssertEqual(decodedSnap.customPresets.first?.id, "legacy-1")
+
+        // 2. Verify full FFI roundtrip for SAI2 compact panel, duplicate, group, reorder & reset.
+        try withIsolatedEnvironment { tmpDir, _ in
+            let model = StudioModel()
+            defer { model.shutdown() }
+
+            model.setSai2CompactBrushPanel(true)
+            XCTAssertEqual(model.snapshot.sai2CompactBrushPanel, true)
+
+            model.saveCustomBrushPreset()
+            let firstId = try XCTUnwrap(model.snapshot.activeCustomPresetId)
+            model.duplicateCustomBrushPreset(firstId)
+            let secondId = try XCTUnwrap(model.snapshot.activeCustomPresetId)
+            XCTAssertNotEqual(firstId, secondId)
+            XCTAssertEqual(model.snapshot.customPresets.count, 2)
+
+            model.reorderCustomBrushPreset(secondId, delta: -1)
+            model.setCustomBrushPresetGroup(secondId, group: "Lineart")
+            XCTAssertEqual(model.snapshot.customPresets.first?.id, secondId)
+            XCTAssertEqual(model.snapshot.customPresets.first?.group, "Lineart")
+            XCTAssertEqual(model.snapshot.customPresets.first?.sortOrder, 0)
+
+            let savedRadius = try XCTUnwrap(model.snapshot.customPresets.first?.radius)
+            model.setBrushRadius(42.0)
+            model.resetActiveBrushToDefault()
+            XCTAssertLessThan(abs(model.snapshot.brushRadius - savedRadius), 0.001)
+
+            let exportUrl = tmpDir.appendingPathComponent("roundtrip.saierbrush")
+            model.exportBrushPackageToPath(exportUrl.path)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: exportUrl.path))
         }
     }
 

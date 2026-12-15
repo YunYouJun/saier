@@ -756,21 +756,42 @@ fn group_fringe_refreshes_tile_edges_during_paint_erase_and_fill() {
         assert!(ctrl.committed_rgba_cache() == ctrl.composite_committed_rgba().unwrap());
     }
     // Constrain a fill to one side of the tile boundary. The display wave
-    // must also refresh the adjacent column, without enlarging the selection.
-    set(&mut ctrl, A::SelectTool(ActiveTool::SelectRect));
-    let [x, y] = ctrl.doc_to_screen(256., 60.);
-    let [u, v] = ctrl.doc_to_screen(300., 136.);
-    ctrl.begin_pointer(x, y, 1., 20.);
-    ctrl.move_pointer(u, v, 1., 28.);
-    ctrl.end_pointer();
-    set(&mut ctrl, A::SelectTool(ActiveTool::FloodFill));
-    let [x, y] = ctrl.doc_to_screen(275., 96.);
-    ctrl.begin_pointer(x, y, 1., 40.);
-    ctrl.end_pointer();
-    assert!(ctrl.tick_fill_spread(1.));
-    let updates = ctrl.flush_live_dirty_rects();
-    assert_eq!(updates[0].0.x, 255);
-    assert!(ctrl.committed_rgba_cache() == ctrl.composite_committed_rgba().unwrap());
+    // must also refresh the adjacent fringe columns (`256 - margin`), without enlarging the selection.
+    for (fringe_radius, expected_x) in [(None, 253u32), (Some(6.0_f32), 250u32)] {
+        if let Some(radius) = fringe_radius {
+            set(
+                &mut ctrl,
+                A::SetLayerWatercolorFringeRadius {
+                    id: group_id,
+                    radius,
+                },
+            );
+            set(&mut ctrl, A::ClearLayer(layer_id));
+            ctrl.sync_committed_cache_full().unwrap();
+            set(&mut ctrl, A::SelectLayer(layer_id));
+            set(&mut ctrl, A::SelectTool(ActiveTool::Pen));
+            set(&mut ctrl, A::SetRadius(40.));
+            let [x, y] = ctrl.doc_to_screen(216., 96.);
+            ctrl.begin_pointer(x, y, 1., 10.);
+            ctrl.end_pointer();
+            ctrl.flush_live_dirty_rects();
+            assert!(ctrl.committed_rgba_cache() == ctrl.composite_committed_rgba().unwrap());
+        }
+        set(&mut ctrl, A::SelectTool(ActiveTool::SelectRect));
+        let [x, y] = ctrl.doc_to_screen(256., 60.);
+        let [u, v] = ctrl.doc_to_screen(300., 136.);
+        ctrl.begin_pointer(x, y, 1., 20.);
+        ctrl.move_pointer(u, v, 1., 28.);
+        ctrl.end_pointer();
+        set(&mut ctrl, A::SelectTool(ActiveTool::FloodFill));
+        let [x, y] = ctrl.doc_to_screen(275., 96.);
+        ctrl.begin_pointer(x, y, 1., 40.);
+        ctrl.end_pointer();
+        assert!(ctrl.tick_fill_spread(1.));
+        let updates = ctrl.flush_live_dirty_rects();
+        assert_eq!(updates[0].0.x, expected_x);
+        assert!(ctrl.committed_rgba_cache() == ctrl.composite_committed_rgba().unwrap());
+    }
 }
 
 #[test]
@@ -4234,6 +4255,7 @@ fn tilt_dynamics_tool_profiles_and_custom_presets_roundtrip() {
                 tilt_x: 0.7,
                 tilt_y: 0.0,
                 corner: true,
+                ..Default::default()
             },
             saier_scene::VectorPoint {
                 x: 160.0,
@@ -4242,6 +4264,7 @@ fn tilt_dynamics_tool_profiles_and_custom_presets_roundtrip() {
                 tilt_x: 0.7,
                 tilt_y: 0.0,
                 corner: true,
+                ..Default::default()
             },
         ]),
     };
@@ -9919,4 +9942,8017 @@ fn wacom_stationary_pressure_tap_loads_once_and_replays() {
         after
     };
     assert!(tap(1) == tap(32));
+}
+
+#[test]
+fn watercolor_fringe_radius_clamps_undos_duplicates_and_refreshes_gpu_wet_mix_dirty_cache() {
+    use saier_gpu::{GpuConfig, GpuEngine, GpuError};
+    use StudioAction as A;
+
+    let mut ctrl = StudioController::new();
+    let set = |c: &mut StudioController, action| c.apply_action(action, 1440.0, 900.0);
+    set(
+        &mut ctrl,
+        A::NewCanvas {
+            width: 512,
+            height: 384,
+        },
+    );
+    let id = ctrl.view_model().active_layer.unwrap().id;
+    assert!(
+        (ctrl
+            .view_model()
+            .active_layer
+            .unwrap()
+            .watercolor_fringe_radius
+            - 3.0)
+            .abs()
+            < 1e-4
+    );
+
+    set(&mut ctrl, A::SetLayerWatercolorFringe { id, fringe: 0.85 });
+    set(
+        &mut ctrl,
+        A::SetLayerWatercolorFringeRadius { id, radius: 40.0 },
+    );
+    assert!(
+        (ctrl
+            .view_model()
+            .active_layer
+            .unwrap()
+            .watercolor_fringe_radius
+            - 15.0)
+            .abs()
+            < 1e-4
+    );
+
+    set(
+        &mut ctrl,
+        A::SetLayerWatercolorFringeRadius { id, radius: 8.5 },
+    );
+    assert!(
+        (ctrl
+            .view_model()
+            .active_layer
+            .unwrap()
+            .watercolor_fringe_radius
+            - 8.5)
+            .abs()
+            < 1e-4
+    );
+
+    set(&mut ctrl, A::DuplicateLayer(id));
+    assert!(
+        (ctrl
+            .view_model()
+            .active_layer
+            .unwrap()
+            .watercolor_fringe_radius
+            - 8.5)
+            .abs()
+            < 1e-4
+    );
+    set(&mut ctrl, A::Undo); // undo duplicate
+    assert_eq!(ctrl.view_model().active_layer.unwrap().id, id);
+    set(&mut ctrl, A::Undo); // undo 8.5
+    assert!(
+        (ctrl
+            .view_model()
+            .active_layer
+            .unwrap()
+            .watercolor_fringe_radius
+            - 15.0)
+            .abs()
+            < 1e-4
+    );
+
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => std::sync::Arc::new(e),
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+    ctrl.set_gpu_engine(engine.clone());
+    ctrl.set_gpu_live_stroke_enabled(true);
+    set(
+        &mut ctrl,
+        A::SetLayerWatercolorFringeRadius { id, radius: 8.0 },
+    );
+    set(
+        &mut ctrl,
+        A::SelectBuiltinBrushPreset("sai_watercolor_blend".into()),
+    );
+    set(&mut ctrl, A::SetRadius(64.0));
+    set(&mut ctrl, A::SetColor([0.95, 0.55, 0.45, 1.0]));
+    ctrl.sync_committed_cache_full().unwrap();
+
+    let mut renderer = engine
+        .create_present_renderer(wgpu::TextureFormat::Bgra8UnormSrgb, 512, 384)
+        .unwrap();
+    let [x, y] = ctrl.doc_to_screen(252.0, 200.0);
+    ctrl.begin_pointer(x, y, 0.9, 0.0);
+    assert!(ctrl.is_gpu_wet_mix_active());
+    assert!(ctrl.record_gpu_wet_mix_offscreen_for_test(
+        &mut renderer,
+        &engine.device,
+        &engine.queue
+    ));
+    ctrl.move_pointer(x + 18.0, y + 6.0, 1.0, 10.0);
+    ctrl.end_pointer();
+    let _ = ctrl.flush_live_dirty_rects();
+    let full = ctrl.composite_committed_rgba().unwrap();
+    assert!(ctrl.committed_rgba_cache() == full);
+}
+
+fn rgba_pixel_at(buf: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
+    let idx = ((y * w + x) * 4) as usize;
+    [buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]]
+}
+
+#[test]
+fn m12_02_continuous_drag_flood_fill_and_single_click_wave() {
+    use saier_studio::controller::SampleSourceMode;
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 128,
+            height: 128,
+        },
+        1024.0,
+        768.0,
+    );
+
+    // Draw a vertical black barrier line dividing left & right halves on the active LineArt layer.
+    let barrier_layer_id = ctrl.view_model().active_layer.unwrap().id;
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::BinaryPen),
+        1024.0,
+        768.0,
+    );
+    ctrl.apply_action(StudioAction::SetRadius(4.0), 1024.0, 768.0);
+    ctrl.apply_action(StudioAction::SetColor([0.0, 0.0, 0.0, 1.0]), 1024.0, 768.0);
+    let [bx0, by0] = ctrl.doc_to_screen(64.0, 0.0);
+    let [bx1, by1] = ctrl.doc_to_screen(64.0, 127.0);
+    ctrl.begin_pointer(bx0, by0, 1.0, 1.0);
+    ctrl.move_pointer(bx1, by1, 1.0, 5.0);
+    ctrl.end_pointer();
+    ctrl.apply_action(
+        StudioAction::SetLayerSelectionSource(barrier_layer_id, true),
+        1024.0,
+        768.0,
+    );
+
+    // Add a separate color layer and fill using the reference LineArt barrier layer.
+    ctrl.apply_action(StudioAction::AddRasterLayer, 1024.0, 768.0);
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::FloodFill),
+        1024.0,
+        768.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SetFillSampleMode(SampleSourceMode::LineArt),
+        1024.0,
+        768.0,
+    );
+    ctrl.apply_action(StudioAction::SetFillTolerance(0.15), 1024.0, 768.0);
+    ctrl.apply_action(
+        StudioAction::SetColor([0.92, 0.12, 0.12, 1.0]),
+        1024.0,
+        768.0,
+    );
+
+    let composite_before = ctrl.composite_committed_rgba().unwrap();
+    let barrier_before = rgba_pixel_at(&composite_before, 128, 64, 64);
+    assert!(
+        barrier_before[0] < 40 && barrier_before[1] < 40 && barrier_before[2] < 40,
+        "expected dark barrier at x=64, got {barrier_before:?}"
+    );
+
+    // 1. Single-click without intermediate flush preserves animated fill spread wave.
+    let [lx, ly] = ctrl.doc_to_screen(32.0, 64.0);
+    ctrl.begin_pointer(lx, ly, 1.0, 10.0);
+    ctrl.end_pointer();
+    assert!(ctrl.has_active_fill_spread());
+    assert!(ctrl.tick_fill_spread(1.0));
+    let _ = ctrl.flush_live_dirty_rects();
+    ctrl.apply_action(StudioAction::Undo, 1024.0, 768.0);
+    assert_eq!(ctrl.composite_committed_rgba().unwrap(), composite_before);
+
+    // 2. Continuous drag from left region across the ink barrier into the right region.
+    let [mx, my] = ctrl.doc_to_screen(64.0, 64.0);
+    let [rx, ry] = ctrl.doc_to_screen(96.0, 64.0);
+    ctrl.begin_pointer(lx, ly, 1.0, 20.0);
+    let _ = ctrl.flush_live_dirty_rects();
+    ctrl.move_pointer(mx, my, 1.0, 30.0);
+    ctrl.move_pointer(rx, ry, 1.0, 40.0);
+    let live = ctrl.flush_live_dirty_rects();
+    assert!(
+        !live.is_empty(),
+        "continuous drag flood fill should produce live preview dirty rects"
+    );
+    ctrl.end_pointer();
+
+    let composite_after = ctrl.composite_committed_rgba().unwrap();
+    let left_px = rgba_pixel_at(&composite_after, 128, 32, 64);
+    let barrier_px = rgba_pixel_at(&composite_after, 128, 64, 64);
+    let right_px = rgba_pixel_at(&composite_after, 128, 96, 64);
+    assert!(
+        left_px[0] > 200 && left_px[1] < 120 && left_px[2] < 120,
+        "left region should be filled red, got {left_px:?}"
+    );
+    assert!(
+        right_px[0] > 200 && right_px[1] < 120 && right_px[2] < 120,
+        "right region should be filled red, got {right_px:?}"
+    );
+    assert_eq!(
+        barrier_px, barrier_before,
+        "drag flood fill must not overwrite barrier ink"
+    );
+
+    // Single Undo clears BOTH filled regions atomically.
+    ctrl.apply_action(StudioAction::Undo, 1024.0, 768.0);
+    assert_eq!(ctrl.composite_committed_rgba().unwrap(), composite_before);
+
+    // 3. Continuous drag in SampleSourceMode::AllVisible also respects visible barrier layers.
+    ctrl.apply_action(
+        StudioAction::SetFillSampleMode(SampleSourceMode::AllVisible),
+        1024.0,
+        768.0,
+    );
+    ctrl.begin_pointer(lx, ly, 1.0, 50.0);
+    ctrl.move_pointer(mx, my, 1.0, 60.0);
+    ctrl.move_pointer(rx, ry, 1.0, 70.0);
+    ctrl.end_pointer();
+
+    let all_vis_after = ctrl.composite_committed_rgba().unwrap();
+    let vis_left = rgba_pixel_at(&all_vis_after, 128, 32, 64);
+    let vis_barrier = rgba_pixel_at(&all_vis_after, 128, 64, 64);
+    let vis_right = rgba_pixel_at(&all_vis_after, 128, 96, 64);
+    assert!(
+        vis_left[0] > 200 && vis_left[1] < 120 && vis_left[2] < 120,
+        "AllVisible left region should be filled red, got {vis_left:?}"
+    );
+    assert!(
+        vis_right[0] > 200 && vis_right[1] < 120 && vis_right[2] < 120,
+        "AllVisible right region should be filled red, got {vis_right:?}"
+    );
+    assert_eq!(
+        vis_barrier, barrier_before,
+        "AllVisible drag flood fill must not overwrite barrier ink"
+    );
+
+    ctrl.apply_action(StudioAction::Undo, 1024.0, 768.0);
+    assert_eq!(ctrl.composite_committed_rgba().unwrap(), composite_before);
+}
+
+#[test]
+fn m12_02_codex_regression_contracted_seed_undo_mid_drag_all_visible_mask_and_captured_color() {
+    use saier_studio::controller::SampleSourceMode;
+
+    // A. Contracted fill (expand_px = -4) where seed at top-left edge is eroded out (sx < bx, sy < by)
+    // must NOT underflow/panic on combined_mask recording and must emit surviving chunk bounds.
+    {
+        let mut ctrl = StudioController::new();
+        ctrl.apply_action(
+            StudioAction::NewCanvas {
+                width: 128,
+                height: 128,
+            },
+            1024.0,
+            768.0,
+        );
+        // LineArt box from x=18..62, y=18..62; open interior is (20..60, 20..60).
+        let barrier_id = ctrl.view_model().active_layer.unwrap().id;
+        ctrl.apply_action(
+            StudioAction::SelectTool(ActiveTool::BinaryPen),
+            1024.0,
+            768.0,
+        );
+        ctrl.apply_action(StudioAction::SetRadius(2.0), 1024.0, 768.0);
+        ctrl.apply_action(StudioAction::SetColor([0.0, 0.0, 0.0, 1.0]), 1024.0, 768.0);
+        for (a, b) in [
+            ((18.0, 18.0), (62.0, 18.0)),
+            ((62.0, 18.0), (62.0, 62.0)),
+            ((62.0, 62.0), (18.0, 62.0)),
+            ((18.0, 62.0), (18.0, 18.0)),
+        ] {
+            let [x0, y0] = ctrl.doc_to_screen(a.0, a.1);
+            let [x1, y1] = ctrl.doc_to_screen(b.0, b.1);
+            ctrl.begin_pointer(x0, y0, 1.0, 1.0);
+            ctrl.move_pointer(x1, y1, 1.0, 2.0);
+            ctrl.end_pointer();
+        }
+        ctrl.apply_action(
+            StudioAction::SetLayerSelectionSource(barrier_id, true),
+            1024.0,
+            768.0,
+        );
+        ctrl.apply_action(StudioAction::AddRasterLayer, 1024.0, 768.0);
+        ctrl.apply_action(
+            StudioAction::SelectTool(ActiveTool::FloodFill),
+            1024.0,
+            768.0,
+        );
+        ctrl.apply_action(
+            StudioAction::SetFillSampleMode(SampleSourceMode::LineArt),
+            1024.0,
+            768.0,
+        );
+        ctrl.apply_action(StudioAction::SetFillExpand(-4), 1024.0, 768.0);
+        ctrl.apply_action(
+            StudioAction::SetColor([0.92, 0.15, 0.15, 1.0]),
+            1024.0,
+            768.0,
+        );
+
+        // Seed right at the top-left interior corner (21, 21): -4 erosion moves filled_min > 21.
+        let [sx, sy] = ctrl.doc_to_screen(21.0, 21.0);
+        ctrl.begin_pointer(sx, sy, 1.0, 10.0);
+        let _ = ctrl.flush_live_dirty_rects();
+        ctrl.end_pointer();
+
+        let rgba = ctrl.composite_committed_rgba().unwrap();
+        let center_px = rgba_pixel_at(&rgba, 128, 40, 40);
+        assert!(
+            center_px[0] > 200 && center_px[1] < 130,
+            "got {center_px:?}"
+        );
+        assert!(ctrl
+            .trajectory_strokes_for_test()
+            .last()
+            .unwrap()
+            .fill
+            .is_some());
+    }
+
+    // B. Pressing Undo while holding FloodFill drag cancels drag & does NOT resurrect undone marks.
+    {
+        let mut ctrl = StudioController::new();
+        ctrl.apply_action(
+            StudioAction::NewCanvas {
+                width: 128,
+                height: 128,
+            },
+            1024.0,
+            768.0,
+        );
+        ctrl.apply_action(StudioAction::AddRasterLayer, 1024.0, 768.0);
+        let before_mark = ctrl.composite_committed_rgba().unwrap();
+
+        ctrl.apply_action(
+            StudioAction::SelectTool(ActiveTool::BinaryPen),
+            1024.0,
+            768.0,
+        );
+        ctrl.apply_action(StudioAction::SetRadius(4.0), 1024.0, 768.0);
+        ctrl.apply_action(StudioAction::SetColor([0.1, 0.2, 0.95, 1.0]), 1024.0, 768.0);
+        let [mx, my] = ctrl.doc_to_screen(12.0, 12.0);
+        ctrl.begin_pointer(mx, my, 1.0, 1.0);
+        ctrl.end_pointer();
+
+        ctrl.apply_action(
+            StudioAction::SelectTool(ActiveTool::FloodFill),
+            1024.0,
+            768.0,
+        );
+        ctrl.apply_action(
+            StudioAction::SetFillSampleMode(SampleSourceMode::ActiveLayer),
+            1024.0,
+            768.0,
+        );
+        ctrl.apply_action(
+            StudioAction::SetColor([0.92, 0.12, 0.12, 1.0]),
+            1024.0,
+            768.0,
+        );
+        let [fx, fy] = ctrl.doc_to_screen(80.0, 80.0);
+        ctrl.begin_pointer(fx, fy, 1.0, 10.0);
+        // Undo mid-drag undoes the blue mark at (12, 12) and clears the active fill drag.
+        ctrl.apply_action(StudioAction::Undo, 1024.0, 768.0);
+        ctrl.end_pointer();
+        assert_eq!(ctrl.composite_committed_rgba().unwrap(), before_mark);
+    }
+
+    // C. SampleSourceMode::AllVisible samples rendered composite (ignores 0%-opacity barrier layer)
+    // AND D. Mid-drag SwapColors records captured pointer-down color instead of swapped color.
+    {
+        let mut ctrl = StudioController::new();
+        ctrl.apply_action(
+            StudioAction::NewCanvas {
+                width: 128,
+                height: 128,
+            },
+            1024.0,
+            768.0,
+        );
+        let barrier_id = ctrl.view_model().active_layer.unwrap().id;
+        ctrl.apply_action(
+            StudioAction::SelectTool(ActiveTool::BinaryPen),
+            1024.0,
+            768.0,
+        );
+        ctrl.apply_action(StudioAction::SetRadius(4.0), 1024.0, 768.0);
+        ctrl.apply_action(StudioAction::SetColor([0.0, 0.0, 0.0, 1.0]), 1024.0, 768.0);
+        let [bx0, by0] = ctrl.doc_to_screen(64.0, 0.0);
+        let [bx1, by1] = ctrl.doc_to_screen(64.0, 127.0);
+        ctrl.begin_pointer(bx0, by0, 1.0, 1.0);
+        ctrl.move_pointer(bx1, by1, 1.0, 4.0);
+        ctrl.end_pointer();
+        // Set barrier layer opacity to 0%: invisible on rendered composite!
+        ctrl.apply_action(
+            StudioAction::SetLayerOpacity(barrier_id, 0.0),
+            1024.0,
+            768.0,
+        );
+
+        ctrl.apply_action(StudioAction::AddRasterLayer, 1024.0, 768.0);
+        ctrl.apply_action(
+            StudioAction::SelectTool(ActiveTool::FloodFill),
+            1024.0,
+            768.0,
+        );
+        ctrl.apply_action(
+            StudioAction::SetFillSampleMode(SampleSourceMode::AllVisible),
+            1024.0,
+            768.0,
+        );
+        ctrl.apply_action(
+            StudioAction::SetColor([0.92, 0.12, 0.12, 1.0]),
+            1024.0,
+            768.0,
+        );
+        ctrl.apply_action(
+            StudioAction::SetSecondaryColor([0.12, 0.12, 0.92, 1.0]),
+            1024.0,
+            768.0,
+        );
+
+        let [sx, sy] = ctrl.doc_to_screen(32.0, 64.0);
+        ctrl.begin_pointer(sx, sy, 1.0, 10.0);
+        ctrl.apply_action(StudioAction::SwapColors, 1024.0, 768.0);
+        ctrl.end_pointer();
+
+        let rgba = ctrl.composite_committed_rgba().unwrap();
+        let right_px = rgba_pixel_at(&rgba, 128, 96, 64);
+        assert!(
+            right_px[0] > 200 && right_px[1] < 130,
+            "AllVisible single click must ignore 0%-opacity barrier, got {right_px:?}"
+        );
+        let rec_col = ctrl
+            .trajectory_strokes_for_test()
+            .last()
+            .unwrap()
+            .color_srgb;
+        assert!(
+            rec_col[0] > 200 && rec_col[2] < 140,
+            "recorded bucket color should match captured start red, got {rec_col:?}"
+        );
+    }
+
+    // E. Large (>16,777,216 px) multi-region drag emits chunked trajectory fill ops covering distant regions.
+    {
+        let mut ctrl = StudioController::new();
+        ctrl.apply_action(
+            StudioAction::NewCanvas {
+                width: 4400,
+                height: 4400,
+            },
+            1024.0,
+            1024.0,
+        );
+        ctrl.apply_action(StudioAction::AddRasterLayer, 1024.0, 1024.0);
+        ctrl.apply_action(
+            StudioAction::SelectTool(ActiveTool::BinaryPen),
+            1024.0,
+            1024.0,
+        );
+        ctrl.apply_action(StudioAction::SetRadius(8.0), 1024.0, 1024.0);
+        ctrl.apply_action(StudioAction::SetColor([0.1, 0.3, 0.9, 1.0]), 1024.0, 1024.0);
+        let [p0x, p0y] = ctrl.doc_to_screen(30.0, 30.0);
+        ctrl.begin_pointer(p0x, p0y, 1.0, 1.0);
+        ctrl.end_pointer();
+        let [p1x, p1y] = ctrl.doc_to_screen(4350.0, 4350.0);
+        ctrl.begin_pointer(p1x, p1y, 1.0, 2.0);
+        ctrl.end_pointer();
+
+        ctrl.apply_action(
+            StudioAction::SelectTool(ActiveTool::FloodFill),
+            1024.0,
+            1024.0,
+        );
+        ctrl.apply_action(
+            StudioAction::SetFillSampleMode(SampleSourceMode::ActiveLayer),
+            1024.0,
+            1024.0,
+        );
+        ctrl.apply_action(StudioAction::SetFillTolerance(0.05), 1024.0, 1024.0);
+        ctrl.apply_action(
+            StudioAction::SetColor([0.92, 0.15, 0.15, 1.0]),
+            1024.0,
+            1024.0,
+        );
+        ctrl.begin_pointer(p0x, p0y, 1.0, 10.0);
+        let _ = ctrl.flush_live_dirty_rects();
+        ctrl.move_pointer(p1x, p1y, 1.0, 20.0);
+        ctrl.end_pointer();
+
+        let fill_ops: Vec<_> = ctrl
+            .trajectory_strokes_for_test()
+            .iter()
+            .filter_map(|s| s.fill.as_ref())
+            .collect();
+        assert!(
+            fill_ops.len() >= 2,
+            "expected distant >16M px drag fill to record >=2 bounded chunks, got {}",
+            fill_ops.len()
+        );
+        assert!(fill_ops.iter().all(|f| f.mask_rle.is_some()));
+
+        // Single Undo removes all chunked fills cleanly.
+        ctrl.apply_action(StudioAction::Undo, 1024.0, 1024.0);
+        let remaining_fills = ctrl
+            .trajectory_strokes_for_test()
+            .iter()
+            .filter(|s| s.fill.is_some())
+            .count();
+        assert_eq!(remaining_fills, 0);
+    }
+}
+
+#[test]
+fn m12_02_spring_loaded_transparent_erase_tap_vs_hold() {
+    use saier_studio::keymap::{KeyChord, KeyCodeName};
+
+    let mut ctrl = StudioController::new();
+    let c_chord = KeyChord::plain(KeyCodeName::C);
+    assert!(!ctrl.view_model().transparent_erase_mode);
+    assert!(!ctrl.view_model().spring_loaded_active);
+
+    // 1. Quick tap (< 220ms) without drawing keeps transparent erase toggled on (returns false = no revert).
+    assert!(ctrl.handle_key_down_chord(c_chord, 100, 1280.0, 800.0));
+    assert!(ctrl.view_model().transparent_erase_mode);
+    assert!(ctrl.view_model().spring_loaded_active);
+    assert!(ctrl.view_model().spring_loaded_label.is_some());
+    assert!(!ctrl.handle_key_up_code(KeyCodeName::C, 180));
+    assert!(ctrl.view_model().transparent_erase_mode);
+    assert!(!ctrl.view_model().spring_loaded_active);
+
+    // Tap again to reset back to false.
+    assert!(ctrl.handle_key_down_chord(c_chord, 300, 1280.0, 800.0));
+    assert!(!ctrl.handle_key_up_code(KeyCodeName::C, 350));
+    assert!(!ctrl.view_model().transparent_erase_mode);
+
+    // 2. Hold (>= 220ms) reverts on key-up even without drawing.
+    assert!(ctrl.handle_key_down_chord(c_chord, 500, 1280.0, 800.0));
+    assert!(ctrl.view_model().transparent_erase_mode);
+    assert!(ctrl.view_model().spring_loaded_active);
+    assert!(ctrl.handle_key_up_code(KeyCodeName::C, 800));
+    assert!(!ctrl.view_model().transparent_erase_mode);
+    assert!(!ctrl.view_model().spring_loaded_active);
+
+    // 3. Brief press (< 220ms) WITH a stroke on canvas reverts on key-up (`used_on_canvas`).
+    assert!(ctrl.handle_key_down_chord(c_chord, 1000, 1280.0, 800.0));
+    assert!(ctrl.view_model().transparent_erase_mode);
+    let [sx, sy] = ctrl.doc_to_screen(200.0, 200.0);
+    ctrl.begin_pointer(sx, sy, 1.0, 1010.0);
+    ctrl.move_pointer(sx + 10.0, sy, 1.0, 1020.0);
+    ctrl.end_pointer();
+    assert!(ctrl.handle_key_up_code(KeyCodeName::C, 1060));
+    assert!(!ctrl.view_model().transparent_erase_mode);
+    assert!(!ctrl.view_model().spring_loaded_active);
+}
+
+#[test]
+fn m12_02_vector_parity_delete_wide_gamut_and_continuous_erase() {
+    use saier_brush::VectorEraseMode;
+    use saier_scene::ColorGamut;
+    use saier_studio::keymap::KeyCommand;
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 512,
+            height: 512,
+        },
+        1280.0,
+        800.0,
+    );
+    ctrl.apply_action(StudioAction::AddVectorLayer, 1280.0, 800.0);
+    let vec_id = ctrl.view_model().active_layer.unwrap().id;
+
+    let draw_line = |ctrl: &mut StudioController, x0: f32, y0: f32, x1: f32, y1: f32, t: f64| {
+        ctrl.apply_action(
+            StudioAction::SelectTool(ActiveTool::VectorLine),
+            1280.0,
+            800.0,
+        );
+        let [sx0, sy0] = ctrl.doc_to_screen(x0, y0);
+        let [sx1, sy1] = ctrl.doc_to_screen(x1, y1);
+        ctrl.begin_pointer(sx0, sy0, 1.0, t);
+        ctrl.end_pointer();
+        ctrl.begin_pointer(sx1, sy1, 1.0, t + 5.0);
+        ctrl.end_pointer();
+        ctrl.apply_action(StudioAction::CommitActiveVectorCurve, 1280.0, 800.0);
+    };
+
+    draw_line(&mut ctrl, 100.0, 150.0, 300.0, 150.0, 10.0);
+    draw_line(&mut ctrl, 200.0, 80.0, 200.0, 260.0, 30.0);
+    draw_line(&mut ctrl, 100.0, 320.0, 300.0, 320.0, 50.0);
+
+    let snap0 = ctrl.store().snapshot("main").unwrap();
+    let NodeContent::Vector { strokes: s0, .. } = &snap0.node(vec_id).unwrap().content else {
+        panic!("expected vector layer");
+    };
+    assert_eq!(s0.len(), 3);
+
+    // 1. Wide-gamut DisplayP3 recolor converts sRGB input into DisplayP3 working primaries.
+    ctrl.apply_action(
+        StudioAction::SetDocumentColorGamut {
+            gamut: ColorGamut::DisplayP3,
+            convert_pixels: false,
+        },
+        1280.0,
+        800.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::VectorEdit),
+        1280.0,
+        800.0,
+    );
+    let [pick_x, pick_y] = ctrl.doc_to_screen(150.0, 150.0);
+    ctrl.begin_pointer(pick_x, pick_y, 1.0, 70.0);
+    ctrl.end_pointer();
+    assert_eq!(ctrl.view_model().selected_vector_stroke_ids.len(), 1);
+
+    ctrl.apply_action(
+        StudioAction::SetSelectedVectorStrokesColor([0.9, 0.2, 0.1, 1.0]),
+        1280.0,
+        800.0,
+    );
+    let snap_p3 = ctrl.store().snapshot("main").unwrap();
+    let NodeContent::Vector { strokes: s_p3, .. } = &snap_p3.node(vec_id).unwrap().content else {
+        panic!("expected vector layer");
+    };
+    assert!(
+        (s_p3[0].color[0] - 0.9).abs() > 0.02 && s_p3[0].color[0] < 0.88,
+        "expected sRGB red converted into DisplayP3 gamut, got {:?}",
+        s_p3[0].color
+    );
+
+    // 2. DeleteSelectedVectorStrokes & Undo.
+    ctrl.apply_action(StudioAction::DeleteSelectedVectorStrokes, 1280.0, 800.0);
+    {
+        let snap = ctrl.store().snapshot("main").unwrap();
+        let NodeContent::Vector { strokes, .. } = &snap.node(vec_id).unwrap().content else {
+            panic!("expected vector layer");
+        };
+        assert_eq!(strokes.len(), 2);
+    }
+    ctrl.apply_action(StudioAction::Undo, 1280.0, 800.0);
+    {
+        let snap = ctrl.store().snapshot("main").unwrap();
+        let NodeContent::Vector { strokes, .. } = &snap.node(vec_id).unwrap().content else {
+            panic!("expected vector layer");
+        };
+        assert_eq!(strokes.len(), 3);
+    }
+
+    // 3. KeyCommand::ClearActiveLayer deletes selected strokes first, or clears whole layer when none selected.
+    ctrl.begin_pointer(pick_x, pick_y, 1.0, 80.0);
+    ctrl.end_pointer();
+    assert_eq!(ctrl.view_model().selected_vector_stroke_ids.len(), 1);
+    ctrl.apply_action(
+        StudioAction::ExecuteKeyCommand(KeyCommand::ClearActiveLayer),
+        1280.0,
+        800.0,
+    );
+    {
+        let snap = ctrl.store().snapshot("main").unwrap();
+        let NodeContent::Vector { strokes, .. } = &snap.node(vec_id).unwrap().content else {
+            panic!("expected vector layer");
+        };
+        assert_eq!(strokes.len(), 2);
+    }
+    ctrl.apply_action(StudioAction::Undo, 1280.0, 800.0);
+
+    // Click empty canvas to clear vector stroke selection, then ClearActiveLayer clears the whole layer.
+    let [empty_x, empty_y] = ctrl.doc_to_screen(480.0, 480.0);
+    ctrl.begin_pointer(empty_x, empty_y, 1.0, 90.0);
+    ctrl.end_pointer();
+    assert!(ctrl.view_model().selected_vector_stroke_ids.is_empty());
+    ctrl.apply_action(
+        StudioAction::ExecuteKeyCommand(KeyCommand::ClearActiveLayer),
+        1280.0,
+        800.0,
+    );
+    {
+        let snap = ctrl.store().snapshot("main").unwrap();
+        let NodeContent::Vector { strokes, .. } = &snap.node(vec_id).unwrap().content else {
+            panic!("expected vector layer");
+        };
+        assert!(strokes.is_empty());
+    }
+    ctrl.apply_action(StudioAction::Undo, 1280.0, 800.0);
+
+    // 4. Continuous drag VectorIntersectionEraser erases across two arms in a single Undo step.
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::VectorIntersectionEraser),
+        1280.0,
+        800.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SetVectorEraseMode(VectorEraseMode::UpToIntersection),
+        1280.0,
+        800.0,
+    );
+    ctrl.apply_action(StudioAction::SetRadius(16.0), 1280.0, 800.0);
+    let before_erase_snap = ctrl.store().snapshot("main").unwrap();
+    let NodeContent::Vector {
+        strokes: before_erase,
+        ..
+    } = &before_erase_snap.node(vec_id).unwrap().content
+    else {
+        panic!("expected vector layer");
+    };
+    let [ex0, ey0] = ctrl.doc_to_screen(250.0, 150.0);
+    let [ex1, ey1] = ctrl.doc_to_screen(200.0, 110.0);
+    let [ex2, ey2] = ctrl.doc_to_screen(200.0, 320.0);
+    ctrl.begin_pointer(ex0, ey0, 1.0, 100.0);
+    ctrl.move_pointer(ex1, ey1, 1.0, 110.0);
+    ctrl.end_pointer();
+
+    let after_erase_snap = ctrl.store().snapshot("main").unwrap();
+    let NodeContent::Vector {
+        strokes: after_erase,
+        ..
+    } = &after_erase_snap.node(vec_id).unwrap().content
+    else {
+        panic!("expected vector layer");
+    };
+    assert_ne!(after_erase, before_erase);
+    assert_eq!(after_erase.len(), before_erase.len());
+    // Horizontal right half and vertical top half were trimmed up to the (200, 150) intersection,
+    // while uncrossed left/bottom halves and the third stroke survive.
+    assert!(
+        after_erase[0].points.iter().all(|p| p.x <= 201.0),
+        "expected horizontal right half erased up to x=200, got {:?}",
+        after_erase[0].points
+    );
+    assert!(
+        after_erase[1].points.iter().all(|p| p.y >= 149.0),
+        "expected vertical top half erased up to y=150, got {:?}",
+        after_erase[1].points
+    );
+
+    // Single Undo restores all pre-drag strokes atomically.
+    ctrl.apply_action(StudioAction::Undo, 1280.0, 800.0);
+    let undone_snap = ctrl.store().snapshot("main").unwrap();
+    let NodeContent::Vector {
+        strokes: undone_strokes,
+        ..
+    } = &undone_snap.node(vec_id).unwrap().content
+    else {
+        panic!("expected vector layer");
+    };
+    assert_eq!(undone_strokes, before_erase);
+
+    // WholeStroke mode removes the entire bottom separate line in one dab.
+    ctrl.apply_action(
+        StudioAction::SetVectorEraseMode(VectorEraseMode::WholeStroke),
+        1280.0,
+        800.0,
+    );
+    ctrl.begin_pointer(ex2, ey2, 1.0, 120.0);
+    ctrl.end_pointer();
+    let whole_snap = ctrl.store().snapshot("main").unwrap();
+    let NodeContent::Vector {
+        strokes: whole_strokes,
+        ..
+    } = &whole_snap.node(vec_id).unwrap().content
+    else {
+        panic!("expected vector layer");
+    };
+    assert_eq!(whole_strokes.len(), before_erase.len() - 1);
+}
+
+#[test]
+fn m12_02_codex_round2_eroded_region_cache_feathered_replay_1px_compartment_redo_and_overlapping_shortcuts(
+) {
+    use saier_studio::controller::{SampleSourceMode, FILL_EXPAND_MAX_PX, FILL_EXPAND_MIN_PX};
+    use saier_studio::keymap::{KeyChord, KeyCodeName};
+    use saier_timelapse::{TrajectoryRecorder, TrajectoryReplayOptions};
+
+    // 1. Narrow same-color region with negative expand_px caches source evaluation so dragging
+    //    along the eroded channel does NOT re-run full flood fills repeatedly.
+    {
+        let mut ctrl = StudioController::new();
+        ctrl.apply_action(
+            StudioAction::NewCanvas {
+                width: 256,
+                height: 256,
+            },
+            1024.0,
+            768.0,
+        );
+        let barrier_id = ctrl.view_model().active_layer.unwrap().id;
+        ctrl.apply_action(
+            StudioAction::SelectTool(ActiveTool::BinaryPen),
+            1024.0,
+            768.0,
+        );
+        ctrl.apply_action(StudioAction::SetRadius(1.0), 1024.0, 768.0);
+        ctrl.apply_action(StudioAction::SetColor([0.0, 0.0, 0.0, 1.0]), 1024.0, 768.0);
+        // Leave an enclosed narrow 4px vertical corridor (x=99..=102, y=22..=218) between walls at x=97 and x=104.
+        for (a, b) in [
+            ([97.0, 20.0], [97.0, 220.0]),
+            ([104.0, 20.0], [104.0, 220.0]),
+            ([97.0, 20.0], [104.0, 20.0]),
+            ([97.0, 220.0], [104.0, 220.0]),
+        ] {
+            let [x0, y0] = ctrl.doc_to_screen(a[0], a[1]);
+            let [x1, y1] = ctrl.doc_to_screen(b[0], b[1]);
+            ctrl.begin_pointer(x0, y0, 1.0, 1.0);
+            ctrl.move_pointer(x1, y1, 1.0, 5.0);
+            ctrl.end_pointer();
+        }
+        ctrl.apply_action(
+            StudioAction::SetLayerSelectionSource(barrier_id, true),
+            1024.0,
+            768.0,
+        );
+        ctrl.apply_action(StudioAction::AddRasterLayer, 1024.0, 768.0);
+        ctrl.apply_action(
+            StudioAction::SelectTool(ActiveTool::FloodFill),
+            1024.0,
+            768.0,
+        );
+        ctrl.apply_action(
+            StudioAction::SetFillSampleMode(SampleSourceMode::LineArt),
+            1024.0,
+            768.0,
+        );
+        ctrl.apply_action(StudioAction::SetFillCloseGap(0), 1024.0, 768.0);
+        ctrl.apply_action(StudioAction::SetFillExpand(-3), 1024.0, 768.0);
+        ctrl.apply_action(StudioAction::SetColor([0.9, 0.1, 0.1, 1.0]), 1024.0, 768.0);
+
+        let before = ctrl.composite_committed_rgba().unwrap();
+        let [sx0, sy0] = ctrl.doc_to_screen(100.0, 30.0);
+        let [sx1, sy1] = ctrl.doc_to_screen(100.0, 190.0);
+        ctrl.begin_pointer(sx0, sy0, 1.0, 10.0);
+        assert_eq!(ctrl.drag_fill_eval_count_for_test(), 1);
+        ctrl.move_pointer(sx1, sy1, 1.0, 20.0);
+        assert_eq!(
+            ctrl.drag_fill_eval_count_for_test(),
+            1,
+            "narrow eroded corridor must not re-run flood fill along evaluated source pixels"
+        );
+        ctrl.end_pointer();
+        assert_eq!(ctrl.composite_committed_rgba().unwrap(), before);
+    }
+
+    // 2. Feathered selection bucket fill records fractional `mask_alpha_rle` and replays soft edges.
+    {
+        let mut ctrl = StudioController::new();
+        ctrl.apply_action(
+            StudioAction::NewCanvas {
+                width: 128,
+                height: 128,
+            },
+            800.0,
+            600.0,
+        );
+        ctrl.apply_action(
+            StudioAction::SelectTool(ActiveTool::SelectRect),
+            800.0,
+            600.0,
+        );
+        let [rx0, ry0] = ctrl.doc_to_screen(28.0, 28.0);
+        let [rx1, ry1] = ctrl.doc_to_screen(100.0, 100.0);
+        ctrl.begin_pointer(rx0, ry0, 1.0, 1.0);
+        ctrl.move_pointer(rx1, ry1, 1.0, 5.0);
+        ctrl.end_pointer();
+        ctrl.apply_action(StudioAction::FeatherSelection(6), 800.0, 600.0);
+        assert!(ctrl.view_model().has_selection);
+
+        ctrl.apply_action(
+            StudioAction::SelectTool(ActiveTool::FloodFill),
+            800.0,
+            600.0,
+        );
+        ctrl.apply_action(
+            StudioAction::SetFillSampleMode(SampleSourceMode::ActiveLayer),
+            800.0,
+            600.0,
+        );
+        ctrl.apply_action(StudioAction::SetFillExpand(0), 800.0, 600.0);
+        ctrl.apply_action(StudioAction::SetColor([0.1, 0.2, 0.95, 1.0]), 800.0, 600.0);
+        let before = ctrl.composite_committed_rgba().unwrap();
+        let [fx, fy] = ctrl.doc_to_screen(64.0, 64.0);
+        ctrl.begin_pointer(fx, fy, 1.0, 10.0);
+        ctrl.end_pointer();
+
+        let fill_op = ctrl
+            .trajectory_strokes_for_test()
+            .iter()
+            .rev()
+            .find_map(|s| s.fill.as_ref())
+            .expect("bucket fill should record");
+        assert!(
+            fill_op.mask_alpha_rle.is_some(),
+            "feathered selection bucket fill must record fractional mask_alpha_rle"
+        );
+
+        let live = ctrl.composite_committed_rgba().unwrap();
+        let mut rec = TrajectoryRecorder::new();
+        rec.replace_strokes(ctrl.trajectory_strokes_for_test().to_vec());
+        let replay = rec.render_replay_rgba_with_options(
+            128,
+            128,
+            1.0,
+            TrajectoryReplayOptions {
+                paper_rgba: before[..4].try_into().unwrap(),
+                show_cursor: false,
+                include_hover: false,
+                animate_fills: false,
+            },
+        );
+        let edge_live = rgba_pixel_at(&live, 128, 28, 64);
+        let edge_replay = rgba_pixel_at(&replay, 128, 28, 64);
+        let center_replay = rgba_pixel_at(&replay, 128, 64, 64);
+        let outside_replay = rgba_pixel_at(&replay, 128, 16, 64);
+        let center_live = rgba_pixel_at(&live, 128, 64, 64);
+        assert!(
+            edge_live[2] > center_live[0] + 20 && edge_live[0] > 30 && edge_live[0] < 220,
+            "expected feathered edge pixel blend, got {edge_live:?} vs center {center_live:?}"
+        );
+        assert!(
+            edge_replay[0] > center_replay[0] + 40 && edge_replay[0] + 20 < outside_replay[0],
+            "feathered bucket replay must preserve intermediate soft edge rather than hard edge: outside={outside_replay:?} edge={edge_replay:?} center={center_replay:?}"
+        );
+    }
+
+    // 3. Fast single-move drag fill across a 1px-wide enclosed vertical slot does not skip it.
+    {
+        let mut ctrl = StudioController::new();
+        ctrl.apply_action(
+            StudioAction::NewCanvas {
+                width: 300,
+                height: 128,
+            },
+            1024.0,
+            768.0,
+        );
+        let barrier_id = ctrl.view_model().active_layer.unwrap().id;
+        ctrl.apply_action(
+            StudioAction::SelectTool(ActiveTool::BinaryPen),
+            1024.0,
+            768.0,
+        );
+        ctrl.apply_action(StudioAction::SetRadius(1.0), 1024.0, 768.0);
+        ctrl.apply_action(StudioAction::SetColor([0.0, 0.0, 0.0, 1.0]), 1024.0, 768.0);
+        // With radius=1.0 (binary cutoff ~1.245px from pixel centers), walls centered at
+        // x=148.5 and x=152.5 paint x={148,149} and x={151,152}, leaving an enclosed 1px-wide
+        // open slot strictly at x=150 (y=22..=106).
+        let segments = [
+            ([148.5, 20.5], [148.5, 108.5]),
+            ([152.5, 20.5], [152.5, 108.5]),
+            ([148.5, 20.5], [152.5, 20.5]),
+            ([148.5, 108.5], [152.5, 108.5]),
+        ];
+        for (a, b) in segments {
+            let [x0, y0] = ctrl.doc_to_screen(a[0], a[1]);
+            let [x1, y1] = ctrl.doc_to_screen(b[0], b[1]);
+            ctrl.begin_pointer(x0, y0, 1.0, 1.0);
+            ctrl.move_pointer(x1, y1, 1.0, 5.0);
+            ctrl.end_pointer();
+        }
+        let pre_slot = ctrl.composite_committed_rgba().unwrap();
+        assert!(rgba_pixel_at(&pre_slot, 300, 149, 64)[0] < 40);
+        assert!(rgba_pixel_at(&pre_slot, 300, 150, 64)[0] > 200);
+        assert!(rgba_pixel_at(&pre_slot, 300, 151, 64)[0] < 40);
+        ctrl.apply_action(
+            StudioAction::SetLayerSelectionSource(barrier_id, true),
+            1024.0,
+            768.0,
+        );
+        ctrl.apply_action(StudioAction::AddRasterLayer, 1024.0, 768.0);
+        ctrl.apply_action(
+            StudioAction::SelectTool(ActiveTool::FloodFill),
+            1024.0,
+            768.0,
+        );
+        ctrl.apply_action(
+            StudioAction::SetFillSampleMode(SampleSourceMode::LineArt),
+            1024.0,
+            768.0,
+        );
+        ctrl.apply_action(StudioAction::SetFillCloseGap(0), 1024.0, 768.0);
+        ctrl.apply_action(StudioAction::SetFillExpand(0), 1024.0, 768.0);
+        ctrl.apply_action(StudioAction::SetColor([0.95, 0.1, 0.1, 1.0]), 1024.0, 768.0);
+
+        let [x0, y0] = ctrl.doc_to_screen(10.0, 64.0);
+        let [x1, y1] = ctrl.doc_to_screen(290.0, 64.0);
+        ctrl.begin_pointer(x0, y0, 1.0, 10.0);
+        ctrl.move_pointer(x1, y1, 1.0, 20.0);
+        ctrl.end_pointer();
+
+        let after = ctrl.composite_committed_rgba().unwrap();
+        let slot_px = rgba_pixel_at(&after, 300, 150, 64);
+        assert!(
+            slot_px[0] > 200 && slot_px[1] < 120 && slot_px[2] < 120,
+            "expected 1px slot x=150 to be filled by single continuous drag, got {slot_px:?}"
+        );
+    }
+
+    // 4. Empty-stack Redo mid-brush-stroke does not drop `drawing_active`; pointer_end still commits.
+    {
+        let mut ctrl = StudioController::new();
+        ctrl.apply_action(
+            StudioAction::NewCanvas {
+                width: 128,
+                height: 128,
+            },
+            800.0,
+            600.0,
+        );
+        ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 800.0, 600.0);
+        let before = ctrl.composite_committed_rgba().unwrap();
+        let [p0x, p0y] = ctrl.doc_to_screen(20.0, 64.0);
+        let [p1x, p1y] = ctrl.doc_to_screen(100.0, 64.0);
+        ctrl.begin_pointer(p0x, p0y, 1.0, 10.0);
+        ctrl.move_pointer(p1x, p1y, 1.0, 20.0);
+        ctrl.apply_action(StudioAction::Redo, 800.0, 600.0);
+        assert!(
+            ctrl.is_drawing(),
+            "Redo with no drag-fill/vector-erase session must not clear brush drawing_active"
+        );
+        ctrl.end_pointer();
+        assert_ne!(ctrl.composite_committed_rgba().unwrap(), before);
+    }
+
+    // 5. Overlapping spring-loaded shortcuts: hold E (Eraser), tap C (TransparentColor), release E -> Pen.
+    {
+        let mut ctrl = StudioController::new();
+        ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1280.0, 800.0);
+        assert_eq!(ctrl.view_model().tool, ActiveTool::Pen);
+        assert!(!ctrl.view_model().transparent_erase_mode);
+
+        assert!(ctrl.handle_key_down_chord(KeyChord::plain(KeyCodeName::E), 100, 1280.0, 800.0));
+        assert_eq!(ctrl.view_model().tool, ActiveTool::Eraser);
+
+        assert!(ctrl.handle_key_down_chord(KeyChord::plain(KeyCodeName::C), 200, 1280.0, 800.0));
+        assert!(ctrl.view_model().transparent_erase_mode);
+        assert!(!ctrl.handle_key_up_code(KeyCodeName::C, 250));
+        assert!(ctrl.view_model().transparent_erase_mode);
+
+        assert!(ctrl.handle_key_up_code(KeyCodeName::E, 500));
+        assert_eq!(
+            ctrl.view_model().tool,
+            ActiveTool::Pen,
+            "tapping C while holding E must not lose Pen restoration"
+        );
+        assert!(ctrl.view_model().transparent_erase_mode);
+    }
+
+    // 6. Bucket expand range matches UI slider (-16..=16) and PSD export warns on effect groups.
+    {
+        let mut ctrl = StudioController::new();
+        ctrl.apply_action(
+            StudioAction::NewCanvas {
+                width: 64,
+                height: 64,
+            },
+            800.0,
+            600.0,
+        );
+        ctrl.apply_action(StudioAction::SetFillExpand(-16), 800.0, 600.0);
+        assert_eq!(ctrl.view_model().fill_expand_px, FILL_EXPAND_MIN_PX);
+        ctrl.apply_action(StudioAction::SetFillExpand(16), 800.0, 600.0);
+        assert_eq!(ctrl.view_model().fill_expand_px, FILL_EXPAND_MAX_PX);
+        ctrl.apply_action(StudioAction::SetFillExpand(99), 800.0, 600.0);
+        assert_eq!(ctrl.view_model().fill_expand_px, FILL_EXPAND_MAX_PX);
+
+        ctrl.apply_action(StudioAction::AddGroupLayer, 800.0, 600.0);
+        let gid = ctrl.view_model().active_layer.unwrap().id;
+        ctrl.apply_action(StudioAction::AddRasterLayer, 800.0, 600.0);
+        let vis_cid = ctrl.view_model().active_layer.unwrap().id;
+        ctrl.apply_action(
+            StudioAction::MoveLayerIntoGroup {
+                layer_id: vis_cid,
+                group_id: gid,
+            },
+            800.0,
+            600.0,
+        );
+        ctrl.apply_action(StudioAction::AddRasterLayer, 800.0, 600.0);
+        let hid_cid = ctrl.view_model().active_layer.unwrap().id;
+        ctrl.apply_action(
+            StudioAction::MoveLayerIntoGroup {
+                layer_id: hid_cid,
+                group_id: gid,
+            },
+            800.0,
+            600.0,
+        );
+        ctrl.apply_action(StudioAction::SetLayerVisible(hid_cid, false), 800.0, 600.0);
+        ctrl.apply_action(
+            StudioAction::SetLayerWatercolorFringe {
+                id: gid,
+                fringe: 0.6,
+            },
+            800.0,
+            600.0,
+        );
+        let vm = ctrl.view_model();
+        assert_eq!(vm.psd_export_warnings.len(), 1);
+        let psd_path =
+            std::env::temp_dir().join(format!("saier_ctrl_psd_warn_{}.psd", std::process::id()));
+        ctrl.apply_action(StudioAction::ExportPsdTo(psd_path.clone()), 800.0, 600.0);
+        let _ = std::fs::remove_file(&psd_path);
+        let status = ctrl.view_model().status_message;
+        assert!(
+            status.contains("警告") || status.contains("Warning"),
+            "status message should surface lossy flattened-group warning: {status}"
+        );
+    }
+}
+
+#[test]
+fn m12_03_import_sai2_applies_fringe_radius_paper_texture_and_standalone_selection_layer() {
+    fn build_layr(
+        id: u32,
+        kind: &[u8; 4],
+        tile_w: u32,
+        tile_h: u32,
+        flags: u32,
+        name: &str,
+        extra: &[([u8; 4], Vec<u8>)],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"layr");
+        out.extend_from_slice(&id.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(&0i32.to_le_bytes());
+        out.extend_from_slice(&0i32.to_le_bytes());
+        out.extend_from_slice(&0i32.to_le_bytes());
+        out.extend_from_slice(&0i32.to_le_bytes());
+        out.extend_from_slice(&tile_w.to_le_bytes());
+        out.extend_from_slice(&tile_h.to_le_bytes());
+        out.extend_from_slice(b"norm");
+        out.extend_from_slice(&100u32.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        let utf16: Vec<u16> = name.encode_utf16().collect();
+        let mut name_val = Vec::with_capacity(2 + utf16.len() * 2);
+        name_val.extend_from_slice(&(utf16.len() as u16).to_le_bytes());
+        for cu in utf16 {
+            name_val.extend_from_slice(&cu.to_le_bytes());
+        }
+        out.extend_from_slice(b"name");
+        out.extend_from_slice(&(name_val.len() as u32).to_le_bytes());
+        out.extend_from_slice(&name_val);
+        for (tag, val) in extra {
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&(val.len() as u32).to_le_bytes());
+            out.extend_from_slice(val);
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out
+    }
+
+    let solid_4ch_dpcm = |b: u16, g: u16, r: u16, a: u16| -> Vec<u8> {
+        let mut row = Vec::from([0xffu8, 0x50u8]);
+        for ch in [b, g, r, a] {
+            row.extend_from_slice(&ch.to_le_bytes());
+        }
+        row.extend_from_slice(&[0xffu8, 0xf1u8]);
+        let mut out = b"dpcm".to_vec();
+        out.extend_from_slice(&(row.len() as u32).to_le_bytes());
+        out.extend_from_slice(&row);
+        out
+    };
+    let solid_1ch_dpcm = |density: u16| -> Vec<u8> {
+        let mut row = Vec::from([0xffu8, 0x50u8]);
+        row.extend_from_slice(&density.to_le_bytes());
+        row.extend_from_slice(&[0xffu8, 0xf1u8]);
+        let mut out = b"dpcm".to_vec();
+        out.extend_from_slice(&(row.len() as u32).to_le_bytes());
+        out.extend_from_slice(&row);
+        out
+    };
+
+    let mut texp = Vec::new();
+    texp.extend_from_slice(&120u32.to_le_bytes());
+    texp.extend_from_slice(&55u32.to_le_bytes());
+
+    // SAI2 `layr` entries are stored top-to-bottom: put `sel ` ABOVE `Paint`.
+    let sel_layr = build_layr(1, b"sel ", 1, 1, 0x0001_0000, "TopSelection", &[]);
+    let paint_layr = build_layr(
+        2,
+        b"norm",
+        1,
+        1,
+        0x0001_0000,
+        "PaintLayer",
+        &[
+            (*b"frng", vec![1, 70, 7]),
+            (*b"texn", b"Canvas".to_vec()),
+            (*b"texp", texp),
+        ],
+    );
+    let sel_mpix = solid_1ch_dpcm(0x4000);
+    let paint_lpix = solid_4ch_dpcm(0, 0, 0x4000, 0x4000);
+
+    let chunks: [([u8; 4], u32, Vec<u8>); 4] = [
+        (*b"layr", 1, sel_layr),
+        (*b"mpix", 1, sel_mpix),
+        (*b"layr", 2, paint_layr),
+        (*b"lpix", 2, paint_lpix),
+    ];
+    let table_len = chunks.len() * 16;
+    let mut cur = 64 + table_len;
+    let mut offsets = Vec::with_capacity(chunks.len());
+    for (_, _, payload) in &chunks {
+        offsets.push(cur as u64);
+        cur += payload.len();
+    }
+    let mut sai2 = Vec::with_capacity(cur);
+    sai2.extend_from_slice(b"SAI-CANVAS-TYPE0");
+    sai2.extend_from_slice(&[0x00, 0x00, 0x03, 0x00]);
+    sai2.extend_from_slice(&128u32.to_le_bytes());
+    sai2.extend_from_slice(&128u32.to_le_bytes());
+    sai2.extend_from_slice(&0u32.to_le_bytes());
+    sai2.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+    sai2.extend_from_slice(&2u32.to_le_bytes());
+    sai2.extend_from_slice(&[0u8; 16]);
+    sai2.extend_from_slice(&0xff808080u32.to_le_bytes());
+    sai2.extend_from_slice(b"norm");
+    for (i, (tag, oid, _)) in chunks.iter().enumerate() {
+        sai2.extend_from_slice(tag);
+        sai2.extend_from_slice(&oid.to_le_bytes());
+        sai2.extend_from_slice(&offsets[i].to_le_bytes());
+    }
+    for (_, _, payload) in chunks {
+        sai2.extend_from_slice(&payload);
+    }
+
+    let tmp = std::env::temp_dir().join(format!("saier-m12-03-ctrl-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let sai2_path = tmp.join("m12_03_parity.sai2");
+    std::fs::write(&sai2_path, &sai2).unwrap();
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(StudioAction::ImportSai2From(sai2_path), 1440.0, 900.0);
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    let vm = ctrl.view_model();
+    let active = vm.active_layer.expect("active layer after SAI2 import");
+    assert_eq!(active.name, "PaintLayer");
+    assert!((active.watercolor_fringe - 0.7).abs() < 1e-4);
+    assert!((active.watercolor_fringe_radius - 7.0).abs() < 1e-4);
+    assert_eq!(
+        active.paper_texture.as_ref().map(|t| t.kind.as_str()),
+        Some("canvas")
+    );
+    assert!(vm.has_selection);
+    assert!(vm
+        .layers
+        .iter()
+        .any(|l| l.name == "TopSelection" && !l.visible && l.selection_source));
+
+    let report = ctrl
+        .last_sai2_import_report
+        .as_ref()
+        .expect("SAI2 import report");
+    assert_eq!(report.imported_layer_count, 1);
+    assert_eq!(report.imported_selection_layer_count, 1);
+    assert!(!report.has_warnings());
+
+    // Selection mask from standalone `sel ` layer restricts strokes to `[0..32, 0..32)`.
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetRadius(4.0), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetColor([0.0, 1.0, 0.0, 1.0]), 1440.0, 900.0);
+    let [in_x, in_y] = ctrl.doc_to_screen(10.0, 10.0);
+    ctrl.begin_pointer(in_x, in_y, 1.0, 10.0);
+    ctrl.end_pointer();
+    let [out_x, out_y] = ctrl.doc_to_screen(80.0, 80.0);
+    ctrl.begin_pointer(out_x, out_y, 1.0, 20.0);
+    ctrl.end_pointer();
+    let rgba = ctrl.composite_committed_rgba().unwrap();
+    let px_in = rgba_pixel_at(&rgba, 128, 10, 10);
+    let px_out = rgba_pixel_at(&rgba, 128, 80, 80);
+    assert!(
+        px_in[1] > 180,
+        "stroke inside standalone sel mask [0..32) should paint green, got {px_in:?}"
+    );
+    assert_eq!(
+        px_out[3], 0,
+        "stroke outside standalone sel mask should be masked out, got {px_out:?}"
+    );
+}
+
+#[test]
+fn m12_03_codex_round3_feathered_deselect_batched_drag_click_outside_sel_and_badge_clear() {
+    use saier_studio::controller::SampleSourceMode;
+    use saier_studio::keymap::{KeyChord, KeyCodeName};
+    use saier_timelapse::{TrajectoryRecorder, TrajectoryReplayOptions};
+
+    // 1. Feathered selection bucket fill retains soft alpha coverage in trajectory even if Deselect
+    //    runs before pointer release.
+    {
+        let mut ctrl = StudioController::new();
+        ctrl.apply_action(
+            StudioAction::NewCanvas {
+                width: 128,
+                height: 128,
+            },
+            800.0,
+            600.0,
+        );
+        ctrl.apply_action(
+            StudioAction::SelectTool(ActiveTool::SelectRect),
+            800.0,
+            600.0,
+        );
+        let [rx0, ry0] = ctrl.doc_to_screen(28.0, 28.0);
+        let [rx1, ry1] = ctrl.doc_to_screen(100.0, 100.0);
+        ctrl.begin_pointer(rx0, ry0, 1.0, 1.0);
+        ctrl.move_pointer(rx1, ry1, 1.0, 5.0);
+        ctrl.end_pointer();
+        ctrl.apply_action(StudioAction::FeatherSelection(6), 800.0, 600.0);
+
+        ctrl.apply_action(
+            StudioAction::SelectTool(ActiveTool::FloodFill),
+            800.0,
+            600.0,
+        );
+        ctrl.apply_action(
+            StudioAction::SetFillSampleMode(SampleSourceMode::ActiveLayer),
+            800.0,
+            600.0,
+        );
+        ctrl.apply_action(StudioAction::SetFillExpand(0), 800.0, 600.0);
+        ctrl.apply_action(StudioAction::SetColor([0.1, 0.2, 0.95, 1.0]), 800.0, 600.0);
+        let before = ctrl.composite_committed_rgba().unwrap();
+        let [fx, fy] = ctrl.doc_to_screen(64.0, 64.0);
+        ctrl.begin_pointer(fx, fy, 1.0, 10.0);
+        // Deselect BEFORE pointer release!
+        ctrl.apply_action(StudioAction::Deselect, 800.0, 600.0);
+        assert!(!ctrl.view_model().has_selection);
+        ctrl.end_pointer();
+
+        let fill_op = ctrl
+            .trajectory_strokes_for_test()
+            .iter()
+            .rev()
+            .find_map(|s| s.fill.as_ref())
+            .expect("bucket fill after pre-release deselect should still record");
+        assert!(
+            fill_op.mask_alpha_rle.is_some(),
+            "recorded per-pixel coverage must not read cleared selection at release"
+        );
+        let mut rec = TrajectoryRecorder::new();
+        rec.replace_strokes(ctrl.trajectory_strokes_for_test().to_vec());
+        let replay = rec.render_replay_rgba_with_options(
+            128,
+            128,
+            1.0,
+            TrajectoryReplayOptions {
+                paper_rgba: before[..4].try_into().unwrap(),
+                show_cursor: false,
+                include_hover: false,
+                animate_fills: false,
+            },
+        );
+        let edge_replay = rgba_pixel_at(&replay, 128, 28, 64);
+        let center_replay = rgba_pixel_at(&replay, 128, 64, 64);
+        let outside_replay = rgba_pixel_at(&replay, 128, 16, 64);
+        assert!(
+            edge_replay[0] > center_replay[0] + 40 && edge_replay[0] + 20 < outside_replay[0],
+            "replay must keep feathered soft edge even after mid-fill deselect: outside={outside_replay:?} edge={edge_replay:?} center={center_replay:?}"
+        );
+    }
+
+    // 2. Fast drag across 40 disconnected narrow compartments batches into a single flood-fill scan
+    //    while filling every crossed compartment cleanly.
+    {
+        let mut ctrl = StudioController::new();
+        ctrl.apply_action(
+            StudioAction::NewCanvas {
+                width: 400,
+                height: 64,
+            },
+            1024.0,
+            768.0,
+        );
+        let line_id = ctrl.view_model().active_layer.unwrap().id;
+        ctrl.apply_action(
+            StudioAction::SelectTool(ActiveTool::BinaryPen),
+            1024.0,
+            768.0,
+        );
+        ctrl.apply_action(StudioAction::SetRadius(0.6), 1024.0, 768.0);
+        ctrl.apply_action(StudioAction::SetColor([0.0, 0.0, 0.0, 1.0]), 1024.0, 768.0);
+        // Vertical 1px walls every 8px from x=20 to x=340, capped top & bottom.
+        for i in 0..=40 {
+            let x = 20.5 + (i as f32) * 8.0;
+            let [x0, y0] = ctrl.doc_to_screen(x, 8.5);
+            let [x1, y1] = ctrl.doc_to_screen(x, 56.5);
+            ctrl.begin_pointer(x0, y0, 1.0, (i as f64) * 2.0 + 1.0);
+            ctrl.move_pointer(x1, y1, 1.0, (i as f64) * 2.0 + 2.0);
+            ctrl.end_pointer();
+        }
+        for y in [8.5f32, 56.5] {
+            let [x0, y0] = ctrl.doc_to_screen(20.5, y);
+            let [x1, y1] = ctrl.doc_to_screen(340.5, y);
+            ctrl.begin_pointer(x0, y0, 1.0, 200.0);
+            ctrl.move_pointer(x1, y1, 1.0, 202.0);
+            ctrl.end_pointer();
+        }
+
+        ctrl.apply_action(
+            StudioAction::SetLayerSelectionSource(line_id, true),
+            1024.0,
+            768.0,
+        );
+        ctrl.apply_action(StudioAction::AddRasterLayer, 1024.0, 768.0);
+        ctrl.apply_action(
+            StudioAction::SelectTool(ActiveTool::FloodFill),
+            1024.0,
+            768.0,
+        );
+        ctrl.apply_action(
+            StudioAction::SetFillSampleMode(SampleSourceMode::LineArt),
+            1024.0,
+            768.0,
+        );
+        ctrl.apply_action(StudioAction::SetFillCloseGap(0), 1024.0, 768.0);
+        ctrl.apply_action(StudioAction::SetFillExpand(0), 1024.0, 768.0);
+        ctrl.apply_action(StudioAction::SetColor([0.95, 0.1, 0.1, 1.0]), 1024.0, 768.0);
+
+        let [sx, sy] = ctrl.doc_to_screen(24.0, 32.0);
+        let [ex, ey] = ctrl.doc_to_screen(336.0, 32.0);
+        ctrl.begin_pointer(sx, sy, 1.0, 300.0);
+        let evals_before_move = ctrl.drag_fill_eval_count_for_test();
+        ctrl.move_pointer(ex, ey, 1.0, 310.0);
+        let evals_after_move = ctrl.drag_fill_eval_count_for_test();
+        ctrl.end_pointer();
+
+        assert_eq!(
+            evals_after_move - evals_before_move,
+            1,
+            "crossing 40 compartments in one move_pointer must batch into 1 flood-fill evaluation"
+        );
+        let rgba = ctrl.composite_committed_rgba().unwrap();
+        for i in 0..40 {
+            let cx = 24 + i * 8;
+            let px = rgba_pixel_at(&rgba, 400, cx, 32);
+            assert!(
+                px[0] > 200 && px[1] < 120,
+                "compartment {i} (x={cx}) should be red-filled, got {px:?}"
+            );
+        }
+    }
+
+    // 3. Initial bucket click outside an active selection still floods connected regions into the
+    //    selection and clips paint strictly to the selection.
+    {
+        let mut ctrl = StudioController::new();
+        ctrl.apply_action(
+            StudioAction::NewCanvas {
+                width: 128,
+                height: 128,
+            },
+            800.0,
+            600.0,
+        );
+        ctrl.apply_action(
+            StudioAction::SelectTool(ActiveTool::SelectRect),
+            800.0,
+            600.0,
+        );
+        let [rx0, ry0] = ctrl.doc_to_screen(48.0, 48.0);
+        let [rx1, ry1] = ctrl.doc_to_screen(80.0, 80.0);
+        ctrl.begin_pointer(rx0, ry0, 1.0, 1.0);
+        ctrl.move_pointer(rx1, ry1, 1.0, 5.0);
+        ctrl.end_pointer();
+
+        ctrl.apply_action(
+            StudioAction::SelectTool(ActiveTool::FloodFill),
+            800.0,
+            600.0,
+        );
+        ctrl.apply_action(
+            StudioAction::SetFillSampleMode(SampleSourceMode::ActiveLayer),
+            800.0,
+            600.0,
+        );
+        ctrl.apply_action(StudioAction::SetFillExpand(0), 800.0, 600.0);
+        ctrl.apply_action(StudioAction::SetColor([0.1, 0.85, 0.2, 1.0]), 800.0, 600.0);
+
+        // Click at (16, 16), well outside the [48..80] selection, in the shared transparent fill.
+        let [cx, cy] = ctrl.doc_to_screen(16.0, 16.0);
+        ctrl.begin_pointer(cx, cy, 1.0, 20.0);
+        ctrl.end_pointer();
+
+        let rgba = ctrl.composite_committed_rgba().unwrap();
+        let px_in = rgba_pixel_at(&rgba, 128, 64, 64);
+        let px_out = rgba_pixel_at(&rgba, 128, 16, 16);
+        assert!(
+            px_in[1] > 180 && px_in[0] < 100,
+            "initial click outside selection must fill connected pixels inside selection: {px_in:?}"
+        );
+        assert!(
+            px_out[0] > 230 && px_out[1] > 230 && px_out[2] > 230,
+            "paint outside selection must remain clipped: {px_out:?}"
+        );
+    }
+
+    // 4. Quick tap clears spring-loaded badge state even though the active tool doesn't change back.
+    {
+        let mut ctrl = StudioController::new();
+        assert!(ctrl.handle_key_down_chord(KeyChord::plain(KeyCodeName::E), 100, 800.0, 600.0));
+        assert!(ctrl.spring_loaded_badge_active());
+        let had = ctrl.spring_loaded_badge_active();
+        let reverted = ctrl.handle_key_up_code(KeyCodeName::E, 140);
+        assert!(!reverted);
+        assert!(had && !ctrl.spring_loaded_badge_active());
+    }
+}
+
+#[test]
+fn m12_02_codex_round4_sparse_vector_eraser_drag_hits_thin_stroke() {
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 1024,
+            height: 256,
+        },
+        1200.0,
+        400.0,
+    );
+    ctrl.apply_action(StudioAction::AddVectorLayer, 1200.0, 400.0);
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1200.0, 400.0);
+    ctrl.apply_action(StudioAction::SetRadius(1.0), 1200.0, 400.0);
+    ctrl.apply_action(StudioAction::SetColor([0.0, 0.0, 0.0, 1.0]), 1200.0, 400.0);
+
+    let [lx0, ly0] = ctrl.doc_to_screen(512.0, 20.0);
+    let [lx1, ly1] = ctrl.doc_to_screen(512.0, 220.0);
+    ctrl.begin_pointer(lx0, ly0, 1.0, 1.0);
+    ctrl.move_pointer(lx1, ly1, 1.0, 5.0);
+    ctrl.end_pointer();
+
+    let vec_id = ctrl.view_model().active_layer.unwrap().id;
+    let snap_before = ctrl.store().snapshot("main").unwrap();
+    let NodeContent::Vector {
+        strokes: before_strokes,
+        ..
+    } = &snap_before.node(vec_id).unwrap().content
+    else {
+        panic!("expected vector layer");
+    };
+    assert_eq!(before_strokes.len(), 1);
+
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::VectorIntersectionEraser),
+        1200.0,
+        400.0,
+    );
+    ctrl.apply_action(StudioAction::SetRadius(1.5), 1200.0, 400.0);
+    ctrl.apply_action(
+        StudioAction::SetVectorEraseMode(saier_brush::VectorEraseMode::WholeStroke),
+        1200.0,
+        400.0,
+    );
+
+    let [ex0, ey0] = ctrl.doc_to_screen(100.0, 128.0);
+    let [ex1, ey1] = ctrl.doc_to_screen(900.0, 128.0);
+    ctrl.begin_pointer(ex0, ey0, 1.0, 10.0);
+    ctrl.move_pointer(ex1, ey1, 1.0, 12.0);
+    ctrl.end_pointer();
+
+    let vec_id = ctrl.view_model().active_layer.unwrap().id;
+    let snap = ctrl.store().snapshot("main").unwrap();
+    let NodeContent::Vector { strokes, .. } = &snap.node(vec_id).unwrap().content else {
+        panic!("expected vector layer");
+    };
+    assert!(strokes.is_empty());
+}
+
+#[test]
+fn free_transform_takes_modal_priority_over_active_vector_curve() {
+    use saier_studio::keymap::{KeyChord, KeyCodeName};
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 512,
+            height: 512,
+        },
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(StudioAction::AddVectorLayer, 800.0, 600.0);
+
+    // Draw one committed stroke so Free Transform has content on the vector layer.
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 800.0, 600.0);
+    let [sx0, sy0] = ctrl.doc_to_screen(80.0, 80.0);
+    let [sx1, sy1] = ctrl.doc_to_screen(180.0, 80.0);
+    ctrl.begin_pointer(sx0, sy0, 1.0, 1.0);
+    ctrl.move_pointer(sx1, sy1, 1.0, 5.0);
+    assert!(
+        !ctrl.view_model().has_active_vector_curve,
+        "freehand vector preview must not set has_active_vector_curve"
+    );
+    ctrl.end_pointer();
+
+    // Start an unfinished vector curve (2 control points).
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::VectorCurve),
+        800.0,
+        600.0,
+    );
+    let [cx0, cy0] = ctrl.doc_to_screen(100.0, 200.0);
+    let [cx1, cy1] = ctrl.doc_to_screen(220.0, 200.0);
+    ctrl.begin_pointer(cx0, cy0, 1.0, 10.0);
+    ctrl.end_pointer();
+    ctrl.begin_pointer(cx1, cy1, 1.0, 20.0);
+    ctrl.end_pointer();
+    assert!(ctrl.view_model().has_active_vector_curve);
+
+    // Activate Free Transform while the unfinished curve is present.
+    ctrl.apply_action(StudioAction::BeginFreeTransform, 800.0, 600.0);
+    let vm = ctrl.view_model();
+    assert!(vm.free_transform_active);
+    assert!(vm.has_active_vector_curve);
+
+    // Escape prioritizes Free Transform first and keeps the active vector curve intact.
+    assert!(ctrl.handle_key_chord(KeyChord::plain(KeyCodeName::Escape), 800.0, 600.0));
+    let vm = ctrl.view_model();
+    assert!(!vm.free_transform_active);
+    assert!(vm.has_active_vector_curve);
+
+    // Re-enter Free Transform; Enter prioritizes committing Free Transform first.
+    ctrl.apply_action(StudioAction::BeginFreeTransform, 800.0, 600.0);
+    assert!(ctrl.view_model().free_transform_active);
+    assert!(ctrl.handle_key_chord(KeyChord::plain(KeyCodeName::Enter), 800.0, 600.0));
+    let vm = ctrl.view_model();
+    assert!(!vm.free_transform_active);
+    assert!(vm.has_active_vector_curve);
+
+    // Second Enter commits the vector curve now that Free Transform is gone.
+    assert!(ctrl.handle_key_chord(KeyChord::plain(KeyCodeName::Enter), 800.0, 600.0));
+    assert!(!ctrl.view_model().has_active_vector_curve);
+}
+
+#[test]
+fn vector_layer_clear_respects_active_pixel_selection() {
+    use saier_studio::keymap::{KeyChord, KeyCodeName};
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 512,
+            height: 512,
+        },
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(StudioAction::AddVectorLayer, 800.0, 600.0);
+    let vec_id = ctrl.view_model().active_layer.unwrap().id;
+
+    // Draw two horizontal strokes at y=80 and y=300 using VectorCurve -> Commit so IDs are clean.
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::VectorCurve),
+        800.0,
+        600.0,
+    );
+    for y in [80.0_f32, 300.0] {
+        let [a0x, a0y] = ctrl.doc_to_screen(60.0, y);
+        let [a1x, a1y] = ctrl.doc_to_screen(180.0, y);
+        ctrl.begin_pointer(a0x, a0y, 1.0, 1.0);
+        ctrl.end_pointer();
+        ctrl.begin_pointer(a1x, a1y, 1.0, 2.0);
+        ctrl.end_pointer();
+        ctrl.apply_action(StudioAction::CommitActiveVectorCurve, 800.0, 600.0);
+    }
+    ctrl.apply_action(StudioAction::ClearVectorStrokeSelection, 800.0, 600.0);
+
+    // Create a marquee selection covering only stroke 1 (y=40..120), with no vector path selected.
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::SelectRect),
+        800.0,
+        600.0,
+    );
+    let [sx0, sy0] = ctrl.doc_to_screen(40.0, 40.0);
+    let [sx1, sy1] = ctrl.doc_to_screen(220.0, 120.0);
+    ctrl.begin_pointer(sx0, sy0, 1.0, 10.0);
+    ctrl.move_pointer(sx1, sy1, 1.0, 15.0);
+    ctrl.end_pointer();
+    assert!(ctrl.view_model().has_selection);
+
+    // Pressing Delete / Backspace with a pixel selection must NOT clear unrelated vector strokes.
+    assert!(ctrl.handle_key_chord(KeyChord::plain(KeyCodeName::Delete), 800.0, 600.0));
+    let snap_after_sel_del = ctrl.store().snapshot("main").unwrap();
+    let NodeContent::Vector { strokes, .. } = &snap_after_sel_del.node(vec_id).unwrap().content
+    else {
+        panic!("expected vector layer");
+    };
+    assert_eq!(strokes.len(), 2);
+
+    // After deselecting, ClearLayer clears the vector layer completely.
+    ctrl.apply_action(StudioAction::Deselect, 800.0, 600.0);
+    assert!(ctrl.handle_key_chord(KeyChord::plain(KeyCodeName::Delete), 800.0, 600.0));
+    let snap_after_clear = ctrl.store().snapshot("main").unwrap();
+    let NodeContent::Vector { strokes, .. } = &snap_after_clear.node(vec_id).unwrap().content
+    else {
+        panic!("expected vector layer");
+    };
+    assert!(strokes.is_empty());
+}
+
+#[test]
+fn vector_path_selection_is_scoped_to_owning_layer_across_multi_select() {
+    use saier_studio::keymap::{KeyChord, KeyCodeName};
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 512,
+            height: 512,
+        },
+        800.0,
+        600.0,
+    );
+
+    // Vector Layer A with one stroke (id = 1 in a fresh canvas? Or any id `sid_a`).
+    ctrl.apply_action(StudioAction::AddVectorLayer, 800.0, 600.0);
+    let layer_a = ctrl.view_model().active_layer.unwrap().id;
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::VectorCurve),
+        800.0,
+        600.0,
+    );
+    let [a0x, a0y] = ctrl.doc_to_screen(50.0, 100.0);
+    let [a1x, a1y] = ctrl.doc_to_screen(180.0, 100.0);
+    ctrl.begin_pointer(a0x, a0y, 1.0, 1.0);
+    ctrl.end_pointer();
+    ctrl.begin_pointer(a1x, a1y, 1.0, 2.0);
+    ctrl.end_pointer();
+    ctrl.apply_action(StudioAction::CommitActiveVectorCurve, 800.0, 600.0);
+    let sid_a = match &ctrl
+        .store()
+        .snapshot("main")
+        .unwrap()
+        .node(layer_a)
+        .unwrap()
+        .content
+    {
+        NodeContent::Vector { strokes, .. } => strokes[0].id,
+        _ => panic!("expected vector layer A"),
+    };
+
+    // Vector Layer B with one stroke (`sid_b`).
+    ctrl.apply_action(StudioAction::AddVectorLayer, 800.0, 600.0);
+    let layer_b = ctrl.view_model().active_layer.unwrap().id;
+    let [b0x, b0y] = ctrl.doc_to_screen(50.0, 220.0);
+    let [b1x, b1y] = ctrl.doc_to_screen(180.0, 220.0);
+    ctrl.begin_pointer(b0x, b0y, 1.0, 5.0);
+    ctrl.end_pointer();
+    ctrl.begin_pointer(b1x, b1y, 1.0, 6.0);
+    ctrl.end_pointer();
+    ctrl.apply_action(StudioAction::CommitActiveVectorCurve, 800.0, 600.0);
+    let sid_b = match &ctrl
+        .store()
+        .snapshot("main")
+        .unwrap()
+        .node(layer_b)
+        .unwrap()
+        .content
+    {
+        NodeContent::Vector { strokes, .. } => strokes[0].id,
+        _ => panic!("expected vector layer B"),
+    };
+
+    // Select Layer A and select `sid_a`.
+    ctrl.apply_action(StudioAction::SelectLayer(layer_a), 800.0, 600.0);
+    ctrl.apply_action(
+        StudioAction::SelectVectorStroke {
+            stroke_id: sid_a,
+            additive: false,
+        },
+        800.0,
+        600.0,
+    );
+    assert_eq!(ctrl.view_model().selected_vector_stroke_ids, vec![sid_a]);
+
+    // Shift-click / multi-select Layer B so active_layer becomes Layer B.
+    ctrl.apply_action(
+        StudioAction::SelectLayerMulti {
+            id: layer_b,
+            additive: false,
+            range: true,
+        },
+        800.0,
+        600.0,
+    );
+    assert_eq!(ctrl.view_model().active_layer.unwrap().id, layer_b);
+    assert!(ctrl.view_model().selected_vector_stroke_ids.is_empty());
+
+    // Narrow selection to Layer B, select `sid_b` on B, then Ctrl-click Layer A to add A and switch active layer.
+    ctrl.apply_action(StudioAction::SelectLayer(layer_b), 800.0, 600.0);
+    ctrl.apply_action(
+        StudioAction::SelectVectorStroke {
+            stroke_id: sid_b,
+            additive: false,
+        },
+        800.0,
+        600.0,
+    );
+    assert_eq!(ctrl.view_model().selected_vector_stroke_ids, vec![sid_b]);
+    ctrl.apply_action(
+        StudioAction::SelectLayerMulti {
+            id: layer_a,
+            additive: true,
+            range: false,
+        },
+        800.0,
+        600.0,
+    );
+    assert_eq!(ctrl.view_model().active_layer.unwrap().id, layer_a);
+    assert!(ctrl.view_model().selected_vector_stroke_ids.is_empty());
+
+    // Select `sid_a` on A, then Ctrl-click A off to switch back to B and verify vector selection clears.
+    ctrl.apply_action(
+        StudioAction::SelectVectorStroke {
+            stroke_id: sid_a,
+            additive: false,
+        },
+        800.0,
+        600.0,
+    );
+    assert_eq!(ctrl.view_model().selected_vector_stroke_ids, vec![sid_a]);
+    ctrl.apply_action(
+        StudioAction::SelectLayerMulti {
+            id: layer_a,
+            additive: true,
+            range: false,
+        },
+        800.0,
+        600.0,
+    );
+    assert_eq!(ctrl.view_model().active_layer.unwrap().id, layer_b);
+    assert!(ctrl.view_model().selected_vector_stroke_ids.is_empty());
+
+    // Switch back to Layer A with additive multi-select and verify Delete on A does not touch Layer B's stroke.
+    ctrl.apply_action(
+        StudioAction::SelectLayerMulti {
+            id: layer_a,
+            additive: true,
+            range: false,
+        },
+        800.0,
+        600.0,
+    );
+    assert_eq!(ctrl.view_model().active_layer.unwrap().id, layer_a);
+    assert!(ctrl.view_model().selected_vector_stroke_ids.is_empty());
+    assert!(ctrl.handle_key_chord(KeyChord::plain(KeyCodeName::Delete), 800.0, 600.0));
+    let snap = ctrl.store().snapshot("main").unwrap();
+    let NodeContent::Vector { strokes: sb, .. } = &snap.node(layer_b).unwrap().content else {
+        panic!("expected vector layer B");
+    };
+    assert_eq!(
+        sb.len(),
+        1,
+        "Layer B's stroke must remain untouched when deleting on Layer A"
+    );
+}
+
+#[test]
+fn vector_erase_preview_invalidates_bowed_catmull_rom_curve_tiles() {
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 512,
+            height: 512,
+        },
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(StudioAction::AddVectorLayer, 800.0, 600.0);
+    let vec_id = ctrl.view_model().active_layer.unwrap().id;
+    ctrl.apply_action(StudioAction::SetRadius(2.0), 800.0, 600.0);
+    ctrl.apply_action(StudioAction::SetColor([0.0, 0.0, 0.0, 1.0]), 800.0, 600.0);
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::VectorCurve),
+        800.0,
+        600.0,
+    );
+
+    // All 4 control anchors sit below y=256 (in tile row ty=1), while the Catmull-Rom belly bows
+    // well upward across y=256 into tile (0, 0).
+    for (idx, (ax, ay)) in [
+        (100.0_f32, 340.0_f32),
+        (130.0, 260.0),
+        (190.0, 260.0),
+        (220.0, 340.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let [sx, sy] = ctrl.doc_to_screen(ax, ay);
+        ctrl.begin_pointer(sx, sy, 1.0, (idx as f64) + 1.0);
+        ctrl.end_pointer();
+    }
+    ctrl.apply_action(StudioAction::CommitActiveVectorCurve, 800.0, 600.0);
+
+    let snap = ctrl.store().snapshot("main").unwrap();
+    let NodeContent::Vector { strokes, .. } = &snap.node(vec_id).unwrap().content else {
+        panic!("expected vector layer");
+    };
+    let samples = saier_brush::evaluate_vector_stroke_samples(&strokes[0].points, 6);
+    let belly_mid = &samples[samples.len() / 2];
+    assert!(
+        belly_mid.y < 252.0,
+        "expected bowed Catmull-Rom belly inside tile (0,0), got y={}",
+        belly_mid.y
+    );
+
+    let committed = ctrl.composite_committed_rgba().unwrap();
+    let bx = belly_mid.x.round() as u32;
+    let by = belly_mid.y.round() as u32;
+    assert!(
+        rgba_pixel_at(&committed, 512, bx, by)[0] < 40,
+        "expected bowed curve painted at ({bx}, {by}) inside tile (0,0)"
+    );
+
+    // Drain any queued dirty rects, then start a WholeStroke vector erase without ending the stroke.
+    let _ = ctrl.flush_live_dirty_rects();
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::VectorIntersectionEraser),
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SetVectorEraseMode(saier_brush::VectorEraseMode::WholeStroke),
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(StudioAction::SetRadius(8.0), 800.0, 600.0);
+    let [ex, ey] = ctrl.doc_to_screen(belly_mid.x, belly_mid.y);
+    ctrl.begin_pointer(ex, ey, 1.0, 20.0);
+
+    let dirty_rects = ctrl.flush_live_dirty_rects();
+    let cleared_tile00 = dirty_rects.iter().any(|(rect, rgba)| {
+        bx >= rect.x
+            && bx < rect.x + rect.width
+            && by >= rect.y
+            && by < rect.y + rect.height
+            && rgba_pixel_at(rgba, rect.width, bx - rect.x, by - rect.y)[0] > 230
+    });
+    assert!(
+        cleared_tile00,
+        "live vector erase preview must invalidate and clear bowed belly tile (0,0) before pen-up; dirty_rects={:?}",
+        dirty_rects.iter().map(|(r, _)| *r).collect::<Vec<_>>()
+    );
+    ctrl.end_pointer();
+}
+
+#[test]
+fn disabled_timelapse_skips_flood_fill_recording_while_preserving_wave() {
+    use saier_studio::controller::SampleSourceMode;
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 128,
+            height: 128,
+        },
+        800.0,
+        600.0,
+    );
+    assert!(ctrl.view_model().timelapse_recording);
+    ctrl.apply_action(StudioAction::ToggleTimelapseRecording, 800.0, 600.0);
+    assert!(!ctrl.view_model().timelapse_recording);
+
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::FloodFill),
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SetFillSampleMode(SampleSourceMode::ActiveLayer),
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(StudioAction::SetColor([0.1, 0.4, 0.9, 1.0]), 800.0, 600.0);
+
+    // 1. Single click still starts the live fill wave even with timelapse disabled.
+    let [fx, fy] = ctrl.doc_to_screen(64.0, 64.0);
+    ctrl.begin_pointer(fx, fy, 1.0, 10.0);
+    ctrl.end_pointer();
+    assert!(
+        ctrl.has_active_fill_spread(),
+        "single-click flood fill wave must stay independent of timelapse toggle"
+    );
+    assert!(ctrl.trajectory_strokes_for_test().is_empty());
+
+    // 2. Feathered drag fill with timelapse disabled commits cleanly with 0 trajectory events.
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::SelectRect),
+        800.0,
+        600.0,
+    );
+    let [sx0, sy0] = ctrl.doc_to_screen(16.0, 16.0);
+    let [sx1, sy1] = ctrl.doc_to_screen(112.0, 112.0);
+    ctrl.begin_pointer(sx0, sy0, 1.0, 15.0);
+    ctrl.move_pointer(sx1, sy1, 1.0, 18.0);
+    ctrl.end_pointer();
+    ctrl.apply_action(StudioAction::FeatherSelection(4), 800.0, 600.0);
+
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::FloodFill),
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(StudioAction::SetColor([0.9, 0.02, 0.02, 1.0]), 800.0, 600.0);
+    let [dx0, dy0] = ctrl.doc_to_screen(24.0, 24.0);
+    let [dx1, dy1] = ctrl.doc_to_screen(100.0, 100.0);
+    ctrl.begin_pointer(dx0, dy0, 1.0, 20.0);
+    ctrl.move_pointer(dx1, dy1, 1.0, 30.0);
+    ctrl.end_pointer();
+
+    assert!(ctrl.trajectory_strokes_for_test().is_empty());
+    let rgba = ctrl.composite_committed_rgba().unwrap();
+    let px = rgba_pixel_at(&rgba, 128, 64, 64);
+    assert!(
+        px[0] > 200 && px[2] < 80,
+        "expected red fill committed: {px:?}"
+    );
+}
+
+#[test]
+fn empty_redo_preserves_in_progress_cpu_wet_stroke() {
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 128,
+            height: 128,
+        },
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::Watercolor),
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(StudioAction::SetRadius(16.0), 800.0, 600.0);
+    ctrl.apply_action(StudioAction::SetColor([0.05, 0.25, 0.9, 1.0]), 800.0, 600.0);
+    let [s0x, s0y] = ctrl.doc_to_screen(24.0, 64.0);
+    let [s1x, s1y] = ctrl.doc_to_screen(56.0, 64.0);
+    let [s2x, s2y] = ctrl.doc_to_screen(96.0, 64.0);
+    ctrl.begin_pointer(s0x, s0y, 0.9, 0.0);
+    ctrl.move_pointer(s1x, s1y, 0.9, 12.0);
+    assert!(ctrl.has_live_dirty());
+
+    // Redo with empty stack must not wipe active wet buffers or drawing state.
+    ctrl.apply_action(StudioAction::Redo, 800.0, 600.0);
+    ctrl.move_pointer(s2x, s2y, 0.9, 24.0);
+    ctrl.end_pointer();
+
+    let rgba = ctrl.composite_committed_rgba().unwrap();
+    let px_mid = rgba_pixel_at(&rgba, 128, 56, 64);
+    let px_end = rgba_pixel_at(&rgba, 128, 92, 64);
+    assert!(
+        px_mid[2] > 200 && u16::from(px_mid[0]) + 60 < u16::from(px_mid[2]),
+        "expected mid-stroke watercolor pixel preserved after empty Redo: {px_mid:?}"
+    );
+    assert!(
+        px_end[2] > 200 && u16::from(px_end[0]) + 60 < u16::from(px_end[2]),
+        "expected continued watercolor stroke committed after empty Redo: {px_end:?}"
+    );
+}
+
+#[test]
+fn vector_binary_pen_preset_renders_strictly_binary_pixels() {
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 128,
+            height: 128,
+        },
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(StudioAction::AddVectorLayer, 800.0, 600.0);
+    let vec_id = ctrl.view_model().active_layer.unwrap().id;
+    ctrl.apply_action(StudioAction::SetRadius(2.0), 800.0, 600.0);
+    ctrl.apply_action(StudioAction::SetColor([0.0, 0.0, 0.0, 1.0]), 800.0, 600.0);
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::VectorCurve),
+        800.0,
+        600.0,
+    );
+
+    let [p0x, p0y] = ctrl.doc_to_screen(20.0, 20.0);
+    let [p1x, p1y] = ctrl.doc_to_screen(100.0, 88.0);
+    ctrl.begin_pointer(p0x, p0y, 0.9, 1.0);
+    ctrl.end_pointer();
+    ctrl.begin_pointer(p1x, p1y, 0.9, 2.0);
+    ctrl.end_pointer();
+    ctrl.apply_action(StudioAction::CommitActiveVectorCurve, 800.0, 600.0);
+
+    let sid = match &ctrl
+        .store()
+        .snapshot("main")
+        .unwrap()
+        .node(vec_id)
+        .unwrap()
+        .content
+    {
+        NodeContent::Vector { strokes, .. } => strokes[0].id,
+        _ => panic!("expected vector layer"),
+    };
+    ctrl.apply_action(
+        StudioAction::SelectVectorStroke {
+            stroke_id: sid,
+            additive: false,
+        },
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SetSelectedVectorStrokesBrushPreset("binary_pen".to_owned()),
+        800.0,
+        600.0,
+    );
+    assert_eq!(
+        ctrl.view_model().selected_vector_stroke_preset.as_deref(),
+        Some("binary_pen")
+    );
+
+    let snap = ctrl.store().snapshot("main").unwrap();
+    let NodeContent::Vector { cached_tiles, .. } = &snap.node(vec_id).unwrap().content else {
+        panic!("expected vector layer");
+    };
+    let mut painted_pixels = 0usize;
+    for &tid in cached_tiles.values() {
+        let tile = ctrl.store().pool().get(tid).unwrap();
+        for &px in tile.as_pixels() {
+            assert!(
+                px[3] == 0 || px[3] == u16::MAX,
+                "binary_pen vector stroke must emit zero anti-aliasing; got alpha {}",
+                px[3]
+            );
+            if px[3] == u16::MAX {
+                painted_pixels += 1;
+            }
+        }
+    }
+    assert!(
+        painted_pixels > 0,
+        "expected painted pixels on binary_pen vector stroke"
+    );
+}
+
+#[test]
+fn clear_active_layer_or_selection_deletes_only_selected_vector_strokes() {
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 256,
+            height: 256,
+        },
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(StudioAction::AddVectorLayer, 800.0, 600.0);
+    let vec_id = ctrl.view_model().active_layer.unwrap().id;
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::VectorCurve),
+        800.0,
+        600.0,
+    );
+
+    let [a0x, a0y] = ctrl.doc_to_screen(30.0, 40.0);
+    let [a1x, a1y] = ctrl.doc_to_screen(120.0, 40.0);
+    ctrl.begin_pointer(a0x, a0y, 1.0, 1.0);
+    ctrl.end_pointer();
+    ctrl.begin_pointer(a1x, a1y, 1.0, 2.0);
+    ctrl.end_pointer();
+    ctrl.apply_action(StudioAction::CommitActiveVectorCurve, 800.0, 600.0);
+
+    let [b0x, b0y] = ctrl.doc_to_screen(30.0, 160.0);
+    let [b1x, b1y] = ctrl.doc_to_screen(120.0, 160.0);
+    ctrl.begin_pointer(b0x, b0y, 1.0, 3.0);
+    ctrl.end_pointer();
+    ctrl.begin_pointer(b1x, b1y, 1.0, 4.0);
+    ctrl.end_pointer();
+    ctrl.apply_action(StudioAction::CommitActiveVectorCurve, 800.0, 600.0);
+
+    let snap = ctrl.store().snapshot("main").unwrap();
+    let NodeContent::Vector { strokes, .. } = &snap.node(vec_id).unwrap().content else {
+        panic!("expected vector layer");
+    };
+    assert_eq!(strokes.len(), 2);
+    let first_id = strokes[0].id;
+    let second_id = strokes[1].id;
+
+    ctrl.apply_action(
+        StudioAction::SelectVectorStroke {
+            stroke_id: first_id,
+            additive: false,
+        },
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(StudioAction::ClearActiveLayerOrSelection, 800.0, 600.0);
+
+    let after_sel_clear = ctrl.store().snapshot("main").unwrap();
+    let NodeContent::Vector { strokes: rem, .. } = &after_sel_clear.node(vec_id).unwrap().content
+    else {
+        panic!("expected vector layer");
+    };
+    assert_eq!(rem.len(), 1);
+    assert_eq!(rem[0].id, second_id);
+
+    // Explicit ClearLayer on the vector layer (with no pixel selection) still clears the full layer.
+    ctrl.apply_action(StudioAction::ClearLayer(vec_id), 800.0, 600.0);
+    let after_full_clear = ctrl.store().snapshot("main").unwrap();
+    let NodeContent::Vector {
+        strokes: empty_after,
+        ..
+    } = &after_full_clear.node(vec_id).unwrap().content
+    else {
+        panic!("expected vector layer");
+    };
+    assert!(empty_after.is_empty());
+}
+
+#[test]
+fn vector_erase_commit_failure_restores_preview_and_selection() {
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 128,
+            height: 128,
+        },
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(StudioAction::AddVectorLayer, 800.0, 600.0);
+    let vec_id = ctrl.view_model().active_layer.unwrap().id;
+    ctrl.apply_action(StudioAction::SetRadius(4.0), 800.0, 600.0);
+    ctrl.apply_action(StudioAction::SetColor([0.0, 0.0, 0.0, 1.0]), 800.0, 600.0);
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::VectorCurve),
+        800.0,
+        600.0,
+    );
+
+    let [p0x, p0y] = ctrl.doc_to_screen(20.0, 64.0);
+    let [p1x, p1y] = ctrl.doc_to_screen(108.0, 64.0);
+    ctrl.begin_pointer(p0x, p0y, 1.0, 1.0);
+    ctrl.end_pointer();
+    ctrl.begin_pointer(p1x, p1y, 1.0, 2.0);
+    ctrl.end_pointer();
+    ctrl.apply_action(StudioAction::CommitActiveVectorCurve, 800.0, 600.0);
+
+    let sid = match &ctrl
+        .store()
+        .snapshot("main")
+        .unwrap()
+        .node(vec_id)
+        .unwrap()
+        .content
+    {
+        NodeContent::Vector { strokes, .. } => strokes[0].id,
+        _ => panic!("expected vector layer"),
+    };
+    ctrl.apply_action(
+        StudioAction::SelectVectorStroke {
+            stroke_id: sid,
+            additive: false,
+        },
+        800.0,
+        600.0,
+    );
+    assert_eq!(ctrl.view_model().selected_vector_stroke_ids, vec![sid]);
+    let before_rgba = ctrl.composite_committed_rgba().unwrap();
+
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::VectorIntersectionEraser),
+        800.0,
+        600.0,
+    );
+    let [e0x, e0y] = ctrl.doc_to_screen(64.0, 56.0);
+    let [e1x, e1y] = ctrl.doc_to_screen(64.0, 72.0);
+    ctrl.begin_pointer(e0x, e0y, 1.0, 10.0);
+    ctrl.move_pointer(e1x, e1y, 1.0, 20.0);
+    assert!(
+        ctrl.has_live_dirty(),
+        "expected vector erase live preview to dirty tile before pen-up"
+    );
+
+    // Lock the layer mid-drag so commit on pointer-up must not mutate the document.
+    ctrl.apply_action(StudioAction::SetLayerLocked(vec_id, true), 800.0, 600.0);
+    ctrl.end_pointer();
+
+    assert!(!ctrl.has_live_dirty());
+    assert_eq!(ctrl.view_model().selected_vector_stroke_ids, vec![sid]);
+    let after_rgba = ctrl.composite_committed_rgba().unwrap();
+    assert_eq!(
+        after_rgba, before_rgba,
+        "failed vector erase commit must restore pre-erase committed canvas pixels"
+    );
+}
+
+#[test]
+fn vector_alt_delete_anchor_clears_or_rebases_selected_anchor() {
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 256,
+            height: 256,
+        },
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(StudioAction::AddVectorLayer, 800.0, 600.0);
+    let vec_id = ctrl.view_model().active_layer.unwrap().id;
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::VectorCurve),
+        800.0,
+        600.0,
+    );
+
+    for (idx, (ax, ay)) in [
+        (30.0_f32, 60.0_f32),
+        (90.0, 60.0),
+        (150.0, 60.0),
+        (210.0, 60.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let [sx, sy] = ctrl.doc_to_screen(ax, ay);
+        ctrl.begin_pointer(sx, sy, 1.0, (idx + 1) as f64);
+        ctrl.end_pointer();
+    }
+    ctrl.apply_action(StudioAction::CommitActiveVectorCurve, 800.0, 600.0);
+
+    let sid = match &ctrl
+        .store()
+        .snapshot("main")
+        .unwrap()
+        .node(vec_id)
+        .unwrap()
+        .content
+    {
+        NodeContent::Vector { strokes, .. } => strokes[0].id,
+        _ => panic!("expected vector layer"),
+    };
+
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::VectorEdit),
+        800.0,
+        600.0,
+    );
+    // Select anchor index 1.
+    let [a1x, a1y] = ctrl.doc_to_screen(90.0, 60.0);
+    ctrl.begin_pointer(a1x, a1y, 1.0, 10.0);
+    ctrl.end_pointer();
+    assert_eq!(ctrl.view_model().selected_vector_anchor, Some((sid, 1)));
+
+    // Alt-click anchor 1 -> deletes anchor 1 and must clear `selected_vector_anchor`.
+    ctrl.set_alt_held(true);
+    ctrl.begin_pointer(a1x, a1y, 1.0, 12.0);
+    ctrl.end_pointer();
+    ctrl.set_alt_held(false);
+    assert_eq!(ctrl.view_model().selected_vector_anchor, None);
+
+    // Remaining anchors are at indices 0=(30,60), 1=(150,60), 2=(210,60).
+    // Select anchor index 2, then Alt-click anchor 0 -> must rebase selected index from 2 to 1.
+    let [a2x, a2y] = ctrl.doc_to_screen(210.0, 60.0);
+    ctrl.begin_pointer(a2x, a2y, 1.0, 14.0);
+    ctrl.end_pointer();
+    assert_eq!(ctrl.view_model().selected_vector_anchor, Some((sid, 2)));
+
+    let [a0x, a0y] = ctrl.doc_to_screen(30.0, 60.0);
+    ctrl.set_alt_held(true);
+    ctrl.begin_pointer(a0x, a0y, 1.0, 16.0);
+    ctrl.end_pointer();
+    ctrl.set_alt_held(false);
+    assert_eq!(ctrl.view_model().selected_vector_anchor, Some((sid, 1)));
+}
+
+#[test]
+fn drag_fill_negative_expand_across_working_windows_leaves_no_seam() {
+    use saier_studio::controller::SampleSourceMode;
+
+    for mode in [SampleSourceMode::ActiveLayer, SampleSourceMode::AllVisible] {
+        let mut ctrl = StudioController::new();
+        ctrl.apply_action(
+            StudioAction::NewCanvas {
+                width: 3000,
+                height: 128,
+            },
+            3000.0,
+            600.0,
+        );
+        ctrl.apply_action(
+            StudioAction::SelectTool(ActiveTool::FloodFill),
+            3000.0,
+            600.0,
+        );
+        ctrl.apply_action(StudioAction::SetFillSampleMode(mode), 3000.0, 600.0);
+        ctrl.apply_action(StudioAction::SetFillExpand(-16), 3000.0, 600.0);
+        ctrl.apply_action(
+            StudioAction::SetColor([0.9, 0.02, 0.02, 1.0]),
+            3000.0,
+            600.0,
+        );
+
+        let [s0x, s0y] = ctrl.doc_to_screen(100.0, 64.0);
+        let [s1x, s1y] = ctrl.doc_to_screen(2500.0, 64.0);
+        ctrl.begin_pointer(s0x, s0y, 1.0, 10.0);
+        ctrl.move_pointer(s1x, s1y, 1.0, 20.0);
+        ctrl.end_pointer();
+
+        let rgba = ctrl.composite_committed_rgba().unwrap();
+        for x in 2000..=2100u32 {
+            let px = rgba_pixel_at(&rgba, 3000, x, 64);
+            assert!(
+                px[0] > 200 && px[2] < 80,
+                "mode {mode:?} left unpainted seam pixel at x={x}: {px:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn drag_fill_negative_expand_respects_contrasting_boundary_just_outside_working_window() {
+    use saier_studio::controller::SampleSourceMode;
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 2400,
+            height: 128,
+        },
+        2400.0,
+        600.0,
+    );
+    // Paint a black vertical barrier wall at x=2050..2052 (2px outside the 2048px working window [0..2048)).
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::BinaryPen),
+        2400.0,
+        600.0,
+    );
+    ctrl.apply_action(StudioAction::SetRadius(2.0), 2400.0, 600.0);
+    ctrl.apply_action(StudioAction::SetColor([0.0, 0.0, 0.0, 1.0]), 2400.0, 600.0);
+    let [w0x, w0y] = ctrl.doc_to_screen(2051.0, 0.0);
+    let [w1x, w1y] = ctrl.doc_to_screen(2051.0, 127.0);
+    ctrl.begin_pointer(w0x, w0y, 1.0, 1.0);
+    ctrl.move_pointer(w1x, w1y, 1.0, 2.0);
+    ctrl.end_pointer();
+
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::FloodFill),
+        2400.0,
+        600.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SetFillSampleMode(SampleSourceMode::ActiveLayer),
+        2400.0,
+        600.0,
+    );
+    ctrl.apply_action(StudioAction::SetFillExpand(-6), 2400.0, 600.0);
+    ctrl.apply_action(
+        StudioAction::SetColor([0.9, 0.02, 0.02, 1.0]),
+        2400.0,
+        600.0,
+    );
+
+    let [sx, sy] = ctrl.doc_to_screen(100.0, 64.0);
+    ctrl.begin_pointer(sx, sy, 1.0, 10.0);
+    ctrl.end_pointer();
+
+    let rgba = ctrl.composite_committed_rgba().unwrap();
+    for x in [2044u32, 2045, 2046, 2047] {
+        let px = rgba_pixel_at(&rgba, 2400, x, 64);
+        assert!(
+            px[0] > 235 && px[1] > 235 && px[2] > 235,
+            "expected contracted fill near wall x=2050 to stay unfilled at x={x}, got {px:?}"
+        );
+    }
+    let interior = rgba_pixel_at(&rgba, 2400, 2040, 64);
+    assert!(
+        interior[0] > 200 && interior[2] < 80,
+        "expected interior x=2040 (>6px from wall) to be filled, got {interior:?}"
+    );
+}
+
+#[test]
+fn m12_04_controller_true_1px_binary_low_opacity_blur_smudge_pressure_and_sai2_pack() {
+    use saier_studio::keymap::KeyCommand;
+
+    // 1. Radius 0.5px, opacity 1%, and `[` key decrement down to 0.5px.
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 160,
+            height: 160,
+        },
+        800.0,
+        600.0,
+    );
+    ctrl.set_gpu_live_stroke_enabled(false);
+    ctrl.apply_action(StudioAction::SetRadius(0.5), 800.0, 600.0);
+    ctrl.apply_action(StudioAction::SetOpacity(0.01), 800.0, 600.0);
+    assert!((ctrl.view_model().brush_radius - 0.5).abs() < 1e-4);
+    assert!((ctrl.view_model().brush_opacity - 0.01).abs() < 1e-4);
+
+    ctrl.apply_action(StudioAction::SetRadius(1.5), 800.0, 600.0);
+    ctrl.apply_action(
+        StudioAction::ExecuteKeyCommand(KeyCommand::BrushSizeDown),
+        800.0,
+        600.0,
+    );
+    assert!((ctrl.view_model().brush_radius - 1.0).abs() < 1e-4);
+    ctrl.apply_action(
+        StudioAction::ExecuteKeyCommand(KeyCommand::BrushSizeDown),
+        800.0,
+        600.0,
+    );
+    assert!((ctrl.view_model().brush_radius - 0.5).abs() < 1e-4);
+
+    // 2. BinaryPen at 25% opacity and 1px diameter renders crisp ~25% alpha with zero AA fringe.
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::BinaryPen),
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(StudioAction::SetRadius(0.5), 800.0, 600.0);
+    ctrl.apply_action(StudioAction::SetOpacity(0.25), 800.0, 600.0);
+    ctrl.apply_action(StudioAction::SetColor([0.0, 0.0, 0.0, 1.0]), 800.0, 600.0);
+    let [bx, by] = ctrl.doc_to_screen(32.5, 32.5);
+    ctrl.begin_pointer(bx, by, 1.0, 0.0);
+    ctrl.end_pointer();
+    let layer_id = ctrl.view_model().active_layer.unwrap().id;
+    let snap = ctrl.store().snapshot("main").unwrap();
+    let tid = snap
+        .node(layer_id)
+        .unwrap()
+        .tiles()
+        .unwrap()
+        .get(&saier_scene::TileCoord { x: 0, y: 0 })
+        .copied()
+        .unwrap();
+    let tile = ctrl.store().pool().get(tid).unwrap();
+    let center_a = tile.get_pixel(32, 32)[3];
+    let expected_a = saier_scene::f32_to_u16(0.25);
+    assert!(
+        (i32::from(center_a) - i32::from(expected_a)).abs() <= 64,
+        "expected ~25% binary pixel alpha ({expected_a}), got {center_a}"
+    );
+    assert_eq!(tile.get_pixel(31, 32)[3], 0);
+    assert_eq!(tile.get_pixel(33, 32)[3], 0);
+
+    // 3. Blur pressure response: light pressure softens a sharp edge strictly less than firm pressure.
+    let measure_blur_at_pressure = |pressure: f32| -> u16 {
+        let mut c = StudioController::new();
+        c.apply_action(
+            StudioAction::NewCanvas {
+                width: 128,
+                height: 128,
+            },
+            800.0,
+            600.0,
+        );
+        c.set_gpu_live_stroke_enabled(false);
+        c.apply_action(
+            StudioAction::SelectTool(ActiveTool::BinaryPen),
+            800.0,
+            600.0,
+        );
+        c.apply_action(StudioAction::SetRadius(20.0), 800.0, 600.0);
+        c.apply_action(StudioAction::SetOpacity(1.0), 800.0, 600.0);
+        c.apply_action(StudioAction::SetColor([0.9, 0.05, 0.05, 1.0]), 800.0, 600.0);
+        let [px0, py0] = c.doc_to_screen(44.0, 64.0);
+        c.begin_pointer(px0, py0, 1.0, 0.0);
+        c.end_pointer();
+
+        c.apply_action(StudioAction::SelectTool(ActiveTool::Blur), 800.0, 600.0);
+        c.apply_action(StudioAction::SetRadius(12.0), 800.0, 600.0);
+        c.apply_action(StudioAction::SetOpacity(0.95), 800.0, 600.0);
+        let [blx, bly] = c.doc_to_screen(64.5, 64.5);
+        c.begin_pointer(blx, bly, pressure, 10.0);
+        c.move_pointer(blx + 1.0, bly, pressure, 20.0);
+        c.end_pointer();
+        let lid = c.view_model().active_layer.unwrap().id;
+        let sn = c.store().snapshot("main").unwrap();
+        let tile_id = *sn
+            .node(lid)
+            .unwrap()
+            .tiles()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap();
+        c.store().pool().get(tile_id).unwrap().get_pixel(64, 64)[3]
+    };
+    let blur_light = measure_blur_at_pressure(0.15);
+    let blur_firm = measure_blur_at_pressure(1.0);
+    assert!(
+        blur_light > 0 && blur_firm > blur_light + 2000,
+        "expected firm blur ({blur_firm}) to soften strictly more than light blur ({blur_light})"
+    );
+
+    // 4. Smudge pressure response: firm pressure drags more pigment than light pressure.
+    let measure_smudge_at_pressure = |pressure: f32| -> u16 {
+        let mut c = StudioController::new();
+        c.apply_action(
+            StudioAction::NewCanvas {
+                width: 160,
+                height: 128,
+            },
+            800.0,
+            600.0,
+        );
+        c.set_gpu_live_stroke_enabled(false);
+        c.apply_action(
+            StudioAction::SelectTool(ActiveTool::BinaryPen),
+            800.0,
+            600.0,
+        );
+        c.apply_action(StudioAction::SetRadius(16.0), 800.0, 600.0);
+        c.apply_action(StudioAction::SetOpacity(1.0), 800.0, 600.0);
+        c.apply_action(StudioAction::SetColor([0.9, 0.05, 0.05, 1.0]), 800.0, 600.0);
+        let [px0, py0] = c.doc_to_screen(48.0, 64.0);
+        c.begin_pointer(px0, py0, 1.0, 0.0);
+        c.end_pointer();
+
+        c.apply_action(StudioAction::SelectTool(ActiveTool::Smudge), 800.0, 600.0);
+        c.apply_action(StudioAction::SetRadius(10.0), 800.0, 600.0);
+        c.apply_action(StudioAction::SetOpacity(0.85), 800.0, 600.0);
+        let [s0x, s0y] = c.doc_to_screen(48.0, 64.0);
+        let [s1x, s1y] = c.doc_to_screen(96.0, 64.0);
+        c.begin_pointer(s0x, s0y, pressure, 10.0);
+        c.move_pointer(s1x, s1y, pressure, 30.0);
+        c.end_pointer();
+        let lid = c.view_model().active_layer.unwrap().id;
+        let sn = c.store().snapshot("main").unwrap();
+        let tile_id = *sn
+            .node(lid)
+            .unwrap()
+            .tiles()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap();
+        c.store().pool().get(tile_id).unwrap().get_pixel(80, 64)[3]
+    };
+    let smudge_light = measure_smudge_at_pressure(0.15);
+    let smudge_firm = measure_smudge_at_pressure(1.0);
+    assert!(
+        smudge_firm > smudge_light + 2000,
+        "expected firm smudge ({smudge_firm}) to drag strictly more pigment than light smudge ({smudge_light})"
+    );
+
+    // 5. All 8 SAI2 Classic Pack presets switch to their calibrated ActiveTool.
+    for (id, expected_tool) in [
+        ("sai_gpen", ActiveTool::Pen),
+        ("sai2_pencil", ActiveTool::Pencil),
+        ("sai2_watercolor", ActiveTool::Watercolor),
+        ("sai_watercolor_blend", ActiveTool::Watercolor),
+        ("sai2_marker", ActiveTool::Marker),
+        ("sai2_airbrush", ActiveTool::Airbrush),
+        ("sai2_blur", ActiveTool::Blur),
+        ("binary_pen", ActiveTool::BinaryPen),
+    ] {
+        ctrl.apply_action(
+            StudioAction::SelectBuiltinBrushPreset(id.to_owned()),
+            800.0,
+            600.0,
+        );
+        assert_eq!(ctrl.view_model().tool, expected_tool, "preset {id}");
+        assert_eq!(
+            ctrl.view_model().active_builtin_preset_id.as_deref(),
+            Some(id)
+        );
+    }
+}
+
+#[test]
+fn m12_04_codex_round10_vector_eraser_remaps_or_clears_selected_anchor() {
+    let setup_layer = || -> (StudioController, saier_scene::NodeId, u64) {
+        let mut ctrl = StudioController::new();
+        ctrl.apply_action(
+            StudioAction::NewCanvas {
+                width: 256,
+                height: 256,
+            },
+            800.0,
+            600.0,
+        );
+        ctrl.apply_action(StudioAction::AddVectorLayer, 800.0, 600.0);
+        let vec_id = ctrl.view_model().active_layer.unwrap().id;
+        ctrl.apply_action(
+            StudioAction::SelectTool(ActiveTool::VectorCurve),
+            800.0,
+            600.0,
+        );
+
+        // Horizontal polyline with 4 vertices crossed by a vertical stroke at x=120.
+        for (idx, (ax, ay)) in [
+            (30.0_f32, 80.0_f32),
+            (60.0, 80.0),
+            (160.0, 80.0),
+            (220.0, 80.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let [sx, sy] = ctrl.doc_to_screen(ax, ay);
+            ctrl.begin_pointer(sx, sy, 1.0, (idx + 1) as f64);
+            ctrl.end_pointer();
+        }
+        ctrl.apply_action(StudioAction::CommitActiveVectorCurve, 800.0, 600.0);
+
+        for (idx, (ax, ay)) in [(120.0_f32, 20.0_f32), (120.0, 140.0)]
+            .into_iter()
+            .enumerate()
+        {
+            let [sx, sy] = ctrl.doc_to_screen(ax, ay);
+            ctrl.begin_pointer(sx, sy, 1.0, (10 + idx) as f64);
+            ctrl.end_pointer();
+        }
+        ctrl.apply_action(StudioAction::CommitActiveVectorCurve, 800.0, 600.0);
+
+        let sid_h = match &ctrl
+            .store()
+            .snapshot("main")
+            .unwrap()
+            .node(vec_id)
+            .unwrap()
+            .content
+        {
+            NodeContent::Vector { strokes, .. } => strokes[0].id,
+            _ => panic!("expected vector layer"),
+        };
+        (ctrl, vec_id, sid_h)
+    };
+
+    // Case 1: Erasing the start span that contained the selected anchor clears selected_vector_anchor.
+    {
+        let (mut ctrl, _vec_id, sid_h) = setup_layer();
+        ctrl.apply_action(
+            StudioAction::SelectTool(ActiveTool::VectorEdit),
+            800.0,
+            600.0,
+        );
+        let [a0x, a0y] = ctrl.doc_to_screen(30.0, 80.0);
+        ctrl.begin_pointer(a0x, a0y, 1.0, 20.0);
+        ctrl.end_pointer();
+        assert_eq!(ctrl.view_model().selected_vector_anchor, Some((sid_h, 0)));
+
+        ctrl.apply_action(
+            StudioAction::SelectTool(ActiveTool::VectorIntersectionEraser),
+            800.0,
+            600.0,
+        );
+        let [ex, ey] = ctrl.doc_to_screen(45.0, 80.0);
+        ctrl.begin_pointer(ex, ey, 1.0, 25.0);
+        ctrl.end_pointer();
+        assert_eq!(ctrl.view_model().selected_vector_anchor, None);
+    }
+
+    // Case 2: Erasing an earlier span shifts surviving vertex indices -> selected anchor remaps accurately.
+    {
+        let (mut ctrl, vec_id, sid_h) = setup_layer();
+        ctrl.apply_action(
+            StudioAction::SelectTool(ActiveTool::VectorEdit),
+            800.0,
+            600.0,
+        );
+        let [a2x, a2y] = ctrl.doc_to_screen(160.0, 80.0);
+        ctrl.begin_pointer(a2x, a2y, 1.0, 20.0);
+        ctrl.end_pointer();
+        assert_eq!(ctrl.view_model().selected_vector_anchor, Some((sid_h, 2)));
+
+        ctrl.apply_action(
+            StudioAction::SelectTool(ActiveTool::VectorIntersectionEraser),
+            800.0,
+            600.0,
+        );
+        let [ex, ey] = ctrl.doc_to_screen(45.0, 80.0);
+        ctrl.begin_pointer(ex, ey, 1.0, 25.0);
+        ctrl.end_pointer();
+
+        // Remaining points are (120,80), (160,80), (220,80) -> old index 2 is now index 1.
+        assert_eq!(ctrl.view_model().selected_vector_anchor, Some((sid_h, 1)));
+
+        let before_corner = match &ctrl
+            .store()
+            .snapshot("main")
+            .unwrap()
+            .node(vec_id)
+            .unwrap()
+            .content
+        {
+            NodeContent::Vector { strokes, .. } => {
+                let st = strokes.iter().find(|s| s.id == sid_h).unwrap();
+                (st.points[1].corner, st.points[2].corner)
+            }
+            _ => panic!("expected vector layer"),
+        };
+        ctrl.apply_action(StudioAction::ToggleSelectedVectorAnchorCorner, 800.0, 600.0);
+        let after_corner = match &ctrl
+            .store()
+            .snapshot("main")
+            .unwrap()
+            .node(vec_id)
+            .unwrap()
+            .content
+        {
+            NodeContent::Vector { strokes, .. } => {
+                let st = strokes.iter().find(|s| s.id == sid_h).unwrap();
+                (st.points[1].corner, st.points[2].corner)
+            }
+            _ => panic!("expected vector layer"),
+        };
+        assert_ne!(
+            after_corner.0, before_corner.0,
+            "remapped anchor at (160,80) must toggle corner"
+        );
+        assert_eq!(
+            after_corner.1, before_corner.1,
+            "trailing vertex (220,80) must remain untouched"
+        );
+    }
+}
+
+#[test]
+fn m12_05_codex_round11_importing_binary_saierbrush_activates_binary_pen_on_first_stroke() {
+    use saier_brush::{export_single_preset_package, BrushPreset};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "saier_r11_bin_import_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let pkg_path = tmp_dir.join("custom_binary.saierbrush");
+    let custom_bin = BrushPreset {
+        id: "r11-custom-bin".to_owned(),
+        name: "R11 Binary".to_owned(),
+        base_radius: 4.0,
+        opacity: 0.4,
+        hardness: 1.0,
+        binary_mode: true,
+        ..BrushPreset::default_pen(4.0)
+    };
+    let json = export_single_preset_package(&custom_bin, None).unwrap();
+    std::fs::write(&pkg_path, json).unwrap();
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 96,
+            height: 96,
+        },
+        800.0,
+        600.0,
+    );
+    ctrl.set_gpu_live_stroke_enabled(false);
+    ctrl.set_brush_package_path_for_test(pkg_path);
+    assert_eq!(ctrl.view_model().tool, ActiveTool::Pen);
+
+    ctrl.apply_action(StudioAction::ImportBrushPackage, 800.0, 600.0);
+    assert_eq!(ctrl.view_model().tool, ActiveTool::Pen);
+    assert!(ctrl.current_preset_for_test().binary_mode);
+
+    // Very first stroke after import must paint crisp zero-AA 40%-alpha pixels.
+    ctrl.apply_action(StudioAction::SetColor([0.0, 0.0, 0.0, 1.0]), 800.0, 600.0);
+    let [sx, sy] = ctrl.doc_to_screen(48.5, 48.5);
+    ctrl.begin_pointer(sx, sy, 1.0, 0.0);
+    ctrl.end_pointer();
+
+    let lid = ctrl.view_model().active_layer.unwrap().id;
+    let snap = ctrl.store().snapshot("main").unwrap();
+    let tid = snap
+        .node(lid)
+        .unwrap()
+        .tiles()
+        .unwrap()
+        .values()
+        .next()
+        .copied()
+        .unwrap();
+    let tile = ctrl.store().pool().get(tid).unwrap();
+    let expected = saier_scene::f32_to_u16(0.4);
+    let mut painted = 0usize;
+    for y in 40..58 {
+        for x in 40..58 {
+            let a = tile.get_pixel(x, y)[3];
+            if a != 0 {
+                assert!(
+                    (i32::from(a) - i32::from(expected)).abs() <= 64,
+                    "first stroke after importing binary .saierbrush must have uniform alpha ~{expected}, got {a} at ({x},{y})"
+                );
+                painted += 1;
+            }
+        }
+    }
+    assert!(painted > 10);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn m12_05_multi_preset_saierbrush_custom_texture_renders_and_exports() {
+    use saier_brush::{
+        export_brush_package_with_assets, parse_brush_package_json, BrushPreset, CustomBrushTexture,
+    };
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("saier-m12-05-tex-stroke-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let pkg_path = tmp_dir.join("multi_tex.saierbrush");
+    let export_path = tmp_dir.join("exported.saierbrush");
+
+    // 4x4 high-contrast paper grain (alternating 0 and 255).
+    let mut checker = Vec::with_capacity(16);
+    for y in 0..4 {
+        for x in 0..4 {
+            checker.push(if (x + y) % 2 == 0 { 255 } else { 0 });
+        }
+    }
+    let tex = CustomBrushTexture::new("Checker Grain", 4, 4, checker.clone()).unwrap();
+
+    let mut p1 = BrushPreset::default_pen(4.0);
+    p1.id = "pack-tex-brush".to_owned();
+    p1.name = "Textured Ink".to_owned();
+    p1.group = Some("Pack A".to_owned());
+    p1.sort_order = 0;
+    p1.opacity = 0.9;
+    p1.texture_id = Some("checker-tex".to_owned());
+    p1.texture_strength = 0.95;
+
+    let mut p2 = BrushPreset::default_pen(3.0);
+    p2.id = "pack-plain-brush".to_owned();
+    p2.name = "Plain Ink".to_owned();
+    p2.group = Some("Pack A".to_owned());
+    p2.sort_order = 1;
+
+    let json =
+        export_brush_package_with_assets("M12 Pack", &[p1, p2], &[], &[("checker-tex", &tex)])
+            .unwrap();
+    std::fs::write(&pkg_path, json).unwrap();
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 96,
+            height: 96,
+        },
+        800.0,
+        600.0,
+    );
+    ctrl.set_gpu_live_stroke_enabled(false);
+    ctrl.apply_action(
+        StudioAction::ImportBrushPackageFromPath(pkg_path.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+
+    let vm = ctrl.view_model();
+    assert_eq!(vm.custom_presets.len(), 2);
+    assert_eq!(
+        vm.active_custom_preset_id.as_deref(),
+        Some("pack-tex-brush")
+    );
+    assert_eq!(vm.custom_textures.len(), 1);
+    assert_eq!(vm.active_custom_texture_id.as_deref(), Some("checker-tex"));
+
+    // Paint with custom texture active -> stroke pixels on the active layer must be modulated.
+    ctrl.apply_action(StudioAction::SetColor([0.0, 0.0, 0.0, 1.0]), 800.0, 600.0);
+    let [sx0, sy0] = ctrl.doc_to_screen(20.0, 48.0);
+    let [sx1, sy1] = ctrl.doc_to_screen(72.0, 48.0);
+    ctrl.begin_pointer(sx0, sy0, 1.0, 0.0);
+    ctrl.move_pointer(sx1, sy1, 1.0, 16.0);
+    ctrl.end_pointer();
+
+    let lid = ctrl.view_model().active_layer.unwrap().id;
+    let snap = ctrl.store().snapshot("main").unwrap();
+    let tid = snap
+        .node(lid)
+        .unwrap()
+        .tiles()
+        .unwrap()
+        .values()
+        .next()
+        .copied()
+        .unwrap();
+    let tile = ctrl.store().pool().get(tid).unwrap();
+    let mut min_nz_alpha = u16::MAX;
+    let mut max_alpha = 0u16;
+    for y in 47..=49 {
+        for x in 28..=64 {
+            let a = tile.get_pixel(x, y)[3];
+            if a > 0 {
+                min_nz_alpha = min_nz_alpha.min(a);
+                max_alpha = max_alpha.max(a);
+            }
+        }
+    }
+    assert!(
+        max_alpha > 45_000 && min_nz_alpha < max_alpha / 2,
+        "custom paper texture must modulate stroke coverage: min={min_nz_alpha} max={max_alpha}"
+    );
+
+    // Export package to path -> preserves custom texture asset.
+    ctrl.apply_action(
+        StudioAction::ExportBrushPackageToPath(export_path.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    let redecoded =
+        parse_brush_package_json(&std::fs::read_to_string(&export_path).unwrap()).unwrap();
+    assert_eq!(redecoded.textures.len(), 1);
+    assert_eq!(redecoded.textures[0].alpha, checker);
+
+    // Clearing custom texture removes modulation.
+    ctrl.apply_action(StudioAction::SelectCustomBrushTexture(None), 800.0, 600.0);
+    assert_eq!(ctrl.view_model().active_custom_texture_id, None);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn m12_05_abr_and_sai2_folder_import_with_custom_paper_texture() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("saier-m12-05-abr-sai2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // Helper: 24-bit BMP writer.
+    fn make_bmp(w: usize, h: usize, fill: impl Fn(usize, usize) -> u8) -> Vec<u8> {
+        let stride = (w * 3).div_ceil(4) * 4;
+        let mut bmp = vec![0u8; 54 + h * stride];
+        bmp[0..2].copy_from_slice(b"BM");
+        let bmp_len = (bmp.len() as u32).to_le_bytes();
+        bmp[2..6].copy_from_slice(&bmp_len);
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&(w as i32).to_le_bytes());
+        bmp[22..26].copy_from_slice(&(h as i32).to_le_bytes());
+        bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+        for y in 0..h {
+            for x in 0..w {
+                let v = fill(x, h - 1 - y);
+                let off = 54 + y * stride + x * 3;
+                bmp[off..off + 3].copy_from_slice(&[v, v, v]);
+            }
+        }
+        bmp
+    }
+
+    // 1. Minimal ABR v1 file.
+    let abr_path = tmp_dir.join("test_set.abr");
+    let mut abr = Vec::new();
+    abr.extend_from_slice(&1u16.to_be_bytes());
+    abr.extend_from_slice(&1u16.to_be_bytes());
+    abr.extend_from_slice(&2u16.to_be_bytes());
+    let mut body = vec![0u8; 10];
+    for v in [0i32, 0, 4, 4] {
+        body.extend_from_slice(&v.to_be_bytes());
+    }
+    body.extend_from_slice(&8i16.to_be_bytes());
+    body.push(0);
+    body.extend_from_slice(&[255u8; 16]);
+    abr.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    abr.extend_from_slice(&body);
+    std::fs::write(&abr_path, abr).unwrap();
+
+    // 2. SAI2 asset folder structure.
+    let sai2_dir = tmp_dir.join("SAI2Pack");
+    std::fs::create_dir_all(sai2_dir.join("brushf")).unwrap();
+    std::fs::create_dir_all(sai2_dir.join("elemap")).unwrap();
+    std::fs::create_dir_all(sai2_dir.join("papertex")).unwrap();
+    std::fs::write(
+        sai2_dir.join("brushf/soft_water.ini"),
+        "name = Soft Water\nsize = 16\ndensity = 85\nelemap = soft_dot\npapertex = rough_grain\ntexture_depth = 80%\n",
+    )
+    .unwrap();
+    std::fs::write(
+        sai2_dir.join("elemap/soft_dot.bmp"),
+        make_bmp(8, 8, |x, y| {
+            if (2..6).contains(&x) && (2..6).contains(&y) {
+                0
+            } else {
+                255
+            }
+        }),
+    )
+    .unwrap();
+    std::fs::write(
+        sai2_dir.join("papertex/rough_grain.bmp"),
+        make_bmp(4, 4, |x, _| if x % 2 == 0 { 240 } else { 20 }),
+    )
+    .unwrap();
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 64,
+            height: 64,
+        },
+        800.0,
+        600.0,
+    );
+    ctrl.set_gpu_live_stroke_enabled(false);
+
+    ctrl.apply_action(
+        StudioAction::ImportBrushPackageFromPath(abr_path.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    assert!(ctrl
+        .view_model()
+        .custom_presets
+        .iter()
+        .any(|p| p.group.as_deref() == Some("Imported · ABR")));
+
+    ctrl.apply_action(
+        StudioAction::ImportBrushPackageFromPath(sai2_dir.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    let vm = ctrl.view_model();
+    assert!(
+        vm.custom_presets.iter().any(|p| p.name == "Soft Water"),
+        "SAI2 .ini preset must be imported"
+    );
+    assert!(
+        vm.custom_textures.iter().any(|t| t.name == "rough_grain"),
+        "SAI2 papertex BMP must register in custom_textures"
+    );
+    assert!(vm.active_custom_texture_id.is_some());
+    assert!(
+        vm.custom_tips.iter().any(|t| t.name == "soft_dot"),
+        "SAI2 elemap tip BMP must register in custom_tips"
+    );
+
+    // Draw stroke with imported SAI2 brush & verify pixels land on canvas.
+    let [sx, sy] = ctrl.doc_to_screen(32.0, 32.0);
+    ctrl.begin_pointer(sx, sy, 1.0, 0.0);
+    ctrl.end_pointer();
+    let img = ctrl.sync_committed_cache_full().unwrap().to_vec();
+    assert!(img.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn m12_05_brush_organization_reset_and_compact_panel_prefs() {
+    use saier_studio::prefs::StudioPreferences;
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(StudioAction::SetRadius(8.0), 800.0, 600.0);
+    ctrl.apply_action(StudioAction::SaveCustomBrushPreset, 800.0, 600.0);
+    let id1 = ctrl.view_model().active_custom_preset_id.clone().unwrap();
+
+    ctrl.apply_action(
+        StudioAction::SetCustomBrushPresetGroup {
+            id: id1.clone(),
+            group: Some("Lineart".to_owned()),
+        },
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(
+        StudioAction::DuplicateCustomBrushPreset(id1.clone()),
+        800.0,
+        600.0,
+    );
+    let id2 = ctrl.view_model().active_custom_preset_id.clone().unwrap();
+    assert_ne!(id1, id2);
+    assert_eq!(ctrl.view_model().custom_presets.len(), 2);
+    assert_eq!(
+        ctrl.view_model().custom_presets[1].group.as_deref(),
+        Some("Lineart")
+    );
+
+    // Reorder duplicate up -> index 0, then back down -> index 1.
+    ctrl.apply_action(
+        StudioAction::ReorderCustomBrushPreset {
+            id: id2.clone(),
+            delta: -1,
+        },
+        800.0,
+        600.0,
+    );
+    assert_eq!(ctrl.view_model().custom_presets[0].id, id2);
+    assert_eq!(ctrl.view_model().custom_presets[0].sort_order, 0);
+    assert_eq!(ctrl.view_model().custom_presets[1].sort_order, 1);
+
+    // Tweak radius & opacity then ResetActiveBrushToDefault -> restores saved custom preset values (radius 8.0).
+    ctrl.apply_action(StudioAction::SetRadius(42.0), 800.0, 600.0);
+    ctrl.apply_action(StudioAction::ResetActiveBrushToDefault, 800.0, 600.0);
+    assert!((ctrl.view_model().brush_radius - 8.0).abs() < 1e-4);
+
+    // Switch to built-in/tool Pen, tweak radius, reset -> restores default tool radius.
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 800.0, 600.0);
+    ctrl.apply_action(StudioAction::SetRadius(40.0), 800.0, 600.0);
+    ctrl.apply_action(StudioAction::ResetActiveBrushToDefault, 800.0, 600.0);
+    assert!((ctrl.view_model().brush_radius - 6.0).abs() < 1e-4);
+
+    // Toggle SAI2 compact brush panel and verify StudioPreferences JSON backcompat + roundtrip.
+    assert!(!ctrl.view_model().sai2_compact_brush_panel);
+    ctrl.apply_action(StudioAction::SetSai2CompactBrushPanel(true), 800.0, 600.0);
+    assert!(ctrl.view_model().sai2_compact_brush_panel);
+
+    let legacy_prefs: StudioPreferences = serde_json::from_str("{}").unwrap();
+    assert!(!legacy_prefs.sai2_compact_brush_panel);
+    let prefs = StudioPreferences {
+        sai2_compact_brush_panel: true,
+        ..StudioPreferences::default()
+    };
+    let json = serde_json::to_string(&prefs).unwrap();
+    let roundtrip: StudioPreferences = serde_json::from_str(&json).unwrap();
+    assert!(roundtrip.sai2_compact_brush_panel);
+    ctrl.apply_loaded_preferences(roundtrip, true, false);
+    assert!(ctrl.view_model().sai2_compact_brush_panel);
+}
+
+#[test]
+fn m12_05_codex_round12_drag_fill_external_ref_keeps_multiple_transparent_seeds() {
+    use saier_studio::controller::SampleSourceMode;
+
+    // Part 1: External LineArt reference layer with two transparent pockets split by a vertical ink wall.
+    {
+        let mut ctrl = StudioController::new();
+        ctrl.apply_action(
+            StudioAction::NewCanvas {
+                width: 128,
+                height: 96,
+            },
+            1024.0,
+            768.0,
+        );
+        let barrier_id = ctrl.view_model().active_layer.unwrap().id;
+        ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1024.0, 768.0);
+        ctrl.apply_action(StudioAction::SetRadius(2.0), 1024.0, 768.0);
+        ctrl.apply_action(StudioAction::SetColor([0.0, 0.0, 0.0, 1.0]), 1024.0, 768.0);
+        let [bx0, by0] = ctrl.doc_to_screen(64.0, 0.0);
+        let [bx1, by1] = ctrl.doc_to_screen(64.0, 95.0);
+        ctrl.begin_pointer(bx0, by0, 1.0, 0.0);
+        ctrl.move_pointer(bx1, by1, 1.0, 5.0);
+        ctrl.end_pointer();
+        ctrl.apply_action(
+            StudioAction::SetLayerSelectionSource(barrier_id, true),
+            1024.0,
+            768.0,
+        );
+
+        ctrl.apply_action(StudioAction::AddRasterLayer, 1024.0, 768.0);
+        ctrl.apply_action(
+            StudioAction::SelectTool(ActiveTool::FloodFill),
+            1024.0,
+            768.0,
+        );
+        ctrl.apply_action(
+            StudioAction::SetFillSampleMode(SampleSourceMode::LineArt),
+            1024.0,
+            768.0,
+        );
+        ctrl.apply_action(StudioAction::SetFillCloseGap(0), 1024.0, 768.0);
+        ctrl.apply_action(StudioAction::SetFillExpand(0), 1024.0, 768.0);
+        ctrl.apply_action(StudioAction::SetFillTolerance(0.10), 1024.0, 768.0);
+        ctrl.apply_action(
+            StudioAction::SetColor([0.92, 0.12, 0.12, 1.0]),
+            1024.0,
+            768.0,
+        );
+
+        let [lx, ly] = ctrl.doc_to_screen(32.0, 48.0);
+        let [rx, ry] = ctrl.doc_to_screen(96.0, 48.0);
+        ctrl.begin_pointer(lx, ly, 1.0, 10.0);
+        // Single move from x=32 across x=64 wall to x=96 generates many transparent seeds in pocket 2.
+        ctrl.move_pointer(rx, ry, 1.0, 20.0);
+        ctrl.end_pointer();
+
+        let rgba = ctrl.composite_committed_rgba().unwrap();
+        let p1 = rgba_pixel_at(&rgba, 128, 20, 20);
+        let wall = rgba_pixel_at(&rgba, 128, 64, 48);
+        let p2 = rgba_pixel_at(&rgba, 128, 100, 20);
+        assert!(
+            p1[0] > 200 && p1[1] < 120 && p1[2] < 120,
+            "pocket 1 filled, got {p1:?}"
+        );
+        assert!(wall[0] < 40 && wall[1] < 40, "wall intact, got {wall:?}");
+        assert!(
+            p2[0] > 200 && p2[1] < 120 && p2[2] < 120,
+            "pocket 2 must fill from multi-seed transparent drag move, got {p2:?}"
+        );
+    }
+
+    // Part 2: Semi-transparent reference wash matching drag_source_color across both pockets.
+    {
+        let mut ctrl = StudioController::new();
+        ctrl.apply_action(
+            StudioAction::NewCanvas {
+                width: 128,
+                height: 96,
+            },
+            1024.0,
+            768.0,
+        );
+        let ref_id = ctrl.view_model().active_layer.unwrap().id;
+        ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1024.0, 768.0);
+        ctrl.apply_action(StudioAction::SetRadius(40.0), 1024.0, 768.0);
+        ctrl.apply_action(StudioAction::SetOpacity(0.15), 1024.0, 768.0);
+        ctrl.apply_action(StudioAction::SetColor([0.0, 0.8, 0.2, 1.0]), 1024.0, 768.0);
+        let [wx0, wy0] = ctrl.doc_to_screen(32.0, 48.0);
+        let [wx1, wy1] = ctrl.doc_to_screen(96.0, 48.0);
+        ctrl.begin_pointer(wx0, wy0, 1.0, 0.0);
+        ctrl.move_pointer(wx1, wy1, 1.0, 4.0);
+        ctrl.end_pointer();
+        // Opaque dark barrier at x=64 dividing the semi-transparent pockets.
+        ctrl.apply_action(StudioAction::SetRadius(2.0), 1024.0, 768.0);
+        ctrl.apply_action(StudioAction::SetOpacity(1.0), 1024.0, 768.0);
+        ctrl.apply_action(StudioAction::SetColor([0.0, 0.0, 0.0, 1.0]), 1024.0, 768.0);
+        let [bx0, by0] = ctrl.doc_to_screen(64.0, 0.0);
+        let [bx1, by1] = ctrl.doc_to_screen(64.0, 95.0);
+        ctrl.begin_pointer(bx0, by0, 1.0, 6.0);
+        ctrl.move_pointer(bx1, by1, 1.0, 10.0);
+        ctrl.end_pointer();
+        ctrl.apply_action(
+            StudioAction::SetLayerSelectionSource(ref_id, true),
+            1024.0,
+            768.0,
+        );
+
+        ctrl.apply_action(StudioAction::AddRasterLayer, 1024.0, 768.0);
+        ctrl.apply_action(
+            StudioAction::SelectTool(ActiveTool::FloodFill),
+            1024.0,
+            768.0,
+        );
+        ctrl.apply_action(
+            StudioAction::SetFillSampleMode(SampleSourceMode::LineArt),
+            1024.0,
+            768.0,
+        );
+        ctrl.apply_action(StudioAction::SetFillCloseGap(0), 1024.0, 768.0);
+        ctrl.apply_action(StudioAction::SetFillExpand(0), 1024.0, 768.0);
+        ctrl.apply_action(StudioAction::SetFillTolerance(0.25), 1024.0, 768.0);
+        ctrl.apply_action(
+            StudioAction::SetColor([0.1, 0.25, 0.95, 1.0]),
+            1024.0,
+            768.0,
+        );
+        let [lx, ly] = ctrl.doc_to_screen(32.0, 48.0);
+        let [rx, ry] = ctrl.doc_to_screen(96.0, 48.0);
+        ctrl.begin_pointer(lx, ly, 1.0, 12.0);
+        ctrl.move_pointer(rx, ry, 1.0, 16.0);
+        ctrl.end_pointer();
+
+        let rgba = ctrl.composite_committed_rgba().unwrap();
+        let p1 = rgba_pixel_at(&rgba, 128, 32, 48);
+        let p2 = rgba_pixel_at(&rgba, 128, 96, 48);
+        assert!(p1[2] > 200 && p1[0] < 120, "wash pocket 1 filled: {p1:?}");
+        assert!(p2[2] > 200 && p2[0] < 120, "wash pocket 2 filled: {p2:?}");
+    }
+}
+
+#[test]
+fn m12_05_codex_round12_sai2_blur_ini_activates_blur_and_texture_scale_paints_and_replays() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("saier-m12-05-r12-blur-tex-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let sync_dir = tmp_dir.join("sync_lib");
+    let sai2_dir = tmp_dir.join("SAI2");
+    std::fs::create_dir_all(&sync_dir).unwrap();
+    std::fs::create_dir_all(sai2_dir.join("brushf")).unwrap();
+    std::fs::create_dir_all(sai2_dir.join("papertex")).unwrap();
+
+    // 1. SAI2 `type=blur` INI activates ActiveTool::Blur instead of depositing pigment, even when Pen was active.
+    let blur_ini = sai2_dir.join("brushf/SoftBlur.ini");
+    std::fs::write(
+        &blur_ini,
+        "name = Soft Blur\ntype = blur\nsize = 16\ndensity = 90\nhardness = 30\n",
+    )
+    .unwrap();
+    let blur_pkg_export = tmp_dir.join("soft_blur.saierbrush");
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::SetSyncLibraryDirWithoutPersist(Some(sync_dir.clone())),
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 64,
+            height: 64,
+        },
+        800.0,
+        600.0,
+    );
+    ctrl.set_gpu_live_stroke_enabled(false);
+    // Paint left half red with Pen before importing blur preset.
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 800.0, 600.0);
+    ctrl.apply_action(StudioAction::SetRadius(12.0), 800.0, 600.0);
+    ctrl.apply_action(StudioAction::SetColor([1.0, 0.0, 0.0, 1.0]), 800.0, 600.0);
+    let [rx0, ry0] = ctrl.doc_to_screen(20.0, 8.0);
+    let [rx1, ry1] = ctrl.doc_to_screen(20.0, 56.0);
+    ctrl.begin_pointer(rx0, ry0, 1.0, 0.0);
+    ctrl.move_pointer(rx1, ry1, 1.0, 10.0);
+    ctrl.end_pointer();
+
+    // Switch foreground color to pure blue while on Pen; importing SoftBlur.ini must activate Blur.
+    ctrl.apply_action(StudioAction::SetColor([0.0, 0.0, 1.0, 1.0]), 800.0, 600.0);
+    ctrl.apply_action(
+        StudioAction::ImportBrushPackageFromPath(blur_ini.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    assert_eq!(ctrl.view_model().tool, ActiveTool::Blur);
+    let blur_preset_id = ctrl.view_model().active_custom_preset_id.clone().unwrap();
+
+    let before_blur = ctrl.composite_committed_rgba().unwrap();
+    let [bx0, by0] = ctrl.doc_to_screen(31.0, 20.0);
+    let [bx1, by1] = ctrl.doc_to_screen(31.0, 44.0);
+    ctrl.begin_pointer(bx0, by0, 1.0, 20.0);
+    ctrl.move_pointer(bx1, by1, 1.0, 30.0);
+    ctrl.end_pointer();
+    let after_blur = ctrl.composite_committed_rgba().unwrap();
+    assert_ne!(after_blur, before_blur, "blur preset must soften edge");
+    assert!(
+        after_blur
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| px[2] <= px[1].saturating_add(4)),
+        "blur preset must not deposit blue foreground pigment (b must stay <= g)"
+    );
+
+    // Export -> re-import into a fresh controller & sync_library reload both preserve tool_hint = "blur".
+    ctrl.apply_action(
+        StudioAction::ExportBrushPackageToPath(blur_pkg_export.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    let mut pkg_ctrl = StudioController::new();
+    pkg_ctrl.apply_action(
+        StudioAction::SetSyncLibraryDirWithoutPersist(Some(tmp_dir.join("pkg_blur_lib"))),
+        800.0,
+        600.0,
+    );
+    pkg_ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 800.0, 600.0);
+    pkg_ctrl.apply_action(
+        StudioAction::ImportBrushPackageFromPath(blur_pkg_export.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    assert_eq!(pkg_ctrl.view_model().tool, ActiveTool::Blur);
+    pkg_ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 800.0, 600.0);
+    let exported_blur_id = pkg_ctrl.view_model().custom_presets[0].id.clone();
+    pkg_ctrl.apply_action(
+        StudioAction::SelectCustomBrushPreset(exported_blur_id),
+        800.0,
+        600.0,
+    );
+    assert_eq!(pkg_ctrl.view_model().tool, ActiveTool::Blur);
+
+    let mut reloaded_ctrl = StudioController::new();
+    reloaded_ctrl.apply_action(
+        StudioAction::SetSyncLibraryDirWithoutPersist(Some(sync_dir.clone())),
+        800.0,
+        600.0,
+    );
+    let reloaded_blur_id = reloaded_ctrl
+        .view_model()
+        .custom_presets
+        .iter()
+        .find(|p| p.id == blur_preset_id)
+        .unwrap()
+        .id
+        .clone();
+    reloaded_ctrl.apply_action(
+        StudioAction::SelectCustomBrushPreset(reloaded_blur_id),
+        800.0,
+        600.0,
+    );
+    assert_eq!(reloaded_ctrl.view_model().tool, ActiveTool::Blur);
+
+    // 2. SAI2 paper texture + non-default texture_scale (2.5) carries into live canvas AND timelapse replay.
+    let stride = (16 * 3usize).div_ceil(4) * 4;
+    let mut bmp = vec![0u8; 54 + 16 * stride];
+    let bmp_len = (bmp.len() as u32).to_le_bytes();
+    bmp[0..2].copy_from_slice(b"BM");
+    bmp[2..6].copy_from_slice(&bmp_len);
+    bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+    bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+    bmp[18..22].copy_from_slice(&16i32.to_le_bytes());
+    bmp[22..26].copy_from_slice(&16i32.to_le_bytes());
+    bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+    bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+    for y in 0..16 {
+        for x in 0..16 {
+            let v = if ((x / 8) + (y / 8)) % 2 == 0 {
+                250
+            } else {
+                20
+            };
+            let off = 54 + y * stride + x * 3;
+            bmp[off..off + 3].copy_from_slice(&[v, v, v]);
+        }
+    }
+    std::fs::write(sai2_dir.join("papertex/checker.bmp"), bmp).unwrap();
+    let tex_ini_25 = sai2_dir.join("brushf/TexScale25.ini");
+    std::fs::write(
+        &tex_ini_25,
+        "name = Scaled Tex 25\ntype = pen\nsize = 24\ndensity = 100\npapertex = checker\ntexture_depth = 85%\ntexture_scale = 2.5\n",
+    )
+    .unwrap();
+    let tex_ini_10 = sai2_dir.join("brushf/TexScale10.ini");
+    std::fs::write(
+        &tex_ini_10,
+        "name = Scaled Tex 10\ntype = pen\nsize = 24\ndensity = 100\npapertex = checker\ntexture_depth = 85%\ntexture_scale = 1.0\n",
+    )
+    .unwrap();
+
+    let run_tex_paint = |ini: &std::path::Path, lib_name: &str| -> (Vec<u8>, Vec<u8>, f32) {
+        let mut c = StudioController::new();
+        let lib = tmp_dir.join(lib_name);
+        std::fs::create_dir_all(&lib).unwrap();
+        c.apply_action(
+            StudioAction::SetSyncLibraryDirWithoutPersist(Some(lib)),
+            800.0,
+            600.0,
+        );
+        c.apply_action(
+            StudioAction::NewCanvas {
+                width: 64,
+                height: 64,
+            },
+            800.0,
+            600.0,
+        );
+        c.set_gpu_live_stroke_enabled(false);
+        c.apply_action(StudioAction::SetStabilizerLevel(0), 800.0, 600.0);
+        c.apply_action(StudioAction::SetColor([0.0, 0.0, 0.0, 1.0]), 800.0, 600.0);
+        c.apply_action(
+            StudioAction::ImportBrushPackageFromPath(ini.to_string_lossy().into_owned()),
+            800.0,
+            600.0,
+        );
+        let scale = c.current_preset_for_test().texture_scale;
+        let before = c.composite_committed_rgba().unwrap();
+        let [sx0, sy0] = c.doc_to_screen(16.0, 32.0);
+        let [sx1, sy1] = c.doc_to_screen(48.0, 32.0);
+        c.begin_pointer(sx0, sy0, 1.0, 0.0);
+        c.move_pointer(sx1, sy1, 1.0, 20.0);
+        c.end_pointer();
+        let live = c.composite_committed_rgba().unwrap();
+        let mut rec = saier_timelapse::TrajectoryRecorder::new();
+        rec.replace_strokes(c.trajectory_strokes_for_test().to_vec());
+        let replay = rec.render_replay_rgba_with_options(
+            64,
+            64,
+            1.0,
+            saier_timelapse::TrajectoryReplayOptions {
+                paper_rgba: before[..4].try_into().unwrap(),
+                show_cursor: false,
+                include_hover: false,
+                animate_fills: false,
+            },
+        );
+        (live, replay, scale)
+    };
+
+    let (live_25, replay_25, scale_25) = run_tex_paint(&tex_ini_25, "lib_25");
+    let (live_10, replay_10, scale_10) = run_tex_paint(&tex_ini_10, "lib_10");
+    assert!((scale_25 - 2.5).abs() < 1e-4);
+    assert!((scale_10 - 1.0).abs() < 1e-4);
+    assert_ne!(
+        live_25, live_10,
+        "2.5x paper texture scale must render differently from 1.0x"
+    );
+    assert_ne!(
+        replay_25, replay_10,
+        "timelapse replay must preserve imported paper texture scale difference"
+    );
+    let distinct_mid_grays: std::collections::BTreeSet<u8> = replay_25
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| px[0])
+        .filter(|&v| v > 10 && v < 245)
+        .collect();
+    assert!(
+        distinct_mid_grays.len() >= 2,
+        "expected distinct textured mid-gray modulation in replay, got {distinct_mid_grays:?}"
+    );
+    let max_alpha_diff = (0..64 * 64)
+        .map(|i| {
+            let live_cov = ((1.0 - saier_scene::srgb_u8_to_linear(live_25[i * 4])) * 255.0)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let replay_cov = 255u8.saturating_sub(replay_25[i * 4]);
+            live_cov.abs_diff(replay_cov)
+        })
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_alpha_diff <= 4,
+        "custom paper texture replay coverage must match live canvas within 8-bit sRGB quantization (max_alpha_diff={max_alpha_diff})"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn m12_05_codex_round12_package_import_collision_remap_sort_order_and_group_reorder() {
+    use saier_brush::{
+        export_brush_package_with_assets, export_single_preset_package_with_assets, BrushPreset,
+        CustomBrushTexture,
+    };
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("saier-m12-05-r12-pkg-order-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let pkg_dir = tmp_dir.join("packs");
+    let sync_seq = tmp_dir.join("sync_seq");
+    let sync_folder = tmp_dir.join("sync_folder");
+    let sync_sort = tmp_dir.join("sync_sort");
+    std::fs::create_dir_all(&pkg_dir).unwrap();
+    std::fs::create_dir_all(&sync_seq).unwrap();
+    std::fs::create_dir_all(&sync_folder).unwrap();
+    std::fs::create_dir_all(&sync_sort).unwrap();
+
+    // 1. Two packages sharing texture ID "shared-paper" with distinct bitmaps do not overwrite each other.
+    let tex1 = CustomBrushTexture::new("Paper 1", 4, 4, vec![32u8; 16]).unwrap();
+    let tex2 = CustomBrushTexture::new("Paper 2", 4, 4, vec![220u8; 16]).unwrap();
+    let mut p1 = BrushPreset::default_pen(4.0);
+    p1.id = "pkg1-brush".to_owned();
+    p1.name = "Pkg1 Brush".to_owned();
+    p1.texture_id = Some("shared-paper".to_owned());
+    p1.texture_strength = 0.7;
+    let mut p2 = BrushPreset::default_pen(4.0);
+    p2.id = "pkg2-brush".to_owned();
+    p2.name = "Pkg2 Brush".to_owned();
+    p2.texture_id = Some("shared-paper".to_owned());
+    p2.texture_strength = 0.7;
+
+    let path1 = pkg_dir.join("01_first.saierbrush");
+    let path2 = pkg_dir.join("02_second.saierbrush");
+    std::fs::write(
+        &path1,
+        export_single_preset_package_with_assets(&p1, None, None, Some(("shared-paper", &tex1)))
+            .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        &path2,
+        export_single_preset_package_with_assets(&p2, None, None, Some(("shared-paper", &tex2)))
+            .unwrap(),
+    )
+    .unwrap();
+
+    let assert_distinct_textures = |c: &mut StudioController| {
+        assert_eq!(c.view_model().custom_textures.len(), 2);
+        c.apply_action(
+            StudioAction::SelectCustomBrushPreset("pkg1-brush".to_owned()),
+            800.0,
+            600.0,
+        );
+        let t1 = c.resolve_live_stroke_texture().expect("pkg1 texture");
+        assert_eq!(t1.alpha, vec![32u8; 16]);
+        c.apply_action(
+            StudioAction::SelectCustomBrushPreset("pkg2-brush".to_owned()),
+            800.0,
+            600.0,
+        );
+        let t2 = c.resolve_live_stroke_texture().expect("pkg2 texture");
+        assert_eq!(t2.alpha, vec![220u8; 16]);
+    };
+
+    let mut ctrl_seq = StudioController::new();
+    ctrl_seq.apply_action(
+        StudioAction::SetSyncLibraryDirWithoutPersist(Some(sync_seq)),
+        800.0,
+        600.0,
+    );
+    ctrl_seq.apply_action(
+        StudioAction::ImportBrushPackageFromPath(path1.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    ctrl_seq.apply_action(
+        StudioAction::ImportBrushPackageFromPath(path2.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    assert_distinct_textures(&mut ctrl_seq);
+
+    let mut ctrl_dir = StudioController::new();
+    ctrl_dir.apply_action(
+        StudioAction::SetSyncLibraryDirWithoutPersist(Some(sync_folder)),
+        800.0,
+        600.0,
+    );
+    ctrl_dir.apply_action(
+        StudioAction::ImportBrushPackageFromPath(pkg_dir.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    assert_distinct_textures(&mut ctrl_dir);
+
+    // 2. Multi-preset package declared `sortOrder` [B(2), A(0), C(1)] installs in [A, C, B] order.
+    let mut pb = BrushPreset::default_pen(3.0);
+    pb.id = "ord-b".to_owned();
+    pb.name = "B".to_owned();
+    pb.group = Some("GroupA".to_owned());
+    pb.sort_order = 2;
+    let mut pa = BrushPreset::default_pen(3.0);
+    pa.id = "ord-a".to_owned();
+    pa.name = "A".to_owned();
+    pa.group = Some("GroupA".to_owned());
+    pa.sort_order = 0;
+    let mut pc = BrushPreset::default_pen(3.0);
+    pc.id = "ord-c".to_owned();
+    pc.name = "C".to_owned();
+    pc.group = Some("GroupB".to_owned());
+    pc.sort_order = 1;
+    let multi_path = tmp_dir.join("multi_sorted.saierbrush");
+    std::fs::write(
+        &multi_path,
+        export_brush_package_with_assets("Multi", &[pb, pa, pc], &[], &[]).unwrap(),
+    )
+    .unwrap();
+
+    let mut ctrl_ord = StudioController::new();
+    ctrl_ord.apply_action(
+        StudioAction::SetSyncLibraryDirWithoutPersist(Some(sync_sort)),
+        800.0,
+        600.0,
+    );
+    ctrl_ord.apply_action(
+        StudioAction::ImportBrushPackageFromPath(multi_path.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    let installed_ids: Vec<String> = ctrl_ord
+        .view_model()
+        .custom_presets
+        .iter()
+        .map(|p| p.id.clone())
+        .collect();
+    assert_eq!(installed_ids, vec!["ord-a", "ord-c", "ord-b"]);
+
+    // 3. Interleaved groups [A1(GroupA), B1(GroupB), A2(GroupA)]: moving A2 up swaps within GroupA only!
+    ctrl_ord.apply_action(
+        StudioAction::SetCustomBrushPresetGroup {
+            id: "ord-b".to_owned(),
+            group: Some("GroupA".to_owned()),
+        },
+        800.0,
+        600.0,
+    );
+    ctrl_ord.apply_action(
+        StudioAction::ReorderCustomBrushPreset {
+            id: "ord-b".to_owned(),
+            delta: -1,
+        },
+        800.0,
+        600.0,
+    );
+    let after_up: Vec<String> = ctrl_ord
+        .view_model()
+        .custom_presets
+        .iter()
+        .map(|p| p.id.clone())
+        .collect();
+    assert_eq!(after_up, vec!["ord-b", "ord-c", "ord-a"]);
+
+    // Repeating move up at GroupA boundary is a no-op (does not disturb GroupB).
+    ctrl_ord.apply_action(
+        StudioAction::ReorderCustomBrushPreset {
+            id: "ord-b".to_owned(),
+            delta: -1,
+        },
+        800.0,
+        600.0,
+    );
+    let after_noop: Vec<String> = ctrl_ord
+        .view_model()
+        .custom_presets
+        .iter()
+        .map(|p| p.id.clone())
+        .collect();
+    assert_eq!(after_noop, vec!["ord-b", "ord-c", "ord-a"]);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn m12_05_codex_round13_watercolor_export_role_sai2_asset_id_warnings_and_abr_truncation() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "saier-m12-05-r13-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    fn make_24bpp_bmp(w: usize, h: usize, fill: impl Fn(usize, usize) -> u8) -> Vec<u8> {
+        let stride = (w * 3).div_ceil(4) * 4;
+        let mut bmp = vec![0u8; 54 + h * stride];
+        bmp[0..2].copy_from_slice(b"BM");
+        let len_u32 = (bmp.len() as u32).to_le_bytes();
+        bmp[2..6].copy_from_slice(&len_u32);
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&(w as i32).to_le_bytes());
+        bmp[22..26].copy_from_slice(&(h as i32).to_le_bytes());
+        bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+        for y in 0..h {
+            for x in 0..w {
+                let v = fill(x, h - 1 - y);
+                let off = 54 + y * stride + x * 3;
+                bmp[off..off + 3].copy_from_slice(&[v, v, v]);
+            }
+        }
+        bmp
+    }
+
+    // 1. Exporting an active Watercolor brush retains `tool_hint = "watercolor"` across .saierbrush.
+    let wc_ini = tmp_dir.join("wc_role.ini");
+    std::fs::write(
+        &wc_ini,
+        "name = WC Role\ntype = watercolor\nsize = 24\nwet_edge = 65\ndilution = 40\n",
+    )
+    .unwrap();
+    let wc_pkg = tmp_dir.join("wc_role.saierbrush");
+
+    let mut ctrl_wc = StudioController::new();
+    ctrl_wc.apply_action(
+        StudioAction::SetSyncLibraryDirWithoutPersist(Some(tmp_dir.join("sync_wc"))),
+        800.0,
+        600.0,
+    );
+    ctrl_wc.apply_action(
+        StudioAction::ImportBrushPackageFromPath(wc_ini.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    assert_eq!(ctrl_wc.view_model().tool, ActiveTool::Watercolor);
+    ctrl_wc.apply_action(
+        StudioAction::ExportBrushPackageToPath(wc_pkg.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+
+    let mut ctrl_reimport = StudioController::new();
+    ctrl_reimport.apply_action(
+        StudioAction::SetSyncLibraryDirWithoutPersist(Some(tmp_dir.join("sync_reimport"))),
+        800.0,
+        600.0,
+    );
+    ctrl_reimport.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 800.0, 600.0);
+    ctrl_reimport.apply_action(
+        StudioAction::ImportBrushPackageFromPath(wc_pkg.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    assert_eq!(ctrl_reimport.view_model().tool, ActiveTool::Watercolor);
+    let reimported_wc = ctrl_reimport.current_preset_for_test();
+    assert_eq!(reimported_wc.tool_hint.as_deref(), Some("watercolor"));
+    assert!((reimported_wc.wet_edge - 0.65).abs() < 1e-4);
+
+    // 2. Two SAI2 brush folders with identical `brush.ini` but distinct `tip.bmp` pixels yield distinct IDs;
+    //    exact re-import deduplicates without creating a third preset.
+    let shared_ini = "name = Shared\ntype = pen\ntip = tip.bmp\n";
+    let dir_a = tmp_dir.join("sai2_folder_a");
+    let dir_b = tmp_dir.join("sai2_folder_b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    std::fs::write(dir_a.join("brush.ini"), shared_ini).unwrap();
+    std::fs::write(dir_b.join("brush.ini"), shared_ini).unwrap();
+    // Dark center on white background -> normalize_sai2_tip_alpha yields distinct tip patterns.
+    std::fs::write(
+        dir_a.join("tip.bmp"),
+        make_24bpp_bmp(8, 8, |x, y| {
+            if (2..6).contains(&x) && (2..6).contains(&y) {
+                0
+            } else {
+                255
+            }
+        }),
+    )
+    .unwrap();
+    std::fs::write(
+        dir_b.join("tip.bmp"),
+        make_24bpp_bmp(8, 8, |x, _y| if x < 4 { 0 } else { 255 }),
+    )
+    .unwrap();
+
+    let mut ctrl_assets = StudioController::new();
+    ctrl_assets.apply_action(
+        StudioAction::SetSyncLibraryDirWithoutPersist(Some(tmp_dir.join("sync_assets"))),
+        800.0,
+        600.0,
+    );
+    ctrl_assets.apply_action(
+        StudioAction::ImportBrushPackageFromPath(dir_a.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    assert_eq!(ctrl_assets.view_model().custom_presets.len(), 1);
+    ctrl_assets.apply_action(
+        StudioAction::ImportBrushPackageFromPath(dir_b.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    assert_eq!(
+        ctrl_assets.view_model().custom_presets.len(),
+        2,
+        "identical INI with different tip bitmaps must produce distinct preset IDs"
+    );
+    let id_a = ctrl_assets.view_model().custom_presets[0].id.clone();
+    let id_b = ctrl_assets.view_model().custom_presets[1].id.clone();
+    assert_ne!(id_a, id_b);
+    ctrl_assets.apply_action(StudioAction::SelectCustomBrushPreset(id_a), 800.0, 600.0);
+    let tip_a = ctrl_assets.current_preset_for_test().tip_id;
+    ctrl_assets.apply_action(StudioAction::SelectCustomBrushPreset(id_b), 800.0, 600.0);
+    let tip_b = ctrl_assets.current_preset_for_test().tip_id;
+    assert_ne!(tip_a, tip_b);
+    ctrl_assets.apply_action(
+        StudioAction::ImportBrushPackageFromPath(dir_a.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    assert_eq!(
+        ctrl_assets.view_model().custom_presets.len(),
+        2,
+        "re-importing exact same SAI2 brush folder must deduplicate cleanly"
+    );
+
+    // 3. Missing tip/paper assets are disclosed in status_message for both `.ini` and folder imports.
+    let missing_dir = tmp_dir.join("sai2_missing");
+    std::fs::create_dir_all(&missing_dir).unwrap();
+    let missing_ini = missing_dir.join("missing.ini");
+    std::fs::write(
+        &missing_ini,
+        "name = Missing Assets\nsize = 12\ntip = missing_tip.bmp\ntexture = missing_paper.bmp\n",
+    )
+    .unwrap();
+    ctrl_assets.apply_action(
+        StudioAction::ImportBrushPackageFromPath(missing_ini.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    assert_eq!(ctrl_assets.view_model().custom_presets.len(), 3);
+    let ini_status = ctrl_assets.view_model().status_message.clone();
+    assert!(
+        ini_status.contains("missing_tip.bmp") && ini_status.contains("missing_paper.bmp"),
+        "single-INI import must disclose missing assets: {ini_status}"
+    );
+    ctrl_assets.apply_action(
+        StudioAction::ImportBrushPackageFromPath(missing_dir.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    let dir_status = ctrl_assets.view_model().status_message.clone();
+    assert!(
+        dir_status.contains("missing_tip.bmp") && dir_status.contains("missing_paper.bmp"),
+        "folder import must disclose missing assets: {dir_status}"
+    );
+
+    // 4. Single `.abr` file with 35 tips discloses truncation at 32 tips.
+    let mut abr_path_35 = tmp_dir.join("thirty_five.abr");
+    if abr_path_35.exists() {
+        abr_path_35 = tmp_dir.join("thirty_five_alt.abr");
+    }
+    let mut abr_v1 = Vec::new();
+    abr_v1.extend_from_slice(&1u16.to_be_bytes());
+    abr_v1.extend_from_slice(&35u16.to_be_bytes());
+    for i in 0..35u8 {
+        let mut body = vec![0u8; 10];
+        for v in [0i32, 0, 4, 4] {
+            body.extend_from_slice(&v.to_be_bytes());
+        }
+        body.extend_from_slice(&8i16.to_be_bytes());
+        body.push(0);
+        body.extend_from_slice(&[140u8.wrapping_add(i); 16]);
+        abr_v1.extend_from_slice(&2u16.to_be_bytes());
+        abr_v1.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        abr_v1.extend_from_slice(&body);
+    }
+    std::fs::write(&abr_path_35, abr_v1).unwrap();
+    ctrl_assets.apply_action(
+        StudioAction::ImportBrushPackageFromPath(abr_path_35.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    assert_eq!(ctrl_assets.view_model().custom_presets.len(), 3 + 32);
+    let abr_status = ctrl_assets.view_model().status_message.clone();
+    assert!(
+        abr_status.contains("truncated") && abr_status.contains("3 additional sample"),
+        "ABR import must disclose skipped samples past max_tips: {abr_status}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn m12_05_codex_round14_custom_export_identity_standalone_texture_persist_and_pressure_curves() {
+    use saier_brush::{export_single_preset_package, BrushPreset};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "saier-m12-05-r14-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    fn make_bmp(w: usize, h: usize, fill: impl Fn(usize, usize) -> u8) -> Vec<u8> {
+        let stride = (w * 3).div_ceil(4) * 4;
+        let mut bmp = vec![0u8; 54 + h * stride];
+        bmp[0..2].copy_from_slice(b"BM");
+        let len_u32 = (bmp.len() as u32).to_le_bytes();
+        bmp[2..6].copy_from_slice(&len_u32);
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&(w as i32).to_le_bytes());
+        bmp[22..26].copy_from_slice(&(h as i32).to_le_bytes());
+        bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+        for y in 0..h {
+            for x in 0..w {
+                let v = fill(x, h - 1 - y);
+                let off = 54 + y * stride + x * 3;
+                bmp[off..off + 3].copy_from_slice(&[v, v, v]);
+            }
+        }
+        bmp
+    }
+
+    // 1. Exporting two custom pencils preserves distinct IDs, names, groups, and sort_orders.
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::SetSyncLibraryDirWithoutPersist(Some(tmp_dir.join("sync_id"))),
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pencil), 800.0, 600.0);
+    ctrl.apply_action(StudioAction::SetRadius(5.0), 800.0, 600.0);
+    ctrl.apply_action(StudioAction::SaveCustomBrushPreset, 800.0, 600.0);
+    let pencil_a_id = ctrl.view_model().active_custom_preset_id.clone().unwrap();
+    ctrl.apply_action(
+        StudioAction::RenameCustomBrushPreset {
+            id: pencil_a_id.clone(),
+            name: "Pencil Alpha".to_owned(),
+        },
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SetCustomBrushPresetGroup {
+            id: pencil_a_id.clone(),
+            group: Some("SketchA".to_owned()),
+        },
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SelectCustomBrushPreset(pencil_a_id.clone()),
+        800.0,
+        600.0,
+    );
+    let pkg_a = tmp_dir.join("pencil_a.saierbrush");
+    ctrl.apply_action(
+        StudioAction::ExportBrushPackageToPath(pkg_a.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+
+    ctrl.apply_action(StudioAction::SetRadius(9.0), 800.0, 600.0);
+    ctrl.apply_action(StudioAction::SaveCustomBrushPreset, 800.0, 600.0);
+    let pencil_b_id = ctrl.view_model().active_custom_preset_id.clone().unwrap();
+    ctrl.apply_action(
+        StudioAction::RenameCustomBrushPreset {
+            id: pencil_b_id.clone(),
+            name: "Pencil Beta".to_owned(),
+        },
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SetCustomBrushPresetGroup {
+            id: pencil_b_id.clone(),
+            group: Some("SketchB".to_owned()),
+        },
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SelectCustomBrushPreset(pencil_b_id.clone()),
+        800.0,
+        600.0,
+    );
+    let pkg_b = tmp_dir.join("pencil_b.saierbrush");
+    ctrl.apply_action(
+        StudioAction::ExportBrushPackageToPath(pkg_b.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+
+    let mut fresh = StudioController::new();
+    fresh.apply_action(
+        StudioAction::SetSyncLibraryDirWithoutPersist(Some(tmp_dir.join("sync_fresh"))),
+        800.0,
+        600.0,
+    );
+    fresh.apply_action(
+        StudioAction::ImportBrushPackageFromPath(pkg_a.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    fresh.apply_action(
+        StudioAction::ImportBrushPackageFromPath(pkg_b.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    assert_eq!(fresh.view_model().custom_presets.len(), 2);
+    assert_eq!(fresh.view_model().custom_presets[0].id, pencil_a_id);
+    assert_eq!(fresh.view_model().custom_presets[0].name, "Pencil Alpha");
+    assert_eq!(
+        fresh.view_model().custom_presets[0].group.as_deref(),
+        Some("SketchA")
+    );
+    assert_eq!(fresh.view_model().custom_presets[1].id, pencil_b_id);
+    assert_eq!(fresh.view_model().custom_presets[1].name, "Pencil Beta");
+    assert_eq!(
+        fresh.view_model().custom_presets[1].group.as_deref(),
+        Some("SketchB")
+    );
+
+    // 2. Standalone textures imported without any brush preset (single file AND folder) persist across restart.
+    let sync_tex_dir = tmp_dir.join("sync_textures");
+    let tex_pack_single = tmp_dir.join("pack_single/papertex");
+    std::fs::create_dir_all(&tex_pack_single).unwrap();
+    let single_tex = tex_pack_single.join("washi_single.bmp");
+    std::fs::write(&single_tex, make_bmp(8, 8, |x, _| (x as u8) * 32)).unwrap();
+
+    let tex_pack_dir = tmp_dir.join("pack_folder");
+    std::fs::create_dir_all(tex_pack_dir.join("textures")).unwrap();
+    std::fs::write(
+        tex_pack_dir.join("textures/cotton_folder.bmp"),
+        make_bmp(8, 8, |_, y| (y as u8) * 32),
+    )
+    .unwrap();
+
+    let mut tex_dev_a = StudioController::new();
+    tex_dev_a.apply_action(
+        StudioAction::SetSyncLibraryDirWithoutPersist(Some(sync_tex_dir.clone())),
+        800.0,
+        600.0,
+    );
+    tex_dev_a.apply_action(
+        StudioAction::ImportBrushPackageFromPath(single_tex.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    tex_dev_a.apply_action(
+        StudioAction::ImportBrushPackageFromPath(tex_pack_dir.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    assert_eq!(tex_dev_a.view_model().custom_textures.len(), 2);
+
+    let mut tex_dev_b = StudioController::new();
+    tex_dev_b.apply_action(
+        StudioAction::SetSyncLibraryDirWithoutPersist(Some(sync_tex_dir)),
+        800.0,
+        600.0,
+    );
+    assert_eq!(tex_dev_b.view_model().custom_textures.len(), 2);
+    let restored_names: Vec<String> = tex_dev_b
+        .view_model()
+        .custom_textures
+        .iter()
+        .map(|t| t.name.clone())
+        .collect();
+    assert!(restored_names.contains(&"washi_single".to_owned()));
+    assert!(restored_names.contains(&"cotton_folder".to_owned()));
+
+    // 3. Imported SAI2 Airbrush retains 1.25 opacity gamma (scaled by tablet gamma) and
+    //    .saierbrush retains max_size_ratio / max_opacity across tool switches.
+    let air_ini = tmp_dir.join("air_curve.ini");
+    std::fs::write(
+        &air_ini,
+        "name = Calibrated Air\ntype = airbrush\nsize = 24\n",
+    )
+    .unwrap();
+    fresh.apply_action(
+        StudioAction::ImportBrushPackageFromPath(air_ini.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    assert_eq!(fresh.view_model().tool, ActiveTool::Airbrush);
+    assert!(
+        (fresh.current_preset_for_test().pressure_opacity.gamma - 1.25).abs() < 1e-4,
+        "imported SAI2 Airbrush must preserve calibrated 1.25 opacity gamma"
+    );
+    fresh.apply_action(StudioAction::SetPressureGamma(1.4), 800.0, 600.0);
+    assert!((fresh.current_preset_for_test().pressure_opacity.gamma - (1.25 * 1.4)).abs() < 1e-4);
+    fresh.apply_action(StudioAction::SetPressureGamma(1.0), 800.0, 600.0);
+
+    let mut max_curve_preset = BrushPreset::default_pen(10.0);
+    max_curve_preset.id = "custom-max-curves".to_owned();
+    max_curve_preset.name = "Max Curves".to_owned();
+    max_curve_preset.pressure_size.max = 1.6;
+    max_curve_preset.pressure_opacity.max = 0.8;
+    let max_pkg = tmp_dir.join("max_curves.saierbrush");
+    std::fs::write(
+        &max_pkg,
+        export_single_preset_package(&max_curve_preset, None).unwrap(),
+    )
+    .unwrap();
+    fresh.apply_action(
+        StudioAction::ImportBrushPackageFromPath(max_pkg.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    fresh.apply_action(StudioAction::SelectTool(ActiveTool::Eraser), 800.0, 600.0);
+    fresh.apply_action(StudioAction::SelectTool(ActiveTool::Airbrush), 800.0, 600.0);
+    assert!((fresh.current_preset_for_test().pressure_size.max - 1.6).abs() < 1e-4);
+    assert!((fresh.current_preset_for_test().pressure_opacity.max - 0.8).abs() < 1e-4);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn m12_05_codex_round15_indexed_png_ini_import_attaches_tip_and_texture() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "saier_r15_indexed_ini_{}_{}",
+        std::process::id(),
+        line!()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(tmp_dir.join("elemap")).unwrap();
+    std::fs::create_dir_all(tmp_dir.join("papertex")).unwrap();
+
+    // Write 4x4 indexed PLTE+tRNS tip bitmap.
+    let tip_path = tmp_dir.join("elemap").join("pal_tip.png");
+    {
+        let mut bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut bytes, 4, 4);
+            enc.set_color(png::ColorType::Indexed);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_palette(vec![0, 0, 0, 255, 255, 255]);
+            enc.set_trns(vec![0, 255]);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[0, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 0])
+                .unwrap();
+        }
+        std::fs::write(&tip_path, bytes).unwrap();
+    }
+
+    // Write 4x4 indexed PLTE texture bitmap without tRNS.
+    let tex_path = tmp_dir.join("papertex").join("pal_tex.png");
+    {
+        let mut bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut bytes, 4, 4);
+            enc.set_color(png::ColorType::Indexed);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_palette(vec![32, 32, 32, 224, 224, 224]);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0])
+                .unwrap();
+        }
+        std::fs::write(&tex_path, bytes).unwrap();
+    }
+
+    let ini_path = tmp_dir.join("pal_brush.ini");
+    std::fs::write(
+        &ini_path,
+        "name = PaletteBrush\ntype = pen\nsize = 12\ntip = pal_tip.png\ntexture = pal_tex.png\n",
+    )
+    .unwrap();
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::SetSyncLibraryDirWithoutPersist(Some(tmp_dir.join("sync"))),
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(
+        StudioAction::ImportBrushPackageFromPath(ini_path.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+
+    let vm = ctrl.view_model();
+    assert!(
+        !vm.status_message.contains("not found")
+            && !vm.status_message.contains("unsupported")
+            && !vm.status_message.contains("warning"),
+        "unexpected decode warning in status: {}",
+        vm.status_message
+    );
+    let imported_id = vm
+        .custom_presets
+        .iter()
+        .find(|p| p.name == "PaletteBrush")
+        .expect("PaletteBrush preset imported")
+        .id
+        .clone();
+    ctrl.apply_action(
+        StudioAction::SelectCustomBrushPreset(imported_id),
+        800.0,
+        600.0,
+    );
+    let active_preset = ctrl.current_preset_for_test();
+    assert!(
+        active_preset.tip_id.starts_with("sai2-tip-"),
+        "expected indexed PNG tip attached, got tip_id={}",
+        active_preset.tip_id
+    );
+    assert!(
+        active_preset
+            .texture_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("sai2-tex-")),
+        "expected indexed PNG texture attached, got {:?}",
+        active_preset.texture_id
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn m12_05_codex_round15_large_canvas_negative_expand_fill_blocks_halo_bypass() {
+    use saier_scene::{NodeId, TileCoord, TILE_SIZE};
+    use saier_studio::controller::SampleSourceMode;
+
+    // 2200x2200 (> 4,194,304 px) forces an implicit 2048x2048 working ROI centered around (1000, 1100):
+    // roi = [0..2048, 76..2124), leaving >= 2px exterior halo rows above y=76 and below y=2124.
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 2200,
+            height: 2200,
+        },
+        2200.0,
+        2200.0,
+    );
+    ctrl.set_gpu_live_stroke_enabled(false);
+    ctrl.apply_action(StudioAction::SetStabilizerLevel(0), 2200.0, 2200.0);
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::BinaryPen),
+        2200.0,
+        2200.0,
+    );
+    ctrl.apply_action(StudioAction::SetRadius(0.5), 2200.0, 2200.0);
+    ctrl.apply_action(StudioAction::SetOpacity(1.0), 2200.0, 2200.0);
+    ctrl.apply_action(StudioAction::SetColor([0.0, 0.0, 0.0, 1.0]), 2200.0, 2200.0);
+
+    // Draw a 1px vertical barrier along x=1100 strictly within ROI rows y=76..=2123,
+    // leaving exterior halo rows y=74..76 and y=2124..2126 completely open.
+    let [bx0, by0] = ctrl.doc_to_screen(1100.5, 76.5);
+    let [bx1, by1] = ctrl.doc_to_screen(1100.5, 2123.5);
+    ctrl.begin_pointer(bx0, by0, 1.0, 0.0);
+    ctrl.move_pointer(bx0, by1, 1.0, 10.0);
+    let _ = bx1;
+    ctrl.end_pointer();
+
+    let layer_id = ctrl.view_model().active_layer.unwrap().id;
+    let sample_wall_alpha =
+        |c: &StudioController, snap: &saier_scene::DocumentSnapshot, x: u32, y: u32| -> u16 {
+            let coord = TileCoord {
+                x: (x / TILE_SIZE) as i32,
+                y: (y / TILE_SIZE) as i32,
+            };
+            let Some(tid) = snap
+                .node(NodeId(layer_id.0))
+                .and_then(|n| n.tiles())
+                .and_then(|t| t.get(&coord))
+            else {
+                return 0;
+            };
+            c.store()
+                .pool()
+                .get(*tid)
+                .map_or(0, |buf| buf.get_pixel(x % TILE_SIZE, y % TILE_SIZE)[3])
+        };
+    {
+        let snap_wall = ctrl.store().snapshot("main").unwrap();
+        assert_eq!(sample_wall_alpha(&ctrl, &snap_wall, 1100, 75), 0);
+        assert_eq!(sample_wall_alpha(&ctrl, &snap_wall, 1100, 2124), 0);
+        for y in 76..2124u32 {
+            assert!(
+                sample_wall_alpha(&ctrl, &snap_wall, 1100, y) > 0,
+                "missing barrier pixel at (1100, {y})"
+            );
+        }
+    }
+
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::FloodFill),
+        2200.0,
+        2200.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SetFillSampleMode(SampleSourceMode::ActiveLayer),
+        2200.0,
+        2200.0,
+    );
+    ctrl.apply_action(StudioAction::SetFillCloseGap(0), 2200.0, 2200.0);
+    ctrl.apply_action(StudioAction::SetFillExpand(-2), 2200.0, 2200.0);
+    ctrl.apply_action(StudioAction::SetColor([0.0, 0.2, 0.9, 1.0]), 2200.0, 2200.0);
+    let [sx, sy] = ctrl.doc_to_screen(1000.5, 1100.5);
+    ctrl.begin_pointer(sx, sy, 1.0, 20.0);
+    ctrl.end_pointer();
+
+    let snap_after = ctrl.store().snapshot("main").unwrap();
+    assert!(
+        sample_wall_alpha(&ctrl, &snap_after, 1000, 1100) > 60000,
+        "left side of barrier inside ROI must be filled"
+    );
+    assert_eq!(
+        sample_wall_alpha(&ctrl, &snap_after, 1200, 1100),
+        0,
+        "right side of ROI-spanning barrier must not be filled via exterior contraction halo"
+    );
+}
+
+#[test]
+fn m12_05_codex_round15_rejected_undo_clears_drag_fill_preview_buffers() {
+    // Case A: empty redo stack (Redo is a no-op / rejected against store history).
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 128,
+            height: 128,
+        },
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::FloodFill),
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(StudioAction::SetColor([0.9, 0.1, 0.1, 1.0]), 800.0, 600.0);
+    let (_, _, baseline_a) = ctrl.composite_tile_rgba(0, 0).unwrap();
+    // Stationary bucket press + rejected Redo + end_pointer cancels the pending fill cleanly.
+    let [fx, fy] = ctrl.doc_to_screen(64.0, 64.0);
+    ctrl.begin_pointer(fx, fy, 1.0, 5.0);
+    ctrl.apply_action(StudioAction::Redo, 800.0, 600.0);
+    ctrl.end_pointer();
+    assert_eq!(ctrl.composite_committed_rgba().unwrap(), baseline_a);
+
+    let [fx2, fy2] = ctrl.doc_to_screen(72.0, 64.0);
+    ctrl.begin_pointer(fx, fy, 1.0, 10.0);
+    ctrl.move_pointer(fx2, fy2, 1.0, 15.0);
+    assert!(ctrl.has_live_dirty());
+    let (_, _, preview_a) = ctrl.composite_tile_rgba(0, 0).unwrap();
+    let pre_px_a = rgba_pixel_at(&preview_a, 128, 64, 64);
+    assert!(
+        pre_px_a[0] > 200 && pre_px_a[2] < 120,
+        "expected red drag-fill preview before Redo, got {pre_px_a:?}"
+    );
+
+    ctrl.apply_action(StudioAction::Redo, 800.0, 600.0);
+    assert!(
+        !ctrl.has_live_dirty(),
+        "empty-stack Redo must clear active drag-fill live buffers"
+    );
+    let (_, _, after_redo_a) = ctrl.composite_tile_rgba(0, 0).unwrap();
+    assert_eq!(after_redo_a, baseline_a);
+    ctrl.end_pointer();
+    let committed_a = ctrl.composite_committed_rgba().unwrap();
+    assert_eq!(committed_a, baseline_a);
+
+    // Case B: Undo rejected because historical snapshot exceeds current GPU texture dimension limit.
+    let mut gpu_ctrl = StudioController::new();
+    gpu_ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 2048,
+            height: 2048,
+        },
+        800.0,
+        600.0,
+    );
+    gpu_ctrl.apply_action(
+        StudioAction::ResizeCanvas {
+            width: 128,
+            height: 128,
+            anchor_center: false,
+        },
+        800.0,
+        600.0,
+    );
+    gpu_ctrl.set_max_gpu_canvas_dim(1024);
+    gpu_ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::FloodFill),
+        800.0,
+        600.0,
+    );
+    gpu_ctrl.apply_action(StudioAction::SetColor([0.9, 0.1, 0.1, 1.0]), 800.0, 600.0);
+    let (_, _, baseline_b) = gpu_ctrl.composite_tile_rgba(0, 0).unwrap();
+    let [gx, gy] = gpu_ctrl.doc_to_screen(64.0, 64.0);
+    let [gx2, gy2] = gpu_ctrl.doc_to_screen(72.0, 64.0);
+    gpu_ctrl.begin_pointer(gx, gy, 1.0, 10.0);
+    gpu_ctrl.move_pointer(gx2, gy2, 1.0, 15.0);
+    let (_, _, preview_b) = gpu_ctrl.composite_tile_rgba(0, 0).unwrap();
+    let pre_px_b = rgba_pixel_at(&preview_b, 128, 64, 64);
+    assert!(
+        pre_px_b[0] > 200 && pre_px_b[2] < 120,
+        "expected red drag-fill preview before GPU-rejected Undo, got {pre_px_b:?}"
+    );
+
+    gpu_ctrl.apply_action(StudioAction::Undo, 800.0, 600.0);
+    assert!(
+        !gpu_ctrl.has_live_dirty(),
+        "GPU-rejected Undo must clear canceled drag-fill preview buffers"
+    );
+    let (_, _, after_undo_b) = gpu_ctrl.composite_tile_rgba(0, 0).unwrap();
+    assert_eq!(after_undo_b, baseline_b);
+    gpu_ctrl.end_pointer();
+    let committed_b = gpu_ctrl.composite_committed_rgba().unwrap();
+    assert_eq!(committed_b, baseline_b);
+}
+
+#[test]
+fn m12_05_codex_round15_binary_pen_shift_click_draws_binary_straight_line() {
+    use saier_scene::TileCoord;
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 128,
+            height: 128,
+        },
+        800.0,
+        600.0,
+    );
+    ctrl.set_gpu_live_stroke_enabled(false);
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::BinaryPen),
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(StudioAction::SetRadius(1.5), 800.0, 600.0);
+    ctrl.apply_action(StudioAction::SetOpacity(1.0), 800.0, 600.0);
+    ctrl.apply_action(StudioAction::SetColor([0.0, 0.0, 0.0, 1.0]), 800.0, 600.0);
+
+    let [sx0, sy0] = ctrl.doc_to_screen(20.5, 64.5);
+    ctrl.begin_pointer(sx0, sy0, 1.0, 0.0);
+    ctrl.end_pointer();
+
+    let [sx1, sy1] = ctrl.doc_to_screen(100.5, 64.5);
+    ctrl.draw_straight_line_to(sx1, sy1, 1.0, 30.0);
+
+    let layer_id = ctrl.view_model().active_layer.unwrap().id;
+    let snap1 = ctrl.store().snapshot("main").unwrap();
+    let tid1 = snap1
+        .node(layer_id)
+        .unwrap()
+        .tiles()
+        .unwrap()
+        .get(&TileCoord { x: 0, y: 0 })
+        .copied()
+        .unwrap();
+    let tile1 = ctrl.store().pool().get(tid1).unwrap();
+    assert_eq!(
+        tile1.get_pixel(60, 64)[3],
+        65535,
+        "BinaryPen Shift-click must connect to midpoint (60, 64)"
+    );
+    for y in 60..=68 {
+        for x in 20..=100 {
+            let a = tile1.get_pixel(x, y)[3];
+            assert!(
+                a == 0 || a == 65535,
+                "BinaryPen straight line must have strictly binary alpha at ({x}, {y}), got {a}"
+            );
+        }
+    }
+
+    // Chained Shift-click continues from (100.5, 64.5) to (100.5, 96.5).
+    let [sx2, sy2] = ctrl.doc_to_screen(100.5, 96.5);
+    ctrl.draw_straight_line_to(sx2, sy2, 1.0, 60.0);
+    let snap2 = ctrl.store().snapshot("main").unwrap();
+    let tid2 = snap2
+        .node(layer_id)
+        .unwrap()
+        .tiles()
+        .unwrap()
+        .get(&TileCoord { x: 0, y: 0 })
+        .copied()
+        .unwrap();
+    let tile2 = ctrl.store().pool().get(tid2).unwrap();
+    assert_eq!(
+        tile2.get_pixel(100, 80)[3],
+        65535,
+        "chained BinaryPen Shift-click must advance last_stroke_end_doc and paint vertical segment"
+    );
+}
+
+#[test]
+fn m12_05_codex_round16_vector_erase_scatter_preview_and_custom_brush_commits_text_edit() {
+    // 1. Vector eraser live preview bbox includes scatter offset so pixels scattered into
+    // adjacent tile (1, 0) clear during live preview without leaving stale remnants until pen-up.
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 512,
+            height: 256,
+        },
+        512.0,
+        256.0,
+    );
+    ctrl.apply_action(StudioAction::AddVectorLayer, 512.0, 256.0);
+    let vec_id = ctrl.view_model().active_layer.unwrap().id;
+    ctrl.apply_action(StudioAction::SetStabilizerLevel(0), 512.0, 256.0);
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 512.0, 256.0);
+    ctrl.apply_action(StudioAction::SetRadius(12.0), 512.0, 256.0);
+    ctrl.apply_action(StudioAction::SetOpacity(1.0), 512.0, 256.0);
+    ctrl.apply_action(StudioAction::SetBrushScatter(4.0), 512.0, 256.0);
+    ctrl.apply_action(StudioAction::SetColor([0.0, 0.0, 0.9, 1.0]), 512.0, 256.0);
+
+    // Spine along x=228 (un-scattered padded bbox reaches ~252 < 256), while scatter=4.0 at r=12
+    // throws dabs well past x=256 into tile (1, 0).
+    let [vx0, vy0] = ctrl.doc_to_screen(228.0, 40.0);
+    let [vx1, vy1] = ctrl.doc_to_screen(228.0, 140.0);
+    let [vx2, vy2] = ctrl.doc_to_screen(228.0, 220.0);
+    ctrl.begin_pointer(vx0, vy0, 1.0, 0.0);
+    ctrl.move_pointer(vx1, vy1, 1.0, 10.0);
+    ctrl.move_pointer(vx2, vy2, 1.0, 20.0);
+    ctrl.end_pointer();
+
+    let (_, _, before_tile1) = ctrl.composite_tile_rgba(1, 0).unwrap();
+    let has_blue_in_tile1 = before_tile1
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|px| px[2] > 200 && px[0] < 120);
+    assert!(
+        has_blue_in_tile1,
+        "expected scattered vector dabs to paint into tile (1, 0) past x=256"
+    );
+
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::VectorIntersectionEraser),
+        512.0,
+        256.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SetVectorEraseMode(saier_brush::VectorEraseMode::WholeStroke),
+        512.0,
+        256.0,
+    );
+    ctrl.apply_action(StudioAction::SetRadius(16.0), 512.0, 256.0);
+    let [ex, ey] = ctrl.doc_to_screen(228.0, 140.0);
+    ctrl.begin_pointer(ex, ey, 1.0, 30.0);
+    // Live preview BEFORE end_pointer() must clear scattered pixels in tile (1, 0).
+    let (_, _, preview_tile1) = ctrl.composite_tile_rgba(1, 0).unwrap();
+    let live_blue_remaining = preview_tile1
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|px| px[2] > 200 && px[0] < 120);
+    assert!(
+        !live_blue_remaining,
+        "live vector erase preview left stale scattered pixels in tile (1, 0)"
+    );
+    ctrl.end_pointer();
+    let snap_vec = ctrl.store().snapshot("main").unwrap();
+    if let NodeContent::Vector { strokes, .. } = &snap_vec.node(vec_id).unwrap().content {
+        assert!(strokes.is_empty());
+    } else {
+        panic!("expected vector layer");
+    }
+
+    // 2. Activating or importing a custom brush while on-canvas text edit is open commits the
+    // text edit cleanly instead of leaving it active over the next brush stroke.
+    let mut text_ctrl = StudioController::new();
+    text_ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 256,
+            height: 256,
+        },
+        800.0,
+        600.0,
+    );
+    text_ctrl.apply_action(
+        StudioAction::SetSyncLibraryDirWithoutPersist(None),
+        800.0,
+        600.0,
+    );
+    text_ctrl.apply_action(StudioAction::SetRadius(6.0), 800.0, 600.0);
+    text_ctrl.apply_action(StudioAction::SaveCustomBrushPreset, 800.0, 600.0);
+    let custom_id = text_ctrl.view_model().custom_presets[0].id.clone();
+
+    text_ctrl.apply_action(
+        StudioAction::SetTextToolContent("ABC".to_owned()),
+        800.0,
+        600.0,
+    );
+    text_ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Text), 800.0, 600.0);
+    let [tx, ty] = text_ctrl.doc_to_screen(48.0, 48.0);
+    text_ctrl.begin_pointer(tx, ty, 1.0, 0.0);
+    text_ctrl.end_pointer();
+    assert!(text_ctrl.is_text_editing());
+
+    let layers_before = text_ctrl.view_model().layers.len();
+    text_ctrl.apply_action(
+        StudioAction::SelectCustomBrushPreset(custom_id),
+        800.0,
+        600.0,
+    );
+    assert!(
+        !text_ctrl.is_text_editing(),
+        "selecting a custom brush must commit & close open on-canvas text edit"
+    );
+    assert_eq!(text_ctrl.view_model().tool, ActiveTool::Pen);
+    assert_eq!(text_ctrl.view_model().layers.len(), layers_before + 1);
+
+    // Subsequent canvas click starts a brush stroke on the raster layer instead of text editing.
+    text_ctrl.set_gpu_live_stroke_enabled(false);
+    text_ctrl.apply_action(
+        StudioAction::SelectLayer(text_ctrl.view_model().layers[1].id),
+        800.0,
+        600.0,
+    );
+    text_ctrl.apply_action(StudioAction::SetColor([0.9, 0.05, 0.05, 1.0]), 800.0, 600.0);
+    let [bx, by] = text_ctrl.doc_to_screen(128.0, 128.0);
+    text_ctrl.begin_pointer(bx, by, 1.0, 10.0);
+    text_ctrl.end_pointer();
+    assert!(!text_ctrl.is_text_editing());
+    let drawn = text_ctrl.composite_committed_rgba().unwrap();
+    let px = rgba_pixel_at(&drawn, 256, 128, 128);
+    assert!(
+        px[0] > 200 && px[2] < 120,
+        "expected red stroke after closing text edit, got {px:?}"
+    );
+}
+
+#[test]
+fn m12_05_codex_round17_dedup_vector_reink_non_binary_and_standalone_texture_sync() {
+    use saier_brush::{export_brush_package_with_assets, BrushPreset, CustomBrushTexture};
+    use saier_scene::NodeContent;
+
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tmp_dir =
+        std::env::temp_dir().join(format!("saier-m12-r17-ctrl-{}-{uniq}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let sync_dir = tmp_dir.join("sync");
+    std::fs::create_dir_all(&sync_dir).unwrap();
+
+    // 1. Standalone texture sync persistence when importing .saierbrush with an unreferenced paper texture.
+    let mut plain_preset = BrushPreset::default_pen(8.0);
+    plain_preset.id = "r17-plain-brush".to_owned();
+    plain_preset.name = "Plain Synced".to_owned();
+    plain_preset.texture_id = None;
+    let standalone_alpha: Vec<u8> = (0..(16 * 16))
+        .map(|i| if (i / 16 + i % 16) % 2 == 0 { 255 } else { 20 })
+        .collect();
+    let standalone_tex =
+        CustomBrushTexture::new("Standalone Washi", 16, 16, standalone_alpha).unwrap();
+    let pack_json = export_brush_package_with_assets(
+        "StandaloneTexPack",
+        std::slice::from_ref(&plain_preset),
+        &[],
+        &[("standalone-washi", &standalone_tex)],
+    )
+    .unwrap();
+    let pack_path = tmp_dir.join("standalone_tex.saierbrush");
+    std::fs::write(&pack_path, pack_json).unwrap();
+
+    let mut ctrl_a = StudioController::new();
+    ctrl_a.apply_action(
+        StudioAction::NewCanvas {
+            width: 128,
+            height: 128,
+        },
+        800.0,
+        600.0,
+    );
+    ctrl_a.apply_action(
+        StudioAction::SetSyncLibraryDirWithoutPersist(Some(sync_dir.clone())),
+        800.0,
+        600.0,
+    );
+    ctrl_a.apply_action(
+        StudioAction::ImportBrushPackageFromPath(pack_path.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    assert!(
+        ctrl_a
+            .view_model()
+            .custom_textures
+            .iter()
+            .any(|t| t.id == "standalone-washi"),
+        "imported package texture must register on device A"
+    );
+
+    let mut ctrl_b = StudioController::new();
+    ctrl_b.apply_action(
+        StudioAction::SetSyncLibraryDirWithoutPersist(Some(sync_dir.clone())),
+        800.0,
+        600.0,
+    );
+    assert!(
+        ctrl_b
+            .view_model()
+            .custom_textures
+            .iter()
+            .any(|t| t.name == "Standalone Washi"),
+        "standalone package paper texture must persist across brush library sync"
+    );
+
+    // 2. Controller trajectory deduplication across repeated textured strokes + texture_strength_u8 retention.
+    ctrl_a.apply_action(
+        StudioAction::SelectCustomBrushTexture(Some("standalone-washi".to_owned())),
+        800.0,
+        600.0,
+    );
+    ctrl_a.apply_action(StudioAction::SetBrushTextureStrength(0.85), 800.0, 600.0);
+    ctrl_a.apply_action(StudioAction::SetRadius(8.0), 800.0, 600.0);
+    ctrl_a.apply_action(StudioAction::SetColor([0.0, 0.0, 0.0, 1.0]), 800.0, 600.0);
+
+    for i in 0..5 {
+        let y = 24.0 + (i as f32) * 18.0;
+        let [sx0, sy0] = ctrl_a.doc_to_screen(16.0, y);
+        let [sx1, sy1] = ctrl_a.doc_to_screen(96.0, y);
+        ctrl_a.begin_pointer(sx0, sy0, 1.0, (i as f64) * 40.0);
+        ctrl_a.move_pointer(sx1, sy1, 1.0, (i as f64) * 40.0 + 16.0);
+        ctrl_a.end_pointer();
+    }
+    let paint_strokes: Vec<_> = ctrl_a
+        .trajectory_strokes_for_test()
+        .iter()
+        .filter(|s| {
+            !s.hover
+                && s.brush_overrides
+                    .as_ref()
+                    .is_some_and(|ov| ov.texture_strength_u8.is_some())
+        })
+        .collect();
+    assert_eq!(paint_strokes.len(), 5);
+    assert!(paint_strokes[0]
+        .brush_overrides
+        .as_ref()
+        .unwrap()
+        .custom_texture
+        .is_some());
+    assert!(paint_strokes[0]
+        .brush_overrides
+        .as_ref()
+        .unwrap()
+        .custom_texture_ref
+        .is_none());
+    for later in &paint_strokes[1..] {
+        let ov = later.brush_overrides.as_ref().unwrap();
+        assert!(ov.custom_texture.is_none());
+        assert!(ov.custom_texture_ref.is_some());
+        assert!(ov.texture_strength_u8.is_some());
+    }
+
+    // 3. Raster-to-vector re-inking preserves active custom paper texture on resulting VectorStrokes.
+    ctrl_a.apply_action(StudioAction::VectorizeActiveLayer, 800.0, 600.0);
+    let vec_layer_id = ctrl_a.view_model().active_layer.unwrap().id;
+    let snap = ctrl_a.store().snapshot("main").unwrap();
+    let vec_node = snap.node(vec_layer_id).unwrap();
+    let NodeContent::Vector { strokes, .. } = &vec_node.content else {
+        panic!(
+            "expected vector layer created by VectorizeActiveLayer, got {:?} ({})",
+            vec_node.content,
+            ctrl_a.view_model().status_message
+        );
+    };
+    assert!(!strokes.is_empty());
+    let st_style = strokes[0]
+        .style
+        .as_ref()
+        .expect("re-inked vector stroke style");
+    assert!(
+        st_style.custom_texture.is_some(),
+        "re-inked vector stroke must retain active custom paper texture"
+    );
+    assert!(st_style.texture_strength.is_some());
+
+    // 4. Explicit `binary_mode: false` overrides legacy `binary_pen` tool_hint on activation.
+    let mut non_binary_hint = BrushPreset::default_pen(5.0);
+    non_binary_hint.id = "non-binary-hint-brush".to_owned();
+    non_binary_hint.name = "Soft Binary Hint".to_owned();
+    non_binary_hint.tool_hint = Some("binary_pen".to_owned());
+    non_binary_hint.binary_mode = false;
+    let nb_json = export_brush_package_with_assets(
+        "NonBinaryHintPack",
+        std::slice::from_ref(&non_binary_hint),
+        &[],
+        &[],
+    )
+    .unwrap();
+    let nb_path = tmp_dir.join("non_binary_hint.saierbrush");
+    std::fs::write(&nb_path, nb_json).unwrap();
+    ctrl_a.apply_action(
+        StudioAction::ImportBrushPackageFromPath(nb_path.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    assert_ne!(
+        ctrl_a.view_model().tool,
+        ActiveTool::BinaryPen,
+        "explicit binary_mode: false must not activate BinaryPen"
+    );
+    assert!(!ctrl_a.current_preset_for_test().binary_mode);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn m12_05_codex_round18_tablet_gamma_save_reselect_and_bitmap_dim_ids_and_png_bounds() {
+    use saier_brush::parse_brush_package_json;
+
+    let uniq = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tmp_dir =
+        std::env::temp_dir().join(format!("saier-m12-r18-ctrl-{}-{uniq}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // 1. Saving & reselecting a custom brush with non-default tablet pressure_gamma must not
+    // double-multiply gamma, and export must write unmultiplied brush gamma.
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 64,
+            height: 64,
+        },
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SetSyncLibraryDirWithoutPersist(None),
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(StudioAction::SetPressureGamma(2.0), 800.0, 600.0);
+    let baseline_effective_gamma = ctrl.current_preset_for_test().pressure_size.gamma;
+    assert!(
+        (baseline_effective_gamma - 2.0).abs() < 1e-4,
+        "expected effective gamma 2.0, got {baseline_effective_gamma}"
+    );
+
+    ctrl.apply_action(StudioAction::SaveCustomBrushPreset, 800.0, 600.0);
+    let saved_id = ctrl.view_model().custom_presets[0].id.clone();
+    let export_path = tmp_dir.join("exported_gamma.saierbrush");
+    ctrl.apply_action(
+        StudioAction::ExportBrushPackageToPath(export_path.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 800.0, 600.0);
+    ctrl.apply_action(
+        StudioAction::SelectCustomBrushPreset(saved_id),
+        800.0,
+        600.0,
+    );
+    let reselected_gamma = ctrl.current_preset_for_test().pressure_size.gamma;
+    assert!(
+        (reselected_gamma - 2.0).abs() < 1e-4,
+        "reselected brush must keep effective gamma 2.0 (not 4.0), got {reselected_gamma}"
+    );
+    let exported_json = std::fs::read_to_string(&export_path).unwrap();
+    let exported_pkg = parse_brush_package_json(&exported_json).unwrap();
+    assert!(
+        (exported_pkg.presets[0].pressure_size.gamma - 1.0).abs() < 1e-4,
+        "exported brush preset must retain brush gamma 1.0 without tablet multiplier, got {}",
+        exported_pkg.presets[0].pressure_size.gamma
+    );
+
+    // 2. Two PNG tips with different dimensions (4x2 vs 2x4) and identical flattened alpha
+    // produce distinct preset IDs on both direct import and folder import.
+    let write_solid_png = |path: &std::path::Path, w: u32, h: u32| {
+        let mut enc = png::Encoder::new(std::fs::File::create(path).unwrap(), w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().unwrap();
+        let data = vec![255u8; (w as usize) * (h as usize) * 4];
+        writer.write_image_data(&data).unwrap();
+    };
+    let direct_wide = tmp_dir.join("DirectWide.png");
+    let direct_tall = tmp_dir.join("DirectTall.png");
+    write_solid_png(&direct_wide, 4, 2);
+    write_solid_png(&direct_tall, 2, 4);
+    ctrl.apply_action(
+        StudioAction::ImportBrushPackageFromPath(direct_wide.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(
+        StudioAction::ImportBrushPackageFromPath(direct_tall.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    assert!(
+        ctrl.view_model()
+            .custom_presets
+            .iter()
+            .any(|p| p.name == "DirectWide"),
+        "expected DirectWide preset"
+    );
+    assert!(
+        ctrl.view_model()
+            .custom_presets
+            .iter()
+            .any(|p| p.name == "DirectTall"),
+        "expected DirectTall preset (must not overwrite DirectWide)"
+    );
+
+    let folder_dir = tmp_dir.join("folder_dims");
+    let elemap_dir = folder_dir.join("elemap");
+    std::fs::create_dir_all(&elemap_dir).unwrap();
+    write_solid_png(&elemap_dir.join("FolderWide.png"), 6, 2);
+    write_solid_png(&elemap_dir.join("FolderTall.png"), 2, 6);
+    ctrl.apply_action(
+        StudioAction::ImportBrushPackageFromPath(folder_dir.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    assert!(ctrl
+        .view_model()
+        .custom_presets
+        .iter()
+        .any(|p| p.name == "FolderWide"));
+    assert!(ctrl
+        .view_model()
+        .custom_presets
+        .iter()
+        .any(|p| p.name == "FolderTall"));
+
+    // 3. Oversized compressed PNG (5000x5000) is rejected before decoded allocation.
+    let before_presets = ctrl.view_model().custom_presets.len();
+    let bomb_png = tmp_dir.join("OversizedTip.png");
+    {
+        let mut enc = png::Encoder::new(std::fs::File::create(&bomb_png).unwrap(), 5000, 5000);
+        enc.set_color(png::ColorType::Grayscale);
+        enc.set_depth(png::BitDepth::One);
+        let mut writer = enc.write_header().unwrap();
+        let row = vec![0u8; 5000usize.div_ceil(8)];
+        let mut sw = writer.stream_writer().unwrap();
+        use std::io::Write as _;
+        for _ in 0..5000 {
+            sw.write_all(&row).unwrap();
+        }
+        sw.finish().unwrap();
+    }
+    ctrl.apply_action(
+        StudioAction::ImportBrushPackageFromPath(bomb_png.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    assert_eq!(ctrl.view_model().custom_presets.len(), before_presets);
+    assert!(
+        ctrl.view_model().status_message.contains("exceed")
+            || ctrl.view_model().status_message.contains("failed"),
+        "expected failure status for oversized PNG import, got: {}",
+        ctrl.view_model().status_message
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn m12_05_codex_round19_scurve_studio_persistence_and_saierbrushes_import() {
+    use saier_brush::parse_brush_package_json;
+
+    let tmp_dir = std::env::temp_dir().join(format!("saier_round19_studio_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::SetSyncLibraryDirWithoutPersist(None),
+        800.0,
+        600.0,
+    );
+
+    // 1. Drop a `.saierbrushes` file with named S-curve size/opacity curves.
+    let drop_path = tmp_dir.join("artist_set.saierbrushes");
+    let drop_json = r#"{
+        "format": "saier.brush-package.v1",
+        "version": 1,
+        "packageId": "scurve-brushes",
+        "name": "SCurve Brushes",
+        "license": "CC0-1.0",
+        "presets": [{
+            "id": "scurve-ink",
+            "name": "SCurve Ink",
+            "engine": "simple",
+            "tipId": "round-hard",
+            "size": 14,
+            "opacity": 1.0,
+            "spacing": 0.12,
+            "hardness": 0.9,
+            "toolHint": "pen",
+            "minSizeRatio": 0.1,
+            "maxSizeRatio": 1.0,
+            "minOpacity": 0.2,
+            "maxOpacity": 1.0,
+            "sizeCurve": "s-curve",
+            "opacityCurve": "ease-in-out"
+        }]
+    }"#;
+    std::fs::write(&drop_path, drop_json).unwrap();
+    ctrl.apply_action(StudioAction::DropFile(drop_path), 800.0, 600.0);
+
+    let active = ctrl.current_preset_for_test();
+    assert!(active.pressure_size.s_curve, "imported size s_curve lost");
+    assert!(
+        active.pressure_opacity.s_curve,
+        "imported opacity s_curve lost"
+    );
+
+    // Switch away to Eraser and back to Pen: tool profile must preserve s_curve flags.
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Eraser), 800.0, 600.0);
+    assert!(!ctrl.current_preset_for_test().pressure_size.s_curve);
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 800.0, 600.0);
+    assert!(
+        ctrl.current_preset_for_test().pressure_size.s_curve,
+        "tool switch dropped brush_size_s_curve"
+    );
+
+    // Save custom preset + export .saierbrush and verify "s-curve" survives export.
+    ctrl.apply_action(StudioAction::SaveCustomBrushPreset, 800.0, 600.0);
+    let export_path = tmp_dir.join("reexported_scurve.saierbrush");
+    ctrl.apply_action(
+        StudioAction::ExportBrushPackageToPath(export_path.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    let exported =
+        parse_brush_package_json(&std::fs::read_to_string(&export_path).unwrap()).unwrap();
+    assert!(exported.presets[0].pressure_size.s_curve);
+    assert!(exported.presets[0].pressure_opacity.s_curve);
+
+    // 2. OpenExternalFile accepts `.saierbrushes`.
+    let ext_path = tmp_dir.join("ext_open.saierbrushes");
+    let ext_json = drop_json
+        .replace("\"scurve-ink\"", "\"ext-brushes-ink\"")
+        .replace("\"SCurve Ink\"", "\"Ext Brushes Ink\"");
+    std::fs::write(&ext_path, &ext_json).unwrap();
+    ctrl.apply_action(StudioAction::OpenExternalFile(ext_path), 800.0, 600.0);
+    assert!(ctrl
+        .view_model()
+        .custom_presets
+        .iter()
+        .any(|p| p.id == "ext-brushes-ink"));
+
+    // 3. Directory scan accepts `.saierbrushes`.
+    let scan_dir = tmp_dir.join("scan_pack_dir");
+    std::fs::create_dir_all(&scan_dir).unwrap();
+    let dir_json = drop_json
+        .replace("\"scurve-ink\"", "\"dir-brushes-ink\"")
+        .replace("\"SCurve Ink\"", "\"Dir Brushes Ink\"");
+    std::fs::write(scan_dir.join("pack.saierbrushes"), &dir_json).unwrap();
+    ctrl.apply_action(
+        StudioAction::ImportBrushPackageFromPath(scan_dir.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    assert!(ctrl
+        .view_model()
+        .custom_presets
+        .iter()
+        .any(|p| p.id == "dir-brushes-ink"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn m12_05_codex_round20_peaked_point_curve_and_abr_custom_license() {
+    use saier_brush::parse_brush_package_json;
+
+    let tmp_dir = std::env::temp_dir().join(format!("saier_round20_studio_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::SetSyncLibraryDirWithoutPersist(None),
+        800.0,
+        600.0,
+    );
+
+    // 1. Peaked Points curve survives import -> tool switch -> save -> export.
+    let pkg_path = tmp_dir.join("tent.saierbrush");
+    let tent_json = r#"{
+        "format": "saier.brush-package.v1",
+        "version": 1,
+        "packageId": "tent-pack",
+        "name": "Tent Pack",
+        "license": "CC-BY-4.0",
+        "presets": [{
+            "id": "tent-brush",
+            "name": "Tent Brush",
+            "engine": "simple",
+            "tipId": "round-hard",
+            "size": 12,
+            "opacity": 1.0,
+            "spacing": 0.12,
+            "hardness": 0.9,
+            "toolHint": "pen",
+            "opacityCurve": [
+                { "x": 0.0, "y": 0.0 },
+                { "x": 0.5, "y": 1.0 },
+                { "x": 1.0, "y": 0.0 }
+            ]
+        }]
+    }"#;
+    std::fs::write(&pkg_path, tent_json).unwrap();
+    ctrl.apply_action(
+        StudioAction::ImportBrushPackageFromPath(pkg_path.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    assert!(
+        (ctrl
+            .current_preset_for_test()
+            .pressure_opacity
+            .evaluate(0.5)
+            - 1.0)
+            .abs()
+            < 1e-4,
+        "mid-pressure peak must be preserved on import"
+    );
+
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Eraser), 800.0, 600.0);
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 800.0, 600.0);
+    assert!(
+        (ctrl
+            .current_preset_for_test()
+            .pressure_opacity
+            .evaluate(0.5)
+            - 1.0)
+            .abs()
+            < 1e-4,
+        "mid-pressure peak must survive tool switches"
+    );
+
+    ctrl.apply_action(StudioAction::SaveCustomBrushPreset, 800.0, 600.0);
+    let export_tent = tmp_dir.join("tent_export.saierbrush");
+    ctrl.apply_action(
+        StudioAction::ExportBrushPackageToPath(export_tent.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    let parsed_tent =
+        parse_brush_package_json(&std::fs::read_to_string(&export_tent).unwrap()).unwrap();
+    assert!((parsed_tent.presets[0].pressure_opacity.evaluate(0.5) - 1.0).abs() < 1e-4);
+    assert!((parsed_tent.presets[0].pressure_opacity.evaluate(1.0) - 0.0).abs() < 1e-4);
+
+    // 2. Imported ABR exports as "custom" license rather than fabricating "CC0-1.0".
+    let abr_path = tmp_dir.join("sample.abr");
+    let mut v1_abr = Vec::new();
+    v1_abr.extend_from_slice(&1u16.to_be_bytes());
+    v1_abr.extend_from_slice(&1u16.to_be_bytes());
+    v1_abr.extend_from_slice(&2u16.to_be_bytes());
+    let mut body = vec![0u8; 10];
+    body.extend_from_slice(&0i32.to_be_bytes());
+    body.extend_from_slice(&0i32.to_be_bytes());
+    body.extend_from_slice(&2i32.to_be_bytes());
+    body.extend_from_slice(&2i32.to_be_bytes());
+    body.extend_from_slice(&8i16.to_be_bytes());
+    body.push(0);
+    body.extend_from_slice(&[255, 200, 200, 255]);
+    v1_abr.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    v1_abr.extend_from_slice(&body);
+    std::fs::write(&abr_path, &v1_abr).unwrap();
+
+    ctrl.apply_action(
+        StudioAction::ImportBrushPackageFromPath(abr_path.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    let abr_export = tmp_dir.join("abr_reexport.saierbrush");
+    ctrl.apply_action(
+        StudioAction::ExportBrushPackageToPath(abr_export.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    let abr_pkg = parse_brush_package_json(&std::fs::read_to_string(&abr_export).unwrap()).unwrap();
+    assert_eq!(abr_pkg.package.license, "custom");
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn m12_05_codex_round21_folder_budget_legacy_roles_and_binary_vector_texture() {
+    use saier_brush::{
+        export_brush_package_with_assets, BrushPreset, CustomBrushTexture, CustomBrushTip,
+    };
+    use saier_scene::VectorStrokeTexture;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "saier_round21_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let folder_dir = tmp_dir.join("folder_budget");
+    let full_reject_dir = tmp_dir.join("full_reject");
+    std::fs::create_dir_all(&folder_dir).unwrap();
+    std::fs::create_dir_all(&full_reject_dir).unwrap();
+
+    // 1. Folder import enforces cumulative decoded-asset memory budget atomically per package,
+    // deduplicating exact repeats without double-counting and warning when assets are skipped.
+    let tip_a =
+        CustomBrushTip::new("budget-tip-a", "Budget Tip A", 32, 32, vec![220u8; 1024]).unwrap();
+    let tip_a_dup = CustomBrushTip::new(
+        "budget-tip-a",
+        "Budget Tip A Dup",
+        32,
+        32,
+        vec![220u8; 1024],
+    )
+    .unwrap();
+    let tip_b =
+        CustomBrushTip::new("budget-tip-b", "Budget Tip B", 32, 32, vec![160u8; 1024]).unwrap();
+    let tip_c =
+        CustomBrushTip::new("budget-tip-c", "Budget Tip C", 32, 32, vec![90u8; 1024]).unwrap();
+
+    let mut p_a = BrushPreset::default_pen(12.0);
+    p_a.id = "budget-brush-a".to_owned();
+    p_a.name = "Budget Brush A".to_owned();
+    p_a.tip_id = tip_a.id.clone();
+
+    let mut p_dup = BrushPreset::default_pen(12.0);
+    p_dup.id = "budget-brush-dup".to_owned();
+    p_dup.name = "Budget Brush Dup".to_owned();
+    p_dup.tip_id = tip_a_dup.id.clone();
+
+    let mut p_big = BrushPreset::default_pen(12.0);
+    p_big.id = "budget-brush-big".to_owned();
+    p_big.name = "Budget Brush Big".to_owned();
+    p_big.tip_id = tip_b.id.clone();
+    p_big.dual_tip_id = Some(tip_c.id.clone());
+
+    std::fs::write(
+        folder_dir.join("01_a.saierbrush"),
+        export_brush_package_with_assets("PackA", &[p_a], &[&tip_a], &[]).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        folder_dir.join("02_dup.saierbrush"),
+        export_brush_package_with_assets("PackDup", &[p_dup], &[&tip_a_dup], &[]).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        folder_dir.join("03_big.saierbrush"),
+        export_brush_package_with_assets("PackBig", &[p_big.clone()], &[&tip_b, &tip_c], &[])
+            .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        full_reject_dir.join("too_big.saierbrush"),
+        export_brush_package_with_assets("TooBig", &[p_big], &[&tip_b, &tip_c], &[]).unwrap(),
+    )
+    .unwrap();
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 128,
+            height: 128,
+        },
+        800.0,
+        600.0,
+    );
+    let base_bytes = ctrl.total_custom_asset_bytes_for_test();
+    ctrl.import_brush_directory_with_asset_budget_for_test(&folder_dir, 1500);
+    assert!(
+        ctrl.total_custom_asset_bytes_for_test()
+            .saturating_sub(base_bytes)
+            <= 1500,
+        "cumulative decoded asset bytes must stay within budget"
+    );
+    let vm = ctrl.view_model();
+    assert!(vm.custom_presets.iter().any(|p| p.id == "budget-brush-a"));
+    assert!(vm.custom_presets.iter().any(|p| p.id == "budget-brush-dup"));
+    assert!(
+        !vm.custom_presets.iter().any(|p| p.id == "budget-brush-big"),
+        "over-budget package must be skipped atomically without leaving dangling presets"
+    );
+    assert!(
+        vm.status_message.contains("skipped remaining assets")
+            || vm.status_message.contains("跳过剩余资产"),
+        "unexpected status message: {}",
+        vm.status_message
+    );
+
+    let mut ctrl_reject = StudioController::new();
+    ctrl_reject.import_brush_directory_with_asset_budget_for_test(&full_reject_dir, 512);
+    let reject_status = ctrl_reject.view_model().status_message;
+    assert!(
+        reject_status.contains("skipped remaining assets")
+            || reject_status.contains("跳过剩余资产"),
+        "expected budget warning even when all files exceed cap, got: {reject_status}"
+    );
+
+    // 2. Legacy packages without `toolHint` derive Studio active tool from `engine`.
+    let role_cases = [
+        (
+            "role-air.saierbrush",
+            "airbrush",
+            0.0,
+            0.0,
+            ActiveTool::Airbrush,
+        ),
+        (
+            "role-smudge.saierbrush",
+            "smudge",
+            0.0,
+            0.0,
+            ActiveTool::Smudge,
+        ),
+        (
+            "role-wc.saierbrush",
+            "smudge",
+            0.4,
+            0.7,
+            ActiveTool::Watercolor,
+        ),
+        (
+            "role-cal.saierbrush",
+            "calligraphy",
+            0.0,
+            0.0,
+            ActiveTool::Pen,
+        ),
+    ];
+    for (file, engine, color_amount, wet_edge, expected_tool) in role_cases {
+        if expected_tool == ActiveTool::Pen {
+            ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Airbrush), 800.0, 600.0);
+        }
+        let path = tmp_dir.join(file);
+        let json = format!(
+            r#"{{
+                "format": "saier.brush-package.v1",
+                "version": 1,
+                "packageId": "{engine}-pkg",
+                "name": "{engine} Pkg",
+                "presets": [{{
+                    "id": "{file}-id",
+                    "name": "{file}",
+                    "engine": "{engine}",
+                    "tipId": "round-soft",
+                    "size": 16,
+                    "opacity": 0.85,
+                    "spacing": 0.2,
+                    "hardness": 0.6,
+                    "colorAmount": {color_amount},
+                    "wetEdge": {wet_edge}
+                }}]
+            }}"#
+        );
+        std::fs::write(&path, json).unwrap();
+        ctrl.apply_action(
+            StudioAction::ImportBrushPackageFromPath(path.to_string_lossy().into_owned()),
+            800.0,
+            600.0,
+        );
+        assert_eq!(
+            ctrl.view_model().tool,
+            expected_tool,
+            "engine `{engine}` (colorAmount={color_amount}) should activate {expected_tool:?}"
+        );
+    }
+
+    // 3. BinaryPen freehand vector stroke retains custom paper texture and renders strictly binary pixels.
+    let checker: Vec<u8> = (0..(4 * 4))
+        .map(|i| if ((i % 4) + (i / 4)) % 2 == 0 { 255 } else { 0 })
+        .collect();
+    let tex = CustomBrushTexture::new("Binary Checker", 4, 4, checker).unwrap();
+    let mut dummy = BrushPreset::default_pen(12.0);
+    dummy.id = "tex-carrier".to_owned();
+    let tex_pkg =
+        export_brush_package_with_assets("BinaryTex", &[dummy], &[], &[("bin-checker", &tex)])
+            .unwrap();
+    let tex_path = tmp_dir.join("bin_tex.saierbrush");
+    std::fs::write(&tex_path, tex_pkg).unwrap();
+    ctrl.apply_action(
+        StudioAction::ImportBrushPackageFromPath(tex_path.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(StudioAction::AddVectorLayer, 800.0, 600.0);
+    let vec_id = ctrl.view_model().active_layer.unwrap().id;
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::BinaryPen),
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(StudioAction::SetRadius(8.0), 800.0, 600.0);
+    ctrl.apply_action(StudioAction::SetColor([0.0, 0.0, 0.0, 1.0]), 800.0, 600.0);
+    ctrl.apply_action(
+        StudioAction::SelectCustomBrushTexture(Some("bin-checker".to_owned())),
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(StudioAction::SetBrushTextureStrength(0.95), 800.0, 600.0);
+
+    let [p0x, p0y] = ctrl.doc_to_screen(24.0, 48.0);
+    let [p1x, p1y] = ctrl.doc_to_screen(64.0, 48.0);
+    ctrl.begin_pointer(p0x, p0y, 1.0, 1.0);
+    ctrl.move_pointer(p1x, p1y, 1.0, 2.0);
+    ctrl.end_pointer();
+
+    let snap = ctrl.store().snapshot("main").unwrap();
+    let NodeContent::Vector {
+        strokes,
+        cached_tiles,
+        ..
+    } = &snap.node(vec_id).unwrap().content
+    else {
+        panic!("expected vector layer");
+    };
+    assert_eq!(strokes.len(), 1);
+    let custom_tex: Option<&VectorStrokeTexture> = strokes[0]
+        .style
+        .as_ref()
+        .and_then(|s| s.custom_texture.as_ref());
+    assert!(
+        custom_tex.is_some(),
+        "BinaryPen vector stroke must keep custom paper texture in VectorStrokeStyle"
+    );
+    let mut holes_in_core = 0usize;
+    let mut painted_in_core = 0usize;
+    for &tid in cached_tiles.values() {
+        let tile = ctrl.store().pool().get(tid).unwrap();
+        for (idx, &px) in tile.as_pixels().iter().enumerate() {
+            assert!(
+                px[3] == 0 || px[3] == u16::MAX,
+                "binary vector stroke must remain strictly binary; got {}",
+                px[3]
+            );
+            let x = (idx % 256) as i32;
+            let y = (idx / 256) as i32;
+            if (32..=56).contains(&x) && (44..=52).contains(&y) {
+                if px[3] == 0 {
+                    holes_in_core += 1;
+                } else {
+                    painted_in_core += 1;
+                }
+            }
+        }
+    }
+    assert!(painted_in_core > 0 && holes_in_core > 0);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn m12_05_codex_round22_smudge_ini_blending_dilution_and_ease_out_tool_switch() {
+    let tmp_dir = std::env::temp_dir().join(format!("saier_round22_ctrl_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // 1. Imported SAI2 `.ini` with `type = smudge`, non-default blending & dilution honors both in `active_smudge_config`.
+    let ini_path = tmp_dir.join("custom_smudge.ini");
+    std::fs::write(
+        &ini_path,
+        "name = Custom Soft Smudge\ntype = smudge\nsize = 20\ndensity = 80\nblending = 40\ndilution = 35\npersistence = 60\n",
+    )
+    .unwrap();
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::ImportBrushPackageFromPath(ini_path.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    assert_eq!(ctrl.view_model().tool, ActiveTool::Smudge);
+    let cfg = ctrl.active_smudge_config_for_test();
+    assert!(
+        (cfg.blending - 0.40).abs() < 1e-3,
+        "imported Smudge blending should be 0.40, got {}",
+        cfg.blending
+    );
+    assert!(
+        (cfg.dilution - 0.35).abs() < 1e-3,
+        "imported Smudge dilution should be 0.35, got {}",
+        cfg.dilution
+    );
+
+    // Built-in default Smudge profile retains blending = 1.0, dilution = 0.0.
+    let mut fresh = StudioController::new();
+    fresh.apply_action(StudioAction::SelectTool(ActiveTool::Smudge), 800.0, 600.0);
+    let def_cfg = fresh.active_smudge_config_for_test();
+    assert!((def_cfg.blending - 1.0).abs() < 1e-4);
+    assert!(def_cfg.dilution.abs() < 1e-4);
+
+    // 2. Imported `.saierbrush` with `ease-out` survives tool switches without collapsing to gamma.
+    let ease_path = tmp_dir.join("ease_out.saierbrush");
+    std::fs::write(
+        &ease_path,
+        r#"{
+            "format": "saier.brush-package.v1",
+            "version": 1,
+            "packageId": "ease-out-ctrl",
+            "name": "Ease Out Ctrl",
+            "presets": [{
+                "id": "ease-out-pen",
+                "name": "Ease Out Pen",
+                "engine": "simple",
+                "tipId": "round-hard",
+                "size": 12,
+                "opacity": 1.0,
+                "spacing": 0.15,
+                "hardness": 0.9,
+                "toolHint": "pen",
+                "sizeCurve": "ease-out",
+                "minSizeRatio": 0.0,
+                "maxSizeRatio": 1.0
+            }]
+        }"#,
+    )
+    .unwrap();
+    ctrl.apply_action(
+        StudioAction::ImportBrushPackageFromPath(ease_path.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    assert!(ctrl.current_preset_for_test().pressure_size.ease_out);
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Eraser), 800.0, 600.0);
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 800.0, 600.0);
+    let restored = ctrl.current_preset_for_test();
+    assert!(restored.pressure_size.ease_out);
+    assert!((restored.pressure_size.evaluate(0.25) - 0.4375).abs() < 1e-4);
+    assert!((restored.pressure_size.evaluate(0.5) - 0.75).abs() < 1e-4);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn m12_05_codex_round23_binary_vector_1px_opacity_drag_fill_batch_and_binary_blur_role() {
+    use saier_studio::controller::SampleSourceMode;
+
+    // 1. Binary Pen freehand stroke on vector layer preserves 1 px width (`pressure_size_max = 1.0`) and opacity.
+    let mut ctrl_vec = StudioController::new();
+    ctrl_vec.apply_action(
+        StudioAction::NewCanvas {
+            width: 96,
+            height: 96,
+        },
+        800.0,
+        600.0,
+    );
+    ctrl_vec.apply_action(StudioAction::AddVectorLayer, 800.0, 600.0);
+    let vec_id = ctrl_vec.view_model().active_layer.unwrap().id;
+    ctrl_vec.apply_action(
+        StudioAction::SelectTool(ActiveTool::BinaryPen),
+        800.0,
+        600.0,
+    );
+    ctrl_vec.apply_action(StudioAction::SetRadius(0.5), 800.0, 600.0);
+    ctrl_vec.apply_action(StudioAction::SetOpacity(0.4), 800.0, 600.0);
+    ctrl_vec.apply_action(StudioAction::SetColor([0.0, 0.0, 0.0, 1.0]), 800.0, 600.0);
+
+    let [vx0, vy0] = ctrl_vec.doc_to_screen(20.5, 48.5);
+    let [vx1, vy1] = ctrl_vec.doc_to_screen(40.5, 48.5);
+    ctrl_vec.begin_pointer(vx0, vy0, 1.0, 0.0);
+    ctrl_vec.move_pointer(vx1, vy1, 1.0, 16.0);
+    ctrl_vec.end_pointer();
+
+    let vec_snap = ctrl_vec.store().snapshot("main").unwrap();
+    let NodeContent::Vector {
+        strokes,
+        cached_tiles,
+        ..
+    } = &vec_snap.node(vec_id).unwrap().content
+    else {
+        panic!("expected vector layer");
+    };
+    assert_eq!(strokes.len(), 1);
+    assert_eq!(strokes[0].opacity, Some(0.4));
+    assert_eq!(
+        strokes[0].style.as_ref().and_then(|s| s.pressure_size_max),
+        Some(1.0)
+    );
+    let expected_alpha = (0.4 * f32::from(u16::MAX)).round() as u16;
+    let mut min_y = usize::MAX;
+    let mut max_y = 0usize;
+    let mut painted = 0usize;
+    for (&coord, &tid) in cached_tiles.iter() {
+        let (_, oy) = coord.pixel_origin();
+        let tile = ctrl_vec.store().pool().get(tid).unwrap();
+        for (idx, &px) in tile.as_pixels().iter().enumerate() {
+            if px[3] != 0 {
+                let matches_stepped_binary = (1..=4).any(|k| {
+                    let a = (1.0 - 0.6_f32.powi(k)) * f32::from(u16::MAX);
+                    (f32::from(px[3]) - a).abs() <= 2.0
+                });
+                assert!(
+                    px[3] >= expected_alpha.saturating_sub(2)
+                        && px[3] < u16::MAX
+                        && matches_stepped_binary,
+                    "1px BinaryPen vector stroke must step non-AA 40% opacity (never opaque or AA fringe); got {}",
+                    px[3]
+                );
+                let py = (oy + (idx / 256) as i32) as usize;
+                min_y = min_y.min(py);
+                max_y = max_y.max(py);
+                painted += 1;
+            }
+        }
+    }
+    assert!(painted >= 15);
+    assert_eq!(
+        max_y - min_y + 1,
+        1,
+        "1px BinaryPen full-pressure vector stroke must stay 1px tall, got rows {min_y}..={max_y}"
+    );
+
+    // 2. Drag-fill across disconnected pockets produces identical pixels whether batched or split across events.
+    let run_drag_fill = |split_events: bool| -> Vec<u8> {
+        let mut c = StudioController::new();
+        c.apply_action(
+            StudioAction::NewCanvas {
+                width: 128,
+                height: 64,
+            },
+            1024.0,
+            768.0,
+        );
+        c.set_gpu_live_stroke_enabled(false);
+        let ref_layer_id = c.view_model().active_layer.unwrap().id;
+        c.apply_action(
+            StudioAction::SelectTool(ActiveTool::BinaryPen),
+            1024.0,
+            768.0,
+        );
+        c.apply_action(StudioAction::SetRadius(24.0), 1024.0, 768.0);
+        c.apply_action(StudioAction::SetStabilizer(0.0), 1024.0, 768.0);
+
+        let paint_bar = |ctrl: &mut StudioController, x0: f32, x1: f32, rgb: [f32; 3], t: f64| {
+            ctrl.apply_action(
+                StudioAction::SetColor([rgb[0], rgb[1], rgb[2], 1.0]),
+                1024.0,
+                768.0,
+            );
+            let [sx0, sy0] = ctrl.doc_to_screen(x0, 32.0);
+            let [sx1, sy1] = ctrl.doc_to_screen(x1, 32.0);
+            ctrl.begin_pointer(sx0, sy0, 1.0, t);
+            ctrl.move_pointer(sx1, sy1, 1.0, t + 5.0);
+            ctrl.end_pointer();
+        };
+        // Region 0 (gray 102)
+        paint_bar(&mut c, 12.0, 26.0, [102.0 / 255.0; 3], 1.0);
+        // Pocket A (gray 110)
+        paint_bar(&mut c, 46.0, 56.0, [110.0 / 255.0; 3], 10.0);
+        // Pocket B right half (gray 128) and left half (gray 95)
+        paint_bar(&mut c, 84.0, 96.0, [128.0 / 255.0; 3], 20.0);
+        paint_bar(&mut c, 70.0, 82.0, [95.0 / 255.0; 3], 30.0);
+
+        // Black divider walls separating Region 0 | Pocket A | Pocket B
+        c.apply_action(StudioAction::SetRadius(1.5), 1024.0, 768.0);
+        c.apply_action(StudioAction::SetColor([0.0, 0.0, 0.0, 1.0]), 1024.0, 768.0);
+        for (idx, wx) in [36.0f32, 64.0, 108.0].into_iter().enumerate() {
+            let [wx0, wy0] = c.doc_to_screen(wx, 4.0);
+            let [wx1, wy1] = c.doc_to_screen(wx, 60.0);
+            c.begin_pointer(wx0, wy0, 1.0, 40.0 + (idx as f64) * 10.0);
+            c.move_pointer(wx1, wy1, 1.0, 45.0 + (idx as f64) * 10.0);
+            c.end_pointer();
+        }
+
+        c.apply_action(
+            StudioAction::SetLayerSelectionSource(ref_layer_id, true),
+            1024.0,
+            768.0,
+        );
+        c.apply_action(StudioAction::AddRasterLayer, 1024.0, 768.0);
+        c.apply_action(
+            StudioAction::SelectTool(ActiveTool::FloodFill),
+            1024.0,
+            768.0,
+        );
+        c.apply_action(
+            StudioAction::SetFillSampleMode(SampleSourceMode::LineArt),
+            1024.0,
+            768.0,
+        );
+        c.apply_action(StudioAction::SetFillTolerance(20.0 / 255.0), 1024.0, 768.0);
+        c.apply_action(StudioAction::SetFillCloseGap(0), 1024.0, 768.0);
+        c.apply_action(StudioAction::SetFillExpand(0), 1024.0, 768.0);
+        c.apply_action(StudioAction::SetColor([0.9, 0.1, 0.1, 1.0]), 1024.0, 768.0);
+
+        let [s0x, s0y] = c.doc_to_screen(18.0, 32.0);
+        let [s1x, s1y] = c.doc_to_screen(50.0, 32.0);
+        let [s2x, s2y] = c.doc_to_screen(74.0, 32.0);
+        c.begin_pointer(s0x, s0y, 1.0, 100.0);
+        if split_events {
+            c.move_pointer(s1x, s1y, 1.0, 110.0);
+            c.move_pointer(s2x, s2y, 1.0, 120.0);
+        } else {
+            c.move_pointer(s2x, s2y, 1.0, 110.0);
+        }
+        c.end_pointer();
+        c.composite_committed_rgba().unwrap()
+    };
+    let batched_fill = run_drag_fill(false);
+    let split_fill = run_drag_fill(true);
+    assert_eq!(
+        batched_fill, split_fill,
+        "drag-fill output must be invariant to pointer event batching"
+    );
+
+    // 3. Importing a brush with `toolHint: "blur", binaryMode: true` keeps ActiveTool::Blur (does not paint FG green).
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "saier_round23_ctrl_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let blur_bin_path = tmp_dir.join("binary_blur.saierbrush");
+    std::fs::write(
+        &blur_bin_path,
+        r#"{
+            "format": "saier.brush-package.v1",
+            "version": 1,
+            "packageId": "bin-blur",
+            "name": "Binary Blur",
+            "presets": [{
+                "id": "bin-blur-id",
+                "name": "Binary Blur",
+                "engine": "smudge",
+                "toolHint": "blur",
+                "binaryMode": true,
+                "tipId": "round-hard",
+                "size": 16,
+                "opacity": 0.9,
+                "spacing": 0.15,
+                "hardness": 0.5
+            }]
+        }"#,
+    )
+    .unwrap();
+
+    let mut ctrl_role = StudioController::new();
+    ctrl_role.apply_action(
+        StudioAction::NewCanvas {
+            width: 64,
+            height: 64,
+        },
+        800.0,
+        600.0,
+    );
+    ctrl_role.set_gpu_live_stroke_enabled(false);
+    // Paint left half red, right half blue.
+    ctrl_role.apply_action(
+        StudioAction::SelectTool(ActiveTool::BinaryPen),
+        800.0,
+        600.0,
+    );
+    ctrl_role.apply_action(StudioAction::SetRadius(24.0), 800.0, 600.0);
+    ctrl_role.apply_action(StudioAction::SetColor([1.0, 0.0, 0.0, 1.0]), 800.0, 600.0);
+    let [lx0, ly0] = ctrl_role.doc_to_screen(12.0, 32.0);
+    let [lx1, ly1] = ctrl_role.doc_to_screen(18.0, 32.0);
+    ctrl_role.begin_pointer(lx0, ly0, 1.0, 1.0);
+    ctrl_role.move_pointer(lx1, ly1, 1.0, 2.0);
+    ctrl_role.end_pointer();
+    ctrl_role.apply_action(StudioAction::SetColor([0.0, 0.0, 1.0, 1.0]), 800.0, 600.0);
+    let [rx0, ry0] = ctrl_role.doc_to_screen(46.0, 32.0);
+    let [rx1, ry1] = ctrl_role.doc_to_screen(52.0, 32.0);
+    ctrl_role.begin_pointer(rx0, ry0, 1.0, 5.0);
+    ctrl_role.move_pointer(rx1, ry1, 1.0, 6.0);
+    ctrl_role.end_pointer();
+
+    ctrl_role.apply_action(
+        StudioAction::ImportBrushPackageFromPath(blur_bin_path.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    assert_eq!(ctrl_role.view_model().tool, ActiveTool::Blur);
+    assert!(ctrl_role.current_preset_for_test().binary_mode);
+
+    ctrl_role.apply_action(StudioAction::SetColor([0.0, 1.0, 0.0, 1.0]), 800.0, 600.0);
+    let [bx0, by0] = ctrl_role.doc_to_screen(28.0, 32.0);
+    let [bx1, by1] = ctrl_role.doc_to_screen(36.0, 32.0);
+    ctrl_role.begin_pointer(bx0, by0, 1.0, 10.0);
+    ctrl_role.move_pointer(bx1, by1, 1.0, 20.0);
+    ctrl_role.end_pointer();
+    let blurred_rgba = ctrl_role.composite_committed_rgba().unwrap();
+    let center_px = &blurred_rgba[(32 * 64 + 32) * 4..(32 * 64 + 32) * 4 + 4];
+    assert!(
+        center_px[1] < 20,
+        "Blur brush with binaryMode must soften existing pixels without depositing foreground green; got {:?}",
+        center_px
+    );
+
+    // Importing `toolHint: "airbrush", binaryMode: true` activates Airbrush while emitting strictly binary dabs.
+    let air_bin_path = tmp_dir.join("binary_airbrush.saierbrush");
+    std::fs::write(
+        &air_bin_path,
+        r#"{
+            "format": "saier.brush-package.v1",
+            "version": 1,
+            "packageId": "bin-air",
+            "name": "Binary Airbrush",
+            "presets": [{
+                "id": "bin-air-id",
+                "name": "Binary Airbrush",
+                "engine": "airbrush",
+                "toolHint": "airbrush",
+                "binaryMode": true,
+                "tipId": "round-soft",
+                "size": 12,
+                "opacity": 1.0,
+                "spacing": 0.2,
+                "hardness": 0.4
+            }]
+        }"#,
+    )
+    .unwrap();
+    ctrl_role.apply_action(StudioAction::AddRasterLayer, 800.0, 600.0);
+    ctrl_role.apply_action(
+        StudioAction::ImportBrushPackageFromPath(air_bin_path.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    assert_eq!(ctrl_role.view_model().tool, ActiveTool::Airbrush);
+    assert!(ctrl_role.current_preset_for_test().binary_mode);
+    let air_layer = ctrl_role.view_model().active_layer.unwrap().id;
+    let [ax0, ay0] = ctrl_role.doc_to_screen(24.0, 32.0);
+    ctrl_role.begin_pointer(ax0, ay0, 1.0, 30.0);
+    ctrl_role.end_pointer();
+    let snap_air = ctrl_role.store().snapshot("main").unwrap();
+    let mut air_opaque = 0usize;
+    for &tid in snap_air.node(air_layer).unwrap().tiles().unwrap().values() {
+        let tile = ctrl_role.store().pool().get(tid).unwrap();
+        for &px in tile.as_pixels() {
+            assert!(
+                px[3] == 0 || px[3] == u16::MAX,
+                "Airbrush + binaryMode must paint zero anti-aliasing; got {}",
+                px[3]
+            );
+            if px[3] == u16::MAX {
+                air_opaque += 1;
+            }
+        }
+    }
+    assert!(air_opaque > 0);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn m12_05_codex_round24_binary_vector_preset_and_abr_activates_pen() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("saier-round24-vec-abr-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // 1. Imported preset whose id collides with `"pen"` while setting `binaryMode: true`
+    // retains strictly binary vector pixels across live commit and `.saier` reload.
+    let bin_pen_path = tmp_dir.join("binary_id_pen.saierbrush");
+    std::fs::write(
+        &bin_pen_path,
+        r#"{
+            "format": "saier.brush-package.v1",
+            "version": 1,
+            "packageId": "bin-id-pen-pkg",
+            "name": "Binary ID Pen",
+            "presets": [{
+                "id": "pen",
+                "name": "Binary ID Pen",
+                "engine": "simple",
+                "toolHint": "pen",
+                "binaryMode": true,
+                "tipId": "round-soft",
+                "size": 10,
+                "opacity": 1.0,
+                "spacing": 0.2,
+                "hardness": 0.25
+            }]
+        }"#,
+    )
+    .unwrap();
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 96,
+            height: 64,
+        },
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(StudioAction::SetStabilizerLevel(0), 800.0, 600.0);
+    ctrl.apply_action(StudioAction::AddVectorLayer, 800.0, 600.0);
+    let vec_id = ctrl.view_model().active_layer.unwrap().id;
+    ctrl.apply_action(
+        StudioAction::ImportBrushPackageFromPath(bin_pen_path.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    assert_eq!(ctrl.view_model().tool, ActiveTool::Pen);
+    assert!(ctrl.current_preset_for_test().binary_mode);
+
+    let [sx0, sy0] = ctrl.doc_to_screen(20.0, 32.0);
+    let [sx1, sy1] = ctrl.doc_to_screen(64.0, 32.0);
+    ctrl.begin_pointer(sx0, sy0, 1.0, 0.0);
+    ctrl.move_pointer(sx1, sy1, 1.0, 16.0);
+    ctrl.end_pointer();
+
+    let snap = ctrl.store().snapshot("main").unwrap();
+    let NodeContent::Vector {
+        strokes,
+        cached_tiles,
+        ..
+    } = &snap.node(vec_id).unwrap().content
+    else {
+        panic!("expected Vector layer");
+    };
+    assert_eq!(strokes.len(), 1);
+    assert_eq!(
+        strokes[0].style.as_ref().and_then(|s| s.binary_mode),
+        Some(true),
+        "vector stroke must record binary_mode override even when id resolves to pen"
+    );
+    let mut opaque_count = 0usize;
+    for &tid in cached_tiles.values() {
+        let tile = ctrl.store().pool().get(tid).unwrap();
+        for &px in tile.as_pixels() {
+            assert!(
+                px[3] == 0 || px[3] == u16::MAX,
+                "binary preset on vector layer must have zero anti-aliasing, got {}",
+                px[3]
+            );
+            if px[3] == u16::MAX {
+                opaque_count += 1;
+            }
+        }
+    }
+    assert!(opaque_count > 0);
+
+    // Save/load `.saier` preserves `binary_mode` and re-rasterization stays strictly binary.
+    let project_path = tmp_dir.join("binary_vec.saier");
+    {
+        let mut db = saier_storage::SaierProjectDb::open(&project_path).unwrap();
+        db.save_store(ctrl.store()).unwrap();
+        db.checkpoint_and_close().unwrap();
+    }
+    let reloaded = saier_storage::SaierProjectDb::open_readonly(&project_path)
+        .unwrap()
+        .load_store()
+        .unwrap();
+    let rs = reloaded.snapshot("main").unwrap();
+    let NodeContent::Vector {
+        strokes: reloaded_strokes,
+        ..
+    } = &rs.node(vec_id).unwrap().content
+    else {
+        panic!("expected reloaded Vector layer");
+    };
+    assert_eq!(
+        reloaded_strokes[0]
+            .style
+            .as_ref()
+            .and_then(|s| s.binary_mode),
+        Some(true)
+    );
+    let rerast = saier_brush::rasterize_vector_strokes_to_tiles_bounded(
+        reloaded_strokes,
+        false,
+        saier_brush::VectorRasterLimits::for_lineart_conversion(96, 64),
+    )
+    .unwrap();
+    for tile in rerast.values() {
+        for &px in tile.as_pixels() {
+            assert!(
+                px[3] == 0 || px[3] == u16::MAX,
+                "re-rasterized reloaded binary vector stroke must stay binary, got {}",
+                px[3]
+            );
+        }
+    }
+
+    // Reassigning selected vector stroke to `"pencil"` clears `binary_mode`.
+    ctrl.apply_action(
+        StudioAction::SelectVectorStroke {
+            stroke_id: strokes[0].id,
+            additive: false,
+        },
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SetSelectedVectorStrokesBrushPreset("pencil".to_owned()),
+        800.0,
+        600.0,
+    );
+    let snap_pencil = ctrl.store().snapshot("main").unwrap();
+    let NodeContent::Vector {
+        strokes: pencil_strokes,
+        ..
+    } = &snap_pencil.node(vec_id).unwrap().content
+    else {
+        panic!("expected Vector layer");
+    };
+    assert_eq!(
+        pencil_strokes[0].style.as_ref().and_then(|s| s.binary_mode),
+        None,
+        "switching selected vector stroke to pencil must clear binary_mode override"
+    );
+
+    // 2. Activating an imported `.abr` while Watercolor is active switches to ActiveTool::Pen.
+    let abr_path = tmp_dir.join("pen_role.abr");
+    let mut abr = Vec::new();
+    abr.extend_from_slice(&1u16.to_be_bytes());
+    abr.extend_from_slice(&1u16.to_be_bytes());
+    abr.extend_from_slice(&2u16.to_be_bytes());
+    let mut body = vec![0u8; 10];
+    for v in [0i32, 0, 4, 4] {
+        body.extend_from_slice(&v.to_be_bytes());
+    }
+    body.extend_from_slice(&8i16.to_be_bytes());
+    body.push(0);
+    body.extend_from_slice(&[255u8; 16]);
+    abr.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    abr.extend_from_slice(&body);
+    std::fs::write(&abr_path, abr).unwrap();
+
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::Watercolor),
+        800.0,
+        600.0,
+    );
+    assert_eq!(ctrl.view_model().tool, ActiveTool::Watercolor);
+    ctrl.apply_action(
+        StudioAction::ImportBrushPackageFromPath(abr_path.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    assert_eq!(
+        ctrl.view_model().tool,
+        ActiveTool::Pen,
+        "imported ABR preset must switch tool from Watercolor to Pen"
+    );
+    assert_eq!(
+        ctrl.current_preset_for_test().tool_hint.as_deref(),
+        Some("pen")
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn m12_05_codex_round26_vector_stroke_preserves_imported_pressure_curves() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("saier_round26_vec_curves_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // Custom pen preset with piecewise `sizeCurve` (boosting p=0.5 -> 0.9) and S-curve `opacityCurve`
+    // (`min=0.1, max=0.8` -> p=0.25 yields low opacity ~0.1875).
+    let curved_path = tmp_dir.join("curved_vec_pen.saierbrush");
+    std::fs::write(
+        &curved_path,
+        r#"{
+            "format": "saier.brush-package.v1",
+            "version": 1,
+            "packageId": "curved-vec-pen-pkg",
+            "name": "Curved Vector Pen",
+            "presets": [{
+                "id": "pen-curved-vec",
+                "name": "Curved Vector Pen",
+                "engine": "simple",
+                "toolHint": "pen",
+                "tipId": "round-hard",
+                "size": 24,
+                "opacity": 1.0,
+                "spacing": 0.25,
+                "hardness": 1.0,
+                "sizeCurve": [
+                    {"x": 0.0, "y": 0.1},
+                    {"x": 0.5, "y": 0.9},
+                    {"x": 1.0, "y": 1.0}
+                ],
+                "opacityCurve": {
+                    "kind": "s-curve",
+                    "gamma": 1.0,
+                    "min": 0.1,
+                    "max": 0.8
+                }
+            }]
+        }"#,
+    )
+    .unwrap();
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 128,
+            height: 96,
+        },
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(StudioAction::SetStabilizerLevel(0), 800.0, 600.0);
+    ctrl.apply_action(StudioAction::AddVectorLayer, 800.0, 600.0);
+    let vec_id = ctrl.view_model().active_layer.unwrap().id;
+    ctrl.apply_action(
+        StudioAction::ImportBrushPackageFromPath(curved_path.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+
+    // Draw stroke 0: mid-pressure (0.5) horizontal line where piecewise size curve lifts radius to 0.9x.
+    let [sx0, sy0] = ctrl.doc_to_screen(24.0, 32.0);
+    let [sx1, sy1] = ctrl.doc_to_screen(92.0, 32.0);
+    ctrl.begin_pointer(sx0, sy0, 0.5, 0.0);
+    ctrl.move_pointer(sx1, sy1, 0.5, 16.0);
+    ctrl.end_pointer();
+
+    // Draw stroke 1: single light-pressure (0.25) tap where S-curve opacity limits alpha well below opaque.
+    let [tx, ty] = ctrl.doc_to_screen(40.0, 72.0);
+    ctrl.begin_pointer(tx, ty, 0.25, 0.0);
+    ctrl.end_pointer();
+
+    let snap = ctrl.store().snapshot("main").unwrap();
+    let NodeContent::Vector { strokes, .. } = &snap.node(vec_id).unwrap().content else {
+        panic!("expected Vector layer");
+    };
+    assert_eq!(strokes.len(), 2);
+
+    let style0 = strokes[0]
+        .style
+        .as_ref()
+        .expect("vector stroke style must preserve pressure curves");
+    let size_curve = style0
+        .pressure_size
+        .as_ref()
+        .expect("pressure_size curve must be preserved");
+    assert_eq!(
+        size_curve.points.as_deref(),
+        Some(&[[0.0, 0.1], [0.5, 0.9], [1.0, 1.0]][..])
+    );
+    let op_curve = style0
+        .pressure_opacity
+        .as_ref()
+        .expect("pressure_opacity curve must be preserved");
+    assert!(op_curve.s_curve);
+    assert!((op_curve.min - 0.1).abs() < 1e-4);
+    assert!((op_curve.max - 0.8).abs() < 1e-4);
+
+    // Verify rasterized output honors BOTH custom pressure curves:
+    // 1) Stroke 0 vertical span at x=56 is taller than if the piecewise sizeCurve were stripped.
+    let limits = saier_brush::VectorRasterLimits::for_lineart_conversion(128, 96);
+    let curved_line_tiles =
+        saier_brush::rasterize_vector_strokes_to_tiles_bounded(&strokes[0..1], false, limits)
+            .unwrap();
+    let mut stripped_line = strokes[0].clone();
+    if let Some(ref mut s) = stripped_line.style {
+        s.pressure_size = None;
+        s.pressure_opacity = None;
+    }
+    let plain_line_tiles =
+        saier_brush::rasterize_vector_strokes_to_tiles_bounded(&[stripped_line], false, limits)
+            .unwrap();
+    let count_col_y =
+        |tiles: &std::collections::HashMap<saier_scene::TileCoord, saier_scene::TileBuffer>| {
+            let mut ys = 0usize;
+            for y in 0..96u32 {
+                let tc = saier_scene::TileCoord { x: 0, y: 0 };
+                if let Some(tile) = tiles.get(&tc) {
+                    if tile.get_pixel(56, y)[3] > 0 {
+                        ys += 1;
+                    }
+                }
+            }
+            ys
+        };
+    let curved_height = count_col_y(&curved_line_tiles);
+    let plain_height = count_col_y(&plain_line_tiles);
+    assert!(
+        curved_height > plain_height + 3,
+        "piecewise sizeCurve must widen vector stroke at p=0.5: curved={curved_height}, plain={plain_height}"
+    );
+
+    // 2) Stroke 1 single light-pressure tap keeps soft opacity (~0.1875) vs full opaque without opacityCurve.
+    let tap_tiles =
+        saier_brush::rasterize_vector_strokes_to_tiles_bounded(&strokes[1..2], false, limits)
+            .unwrap();
+    let max_tap_alpha = tap_tiles
+        .values()
+        .flat_map(|t| t.as_pixels().iter().map(|p| p[3]))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_tap_alpha > 0 && max_tap_alpha < (u16::MAX / 2),
+        "S-curve opacityCurve must attenuate light-pressure tap alpha, got {max_tap_alpha}"
+    );
+
+    // Save/load `.saier` preserves both curves and rasterization matches bit-for-bit.
+    let project_path = tmp_dir.join("curved_vec.saier");
+    {
+        let mut db = saier_storage::SaierProjectDb::open(&project_path).unwrap();
+        db.save_store(ctrl.store()).unwrap();
+        db.checkpoint_and_close().unwrap();
+    }
+    let reloaded = saier_storage::SaierProjectDb::open_readonly(&project_path)
+        .unwrap()
+        .load_store()
+        .unwrap();
+    let rs = reloaded.snapshot("main").unwrap();
+    let NodeContent::Vector {
+        strokes: reloaded_strokes,
+        ..
+    } = &rs.node(vec_id).unwrap().content
+    else {
+        panic!("expected reloaded Vector layer");
+    };
+    assert_eq!(reloaded_strokes[0].style, strokes[0].style);
+    let reloaded_tap_tiles = saier_brush::rasterize_vector_strokes_to_tiles_bounded(
+        &reloaded_strokes[1..2],
+        false,
+        limits,
+    )
+    .unwrap();
+    let reloaded_max_tap_alpha = reloaded_tap_tiles
+        .values()
+        .flat_map(|t| t.as_pixels().iter().map(|p| p[3]))
+        .max()
+        .unwrap_or(0);
+    assert_eq!(reloaded_max_tap_alpha, max_tap_alpha);
+
+    // Reassigning selected stroke to `"pencil"` clears both imported pressure curve overrides.
+    ctrl.apply_action(
+        StudioAction::SelectVectorStroke {
+            stroke_id: strokes[0].id,
+            additive: false,
+        },
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SetSelectedVectorStrokesBrushPreset("pencil".to_owned()),
+        800.0,
+        600.0,
+    );
+    let snap_pencil = ctrl.store().snapshot("main").unwrap();
+    let NodeContent::Vector {
+        strokes: pencil_strokes,
+        ..
+    } = &snap_pencil.node(vec_id).unwrap().content
+    else {
+        panic!("expected Vector layer");
+    };
+    let updated_style = pencil_strokes[0].style.as_ref().unwrap();
+    assert_eq!(updated_style.pressure_size, None);
+    assert_eq!(updated_style.pressure_opacity, None);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn m12_05_codex_round27_drag_fill_expand_bitmap_tool_hint_and_folder_scan_candidates() {
+    assert!((saier_scene::MIN_LAYER_PAPER_SCALE - 0.1).abs() < 1e-6);
+    assert!((saier_scene::MAX_LAYER_PAPER_SCALE - 10.0).abs() < 1e-6);
+
+    // 1. Positive-expand drag fill must still flood an adjacent region entered through the
+    //    expanded border strip without double-blending the overlap.
+    {
+        let mut ctrl = StudioController::new();
+        ctrl.apply_action(
+            StudioAction::NewCanvas {
+                width: 64,
+                height: 64,
+            },
+            800.0,
+            600.0,
+        );
+        let line_id = ctrl.view_model().active_layer.unwrap().id;
+        ctrl.apply_action(
+            StudioAction::SelectTool(ActiveTool::BinaryPen),
+            800.0,
+            600.0,
+        );
+        ctrl.apply_action(StudioAction::SetRadius(0.6), 800.0, 600.0);
+        ctrl.apply_action(StudioAction::SetColor([0.0, 0.0, 0.0, 1.0]), 800.0, 600.0);
+        for x in [8.5f32, 24.5, 48.5] {
+            let [x0, y0] = ctrl.doc_to_screen(x, 8.5);
+            let [x1, y1] = ctrl.doc_to_screen(x, 56.5);
+            ctrl.begin_pointer(x0, y0, 1.0, 1.0);
+            ctrl.move_pointer(x1, y1, 1.0, 2.0);
+            ctrl.end_pointer();
+        }
+        for y in [8.5f32, 56.5] {
+            let [x0, y0] = ctrl.doc_to_screen(8.5, y);
+            let [x1, y1] = ctrl.doc_to_screen(48.5, y);
+            ctrl.begin_pointer(x0, y0, 1.0, 3.0);
+            ctrl.move_pointer(x1, y1, 1.0, 4.0);
+            ctrl.end_pointer();
+        }
+        ctrl.apply_action(
+            StudioAction::SetLayerSelectionSource(line_id, true),
+            800.0,
+            600.0,
+        );
+        ctrl.apply_action(StudioAction::AddRasterLayer, 800.0, 600.0);
+        let fill_id = ctrl.view_model().active_layer.unwrap().id;
+
+        ctrl.apply_action(
+            StudioAction::SelectTool(ActiveTool::FloodFill),
+            800.0,
+            600.0,
+        );
+        ctrl.apply_action(
+            StudioAction::SetFillSampleMode(saier_studio::controller::SampleSourceMode::LineArt),
+            800.0,
+            600.0,
+        );
+        ctrl.apply_action(StudioAction::SetFillCloseGap(0), 800.0, 600.0);
+        ctrl.apply_action(StudioAction::SetFillExpand(3), 800.0, 600.0);
+        ctrl.apply_action(StudioAction::SetColor([1.0, 0.0, 0.0, 0.5]), 800.0, 600.0);
+
+        // Start inside Region A (x=9..23). Expand=3 dilates over wall x=24 into x=25..27.
+        // Drag ends at x=26 (inside the dilated strip, never reaching x>=28).
+        let [sx, sy] = ctrl.doc_to_screen(16.5, 32.5);
+        let [ex, ey] = ctrl.doc_to_screen(26.5, 32.5);
+        ctrl.begin_pointer(sx, sy, 1.0, 10.0);
+        ctrl.move_pointer(ex, ey, 1.0, 20.0);
+        ctrl.end_pointer();
+
+        let snap = ctrl.store().snapshot("main").unwrap();
+        let tile_id = *snap
+            .node(fill_id)
+            .unwrap()
+            .tiles()
+            .unwrap()
+            .get(&saier_scene::TileCoord { x: 0, y: 0 })
+            .unwrap();
+        let tile = ctrl.store().pool().get(tile_id).unwrap();
+        let px_a = tile.get_pixel(16, 32);
+        let px_strip = tile.get_pixel(26, 32);
+        let px_b_far = tile.get_pixel(36, 32);
+        assert!(
+            px_a[3] > 28_000 && px_a[3] < 40_000,
+            "expected ~50% semi-transparent fill in region A, got {px_a:?}"
+        );
+        assert_eq!(
+            px_b_far, px_a,
+            "region B far interior must fill when drag seed lands inside expanded border strip"
+        );
+        assert_eq!(
+            px_strip[3], px_a[3],
+            "overlapping expanded border strip must not double-blend"
+        );
+    }
+
+    // 2. Standalone PNG brush import + folder elemap import assign `tool_hint = "pen"`, and
+    //    300 unrelated files in the root folder must not exhaust the 256-file import budget.
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "saier_round27_bitmap_folder_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let encode_gray_rgba_png = |path: &std::path::Path, w: u32, h: u32, v: u8| {
+        let mut raw = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut raw, w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            let mut rgba = vec![0u8; (w * h * 4) as usize];
+            for px in rgba.as_chunks_mut::<4>().0 {
+                px.copy_from_slice(&[v, v, v, 255]);
+            }
+            writer.write_image_data(&rgba).unwrap();
+        }
+        std::fs::write(path, raw).unwrap();
+    };
+
+    let standalone_png = tmp_dir.join("leaf_stamp.png");
+    encode_gray_rgba_png(&standalone_png, 8, 8, 220);
+
+    let folder_root = tmp_dir.join("sai2_folder");
+    std::fs::create_dir_all(folder_root.join("brushf")).unwrap();
+    std::fs::create_dir_all(folder_root.join("elemap")).unwrap();
+    std::fs::create_dir_all(folder_root.join("papertex")).unwrap();
+    for i in 0..300 {
+        std::fs::write(folder_root.join(format!("junk_{i:03}.txt")), b"ignore").unwrap();
+    }
+    std::fs::write(
+        folder_root.join("brushf/ink_line.ini"),
+        "name = Folder Ink\ntype = pen\nsize = 14\nhardness = 90\n",
+    )
+    .unwrap();
+    encode_gray_rgba_png(&folder_root.join("elemap/star_tip.png"), 8, 8, 180);
+    encode_gray_rgba_png(&folder_root.join("papertex/grain.png"), 8, 8, 140);
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::Watercolor),
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(
+        StudioAction::ImportBrushPackageFromPath(standalone_png.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    assert_eq!(ctrl.view_model().tool, ActiveTool::Pen);
+    assert_eq!(
+        ctrl.current_preset_for_test().tool_hint.as_deref(),
+        Some("pen")
+    );
+
+    ctrl.apply_action(
+        StudioAction::ImportBrushPackageFromPath(folder_root.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    let vm = ctrl.view_model();
+    assert!(
+        vm.custom_presets.iter().any(|p| p.name == "Folder Ink"),
+        "brushf/ink_line.ini must still be imported after 300 unrelated root files"
+    );
+    assert!(
+        !vm.custom_textures.is_empty(),
+        "papertex/grain.png must still be imported after 300 unrelated root files"
+    );
+    let star_tip_id = vm
+        .custom_presets
+        .iter()
+        .find(|p| p.name == "star_tip")
+        .expect("elemap/star_tip.png must create preset")
+        .id
+        .clone();
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Airbrush), 800.0, 600.0);
+    assert_eq!(ctrl.view_model().tool, ActiveTool::Airbrush);
+    ctrl.apply_action(
+        StudioAction::SelectCustomBrushPreset(star_tip_id),
+        800.0,
+        600.0,
+    );
+    assert_eq!(ctrl.view_model().tool, ActiveTool::Pen);
+    assert_eq!(
+        ctrl.current_preset_for_test().tool_hint.as_deref(),
+        Some("pen")
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn m12_05_codex_round28_reimport_preserves_org_binary_vector_texture_and_bucket_wave() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "saier_round28_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // 1. Re-importing the exact same .ini or .abr preserves renamed brush names, custom groups, and sort order.
+    let sync_dir = tmp_dir.join("sync_lib");
+    let ini_path = tmp_dir.join("org_ink.ini");
+    std::fs::write(&ini_path, "name = Source Ink\ntype = pen\nsize = 12\n").unwrap();
+
+    let abr_path = tmp_dir.join("org_stamp.abr");
+    let mut abr = Vec::new();
+    abr.extend_from_slice(&1u16.to_be_bytes());
+    abr.extend_from_slice(&1u16.to_be_bytes());
+    abr.extend_from_slice(&2u16.to_be_bytes());
+    let mut body = vec![0u8; 10];
+    for v in [0i32, 0, 4, 4] {
+        body.extend_from_slice(&v.to_be_bytes());
+    }
+    body.extend_from_slice(&8i16.to_be_bytes());
+    body.push(0);
+    body.extend_from_slice(&[255u8; 16]);
+    abr.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    abr.extend_from_slice(&body);
+    std::fs::write(&abr_path, abr).unwrap();
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::SetSyncLibraryDirWithoutPersist(Some(sync_dir.clone())),
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(
+        StudioAction::ImportBrushPackageFromPath(ini_path.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(
+        StudioAction::ImportBrushPackageFromPath(abr_path.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    let ini_id = ctrl
+        .view_model()
+        .custom_presets
+        .iter()
+        .find(|p| p.name == "Source Ink")
+        .unwrap()
+        .id
+        .clone();
+    let abr_id = ctrl
+        .view_model()
+        .custom_presets
+        .iter()
+        .find(|p| p.id != ini_id)
+        .unwrap()
+        .id
+        .clone();
+
+    ctrl.apply_action(
+        StudioAction::RenameCustomBrushPreset {
+            id: ini_id.clone(),
+            name: "Renamed SAI Ink".to_owned(),
+        },
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SetCustomBrushPresetGroup {
+            id: ini_id.clone(),
+            group: Some("My Lineart".to_owned()),
+        },
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(
+        StudioAction::RenameCustomBrushPreset {
+            id: abr_id.clone(),
+            name: "Renamed ABR Tip".to_owned(),
+        },
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(
+        StudioAction::SetCustomBrushPresetGroup {
+            id: abr_id.clone(),
+            group: Some("My Stamps".to_owned()),
+        },
+        800.0,
+        600.0,
+    );
+    let ini_sort_before = ctrl
+        .view_model()
+        .custom_presets
+        .iter()
+        .find(|p| p.id == ini_id)
+        .unwrap()
+        .sort_order;
+    let abr_sort_before = ctrl
+        .view_model()
+        .custom_presets
+        .iter()
+        .find(|p| p.id == abr_id)
+        .unwrap()
+        .sort_order;
+
+    // Re-import exact same .ini and .abr files.
+    ctrl.apply_action(
+        StudioAction::ImportBrushPackageFromPath(ini_path.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(
+        StudioAction::ImportBrushPackageFromPath(abr_path.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+
+    let vm_after = ctrl.view_model();
+    assert_eq!(vm_after.custom_presets.len(), 2);
+    let ini_after = vm_after
+        .custom_presets
+        .iter()
+        .find(|p| p.id == ini_id)
+        .unwrap();
+    let abr_after = vm_after
+        .custom_presets
+        .iter()
+        .find(|p| p.id == abr_id)
+        .unwrap();
+    assert_eq!(ini_after.name, "Renamed SAI Ink");
+    assert_eq!(ini_after.group.as_deref(), Some("My Lineart"));
+    assert_eq!(ini_after.sort_order, ini_sort_before);
+    assert_eq!(abr_after.name, "Renamed ABR Tip");
+    assert_eq!(abr_after.group.as_deref(), Some("My Stamps"));
+    assert_eq!(abr_after.sort_order, abr_sort_before);
+
+    let mut reloaded = StudioController::new();
+    reloaded.apply_action(
+        StudioAction::SetSyncLibraryDirWithoutPersist(Some(sync_dir)),
+        800.0,
+        600.0,
+    );
+    let reloaded_vm = reloaded.view_model();
+    let ini_reloaded = reloaded_vm
+        .custom_presets
+        .iter()
+        .find(|p| p.id == ini_id)
+        .unwrap();
+    assert_eq!(ini_reloaded.name, "Renamed SAI Ink");
+    assert_eq!(ini_reloaded.group.as_deref(), Some("My Lineart"));
+
+    // 2. Non-BinaryPen preset with binaryMode: true retains hardness & procedural texture on vector layer.
+    let bin_pencil_path = tmp_dir.join("binary_pencil.saierbrush");
+    std::fs::write(
+        &bin_pencil_path,
+        r#"{
+            "format": "saier.brush-package.v1",
+            "version": 1,
+            "packageId": "bin-pencil-pkg",
+            "name": "Binary Textured Pencil",
+            "presets": [{
+                "id": "binary-textured-pencil",
+                "name": "Binary Textured Pencil",
+                "engine": "simple",
+                "toolHint": "pencil",
+                "binaryMode": true,
+                "tipId": "round-hard",
+                "size": 18,
+                "opacity": 1.0,
+                "minOpacity": 1.0,
+                "spacing": 0.25,
+                "hardness": 0.35,
+                "paperTextureId": "paper_grain",
+                "paperTextureStrength": 0.85
+            }]
+        }"#,
+    )
+    .unwrap();
+
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 96,
+            height: 64,
+        },
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(StudioAction::SetStabilizerLevel(0), 800.0, 600.0);
+    ctrl.apply_action(StudioAction::AddVectorLayer, 800.0, 600.0);
+    let vec_id = ctrl.view_model().active_layer.unwrap().id;
+    ctrl.apply_action(
+        StudioAction::ImportBrushPackageFromPath(bin_pencil_path.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    assert_eq!(ctrl.view_model().tool, ActiveTool::Pencil);
+    let [vx0, vy0] = ctrl.doc_to_screen(20.0, 32.0);
+    let [vx1, vy1] = ctrl.doc_to_screen(72.0, 32.0);
+    ctrl.begin_pointer(vx0, vy0, 1.0, 0.0);
+    ctrl.move_pointer(vx1, vy1, 1.0, 16.0);
+    ctrl.end_pointer();
+
+    let snap_vec = ctrl.store().snapshot("main").unwrap();
+    let NodeContent::Vector { strokes, .. } = &snap_vec.node(vec_id).unwrap().content else {
+        panic!("expected Vector layer");
+    };
+    assert_eq!(strokes.len(), 1);
+    let reconstructed = saier_brush::preset_for_vector_stroke(&strokes[0]);
+    assert!(reconstructed.binary_mode);
+    assert!((reconstructed.hardness - 0.35).abs() < 1e-4);
+    assert_eq!(reconstructed.texture_kind.id(), "paper_grain");
+    assert!((reconstructed.texture_strength - 0.85).abs() < 1e-4);
+
+    let limits = saier_brush::VectorRasterLimits::for_lineart_conversion(96, 64);
+    let textured_tiles =
+        saier_brush::rasterize_vector_strokes_to_tiles_bounded(strokes, false, limits).unwrap();
+    for tile in textured_tiles.values() {
+        for &px in tile.as_pixels() {
+            assert!(
+                px[3] == 0 || px[3] == u16::MAX,
+                "binary textured pencil must stay binary, got {}",
+                px[3]
+            );
+        }
+    }
+    let mut untextured = strokes[0].clone();
+    if let Some(ref mut st) = untextured.style {
+        st.texture_kind = Some("none".to_owned());
+        st.texture_strength = Some(0.0);
+    }
+    let plain_tiles =
+        saier_brush::rasterize_vector_strokes_to_tiles_bounded(&[untextured], false, limits)
+            .unwrap();
+    assert_ne!(
+        textured_tiles, plain_tiles,
+        "paper texture grain must modulate binary vector silhouette"
+    );
+
+    // 3. Stationary bucket click preserves spread wave even if live dirty flush runs between down and up,
+    //    while dragging >= 1px flushes live preview immediately.
+    let mut bucket_ctrl = StudioController::new();
+    bucket_ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 64,
+            height: 64,
+        },
+        800.0,
+        600.0,
+    );
+    bucket_ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::FloodFill),
+        800.0,
+        600.0,
+    );
+    bucket_ctrl.apply_action(StudioAction::SetColor([0.9, 0.2, 0.1, 1.0]), 800.0, 600.0);
+    let [bx, by] = bucket_ctrl.doc_to_screen(32.0, 32.0);
+    bucket_ctrl.begin_pointer(bx, by, 1.0, 1.0);
+    assert!(
+        bucket_ctrl.flush_live_dirty_rects().is_empty(),
+        "stationary bucket click must defer live flush until drag starts or release"
+    );
+    assert!(bucket_ctrl.flush_live_dirty_rect().is_none());
+    bucket_ctrl.end_pointer();
+    assert!(
+        bucket_ctrl.has_active_fill_spread(),
+        "stationary bucket click spanning a frame flush must still start fill spread animation"
+    );
+
+    let mut drag_ctrl = StudioController::new();
+    drag_ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 64,
+            height: 64,
+        },
+        800.0,
+        600.0,
+    );
+    drag_ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::FloodFill),
+        800.0,
+        600.0,
+    );
+    drag_ctrl.apply_action(StudioAction::SetColor([0.1, 0.7, 0.3, 1.0]), 800.0, 600.0);
+    let [dx0, dy0] = drag_ctrl.doc_to_screen(20.0, 32.0);
+    let [dx1, dy1] = drag_ctrl.doc_to_screen(28.0, 32.0);
+    drag_ctrl.begin_pointer(dx0, dy0, 1.0, 1.0);
+    drag_ctrl.move_pointer(dx1, dy1, 1.0, 16.0);
+    assert!(
+        !drag_ctrl.flush_live_dirty_rects().is_empty(),
+        "dragging flood fill pointer must flush live preview immediately"
+    );
+    drag_ctrl.end_pointer();
+    assert!(!drag_ctrl.has_active_fill_spread());
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn m12_05_codex_round29_persist_new_textures_when_presets_unchanged_and_abr_truncation_warning() {
+    use saier_brush::{export_brush_package_with_assets, BrushPreset, CustomBrushTexture};
+
+    let tmp_dir = std::env::temp_dir().join(format!("saier-m12-05-round29-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let sync_dir = tmp_dir.join("sync_library");
+    let sai2_dir = tmp_dir.join("sai2_folder");
+    let papertex_dir = sai2_dir.join("papertex");
+    std::fs::create_dir_all(&sync_dir).unwrap();
+    std::fs::create_dir_all(&papertex_dir).unwrap();
+
+    // 1. Package #1 installs unchanged preset P1.
+    let mut p1 = BrushPreset::default_pen(10.0);
+    p1.id = "unchanged-pen".to_owned();
+    p1.name = "Unchanged Pen".to_owned();
+    let pack1_json =
+        export_brush_package_with_assets("Pack1", std::slice::from_ref(&p1), &[], &[]).unwrap();
+    let pack1_path = tmp_dir.join("pack1.saierbrush");
+    std::fs::write(&pack1_path, &pack1_json).unwrap();
+
+    // Package #2 contains the exact same unchanged preset P1 plus a new standalone texture T1.
+    let tex1 = CustomBrushTexture::new(
+        "Extra Paper",
+        4,
+        4,
+        vec![
+            255, 64, 255, 64, 64, 255, 64, 255, 255, 64, 255, 64, 64, 255, 64, 255,
+        ],
+    )
+    .unwrap();
+    let pack2_json = export_brush_package_with_assets(
+        "Pack2",
+        std::slice::from_ref(&p1),
+        &[],
+        &[("extra-paper-tex", &tex1)],
+    )
+    .unwrap();
+    let pack2_path = tmp_dir.join("pack2.saierbrush");
+    std::fs::write(&pack2_path, pack2_json).unwrap();
+
+    let mut ctrl_a = StudioController::new();
+    ctrl_a.apply_action(
+        StudioAction::SetSyncLibraryDirWithoutPersist(Some(sync_dir.clone())),
+        800.0,
+        600.0,
+    );
+    ctrl_a.apply_action(
+        StudioAction::ImportBrushPackageFromPath(pack1_path.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    assert_eq!(ctrl_a.view_model().custom_presets.len(), 1);
+    assert!(ctrl_a.view_model().custom_textures.is_empty());
+
+    ctrl_a.apply_action(
+        StudioAction::ImportBrushPackageFromPath(pack2_path.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    assert_eq!(ctrl_a.view_model().custom_textures.len(), 1);
+
+    let mut ctrl_b = StudioController::new();
+    ctrl_b.apply_action(
+        StudioAction::SetSyncLibraryDirWithoutPersist(Some(sync_dir.clone())),
+        800.0,
+        600.0,
+    );
+    assert!(
+        ctrl_b
+            .view_model()
+            .custom_textures
+            .iter()
+            .any(|t| t.id == "extra-paper-tex"),
+        "new texture imported alongside unchanged preset must persist to sync library, got {:?}",
+        ctrl_b.view_model().custom_textures
+    );
+
+    // 2. Folder import containing unchanged preset P1 plus a new papertex PNG also persists the texture.
+    std::fs::write(sai2_dir.join("pack1.saierbrush"), &pack1_json).unwrap();
+    {
+        let mut bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut bytes, 4, 4);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            let mut px = Vec::with_capacity(16);
+            for y in 0..4 {
+                for x in 0..4 {
+                    px.push(if (x + y) % 2 == 0 { 240 } else { 40 });
+                }
+            }
+            w.write_image_data(&px).unwrap();
+        }
+        std::fs::write(papertex_dir.join("folder_grain.png"), bytes).unwrap();
+    }
+
+    ctrl_a.apply_action(
+        StudioAction::ImportBrushPackageFromPath(sai2_dir.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    assert!(
+        ctrl_a
+            .view_model()
+            .custom_textures
+            .iter()
+            .any(|t| t.name == "folder_grain"),
+        "folder texture must load into ctrl_a"
+    );
+
+    let mut ctrl_c = StudioController::new();
+    ctrl_c.apply_action(
+        StudioAction::SetSyncLibraryDirWithoutPersist(Some(sync_dir)),
+        800.0,
+        600.0,
+    );
+    assert!(
+        ctrl_c
+            .view_model()
+            .custom_textures
+            .iter()
+            .any(|t| t.name == "folder_grain"),
+        "new folder texture imported alongside unchanged preset must persist to sync library, got {:?}",
+        ctrl_c.view_model().custom_textures
+    );
+
+    // 3. Partial ABR with truncated trailing sample surfaces diagnostic warning in Studio status.
+    let mut entry = vec![0u8; 47];
+    for v in [0i32, 0, 4, 4] {
+        entry.extend_from_slice(&v.to_be_bytes());
+    }
+    entry.extend_from_slice(&8i16.to_be_bytes());
+    entry.push(0);
+    entry.extend_from_slice(&[200u8; 16]);
+    let mut samp_section = Vec::new();
+    samp_section.extend_from_slice(&(entry.len() as u32).to_be_bytes());
+    samp_section.extend_from_slice(&entry);
+    while samp_section.len() % 4 != 0 {
+        samp_section.push(0);
+    }
+    samp_section.extend_from_slice(&200u32.to_be_bytes());
+    samp_section.extend_from_slice(&[9u8; 8]);
+    let mut abr = Vec::new();
+    abr.extend_from_slice(&6u16.to_be_bytes());
+    abr.extend_from_slice(&2u16.to_be_bytes());
+    abr.extend_from_slice(b"8BIMsamp");
+    abr.extend_from_slice(&(samp_section.len() as u32).to_be_bytes());
+    abr.extend_from_slice(&samp_section);
+    let abr_path = tmp_dir.join("partial_trunc.abr");
+    std::fs::write(&abr_path, abr).unwrap();
+
+    ctrl_a.apply_action(
+        StudioAction::ImportBrushPackageFromPath(abr_path.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    let status = &ctrl_a.view_model().status_message;
+    assert!(
+        status.contains("truncated sample #2")
+            && (status.contains("Warning") || status.contains("警告")),
+        "expected truncated ABR warning in status_message, got: {status}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn m12_05_codex_round31_package_id_collision_and_subpixel_bucket_drag() {
+    use saier_brush::{export_brush_package_with_assets, BrushPreset};
+
+    let tmp_dir = std::env::temp_dir().join(format!("saier-m12-05-round31-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let sync_seq = tmp_dir.join("sync_seq");
+    let sync_dir = tmp_dir.join("sync_dir");
+    let pkg_dir = tmp_dir.join("packages");
+    std::fs::create_dir_all(&sync_seq).unwrap();
+    std::fs::create_dir_all(&sync_dir).unwrap();
+    std::fs::create_dir_all(&pkg_dir).unwrap();
+
+    // 1. Cross-package non-first preset ID collision preserves both distinct brushes
+    //    both across sequential `.saierbrush` imports and combined folder imports, while
+    //    re-importing an unchanged package deduplicates cleanly.
+    let mut pa_first = BrushPreset::default_pen(3.0);
+    pa_first.id = "pack-a-main".to_owned();
+    pa_first.name = "Pack A Main".to_owned();
+    pa_first.sort_order = 0;
+
+    let mut pa_shared = BrushPreset::default_pen(4.0);
+    pa_shared.id = "shared-brush".to_owned();
+    pa_shared.name = "Shared Alpha".to_owned();
+    pa_shared.sort_order = 1;
+
+    let mut pb_first = BrushPreset::default_pen(5.0);
+    pb_first.id = "pack-b-main".to_owned();
+    pb_first.name = "Pack B Main".to_owned();
+    pb_first.sort_order = 0;
+
+    let mut pb_shared = BrushPreset::default_pencil(20.0);
+    pb_shared.id = "shared-brush".to_owned();
+    pb_shared.name = "Shared Beta".to_owned();
+    pb_shared.sort_order = 1;
+
+    let pack_a_json = serde_json::json!({
+        "format": "saier.brush-package.v1",
+        "version": 1,
+        "packageId": "pack-alpha",
+        "name": "Pack Alpha",
+        "license": "custom",
+        "presets": [
+            serde_json::from_str::<serde_json::Value>(
+                &export_brush_package_with_assets("A", &[pa_first, pa_shared], &[], &[]).unwrap()
+            ).unwrap()["presets"][0].clone(),
+            serde_json::from_str::<serde_json::Value>(
+                &export_brush_package_with_assets("A", &[BrushPreset { id: "shared-brush".to_owned(), name: "Shared Alpha".to_owned(), sort_order: 1, ..BrushPreset::default_pen(4.0) }], &[], &[]).unwrap()
+            ).unwrap()["presets"][0].clone()
+        ]
+    });
+    let pack_b_json = serde_json::json!({
+        "format": "saier.brush-package.v1",
+        "version": 1,
+        "packageId": "pack-beta",
+        "name": "Pack Beta",
+        "license": "custom",
+        "presets": [
+            serde_json::from_str::<serde_json::Value>(
+                &export_brush_package_with_assets("B", &[pb_first], &[], &[]).unwrap()
+            ).unwrap()["presets"][0].clone(),
+            serde_json::from_str::<serde_json::Value>(
+                &export_brush_package_with_assets("B", &[pb_shared], &[], &[]).unwrap()
+            ).unwrap()["presets"][0].clone()
+        ]
+    });
+    let path_a = pkg_dir.join("01_pack_alpha.saierbrush");
+    let path_b = pkg_dir.join("02_pack_beta.saierbrush");
+    std::fs::write(&path_a, serde_json::to_string_pretty(&pack_a_json).unwrap()).unwrap();
+    std::fs::write(&path_b, serde_json::to_string_pretty(&pack_b_json).unwrap()).unwrap();
+
+    let mut ctrl_seq = StudioController::new();
+    ctrl_seq.apply_action(
+        StudioAction::SetSyncLibraryDirWithoutPersist(Some(sync_seq)),
+        800.0,
+        600.0,
+    );
+    ctrl_seq.apply_action(
+        StudioAction::ImportBrushPackageFromPath(path_a.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    ctrl_seq.apply_action(
+        StudioAction::ImportBrushPackageFromPath(path_b.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+
+    let vm_seq = ctrl_seq.view_model();
+    assert_eq!(vm_seq.custom_presets.len(), 4);
+    assert!(
+        vm_seq.custom_presets.iter().any(|p| p.id == "shared-brush"
+            && p.name == "Shared Alpha"
+            && (p.radius - 4.0).abs() < 1e-4),
+        "Pack A's shared-brush must remain intact, got {:?}",
+        vm_seq.custom_presets
+    );
+    assert!(
+        vm_seq
+            .custom_presets
+            .iter()
+            .any(|p| p.id == "pack-beta::shared-brush"
+                && p.name == "Shared Beta"
+                && (p.radius - 20.0).abs() < 1e-4),
+        "Pack B's colliding shared-brush must be package-scoped and preserved, got {:?}",
+        vm_seq.custom_presets
+    );
+
+    // Rename the scoped preset locally and re-import Pack B -> deduplicates without overwriting or duplicating.
+    ctrl_seq.apply_action(
+        StudioAction::RenameCustomBrushPreset {
+            id: "pack-beta::shared-brush".to_owned(),
+            name: "Renamed Beta Shared".to_owned(),
+        },
+        800.0,
+        600.0,
+    );
+    ctrl_seq.apply_action(
+        StudioAction::ImportBrushPackageFromPath(path_b.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    let vm_reimport = ctrl_seq.view_model();
+    assert_eq!(vm_reimport.custom_presets.len(), 4);
+    assert!(
+        vm_reimport
+            .custom_presets
+            .iter()
+            .any(|p| p.id == "pack-beta::shared-brush" && p.name == "Renamed Beta Shared"),
+        "re-importing Pack B must deduplicate and preserve local rename"
+    );
+
+    // Folder import of both colliding packages installs all 4 brushes instead of dropping Pack B's collision.
+    let mut ctrl_folder = StudioController::new();
+    ctrl_folder.apply_action(
+        StudioAction::SetSyncLibraryDirWithoutPersist(Some(sync_dir)),
+        800.0,
+        600.0,
+    );
+    ctrl_folder.apply_action(
+        StudioAction::ImportBrushPackageFromPath(pkg_dir.to_string_lossy().into_owned()),
+        800.0,
+        600.0,
+    );
+    let vm_folder = ctrl_folder.view_model();
+    assert_eq!(vm_folder.custom_presets.len(), 4);
+    assert!(vm_folder
+        .custom_presets
+        .iter()
+        .any(|p| p.id == "shared-brush" && (p.radius - 4.0).abs() < 1e-4));
+    assert!(vm_folder
+        .custom_presets
+        .iter()
+        .any(|p| p.id == "pack-beta::shared-brush" && (p.radius - 20.0).abs() < 1e-4));
+
+    // 2. Bucket drag from (0.9, 0.1) to (3.9, 3.1) traverses (2, 1) and never touches (1, 2).
+    let mut drag_ctrl = StudioController::new();
+    drag_ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 6,
+            height: 6,
+        },
+        800.0,
+        600.0,
+    );
+    let lid = drag_ctrl.view_model().active_layer.unwrap().id;
+    drag_ctrl.apply_action(StudioAction::SetStabilizerLevel(0), 800.0, 600.0);
+    drag_ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::BinaryPen),
+        800.0,
+        600.0,
+    );
+    drag_ctrl.apply_action(StudioAction::SetRadius(0.6), 800.0, 600.0);
+    drag_ctrl.apply_action(StudioAction::SetColor([0.0, 0.0, 0.0, 1.0]), 800.0, 600.0);
+    // Isolate transparent (0, 0), (2, 1), and (1, 2) with single-pixel black walls around each.
+    for (wx, wy) in [
+        (1, 0),
+        (0, 1),
+        (1, 1),
+        (2, 0),
+        (3, 1),
+        (2, 2),
+        (0, 2),
+        (1, 3),
+    ] {
+        let [sx, sy] = drag_ctrl.doc_to_screen(wx as f32 + 0.5, wy as f32 + 0.5);
+        drag_ctrl.begin_pointer(sx, sy, 1.0, 1.0);
+        drag_ctrl.end_pointer();
+    }
+
+    drag_ctrl.apply_action(
+        StudioAction::SelectTool(ActiveTool::FloodFill),
+        800.0,
+        600.0,
+    );
+    drag_ctrl.apply_action(StudioAction::SetFillExpand(0), 800.0, 600.0);
+    drag_ctrl.apply_action(StudioAction::SetFillCloseGap(0), 800.0, 600.0);
+    drag_ctrl.apply_action(StudioAction::SetColor([1.0, 0.0, 0.0, 1.0]), 800.0, 600.0);
+
+    let [dx0, dy0] = drag_ctrl.doc_to_screen(0.9, 0.1);
+    let [dx1, dy1] = drag_ctrl.doc_to_screen(3.9, 3.1);
+    drag_ctrl.begin_pointer(dx0, dy0, 1.0, 10.0);
+    drag_ctrl.move_pointer(dx1, dy1, 1.0, 20.0);
+    drag_ctrl.end_pointer();
+
+    let snap = drag_ctrl.store().snapshot("main").unwrap();
+    let tid = *snap
+        .node(lid)
+        .unwrap()
+        .tiles()
+        .unwrap()
+        .get(&saier_scene::TileCoord { x: 0, y: 0 })
+        .unwrap();
+    let tile = drag_ctrl.store().pool().get(tid).unwrap();
+    assert!(
+        tile.get_pixel(0, 0)[0] > 60_000 && tile.get_pixel(0, 0)[3] == u16::MAX,
+        "start cell (0, 0) must fill"
+    );
+    assert!(
+        tile.get_pixel(2, 1)[0] > 60_000 && tile.get_pixel(2, 1)[3] == u16::MAX,
+        "subpixel drag (0.9, 0.1)->(3.9, 3.1) must traverse and fill (2, 1), got {:?}",
+        tile.get_pixel(2, 1)
+    );
+    assert_eq!(
+        tile.get_pixel(1, 2)[3],
+        0,
+        "subpixel drag (0.9, 0.1)->(3.9, 3.1) must not touch (1, 2), got {:?}",
+        tile.get_pixel(1, 2)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn m12_05_codex_round32_imported_smudge_preset_applies_pressure_blending() {
+    let dir = std::env::temp_dir().join(format!(
+        "saier_round32_smudge_pblend_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let pkg_for = |preset_id: &str, pressure_blending: f32| {
+        serde_json::json!({
+            "format": "saier.brush-package.v1",
+            "version": 1,
+            "packageId": format!("pkg-{preset_id}-{pressure_blending}"),
+            "name": "Smudge Pressure Pkg",
+            "license": "CC0-1.0",
+            "presets": [{
+                "id": preset_id,
+                "name": "Pressure Smudge",
+                "engine": "smudge",
+                "tipId": "round-soft",
+                "size": 24.0,
+                "opacity": 1.0,
+                "spacing": 0.25,
+                "hardness": 0.6,
+                "blending": 0.0,
+                "colorAmount": 0.0,
+                "persistence": 0.0,
+                "dilution": 0.0,
+                "pressureBlending": pressure_blending,
+                "pressureDilution": 0.25
+            }]
+        })
+        .to_string()
+    };
+
+    let paint_smudge_case = |pressure_blending: f32| -> [u16; 4] {
+        let case_tag = if pressure_blending > 0.0 {
+            "active"
+        } else {
+            "zero"
+        };
+        let sync_dir = dir.join(format!("sync-{case_tag}"));
+        let pkg_path = dir.join(format!("{case_tag}.saierbrush"));
+        std::fs::write(&pkg_path, pkg_for("smudge-pblend", pressure_blending)).unwrap();
+
+        let mut ctrl = StudioController::new();
+        let (w, h) = (800.0, 600.0);
+        ctrl.apply_action(
+            StudioAction::SetSyncLibraryDirWithoutPersist(Some(sync_dir)),
+            w,
+            h,
+        );
+        ctrl.apply_action(
+            StudioAction::NewCanvas {
+                width: 96,
+                height: 64,
+            },
+            w,
+            h,
+        );
+        let lid = ctrl.view_model().active_layer.unwrap().id;
+        ctrl.set_gpu_live_stroke_enabled(false);
+
+        // Paint disjoint blue dot at x=16 and red dot at x=48 on the active transparent layer.
+        ctrl.apply_action(StudioAction::SelectTool(ActiveTool::BinaryPen), w, h);
+        ctrl.apply_action(StudioAction::SetRadius(12.0), w, h);
+        ctrl.apply_action(StudioAction::SetColor([0.0, 0.0, 1.0, 1.0]), w, h);
+        let [bx, by] = ctrl.doc_to_screen(16.0, 32.0);
+        ctrl.begin_pointer(bx, by, 1.0, 0.0);
+        ctrl.end_pointer();
+        ctrl.apply_action(StudioAction::SetColor([1.0, 0.0, 0.0, 1.0]), w, h);
+        let [rx, ry] = ctrl.doc_to_screen(48.0, 32.0);
+        ctrl.begin_pointer(rx, ry, 1.0, 1.0);
+        ctrl.end_pointer();
+
+        ctrl.apply_action(
+            StudioAction::ImportBrushPackageFromPath(pkg_path.to_string_lossy().into_owned()),
+            w,
+            h,
+        );
+        ctrl.apply_action(
+            StudioAction::SelectCustomBrushPreset("smudge-pblend".to_owned()),
+            w,
+            h,
+        );
+        ctrl.apply_action(StudioAction::SetColor([0.0, 1.0, 0.0, 1.0]), w, h);
+
+        let vm = ctrl.view_model();
+        assert_eq!(vm.tool, ActiveTool::Smudge);
+        let cfg = ctrl.active_smudge_config_for_test();
+        assert_eq!(cfg.paint_load, [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(cfg.pressure_color_load, 0.0);
+        assert!(
+            (cfg.pressure_blending - pressure_blending).abs() < 1e-4,
+            "expected pressure_blending={pressure_blending}, got {}",
+            cfg.pressure_blending
+        );
+        if pressure_blending > 0.0 {
+            assert!((cfg.pressure_dilution - 0.25).abs() < 1e-4);
+        }
+
+        // Drag at light pressure (0.15) from blue (x=16) across red (x=48) onto blank (x=78).
+        // `blending = 0` alone never updates the bucket after dab 0 (stays blue);
+        // `pressure_blending` picks up red at x=48 and carries it to x=78.
+        ctrl.apply_action(StudioAction::SetStabilizerLevel(0), w, h);
+        let [sx, sy] = ctrl.doc_to_screen(16.0, 32.0);
+        ctrl.begin_pointer(sx, sy, 0.15, 10.0);
+        for step in 1..=8 {
+            let [mx, my] = ctrl.doc_to_screen(16.0 + step as f32 * 8.0, 32.0);
+            ctrl.move_pointer(mx, my, 0.15, 10.0 + step as f64 * 4.0);
+        }
+        ctrl.end_pointer();
+
+        let snap = ctrl.store().snapshot("main").unwrap();
+        let coord = saier_scene::TileCoord::from_pixel(78, 32);
+        let (ox, oy) = coord.pixel_origin();
+        let tid = *snap
+            .node(lid)
+            .unwrap()
+            .tiles()
+            .unwrap()
+            .get(&coord)
+            .unwrap();
+        ctrl.store()
+            .pool()
+            .get(tid)
+            .unwrap()
+            .get_pixel((78 - ox) as u32, (32 - oy) as u32)
+    };
+
+    let px_zero = paint_smudge_case(0.0);
+    let px_pblend = paint_smudge_case(0.85);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(
+        px_zero[0], 0,
+        "blending=0 with pressure_blending=0 must keep dab-0 blue without picking up red: {px_zero:?}"
+    );
+    assert!(
+        px_zero[2] > 30_000,
+        "blending=0 must still carry dab-0 blue across the canvas: {px_zero:?}"
+    );
+    assert!(
+        px_pblend[0] >= 2_500 && px_pblend[0] > px_pblend[2].saturating_mul(10),
+        "pressure_blending must pick up red canvas paint at light pressure and dominate blue: pblend={px_pblend:?}, zero={px_zero:?}"
+    );
+    assert!(
+        px_pblend[1] <= 512,
+        "smudge paint_load must remain zero (no green foreground pigment): {px_pblend:?}"
+    );
+}
+
+#[test]
+fn m12_05_codex_round33_selected_1px_diameter_preserved_in_current_preset_and_export() {
+    let mut ctrl = StudioController::new();
+    let (w, h) = (800.0, 600.0);
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 64,
+            height: 64,
+        },
+        w,
+        h,
+    );
+
+    for tool in [ActiveTool::Blur, ActiveTool::Smudge, ActiveTool::Airbrush] {
+        ctrl.apply_action(StudioAction::SelectTool(tool), w, h);
+        ctrl.apply_action(StudioAction::SetRadius(0.5), w, h);
+        let preset = ctrl.current_preset_for_test();
+        assert!(
+            (preset.base_radius - 0.5).abs() < 1e-6,
+            "tool {tool:?} must preserve 0.5px radius (1px diameter), got {}",
+            preset.base_radius
+        );
+        let json = saier_brush::export_single_preset_package(&preset, None).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            val["presets"][0]["size"].as_f64(),
+            Some(1.0),
+            "exported size must be 1.0px for {tool:?}"
+        );
+    }
+
+    for builtin_id in ["sai2_blur", "sai2_smudge"] {
+        ctrl.apply_action(
+            StudioAction::SelectBuiltinBrushPreset(builtin_id.to_owned()),
+            w,
+            h,
+        );
+        ctrl.apply_action(StudioAction::SetRadius(0.5), w, h);
+        let preset = ctrl.current_preset_for_test();
+        assert!(
+            (preset.base_radius - 0.5).abs() < 1e-6,
+            "builtin {builtin_id} must preserve 0.5px radius, got {}",
+            preset.base_radius
+        );
+        let json = saier_brush::export_single_preset_package(&preset, None).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(val["presets"][0]["size"].as_f64(), Some(1.0));
+    }
+}
+
+#[test]
+fn m12_05_codex_round34_calligraphy_preset_preserves_engine_on_save_and_export() {
+    let dir = std::env::temp_dir().join(format!(
+        "saier_calligraphy_roundtrip_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sync_dir = dir.join("sync");
+    let pkg_in = dir.join("calligraphy.saierbrush");
+    let pkg_out = dir.join("calligraphy_exported.saierbrush");
+
+    let input_pkg = serde_json::json!({
+        "format": "saier.brush-package.v1",
+        "version": 1,
+        "packageId": "pkg-calligraphy-test",
+        "name": "Calligraphy Pack",
+        "license": "CC0-1.0",
+        "presets": [{
+            "id": "calligraphy-nib",
+            "name": "Flat Calligraphy Nib",
+            "engine": "calligraphy",
+            "tipId": "round-hard",
+            "size": 16.0,
+            "opacity": 0.95,
+            "spacing": 0.12,
+            "hardness": 0.9,
+            "roundness": 0.25,
+            "rotation": 35.0
+        }]
+    });
+    std::fs::write(&pkg_in, serde_json::to_string_pretty(&input_pkg).unwrap()).unwrap();
+
+    let mut ctrl = StudioController::new();
+    let (w, h) = (800.0, 600.0);
+    ctrl.apply_action(
+        StudioAction::SetSyncLibraryDirWithoutPersist(Some(sync_dir)),
+        w,
+        h,
+    );
+    ctrl.apply_action(
+        StudioAction::ImportBrushPackageFromPath(pkg_in.to_string_lossy().into_owned()),
+        w,
+        h,
+    );
+    ctrl.apply_action(
+        StudioAction::SelectCustomBrushPreset("calligraphy-nib".to_owned()),
+        w,
+        h,
+    );
+    assert_eq!(ctrl.view_model().tool, ActiveTool::Pen);
+    assert_eq!(
+        ctrl.current_preset_for_test().tool_hint.as_deref(),
+        Some("calligraphy")
+    );
+
+    ctrl.apply_action(
+        StudioAction::ExportBrushPackageToPath(pkg_out.to_string_lossy().into_owned()),
+        w,
+        h,
+    );
+    let exported_json = std::fs::read_to_string(&pkg_out).unwrap();
+    let exported: serde_json::Value = serde_json::from_str(&exported_json).unwrap();
+    assert_eq!(
+        exported["presets"][0]["engine"].as_str(),
+        Some("calligraphy")
+    );
+    assert_eq!(
+        exported["presets"][0]["toolHint"].as_str(),
+        Some("calligraphy")
+    );
+
+    ctrl.apply_action(StudioAction::SaveCustomBrushPreset, w, h);
+    let saved_id = ctrl
+        .view_model()
+        .active_custom_preset_id
+        .expect("saved custom brush becomes active");
+    assert!(
+        ctrl.view_model()
+            .custom_presets
+            .iter()
+            .any(|p| p.id == saved_id),
+        "saved preset present in view_model"
+    );
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Marker), w, h);
+    ctrl.apply_action(StudioAction::SelectCustomBrushPreset(saved_id), w, h);
+    assert_eq!(ctrl.view_model().tool, ActiveTool::Pen);
+    assert_eq!(
+        ctrl.current_preset_for_test().tool_hint.as_deref(),
+        Some("calligraphy")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn m12_05_codex_round35_binary_preset_without_tool_hint_preserves_hardness_and_texture() {
+    let dir = std::env::temp_dir().join(format!("saier_r35_binary_tex_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sync_dir = dir.join("sync");
+    let pkg_no_hint = dir.join("binary_no_hint.saierbrush");
+    let pkg_bin_hint = dir.join("binary_with_hint.saierbrush");
+
+    std::fs::write(
+        &pkg_no_hint,
+        r#"{
+            "format": "saier.brush-package.v1",
+            "version": 1,
+            "packageId": "pkg-r35-bin-no-hint",
+            "name": "Textured Binary Pen",
+            "presets": [{
+                "id": "textured-binary-no-hint",
+                "name": "Textured Binary",
+                "engine": "simple",
+                "binaryMode": true,
+                "tipId": "round-hard",
+                "size": 12.0,
+                "opacity": 0.4,
+                "minOpacity": 0.4,
+                "spacing": 0.25,
+                "hardness": 0.35,
+                "paperTextureId": "paper_grain",
+                "paperTextureStrength": 0.8
+            }]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &pkg_bin_hint,
+        r#"{
+            "format": "saier.brush-package.v1",
+            "version": 1,
+            "packageId": "pkg-r35-bin-hint",
+            "name": "True Binary Pen",
+            "presets": [{
+                "id": "explicit-binary-pen",
+                "name": "Explicit Binary Pen",
+                "engine": "simple",
+                "toolHint": "binary_pen",
+                "binaryMode": true,
+                "tipId": "round-hard",
+                "size": 8.0,
+                "opacity": 1.0,
+                "spacing": 0.25,
+                "hardness": 1.0
+            }]
+        }"#,
+    )
+    .unwrap();
+
+    let mut ctrl = StudioController::new();
+    let (w, h) = (800.0, 600.0);
+    ctrl.apply_action(
+        StudioAction::SetSyncLibraryDirWithoutPersist(Some(sync_dir)),
+        w,
+        h,
+    );
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 64,
+            height: 64,
+        },
+        w,
+        h,
+    );
+    ctrl.set_gpu_live_stroke_enabled(false);
+    ctrl.apply_action(StudioAction::SetColor([0.0, 0.0, 0.0, 1.0]), w, h);
+
+    ctrl.apply_action(
+        StudioAction::ImportBrushPackageFromPath(pkg_no_hint.to_string_lossy().into_owned()),
+        w,
+        h,
+    );
+    ctrl.apply_action(
+        StudioAction::SelectCustomBrushPreset("textured-binary-no-hint".to_owned()),
+        w,
+        h,
+    );
+    assert_eq!(ctrl.view_model().tool, ActiveTool::Pen);
+    let preset = ctrl.current_preset_for_test();
+    assert!(preset.binary_mode);
+    assert!((preset.hardness - 0.35).abs() < 1e-4);
+    assert_eq!(
+        preset.texture_kind,
+        saier_brush::BrushTextureKind::PaperGrain
+    );
+    assert!((preset.texture_strength - 0.8).abs() < 1e-4);
+
+    let [sx, sy] = ctrl.doc_to_screen(32.0, 32.0);
+    ctrl.begin_pointer(sx, sy, 1.0, 0.0);
+    ctrl.end_pointer();
+    let lid = ctrl.view_model().active_layer.unwrap().id;
+    let snap = ctrl.store().snapshot("main").unwrap();
+    let tid = *snap
+        .node(lid)
+        .unwrap()
+        .tiles()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap();
+    let tile = ctrl.store().pool().get(tid).unwrap();
+    let expected = saier_scene::f32_to_u16(0.4);
+    let mut hit = 0usize;
+    for y in 20..44 {
+        for x in 20..44 {
+            let a = tile.get_pixel(x, y)[3];
+            if a > 0 {
+                // With PaperGrain modulation and binary AA cutoff, alpha is binary step with texture.
+                assert!(a <= expected + 64, "unexpected alpha {a} > {expected}");
+                hit += 1;
+            }
+        }
+    }
+    assert!(hit > 10);
+
+    ctrl.apply_action(
+        StudioAction::ImportBrushPackageFromPath(pkg_bin_hint.to_string_lossy().into_owned()),
+        w,
+        h,
+    );
+    ctrl.apply_action(
+        StudioAction::SelectCustomBrushPreset("explicit-binary-pen".to_owned()),
+        w,
+        h,
+    );
+    assert_eq!(ctrl.view_model().tool, ActiveTool::BinaryPen);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn m12_05_codex_round36_drag_fill_traces_fractional_start_and_binary_hint_activates_tool() {
+    let dir = std::env::temp_dir().join(format!(
+        "saier_r36_ctrl_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sync_dir = dir.join("sync");
+    let pkg_path = dir.join("binary_hint_no_field.saierbrush");
+    let ini_dir = dir.join("ini_dir");
+    std::fs::create_dir_all(&ini_dir).unwrap();
+
+    // 1. Drag-fill traces from fractional start (0.9, 0.1) to (3.2, 3.6):
+    // True segment visits (2, 1) and never visits (1, 2); truncated (0.0, 0.0) would hit (1, 2).
+    let mut ctrl = StudioController::new();
+    let (w, h) = (800.0, 600.0);
+    ctrl.apply_action(
+        StudioAction::SetSyncLibraryDirWithoutPersist(Some(sync_dir)),
+        w,
+        h,
+    );
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 8,
+            height: 8,
+        },
+        w,
+        h,
+    );
+    let lid = ctrl.view_model().active_layer.unwrap().id;
+    ctrl.apply_action(StudioAction::SetStabilizerLevel(0), w, h);
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::BinaryPen), w, h);
+    ctrl.apply_action(StudioAction::SetRadius(0.5), w, h);
+    ctrl.apply_action(StudioAction::SetColor([0.0, 0.0, 0.0, 1.0]), w, h);
+    for (wx, wy) in [
+        (1, 0),
+        (0, 1),
+        (1, 1),
+        (2, 0),
+        (3, 0),
+        (3, 1),
+        (2, 2),
+        (0, 2),
+        (1, 3),
+        (3, 2),
+        (2, 3),
+        (4, 3),
+        (3, 4),
+    ] {
+        let [sx, sy] = ctrl.doc_to_screen(wx as f32 + 0.5, wy as f32 + 0.5);
+        ctrl.begin_pointer(sx, sy, 1.0, 1.0);
+        ctrl.end_pointer();
+    }
+
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::FloodFill), w, h);
+    ctrl.apply_action(StudioAction::SetFillExpand(0), w, h);
+    ctrl.apply_action(StudioAction::SetFillCloseGap(0), w, h);
+    ctrl.apply_action(StudioAction::SetColor([1.0, 0.0, 0.0, 1.0]), w, h);
+    let [dx0, dy0] = ctrl.doc_to_screen(0.9, 0.1);
+    let [dx1, dy1] = ctrl.doc_to_screen(3.2, 3.6);
+    ctrl.begin_pointer(dx0, dy0, 1.0, 10.0);
+    ctrl.move_pointer(dx1, dy1, 1.0, 20.0);
+    ctrl.end_pointer();
+
+    let snap = ctrl.store().snapshot("main").unwrap();
+    let tid = *snap
+        .node(lid)
+        .unwrap()
+        .tiles()
+        .unwrap()
+        .get(&saier_scene::TileCoord { x: 0, y: 0 })
+        .unwrap();
+    let tile = ctrl.store().pool().get(tid).unwrap();
+    assert_eq!(tile.get_pixel(0, 0)[3], u16::MAX, "(0, 0) must fill");
+    assert_eq!(
+        tile.get_pixel(3, 3)[3],
+        u16::MAX,
+        "end pixel (3, 3) must fill"
+    );
+    assert_eq!(
+        tile.get_pixel(2, 1)[3],
+        u16::MAX,
+        "fractional drag (0.9,0.1)->(3.2,3.6) must traverse (2, 1)"
+    );
+    assert_eq!(
+        tile.get_pixel(1, 2)[3],
+        0,
+        "fractional drag (0.9,0.1)->(3.2,3.6) must NOT fill isolated (1, 2)"
+    );
+
+    // 2. Preset with custom ID, `toolHint: "binary_pen"`, omitted `binaryMode` activates BinaryPen.
+    std::fs::write(
+        &pkg_path,
+        r#"{
+            "format": "saier.brush-package.v1",
+            "version": 1,
+            "packageId": "pkg-r36-bin-hint",
+            "name": "Binary Hint Only",
+            "presets": [{
+                "id": "custom-dot",
+                "name": "Custom Dot",
+                "engine": "simple",
+                "toolHint": "binary_pen",
+                "tipId": "round-hard",
+                "size": 4.0,
+                "opacity": 1.0,
+                "spacing": 0.25,
+                "hardness": 1.0
+            }]
+        }"#,
+    )
+    .unwrap();
+    ctrl.apply_action(
+        StudioAction::ImportBrushPackageFromPath(pkg_path.to_string_lossy().into_owned()),
+        w,
+        h,
+    );
+    ctrl.apply_action(
+        StudioAction::SelectCustomBrushPreset("custom-dot".to_owned()),
+        w,
+        h,
+    );
+    assert_eq!(ctrl.view_model().tool, ActiveTool::BinaryPen);
+    assert!(ctrl.current_preset_for_test().binary_mode);
+
+    // 3. Brush directory import ignores unrelated `.ini` files while importing valid brush `.ini`.
+    std::fs::write(
+        ini_dir.join("app.ini"),
+        "[Application]\nName=NotABrush\nGroup=Misc\nType=Desktop\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ini_dir.join("real_pen.ini"),
+        "Name=ValidSAI2Pen\nType=Pen\nSize=8\n",
+    )
+    .unwrap();
+    ctrl.import_brush_directory_with_asset_budget_for_test(&ini_dir, 64 * 1024);
+    let vm = ctrl.view_model();
+    assert!(
+        vm.custom_presets.iter().any(|p| p.name == "ValidSAI2Pen"),
+        "valid brush ini should be imported"
+    );
+    assert!(
+        !vm.custom_presets.iter().any(|p| p.name == "NotABrush"),
+        "unrelated application ini must be rejected"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn m12_05_codex_round37_vector_strokes_share_custom_tip_and_texture_arcs() {
+    use saier_brush::{
+        export_brush_package_with_assets, BrushPreset, CustomBrushTexture, CustomBrushTip,
+    };
+    use saier_scene::{NodeContent, VectorStrokeTip};
+    use std::sync::Arc;
+
+    let mut preset = BrushPreset::default_pen(6.0);
+    preset.id = "r37-shared-arc-pen".to_owned();
+    preset.name = "Shared Arc Pen".to_owned();
+    preset.tip_id = "r37-tip".to_owned();
+    preset.texture_id = Some("r37-tex".to_owned());
+    preset.texture_strength = 0.75;
+
+    let tip = CustomBrushTip {
+        id: "r37-tip".to_owned(),
+        name: "R37 Tip".to_owned(),
+        width: 8,
+        height: 8,
+        alpha: vec![255u8; 64],
+    };
+    let tex = CustomBrushTexture {
+        name: "R37 Texture".to_owned(),
+        width: 16,
+        height: 16,
+        alpha: (0..256).map(|i| ((i * 17) & 255) as u8).collect(),
+    };
+    let json =
+        export_brush_package_with_assets("SharedArcs", &[preset], &[&tip], &[("r37-tex", &tex)])
+            .unwrap();
+
+    let dir = std::env::temp_dir().join(format!(
+        "saier_r37_shared_arcs_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let pkg_path = dir.join("shared_arcs.saierbrush");
+    std::fs::write(&pkg_path, json).unwrap();
+
+    let mut ctrl = StudioController::new();
+    let (w, h) = (800.0, 600.0);
+    ctrl.apply_action(
+        StudioAction::SetSyncLibraryDirWithoutPersist(Some(dir.join("sync"))),
+        w,
+        h,
+    );
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 128,
+            height: 128,
+        },
+        w,
+        h,
+    );
+    ctrl.apply_action(StudioAction::AddVectorLayer, w, h);
+    let vec_id = ctrl.view_model().active_layer.unwrap().id;
+    ctrl.apply_action(StudioAction::SetStabilizerLevel(0), w, h);
+    ctrl.apply_action(
+        StudioAction::ImportBrushPackageFromPath(pkg_path.to_string_lossy().into_owned()),
+        w,
+        h,
+    );
+    ctrl.apply_action(
+        StudioAction::SelectCustomBrushPreset("r37-shared-arc-pen".to_owned()),
+        w,
+        h,
+    );
+
+    for y in [32.0_f32, 64.0_f32] {
+        let [x0, y0] = ctrl.doc_to_screen(20.0, y);
+        let [x1, y1] = ctrl.doc_to_screen(80.0, y);
+        ctrl.begin_pointer(x0, y0, 1.0, 0.0);
+        ctrl.move_pointer(x1, y1, 1.0, 12.0);
+        ctrl.end_pointer();
+    }
+
+    let snap = ctrl.store().snapshot("main").unwrap();
+    let NodeContent::Vector { strokes, .. } = &snap.node(vec_id).unwrap().content else {
+        panic!("expected vector layer");
+    };
+    assert_eq!(strokes.len(), 2);
+    let style0 = strokes[0].style.as_ref().expect("stroke 0 style");
+    let style1 = strokes[1].style.as_ref().expect("stroke 1 style");
+    let tex0 = style0
+        .custom_texture
+        .as_ref()
+        .expect("stroke 0 custom_texture");
+    let tex1 = style1
+        .custom_texture
+        .as_ref()
+        .expect("stroke 1 custom_texture");
+    assert!(
+        Arc::ptr_eq(&tex0.alpha, &tex1.alpha),
+        "vector strokes using same custom texture must share Arc buffer"
+    );
+    let (
+        Some(VectorStrokeTip::Bitmap { alpha: tip0, .. }),
+        Some(VectorStrokeTip::Bitmap { alpha: tip1, .. }),
+    ) = (&style0.tip, &style1.tip)
+    else {
+        panic!("expected bitmap vector tips");
+    };
+    assert!(
+        Arc::ptr_eq(tip0, tip1),
+        "vector strokes using same custom tip must share Arc buffer"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

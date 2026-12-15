@@ -9,9 +9,9 @@ import type {
   RGBA,
 } from '../types'
 import type { ShodoStrokePoint, ShodoStrokeRecord } from './shodo'
-import { isTickableBrushEngine } from '../brush'
-import { empty, union } from '../math'
-import { rasterizeDab } from '../surface'
+import { isSmudgeBrushEngine, isTickableBrushEngine, LEGACY_BRUSH_ENGINE_VERSION } from '../brush'
+import { empty, fromCircle, union } from '../math'
+import { dabSampleRect, TiledStrokeAccumulator } from '../surface'
 
 export const SAIER_STROKE_SCHEMA = 'saier.stroke.v1'
 export const SAIER_STROKE_LOG_SCHEMA = 'saier.stroke-log.v1'
@@ -121,6 +121,8 @@ export interface ReplaySaierStrokeOptions {
    * should keep stroke-local time unchanged for deterministic replay.
    */
   timeOffset?: number
+  /** Preserve existing destination alpha while replaying the stroke. */
+  lockAlpha?: boolean
 }
 
 export interface ReplaySaierStrokeResult {
@@ -172,17 +174,23 @@ export function replaySaierStroke(
   assertSaierStrokeCommit(commit)
 
   const timeOffset = options.timeOffset ?? 0
+  const lockAlpha = options.lockAlpha ?? false
+  const legacySampling = commit.brushEngine.version === LEGACY_BRUSH_ENGINE_VERSION
   const engine = options.engine
+  const accumulator = new TiledStrokeAccumulator(options.surface)
   let dirtyRect = empty()
 
   engine.beginStroke(commit.brushContextSnapshot)
   for (const event of commit.events) {
     if (event.kind === 'point') {
       dirtyRect = paintDabs(
-        options.surface,
+        accumulator,
         dirtyRect,
+        engine,
         engine.addPoint(fromSaierStrokePointEvent(event, timeOffset)),
         commit.compositeMode,
+        lockAlpha,
+        legacySampling,
       )
       continue
     }
@@ -194,14 +202,26 @@ export function replaySaierStroke(
     }
 
     dirtyRect = paintDabs(
-      options.surface,
+      accumulator,
       dirtyRect,
+      engine,
       (engine as TickableBrushEngine).tick(timeOffset + event.t),
       commit.compositeMode,
+      lockAlpha,
+      legacySampling,
     )
   }
 
-  dirtyRect = paintDabs(options.surface, dirtyRect, engine.endStroke(), commit.compositeMode)
+  dirtyRect = paintDabs(
+    accumulator,
+    dirtyRect,
+    engine,
+    engine.endStroke(),
+    commit.compositeMode,
+    lockAlpha,
+    legacySampling,
+  )
+  accumulator.flush()
 
   const patchHash = hashTiledSurfaceRegion(options.surface, dirtyRect)
   return {
@@ -292,14 +312,32 @@ function toSaierStrokePointEvent(
 }
 
 function paintDabs(
-  surface: TiledSurface,
+  accumulator: TiledStrokeAccumulator,
   currentDirty: DirtyRect,
+  engine: BrushEngine,
   dabs: ReturnType<BrushEngine['addPoint']>,
   mode: CompositeMode,
+  lockAlpha: boolean,
+  legacySampling: boolean,
 ): DirtyRect {
   let dirty = currentDirty
+  if (mode === 'normal' && isSmudgeBrushEngine(engine)) {
+    for (const dab of dabs) {
+      accumulator.flush()
+      const sampleRect = legacySampling
+        ? fromCircle(dab.x, dab.y, dab.radius)
+        : dabSampleRect(dab)
+      const sample = accumulator.surface.sampleRegion(sampleRect, {
+        dab,
+        ...(legacySampling ? { legacySampling: true } : {}),
+      })
+      dirty = union(dirty, accumulator.paintDab(engine.prepareDab(dab, sample), mode, lockAlpha))
+    }
+    return dirty
+  }
+
   for (const dab of dabs)
-    dirty = union(dirty, rasterizeDab(surface, dab, mode))
+    dirty = union(dirty, accumulator.paintDab(dab, mode, lockAlpha))
   return dirty
 }
 

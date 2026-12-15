@@ -18,25 +18,31 @@ pub use color::{
     PreparedIccTransform,
 };
 pub use compositor::{
-    apply_impasto_relief_to_buffer, blend_layer_pixel, blend_premul_pixel, build_curve_lut,
-    composite_roi, composite_roi_split_around_layer, composite_roi_with_grid,
-    composite_roi_with_layer_override, composite_roi_with_media_override,
-    composite_roi_with_overrides, evaluate_gradient_map, sample_curve_lut,
-    sample_layer_paper_texture_factor, ActiveLayerCompositeCache,
+    apply_impasto_relief_to_buffer, apply_watercolor_fringe_to_linear_buffer, blend_layer_pixel,
+    blend_premul_pixel, build_curve_lut, composite_node_linear_unmasked_roi, composite_roi,
+    composite_roi_split_around_layer, composite_roi_with_grid, composite_roi_with_layer_override,
+    composite_roi_with_media_override, composite_roi_with_overrides, evaluate_gradient_map,
+    sample_curve_lut, sample_layer_paper_texture_factor, ActiveLayerCompositeCache,
 };
 pub use flood_fill::{
-    compute_fill_spread_field, compute_flood_fill_mask_rgba, eval_fill_spread_alpha,
-    paint_polygon_union, rasterize_filled_polygon, smart_flood_fill, FillShapeParams,
-    FillSpreadField, FloodFillMaskResult, FloodFillOutput, FloodFillParams, PolygonPaint,
-    PolygonPaintOutput,
+    compute_fill_spread_field, compute_flood_fill_mask_rgba,
+    compute_flood_fill_mask_rgba_in_bounds,
+    compute_flood_fill_mask_rgba_in_bounds_with_reference_color, eval_fill_spread_alpha,
+    max_channel_diff_u8, paint_polygon_union, rasterize_filled_polygon,
+    resolve_contracted_sample_roi, resolve_working_roi, sample_reference_rgba,
+    sample_reference_rgba_with_override, smart_flood_fill, FillShapeParams, FillSpreadField,
+    FloodFillMaskResult, FloodFillOutput, FloodFillParams, PolygonPaint, PolygonPaintOutput,
 };
 pub use lz4::{
     compress_block, compress_tile_buffer, decompress_block, decompress_tile_buffer, Lz4Error,
 };
 pub use node::{
-    compute_tile_bounds, AdjustmentSpec, LayerPaperTexture, NodeContent, RulerLayerKind,
-    RulerLayerSpec, SceneNode, TextAlign, TextLayerSpec, TextOrientation, VectorPoint,
-    VectorStroke, VectorStrokeStyle, VectorStrokeTip,
+    clamp_watercolor_fringe_radius, compute_tile_bounds, AdjustmentSpec, LayerPaperTexture,
+    NodeContent, RulerLayerKind, RulerLayerSpec, SceneNode, TextAlign, TextLayerSpec,
+    TextOrientation, VectorPoint, VectorPressureCurve, VectorStroke, VectorStrokeStyle,
+    VectorStrokeTexture, VectorStrokeTip, DEFAULT_WATERCOLOR_FRINGE_RADIUS,
+    LEGACY_WATERCOLOR_FRINGE_RADIUS, MAX_LAYER_PAPER_SCALE, MAX_WATERCOLOR_FRINGE_RADIUS,
+    MIN_LAYER_PAPER_SCALE, MIN_WATERCOLOR_FRINGE_RADIUS,
 };
 pub use selection::{SelectionMask, SelectionOp};
 pub use snapshot::{DocumentSnapshot, OutlineNode, PointHit, SceneOutline};

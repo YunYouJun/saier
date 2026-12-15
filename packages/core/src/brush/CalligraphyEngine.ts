@@ -1,11 +1,20 @@
 import type {
+  PressureCurve,
+  PressureCurveConfig,
+} from '../input'
+import type {
   BrushContext,
   BrushDab,
   BrushEngine,
   BrushInputPoint,
 } from '../types'
-import { clamp01 } from '../input'
+import { clamp01, createPressureCurve } from '../input'
 import { CatmullRomSpline } from './spline'
+
+export const CALLIGRAPHY_ENGINE_VERSION = '0.2.0'
+export const LEGACY_CALLIGRAPHY_ENGINE_VERSION = '0.1.6-beta.1'
+
+export type CalligraphyCompatibilityMode = 'v1' | 'v2'
 
 export interface CalligraphyEngineOptions {
   /** Moving-average window. shodo used 4 points. */
@@ -23,6 +32,12 @@ export interface CalligraphyEngineOptions {
   taperMinFactor?: number
   hardness?: number
   tipId?: string
+  binaryMode?: boolean
+  pressureCurve?: PressureCurveConfig
+  sizeCurve?: PressureCurveConfig
+  opacityCurve?: PressureCurveConfig
+  /** Replay compatibility mode (`'v1'` preserves pre-0.2.0 stroke-replay output). */
+  compatibilityMode?: CalligraphyCompatibilityMode
 }
 
 interface BufferedPoint extends BrushInputPoint {
@@ -41,6 +56,8 @@ const DEFAULTS = {
   taperMinFactor: 0.08,
   hardness: 0.25,
   tipId: 'calligraphy-round',
+  binaryMode: false,
+  compatibilityMode: 'v2' as CalligraphyCompatibilityMode,
 }
 
 /**
@@ -51,6 +68,8 @@ const DEFAULTS = {
  */
 export class CalligraphyEngine implements BrushEngine {
   private readonly options: typeof DEFAULTS
+  private readonly sizeCurve: PressureCurve
+  private readonly opacityCurve: PressureCurve
 
   private ctx: BrushContext | null = null
   private readonly buffer: BrushInputPoint[] = []
@@ -63,6 +82,14 @@ export class CalligraphyEngine implements BrushEngine {
 
   constructor(options: CalligraphyEngineOptions = {}) {
     this.options = { ...DEFAULTS, ...withoutUndefined(options) }
+    if (this.options.compatibilityMode === 'v1') {
+      this.sizeCurve = createPressureCurve('linear')
+      this.opacityCurve = createPressureCurve('linear')
+      return
+    }
+    const pressureCurve = options.pressureCurve ?? 'linear'
+    this.sizeCurve = createPressureCurve(options.sizeCurve ?? pressureCurve)
+    this.opacityCurve = createPressureCurve(options.opacityCurve ?? pressureCurve)
   }
 
   beginStroke(ctx: BrushContext): void {
@@ -112,11 +139,15 @@ export class CalligraphyEngine implements BrushEngine {
 
     const steps = Math.max(1, this.options.taperOutSteps)
     const spacing = Math.max(1, this.options.spacingRatio * Math.max(1, this.lastRadius))
+    const startOpacity = this.opacityFor(this.lastPoint.resolvedPressure)
+    const endOpacity = Math.min(startOpacity, this.options.minOpacity)
 
     for (let i = 1; i <= steps; i++) {
       const t = i / steps
       const radius = lerp(this.lastRadius, this.lastRadius * this.options.taperMinFactor, t)
-      const opacity = lerp(this.options.maxOpacity, this.options.minOpacity, t)
+      const opacity = this.options.compatibilityMode === 'v1'
+        ? lerp(this.options.maxOpacity, this.options.minOpacity, t)
+        : lerp(startOpacity, endOpacity, t)
       dabs.push({
         x: this.lastPoint.x + this.lastDirection.x * spacing * i,
         y: this.lastPoint.y + this.lastDirection.y * spacing * i,
@@ -125,6 +156,7 @@ export class CalligraphyEngine implements BrushEngine {
         color: { ...this.ctx!.color },
         hardness: this.options.hardness,
         tipId: this.options.tipId,
+        ...(this.options.binaryMode ? { binaryMode: true } : {}),
       })
     }
 
@@ -158,8 +190,10 @@ export class CalligraphyEngine implements BrushEngine {
       const t = traveled / distance
       const x = lerp(previous.x, current.x, t)
       const y = lerp(previous.y, current.y, t)
-      const dabRadius = lerp(this.lastRadius, radius, t)
       const pressure = lerp(previous.resolvedPressure, current.resolvedPressure, t)
+      const dabRadius = this.options.compatibilityMode === 'v1'
+        ? lerp(this.lastRadius, radius, t)
+        : this.radiusFor(pressure)
       dabs.push(this.makeDab(x, y, dabRadius, pressure))
       this.lastRadius = dabRadius
       this.residual = 0
@@ -224,7 +258,15 @@ export class CalligraphyEngine implements BrushEngine {
     return lerp(
       this.options.minSizeRatio * maxRadius,
       this.options.maxSizeRatio * maxRadius,
-      clamp01(pressure),
+      this.sizeCurve(clamp01(pressure)),
+    )
+  }
+
+  private opacityFor(pressure: number): number {
+    return lerp(
+      this.options.minOpacity,
+      this.options.maxOpacity,
+      this.opacityCurve(clamp01(pressure)),
     )
   }
 
@@ -233,10 +275,11 @@ export class CalligraphyEngine implements BrushEngine {
       x,
       y,
       radius,
-      opacity: lerp(this.options.minOpacity, this.options.maxOpacity, clamp01(pressure)),
+      opacity: this.opacityFor(pressure),
       color: { ...this.ctx!.color },
       hardness: this.options.hardness,
       tipId: this.options.tipId,
+      ...(this.options.binaryMode ? { binaryMode: true } : {}),
     }
   }
 }

@@ -48,6 +48,7 @@ interface TileLayerRecord {
   displaySurface?: TiledSurface
   recorder: TilePatchRecorder
   displays: Map<string, TileDisplay>
+  previewBuffers: Map<string, Uint8ClampedArray>
   lockAlpha: boolean
   hidden: boolean
   /** when set, the container displays `displaySurface` instead of source tiles */
@@ -99,6 +100,7 @@ export class PixiTileTextureBackend implements SurfaceBackend, DisplayMaskCapabl
       surface,
       recorder,
       displays: new Map(),
+      previewBuffers: new Map(),
       lockAlpha: false,
       hidden: false,
     })
@@ -170,6 +172,7 @@ export class PixiTileTextureBackend implements SurfaceBackend, DisplayMaskCapabl
       return
     }
 
+    layer.previewBuffers.clear()
     this.computeMaskedDisplay(layer, this.fullDocumentRect())
     this.uploadDirtyDisplaySurface(layer)
   }
@@ -203,6 +206,8 @@ export class PixiTileTextureBackend implements SurfaceBackend, DisplayMaskCapabl
     for (const display of layer.displays.values())
       destroyDisplay(display)
     layer.displays.clear()
+    layer.previewBuffers.clear()
+    layer.recorder.beginStroke()
     layer.displaySurface?.clear()
     layer.container.destroy({ children: true })
     this.layers.delete(id)
@@ -219,7 +224,12 @@ export class PixiTileTextureBackend implements SurfaceBackend, DisplayMaskCapabl
 
   beginStroke(layerId: string): void {
     const layer = this.getLayer(layerId)
-    layer.recorder.beginStroke()
+    if (this.activeLayerId && this.activeLayerId !== layerId) {
+      const previous = this.layers.get(this.activeLayerId)
+      if (previous)
+        this.discardLayerStrokeOverlay(previous)
+    }
+    this.discardLayerStrokeOverlay(layer)
     this.activeLayerId = layerId
     this.strokeMode = undefined
   }
@@ -253,9 +263,10 @@ export class PixiTileTextureBackend implements SurfaceBackend, DisplayMaskCapabl
       }
     }
 
+    const hadPreview = layer.previewBuffers.size > 0
     const patch = layer.recorder.endStroke()
     this.endActiveStroke()
-    if (!isEmpty(patch.rect))
+    if (!isEmpty(patch.rect) || hadPreview)
       this.scheduleFlush()
     return patch
   }
@@ -267,7 +278,7 @@ export class PixiTileTextureBackend implements SurfaceBackend, DisplayMaskCapabl
   }
 
   readRegion(layerId: string, rect: DirtyRect): Uint8Array {
-    return new Uint8Array(this.getLayer(layerId).surface.readRegion(rect))
+    return new Uint8Array(this.getLayer(layerId).recorder.readRegion(rect))
   }
 
   writeRegion(layerId: string, rect: DirtyRect, pixels: Uint8Array): void {
@@ -291,6 +302,8 @@ export class PixiTileTextureBackend implements SurfaceBackend, DisplayMaskCapabl
 
     for (const layer of this.layers.values()) {
       allocatedTileCount += layer.surface.allocatedTileCount
+        + layer.recorder.overlayAllocatedTileCount
+        + layer.previewBuffers.size
       derivedTileCount += layer.displaySurface?.allocatedTileCount ?? 0
       displayTileCount += layer.displays.size
     }
@@ -344,8 +357,12 @@ export class PixiTileTextureBackend implements SurfaceBackend, DisplayMaskCapabl
 
     const dirtyByLayer = new Map<string, TiledSurfaceDirtySnapshot>()
     for (const layer of this.layers.values()) {
-      const dirty = layer.surface.flushDirty()
-      dirtyByLayer.set(layer.id, dirty)
+      const surfaceDirty = layer.surface.flushDirty()
+      const overlayDirty = layer.recorder.flushOverlayDirty()
+      const stalePreview = !layer.recorder.hasPendingOverlay() && layer.previewBuffers.size > 0
+        ? snapshotFromTileKeys(layer.previewBuffers.keys(), layer.surface)
+        : undefined
+      dirtyByLayer.set(layer.id, mergeDirtySnapshots(surfaceDirty, overlayDirty, stalePreview))
     }
 
     for (const layer of this.layers.values()) {
@@ -361,12 +378,15 @@ export class PixiTileTextureBackend implements SurfaceBackend, DisplayMaskCapabl
 
     for (const layer of this.layers.values()) {
       if (layer.displayMaskLayerId) {
+        layer.previewBuffers.clear()
         this.uploadDirtyDisplaySurface(layer)
         continue
       }
 
-      if (layer.hidden)
+      if (layer.hidden) {
+        layer.previewBuffers.clear()
         continue
+      }
 
       const dirty = dirtyByLayer.get(layer.id)
       if (!dirty)
@@ -386,11 +406,13 @@ export class PixiTileTextureBackend implements SurfaceBackend, DisplayMaskCapabl
 
     this.endActiveStroke()
     for (const layer of this.layers.values()) {
+      layer.recorder.beginStroke()
       if (layer.container.parent)
         layer.container.parent.removeChild(layer.container)
       for (const display of layer.displays.values())
         destroyDisplay(display)
       layer.displays.clear()
+      layer.previewBuffers.clear()
       layer.displaySurface?.clear()
       layer.container.destroy({ children: true })
     }
@@ -399,18 +421,37 @@ export class PixiTileTextureBackend implements SurfaceBackend, DisplayMaskCapabl
 
   private uploadTile(layer: TileLayerRecord, coord: TileCoord): void {
     const key = tileKey(coord.tileX, coord.tileY)
-    const displaySurface = this.getDisplaySurface(layer)
-    const tile = displaySurface?.getTile(coord.tileX, coord.tileY)
-    if (!tile?.data || !tile.hasVisiblePixels()) {
-      this.removeTileDisplay(layer, key)
-      return
+    let data: Uint8ClampedArray | undefined
+
+    if (!layer.displayMaskLayerId && layer.recorder.hasOverlayTile(coord.tileX, coord.tileY)) {
+      let scratch = layer.previewBuffers.get(key)
+      if (!scratch) {
+        scratch = new Uint8ClampedArray(this.tileByteLength)
+        layer.previewBuffers.set(key, scratch)
+      }
+      data = layer.recorder.readComposedTileData(coord.tileX, coord.tileY, scratch)
+      if (!data) {
+        layer.previewBuffers.delete(key)
+        this.removeTileDisplay(layer, key)
+        return
+      }
+    }
+    else {
+      layer.previewBuffers.delete(key)
+      const displaySurface = this.getDisplaySurface(layer)
+      const tile = displaySurface?.getTile(coord.tileX, coord.tileY)
+      if (!tile?.data || !tile.hasVisiblePixels()) {
+        this.removeTileDisplay(layer, key)
+        return
+      }
+      data = tile.data
     }
 
     let display = layer.displays.get(key)
-    if (!display || display.source.resource !== tile.data) {
+    if (!display || display.source.resource !== data) {
       if (display)
         this.removeTileDisplay(layer, key)
-      display = this.createTileDisplay(layer, coord, tile.data)
+      display = this.createTileDisplay(layer, coord, data)
     }
     else {
       display.source.update()
@@ -460,8 +501,8 @@ export class PixiTileTextureBackend implements SurfaceBackend, DisplayMaskCapabl
 
     const displaySurface = this.ensureDisplaySurface(layer)
     for (const coord of displaySurface.tilesForRect(dirtyRect)) {
-      const content = layer.surface.getTile(coord.tileX, coord.tileY)?.data
-      const mask = maskLayer.surface.getTile(coord.tileX, coord.tileY)?.data
+      const content = layer.recorder.readComposedTileData(coord.tileX, coord.tileY)
+      const mask = maskLayer.recorder.readComposedTileData(coord.tileX, coord.tileY)
 
       if (!content || !mask) {
         displaySurface.writeTileData(coord.tileX, coord.tileY, new Uint8ClampedArray(this.tileByteLength))
@@ -518,6 +559,16 @@ export class PixiTileTextureBackend implements SurfaceBackend, DisplayMaskCapabl
     this.rafId = requestAnimationFrame(() => this.flushUploads())
   }
 
+  private discardLayerStrokeOverlay(layer: TileLayerRecord): void {
+    const hadPreview = layer.previewBuffers.size > 0
+    const discardedOverlayRect = layer.recorder.getOverlayBounds()
+    layer.recorder.beginStroke()
+    if (!isEmpty(discardedOverlayRect))
+      layer.surface.markDirty(discardedOverlayRect)
+    if (hadPreview || !isEmpty(discardedOverlayRect))
+      this.scheduleFlush()
+  }
+
   private endActiveStroke(): void {
     this.activeLayerId = undefined
     this.strokeMode = undefined
@@ -562,6 +613,36 @@ function compositeMaskedTile(
   }
 
   return out
+}
+
+function snapshotFromTileKeys(
+  keys: Iterable<string>,
+  surface: TiledSurface,
+): TiledSurfaceDirtySnapshot {
+  const tiles: TileCoord[] = []
+  let rect = empty()
+  for (const key of keys) {
+    const [tileX = 0, tileY = 0] = key.split(',').map(Number)
+    tiles.push({ tileX, tileY })
+    rect = union(rect, surface.tileRect(tileX, tileY))
+  }
+  return { rect, tiles }
+}
+
+function mergeDirtySnapshots(
+  ...snapshots: Array<TiledSurfaceDirtySnapshot | undefined>
+): TiledSurfaceDirtySnapshot {
+  let rect = empty()
+  const byKey = new Map<string, TileCoord>()
+  for (const snap of snapshots) {
+    if (!snap)
+      continue
+    rect = union(rect, snap.rect)
+    for (const coord of snap.tiles)
+      byKey.set(tileKey(coord.tileX, coord.tileY), coord)
+  }
+  const tiles = [...byKey.values()].sort((a, b) => a.tileY - b.tileY || a.tileX - b.tileX)
+  return { rect, tiles }
 }
 
 function toByte(value: number): number {

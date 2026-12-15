@@ -24,6 +24,7 @@ base64 = "0.23"
 bytemuck = { version = "1.25", features = ["derive"] }
 egui = "0.38"
 egui-wgpu = "0.38"
+flate2 = "1.1"
 png = "0.18"
 pollster = "1.0"
 rusqlite = { version = "0.44", features = ["bundled"] }

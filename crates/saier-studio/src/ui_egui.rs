@@ -10,6 +10,7 @@ use egui::{
 
 use saier_brush::{
     BrushTextureKind, DualBrushBlendMode, GlobalPressureCurve, LiquifyMode, PressureCurvePreset,
+    VectorEraseMode,
 };
 use saier_scene::{
     build_curve_lut, linear_to_srgb_u8, AdjustmentSpec, BlendMode, ColorGamut, NodeId,
@@ -20,8 +21,8 @@ use saier_studio::ai_cleanup::{
     AiCleanupProviderKind, CleanupLineStyle, CredentialSource, GeminiImageSize, ProposalCompareMode,
 };
 use saier_studio::controller::{
-    ActivePopover, ActiveTool, BrushPressureMix, LiveStrokeOverlayData, ReplaySource,
-    SampleSourceMode, StudioAction, StudioController, StudioViewModel, TransformMode,
+    ActivePopover, ActiveTool, BrushPressureMix, CustomBrushPresetView, LiveStrokeOverlayData,
+    ReplaySource, SampleSourceMode, StudioAction, StudioController, StudioViewModel, TransformMode,
     VideoEncoderBackend, NAV_SIZE, THUMB_SIZE,
 };
 use saier_studio::filters::{poster_gradient_map_spec, GRADIENT_MAP_PRESETS};
@@ -155,6 +156,8 @@ pub struct UiRuntimeState {
     pub custom_icon_path_input: String,
     pub rename_preset_buf: String,
     pub rename_preset_target: Option<String>,
+    pub brush_group_edit_id: Option<String>,
+    pub brush_group_edit_buf: String,
     pub renaming_layer: Option<(NodeId, String)>,
     pub applied_theme: Option<ThemeSpec>,
     pub doc_edit_w: u32,
@@ -211,6 +214,7 @@ pub struct UiRuntimeState {
     pub open_menu_mnemonic: Option<TopMenuMnemonic>,
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub show_menu_mnemonics: bool,
+    pub pending_psd_export_confirm: bool,
 }
 
 impl Default for UiRuntimeState {
@@ -230,6 +234,8 @@ impl Default for UiRuntimeState {
             custom_icon_path_input: String::new(),
             rename_preset_buf: String::new(),
             rename_preset_target: None,
+            brush_group_edit_id: None,
+            brush_group_edit_buf: String::new(),
             renaming_layer: None,
             applied_theme: None,
             doc_edit_w: 1024,
@@ -282,6 +288,7 @@ impl Default for UiRuntimeState {
             floating_panel_epochs: HashMap::new(),
             open_menu_mnemonic: None,
             show_menu_mnemonics: false,
+            pending_psd_export_confirm: false,
         }
     }
 }
@@ -820,7 +827,13 @@ pub fn render_ui(
                     }
                 });
             });
-        if vm.quit_confirm_open || vm.pending_close_tab_title.is_some() {
+        if vm.psd_export_warnings.is_empty() {
+            state.pending_psd_export_confirm = false;
+        }
+        if vm.quit_confirm_open
+            || vm.pending_close_tab_title.is_some()
+            || state.pending_psd_export_confirm
+        {
             render_modal_backdrop(&ctx, p.canvas_backdrop);
         }
         if vm.quit_confirm_open {
@@ -828,6 +841,9 @@ pub fn render_ui(
         }
         if let Some(ref title) = vm.pending_close_tab_title {
             render_close_tab_confirm_modal(&ctx, &p, vm, title, &mut actions);
+        }
+        if state.pending_psd_export_confirm {
+            render_psd_export_confirm_modal(&ctx, &p, vm, state, &mut actions);
         }
         return actions;
     }
@@ -1070,16 +1086,17 @@ pub fn render_ui(
         state.layer_gradient_map = None;
         actions.push(StudioAction::ClearFilterPreview);
     }
-    if vm.autosave_available
+    let mut banner_y = 68.0;
+    if (vm.autosave_available || !vm.recovery_items.is_empty())
         && !matches!(
             vm.active_popover,
             ActivePopover::Welcome | ActivePopover::Onboarding
         )
     {
-        render_autosave_banner(&ctx, &p, vm, &mut actions);
+        banner_y = render_autosave_banner(&ctx, &p, vm, &mut actions, banner_y);
     }
     if vm.pending_crash_summary.is_some() {
-        render_crash_recovery_banner(&ctx, &p, vm, &mut actions);
+        banner_y = render_crash_recovery_banner(&ctx, &p, vm, &mut actions, banner_y);
     }
     if vm.external_conflict_path.is_some()
         && !matches!(
@@ -1087,7 +1104,7 @@ pub fn render_ui(
             ActivePopover::Welcome | ActivePopover::Onboarding
         )
     {
-        render_external_conflict_banner(&ctx, &p, vm, &mut actions);
+        render_external_conflict_banner(&ctx, &p, vm, &mut actions, banner_y);
     }
     if vm.ref_image.visible && vm.workspace_layout.split_view != SplitViewMode::ReferencePane {
         render_reference_image_window(&ctx, &p, vm, state, &mut actions);
@@ -1095,7 +1112,13 @@ pub fn render_ui(
     if vm.animation.enabled {
         render_animation_timeline_bar(&ctx, &p, vm, bottom_offset, &mut actions);
     }
-    if vm.quit_confirm_open || vm.pending_close_tab_title.is_some() {
+    if vm.psd_export_warnings.is_empty() {
+        state.pending_psd_export_confirm = false;
+    }
+    if vm.quit_confirm_open
+        || vm.pending_close_tab_title.is_some()
+        || state.pending_psd_export_confirm
+    {
         render_modal_backdrop(&ctx, p.canvas_backdrop);
     }
     if vm.quit_confirm_open {
@@ -1103,6 +1126,9 @@ pub fn render_ui(
     }
     if let Some(ref title) = vm.pending_close_tab_title {
         render_close_tab_confirm_modal(&ctx, &p, vm, title, &mut actions);
+    }
+    if state.pending_psd_export_confirm {
+        render_psd_export_confirm_modal(&ctx, &p, vm, state, &mut actions);
     }
 
     actions
@@ -2026,6 +2052,401 @@ fn render_left_tool_strip(
     });
 }
 
+fn render_brush_package_actions(ui: &mut Ui, loc: Locale, actions: &mut Vec<StudioAction>) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        if ui
+            .button(RichText::new(loc.pick("存为预设", "Save Preset")).size(10.0))
+            .clicked()
+        {
+            actions.push(StudioAction::SaveCustomBrushPreset);
+        }
+        if ui
+            .button(RichText::new(loc.pick("导入笔刷…", "Import Brush…")).size(10.0))
+            .on_hover_text(loc.pick(
+                "支持 .saierbrush / .saierbrushes / Photoshop .abr / SAI2 .ini / 位图笔尖",
+                "Supports .saierbrush / .saierbrushes / Photoshop .abr / SAI2 .ini / bitmap tips",
+            ))
+            .clicked()
+        {
+            if let Some(path) = pick_open_file(
+                loc.pick(
+                    "导入笔刷 (.saierbrush / .saierbrushes / .abr / .ini)",
+                    "Import Brush (.saierbrush / .saierbrushes / .abr / .ini)",
+                ),
+                &["saierbrush", "saierbrushes", "abr", "ini", "bmp", "png"],
+            ) {
+                actions.push(StudioAction::ImportBrushPackageFromPath(
+                    path.to_string_lossy().into_owned(),
+                ));
+            }
+        }
+        if ui
+            .button(RichText::new(loc.pick("SAI2 目录…", "SAI2 Folder…")).size(10.0))
+            .on_hover_text(loc.pick(
+                "导入 SAI2 blotmap / elemap / papertex / brushf 资源文件夹",
+                "Import SAI2 blotmap / elemap / papertex / brushf folder",
+            ))
+            .clicked()
+        {
+            if let Some(dir) = pick_folder(loc.pick(
+                "选择 SAI2 或笔刷资产目录",
+                "Select SAI2 or Brush Asset Folder",
+            )) {
+                actions.push(StudioAction::ImportBrushPackageFromPath(
+                    dir.to_string_lossy().into_owned(),
+                ));
+            }
+        }
+        if ui
+            .button(RichText::new(loc.pick("导出…", "Export…")).size(10.0))
+            .clicked()
+        {
+            if let Some(path) = pick_save_file(
+                loc.pick("导出笔刷包", "Export Brush Package"),
+                "brush.saierbrush",
+                &["saierbrush"],
+            ) {
+                actions.push(StudioAction::ExportBrushPackageToPath(
+                    path.to_string_lossy().into_owned(),
+                ));
+            }
+        }
+    });
+}
+
+fn render_paper_texture_controls(
+    ui: &mut Ui,
+    p: &ThemePalette,
+    loc: Locale,
+    vm: &StudioViewModel,
+    actions: &mut Vec<StudioAction>,
+) {
+    let tex_cell_w = ((ui.available_width() - 6.0) * 0.5).max(84.0);
+    egui::Grid::new(ui.scope_id().with("brush_texture_grid"))
+        .num_columns(2)
+        .spacing(Vec2::new(6.0, 5.0))
+        .show(ui, |ui| {
+            for (idx, &tex) in BrushTextureKind::ALL.iter().enumerate() {
+                let active = vm.active_custom_texture_id.is_none() && vm.brush_texture == tex;
+                let btn = pill_button(
+                    RichText::new(i18n::texture_label(loc, tex))
+                        .size(10.5)
+                        .color(if active { p.accent } else { p.text_primary }),
+                    p,
+                    active,
+                )
+                .min_size(Vec2::new(tex_cell_w, 22.0));
+                if ui.add(btn).clicked() {
+                    actions.push(StudioAction::SetBrushTexture(tex));
+                }
+                if idx % 2 == 1 {
+                    ui.end_row();
+                }
+            }
+            if BrushTextureKind::ALL.len() % 2 == 1 {
+                ui.end_row();
+            }
+        });
+
+    if !vm.custom_textures.is_empty() {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(loc.pick("已导入纸纹 (SAI2)", "Imported Textures"))
+                    .size(10.0)
+                    .color(p.text_muted),
+            );
+            if vm.active_custom_texture_id.is_some() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .button(RichText::new(loc.pick("清除", "Clear")).size(9.5))
+                        .clicked()
+                    {
+                        actions.push(StudioAction::SelectCustomBrushTexture(None));
+                    }
+                });
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(4.0);
+            for tex in &vm.custom_textures {
+                let active = vm.active_custom_texture_id.as_deref() == Some(tex.id.as_str());
+                let btn = pill_button(
+                    RichText::new(&tex.name).size(10.0).color(if active {
+                        p.accent
+                    } else {
+                        p.text_primary
+                    }),
+                    p,
+                    active,
+                );
+                if ui.add(btn).clicked() {
+                    actions.push(StudioAction::SelectCustomBrushTexture(Some(tex.id.clone())));
+                }
+            }
+        });
+    }
+
+    if vm.brush_texture != BrushTextureKind::None || vm.active_custom_texture_id.is_some() {
+        ui.add_space(4.0);
+        let mut ts = vm.brush_texture_strength;
+        slider_row(
+            ui,
+            p,
+            loc.pick("纹理凹凸强度", "Grain Depth"),
+            &format!("{:.0}%", ts * 100.0),
+            &mut ts,
+            0.0..=1.0,
+            |v| actions.push(StudioAction::SetBrushTextureStrength(v)),
+        );
+    }
+}
+
+fn render_custom_brushes_section(
+    ui: &mut Ui,
+    p: &ThemePalette,
+    loc: Locale,
+    vm: &StudioViewModel,
+    state: &mut UiRuntimeState,
+    actions: &mut Vec<StudioAction>,
+    inner_w: f32,
+) {
+    ui.add_space(5.0);
+    ui.label(
+        RichText::new(loc.pick("自定义笔刷预设", "Custom Brushes"))
+            .size(10.5)
+            .color(p.text_muted),
+    );
+    render_brush_package_actions(ui, loc, actions);
+    if vm.custom_presets.is_empty() {
+        return;
+    }
+
+    type GroupedBrushPresets<'a> = Vec<(Option<String>, Vec<(usize, &'a CustomBrushPresetView)>)>;
+    let mut groups: GroupedBrushPresets<'_> = Vec::new();
+    for (idx, preset) in vm.custom_presets.iter().enumerate() {
+        if let Some((_, list)) = groups.iter_mut().find(|(g, _)| *g == preset.group) {
+            list.push((idx, preset));
+        } else {
+            groups.push((preset.group.clone(), vec![(idx, preset)]));
+        }
+    }
+
+    for (group_key, items) in groups {
+        ui.add_space(2.0);
+        let group_title = group_key
+            .as_deref()
+            .unwrap_or_else(|| loc.pick("未分组", "Ungrouped"));
+        ui.label(RichText::new(group_title).size(9.5).color(p.text_muted));
+        let group_len = items.len();
+        for (group_pos, (_idx, preset)) in items.into_iter().enumerate() {
+            let active = vm.active_custom_preset_id.as_deref() == Some(preset.id.as_str());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
+                let chip_w = (inner_w - 86.0).max(76.0);
+                let (rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(chip_w, 23.0), egui::Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::same(6),
+                    if active {
+                        p.accent_fill
+                    } else if resp.hovered() {
+                        p.control_hover
+                    } else {
+                        p.control_bg
+                    },
+                );
+                ui.painter().rect_stroke(
+                    rect,
+                    CornerRadius::same(6),
+                    stroke_control(p, active, resp.hovered(), ui.ctx().pixels_per_point()),
+                    egui::StrokeKind::Inside,
+                );
+                let icon_rect = Rect::from_min_size(
+                    Pos2::new(rect.min.x + 3.0, rect.min.y + 3.0),
+                    Vec2::splat(17.0),
+                );
+                let fg = if active { p.accent } else { p.text_primary };
+                paint_brush_icon(
+                    ui.painter(),
+                    icon_rect,
+                    &preset.icon,
+                    &state.custom_brush_icon_textures,
+                    fg,
+                    1.25,
+                );
+                let mode_tag = if preset.binary_mode {
+                    loc.pick(" · 二值", " · 1px")
+                } else {
+                    ""
+                };
+                ui.painter().text(
+                    Pos2::new(icon_rect.max.x + 4.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    format!("{} · {:.0}px{mode_tag}", preset.name, preset.radius * 2.0),
+                    egui::FontId::proportional(10.0),
+                    fg,
+                );
+                if resp.clicked() {
+                    actions.push(StudioAction::SelectCustomBrushPreset(preset.id.clone()));
+                    state.rename_preset_buf = preset.name.clone();
+                    state.rename_preset_target = Some(preset.id.clone());
+                }
+                resp.context_menu(|ui| {
+                    if ui.button(loc.pick("启用此笔刷", "Select")).clicked() {
+                        actions.push(StudioAction::SelectCustomBrushPreset(preset.id.clone()));
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(
+                            group_pos > 0,
+                            egui::Button::new(loc.pick("上移", "Move Up")),
+                        )
+                        .clicked()
+                    {
+                        actions.push(StudioAction::ReorderCustomBrushPreset {
+                            id: preset.id.clone(),
+                            delta: -1,
+                        });
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(
+                            group_pos + 1 < group_len,
+                            egui::Button::new(loc.pick("下移", "Move Down")),
+                        )
+                        .clicked()
+                    {
+                        actions.push(StudioAction::ReorderCustomBrushPreset {
+                            id: preset.id.clone(),
+                            delta: 1,
+                        });
+                        ui.close();
+                    }
+                    if ui.button(loc.pick("复制", "Duplicate")).clicked() {
+                        actions.push(StudioAction::DuplicateCustomBrushPreset(preset.id.clone()));
+                        ui.close();
+                    }
+                    if ui.button(loc.pick("设置分组…", "Set Group…")).clicked() {
+                        state.brush_group_edit_id = Some(preset.id.clone());
+                        state.brush_group_edit_buf = preset.group.clone().unwrap_or_default();
+                        ui.close();
+                    }
+                    if ui.button(loc.pick("删除", "Delete")).clicked() {
+                        actions.push(StudioAction::DeleteCustomBrushPreset(preset.id.clone()));
+                        ui.close();
+                    }
+                });
+
+                if ui
+                    .add_enabled(
+                        group_pos > 0,
+                        egui::Button::new(RichText::new("↑").size(9.5)),
+                    )
+                    .on_hover_text(loc.pick("上移", "Move Up"))
+                    .clicked()
+                {
+                    actions.push(StudioAction::ReorderCustomBrushPreset {
+                        id: preset.id.clone(),
+                        delta: -1,
+                    });
+                }
+                if ui
+                    .add_enabled(
+                        group_pos + 1 < group_len,
+                        egui::Button::new(RichText::new("↓").size(9.5)),
+                    )
+                    .on_hover_text(loc.pick("下移", "Move Down"))
+                    .clicked()
+                {
+                    actions.push(StudioAction::ReorderCustomBrushPreset {
+                        id: preset.id.clone(),
+                        delta: 1,
+                    });
+                }
+                if ui
+                    .button(RichText::new("+").size(10.0))
+                    .on_hover_text(loc.pick("复制预设", "Duplicate Preset"))
+                    .clicked()
+                {
+                    actions.push(StudioAction::DuplicateCustomBrushPreset(preset.id.clone()));
+                }
+                if ui
+                    .button(RichText::new(loc.pick("组", "G")).size(9.5))
+                    .on_hover_text(loc.pick("编辑分组", "Edit Group"))
+                    .clicked()
+                {
+                    state.brush_group_edit_id = Some(preset.id.clone());
+                    state.brush_group_edit_buf = preset.group.clone().unwrap_or_default();
+                }
+                if ui
+                    .button(RichText::new("×").size(10.0).color(p.text_muted))
+                    .on_hover_text(loc.pick("删除自定义笔刷", "Delete custom brush"))
+                    .clicked()
+                {
+                    actions.push(StudioAction::DeleteCustomBrushPreset(preset.id.clone()));
+                }
+            });
+        }
+    }
+
+    if let Some(active_id) = &vm.active_custom_preset_id {
+        if state.rename_preset_target.as_deref() != Some(active_id.as_str()) {
+            if let Some(found) = vm.custom_presets.iter().find(|p| p.id == *active_id) {
+                state.rename_preset_buf = found.name.clone();
+                state.rename_preset_target = Some(active_id.clone());
+            }
+        }
+        ui.add_space(3.0);
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut state.rename_preset_buf)
+                    .desired_width((inner_w - 64.0).max(80.0))
+                    .hint_text(loc.pick("重命名预设", "Rename preset")),
+            );
+            if ui
+                .button(RichText::new(loc.pick("改名", "Rename")).size(10.0))
+                .clicked()
+            {
+                actions.push(StudioAction::RenameCustomBrushPreset {
+                    id: active_id.clone(),
+                    name: state.rename_preset_buf.clone(),
+                });
+            }
+        });
+    }
+
+    if let Some(group_edit_id) = state.brush_group_edit_id.clone() {
+        if vm.custom_presets.iter().any(|p| p.id == group_edit_id) {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.brush_group_edit_buf)
+                        .desired_width((inner_w - 96.0).max(68.0))
+                        .hint_text(loc.pick("分组名 (留空取消分组)", "Group name")),
+                );
+                if ui
+                    .button(RichText::new(loc.pick("设分组", "Group")).size(10.0))
+                    .clicked()
+                {
+                    let val = state.brush_group_edit_buf.trim().to_owned();
+                    actions.push(StudioAction::SetCustomBrushPresetGroup {
+                        id: group_edit_id,
+                        group: (!val.is_empty()).then_some(val),
+                    });
+                    state.brush_group_edit_id = None;
+                }
+                if ui.button(RichText::new("×").size(10.0)).clicked() {
+                    state.brush_group_edit_id = None;
+                }
+            });
+        } else {
+            state.brush_group_edit_id = None;
+        }
+    }
+}
+
 fn render_brush_properties_section(
     ui: &mut Ui,
     p: &ThemePalette,
@@ -2083,12 +2504,46 @@ fn render_brush_properties_section(
                 .strong()
                 .size(11.5),
         );
-        let shortcut = vm.tool_shortcut(vm.tool);
-        if !shortcut.is_empty() {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let shortcut = vm.tool_shortcut(vm.tool);
+            if !shortcut.is_empty() {
                 ui.label(RichText::new(shortcut).size(10.5).color(p.accent));
-            });
-        }
+            }
+            if ui
+                .button(RichText::new("↺").size(10.5))
+                .on_hover_text(loc.pick("重置笔刷默认参数", "Reset brush to defaults"))
+                .clicked()
+            {
+                actions.push(StudioAction::ResetActiveBrushToDefault);
+            }
+            let compact_label = if vm.sai2_compact_brush_panel {
+                loc.pick("SAI2 精简", "SAI2 Compact")
+            } else {
+                loc.pick("完整", "Full")
+            };
+            if ui
+                .add(pill_button(
+                    RichText::new(compact_label)
+                        .size(9.5)
+                        .color(if vm.sai2_compact_brush_panel {
+                            p.accent
+                        } else {
+                            p.text_muted
+                        }),
+                    p,
+                    vm.sai2_compact_brush_panel,
+                ))
+                .on_hover_text(loc.pick(
+                    "切换 SAI2 精简参数面板与完整参数面板",
+                    "Toggle between SAI2 compact panel and full brush panel",
+                ))
+                .clicked()
+            {
+                actions.push(StudioAction::SetSai2CompactBrushPanel(
+                    !vm.sai2_compact_brush_panel,
+                ));
+            }
+        });
     });
 
     if state.brush_icon_picker_open {
@@ -2314,98 +2769,7 @@ fn render_brush_properties_section(
 
     render_builtin_brush_groups(ui, p, vm, actions);
 
-    if !vm.custom_presets.is_empty() {
-        ui.add_space(5.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(loc.pick("自定义笔刷预设", "Custom Brushes"))
-                    .size(10.5)
-                    .color(p.text_muted),
-            );
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-            for preset in &vm.custom_presets {
-                let active = vm.active_custom_preset_id.as_deref() == Some(preset.id.as_str());
-                let row_w = (inner_w - 8.0).clamp(88.0, 180.0);
-                let (rect, resp) =
-                    ui.allocate_exact_size(Vec2::new(row_w, 24.0), egui::Sense::click());
-                ui.painter().rect_filled(
-                    rect,
-                    CornerRadius::same(6),
-                    if active {
-                        p.accent_fill
-                    } else if resp.hovered() {
-                        p.control_hover
-                    } else {
-                        p.control_bg
-                    },
-                );
-                ui.painter().rect_stroke(
-                    rect,
-                    CornerRadius::same(6),
-                    stroke_control(p, active, resp.hovered(), ui.ctx().pixels_per_point()),
-                    egui::StrokeKind::Inside,
-                );
-                let icon_rect = Rect::from_min_size(
-                    Pos2::new(rect.min.x + 3.0, rect.min.y + 3.0),
-                    Vec2::splat(18.0),
-                );
-                let fg = if active { p.accent } else { p.text_primary };
-                paint_brush_icon(
-                    ui.painter(),
-                    icon_rect,
-                    &preset.icon,
-                    &state.custom_brush_icon_textures,
-                    fg,
-                    1.3,
-                );
-                ui.painter().text(
-                    Pos2::new(icon_rect.max.x + 4.0, rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    format!("{} · {:.0}px", preset.name, preset.radius),
-                    egui::FontId::proportional(10.0),
-                    fg,
-                );
-                if resp.clicked() {
-                    actions.push(StudioAction::SelectCustomBrushPreset(preset.id.clone()));
-                    state.rename_preset_buf = preset.name.clone();
-                    state.rename_preset_target = Some(preset.id.clone());
-                }
-                if ui
-                    .button(RichText::new("×").size(10.5).color(p.text_muted))
-                    .on_hover_text(loc.pick("删除自定义笔刷", "Delete custom brush"))
-                    .clicked()
-                {
-                    actions.push(StudioAction::DeleteCustomBrushPreset(preset.id.clone()));
-                }
-            }
-        });
-        if let Some(active_id) = &vm.active_custom_preset_id {
-            if state.rename_preset_target.as_deref() != Some(active_id.as_str()) {
-                if let Some(found) = vm.custom_presets.iter().find(|p| p.id == *active_id) {
-                    state.rename_preset_buf = found.name.clone();
-                    state.rename_preset_target = Some(active_id.clone());
-                }
-            }
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.rename_preset_buf)
-                        .desired_width((inner_w - 64.0).max(80.0))
-                        .hint_text(loc.pick("重命名预设", "Rename preset")),
-                );
-                if ui
-                    .button(RichText::new(loc.pick("改名", "Rename")).size(10.0))
-                    .clicked()
-                {
-                    actions.push(StudioAction::RenameCustomBrushPreset {
-                        id: active_id.clone(),
-                        name: state.rename_preset_buf.clone(),
-                    });
-                }
-            });
-        }
-    }
+    render_custom_brushes_section(ui, p, loc, vm, state, actions, inner_w);
 
     ui.add_space(6.0);
 
@@ -2418,18 +2782,19 @@ fn render_brush_properties_section(
     let dot_size = ((inner_w - 28.0) / 9.0).floor().clamp(18.0, 26.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::splat(3.0);
-        for (px, dot_r) in [
-            (3.0_f32, 1.8_f32),
+        for (px_diam, dot_r) in [
+            (1.0_f32, 1.0_f32),
+            (2.0, 1.4),
+            (3.0, 1.8),
             (6.0, 2.5),
             (10.0, 3.2),
             (16.0, 4.0),
             (24.0, 5.0),
             (40.0, 6.0),
             (64.0, 7.2),
-            (100.0, 8.4),
-            (160.0, 9.6),
+            (120.0, 8.8),
         ] {
-            let active = (vm.brush_radius - px).abs() < 0.75;
+            let active = (vm.brush_radius * 2.0 - px_diam).abs() < 0.75;
             let (rect, resp) = ui.allocate_exact_size(Vec2::splat(dot_size), egui::Sense::click());
             ui.painter().rect_filled(
                 rect,
@@ -2447,8 +2812,8 @@ fn render_brush_properties_section(
                 dot_r.min(dot_size * 0.38),
                 if active { p.accent } else { p.text_primary },
             );
-            if resp.on_hover_text(format!("{px:.0} px")).clicked() {
-                actions.push(StudioAction::SetRadius(px));
+            if resp.on_hover_text(format!("{px_diam:.0} px")).clicked() {
+                actions.push(StudioAction::SetRadius(px_diam * 0.5));
             }
         }
     });
@@ -2457,15 +2822,15 @@ fn render_brush_properties_section(
 
     ui.spacing_mut().slider_width = (inner_w - 6.0).max(120.0);
 
-    let mut radius = vm.brush_radius;
+    let mut diameter = vm.brush_radius * 2.0;
     slider_row(
         ui,
         p,
-        loc.pick("笔径", "Size"),
-        &format!("{radius:.0} px"),
-        &mut radius,
-        1.0..=256.0,
-        |v| actions.push(StudioAction::SetRadius(v)),
+        loc.pick("直径", "Size"),
+        &format!("{diameter:.0} px"),
+        &mut diameter,
+        1.0..=512.0,
+        |v| actions.push(StudioAction::SetRadius(v * 0.5)),
     );
 
     let mut opacity = vm.brush_opacity;
@@ -2475,7 +2840,7 @@ fn render_brush_properties_section(
         loc.pick("不透明度", "Opacity"),
         &format!("{:.0}%", opacity * 100.0),
         &mut opacity,
-        0.05..=1.0,
+        0.01..=1.0,
         |v| actions.push(StudioAction::SetOpacity(v)),
     );
 
@@ -2518,14 +2883,7 @@ fn render_brush_properties_section(
     }
 
     ui.add_space(4.0);
-    egui::CollapsingHeader::new(
-        RichText::new(loc.pick("压感与笔尖", "Pressure & Tip"))
-            .size(11.0)
-            .color(p.text_muted),
-    )
-    .id_salt("brush_pressure_tip_section")
-    .default_open(false)
-    .show(ui, |ui| {
+    if vm.sai2_compact_brush_panel {
         let mut min_sz = vm.brush_min_size;
         slider_row(
             ui,
@@ -2536,7 +2894,6 @@ fn render_brush_properties_section(
             0.0..=1.0,
             |v| actions.push(StudioAction::SetBrushMinSize(v)),
         );
-
         let mut min_den = vm.brush_min_density;
         slider_row(
             ui,
@@ -2547,30 +2904,87 @@ fn render_brush_properties_section(
             0.0..=1.0,
             |v| actions.push(StudioAction::SetBrushMinDensity(v)),
         );
-
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(loc.pick("笔尖形状", "Tip"))
-                    .size(10.5)
-                    .color(p.text_muted),
-            );
-            for (id, zh, en) in [
-                ("round-hard", "圆头", "Round"),
-                ("bristle", "鬃毛", "Bristle"),
-                ("flat_bristle", "扁平鬃毛", "Flat Bristle"),
-                ("speckle", "星散斑点", "Speckle"),
-                ("charcoal_rough", "粗糙炭笔", "Charcoal Rough"),
-            ] {
-                let active = vm.active_tip_id == id;
-                if ui
-                    .selectable_label(active, RichText::new(loc.pick(zh, en)).size(10.0))
-                    .clicked()
-                {
-                    actions.push(StudioAction::SelectBuiltinBrushTip(id.to_owned()));
+        egui::CollapsingHeader::new(
+            RichText::new(loc.pick("笔尖形状", "Brush Tip"))
+                .size(10.5)
+                .color(p.text_muted),
+        )
+        .id_salt("brush_compact_tip_section")
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (id, zh, en) in [
+                    ("round-hard", "圆头", "Round"),
+                    ("bristle", "鬃毛", "Bristle"),
+                    ("flat_bristle", "扁平鬃毛", "Flat Bristle"),
+                    ("speckle", "星散斑点", "Speckle"),
+                    ("charcoal_rough", "粗糙炭笔", "Charcoal Rough"),
+                ] {
+                    let active = vm.active_tip_id == id;
+                    if ui
+                        .selectable_label(active, RichText::new(loc.pick(zh, en)).size(10.0))
+                        .clicked()
+                    {
+                        actions.push(StudioAction::SelectBuiltinBrushTip(id.to_owned()));
+                    }
                 }
-            }
+            });
         });
-    });
+    } else {
+        egui::CollapsingHeader::new(
+            RichText::new(loc.pick("压感与笔尖", "Pressure & Tip"))
+                .size(11.0)
+                .color(p.text_muted),
+        )
+        .id_salt("brush_pressure_tip_section")
+        .default_open(false)
+        .show(ui, |ui| {
+            let mut min_sz = vm.brush_min_size;
+            slider_row(
+                ui,
+                p,
+                loc.pick("最小直径", "Min Size"),
+                &format!("{:.0}%", min_sz * 100.0),
+                &mut min_sz,
+                0.0..=1.0,
+                |v| actions.push(StudioAction::SetBrushMinSize(v)),
+            );
+
+            let mut min_den = vm.brush_min_density;
+            slider_row(
+                ui,
+                p,
+                loc.pick("最小浓度", "Min Density"),
+                &format!("{:.0}%", min_den * 100.0),
+                &mut min_den,
+                0.0..=1.0,
+                |v| actions.push(StudioAction::SetBrushMinDensity(v)),
+            );
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(loc.pick("笔尖形状", "Tip"))
+                        .size(10.5)
+                        .color(p.text_muted),
+                );
+                for (id, zh, en) in [
+                    ("round-hard", "圆头", "Round"),
+                    ("bristle", "鬃毛", "Bristle"),
+                    ("flat_bristle", "扁平鬃毛", "Flat Bristle"),
+                    ("speckle", "星散斑点", "Speckle"),
+                    ("charcoal_rough", "粗糙炭笔", "Charcoal Rough"),
+                ] {
+                    let active = vm.active_tip_id == id;
+                    if ui
+                        .selectable_label(active, RichText::new(loc.pick(zh, en)).size(10.0))
+                        .clicked()
+                    {
+                        actions.push(StudioAction::SelectBuiltinBrushTip(id.to_owned()));
+                    }
+                }
+            });
+        });
+    }
 
     if vm.tool == ActiveTool::Liquify {
         ui.add_space(4.0);
@@ -2626,10 +3040,12 @@ fn render_brush_properties_section(
                     .size(11.0)
                     .color(p.accent),
             );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.selectable_value(&mut state.wet_mix_pro, true, loc.pick("专业", "Pro"));
-                ui.selectable_value(&mut state.wet_mix_pro, false, loc.pick("极简", "Simple"));
-            });
+            if !vm.sai2_compact_brush_panel {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.selectable_value(&mut state.wet_mix_pro, true, loc.pick("专业", "Pro"));
+                    ui.selectable_value(&mut state.wet_mix_pro, false, loc.pick("极简", "Simple"));
+                });
+            }
         });
         if vm.tool != ActiveTool::Smudge {
             let mut blending = vm.brush_blending;
@@ -2664,59 +3080,7 @@ fn render_brush_properties_section(
             |v| actions.push(StudioAction::SetWatercolorPersistence(v)),
         );
 
-        if vm.can_adjust_pressure_mix {
-            let mut mix = vm.brush_pressure_mix;
-            if state.wet_mix_pro {
-                for (label, value) in [
-                    (
-                        loc.pick("压感 → 上色量", "Pressure → Paint"),
-                        &mut mix.color_load,
-                    ),
-                    (
-                        loc.pick("压感 → 混色", "Pressure → Blending"),
-                        &mut mix.blending,
-                    ),
-                    (
-                        loc.pick("压感 → 水分", "Pressure → Dilution"),
-                        &mut mix.dilution,
-                    ),
-                ] {
-                    slider_row(
-                        ui,
-                        p,
-                        label,
-                        &format!("{:.0}%", *value * 100.0),
-                        value,
-                        0.0..=1.0,
-                        |_| {},
-                    );
-                }
-                if mix != vm.brush_pressure_mix {
-                    actions.push(StudioAction::SetBrushPressureMix(mix));
-                }
-            } else {
-                let (mut strength, custom) = mix.summary();
-                let label = if custom {
-                    loc.pick("轻压混色 · 自定义", "Pressure Mix · Custom")
-                } else {
-                    loc.pick("轻压混色", "Pressure Mix")
-                };
-                slider_row(
-                    ui,
-                    p,
-                    label,
-                    &format!("{:.0}%", strength * 100.0),
-                    &mut strength,
-                    0.0..=1.0,
-                    |v| {
-                        actions.push(StudioAction::SetBrushPressureMix(BrushPressureMix::simple(
-                            v,
-                        )))
-                    },
-                );
-            }
-        }
-        if state.wet_mix_pro {
+        if vm.sai2_compact_brush_panel {
             let mut keep_op = vm.brush_keep_opacity;
             if ui
                 .checkbox(
@@ -2728,347 +3092,437 @@ fn render_brush_properties_section(
             {
                 actions.push(StudioAction::SetBrushKeepOpacity(keep_op));
             }
-            let mut sample_all = vm.smudge_sample_all_layers;
-            if ui
-                .checkbox(
-                    &mut sample_all,
-                    RichText::new(loc.pick("混合下层颜色", "Sample All Visible Layers")).size(10.5),
+        }
+
+        let mut render_advanced_media = |ui: &mut Ui| {
+            if vm.can_adjust_pressure_mix {
+                let mut mix = vm.brush_pressure_mix;
+                if state.wet_mix_pro {
+                    for (label, value) in [
+                        (
+                            loc.pick("压感 → 上色量", "Pressure → Paint"),
+                            &mut mix.color_load,
+                        ),
+                        (
+                            loc.pick("压感 → 混色", "Pressure → Blending"),
+                            &mut mix.blending,
+                        ),
+                        (
+                            loc.pick("压感 → 水分", "Pressure → Dilution"),
+                            &mut mix.dilution,
+                        ),
+                    ] {
+                        slider_row(
+                            ui,
+                            p,
+                            label,
+                            &format!("{:.0}%", *value * 100.0),
+                            value,
+                            0.0..=1.0,
+                            |_| {},
+                        );
+                    }
+                    if mix != vm.brush_pressure_mix {
+                        actions.push(StudioAction::SetBrushPressureMix(mix));
+                    }
+                } else {
+                    let (mut strength, custom) = mix.summary();
+                    let label = if custom {
+                        loc.pick("轻压混色 · 自定义", "Pressure Mix · Custom")
+                    } else {
+                        loc.pick("轻压混色", "Pressure Mix")
+                    };
+                    slider_row(
+                        ui,
+                        p,
+                        label,
+                        &format!("{:.0}%", strength * 100.0),
+                        &mut strength,
+                        0.0..=1.0,
+                        |v| {
+                            actions.push(StudioAction::SetBrushPressureMix(
+                                BrushPressureMix::simple(v),
+                            ))
+                        },
+                    );
+                }
+            }
+            if state.wet_mix_pro {
+                let mut keep_op = vm.brush_keep_opacity;
+                if ui
+                    .checkbox(
+                        &mut keep_op,
+                        RichText::new(loc.pick("保持不透明度 (Keep Opacity)", "Keep Opacity"))
+                            .size(10.5),
+                    )
+                    .changed()
+                {
+                    actions.push(StudioAction::SetBrushKeepOpacity(keep_op));
+                }
+                let mut sample_all = vm.smudge_sample_all_layers;
+                if ui
+                    .checkbox(
+                        &mut sample_all,
+                        RichText::new(loc.pick("混合下层颜色", "Sample All Visible Layers"))
+                            .size(10.5),
+                    )
+                    .changed()
+                {
+                    actions.push(StudioAction::SetSmudgeSampleAllLayers(sample_all));
+                }
+                if vm.tool == ActiveTool::Watercolor {
+                    let mut wet = vm.watercolor_wet_edge;
+                    slider_row(
+                        ui,
+                        p,
+                        loc.pick("水彩湿边", "Wet Edge"),
+                        &format!("{:.0}%", wet * 100.0),
+                        &mut wet,
+                        0.0..=1.0,
+                        |v| actions.push(StudioAction::SetWatercolorWetEdge(v)),
+                    );
+                }
+                let mut pigment_mix = vm.brush_pigment_mix;
+                slider_row(
+                    ui,
+                    p,
+                    loc.pick("光学颜料混色 (KM)", "Optical Pigment Mix (KM)"),
+                    &format!("{:.0}%", pigment_mix * 100.0),
+                    &mut pigment_mix,
+                    0.0..=1.0,
+                    |v| actions.push(StudioAction::SetBrushPigmentMix(v)),
+                );
+                if vm.brush_pigment_mix > 1e-4 {
+                    let mut lum_preserve = vm.brush_pigment_luminance_preserve;
+                    slider_row(
+                        ui,
+                        p,
+                        loc.pick("光学亮度保持", "Pigment Luminance"),
+                        &format!("{:.0}%", lum_preserve * 100.0),
+                        &mut lum_preserve,
+                        0.0..=1.0,
+                        |v| actions.push(StudioAction::SetBrushPigmentLuminancePreserve(v)),
+                    );
+                }
+                egui::CollapsingHeader::new(
+                    RichText::new(loc.pick("水彩物理 (纸面扩散)", "Watercolor Physics"))
+                        .size(10.5)
+                        .color(p.accent),
                 )
-                .changed()
-            {
-                actions.push(StudioAction::SetSmudgeSampleAllLayers(sample_all));
+                .default_open(
+                    vm.tool == ActiveTool::Watercolor
+                        || vm.brush_water_amount > 1e-4
+                        || vm.brush_water_diffusion > 1e-4
+                        || vm.brush_granulation > 1e-4
+                        || vm.brush_backrun_strength > 1e-4,
+                )
+                .show(ui, |ui| {
+                    let mut water_amount = vm.brush_water_amount;
+                    slider_row(
+                        ui,
+                        p,
+                        loc.pick("含水量", "Water Amount"),
+                        &format!("{:.0}%", water_amount * 100.0),
+                        &mut water_amount,
+                        0.0..=1.0,
+                        |v| actions.push(StudioAction::SetBrushWaterAmount(v)),
+                    );
+                    let mut water_diffusion = vm.brush_water_diffusion;
+                    slider_row(
+                        ui,
+                        p,
+                        loc.pick("纸面扩散", "Water Diffusion"),
+                        &format!("{:.0}%", water_diffusion * 100.0),
+                        &mut water_diffusion,
+                        0.0..=1.0,
+                        |v| actions.push(StudioAction::SetBrushWaterDiffusion(v)),
+                    );
+                    let mut granulation = vm.brush_granulation;
+                    slider_row(
+                        ui,
+                        p,
+                        loc.pick("纸纹沉淀", "Paper Granulation"),
+                        &format!("{:.0}%", granulation * 100.0),
+                        &mut granulation,
+                        0.0..=1.0,
+                        |v| actions.push(StudioAction::SetBrushGranulation(v)),
+                    );
+                    let mut backrun = vm.brush_backrun_strength;
+                    slider_row(
+                        ui,
+                        p,
+                        loc.pick("水痕回流", "Backrun / Water Ring"),
+                        &format!("{:.0}%", backrun * 100.0),
+                        &mut backrun,
+                        0.0..=1.0,
+                        |v| actions.push(StudioAction::SetBrushBackrunStrength(v)),
+                    );
+                });
             }
-            if vm.tool == ActiveTool::Watercolor {
-                let mut wet = vm.watercolor_wet_edge;
-                slider_row(
-                    ui,
-                    p,
-                    loc.pick("水彩湿边", "Wet Edge"),
-                    &format!("{:.0}%", wet * 100.0),
-                    &mut wet,
-                    0.0..=1.0,
-                    |v| actions.push(StudioAction::SetWatercolorWetEdge(v)),
-                );
-            }
-            let mut pigment_mix = vm.brush_pigment_mix;
-            slider_row(
-                ui,
-                p,
-                loc.pick("光学颜料混色 (KM)", "Optical Pigment Mix (KM)"),
-                &format!("{:.0}%", pigment_mix * 100.0),
-                &mut pigment_mix,
-                0.0..=1.0,
-                |v| actions.push(StudioAction::SetBrushPigmentMix(v)),
-            );
-            if vm.brush_pigment_mix > 1e-4 {
-                let mut lum_preserve = vm.brush_pigment_luminance_preserve;
-                slider_row(
-                    ui,
-                    p,
-                    loc.pick("光学亮度保持", "Pigment Luminance"),
-                    &format!("{:.0}%", lum_preserve * 100.0),
-                    &mut lum_preserve,
-                    0.0..=1.0,
-                    |v| actions.push(StudioAction::SetBrushPigmentLuminancePreserve(v)),
-                );
-            }
+
             egui::CollapsingHeader::new(
-                RichText::new(loc.pick("水彩物理 (纸面扩散)", "Watercolor Physics"))
+                RichText::new(loc.pick("厚涂浮雕 (油画/刮刀)", "Impasto Relief"))
                     .size(10.5)
                     .color(p.accent),
             )
-            .default_open(
-                vm.tool == ActiveTool::Watercolor
-                    || vm.brush_water_amount > 1e-4
-                    || vm.brush_water_diffusion > 1e-4
-                    || vm.brush_granulation > 1e-4
-                    || vm.brush_backrun_strength > 1e-4,
-            )
+            .default_open(vm.brush_impasto_depth > 1e-4 || vm.brush_impasto_gloss > 1e-4)
             .show(ui, |ui| {
-                let mut water_amount = vm.brush_water_amount;
+                let mut depth = vm.brush_impasto_depth;
                 slider_row(
                     ui,
                     p,
-                    loc.pick("含水量", "Water Amount"),
-                    &format!("{:.0}%", water_amount * 100.0),
-                    &mut water_amount,
+                    loc.pick("厚涂堆积", "Impasto Depth"),
+                    &format!("{:.0}%", depth * 100.0),
+                    &mut depth,
                     0.0..=1.0,
-                    |v| actions.push(StudioAction::SetBrushWaterAmount(v)),
+                    |v| actions.push(StudioAction::SetBrushImpastoDepth(v)),
                 );
-                let mut water_diffusion = vm.brush_water_diffusion;
+                let mut gloss = vm.brush_impasto_gloss;
                 slider_row(
                     ui,
                     p,
-                    loc.pick("纸面扩散", "Water Diffusion"),
-                    &format!("{:.0}%", water_diffusion * 100.0),
-                    &mut water_diffusion,
+                    loc.pick("颜料光泽", "Paint Gloss"),
+                    &format!("{:.0}%", gloss * 100.0),
+                    &mut gloss,
                     0.0..=1.0,
-                    |v| actions.push(StudioAction::SetBrushWaterDiffusion(v)),
-                );
-                let mut granulation = vm.brush_granulation;
-                slider_row(
-                    ui,
-                    p,
-                    loc.pick("纸纹沉淀", "Paper Granulation"),
-                    &format!("{:.0}%", granulation * 100.0),
-                    &mut granulation,
-                    0.0..=1.0,
-                    |v| actions.push(StudioAction::SetBrushGranulation(v)),
-                );
-                let mut backrun = vm.brush_backrun_strength;
-                slider_row(
-                    ui,
-                    p,
-                    loc.pick("水痕回流", "Backrun / Water Ring"),
-                    &format!("{:.0}%", backrun * 100.0),
-                    &mut backrun,
-                    0.0..=1.0,
-                    |v| actions.push(StudioAction::SetBrushBackrunStrength(v)),
+                    |v| actions.push(StudioAction::SetBrushImpastoGloss(v)),
                 );
             });
-        }
 
-        egui::CollapsingHeader::new(
-            RichText::new(loc.pick("厚涂浮雕 (油画/刮刀)", "Impasto Relief"))
-                .size(10.5)
-                .color(p.accent),
-        )
-        .default_open(vm.brush_impasto_depth > 1e-4 || vm.brush_impasto_gloss > 1e-4)
-        .show(ui, |ui| {
-            let mut depth = vm.brush_impasto_depth;
-            slider_row(
-                ui,
-                p,
-                loc.pick("厚涂堆积", "Impasto Depth"),
-                &format!("{:.0}%", depth * 100.0),
-                &mut depth,
-                0.0..=1.0,
-                |v| actions.push(StudioAction::SetBrushImpastoDepth(v)),
-            );
-            let mut gloss = vm.brush_impasto_gloss;
-            slider_row(
-                ui,
-                p,
-                loc.pick("颜料光泽", "Paint Gloss"),
-                &format!("{:.0}%", gloss * 100.0),
-                &mut gloss,
-                0.0..=1.0,
-                |v| actions.push(StudioAction::SetBrushImpastoGloss(v)),
-            );
-        });
+            let color_dyn_open = vm.brush_hue_jitter > 1e-4
+                || vm.brush_saturation_jitter > 1e-4
+                || vm.brush_lightness_jitter > 1e-4
+                || vm.brush_fg_bg_jitter > 1e-4
+                || vm.brush_color_pressure_shift.abs() > 1e-4
+                || vm.brush_color_velocity_shift.abs() > 1e-4;
+            egui::CollapsingHeader::new(
+                RichText::new(loc.pick("色彩动力学", "Color Dynamics"))
+                    .size(10.5)
+                    .color(p.accent),
+            )
+            .default_open(color_dyn_open)
+            .show(ui, |ui| {
+                let mut hue_jitter = vm.brush_hue_jitter;
+                slider_row(
+                    ui,
+                    p,
+                    loc.pick("色相抖动", "Hue Jitter"),
+                    &format!("{:.0}%", hue_jitter * 100.0),
+                    &mut hue_jitter,
+                    0.0..=1.0,
+                    |v| actions.push(StudioAction::SetBrushHueJitter(v)),
+                );
+                let mut sat_jitter = vm.brush_saturation_jitter;
+                slider_row(
+                    ui,
+                    p,
+                    loc.pick("饱和度抖动", "Saturation Jitter"),
+                    &format!("{:.0}%", sat_jitter * 100.0),
+                    &mut sat_jitter,
+                    0.0..=1.0,
+                    |v| actions.push(StudioAction::SetBrushSaturationJitter(v)),
+                );
+                let mut lit_jitter = vm.brush_lightness_jitter;
+                slider_row(
+                    ui,
+                    p,
+                    loc.pick("明度抖动", "Lightness Jitter"),
+                    &format!("{:.0}%", lit_jitter * 100.0),
+                    &mut lit_jitter,
+                    0.0..=1.0,
+                    |v| actions.push(StudioAction::SetBrushLightnessJitter(v)),
+                );
+                let mut fg_bg = vm.brush_fg_bg_jitter;
+                slider_row(
+                    ui,
+                    p,
+                    loc.pick("前背景色抖动", "FG/BG Mix Jitter"),
+                    &format!("{:.0}%", fg_bg * 100.0),
+                    &mut fg_bg,
+                    0.0..=1.0,
+                    |v| actions.push(StudioAction::SetBrushFgBgJitter(v)),
+                );
+                let mut p_shift = vm.brush_color_pressure_shift;
+                slider_row(
+                    ui,
+                    p,
+                    loc.pick("压感色彩偏移", "Pressure Color Shift"),
+                    &format!("{:+.0}%", p_shift * 100.0),
+                    &mut p_shift,
+                    -1.0..=1.0,
+                    |v| actions.push(StudioAction::SetBrushColorPressureShift(v)),
+                );
+                let mut v_shift = vm.brush_color_velocity_shift;
+                slider_row(
+                    ui,
+                    p,
+                    loc.pick("速度色彩偏移", "Velocity Color Shift"),
+                    &format!("{:+.0}%", v_shift * 100.0),
+                    &mut v_shift,
+                    -1.0..=1.0,
+                    |v| actions.push(StudioAction::SetBrushColorVelocityShift(v)),
+                );
+            });
 
-        let color_dyn_open = vm.brush_hue_jitter > 1e-4
-            || vm.brush_saturation_jitter > 1e-4
-            || vm.brush_lightness_jitter > 1e-4
-            || vm.brush_fg_bg_jitter > 1e-4
-            || vm.brush_color_pressure_shift.abs() > 1e-4
-            || vm.brush_color_velocity_shift.abs() > 1e-4;
-        egui::CollapsingHeader::new(
-            RichText::new(loc.pick("色彩动力学", "Color Dynamics"))
-                .size(10.5)
-                .color(p.accent),
-        )
-        .default_open(color_dyn_open)
-        .show(ui, |ui| {
-            let mut hue_jitter = vm.brush_hue_jitter;
-            slider_row(
-                ui,
-                p,
-                loc.pick("色相抖动", "Hue Jitter"),
-                &format!("{:.0}%", hue_jitter * 100.0),
-                &mut hue_jitter,
-                0.0..=1.0,
-                |v| actions.push(StudioAction::SetBrushHueJitter(v)),
-            );
-            let mut sat_jitter = vm.brush_saturation_jitter;
-            slider_row(
-                ui,
-                p,
-                loc.pick("饱和度抖动", "Saturation Jitter"),
-                &format!("{:.0}%", sat_jitter * 100.0),
-                &mut sat_jitter,
-                0.0..=1.0,
-                |v| actions.push(StudioAction::SetBrushSaturationJitter(v)),
-            );
-            let mut lit_jitter = vm.brush_lightness_jitter;
-            slider_row(
-                ui,
-                p,
-                loc.pick("明度抖动", "Lightness Jitter"),
-                &format!("{:.0}%", lit_jitter * 100.0),
-                &mut lit_jitter,
-                0.0..=1.0,
-                |v| actions.push(StudioAction::SetBrushLightnessJitter(v)),
-            );
-            let mut fg_bg = vm.brush_fg_bg_jitter;
-            slider_row(
-                ui,
-                p,
-                loc.pick("前背景色抖动", "FG/BG Mix Jitter"),
-                &format!("{:.0}%", fg_bg * 100.0),
-                &mut fg_bg,
-                0.0..=1.0,
-                |v| actions.push(StudioAction::SetBrushFgBgJitter(v)),
-            );
-            let mut p_shift = vm.brush_color_pressure_shift;
-            slider_row(
-                ui,
-                p,
-                loc.pick("压感色彩偏移", "Pressure Color Shift"),
-                &format!("{:+.0}%", p_shift * 100.0),
-                &mut p_shift,
-                -1.0..=1.0,
-                |v| actions.push(StudioAction::SetBrushColorPressureShift(v)),
-            );
-            let mut v_shift = vm.brush_color_velocity_shift;
-            slider_row(
-                ui,
-                p,
-                loc.pick("速度色彩偏移", "Velocity Color Shift"),
-                &format!("{:+.0}%", v_shift * 100.0),
-                &mut v_shift,
-                -1.0..=1.0,
-                |v| actions.push(StudioAction::SetBrushColorVelocityShift(v)),
-            );
-        });
-
-        let dual_brush_open = vm.brush_dual_tip_id.is_some() && vm.brush_dual_tip_strength > 1e-4;
-        egui::CollapsingHeader::new(
-            RichText::new(loc.pick("双笔刷", "Dual Brush"))
-                .size(10.5)
-                .color(p.accent),
-        )
-        .default_open(dual_brush_open)
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new(loc.pick("副笔尖", "Secondary Tip"))
-                    .size(10.0)
-                    .color(p.text_muted),
-            );
-            let builtin_dual_tips: [(Option<&str>, &str, &str); 5] = [
-                (None, "无", "None"),
-                (Some("bristle"), "刚毛", "Bristle"),
-                (Some("flat_bristle"), "平头刚毛", "Flat Bristle"),
-                (Some("speckle"), "星散斑点", "Speckle"),
-                (Some("charcoal_rough"), "粗糙炭笔", "Charcoal Rough"),
-            ];
-            let selected_dual_label = match vm.brush_dual_tip_id.as_deref() {
-                None => loc.pick("无", "None").to_owned(),
-                Some(id) => {
-                    if let Some((_, zh, en)) = builtin_dual_tips
-                        .iter()
-                        .find(|(opt, _, _)| *opt == Some(id))
-                    {
-                        loc.pick(zh, en).to_owned()
-                    } else if let Some(custom) = vm.custom_tips.iter().find(|t| t.id == id) {
-                        custom.name.clone()
-                    } else {
-                        id.to_owned()
+            let dual_brush_open =
+                vm.brush_dual_tip_id.is_some() && vm.brush_dual_tip_strength > 1e-4;
+            egui::CollapsingHeader::new(
+                RichText::new(loc.pick("双笔刷", "Dual Brush"))
+                    .size(10.5)
+                    .color(p.accent),
+            )
+            .default_open(dual_brush_open)
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(loc.pick("副笔尖", "Secondary Tip"))
+                        .size(10.0)
+                        .color(p.text_muted),
+                );
+                let builtin_dual_tips: [(Option<&str>, &str, &str); 5] = [
+                    (None, "无", "None"),
+                    (Some("bristle"), "刚毛", "Bristle"),
+                    (Some("flat_bristle"), "平头刚毛", "Flat Bristle"),
+                    (Some("speckle"), "星散斑点", "Speckle"),
+                    (Some("charcoal_rough"), "粗糙炭笔", "Charcoal Rough"),
+                ];
+                let selected_dual_label = match vm.brush_dual_tip_id.as_deref() {
+                    None => loc.pick("无", "None").to_owned(),
+                    Some(id) => {
+                        if let Some((_, zh, en)) = builtin_dual_tips
+                            .iter()
+                            .find(|(opt, _, _)| *opt == Some(id))
+                        {
+                            loc.pick(zh, en).to_owned()
+                        } else if let Some(custom) = vm.custom_tips.iter().find(|t| t.id == id) {
+                            custom.name.clone()
+                        } else {
+                            id.to_owned()
+                        }
                     }
-                }
-            };
-            egui::ComboBox::from_id_salt("dual_brush_tip_combo")
-                .width((ui.available_width() - 4.0).max(110.0))
-                .selected_text(RichText::new(selected_dual_label).size(10.0))
-                .show_ui(ui, |ui| {
-                    for (id_opt, zh, en) in builtin_dual_tips {
-                        let active = vm.brush_dual_tip_id.as_deref() == id_opt;
+                };
+                egui::ComboBox::from_id_salt("dual_brush_tip_combo")
+                    .width((ui.available_width() - 4.0).max(110.0))
+                    .selected_text(RichText::new(selected_dual_label).size(10.0))
+                    .show_ui(ui, |ui| {
+                        for (id_opt, zh, en) in builtin_dual_tips {
+                            let active = vm.brush_dual_tip_id.as_deref() == id_opt;
+                            if ui
+                                .selectable_label(
+                                    active,
+                                    RichText::new(loc.pick(zh, en)).size(10.0),
+                                )
+                                .clicked()
+                            {
+                                actions.push(StudioAction::SetBrushDualTipId(
+                                    id_opt.map(str::to_owned),
+                                ));
+                            }
+                        }
+                        for tip in &vm.custom_tips {
+                            if builtin_dual_tips
+                                .iter()
+                                .any(|(opt, _, _)| *opt == Some(tip.id.as_str()))
+                            {
+                                continue;
+                            }
+                            let active = vm.brush_dual_tip_id.as_deref() == Some(tip.id.as_str());
+                            if ui
+                                .selectable_label(active, RichText::new(&tip.name).size(10.0))
+                                .clicked()
+                            {
+                                actions.push(StudioAction::SetBrushDualTipId(Some(tip.id.clone())));
+                            }
+                        }
+                        if let Some(active_id) = vm.brush_dual_tip_id.as_deref() {
+                            let known_builtin = builtin_dual_tips
+                                .iter()
+                                .any(|(opt, _, _)| *opt == Some(active_id));
+                            let known_custom = vm.custom_tips.iter().any(|t| t.id == active_id);
+                            if !known_builtin && !known_custom {
+                                let _ =
+                                    ui.selectable_label(true, RichText::new(active_id).size(10.0));
+                            }
+                        }
+                    });
+                ui.label(
+                    RichText::new(loc.pick("混合模式", "Blend Mode"))
+                        .size(10.0)
+                        .color(p.text_muted),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+                    for (mode, zh, en) in [
+                        (DualBrushBlendMode::Multiply, "正片叠底", "Multiply"),
+                        (DualBrushBlendMode::Subtract, "减去", "Subtract"),
+                        (DualBrushBlendMode::Min, "取暗", "Min"),
+                        (DualBrushBlendMode::Overlay, "叠加", "Overlay"),
+                    ] {
+                        let active = vm.brush_dual_tip_blend == mode;
                         if ui
                             .selectable_label(active, RichText::new(loc.pick(zh, en)).size(10.0))
                             .clicked()
                         {
-                            actions
-                                .push(StudioAction::SetBrushDualTipId(id_opt.map(str::to_owned)));
-                        }
-                    }
-                    for tip in &vm.custom_tips {
-                        if builtin_dual_tips
-                            .iter()
-                            .any(|(opt, _, _)| *opt == Some(tip.id.as_str()))
-                        {
-                            continue;
-                        }
-                        let active = vm.brush_dual_tip_id.as_deref() == Some(tip.id.as_str());
-                        if ui
-                            .selectable_label(active, RichText::new(&tip.name).size(10.0))
-                            .clicked()
-                        {
-                            actions.push(StudioAction::SetBrushDualTipId(Some(tip.id.clone())));
-                        }
-                    }
-                    if let Some(active_id) = vm.brush_dual_tip_id.as_deref() {
-                        let known_builtin = builtin_dual_tips
-                            .iter()
-                            .any(|(opt, _, _)| *opt == Some(active_id));
-                        let known_custom = vm.custom_tips.iter().any(|t| t.id == active_id);
-                        if !known_builtin && !known_custom {
-                            let _ = ui.selectable_label(true, RichText::new(active_id).size(10.0));
+                            actions.push(StudioAction::SetBrushDualTipBlend(mode));
                         }
                     }
                 });
-            ui.label(
-                RichText::new(loc.pick("混合模式", "Blend Mode"))
-                    .size(10.0)
-                    .color(p.text_muted),
-            );
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
-                for (mode, zh, en) in [
-                    (DualBrushBlendMode::Multiply, "正片叠底", "Multiply"),
-                    (DualBrushBlendMode::Subtract, "减去", "Subtract"),
-                    (DualBrushBlendMode::Min, "取暗", "Min"),
-                    (DualBrushBlendMode::Overlay, "叠加", "Overlay"),
-                ] {
-                    let active = vm.brush_dual_tip_blend == mode;
-                    if ui
-                        .selectable_label(active, RichText::new(loc.pick(zh, en)).size(10.0))
-                        .clicked()
-                    {
-                        actions.push(StudioAction::SetBrushDualTipBlend(mode));
-                    }
-                }
+                let mut strength = vm.brush_dual_tip_strength;
+                slider_row(
+                    ui,
+                    p,
+                    loc.pick("双笔刷强度", "Dual Strength"),
+                    &format!("{:.0}%", strength * 100.0),
+                    &mut strength,
+                    0.0..=1.0,
+                    |v| actions.push(StudioAction::SetBrushDualTipStrength(v)),
+                );
+                let mut scale = vm.brush_dual_tip_scale;
+                slider_row(
+                    ui,
+                    p,
+                    loc.pick("副笔尖缩放", "Dual Scale"),
+                    &format!("{scale:.2}x"),
+                    &mut scale,
+                    0.1..=4.0,
+                    |v| actions.push(StudioAction::SetBrushDualTipScale(v)),
+                );
+                let mut scatter = vm.brush_dual_tip_scatter;
+                slider_row(
+                    ui,
+                    p,
+                    loc.pick("副笔尖散射", "Dual Scatter"),
+                    &format!("{:.0}%", scatter * 100.0),
+                    &mut scatter,
+                    0.0..=2.0,
+                    |v| actions.push(StudioAction::SetBrushDualTipScatter(v)),
+                );
+                let mut rot_deg = vm.brush_dual_tip_rotation.to_degrees().clamp(-180.0, 180.0);
+                slider_row(
+                    ui,
+                    p,
+                    loc.pick("副笔尖旋转", "Dual Rotation"),
+                    &format!("{rot_deg:.0}°"),
+                    &mut rot_deg,
+                    -180.0..=180.0,
+                    |deg| actions.push(StudioAction::SetBrushDualTipRotation(deg.to_radians())),
+                );
             });
-            let mut strength = vm.brush_dual_tip_strength;
-            slider_row(
-                ui,
-                p,
-                loc.pick("双笔刷强度", "Dual Strength"),
-                &format!("{:.0}%", strength * 100.0),
-                &mut strength,
-                0.0..=1.0,
-                |v| actions.push(StudioAction::SetBrushDualTipStrength(v)),
-            );
-            let mut scale = vm.brush_dual_tip_scale;
-            slider_row(
-                ui,
-                p,
-                loc.pick("副笔尖缩放", "Dual Scale"),
-                &format!("{scale:.2}x"),
-                &mut scale,
-                0.1..=4.0,
-                |v| actions.push(StudioAction::SetBrushDualTipScale(v)),
-            );
-            let mut scatter = vm.brush_dual_tip_scatter;
-            slider_row(
-                ui,
-                p,
-                loc.pick("副笔尖散射", "Dual Scatter"),
-                &format!("{:.0}%", scatter * 100.0),
-                &mut scatter,
-                0.0..=2.0,
-                |v| actions.push(StudioAction::SetBrushDualTipScatter(v)),
-            );
-            let mut rot_deg = vm.brush_dual_tip_rotation.to_degrees().clamp(-180.0, 180.0);
-            slider_row(
-                ui,
-                p,
-                loc.pick("副笔尖旋转", "Dual Rotation"),
-                &format!("{rot_deg:.0}°"),
-                &mut rot_deg,
-                -180.0..=180.0,
-                |deg| actions.push(StudioAction::SetBrushDualTipRotation(deg.to_radians())),
-            );
-        });
+        };
+        if vm.sai2_compact_brush_panel {
+            egui::CollapsingHeader::new(
+                RichText::new(loc.pick(
+                    "高级物理 / 色彩 / 双笔刷",
+                    "Advanced Physics, Color & Dual Brush",
+                ))
+                .size(10.5)
+                .color(p.text_muted),
+            )
+            .id_salt("brush_compact_advanced_physics")
+            .default_open(false)
+            .show(ui, render_advanced_media);
+        } else {
+            render_advanced_media(ui);
+        }
     }
 
     if vm.tool == ActiveTool::FloodFill {
@@ -3106,7 +3560,7 @@ fn render_brush_properties_section(
             loc.pick("区域扩张", "Expand"),
             &format!("{exp:+.0} px"),
             &mut exp,
-            -2.0..=6.0,
+            -16.0..=16.0,
             |v| actions.push(StudioAction::SetFillExpand(v.round() as i32)),
         );
         ui.horizontal_wrapped(|ui| {
@@ -3234,10 +3688,51 @@ fn render_brush_properties_section(
             12.0..=160.0,
             |v| actions.push(StudioAction::SetTextToolSize(v)),
         );
+    } else if vm.tool == ActiveTool::VectorIntersectionEraser {
+        ui.separator();
+        ui.label(loc.pick("矢量擦除", "Vector Erase"));
+        for (mode, zh, en) in [
+            (VectorEraseMode::UpToIntersection, "交点", "Intersection"),
+            (VectorEraseMode::Segment, "单段", "Segment"),
+            (VectorEraseMode::WholeStroke, "整条", "Whole Stroke"),
+        ] {
+            if ui
+                .selectable_label(vm.vector_erase_mode == mode, loc.pick(zh, en))
+                .clicked()
+            {
+                actions.push(StudioAction::SetVectorEraseMode(mode));
+            }
+        }
+    }
+
+    if vm.sai2_compact_brush_panel
+        && matches!(
+            vm.tool,
+            ActiveTool::Pen
+                | ActiveTool::Pencil
+                | ActiveTool::Marker
+                | ActiveTool::Watercolor
+                | ActiveTool::Airbrush
+        )
+    {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(loc.pick("笔刷纸纹", "Paper Texture"))
+                .size(10.5)
+                .color(p.accent),
+        );
+        render_paper_texture_controls(ui, p, loc, vm, actions);
     }
 
     ui.add_space(4.0);
-    let tex_header = if vm.brush_texture == BrushTextureKind::None {
+    let tex_header = if vm.active_custom_texture_id.is_some() {
+        let tex_name = vm
+            .active_custom_texture_id
+            .as_deref()
+            .and_then(|id| vm.custom_textures.iter().find(|t| t.id == id))
+            .map_or("", |t| t.name.as_str());
+        format!("{} · {}", loc.pick("笔刷纸纹", "Paper Texture"), tex_name)
+    } else if vm.brush_texture == BrushTextureKind::None {
         loc.pick("笔刷纸纹 / 材质", "Paper & Brush Texture")
             .to_owned()
     } else {
@@ -3247,50 +3742,14 @@ fn render_brush_properties_section(
             i18n::texture_label(loc, vm.brush_texture)
         )
     };
-    egui::CollapsingHeader::new(RichText::new(tex_header).size(11.0).color(p.text_muted))
-        .id_salt("brush_paper_texture_section")
-        .default_open(false)
-        .show(ui, |ui| {
-            let tex_cell_w = ((ui.available_width() - 6.0) * 0.5).max(84.0);
-            egui::Grid::new("brush_texture_grid")
-                .num_columns(2)
-                .spacing(Vec2::new(6.0, 5.0))
-                .show(ui, |ui| {
-                    for (idx, &tex) in BrushTextureKind::ALL.iter().enumerate() {
-                        let active = vm.brush_texture == tex;
-                        let btn = pill_button(
-                            RichText::new(i18n::texture_label(loc, tex))
-                                .size(10.5)
-                                .color(if active { p.accent } else { p.text_primary }),
-                            p,
-                            active,
-                        )
-                        .min_size(Vec2::new(tex_cell_w, 22.0));
-                        if ui.add(btn).clicked() {
-                            actions.push(StudioAction::SetBrushTexture(tex));
-                        }
-                        if idx % 2 == 1 {
-                            ui.end_row();
-                        }
-                    }
-                    if BrushTextureKind::ALL.len() % 2 == 1 {
-                        ui.end_row();
-                    }
-                });
-            if vm.brush_texture != BrushTextureKind::None {
-                ui.add_space(4.0);
-                let mut ts = vm.brush_texture_strength;
-                slider_row(
-                    ui,
-                    p,
-                    loc.pick("纹理凹凸强度", "Grain Depth"),
-                    &format!("{:.0}%", ts * 100.0),
-                    &mut ts,
-                    0.0..=1.0,
-                    |v| actions.push(StudioAction::SetBrushTextureStrength(v)),
-                );
-            }
-        });
+    if !vm.sai2_compact_brush_panel {
+        egui::CollapsingHeader::new(RichText::new(tex_header).size(11.0).color(p.text_muted))
+            .id_salt("brush_paper_texture_section")
+            .default_open(false)
+            .show(ui, |ui| {
+                render_paper_texture_controls(ui, p, loc, vm, actions);
+            });
+    }
 
     ui.add_space(8.0);
     render_global_pressure_section(ui, p, vm, state, actions);
@@ -3458,31 +3917,7 @@ fn render_brush_properties_section(
         });
 
         ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-            if ui
-                .button(RichText::new(loc.pick("存为自定义预设", "Save Preset")).size(10.5))
-                .clicked()
-            {
-                actions.push(StudioAction::SaveCustomBrushPreset);
-            }
-            if ui
-                .button(
-                    RichText::new(loc.pick("导出 .saierbrush", "Export .saierbrush")).size(10.5),
-                )
-                .clicked()
-            {
-                actions.push(StudioAction::ExportBrushPackage);
-            }
-            if ui
-                .button(
-                    RichText::new(loc.pick("导入 .saierbrush", "Import .saierbrush")).size(10.5),
-                )
-                .clicked()
-            {
-                actions.push(StudioAction::ImportBrushPackage);
-            }
-        });
+        render_brush_package_actions(ui, loc, actions);
     });
 
     if vm.tool.is_selection_tool() || vm.has_selection || vm.free_transform_active {
@@ -3572,6 +4007,24 @@ fn render_builtin_brush_groups(
 ) {
     type BrushEntry = (&'static str, &'static str, &'static str);
     let groups: &[(&str, &str, &[BrushEntry])] = &[
+        (
+            "SAI2 经典 8 笔",
+            "SAI2 Classic Pack",
+            &[
+                ("sai_gpen", "赛璐璐 G 笔", "Cel G-Pen"),
+                ("sai2_pencil", "SAI2 铅笔", "SAI2 Pencil"),
+                ("sai2_watercolor", "压感水彩", "Pressure Watercolor"),
+                (
+                    "sai_watercolor_blend",
+                    "柔边水彩混色笔",
+                    "Soft Blend Watercolor",
+                ),
+                ("sai2_marker", "SAI2 马克笔", "SAI2 Marker"),
+                ("sai2_airbrush", "SAI2 喷枪", "SAI2 Airbrush"),
+                ("sai2_blur", "SAI2 模糊笔", "SAI2 Blur"),
+                ("binary_pen", "二值笔", "Binary Pen"),
+            ],
+        ),
         (
             "起稿与线稿",
             "Sketch & Line Art",
@@ -4846,12 +5299,12 @@ fn render_layers_section(
         });
         // SAI2 Watercolor Edge + Paper Texture + Layer Mask + Folder Nesting Controls
         if !active.is_adjustment {
+            let doc = vm
+                .tabs
+                .get(vm.active_tab_index)
+                .map(|t| (t.id, t.document_generation));
             if active.ruler_spec.is_none() {
                 // Commit once on release: a layer property change rebuilds the composite.
-                let doc = vm
-                    .tabs
-                    .get(vm.active_tab_index)
-                    .map(|t| (t.id, t.document_generation));
                 let key = ui.make_persistent_id(("fringe", doc, active.id));
                 let mut fringe = ui
                     .data(|d| d.get_temp::<f32>(key))
@@ -4875,12 +5328,48 @@ fn render_layers_section(
                         });
                     }
                 }
+                if fringe > 0.001 || active.watercolor_fringe > 0.001 {
+                    let radius_key = ui.make_persistent_id(("fringe_radius", doc, active.id));
+                    let mut radius = ui
+                        .data(|d| d.get_temp::<f32>(radius_key))
+                        .unwrap_or(active.watercolor_fringe_radius);
+                    let (r_changed, r_response) = slider_row_response(
+                        ui,
+                        p,
+                        loc.pick("边缘宽度", "Edge Width"),
+                        &format!("{radius:.1} px"),
+                        &mut radius,
+                        1.0..=15.0,
+                    );
+                    if r_response.dragged() {
+                        ui.data_mut(|d| d.insert_temp(radius_key, radius));
+                    } else {
+                        ui.data_mut(|d| d.remove::<f32>(radius_key));
+                        if (r_changed || r_response.drag_stopped())
+                            && (radius - active.watercolor_fringe_radius).abs() > 1e-3
+                        {
+                            actions.push(StudioAction::SetLayerWatercolorFringeRadius {
+                                id: active.id,
+                                radius,
+                            });
+                        }
+                    }
+                }
             }
             let cur_paper_kind = active
                 .paper_texture
                 .as_ref()
                 .map_or("none", |t| t.kind.as_str());
-            let mut cur_paper_strength = active.paper_texture.as_ref().map_or(0.35, |t| t.strength);
+            let saved_paper_strength = active.paper_texture.as_ref().map_or(0.35, |t| t.strength);
+            let saved_paper_scale = active.paper_texture.as_ref().map_or(1.0, |t| t.scale);
+            let str_key = ui.make_persistent_id(("paper_str", doc, active.id));
+            let scale_key = ui.make_persistent_id(("paper_scale", doc, active.id));
+            let mut cur_paper_strength = ui
+                .data(|d| d.get_temp::<f32>(str_key))
+                .unwrap_or(saved_paper_strength);
+            let mut cur_paper_scale = ui
+                .data(|d| d.get_temp::<f32>(scale_key))
+                .unwrap_or(saved_paper_scale);
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(loc.pick("画纸质感", "Paper")).size(10.5));
                 for (kind_id, zh, en) in [
@@ -4899,7 +5388,7 @@ fn render_layers_section(
                         } else {
                             Some(saier_scene::LayerPaperTexture {
                                 kind: kind_id.to_owned(),
-                                scale: 1.0,
+                                scale: cur_paper_scale,
                                 strength: cur_paper_strength.max(0.25),
                             })
                         };
@@ -4911,24 +5400,56 @@ fn render_layers_section(
                 }
             });
             if cur_paper_kind != "none" && !cur_paper_kind.is_empty() {
-                slider_row(
+                let (s_changed, s_response) = slider_row_response(
                     ui,
                     p,
                     loc.pick("纸纹强度", "Paper Str"),
                     &format!("{:.0}%", cur_paper_strength * 100.0),
                     &mut cur_paper_strength,
                     0.0..=1.0,
-                    |v| {
+                );
+                if s_response.dragged() {
+                    ui.data_mut(|d| d.insert_temp(str_key, cur_paper_strength));
+                } else {
+                    ui.data_mut(|d| d.remove::<f32>(str_key));
+                    if (s_changed || s_response.drag_stopped())
+                        && (cur_paper_strength - saved_paper_strength).abs() > 1e-3
+                    {
                         actions.push(StudioAction::SetLayerPaperTexture {
                             id: active.id,
                             texture: Some(saier_scene::LayerPaperTexture {
                                 kind: cur_paper_kind.to_owned(),
-                                scale: 1.0,
-                                strength: v,
+                                scale: cur_paper_scale,
+                                strength: cur_paper_strength,
                             }),
-                        })
-                    },
+                        });
+                    }
+                }
+                let (sc_changed, sc_response) = slider_row_response(
+                    ui,
+                    p,
+                    loc.pick("纸纹缩放", "Paper Scale"),
+                    &format!("{:.0}%", cur_paper_scale * 100.0),
+                    &mut cur_paper_scale,
+                    saier_scene::MIN_LAYER_PAPER_SCALE..=saier_scene::MAX_LAYER_PAPER_SCALE,
                 );
+                if sc_response.dragged() {
+                    ui.data_mut(|d| d.insert_temp(scale_key, cur_paper_scale));
+                } else {
+                    ui.data_mut(|d| d.remove::<f32>(scale_key));
+                    if (sc_changed || sc_response.drag_stopped())
+                        && (cur_paper_scale - saved_paper_scale).abs() > 1e-3
+                    {
+                        actions.push(StudioAction::SetLayerPaperTexture {
+                            id: active.id,
+                            texture: Some(saier_scene::LayerPaperTexture {
+                                kind: cur_paper_kind.to_owned(),
+                                scale: cur_paper_scale,
+                                strength: cur_paper_strength,
+                            }),
+                        });
+                    }
+                }
             }
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 3.0);
@@ -5288,7 +5809,7 @@ fn render_layers_section(
                 {
                     actions.push(StudioAction::RasterizeVectorLayer(active.id));
                 }
-                if !vm.vector_curve_preview_screen.is_empty()
+                if vm.has_active_vector_curve
                     && matches!(vm.tool, ActiveTool::VectorCurve | ActiveTool::VectorLine)
                     && ui
                         .small_button(loc.pick("确认路径 (Enter)", "Commit Path"))
@@ -5298,6 +5819,13 @@ fn render_layers_section(
                 }
                 if !vm.selected_vector_stroke_ids.is_empty() || vm.selected_vector_anchor.is_some()
                 {
+                    if let Some(width) = vm.selected_vector_stroke_width {
+                        ui.label(format!(
+                            "{}: {:.1} px",
+                            loc.pick("选中线宽", "Selected Width"),
+                            width
+                        ));
+                    }
                     if ui
                         .small_button(loc.pick("改选中线色", "Color Selected"))
                         .clicked()
@@ -5313,19 +5841,29 @@ fn render_layers_section(
                         ));
                     }
                     if ui
-                        .small_button(loc.pick("应用当前笔刷", "Apply Brush"))
+                        .small_button(loc.pick("删除选中路径", "Delete Selected"))
                         .clicked()
                     {
-                        actions.push(StudioAction::SetSelectedVectorStrokesBrushPreset(
-                            match vm.tool {
-                                ActiveTool::Pencil => "pencil",
-                                ActiveTool::Marker => "marker",
-                                ActiveTool::Airbrush => "airbrush",
-                                _ => "pen",
-                            }
-                            .to_owned(),
-                        ));
+                        actions.push(StudioAction::DeleteSelectedVectorStrokes);
                     }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(loc.pick("路径笔刷", "Stroke Brush"));
+                        for (preset_id, zh, en) in [
+                            ("pen", "钢笔", "Pen"),
+                            ("pencil", "铅笔", "Pencil"),
+                            ("marker", "马克笔", "Marker"),
+                            ("airbrush", "喷枪", "Airbrush"),
+                            ("binary_pen", "二值笔", "Binary"),
+                        ] {
+                            let is_current =
+                                vm.selected_vector_stroke_preset.as_deref() == Some(preset_id);
+                            if ui.selectable_label(is_current, loc.pick(zh, en)).clicked() {
+                                actions.push(StudioAction::SetSelectedVectorStrokesBrushPreset(
+                                    preset_id.to_owned(),
+                                ));
+                            }
+                        }
+                    });
                 }
                 if vm.selected_vector_anchor.is_some() {
                     let corner_lbl = match vm.selected_vector_anchor_corner {
@@ -6582,7 +7120,11 @@ fn draw_canvas_hud_badge(
     vm: &StudioViewModel,
     canvas_rect: Rect,
 ) {
-    let Some(text) = &vm.canvas_hud_badge else {
+    let Some(text) = vm
+        .canvas_hud_badge
+        .as_ref()
+        .or(vm.spring_loaded_label.as_ref())
+    else {
         return;
     };
     if !canvas_rect.is_positive() {
@@ -7996,7 +8538,9 @@ fn render_actions_popover(
                         .button(loc.pick("导出 PSD...", "Export .psd..."))
                         .clicked()
                     {
-                        if let Some(path) = pick_save_file(
+                        if !vm.psd_export_warnings.is_empty() {
+                            state.pending_psd_export_confirm = true;
+                        } else if let Some(path) = pick_save_file(
                             loc.pick("导出 Adobe PSD", "Export Adobe PSD"),
                             "artwork.psd",
                             &["psd"],
@@ -10711,48 +11255,109 @@ fn render_autosave_banner(
     p: &ThemePalette,
     vm: &StudioViewModel,
     actions: &mut Vec<StudioAction>,
-) {
-    let loc = vm.locale;
+    top_y: f32,
+) -> f32 {
     let screen = ctx.content_rect();
     Area::new(Id::unique("saier_autosave_banner"))
         .order(Order::Foreground)
         .constrain_to(screen)
-        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 68.0))
+        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, top_y))
         .show(ctx, |ui| {
-            floating_pill_frame(p, (12, 8), 10).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(loc.pick(
-                            "检测到上次未保存的自动恢复快照",
-                            "Unsaved autosave recovery found",
-                        ))
-                        .size(11.5)
-                        .color(p.text_primary),
-                    );
-                    if DialogButtonOrder::current().primary_on_right() {
-                        if ui.button(loc.pick("丢弃", "Discard")).clicked() {
-                            actions.push(StudioAction::DiscardAutosave);
-                        }
-                        if ui
-                            .button(RichText::new(loc.pick("恢复工程", "Restore")).strong())
-                            .clicked()
-                        {
-                            actions.push(StudioAction::RestoreAutosave);
-                        }
-                    } else {
-                        if ui
-                            .button(RichText::new(loc.pick("恢复工程", "Restore")).strong())
-                            .clicked()
-                        {
-                            actions.push(StudioAction::RestoreAutosave);
-                        }
-                        if ui.button(loc.pick("丢弃", "Discard")).clicked() {
-                            actions.push(StudioAction::DiscardAutosave);
-                        }
-                    }
+            floating_pill_frame(p, (12, 8), 10)
+                .show(ui, |ui| render_recovery_items(ui, vm, actions));
+        })
+        .response
+        .rect
+        .bottom()
+        - screen.top()
+        + 8.0
+}
+
+pub(crate) fn render_recovery_items(
+    ui: &mut egui::Ui,
+    vm: &StudioViewModel,
+    actions: &mut Vec<StudioAction>,
+) {
+    let loc = vm.locale;
+    let many = vm.recovery_items.len() > 1;
+    let buttons = |ui: &mut egui::Ui, actions: &mut Vec<StudioAction>, id: Option<&String>| {
+        let all = many && id.is_none();
+        let primary_right = DialogButtonOrder::current().primary_on_right();
+        for restore in [!primary_right, primary_right] {
+            let label = match (restore, all) {
+                (true, true) => loc.pick("全部恢复", "Restore All"),
+                (true, false) => loc.pick("恢复", "Restore"),
+                (false, true) => loc.pick("全部丢弃", "Discard All"),
+                (false, false) => loc.pick("丢弃", "Discard"),
+            };
+            if ui.button(label).clicked() {
+                actions.push(match (restore, id) {
+                    (true, Some(id)) => StudioAction::RestoreRecoveryItem(id.clone()),
+                    (false, Some(id)) => StudioAction::DiscardRecoveryItem(id.clone()),
+                    (true, None) if many => StudioAction::RestoreAllRecoveryItems,
+                    (true, None) => StudioAction::RestoreAutosave,
+                    (false, None) => StudioAction::DiscardAutosave,
                 });
-            });
+                if restore && vm.active_popover == ActivePopover::Welcome {
+                    actions.push(StudioAction::ClosePopovers);
+                }
+            }
+        }
+    };
+    if many {
+        ui.horizontal(|ui| {
+            ui.strong(format!(
+                "{} ({})",
+                loc.pick("恢复草稿", "Recover drafts"),
+                vm.recovery_items.len()
+            ));
+            buttons(ui, actions, None);
         });
+        ui.separator();
+    }
+    let mut rows = |ui: &mut egui::Ui| {
+        for item in &vm.recovery_items {
+            ui.push_id(&item.id, |ui| {
+                ui.horizontal(|ui| {
+                    let size = if item.canvas_width > 0 && item.canvas_height > 0 {
+                        format!("{}×{}", item.canvas_width, item.canvas_height)
+                    } else {
+                        String::new()
+                    };
+                    let path = item.original_path.as_deref().unwrap_or_default();
+                    let tooltip = format!("{} {} {}", item.title, path, size);
+                    let shorten = |s: &str, n| {
+                        let len = s.chars().count();
+                        if len > n {
+                            format!("…{}", s.chars().skip(len - n).collect::<String>())
+                        } else {
+                            s.to_owned()
+                        }
+                    };
+                    ui.strong(shorten(&item.title, 22)).on_hover_text(&tooltip);
+                    if many && !size.is_empty() {
+                        ui.small(size);
+                    }
+                    if !path.is_empty() {
+                        ui.small(shorten(path, 28)).on_hover_text(tooltip);
+                    }
+                    buttons(ui, actions, Some(&item.id));
+                })
+            });
+        }
+    };
+    if vm.recovery_items.is_empty() && vm.autosave_available {
+        ui.horizontal(|ui| {
+            ui.label(loc.pick("发现未保存的草稿", "Unsaved draft found"));
+            buttons(ui, actions, None);
+        });
+    } else if vm.recovery_items.len() > 5 {
+        egui::ScrollArea::vertical()
+            .max_height(130.0)
+            .show(ui, rows);
+    } else {
+        rows(ui);
+    }
 }
 
 fn render_crash_recovery_banner(
@@ -10760,10 +11365,10 @@ fn render_crash_recovery_banner(
     p: &ThemePalette,
     vm: &StudioViewModel,
     actions: &mut Vec<StudioAction>,
-) {
+    top_y: f32,
+) -> f32 {
     let loc = vm.locale;
     let screen = ctx.content_rect();
-    let top_y = if vm.autosave_available { 114.0 } else { 68.0 };
     Area::new(Id::unique("saier_crash_recovery_banner"))
         .order(Order::Foreground)
         .constrain_to(screen)
@@ -10804,7 +11409,12 @@ fn render_crash_recovery_banner(
                     }
                 });
             });
-        });
+        })
+        .response
+        .rect
+        .bottom()
+        - screen.top()
+        + 8.0
 }
 
 fn render_external_conflict_banner(
@@ -10812,19 +11422,13 @@ fn render_external_conflict_banner(
     p: &ThemePalette,
     vm: &StudioViewModel,
     actions: &mut Vec<StudioAction>,
+    top_y: f32,
 ) {
     let Some(ref conflict_path) = vm.external_conflict_path else {
         return;
     };
     let loc = vm.locale;
     let screen = ctx.content_rect();
-    let mut top_y = 68.0_f32;
-    if vm.autosave_available {
-        top_y += 46.0;
-    }
-    if vm.pending_crash_summary.is_some() {
-        top_y += 46.0;
-    }
     let file_name = std::path::Path::new(conflict_path)
         .file_name()
         .and_then(|s| s.to_str())
@@ -11020,9 +11624,129 @@ fn render_close_tab_confirm_modal(
         });
 }
 
+fn render_psd_export_confirm_modal(
+    ctx: &egui::Context,
+    p: &ThemePalette,
+    vm: &StudioViewModel,
+    state: &mut UiRuntimeState,
+    actions: &mut Vec<StudioAction>,
+) -> Option<egui::Rect> {
+    let loc = vm.locale;
+    let inner = egui::Window::new(loc.pick("导出 PSD 兼容性提示", "PSD Export Compatibility Notice"))
+        .order(Order::Foreground)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.set_min_width(340.0);
+            ui.set_max_width(460.0);
+            ui.label(
+                RichText::new(loc.pick(
+                    "以下可编辑图层组将在导出 PSD 时被栅格化合并；其中的隐藏子图层无法恢复，确定继续导出吗？",
+                    "The following editable groups will be flattened to a single raster layer on PSD export (hidden children cannot be recovered). Continue exporting?",
+                ))
+                .size(12.0)
+                .color(p.text_primary),
+            );
+            ui.add_space(6.0);
+            let max_scroll_h = (ctx.content_rect().height() - 200.0).clamp(100.0, 320.0);
+            egui::ScrollArea::vertical()
+                .id_salt("psd_export_warnings_scroll")
+                .max_height(max_scroll_h)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for line in &vm.psd_export_warnings {
+                        ui.label(RichText::new(format!("• {line}")).size(11.0).color(p.danger));
+                    }
+                });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let confirm_btn = egui::Button::new(
+                    RichText::new(loc.pick("继续导出 PSD", "Export PSD"))
+                        .strong()
+                        .color(p.on_accent),
+                )
+                .fill(p.accent);
+                let cancel_btn = egui::Button::new(loc.pick("取消", "Cancel"));
+
+                let mut confirm_clicked = false;
+                let mut cancel_clicked = false;
+                if DialogButtonOrder::current().primary_on_right() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        confirm_clicked = ui.add(confirm_btn).clicked();
+                        cancel_clicked = ui.add(cancel_btn).clicked();
+                    });
+                } else {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        cancel_clicked = ui.add(cancel_btn).clicked();
+                        confirm_clicked = ui.add(confirm_btn).clicked();
+                    });
+                }
+                if cancel_clicked {
+                    state.pending_psd_export_confirm = false;
+                } else if confirm_clicked {
+                    state.pending_psd_export_confirm = false;
+                    if let Some(path) = pick_save_file(
+                        loc.pick("导出 Adobe PSD", "Export Adobe PSD"),
+                        "artwork.psd",
+                        &["psd"],
+                    ) {
+                        actions.push(StudioAction::ExportPsdTo(path));
+                    }
+                }
+            });
+        });
+    inner.map(|r| r.response.rect)
+}
+
 #[cfg(test)]
 mod tests {
     use super::compute_dock_slot_heights;
+
+    #[test]
+    fn psd_export_confirm_modal_constrains_long_warning_lists() {
+        let ctx = egui::Context::default();
+        let ctrl = saier_studio::controller::StudioController::new();
+        let mut vm = ctrl.view_model();
+        vm.psd_export_warnings = (0..40)
+            .map(|i| {
+                format!(
+                    "Group 'FX {i}' has watercolor fringe / paper texture ({i} hidden child omitted)."
+                )
+            })
+            .collect();
+        let palette = crate::ui_kit::ThemePalette::from_spec(&vm.active_theme);
+        let mut state = super::UiRuntimeState {
+            pending_psd_export_confirm: true,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 480.0),
+            )),
+            ..Default::default()
+        };
+        let mut modal_rect = None;
+        let mut full_output = ctx.run_ui(raw_input, |ui| {
+            modal_rect = super::render_psd_export_confirm_modal(
+                ui.ctx(),
+                &palette,
+                &vm,
+                &mut state,
+                &mut actions,
+            );
+        });
+        full_output.textures_delta.clear();
+        let rect = modal_rect.expect("PSD export confirmation modal should have laid out");
+        assert!(
+            rect.height() <= 460.0 && rect.height() <= 680.0,
+            "PSD export confirmation modal must stay bounded within small viewports (got {})",
+            rect.height()
+        );
+    }
 
     #[test]
     fn dock_slot_heights_split_and_clamp_properly() {

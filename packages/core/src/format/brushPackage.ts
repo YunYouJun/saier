@@ -181,7 +181,9 @@ export function createBrushPackage(
   const first = clonedPresets[0]!
   const name = options.name?.trim() || first.name
   const packageId = options.packageId?.trim() || slugify(name)
-  const license = options.license ?? first.license ?? 'CC0-1.0'
+  const allSameLicense = first.license !== undefined
+    && clonedPresets.every(p => p.license === first.license)
+  const license = options.license ?? (allSameLicense ? first.license! : 'custom')
   const author = options.author ?? first.author
 
   const pkg: SaierBrushPackageV1 = {
@@ -274,7 +276,7 @@ export function parseBrushPackage(input: string | unknown): ParsedBrushPackage {
   }
 
   const licenseRaw = nonEmptyString(record.license) as BrushLicense | undefined
-  const license = licenseRaw && VALID_LICENSES.has(licenseRaw) ? licenseRaw : 'CC0-1.0'
+  const license = licenseRaw && VALID_LICENSES.has(licenseRaw) ? licenseRaw : 'custom'
   const author = parseAuthor(record.author)
   const pkg: SaierBrushPackageV1 = {
     format: SAIER_BRUSH_PACKAGE_FORMAT,
@@ -368,7 +370,9 @@ export function normalizeBrushPresetRecord(value: unknown): BrushPreset | undefi
 
   const id = nonEmptyString(record.id)
   const name = nonEmptyString(record.name)
-  const engine = nonEmptyString(record.engine) ?? 'simple'
+  const rawEngine = nonEmptyString(record.engine) ?? 'simple'
+  const isLegacyBlurEngine = rawEngine.toLowerCase() === 'blur'
+  const engine = isLegacyBlurEngine ? 'smudge' : rawEngine
   const tipId = nonEmptyString(record.tipId) ?? 'round-hard'
   const size = finiteNumber(record.size)
   const opacity = finiteNumber(record.opacity)
@@ -390,9 +394,22 @@ export function normalizeBrushPresetRecord(value: unknown): BrushPreset | undefi
     hardness: clamp01(hardness),
   }
 
+  const icon = nonEmptyString(record.icon)
+  if (icon)
+    preset.icon = icon
   const group = nonEmptyString(record.group)
   if (group)
     preset.group = group
+  const sortOrder = finiteNumber(record.sortOrder)
+  if (sortOrder !== undefined) {
+    const truncated = Math.trunc(sortOrder)
+    preset.sortOrder = clampRange(truncated === 0 ? 0 : truncated, -2147483648, 2147483647)
+  }
+  const toolHint = nonEmptyString(record.toolHint)
+  if (toolHint)
+    preset.toolHint = toolHint.toLowerCase()
+  else if (isLegacyBlurEngine)
+    preset.toolHint = 'blur'
   if (sourceRaw && VALID_SOURCES.has(sourceRaw))
     preset.source = sourceRaw
   if (typeof record.custom === 'boolean')
@@ -438,6 +455,11 @@ export function normalizeBrushPresetRecord(value: unknown): BrushPreset | undefi
     'dilution',
     'persistence',
     'wetEdge',
+    'blending',
+    'mixPressureFloor',
+    'pressureColorLoad',
+    'pressureBlending',
+    'pressureDilution',
     'density',
     'pigmentMix',
     'pigmentLuminancePreserve',
@@ -476,6 +498,16 @@ export function normalizeBrushPresetRecord(value: unknown): BrushPreset | undefi
     preset.saturationJitter = clamp01(preset.saturationJitter)
   if (preset.lightnessJitter !== undefined)
     preset.lightnessJitter = clamp01(preset.lightnessJitter)
+  if (preset.blending !== undefined)
+    preset.blending = clamp01(preset.blending)
+  if (preset.mixPressureFloor !== undefined)
+    preset.mixPressureFloor = clampRange(preset.mixPressureFloor, 0, 0.99)
+  if (preset.pressureColorLoad !== undefined)
+    preset.pressureColorLoad = clamp01(preset.pressureColorLoad)
+  if (preset.pressureBlending !== undefined)
+    preset.pressureBlending = clamp01(preset.pressureBlending)
+  if (preset.pressureDilution !== undefined)
+    preset.pressureDilution = clamp01(preset.pressureDilution)
   if (preset.pigmentMix !== undefined)
     preset.pigmentMix = clamp01(preset.pigmentMix)
   if (preset.pigmentLuminancePreserve !== undefined)
@@ -531,6 +563,10 @@ export function normalizeBrushPresetRecord(value: unknown): BrushPreset | undefi
 
   if (typeof record.angleFollow === 'boolean')
     preset.angleFollow = record.angleFollow
+  if (typeof record.keepOpacity === 'boolean')
+    preset.keepOpacity = record.keepOpacity
+  if (typeof record.binaryMode === 'boolean')
+    preset.binaryMode = record.binaryMode
   const paperTextureId = nonEmptyString(record.paperTextureId)
   if (paperTextureId)
     preset.paperTextureId = paperTextureId
@@ -538,15 +574,78 @@ export function normalizeBrushPresetRecord(value: unknown): BrushPreset | undefi
     preset.blendMode = record.blendMode
   if (record.pressureFallback === 'fixed' || record.pressureFallback === 'none' || record.pressureFallback === 'velocity')
     preset.pressureFallback = record.pressureFallback
-  if (record.sizeCurve)
-    preset.sizeCurve = record.sizeCurve as PressureCurveConfig
-  if (record.opacityCurve)
-    preset.opacityCurve = record.opacityCurve as PressureCurveConfig
-  if (record.pressureCurve)
-    preset.pressureCurve = record.pressureCurve as PressureCurveConfig
+  const sizeCurve = sanitizePressureCurveConfig(record.sizeCurve)
+  if (sizeCurve !== undefined)
+    preset.sizeCurve = sizeCurve
+  const opacityCurve = sanitizePressureCurveConfig(record.opacityCurve)
+  if (opacityCurve !== undefined)
+    preset.opacityCurve = opacityCurve
+  const pressureCurve = sanitizePressureCurveConfig(record.pressureCurve)
+  if (pressureCurve !== undefined)
+    preset.pressureCurve = pressureCurve
+
+  const extractCurveMinMax = (cfg: PressureCurveConfig | undefined): { min?: number, max?: number } => {
+    if (typeof cfg !== 'object' || cfg === null || Array.isArray(cfg) || !('gamma' in cfg))
+      return {}
+    return { min: cfg.min, max: cfg.max }
+  }
+  const sizeBounds = extractCurveMinMax(preset.sizeCurve !== undefined ? preset.sizeCurve : preset.pressureCurve)
+  const opacityBounds = extractCurveMinMax(preset.opacityCurve !== undefined ? preset.opacityCurve : preset.pressureCurve)
+  if (preset.minSizeRatio === undefined && sizeBounds.min !== undefined)
+    preset.minSizeRatio = clamp01(sizeBounds.min)
+  if (preset.maxSizeRatio === undefined && sizeBounds.max !== undefined)
+    preset.maxSizeRatio = clampRange(sizeBounds.max, 0, 4)
+  if (preset.minOpacity === undefined && opacityBounds.min !== undefined)
+    preset.minOpacity = clamp01(opacityBounds.min)
+  if (preset.maxOpacity === undefined && opacityBounds.max !== undefined)
+    preset.maxOpacity = clamp01(opacityBounds.max)
 
   preset.capabilities = inferBrushCapabilities(preset)
   return preset
+}
+
+const VALID_CURVE_PRESETS = new Set([
+  'linear',
+  'ease-in',
+  'ease-out',
+  'ease-in-out',
+  'soft',
+  'firm',
+  'cubic',
+  's-curve',
+])
+
+function sanitizePressureCurveConfig(raw: unknown): PressureCurveConfig | undefined {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim().toLowerCase()
+    return VALID_CURVE_PRESETS.has(trimmed) ? (trimmed as PressureCurveConfig) : undefined
+  }
+  if (Array.isArray(raw)) {
+    const pts = raw
+      .filter(
+        (item): item is { x: number, y: number } =>
+          typeof item === 'object'
+          && item !== null
+          && typeof (item as { x?: unknown }).x === 'number'
+          && Number.isFinite((item as { x: number }).x)
+          && typeof (item as { y?: unknown }).y === 'number'
+          && Number.isFinite((item as { y: number }).y),
+      )
+      .map(pt => ({ x: clamp01(pt.x), y: clamp01(pt.y) }))
+    return pts.length > 0 ? pts : undefined
+  }
+  if (typeof raw === 'object' && raw !== null) {
+    const obj = raw as Record<string, unknown>
+    if (typeof obj.gamma === 'number' && Number.isFinite(obj.gamma)) {
+      return {
+        ...(typeof obj.kind === 'string' && obj.kind.trim().length > 0 ? { kind: obj.kind.trim() } : {}),
+        gamma: clampRange(obj.gamma, 0.05, 8),
+        ...(typeof obj.min === 'number' && Number.isFinite(obj.min) ? { min: clamp01(obj.min) } : {}),
+        ...(typeof obj.max === 'number' && Number.isFinite(obj.max) ? { max: clampRange(obj.max, 0, 4) } : {}),
+      }
+    }
+  }
+  return undefined
 }
 
 export function computeBytesFingerprint(bytes: Uint8Array): string {

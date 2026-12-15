@@ -13,6 +13,15 @@
       "description": "Built-in icon id, glyph:<text>, or custom:<id> icon reference."
     },
     "group": { "type": "string" },
+    "sortOrder": {
+      "type": "integer",
+      "description": "Explicit authored ordering within a brush package or panel."
+    },
+    "toolHint": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional tool role hint (e.g. pen, binary_pen, pencil, marker, watercolor, airbrush, blur, smudge) preserved across .saierbrush and SAI2 imports."
+    },
     "source": {
       "type": "string",
       "enum": ["builtin", "custom", "external", "mypaint", "marketplace", "remix"]
@@ -70,6 +79,8 @@
     "dilution": { "type": "number", "minimum": 0, "maximum": 1 },
     "persistence": { "type": "number", "minimum": 0, "maximum": 1 },
     "wetEdge": { "type": "number", "minimum": 0, "maximum": 1 },
+    "keepOpacity": { "type": "boolean" },
+    "binaryMode": { "type": "boolean" },
     "density": { "type": "number", "minimum": 0, "maximum": 1 },
     "pigmentMix": { "type": "number", "minimum": 0, "maximum": 1 },
     "pigmentLuminancePreserve": { "type": "number", "minimum": 0, "maximum": 1 },
@@ -131,7 +142,7 @@
       "oneOf": [
         {
           "type": "string",
-          "enum": ["linear", "soft", "firm", "cubic", "s-curve"]
+          "enum": ["linear", "ease-in", "ease-out", "ease-in-out", "soft", "firm", "cubic", "s-curve"]
         },
         {
           "type": "object",

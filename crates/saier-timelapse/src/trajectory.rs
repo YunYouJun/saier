@@ -2,15 +2,16 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
 use saier_brush::{
-    apply_blur_dab, apply_mixing_dab_with_dual_tip, combine_dual_brush_alpha,
+    apply_blur_dab, apply_mixing_dab_with_dual_tip_and_version, combine_dual_brush_alpha,
     diffuse_watercolor_tiles, dry_media_tile_buffer, touched_tile_range_for_disk, BrushDab,
-    BrushPreset, BrushTextureKind, CustomBrushTip, DabGenerator, DualBrushBlendMode,
-    MediaPhysicsParams, PressureCurve, SmudgeConfig, SmudgeState, StrokePoint,
+    BrushPreset, BrushTextureKind, CustomBrushTexture, CustomBrushTip, DabGenerator,
+    DualBrushBlendMode, MediaPhysicsParams, PressureCurve, SmudgeConfig, SmudgeState, StrokePoint,
+    MAX_BRUSH_ASSET_DIM,
 };
 use saier_scene::{
     apply_impasto_relief_to_buffer, blend_premul_pixel, compute_fill_spread_field,
@@ -413,10 +414,19 @@ impl RecordedTipBitmap {
         }
     }
 
+    /// Returns `true` when `width` and `height` fall within supported bitmap bounds (`1..=512`).
+    #[must_use]
+    pub const fn has_valid_dimensions(&self) -> bool {
+        self.width > 0
+            && self.height > 0
+            && self.width <= MAX_BRUSH_ASSET_DIM
+            && self.height <= MAX_BRUSH_ASSET_DIM
+    }
+
     /// Decodes this RLE bitmap back into a [`CustomBrushTip`].
     #[must_use]
     pub fn to_tip(&self) -> Option<CustomBrushTip> {
-        if self.width == 0 || self.height == 0 || self.width > 512 || self.height > 512 {
+        if !self.has_valid_dimensions() {
             return None;
         }
         let expected_len = (self.width as usize).checked_mul(self.height as usize)?;
@@ -429,6 +439,156 @@ impl RecordedTipBitmap {
             alpha,
         )
     }
+
+    /// Encodes a [`CustomBrushTexture`] into a compact RLE representation for replay.
+    #[must_use]
+    pub fn from_texture(id: impl Into<String>, tex: &CustomBrushTexture) -> Self {
+        Self {
+            id: id.into(),
+            width: tex.width,
+            height: tex.height,
+            alpha_rle: encode_rle_u8(&tex.alpha),
+        }
+    }
+
+    /// Decodes this RLE bitmap back into a [`CustomBrushTexture`].
+    #[must_use]
+    pub fn to_texture(&self) -> Option<CustomBrushTexture> {
+        if !self.has_valid_dimensions() {
+            return None;
+        }
+        let expected_len = (self.width as usize).checked_mul(self.height as usize)?;
+        let alpha = decode_rle_u8(&self.alpha_rle, expected_len);
+        CustomBrushTexture::new(self.id.clone(), self.width, self.height, alpha)
+    }
+
+    /// Computes a deterministic content key (`id + dims + decoded alpha`) with zero heap
+    /// allocation when dimensions are within bounds, or `None` if dimensions are invalid.
+    #[must_use]
+    pub fn try_content_key(&self) -> Option<String> {
+        if !self.has_valid_dimensions() {
+            return None;
+        }
+        let expected_len = (self.width as usize).checked_mul(self.height as usize)?;
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let prime: u64 = 0x0100_0000_01b3;
+        let mut feed = |b: u8| {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(prime);
+        };
+        for &b in self.id.as_bytes() {
+            feed(b);
+        }
+        feed(0);
+        for &b in &self.width.to_le_bytes() {
+            feed(b);
+        }
+        for &b in &self.height.to_le_bytes() {
+            feed(b);
+        }
+        let mut pos = 0usize;
+        for &[count_u8, val] in self.alpha_rle.as_chunks::<2>().0 {
+            let count = count_u8 as usize;
+            if count == 0 {
+                continue;
+            }
+            let take = count.min(expected_len.saturating_sub(pos));
+            for _ in 0..take {
+                feed(val);
+            }
+            pos += take;
+            if pos >= expected_len {
+                break;
+            }
+        }
+        while pos < expected_len {
+            feed(0);
+            pos += 1;
+        }
+        Some(format!("{}:{hash:016x}", self.id))
+    }
+
+    /// Computes a deterministic content key (`id + dims + decoded alpha`) with zero heap
+    /// allocation for pixel data, matching [`bitmap_asset_key`]. Invalid dimensions fall
+    /// back to a header + bounded raw-RLE hash without looping over `width * height`.
+    #[must_use]
+    pub fn content_key(&self) -> String {
+        self.try_content_key().unwrap_or_else(|| {
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+            let prime: u64 = 0x0100_0000_01b3;
+            let mut feed = |b: u8| {
+                hash ^= u64::from(b);
+                hash = hash.wrapping_mul(prime);
+            };
+            for &b in self.id.as_bytes() {
+                feed(b);
+            }
+            feed(0xff);
+            for &b in &self.width.to_le_bytes() {
+                feed(b);
+            }
+            for &b in &self.height.to_le_bytes() {
+                feed(b);
+            }
+            for &b in self.alpha_rle.iter().take(4096) {
+                feed(b);
+            }
+            format!("{}:{hash:016x}", self.id)
+        })
+    }
+}
+
+/// Computes the canonical asset key matching [`RecordedTipBitmap::content_key`] for
+/// deduplicated trajectory bitmap references.
+#[must_use]
+pub fn bitmap_asset_key(id: &str, width: u32, height: u32, alpha: &[u8]) -> String {
+    if width == 0 || height == 0 || width > MAX_BRUSH_ASSET_DIM || height > MAX_BRUSH_ASSET_DIM {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let prime: u64 = 0x0100_0000_01b3;
+        let mut feed = |b: u8| {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(prime);
+        };
+        for &b in id.as_bytes() {
+            feed(b);
+        }
+        feed(0xff);
+        for &b in &width.to_le_bytes() {
+            feed(b);
+        }
+        for &b in &height.to_le_bytes() {
+            feed(b);
+        }
+        for &b in alpha.iter().take(4096) {
+            feed(b);
+        }
+        return format!("{id}:{hash:016x}");
+    }
+    let expected_len = (width as usize).saturating_mul(height as usize);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let prime: u64 = 0x0100_0000_01b3;
+    let mut feed = |b: u8| {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(prime);
+    };
+    for &b in id.as_bytes() {
+        feed(b);
+    }
+    feed(0);
+    for &b in &width.to_le_bytes() {
+        feed(b);
+    }
+    for &b in &height.to_le_bytes() {
+        feed(b);
+    }
+    let slice = &alpha[..alpha.len().min(expected_len)];
+    for &b in slice {
+        feed(b);
+    }
+    for _ in slice.len()..expected_len {
+        feed(0);
+    }
+    format!("{id}:{hash:016x}")
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -528,7 +688,17 @@ pub struct RecordedBrushOverrides {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_primary_tip: Option<RecordedTipBitmap>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_primary_tip_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_dual_tip: Option<RecordedTipBitmap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_dual_tip_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_texture: Option<RecordedTipBitmap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_texture_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub texture_scale: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -585,7 +755,12 @@ impl RecordedBrushOverrides {
             && self.primary_color_linear.is_none()
             && self.secondary_color_linear.is_none()
             && self.custom_primary_tip.is_none()
+            && self.custom_primary_tip_ref.is_none()
             && self.custom_dual_tip.is_none()
+            && self.custom_dual_tip_ref.is_none()
+            && self.custom_texture.is_none()
+            && self.custom_texture_ref.is_none()
+            && self.texture_scale.is_none()
             && self.seed.is_none()
             && self.binary_mode.is_none()
     }
@@ -601,6 +776,8 @@ pub struct RecordedFillOp {
     pub close_gap_px: u8,
     pub expand_px: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expand_px_signed: Option<i8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clip_roi: Option<[u32; 4]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mask_bounds: Option<[u32; 4]>,
@@ -611,6 +788,26 @@ pub struct RecordedFillOp {
     /// Applies an authored mask at once, including disjoint islands without spread seeds.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub instant: bool,
+}
+
+impl RecordedFillOp {
+    /// Returns the effective signed post-fill edge adjustment (`> 0` expand, `< 0` contract).
+    #[must_use]
+    pub fn effective_expand_px(&self) -> i32 {
+        self.expand_px_signed
+            .map(i32::from)
+            .unwrap_or_else(|| i32::from(self.expand_px))
+    }
+
+    /// Encodes a signed `expand_px` into backward-compatible `(expand_px, expand_px_signed)`.
+    #[must_use]
+    pub fn pack_expand_px(expand_px: i32) -> (u8, Option<i8>) {
+        if expand_px < 0 {
+            (0, Some(expand_px.clamp(-128, -1) as i8))
+        } else {
+            (expand_px.clamp(0, i32::from(u8::MAX)) as u8, None)
+        }
+    }
 }
 
 /// RLE-encodes per-pixel fractional alpha coverage `[0..=255]` as `[alpha_u8, run_length]` pairs.
@@ -716,6 +913,8 @@ pub struct RecordedMixOp {
     pub keep_opacity: bool,
     #[serde(default = "default_color_amount_u8")]
     pub color_amount_u8: u8,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pressure_strength: bool,
 }
 
 impl RecordedMixOp {
@@ -727,6 +926,7 @@ impl RecordedMixOp {
         color_amount: f32,
     ) -> Self {
         let unit = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let color_amount_u8 = unit(color_amount);
         Self {
             kind,
             strength_u8: unit(strength),
@@ -738,7 +938,9 @@ impl RecordedMixOp {
             pressure_blending_u8: unit(cfg.pressure_blending),
             pressure_dilution_u8: unit(cfg.pressure_dilution),
             keep_opacity: cfg.keep_opacity,
-            color_amount_u8: unit(color_amount),
+            color_amount_u8,
+            pressure_strength: matches!(kind, RecordedMixKind::Blur | RecordedMixKind::Smudge)
+                || (kind == RecordedMixKind::Watercolor && color_amount_u8 == 0),
         }
     }
 
@@ -973,6 +1175,8 @@ pub struct RecordedStroke {
     pub selection_clip: Option<RecordedSelectionClip>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub tilt_dynamics_v2: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stamp_v2: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -991,6 +1195,10 @@ pub struct RecordedStroke {
     pub pressure_deltas: Option<Vec<i32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dt_sub_ms: Option<Vec<f32>>,
+    /// Exact coordinates per logical point when 1 px / binary strokes require
+    /// sub-quarter-pixel floor boundaries (`floor(x)`) to match live rasterization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_points_xy: Option<Vec<[f32; 2]>>,
 }
 
 impl RecordedStroke {
@@ -1016,6 +1224,15 @@ impl RecordedStroke {
 
     #[must_use]
     pub fn start_point(&self) -> [f32; 2] {
+        if let Some(&first) = self
+            .exact_points_xy
+            .as_deref()
+            .filter(|pts| pts.len() == self.point_count())
+            .and_then(|pts| pts.first())
+            .filter(|p| p[0].is_finite() && p[1].is_finite())
+        {
+            return first;
+        }
         [
             (self.start_x_q as f32) * 0.25,
             (self.start_y_q as f32) * 0.25,
@@ -1024,6 +1241,15 @@ impl RecordedStroke {
 
     #[must_use]
     pub fn end_point(&self) -> [f32; 2] {
+        if let Some(&last) = self
+            .exact_points_xy
+            .as_deref()
+            .filter(|pts| pts.len() == self.point_count())
+            .and_then(|pts| pts.last())
+            .filter(|p| p[0].is_finite() && p[1].is_finite())
+        {
+            return last;
+        }
         let mut x_q = self.start_x_q;
         let mut y_q = self.start_y_q;
         for d in &self.deltas {
@@ -1084,6 +1310,14 @@ impl RecordedStroke {
                 }
             }
         }
+        if let Some(exact) = self.exact_points_xy.as_deref().filter(|pts| {
+            pts.len() == count && pts.iter().all(|p| p[0].is_finite() && p[1].is_finite())
+        }) {
+            for (pt, &[ex, ey]) in out.iter_mut().zip(exact) {
+                pt.x = ex;
+                pt.y = ey;
+            }
+        }
         out
     }
 
@@ -1097,9 +1331,41 @@ impl RecordedStroke {
 
     fn build_preset(&self) -> BrushPreset {
         let radius = (f32::from(self.radius_q) / 10.0).max(0.5);
-        let mut preset = BrushPreset::from_id(&self.preset_id, radius);
+        // Preserve legacy Pen fallback and dab generation for pre-stamp_v2 records.
+        let mut preset = if !self.stamp_v2
+            && matches!(
+                self.preset_id.as_str(),
+                "blur"
+                    | "sai2_blur"
+                    | "sai2-blur"
+                    | "smudge"
+                    | "sai2_smudge"
+                    | "sai2-smudge"
+                    | "binary"
+                    | "binary_pen"
+                    | "binary-pen"
+                    | "sai2_pencil"
+                    | "sai2-pencil"
+                    | "sai2_marker"
+                    | "sai2-marker"
+                    | "sai2_airbrush"
+                    | "sai2-airbrush"
+            ) {
+            let mut pen = BrushPreset::default_pen(radius);
+            pen.id = self.preset_id.clone();
+            pen
+        } else {
+            BrushPreset::from_id(&self.preset_id, radius)
+        };
+        if self.stamp_v2 {
+            preset.base_radius = radius;
+        } else {
+            preset.legacy_dab_radius = true;
+        }
         let opacity_floor = if self.mix_op.is_some_and(RecordedMixOp::uses_pressure_mix) {
             0.0
+        } else if self.stamp_v2 {
+            0.01
         } else {
             0.05
         };
@@ -1120,15 +1386,16 @@ impl RecordedStroke {
             if let Some(v) = ov.mix_pressure_floor.filter(|v| v.is_finite()) {
                 preset.mix_pressure_floor = v.clamp(0.0, 0.99);
             }
-            if let Some([size, opacity]) = ov.pressure_curves {
-                let valid = |curve: PressureCurve| {
-                    (0.05..=8.0).contains(&curve.gamma)
-                        && (0.0..=1.0).contains(&curve.min)
-                        && (0.0..=1.0).contains(&curve.max)
-                };
-                if valid(size) && valid(opacity) {
-                    preset.pressure_size = size;
-                    preset.pressure_opacity = opacity;
+            if let Some([ref size, ref opacity]) = ov.pressure_curves {
+                let valid_size = (0.05..=8.0).contains(&size.gamma)
+                    && (0.0..=1.0).contains(&size.min)
+                    && (0.0..=4.0).contains(&size.max);
+                let valid_opacity = (0.05..=8.0).contains(&opacity.gamma)
+                    && (0.0..=1.0).contains(&opacity.min)
+                    && (0.0..=1.0).contains(&opacity.max);
+                if valid_size && valid_opacity {
+                    preset.pressure_size = size.clone();
+                    preset.pressure_opacity = opacity.clone();
                 }
             }
             if let Some(kind) = ov.texture_kind {
@@ -1139,6 +1406,9 @@ impl RecordedStroke {
             }
             if let Some(v) = ov.texture_scale_q {
                 preset.texture_scale = (f32::from(v) / 10.0).max(0.1);
+            }
+            if let Some(v) = ov.texture_scale.filter(|v| v.is_finite() && *v > 0.0) {
+                preset.texture_scale = v.clamp(0.1, 16.0);
             }
             if let Some(v) = ov.texture_edge_only_u8 {
                 preset.texture_edge_only = f32::from(v) / 255.0;
@@ -1251,8 +1521,19 @@ impl RecordedStroke {
             if let Some(seed) = ov.seed {
                 preset.seed = seed;
             }
+            if self.stamp_v2 {
+                if let Some(binary_mode) = ov.binary_mode {
+                    preset.binary_mode = binary_mode;
+                }
+            }
         }
         preset
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn build_preset_for_test(&self) -> BrushPreset {
+        self.build_preset()
     }
 
     fn color_f32(&self) -> [f32; 4] {
@@ -1428,12 +1709,129 @@ pub struct TrajectoryRecorder {
     strokes: Vec<RecordedStroke>,
     next_seq: u64,
     cached_stats: OnceLock<TrajectoryStats>,
+    defined_tip_keys: HashSet<String>,
+    defined_texture_keys: HashSet<String>,
+}
+
+fn dedup_bitmap_slot(
+    inline: &mut Option<RecordedTipBitmap>,
+    asset_ref: &mut Option<String>,
+    defined_keys: &mut HashSet<String>,
+) {
+    let Some(key) = inline.as_ref().and_then(RecordedTipBitmap::try_content_key) else {
+        return;
+    };
+    if defined_keys.insert(key.clone()) {
+        *asset_ref = None;
+    } else {
+        *inline = None;
+        *asset_ref = Some(key);
+    }
+}
+
+fn hydrate_bitmap_slot(
+    inline: &mut Option<RecordedTipBitmap>,
+    asset_ref: &mut Option<String>,
+    inline_map: &HashMap<String, RecordedTipBitmap>,
+) {
+    if inline.is_some() {
+        return;
+    }
+    if let Some(bmp) = asset_ref.as_deref().and_then(|key| inline_map.get(key)) {
+        *inline = Some(bmp.clone());
+        *asset_ref = None;
+    }
+}
+
+fn promote_bitmap_slot(
+    inline: &mut Option<RecordedTipBitmap>,
+    asset_ref: &mut Option<String>,
+    surviving_keys: &mut HashSet<String>,
+    inline_map: &HashMap<String, RecordedTipBitmap>,
+) {
+    if inline.is_some() {
+        return;
+    }
+    let Some(key) = asset_ref.as_ref() else {
+        return;
+    };
+    if surviving_keys.contains(key) {
+        return;
+    }
+    if let Some(bmp) = inline_map.get(key) {
+        *inline = Some(bmp.clone());
+        if let Some(taken_key) = asset_ref.take() {
+            surviving_keys.insert(taken_key);
+        }
+    }
 }
 
 impl TrajectoryRecorder {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns `true` when the given tip or texture bitmap content key is already defined inline
+    /// in an earlier recorded stroke.
+    #[must_use]
+    pub fn has_bitmap_asset(&self, key: &str) -> bool {
+        self.defined_tip_keys.contains(key) || self.defined_texture_keys.contains(key)
+    }
+
+    /// Returns `true` when a custom tip bitmap with `key` is already defined inline in the log.
+    #[must_use]
+    pub fn has_tip_asset(&self, key: &str) -> bool {
+        self.defined_tip_keys.contains(key)
+    }
+
+    /// Returns `true` when a custom paper texture bitmap with `key` is already defined inline in the log.
+    #[must_use]
+    pub fn has_texture_asset(&self, key: &str) -> bool {
+        self.defined_texture_keys.contains(key)
+    }
+
+    fn rebuild_defined_bitmap_keys(&mut self) {
+        self.defined_tip_keys.clear();
+        self.defined_texture_keys.clear();
+        for s in &self.strokes {
+            let Some(ov) = s.brush_overrides.as_ref() else {
+                continue;
+            };
+            if let Some(ref bmp) = ov.custom_primary_tip {
+                if let Some(key) = bmp.try_content_key() {
+                    self.defined_tip_keys.insert(key);
+                }
+            }
+            if let Some(ref bmp) = ov.custom_dual_tip {
+                if let Some(key) = bmp.try_content_key() {
+                    self.defined_tip_keys.insert(key);
+                }
+            }
+            if let Some(ref bmp) = ov.custom_texture {
+                if let Some(key) = bmp.try_content_key() {
+                    self.defined_texture_keys.insert(key);
+                }
+            }
+        }
+    }
+
+    fn deduplicate_overrides(&mut self, ov: &mut RecordedBrushOverrides) {
+        dedup_bitmap_slot(
+            &mut ov.custom_primary_tip,
+            &mut ov.custom_primary_tip_ref,
+            &mut self.defined_tip_keys,
+        );
+        dedup_bitmap_slot(
+            &mut ov.custom_dual_tip,
+            &mut ov.custom_dual_tip_ref,
+            &mut self.defined_tip_keys,
+        );
+        dedup_bitmap_slot(
+            &mut ov.custom_texture,
+            &mut ov.custom_texture_ref,
+            &mut self.defined_texture_keys,
+        );
     }
 
     /// Quantizes and appends a completed stroke.
@@ -1490,7 +1888,7 @@ impl TrajectoryRecorder {
         erase: bool,
         points: &[StrokePoint],
         layer_meta: Option<RecordedLayerMeta>,
-        brush_overrides: Option<RecordedBrushOverrides>,
+        mut brush_overrides: Option<RecordedBrushOverrides>,
     ) {
         let Some(&first) = points.first() else {
             return;
@@ -1508,6 +1906,21 @@ impl TrajectoryRecorder {
 
         let start_x_q = prev_x_q;
         let start_y_q = prev_y_q;
+        let preserve_exact_xy = radius < 0.75
+            || BrushPreset::from_id(preset_id, radius.max(0.5)).binary_mode
+            || brush_overrides
+                .as_ref()
+                .is_some_and(|ov| ov.binary_mode == Some(true));
+        let mut exact_xy = if preserve_exact_xy {
+            vec![[first.x, first.y]]
+        } else {
+            Vec::new()
+        };
+        let mut prev_exact_x = first.x;
+        let mut prev_exact_y = first.y;
+        let mut has_sub_quarter_xy = preserve_exact_xy
+            && ((first.x - (start_x_q as f32) * 0.25).abs() > 1e-5
+                || (first.y - (start_y_q as f32) * 0.25).abs() > 1e-5);
         let start_pressure_u8 = prev_p_u8;
         let mut high_precision = prev_pressure != i32::from(prev_p_u8) * 257;
         let start_tilt_x_i8 = prev_tx_i8;
@@ -1526,14 +1939,24 @@ impl TrajectoryRecorder {
             let dx = x_q - prev_x_q;
             let dy = y_q - prev_y_q;
             let is_last = idx + 1 == points.len();
+            let exact_moved = preserve_exact_xy
+                && ((pt.x - prev_exact_x).abs() > 1e-5 || (pt.y - prev_exact_y).abs() > 1e-5);
             if !is_last
                 && dx == 0
                 && dy == 0
+                && !exact_moved
                 && pressure == prev_pressure
                 && tx_i8.abs_diff(prev_tx_i8) <= 1
                 && ty_i8.abs_diff(prev_ty_i8) <= 1
             {
                 continue;
+            }
+            if preserve_exact_xy {
+                has_sub_quarter_xy |= (pt.x - (x_q as f32) * 0.25).abs() > 1e-5
+                    || (pt.y - (y_q as f32) * 0.25).abs() > 1e-5;
+                exact_xy.push([pt.x, pt.y]);
+                prev_exact_x = pt.x;
+                prev_exact_y = pt.y;
             }
             pressure_deltas.push(pressure - prev_pressure);
             high_precision |= pressure != i32::from(p_u8) * 257;
@@ -1562,6 +1985,9 @@ impl TrajectoryRecorder {
             prev_t = pt.time_ms;
         }
 
+        if let Some(ref mut ov) = brush_overrides {
+            self.deduplicate_overrides(ov);
+        }
         self.next_seq += 1;
         self.strokes.push(RecordedStroke {
             seq: self.next_seq,
@@ -1589,6 +2015,7 @@ impl TrajectoryRecorder {
             brush_overrides: brush_overrides.filter(|ov| !ov.is_empty()),
             selection_clip: None,
             tilt_dynamics_v2: true,
+            stamp_v2: true,
             commit_id,
             excluded_tiles: Vec::new(),
             start_x_q,
@@ -1599,6 +2026,7 @@ impl TrajectoryRecorder {
             deltas,
             pressure_deltas: high_precision.then_some(pressure_deltas),
             dt_sub_ms: has_sub_ms.then_some(sub_dts),
+            exact_points_xy: (preserve_exact_xy && has_sub_quarter_xy).then_some(exact_xy),
         });
         self.cached_stats.take();
     }
@@ -1636,6 +2064,7 @@ impl TrajectoryRecorder {
                 tolerance_u8: 0,
                 close_gap_px: 0,
                 expand_px: 0,
+                expand_px_signed: None,
                 clip_roi: None,
                 mask_bounds: Some([bounds.x, bounds.y, bounds.width, bounds.height]),
                 mask_rle: None,
@@ -1685,6 +2114,7 @@ impl TrajectoryRecorder {
             brush_overrides: None,
             selection_clip: None,
             tilt_dynamics_v2: false,
+            stamp_v2: false,
             commit_id,
             excluded_tiles: Vec::new(),
             start_x_q: (sx as i32) * 4,
@@ -1695,6 +2125,7 @@ impl TrajectoryRecorder {
             deltas: Vec::new(),
             pressure_deltas: None,
             dt_sub_ms: None,
+            exact_points_xy: None,
         });
         self.cached_stats.take();
     }
@@ -1728,6 +2159,7 @@ impl TrajectoryRecorder {
             brush_overrides: None,
             selection_clip: None,
             tilt_dynamics_v2: false,
+            stamp_v2: false,
             commit_id,
             excluded_tiles: Vec::new(),
             start_x_q: 0,
@@ -1738,6 +2170,7 @@ impl TrajectoryRecorder {
             deltas: Vec::new(),
             pressure_deltas: None,
             dt_sub_ms: None,
+            exact_points_xy: None,
         });
         self.cached_stats.take();
     }
@@ -1766,6 +2199,7 @@ impl TrajectoryRecorder {
             brush_overrides: None,
             selection_clip: None,
             tilt_dynamics_v2: false,
+            stamp_v2: false,
             commit_id,
             excluded_tiles: Vec::new(),
             start_x_q: 0,
@@ -1776,6 +2210,7 @@ impl TrajectoryRecorder {
             deltas: Vec::new(),
             pressure_deltas: None,
             dt_sub_ms: None,
+            exact_points_xy: None,
         });
         self.cached_stats.take();
     }
@@ -1804,6 +2239,7 @@ impl TrajectoryRecorder {
             brush_overrides: None,
             selection_clip: None,
             tilt_dynamics_v2: false,
+            stamp_v2: false,
             commit_id,
             excluded_tiles: Vec::new(),
             start_x_q: 0,
@@ -1814,6 +2250,7 @@ impl TrajectoryRecorder {
             deltas: Vec::new(),
             pressure_deltas: None,
             dt_sub_ms: None,
+            exact_points_xy: None,
         });
         self.cached_stats.take();
     }
@@ -1846,6 +2283,7 @@ impl TrajectoryRecorder {
             brush_overrides: None,
             selection_clip: None,
             tilt_dynamics_v2: false,
+            stamp_v2: false,
             commit_id,
             excluded_tiles: Vec::new(),
             start_x_q: 0,
@@ -1856,6 +2294,7 @@ impl TrajectoryRecorder {
             deltas: Vec::new(),
             pressure_deltas: None,
             dt_sub_ms: None,
+            exact_points_xy: None,
         });
         self.cached_stats.take();
     }
@@ -1923,21 +2362,36 @@ impl TrajectoryRecorder {
     }
 
     /// Attaches [`RecordedBrushOverrides`] to the most recently recorded non-hover brush stroke.
-    pub fn set_last_brush_overrides(&mut self, overrides: RecordedBrushOverrides) {
+    pub fn set_last_brush_overrides(&mut self, mut overrides: RecordedBrushOverrides) {
         if overrides.is_empty() {
             return;
         }
-        if let Some(last) = self.strokes.iter_mut().rev().find(|s| {
+        let target_idx = self.strokes.iter().rposition(|s| {
             !s.hover
                 && s.fill.is_none()
                 && !s.clear_layer
                 && !s.delete_layer
                 && !s.dry_layer
                 && s.impasto_lighting.is_none()
-        }) {
-            last.brush_overrides = Some(overrides);
-            self.cached_stats.take();
+        });
+        let Some(idx) = target_idx else {
+            return;
+        };
+        let had_inline = self.strokes[idx]
+            .brush_overrides
+            .as_ref()
+            .is_some_and(|ov| {
+                ov.custom_primary_tip.is_some()
+                    || ov.custom_dual_tip.is_some()
+                    || ov.custom_texture.is_some()
+            });
+        self.strokes[idx].brush_overrides = None;
+        if had_inline {
+            self.rebuild_defined_bitmap_keys();
         }
+        self.deduplicate_overrides(&mut overrides);
+        self.strokes[idx].brush_overrides = Some(overrides);
+        self.cached_stats.take();
     }
 
     /// Attaches sub-millisecond delta timings to the most recently recorded non-hover brush stroke.
@@ -2078,6 +2532,44 @@ impl TrajectoryRecorder {
 
     /// Removes and returns all recorded strokes associated with `commit_id`.
     pub fn remove_by_commit_id(&mut self, commit_id: u64) -> Vec<RecordedStroke> {
+        if !self.strokes.iter().any(|s| s.commit_id == Some(commit_id)) {
+            return Vec::new();
+        }
+
+        let has_any_custom_bitmap = self.strokes.iter().any(|s| {
+            s.brush_overrides.as_ref().is_some_and(|ov| {
+                ov.custom_primary_tip.is_some()
+                    || ov.custom_primary_tip_ref.is_some()
+                    || ov.custom_dual_tip.is_some()
+                    || ov.custom_dual_tip_ref.is_some()
+                    || ov.custom_texture.is_some()
+                    || ov.custom_texture_ref.is_some()
+            })
+        });
+
+        let mut inline_tips: HashMap<String, RecordedTipBitmap> = HashMap::new();
+        let mut inline_textures: HashMap<String, RecordedTipBitmap> = HashMap::new();
+        if has_any_custom_bitmap {
+            for s in &self.strokes {
+                let Some(ov) = s.brush_overrides.as_ref() else {
+                    continue;
+                };
+                for bmp in [ov.custom_primary_tip.as_ref(), ov.custom_dual_tip.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(key) = bmp.try_content_key() {
+                        inline_tips.entry(key).or_insert_with(|| bmp.clone());
+                    }
+                }
+                if let Some(ref bmp) = ov.custom_texture {
+                    if let Some(key) = bmp.try_content_key() {
+                        inline_textures.entry(key).or_insert_with(|| bmp.clone());
+                    }
+                }
+            }
+        }
+
         let mut removed = Vec::new();
         let mut kept = Vec::with_capacity(self.strokes.len());
         for s in self.strokes.drain(..) {
@@ -2087,10 +2579,81 @@ impl TrajectoryRecorder {
                 kept.push(s);
             }
         }
-        self.strokes = kept;
-        if !removed.is_empty() {
-            self.cached_stats.take();
+
+        if has_any_custom_bitmap && (!inline_tips.is_empty() || !inline_textures.is_empty()) {
+            // Hydrate removed strokes so re-appending them on redo remains self-contained.
+            for s in &mut removed {
+                let Some(ov) = s.brush_overrides.as_mut() else {
+                    continue;
+                };
+                hydrate_bitmap_slot(
+                    &mut ov.custom_primary_tip,
+                    &mut ov.custom_primary_tip_ref,
+                    &inline_tips,
+                );
+                hydrate_bitmap_slot(
+                    &mut ov.custom_dual_tip,
+                    &mut ov.custom_dual_tip_ref,
+                    &inline_tips,
+                );
+                hydrate_bitmap_slot(
+                    &mut ov.custom_texture,
+                    &mut ov.custom_texture_ref,
+                    &inline_textures,
+                );
+            }
+
+            // Track inline keys still surviving in `kept` and promote the earliest surviving
+            // reference for any bitmap whose inline owner was removed.
+            let mut surviving_tips: HashSet<String> = HashSet::new();
+            let mut surviving_textures: HashSet<String> = HashSet::new();
+            for s in &kept {
+                let Some(ov) = s.brush_overrides.as_ref() else {
+                    continue;
+                };
+                for bmp in [ov.custom_primary_tip.as_ref(), ov.custom_dual_tip.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(key) = bmp.try_content_key() {
+                        surviving_tips.insert(key);
+                    }
+                }
+                if let Some(ref bmp) = ov.custom_texture {
+                    if let Some(key) = bmp.try_content_key() {
+                        surviving_textures.insert(key);
+                    }
+                }
+            }
+
+            for s in &mut kept {
+                let Some(ov) = s.brush_overrides.as_mut() else {
+                    continue;
+                };
+                promote_bitmap_slot(
+                    &mut ov.custom_primary_tip,
+                    &mut ov.custom_primary_tip_ref,
+                    &mut surviving_tips,
+                    &inline_tips,
+                );
+                promote_bitmap_slot(
+                    &mut ov.custom_dual_tip,
+                    &mut ov.custom_dual_tip_ref,
+                    &mut surviving_tips,
+                    &inline_tips,
+                );
+                promote_bitmap_slot(
+                    &mut ov.custom_texture,
+                    &mut ov.custom_texture_ref,
+                    &mut surviving_textures,
+                    &inline_textures,
+                );
+            }
         }
+
+        self.strokes = kept;
+        self.rebuild_defined_bitmap_keys();
+        self.cached_stats.take();
         removed
     }
 
@@ -2099,6 +2662,7 @@ impl TrajectoryRecorder {
         if len < self.strokes.len() {
             self.strokes.truncate(len);
             self.next_seq = self.strokes.iter().map(|s| s.seq).max().unwrap_or(0);
+            self.rebuild_defined_bitmap_keys();
             self.cached_stats.take();
         }
     }
@@ -2184,6 +2748,7 @@ impl TrajectoryRecorder {
             brush_overrides: None,
             selection_clip: None,
             tilt_dynamics_v2: false,
+            stamp_v2: false,
             commit_id: None,
             excluded_tiles: Vec::new(),
             start_x_q,
@@ -2194,6 +2759,7 @@ impl TrajectoryRecorder {
             deltas,
             pressure_deltas: None,
             dt_sub_ms: None,
+            exact_points_xy: None,
         });
         self.cached_stats.take();
         point_count
@@ -2231,6 +2797,7 @@ impl TrajectoryRecorder {
     pub fn replace_strokes(&mut self, strokes: Vec<RecordedStroke>) {
         self.next_seq = strokes.iter().map(|s| s.seq).max().unwrap_or(0);
         self.strokes = strokes;
+        self.rebuild_defined_bitmap_keys();
         self.cached_stats.take();
     }
 
@@ -2243,6 +2810,9 @@ impl TrajectoryRecorder {
     pub fn append_strokes(&mut self, strokes: impl IntoIterator<Item = RecordedStroke>) {
         let mut added = false;
         for mut stroke in strokes {
+            if let Some(ref mut ov) = stroke.brush_overrides {
+                self.deduplicate_overrides(ov);
+            }
             self.next_seq += 1;
             stroke.seq = self.next_seq;
             self.strokes.push(stroke);
@@ -2439,7 +3009,7 @@ impl TrajectoryRecorder {
 
                 let pts = stroke.to_points();
                 let take_n = pts.len().min(remaining);
-                let mut session = StrokeReplaySession::begin(stroke, canvas.width, canvas.height);
+                let mut session = StrokeReplaySession::begin(stroke, &canvas);
                 for &pt in &pts[..take_n] {
                     session.apply_point(&mut canvas, pt);
                     push_trail(&mut trail, [pt.x, pt.y], true);
@@ -2774,7 +3344,7 @@ impl TrajectoryRecorder {
                 continue;
             }
 
-            let mut session = StrokeReplaySession::begin(stroke, canvas.width, canvas.height);
+            let mut session = StrokeReplaySession::begin(stroke, &canvas);
 
             for &pt in &pts {
                 session.apply_point(&mut canvas, pt);
@@ -3001,7 +3571,7 @@ impl TrajectoryRecorder {
                 continue;
             }
 
-            let mut session = StrokeReplaySession::begin(stroke, canvas.width, canvas.height);
+            let mut session = StrokeReplaySession::begin(stroke, &canvas);
 
             for &pt in &pts {
                 session.apply_point(&mut canvas, pt);
@@ -3271,6 +3841,8 @@ struct ReplayCanvas {
     layers: BTreeMap<u64, ReplayLayer>,
     pressure_mix_layers: HashSet<u64>,
     impasto_lighting: ImpastoLighting,
+    cached_tips: HashMap<String, Arc<CustomBrushTip>>,
+    cached_textures: HashMap<String, Arc<CustomBrushTexture>>,
 }
 
 struct StrokeReplaySession<'a> {
@@ -3279,8 +3851,9 @@ struct StrokeReplaySession<'a> {
     color: [f32; 4],
     secondary_color: Option<[f32; 4]>,
     color_is_linear: bool,
-    primary_tip: Option<CustomBrushTip>,
-    dual_tip: Option<CustomBrushTip>,
+    primary_tip: Option<Arc<CustomBrushTip>>,
+    dual_tip: Option<Arc<CustomBrushTip>>,
+    custom_texture: Option<Arc<CustomBrushTexture>>,
     palette_knife: bool,
     binary_mode: bool,
     selection_mask: Option<SelectionMask>,
@@ -3290,47 +3863,101 @@ struct StrokeReplaySession<'a> {
     wc_dirty_bounds: Option<[u32; 4]>,
 }
 
+fn resolve_cached_tip(
+    inline: Option<&RecordedTipBitmap>,
+    asset_ref: Option<&str>,
+    cached_tips: &HashMap<String, Arc<CustomBrushTip>>,
+) -> Option<Arc<CustomBrushTip>> {
+    inline
+        .and_then(|bmp| {
+            bmp.try_content_key()
+                .and_then(|key| cached_tips.get(&key).cloned())
+                .or_else(|| bmp.to_tip().map(Arc::new))
+        })
+        .or_else(|| asset_ref.and_then(|key| cached_tips.get(key).cloned()))
+}
+
 impl<'a> StrokeReplaySession<'a> {
-    fn begin(stroke: &'a RecordedStroke, canvas_w: u32, canvas_h: u32) -> Self {
+    fn begin(stroke: &'a RecordedStroke, canvas: &ReplayCanvas) -> Self {
         let preset = stroke.build_preset();
         let (color, secondary_color, color_is_linear) = stroke.resolve_replay_colors(&preset);
         let primary_tip = stroke
             .brush_overrides
             .as_ref()
-            .and_then(|ov| ov.custom_primary_tip.as_ref())
-            .and_then(RecordedTipBitmap::to_tip)
-            .or_else(|| CustomBrushTip::builtin_by_id_cached(&preset.tip_id).cloned());
+            .and_then(|ov| {
+                resolve_cached_tip(
+                    ov.custom_primary_tip.as_ref(),
+                    ov.custom_primary_tip_ref.as_deref(),
+                    &canvas.cached_tips,
+                )
+            })
+            .or_else(|| {
+                CustomBrushTip::builtin_by_id_cached(&preset.tip_id)
+                    .cloned()
+                    .map(Arc::new)
+            });
         let dual_tip = if preset.dual_tip_id.is_none() || preset.dual_tip_strength <= 1e-4 {
             None
         } else {
             stroke
                 .brush_overrides
                 .as_ref()
-                .and_then(|ov| ov.custom_dual_tip.as_ref())
-                .and_then(RecordedTipBitmap::to_tip)
+                .and_then(|ov| {
+                    resolve_cached_tip(
+                        ov.custom_dual_tip.as_ref(),
+                        ov.custom_dual_tip_ref.as_deref(),
+                        &canvas.cached_tips,
+                    )
+                })
                 .or_else(|| {
                     preset
                         .dual_tip_id
                         .as_deref()
                         .and_then(CustomBrushTip::builtin_by_id_cached)
                         .cloned()
+                        .map(Arc::new)
                 })
         };
+        let custom_texture = stroke.brush_overrides.as_ref().and_then(|ov| {
+            ov.custom_texture
+                .as_ref()
+                .and_then(|bmp| {
+                    bmp.try_content_key()
+                        .and_then(|key| canvas.cached_textures.get(&key).cloned())
+                        .or_else(|| bmp.to_texture().map(Arc::new))
+                })
+                .or_else(|| {
+                    ov.custom_texture_ref
+                        .as_deref()
+                        .and_then(|key| canvas.cached_textures.get(key).cloned())
+                })
+        });
         let palette_knife = stroke
             .brush_overrides
             .as_ref()
             .and_then(|ov| ov.palette_knife)
             .unwrap_or_else(|| preset.id == "palette_knife");
-        let binary_mode = stroke.preset_id == "binary_pen"
-            || stroke
+        let binary_mode = if stroke.stamp_v2 {
+            stroke
                 .brush_overrides
                 .as_ref()
                 .and_then(|ov| ov.binary_mode)
-                == Some(true);
+                .unwrap_or(matches!(
+                    stroke.preset_id.as_str(),
+                    "binary" | "binary_pen" | "binary-pen"
+                ))
+        } else {
+            stroke.preset_id == "binary_pen"
+                || stroke
+                    .brush_overrides
+                    .as_ref()
+                    .and_then(|ov| ov.binary_mode)
+                    == Some(true)
+        };
         let selection_mask = stroke
             .selection_clip
             .as_ref()
-            .map(|clip| clip.to_selection_mask(canvas_w, canvas_h));
+            .map(|clip| clip.to_selection_mask(canvas.width, canvas.height));
         let mut dg = stroke.dab_generator();
         dg.begin_stroke();
         let wc_params = (!stroke.erase
@@ -3358,6 +3985,7 @@ impl<'a> StrokeReplaySession<'a> {
             color_is_linear,
             primary_tip,
             dual_tip,
+            custom_texture,
             palette_knife,
             binary_mode,
             selection_mask,
@@ -3384,10 +4012,12 @@ impl<'a> StrokeReplaySession<'a> {
                 &mut self.mix_state,
                 dab,
                 self.color_is_linear,
+                self.stroke.stamp_v2,
                 selection,
                 &self.stroke.excluded_tiles,
-                self.primary_tip.as_ref(),
-                self.dual_tip.as_ref(),
+                self.primary_tip.as_deref(),
+                self.dual_tip.as_deref(),
+                self.custom_texture.as_deref(),
             );
         } else {
             canvas.stamp_dab(
@@ -3397,10 +4027,12 @@ impl<'a> StrokeReplaySession<'a> {
                 dab,
                 self.color_is_linear,
                 self.stroke.erase,
+                self.stroke.stamp_v2,
                 selection,
                 &self.stroke.excluded_tiles,
-                self.primary_tip.as_ref(),
-                self.dual_tip.as_ref(),
+                self.primary_tip.as_deref(),
+                self.dual_tip.as_deref(),
+                self.custom_texture.as_deref(),
             );
         }
 
@@ -3415,10 +4047,12 @@ impl<'a> StrokeReplaySession<'a> {
                 dab,
                 &dab_media,
                 self.stroke.erase,
-                self.primary_tip.as_ref(),
-                self.dual_tip.as_ref(),
+                self.primary_tip.as_deref(),
+                self.dual_tip.as_deref(),
+                self.custom_texture.as_deref(),
                 selection,
                 &self.stroke.excluded_tiles,
+                self.stroke.stamp_v2,
             );
         }
 
@@ -3468,6 +4102,7 @@ impl<'a> StrokeReplaySession<'a> {
                     &wc_params,
                     self.selection_mask.as_ref(),
                     &self.stroke.excluded_tiles,
+                    self.custom_texture.as_deref(),
                 );
             }
         }
@@ -3483,12 +4118,45 @@ impl ReplayCanvas {
             .filter(|s| s.mix_op.is_some_and(RecordedMixOp::uses_pressure_mix))
             .map(|s| s.layer_id)
             .collect();
+        let mut cached_tips: HashMap<String, Arc<CustomBrushTip>> = HashMap::new();
+        let mut cached_textures: HashMap<String, Arc<CustomBrushTexture>> = HashMap::new();
+        for s in strokes {
+            let Some(ov) = s.brush_overrides.as_ref() else {
+                continue;
+            };
+            for bmp in [ov.custom_primary_tip.as_ref(), ov.custom_dual_tip.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                let Some(key) = bmp.try_content_key() else {
+                    continue;
+                };
+                if let std::collections::hash_map::Entry::Vacant(entry) = cached_tips.entry(key) {
+                    if let Some(tip) = bmp.to_tip() {
+                        entry.insert(Arc::new(tip));
+                    }
+                }
+            }
+            if let Some(bmp) = ov.custom_texture.as_ref() {
+                if let Some(key) = bmp.try_content_key() {
+                    if let std::collections::hash_map::Entry::Vacant(entry) =
+                        cached_textures.entry(key)
+                    {
+                        if let Some(tex) = bmp.to_texture() {
+                            entry.insert(Arc::new(tex));
+                        }
+                    }
+                }
+            }
+        }
         Self {
             pressure_mix_layers,
             width,
             height,
             layers: BTreeMap::new(),
             impasto_lighting: ImpastoLighting::default(),
+            cached_tips,
+            cached_textures,
         }
     }
 
@@ -3570,10 +4238,12 @@ impl ReplayCanvas {
         dab: &BrushDab,
         color_is_linear: bool,
         erase: bool,
+        stamp_v2: bool,
         selection: Option<&SelectionMask>,
         excluded_tiles: &[[i32; 2]],
         primary_tip: Option<&CustomBrushTip>,
         dual_tip: Option<&CustomBrushTip>,
+        custom_texture: Option<&CustomBrushTexture>,
     ) {
         let w = self.width;
         let h = self.height;
@@ -3587,10 +4257,12 @@ impl ReplayCanvas {
             color_is_linear,
             erase,
             lock_alpha,
+            stamp_v2,
             selection,
             excluded_tiles,
             primary_tip,
             dual_tip,
+            custom_texture,
         );
     }
 
@@ -3604,10 +4276,12 @@ impl ReplayCanvas {
         mix_state: &mut SmudgeState,
         dab: &BrushDab,
         color_is_linear: bool,
+        stamp_v2: bool,
         selection: Option<&SelectionMask>,
         excluded_tiles: &[[i32; 2]],
         primary_tip: Option<&CustomBrushTip>,
         dual_tip: Option<&CustomBrushTip>,
+        custom_texture: Option<&CustomBrushTexture>,
     ) {
         let w = self.width;
         let h = self.height;
@@ -3672,12 +4346,18 @@ impl ReplayCanvas {
         }
         match mix_op.kind {
             RecordedMixKind::Blur => {
+                let eff_strength = if mix_op.pressure_strength {
+                    let base_strength = (f32::from(mix_op.strength_u8) / 255.0).clamp(0.0, 1.0);
+                    dab.opacity.clamp(0.0, 1.0).min(base_strength)
+                } else {
+                    (f32::from(mix_op.strength_u8) / 255.0).clamp(0.1, 1.0)
+                };
                 apply_blur_dab(
                     &mut tiles,
                     dab.x,
                     dab.y,
                     dab.radius,
-                    (f32::from(mix_op.strength_u8) / 255.0).clamp(0.1, 1.0),
+                    eff_strength,
                     f32::from(mix_op.hardness_u8) / 255.0,
                     lock_alpha,
                     selection,
@@ -3685,6 +4365,19 @@ impl ReplayCanvas {
             }
             RecordedMixKind::Smudge | RecordedMixKind::Watercolor => {
                 let mut mix_dab = *dab;
+                let is_pure_smudge =
+                    mix_op.kind == RecordedMixKind::Smudge || mix_op.color_amount_u8 == 0;
+                let strength_floor = if stamp_v2 || mix_op.pressure_strength {
+                    0.01
+                } else {
+                    0.15
+                };
+                let cfg_strength =
+                    (f32::from(mix_op.strength_u8) / 255.0).clamp(strength_floor, 1.0);
+                if is_pure_smudge && !mix_op.pressure_strength {
+                    // Preserve constant pre-M12-04 strength for legacy pure-smudge recordings.
+                    mix_dab.opacity = cfg_strength;
+                }
                 if use_linear_pigment && !color_is_linear {
                     mix_dab.color[0] = srgb_to_linear_f32(dab.color[0]);
                     mix_dab.color[1] = srgb_to_linear_f32(dab.color[1]);
@@ -3701,7 +4394,7 @@ impl ReplayCanvas {
                     } else {
                         f32::from(mix_op.hardness_u8) / 255.0
                     },
-                    strength: (f32::from(mix_op.strength_u8) / 255.0).clamp(0.15, 1.0),
+                    strength: cfg_strength,
                     // The record is authoritative even when a built-in preset gains new defaults.
                     pressure_color_load: f32::from(mix_op.pressure_color_load_u8) / 255.0,
                     pressure_blending: f32::from(mix_op.pressure_blending_u8) / 255.0,
@@ -3725,7 +4418,7 @@ impl ReplayCanvas {
                         ]
                     },
                 };
-                apply_mixing_dab_with_dual_tip(
+                apply_mixing_dab_with_dual_tip_and_version(
                     &mut tiles,
                     None,
                     mix_state,
@@ -3733,9 +4426,10 @@ impl ReplayCanvas {
                     &mix_dab,
                     lock_alpha,
                     selection,
-                    None,
+                    custom_texture,
                     primary_tip,
                     dual_tip,
+                    stamp_v2,
                 );
             }
         }
@@ -3789,8 +4483,10 @@ impl ReplayCanvas {
         erase: bool,
         primary_tip: Option<&CustomBrushTip>,
         dual_tip: Option<&CustomBrushTip>,
+        custom_texture: Option<&CustomBrushTexture>,
         selection: Option<&SelectionMask>,
         excluded_tiles: &[[i32; 2]],
+        stamp_v2: bool,
     ) {
         let lock_alpha = layer_meta.is_some_and(|m| m.lock_alpha);
         let w = self.width;
@@ -3821,7 +4517,7 @@ impl ReplayCanvas {
                 None
             }
         };
-        saier_brush::stamp_media_dab_with_tips_and_alpha_lock(
+        saier_brush::stamp_media_dab_with_tips_alpha_lock_and_version(
             media_tiles,
             &base_media,
             dab,
@@ -3832,9 +4528,10 @@ impl ReplayCanvas {
             Some(&base_color),
             primary_tip,
             dual_tip,
-            None,
+            custom_texture,
             selection,
             &mut touched,
+            stamp_v2,
         );
         for (coord, prev) in saved_excluded {
             match prev {
@@ -3855,6 +4552,7 @@ impl ReplayCanvas {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn diffuse_watercolor_roi(
         &mut self,
         layer_id: u64,
@@ -3863,6 +4561,7 @@ impl ReplayCanvas {
         params: &MediaPhysicsParams,
         selection: Option<&SelectionMask>,
         excluded_tiles: &[[i32; 2]],
+        custom_texture: Option<&CustomBrushTexture>,
     ) {
         let w = self.width;
         let h = self.height;
@@ -3903,7 +4602,7 @@ impl ReplayCanvas {
             roi,
             (w, h),
             params,
-            None,
+            custom_texture,
             lock_alpha,
             selection,
             &mut touched_color,
@@ -4186,7 +4885,7 @@ impl ReplayCanvas {
             &local_seeds,
             fill.tolerance_u8,
             u32::from(fill.close_gap_px),
-            u32::from(fill.expand_px),
+            fill.effective_expand_px(),
             has_external_reference,
         );
         if !excluded_tiles.is_empty() {
@@ -5161,20 +5860,31 @@ fn stamp_dab_rgba(
     color_is_linear: bool,
     erase: bool,
     lock_alpha: bool,
+    stamp_v2: bool,
     selection: Option<&SelectionMask>,
     excluded_tiles: &[[i32; 2]],
     custom_tip: Option<&CustomBrushTip>,
     dual_tip: Option<&CustomBrushTip>,
+    custom_texture: Option<&CustomBrushTexture>,
 ) {
-    let eff_opacity = dab.opacity * (1.0 - dab.dilution.clamp(0.0, 1.0));
-    if eff_opacity <= 0.0 || dab.radius <= 0.0 {
+    if dab.radius <= 0.0 {
         return;
     }
+    let subpixel_scale = if !stamp_v2 || dab.binary_mode {
+        1.0
+    } else {
+        (dab.radius / 0.5).clamp(0.0, 1.0)
+    };
+    let eff_opacity = dab.opacity * (1.0 - dab.dilution.clamp(0.0, 1.0)) * subpixel_scale;
+    if eff_opacity <= 0.0 {
+        return;
+    }
+    let r = dab.radius.max(0.5);
     let has_rotation = dab.rotation.abs() > 1e-4;
     let pad = if custom_tip.is_some() && has_rotation {
-        (dab.radius * 1.45).ceil() as i32 + 1
+        (r * 1.45).ceil() as i32 + 1
     } else {
-        dab.radius.ceil() as i32 + 1
+        r.ceil() as i32 + 1
     };
     let x0 = (dab.x.floor() as i32 - pad).max(0);
     let x1 = (dab.x.ceil() as i32 + pad).min(width as i32 - 1);
@@ -5184,7 +5894,6 @@ fn stamp_dab_rgba(
         return;
     }
 
-    let r = dab.radius.max(0.5);
     let inv_r = 1.0 / r;
     let inv_roundness = 1.0 / dab.roundness.clamp(0.05, 1.0);
     let (sin_r, cos_r) = if has_rotation {
@@ -5192,7 +5901,13 @@ fn stamp_dab_rgba(
     } else {
         (0.0, 1.0)
     };
-    let inner_norm = dab.hardness.clamp(0.0, 0.99);
+    let inner_norm = if stamp_v2 {
+        dab.hardness
+            .clamp(0.0, 0.99)
+            .min((1.0 - 0.5 * inv_r).max(0.0))
+    } else {
+        dab.hardness.clamp(0.0, 0.99)
+    };
     let inner_norm_sq = inner_norm * inner_norm;
     let outer = 1.0 + 0.5 * inv_r;
     let outer_sq = outer * outer;
@@ -5200,7 +5915,8 @@ fn stamp_dab_rgba(
     let wet_edge = dab.wet_edge.clamp(0.0, 1.0);
     let has_wet_edge = wet_edge > 0.0;
     let edge_only = dab.texture_edge_only.clamp(0.0, 1.0);
-    let has_texture = dab.texture_kind != BrushTextureKind::None && dab.texture_strength > 1e-4;
+    let has_texture = (dab.texture_kind != BrushTextureKind::None || custom_texture.is_some())
+        && dab.texture_strength > 1e-4;
 
     let (sr, sg, sb) = if color_is_linear {
         (
@@ -5234,6 +5950,10 @@ fn stamp_dab_rgba(
         [0.0; 3]
     };
 
+    let binary_single_pixel = stamp_v2 && dab.binary_mode && dab.radius < 0.75;
+    let anchor_x = dab.x.floor() as i32;
+    let anchor_y = dab.y.floor() as i32;
+
     for py in y0..=y1 {
         let dy = (py as f32 + 0.5) - dab.y;
         for px in x0..=x1 {
@@ -5260,7 +5980,13 @@ fn stamp_dab_rgba(
                 (dx * inv_r, dy * inv_r)
             };
             let ny = ry * inv_roundness;
-            let mut falloff = if let Some(tip) = custom_tip {
+            let mut falloff = if binary_single_pixel {
+                if px == anchor_x && py == anchor_y {
+                    1.0
+                } else {
+                    continue;
+                }
+            } else if let Some(tip) = custom_tip {
                 tip.sample_normalized(rx, ny)
             } else {
                 let d2 = rx * rx + ny * ny;
@@ -5298,7 +6024,7 @@ fn stamp_dab_rgba(
                     }
                 }
             }
-            if dab.binary_mode {
+            if !stamp_v2 && dab.binary_mode {
                 falloff = if falloff >= 0.5 { 1.0 } else { 0.0 };
                 if falloff <= 0.0 {
                     continue;
@@ -5325,21 +6051,35 @@ fn stamp_dab_rgba(
                         py,
                         dab.texture_scale,
                         eff_tex_strength,
-                        None,
+                        custom_texture,
                     )
                 }
             } else {
                 1.0
             };
-            let raw_sa = (eff_opacity * falloff * tex_mul * sel_cov).clamp(0.0, 1.0);
-            let sa = if dab.binary_mode {
-                if raw_sa >= 0.5 {
-                    1.0
+            let sa = if stamp_v2 {
+                let cov_raw = (falloff * tex_mul).clamp(0.0, 1.0);
+                let cov = if dab.binary_mode {
+                    if cov_raw >= 0.5 {
+                        1.0
+                    } else {
+                        0.0
+                    }
                 } else {
-                    0.0
-                }
+                    cov_raw
+                };
+                (eff_opacity * cov * sel_cov).clamp(0.0, 1.0)
             } else {
-                raw_sa
+                let raw_sa = (eff_opacity * falloff * tex_mul * sel_cov).clamp(0.0, 1.0);
+                if dab.binary_mode {
+                    if raw_sa >= 0.5 {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                } else {
+                    raw_sa
+                }
             };
             if sa <= 0.0 {
                 continue;

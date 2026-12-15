@@ -11,7 +11,7 @@ pub use recorder::{
     TimelapseStats,
 };
 pub use trajectory::{
-    encode_fill_alpha_rle, encode_fill_mask_rle, resolve_ancestor_clip_groups,
+    bitmap_asset_key, encode_fill_alpha_rle, encode_fill_mask_rle, resolve_ancestor_clip_groups,
     resolve_clip_base_ref, AncestorClipGroup, ClipBaseRef, ClipGroupChild, ClipGroupSpec,
     RecordedBrushOverrides, RecordedFillOp, RecordedLayerMeta, RecordedMixKind, RecordedMixOp,
     RecordedSelectionClip, RecordedStroke, RecordedTipBitmap, TrajectoryPointDelta,

@@ -19,6 +19,7 @@ export interface AirbrushEngineOptions {
   maxOpacity?: number
   hardness?: number
   tipId?: string
+  binaryMode?: boolean
   pressureCurve?: PressureCurveConfig
   sizeCurve?: PressureCurveConfig
   opacityCurve?: PressureCurveConfig
@@ -34,6 +35,7 @@ interface ResolvedAirbrushEngineOptions {
   maxOpacity: number
   hardness: number
   tipId: string
+  binaryMode: boolean
   sizeCurve: PressureCurve
   opacityCurve: PressureCurve
   maxDabsPerTick: number
@@ -48,6 +50,7 @@ const DEFAULTS = {
   maxOpacity: 0.055,
   hardness: 0.9,
   tipId: 'airbrush-soft',
+  binaryMode: false,
   maxDabsPerTick: 64,
 }
 
@@ -216,6 +219,7 @@ export class AirbrushEngine implements BrushEngine {
       color: { ...this.ctx!.color },
       hardness: this.options.hardness,
       tipId: this.options.tipId,
+      ...(this.options.binaryMode ? { binaryMode: true } : {}),
     }
   }
 }

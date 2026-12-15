@@ -6,6 +6,87 @@ import Observation
 import SwiftUI
 import UniformTypeIdentifiers
 
+struct MacKeyChord: Codable, Equatable, Hashable, Sendable {
+    var code: String
+    var cmd: Bool
+    var shift: Bool
+    var alt: Bool
+
+    func matches(code: String, cmdOrCtrl: Bool, shift: Bool, alt: Bool) -> Bool {
+        self.code.caseInsensitiveCompare(code) == .orderedSame
+            && cmd == cmdOrCtrl
+            && self.shift == shift
+            && self.alt == alt
+    }
+
+    func conflictsWithMenuShortcut(code: String, key: KeyEquivalent, modifiers: EventModifiers) -> Bool {
+        guard cmd else { return false }
+        if matches(
+            code: code,
+            cmdOrCtrl: modifiers.contains(.command),
+            shift: modifiers.contains(.shift),
+            alt: modifiers.contains(.option)
+        ) {
+            return true
+        }
+        if let resolved = swiftUIKeyboardShortcut {
+            return resolved == KeyboardShortcut(key, modifiers: modifiers)
+        }
+        return false
+    }
+
+    var swiftUIKeyboardShortcut: KeyboardShortcut? {
+        let lower = code.lowercased()
+        let key: KeyEquivalent?
+        if lower.count == 1, let ch = lower.first, (ch >= "a" && ch <= "z") || (ch >= "0" && ch <= "9") {
+            key = KeyEquivalent(ch)
+        } else if lower.hasPrefix("f"), let idx = Int(lower.dropFirst()), (1...12).contains(idx),
+                  let scalar = UnicodeScalar(NSF1FunctionKey + idx - 1) {
+            key = KeyEquivalent(Character(scalar))
+        } else {
+            switch lower {
+            case "left_bracket": key = KeyEquivalent("[")
+            case "right_bracket": key = KeyEquivalent("]")
+            case "comma": key = KeyEquivalent(",")
+            case "equals": key = KeyEquivalent("=")
+            case "minus": key = KeyEquivalent("-")
+            case "tab": key = .tab
+            case "enter": key = .return
+            case "escape": key = .escape
+            case "backspace": key = .delete
+            case "delete": key = .deleteForward
+            case "space": key = .space
+            default: key = nil
+            }
+        }
+        guard let key else { return nil }
+        var modifiers: EventModifiers = []
+        if cmd { modifiers.insert(.command) }
+        if shift { modifiers.insert(.shift) }
+        if alt { modifiers.insert(.option) }
+        return KeyboardShortcut(key, modifiers: modifiers)
+    }
+}
+
+enum SaierMenuShortcuts {
+    static func resolvedStaticShortcut(
+        code: String,
+        key: KeyEquivalent,
+        modifiers: EventModifiers,
+        exportPsdShortcut: MacKeyChord?
+    ) -> KeyboardShortcut? {
+        if exportPsdShortcut?.conflictsWithMenuShortcut(code: code, key: key, modifiers: modifiers) == true {
+            return nil
+        }
+        return KeyboardShortcut(key, modifiers: modifiers)
+    }
+
+    static func resolvedExportPsdShortcut(_ shortcut: MacKeyChord?) -> KeyboardShortcut? {
+        guard let shortcut, shortcut.cmd else { return nil }
+        return shortcut.swiftUIKeyboardShortcut
+    }
+}
+
 struct MacLayerItem: Identifiable, Codable, Equatable, Sendable {
     let id: UInt64
     let parentId: UInt64?
@@ -20,8 +101,10 @@ struct MacLayerItem: Identifiable, Codable, Equatable, Sendable {
     let locked: Bool
     let selectionSource: Bool
     let watercolorFringe: Float
+    let watercolorFringeRadius: Float
     let paperTextureKind: String?
     let paperTextureStrength: Float
+    let paperTextureScale: Float
     let isActive: Bool
     let isSelected: Bool
     let isGroup: Bool
@@ -61,8 +144,10 @@ struct MacLayerItem: Identifiable, Codable, Equatable, Sendable {
         case locked
         case selectionSource = "selection_source"
         case watercolorFringe = "watercolor_fringe"
+        case watercolorFringeRadius = "watercolor_fringe_radius"
         case paperTextureKind = "paper_texture_kind"
         case paperTextureStrength = "paper_texture_strength"
+        case paperTextureScale = "paper_texture_scale"
         case isActive = "is_active"
         case isSelected = "is_selected"
         case isGroup = "is_group"
@@ -104,8 +189,10 @@ struct MacLayerItem: Identifiable, Codable, Equatable, Sendable {
         locked = try c.decode(Bool.self, forKey: .locked)
         selectionSource = try c.decode(Bool.self, forKey: .selectionSource)
         watercolorFringe = try c.decodeIfPresent(Float.self, forKey: .watercolorFringe) ?? 0
+        watercolorFringeRadius = try c.decodeIfPresent(Float.self, forKey: .watercolorFringeRadius) ?? 3.0
         paperTextureKind = try c.decodeIfPresent(String.self, forKey: .paperTextureKind)
         paperTextureStrength = try c.decode(Float.self, forKey: .paperTextureStrength)
+        paperTextureScale = try c.decodeIfPresent(Float.self, forKey: .paperTextureScale) ?? 1.0
         isActive = try c.decode(Bool.self, forKey: .isActive)
         isSelected = try c.decode(Bool.self, forKey: .isSelected)
         isGroup = try c.decode(Bool.self, forKey: .isGroup)
@@ -233,6 +320,7 @@ struct MacDocumentTab: Identifiable, Codable, Equatable, Sendable {
     let dirty: Bool
     let active: Bool
     let documentGeneration: UInt64
+    var headCommitID: UInt64? = nil
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -241,6 +329,7 @@ struct MacDocumentTab: Identifiable, Codable, Equatable, Sendable {
         case dirty
         case active
         case documentGeneration = "document_generation"
+        case headCommitID = "head_commit_id"
     }
 }
 
@@ -266,11 +355,58 @@ struct MacReferenceImageView: Codable, Equatable, Sendable {
     }
 }
 
+struct MacCustomTextureItem: Identifiable, Codable, Equatable, Sendable {
+    let id: String
+    let name: String
+}
+
 struct MacCustomBrushPreset: Identifiable, Codable, Equatable, Sendable {
     let id: String
     let name: String
     let radius: Float
     let opacity: Float
+    let group: String?
+    let sortOrder: Int
+    let binaryMode: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case radius
+        case opacity
+        case group
+        case sortOrder = "sort_order"
+        case binaryMode = "binary_mode"
+    }
+
+    init(
+        id: String,
+        name: String,
+        radius: Float,
+        opacity: Float,
+        group: String? = nil,
+        sortOrder: Int = 0,
+        binaryMode: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.radius = radius
+        self.opacity = opacity
+        self.group = group
+        self.sortOrder = sortOrder
+        self.binaryMode = binaryMode
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        radius = try c.decode(Float.self, forKey: .radius)
+        opacity = try c.decode(Float.self, forKey: .opacity)
+        group = try c.decodeIfPresent(String.self, forKey: .group)
+        sortOrder = try c.decodeIfPresent(Int.self, forKey: .sortOrder) ?? 0
+        binaryMode = try c.decodeIfPresent(Bool.self, forKey: .binaryMode) ?? false
+    }
 }
 
 struct MacAnimationView: Codable, Equatable, Sendable {
@@ -592,6 +728,23 @@ struct MacBrushPressureMix: Codable, Equatable, Sendable {
     var custom: Bool
 }
 
+struct MacRecoveryItem: Codable, Equatable, Identifiable, Sendable {
+    let id: String
+    let title: String
+    let originalPath: String?
+    let canvasWidth: UInt32
+    let canvasHeight: UInt32
+    let savedAtUnixSecs: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case id, title
+        case originalPath = "original_path"
+        case canvasWidth = "canvas_width"
+        case canvasHeight = "canvas_height"
+        case savedAtUnixSecs = "saved_at_unix_secs"
+    }
+}
+
 struct MacStudioSnapshot: Codable, Equatable, Sendable {
     var revision: UInt64 = 0
     var locale: String = "zh-CN"
@@ -606,6 +759,10 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
     var suggestedCloudLibraryDir: String? = nil
     var syncLibraryStatus: String = ""
     var autosaveAvailable: Bool = false
+    var recoveryItemsRaw: [MacRecoveryItem]? = nil
+    var recoveryItems: [MacRecoveryItem] { recoveryItemsRaw ?? [] }
+    var autosaveInFlightRaw: Bool? = nil
+    var autosaveInFlight: Bool { autosaveInFlightRaw ?? false }
     var pendingCrashSummary: String? = nil
     var tool: String = "pen"
     var brushRadius: Float = 8.0
@@ -651,16 +808,21 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
     var brushTiltTextureDensity: Float = 0.0
     var activeTipId: String = "round-hard"
     var customTips: [MacCustomTipItem] = []
+    var customTextures: [MacCustomTextureItem]? = nil
+    var activeCustomTextureId: String? = nil
     var watercolorDilution: Float = 0.3
     var watercolorPersistence: Float = 0.7
     var watercolorWetEdge: Float = 0.3
     var smudgeSampleAllLayers: Bool = false
     var customPresets: [MacCustomBrushPreset] = []
     var activeCustomPresetId: String? = nil
+    var sai2CompactBrushPanel: Bool? = nil
     var pressureCurvePoints: [[Float]] = [[0, 0], [0.33, 0.33], [0.67, 0.67], [1, 1]]
     var keymapPreset: String = "saier"
     var stabilizerLevel: UInt8 = 3
     var stabilizerLabel: String = "3"
+    var springLoadedActive: Bool? = nil
+    var springLoadedLabel: String? = nil
     var pressureAffectsSize: Bool = true
     var pressureAffectsOpacity: Bool = false
     var color: [Float] = [0.1, 0.12, 0.18, 1.0]
@@ -677,6 +839,9 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
     var activeThemeId: String = "saier_light"
     var statusMessage: String = ""
     var lastSai2ImportDiagnostics: [String] = []
+    var psdExportWarnings: [String]? = nil
+    var pendingExportPsdPanel: Bool? = nil
+    var exportPsdShortcut: MacKeyChord? = nil
     var cursorDocPos: [Float]? = nil
     var fps: Double = 0
     var isDrawing: Bool = false
@@ -770,18 +935,49 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
     var transformMeshPointsScreen: [[Float]] = []
     var transformSummary: String? = nil
     var straightLinePreviewScreen: [[Float]]? = nil
+    var gradientPreviewScreen: [[Float]]? = nil
     var stabilizerGuideScreen: [[Float]]? = nil
     var eyedropperLoupePos: [Float]? = nil
     var eyedropperLoupeColor: [Float]? = nil
     var eyedropperCompareColor: [Float]? = nil
     var vectorControlPointsScreen: [[Float]] = []
     var vectorCurvePreviewScreen: [[Float]] = []
+    var hasActiveVectorCurve: Bool? = nil
     var selectedVectorStrokeIds: [UInt64] = []
     var selectedVectorAnchor: [UInt64]? = nil
     var selectedVectorAnchorCorner: Bool? = nil
+    var selectedVectorStrokeWidth: Float? = nil
+    var selectedVectorStrokePreset: String? = nil
+    var vectorEraseModeRaw: String? = nil
+    var fillToleranceRaw: Float? = nil
+    var fillCloseGapPxRaw: UInt32? = nil
+    var fillExpandPxRaw: Int32? = nil
+    var fillSampleModeRaw: String? = nil
+    var wandToleranceRaw: Float? = nil
     var wandCloseGapPx: UInt32 = 0
     var wandContiguous: Bool = true
+    var wandSampleModeRaw: String? = nil
+    var liquifyModeRaw: String? = nil
+    var liquifyStrengthRaw: Float? = nil
+    var gradientRadialRaw: Bool? = nil
+    var gradientToTransparentRaw: Bool? = nil
     var transformMeshCols: Int = 4
+
+    var isSpringLoadedActive: Bool { springLoadedActive ?? false }
+    var isPendingExportPsdPanel: Bool { pendingExportPsdPanel ?? false }
+    var isVectorCurveActive: Bool { hasActiveVectorCurve ?? false }
+    var vectorEraseMode: String { vectorEraseModeRaw ?? "up_to_intersection" }
+    var fillTolerance: Float { fillToleranceRaw ?? 0.14 }
+    var fillCloseGapPx: UInt32 { fillCloseGapPxRaw ?? 0 }
+    var fillExpandPx: Int32 { fillExpandPxRaw ?? 0 }
+    var fillSampleMode: String { fillSampleModeRaw ?? "line_art" }
+    var wandTolerance: Float { wandToleranceRaw ?? 0.14 }
+    var wandSampleMode: String { wandSampleModeRaw ?? "line_art" }
+    var liquifyMode: String { liquifyModeRaw ?? "push" }
+    var liquifyStrength: Float { liquifyStrengthRaw ?? 0.55 }
+    var gradientRadial: Bool { gradientRadialRaw ?? false }
+    var gradientToTransparent: Bool { gradientToTransparentRaw ?? false }
+    var resolvedPsdExportWarnings: [String] { psdExportWarnings ?? [] }
     var transformMeshRows: Int = 4
     var selectedLayerIds: [UInt64] = []
     var animation: MacAnimationView = MacAnimationView()
@@ -837,6 +1033,8 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
         case suggestedCloudLibraryDir = "suggested_cloud_library_dir"
         case syncLibraryStatus = "sync_library_status"
         case autosaveAvailable = "autosave_available"
+        case recoveryItemsRaw = "recovery_items"
+        case autosaveInFlightRaw = "autosave_in_flight"
         case pendingCrashSummary = "pending_crash_summary"
         case tool
         case brushRadius = "brush_radius"
@@ -882,16 +1080,21 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
         case brushTiltTextureDensity = "brush_tilt_texture_density"
         case activeTipId = "active_tip_id"
         case customTips = "custom_tips"
+        case customTextures = "custom_textures"
+        case activeCustomTextureId = "active_custom_texture_id"
         case watercolorDilution = "watercolor_dilution"
         case watercolorPersistence = "watercolor_persistence"
         case watercolorWetEdge = "watercolor_wet_edge"
         case smudgeSampleAllLayers = "smudge_sample_all_layers"
         case customPresets = "custom_presets"
         case activeCustomPresetId = "active_custom_preset_id"
+        case sai2CompactBrushPanel = "sai2_compact_brush_panel"
         case pressureCurvePoints = "pressure_curve_points"
         case keymapPreset = "keymap_preset"
         case stabilizerLevel = "stabilizer_level"
         case stabilizerLabel = "stabilizer_label"
+        case springLoadedActive = "spring_loaded_active"
+        case springLoadedLabel = "spring_loaded_label"
         case pressureAffectsSize = "pressure_affects_size"
         case pressureAffectsOpacity = "pressure_affects_opacity"
         case color
@@ -908,6 +1111,9 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
         case activeThemeId = "active_theme_id"
         case statusMessage = "status_message"
         case lastSai2ImportDiagnostics = "last_sai2_import_diagnostics"
+        case psdExportWarnings = "psd_export_warnings"
+        case pendingExportPsdPanel = "pending_export_psd_panel"
+        case exportPsdShortcut = "export_psd_shortcut"
         case cursorDocPos = "cursor_doc_pos"
         case fps
         case isDrawing = "is_drawing"
@@ -995,17 +1201,32 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
         case transformMeshPointsScreen = "transform_mesh_points_screen"
         case transformSummary = "transform_summary"
         case straightLinePreviewScreen = "straight_line_preview_screen"
+        case gradientPreviewScreen = "gradient_preview_screen"
         case stabilizerGuideScreen = "stabilizer_guide_screen"
         case eyedropperLoupePos = "eyedropper_loupe_pos"
         case eyedropperLoupeColor = "eyedropper_loupe_color"
         case eyedropperCompareColor = "eyedropper_compare_color"
         case vectorControlPointsScreen = "vector_control_points_screen"
         case vectorCurvePreviewScreen = "vector_curve_preview_screen"
+        case hasActiveVectorCurve = "has_active_vector_curve"
         case selectedVectorStrokeIds = "selected_vector_stroke_ids"
         case selectedVectorAnchor = "selected_vector_anchor"
         case selectedVectorAnchorCorner = "selected_vector_anchor_corner"
+        case selectedVectorStrokeWidth = "selected_vector_stroke_width"
+        case selectedVectorStrokePreset = "selected_vector_stroke_preset"
+        case vectorEraseModeRaw = "vector_erase_mode"
+        case fillToleranceRaw = "fill_tolerance"
+        case fillCloseGapPxRaw = "fill_close_gap_px"
+        case fillExpandPxRaw = "fill_expand_px"
+        case fillSampleModeRaw = "fill_sample_mode"
+        case wandToleranceRaw = "wand_tolerance"
         case wandCloseGapPx = "wand_close_gap_px"
         case wandContiguous = "wand_contiguous"
+        case wandSampleModeRaw = "wand_sample_mode"
+        case liquifyModeRaw = "liquify_mode"
+        case liquifyStrengthRaw = "liquify_strength"
+        case gradientRadialRaw = "gradient_radial"
+        case gradientToTransparentRaw = "gradient_to_transparent"
         case transformMeshCols = "transform_mesh_cols"
         case transformMeshRows = "transform_mesh_rows"
         case selectedLayerIds = "selected_layer_ids"
@@ -1035,6 +1256,29 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
     }
 }
 
+enum StabilizerDisplay {
+    static let quickLevels: [UInt8] = [0, 5, 10, 15, 18, 20, 22]
+
+    static func label(for level: UInt8) -> String {
+        let clamped = min(level, 22)
+        if clamped >= 16 {
+            return "S-\(clamped - 15)"
+        }
+        return "\(clamped)"
+    }
+
+    static func modeLabel(for level: UInt8, isZh: Bool) -> String {
+        let clamped = min(level, 22)
+        if clamped == 0 {
+            return L10n.pick(isZh, "关闭", "Off")
+        }
+        if clamped >= 16 {
+            return L10n.pick(isZh, "牵引绳", "Pull-String")
+        }
+        return L10n.pick(isZh, "平滑", "Smooth")
+    }
+}
+
 struct ToolDescriptor: Identifiable, Hashable {
     let id: String
     let nameZh: String
@@ -1046,21 +1290,37 @@ struct ToolDescriptor: Identifiable, Hashable {
     func label(isZh: Bool) -> String { isZh ? nameZh : nameEn }
 
     static let railTools: [ToolDescriptor] = [
+        // Section 0: Brush & Eraser family (9 tools)
         ToolDescriptor(id: "pen", nameZh: "勾线笔", nameEn: "Pen", symbol: "pencil.tip", shortcut: "B", section: 0),
+        ToolDescriptor(id: "binary_pen", nameZh: "二值笔", nameEn: "Binary Pen", symbol: "dot.square", shortcut: "⇧B", section: 0),
         ToolDescriptor(id: "pencil", nameZh: "铅笔", nameEn: "Pencil", symbol: "pencil", shortcut: "N", section: 0),
         ToolDescriptor(id: "marker", nameZh: "马克笔", nameEn: "Marker", symbol: "highlighter", shortcut: "M", section: 0),
         ToolDescriptor(id: "watercolor", nameZh: "水彩笔", nameEn: "Watercolor", symbol: "paintbrush.pointed", shortcut: "W", section: 0),
         ToolDescriptor(id: "airbrush", nameZh: "喷枪", nameEn: "Airbrush", symbol: "sparkles", shortcut: "A", section: 0),
         ToolDescriptor(id: "smudge", nameZh: "涂抹", nameEn: "Smudge", symbol: "hand.draw", shortcut: "S", section: 0),
         ToolDescriptor(id: "blur", nameZh: "模糊笔", nameEn: "Blur", symbol: "drop.halffull", shortcut: "⇧R", section: 0),
-        ToolDescriptor(id: "eraser", nameZh: "橡皮", nameEn: "Eraser", symbol: "eraser", shortcut: "E", section: 1),
+        ToolDescriptor(id: "eraser", nameZh: "橡皮", nameEn: "Eraser", symbol: "eraser", shortcut: "E", section: 0),
+        // Section 1: Fill, Gradient, Text & Eyedropper (5 tools)
         ToolDescriptor(id: "flood_fill", nameZh: "油漆桶", nameEn: "Fill", symbol: "drop.fill", shortcut: "G", section: 1),
         ToolDescriptor(id: "lasso_fill", nameZh: "套索填色", nameEn: "Lasso Fill", symbol: "lasso.badge.sparkles", shortcut: "⇧G", section: 1),
+        ToolDescriptor(id: "gradient", nameZh: "渐变", nameEn: "Gradient", symbol: "circle.lefthalf.filled", shortcut: "J", section: 1),
+        ToolDescriptor(id: "text", nameZh: "文字", nameEn: "Text", symbol: "textformat", shortcut: "T", section: 1),
         ToolDescriptor(id: "eyedropper", nameZh: "吸管", nameEn: "Eyedropper", symbol: "eyedropper", shortcut: "I", section: 1),
-        ToolDescriptor(id: "select_rect", nameZh: "矩形选区", nameEn: "Rect Select", symbol: "rectangle.dashed", shortcut: "U", section: 2),
-        ToolDescriptor(id: "select_ellipse", nameZh: "椭圆选区", nameEn: "Ellipse Select", symbol: "circle.dashed", shortcut: "⇧U", section: 2),
-        ToolDescriptor(id: "select_lasso", nameZh: "套索", nameEn: "Lasso", symbol: "lasso", shortcut: "Q", section: 2),
+        // Section 2: Liquify (1 tool)
         ToolDescriptor(id: "liquify", nameZh: "液化", nameEn: "Liquify", symbol: "wind", shortcut: "⇧L", section: 2),
+        // Section 3: Selection tools (6 tools)
+        ToolDescriptor(id: "select_rect", nameZh: "矩形选区", nameEn: "Rect Select", symbol: "rectangle.dashed", shortcut: "U", section: 3),
+        ToolDescriptor(id: "select_ellipse", nameZh: "椭圆选区", nameEn: "Ellipse Select", symbol: "circle.dashed", shortcut: "⇧U", section: 3),
+        ToolDescriptor(id: "select_lasso", nameZh: "套索", nameEn: "Lasso", symbol: "lasso", shortcut: "Q", section: 3),
+        ToolDescriptor(id: "magic_wand", nameZh: "魔棒", nameEn: "Magic Wand", symbol: "wand.and.stars", shortcut: "F", section: 3),
+        ToolDescriptor(id: "selection_pen", nameZh: "选区笔", nameEn: "Selection Pen", symbol: "highlighter", shortcut: "Y", section: 3),
+        ToolDescriptor(id: "selection_eraser", nameZh: "选区擦", nameEn: "Selection Eraser", symbol: "eraser.line.dashed", shortcut: "Z", section: 3),
+        // Section 4: Vector tools (5 tools)
+        ToolDescriptor(id: "vector_curve", nameZh: "矢量曲线", nameEn: "Curve", symbol: "point.topleft.down.to.point.bottomright.curvepath", shortcut: "O", section: 4),
+        ToolDescriptor(id: "vector_line", nameZh: "矢量折线", nameEn: "Polyline", symbol: "scribble.variable", shortcut: "⇧O", section: 4),
+        ToolDescriptor(id: "vector_edit", nameZh: "节点编辑", nameEn: "Anchor Edit", symbol: "cursorarrow.click.2", shortcut: "K", section: 4),
+        ToolDescriptor(id: "vector_pressure", nameZh: "矢量笔压", nameEn: "Stroke Weight", symbol: "lineweight", shortcut: "P", section: 4),
+        ToolDescriptor(id: "vector_eraser", nameZh: "矢量擦", nameEn: "Vector Eraser", symbol: "scissors", shortcut: "V", section: 4),
     ]
 
     static let brushFamilyTools: [ToolDescriptor] = railTools.filter { $0.section == 0 }
@@ -1169,6 +1429,7 @@ struct MacSelectionOverlayPayload: Codable, Equatable, Sendable {
     var activeLassoFillMode: Bool? = nil
     var activeSelectionDragOp: String? = nil
     var activeSelectionSizeDoc: [UInt32]? = nil
+    var stabilizerGuideScreen: [[Float]]? = nil
 
     enum CodingKeys: String, CodingKey {
         case overlayRevision = "overlay_revision"
@@ -1181,6 +1442,7 @@ struct MacSelectionOverlayPayload: Codable, Equatable, Sendable {
         case activeLassoFillMode = "active_lasso_fill_mode"
         case activeSelectionDragOp = "active_selection_drag_op"
         case activeSelectionSizeDoc = "active_selection_size_doc"
+        case stabilizerGuideScreen = "stabilizer_guide_screen"
     }
 }
 
@@ -1196,6 +1458,7 @@ final class SelectionOverlayState {
     var activeLassoFillMode: Bool = false
     var activeSelectionDragOp: String? = nil
     var activeSelectionSizeDoc: [UInt32]? = nil
+    var stabilizerGuideScreen: [[Float]]? = nil
     /// Monotonic counter incremented on every geometry update so the overlay redraws immediately.
     var geometryTick: UInt64 = 0
 
@@ -1225,6 +1488,7 @@ final class SelectionOverlayState {
         activeLassoFillMode = payload.activeLassoFillMode ?? false
         activeSelectionDragOp = payload.activeSelectionDragOp
         activeSelectionSizeDoc = payload.activeSelectionSizeDoc
+        stabilizerGuideScreen = payload.stabilizerGuideScreen
         geometryTick &+= 1
     }
 
@@ -1248,6 +1512,7 @@ final class SelectionOverlayState {
         activeLassoFillMode = snap.activeLassoFillMode ?? false
         activeSelectionDragOp = snap.activeSelectionDragOp
         activeSelectionSizeDoc = snap.activeSelectionSizeDoc
+        stabilizerGuideScreen = snap.stabilizerGuideScreen
         geometryTick &+= 1
     }
 
@@ -1414,10 +1679,11 @@ final class StudioModel {
     @ObservationIgnored var cloudCoordinator: any CloudDocumentCoordinating = LiveCloudDocumentCoordinator()
     @ObservationIgnored private let cloudWatcherBox = CloudWatcherBox()
     @ObservationIgnored private let snapshotDecoder = JSONDecoder()
-    @ObservationIgnored var panelPresenter: ((NSSavePanel, @escaping @MainActor () -> Void, @escaping @MainActor (URL) -> Void) -> Void)?
+    @ObservationIgnored var panelPresenter: ((() -> NSSavePanel, @escaping @MainActor () -> Void, @escaping @MainActor (URL) -> Void) -> Void)?
     @ObservationIgnored var onRequestRender: (() -> Void)?
     @ObservationIgnored var onStateChanged: (() -> Void)?
     @ObservationIgnored var onFocusFloatingPanel: ((StudioPanelID) -> Void)?
+    @ObservationIgnored var onExportPsdPanelRequested: (() -> Void)? = nil
     @ObservationIgnored var onBeforeShutdown: (() -> Void)?
     @ObservationIgnored private var syncedRevision: UInt64 = 0
     @ObservationIgnored private var syncedViewportRevision: UInt64 = 0
@@ -1437,6 +1703,8 @@ final class StudioModel {
     @ObservationIgnored private var appearanceObserver: NSKeyValueObservation?
     @ObservationIgnored private var bgPollTimer: Timer?
     @ObservationIgnored private var detachedUpdateCompletion: ((MacUpdateView) -> Void)?
+    @ObservationIgnored private var didDiscardOwnedAutosaves = false
+    @ObservationIgnored private var pendingAutosavePoll = false
     @ObservationIgnored private var autosaveTimer: Timer?
     @ObservationIgnored private var isDestroyed = false
 
@@ -1510,6 +1778,10 @@ final class StudioModel {
         snapshot.toolShortcuts[tool.id] ?? tool.shortcut
     }
 
+    func matchesExportPsdShortcut(code: String, cmdOrCtrl: Bool, shift: Bool, alt: Bool) -> Bool {
+        snapshot.exportPsdShortcut?.matches(code: code, cmdOrCtrl: cmdOrCtrl, shift: shift, alt: alt) ?? false
+    }
+
     var primaryColor: Color {
         let c = snapshot.color
         guard c.count >= 3 else { return .black }
@@ -1547,8 +1819,24 @@ final class StudioModel {
     }
 
     private func autosaveTick() {
-        guard let handle = activeHandle, hasAnyUnsavedChanges else { return }
+        requestAutosaveIfDirty()
+    }
+
+    func requestAutosaveIfDirty() {
+        guard !didDiscardOwnedAutosaves, hasAnyUnsavedChanges, let handle = activeHandle else { return }
+        if saier_studio_request_autosave_if_dirty(handle) {
+            pendingAutosavePoll = true
+            startBackgroundPolling()
+        } else if pendingAutosavePoll || snapshot.autosaveInFlight {
+            // The request itself may have consumed the last completion.
+            syncFromEngine(force: true, refreshImages: false)
+        }
+    }
+
+    func flushAutosaveSync() {
+        guard !didDiscardOwnedAutosaves, hasAnyUnsavedChanges, let handle = activeHandle else { return }
         saier_studio_autosave_if_dirty(handle)
+        syncFromEngine(force: true, refreshImages: false)
     }
 
     private func startBackgroundPolling() {
@@ -1563,7 +1851,8 @@ final class StudioModel {
     private func pollBackgroundIfActive() {
         guard let handle = activeHandle else { return }
         if let completion = detachedUpdateCompletion {
-            if snapshot.update.isBusy, saier_studio_poll_background(handle) {
+            if snapshot.update.isBusy || pendingAutosavePoll || snapshot.autosaveInFlight,
+               saier_studio_poll_background(handle) {
                 syncFromEngine(force: true, refreshImages: false)
             }
             if !snapshot.update.isBusy {
@@ -1572,7 +1861,8 @@ final class StudioModel {
             }
             return
         }
-        guard snapshot.backgroundJobLabel != nil
+        guard pendingAutosavePoll || snapshot.autosaveInFlight
+            || snapshot.backgroundJobLabel != nil
             || snapshot.aiCleanupRunning
             || snapshot.proposalInkingAnimProgress != nil
             || snapshot.blenderBridge.running
@@ -1776,6 +2066,17 @@ final class StudioModel {
         if !decoded.systemFonts.isEmpty {
             cachedSystemFonts = decoded.systemFonts
         }
+        if didDiscardOwnedAutosaves && (
+            decoded.activeTabIndex != snapshot.activeTabIndex
+                || decoded.tabs.map(\.id) != snapshot.tabs.map(\.id)
+                || zip(decoded.tabs, snapshot.tabs).contains { tab, previous in
+                    tab.documentGeneration != previous.documentGeneration
+                        || tab.headCommitID != previous.headCommitID
+                }
+        ) {
+            didDiscardOwnedAutosaves = false
+        }
+        pendingAutosavePoll = decoded.autosaveInFlight
         snapshot = decoded
         syncedRevision = rev
         debugSnapshotDecodeCount += 1
@@ -2193,6 +2494,7 @@ final class StudioModel {
     func deleteLayer(_ id: UInt64) { dispatch(["type": "delete_layer", "id": id]) }
     func duplicateLayer(_ id: UInt64) { dispatch(["type": "duplicate_layer", "id": id]) }
     func clearLayer(_ id: UInt64) { dispatch(["type": "clear_layer", "id": id]) }
+    func clearActiveLayerOrSelection() { dispatch(["type": "clear_active_layer_or_selection"]) }
     func mergeLayerDown(_ id: UInt64) { dispatch(["type": "merge_layer_down", "id": id]) }
     func moveLayerUp(_ id: UInt64) { dispatch(["type": "move_layer_up", "id": id]) }
     func moveLayerDown(_ id: UInt64) { dispatch(["type": "move_layer_down", "id": id]) }
@@ -2209,6 +2511,9 @@ final class StudioModel {
     func setLayerWatercolorFringe(_ id: UInt64, fringe: Float) {
         dispatch(["type": "set_layer_watercolor_fringe", "id": id, "fringe": fringe])
     }
+    func setLayerWatercolorFringeRadius(_ id: UInt64, radius: Float) {
+        dispatch(["type": "set_layer_watercolor_fringe_radius", "id": id, "radius": radius])
+    }
     func setLayerOpacity(_ id: UInt64, opacity: Float) { dispatch(["type": "set_layer_opacity", "id": id, "opacity": opacity]) }
     func setLayerBlendMode(_ id: UInt64, mode: String) { dispatch(["type": "set_layer_blend_mode", "id": id, "blend_mode": mode]) }
     func setLayerLockAlpha(_ id: UInt64, locked: Bool) { dispatch(["type": "set_layer_lock_alpha", "id": id, "locked": locked]) }
@@ -2221,18 +2526,31 @@ final class StudioModel {
     func setSelectedVectorStrokesWidth(_ width: Float) { dispatch(["type": "set_selected_vector_strokes_width", "width": width]) }
     func setSelectedVectorStrokesColor(_ color: [Float]) { dispatch(["type": "set_selected_vector_strokes_color", "color": color]) }
     func setSelectedVectorStrokesBrushPreset(_ presetId: String) { dispatch(["type": "set_selected_vector_strokes_brush_preset", "preset_id": presetId]) }
+    func deleteSelectedVectorStrokes() { dispatch(["type": "delete_selected_vector_strokes"]) }
+    func setVectorEraseMode(_ mode: String) { dispatch(["type": "set_vector_erase_mode", "mode": mode]) }
     func toggleSelectedVectorAnchorCorner() { dispatch(["type": "toggle_selected_vector_anchor_corner"]) }
     func splitSelectedVectorStroke() { dispatch(["type": "split_selected_vector_stroke"]) }
     func joinSelectedVectorStrokes() { dispatch(["type": "join_selected_vector_strokes"]) }
     func setLayerLocked(_ id: UInt64, locked: Bool) { dispatch(["type": "set_layer_locked", "id": id, "locked": locked]) }
     func setLayerSelectionSource(_ id: UInt64, selectionSource: Bool) { dispatch(["type": "set_layer_selection_source", "id": id, "selection_source": selectionSource]) }
-    func setLayerPaperTexture(_ id: UInt64, kind: String?, strength: Float) {
+    func setLayerPaperTexture(_ id: UInt64, kind: String?, strength: Float, scale: Float? = nil) {
         var cmd: [String: Any] = ["type": "set_layer_paper_texture", "id": id, "strength": strength]
         if let kind { cmd["kind"] = kind }
+        if let scale { cmd["scale"] = scale }
         dispatch(cmd)
     }
+    func setFillTolerance(_ tolerance: Float) { dispatch(["type": "set_fill_tolerance", "tolerance": tolerance]) }
+    func setFillCloseGap(_ px: UInt32) { dispatch(["type": "set_fill_close_gap", "px": px]) }
+    func setFillExpand(_ px: Int32) { dispatch(["type": "set_fill_expand", "px": px]) }
+    func setFillSampleMode(_ mode: String) { dispatch(["type": "set_fill_sample_mode", "mode": mode]) }
+    func setWandTolerance(_ tolerance: Float) { dispatch(["type": "set_wand_tolerance", "tolerance": tolerance]) }
     func setWandCloseGap(_ px: UInt32) { dispatch(["type": "set_wand_close_gap", "px": px]) }
     func setWandContiguous(_ contiguous: Bool) { dispatch(["type": "set_wand_contiguous", "contiguous": contiguous]) }
+    func setWandSampleMode(_ mode: String) { dispatch(["type": "set_wand_sample_mode", "mode": mode]) }
+    func setLiquifyMode(_ mode: String) { dispatch(["type": "set_liquify_mode", "mode": mode]) }
+    func setLiquifyStrength(_ strength: Float) { dispatch(["type": "set_liquify_strength", "strength": strength]) }
+    func setGradientRadial(_ radial: Bool) { dispatch(["type": "set_gradient_radial", "radial": radial]) }
+    func setGradientToTransparent(_ toTransparent: Bool) { dispatch(["type": "set_gradient_to_transparent", "to_transparent": toTransparent]) }
     func fillSelection() { dispatch(["type": "fill_selection"]) }
     func strokeSelection(widthPx: Float = 2.0) { dispatch(["type": "stroke_selection", "width_px": widthPx]) }
     func setCanvasDpi(_ dpi: Float) { dispatch(["type": "set_canvas_dpi", "dpi": dpi]) }
@@ -2320,14 +2638,15 @@ final class StudioModel {
     // MARK: - Native File Panels (Non-Blocking Sheet Modals)
 
     private func presentPanel(
-        _ panel: NSSavePanel,
+        _ makePanel: @autoclosure () -> NSSavePanel,
         onCancel: (@MainActor () -> Void)? = nil,
         onComplete: @escaping @MainActor (URL) -> Void
     ) {
         if let panelPresenter {
-            panelPresenter(panel, { onCancel?() }, onComplete)
+            panelPresenter(makePanel, { onCancel?() }, onComplete)
             return
         }
+        let panel = makePanel()
         if let window = hostWindow ?? NSApp.keyWindow {
             panel.beginSheetModal(for: window) { response in
                 Task { @MainActor in
@@ -2974,14 +3293,18 @@ final class StudioModel {
         let targetTabId = targetTab?.id
         let targetDocGen = targetTab?.documentGeneration
         let tabTitle = targetTab?.title
-        let panel = NSSavePanel()
-        let baseName = (tabTitle?.isEmpty == false ? tabTitle : nil) ?? (documentTitle.isEmpty ? "Untitled" : documentTitle)
-        panel.nameFieldStringValue = "\(baseName).saier"
-        if let saierType = UTType(filenameExtension: "saier") {
-            panel.allowedContentTypes = [saierType]
+        // An injected presenter can complete a save without opening an AppKit service.
+        func makeProjectPanel() -> NSSavePanel {
+            let panel = NSSavePanel()
+            let baseName = (tabTitle?.isEmpty == false ? tabTitle : nil) ?? (documentTitle.isEmpty ? "Untitled" : documentTitle)
+            panel.nameFieldStringValue = "\(baseName).saier"
+            if let saierType = UTType(filenameExtension: "saier") {
+                panel.allowedContentTypes = [saierType]
+            }
+            return panel
         }
         presentPanel(
-            panel,
+            makeProjectPanel(),
             onCancel: {
                 completion(false, [])
             },
@@ -3152,7 +3475,55 @@ final class StudioModel {
         }
     }
 
+    func makePsdExportWarningAlert(warnings: [String]) -> NSAlert {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = L10n.pick(isZh, "导出 PSD 兼容性提示", "PSD Export Compatibility Notice")
+        alert.informativeText = L10n.pick(
+            isZh,
+            "以下可编辑图层组在导出 PSD 时将被栅格化合并（隐藏子图层无法保留），确定继续导出吗？",
+            "The following editable groups will be flattened into a single raster layer on PSD export (hidden child layers cannot be recovered). Continue?"
+        )
+        let boxHeight = min(240.0, max(76.0, CGFloat(warnings.count) * 20.0 + 16.0))
+        let boxWidth: CGFloat = 420.0
+        let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: boxWidth, height: boxHeight))
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.borderType = .bezelBorder
+
+        let contentWidth = max(240.0, scrollView.contentSize.width)
+        let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: contentWidth, height: boxHeight))
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.drawsBackground = true
+        textView.backgroundColor = .textBackgroundColor
+        textView.textContainerInset = NSSize(width: 6, height: 6)
+        textView.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        textView.textColor = .labelColor
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
+        textView.textContainer?.containerSize = NSSize(width: contentWidth, height: .greatestFiniteMagnitude)
+        textView.textContainer?.widthTracksTextView = true
+        textView.string = warnings.map { "• \($0)" }.joined(separator: "\n")
+        textView.sizeToFit()
+        scrollView.documentView = textView
+
+        alert.accessoryView = scrollView
+        alert.addButton(withTitle: L10n.pick(isZh, "继续导出 PSD", "Export PSD"))
+        alert.addButton(withTitle: L10n.pick(isZh, "取消", "Cancel"))
+        return alert
+    }
+
     func exportPsdPanel() {
+        let warnings = snapshot.resolvedPsdExportWarnings
+        if !warnings.isEmpty {
+            let alert = makePsdExportWarningAlert(warnings: warnings)
+            if alert.runModal() != .alertFirstButtonReturn {
+                return
+            }
+        }
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "Artwork.psd"
         if let psdType = UTType(filenameExtension: "psd") {
@@ -3542,8 +3913,27 @@ final class StudioModel {
     // MARK: - P0/P1 Recovery, Transform, Brush Dynamics, Curve, Animation & Split Preview
 
     func restoreAutosave() {
-        let dispatched = dispatch(["type": "restore_autosave"])
-        guard snapshot.autosaveAvailable else {
+        restoreDrafts(["type": "restore_autosave"])
+    }
+
+    func restoreAllRecoveryItems() {
+        restoreDrafts(["type": "restore_all_recovery_items"])
+    }
+
+    func restoreRecoveryItem(id: String) {
+        restoreDrafts(["type": "restore_recovery_item", "id": id], id: id)
+    }
+
+    func discardRecoveryItem(id: String) {
+        dispatch(["type": "discard_recovery_item", "id": id])
+        autosaveRecoveryError = nil
+    }
+
+    private func restoreDrafts(_ command: [String: Any], id: String? = nil) {
+        let dispatched = dispatch(command)
+        let failed = id.map { requested in snapshot.recoveryItems.contains { $0.id == requested } }
+            ?? snapshot.autosaveAvailable
+        guard failed else {
             autosaveRecoveryError = nil
             return
         }
@@ -3556,7 +3946,11 @@ final class StudioModel {
         dispatch(["type": "discard_autosave"])
         autosaveRecoveryError = nil
     }
-    func discardOwnedAutosaves() { dispatch(["type": "discard_owned_autosaves"]) }
+    func discardOwnedAutosaves() {
+        if dispatch(["type": "discard_owned_autosaves"]) {
+            didDiscardOwnedAutosaves = true
+        }
+    }
     func dismissCrashNotice() { dispatch(["type": "dismiss_crash_notice"]) }
     func checkExternalFileChanges() { dispatch(["type": "check_external_file_changes"]) }
     private static func buildConflictCopyURL(for originalPath: String) -> URL {
@@ -3775,8 +4169,73 @@ final class StudioModel {
     func saveCustomBrushPreset() { dispatch(["type": "save_custom_brush_preset"]) }
     func selectCustomBrushPreset(_ id: String) { dispatch(["type": "select_custom_brush_preset", "id": id]) }
     func deleteCustomBrushPreset(_ id: String) { dispatch(["type": "delete_custom_brush_preset", "id": id]) }
+    func duplicateCustomBrushPreset(_ id: String) { dispatch(["type": "duplicate_custom_brush_preset", "id": id]) }
+    func renameCustomBrushPreset(_ id: String, name: String) {
+        dispatch(["type": "rename_custom_brush_preset", "id": id, "name": name])
+    }
+    func setCustomBrushPresetGroup(_ id: String, group: String?) {
+        var payload: [String: Any] = ["type": "set_custom_brush_preset_group", "id": id]
+        payload["group"] = group ?? NSNull()
+        dispatch(payload)
+    }
+    func reorderCustomBrushPreset(_ id: String, delta: Int32) {
+        dispatch(["type": "reorder_custom_brush_preset", "id": id, "delta": Int(delta)])
+    }
+    func resetActiveBrushToDefault() { dispatch(["type": "reset_active_brush_to_default"]) }
+    func selectCustomBrushTexture(_ id: String?) {
+        var payload: [String: Any] = ["type": "select_custom_brush_texture"]
+        payload["id"] = id ?? NSNull()
+        dispatch(payload)
+    }
+    func setSai2CompactBrushPanel(_ enabled: Bool) {
+        dispatch(["type": "set_sai2_compact_brush_panel", "enabled": enabled])
+    }
     func exportBrushPackage() { dispatch(["type": "export_brush_package"]) }
     func importBrushPackage() { dispatch(["type": "import_brush_package"]) }
+    func importBrushPackageFromPath(_ path: String) {
+        dispatch(["type": "import_brush_package_from_path", "path": path])
+    }
+    func exportBrushPackageToPath(_ path: String) {
+        dispatch(["type": "export_brush_package_to_path", "path": path])
+    }
+
+    func presentImportBrushPanel() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        var types: [UTType] = [.png, .bmp]
+        for ext in ["saierbrush", "saierbrushes", "abr", "ini"] {
+            if let ut = UTType(filenameExtension: ext) {
+                types.append(ut)
+            }
+        }
+        panel.allowedContentTypes = types
+        presentPanel(panel) { [weak self] url in
+            self?.importBrushPackageFromPath(url.path)
+        }
+    }
+
+    func presentImportSai2FolderPanel() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        presentPanel(panel) { [weak self] url in
+            self?.importBrushPackageFromPath(url.path)
+        }
+    }
+
+    func presentExportBrushPanel() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "brush.saierbrush"
+        if let ut = UTType(filenameExtension: "saierbrush") {
+            panel.allowedContentTypes = [ut]
+        }
+        presentPanel(panel) { [weak self] url in
+            self?.exportBrushPackageToPath(url.path)
+        }
+    }
 
     func applyPressureCurvePreset(_ preset: String) { dispatch(["type": "apply_pressure_curve_preset", "preset": preset]) }
     func setGlobalPressureCurve(_ points: [[Float]]) {
@@ -3923,16 +4382,31 @@ final class StudioModel {
             "alt": alt,
         ]
         if let timestampMs { payload["timestamp_ms"] = timestampMs }
-        return dispatch(payload, refreshOnFailure: false)
+        let handled = dispatch(payload, refreshOnFailure: false)
+        if handled && snapshot.isPendingExportPsdPanel {
+            _ = dispatch(["type": "clear_pending_export_psd_panel"], refreshOnFailure: false)
+            if let hook = onExportPsdPanelRequested {
+                hook()
+            } else {
+                exportPsdPanel()
+            }
+        }
+        return handled
     }
 
     @discardableResult
     func keyUpCode(_ code: String, timestampMs: UInt64) -> Bool {
-        dispatch(["type": "key_up_code", "code": code, "timestamp_ms": timestampMs], refreshOnFailure: false)
+        dispatch(
+            ["type": "key_up_code", "code": code, "timestamp_ms": timestampMs],
+            refreshOnFailure: snapshot.isSpringLoadedActive || snapshot.springLoadedLabel != nil
+        )
     }
 
     @discardableResult
     func releaseSpringTool() -> Bool {
-        dispatch(["type": "release_spring_tool"], refreshOnFailure: false)
+        dispatch(
+            ["type": "release_spring_tool"],
+            refreshOnFailure: snapshot.isSpringLoadedActive || snapshot.springLoadedLabel != nil
+        )
     }
 }

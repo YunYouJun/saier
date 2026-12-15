@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use saier_brush::{BrushTextureKind, DualBrushBlendMode, GlobalPressureCurve, PressureCurvePreset};
+use saier_brush::{
+    BrushTextureKind, DualBrushBlendMode, GlobalPressureCurve, LiquifyMode, PressureCurvePreset,
+    VectorEraseMode,
+};
 use saier_scene::{
     AdjustmentSpec, BlendMode, ColorGamut, ImpastoLighting, LayerPaperTexture, NodeContent, NodeId,
     RenderingIntent, RulerLayerKind, SelectionOp, SoftProofProfile, TextAlign, TextLayerSpec,
@@ -12,12 +15,12 @@ use saier_studio::ai_cleanup::{
     ProposalCompareMode,
 };
 use saier_studio::controller::{
-    ActiveTool, BrushPressureMix, ReplaySource, StudioAction, StudioController, StudioViewModel,
-    TransformMode,
+    ActiveTool, BrushPressureMix, ReplaySource, SampleSourceMode, StudioAction, StudioController,
+    StudioViewModel, TransformMode,
 };
 use saier_studio::filters::{poster_gradient_map_spec, GRADIENT_MAP_PRESETS};
 use saier_studio::i18n::Locale;
-use saier_studio::keymap::{KeyChord, KeyCodeName, KeymapPreset};
+use saier_studio::keymap::{KeyChord, KeyCodeName, KeyCommand, KeymapPreset};
 use saier_studio::plugin::PluginCapability;
 use saier_studio::prefs::{
     DockSide, FloatingPanelRect, SplitViewMode, StudioPanelId, StylusBackendPref, WorkspacePreset,
@@ -75,8 +78,10 @@ pub struct MacLayerItem {
     pub locked: bool,
     pub selection_source: bool,
     pub watercolor_fringe: f32,
+    pub watercolor_fringe_radius: f32,
     pub paper_texture_kind: Option<String>,
     pub paper_texture_strength: f32,
+    pub paper_texture_scale: f32,
     pub is_active: bool,
     pub is_selected: bool,
     pub is_group: bool,
@@ -149,6 +154,7 @@ pub struct MacRecentArtwork {
 /// Document tab summary for multi-tab workspace bar.
 #[derive(Clone, Debug, Serialize)]
 pub struct MacDocumentTab {
+    pub head_commit_id: Option<u64>,
     pub id: u64,
     pub index: usize,
     pub title: String,
@@ -187,6 +193,22 @@ pub struct MacBlenderBridgeView {
     pub install_in_progress: bool,
 }
 
+/// Serialized shortcut chord projected for the macOS menu and canvas shells.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacKeyChord {
+    pub code: String,
+    pub cmd: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+/// Imported custom paper/canvas texture item.
+#[derive(Clone, Debug, Serialize)]
+pub struct MacCustomTextureItem {
+    pub id: String,
+    pub name: String,
+}
+
 /// Saved custom brush preset summary.
 #[derive(Clone, Debug, Serialize)]
 pub struct MacCustomBrushPreset {
@@ -194,6 +216,12 @@ pub struct MacCustomBrushPreset {
     pub name: String,
     pub radius: f32,
     pub opacity: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub sort_order: i32,
+    #[serde(default)]
+    pub binary_mode: bool,
 }
 
 /// Frame-by-frame animation timeline state.
@@ -261,6 +289,7 @@ pub struct MacSelectionOverlay {
     pub active_lasso_fill_mode: bool,
     pub active_selection_drag_op: Option<String>,
     pub active_selection_size_doc: Option<[u32; 2]>,
+    pub stabilizer_guide_screen: Option<[[f32; 2]; 2]>,
 }
 
 /// Projects ONLY the selection contours and active drag preview from [`StudioController`].
@@ -283,6 +312,7 @@ pub fn build_selection_overlay(
             .active_selection_drag_op
             .map(|op| selection_op_to_str(op).to_owned()),
         active_selection_size_doc: ov.active_selection_size_doc,
+        stabilizer_guide_screen: ov.stabilizer_guide_screen.map(|(a, b)| [a, b]),
     }
 }
 
@@ -374,6 +404,17 @@ pub struct MacBrushPressureMix {
     pub custom: bool,
 }
 
+/// Session recovery details shared with SwiftUI.
+#[derive(Clone, Debug, Serialize)]
+pub struct MacRecoveryItemView {
+    pub id: String,
+    pub title: String,
+    pub original_path: Option<String>,
+    pub canvas_width: u32,
+    pub canvas_height: u32,
+    pub saved_at_unix_secs: u64,
+}
+
 /// JSON-serializable state snapshot consumed by the macOS SwiftUI thin shell.
 #[derive(Clone, Debug, Serialize)]
 pub struct MacStudioSnapshot {
@@ -390,6 +431,8 @@ pub struct MacStudioSnapshot {
     pub suggested_cloud_library_dir: Option<String>,
     pub sync_library_status: String,
     pub autosave_available: bool,
+    pub recovery_items: Vec<MacRecoveryItemView>,
+    pub autosave_in_flight: bool,
     pub pending_crash_summary: Option<String>,
     pub tool: String,
     pub brush_radius: f32,
@@ -436,6 +479,10 @@ pub struct MacStudioSnapshot {
     pub active_tip_id: String,
     #[serde(default)]
     pub custom_tips: Vec<MacCustomTipItem>,
+    #[serde(default)]
+    pub custom_textures: Vec<MacCustomTextureItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_custom_texture_id: Option<String>,
     pub watercolor_dilution: f32,
     pub watercolor_persistence: f32,
     pub watercolor_wet_edge: f32,
@@ -443,10 +490,14 @@ pub struct MacStudioSnapshot {
     pub custom_presets: Vec<MacCustomBrushPreset>,
     pub active_builtin_preset_id: Option<String>,
     pub active_custom_preset_id: Option<String>,
+    #[serde(default)]
+    pub sai2_compact_brush_panel: bool,
     pub pressure_curve_points: [[f32; 2]; 4],
     pub keymap_preset: String,
     pub stabilizer_level: u8,
     pub stabilizer_label: String,
+    pub spring_loaded_active: bool,
+    pub spring_loaded_label: Option<String>,
     pub pressure_affects_size: bool,
     pub pressure_affects_opacity: bool,
     pub color: [f32; 4],
@@ -463,6 +514,12 @@ pub struct MacStudioSnapshot {
     pub active_theme_id: String,
     pub status_message: String,
     pub last_sai2_import_diagnostics: Vec<String>,
+    #[serde(default)]
+    pub psd_export_warnings: Vec<String>,
+    #[serde(default)]
+    pub pending_export_psd_panel: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_psd_shortcut: Option<MacKeyChord>,
     pub cursor_doc_pos: Option<[f32; 2]>,
     pub fps: f64,
     pub is_drawing: bool,
@@ -549,17 +606,34 @@ pub struct MacStudioSnapshot {
     pub transform_mesh_points_screen: Vec<[f32; 2]>,
     pub transform_summary: Option<String>,
     pub straight_line_preview_screen: Option<[[f32; 2]; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gradient_preview_screen: Option<[[f32; 2]; 2]>,
     pub stabilizer_guide_screen: Option<[[f32; 2]; 2]>,
     pub eyedropper_loupe_pos: Option<[f32; 2]>,
     pub eyedropper_loupe_color: Option<[f32; 4]>,
     pub eyedropper_compare_color: Option<[f32; 4]>,
     pub vector_control_points_screen: Vec<[f32; 4]>,
     pub vector_curve_preview_screen: Vec<[f32; 2]>,
+    #[serde(default)]
+    pub has_active_vector_curve: bool,
     pub selected_vector_stroke_ids: Vec<u64>,
     pub selected_vector_anchor: Option<[u64; 2]>,
     pub selected_vector_anchor_corner: Option<bool>,
+    pub selected_vector_stroke_width: Option<f32>,
+    pub selected_vector_stroke_preset: Option<String>,
+    pub vector_erase_mode: String,
+    pub fill_tolerance: f32,
+    pub fill_close_gap_px: u32,
+    pub fill_expand_px: i32,
+    pub fill_sample_mode: String,
+    pub wand_tolerance: f32,
     pub wand_close_gap_px: u32,
     pub wand_contiguous: bool,
+    pub wand_sample_mode: String,
+    pub liquify_mode: String,
+    pub liquify_strength: f32,
+    pub gradient_radial: bool,
+    pub gradient_to_transparent: bool,
     pub transform_mesh_cols: usize,
     pub transform_mesh_rows: usize,
     pub selected_layer_ids: Vec<u64>,
@@ -764,8 +838,36 @@ pub enum MacStudioCommand {
     DeleteCustomBrushPreset {
         id: String,
     },
+    DuplicateCustomBrushPreset {
+        id: String,
+    },
+    RenameCustomBrushPreset {
+        id: String,
+        name: String,
+    },
+    SetCustomBrushPresetGroup {
+        id: String,
+        group: Option<String>,
+    },
+    ReorderCustomBrushPreset {
+        id: String,
+        delta: i32,
+    },
+    ResetActiveBrushToDefault,
+    SelectCustomBrushTexture {
+        id: Option<String>,
+    },
+    SetSai2CompactBrushPanel {
+        enabled: bool,
+    },
     ExportBrushPackage,
     ImportBrushPackage,
+    ExportBrushPackageToPath {
+        path: String,
+    },
+    ImportBrushPackageFromPath {
+        path: String,
+    },
     ApplyPressureCurvePreset {
         preset: String,
     },
@@ -830,6 +932,7 @@ pub enum MacStudioCommand {
     ClearLayer {
         id: u64,
     },
+    ClearActiveLayerOrSelection,
     MergeLayerDown {
         id: u64,
     },
@@ -846,6 +949,10 @@ pub enum MacStudioCommand {
     SetLayerWatercolorFringe {
         id: u64,
         fringe: f32,
+    },
+    SetLayerWatercolorFringeRadius {
+        id: u64,
+        radius: f32,
     },
     SetLayerOpacity {
         id: u64,
@@ -908,6 +1015,13 @@ pub enum MacStudioCommand {
     },
     // P0: Autosave, Crash Recovery & Drag-and-Drop
     RestoreAutosave,
+    RestoreRecoveryItem {
+        id: String,
+    },
+    DiscardRecoveryItem {
+        id: String,
+    },
+    RestoreAllRecoveryItems,
     DiscardAutosave,
     DiscardOwnedAutosaves,
     DismissCrashNotice,
@@ -1306,6 +1420,7 @@ pub enum MacStudioCommand {
         timestamp_ms: u64,
     },
     ReleaseSpringTool {},
+    ClearPendingExportPsdPanel,
     CommitActiveVectorCurve,
     CancelActiveVectorCurve,
     RasterizeVectorLayer {
@@ -1329,6 +1444,10 @@ pub enum MacStudioCommand {
     SetSelectedVectorStrokesBrushPreset {
         preset_id: String,
     },
+    DeleteSelectedVectorStrokes,
+    SetVectorEraseMode {
+        mode: String,
+    },
     ToggleSelectedVectorAnchorCorner,
     SplitSelectedVectorStroke,
     JoinSelectedVectorStrokes,
@@ -1339,11 +1458,41 @@ pub enum MacStudioCommand {
         scale_y: f32,
         rotation_rad: f32,
     },
+    SetFillTolerance {
+        tolerance: f32,
+    },
+    SetFillCloseGap {
+        px: u32,
+    },
+    SetFillExpand {
+        px: i32,
+    },
+    SetFillSampleMode {
+        mode: String,
+    },
+    SetWandTolerance {
+        tolerance: f32,
+    },
     SetWandCloseGap {
         px: u32,
     },
     SetWandContiguous {
         contiguous: bool,
+    },
+    SetWandSampleMode {
+        mode: String,
+    },
+    SetLiquifyMode {
+        mode: String,
+    },
+    SetLiquifyStrength {
+        strength: f32,
+    },
+    SetGradientRadial {
+        radial: bool,
+    },
+    SetGradientToTransparent {
+        to_transparent: bool,
     },
     FillSelection,
     StrokeSelection {
@@ -1604,8 +1753,10 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
             locked: l.locked,
             selection_source: l.selection_source,
             watercolor_fringe: l.watercolor_fringe,
+            watercolor_fringe_radius: l.watercolor_fringe_radius,
             paper_texture_kind: l.paper_texture.as_ref().map(|t| t.kind.clone()),
             paper_texture_strength: l.paper_texture.as_ref().map_or(0.0, |t| t.strength),
+            paper_texture_scale: l.paper_texture.as_ref().map_or(1.0, |t| t.scale),
             is_active: l.is_active,
             is_selected: l.is_selected,
             is_group: l.is_group,
@@ -1667,11 +1818,21 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
             .unwrap_or_else(|| fallback.clone());
         tool_shortcuts.insert(tool_to_str(*tool).to_owned(), label);
     }
+    let export_psd_shortcut = vm
+        .keymap_snapshot
+        .chord_for(KeyCommand::ExportPsd)
+        .map(|chord| MacKeyChord {
+            code: key_code_name_to_str(chord.code).to_owned(),
+            cmd: chord.cmd_or_ctrl,
+            shift: chord.shift,
+            alt: chord.alt,
+        });
 
     let tabs: Vec<MacDocumentTab> = vm
         .tabs
         .iter()
         .map(|t| MacDocumentTab {
+            head_commit_id: t.head_commit_id,
             id: t.id,
             index: t.index,
             title: t.title.clone(),
@@ -1689,6 +1850,9 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
             name: p.name.clone(),
             radius: p.radius,
             opacity: p.opacity,
+            group: p.group.clone(),
+            sort_order: p.sort_order,
+            binary_mode: p.binary_mode,
         })
         .collect();
 
@@ -1811,6 +1975,19 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
         suggested_cloud_library_dir: vm.suggested_cloud_library_dir,
         sync_library_status: vm.sync_library_status,
         autosave_available: vm.autosave_available,
+        autosave_in_flight: vm.autosave_in_flight,
+        recovery_items: vm
+            .recovery_items
+            .into_iter()
+            .map(|item| MacRecoveryItemView {
+                id: item.id,
+                title: item.title,
+                original_path: item.original_path,
+                canvas_width: item.canvas_width,
+                canvas_height: item.canvas_height,
+                saved_at_unix_secs: item.saved_at_unix_secs,
+            })
+            .collect(),
         pending_crash_summary: vm.pending_crash_summary,
         tool: tool_to_str(vm.tool).to_owned(),
         brush_radius: vm.brush_radius,
@@ -1873,6 +2050,15 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
                 name: t.name,
             })
             .collect(),
+        custom_textures: vm
+            .custom_textures
+            .into_iter()
+            .map(|t| MacCustomTextureItem {
+                id: t.id,
+                name: t.name,
+            })
+            .collect(),
+        active_custom_texture_id: vm.active_custom_texture_id,
         watercolor_dilution: vm.watercolor_dilution,
         watercolor_persistence: vm.watercolor_persistence,
         watercolor_wet_edge: vm.watercolor_wet_edge,
@@ -1880,10 +2066,13 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
         custom_presets,
         active_builtin_preset_id: vm.active_builtin_preset_id,
         active_custom_preset_id: vm.active_custom_preset_id,
+        sai2_compact_brush_panel: vm.sai2_compact_brush_panel,
         pressure_curve_points: vm.global_pressure_curve.points,
         keymap_preset: keymap_preset_to_str(vm.keymap_preset).to_owned(),
         stabilizer_level: vm.stabilizer_level,
         stabilizer_label: vm.stabilizer_label,
+        spring_loaded_active: vm.spring_loaded_active,
+        spring_loaded_label: vm.spring_loaded_label,
         pressure_affects_size: vm.pressure_affects_size,
         pressure_affects_opacity: vm.pressure_affects_opacity,
         color: vm.color,
@@ -1900,6 +2089,9 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
         active_theme_id: vm.active_theme.id,
         status_message: vm.status_message,
         last_sai2_import_diagnostics: vm.last_sai2_import_diagnostics,
+        psd_export_warnings: vm.psd_export_warnings,
+        pending_export_psd_panel: vm.pending_export_psd_panel,
+        export_psd_shortcut,
         cursor_doc_pos: vm.cursor_doc_pos,
         fps: vm.fps,
         is_drawing: ctrl.is_drawing(),
@@ -2017,19 +2209,34 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
         transform_mesh_points_screen: vm.transform_mesh_points_screen,
         transform_summary: vm.transform_summary,
         straight_line_preview_screen: vm.straight_line_preview_screen.map(|(a, b)| [a, b]),
+        gradient_preview_screen: vm.gradient_preview_screen.map(|(a, b)| [a, b]),
         stabilizer_guide_screen: vm.stabilizer_guide_screen.map(|(a, b)| [a, b]),
         eyedropper_loupe_pos,
         eyedropper_loupe_color,
         eyedropper_compare_color: vm.eyedropper_compare_color,
         vector_control_points_screen,
         vector_curve_preview_screen: vm.vector_curve_preview_screen,
+        has_active_vector_curve: vm.has_active_vector_curve,
         selected_vector_stroke_ids: vm.selected_vector_stroke_ids,
         selected_vector_anchor: vm
             .selected_vector_anchor
             .map(|(sid, idx)| [sid, idx as u64]),
         selected_vector_anchor_corner: vm.selected_vector_anchor_corner,
+        selected_vector_stroke_width: vm.selected_vector_stroke_width,
+        selected_vector_stroke_preset: vm.selected_vector_stroke_preset,
+        vector_erase_mode: vector_erase_mode_to_str(vm.vector_erase_mode).to_owned(),
+        fill_tolerance: vm.fill_tolerance,
+        fill_close_gap_px: vm.fill_close_gap_px,
+        fill_expand_px: vm.fill_expand_px,
+        fill_sample_mode: sample_source_mode_to_str(vm.fill_sample_mode).to_owned(),
+        wand_tolerance: vm.wand_tolerance,
         wand_close_gap_px: vm.wand_close_gap_px,
         wand_contiguous: vm.wand_contiguous,
+        wand_sample_mode: sample_source_mode_to_str(vm.wand_sample_mode).to_owned(),
+        liquify_mode: liquify_mode_to_str(vm.liquify_mode).to_owned(),
+        liquify_strength: vm.liquify_strength,
+        gradient_radial: vm.gradient_radial,
+        gradient_to_transparent: vm.gradient_to_transparent,
         transform_mesh_cols: vm.transform_mesh_cols,
         transform_mesh_rows: vm.transform_mesh_rows,
         selected_layer_ids: vm.selected_layer_ids.into_iter().map(|n| n.0).collect(),
@@ -2383,8 +2590,33 @@ pub fn apply_mac_command(
         MacStudioCommand::DeleteCustomBrushPreset { id } => {
             StudioAction::DeleteCustomBrushPreset(id)
         }
+        MacStudioCommand::DuplicateCustomBrushPreset { id } => {
+            StudioAction::DuplicateCustomBrushPreset(id)
+        }
+        MacStudioCommand::RenameCustomBrushPreset { id, name } => {
+            StudioAction::RenameCustomBrushPreset { id, name }
+        }
+        MacStudioCommand::SetCustomBrushPresetGroup { id, group } => {
+            StudioAction::SetCustomBrushPresetGroup { id, group }
+        }
+        MacStudioCommand::ReorderCustomBrushPreset { id, delta } => {
+            StudioAction::ReorderCustomBrushPreset { id, delta }
+        }
+        MacStudioCommand::ResetActiveBrushToDefault => StudioAction::ResetActiveBrushToDefault,
+        MacStudioCommand::SelectCustomBrushTexture { id } => {
+            StudioAction::SelectCustomBrushTexture(id)
+        }
+        MacStudioCommand::SetSai2CompactBrushPanel { enabled } => {
+            StudioAction::SetSai2CompactBrushPanel(enabled)
+        }
         MacStudioCommand::ExportBrushPackage => StudioAction::ExportBrushPackage,
         MacStudioCommand::ImportBrushPackage => StudioAction::ImportBrushPackage,
+        MacStudioCommand::ExportBrushPackageToPath { path } => {
+            StudioAction::ExportBrushPackageToPath(path)
+        }
+        MacStudioCommand::ImportBrushPackageFromPath { path } => {
+            StudioAction::ImportBrushPackageFromPath(path)
+        }
         MacStudioCommand::ApplyPressureCurvePreset { preset } => {
             let Some(p) = str_to_pressure_curve_preset(&preset) else {
                 return false;
@@ -2435,6 +2667,7 @@ pub fn apply_mac_command(
         MacStudioCommand::DeleteLayer { id } => StudioAction::DeleteLayer(NodeId(id)),
         MacStudioCommand::DuplicateLayer { id } => StudioAction::DuplicateLayer(NodeId(id)),
         MacStudioCommand::ClearLayer { id } => StudioAction::ClearLayer(NodeId(id)),
+        MacStudioCommand::ClearActiveLayerOrSelection => StudioAction::ClearActiveLayerOrSelection,
         MacStudioCommand::MergeLayerDown { id } => StudioAction::MergeLayerDown(NodeId(id)),
         MacStudioCommand::MoveLayerUp { id } => StudioAction::MoveLayerUp(NodeId(id)),
         MacStudioCommand::MoveLayerDown { id } => StudioAction::MoveLayerDown(NodeId(id)),
@@ -2445,6 +2678,12 @@ pub fn apply_mac_command(
             StudioAction::SetLayerWatercolorFringe {
                 id: NodeId(id),
                 fringe,
+            }
+        }
+        MacStudioCommand::SetLayerWatercolorFringeRadius { id, radius } => {
+            StudioAction::SetLayerWatercolorFringeRadius {
+                id: NodeId(id),
+                radius,
             }
         }
         MacStudioCommand::SetLayerOpacity { id, opacity } => {
@@ -2528,6 +2767,9 @@ pub fn apply_mac_command(
             StudioAction::SetLocale(loc)
         }
         // P0: Autosave, Crash Recovery & Drag-and-Drop
+        MacStudioCommand::RestoreRecoveryItem { id } => StudioAction::RestoreRecoveryItem(id),
+        MacStudioCommand::DiscardRecoveryItem { id } => StudioAction::DiscardRecoveryItem(id),
+        MacStudioCommand::RestoreAllRecoveryItems => StudioAction::RestoreAllRecoveryItems,
         MacStudioCommand::RestoreAutosave => StudioAction::RestoreAutosave,
         MacStudioCommand::DiscardAutosave => StudioAction::DiscardAutosave,
         MacStudioCommand::DiscardOwnedAutosaves => StudioAction::DiscardOwnedAutosaves,
@@ -3012,6 +3254,10 @@ pub fn apply_mac_command(
                 shift,
                 alt,
             };
+            if ctrl.keymap().resolve(chord) == Some(KeyCommand::ExportPsd) {
+                ctrl.request_export_psd_panel();
+                return true;
+            }
             return match timestamp_ms {
                 Some(ms) => ctrl.handle_key_down_chord(chord, ms, vw, vh),
                 None => ctrl.handle_key_chord(chord, vw, vh),
@@ -3022,6 +3268,10 @@ pub fn apply_mac_command(
                 .is_some_and(|code| ctrl.handle_key_up_code(code, timestamp_ms));
         }
         MacStudioCommand::ReleaseSpringTool {} => return ctrl.release_spring_tool(),
+        MacStudioCommand::ClearPendingExportPsdPanel => {
+            ctrl.clear_pending_export_psd_panel();
+            return true;
+        }
         MacStudioCommand::CommitActiveVectorCurve => StudioAction::CommitActiveVectorCurve,
         MacStudioCommand::CancelActiveVectorCurve => StudioAction::CancelActiveVectorCurve,
         MacStudioCommand::RasterizeVectorLayer { id } => {
@@ -3047,6 +3297,13 @@ pub fn apply_mac_command(
         MacStudioCommand::SetSelectedVectorStrokesBrushPreset { preset_id } => {
             StudioAction::SetSelectedVectorStrokesBrushPreset(preset_id)
         }
+        MacStudioCommand::DeleteSelectedVectorStrokes => StudioAction::DeleteSelectedVectorStrokes,
+        MacStudioCommand::SetVectorEraseMode { mode } => {
+            let Some(m) = str_to_vector_erase_mode(&mode) else {
+                return false;
+            };
+            StudioAction::SetVectorEraseMode(m)
+        }
         MacStudioCommand::ToggleSelectedVectorAnchorCorner => {
             StudioAction::ToggleSelectedVectorAnchorCorner
         }
@@ -3065,9 +3322,42 @@ pub fn apply_mac_command(
             scale_y,
             rotation_rad,
         },
+        MacStudioCommand::SetFillTolerance { tolerance } => {
+            StudioAction::SetFillTolerance(tolerance)
+        }
+        MacStudioCommand::SetFillCloseGap { px } => StudioAction::SetFillCloseGap(px),
+        MacStudioCommand::SetFillExpand { px } => StudioAction::SetFillExpand(px),
+        MacStudioCommand::SetFillSampleMode { mode } => {
+            let Some(m) = str_to_sample_source_mode(&mode) else {
+                return false;
+            };
+            StudioAction::SetFillSampleMode(m)
+        }
+        MacStudioCommand::SetWandTolerance { tolerance } => {
+            StudioAction::SetWandTolerance(tolerance)
+        }
         MacStudioCommand::SetWandCloseGap { px } => StudioAction::SetWandCloseGap(px),
         MacStudioCommand::SetWandContiguous { contiguous } => {
             StudioAction::SetWandContiguous(contiguous)
+        }
+        MacStudioCommand::SetWandSampleMode { mode } => {
+            let Some(m) = str_to_sample_source_mode(&mode) else {
+                return false;
+            };
+            StudioAction::SetWandSampleMode(m)
+        }
+        MacStudioCommand::SetLiquifyMode { mode } => {
+            let Some(m) = str_to_liquify_mode(&mode) else {
+                return false;
+            };
+            StudioAction::SetLiquifyMode(m)
+        }
+        MacStudioCommand::SetLiquifyStrength { strength } => {
+            StudioAction::SetLiquifyStrength(strength)
+        }
+        MacStudioCommand::SetGradientRadial { radial } => StudioAction::SetGradientRadial(radial),
+        MacStudioCommand::SetGradientToTransparent { to_transparent } => {
+            StudioAction::SetGradientToTransparent(to_transparent)
         }
         MacStudioCommand::FillSelection => StudioAction::FillSelection,
         MacStudioCommand::StrokeSelection { width_px } => {
@@ -3107,14 +3397,23 @@ pub fn apply_mac_command(
             scale,
             strength,
         } => {
+            let existing = ctrl
+                .store()
+                .snapshot("main")
+                .ok()
+                .and_then(|s| s.node(NodeId(id)).and_then(|n| n.paper_texture.clone()));
             let tex = kind.and_then(|k| {
                 if k == "none" || k.is_empty() {
                     None
                 } else {
                     Some(LayerPaperTexture {
                         kind: k,
-                        scale: scale.unwrap_or(1.0),
-                        strength: strength.unwrap_or(0.35),
+                        scale: scale
+                            .unwrap_or_else(|| existing.as_ref().map_or(1.0, |t| t.scale))
+                            .clamp(0.1, 16.0),
+                        strength: strength
+                            .unwrap_or_else(|| existing.as_ref().map_or(0.35, |t| t.strength))
+                            .clamp(0.0, 1.0),
                     })
                 }
             });
@@ -3845,6 +4144,18 @@ pub fn str_to_key_code_name(code: &str) -> Option<KeyCodeName> {
         "7" => Some(KeyCodeName::Num7),
         "8" => Some(KeyCodeName::Num8),
         "9" => Some(KeyCodeName::Num9),
+        "f1" => Some(KeyCodeName::F1),
+        "f2" => Some(KeyCodeName::F2),
+        "f3" => Some(KeyCodeName::F3),
+        "f4" => Some(KeyCodeName::F4),
+        "f5" => Some(KeyCodeName::F5),
+        "f6" => Some(KeyCodeName::F6),
+        "f7" => Some(KeyCodeName::F7),
+        "f8" => Some(KeyCodeName::F8),
+        "f9" => Some(KeyCodeName::F9),
+        "f10" => Some(KeyCodeName::F10),
+        "f11" => Some(KeyCodeName::F11),
+        "f12" => Some(KeyCodeName::F12),
         "left_bracket" | "[" => Some(KeyCodeName::LeftBracket),
         "right_bracket" | "]" => Some(KeyCodeName::RightBracket),
         "comma" | "," => Some(KeyCodeName::Comma),
@@ -3857,6 +4168,71 @@ pub fn str_to_key_code_name(code: &str) -> Option<KeyCodeName> {
         "delete" => Some(KeyCodeName::Delete),
         "space" => Some(KeyCodeName::Space),
         _ => None,
+    }
+}
+
+#[must_use]
+pub const fn key_code_name_to_str(code: KeyCodeName) -> &'static str {
+    match code {
+        KeyCodeName::A => "a",
+        KeyCodeName::B => "b",
+        KeyCodeName::C => "c",
+        KeyCodeName::D => "d",
+        KeyCodeName::E => "e",
+        KeyCodeName::F => "f",
+        KeyCodeName::G => "g",
+        KeyCodeName::H => "h",
+        KeyCodeName::I => "i",
+        KeyCodeName::J => "j",
+        KeyCodeName::K => "k",
+        KeyCodeName::L => "l",
+        KeyCodeName::M => "m",
+        KeyCodeName::N => "n",
+        KeyCodeName::O => "o",
+        KeyCodeName::P => "p",
+        KeyCodeName::Q => "q",
+        KeyCodeName::R => "r",
+        KeyCodeName::S => "s",
+        KeyCodeName::T => "t",
+        KeyCodeName::U => "u",
+        KeyCodeName::V => "v",
+        KeyCodeName::W => "w",
+        KeyCodeName::X => "x",
+        KeyCodeName::Y => "y",
+        KeyCodeName::Z => "z",
+        KeyCodeName::Num0 => "0",
+        KeyCodeName::Num1 => "1",
+        KeyCodeName::Num2 => "2",
+        KeyCodeName::Num3 => "3",
+        KeyCodeName::Num4 => "4",
+        KeyCodeName::Num5 => "5",
+        KeyCodeName::Num6 => "6",
+        KeyCodeName::Num7 => "7",
+        KeyCodeName::Num8 => "8",
+        KeyCodeName::Num9 => "9",
+        KeyCodeName::F1 => "f1",
+        KeyCodeName::F2 => "f2",
+        KeyCodeName::F3 => "f3",
+        KeyCodeName::F4 => "f4",
+        KeyCodeName::F5 => "f5",
+        KeyCodeName::F6 => "f6",
+        KeyCodeName::F7 => "f7",
+        KeyCodeName::F8 => "f8",
+        KeyCodeName::F9 => "f9",
+        KeyCodeName::F10 => "f10",
+        KeyCodeName::F11 => "f11",
+        KeyCodeName::F12 => "f12",
+        KeyCodeName::LeftBracket => "left_bracket",
+        KeyCodeName::RightBracket => "right_bracket",
+        KeyCodeName::Comma => "comma",
+        KeyCodeName::Equals => "equals",
+        KeyCodeName::Minus => "minus",
+        KeyCodeName::Tab => "tab",
+        KeyCodeName::Enter => "enter",
+        KeyCodeName::Escape => "escape",
+        KeyCodeName::Backspace => "backspace",
+        KeyCodeName::Delete => "delete",
+        KeyCodeName::Space => "space",
     }
 }
 
@@ -4052,12 +4428,108 @@ pub const fn credential_source_to_str(source: CredentialSource) -> &'static str 
     }
 }
 
+#[must_use]
+pub const fn sample_source_mode_to_str(mode: SampleSourceMode) -> &'static str {
+    match mode {
+        SampleSourceMode::LineArt => "line_art",
+        SampleSourceMode::AllVisible => "all_visible",
+        SampleSourceMode::ActiveLayer => "active_layer",
+    }
+}
+
+#[must_use]
+pub fn str_to_sample_source_mode(name: &str) -> Option<SampleSourceMode> {
+    match name {
+        "line_art" => Some(SampleSourceMode::LineArt),
+        "all_visible" => Some(SampleSourceMode::AllVisible),
+        "active_layer" => Some(SampleSourceMode::ActiveLayer),
+        _ => None,
+    }
+}
+
+#[must_use]
+pub const fn liquify_mode_to_str(mode: LiquifyMode) -> &'static str {
+    match mode {
+        LiquifyMode::Push => "push",
+        LiquifyMode::Bloat => "bloat",
+        LiquifyMode::Pinch => "pinch",
+        LiquifyMode::TwirlCw => "twirl_cw",
+        LiquifyMode::TwirlCcw => "twirl_ccw",
+    }
+}
+
+#[must_use]
+pub fn str_to_liquify_mode(name: &str) -> Option<LiquifyMode> {
+    match name {
+        "push" => Some(LiquifyMode::Push),
+        "bloat" => Some(LiquifyMode::Bloat),
+        "pinch" => Some(LiquifyMode::Pinch),
+        "twirl_cw" => Some(LiquifyMode::TwirlCw),
+        "twirl_ccw" => Some(LiquifyMode::TwirlCcw),
+        _ => None,
+    }
+}
+
+#[must_use]
+pub const fn vector_erase_mode_to_str(mode: VectorEraseMode) -> &'static str {
+    match mode {
+        VectorEraseMode::UpToIntersection => "up_to_intersection",
+        VectorEraseMode::Segment => "segment",
+        VectorEraseMode::WholeStroke => "whole_stroke",
+    }
+}
+
+#[must_use]
+pub fn str_to_vector_erase_mode(name: &str) -> Option<VectorEraseMode> {
+    match name {
+        "up_to_intersection" | "intersection" => Some(VectorEraseMode::UpToIntersection),
+        "segment" => Some(VectorEraseMode::Segment),
+        "whole_stroke" | "whole" => Some(VectorEraseMode::WholeStroke),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn test_controller() -> StudioController {
         StudioController::new_with_locale(Locale::En)
+    }
+
+    #[test]
+    fn rebound_export_psd_shortcut_triggers_pending_panel_flag_without_writing_file() {
+        let mut ctrl = test_controller();
+        ctrl.apply_action(
+            StudioAction::RebindKeyCommand {
+                command: KeyCommand::ExportPsd,
+                chord: KeyChord::shift(KeyCodeName::P),
+            },
+            800.0,
+            600.0,
+        );
+        let psd_path = std::path::Path::new("saier-studio-export.psd");
+        let existed_before = psd_path.exists();
+
+        let cmd = serde_json::from_value::<MacStudioCommand>(serde_json::json!({
+            "type": "trigger_key_chord",
+            "code": "p",
+            "shift": true,
+            "timestamp_ms": 100
+        }))
+        .unwrap();
+        assert!(apply_mac_command(&mut ctrl, cmd, 800.0, 600.0));
+        let snap = build_snapshot(&ctrl, 1);
+        assert!(snap.pending_export_psd_panel);
+        assert_eq!(psd_path.exists(), existed_before);
+
+        assert!(apply_mac_command(
+            &mut ctrl,
+            MacStudioCommand::ClearPendingExportPsdPanel,
+            800.0,
+            600.0
+        ));
+        assert!(!build_snapshot(&ctrl, 2).pending_export_psd_panel);
     }
 
     #[test]

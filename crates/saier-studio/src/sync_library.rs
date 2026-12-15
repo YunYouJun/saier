@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
-use saier_brush::{BrushPreset, CustomBrushTip, GlobalPressureCurve};
+use saier_brush::{BrushPreset, CustomBrushTexture, CustomBrushTip, GlobalPressureCurve};
 use saier_storage::{
     canonical_file_identity, encode_rgba8_to_compact_png, resolve_canonical_project_path,
     ProjectWriteLock, Sha256,
@@ -153,9 +153,21 @@ pub struct BrushSyncEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dual_tip: Option<CustomBrushTip>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub texture_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub texture: Option<CustomBrushTexture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon_png_base64: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TextureSyncEntry {
+    pub stamp: LwwStamp,
+    pub deleted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub texture: Option<CustomBrushTexture>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -163,6 +175,8 @@ pub struct BrushesReplicaV1 {
     pub schema_version: u32,
     #[serde(default)]
     pub entries: BTreeMap<String, BrushSyncEntry>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub textures: BTreeMap<String, TextureSyncEntry>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -227,6 +241,7 @@ pub fn decode_icon_base64_to_rgba(b64: &str) -> Option<(u32, u32, Vec<u8>)> {
 #[derive(Clone, Debug, Default)]
 pub struct ArtistLibraryState {
     pub brushes: BTreeMap<String, BrushSyncEntry>,
+    pub textures: BTreeMap<String, TextureSyncEntry>,
     pub swatches: BTreeMap<String, SwatchSyncEntry>,
     pub keymap: Option<KeymapReplicaV1>,
     pub stylus: Option<StylusReplicaV1>,
@@ -254,6 +269,30 @@ impl ArtistLibraryState {
         icon_id: Option<String>,
         icon_png_base64: Option<String>,
     ) {
+        self.record_brush_upsert_with_assets(
+            stamp,
+            preset,
+            tip,
+            dual_tip,
+            None,
+            None,
+            icon_id,
+            icon_png_base64,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_brush_upsert_with_assets(
+        &mut self,
+        stamp: LwwStamp,
+        preset: BrushPreset,
+        tip: Option<CustomBrushTip>,
+        dual_tip: Option<CustomBrushTip>,
+        texture_id: Option<String>,
+        texture: Option<CustomBrushTexture>,
+        icon_id: Option<String>,
+        icon_png_base64: Option<String>,
+    ) {
         self.brushes.insert(
             preset.id.clone(),
             BrushSyncEntry {
@@ -262,6 +301,8 @@ impl ArtistLibraryState {
                 preset: Some(preset),
                 tip,
                 dual_tip,
+                texture_id,
+                texture,
                 icon_id,
                 icon_png_base64,
             },
@@ -277,8 +318,26 @@ impl ArtistLibraryState {
                 preset: None,
                 tip: None,
                 dual_tip: None,
+                texture_id: None,
+                texture: None,
                 icon_id: None,
                 icon_png_base64: None,
+            },
+        );
+    }
+
+    pub fn record_texture_upsert(
+        &mut self,
+        id: String,
+        texture: CustomBrushTexture,
+        stamp: LwwStamp,
+    ) {
+        self.textures.insert(
+            id,
+            TextureSyncEntry {
+                stamp,
+                deleted: false,
+                texture: Some(texture),
             },
         );
     }
@@ -366,6 +425,16 @@ impl ArtistLibraryState {
                 changed = true;
             }
         }
+        for (id, entry) in &incoming.textures {
+            let should_take = match self.textures.get(id) {
+                None => true,
+                Some(existing) => entry.stamp > existing.stamp,
+            };
+            if should_take {
+                self.textures.insert(id.clone(), entry.clone());
+                changed = true;
+            }
+        }
         changed
     }
 
@@ -423,6 +492,7 @@ impl ArtistLibraryState {
         BrushesReplicaV1 {
             schema_version: SYNC_LIBRARY_SCHEMA_VERSION,
             entries: self.brushes.clone(),
+            textures: self.textures.clone(),
         }
     }
 
@@ -435,6 +505,19 @@ impl ArtistLibraryState {
     }
 
     #[must_use]
+    pub fn active_textures(&self) -> Vec<(&str, &CustomBrushTexture)> {
+        self.textures
+            .iter()
+            .filter_map(|(id, entry)| {
+                (!entry.deleted)
+                    .then_some(entry.texture.as_ref())
+                    .flatten()
+                    .map(|t| (id.as_str(), t))
+            })
+            .collect()
+    }
+
+    #[must_use]
     pub fn active_brushes(&self) -> Vec<&BrushSyncEntry> {
         let mut out: Vec<&BrushSyncEntry> = self
             .brushes
@@ -442,9 +525,11 @@ impl ArtistLibraryState {
             .filter(|entry| !entry.deleted && entry.preset.is_some())
             .collect();
         out.sort_by(|a, b| {
+            let a_sort = a.preset.as_ref().map_or(i32::MAX, |p| p.sort_order);
+            let b_sort = b.preset.as_ref().map_or(i32::MAX, |p| p.sort_order);
             let aid = a.preset.as_ref().map_or("", |p| p.id.as_str());
             let bid = b.preset.as_ref().map_or("", |p| p.id.as_str());
-            aid.cmp(bid)
+            a_sort.cmp(&b_sort).then_with(|| aid.cmp(bid))
         });
         out
     }
@@ -533,12 +618,22 @@ pub fn publish_device_brushes(
         for entry in disk.entries.values() {
             clock.observe(&entry.stamp);
         }
+        for entry in disk.textures.values() {
+            clock.observe(&entry.stamp);
+        }
         if let Some(key) = edited_key {
             if let (Some(disk_entry), Some(local_entry)) =
                 (disk.entries.get(key), state.brushes.get_mut(key))
             {
                 if local_entry.stamp <= disk_entry.stamp {
                     local_entry.stamp = clock.tick();
+                }
+            }
+            if let (Some(disk_tex), Some(local_tex)) =
+                (disk.textures.get(key), state.textures.get_mut(key))
+            {
+                if local_tex.stamp <= disk_tex.stamp {
+                    local_tex.stamp = clock.tick();
                 }
             }
         }
@@ -844,6 +939,9 @@ pub fn load_and_merge_library_dir(
                     report.files_read += 1;
                     if let Some(ref mut c) = clock {
                         for entry in parsed.entries.values() {
+                            c.observe(&entry.stamp);
+                        }
+                        for entry in parsed.textures.values() {
                             c.observe(&entry.stamp);
                         }
                     }

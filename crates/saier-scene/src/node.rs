@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::types::{Affine2D, BlendMode, NodeId, Rect, SemanticMeta, TileCoord, TileId, TILE_SIZE};
 
 /// Sample point along a vector brush stroke.
-#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct VectorPoint {
     pub x: f32,
     pub y: f32,
@@ -15,6 +15,35 @@ pub struct VectorPoint {
     pub tilt_y: f32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub corner: bool,
+    /// Optional virtual Catmull-Rom `p3` offset `(dx, dy)` relative to this anchor
+    /// for the incoming smooth span ending here when the original next anchor was cut/subdivided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_ctrl_offset: Option<[f32; 2]>,
+    /// Optional virtual Catmull-Rom `p0` offset `(dx, dy)` relative to this anchor
+    /// for the outgoing smooth span starting here when the original previous anchor was cut/subdivided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_ctrl_offset: Option<[f32; 2]>,
+}
+
+impl VectorPoint {
+    /// Maps `(self.x, self.y)` with `f` while preserving any relative Catmull-Rom control offsets.
+    #[must_use]
+    pub fn map_xy(self, mut f: impl FnMut(f32, f32) -> [f32; 2]) -> Self {
+        let [nx, ny] = f(self.x, self.y);
+        let mut map_offset = |off: Option<[f32; 2]>| {
+            off.map(|[dx, dy]| {
+                let [cx, cy] = f(self.x + dx, self.y + dy);
+                [cx - nx, cy - ny]
+            })
+        };
+        Self {
+            x: nx,
+            y: ny,
+            in_ctrl_offset: map_offset(self.in_ctrl_offset),
+            out_ctrl_offset: map_offset(self.out_ctrl_offset),
+            ..self
+        }
+    }
 }
 
 /// Self-contained brush tip used when rerasterizing an editable vector stroke.
@@ -29,6 +58,28 @@ pub enum VectorStrokeTip {
         height: u32,
         alpha: Arc<Vec<u8>>,
     },
+}
+
+/// Self-contained grayscale paper texture preserved when rerasterizing an editable vector stroke.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VectorStrokeTexture {
+    pub width: u32,
+    pub height: u32,
+    pub alpha: Arc<Vec<u8>>,
+}
+
+/// Pressure response curve preserved on a [`VectorStrokeStyle`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VectorPressureCurve {
+    pub gamma: f32,
+    pub min: f32,
+    pub max: f32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub s_curve: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ease_out: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub points: Option<Vec<[f32; 2]>>,
 }
 
 /// Optional brush parameter overrides & per-stroke alpha-lock state preserved on a [`VectorStroke`].
@@ -69,13 +120,23 @@ pub struct VectorStrokeStyle {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tilt_dynamics_v2: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stamp_v2: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lock_alpha: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pressure_size_max: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tip: Option<VectorStrokeTip>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_texture: Option<VectorStrokeTexture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub angle_follow: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_mode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure_size: Option<VectorPressureCurve>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure_opacity: Option<VectorPressureCurve>,
 }
 
 impl VectorStrokeStyle {
@@ -98,10 +159,15 @@ impl VectorStrokeStyle {
             && self.tilt_scatter.is_none()
             && self.tilt_texture_density.is_none()
             && !self.tilt_dynamics_v2
+            && !self.stamp_v2
             && !self.lock_alpha
             && self.pressure_size_max.is_none()
             && self.tip.is_none()
+            && self.custom_texture.is_none()
             && self.angle_follow.is_none()
+            && self.binary_mode.is_none()
+            && self.pressure_size.is_none()
+            && self.pressure_opacity.is_none()
     }
 }
 
@@ -169,6 +235,11 @@ pub enum AdjustmentSpec {
 }
 
 /// Non-destructive procedural paper texture attached to a [`SceneNode`].
+/// Minimum editable scale factor for [`LayerPaperTexture`] (`10%`).
+pub const MIN_LAYER_PAPER_SCALE: f32 = 0.1;
+/// Maximum editable scale factor for [`LayerPaperTexture`] (`1000%`).
+pub const MAX_LAYER_PAPER_SCALE: f32 = 10.0;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LayerPaperTexture {
     #[serde(default)]
@@ -420,6 +491,26 @@ pub enum NodeContent {
     Ruler(RulerLayerSpec),
 }
 
+/// Minimum watercolor fringe radial width in document pixels.
+pub const MIN_WATERCOLOR_FRINGE_RADIUS: f32 = 1.0;
+/// Maximum watercolor fringe radial width in document pixels.
+pub const MAX_WATERCOLOR_FRINGE_RADIUS: f32 = 15.0;
+/// Default watercolor fringe radial width in document pixels for new/migrated layers.
+pub const DEFAULT_WATERCOLOR_FRINGE_RADIUS: f32 = 3.0;
+/// Legacy 1px fringe radius preserved for old `.saier` projects without an explicit radius field.
+pub const LEGACY_WATERCOLOR_FRINGE_RADIUS: f32 = 1.0;
+
+/// Clamps a watercolor fringe radius to `[1.0, 15.0]` pixels (mapping non-finite inputs to default).
+#[inline]
+#[must_use]
+pub fn clamp_watercolor_fringe_radius(radius: f32) -> f32 {
+    if radius.is_finite() {
+        radius.clamp(MIN_WATERCOLOR_FRINGE_RADIUS, MAX_WATERCOLOR_FRINGE_RADIUS)
+    } else {
+        DEFAULT_WATERCOLOR_FRINGE_RADIUS
+    }
+}
+
 /// Immutable node in the hybrid scene graph.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SceneNode {
@@ -438,6 +529,7 @@ pub struct SceneNode {
     pub media_tiles: Option<Arc<BTreeMap<TileCoord, TileId>>>,
     pub mask_enabled: bool,
     pub watercolor_fringe: f32,
+    pub watercolor_fringe_radius: f32,
     pub locked: bool,
     pub selection_source: bool,
     pub paper_texture: Option<LayerPaperTexture>,

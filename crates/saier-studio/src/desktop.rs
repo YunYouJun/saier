@@ -79,11 +79,44 @@ enum DeferredCanvasKey {
 }
 
 impl DeferredCanvasKey {
-    fn apply(self, ctrl: &mut StudioController, vw: f32, vh: f32) -> bool {
+    fn apply(
+        self,
+        ctrl: &mut StudioController,
+        vw: f32,
+        vh: f32,
+        pending_psd_export_confirm: Option<&mut bool>,
+    ) -> bool {
         match self {
-            Self::Down(chord, time_ms) => ctrl.handle_key_down_chord(chord, time_ms, vw, vh),
-            Self::Up(code, time_ms) => ctrl.handle_key_up_code(code, time_ms),
+            Self::Down(chord, time_ms) => {
+                if ctrl.keymap().resolve(chord) == Some(KeyCommand::ExportPsd) {
+                    if !ctrl.psd_export_warnings().is_empty() {
+                        ctrl.set_psd_export_confirm_open(true);
+                        if let Some(flag) = pending_psd_export_confirm {
+                            *flag = true;
+                        }
+                        return true;
+                    }
+                    let loc = ctrl.locale();
+                    if let Some(path) = saier_studio::native_dialog::pick_save_file(
+                        loc.pick("导出 Adobe PSD", "Export Adobe PSD"),
+                        "artwork.psd",
+                        &["psd"],
+                    ) {
+                        ctrl.apply_action(StudioAction::ExportPsdTo(path), vw, vh);
+                    }
+                    return true;
+                }
+                ctrl.handle_key_down_chord(chord, time_ms, vw, vh)
+            }
+            Self::Up(code, time_ms) => {
+                let had_spring = ctrl.spring_loaded_badge_active();
+                let reverted = ctrl.handle_key_up_code(code, time_ms);
+                reverted || (had_spring != ctrl.spring_loaded_badge_active())
+            }
             Self::Repeat(command) => {
+                if command == KeyCommand::ExportPsd {
+                    return false;
+                }
                 ctrl.apply_action(StudioAction::ExecuteKeyCommand(command), vw, vh);
                 true
             }
@@ -130,6 +163,8 @@ struct DesktopInputState {
     pointer_guard: PointerGuard,
     last_native_hover_pos: Option<[f32; 2]>,
     last_hover_trace_ms: u64,
+    pending_psd_export_confirm: bool,
+    dismiss_psd_export_confirm: bool,
     running: bool,
     raw_egui_events: Vec<egui::Event>,
 }
@@ -175,6 +210,8 @@ impl Default for DesktopInputState {
             pointer_guard: PointerGuard::default(),
             last_native_hover_pos: None,
             last_hover_trace_ms: 0,
+            pending_psd_export_confirm: false,
+            dismiss_psd_export_confirm: false,
             running: true,
             raw_egui_events: Vec::new(),
         }
@@ -734,12 +771,22 @@ fn begin_primary_canvas_gesture_with_modifiers(
     } else if mods.space {
         input.panning = true;
         input.last_pan_pos = [px, py];
-    } else if mods.alt && !marquee_selection {
+    } else if mods.alt && !marquee_selection && tool != ActiveTool::VectorEdit {
         input.eyedropper_active = true;
         ctrl.apply_action(StudioAction::PickColorAtScreen(px, py), vw, vh);
     } else if mods.shift
-        && !marquee_selection
-        && !matches!(tool, ActiveTool::LassoFill | ActiveTool::Eyedropper)
+        && matches!(
+            tool,
+            ActiveTool::Pen
+                | ActiveTool::BinaryPen
+                | ActiveTool::Pencil
+                | ActiveTool::Marker
+                | ActiveTool::Watercolor
+                | ActiveTool::Airbrush
+                | ActiveTool::Smudge
+                | ActiveTool::Blur
+                | ActiveTool::Eraser
+        )
         && !ctrl.free_transform_active()
         && ctrl.hit_test_ruler_handle_screen(px, py).is_none()
     {
@@ -783,7 +830,7 @@ fn handle_canvas_motion(
 ) {
     if input.resizing_brush {
         let new_radius =
-            (input.gesture_start_value + (px - input.gesture_anchor[0]) * 0.35).clamp(1.0, 256.0);
+            (input.gesture_start_value + (px - input.gesture_anchor[0]) * 0.35).clamp(0.5, 256.0);
         ctrl.apply_action(StudioAction::SetRadius(new_radius), vw, vh);
         ctrl.set_brush_resize_preview(Some((input.gesture_anchor, new_radius)));
     } else if input.scrub_zooming {
@@ -917,7 +964,7 @@ fn flush_pending_wintab_key_commands_if_ready(
     let mut ran = false;
     for key in cmds {
         if !ctrl.has_blocking_modal() || matches!(key, DeferredCanvasKey::Up(..)) {
-            ran |= key.apply(ctrl, vw, vh);
+            ran |= key.apply(ctrl, vw, vh, Some(&mut input.pending_psd_export_confirm));
         }
     }
     ran
@@ -1100,6 +1147,8 @@ fn handle_sdl_event(
             ctrl.apply_action(StudioAction::RequestQuit, vw, vh);
             if ctrl.should_quit() {
                 input.running = false;
+            } else {
+                ctrl.request_autosave_if_dirty();
             }
             pacer.request_redraw();
         }
@@ -1107,12 +1156,16 @@ fn handle_sdl_event(
             win_event: WindowEvent::Minimized,
             ..
         } => {
+            ctrl.request_autosave_if_dirty();
             pacer.on_minimized();
         }
         Event::Window {
-            win_event: WindowEvent::Hidden | WindowEvent::Occluded,
+            win_event: visibility @ (WindowEvent::Hidden | WindowEvent::Occluded),
             ..
         } => {
+            if matches!(visibility, WindowEvent::Hidden) {
+                ctrl.request_autosave_if_dirty();
+            }
             pacer.on_occluded();
         }
         Event::Window {
@@ -1193,6 +1246,7 @@ fn handle_sdl_event(
                 ctrl.cancel_selection_drag();
             }
             ctrl.end_pointer();
+            ctrl.request_autosave_if_dirty();
             release_pen_button_override(input, ctrl, vw, vh);
             restore_pen_eraser_override(input, ctrl, vw, vh);
             input.pen_tilt_x = 0.0;
@@ -1359,6 +1413,11 @@ fn handle_sdl_event(
                 if kc == Keycode::Escape && !cmd_or_ctrl && !shift && !alt && !repeat {
                     ctrl.apply_action(StudioAction::CancelQuit, vw, vh);
                     ctrl.apply_action(StudioAction::CancelCloseTab, vw, vh);
+                    if ctrl.is_psd_export_confirm_open() {
+                        ctrl.set_psd_export_confirm_open(false);
+                        input.pending_psd_export_confirm = false;
+                        input.dismiss_psd_export_confirm = true;
+                    }
                     pacer.request_redraw();
                 }
             } else if ctrl.is_text_editing() && !wants_kb {
@@ -1527,7 +1586,12 @@ fn handle_sdl_event(
                                 if input.pending_wintab_key_commands.len() < 64 {
                                     input.pending_wintab_key_commands.push(key);
                                 }
-                            } else if key.apply(ctrl, vw, vh) {
+                            } else if key.apply(
+                                ctrl,
+                                vw,
+                                vh,
+                                Some(&mut input.pending_psd_export_confirm),
+                            ) {
                                 pacer.request_redraw();
                             }
                         }
@@ -1606,7 +1670,7 @@ fn handle_sdl_event(
                 if input.pending_wintab_mouse_downs.iter().any(Option::is_some) {
                     // Releases belong after the deferred pointer gesture and any queued key-down.
                     input.pending_wintab_key_commands.push(key);
-                } else if key.apply(ctrl, vw, vh) {
+                } else if key.apply(ctrl, vw, vh, Some(&mut input.pending_psd_export_confirm)) {
                     pacer.request_redraw();
                 }
             }
@@ -3187,8 +3251,8 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
             had_events = true;
             pacer.request_redraw();
         }
-        if !ctrl.is_drawing() && last_autosave.elapsed() >= Duration::from_secs(60) {
-            ctrl.autosave_if_dirty();
+        if last_autosave.elapsed() >= Duration::from_secs(30) {
+            ctrl.request_autosave_if_dirty();
             last_autosave = Instant::now();
         }
         if !input.running || ctrl.should_quit() {
@@ -3569,10 +3633,17 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
                     && !input.resizing_brush
                     && !input.rotating;
             }
+            if core::mem::take(&mut input.dismiss_psd_export_confirm) {
+                ui_state.pending_psd_export_confirm = false;
+            }
+            if core::mem::take(&mut input.pending_psd_export_confirm) {
+                ui_state.pending_psd_export_confirm = true;
+            }
             let mut pending_actions = Vec::new();
             let mut full_output = egui_ctx.run_ui(raw_input, |ui| {
                 pending_actions = render_ui(ui, &vm, &mut ui_state);
             });
+            ctrl.set_psd_export_confirm_open(ui_state.pending_psd_export_confirm);
             if !ui_state.hw_brush_ring_active {
                 let desired_cursor = resolved_cursor.unwrap_or_else(|| {
                     egui_cursor_to_studio(full_output.platform_output.cursor_icon)
@@ -3585,7 +3656,9 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
                 ctrl.apply_action(act, vw, vh);
             }
             native_menu.set_shortcut_suppression(
-                egui_ctx.egui_wants_keyboard_input() || ctrl.is_text_editing(),
+                egui_ctx.egui_wants_keyboard_input()
+                    || ctrl.is_text_editing()
+                    || ctrl.has_blocking_modal(),
                 ui_state.capturing_shortcut.is_some(),
             );
             if ctrl.should_quit() {
@@ -3602,6 +3675,7 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
                 && !vm.free_transform_active
                 && vm.text_edit_overlay.is_none()
                 && !vm.replay_mode
+                && !ui_state.pending_psd_export_confirm
                 && vm.active_popover == ActivePopover::None;
             if can_cache_ui {
                 cached_static_ui_jobs = jobs.clone();
@@ -3654,12 +3728,13 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
 
         if !live_dabs.is_empty() {
             let (pinned_tip, live_dual_tip) = ctrl.resolve_live_stroke_tips();
+            let live_texture = ctrl.resolve_live_stroke_texture();
             let effective_live_tip = pinned_tip.or(live_tip);
             frame.set_live_brush_assets_with_dual_tip(
                 &gpu.device,
                 &gpu.queue,
                 effective_live_tip.as_ref(),
-                None,
+                live_texture.as_ref(),
                 live_dual_tip.as_ref(),
             );
             frame.stamp_live_dabs(
@@ -5108,5 +5183,79 @@ mod tests {
         assert!(input.pending_wintab_mouse_downs.iter().all(Option::is_none));
         assert!(input.pending_wintab_key_commands.is_empty());
         assert_eq!(ctrl.tool(), ActiveTool::Eraser);
+    }
+
+    #[test]
+    fn export_psd_shortcut_triggers_confirm_modal_and_quick_tap_requests_badge_redraw() {
+        let mut ctrl = StudioController::new();
+        ctrl.apply_action(StudioAction::AddGroupLayer, 1280.0, 720.0);
+        let gid = ctrl.view_model().active_layer.unwrap().id;
+        ctrl.apply_action(StudioAction::AddRasterLayer, 1280.0, 720.0);
+        let cid = ctrl.view_model().active_layer.unwrap().id;
+        ctrl.apply_action(
+            StudioAction::MoveLayerIntoGroup {
+                layer_id: cid,
+                group_id: gid,
+            },
+            1280.0,
+            720.0,
+        );
+        ctrl.apply_action(
+            StudioAction::SetLayerWatercolorFringe {
+                id: gid,
+                fringe: 0.6,
+            },
+            1280.0,
+            720.0,
+        );
+        assert!(!ctrl.psd_export_warnings().is_empty());
+        let chord = KeyChord {
+            code: KeyCodeName::S,
+            cmd_or_ctrl: true,
+            shift: true,
+            alt: false,
+        };
+        ctrl.apply_action(
+            StudioAction::RebindKeyCommand {
+                command: KeyCommand::ExportPsd,
+                chord,
+            },
+            1280.0,
+            720.0,
+        );
+        let mut pending_confirm = false;
+        assert!(DeferredCanvasKey::Down(chord, 100).apply(
+            &mut ctrl,
+            1280.0,
+            720.0,
+            Some(&mut pending_confirm),
+        ));
+        assert!(
+            pending_confirm,
+            "ExportPsd shortcut with effect group warning must arm confirmation dialog"
+        );
+        assert!(
+            ctrl.has_blocking_modal(),
+            "active PSD confirmation dialog must block editing shortcuts behind the modal"
+        );
+
+        let mut input = DesktopInputState::default();
+        input
+            .pending_wintab_key_commands
+            .push(DeferredCanvasKey::Down(KeyChord::cmd(KeyCodeName::Z), 120));
+        assert!(
+            !flush_pending_wintab_key_commands_if_ready(1280.0, 720.0, &mut ctrl, &mut input),
+            "Undo shortcut must stay blocked while PSD confirmation modal is open"
+        );
+        ctrl.set_psd_export_confirm_open(false);
+        assert!(!ctrl.has_blocking_modal());
+
+        assert!(
+            DeferredCanvasKey::Down(KeyChord::plain(KeyCodeName::E), 200)
+                .apply(&mut ctrl, 1280.0, 720.0, None,)
+        );
+        assert!(ctrl.spring_loaded_badge_active());
+        assert!(DeferredCanvasKey::Up(KeyCodeName::E, 240).apply(&mut ctrl, 1280.0, 720.0, None,));
+        assert!(!ctrl.spring_loaded_badge_active());
     }
 }

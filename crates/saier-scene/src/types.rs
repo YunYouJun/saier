@@ -106,19 +106,30 @@ pub struct RectU32 {
 }
 
 impl RectU32 {
-    /// Include immediate neighbours inside the canvas, without shrinking a padded tile ROI.
+    /// Include `margin` pixels of neighbours inside the canvas, without shrinking a padded tile ROI.
     #[must_use]
-    pub fn with_pixel_border(self, (w, h): (u32, u32)) -> Self {
-        let x = self.x.saturating_sub(1);
-        let y = self.y.saturating_sub(1);
-        let right = u32::from(self.x.saturating_add(self.width) < w);
-        let bottom = u32::from(self.y.saturating_add(self.height) < h);
+    pub fn with_pixel_margin(self, margin: u32, (w, h): (u32, u32)) -> Self {
+        if margin == 0 {
+            return self;
+        }
+        let x = self.x.saturating_sub(margin);
+        let y = self.y.saturating_sub(margin);
+        let right_edge = self.x.saturating_add(self.width);
+        let bottom_edge = self.y.saturating_add(self.height);
+        let right_extra = w.saturating_sub(right_edge).min(margin);
+        let bottom_extra = h.saturating_sub(bottom_edge).min(margin);
         Self::new(
             x,
             y,
-            self.width + (self.x - x) + right,
-            self.height + (self.y - y) + bottom,
+            self.width + (self.x - x) + right_extra,
+            self.height + (self.y - y) + bottom_extra,
         )
+    }
+
+    /// Include immediate neighbours inside the canvas, without shrinking a padded tile ROI.
+    #[must_use]
+    pub fn with_pixel_border(self, canvas: (u32, u32)) -> Self {
+        self.with_pixel_margin(1, canvas)
     }
 
     #[must_use]

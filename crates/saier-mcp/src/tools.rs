@@ -366,7 +366,7 @@ pub struct SmartFloodFillParams {
     #[serde(default)]
     pub close_gap_px: u32,
     #[serde(default)]
-    pub expand_px: u32,
+    pub expand_px: i32,
     #[serde(default)]
     pub roi: Option<RectU32>,
 }

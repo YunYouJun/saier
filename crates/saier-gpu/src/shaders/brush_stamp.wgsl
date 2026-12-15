@@ -137,13 +137,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     for (var i = dab_start; i < dab_end; i = i + 1u) {
         let dab = dabs[i];
-        let eff_opacity = dab.opacity * (1.0 - clamp(dab.dilution, 0.0, 1.0));
-        if (eff_opacity <= 0.0 || dab.radius <= 0.0) {
+        if (dab.radius <= 0.0) {
+            continue;
+        }
+        let binary_mode = (dab.flags & 0x10u) != 0u;
+        let subpixel_scale = select(clamp(dab.radius / 0.5, 0.0, 1.0), 1.0, binary_mode);
+        let eff_opacity = dab.opacity * (1.0 - clamp(dab.dilution, 0.0, 1.0)) * subpixel_scale;
+        if (eff_opacity <= 0.0) {
             continue;
         }
         let r = max(dab.radius, 0.5);
         let pad_mul = select(1.0, 1.45, params.has_tip != 0u && abs(dab.rotation) > 1e-4);
-        let pad = ceil(dab.radius * pad_mul) + 1.0;
+        let pad = ceil(r * pad_mul) + 1.0;
         let dx = doc_x - dab.x;
         let dy = doc_y - dab.y;
         if (abs(dx) > pad || abs(dy) > pad) {
@@ -166,7 +171,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let ny = ry * inv_roundness;
 
         var falloff = 0.0;
-        if (params.has_tip != 0u) {
+        let binary_single_pixel = binary_mode && (dab.radius < 0.75);
+        if (binary_single_pixel) {
+            let anchor_x = i32(floor(dab.x));
+            let anchor_y = i32(floor(dab.y));
+            if (doc_ix == anchor_x && doc_iy == anchor_y) {
+                falloff = 1.0;
+            } else {
+                continue;
+            }
+        } else if (params.has_tip != 0u) {
             falloff = sample_custom_tip(rx, ny, params.tip_size);
         } else {
             let d2 = rx * rx + ny * ny;
@@ -174,7 +188,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (d2 >= outer * outer) {
                 continue;
             }
-            let inner_norm = clamp(dab.hardness, 0.0, 0.99);
+            let inner_norm = min(clamp(dab.hardness, 0.0, 0.99), max(1.0 - 0.5 * inv_r, 0.0));
             if (d2 <= inner_norm * inner_norm) {
                 falloff = 1.0;
             } else {
@@ -213,7 +227,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
 
         let tex_kind = dab.flags & 0x0fu;
-        let binary_mode = (dab.flags & 0x10u) != 0u;
         let has_tex = (params.has_paper != 0u) || (tex_kind != 0u && dab.texture_strength > 1e-4);
         var tex_mul = 1.0;
         if (has_tex) {
@@ -236,8 +249,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
 
-        let raw_alpha = clamp(eff_opacity * falloff * tex_mul, 0.0, 1.0);
-        let alpha = select(raw_alpha, select(0.0, 1.0, raw_alpha >= 0.5), binary_mode);
+        let cov_raw = clamp(falloff * tex_mul, 0.0, 1.0);
+        let cov = select(cov_raw, select(0.0, 1.0, cov_raw >= 0.5), binary_mode);
+        let alpha = clamp(eff_opacity * cov, 0.0, 1.0);
         if (alpha <= 0.0) {
             continue;
         }

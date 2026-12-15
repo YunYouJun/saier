@@ -13,12 +13,69 @@ pub struct StrokePoint {
     pub time_ms: f64,
 }
 
-/// Parametric pressure response curve mapping raw `[0.0, 1.0]` pressure to `[min, max]`.
-#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Parametric or piecewise-linear pressure response curve mapping raw `[0.0, 1.0]` pressure to `[min, max]`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PressureCurve {
     pub gamma: f32,
     pub min: f32,
     pub max: f32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub s_curve: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ease_out: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub points: Option<Vec<[f32; 2]>>,
+}
+
+pub(crate) fn evaluate_piecewise_points(points: &[[f32; 2]], raw: f32) -> f32 {
+    let p = raw.clamp(0.0, 1.0);
+    if points.is_empty() {
+        return p;
+    }
+    if p <= points[0][0] {
+        return points[0][1].clamp(0.0, 1.0);
+    }
+    for pair in points.windows(2) {
+        let prev = pair[0];
+        let next = pair[1];
+        if p > next[0] {
+            continue;
+        }
+        let span = next[0] - prev[0];
+        let t = if span.abs() <= 1e-6 {
+            0.0
+        } else {
+            ((p - prev[0]) / span).clamp(0.0, 1.0)
+        };
+        return (prev[1] + (next[1] - prev[1]) * t).clamp(0.0, 1.0);
+    }
+    points[points.len() - 1][1].clamp(0.0, 1.0)
+}
+
+/// Bounds a sorted `[x, y]` pressure curve to at most `max_points` entries while
+/// preserving exact endpoints and the full `[x_min, x_max]` pressure domain.
+pub(crate) fn resample_sorted_curve_points(
+    sorted: Vec<[f32; 2]>,
+    max_points: usize,
+) -> Vec<[f32; 2]> {
+    if sorted.len() <= max_points || max_points < 2 {
+        return sorted;
+    }
+    let first = sorted[0];
+    let last = sorted[sorted.len() - 1];
+    let span = last[0] - first[0];
+    if span <= 1e-6 {
+        return vec![first, last];
+    }
+    let mut out = Vec::with_capacity(max_points);
+    out.push(first);
+    let denom = (max_points - 1) as f32;
+    for i in 1..(max_points - 1) {
+        let x = first[0] + span * (i as f32 / denom);
+        out.push([x, evaluate_piecewise_points(&sorted, x)]);
+    }
+    out.push(last);
+    out
 }
 
 impl PressureCurve {
@@ -26,14 +83,56 @@ impl PressureCurve {
         gamma: 1.0,
         min: 0.0,
         max: 1.0,
+        s_curve: false,
+        ease_out: false,
+        points: None,
     };
+
+    /// Creates a gamma-shaped pressure curve over `[min, max]`.
+    #[must_use]
+    pub const fn with_gamma(gamma: f32, min: f32, max: f32) -> Self {
+        Self {
+            gamma,
+            min,
+            max,
+            s_curve: false,
+            ease_out: false,
+            points: None,
+        }
+    }
 
     /// Evaluates the mapped dynamic factor for a normalized pressure input.
     #[must_use]
     pub fn evaluate(&self, raw: f32) -> f32 {
         let clamped = raw.clamp(0.0, 1.0);
         let g = self.gamma.max(0.05);
-        let curved = clamped.powf(g);
+        let curved = if let Some(ref pts) = self.points {
+            if pts.is_empty() {
+                clamped.powf(g)
+            } else {
+                let shaped = if (g - 1.0).abs() <= 1e-4 {
+                    clamped
+                } else {
+                    clamped.powf(g)
+                };
+                evaluate_piecewise_points(pts, shaped)
+            }
+        } else {
+            let shaped = if self.s_curve {
+                if clamped < 0.5 {
+                    2.0 * clamped * clamped
+                } else {
+                    let t = -2.0 * clamped + 2.0;
+                    1.0 - (t * t) * 0.5
+                }
+            } else if self.ease_out {
+                let inv = 1.0 - clamped;
+                1.0 - inv * inv
+            } else {
+                clamped
+            };
+            shaped.powf(g)
+        };
         self.min + (self.max - self.min) * curved
     }
 }

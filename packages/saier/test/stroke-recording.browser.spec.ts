@@ -5,6 +5,12 @@ import type {
   PainterStrokeCommittedSummaryEvent,
   PainterStrokeEventScope,
 } from '../src'
+import {
+  BUILTIN_BRUSH_ENGINE_VERSION,
+  CALLIGRAPHY_ENGINE_VERSION,
+  LEGACY_BRUSH_ENGINE_VERSION,
+  LEGACY_CALLIGRAPHY_ENGINE_VERSION,
+} from '@saier/core'
 import { PixiTileTextureBackend } from '@saier/pixi'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createPainter, PainterBrush, PainterEraser } from '../src'
@@ -205,6 +211,206 @@ describe('stroke recording runtime', () => {
 
     expect(readActiveLayerPixels(target)).toEqual(readActiveLayerPixels(source))
     expect(target.history.canUndo()).toBe(false)
+  })
+
+  it('records versioned calligraphy strokes and preserves 0.1.6-beta.1 tail replay', async () => {
+    const source = await createFixture()
+    source.strokeRecording.setEnabled(true)
+    source.useTool('brush')
+    source.brush.setPreset('calligraphy')
+    source.brush.setColor(0x000000)
+    source.brush.setSize(20)
+    source.brush.beginDocumentStroke({ x: 12, y: 24, pressure: 0.2, hasPressure: true, pointerType: 'pen', time: 0 }, 1)
+    source.brush.moveDocumentStroke({ x: 20, y: 24, pressure: 0.2, hasPressure: true, pointerType: 'pen', time: 8 }, 1)
+    source.brush.moveDocumentStroke({ x: 28, y: 24, pressure: 0.2, hasPressure: true, pointerType: 'pen', time: 16 }, 1)
+    source.brush.moveDocumentStroke({ x: 36, y: 24, pressure: 0.2, hasPressure: true, pointerType: 'pen', time: 24 }, 1)
+    source.brush.endDocumentStroke(1)
+    source.flushSurfaceUploads()
+
+    const modernCommit = source.strokeRecording.getStrokes()[0]
+    if (!modernCommit)
+      throw new Error('missing calligraphy stroke commit')
+
+    expect(modernCommit.brushEngine).toEqual({
+      id: 'calligraphy',
+      version: CALLIGRAPHY_ENGINE_VERSION,
+    })
+
+    const modernTarget = await createFixture()
+    modernTarget.strokeRecording.replayStroke(modernCommit, { recordHistory: false })
+    modernTarget.flushSurfaceUploads()
+    expect(readActiveLayerPixels(modernTarget)).toEqual(readActiveLayerPixels(source))
+
+    const legacyCommit: SaierStrokeCommit = {
+      ...modernCommit,
+      brushEngine: {
+        ...modernCommit.brushEngine,
+        version: LEGACY_CALLIGRAPHY_ENGINE_VERSION,
+      },
+    }
+    const legacyTarget = await createFixture()
+    legacyTarget.strokeRecording.replayStroke(legacyCommit, { recordHistory: false })
+    legacyTarget.flushSurfaceUploads()
+
+    const totalAlphaSum = (painter: Painter): number => {
+      const bytes = readActiveLayerPixels(painter)
+      let sum = 0
+      for (let i = 3; i < bytes.length; i += 4)
+        sum += bytes[i]!
+      return sum
+    }
+
+    expect(totalAlphaSum(modernTarget)).toBeGreaterThan(0)
+    expect(totalAlphaSum(legacyTarget)).toBeGreaterThan(totalAlphaSum(modernTarget))
+  })
+
+  it('records 0.2.0 simple strokes with point curves and replays 0.1.6-beta.1 legacy minSizeRatio', async () => {
+    const source = await createFixture()
+    source.strokeRecording.setEnabled(true)
+    source.useTool('brush')
+    source.brush.setStabilizerStrength(0)
+    source.brush.registerPreset({
+      id: 'simple-point-curve-test',
+      name: 'Simple Point Curve Test',
+      engine: 'simple',
+      tipId: 'round-hard',
+      size: 24,
+      opacity: 1,
+      spacing: 0.25,
+      hardness: 1,
+      pressureCurve: [
+        { x: 0, y: 0 },
+        { x: 1, y: 1 },
+      ],
+    }, { select: true })
+    source.brush.setColor(0x000000)
+    source.brush.setSize(24)
+    source.brush.beginDocumentStroke({ x: 12, y: 32, pressure: 0.25, hasPressure: true, pointerType: 'pen', time: 0 }, 1)
+    source.brush.moveDocumentStroke({ x: 24, y: 32, pressure: 0.25, hasPressure: true, pointerType: 'pen', time: 8 }, 1)
+    source.brush.moveDocumentStroke({ x: 36, y: 32, pressure: 0.25, hasPressure: true, pointerType: 'pen', time: 16 }, 1)
+    source.brush.moveDocumentStroke({ x: 48, y: 32, pressure: 0.25, hasPressure: true, pointerType: 'pen', time: 24 }, 1)
+    source.brush.endDocumentStroke(1)
+    source.flushSurfaceUploads()
+
+    const modernCommit = source.strokeRecording.getStrokes()[0]
+    if (!modernCommit)
+      throw new Error('missing simple stroke commit')
+
+    expect(modernCommit.brushEngine).toEqual({
+      id: 'simple',
+      version: BUILTIN_BRUSH_ENGINE_VERSION,
+    })
+
+    const modernTarget = await createFixture()
+    modernTarget.strokeRecording.replayStroke(modernCommit, { recordHistory: false })
+    modernTarget.flushSurfaceUploads()
+    expect(readActiveLayerPixels(modernTarget)).toEqual(readActiveLayerPixels(source))
+
+    const legacyCommit: SaierStrokeCommit = {
+      ...modernCommit,
+      brushEngine: {
+        ...modernCommit.brushEngine,
+        version: LEGACY_BRUSH_ENGINE_VERSION,
+      },
+    }
+    const legacyTarget = await createFixture()
+    legacyTarget.strokeRecording.replayStroke(legacyCommit, { recordHistory: false })
+    legacyTarget.flushSurfaceUploads()
+
+    const countOpaque = (painter: Painter): number => {
+      const bytes = readActiveLayerPixels(painter)
+      let count = 0
+      for (let i = 3; i < bytes.length; i += 4) {
+        if (bytes[i]! > 0)
+          count++
+      }
+      return count
+    }
+
+    expect(countOpaque(modernTarget)).toBeGreaterThan(0)
+    // Legacy minSizeRatio=0.2 produces a larger dot at p=0.25 than v2 minSizeRatio=0.
+    expect(countOpaque(legacyTarget)).toBeGreaterThan(countOpaque(modernTarget))
+  })
+
+  it('preserves 0.1.6-beta.1 circular smudge sampling when replaying recorded elliptical smudge strokes', async () => {
+    const seedSplitCanvas = (painter: Painter) => {
+      const layerId = painter.document.activeLayerId
+      if (!layerId)
+        throw new Error('missing active layer')
+      const surface = backend(painter).getSurface(layerId)
+      for (let y = 26; y <= 38; y++) {
+        for (let x = 14; x <= 36; x++) {
+          const px = y === 32
+            ? new Uint8ClampedArray([255, 0, 0, 255])
+            : new Uint8ClampedArray([0, 0, 255, 255])
+          surface.writeRegion({ x, y, width: 1, height: 1 }, px)
+        }
+      }
+      painter.flushSurfaceUploads()
+    }
+
+    const source = await createFixture()
+    seedSplitCanvas(source)
+    source.strokeRecording.setEnabled(true)
+    source.useTool('brush')
+    source.brush.setStabilizerStrength(0)
+    source.brush.registerPreset({
+      id: 'elliptical-smudge-replay-test',
+      name: 'Elliptical Smudge Replay Test',
+      engine: 'smudge',
+      tipId: 'round-hard',
+      size: 12,
+      opacity: 1,
+      spacing: 0.25,
+      hardness: 1,
+      roundness: 0.25,
+      rotation: 0,
+      smudge: 1,
+      colorAmount: 0,
+      persistence: 0.8,
+      dilution: 0,
+      taperIn: 0,
+    }, { select: true })
+    source.brush.setSize(12)
+    source.brush.beginDocumentStroke({ x: 24, y: 32.5, pressure: 1, hasPressure: true, pointerType: 'pen', time: 0 }, 1)
+    source.brush.moveDocumentStroke({ x: 32, y: 32.5, pressure: 1, hasPressure: true, pointerType: 'pen', time: 8 }, 1)
+    source.brush.moveDocumentStroke({ x: 40, y: 32.5, pressure: 1, hasPressure: true, pointerType: 'pen', time: 16 }, 1)
+    source.brush.endDocumentStroke(1)
+    source.flushSurfaceUploads()
+
+    const modernCommit = source.strokeRecording.getStrokes()[0]
+    if (!modernCommit)
+      throw new Error('missing smudge stroke commit')
+
+    expect(modernCommit.brushEngine).toEqual({
+      id: 'smudge',
+      version: BUILTIN_BRUSH_ENGINE_VERSION,
+    })
+
+    const modernTarget = await createFixture()
+    seedSplitCanvas(modernTarget)
+    modernTarget.strokeRecording.replayStroke(modernCommit, { recordHistory: false })
+    modernTarget.flushSurfaceUploads()
+    expect(readActiveLayerPixels(modernTarget)).toEqual(readActiveLayerPixels(source))
+
+    const legacyTarget = await createFixture()
+    seedSplitCanvas(legacyTarget)
+    legacyTarget.strokeRecording.replayStroke({
+      ...modernCommit,
+      brushEngine: {
+        ...modernCommit.brushEngine,
+        version: LEGACY_BRUSH_ENGINE_VERSION,
+      },
+    }, { recordHistory: false })
+    legacyTarget.flushSurfaceUploads()
+
+    const readBlue = (painter: Painter, x: number, y: number) => {
+      const layerId = painter.document.activeLayerId!
+      return backend(painter).getSurface(layerId).readRegion({ x, y, width: 1, height: 1 })[2]!
+    }
+    // 0.2.0 elliptical sampling tracks the red center strip at (40, 32);
+    // 0.1.6-beta.1 circular sampling picks up surrounding blue rows too.
+    expect(readBlue(legacyTarget, 40, 32)).toBeGreaterThan(readBlue(modernTarget, 40, 32))
   })
 })
 

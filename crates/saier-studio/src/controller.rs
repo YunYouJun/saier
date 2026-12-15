@@ -1,21 +1,25 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 
 use saier_brush::{
-    apply_blur_dab, apply_liquify_dab, apply_mixing_dab_with_dual_tip, diffuse_watercolor_buffers,
-    diffuse_watercolor_tiles_with_solver, dry_media_tile_buffer, erase_vector_strokes_at,
-    export_single_preset_package_with_tips, find_nearest_control_point,
-    find_nearest_stroke_segment, join_vector_strokes, parse_brush_package_json,
-    rasterize_vector_strokes_to_tiles_bounded, simplify_polyline_rdp,
-    split_vector_stroke_at_anchor, stamp_media_dab_with_tips_and_alpha_lock,
+    apply_blur_dab, apply_liquify_dab, apply_mixing_dab_with_dual_tip, decode_bmp_grayscale,
+    decode_sai2_text, diffuse_watercolor_buffers, diffuse_watercolor_tiles_with_solver,
+    dry_media_tile_buffer, erase_vector_strokes_along_segment,
+    export_single_preset_package_with_assets, find_nearest_control_point,
+    find_nearest_stroke_segment, fnv1a_64_hex, join_vector_strokes, normalize_sai2_tip_alpha,
+    parse_abr_bytes, parse_brush_package_json, parse_sai2_brush_ini,
+    rasterize_vector_strokes_to_tiles_bounded, resolve_sai2_asset_relative_path,
+    rgba8_to_grayscale_normalized, rgba8_to_tip_alpha_normalized, sai2_preset_id_with_assets,
+    simplify_polyline_rdp, split_vector_stroke_at_anchor, stamp_media_dab_with_tips_and_alpha_lock,
     touched_tile_range_for_dab, touched_tile_range_for_disk, transform_tilt_to_doc,
     transform_vector_stroke, try_vectorize_rgba_to_strokes, try_vectorize_tiles_to_strokes,
-    BrushDab, BrushPreset, BrushTextureKind, CustomBrushTip, DabGenerator, DualBrushBlendMode,
-    GlobalPressureCurve, LiquifyMode, LiquifyParams, MediaPhysicsParams, PressureCurvePreset,
-    SmudgeConfig, SmudgeState, Stabilizer, StrokePoint, StrokePredictor, VectorEraseMode,
-    VectorRasterLimits, VectorizeOptions, DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+    AbrExtractOptions, BrushDab, BrushPreset, BrushTextureKind, CustomBrushTexture, CustomBrushTip,
+    DabGenerator, DualBrushBlendMode, GlobalPressureCurve, LiquifyMode, LiquifyParams,
+    MediaPhysicsParams, PressureCurve, PressureCurvePreset, SmudgeConfig, SmudgeState, Stabilizer,
+    StrokePoint, StrokePredictor, VectorEraseMode, VectorRasterLimits, VectorizeOptions,
+    DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
 };
 use saier_command::{
     AuthorKind, CommitId, DocumentStore, KernelCommand, LiveStrokeSession, NodeKind,
@@ -31,31 +35,35 @@ use saier_gpu::{
 };
 use saier_mcp::McpToolRouter;
 use saier_scene::{
-    blend_layer_pixel, blend_premul_pixel, build_curve_lut, composite_roi,
-    composite_roi_split_around_layer, composite_roi_with_layer_override,
+    blend_layer_pixel, blend_premul_pixel, build_curve_lut, clamp_watercolor_fringe_radius,
+    composite_roi, composite_roi_split_around_layer, composite_roi_with_layer_override,
     composite_roi_with_media_override, composite_roi_with_overrides, compute_fill_spread_field,
-    encoded_u8_to_linear_gamut, eval_fill_spread_alpha, f32_to_u16, finalize_thumbnail_accum,
-    gamut_to_gamut_matrix, linear_to_srgb_f32, linear_to_srgb_u8, mul_mat3, paint_polygon_union,
-    reencode_srgb_rgba8_to_gamut, smart_flood_fill, srgb_u8_to_linear, u16_to_f32,
-    ActiveLayerCompositeCache, AdjustmentSpec, BlendMode, ColorGamut, ColorProfile,
-    DocumentSnapshot, FillSpreadField, FloodFillParams, ImpastoLighting, LayerPaperTexture,
-    NodeContent, NodeId, OutputColorSpace, ParsedIccProfile, PolygonPaint, Rect, RectU32,
-    RenderingIntent, RulerLayerKind, RulerLayerSpec, SelectionMask, SelectionOp, SemanticMeta,
-    SemanticRole, SoftProofConfig, SoftProofProfile, TextLayerSpec, TextOrientation, TileBuffer,
-    TileCoord, TileId, TilePool, TilePoolBudget, TilePoolStats, TileSource, UnpromotedTileSource,
-    VectorPoint, VectorStroke, MEDIA_CH_GLOSS, MEDIA_CH_HEIGHT, MEDIA_CH_WETNESS, TILE_SIZE,
+    compute_flood_fill_mask_rgba_in_bounds_with_reference_color, encoded_u8_to_linear_gamut,
+    eval_fill_spread_alpha, f32_to_u16, finalize_thumbnail_accum, gamut_to_gamut_matrix,
+    linear_to_srgb_f32, linear_to_srgb_u8, max_channel_diff_u8, mul_mat3, paint_polygon_union,
+    reencode_srgb_rgba8_to_gamut, resolve_contracted_sample_roi, resolve_working_roi,
+    sample_reference_rgba, srgb_u8_to_linear, u16_to_f32, ActiveLayerCompositeCache,
+    AdjustmentSpec, BlendMode, ColorGamut, ColorProfile, DocumentSnapshot, FillSpreadField,
+    ImpastoLighting, LayerPaperTexture, NodeContent, NodeId, OutputColorSpace, ParsedIccProfile,
+    PolygonPaint, Rect, RectU32, RenderingIntent, RulerLayerKind, RulerLayerSpec, SelectionMask,
+    SelectionOp, SemanticMeta, SemanticRole, SoftProofConfig, SoftProofProfile, TextLayerSpec,
+    TextOrientation, TileBuffer, TileCoord, TileId, TilePool, TilePoolBudget, TilePoolStats,
+    TileSource, UnpromotedTileSource, VectorPoint, VectorStroke, MEDIA_CH_GLOSS, MEDIA_CH_HEIGHT,
+    MEDIA_CH_WETNESS, TILE_SIZE,
 };
 use saier_storage::{
-    canonical_file_identity, decode_image_file_to_rgba8, decode_image_file_with_icc,
+    canonical_file_identity, decode_image_file_to_rgba8, decode_image_file_to_rgba8_bounded,
+    decode_image_file_with_icc, decode_png_bytes_to_rgba8_bounded,
     encode_rgba8_to_png_with_profile, export_psd_to_path, export_rgba8_to_jpeg_path_with_profile,
-    import_psd_from_path, import_sai2_from_path_with_limits, is_hard_linked_file,
-    project_file_fingerprint, resolve_canonical_project_path, ProjectFileIdentity,
-    ProjectWriteLock, Sai2DecodeLimits, Sai2ImportReport, SaierProjectDb, StagedProjectDir,
-    StorageError, StoredTimelapseFrame,
+    import_psd_from_path, import_sai2_from_path_with_limits, inspect_psd_export_warnings,
+    is_hard_linked_file, project_file_fingerprint, resolve_canonical_project_path,
+    AutosaveMetadata, ProjectFileIdentity, ProjectWriteLock, PsdExportWarning, Sai2DecodeLimits,
+    Sai2ImportReport, SaierProjectDb, SaveStats, StagedProjectDir, StorageError,
+    StoredTimelapseFrame,
 };
 pub use saier_timelapse::VideoEncoderBackend;
 use saier_timelapse::{
-    detect_video_backend, encode_fill_mask_rle, install_ffmpeg_on_demand,
+    detect_video_backend, encode_fill_alpha_rle, encode_fill_mask_rle, install_ffmpeg_on_demand,
     resolve_ancestor_clip_groups, resolve_clip_base_ref, RecordedFillOp, RecordedLayerMeta,
     TimelapseConfig, TimelapseFrame, TimelapseRecorder, TrajectoryRecorder,
     TrajectoryReplayOptions,
@@ -443,6 +451,7 @@ pub struct LayerItemView {
     pub mask_enabled: bool,
     pub editing_mask: bool,
     pub watercolor_fringe: f32,
+    pub watercolor_fringe_radius: f32,
     pub locked: bool,
     pub selection_source: bool,
     pub paper_texture: Option<LayerPaperTexture>,
@@ -518,6 +527,13 @@ pub struct CustomTipItem {
     pub name: String,
 }
 
+/// Pure UI projection of an imported custom paper/canvas texture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomTextureItem {
+    pub id: String,
+    pub name: String,
+}
+
 /// Pure UI projection of a saved custom brush preset.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CustomBrushPresetView {
@@ -526,6 +542,9 @@ pub struct CustomBrushPresetView {
     pub icon: String,
     pub radius: f32,
     pub opacity: f32,
+    pub group: Option<String>,
+    pub sort_order: i32,
+    pub binary_mode: bool,
 }
 
 /// Decoded RGBA8 custom brush icon bitmap stored in controller state.
@@ -550,6 +569,7 @@ pub struct SelectionOverlayView {
     pub active_lasso_fill_mode: bool,
     pub active_selection_drag_op: Option<SelectionOp>,
     pub active_selection_size_doc: Option<[u32; 2]>,
+    pub stabilizer_guide_screen: Option<([f32; 2], [f32; 2])>,
 }
 
 /// Independent light-pressure responses. Switching UI modes never changes these weights.
@@ -646,9 +666,12 @@ pub struct StudioViewModel {
     pub brush_tilt_texture_density: f32,
     pub active_tip_id: String,
     pub custom_tips: Vec<CustomTipItem>,
+    pub custom_textures: Vec<CustomTextureItem>,
+    pub active_custom_texture_id: Option<String>,
     pub custom_presets: Vec<CustomBrushPresetView>,
     pub active_custom_preset_id: Option<String>,
     pub active_builtin_preset_id: Option<String>,
+    pub sai2_compact_brush_panel: bool,
     pub tool_icons: Vec<(ActiveTool, String)>,
     pub active_brush_icon: String,
     pub custom_icon_ids: Vec<String>,
@@ -661,6 +684,8 @@ pub struct StudioViewModel {
     pub straight_line_preview_screen: Option<([f32; 2], [f32; 2])>,
     pub show_brush_cursor_ring: bool,
     pub canvas_hud_badge: Option<String>,
+    pub spring_loaded_active: bool,
+    pub spring_loaded_label: Option<String>,
     pub watercolor_dilution: f32,
     pub watercolor_persistence: f32,
     pub watercolor_wet_edge: f32,
@@ -781,8 +806,12 @@ pub struct StudioViewModel {
     pub selected_vector_stroke_ids: Vec<u64>,
     pub selected_vector_anchor: Option<(u64, usize)>,
     pub selected_vector_anchor_corner: Option<bool>,
+    pub selected_vector_stroke_width: Option<f32>,
+    pub selected_vector_stroke_preset: Option<String>,
+    pub vector_erase_mode: VectorEraseMode,
     pub vector_control_points_screen: Vec<([f32; 2], f32, bool)>,
     pub vector_curve_preview_screen: Vec<[f32; 2]>,
+    pub has_active_vector_curve: bool,
     pub active_theme: ThemeSpec,
     pub available_themes: Vec<(String, String, bool)>,
     pub keymap_preset: KeymapPreset,
@@ -797,6 +826,8 @@ pub struct StudioViewModel {
     pub quit_confirm_open: bool,
     pub pending_close_tab_title: Option<String>,
     pub autosave_available: bool,
+    pub recovery_items: Vec<RecoveryItemView>,
+    pub autosave_in_flight: bool,
     pub recent_files: Vec<String>,
     pub recent_artworks: Vec<RecentArtworkView>,
     pub onboarding_completed: bool,
@@ -825,6 +856,8 @@ pub struct StudioViewModel {
     pub hovered_ruler_handle: Option<(NodeId, RulerHandleKind)>,
     pub focused_ruler_layer: Option<NodeId>,
     pub last_sai2_import_diagnostics: Vec<String>,
+    pub psd_export_warnings: Vec<String>,
+    pub pending_export_psd_panel: bool,
     pub text_edit_overlay: Option<TextEditOverlayView>,
     pub document_gamut: ColorGamut,
     pub output_color_space: OutputColorSpace,
@@ -893,6 +926,7 @@ pub struct AnimationViewModel {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DocumentTabView {
+    pub head_commit_id: Option<u64>,
     pub id: u64,
     pub index: usize,
     pub title: String,
@@ -989,15 +1023,29 @@ pub enum StudioAction {
     SaveCustomBrushPreset,
     SelectCustomBrushPreset(String),
     DeleteCustomBrushPreset(String),
+    DuplicateCustomBrushPreset(String),
     RenameCustomBrushPreset {
         id: String,
         name: String,
     },
+    SetCustomBrushPresetGroup {
+        id: String,
+        group: Option<String>,
+    },
+    ReorderCustomBrushPreset {
+        id: String,
+        delta: i32,
+    },
+    ResetActiveBrushToDefault,
+    SelectCustomBrushTexture(Option<String>),
+    SetSai2CompactBrushPanel(bool),
     SetActiveBrushIcon(String),
     ResetActiveBrushIcon,
     LoadCustomBrushIconFromPath(String),
     ExportBrushPackage,
     ImportBrushPackage,
+    ExportBrushPackageToPath(String),
+    ImportBrushPackageFromPath(String),
     SetStabilizer(f32),
     SetStabilizerLevel(u8),
     SetWatercolorDilution(f32),
@@ -1358,6 +1406,10 @@ pub enum StudioAction {
         id: NodeId,
         fringe: f32,
     },
+    SetLayerWatercolorFringeRadius {
+        id: NodeId,
+        radius: f32,
+    },
     AddUserSwatch([f32; 4]),
     RemoveUserSwatch(usize),
     CommitActiveVectorCurve,
@@ -1375,6 +1427,8 @@ pub enum StudioAction {
     ToggleSelectedVectorAnchorCorner,
     SplitSelectedVectorStroke,
     JoinSelectedVectorStrokes,
+    DeleteSelectedVectorStrokes,
+    SetVectorEraseMode(VectorEraseMode),
     TransformSelectedVectorStrokes {
         dx: f32,
         dy: f32,
@@ -1386,6 +1440,7 @@ pub enum StudioAction {
     MoveLayerUp(NodeId),
     MoveLayerDown(NodeId),
     ClearLayer(NodeId),
+    ClearActiveLayerOrSelection,
     MergeLayerDown(NodeId),
     SelectLayer(NodeId),
     SelectLayerMulti {
@@ -1428,6 +1483,9 @@ pub enum StudioAction {
     SaveAndQuit,
     CancelQuit,
     RestoreAutosave,
+    RestoreRecoveryItem(String),
+    DiscardRecoveryItem(String),
+    RestoreAllRecoveryItems,
     DiscardAutosave,
     DiscardOwnedAutosaves,
     CheckExternalFileChanges,
@@ -1638,6 +1696,7 @@ struct DocumentTabSnapshot {
     trajectory_redo_by_commit: HashMap<u64, Vec<saier_timelapse::RecordedStroke>>,
     last_saved_commit_id: Option<CommitId>,
     last_autosave_commit_id: Option<CommitId>,
+    scheduled_autosave_commit_id: Option<CommitId>,
     bridge_slot_layers: HashMap<String, NodeId>,
     bridge_depth_split_t: f32,
     bridge_last_shaded: Option<BridgeCachedPass>,
@@ -1701,6 +1760,7 @@ impl DocumentTabSnapshot {
             trajectory_redo_by_commit: HashMap::new(),
             last_saved_commit_id: None,
             last_autosave_commit_id: None,
+            scheduled_autosave_commit_id: None,
             bridge_slot_layers: HashMap::new(),
             bridge_depth_split_t: 0.50,
             bridge_last_shaded: None,
@@ -1844,13 +1904,30 @@ enum SelectionDragState {
 /// Hold-and-release threshold (ms) for spring-loaded temporary tool switching.
 const SPRING_LOAD_HOLD_MS: u64 = 220;
 
-/// Tracks an active spring-loaded tool shortcut (hold to use temporarily, release to snap back).
+/// Minimum allowed flood-fill expansion/contraction offset in document pixels.
+pub const FILL_EXPAND_MIN_PX: i32 = -16;
+/// Maximum allowed flood-fill expansion offset in document pixels.
+pub const FILL_EXPAND_MAX_PX: i32 = 16;
+
+/// Tracks an active spring-loaded temporary tool switch (hold to use, release to snap back).
 #[derive(Debug)]
 struct SpringLoadedToolState {
     key_code: KeyCodeName,
     previous_tool: ActiveTool,
     previous_custom_preset: Option<String>,
     spring_tool: ActiveTool,
+    pressed_at_ms: u64,
+    used_on_canvas: bool,
+    revert_on_stroke_end: bool,
+}
+
+/// Tracks an active spring-loaded temporary transparent-erase toggle (`C` key) independently
+/// from temporary tool switches so holding `E` and tapping/holding `C` never clobber each other.
+#[derive(Debug)]
+struct SpringLoadedTransparentState {
+    key_code: KeyCodeName,
+    previous_transparent: bool,
+    spring_transparent: bool,
     pressed_at_ms: u64,
     used_on_canvas: bool,
     revert_on_stroke_end: bool,
@@ -2714,6 +2791,7 @@ struct ToolBrushProfile {
     hardness: f32,
     texture: BrushTextureKind,
     texture_strength: f32,
+    texture_scale: f32,
     roundness: f32,
     rotation: f32,
     angle_follow: bool,
@@ -2726,12 +2804,23 @@ struct ToolBrushProfile {
     watercolor_persistence: f32,
     watercolor_wet_edge: f32,
     min_size: f32,
+    max_size: f32,
+    size_gamma: f32,
+    size_s_curve: bool,
+    size_ease_out: bool,
+    size_points: Option<Vec<[f32; 2]>>,
     min_density: f32,
+    max_density: f32,
+    opacity_gamma: f32,
+    opacity_s_curve: bool,
+    opacity_ease_out: bool,
+    opacity_points: Option<Vec<[f32; 2]>>,
     blending: f32,
     mix_pressure_floor: f32,
     pressure_mix: BrushPressureMix,
     color_amount: f32,
     keep_opacity: bool,
+    binary_mode: bool,
     pigment_mix: f32,
     pigment_luminance_preserve: f32,
     water_amount: f32,
@@ -2761,6 +2850,7 @@ struct ToolBrushProfile {
     spacing: Option<f32>,
     seed: u64,
     active_builtin_preset_id: Option<String>,
+    active_custom_texture_id: Option<String>,
 }
 
 impl ToolBrushProfile {
@@ -2774,6 +2864,7 @@ impl ToolBrushProfile {
                     hardness: 0.62,
                     texture: BrushTextureKind::PaperGrain,
                     texture_strength: 0.45,
+                    texture_scale: p.texture_scale,
                     roundness: 1.0,
                     rotation: 0.0,
                     angle_follow: false,
@@ -2786,12 +2877,23 @@ impl ToolBrushProfile {
                     watercolor_persistence: 0.78,
                     watercolor_wet_edge: 0.18,
                     min_size: 0.35,
+                    max_size: 1.0,
+                    size_gamma: 1.0,
+                    size_s_curve: false,
+                    size_ease_out: false,
+                    size_points: None,
                     min_density: 0.15,
+                    max_density: 1.0,
+                    opacity_gamma: 1.0,
+                    opacity_s_curve: false,
+                    opacity_ease_out: false,
+                    opacity_points: None,
                     blending: 0.0,
                     mix_pressure_floor: 0.0,
                     pressure_mix: BrushPressureMix::default(),
                     color_amount: 1.0,
                     keep_opacity: false,
+                    binary_mode: false,
                     pigment_mix: p.pigment_mix,
                     pigment_luminance_preserve: p.pigment_luminance_preserve,
                     water_amount: p.water_amount,
@@ -2821,6 +2923,7 @@ impl ToolBrushProfile {
                     spacing: Some(p.spacing),
                     seed: p.seed,
                     active_builtin_preset_id: None,
+                    active_custom_texture_id: None,
                 }
             }
             ActiveTool::Marker => {
@@ -2831,6 +2934,7 @@ impl ToolBrushProfile {
                     hardness: 0.78,
                     texture: BrushTextureKind::None,
                     texture_strength: 0.0,
+                    texture_scale: p.texture_scale,
                     roundness: 0.45,
                     rotation: -0.45,
                     angle_follow: false,
@@ -2843,12 +2947,23 @@ impl ToolBrushProfile {
                     watercolor_persistence: 0.78,
                     watercolor_wet_edge: 0.18,
                     min_size: 0.65,
+                    max_size: 1.0,
+                    size_gamma: 1.0,
+                    size_s_curve: false,
+                    size_ease_out: false,
+                    size_points: None,
                     min_density: 0.45,
+                    max_density: 1.0,
+                    opacity_gamma: 1.0,
+                    opacity_s_curve: false,
+                    opacity_ease_out: false,
+                    opacity_points: None,
                     blending: 0.0,
                     mix_pressure_floor: 0.0,
                     pressure_mix: BrushPressureMix::default(),
                     color_amount: 1.0,
                     keep_opacity: false,
+                    binary_mode: false,
                     pigment_mix: p.pigment_mix,
                     pigment_luminance_preserve: p.pigment_luminance_preserve,
                     water_amount: p.water_amount,
@@ -2878,6 +2993,7 @@ impl ToolBrushProfile {
                     spacing: Some(p.spacing),
                     seed: p.seed,
                     active_builtin_preset_id: None,
+                    active_custom_texture_id: None,
                 }
             }
             ActiveTool::Watercolor => {
@@ -2888,6 +3004,7 @@ impl ToolBrushProfile {
                     hardness: p.hardness,
                     texture: p.texture_kind,
                     texture_strength: p.texture_strength,
+                    texture_scale: p.texture_scale,
                     roundness: p.roundness,
                     rotation: p.rotation,
                     angle_follow: p.angle_follow,
@@ -2900,7 +3017,17 @@ impl ToolBrushProfile {
                     watercolor_persistence: p.persistence,
                     watercolor_wet_edge: p.wet_edge,
                     min_size: p.pressure_size.min,
+                    max_size: p.pressure_size.max,
+                    size_gamma: p.pressure_size.gamma,
+                    size_s_curve: p.pressure_size.s_curve,
+                    size_ease_out: p.pressure_size.ease_out,
+                    size_points: p.pressure_size.points,
                     min_density: p.pressure_opacity.min,
+                    max_density: p.pressure_opacity.max,
+                    opacity_gamma: p.pressure_opacity.gamma,
+                    opacity_s_curve: p.pressure_opacity.s_curve,
+                    opacity_ease_out: p.pressure_opacity.ease_out,
+                    opacity_points: p.pressure_opacity.points,
                     blending: p.blending,
                     mix_pressure_floor: p.mix_pressure_floor,
                     pressure_mix: BrushPressureMix {
@@ -2910,6 +3037,7 @@ impl ToolBrushProfile {
                     },
                     color_amount: p.color_amount,
                     keep_opacity: p.keep_opacity,
+                    binary_mode: false,
                     pigment_mix: p.pigment_mix,
                     pigment_luminance_preserve: p.pigment_luminance_preserve,
                     water_amount: p.water_amount,
@@ -2939,6 +3067,7 @@ impl ToolBrushProfile {
                     spacing: Some(p.spacing),
                     seed: p.seed,
                     active_builtin_preset_id: Some(p.id),
+                    active_custom_texture_id: None,
                 }
             }
             ActiveTool::Airbrush => {
@@ -2949,6 +3078,7 @@ impl ToolBrushProfile {
                     hardness: 0.15,
                     texture: BrushTextureKind::None,
                     texture_strength: 0.0,
+                    texture_scale: p.texture_scale,
                     roundness: 1.0,
                     rotation: 0.0,
                     angle_follow: false,
@@ -2961,12 +3091,23 @@ impl ToolBrushProfile {
                     watercolor_persistence: 0.78,
                     watercolor_wet_edge: 0.18,
                     min_size: 0.50,
+                    max_size: 1.0,
+                    size_gamma: 1.0,
+                    size_s_curve: false,
+                    size_ease_out: false,
+                    size_points: None,
                     min_density: 0.05,
+                    max_density: 1.0,
+                    opacity_gamma: 1.0,
+                    opacity_s_curve: false,
+                    opacity_ease_out: false,
+                    opacity_points: None,
                     blending: 0.0,
                     mix_pressure_floor: 0.0,
                     pressure_mix: BrushPressureMix::default(),
                     color_amount: 1.0,
                     keep_opacity: false,
+                    binary_mode: false,
                     pigment_mix: p.pigment_mix,
                     pigment_luminance_preserve: p.pigment_luminance_preserve,
                     water_amount: p.water_amount,
@@ -2996,122 +3137,156 @@ impl ToolBrushProfile {
                     spacing: Some(p.spacing),
                     seed: p.seed,
                     active_builtin_preset_id: None,
+                    active_custom_texture_id: None,
                 }
             }
-            ActiveTool::Smudge => Self {
-                radius: 16.0,
-                opacity: 0.75,
-                hardness: 0.4,
-                texture: BrushTextureKind::None,
-                texture_strength: 0.0,
-                roundness: 1.0,
-                rotation: 0.0,
-                angle_follow: false,
-                scatter: 0.0,
-                size_jitter: 0.0,
-                angle_jitter: 0.0,
-                stabilizer_level: 2,
-                tip_id: "round-soft".to_owned(),
-                watercolor_dilution: 0.35,
-                watercolor_persistence: 0.78,
-                watercolor_wet_edge: 0.18,
-                min_size: 0.25,
-                min_density: 0.35,
-                blending: 1.0,
-                mix_pressure_floor: 0.0,
-                pressure_mix: BrushPressureMix::default(),
-                color_amount: 1.0,
-                keep_opacity: false,
-                pigment_mix: 0.0,
-                pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
-                water_amount: 0.0,
-                water_diffusion: 0.0,
-                granulation: 0.0,
-                backrun_strength: 0.0,
-                impasto_depth: 0.0,
-                impasto_gloss: 0.0,
-                hue_jitter: 0.0,
-                saturation_jitter: 0.0,
-                lightness_jitter: 0.0,
-                fg_bg_jitter: 0.0,
-                color_pressure_shift: 0.0,
-                color_velocity_shift: 0.0,
-                dual_tip_id: None,
-                dual_tip_scale: 1.0,
-                dual_tip_scatter: 0.0,
-                dual_tip_rotation: 0.0,
-                dual_tip_strength: 0.0,
-                dual_tip_blend: DualBrushBlendMode::Multiply,
-                tilt_size: 0.0,
-                tilt_roundness: 0.0,
-                tilt_angle_follow: 0.0,
-                tilt_scatter: 0.0,
-                tilt_texture_density: 0.0,
-                tilt_overridden: false,
-                spacing: None,
-                seed: BrushPreset::default_pen(1.0).seed,
-                active_builtin_preset_id: None,
-            },
-            ActiveTool::Blur => Self {
-                radius: 18.0,
-                opacity: 0.75,
-                hardness: 0.35,
-                texture: BrushTextureKind::None,
-                texture_strength: 0.0,
-                roundness: 1.0,
-                rotation: 0.0,
-                angle_follow: false,
-                scatter: 0.0,
-                size_jitter: 0.0,
-                angle_jitter: 0.0,
-                stabilizer_level: 2,
-                tip_id: "round-soft".to_owned(),
-                watercolor_dilution: 0.0,
-                watercolor_persistence: 0.5,
-                watercolor_wet_edge: 0.18,
-                min_size: 0.30,
-                min_density: 0.30,
-                blending: 0.0,
-                mix_pressure_floor: 0.0,
-                pressure_mix: BrushPressureMix::default(),
-                color_amount: 1.0,
-                keep_opacity: false,
-                pigment_mix: 0.0,
-                pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
-                water_amount: 0.0,
-                water_diffusion: 0.0,
-                granulation: 0.0,
-                backrun_strength: 0.0,
-                impasto_depth: 0.0,
-                impasto_gloss: 0.0,
-                hue_jitter: 0.0,
-                saturation_jitter: 0.0,
-                lightness_jitter: 0.0,
-                fg_bg_jitter: 0.0,
-                color_pressure_shift: 0.0,
-                color_velocity_shift: 0.0,
-                dual_tip_id: None,
-                dual_tip_scale: 1.0,
-                dual_tip_scatter: 0.0,
-                dual_tip_rotation: 0.0,
-                dual_tip_strength: 0.0,
-                dual_tip_blend: DualBrushBlendMode::Multiply,
-                tilt_size: 0.0,
-                tilt_roundness: 0.0,
-                tilt_angle_follow: 0.0,
-                tilt_scatter: 0.0,
-                tilt_texture_density: 0.0,
-                tilt_overridden: false,
-                spacing: None,
-                seed: BrushPreset::default_pen(1.0).seed,
-                active_builtin_preset_id: None,
-            },
+            ActiveTool::Smudge => {
+                let p = BrushPreset::default_sai2_smudge(16.0);
+                Self {
+                    radius: p.base_radius,
+                    opacity: p.opacity,
+                    hardness: p.hardness,
+                    texture: BrushTextureKind::None,
+                    texture_strength: 0.0,
+                    texture_scale: p.texture_scale,
+                    roundness: 1.0,
+                    rotation: 0.0,
+                    angle_follow: false,
+                    scatter: 0.0,
+                    size_jitter: 0.0,
+                    angle_jitter: 0.0,
+                    stabilizer_level: 2,
+                    tip_id: p.tip_id,
+                    watercolor_dilution: p.dilution,
+                    watercolor_persistence: p.persistence,
+                    watercolor_wet_edge: 0.18,
+                    min_size: p.pressure_size.min,
+                    max_size: 1.0,
+                    size_gamma: 1.0,
+                    size_s_curve: false,
+                    size_ease_out: false,
+                    size_points: None,
+                    min_density: p.pressure_opacity.min,
+                    max_density: 1.0,
+                    opacity_gamma: 1.0,
+                    opacity_s_curve: false,
+                    opacity_ease_out: false,
+                    opacity_points: None,
+                    blending: p.blending,
+                    mix_pressure_floor: 0.0,
+                    pressure_mix: BrushPressureMix::default(),
+                    color_amount: p.color_amount,
+                    keep_opacity: false,
+                    binary_mode: false,
+                    pigment_mix: 0.0,
+                    pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+                    water_amount: 0.0,
+                    water_diffusion: 0.0,
+                    granulation: 0.0,
+                    backrun_strength: 0.0,
+                    impasto_depth: 0.0,
+                    impasto_gloss: 0.0,
+                    hue_jitter: 0.0,
+                    saturation_jitter: 0.0,
+                    lightness_jitter: 0.0,
+                    fg_bg_jitter: 0.0,
+                    color_pressure_shift: 0.0,
+                    color_velocity_shift: 0.0,
+                    dual_tip_id: None,
+                    dual_tip_scale: 1.0,
+                    dual_tip_scatter: 0.0,
+                    dual_tip_rotation: 0.0,
+                    dual_tip_strength: 0.0,
+                    dual_tip_blend: DualBrushBlendMode::Multiply,
+                    tilt_size: 0.0,
+                    tilt_roundness: 0.0,
+                    tilt_angle_follow: 0.0,
+                    tilt_scatter: 0.0,
+                    tilt_texture_density: 0.0,
+                    tilt_overridden: false,
+                    spacing: None,
+                    seed: p.seed,
+                    active_builtin_preset_id: None,
+                    active_custom_texture_id: None,
+                }
+            }
+            ActiveTool::Blur => {
+                let p = BrushPreset::default_sai2_blur(18.0);
+                Self {
+                    radius: p.base_radius,
+                    opacity: p.opacity,
+                    hardness: 0.35,
+                    texture: BrushTextureKind::None,
+                    texture_strength: 0.0,
+                    texture_scale: p.texture_scale,
+                    roundness: 1.0,
+                    rotation: 0.0,
+                    angle_follow: false,
+                    scatter: 0.0,
+                    size_jitter: 0.0,
+                    angle_jitter: 0.0,
+                    stabilizer_level: 2,
+                    tip_id: p.tip_id,
+                    watercolor_dilution: 0.0,
+                    watercolor_persistence: 0.5,
+                    watercolor_wet_edge: 0.18,
+                    min_size: 0.30,
+                    max_size: 1.0,
+                    size_gamma: 1.0,
+                    size_s_curve: false,
+                    size_ease_out: false,
+                    size_points: None,
+                    min_density: p.pressure_opacity.min,
+                    max_density: 1.0,
+                    opacity_gamma: 1.0,
+                    opacity_s_curve: false,
+                    opacity_ease_out: false,
+                    opacity_points: None,
+                    blending: 0.0,
+                    mix_pressure_floor: 0.0,
+                    pressure_mix: BrushPressureMix::default(),
+                    color_amount: 1.0,
+                    keep_opacity: false,
+                    binary_mode: false,
+                    pigment_mix: 0.0,
+                    pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+                    water_amount: 0.0,
+                    water_diffusion: 0.0,
+                    granulation: 0.0,
+                    backrun_strength: 0.0,
+                    impasto_depth: 0.0,
+                    impasto_gloss: 0.0,
+                    hue_jitter: 0.0,
+                    saturation_jitter: 0.0,
+                    lightness_jitter: 0.0,
+                    fg_bg_jitter: 0.0,
+                    color_pressure_shift: 0.0,
+                    color_velocity_shift: 0.0,
+                    dual_tip_id: None,
+                    dual_tip_scale: 1.0,
+                    dual_tip_scatter: 0.0,
+                    dual_tip_rotation: 0.0,
+                    dual_tip_strength: 0.0,
+                    dual_tip_blend: DualBrushBlendMode::Multiply,
+                    tilt_size: 0.0,
+                    tilt_roundness: 0.0,
+                    tilt_angle_follow: 0.0,
+                    tilt_scatter: 0.0,
+                    tilt_texture_density: 0.0,
+                    tilt_overridden: false,
+                    spacing: None,
+                    seed: p.seed,
+                    active_builtin_preset_id: None,
+                    active_custom_texture_id: None,
+                }
+            }
             ActiveTool::Liquify => Self {
                 radius: 32.0,
                 opacity: 1.0,
                 hardness: 0.6,
                 texture: BrushTextureKind::None,
                 texture_strength: 0.0,
+                texture_scale: 1.0,
                 roundness: 1.0,
                 rotation: 0.0,
                 angle_follow: false,
@@ -3124,12 +3299,23 @@ impl ToolBrushProfile {
                 watercolor_persistence: 0.78,
                 watercolor_wet_edge: 0.18,
                 min_size: 0.20,
+                max_size: 1.0,
+                size_gamma: 1.0,
+                size_s_curve: false,
+                size_ease_out: false,
+                size_points: None,
                 min_density: 0.65,
+                max_density: 1.0,
+                opacity_gamma: 1.0,
+                opacity_s_curve: false,
+                opacity_ease_out: false,
+                opacity_points: None,
                 blending: 0.0,
                 mix_pressure_floor: 0.0,
                 pressure_mix: BrushPressureMix::default(),
                 color_amount: 1.0,
                 keep_opacity: false,
+                binary_mode: false,
                 pigment_mix: 0.0,
                 pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
                 water_amount: 0.0,
@@ -3159,6 +3345,7 @@ impl ToolBrushProfile {
                 spacing: None,
                 seed: BrushPreset::default_pen(1.0).seed,
                 active_builtin_preset_id: None,
+                active_custom_texture_id: None,
             },
             ActiveTool::Eraser => Self {
                 radius: 20.0,
@@ -3166,6 +3353,7 @@ impl ToolBrushProfile {
                 hardness: 0.85,
                 texture: BrushTextureKind::None,
                 texture_strength: 0.0,
+                texture_scale: 1.0,
                 roundness: 1.0,
                 rotation: 0.0,
                 angle_follow: false,
@@ -3178,12 +3366,23 @@ impl ToolBrushProfile {
                 watercolor_persistence: 0.78,
                 watercolor_wet_edge: 0.18,
                 min_size: 0.05,
+                max_size: 1.0,
+                size_gamma: 1.0,
+                size_s_curve: false,
+                size_ease_out: false,
+                size_points: None,
                 min_density: 0.65,
+                max_density: 1.0,
+                opacity_gamma: 1.0,
+                opacity_s_curve: false,
+                opacity_ease_out: false,
+                opacity_points: None,
                 blending: 0.0,
                 mix_pressure_floor: 0.0,
                 pressure_mix: BrushPressureMix::default(),
                 color_amount: 1.0,
                 keep_opacity: false,
+                binary_mode: false,
                 pigment_mix: 0.0,
                 pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
                 water_amount: 0.0,
@@ -3213,13 +3412,85 @@ impl ToolBrushProfile {
                 spacing: None,
                 seed: BrushPreset::default_pen(1.0).seed,
                 active_builtin_preset_id: None,
+                active_custom_texture_id: None,
             },
+            ActiveTool::BinaryPen => {
+                let p = BrushPreset::default_binary_pen(1.5);
+                Self {
+                    radius: p.base_radius,
+                    opacity: p.opacity,
+                    hardness: p.hardness,
+                    texture: BrushTextureKind::None,
+                    texture_strength: 0.0,
+                    texture_scale: p.texture_scale,
+                    roundness: p.roundness,
+                    rotation: p.rotation,
+                    angle_follow: p.angle_follow,
+                    scatter: p.scatter,
+                    size_jitter: p.size_jitter,
+                    angle_jitter: p.angle_jitter,
+                    stabilizer_level: 2,
+                    tip_id: p.tip_id,
+                    watercolor_dilution: 0.35,
+                    watercolor_persistence: 0.78,
+                    watercolor_wet_edge: 0.18,
+                    min_size: p.pressure_size.min,
+                    max_size: p.pressure_size.max,
+                    size_gamma: p.pressure_size.gamma,
+                    size_s_curve: p.pressure_size.s_curve,
+                    size_ease_out: p.pressure_size.ease_out,
+                    size_points: p.pressure_size.points,
+                    min_density: p.pressure_opacity.min,
+                    max_density: p.pressure_opacity.max,
+                    opacity_gamma: p.pressure_opacity.gamma,
+                    opacity_s_curve: p.pressure_opacity.s_curve,
+                    opacity_ease_out: p.pressure_opacity.ease_out,
+                    opacity_points: p.pressure_opacity.points,
+                    blending: 0.0,
+                    mix_pressure_floor: 0.0,
+                    pressure_mix: BrushPressureMix::default(),
+                    color_amount: 1.0,
+                    keep_opacity: false,
+                    binary_mode: true,
+                    pigment_mix: 0.0,
+                    pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+                    water_amount: 0.0,
+                    water_diffusion: 0.0,
+                    granulation: 0.0,
+                    backrun_strength: 0.0,
+                    impasto_depth: 0.0,
+                    impasto_gloss: 0.0,
+                    hue_jitter: 0.0,
+                    saturation_jitter: 0.0,
+                    lightness_jitter: 0.0,
+                    fg_bg_jitter: 0.0,
+                    color_pressure_shift: 0.0,
+                    color_velocity_shift: 0.0,
+                    dual_tip_id: None,
+                    dual_tip_scale: 1.0,
+                    dual_tip_scatter: 0.0,
+                    dual_tip_rotation: 0.0,
+                    dual_tip_strength: 0.0,
+                    dual_tip_blend: DualBrushBlendMode::Multiply,
+                    tilt_size: 0.0,
+                    tilt_roundness: 0.0,
+                    tilt_angle_follow: 0.0,
+                    tilt_scatter: 0.0,
+                    tilt_texture_density: 0.0,
+                    tilt_overridden: false,
+                    spacing: Some(p.spacing),
+                    seed: p.seed,
+                    active_builtin_preset_id: Some(p.id),
+                    active_custom_texture_id: None,
+                }
+            }
             _ => Self {
                 radius: 6.0,
                 opacity: 1.0,
                 hardness: 0.9,
                 texture: BrushTextureKind::None,
                 texture_strength: 0.45,
+                texture_scale: 1.0,
                 roundness: 1.0,
                 rotation: 0.0,
                 angle_follow: false,
@@ -3232,12 +3503,23 @@ impl ToolBrushProfile {
                 watercolor_persistence: 0.78,
                 watercolor_wet_edge: 0.18,
                 min_size: 0.05,
+                max_size: 1.0,
+                size_gamma: 1.0,
+                size_s_curve: false,
+                size_ease_out: false,
+                size_points: None,
                 min_density: 0.65,
+                max_density: 1.0,
+                opacity_gamma: 1.0,
+                opacity_s_curve: false,
+                opacity_ease_out: false,
+                opacity_points: None,
                 blending: 0.0,
                 mix_pressure_floor: 0.0,
                 pressure_mix: BrushPressureMix::default(),
                 color_amount: 1.0,
                 keep_opacity: false,
+                binary_mode: false,
                 pigment_mix: 0.0,
                 pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
                 water_amount: 0.0,
@@ -3267,45 +3549,52 @@ impl ToolBrushProfile {
                 spacing: None,
                 seed: BrushPreset::default_pen(1.0).seed,
                 active_builtin_preset_id: None,
+                active_custom_texture_id: None,
             },
         }
     }
 }
 
-fn has_watercolor_fringe(snapshot: &DocumentSnapshot, layer: NodeId) -> bool {
+fn watercolor_fringe_margin(snapshot: &DocumentSnapshot, layer: NodeId) -> u32 {
+    let mut margin = 0u32;
     let mut node = snapshot.node(layer);
     while let Some(n) = node {
         if n.watercolor_fringe > 0.001 {
-            return true;
+            let r = clamp_watercolor_fringe_radius(n.watercolor_fringe_radius).ceil() as u32;
+            margin = margin.saturating_add(r).min(32);
         }
         node = n.parent.and_then(|id| snapshot.node(id));
     }
-    false
+    margin
 }
 
 // The mask was already recorded. Extend only the visible wave distances by
 // replicating the nearest row/column, reusing the buffer from bottom to top.
-fn extend_fringe_wave(spread: &mut FillSpreadField, canvas: (u32, u32)) {
+fn extend_fringe_wave(spread: &mut FillSpreadField, canvas: (u32, u32), margin: u32) {
     let old = spread.bounds;
-    let bounds = old.with_pixel_border(canvas);
+    let bounds = old.with_pixel_margin(margin, canvas);
     if old == bounds || old.width == 0 || old.height == 0 {
         return;
     }
     let w = old.width as usize;
+    let h = old.height as usize;
     let stride = bounds.width as usize;
     let top = (old.y - bounds.y) as usize;
     let left = (old.x - bounds.x) as usize;
+    let right_extra = stride - left - w;
     let distances = &mut spread.distances;
     distances.resize(stride * bounds.height as usize, u16::MAX);
     for y in (0..bounds.height as usize).rev() {
-        let src = y.saturating_sub(top).min(old.height as usize - 1) * w;
+        let src = y.saturating_sub(top).min(h - 1) * w;
         let dst = y * stride + left;
         distances.copy_within(src..src + w, dst);
         if left > 0 {
-            distances[dst - 1] = distances[dst];
+            let v = distances[dst];
+            distances[y * stride..dst].fill(v);
         }
-        if left + w < stride {
-            distances[dst + w] = distances[dst + w - 1];
+        if right_extra > 0 {
+            let v = distances[dst + w - 1];
+            distances[dst + w..dst + w + right_extra].fill(v);
         }
     }
     spread.bounds = bounds;
@@ -3318,6 +3607,259 @@ struct ActiveFillSpread {
     after_rgba: Vec<u8>,
     elapsed_secs: f32,
     duration_secs: f32,
+}
+
+struct ActiveDragFillState {
+    sample_mode: SampleSourceMode,
+    base_commit_id: Option<CommitId>,
+    captured_color: [f32; 4],
+    layer_id: NodeId,
+    ref_layers: Vec<NodeId>,
+    ref_layer_u64s: Vec<u64>,
+    fill_color: [f32; 4],
+    tolerance: f32,
+    close_gap_px: u32,
+    expand_px: i32,
+    lock_alpha: bool,
+    drag_source_color: Option<[u8; 4]>,
+    start_doc: [f32; 2],
+    drag_started: bool,
+    pending_initial_dirty_rects: Vec<RectU32>,
+    last_doc: [f32; 2],
+    seed_points: Vec<(u32, u32)>,
+    filled_pixel_count: usize,
+    region_count: usize,
+    initial_spread: Option<FillSpreadField>,
+    initial_effective_roi: Option<RectU32>,
+    did_drag_multi: bool,
+    live_flushed: bool,
+    has_fractional_selection: bool,
+    eval_fill_calls: usize,
+    filled_tiles_bits: HashMap<TileCoord, Vec<u64>>,
+    evaluated_tiles_bits: HashMap<TileCoord, Vec<u64>>,
+    filled_coverage_tiles: HashMap<TileCoord, Vec<u8>>,
+    filled_min_x: u32,
+    filled_min_y: u32,
+    filled_max_x: u32,
+    filled_max_y: u32,
+    cached_static_ref: Option<(RectU32, Vec<[u8; 4]>)>,
+}
+
+impl ActiveDragFillState {
+    const WORDS_PER_TILE: usize = ((TILE_SIZE * TILE_SIZE) as usize) / 64;
+
+    fn tile_bit_get(map: &HashMap<TileCoord, Vec<u64>>, x: u32, y: u32) -> bool {
+        let coord = TileCoord::from_pixel(x as i32, y as i32);
+        let Some(words) = map.get(&coord) else {
+            return false;
+        };
+        let (ox, oy) = coord.pixel_origin();
+        let idx = ((y as i32 - oy) as usize) * (TILE_SIZE as usize) + ((x as i32 - ox) as usize);
+        (words[idx >> 6] & (1u64 << (idx & 63))) != 0
+    }
+
+    fn tile_bit_set(map: &mut HashMap<TileCoord, Vec<u64>>, x: u32, y: u32) -> bool {
+        let coord = TileCoord::from_pixel(x as i32, y as i32);
+        let words = map
+            .entry(coord)
+            .or_insert_with(|| vec![0u64; Self::WORDS_PER_TILE]);
+        let (ox, oy) = coord.pixel_origin();
+        let idx = ((y as i32 - oy) as usize) * (TILE_SIZE as usize) + ((x as i32 - ox) as usize);
+        let mask = 1u64 << (idx & 63);
+        let word = &mut words[idx >> 6];
+        if (*word & mask) != 0 {
+            return false;
+        }
+        *word |= mask;
+        true
+    }
+
+    fn is_filled(&self, x: u32, y: u32) -> bool {
+        Self::tile_bit_get(&self.filled_tiles_bits, x, y)
+    }
+
+    fn mark_filled(&mut self, x: u32, y: u32) -> bool {
+        if !Self::tile_bit_set(&mut self.filled_tiles_bits, x, y) {
+            return false;
+        }
+        self.filled_min_x = self.filled_min_x.min(x);
+        self.filled_min_y = self.filled_min_y.min(y);
+        self.filled_max_x = self.filled_max_x.max(x);
+        self.filled_max_y = self.filled_max_y.max(y);
+        true
+    }
+
+    fn is_evaluated(&self, x: u32, y: u32) -> bool {
+        Self::tile_bit_get(&self.evaluated_tiles_bits, x, y)
+    }
+
+    fn mark_evaluated(&mut self, x: u32, y: u32) {
+        let _ = Self::tile_bit_set(&mut self.evaluated_tiles_bits, x, y);
+    }
+
+    fn record_coverage(&mut self, x: u32, y: u32, sel_a: f32) {
+        if sel_a < 0.999 {
+            self.has_fractional_selection = true;
+            let coord = TileCoord::from_pixel(x as i32, y as i32);
+            let cov = self
+                .filled_coverage_tiles
+                .entry(coord)
+                .or_insert_with(|| vec![255u8; (TILE_SIZE * TILE_SIZE) as usize]);
+            let (ox, oy) = coord.pixel_origin();
+            let idx =
+                ((y as i32 - oy) as usize) * (TILE_SIZE as usize) + ((x as i32 - ox) as usize);
+            cov[idx] = (sel_a * 255.0).round().clamp(1.0, 255.0) as u8;
+        }
+    }
+
+    fn recorded_coverage_u8(&self, x: u32, y: u32) -> u8 {
+        if !self.is_filled(x, y) {
+            return 0;
+        }
+        let coord = TileCoord::from_pixel(x as i32, y as i32);
+        if let Some(cov) = self.filled_coverage_tiles.get(&coord) {
+            let (ox, oy) = coord.pixel_origin();
+            let idx =
+                ((y as i32 - oy) as usize) * (TILE_SIZE as usize) + ((x as i32 - ox) as usize);
+            cov[idx]
+        } else {
+            255
+        }
+    }
+}
+
+/// Clips the fractional segment `[a, b]` to `[0, cw - 1e-6] x [0, ch - 1e-6]` in `f64`.
+fn clip_segment_to_canvas_f64(
+    a: [f32; 2],
+    b: [f32; 2],
+    cw: u32,
+    ch: u32,
+) -> Option<([f64; 2], [f64; 2])> {
+    if cw == 0
+        || ch == 0
+        || !a[0].is_finite()
+        || !a[1].is_finite()
+        || !b[0].is_finite()
+        || !b[1].is_finite()
+    {
+        return None;
+    }
+    let ax = f64::from(a[0]);
+    let ay = f64::from(a[1]);
+    let bx = f64::from(b[0]);
+    let by = f64::from(b[1]);
+    let max_x = f64::from(cw) - 1e-6;
+    let max_y = f64::from(ch) - 1e-6;
+    let dx = bx - ax;
+    let dy = by - ay;
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+    for (p, q) in [(-dx, ax), (dx, max_x - ax), (-dy, ay), (dy, max_y - ay)] {
+        if p.abs() <= 1e-12 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                t0 = t0.max(r);
+            } else {
+                t1 = t1.min(r);
+            }
+            if t0 > t1 {
+                return None;
+            }
+        }
+    }
+    Some(([ax + dx * t0, ay + dy * t0], [ax + dx * t1, ay + dy * t1]))
+}
+
+/// Visits every 4-connected canvas pixel traversed by the true subpixel segment `[a, b]`.
+fn trace_segment_canvas_pixels(
+    a: [f32; 2],
+    b: [f32; 2],
+    cw: u32,
+    ch: u32,
+    mut visit: impl FnMut(u32, u32),
+) {
+    let Some((p0, p1)) = clip_segment_to_canvas_f64(a, b, cw, ch) else {
+        return;
+    };
+    let max_ix = (cw - 1) as i32;
+    let max_iy = (ch - 1) as i32;
+    let mut ix = (p0[0].floor() as i32).clamp(0, max_ix);
+    let mut iy = (p0[1].floor() as i32).clamp(0, max_iy);
+    let end_x = (p1[0].floor() as i32).clamp(0, max_ix);
+    let end_y = (p1[1].floor() as i32).clamp(0, max_iy);
+
+    visit(ix as u32, iy as u32);
+    if ix == end_x && iy == end_y {
+        return;
+    }
+
+    let dx = p1[0] - p0[0];
+    let dy = p1[1] - p0[1];
+    let step_x = (end_x - ix).signum();
+    let step_y = (end_y - iy).signum();
+    let t_delta_x = if step_x != 0 && dx.abs() > 1e-12 {
+        1.0 / dx.abs()
+    } else {
+        f64::INFINITY
+    };
+    let t_delta_y = if step_y != 0 && dy.abs() > 1e-12 {
+        1.0 / dy.abs()
+    } else {
+        f64::INFINITY
+    };
+    let mut t_max_x = if step_x > 0 && dx.abs() > 1e-12 {
+        ((f64::from(ix + 1) - p0[0]) / dx).max(0.0)
+    } else if step_x < 0 && dx.abs() > 1e-12 {
+        ((f64::from(ix) - p0[0]) / dx).max(0.0)
+    } else {
+        f64::INFINITY
+    };
+    let mut t_max_y = if step_y > 0 && dy.abs() > 1e-12 {
+        ((f64::from(iy + 1) - p0[1]) / dy).max(0.0)
+    } else if step_y < 0 && dy.abs() > 1e-12 {
+        ((f64::from(iy) - p0[1]) / dy).max(0.0)
+    } else {
+        f64::INFINITY
+    };
+
+    let total_steps = ((end_x - ix).abs() + (end_y - iy).abs()).min(32_768);
+    for _ in 0..total_steps {
+        let can_x = ix != end_x;
+        let can_y = iy != end_y;
+        if !can_x && !can_y {
+            break;
+        }
+        if can_x && (!can_y || t_max_x <= t_max_y) {
+            ix += step_x;
+            t_max_x += t_delta_x;
+        } else {
+            iy += step_y;
+            t_max_y += t_delta_y;
+        }
+        visit(ix as u32, iy as u32);
+    }
+}
+
+struct RecordedFillChunk {
+    seeds: Vec<[u32; 2]>,
+    effective_roi: RectU32,
+    rle: ([u32; 4], Vec<u32>),
+    alpha_rle: Option<Vec<[u32; 2]>>,
+}
+
+struct ActiveVectorEraseState {
+    base_commit_id: Option<CommitId>,
+    layer_id: NodeId,
+    original_strokes: Vec<VectorStroke>,
+    current_strokes: Vec<VectorStroke>,
+    occupied_tile_coords: HashSet<TileCoord>,
+    next_stroke_id: u64,
+    last_doc: [f32; 2],
+    modified: bool,
 }
 
 struct FilterPreviewState {
@@ -3388,6 +3930,7 @@ pub struct StudioController {
     brush_hardness: f32,
     brush_texture: BrushTextureKind,
     brush_texture_strength: f32,
+    brush_texture_scale: f32,
     brush_roundness: f32,
     brush_rotation: f32,
     brush_angle_follow: bool,
@@ -3395,12 +3938,23 @@ pub struct StudioController {
     brush_size_jitter: f32,
     brush_angle_jitter: f32,
     brush_min_size: f32,
+    brush_max_size: f32,
+    brush_size_gamma: f32,
+    brush_size_s_curve: bool,
+    brush_size_ease_out: bool,
+    brush_size_points: Option<Vec<[f32; 2]>>,
     brush_min_density: f32,
+    brush_max_density: f32,
+    brush_opacity_gamma: f32,
+    brush_opacity_s_curve: bool,
+    brush_opacity_ease_out: bool,
+    brush_opacity_points: Option<Vec<[f32; 2]>>,
     brush_blending: f32,
     mix_pressure_floor: f32,
     brush_pressure_mix: BrushPressureMix,
     brush_color_amount: f32,
     brush_keep_opacity: bool,
+    brush_binary_mode: bool,
     brush_pigment_mix: f32,
     brush_pigment_luminance_preserve: f32,
     brush_water_amount: f32,
@@ -3433,12 +3987,18 @@ pub struct StudioController {
     brush_seed: u64,
     pinned_live_tip: Option<CustomBrushTip>,
     pinned_live_dual_tip: Option<CustomBrushTip>,
+    pinned_live_texture: Option<CustomBrushTexture>,
     pinned_stroke_preset: Option<BrushPreset>,
     pinned_live_tips_active: bool,
     custom_presets: Vec<BrushPreset>,
     custom_tips: HashMap<String, CustomBrushTip>,
+    custom_textures: HashMap<String, CustomBrushTexture>,
+    custom_tip_alpha_arcs: HashMap<String, Arc<Vec<u8>>>,
+    custom_texture_alpha_arcs: HashMap<String, Arc<Vec<u8>>>,
+    active_custom_texture_id: Option<String>,
     active_custom_preset_id: Option<String>,
     active_builtin_preset_id: Option<String>,
+    sai2_compact_brush_panel: bool,
     tool_profiles: HashMap<ActiveTool, ToolBrushProfile>,
     tool_icons: HashMap<ActiveTool, String>,
     custom_brush_icons: HashMap<String, CustomBrushIconAsset>,
@@ -3464,6 +4024,7 @@ pub struct StudioController {
     fill_sample_mode: SampleSourceMode,
     lasso_fill_feather_px: f32,
     spring_loaded_tool: Option<SpringLoadedToolState>,
+    spring_loaded_transparent: Option<SpringLoadedTransparentState>,
     wand_tolerance: f32,
     wand_close_gap_px: u32,
     wand_contiguous: bool,
@@ -3533,6 +4094,9 @@ pub struct StudioController {
     pub tiled_streaming_pending: bool,
     active_fill_spread: Option<ActiveFillSpread>,
     pending_fill_spread_rect: Option<(RectU32, Vec<u8>)>,
+    active_drag_fill: Option<ActiveDragFillState>,
+    active_vector_erase: Option<ActiveVectorEraseState>,
+    vector_erase_mode: VectorEraseMode,
     overlay_rgba: Vec<u8>,
     overlay_prev_bounds: Option<RectU32>,
     overlay_dirty_rect: Option<RectU32>,
@@ -3578,6 +4142,7 @@ pub struct StudioController {
     active_vector_edit_drag: Option<VectorEditDragState>,
     selected_vector_anchor: Option<(u64, usize)>,
     selected_vector_strokes: HashSet<u64>,
+    selected_vector_layer: Option<NodeId>,
     themes: ThemeRegistry,
     keymap: KeymapRegistry,
     plugins: PluginRegistry,
@@ -3608,6 +4173,8 @@ pub struct StudioController {
     blender_install_in_progress: bool,
     last_saved_commit_id: Option<CommitId>,
     quit_confirm_open: bool,
+    psd_export_confirm_open: bool,
+    pending_export_psd_panel: bool,
     pending_close_tab_id: Option<u64>,
     quit_approved: bool,
     filter_preview: Option<FilterPreviewState>,
@@ -3620,8 +4187,12 @@ pub struct StudioController {
     autosave_session_path: PathBuf,
     custom_autosave_dir: Option<PathBuf>,
     restored_recovery_path: Option<PathBuf>,
-    autosave_available_path: Option<PathBuf>,
+    recovery_entries: Vec<RecoveryEntry>,
+    autosave_worker: Option<AutosaveWorker>,
+    next_autosave_job_seq: u64,
+    last_autosave_stats: Option<SaveStats>,
     last_autosave_commit_id: Option<CommitId>,
+    scheduled_autosave_commit_id: Option<CommitId>,
     prefs_loaded: bool,
     theme_pinned: bool,
     window_geometry: Option<WindowGeometryPrefs>,
@@ -3704,6 +4275,31 @@ enum DocGeometryTransform {
     FlipH,
     FlipV,
     Rotate90Cw,
+}
+
+fn default_active_layer_for_snapshot(snap: &DocumentSnapshot) -> NodeId {
+    snap.node(snap.root_id)
+        .and_then(|r| {
+            let is_sel = |nid| {
+                snap.node(nid)
+                    .is_some_and(|n| n.semantic.tags.iter().any(|t| t == "sai2_selection"))
+            };
+            r.children
+                .iter()
+                .rev()
+                .copied()
+                .find(|&cid| !is_sel(cid) && snap.node(cid).is_some_and(|n| n.visible))
+                .or_else(|| r.children.iter().rev().copied().find(|&cid| !is_sel(cid)))
+                .or_else(|| r.children.last().copied())
+        })
+        .unwrap_or(NodeId(1))
+}
+
+struct LoadedSai2IniAssets {
+    preset: BrushPreset,
+    tip: Option<CustomBrushTip>,
+    texture: Option<(String, CustomBrushTexture)>,
+    warnings: Vec<String>,
 }
 
 impl StudioController {
@@ -3868,6 +4464,7 @@ impl StudioController {
             brush_hardness: 0.9,
             brush_texture: BrushTextureKind::None,
             brush_texture_strength: 0.45,
+            brush_texture_scale: 1.0,
             brush_roundness: 1.0,
             brush_rotation: 0.0,
             brush_angle_follow: false,
@@ -3875,12 +4472,23 @@ impl StudioController {
             brush_size_jitter: 0.0,
             brush_angle_jitter: 0.0,
             brush_min_size: 0.05,
+            brush_max_size: 1.0,
+            brush_size_gamma: 1.0,
+            brush_size_s_curve: false,
+            brush_size_ease_out: false,
+            brush_size_points: None,
             brush_min_density: 0.65,
+            brush_max_density: 1.0,
+            brush_opacity_gamma: 1.0,
+            brush_opacity_s_curve: false,
+            brush_opacity_ease_out: false,
+            brush_opacity_points: None,
             brush_blending: 0.0,
             mix_pressure_floor: 0.0,
             brush_pressure_mix: BrushPressureMix::default(),
             brush_color_amount: 1.0,
             brush_keep_opacity: false,
+            brush_binary_mode: false,
             brush_pigment_mix: 0.0,
             brush_pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
             brush_water_amount: 0.0,
@@ -3913,12 +4521,18 @@ impl StudioController {
             brush_seed: BrushPreset::default_pen(1.0).seed,
             pinned_live_tip: None,
             pinned_live_dual_tip: None,
+            pinned_live_texture: None,
             pinned_stroke_preset: None,
             pinned_live_tips_active: false,
             custom_presets: Vec::new(),
             custom_tips: HashMap::new(),
+            custom_textures: HashMap::new(),
+            custom_tip_alpha_arcs: HashMap::new(),
+            custom_texture_alpha_arcs: HashMap::new(),
+            active_custom_texture_id: None,
             active_custom_preset_id: None,
             active_builtin_preset_id: None,
+            sai2_compact_brush_panel: false,
             tool_profiles: ActiveTool::ALL
                 .iter()
                 .map(|&t| (t, ToolBrushProfile::default_for(t)))
@@ -3947,6 +4561,7 @@ impl StudioController {
             fill_sample_mode: SampleSourceMode::LineArt,
             lasso_fill_feather_px: 0.0,
             spring_loaded_tool: None,
+            spring_loaded_transparent: None,
             wand_tolerance: 0.14,
             wand_close_gap_px: 0,
             wand_contiguous: true,
@@ -4028,6 +4643,9 @@ impl StudioController {
             tiled_streaming_pending: false,
             active_fill_spread: None,
             pending_fill_spread_rect: None,
+            active_drag_fill: None,
+            active_vector_erase: None,
+            vector_erase_mode: VectorEraseMode::UpToIntersection,
             overlay_rgba: vec![0u8; (CANVAS_W * CANVAS_H * 4) as usize],
             overlay_prev_bounds: None,
             overlay_dirty_rect: None,
@@ -4073,6 +4691,7 @@ impl StudioController {
             active_vector_edit_drag: None,
             selected_vector_anchor: None,
             selected_vector_strokes: HashSet::new(),
+            selected_vector_layer: None,
             themes: {
                 let mut reg = ThemeRegistry::new();
                 reg.load_from_dir("themes");
@@ -4111,6 +4730,8 @@ impl StudioController {
             blender_install_in_progress: false,
             last_saved_commit_id: None,
             quit_confirm_open: false,
+            psd_export_confirm_open: false,
+            pending_export_psd_panel: false,
             pending_close_tab_id: None,
             quit_approved: false,
             filter_preview: None,
@@ -4123,8 +4744,12 @@ impl StudioController {
             autosave_session_path: next_autosave_session_path(),
             custom_autosave_dir: None,
             restored_recovery_path: None,
-            autosave_available_path: None,
+            recovery_entries: Vec::new(),
+            autosave_worker: None,
+            next_autosave_job_seq: 0,
+            last_autosave_stats: None,
             last_autosave_commit_id: None,
+            scheduled_autosave_commit_id: None,
             prefs_loaded: false,
             theme_pinned: false,
             window_geometry: None,
@@ -4606,6 +5231,33 @@ impl StudioController {
         self.pending_fill_spread_rect = None;
     }
 
+    fn clear_active_drag_sessions(&mut self) {
+        let had_vector_erase = self.active_vector_erase.take().is_some();
+        let had_drag_fill = self.active_drag_fill.take().is_some();
+        if had_vector_erase || had_drag_fill {
+            self.smudge_dirty = false;
+            self.smudge_tiles.clear();
+            self.smudge_touched.clear();
+            self.smudge_sample_tiles.clear();
+            self.live_dirty_tiles.clear();
+            self.committed_dirty = true;
+            self.drawing_active = false;
+        }
+    }
+
+    fn clear_live_cpu_stroke_buffers(&mut self) {
+        self.clear_active_drag_sessions();
+        if self.smudge_dirty || !self.smudge_tiles.is_empty() {
+            self.smudge_dirty = false;
+            self.smudge_tiles.clear();
+            self.smudge_touched.clear();
+            self.smudge_sample_tiles.clear();
+            self.live_dirty_tiles.clear();
+            self.committed_dirty = true;
+            self.drawing_active = false;
+        }
+    }
+
     /// Advances an active Procreate-style flood-fill spread wave, patching the CPU cache
     /// and staging the tight bounding rect for GPU sub-rect upload.
     pub fn tick_fill_spread(&mut self, dt_secs: f32) -> bool {
@@ -4731,6 +5383,7 @@ impl StudioController {
                 hardness: self.brush_hardness,
                 texture: self.brush_texture,
                 texture_strength: self.brush_texture_strength,
+                texture_scale: self.brush_texture_scale,
                 roundness: self.brush_roundness,
                 rotation: self.brush_rotation,
                 angle_follow: self.brush_angle_follow,
@@ -4743,12 +5396,23 @@ impl StudioController {
                 watercolor_persistence: self.watercolor_persistence,
                 watercolor_wet_edge: self.watercolor_wet_edge,
                 min_size: self.brush_min_size,
+                max_size: self.brush_max_size,
+                size_gamma: self.brush_size_gamma,
+                size_s_curve: self.brush_size_s_curve,
+                size_ease_out: self.brush_size_ease_out,
+                size_points: self.brush_size_points.clone(),
                 min_density: self.brush_min_density,
+                max_density: self.brush_max_density,
+                opacity_gamma: self.brush_opacity_gamma,
+                opacity_s_curve: self.brush_opacity_s_curve,
+                opacity_ease_out: self.brush_opacity_ease_out,
+                opacity_points: self.brush_opacity_points.clone(),
                 blending: self.brush_blending,
                 mix_pressure_floor: self.mix_pressure_floor,
                 pressure_mix: self.brush_pressure_mix,
                 color_amount: self.brush_color_amount,
                 keep_opacity: self.brush_keep_opacity,
+                binary_mode: self.brush_binary_mode,
                 pigment_mix: self.brush_pigment_mix,
                 pigment_luminance_preserve: self.brush_pigment_luminance_preserve,
                 water_amount: self.brush_water_amount,
@@ -4778,6 +5442,7 @@ impl StudioController {
                 spacing: self.brush_spacing,
                 seed: self.brush_seed,
                 active_builtin_preset_id: self.active_builtin_preset_id.clone(),
+                active_custom_texture_id: self.active_custom_texture_id.clone(),
             },
         );
     }
@@ -4789,6 +5454,7 @@ impl StudioController {
             self.brush_hardness = prof.hardness;
             self.brush_texture = prof.texture;
             self.brush_texture_strength = prof.texture_strength;
+            self.brush_texture_scale = prof.texture_scale.clamp(0.1, 16.0);
             self.brush_roundness = prof.roundness;
             self.brush_rotation = prof.rotation;
             self.brush_angle_follow = prof.angle_follow;
@@ -4802,12 +5468,23 @@ impl StudioController {
             self.watercolor_persistence = prof.watercolor_persistence;
             self.watercolor_wet_edge = prof.watercolor_wet_edge;
             self.brush_min_size = prof.min_size;
+            self.brush_max_size = prof.max_size;
+            self.brush_size_gamma = prof.size_gamma;
+            self.brush_size_s_curve = prof.size_s_curve;
+            self.brush_size_ease_out = prof.size_ease_out;
+            self.brush_size_points = prof.size_points;
             self.brush_min_density = prof.min_density;
+            self.brush_max_density = prof.max_density;
+            self.brush_opacity_gamma = prof.opacity_gamma;
+            self.brush_opacity_s_curve = prof.opacity_s_curve;
+            self.brush_opacity_ease_out = prof.opacity_ease_out;
+            self.brush_opacity_points = prof.opacity_points;
             self.brush_blending = prof.blending;
             self.mix_pressure_floor = prof.mix_pressure_floor;
             self.brush_pressure_mix = prof.pressure_mix;
             self.brush_color_amount = prof.color_amount;
             self.brush_keep_opacity = prof.keep_opacity;
+            self.brush_binary_mode = prof.binary_mode;
             self.brush_pigment_mix = prof.pigment_mix;
             self.brush_pigment_luminance_preserve = prof.pigment_luminance_preserve;
             self.brush_water_amount = prof.water_amount;
@@ -4837,6 +5514,7 @@ impl StudioController {
             self.brush_spacing = prof.spacing;
             self.brush_seed = prof.seed;
             self.active_builtin_preset_id = prof.active_builtin_preset_id;
+            self.active_custom_texture_id = prof.active_custom_texture_id;
         }
     }
 
@@ -4894,9 +5572,12 @@ impl StudioController {
     }
 
     fn accumulate_dab_dirty(&mut self, x: f32, y: f32, radius: f32) {
-        // One pixel for tip antialiasing and one for the layer or group fringe.
+        // One pixel for tip antialiasing and `fringe_margin` pixels for the layer/group fringe.
         // Both must be included before splitting into tiles, including for erasers.
-        let pad = radius.ceil() as i32 + 2;
+        let fringe_margin = self.router.store().snapshot("main").ok().map_or(1, |s| {
+            watercolor_fringe_margin(&s, self.active_layer).max(1)
+        });
+        let pad = radius.ceil() as i32 + 1 + fringe_margin as i32;
         let x0 = (x.floor() as i32 - pad).clamp(0, self.canvas_w as i32);
         let y0 = (y.floor() as i32 - pad).clamp(0, self.canvas_h as i32);
         let x1 = (x.ceil() as i32 + pad + 1).clamp(0, self.canvas_w as i32);
@@ -5019,6 +5700,9 @@ impl StudioController {
         if self.live_dirty_tiles.is_empty() {
             return pending_fill.into_iter().collect();
         }
+        if let Some(drag_fill) = &mut self.active_drag_fill {
+            drag_fill.live_flushed = true;
+        }
         let mut items: Vec<(TileCoord, RectU32)> = self.live_dirty_tiles.drain().collect();
         items.sort_by_key(|(coord, _)| *coord);
 
@@ -5135,6 +5819,9 @@ impl StudioController {
     pub fn flush_live_dirty_rect(&mut self) -> Option<(RectU32, Vec<u8>)> {
         if self.live_dirty_tiles.is_empty() {
             return None;
+        }
+        if let Some(drag_fill) = &mut self.active_drag_fill {
+            drag_fill.live_flushed = true;
         }
         let mut union_rect: Option<RectU32> = None;
         for (_, r) in self.live_dirty_tiles.drain() {
@@ -5353,6 +6040,7 @@ impl StudioController {
             }
         }
 
+        let had_live_dirty = !self.live_dirty_tiles.is_empty();
         let mut dirty_coords: HashSet<(u32, u32)> = HashSet::new();
         for (coord, _) in self.live_dirty_tiles.drain() {
             if coord.x >= 0 && coord.y >= 0 {
@@ -5444,6 +6132,7 @@ impl StudioController {
 
         let mut liquify_reblit = Vec::new();
         let mut filter_dirty = false;
+        let mut uploaded_live_tiles = false;
         let prepared = self.prepare_composite(true);
         if let Some(prepared) = &prepared {
             for &(tx, ty) in &visible_dirty {
@@ -5476,6 +6165,9 @@ impl StudioController {
                     }
                     frame.upload_committed_tile_overview_only(queue, tx, ty, vw, vh, &rgba);
                 }
+            }
+            if had_live_dirty && (!visible_dirty.is_empty() || !overview_dirty.is_empty()) {
+                uploaded_live_tiles = true;
             }
 
             let mut streamed = 0usize;
@@ -5514,6 +6206,11 @@ impl StudioController {
             }
         }
         drop(prepared);
+        if uploaded_live_tiles {
+            if let Some(drag_fill) = &mut self.active_drag_fill {
+                drag_fill.live_flushed = true;
+            }
+        }
         if filter_dirty {
             self.gpu_filter_preview_dirty = true;
         }
@@ -5742,6 +6439,17 @@ impl StudioController {
             Some(SelectionDragState::LassoFill { .. })
         );
 
+        let stabilizer_guide_screen = if self.drawing_active {
+            self.stabilizer.guide_segment().map(|(ink, raw)| {
+                (
+                    self.doc_to_screen(ink[0], ink[1]),
+                    self.doc_to_screen(raw[0], raw[1]),
+                )
+            })
+        } else {
+            None
+        };
+
         SelectionOverlayView {
             has_selection: !self.selection.is_empty(),
             selection_drag_active: self.active_selection_drag.is_some(),
@@ -5752,6 +6460,7 @@ impl StudioController {
             active_lasso_fill_mode,
             active_selection_drag_op,
             active_selection_size_doc,
+            stabilizer_guide_screen,
         }
     }
 
@@ -6349,7 +7058,7 @@ impl StudioController {
 
     /// Polls any in-flight background export, FFmpeg install, or update job; returns `true` if a job finished.
     pub fn poll_background_jobs(&mut self) -> bool {
-        let mut changed = self.poll_update_job();
+        let mut changed = self.poll_autosave_results() | self.poll_update_job();
         if let Some(rx) = self.bg_job_rx.as_ref() {
             match rx.try_recv() {
                 Ok(res) => {
@@ -6912,6 +7621,14 @@ impl StudioController {
         &self.keymap
     }
 
+    pub fn request_export_psd_panel(&mut self) {
+        self.pending_export_psd_panel = true;
+    }
+
+    pub fn clear_pending_export_psd_panel(&mut self) {
+        self.pending_export_psd_panel = false;
+    }
+
     #[must_use]
     pub const fn themes(&self) -> &ThemeRegistry {
         &self.themes
@@ -6927,9 +7644,20 @@ impl StudioController {
         self.active_popover
     }
 
+    pub fn set_psd_export_confirm_open(&mut self, open: bool) {
+        self.psd_export_confirm_open = open;
+    }
+
+    #[must_use]
+    pub const fn is_psd_export_confirm_open(&self) -> bool {
+        self.psd_export_confirm_open
+    }
+
     #[must_use]
     pub const fn has_blocking_modal(&self) -> bool {
-        self.quit_confirm_open || self.pending_close_tab_id.is_some()
+        self.quit_confirm_open
+            || self.pending_close_tab_id.is_some()
+            || self.psd_export_confirm_open
     }
 
     #[must_use]
@@ -6966,6 +7694,42 @@ impl StudioController {
             && self.active_gradient_drag.is_none()
             && self.active_vector_edit_drag.is_none()
             && self.active_vector_freehand.is_none()
+    }
+
+    #[must_use]
+    pub fn stabilizer_guide_active(&self) -> bool {
+        self.drawing_active && self.stabilizer.guide_segment().is_some()
+    }
+
+    #[must_use]
+    pub const fn vector_edit_drag_active(&self) -> bool {
+        self.active_vector_edit_drag.is_some()
+    }
+
+    #[must_use]
+    pub const fn vector_freehand_active(&self) -> bool {
+        self.active_vector_freehand.is_some()
+    }
+
+    #[must_use]
+    pub const fn gradient_drag_active(&self) -> bool {
+        self.active_gradient_drag.is_some()
+    }
+
+    /// Returns user-facing warnings if exporting to PSD will flatten effect groups or omit hidden children.
+    #[must_use]
+    pub fn psd_export_warnings(&self) -> Vec<String> {
+        self.router
+            .store()
+            .snapshot("main")
+            .map(|snap| self.format_psd_export_warnings(&snap))
+            .unwrap_or_default()
+    }
+
+    /// Returns whether any spring-loaded tool or transparent-eraser badge state is active.
+    #[must_use]
+    pub fn spring_loaded_badge_active(&self) -> bool {
+        self.spring_loaded_tool.is_some() || self.spring_loaded_transparent.is_some()
     }
 
     #[must_use]
@@ -7489,7 +8253,9 @@ impl StudioController {
         let mut has_dryable_wet_media = false;
         let mut ruler_layers = Vec::new();
         let mut valid_selected_ids = Vec::new();
+        let mut psd_export_warnings = Vec::new();
         if let Ok(snap) = self.router.store().snapshot("main") {
+            psd_export_warnings = self.format_psd_export_warnings(&snap);
             canvas_dpi = snap.dpi;
             impasto_lighting = self.effective_impasto_lighting(&snap);
             has_dryable_wet_media = snap.nodes.values().any(|node| {
@@ -7809,6 +8575,34 @@ impl StudioController {
             None
         };
 
+        let active_tool_spring = self
+            .spring_loaded_tool
+            .as_ref()
+            .filter(|s| self.tool == s.spring_tool)
+            .map(|s| {
+                format!(
+                    "{}: {}",
+                    self.locale.pick("临时", "Temp"),
+                    tool_label(self.locale, s.spring_tool)
+                )
+            });
+        let active_trans_spring = self
+            .spring_loaded_transparent
+            .as_ref()
+            .filter(|s| self.transparent_erase_mode == s.spring_transparent)
+            .map(|_| {
+                self.locale
+                    .pick("临时: 透明色擦除", "Temp: Transparent Erase")
+                    .to_owned()
+            });
+        let (spring_loaded_active, spring_loaded_label) =
+            match (active_tool_spring, active_trans_spring) {
+                (Some(t), Some(tr)) => (true, Some(format!("{t} + {tr}"))),
+                (Some(t), None) => (true, Some(t)),
+                (None, Some(tr)) => (true, Some(tr)),
+                (None, None) => (false, None),
+            };
+
         let predicted_stroke_screen = self.build_predicted_stroke_screen();
 
         let (
@@ -7816,6 +8610,8 @@ impl StudioController {
             selected_vector_stroke_ids,
             selected_vector_anchor,
             selected_vector_anchor_corner,
+            selected_vector_stroke_width,
+            selected_vector_stroke_preset,
             vector_control_points_screen,
             vector_curve_preview_screen,
         ) = {
@@ -7823,23 +8619,37 @@ impl StudioController {
             let mut sel_ids = Vec::new();
             let mut sel_anchor = None;
             let mut sel_corner = None;
+            let mut sel_width = None;
+            let mut sel_preset = None;
             let mut pts_screen = Vec::new();
             let mut curve_screen = Vec::new();
             if let Ok(snap) = self.router.store().snapshot("main") {
                 if let Some(node) = snap.node(self.active_layer) {
                     if let NodeContent::Vector { strokes, .. } = &node.content {
                         is_vec = true;
-                        for st in strokes.iter() {
-                            if self.selected_vector_strokes.contains(&st.id) {
-                                sel_ids.push(st.id);
+                        let vec_sel_owns_active =
+                            self.selected_vector_layer == Some(self.active_layer);
+                        if vec_sel_owns_active {
+                            for st in strokes.iter() {
+                                if self.selected_vector_strokes.contains(&st.id) {
+                                    sel_ids.push(st.id);
+                                }
+                            }
+                            if let Some((sid, idx)) = self.selected_vector_anchor {
+                                if let Some(st) = strokes.iter().find(|s| s.id == sid) {
+                                    if let Some(pt) = st.points.get(idx) {
+                                        sel_anchor = Some((sid, idx));
+                                        sel_corner = Some(pt.corner);
+                                    }
+                                }
                             }
                         }
-                        if let Some((sid, idx)) = self.selected_vector_anchor {
-                            if let Some(st) = strokes.iter().find(|s| s.id == sid) {
-                                if let Some(pt) = st.points.get(idx) {
-                                    sel_anchor = Some((sid, idx));
-                                    sel_corner = Some(pt.corner);
-                                }
+                        if let Some(first_sid) =
+                            sel_ids.first().copied().or(sel_anchor.map(|(sid, _)| sid))
+                        {
+                            if let Some(st) = strokes.iter().find(|s| s.id == first_sid) {
+                                sel_width = Some(st.width);
+                                sel_preset = Some(st.brush_preset_id.clone());
                             }
                         }
                         let show_anchors = matches!(
@@ -7867,8 +8677,9 @@ impl StudioController {
                                 };
                                 let st = override_stroke.unwrap_or(stroke);
                                 for (idx, pt) in st.points.iter().enumerate() {
-                                    let selected =
-                                        self.selected_vector_anchor == Some((st.id, idx));
+                                    let selected = self.selected_vector_layer
+                                        == Some(self.active_layer)
+                                        && self.selected_vector_anchor == Some((st.id, idx));
                                     pts_screen.push((
                                         self.doc_to_screen(pt.x, pt.y),
                                         pt.pressure,
@@ -7906,6 +8717,8 @@ impl StudioController {
                 sel_ids,
                 sel_anchor,
                 sel_corner,
+                sel_width,
+                sel_preset,
                 pts_screen,
                 curve_screen,
             )
@@ -7991,6 +8804,19 @@ impl StudioController {
                 tips.sort_by(|a, b| a.id.cmp(&b.id));
                 tips
             },
+            custom_textures: {
+                let mut textures: Vec<CustomTextureItem> = self
+                    .custom_textures
+                    .iter()
+                    .map(|(id, t)| CustomTextureItem {
+                        id: id.clone(),
+                        name: t.name.clone(),
+                    })
+                    .collect();
+                textures.sort_by(|a, b| a.id.cmp(&b.id));
+                textures
+            },
+            active_custom_texture_id: self.active_custom_texture_id.clone(),
             custom_presets: self
                 .custom_presets
                 .iter()
@@ -8003,10 +8829,14 @@ impl StudioController {
                         .unwrap_or_else(|| self.tool.default_icon_id().to_owned()),
                     radius: p.base_radius,
                     opacity: p.opacity,
+                    group: p.group.clone(),
+                    sort_order: p.sort_order,
+                    binary_mode: p.binary_mode,
                 })
                 .collect(),
             active_custom_preset_id: self.active_custom_preset_id.clone(),
             active_builtin_preset_id: self.active_builtin_preset_id.clone(),
+            sai2_compact_brush_panel: self.sai2_compact_brush_panel,
             tool_icons,
             active_brush_icon,
             custom_icon_ids,
@@ -8019,6 +8849,8 @@ impl StudioController {
             straight_line_preview_screen,
             show_brush_cursor_ring,
             canvas_hud_badge,
+            spring_loaded_active,
+            spring_loaded_label,
             watercolor_dilution: self.watercolor_dilution,
             watercolor_persistence: self.watercolor_persistence,
             watercolor_wet_edge: self.watercolor_wet_edge,
@@ -8186,8 +9018,12 @@ impl StudioController {
             selected_vector_stroke_ids,
             selected_vector_anchor,
             selected_vector_anchor_corner,
+            selected_vector_stroke_width,
+            selected_vector_stroke_preset,
+            vector_erase_mode: self.vector_erase_mode,
             vector_control_points_screen,
             vector_curve_preview_screen,
+            has_active_vector_curve: !self.active_vector_curve.is_empty(),
             active_theme,
             available_themes,
             keymap_preset: self.keymap.preset(),
@@ -8207,7 +9043,13 @@ impl StudioController {
                 .pending_close_tab_id
                 .and_then(|id| self.tabs.iter().find(|t| t.id == id))
                 .map(|t| t.title.clone()),
-            autosave_available: self.autosave_available_path.is_some(),
+            autosave_available: !self.recovery_entries.is_empty(),
+            recovery_items: self
+                .recovery_entries
+                .iter()
+                .map(RecoveryItemView::from)
+                .collect(),
+            autosave_in_flight: self.has_pending_autosave(),
             recent_files: self.recent_files.clone(),
             recent_artworks: self
                 .recent_artworks
@@ -8270,6 +9112,14 @@ impl StudioController {
                         tab.document_generation
                     };
                     DocumentTabView {
+                        head_commit_id: if active {
+                            self.router.store()
+                        } else {
+                            &tab.store
+                        }
+                        .head_commit_id("main")
+                        .ok()
+                        .map(|id| id.0),
                         id: tab.id,
                         index,
                         title: tab.title.clone(),
@@ -8357,6 +9207,8 @@ impl StudioController {
                 .last_sai2_import_report
                 .as_ref()
                 .map_or_else(Vec::new, Sai2ImportReport::detail_lines),
+            psd_export_warnings,
+            pending_export_psd_panel: self.pending_export_psd_panel,
             text_edit_overlay: self.build_text_edit_overlay_view(),
             document_gamut: self.document_gamut(),
             output_color_space: self.output_color_space,
@@ -8462,6 +9314,10 @@ impl StudioController {
             StudioAction::SelectTool(t) => {
                 self.spring_loaded_tool = None;
                 self.switch_tool(t);
+                // `switch_tool(t)` loads `t`'s saved `active_builtin_preset_id` (e.g.
+                // `sai2_watercolor` for Watercolor, or the tool's last built-in preset);
+                // only clear `active_custom_preset_id` when re-selecting the already-active tool.
+                self.active_custom_preset_id = None;
                 let sc = self
                     .keymap
                     .shortcut_for(t.key_command())
@@ -8473,11 +9329,11 @@ impl StudioController {
                 );
             }
             StudioAction::SetRadius(r) => {
-                self.brush_radius = r.clamp(1.0, 256.0);
+                self.brush_radius = r.clamp(0.5, 256.0);
                 self.save_active_tool_profile();
             }
             StudioAction::SetOpacity(o) => {
-                self.brush_opacity = o.clamp(0.05, 1.0);
+                self.brush_opacity = o.clamp(0.01, 1.0);
                 self.save_active_tool_profile();
             }
             StudioAction::SetHardness(h) => {
@@ -8486,6 +9342,7 @@ impl StudioController {
             }
             StudioAction::SetBrushTexture(kind) => {
                 self.brush_texture = kind;
+                self.active_custom_texture_id = None;
                 if kind != BrushTextureKind::None && self.brush_texture_strength <= 0.05 {
                     self.brush_texture_strength = 0.48;
                 }
@@ -8690,15 +9547,19 @@ impl StudioController {
                 self.spring_loaded_tool = None;
                 let preset = BrushPreset::from_id(&id, self.brush_radius);
                 let target_tool = match preset.id.as_str() {
+                    "binary" | "binary_pen" | "binary-pen" => ActiveTool::BinaryPen,
+                    "blur" | "sai2_blur" => ActiveTool::Blur,
                     "watercolor"
                     | "pigment_watercolor"
                     | "wet_watercolor"
                     | "sai2_watercolor"
                     | "sai_watercolor_blend" => ActiveTool::Watercolor,
-                    "palette_knife" => ActiveTool::Smudge,
-                    "pencil" | "charcoal" | "crayon" | "sketch_pencil" => ActiveTool::Pencil,
-                    "marker" | "square_gouache" => ActiveTool::Marker,
-                    "airbrush" => ActiveTool::Airbrush,
+                    "palette_knife" | "smudge" | "sai2_smudge" => ActiveTool::Smudge,
+                    "pencil" | "sai2_pencil" | "charcoal" | "crayon" | "sketch_pencil" => {
+                        ActiveTool::Pencil
+                    }
+                    "marker" | "sai2_marker" | "square_gouache" => ActiveTool::Marker,
+                    "airbrush" | "sai2_airbrush" => ActiveTool::Airbrush,
                     _ => ActiveTool::Pen,
                 };
                 if self.tool != target_tool {
@@ -8731,19 +9592,13 @@ impl StudioController {
                 self.set_impasto_lighting(lighting);
             }
             StudioAction::SaveCustomBrushPreset => {
-                static NEXT_BRUSH_ID_SEQ: AtomicU64 = AtomicU64::new(1);
                 let idx = self.custom_presets.len() + 1;
                 let stamp = self.lww_clock.tick();
-                let short_dev = self.short_device_id();
-                let uniq_seq = NEXT_BRUSH_ID_SEQ.fetch_add(1, Ordering::Relaxed);
-                let mut preset = self.current_preset();
-                preset.id = format!(
-                    "brush-{short_dev}-{}-{}-{uniq_seq}",
-                    stamp.updated_at_ms,
-                    std::process::id()
-                );
+                let mut preset = self.authored_brush_preset();
+                preset.id = self.next_unique_custom_brush_id(stamp.updated_at_ms);
                 preset.name = format!("{} #{idx}", loc.pick("自定义笔刷", "Custom Brush"));
                 preset.icon = Some(self.active_brush_icon_id());
+                preset.sort_order = self.next_custom_brush_sort_order();
                 self.active_custom_preset_id = Some(preset.id.clone());
                 self.custom_presets.push(preset.clone());
                 let brush_id = preset.id.clone();
@@ -8756,11 +9611,8 @@ impl StudioController {
                 );
             }
             StudioAction::SelectCustomBrushPreset(id) => {
-                self.spring_loaded_tool = None;
                 if let Some(preset) = self.custom_presets.iter().find(|p| p.id == id).cloned() {
-                    self.active_custom_preset_id = Some(preset.id.clone());
-                    self.active_builtin_preset_id = None;
-                    self.apply_brush_preset(&preset);
+                    self.activate_custom_brush_preset(&preset);
                     self.status_message = format!(
                         "{}: {}",
                         loc.pick("已切换自定义笔刷", "Selected custom brush"),
@@ -8775,6 +9627,7 @@ impl StudioController {
                     self.active_custom_preset_id = None;
                 }
                 if self.custom_presets.len() < before_len {
+                    self.renumber_and_record_sort_orders();
                     let stamp = self.lww_clock.tick();
                     self.library_state.record_brush_delete(&id, stamp);
                     self.persist_sync_domain(SyncDomain::Brushes, Some(&id));
@@ -8782,6 +9635,160 @@ impl StudioController {
                         .pick("已删除自定义笔刷", "Deleted custom brush")
                         .to_owned();
                 }
+            }
+            StudioAction::DuplicateCustomBrushPreset(id) => {
+                if let Some(src_idx) = self.custom_presets.iter().position(|p| p.id == id) {
+                    let seed_stamp = self.lww_clock.tick();
+                    let mut dup = self.custom_presets[src_idx].clone();
+                    dup.id = self.next_unique_custom_brush_id(seed_stamp.updated_at_ms);
+                    let suffix = loc.pick(" 副本", " (Copy)");
+                    if !dup.name.ends_with(suffix) {
+                        dup.name.push_str(suffix);
+                    }
+                    self.custom_presets.insert(src_idx + 1, dup.clone());
+                    self.renumber_and_record_sort_orders();
+                    if let Some(saved_dup) =
+                        self.custom_presets.iter().find(|p| p.id == dup.id).cloned()
+                    {
+                        let fresh_stamp = self.lww_clock.tick();
+                        let saved_id = saved_dup.id.clone();
+                        self.record_brush_preset_in_library(&saved_dup, fresh_stamp);
+                        self.activate_custom_brush_preset(&saved_dup);
+                        self.persist_sync_domain(SyncDomain::Brushes, Some(&saved_id));
+                    } else {
+                        self.persist_sync_domain(SyncDomain::Brushes, None);
+                    }
+                    self.status_message = format!(
+                        "{}: {}",
+                        loc.pick("已复制自定义笔刷", "Duplicated custom brush"),
+                        dup.name
+                    );
+                }
+            }
+            StudioAction::SetCustomBrushPresetGroup { id, group } => {
+                let normalized = group
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let mut updated = None;
+                if let Some(preset) = self.custom_presets.iter_mut().find(|p| p.id == id) {
+                    preset.group = normalized;
+                    updated = Some(preset.clone());
+                }
+                if let Some(preset) = updated {
+                    let stamp = self.lww_clock.tick();
+                    let brush_id = preset.id.clone();
+                    self.record_brush_preset_in_library(&preset, stamp);
+                    self.persist_sync_domain(SyncDomain::Brushes, Some(&brush_id));
+                    self.status_message = loc
+                        .pick("已更新笔刷分组", "Updated brush preset group")
+                        .to_owned();
+                }
+            }
+            StudioAction::ReorderCustomBrushPreset { id, delta } => {
+                if delta != 0 {
+                    if let Some(idx) = self.custom_presets.iter().position(|p| p.id == id) {
+                        let target_group = self.custom_presets[idx].group.clone();
+                        let group_indices: Vec<usize> = self
+                            .custom_presets
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, p)| (p.group == target_group).then_some(i))
+                            .collect();
+                        if let Some(pos_in_group) = group_indices.iter().position(|&i| i == idx) {
+                            let new_pos_in_group = (pos_in_group as isize + delta as isize)
+                                .clamp(0, (group_indices.len() - 1) as isize)
+                                as usize;
+                            if new_pos_in_group != pos_in_group {
+                                let mut group_items: Vec<BrushPreset> = group_indices
+                                    .iter()
+                                    .map(|&i| self.custom_presets[i].clone())
+                                    .collect();
+                                let item = group_items.remove(pos_in_group);
+                                group_items.insert(new_pos_in_group, item);
+                                for (&slot, reordered) in group_indices.iter().zip(group_items) {
+                                    self.custom_presets[slot] = reordered;
+                                }
+                                self.renumber_and_record_sort_orders();
+                                self.persist_sync_domain(SyncDomain::Brushes, Some(&id));
+                                self.status_message = loc
+                                    .pick("已调整笔刷排序", "Reordered custom brush")
+                                    .to_owned();
+                            }
+                        }
+                    }
+                }
+            }
+            StudioAction::ResetActiveBrushToDefault => {
+                if let Some(ref custom_id) = self.active_custom_preset_id.clone() {
+                    if let Some(preset) = self
+                        .custom_presets
+                        .iter()
+                        .find(|p| &p.id == custom_id)
+                        .cloned()
+                    {
+                        self.activate_custom_brush_preset(&preset);
+                        self.status_message = format!(
+                            "{}: {}",
+                            loc.pick("已恢复笔刷预设默认参数", "Reset brush preset"),
+                            preset.name
+                        );
+                    }
+                } else if let Some(ref builtin_id) = self.active_builtin_preset_id.clone() {
+                    let def_r = ToolBrushProfile::default_for(self.tool).radius;
+                    let preset = BrushPreset::from_id(builtin_id, def_r);
+                    self.apply_brush_preset(&preset);
+                    self.status_message = format!(
+                        "{}: {}",
+                        loc.pick("已恢复内置笔刷默认参数", "Reset built-in brush"),
+                        preset.name
+                    );
+                } else {
+                    let def = ToolBrushProfile::default_for(self.tool);
+                    self.tool_profiles.insert(self.tool, def);
+                    self.load_tool_profile(self.tool);
+                    self.status_message = loc
+                        .pick("已重置当前画笔参数", "Reset brush parameters to default")
+                        .to_owned();
+                }
+            }
+            StudioAction::SelectCustomBrushTexture(id_opt) => match id_opt {
+                Some(id) => {
+                    if let Some(tex_name) = self.custom_textures.get(&id).map(|t| t.name.clone()) {
+                        self.active_custom_texture_id = Some(id);
+                        self.brush_texture = BrushTextureKind::None;
+                        if self.brush_texture_strength <= 0.05 {
+                            self.brush_texture_strength = 0.48;
+                        }
+                        self.save_active_tool_profile();
+                        self.status_message = format!(
+                            "{}: {}",
+                            loc.pick("已切换自定义纸纹", "Selected custom paper texture"),
+                            tex_name
+                        );
+                    }
+                }
+                None => {
+                    self.active_custom_texture_id = None;
+                    self.save_active_tool_profile();
+                    self.status_message = loc
+                        .pick("已清除自定义纸纹", "Cleared custom paper texture")
+                        .to_owned();
+                }
+            },
+            StudioAction::SetSai2CompactBrushPanel(enabled) => {
+                self.sai2_compact_brush_panel = enabled;
+                self.save_user_preferences_if_loaded();
+                self.status_message = if enabled {
+                    loc.pick(
+                        "已启用 SAI2 精简笔刷面板",
+                        "Enabled SAI2 compact brush panel",
+                    )
+                } else {
+                    loc.pick("已切换为完整笔刷面板", "Switched to full brush panel")
+                }
+                .to_owned();
             }
             StudioAction::RenameCustomBrushPreset { id, name } => {
                 let trimmed = name.trim();
@@ -8913,39 +9920,24 @@ impl StudioController {
                 }
             }
             StudioAction::ExportBrushPackage => {
-                let preset = self.current_preset();
-                let tip = self.custom_tips.get(&self.active_tip_id);
-                let dual_tip = self
-                    .brush_dual_tip_id
-                    .as_deref()
-                    .and_then(|id| self.custom_tips.get(id));
                 let pkg_path = self.brush_package_path.clone();
-                match export_single_preset_package_with_tips(&preset, tip, dual_tip)
-                    .map_err(|e| e.to_string())
-                    .and_then(|json| {
-                        std::fs::write(&pkg_path, &json)
-                            .map(|()| json.len())
-                            .map_err(|e| e.to_string())
-                    }) {
-                    Ok(bytes) => {
-                        self.status_message = format!(
-                            "{}: {} ({:.1} KB)",
-                            loc.pick("已导出笔刷包", "Exported brush package"),
-                            pkg_path.display(),
-                            bytes as f64 / 1024.0
-                        );
-                    }
-                    Err(e) => {
-                        self.status_message = format!(
-                            "{}: {e}",
-                            loc.pick("导出笔刷包失败", "Brush package export failed")
-                        );
-                    }
-                }
+                self.export_brush_package_to_path(&pkg_path);
             }
             StudioAction::ImportBrushPackage => {
                 let pkg_path = self.brush_package_path.clone();
                 self.import_brush_package_from_path(&pkg_path);
+            }
+            StudioAction::ExportBrushPackageToPath(path_str) => {
+                let trimmed = path_str.trim();
+                if !trimmed.is_empty() {
+                    self.export_brush_package_to_path(Path::new(trimmed));
+                }
+            }
+            StudioAction::ImportBrushPackageFromPath(path_str) => {
+                let trimmed = path_str.trim();
+                if !trimmed.is_empty() {
+                    self.import_brush_package_from_path(Path::new(trimmed));
+                }
             }
             StudioAction::SetStabilizer(s) => {
                 let s = s.clamp(0.0, 1.0);
@@ -8999,7 +9991,7 @@ impl StudioController {
                 self.fill_close_gap_px = px.min(16);
             }
             StudioAction::SetFillExpand(px) => {
-                self.fill_expand_px = px.clamp(-4, 8);
+                self.fill_expand_px = px.clamp(FILL_EXPAND_MIN_PX, FILL_EXPAND_MAX_PX);
             }
             StudioAction::SetLassoFillFeather(px) => {
                 if px.is_finite() {
@@ -9172,6 +10164,7 @@ impl StudioController {
                     .to_owned();
             }
             StudioAction::ToggleTransparentColor => {
+                self.spring_loaded_transparent = None;
                 self.transparent_erase_mode = !self.transparent_erase_mode;
                 self.status_message = if self.transparent_erase_mode {
                     loc.pick(
@@ -9206,6 +10199,7 @@ impl StudioController {
                 }
             }
             StudioAction::Undo => {
+                self.clear_active_drag_sessions();
                 self.commit_text_edit();
                 self.cancel_free_transform();
                 self.clear_filter_preview();
@@ -9232,6 +10226,7 @@ impl StudioController {
                             return;
                         }
                     }
+                    self.clear_live_cpu_stroke_buffers();
                     let leader_after = self
                         .router
                         .store()
@@ -9260,10 +10255,16 @@ impl StudioController {
                     self.last_stroke_end_doc = None;
                     self.committed_dirty = true;
                     self.refresh_layer_thumbnails();
+                    if self.scheduled_autosave_commit_id.is_some()
+                        || self.last_autosave_commit_id != self.last_saved_commit_id
+                    {
+                        self.request_autosave_if_dirty();
+                    }
                     self.status_message = loc.pick("已撤销一步", "Undid last action").to_owned();
                 }
             }
             StudioAction::Redo => {
+                self.clear_active_drag_sessions();
                 self.commit_text_edit();
                 self.cancel_free_transform();
                 self.clear_filter_preview();
@@ -9289,6 +10290,7 @@ impl StudioController {
                             return;
                         }
                     }
+                    self.clear_live_cpu_stroke_buffers();
                     let new_head = self.router.store().head_commit_id("main").ok();
                     self.invalidate_cleanup_after_history_step(new_head);
                     let leader_after = self
@@ -9318,6 +10320,11 @@ impl StudioController {
                     self.last_stroke_end_doc = None;
                     self.committed_dirty = true;
                     self.refresh_layer_thumbnails();
+                    if self.scheduled_autosave_commit_id.is_some()
+                        || self.last_autosave_commit_id != self.last_saved_commit_id
+                    {
+                        self.request_autosave_if_dirty();
+                    }
                     self.status_message = loc.pick("已重做一步", "Redid action").to_owned();
                 }
             }
@@ -9583,9 +10590,6 @@ impl StudioController {
                 self.switch_document_tab(idx);
             }
             StudioAction::CloseDocumentTab(idx) => {
-                if self.tabs.get(idx).map(|t| t.id) == self.pending_close_tab_id {
-                    self.pending_close_tab_id = None;
-                }
                 self.close_document_tab(idx);
             }
             StudioAction::RequestCloseDocumentTab(idx) => {
@@ -10671,7 +11675,7 @@ impl StudioController {
                         semantic: SemanticMeta::default(),
                     }),
                 );
-                self.active_layer = id;
+                self.switch_active_layer(id);
                 if let Ok(snap) = self.router.store().snapshot("main") {
                     if snap
                         .node(id)
@@ -10702,7 +11706,7 @@ impl StudioController {
                         semantic: SemanticMeta::default(),
                     }),
                 );
-                self.active_layer = id;
+                self.switch_active_layer(id);
                 if let Ok(snap) = self.router.store().snapshot("main") {
                     if snap
                         .node(id)
@@ -10739,8 +11743,7 @@ impl StudioController {
                 self.select_vector_stroke(stroke_id, additive);
             }
             StudioAction::ClearVectorStrokeSelection => {
-                self.selected_vector_strokes.clear();
-                self.selected_vector_anchor = None;
+                self.clear_vector_selection();
             }
             StudioAction::SetSelectedVectorStrokesWidth(width) => {
                 self.set_selected_vector_strokes_width(width);
@@ -10759,6 +11762,12 @@ impl StudioController {
             }
             StudioAction::JoinSelectedVectorStrokes => {
                 self.join_selected_vector_strokes();
+            }
+            StudioAction::DeleteSelectedVectorStrokes => {
+                self.delete_selected_vector_strokes();
+            }
+            StudioAction::SetVectorEraseMode(mode) => {
+                self.vector_erase_mode = mode;
             }
             StudioAction::TransformSelectedVectorStrokes {
                 dx,
@@ -10785,7 +11794,7 @@ impl StudioController {
                         semantic: SemanticMeta::default(),
                     }),
                 );
-                self.active_layer = id;
+                self.switch_active_layer(id);
                 if let Ok(snap) = self.router.store().snapshot("main") {
                     if snap
                         .node(id)
@@ -10823,7 +11832,7 @@ impl StudioController {
                         semantic: SemanticMeta::default(),
                     }),
                 );
-                self.active_layer = id;
+                self.switch_active_layer(id);
                 self.selected_layers.clear();
                 self.selected_layers.insert(id);
                 self.committed_dirty = true;
@@ -11005,7 +12014,7 @@ impl StudioController {
                         self.editing_mask_layer = None;
                     } else {
                         self.editing_mask_layer = Some(id);
-                        self.active_layer = id;
+                        self.switch_active_layer(id);
                     }
                 }
             }
@@ -11014,6 +12023,15 @@ impl StudioController {
                     id,
                     NodePropsPatch {
                         watercolor_fringe: Some(fringe.clamp(0.0, 1.0)),
+                        ..Default::default()
+                    },
+                );
+            }
+            StudioAction::SetLayerWatercolorFringeRadius { id, radius } => {
+                self.commit_layer_patch(
+                    id,
+                    NodePropsPatch {
+                        watercolor_fringe_radius: Some(clamp_watercolor_fringe_radius(radius)),
                         ..Default::default()
                     },
                 );
@@ -11055,6 +12073,10 @@ impl StudioController {
                 self.last_stroke_end_doc = None;
                 self.clear_layer(id);
             }
+            StudioAction::ClearActiveLayerOrSelection => {
+                self.last_stroke_end_doc = None;
+                self.clear_active_layer_or_selection();
+            }
             StudioAction::MergeLayerDown(id) => self.merge_layer_down(id),
             StudioAction::SelectLayer(id) => {
                 if self.adjustment_preview.is_some() && self.active_layer != id {
@@ -11062,11 +12084,7 @@ impl StudioController {
                 }
                 self.clear_filter_preview();
                 self.last_stroke_end_doc = None;
-                if self.active_layer != id {
-                    self.selected_vector_strokes.clear();
-                    self.selected_vector_anchor = None;
-                }
-                self.active_layer = id;
+                self.switch_active_layer(id);
                 if let Ok(snap) = self.router.store().snapshot("main") {
                     if snap
                         .node(id)
@@ -11464,17 +12482,35 @@ impl StudioController {
                 self.quit_confirm_open = false;
                 self.pending_update_installer_on_quit = None;
             }
-            StudioAction::RestoreAutosave => {
-                self.restore_autosave_session(viewport_w, viewport_h);
+            StudioAction::RestoreAutosave | StudioAction::RestoreAllRecoveryItems => {
+                for entry in self.recovery_entries.clone() {
+                    self.restore_autosave_session(entry, viewport_w, viewport_h);
+                }
+                if !self.recovery_entries.is_empty() {
+                    self.status_message = loc
+                        .pick(
+                            "无法读取自动恢复文件，原件已保留。",
+                            "Could not read the autosave. The file was kept.",
+                        )
+                        .to_owned();
+                }
+            }
+            StudioAction::RestoreRecoveryItem(id) => {
+                if let Some(entry) = self.recovery_entries.iter().find(|e| e.id == id).cloned() {
+                    self.restore_autosave_session(entry, viewport_w, viewport_h);
+                }
+            }
+            StudioAction::DiscardRecoveryItem(id) => {
+                if let Some(i) = self.recovery_entries.iter().position(|e| e.id == id) {
+                    let entry = self.recovery_entries.remove(i);
+                    remove_autosave_bundle(&entry.path);
+                    release_claimed_recovery_path(&entry.path);
+                }
             }
             StudioAction::DiscardAutosave => {
-                if let Some(p) = self.autosave_available_path.take() {
-                    remove_autosave_bundle(&p);
-                    release_claimed_recovery_path(&p);
-                }
-                if let Some(p) = self.restored_recovery_path.take() {
-                    remove_autosave_bundle(&p);
-                    release_claimed_recovery_path(&p);
+                for entry in self.recovery_entries.drain(..) {
+                    remove_autosave_bundle(&entry.path);
+                    release_claimed_recovery_path(&entry.path);
                 }
                 self.status_message = loc
                     .pick("已丢弃自动恢复文件", "Discarded autosave recovery")
@@ -12267,10 +13303,13 @@ impl StudioController {
                 .node(snap.root_id)
                 .and_then(|r| r.children.last().copied())
                 .unwrap_or(snap.root_id);
-            self.active_layer = fallback;
+            self.switch_active_layer(fallback);
         }
         if self.active_layer != snap.root_id && self.selected_layers.is_empty() {
             self.selected_layers.insert(self.active_layer);
+        }
+        if self.selected_vector_layer != Some(self.active_layer) {
+            self.clear_vector_selection();
         }
         if let Some(mid) = self.editing_mask_layer {
             if snap.node(mid).is_none_or(|n| n.mask_tiles.is_none()) {
@@ -12643,9 +13682,14 @@ impl StudioController {
             }
             if self.active_layer == id {
                 if let Some(next_id) = next_active {
-                    self.active_layer = next_id;
+                    self.switch_active_layer(next_id);
                     self.selected_layers.insert(next_id);
+                } else {
+                    self.clear_vector_selection();
+                    self.active_vector_curve.clear();
                 }
+            } else if self.selected_vector_layer == Some(id) {
+                self.clear_vector_selection();
             }
             if self.selected_layers.is_empty() {
                 self.selected_layers.insert(self.active_layer);
@@ -12908,7 +13952,7 @@ impl StudioController {
             .is_ok()
         {
             self.editing_mask_layer = Some(id);
-            self.active_layer = id;
+            self.switch_active_layer(id);
             self.committed_dirty = true;
             self.status_message = self
                 .locale
@@ -13161,6 +14205,7 @@ impl StudioController {
                 mask_enabled: node.mask_enabled,
                 editing_mask: self.editing_mask_layer == Some(cid),
                 watercolor_fringe: node.watercolor_fringe,
+                watercolor_fringe_radius: node.watercolor_fringe_radius,
                 locked: node.locked,
                 selection_source: node.selection_source,
                 paper_texture: node.paper_texture.clone(),
@@ -13189,6 +14234,30 @@ impl StudioController {
         }
     }
 
+    fn clear_active_layer_or_selection(&mut self) {
+        let target_ids = self.target_vector_stroke_ids();
+        let delete_vec = !target_ids.is_empty()
+            && self
+                .router
+                .store()
+                .snapshot("main")
+                .ok()
+                .and_then(|s| {
+                    s.node(self.active_layer).and_then(|n| match &n.content {
+                        NodeContent::Vector { strokes, .. } => {
+                            Some(strokes.iter().any(|st| target_ids.contains(&st.id)))
+                        }
+                        _ => None,
+                    })
+                })
+                .unwrap_or(false);
+        if delete_vec {
+            self.delete_selected_vector_strokes();
+        } else {
+            self.clear_layer(self.active_layer);
+        }
+    }
+
     fn clear_layer(&mut self, id: NodeId) {
         let Ok(snap) = self.router.store().snapshot("main") else {
             return;
@@ -13201,6 +14270,68 @@ impl StudioController {
                 .locale
                 .pick("图层已锁定，无法清空", "Layer is locked")
                 .to_owned();
+            return;
+        }
+        if let NodeContent::Vector {
+            strokes,
+            cached_tiles,
+        } = &node.content
+        {
+            if !self.selection.is_empty() {
+                self.status_message = self
+                    .locale
+                    .pick(
+                        "矢量图层不支持按像素选区清空：请选中矢量路径删除、使用矢量橡皮，或取消选区后再清空图层",
+                        "Pixel-selection clear is not supported on vector layers; select vector paths, use Vector Eraser, or deselect to clear the layer",
+                    )
+                    .to_owned();
+                return;
+            }
+            if strokes.is_empty() && cached_tiles.is_empty() {
+                return;
+            }
+            let ops: Vec<VectorOp> = strokes
+                .iter()
+                .map(|s| VectorOp::RemoveStroke { stroke_id: s.id })
+                .collect();
+            let tile_deltas: Vec<TileDelta> = cached_tiles
+                .iter()
+                .map(|(&coord, &tid)| TileDelta {
+                    coord,
+                    before: Some(tid),
+                    after: None,
+                })
+                .collect();
+            let label = self.locale.pick("清空图层", "Clear Layer");
+            if self
+                .router
+                .store_mut()
+                .commit(
+                    "main",
+                    label,
+                    AuthorKind::Human,
+                    KernelCommand::MutateVectorStrokes {
+                        layer_id: id,
+                        ops,
+                        tile_deltas,
+                    },
+                )
+                .is_ok()
+            {
+                if id == self.active_layer {
+                    self.clear_vector_selection();
+                    self.active_vector_curve.clear();
+                } else if self.selected_vector_layer == Some(id) {
+                    self.clear_vector_selection();
+                }
+                self.committed_dirty = true;
+                self.refresh_layer_thumbnails();
+                self.status_message = format!(
+                    "{} 「{}」",
+                    self.locale.pick("已清空图层", "Cleared layer"),
+                    node.name
+                );
+            }
             return;
         }
         let Some(tiles) = node.tiles() else {
@@ -13645,7 +14776,7 @@ impl StudioController {
             )
             .is_ok()
         {
-            self.active_layer = below_id;
+            self.switch_active_layer(below_id);
             self.selected_layers.remove(&upper_id);
             self.selected_layers.insert(below_id);
             self.committed_dirty = true;
@@ -13680,6 +14811,11 @@ impl StudioController {
                 spring.used_on_canvas = true;
             }
         }
+        if let Some(spring) = &mut self.spring_loaded_transparent {
+            if self.transparent_erase_mode == spring.spring_transparent {
+                spring.used_on_canvas = true;
+            }
+        }
         self.clear_filter_preview();
         if self.inking_replay.is_some() {
             self.skip_inking_animation();
@@ -13688,6 +14824,10 @@ impl StudioController {
         if self.active_fill_spread.is_some() {
             self.clear_fill_spread();
             self.committed_dirty = true;
+        }
+        if self.active_drag_fill.take().is_some() || self.active_vector_erase.take().is_some() {
+            self.smudge_tiles.clear();
+            self.smudge_dirty = false;
         }
         self.pin_live_stroke_tips();
         let [dx, dy] = self.screen_to_doc(sx, sy);
@@ -13988,258 +15128,10 @@ impl StudioController {
                 }
             }
             ActiveTool::FloodFill => {
-                if !self.active_layer_is_visible() {
-                    self.status_message = self
-                        .locale
-                        .pick("当前图层已隐藏，无法填充", "Active layer is hidden")
-                        .to_owned();
-                    return;
-                }
-                if self.active_fill_spread.is_some() {
-                    self.active_fill_spread = None;
-                    self.pending_fill_spread_rect = None;
-                    let _ = self.sync_committed_cache_full();
-                }
-                if let Ok(snap) = self.router.store().snapshot("main") {
-                    let ref_layers = self.resolve_reference_layers(&snap, self.fill_sample_mode);
-                    let ref_layer_u64s: Vec<u64> = ref_layers.iter().map(|id| id.0).collect();
-                    let fill_color = self.working_color_from_srgb(self.color);
-                    let ff = FloodFillParams {
-                        reference_layers: ref_layers,
-                        target_layer: self.active_layer,
-                        seed_points: vec![(dx as u32, dy as u32)],
-                        color: fill_color,
-                        tolerance: self.fill_tolerance,
-                        close_gap_px: self.fill_close_gap_px,
-                        expand_px: self.fill_expand_px.max(0) as u32,
-                        roi: None,
-                    };
-                    if let Some(mut output) =
-                        smart_flood_fill(&snap, self.router.store().pool(), &ff)
-                    {
-                        if !self.selection.is_empty() {
-                            if let Some(sp) = output.spread.take() {
-                                let bw = sp.bounds.width as usize;
-                                let bh = sp.bounds.height as usize;
-                                let mut masked = vec![false; bw * bh];
-                                for ly in 0..bh {
-                                    let doc_y = (sp.bounds.y + ly as u32) as i32;
-                                    for lx in 0..bw {
-                                        let doc_x = (sp.bounds.x + lx as u32) as i32;
-                                        let idx = ly * bw + lx;
-                                        if sp.distances[idx] != u16::MAX
-                                            && self.selection.alpha_at(doc_x, doc_y) > 0.0
-                                        {
-                                            masked[idx] = true;
-                                        }
-                                    }
-                                }
-                                if masked.iter().any(|&v| v) {
-                                    let sx = (dx as u32).saturating_sub(sp.bounds.x) as usize;
-                                    let sy = (dy as u32).saturating_sub(sp.bounds.y) as usize;
-                                    let mut seeds = Vec::new();
-                                    if sx < bw && sy < bh && masked[sy * bw + sx] {
-                                        seeds.push((sx, sy));
-                                    } else if let Some((first_idx, _)) =
-                                        masked.iter().enumerate().find(|(_, v)| **v)
-                                    {
-                                        seeds.push((first_idx % bw, first_idx / bw));
-                                    }
-                                    output.spread =
-                                        compute_fill_spread_field(&masked, sp.bounds, &seeds);
-                                }
-                            }
-                        }
-                        let existing = snap
-                            .node(self.active_layer)
-                            .and_then(|n| n.tiles())
-                            .cloned()
-                            .unwrap_or_default();
-                        let mut dirty_tiles = output.dirty_tiles;
-                        if !self.selection.is_empty() {
-                            for (&coord, buf) in &mut dirty_tiles {
-                                Self::mask_tile_with_selection(
-                                    coord,
-                                    buf,
-                                    existing.get(&coord).copied(),
-                                    self.router.store().pool(),
-                                    &self.selection,
-                                );
-                            }
-                        }
-                        let mut deltas = Vec::new();
-                        for (coord, buf) in dirty_tiles {
-                            let before = existing.get(&coord).copied();
-                            let after = self.router.store_mut().pool_mut().insert(buf);
-                            if before != after {
-                                deltas.push(TileDelta {
-                                    coord,
-                                    before,
-                                    after,
-                                });
-                            }
-                        }
-                        if !deltas.is_empty() {
-                            // Keep the recorded fill mask exact. Only the display wave
-                            // needs to update pixels just outside the filled region.
-                            let spread_mask = output.spread.as_ref().map(encode_fill_mask_rle);
-                            let mut wave = output.spread.filter(|spread| {
-                                spread.max_dist >= 2
-                                    && !self.replay_mode
-                                    && self.free_transform.is_none()
-                            });
-                            let before_rgba = wave.as_mut().map(|spread| {
-                                if has_watercolor_fringe(&snap, self.active_layer) {
-                                    extend_fringe_wave(spread, snap.canvas_size);
-                                }
-                                composite_roi(&snap, self.router.store().pool(), spread.bounds)
-                            });
-                            let commit_res = self.router.store_mut().commit(
-                                "main",
-                                "参考层封闭填色",
-                                AuthorKind::Human,
-                                KernelCommand::PatchRasterTiles {
-                                    layer_id: self.active_layer,
-                                    deltas,
-                                    source_meta: None,
-                                },
-                            );
-                            let effective_roi = output.effective_roi;
-                            if let Ok(commit_id) = commit_res {
-                                self.record_desktop_flood_fill(
-                                    &snap,
-                                    self.active_layer,
-                                    commit_id.0,
-                                    dx as u32,
-                                    dy as u32,
-                                    &ref_layer_u64s,
-                                    self.fill_tolerance,
-                                    self.fill_close_gap_px,
-                                    self.fill_expand_px.max(0) as u32,
-                                    effective_roi,
-                                    spread_mask,
-                                );
-                            }
-                            if let (Some(spread), Some(before_rgba)) = (wave, before_rgba) {
-                                if let Ok(after_snap) = self.router.store().snapshot("main") {
-                                    let after_rgba = composite_roi(
-                                        &after_snap,
-                                        self.router.store().pool(),
-                                        spread.bounds,
-                                    );
-                                    let duration_secs = (0.11
-                                        + (f32::from(spread.max_dist) / 1200.0))
-                                        .clamp(0.11, 0.24);
-                                    self.active_fill_spread = Some(ActiveFillSpread {
-                                        spread,
-                                        before_rgba,
-                                        after_rgba,
-                                        elapsed_secs: 0.0,
-                                        duration_secs,
-                                    });
-                                    self.tick_fill_spread(0.016);
-                                    self.thumbnails_dirty = true;
-                                    self.status_message = format!(
-                                        "{} ({} px)",
-                                        self.locale.pick("封闭填色完成", "Flood fill complete"),
-                                        output.filled_pixel_count
-                                    );
-                                    return;
-                                }
-                            }
-                            self.committed_dirty = true;
-                            self.status_message = format!(
-                                "{} ({} px)",
-                                self.locale.pick("封闭填色完成", "Flood fill complete"),
-                                output.filled_pixel_count
-                            );
-                        }
-                    }
-                }
+                self.begin_drag_fill_at(dx, dy);
             }
             ActiveTool::VectorIntersectionEraser => {
-                if let Ok(snap) = self.router.store().snapshot("main") {
-                    if let Some(node) = snap.node(self.active_layer) {
-                        if node.locked {
-                            self.status_message =
-                                self.locale.pick("图层已锁定", "Layer is locked").to_owned();
-                            return;
-                        }
-                        if let NodeContent::Vector {
-                            strokes,
-                            cached_tiles,
-                        } = &node.content
-                        {
-                            let mut next_id = strokes.iter().map(|s| s.id).max().unwrap_or(0) + 1;
-                            let updated = erase_vector_strokes_at(
-                                strokes,
-                                [dx, dy],
-                                self.brush_radius,
-                                VectorEraseMode::UpToIntersection,
-                                &mut next_id,
-                            );
-                            let ops: Vec<VectorOp> = strokes
-                                .iter()
-                                .map(|s| VectorOp::RemoveStroke { stroke_id: s.id })
-                                .chain(updated.iter().cloned().map(VectorOp::AddStroke))
-                                .collect();
-                            let Ok(mut scratch) = Self::rasterize_vector_strokes_bounded_dims(
-                                &updated,
-                                self.canvas_w,
-                                self.canvas_h,
-                            ) else {
-                                self.status_message = self
-                                    .locale
-                                    .pick(
-                                        "矢量光栅化超出预算，已取消本次编辑",
-                                        "Vector rasterization exceeded budget; edit canceled",
-                                    )
-                                    .to_owned();
-                                return;
-                            };
-                            let mut deltas = Vec::new();
-                            for (coord, buf) in scratch.drain() {
-                                let before = cached_tiles.get(&coord).copied();
-                                let after = self.router.store_mut().pool_mut().insert(buf);
-                                if before != after {
-                                    deltas.push(TileDelta {
-                                        coord,
-                                        before,
-                                        after,
-                                    });
-                                }
-                            }
-                            for coord in cached_tiles.keys() {
-                                if !deltas.iter().any(|d| d.coord == *coord) {
-                                    deltas.push(TileDelta {
-                                        coord: *coord,
-                                        before: cached_tiles.get(coord).copied(),
-                                        after: None,
-                                    });
-                                }
-                            }
-                            let _ = self.router.store_mut().commit(
-                                "main",
-                                "矢量交点擦除",
-                                AuthorKind::Human,
-                                KernelCommand::MutateVectorStrokes {
-                                    layer_id: self.active_layer,
-                                    ops,
-                                    tile_deltas: deltas,
-                                },
-                            );
-                            self.committed_dirty = true;
-                        } else {
-                            self.status_message = self
-                                .locale
-                                .pick(
-                                    "请先选中矢量图层再使用矢量交点擦",
-                                    "Select a Vector layer to use Vector Eraser",
-                                )
-                                .to_owned();
-                        }
-                    }
-                }
+                self.begin_vector_erase_at(dx, dy);
             }
             ActiveTool::Smudge
             | ActiveTool::Watercolor
@@ -14313,6 +15205,7 @@ impl StudioController {
                     tilt_x,
                     tilt_y,
                     corner: is_line,
+                    ..Default::default()
                 });
                 self.status_message = format!(
                     "{} ({} {}) · {}",
@@ -14358,10 +15251,38 @@ impl StudioController {
                                 if st.points.len() > 2 {
                                     let mut pts = (*st.points).clone();
                                     pts.remove(pt_idx);
+                                    if pt_idx > 0 {
+                                        if let Some(prev) = pts.get_mut(pt_idx - 1) {
+                                            prev.out_ctrl_offset = None;
+                                        }
+                                    }
+                                    if let Some(next) = pts.get_mut(pt_idx) {
+                                        next.in_ctrl_offset = None;
+                                    }
                                     let mut updated = st.clone();
                                     updated.points = Arc::new(pts);
                                     self.selected_vector_strokes.clear();
                                     self.selected_vector_strokes.insert(sid);
+                                    if self.selected_vector_layer == Some(self.active_layer) {
+                                        self.selected_vector_anchor =
+                                            match self.selected_vector_anchor {
+                                                Some((sel_sid, sel_idx)) if sel_sid == sid => {
+                                                    match sel_idx.cmp(&pt_idx) {
+                                                        std::cmp::Ordering::Less => {
+                                                            Some((sid, sel_idx))
+                                                        }
+                                                        std::cmp::Ordering::Equal => None,
+                                                        std::cmp::Ordering::Greater => {
+                                                            Some((sid, sel_idx - 1))
+                                                        }
+                                                    }
+                                                }
+                                                _ => None,
+                                            };
+                                    } else {
+                                        self.selected_vector_anchor = None;
+                                    }
+                                    self.selected_vector_layer = Some(self.active_layer);
                                     self.commit_vector_stroke_replace(updated, "删除矢量锚点");
                                     return;
                                 }
@@ -14373,6 +15294,7 @@ impl StudioController {
                         {
                             self.select_vector_stroke(sid, true);
                             self.selected_vector_anchor = Some((sid, pt_idx));
+                            self.selected_vector_layer = Some(self.active_layer);
                             return;
                         }
                         if let Some((sid, after_idx, t, proj)) =
@@ -14382,6 +15304,8 @@ impl StudioController {
                                 let p_a = st.points[after_idx];
                                 let p_b = st.points[after_idx + 1];
                                 let mut pts = (*st.points).clone();
+                                pts[after_idx].out_ctrl_offset = None;
+                                pts[after_idx + 1].in_ctrl_offset = None;
                                 pts.insert(
                                     after_idx + 1,
                                     VectorPoint {
@@ -14391,12 +15315,17 @@ impl StudioController {
                                         tilt_x: p_a.tilt_x + (p_b.tilt_x - p_a.tilt_x) * t,
                                         tilt_y: p_a.tilt_y + (p_b.tilt_y - p_a.tilt_y) * t,
                                         corner: false,
+                                        ..Default::default()
                                     },
                                 );
                                 let mut updated = st.clone();
                                 updated.points = Arc::new(pts);
+                                if self.selected_vector_layer != Some(self.active_layer) {
+                                    self.selected_vector_strokes.clear();
+                                }
                                 self.selected_vector_strokes.insert(sid);
                                 self.selected_vector_anchor = Some((sid, after_idx + 1));
+                                self.selected_vector_layer = Some(self.active_layer);
                                 self.commit_vector_stroke_replace(updated, "插入矢量锚点");
                                 return;
                             }
@@ -14409,6 +15338,7 @@ impl StudioController {
                             self.selected_vector_strokes.clear();
                             self.selected_vector_strokes.insert(sid);
                             self.selected_vector_anchor = Some((sid, pt_idx));
+                            self.selected_vector_layer = Some(self.active_layer);
                             self.active_vector_edit_drag = Some(VectorEditDragState::MoveAnchor {
                                 stroke_id: sid,
                                 pt_idx,
@@ -14422,9 +15352,9 @@ impl StudioController {
                         self.selected_vector_strokes.clear();
                         self.selected_vector_strokes.insert(sid);
                         self.selected_vector_anchor = None;
+                        self.selected_vector_layer = Some(self.active_layer);
                     } else if !self.shift_held && !self.alt_held {
-                        self.selected_vector_strokes.clear();
-                        self.selected_vector_anchor = None;
+                        self.clear_vector_selection();
                     }
                 } else if let Some((sid, pt_idx)) =
                     find_nearest_control_point(strokes, [dx, dy], pick_radius)
@@ -14433,6 +15363,7 @@ impl StudioController {
                         self.selected_vector_strokes.clear();
                         self.selected_vector_strokes.insert(sid);
                         self.selected_vector_anchor = Some((sid, pt_idx));
+                        self.selected_vector_layer = Some(self.active_layer);
                         let start_pressure = st.points[pt_idx].pressure;
                         self.active_vector_edit_drag = Some(VectorEditDragState::AdjustPressure {
                             stroke_id: sid,
@@ -14857,6 +15788,7 @@ impl StudioController {
                         tilt_x: sp.tilt_x,
                         tilt_y: sp.tilt_y,
                         corner: false,
+                        ..Default::default()
                     });
                 }
             }
@@ -14864,6 +15796,78 @@ impl StudioController {
         }
         if let Some((_, current)) = &mut self.active_gradient_drag {
             *current = [dx, dy];
+            return;
+        }
+        if self.active_drag_fill.is_some() {
+            let mut flush_pending_rects = Vec::new();
+            let mut has_filled = false;
+            if let Some(state) = &mut self.active_drag_fill {
+                if !state.drag_started
+                    && (dx - state.start_doc[0]).hypot(dy - state.start_doc[1]) >= 1.0
+                {
+                    state.drag_started = true;
+                    flush_pending_rects = std::mem::take(&mut state.pending_initial_dirty_rects);
+                    has_filled = state.filled_pixel_count > 0;
+                }
+            }
+            if !flush_pending_rects.is_empty() {
+                if has_filled {
+                    self.smudge_dirty = true;
+                }
+                for rect in flush_pending_rects {
+                    self.accumulate_live_dirty(rect);
+                }
+            }
+            let prev = self
+                .active_drag_fill
+                .as_ref()
+                .map_or([dx, dy], |s| s.last_doc);
+            let mut candidate_seeds: Vec<(u32, u32)> = Vec::new();
+            let cw = self.canvas_w;
+            let ch = self.canvas_h;
+            trace_segment_canvas_pixels(prev, [dx, dy], cw, ch, |ux, uy| {
+                if !self.selection.is_empty()
+                    && self.selection.alpha_at(ux as i32, uy as i32) <= 0.0
+                {
+                    return;
+                }
+                if self
+                    .active_drag_fill
+                    .as_ref()
+                    .is_some_and(|s| s.is_evaluated(ux, uy))
+                {
+                    return;
+                }
+                if candidate_seeds.last().copied() != Some((ux, uy)) {
+                    candidate_seeds.push((ux, uy));
+                }
+            });
+            if !candidate_seeds.is_empty() {
+                self.apply_drag_fill_seeds(&candidate_seeds, false);
+            }
+            if let Some(state) = &mut self.active_drag_fill {
+                state.last_doc = [dx, dy];
+            }
+            return;
+        }
+        if self.active_vector_erase.is_some() {
+            let prev = self
+                .active_vector_erase
+                .as_ref()
+                .map_or([dx, dy], |s| s.last_doc);
+            let radius = self.brush_radius;
+            let mode = self.vector_erase_mode;
+            if let Some(mut state) = self.active_vector_erase.take() {
+                let prev_strokes = state.current_strokes.clone();
+                let changed =
+                    Self::apply_vector_erase_segment_step(&mut state, prev, [dx, dy], radius, mode);
+                state.last_doc = [dx, dy];
+                if changed {
+                    self.refresh_vector_erase_preview(&mut state, &prev_strokes);
+                }
+                self.active_vector_erase = Some(state);
+            }
+            self.last_doc_pos = Some([dx, dy]);
             return;
         }
         if matches!(
@@ -15045,7 +16049,7 @@ impl StudioController {
         let mut raw_dabs =
             self.dab_gen
                 .add_point_with_secondary(&preset, dab_color, secondary_color, sp);
-        if self.tool == ActiveTool::BinaryPen {
+        if self.tool == ActiveTool::BinaryPen || self.brush_binary_mode {
             for d in &mut raw_dabs {
                 d.binary_mode = true;
             }
@@ -15060,8 +16064,10 @@ impl StudioController {
             return;
         }
         let (resolved_tip, resolved_dual_tip) = self.resolve_live_stroke_tips();
+        let resolved_texture = self.resolve_live_stroke_texture();
         let custom_tip = resolved_tip.as_ref();
         let dual_tip = resolved_dual_tip.as_ref();
+        let custom_texture = resolved_texture.as_ref();
         let can_gpu = self.can_use_gpu_brush(
             custom_tip,
             (!self.selection.is_empty()).then_some(&self.selection),
@@ -15095,14 +16101,22 @@ impl StudioController {
                             self.router.store().pool(),
                             &dabs,
                             sel_ref,
-                            None,
+                            custom_texture,
                             custom_tip,
                             dual_tip,
                         );
                     }
                 }
                 if !is_mask_session && !dabs.is_empty() {
-                    self.stamp_live_media_dabs(&snap, &dabs, erase, custom_tip, dual_tip, None);
+                    self.stamp_live_media_dabs(
+                        &snap,
+                        &dabs,
+                        erase,
+                        custom_tip,
+                        dual_tip,
+                        custom_texture,
+                        None,
+                    );
                 }
             }
         }
@@ -15118,12 +16132,19 @@ impl StudioController {
     }
 
     fn finish_pending_spring_tool_revert(&mut self) {
-        if self
+        let revert_tool = self
             .spring_loaded_tool
             .as_ref()
-            .is_some_and(|state| state.revert_on_stroke_end)
-        {
-            self.release_spring_tool();
+            .is_some_and(|state| state.revert_on_stroke_end);
+        let revert_trans = self
+            .spring_loaded_transparent
+            .as_ref()
+            .is_some_and(|state| state.revert_on_stroke_end);
+        if revert_tool {
+            let _ = self.release_spring_tool_only();
+        }
+        if revert_trans {
+            let _ = self.release_spring_transparent_only();
         }
     }
 
@@ -15169,6 +16190,16 @@ impl StudioController {
 
         if let Some((start, end)) = self.active_gradient_drag.take() {
             self.commit_gradient(start, end);
+            return;
+        }
+
+        if let Some(state) = self.active_drag_fill.take() {
+            self.finish_drag_fill_stroke(state);
+            return;
+        }
+
+        if let Some(state) = self.active_vector_erase.take() {
+            self.finish_vector_erase_stroke(state);
             return;
         }
 
@@ -15222,6 +16253,7 @@ impl StudioController {
                     tilt_x: sp.tilt_x,
                     tilt_y: sp.tilt_y,
                     corner: false,
+                    ..Default::default()
                 });
             }
             if !raw_pts.is_empty() {
@@ -15236,22 +16268,24 @@ impl StudioController {
                 let simplified = simplify_polyline_rdp(&raw_pts, 1.5);
                 let vec_color = self.working_color_from_srgb(self.color);
                 if self.symmetry.mode == SymmetryMode::None {
-                    let preset_id = self.current_preset().id;
+                    let preset_id = self.active_vector_preset_id();
                     let style = self.active_vector_stroke_style(&preset_id);
+                    let opacity = self.active_vector_stroke_opacity(&preset_id);
                     let sid = self.router.store_mut().alloc_stroke_id();
                     let stroke = VectorStroke {
                         id: sid,
                         brush_preset_id: preset_id,
                         color: vec_color,
                         width: self.brush_radius * 2.0,
-                        opacity: None,
+                        opacity,
                         style,
                         points: Arc::new(simplified),
                     };
                     self.commit_vector_stroke_add(stroke, "矢量手绘笔迹");
                 } else {
-                    let preset_id = self.current_preset().id;
+                    let preset_id = self.active_vector_preset_id();
                     let style = self.active_vector_stroke_style(&preset_id);
+                    let opacity = self.active_vector_stroke_opacity(&preset_id);
                     let count = expand_symmetry_point([0.0, 0.0], &self.symmetry)
                         .len()
                         .max(1);
@@ -15275,7 +16309,7 @@ impl StudioController {
                             brush_preset_id: preset_id.clone(),
                             color: vec_color,
                             width: self.brush_radius * 2.0,
-                            opacity: None,
+                            opacity,
                             style: style.clone(),
                             points: Arc::new(pts),
                         };
@@ -15390,6 +16424,7 @@ impl StudioController {
 
             if let Some(mut session) = self.gpu_wet_mix_session.take() {
                 let touched = session.take_stroke_damage();
+                let display_dirty = session.expand_damage_for_display(&touched);
                 let loc = self.locale;
                 let pool = self.router.store().pool();
                 let result = session.finish_tracked_with_tail_readback(
@@ -15486,7 +16521,7 @@ impl StudioController {
                             ) {
                                 Ok(_) => {
                                     self.record_wet_stroke(target_layer.0, &recorded_pts);
-                                    for rect in touched.into_values() {
+                                    for rect in display_dirty {
                                         self.accumulate_live_dirty(rect);
                                         self.navigator_dirty_rects.push(rect);
                                     }
@@ -15681,6 +16716,7 @@ impl StudioController {
                                     .map(|arc| (*arc).clone())
                             };
                             let gpu_ref = self.gpu_engine.as_deref();
+                            let live_tex = self.resolve_live_stroke_texture();
                             diffuse_watercolor_tiles_with_solver(
                                 &mut smudge_tiles,
                                 &mut media_tiles,
@@ -15689,7 +16725,7 @@ impl StudioController {
                                 roi,
                                 (self.canvas_w, self.canvas_h),
                                 &params,
-                                None,
+                                live_tex.as_ref(),
                                 lock_alpha,
                                 sel_ref,
                                 &mut diffused_color,
@@ -15833,7 +16869,7 @@ impl StudioController {
                 dab_color,
                 secondary_color,
             ));
-            if self.tool == ActiveTool::BinaryPen {
+            if self.tool == ActiveTool::BinaryPen || self.brush_binary_mode {
                 for d in &mut raw_dabs {
                     d.binary_mode = true;
                 }
@@ -15845,6 +16881,7 @@ impl StudioController {
                 } else {
                     let snap_opt = self.router.store().snapshot("main").ok();
                     let (custom_tip, dual_tip) = self.resolve_live_stroke_tips();
+                    let custom_tex = self.resolve_live_stroke_texture();
                     let is_mask = self
                         .live_session
                         .as_ref()
@@ -15858,7 +16895,7 @@ impl StudioController {
                                 self.router.store().pool(),
                                 &dabs,
                                 sel_ref,
-                                None,
+                                custom_tex.as_ref(),
                                 custom_tip.as_ref(),
                                 dual_tip.as_ref(),
                             );
@@ -15872,6 +16909,7 @@ impl StudioController {
                                 erase,
                                 custom_tip.as_ref(),
                                 dual_tip.as_ref(),
+                                custom_tex.as_ref(),
                                 None,
                             );
                         }
@@ -15890,6 +16928,7 @@ impl StudioController {
             let all_dabs = std::mem::take(&mut self.gpu_live_stroke_dabs);
             if !all_dabs.is_empty() {
                 let (custom_tip, dual_tip) = self.resolve_live_stroke_tips();
+                let custom_tex = self.resolve_live_stroke_texture();
                 if let (Ok(snap), Some(session)) =
                     (self.router.store().snapshot("main"), &mut self.live_session)
                 {
@@ -15908,7 +16947,7 @@ impl StudioController {
                                     batch_dabs,
                                     erase,
                                     lock_alpha,
-                                    None,
+                                    custom_tex.as_ref(),
                                     custom_tip.as_ref(),
                                     dual_tip.as_ref(),
                                 )
@@ -15924,7 +16963,7 @@ impl StudioController {
                             self.router.store().pool(),
                             &all_dabs,
                             sel_ref,
-                            None,
+                            custom_tex.as_ref(),
                             custom_tip.as_ref(),
                             dual_tip.as_ref(),
                         );
@@ -16038,6 +17077,7 @@ impl StudioController {
         if !matches!(
             self.tool,
             ActiveTool::Pen
+                | ActiveTool::BinaryPen
                 | ActiveTool::Pencil
                 | ActiveTool::Marker
                 | ActiveTool::Airbrush
@@ -16067,6 +17107,7 @@ impl StudioController {
         let secondary_color = Some(self.working_color_from_srgb(self.secondary_color));
         let custom_tip = self.resolve_active_tip();
         let dual_tip = self.resolve_dual_tip();
+        let custom_tex = self.resolve_active_texture();
         {
             let sel_ref = (!self.selection.is_empty()).then_some(&self.selection);
             for i in 0..=steps {
@@ -16086,7 +17127,7 @@ impl StudioController {
                         self.router.store().pool(),
                         &dab,
                         sel_ref,
-                        None,
+                        custom_tex.as_ref(),
                         custom_tip.as_ref(),
                         dual_tip.as_ref(),
                     );
@@ -16100,7 +17141,7 @@ impl StudioController {
                     self.router.store().pool(),
                     &dab,
                     sel_ref,
-                    None,
+                    custom_tex.as_ref(),
                     custom_tip.as_ref(),
                     dual_tip.as_ref(),
                 );
@@ -16115,6 +17156,7 @@ impl StudioController {
                 erase,
                 custom_tip.as_ref(),
                 dual_tip.as_ref(),
+                custom_tex.as_ref(),
                 Some(session.scratch_tiles()),
             );
         }
@@ -16232,15 +17274,19 @@ impl StudioController {
         snap: &DocumentSnapshot,
         layer_id: NodeId,
         commit_id: u64,
-        sx: u32,
-        sy: u32,
+        color: [f32; 4],
+        seeds: &[[u32; 2]],
         reference_layers: &[u64],
         tolerance: f32,
         close_gap_px: u32,
-        expand_px: u32,
+        expand_px: i32,
         effective_roi: Option<RectU32>,
         fill_mask: Option<([u32; 4], Vec<u32>)>,
+        mask_alpha_rle: Option<Vec<[u32; 2]>>,
     ) {
+        let Some(&[sx, sy]) = seeds.first() else {
+            return;
+        };
         let hover_pts = std::mem::take(&mut self.pending_hover_points);
         self.last_hover_doc_pos = None;
         if !self.timelapse_enabled {
@@ -16255,31 +17301,33 @@ impl StudioController {
             }
         }
         let srgb = [
-            linear_to_srgb_f32(self.color[0]),
-            linear_to_srgb_f32(self.color[1]),
-            linear_to_srgb_f32(self.color[2]),
-            self.color[3].clamp(0.0, 1.0),
+            linear_to_srgb_f32(color[0]),
+            linear_to_srgb_f32(color[1]),
+            linear_to_srgb_f32(color[2]),
+            color[3].clamp(0.0, 1.0),
         ];
         let layer_z = desktop_layer_z_index(snap, layer_id);
         let (mask_bounds, mask_rle) = match fill_mask {
             Some((b, r)) => (Some(b), Some(r)),
             None => (None, None),
         };
+        let (expand_u8, expand_px_signed) = RecordedFillOp::pack_expand_px(expand_px);
         self.trajectory.record_flood_fill(
             layer_id.0,
             layer_z,
             Some(commit_id),
             srgb,
             RecordedFillOp {
-                seeds: vec![[sx, sy]],
+                seeds: seeds.to_vec(),
                 reference_layers: reference_layers.to_vec(),
                 tolerance_u8: (tolerance.clamp(0.0, 1.0) * 255.0).round() as u8,
                 close_gap_px: close_gap_px.min(u32::from(u8::MAX)) as u8,
-                expand_px: expand_px.min(u32::from(u8::MAX)) as u8,
+                expand_px: expand_u8,
+                expand_px_signed,
                 clip_roi: effective_roi.map(|r| [r.x, r.y, r.width, r.height]),
                 mask_bounds,
                 mask_rle,
-                mask_alpha_rle: None,
+                mask_alpha_rle,
                 instant: false,
             },
         );
@@ -16436,17 +17484,24 @@ impl StudioController {
         CustomBrushTip::builtin_by_id_cached(id).cloned()
     }
 
+    fn resolve_active_texture(&self) -> Option<CustomBrushTexture> {
+        let id = self.active_custom_texture_id.as_deref()?;
+        self.custom_textures.get(id).cloned()
+    }
+
     fn pin_live_stroke_tips(&mut self) {
         self.pinned_live_tips_active = false;
         self.pinned_stroke_preset = Some(self.current_preset());
         self.pinned_live_tip = self.resolve_active_tip();
         self.pinned_live_dual_tip = self.resolve_dual_tip();
+        self.pinned_live_texture = self.resolve_active_texture();
         self.pinned_live_tips_active = true;
     }
 
     fn clear_pinned_live_tips(&mut self) {
         self.pinned_live_tip = None;
         self.pinned_live_dual_tip = None;
+        self.pinned_live_texture = None;
         self.pinned_stroke_preset = None;
         self.pinned_live_tips_active = false;
     }
@@ -16503,7 +17558,7 @@ impl StudioController {
         let (kind, strength) = match self.tool {
             ActiveTool::Blur => (
                 saier_timelapse::RecordedMixKind::Blur,
-                preset.opacity.clamp(0.1, 1.0),
+                preset.opacity.clamp(0.01, 1.0),
             ),
             ActiveTool::Smudge => (saier_timelapse::RecordedMixKind::Smudge, cfg.strength),
             _ => (saier_timelapse::RecordedMixKind::Watercolor, cfg.strength),
@@ -16566,6 +17621,16 @@ impl StudioController {
         }
     }
 
+    /// Resolves the active custom paper/canvas texture bitmap for the stroke in progress.
+    #[must_use]
+    pub fn resolve_live_stroke_texture(&self) -> Option<CustomBrushTexture> {
+        if self.pinned_live_tips_active {
+            self.pinned_live_texture.clone()
+        } else {
+            self.resolve_active_texture()
+        }
+    }
+
     fn has_wet_blending(&self) -> bool {
         self.brush_blending > 0.001 || self.brush_pressure_mix.blending > 0.001
     }
@@ -16577,9 +17642,11 @@ impl StudioController {
             SmudgeConfig {
                 persistence: self.watercolor_persistence,
                 hardness: self.brush_hardness.min(0.65),
-                strength: self.brush_opacity.clamp(0.15, 1.0),
-                blending: 1.0,
-                dilution: 0.0,
+                strength: self.brush_opacity.clamp(0.01, 1.0),
+                blending: self.brush_blending.clamp(0.0, 1.0),
+                pressure_blending: self.brush_pressure_mix.blending,
+                pressure_dilution: self.brush_pressure_mix.dilution,
+                dilution: self.watercolor_dilution.clamp(0.0, 1.0),
                 keep_opacity: self.brush_keep_opacity,
                 pigment_mix,
                 pigment_luminance_preserve,
@@ -16597,7 +17664,7 @@ impl StudioController {
             };
             SmudgeConfig {
                 persistence: self.watercolor_persistence,
-                strength: self.brush_opacity.clamp(0.15, 1.0),
+                strength: self.brush_opacity.clamp(0.01, 1.0),
                 hardness: self.brush_hardness,
                 blending,
                 pressure_color_load: self.brush_pressure_mix.color_load,
@@ -16610,6 +17677,27 @@ impl StudioController {
                 paint_load: [paint_color[0], paint_color[1], paint_color[2], load_a],
             }
         }
+    }
+
+    /// Returns the 8-brush calibrated SAI2 Classic Migration Pack preset IDs and localized labels.
+    #[must_use]
+    pub fn builtin_sai2_classic_presets(loc: Locale) -> [(&'static str, &'static str); 8] {
+        [
+            ("sai_gpen", loc.pick("赛璐璐 G 笔", "Cel G-Pen")),
+            ("sai2_pencil", loc.pick("SAI2 铅笔", "SAI2 Pencil")),
+            (
+                "sai2_watercolor",
+                loc.pick("压感水彩", "Pressure Watercolor"),
+            ),
+            (
+                "sai_watercolor_blend",
+                loc.pick("柔边水彩混色笔", "Soft Blend Watercolor"),
+            ),
+            ("sai2_marker", loc.pick("SAI2 马克笔", "SAI2 Marker")),
+            ("sai2_airbrush", loc.pick("SAI2 喷枪", "SAI2 Airbrush")),
+            ("sai2_blur", loc.pick("SAI2 模糊笔", "SAI2 Blur")),
+            ("binary_pen", loc.pick("二值笔", "Binary Pen")),
+        ]
     }
 
     /// Returns the built-in optical pigment, physical media, and M9-03 color/dual brush preset IDs and localized labels.
@@ -16628,11 +17716,12 @@ impl StudioController {
 
     /// Applies all brush parameters (including M9-01 pigment & M9-02 media physics) from `preset`.
     pub fn apply_brush_preset(&mut self, preset: &BrushPreset) {
-        self.brush_radius = preset.base_radius.clamp(1.0, 256.0);
-        self.brush_opacity = preset.opacity.clamp(0.05, 1.0);
+        self.brush_radius = preset.base_radius.clamp(0.5, 256.0);
+        self.brush_opacity = preset.opacity.clamp(0.01, 1.0);
         self.brush_hardness = preset.hardness.clamp(0.0, 1.0);
         self.brush_texture = preset.texture_kind;
         self.brush_texture_strength = preset.texture_strength.clamp(0.0, 1.0);
+        self.brush_texture_scale = preset.texture_scale.clamp(0.1, 16.0);
         self.brush_roundness = preset.roundness.clamp(0.05, 1.0);
         self.brush_rotation = preset.rotation;
         self.brush_angle_follow = preset.angle_follow;
@@ -16640,7 +17729,19 @@ impl StudioController {
         self.brush_size_jitter = preset.size_jitter.clamp(0.0, 1.0);
         self.brush_angle_jitter = preset.angle_jitter.clamp(0.0, 1.0);
         self.brush_min_size = preset.pressure_size.min.clamp(0.0, 1.0);
+        self.brush_max_size = preset.pressure_size.max.clamp(0.1, 4.0);
+        self.brush_size_gamma = preset.pressure_size.gamma.clamp(0.05, 8.0);
+        self.brush_size_s_curve = preset.pressure_size.s_curve;
+        self.brush_size_ease_out = preset.pressure_size.ease_out;
+        self.brush_size_points
+            .clone_from(&preset.pressure_size.points);
         self.brush_min_density = preset.pressure_opacity.min.clamp(0.0, 1.0);
+        self.brush_max_density = preset.pressure_opacity.max.clamp(0.0, 1.0);
+        self.brush_opacity_gamma = preset.pressure_opacity.gamma.clamp(0.05, 8.0);
+        self.brush_opacity_s_curve = preset.pressure_opacity.s_curve;
+        self.brush_opacity_ease_out = preset.pressure_opacity.ease_out;
+        self.brush_opacity_points
+            .clone_from(&preset.pressure_opacity.points);
         self.brush_blending = preset.blending.clamp(0.0, 1.0);
         self.mix_pressure_floor = preset.mix_pressure_floor;
         self.brush_pressure_mix = BrushPressureMix {
@@ -16651,6 +17752,7 @@ impl StudioController {
         .clamped();
         self.brush_color_amount = preset.color_amount.clamp(0.0, 1.0);
         self.brush_keep_opacity = preset.keep_opacity;
+        self.brush_binary_mode = self.tool == ActiveTool::BinaryPen || preset.binary_mode;
         self.brush_pigment_mix = preset.pigment_mix.clamp(0.0, 1.0);
         self.brush_pigment_luminance_preserve = preset.pigment_luminance_preserve.clamp(0.0, 1.0);
         self.brush_water_amount = preset.water_amount.clamp(0.0, 1.0);
@@ -16680,7 +17782,11 @@ impl StudioController {
         };
         self.brush_dual_tip_strength = preset.dual_tip_strength.clamp(0.0, 1.0);
         self.brush_dual_tip_blend = preset.dual_tip_blend;
-        if preset.dilution > 1e-4
+        if self.tool == ActiveTool::Watercolor
+            || self.tool == ActiveTool::Smudge
+            || preset.tool_hint.as_deref() == Some("watercolor")
+            || preset.tool_hint.as_deref() == Some("smudge")
+            || preset.dilution > 1e-4
             || preset.wet_edge > 1e-4
             || preset.water_amount > 1e-4
             || preset.blending > 1e-4
@@ -16699,6 +17805,15 @@ impl StudioController {
         self.brush_spacing = Some(preset.spacing.clamp(0.01, 4.0));
         self.brush_seed = preset.seed;
         self.active_tip_id = preset.tip_id.clone();
+        self.active_custom_texture_id = preset
+            .texture_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if self.active_custom_texture_id.is_some() {
+            self.brush_texture = BrushTextureKind::None;
+        }
         self.save_active_tool_profile();
     }
 
@@ -16731,7 +17846,7 @@ impl StudioController {
             pigment_luminance_preserve: self.brush_pigment_luminance_preserve.clamp(0.0, 1.0),
             palette_knife: self.is_palette_knife_active(),
             texture_kind: self.brush_texture,
-            texture_scale: 1.0,
+            texture_scale: self.brush_texture_scale.clamp(0.1, 16.0),
         }
     }
 
@@ -16758,6 +17873,7 @@ impl StudioController {
         (x1 > x0 && y1 > y0).then_some(RectU32::new(x0, y0, x1 - x0, y1 - y0))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stamp_live_media_dabs(
         &mut self,
         snap: &DocumentSnapshot,
@@ -16765,6 +17881,7 @@ impl StudioController {
         erase: bool,
         custom_tip: Option<&CustomBrushTip>,
         dual_tip: Option<&CustomBrushTip>,
+        custom_texture: Option<&CustomBrushTexture>,
         extra_color_tiles: Option<&HashMap<TileCoord, TileBuffer>>,
     ) {
         if dabs.is_empty() {
@@ -16836,7 +17953,7 @@ impl StudioController {
                     Some(&base_color),
                     custom_tip,
                     dual_tip,
-                    None,
+                    custom_texture,
                     sel_ref,
                     &mut self.live_media_touched,
                 );
@@ -16902,6 +18019,7 @@ impl StudioController {
                             .map(|arc| (*arc).clone())
                     };
                     let gpu_ref = self.gpu_engine.as_deref();
+                    let live_tex = self.resolve_live_stroke_texture();
                     diffuse_watercolor_tiles_with_solver(
                         &mut color_tiles,
                         &mut media_tiles,
@@ -16910,7 +18028,7 @@ impl StudioController {
                         roi,
                         (self.canvas_w, self.canvas_h),
                         &params,
-                        None,
+                        live_tex.as_ref(),
                         lock_alpha,
                         sel_ref,
                         &mut diffused_color,
@@ -17240,13 +18358,19 @@ impl StudioController {
             BrushPreset::from_id(builtin_id, self.brush_radius)
         } else {
             match self.tool {
+                ActiveTool::BinaryPen => BrushPreset::default_binary_pen(self.brush_radius),
                 ActiveTool::Pencil => BrushPreset::default_pencil(self.brush_radius),
                 ActiveTool::Marker => BrushPreset::default_marker(self.brush_radius),
                 ActiveTool::Airbrush => BrushPreset::default_airbrush(self.brush_radius),
+                ActiveTool::Blur => BrushPreset::default_sai2_blur(self.brush_radius),
+                ActiveTool::Smudge => BrushPreset::default_sai2_smudge(self.brush_radius),
                 _ => BrushPreset::default_pen(self.brush_radius),
             }
         };
+        preset.base_radius = self.brush_radius.clamp(0.5, 256.0);
         preset.opacity = self.brush_opacity;
+        preset.binary_mode =
+            self.tool == ActiveTool::BinaryPen || self.brush_binary_mode || preset.binary_mode;
         preset.hardness = if self.tool == ActiveTool::BinaryPen {
             1.0
         } else {
@@ -17257,27 +18381,64 @@ impl StudioController {
         } else {
             self.brush_texture
         };
-        preset.texture_strength = if preset.texture_kind == BrushTextureKind::None {
+        preset.texture_strength = if preset.texture_kind == BrushTextureKind::None
+            && self.active_custom_texture_id.is_none()
+        {
             0.0
         } else {
             self.brush_texture_strength
         };
-        if self.tool == ActiveTool::Watercolor && self.active_builtin_preset_id.is_some() {
-            // Unit tablet gamma preserves the artist-authored size and density curves.
-            preset.pressure_size.gamma *= self.pressure_gamma;
-            preset.pressure_opacity.gamma *= self.pressure_gamma;
-        } else {
-            preset.pressure_size.gamma = self.pressure_gamma;
-            preset.pressure_opacity.gamma = self.pressure_gamma;
-        }
+        preset.texture_scale = self.brush_texture_scale.clamp(0.1, 16.0);
+        preset.texture_id = self.active_custom_texture_id.clone();
+        let active_custom_tool_hint = self
+            .active_custom_preset_id
+            .as_deref()
+            .and_then(|id| self.custom_presets.iter().find(|p| p.id == id))
+            .and_then(|p| p.tool_hint.as_deref());
+        preset.tool_hint = match self.tool {
+            ActiveTool::Pen => {
+                if active_custom_tool_hint == Some("calligraphy")
+                    || self.active_builtin_preset_id.as_deref() == Some("calligraphy")
+                {
+                    Some("calligraphy".to_owned())
+                } else {
+                    Some("pen".to_owned())
+                }
+            }
+            ActiveTool::BinaryPen => Some("binary_pen".to_owned()),
+            ActiveTool::Pencil => Some("pencil".to_owned()),
+            ActiveTool::Marker => Some("marker".to_owned()),
+            ActiveTool::Watercolor => Some("watercolor".to_owned()),
+            ActiveTool::Airbrush => Some("airbrush".to_owned()),
+            ActiveTool::Blur => Some("blur".to_owned()),
+            ActiveTool::Smudge => Some("smudge".to_owned()),
+            _ => preset.tool_hint,
+        };
+        preset.pressure_size.gamma = (self.brush_size_gamma * self.pressure_gamma).clamp(0.05, 8.0);
+        preset.pressure_size.s_curve = self.brush_size_s_curve;
+        preset.pressure_size.ease_out = self.brush_size_ease_out;
+        preset
+            .pressure_size
+            .points
+            .clone_from(&self.brush_size_points);
+        preset.pressure_opacity.gamma =
+            (self.brush_opacity_gamma * self.pressure_gamma).clamp(0.05, 8.0);
+        preset.pressure_opacity.s_curve = self.brush_opacity_s_curve;
+        preset.pressure_opacity.ease_out = self.brush_opacity_ease_out;
+        preset
+            .pressure_opacity
+            .points
+            .clone_from(&self.brush_opacity_points);
         if self.pressure_affects_size {
             preset.pressure_size.min = self.brush_min_size.clamp(0.0, 1.0);
+            preset.pressure_size.max = self.brush_max_size.clamp(0.1, 4.0);
         } else {
             preset.pressure_size.min = 1.0;
             preset.pressure_size.max = 1.0;
         }
         if self.pressure_affects_opacity {
             preset.pressure_opacity.min = self.brush_min_density.clamp(0.0, 1.0);
+            preset.pressure_opacity.max = self.brush_max_density.clamp(0.0, 1.0);
         } else {
             preset.pressure_opacity.min = 1.0;
             preset.pressure_opacity.max = 1.0;
@@ -17316,10 +18477,11 @@ impl StudioController {
         };
         preset.dual_tip_strength = self.brush_dual_tip_strength.clamp(0.0, 1.0);
         preset.dual_tip_blend = self.brush_dual_tip_blend;
-        if self.tool == ActiveTool::Watercolor || self.has_wet_blending() {
+        if self.tool == ActiveTool::Watercolor
+            || self.tool == ActiveTool::Smudge
+            || self.has_wet_blending()
+        {
             preset.dilution = self.watercolor_dilution;
-            preset.persistence = self.watercolor_persistence;
-        } else if self.tool == ActiveTool::Smudge {
             preset.persistence = self.watercolor_persistence;
         }
         preset.tip_id = self.active_tip_id.clone();
@@ -17348,6 +18510,9 @@ impl StudioController {
                 preset.dual_tip_scatter = pinned.dual_tip_scatter;
                 preset.dual_tip_rotation = pinned.dual_tip_rotation;
                 preset.dual_tip_blend = pinned.dual_tip_blend;
+                preset.texture_id = pinned.texture_id.clone();
+                preset.texture_strength = pinned.texture_strength;
+                preset.texture_scale = pinned.texture_scale;
                 preset.spacing = pinned.spacing;
                 preset.seed = pinned.seed;
             }
@@ -17355,26 +18520,147 @@ impl StudioController {
         preset
     }
 
-    /// Captures the effective active brush parameters (preset family fallback, opacity, hardness,
-    /// texture, shape, and tilt overrides) so raster-to-vector re-inking preserves the artist's brush.
-    fn active_reink_brush_params(
-        &self,
-    ) -> (String, Option<f32>, Option<saier_scene::VectorStrokeStyle>) {
-        let preset = self.current_preset();
-        let resolved_id = match preset.id.as_str() {
-            "pen" | "pencil" | "marker" | "airbrush" | "calligraphy" | "watercolor" | "bristle"
-            | "flat_bristle" | "charcoal" | "crayon" | "binary" | "g_pen" | "round_pen"
-            | "mapping_pen" | "ink" => preset.id.clone(),
+    /// Captures the brush's own authored parameters without baking in the device-global tablet
+    /// `pressure_gamma` multiplier (used when saving or exporting presets).
+    fn authored_brush_preset(&self) -> BrushPreset {
+        let mut preset = self.current_preset();
+        preset.pressure_size.gamma = self.brush_size_gamma.clamp(0.05, 8.0);
+        preset.pressure_opacity.gamma = self.brush_opacity_gamma.clamp(0.05, 8.0);
+        preset
+    }
+
+    fn resolve_vector_preset_id(&self, preset: &BrushPreset) -> String {
+        match preset.id.as_str() {
+            "pen"
+            | "pencil"
+            | "marker"
+            | "airbrush"
+            | "calligraphy"
+            | "watercolor"
+            | "bristle"
+            | "flat_bristle"
+            | "charcoal"
+            | "crayon"
+            | "binary"
+            | "binary_pen"
+            | "g_pen"
+            | "round_pen"
+            | "mapping_pen"
+            | "ink"
+            | "sai_gpen"
+            | "sai2_pencil"
+            | "sai2_marker"
+            | "sai2_airbrush"
+            | "sai2_watercolor"
+            | "sai_watercolor_blend" => preset.id.clone(),
+            _ if self.tool == ActiveTool::BinaryPen || preset.binary_mode => {
+                "binary_pen".to_owned()
+            }
             _ => match self.tool {
                 ActiveTool::Pencil => "pencil".to_owned(),
                 ActiveTool::Marker => "marker".to_owned(),
                 ActiveTool::Watercolor => "watercolor".to_owned(),
                 ActiveTool::Airbrush => "airbrush".to_owned(),
-                ActiveTool::BinaryPen => "binary".to_owned(),
                 _ => "pen".to_owned(),
             },
+        }
+    }
+
+    fn active_vector_preset_id(&self) -> String {
+        let preset = self.current_preset();
+        self.resolve_vector_preset_id(&preset)
+    }
+
+    fn active_vector_stroke_opacity(&self, preset_id: &str) -> Option<f32> {
+        let base = BrushPreset::from_id(preset_id, self.brush_radius);
+        ((self.brush_opacity - base.opacity).abs() > 1e-3)
+            .then_some(self.brush_opacity.clamp(0.01, 1.0))
+    }
+
+    fn vector_pressure_curve_from_brush(curve: &PressureCurve) -> saier_scene::VectorPressureCurve {
+        saier_scene::VectorPressureCurve {
+            gamma: curve.gamma,
+            min: curve.min,
+            max: curve.max,
+            s_curve: curve.s_curve,
+            ease_out: curve.ease_out,
+            points: curve.points.clone(),
+        }
+    }
+
+    fn pressure_curves_eq(a: &PressureCurve, b: &PressureCurve) -> bool {
+        let pts_a = a.points.as_deref().filter(|p| !p.is_empty());
+        let pts_b = b.points.as_deref().filter(|p| !p.is_empty());
+        let points_eq = match (pts_a, pts_b) {
+            (None, None) => true,
+            (Some(pa), Some(pb)) if pa.len() == pb.len() => pa
+                .iter()
+                .zip(pb.iter())
+                .all(|(p, q)| (p[0] - q[0]).abs() <= 1e-4 && (p[1] - q[1]).abs() <= 1e-4),
+            _ => false,
         };
-        let base = BrushPreset::from_id(&resolved_id, self.brush_radius);
+        (a.gamma - b.gamma).abs() <= 1e-4
+            && (a.min - b.min).abs() <= 1e-4
+            && (a.max - b.max).abs() <= 1e-4
+            && a.s_curve == b.s_curve
+            && a.ease_out == b.ease_out
+            && points_eq
+    }
+
+    fn intern_custom_tip(
+        custom_tips: &mut HashMap<String, CustomBrushTip>,
+        alpha_arcs: &mut HashMap<String, Arc<Vec<u8>>>,
+        id: String,
+        tip: CustomBrushTip,
+    ) {
+        let reuse = alpha_arcs
+            .get(&id)
+            .is_some_and(|existing| existing.as_slice() == tip.alpha.as_slice());
+        if !reuse {
+            alpha_arcs.insert(id.clone(), Arc::new(tip.alpha.clone()));
+        }
+        custom_tips.insert(id, tip);
+    }
+
+    fn intern_custom_texture(
+        custom_textures: &mut HashMap<String, CustomBrushTexture>,
+        alpha_arcs: &mut HashMap<String, Arc<Vec<u8>>>,
+        id: String,
+        tex: CustomBrushTexture,
+    ) {
+        let reuse = alpha_arcs
+            .get(&id)
+            .is_some_and(|existing| existing.as_slice() == tex.alpha.as_slice());
+        if !reuse {
+            alpha_arcs.insert(id.clone(), Arc::new(tex.alpha.clone()));
+        }
+        custom_textures.insert(id, tex);
+    }
+
+    fn register_custom_tip(&mut self, id: String, tip: CustomBrushTip) {
+        Self::intern_custom_tip(
+            &mut self.custom_tips,
+            &mut self.custom_tip_alpha_arcs,
+            id,
+            tip,
+        );
+    }
+
+    fn register_custom_texture(&mut self, id: String, tex: CustomBrushTexture) {
+        Self::intern_custom_texture(
+            &mut self.custom_textures,
+            &mut self.custom_texture_alpha_arcs,
+            id,
+            tex,
+        );
+    }
+
+    fn vector_stroke_style_for_preset(
+        &self,
+        preset: &BrushPreset,
+        preset_id: &str,
+    ) -> Option<saier_scene::VectorStrokeStyle> {
+        let base = BrushPreset::from_id(preset_id, self.brush_radius);
         let tex_kind_str = preset.texture_kind.id();
         let base_tex_str = base.texture_kind.id();
         let tip = self
@@ -17383,21 +18669,50 @@ impl StudioController {
             .map(|tip| saier_scene::VectorStrokeTip::Bitmap {
                 width: tip.width,
                 height: tip.height,
-                alpha: Arc::new(tip.alpha.clone()),
+                alpha: self
+                    .custom_tip_alpha_arcs
+                    .get(&preset.tip_id)
+                    .cloned()
+                    .unwrap_or_else(|| Arc::new(tip.alpha.clone())),
             })
             .or_else(|| {
                 CustomBrushTip::builtin_by_id_cached(&preset.tip_id)
                     .map(|tip| saier_scene::VectorStrokeTip::Builtin { id: tip.id.clone() })
             });
+        let custom_texture = (preset.texture_strength > 1e-4)
+            .then(|| {
+                preset
+                    .texture_id
+                    .as_deref()
+                    .and_then(|id| self.custom_textures.get(id).map(|tex| (id, tex)))
+            })
+            .flatten()
+            .map(|(id, tex)| saier_scene::VectorStrokeTexture {
+                width: tex.width,
+                height: tex.height,
+                alpha: self
+                    .custom_texture_alpha_arcs
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| Arc::new(tex.alpha.clone())),
+            });
         let style = saier_scene::VectorStrokeStyle {
             tip,
+            custom_texture: custom_texture.clone(),
             angle_follow: Some(preset.angle_follow),
             hardness: ((preset.hardness - base.hardness).abs() > 1e-3).then_some(preset.hardness),
-            texture_kind: (tex_kind_str != base_tex_str).then(|| tex_kind_str.to_owned()),
-            texture_strength: ((preset.texture_strength - base.texture_strength).abs() > 1e-3)
+            texture_kind: if custom_texture.is_some() {
+                (base.texture_kind != BrushTextureKind::None)
+                    .then(|| BrushTextureKind::None.id().to_owned())
+            } else {
+                (tex_kind_str != base_tex_str).then(|| tex_kind_str.to_owned())
+            },
+            texture_strength: (custom_texture.is_some()
+                || (preset.texture_strength - base.texture_strength).abs() > 1e-3)
                 .then_some(preset.texture_strength),
-            texture_scale: ((preset.texture_scale - base.texture_scale).abs() > 1e-3)
-                .then_some(preset.texture_scale),
+            texture_scale: (custom_texture.is_some()
+                || (preset.texture_scale - base.texture_scale).abs() > 1e-3)
+                .then(|| preset.texture_scale.clamp(0.1, 16.0)),
             texture_edge_only: ((preset.texture_edge_only - base.texture_edge_only).abs() > 1e-3)
                 .then_some(preset.texture_edge_only),
             wet_edge: ((preset.wet_edge - base.wet_edge).abs() > 1e-3).then_some(preset.wet_edge),
@@ -17422,36 +18737,39 @@ impl StudioController {
                 > 1e-3)
                 .then_some(self.brush_tilt_texture_density),
             tilt_dynamics_v2: true,
+            stamp_v2: true,
+            pressure_size_max: Some(preset.pressure_size.max.clamp(0.1, 4.0)),
+            binary_mode: (preset.binary_mode != base.binary_mode).then_some(preset.binary_mode),
+            pressure_size: (!Self::pressure_curves_eq(&preset.pressure_size, &base.pressure_size))
+                .then(|| Self::vector_pressure_curve_from_brush(&preset.pressure_size)),
+            pressure_opacity: (!Self::pressure_curves_eq(
+                &preset.pressure_opacity,
+                &base.pressure_opacity,
+            ))
+            .then(|| Self::vector_pressure_curve_from_brush(&preset.pressure_opacity)),
             ..Default::default()
         };
-        let opacity = ((self.brush_opacity - base.opacity).abs() > 1e-3)
-            .then_some(self.brush_opacity.clamp(0.01, 1.0));
-        (resolved_id, opacity, (!style.is_default()).then_some(style))
+        (!style.is_default()).then_some(style)
+    }
+
+    /// Captures the effective active brush parameters (preset family fallback, opacity, hardness,
+    /// texture, shape, and tilt overrides) so raster-to-vector re-inking preserves the artist's brush.
+    fn active_reink_brush_params(
+        &self,
+    ) -> (String, Option<f32>, Option<saier_scene::VectorStrokeStyle>) {
+        let preset = self.current_preset();
+        let resolved_id = self.resolve_vector_preset_id(&preset);
+        let style = self.vector_stroke_style_for_preset(&preset, &resolved_id);
+        let opacity = self.active_vector_stroke_opacity(&resolved_id);
+        (resolved_id, opacity, style)
     }
 
     fn active_vector_stroke_style(
         &self,
         preset_id: &str,
     ) -> Option<saier_scene::VectorStrokeStyle> {
-        let base = BrushPreset::from_id(preset_id, self.brush_radius);
-        let style = saier_scene::VectorStrokeStyle {
-            tilt_size: ((self.brush_tilt_size - base.tilt_size).abs() > 1e-3)
-                .then_some(self.brush_tilt_size),
-            tilt_roundness: ((self.brush_tilt_roundness - base.tilt_roundness).abs() > 1e-3)
-                .then_some(self.brush_tilt_roundness),
-            tilt_angle_follow: ((self.brush_tilt_angle_follow - base.tilt_angle_follow).abs()
-                > 1e-3)
-                .then_some(self.brush_tilt_angle_follow),
-            tilt_scatter: ((self.brush_tilt_scatter - base.tilt_scatter).abs() > 1e-3)
-                .then_some(self.brush_tilt_scatter),
-            tilt_texture_density: ((self.brush_tilt_texture_density - base.tilt_texture_density)
-                .abs()
-                > 1e-3)
-                .then_some(self.brush_tilt_texture_density),
-            tilt_dynamics_v2: true,
-            ..Default::default()
-        };
-        (!style.is_default()).then_some(style)
+        let preset = self.current_preset();
+        self.vector_stroke_style_for_preset(&preset, preset_id)
     }
 
     fn build_tilt_brush_overrides(
@@ -17473,6 +18791,33 @@ impl StudioController {
         } else {
             None
         };
+        let eff_preset = pinned.cloned().unwrap_or_else(|| self.current_preset());
+        let (custom_texture, custom_texture_ref) = if eff_preset.texture_strength > 1e-4 {
+            if let Some(tex) = self.resolve_live_stroke_texture() {
+                let tex_id = eff_preset
+                    .texture_id
+                    .clone()
+                    .unwrap_or_else(|| tex.name.clone());
+                let key =
+                    saier_timelapse::bitmap_asset_key(&tex_id, tex.width, tex.height, &tex.alpha);
+                if self.trajectory.has_texture_asset(&key) {
+                    (None, Some(key))
+                } else {
+                    (
+                        Some(saier_timelapse::RecordedTipBitmap::from_texture(
+                            tex_id, &tex,
+                        )),
+                        None,
+                    )
+                }
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+        let tex_scale_diff = (eff_preset.texture_scale - base.texture_scale).abs() > 1e-3;
+        let tex_strength_diff = (eff_preset.texture_strength - base.texture_strength).abs() > 1e-3;
         let pigment_mix = pinned.map_or(self.brush_pigment_mix, |p| p.pigment_mix);
         let pigment_luminance = pinned.map_or(self.brush_pigment_luminance_preserve, |p| {
             p.pigment_luminance_preserve
@@ -17511,10 +18856,8 @@ impl StudioController {
             } else {
                 (None, None)
             };
-        let custom_primary_tip = self
-            .custom_tips
-            .get(active_tip_id)
-            .or_else(|| {
+        let (custom_primary_tip, custom_primary_tip_ref) = if let Some(tip) =
+            self.custom_tips.get(active_tip_id).or_else(|| {
                 self.pinned_live_tips_active
                     .then_some(self.pinned_live_tip.as_ref())
                     .flatten()
@@ -17522,34 +18865,71 @@ impl StudioController {
                         t.id == active_tip_id
                             && CustomBrushTip::builtin_by_id_cached(&t.id).is_none()
                     })
-            })
-            .map(saier_timelapse::RecordedTipBitmap::from_tip);
-        let custom_dual_tip = (dual_tip_strength > 1e-4)
-            .then(|| {
-                active_dual_tip_id
-                    .and_then(|id| {
-                        self.custom_tips.get(id).or_else(|| {
-                            self.pinned_live_tips_active
-                                .then_some(self.pinned_live_dual_tip.as_ref())
-                                .flatten()
-                                .filter(|t| {
-                                    t.id == id
-                                        && CustomBrushTip::builtin_by_id_cached(&t.id).is_none()
-                                })
+            }) {
+            let key = saier_timelapse::bitmap_asset_key(&tip.id, tip.width, tip.height, &tip.alpha);
+            if self.trajectory.has_tip_asset(&key) {
+                (None, Some(key))
+            } else {
+                (
+                    Some(saier_timelapse::RecordedTipBitmap::from_tip(tip)),
+                    None,
+                )
+            }
+        } else {
+            (None, None)
+        };
+        let (custom_dual_tip, custom_dual_tip_ref) = if dual_tip_strength > 1e-4 {
+            if let Some(tip) = active_dual_tip_id.and_then(|id| {
+                self.custom_tips.get(id).or_else(|| {
+                    self.pinned_live_tips_active
+                        .then_some(self.pinned_live_dual_tip.as_ref())
+                        .flatten()
+                        .filter(|t| {
+                            t.id == id && CustomBrushTip::builtin_by_id_cached(&t.id).is_none()
                         })
-                    })
-                    .map(saier_timelapse::RecordedTipBitmap::from_tip)
-            })
-            .flatten();
+                })
+            }) {
+                let key =
+                    saier_timelapse::bitmap_asset_key(&tip.id, tip.width, tip.height, &tip.alpha);
+                if self.trajectory.has_tip_asset(&key) {
+                    (None, Some(key))
+                } else {
+                    (
+                        Some(saier_timelapse::RecordedTipBitmap::from_tip(tip)),
+                        None,
+                    )
+                }
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
         saier_timelapse::RecordedBrushOverrides {
             mix_pressure_floor: pinned
                 .filter(|p| p.mix_pressure_floor != base.mix_pressure_floor)
                 .map(|p| p.mix_pressure_floor),
             pressure_spacing: pinned.is_some_and(BrushPreset::uses_pressure_spacing),
-            pressure_curves: pinned.and_then(|p| {
-                (p.pressure_size != base.pressure_size
-                    || p.pressure_opacity != base.pressure_opacity)
-                    .then_some([p.pressure_size, p.pressure_opacity])
+            pressure_curves: {
+                (eff_preset.pressure_size != base.pressure_size
+                    || eff_preset.pressure_opacity != base.pressure_opacity)
+                    .then(|| {
+                        [
+                            eff_preset.pressure_size.clone(),
+                            eff_preset.pressure_opacity.clone(),
+                        ]
+                    })
+            },
+            texture_kind: (eff_preset.texture_kind != base.texture_kind)
+                .then_some(eff_preset.texture_kind),
+            texture_strength_u8: (tex_strength_diff
+                || custom_texture.is_some()
+                || custom_texture_ref.is_some())
+            .then(|| encode_u8_unit(eff_preset.texture_strength)),
+            texture_scale_q: tex_scale_diff.then(|| {
+                (eff_preset.texture_scale.clamp(0.1, 16.0) * 10.0)
+                    .round()
+                    .clamp(1.0, 255.0) as u8
             }),
             tilt_size_u8: ((self.brush_tilt_size - base.tilt_size).abs() > 1e-3)
                 .then(|| encode_u8_two(self.brush_tilt_size)),
@@ -17627,9 +19007,15 @@ impl StudioController {
             secondary_color_linear: color_dynamics_active
                 .then(|| self.working_color_from_srgb(self.secondary_color)),
             custom_primary_tip,
+            custom_primary_tip_ref,
             custom_dual_tip,
+            custom_dual_tip_ref,
+            custom_texture,
+            custom_texture_ref,
+            texture_scale: tex_scale_diff.then(|| eff_preset.texture_scale.clamp(0.1, 16.0)),
             seed: (brush_seed != base.seed).then_some(brush_seed),
-            binary_mode: (self.tool == ActiveTool::BinaryPen).then_some(true),
+            binary_mode: (self.tool == ActiveTool::BinaryPen || self.brush_binary_mode)
+                .then_some(true),
             ..Default::default()
         }
     }
@@ -17929,7 +19315,11 @@ impl StudioController {
             radius_px: self.brush_radius,
             color_srgb: self.color,
             color_linear: Some(self.working_color_from_srgb(self.color)),
-            is_binary: self.tool == ActiveTool::BinaryPen || preset.id == "binary",
+            is_binary: self.tool == ActiveTool::BinaryPen
+                || self.brush_binary_mode
+                || preset.binary_mode
+                || preset.id == "binary"
+                || preset.id == "binary_pen",
             has_pencil_texture: self.brush_texture != BrushTextureKind::None
                 && self.brush_texture_strength > 0.01,
             hardness: self.brush_hardness,
@@ -19399,7 +20789,7 @@ impl StudioController {
             KeyCommand::NewRasterLayer => StudioAction::AddRasterLayer,
             KeyCommand::DuplicateLayer => StudioAction::DuplicateLayer(self.active_layer),
             KeyCommand::MergeLayerDown => StudioAction::MergeLayerDown(self.active_layer),
-            KeyCommand::ClearActiveLayer => StudioAction::ClearLayer(self.active_layer),
+            KeyCommand::ClearActiveLayer => StudioAction::ClearActiveLayerOrSelection,
             KeyCommand::NewDocument => StudioAction::NewDocumentTab {
                 width: self.canvas_w,
                 height: self.canvas_h,
@@ -19425,7 +20815,9 @@ impl StudioController {
             KeyCommand::ToggleTransparentColor => StudioAction::ToggleTransparentColor,
             KeyCommand::BrushSizeDown => {
                 let r = self.brush_radius;
-                let step = if r <= 10.0 {
+                let step = if r <= 2.0 {
+                    0.5
+                } else if r <= 10.0 {
                     1.0
                 } else if r <= 30.0 {
                     2.0
@@ -19434,11 +20826,13 @@ impl StudioController {
                 } else {
                     10.0
                 };
-                StudioAction::SetRadius((r - step).max(1.0))
+                StudioAction::SetRadius((r - step).max(0.5))
             }
             KeyCommand::BrushSizeUp => {
                 let r = self.brush_radius;
-                let step = if r < 10.0 {
+                let step = if r < 2.0 {
+                    0.5
+                } else if r < 10.0 {
                     1.0
                 } else if r < 30.0 {
                     2.0
@@ -19461,10 +20855,10 @@ impl StudioController {
             KeyCommand::InvertColors => StudioAction::ApplyInvertColors,
             KeyCommand::FreeTransform => StudioAction::BeginFreeTransform,
             KeyCommand::ConfirmModal => {
-                if !self.active_vector_curve.is_empty() {
-                    StudioAction::CommitActiveVectorCurve
-                } else if self.free_transform.is_some() {
+                if self.free_transform.is_some() {
                     StudioAction::CommitFreeTransform
+                } else if !self.active_vector_curve.is_empty() {
+                    StudioAction::CommitActiveVectorCurve
                 } else {
                     StudioAction::ProposalAccept
                 }
@@ -19472,10 +20866,10 @@ impl StudioController {
             KeyCommand::CancelModal => {
                 if self.active_selection_drag.is_some() {
                     StudioAction::CancelSelectionDrag
-                } else if !self.active_vector_curve.is_empty() {
-                    StudioAction::CancelActiveVectorCurve
                 } else if self.free_transform.is_some() {
                     StudioAction::CancelFreeTransform
+                } else if !self.active_vector_curve.is_empty() {
+                    StudioAction::CancelActiveVectorCurve
                 } else if self.active_proposal_id.is_some() {
                     StudioAction::ProposalReject
                 } else if self.active_popover != ActivePopover::None {
@@ -19510,8 +20904,32 @@ impl StudioController {
         let Some(cmd) = self.keymap.resolve(chord) else {
             return false;
         };
-        if !cmd.is_tool_switch() || chord.cmd_or_ctrl || chord.alt || self.text_edit.is_some() {
+        let supports_spring = cmd.is_tool_switch() || cmd == KeyCommand::ToggleTransparentColor;
+        if !supports_spring || chord.cmd_or_ctrl || chord.alt || self.text_edit.is_some() {
             self.execute_key_command(cmd, viewport_w, viewport_h);
+            return true;
+        }
+
+        if cmd == KeyCommand::ToggleTransparentColor {
+            if self
+                .spring_loaded_transparent
+                .as_ref()
+                .is_some_and(|state| state.key_code == chord.code && !state.revert_on_stroke_end)
+            {
+                return true;
+            }
+            let previous_transparent = self.transparent_erase_mode;
+            self.execute_key_command(cmd, viewport_w, viewport_h);
+            if self.transparent_erase_mode != previous_transparent {
+                self.spring_loaded_transparent = Some(SpringLoadedTransparentState {
+                    key_code: chord.code,
+                    previous_transparent,
+                    spring_transparent: self.transparent_erase_mode,
+                    pressed_at_ms: timestamp_ms,
+                    used_on_canvas: false,
+                    revert_on_stroke_end: false,
+                });
+            }
             return true;
         }
 
@@ -19541,25 +20959,35 @@ impl StudioController {
         true
     }
 
-    /// Handles release of the physical tool key. Returns whether the visible tool changed.
+    /// Handles release of the physical tool key. Returns whether the visible tool/mode changed.
     pub fn handle_key_up_code(&mut self, code: KeyCodeName, timestamp_ms: u64) -> bool {
-        let Some(state) = &self.spring_loaded_tool else {
-            return false;
-        };
-        if state.key_code != code {
-            return false;
+        let mut changed = false;
+        if let Some(state) = &self.spring_loaded_tool {
+            if state.key_code == code {
+                if !state.used_on_canvas
+                    && timestamp_ms.saturating_sub(state.pressed_at_ms) < SPRING_LOAD_HOLD_MS
+                {
+                    self.spring_loaded_tool = None;
+                } else {
+                    changed |= self.release_spring_tool_only();
+                }
+            }
         }
-        if !state.used_on_canvas
-            && timestamp_ms.saturating_sub(state.pressed_at_ms) < SPRING_LOAD_HOLD_MS
-        {
-            self.spring_loaded_tool = None;
-            return false;
+        if let Some(state) = &self.spring_loaded_transparent {
+            if state.key_code == code {
+                if !state.used_on_canvas
+                    && timestamp_ms.saturating_sub(state.pressed_at_ms) < SPRING_LOAD_HOLD_MS
+                {
+                    self.spring_loaded_transparent = None;
+                } else {
+                    changed |= self.release_spring_transparent_only();
+                }
+            }
         }
-        self.release_spring_tool()
+        changed
     }
 
-    /// Releases a temporary tool on key-up or focus loss, deferring a switch during a stroke.
-    pub fn release_spring_tool(&mut self) -> bool {
+    fn release_spring_tool_only(&mut self) -> bool {
         let Some(state) = &mut self.spring_loaded_tool else {
             return false;
         };
@@ -19580,6 +21008,33 @@ impl StudioController {
             .previous_custom_preset
             .filter(|id| self.custom_presets.iter().any(|preset| preset.id == *id));
         true
+    }
+
+    fn release_spring_transparent_only(&mut self) -> bool {
+        let Some(state) = &mut self.spring_loaded_transparent else {
+            return false;
+        };
+        if self.transparent_erase_mode != state.spring_transparent {
+            self.spring_loaded_transparent = None;
+            return false;
+        }
+        if self.drawing_active {
+            state.revert_on_stroke_end = true;
+            return false;
+        }
+        let state = self
+            .spring_loaded_transparent
+            .take()
+            .expect("active temporary transparent toggle");
+        self.transparent_erase_mode = state.previous_transparent;
+        true
+    }
+
+    /// Releases any temporary tool or transparent-erase state on key-up or focus loss.
+    pub fn release_spring_tool(&mut self) -> bool {
+        let mut changed = self.release_spring_tool_only();
+        changed |= self.release_spring_transparent_only();
+        changed
     }
 
     fn lasso_fill_target(&mut self) -> Option<DocumentSnapshot> {
@@ -20811,17 +22266,9 @@ impl StudioController {
                                     let pts: Vec<VectorPoint> = st
                                         .points
                                         .iter()
+                                        .copied()
                                         .map(|pt| {
-                                            let [nx, ny] =
-                                                ft.source_doc_to_transformed_doc(pt.x, pt.y);
-                                            VectorPoint {
-                                                x: nx,
-                                                y: ny,
-                                                pressure: pt.pressure,
-                                                tilt_x: pt.tilt_x,
-                                                tilt_y: pt.tilt_y,
-                                                corner: pt.corner,
-                                            }
+                                            pt.map_xy(|x, y| ft.source_doc_to_transformed_doc(x, y))
                                         })
                                         .collect();
                                     let transformed = VectorStroke {
@@ -22250,31 +23697,7 @@ impl StudioController {
                 ));
             }
         };
-        let canonical_session = resolve_canonical_project_path(&self.autosave_session_path)
-            .unwrap_or_else(|_| self.autosave_session_path.clone());
-        let canonical_legacy_autosave = resolve_canonical_project_path(&autosave_project_path())
-            .unwrap_or_else(|_| autosave_project_path());
-        let canonical_autosave_dir = resolve_canonical_project_path(&self.effective_autosave_dir())
-            .unwrap_or_else(|_| self.effective_autosave_dir());
-        let canonical_restored = self
-            .restored_recovery_path
-            .as_deref()
-            .map(|p| resolve_canonical_project_path(p).unwrap_or_else(|_| p.to_path_buf()));
-        let io_identity = canonical_file_identity(&io_path).ok();
-        let is_recovery_identity = |candidate: &Path| -> bool {
-            io_identity.is_some() && canonical_file_identity(candidate).ok() == io_identity
-        };
-        if io_path == canonical_session
-            || io_path == canonical_legacy_autosave
-            || io_path.starts_with(&canonical_autosave_dir)
-            || canonical_restored.as_deref() == Some(io_path.as_path())
-            || is_recovery_identity(&self.autosave_session_path)
-            || is_recovery_identity(&autosave_project_path())
-            || self
-                .restored_recovery_path
-                .as_deref()
-                .is_some_and(is_recovery_identity)
-        {
+        if self.is_internal_autosave_path(&io_path) {
             cleanup_reserved_empty_file(&io_path, owned_empty_reservation.as_ref());
             return Err(loc
                 .pick(
@@ -22318,7 +23741,8 @@ impl StudioController {
                 } else {
                     match &self.last_loaded_file_fingerprint {
                         Some((loaded_path, fp)) if *loaded_path == io_path => Some(*fp),
-                        _ => None,
+                        // A different destination can only be created, never overwritten.
+                        _ => Some(None),
                     }
                 }
             }
@@ -22388,6 +23812,7 @@ impl StudioController {
                 }
                 self.last_saved_commit_id = pending.saved_commit_id;
                 if self.router.store().head_commit_id("main").ok() == pending.saved_commit_id {
+                    self.invalidate_autosaves([self.autosave_session_path.clone()]);
                     self.last_autosave_commit_id = pending.saved_commit_id;
                     remove_tab_autosave_files(
                         &self.autosave_session_path,
@@ -22819,13 +24244,38 @@ impl StudioController {
         self.load_project_from_open_db(path, io_path, db, viewport, open_in_new_tab);
     }
 
+    fn format_psd_export_warnings(&self, snap: &DocumentSnapshot) -> Vec<String> {
+        inspect_psd_export_warnings(snap)
+            .into_iter()
+            .map(|w| self.format_psd_warning_line(&w))
+            .collect()
+    }
+
+    fn format_psd_warning_line(&self, w: &PsdExportWarning) -> String {
+        if matches!(self.locale, Locale::ZhCn) {
+            if w.hidden_child_count > 0 {
+                format!(
+                    "图层组「{}」含水彩边缘或画纸质感，导出 PSD 时将合并为单层栅格（{} 个隐藏子图层不会保留）。",
+                    w.layer_name, w.hidden_child_count
+                )
+            } else {
+                format!(
+                    "图层组「{}」含水彩边缘或画纸质感，导出 PSD 时将合并为单层栅格（组内子图层无法保留独立编辑）。",
+                    w.layer_name
+                )
+            }
+        } else {
+            w.message.clone()
+        }
+    }
+
     fn export_psd_to_path_action(&mut self, path: &Path) {
         self.commit_text_edit();
         let loc = self.locale;
         if let Ok(snap) = self.router.store().snapshot("main") {
             match export_psd_to_path(&snap, self.router.store().pool(), path) {
                 Ok(st) => {
-                    self.status_message = format!(
+                    let mut status = format!(
                         "{}: {} ({} {}, {:.1} KB)",
                         loc.pick("已导出 PSD", "Exported PSD"),
                         path.display(),
@@ -22833,6 +24283,42 @@ impl StudioController {
                         loc.pick("图层", "layers"),
                         (st.bytes_written as f64) / 1024.0
                     );
+                    if !st.warnings.is_empty() {
+                        let names: Vec<&str> =
+                            st.warnings.iter().map(|w| w.layer_name.as_str()).collect();
+                        let hidden_total: usize =
+                            st.warnings.iter().map(|w| w.hidden_child_count).sum();
+                        let warn_suffix = if matches!(loc, Locale::ZhCn) {
+                            if hidden_total > 0 {
+                                format!(
+                                    " · 警告：已将 {} 个特效组（{}）合并为单层，省略 {} 个隐藏子图层",
+                                    st.warnings.len(),
+                                    names.join("、"),
+                                    hidden_total
+                                )
+                            } else {
+                                format!(
+                                    " · 警告：已将 {} 个特效组（{}）合并为单层栅格",
+                                    st.warnings.len(),
+                                    names.join("、")
+                                )
+                            }
+                        } else if hidden_total > 0 {
+                            format!(
+                                " · Warning: flattened {} effect group(s) ({}) into single raster layer(s), omitting {hidden_total} hidden child layer(s)",
+                                st.warnings.len(),
+                                names.join(", ")
+                            )
+                        } else {
+                            format!(
+                                " · Warning: flattened {} effect group(s) ({}) into single raster layer(s)",
+                                st.warnings.len(),
+                                names.join(", ")
+                            )
+                        };
+                        status.push_str(&warn_suffix);
+                    }
+                    self.status_message = status;
                 }
                 Err(e) => {
                     self.status_message =
@@ -22867,10 +24353,7 @@ impl StudioController {
                 viewport[1],
             );
         }
-        let top_id = snap
-            .node(snap.root_id)
-            .and_then(|r| r.children.last().copied())
-            .unwrap_or(NodeId(1));
+        let top_id = default_active_layer_for_snapshot(&snap);
         self.clear_fill_spread();
         *self.router.store_mut() = loaded;
         self.timelapse.clear();
@@ -23322,6 +24805,8 @@ impl StudioController {
         }
         self.clear_filter_preview();
         self.clear_fill_spread();
+        self.clear_live_cpu_stroke_buffers();
+        self.invalidate_autosaves([self.autosave_session_path.clone()]);
         remove_tab_autosave_files(
             &self.autosave_session_path,
             &mut self.restored_recovery_path,
@@ -23488,9 +24973,7 @@ impl StudioController {
                     x,
                     y,
                     pressure: 1.0,
-                    tilt_x: 0.0,
-                    tilt_y: 0.0,
-                    corner: false,
+                    ..Default::default()
                 });
                 [mp.x, mp.y]
             };
@@ -23511,8 +24994,12 @@ impl StudioController {
                         let new_s: Vec<VectorStroke> = old_s
                             .iter()
                             .map(|st| {
-                                let pts: Vec<VectorPoint> =
-                                    st.points.iter().copied().map(&map_vector_pt).collect();
+                                let pts: Vec<VectorPoint> = st
+                                    .points
+                                    .iter()
+                                    .copied()
+                                    .map(|pt| pt.map_xy(&map_xy))
+                                    .collect();
                                 VectorStroke {
                                     id: st.id,
                                     brush_preset_id: st.brush_preset_id.clone(),
@@ -24140,14 +25627,15 @@ impl StudioController {
         let pts = std::mem::take(&mut self.active_vector_curve);
         let sid = self.router.store_mut().alloc_stroke_id();
         let is_line = self.tool == ActiveTool::VectorLine || pts.iter().all(|p| p.corner);
-        let preset_id = self.current_preset().id;
+        let preset_id = self.active_vector_preset_id();
         let style = self.active_vector_stroke_style(&preset_id);
+        let opacity = self.active_vector_stroke_opacity(&preset_id);
         let stroke = VectorStroke {
             id: sid,
             brush_preset_id: preset_id,
             color: self.working_color_from_srgb(self.color),
             width: self.brush_radius * 2.0,
-            opacity: None,
+            opacity,
             style,
             points: Arc::new(pts),
         };
@@ -24158,6 +25646,8 @@ impl StudioController {
         };
         self.selected_vector_strokes.clear();
         self.selected_vector_strokes.insert(sid);
+        self.selected_vector_anchor = None;
+        self.selected_vector_layer = Some(self.active_layer);
         self.commit_vector_stroke_add(stroke, label);
     }
 
@@ -24238,16 +25728,1330 @@ impl StudioController {
         }
     }
 
+    fn clear_vector_selection(&mut self) {
+        self.selected_vector_strokes.clear();
+        self.selected_vector_anchor = None;
+        self.selected_vector_layer = None;
+        self.active_vector_edit_drag = None;
+    }
+
+    fn switch_active_layer(&mut self, next_id: NodeId) {
+        if self.active_layer != next_id {
+            self.active_layer = next_id;
+            self.clear_vector_selection();
+            self.active_vector_curve.clear();
+        }
+    }
+
     fn select_vector_stroke(&mut self, stroke_id: u64, additive: bool) {
+        if self.selected_vector_layer != Some(self.active_layer) {
+            self.selected_vector_strokes.clear();
+            self.selected_vector_anchor = None;
+        }
         if !additive {
             self.selected_vector_strokes.clear();
             self.selected_vector_strokes.insert(stroke_id);
         } else if !self.selected_vector_strokes.remove(&stroke_id) {
             self.selected_vector_strokes.insert(stroke_id);
         }
+        if self.selected_vector_strokes.is_empty() && self.selected_vector_anchor.is_none() {
+            self.selected_vector_layer = None;
+        } else {
+            self.selected_vector_layer = Some(self.active_layer);
+        }
+    }
+
+    fn delete_selected_vector_strokes(&mut self) {
+        let target_ids = self.target_vector_stroke_ids();
+        if target_ids.is_empty() {
+            return;
+        }
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return;
+        };
+        let Some(node) = snap.node(self.active_layer) else {
+            return;
+        };
+        let NodeContent::Vector { strokes, .. } = &node.content else {
+            return;
+        };
+        let target_set: HashSet<u64> = target_ids.into_iter().collect();
+        let ops: Vec<VectorOp> = strokes
+            .iter()
+            .filter(|s| target_set.contains(&s.id))
+            .map(|s| VectorOp::RemoveStroke { stroke_id: s.id })
+            .collect();
+        if ops.is_empty() {
+            return;
+        }
+        let remaining: Vec<VectorStroke> = strokes
+            .iter()
+            .filter(|s| !target_set.contains(&s.id))
+            .cloned()
+            .collect();
+        let count = ops.len();
+        if self.commit_vector_layer_mutation(
+            ops,
+            remaining,
+            self.locale
+                .pick("删除选中矢量路径", "Delete Vector Strokes"),
+        ) {
+            self.clear_vector_selection();
+            self.status_message = format!(
+                "{} ({count})",
+                self.locale
+                    .pick("已删除选中矢量路径", "Deleted vector strokes")
+            );
+        }
+    }
+
+    fn begin_drag_fill_at(&mut self, doc_x: f32, doc_y: f32) {
+        if !self.active_layer_is_visible() {
+            self.status_message = self
+                .locale
+                .pick("当前图层已隐藏，无法填充", "Active layer is hidden")
+                .to_owned();
+            return;
+        }
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return;
+        };
+        let Some(node) = snap.node(self.active_layer) else {
+            return;
+        };
+        if node.locked {
+            self.status_message = self.locale.pick("图层已锁定", "Layer is locked").to_owned();
+            return;
+        }
+        if !matches!(node.content, NodeContent::Raster { .. })
+            || self.editing_mask_layer == Some(self.active_layer)
+        {
+            return;
+        }
+        if self.active_fill_spread.is_some() {
+            self.clear_fill_spread();
+            let _ = self.sync_committed_cache_full();
+        }
+        let ref_layers = self.resolve_reference_layers(&snap, self.fill_sample_mode);
+        let ref_layer_u64s: Vec<u64> = ref_layers.iter().map(|id| id.0).collect();
+        let captured_color = self.color;
+        let fill_color = self.working_color_from_srgb(captured_color);
+        let base_commit_id = self.router.store().head_commit_id("main").ok();
+        self.smudge_tiles.clear();
+        self.smudge_touched.clear();
+        self.smudge_dirty = false;
+        self.active_drag_fill = Some(ActiveDragFillState {
+            sample_mode: self.fill_sample_mode,
+            base_commit_id,
+            captured_color,
+            layer_id: self.active_layer,
+            ref_layers,
+            ref_layer_u64s,
+            fill_color,
+            tolerance: self.fill_tolerance,
+            close_gap_px: self.fill_close_gap_px,
+            expand_px: self.fill_expand_px,
+            lock_alpha: node.lock_alpha,
+            drag_source_color: None,
+            start_doc: [doc_x, doc_y],
+            drag_started: false,
+            pending_initial_dirty_rects: Vec::new(),
+            last_doc: [doc_x, doc_y],
+            seed_points: Vec::new(),
+            filled_pixel_count: 0,
+            region_count: 0,
+            initial_spread: None,
+            initial_effective_roi: None,
+            did_drag_multi: false,
+            live_flushed: false,
+            has_fractional_selection: false,
+            eval_fill_calls: 0,
+            filled_tiles_bits: HashMap::new(),
+            evaluated_tiles_bits: HashMap::new(),
+            filled_coverage_tiles: HashMap::new(),
+            filled_min_x: u32::MAX,
+            filled_min_y: u32::MAX,
+            filled_max_x: 0,
+            filled_max_y: 0,
+            cached_static_ref: None,
+        });
+        self.drawing_active = true;
+        if doc_x.is_finite() && doc_y.is_finite() && doc_x >= 0.0 && doc_y >= 0.0 {
+            let seed_x = doc_x.floor() as u32;
+            let seed_y = doc_y.floor() as u32;
+            if seed_x < self.canvas_w && seed_y < self.canvas_h {
+                self.apply_drag_fill_seeds(&[(seed_x, seed_y)], true);
+            }
+        }
+    }
+
+    fn apply_drag_fill_seeds(&mut self, seeds: &[(u32, u32)], is_initial: bool) -> bool {
+        let mut remaining: Vec<(u32, u32)> = Vec::with_capacity(seeds.len());
+        let mut dedup: HashSet<(u32, u32)> = HashSet::with_capacity(seeds.len());
+        for &(sx, sy) in seeds {
+            if sx >= self.canvas_w || sy >= self.canvas_h {
+                continue;
+            }
+            if !is_initial
+                && !self.selection.is_empty()
+                && self.selection.alpha_at(sx as i32, sy as i32) <= 0.0
+            {
+                continue;
+            }
+            if !is_initial
+                && self
+                    .active_drag_fill
+                    .as_ref()
+                    .is_some_and(|s| s.is_evaluated(sx, sy))
+            {
+                continue;
+            }
+            if dedup.insert((sx, sy)) {
+                remaining.push((sx, sy));
+            }
+        }
+        if remaining.is_empty() {
+            return false;
+        }
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return false;
+        };
+        let Some(mut state) = self.active_drag_fill.take() else {
+            return false;
+        };
+        let Some(target_node) = snap.node(state.layer_id) else {
+            self.active_drag_fill = Some(state);
+            return false;
+        };
+        let Some(existing_tiles) = target_node.tiles() else {
+            self.active_drag_fill = Some(state);
+            return false;
+        };
+
+        let is_all_visible = state.sample_mode == SampleSourceMode::AllVisible;
+        let pool = self.router.store().pool();
+        let tol_u8 = (state.tolerance.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let tol_i32 = i32::from(tol_u8);
+
+        // Pre-filter drag seeds against a tight bounding probe ROI before resolving a full
+        // working ROI so dragging across walls stays O(pointer-move bbox).
+        if !is_initial {
+            if let Some(src_col) = state.drag_source_color {
+                let mut min_x = u32::MAX;
+                let mut min_y = u32::MAX;
+                let mut max_x = 0u32;
+                let mut max_y = 0u32;
+                for &(sx, sy) in &remaining {
+                    min_x = min_x.min(sx);
+                    min_y = min_y.min(sy);
+                    max_x = max_x.max(sx);
+                    max_y = max_y.max(sy);
+                }
+                let pw = max_x - min_x + 1;
+                let ph = max_y - min_y + 1;
+                if u64::from(pw) * u64::from(ph) <= 262_144 {
+                    let probe_roi = RectU32::new(min_x, min_y, pw, ph);
+                    let probe_matches = |px: [u8; 4]| max_channel_diff_u8(px, src_col) <= tol_i32;
+                    let cache_covers_probe =
+                        state.cached_static_ref.as_ref().is_some_and(|(cr, _)| {
+                            probe_roi.x >= cr.x
+                                && probe_roi.y >= cr.y
+                                && probe_roi.x + probe_roi.width <= cr.x + cr.width
+                                && probe_roi.y + probe_roi.height <= cr.y + cr.height
+                        });
+                    if cache_covers_probe {
+                        let (cr, ref cbuf) = *state.cached_static_ref.as_ref().expect("cached");
+                        let cw = cr.width as usize;
+                        remaining.retain(|&(sx, sy)| {
+                            let clx = (sx - cr.x) as usize;
+                            let cly = (sy - cr.y) as usize;
+                            probe_matches(cbuf[cly * cw + clx])
+                        });
+                    } else if is_all_visible {
+                        let flat = composite_roi(&snap, pool, probe_roi);
+                        let pslice = flat.as_chunks::<4>().0;
+                        if pslice.len() == (pw as usize) * (ph as usize) {
+                            let pwu = pw as usize;
+                            remaining.retain(|&(sx, sy)| {
+                                let lx = (sx - min_x) as usize;
+                                let ly = (sy - min_y) as usize;
+                                probe_matches(pslice[ly * pwu + lx])
+                            });
+                        }
+                    } else {
+                        let ref_ids = if state.ref_layers.is_empty() {
+                            vec![state.layer_id]
+                        } else {
+                            state.ref_layers.clone()
+                        };
+                        let sampled = sample_reference_rgba(&snap, pool, &ref_ids, probe_roi);
+                        if sampled.len() == (pw as usize) * (ph as usize) {
+                            let pwu = pw as usize;
+                            remaining.retain(|&(sx, sy)| {
+                                let lx = (sx - min_x) as usize;
+                                let ly = (sy - min_y) as usize;
+                                probe_matches(sampled[ly * pwu + lx])
+                            });
+                        }
+                    }
+                    if remaining.is_empty() {
+                        self.active_drag_fill = Some(state);
+                        return false;
+                    }
+                }
+            }
+        }
+
+        let mut total_region_filled = 0usize;
+        let mut all_dirty_coords = HashSet::new();
+        let mut initial_spread_out = None;
+        let mut initial_roi_out = None;
+
+        while !remaining.is_empty() {
+            let Some(roi) = resolve_working_roi(self.canvas_w, self.canvas_h, &remaining, None)
+            else {
+                break;
+            };
+            let w = roi.width as usize;
+            let h = roi.height as usize;
+
+            let Some(sample_roi) = resolve_contracted_sample_roi(
+                self.canvas_w,
+                self.canvas_h,
+                roi,
+                state.expand_px,
+                state.close_gap_px,
+                false,
+            ) else {
+                break;
+            };
+            let sw = sample_roi.width as usize;
+            let sh = sample_roi.height as usize;
+            let off_x = (roi.x - sample_roi.x) as usize;
+            let off_y = (roi.y - sample_roi.y) as usize;
+
+            let mut in_roi: Vec<(u32, u32)> = Vec::new();
+            let mut outside_roi: Vec<(u32, u32)> = Vec::new();
+            for &(sx, sy) in &remaining {
+                if sx >= roi.x && sy >= roi.y && sx < roi.x + roi.width && sy < roi.y + roi.height {
+                    in_roi.push((sx, sy));
+                } else {
+                    outside_roi.push((sx, sy));
+                }
+            }
+            remaining = outside_roi;
+            if in_roi.is_empty() {
+                break;
+            }
+
+            let need_resample = state
+                .cached_static_ref
+                .as_ref()
+                .is_none_or(|(cached_roi, _)| *cached_roi != sample_roi);
+            if need_resample {
+                let sampled = if is_all_visible {
+                    let flat = composite_roi(&snap, pool, sample_roi);
+                    let chunks: Vec<[u8; 4]> = flat.as_chunks::<4>().0.to_vec();
+                    if chunks.len() != sw * sh {
+                        continue;
+                    }
+                    chunks
+                } else {
+                    let ref_ids = if state.ref_layers.is_empty() {
+                        vec![state.layer_id]
+                    } else {
+                        state.ref_layers.clone()
+                    };
+                    let sampled = sample_reference_rgba(&snap, pool, &ref_ids, sample_roi);
+                    if sampled.len() != sw * sh {
+                        continue;
+                    }
+                    sampled
+                };
+                state.cached_static_ref = Some((sample_roi, sampled));
+            }
+            let ref_rgba: &[[u8; 4]] = &state
+                .cached_static_ref
+                .as_ref()
+                .expect("static ref cached")
+                .1;
+
+            let mut batch_global_seeds: Vec<(u32, u32)> = Vec::new();
+            let mut batch_local_seeds: Vec<(usize, usize)> = Vec::new();
+            let mut batch_sample_seeds: Vec<(usize, usize)> = Vec::new();
+            for &(sx, sy) in &in_roi {
+                let lx = (sx - roi.x) as usize;
+                let ly = (sy - roi.y) as usize;
+                if lx >= w || ly >= h {
+                    continue;
+                }
+                let slx = lx + off_x;
+                let sly = ly + off_y;
+                if is_initial && state.drag_source_color.is_none() {
+                    state.drag_source_color = Some(ref_rgba[sly * sw + slx]);
+                }
+                if !is_initial {
+                    if state.is_evaluated(sx, sy) {
+                        continue;
+                    }
+                    if let Some(src_col) = state.drag_source_color {
+                        if max_channel_diff_u8(ref_rgba[sly * sw + slx], src_col) > tol_i32 {
+                            continue;
+                        }
+                    }
+                }
+                batch_global_seeds.push((sx, sy));
+                batch_local_seeds.push((lx, ly));
+                batch_sample_seeds.push((slx, sly));
+            }
+            if batch_local_seeds.is_empty() {
+                continue;
+            }
+
+            state.eval_fill_calls += 1;
+            let mut mask_res = compute_flood_fill_mask_rgba_in_bounds_with_reference_color(
+                ref_rgba,
+                sw,
+                sh,
+                &batch_sample_seeds,
+                tol_u8,
+                state.close_gap_px,
+                state.expand_px,
+                // Initial fills supply a single seed and drag seeds have already been strictly
+                // matched to `drag_source_color`, so never drop multi-seed transparent matches.
+                false,
+                (off_x, off_y, off_x + w, off_y + h),
+                state.drag_source_color,
+            );
+            if sample_roi != roi {
+                let crop_plane = |src: &[bool]| -> Vec<bool> {
+                    let mut out = vec![false; w * h];
+                    for rly in 0..h {
+                        let start = (rly + off_y) * sw + off_x;
+                        out[rly * w..(rly + 1) * w].copy_from_slice(&src[start..start + w]);
+                    }
+                    out
+                };
+                mask_res.filled = crop_plane(&mask_res.filled);
+                if let Some(raw_src) = mask_res.source_filled.take() {
+                    mask_res.source_filled = Some(crop_plane(&raw_src));
+                }
+            }
+
+            for &(sx, sy) in &batch_global_seeds {
+                state.mark_evaluated(sx, sy);
+            }
+            let flood_mask = mask_res
+                .source_filled
+                .as_deref()
+                .unwrap_or(&mask_res.filled);
+            for (idx, &was_flooded) in flood_mask.iter().enumerate() {
+                if was_flooded {
+                    let doc_x = roi.x + (idx % w) as u32;
+                    let doc_y = roi.y + (idx / w) as u32;
+                    state.mark_evaluated(doc_x, doc_y);
+                }
+            }
+
+            if is_initial && !self.selection.is_empty() {
+                for rly in 0..h {
+                    let doc_y = (roi.y + rly as u32) as i32;
+                    for rlx in 0..w {
+                        let doc_x = (roi.x + rlx as u32) as i32;
+                        let idx = rly * w + rlx;
+                        if mask_res.filled[idx] && self.selection.alpha_at(doc_x, doc_y) <= 0.0 {
+                            mask_res.filled[idx] = false;
+                        }
+                    }
+                }
+            }
+
+            let mut batch_filled = 0usize;
+            for (idx, &is_f) in mask_res.filled.iter().enumerate() {
+                if !is_f {
+                    continue;
+                }
+                let doc_x = roi.x + (idx % w) as u32;
+                let doc_y = roi.y + (idx / w) as u32;
+                let sel_a = if self.selection.is_empty() {
+                    1.0
+                } else {
+                    self.selection.alpha_at(doc_x as i32, doc_y as i32)
+                };
+                if sel_a <= 0.0 {
+                    continue;
+                }
+                if !state.mark_filled(doc_x, doc_y) {
+                    continue;
+                }
+                if self.timelapse_enabled {
+                    state.record_coverage(doc_x, doc_y, sel_a);
+                }
+                batch_filled += 1;
+                let coord = TileCoord::from_pixel(doc_x as i32, doc_y as i32);
+                all_dirty_coords.insert(coord);
+                self.smudge_touched.insert(coord);
+                let buf = self.smudge_tiles.entry(coord).or_insert_with(|| {
+                    existing_tiles
+                        .get(&coord)
+                        .and_then(|tid| pool.get(*tid))
+                        .map(|arc_buf| (*arc_buf).clone())
+                        .unwrap_or_default()
+                });
+                let (ox, oy) = coord.pixel_origin();
+                let tlx = (doc_x as i32 - ox) as u32;
+                let tly = (doc_y as i32 - oy) as u32;
+                let mut col = state.fill_color;
+                col[3] *= sel_a;
+                buf.blend_pixel_over(tlx, tly, col, state.lock_alpha);
+            }
+
+            if batch_filled > 0 {
+                let mut prev_filled_seed: Option<(u32, u32)> = None;
+                let mut pushed_any = false;
+                for (&(sx, sy), &(lx, ly)) in
+                    batch_global_seeds.iter().zip(batch_local_seeds.iter())
+                {
+                    let idx = ly * w + lx;
+                    if idx < mask_res.filled.len() && mask_res.filled[idx] {
+                        let adjacent_to_prev = prev_filled_seed
+                            .is_some_and(|(px, py)| px.abs_diff(sx) + py.abs_diff(sy) <= 1);
+                        if !adjacent_to_prev {
+                            state.seed_points.push((sx, sy));
+                            pushed_any = true;
+                        }
+                        prev_filled_seed = Some((sx, sy));
+                    } else {
+                        prev_filled_seed = None;
+                    }
+                }
+                if !pushed_any {
+                    if let Some((first_idx, _)) =
+                        mask_res.filled.iter().enumerate().find(|(_, v)| **v)
+                    {
+                        state.seed_points.push((
+                            roi.x + (first_idx % w) as u32,
+                            roi.y + (first_idx / w) as u32,
+                        ));
+                    }
+                }
+
+                total_region_filled += batch_filled;
+                if is_initial && initial_spread_out.is_none() {
+                    let mut wave_seeds = Vec::new();
+                    let (lx, ly) = batch_local_seeds[0];
+                    if lx < w && ly < h && mask_res.filled[ly * w + lx] {
+                        wave_seeds.push((lx, ly));
+                    } else if let Some((first_idx, _)) =
+                        mask_res.filled.iter().enumerate().find(|(_, v)| **v)
+                    {
+                        wave_seeds.push((first_idx % w, first_idx / w));
+                    }
+                    initial_spread_out =
+                        compute_fill_spread_field(&mask_res.filled, roi, &wave_seeds);
+                    initial_roi_out = Some(roi);
+                }
+            }
+        }
+
+        if total_region_filled > 0 {
+            state.region_count += 1;
+            state.filled_pixel_count += total_region_filled;
+            if is_initial {
+                state.initial_spread = initial_spread_out;
+                state.initial_effective_roi = initial_roi_out;
+            } else if state.region_count > 1 {
+                state.did_drag_multi = true;
+                state.initial_spread = None;
+            }
+
+            let fringe_margin = watercolor_fringe_margin(&snap, state.layer_id);
+            let mut batch_rects = Vec::with_capacity(all_dirty_coords.len());
+            for coord in all_dirty_coords {
+                let (ox, oy) = coord.pixel_origin();
+                let x0 = ox.max(0) as u32;
+                let y0 = oy.max(0) as u32;
+                let x1 = (ox + TILE_SIZE as i32).min(self.canvas_w as i32);
+                let y1 = (oy + TILE_SIZE as i32).min(self.canvas_h as i32);
+                if x1 > x0 as i32 && y1 > y0 as i32 {
+                    batch_rects.push(
+                        RectU32::new(x0, y0, (x1 - x0 as i32) as u32, (y1 - y0 as i32) as u32)
+                            .with_pixel_margin(fringe_margin, (self.canvas_w, self.canvas_h)),
+                    );
+                }
+            }
+            if is_initial && !state.drag_started {
+                state.pending_initial_dirty_rects.extend(batch_rects);
+            } else {
+                state.drag_started = true;
+                self.smudge_dirty = true;
+                for pending in std::mem::take(&mut state.pending_initial_dirty_rects) {
+                    self.accumulate_live_dirty(pending);
+                }
+                for rect in batch_rects {
+                    self.accumulate_live_dirty(rect);
+                }
+            }
+            self.active_drag_fill = Some(state);
+            true
+        } else {
+            self.active_drag_fill = Some(state);
+            false
+        }
+    }
+
+    fn build_selection_alpha_rle(
+        state: &ActiveDragFillState,
+        bounds: [u32; 4],
+    ) -> Option<Vec<[u32; 2]>> {
+        if !state.has_fractional_selection {
+            return None;
+        }
+        let [bx, by, bw, bh] = bounds;
+        let area = (bw as usize).checked_mul(bh as usize)?;
+        if area == 0 || area > 16_777_216 {
+            return None;
+        }
+        let bw_us = bw as usize;
+        let mut cov = vec![0u8; area];
+        for ly in 0..(bh as usize) {
+            let doc_y = by + ly as u32;
+            for lx in 0..(bw as usize) {
+                let doc_x = bx + lx as u32;
+                let a = state.recorded_coverage_u8(doc_x, doc_y);
+                if a > 0 {
+                    cov[ly * bw_us + lx] = a;
+                }
+            }
+        }
+        Some(encode_fill_alpha_rle(&cov))
+    }
+
+    fn encode_filled_region_rle(
+        state: &ActiveDragFillState,
+        bx: u32,
+        by: u32,
+        bw: u32,
+        bh: u32,
+    ) -> Option<RecordedFillChunk> {
+        if bw == 0 || bh == 0 || (bw as u64) * (bh as u64) > 16_777_216 {
+            return None;
+        }
+        let bw_us = bw as usize;
+        let bh_us = bh as usize;
+        let mut mask = vec![false; bw_us * bh_us];
+        for ly in 0..bh_us {
+            let doc_y = by + ly as u32;
+            for lx in 0..bw_us {
+                let doc_x = bx + lx as u32;
+                if state.is_filled(doc_x, doc_y) {
+                    mask[ly * bw_us + lx] = true;
+                }
+            }
+        }
+        let mut local_seeds: Vec<(usize, usize)> = state
+            .seed_points
+            .iter()
+            .filter(|&&(sx, sy)| sx >= bx && sy >= by && sx < bx + bw && sy < by + bh)
+            .map(|&(sx, sy)| ((sx - bx) as usize, (sy - by) as usize))
+            .filter(|&(lx, ly)| mask[ly * bw_us + lx])
+            .collect();
+        if local_seeds.is_empty() {
+            let (first_idx, _) = mask.iter().enumerate().find(|(_, &v)| v)?;
+            local_seeds.push((first_idx % bw_us, first_idx / bw_us));
+        }
+        let seeds: Vec<[u32; 2]> = local_seeds
+            .iter()
+            .map(|&(lx, ly)| [bx + lx as u32, by + ly as u32])
+            .collect();
+        let bounds = RectU32::new(bx, by, bw, bh);
+        let sp = compute_fill_spread_field(&mask, bounds, &local_seeds)?;
+        let rle = encode_fill_mask_rle(&sp);
+        let effective_roi = RectU32::new(rle.0[0], rle.0[1], rle.0[2], rle.0[3]);
+        let alpha_rle = Self::build_selection_alpha_rle(state, rle.0);
+        Some(RecordedFillChunk {
+            seeds,
+            effective_roi,
+            rle,
+            alpha_rle,
+        })
+    }
+
+    fn build_recorded_fill_chunks(state: &ActiveDragFillState) -> Vec<RecordedFillChunk> {
+        type TileBitsChunkMap<'a> = BTreeMap<(i32, i32), Vec<(TileCoord, &'a [u64])>>;
+
+        if state.filled_max_x < state.filled_min_x || state.filled_max_y < state.filled_min_y {
+            return Vec::new();
+        }
+        let bx = state.filled_min_x;
+        let by = state.filled_min_y;
+        let bw = state.filled_max_x - bx + 1;
+        let bh = state.filled_max_y - by + 1;
+        if (bw as u64) * (bh as u64) <= 16_777_216 {
+            return Self::encode_filled_region_rle(state, bx, by, bw, bh)
+                .into_iter()
+                .collect();
+        }
+
+        // Split large multi-region 8K drags into bounded 8x8 tile chunks (<= 2048x2048 each).
+        let mut by_chunk: TileBitsChunkMap<'_> = BTreeMap::new();
+        for (&coord, words) in &state.filled_tiles_bits {
+            if words.iter().any(|&w| w != 0) {
+                by_chunk
+                    .entry((coord.x.div_euclid(8), coord.y.div_euclid(8)))
+                    .or_default()
+                    .push((coord, words.as_slice()));
+            }
+        }
+        let mut chunks = Vec::new();
+        for (_, tiles) in by_chunk {
+            let mut min_x = u32::MAX;
+            let mut min_y = u32::MAX;
+            let mut max_x = 0u32;
+            let mut max_y = 0u32;
+            for (coord, words) in tiles {
+                let (ox, oy) = coord.pixel_origin();
+                for (word_idx, &word) in words.iter().enumerate() {
+                    let mut w = word;
+                    while w != 0 {
+                        let bit = w.trailing_zeros() as usize;
+                        w &= w - 1;
+                        let px_idx = (word_idx << 6) | bit;
+                        let doc_x = (ox + (px_idx % (TILE_SIZE as usize)) as i32).max(0) as u32;
+                        let doc_y = (oy + (px_idx / (TILE_SIZE as usize)) as i32).max(0) as u32;
+                        min_x = min_x.min(doc_x);
+                        min_y = min_y.min(doc_y);
+                        max_x = max_x.max(doc_x);
+                        max_y = max_y.max(doc_y);
+                    }
+                }
+            }
+            if max_x >= min_x && max_y >= min_y {
+                let cbw = max_x - min_x + 1;
+                let cbh = max_y - min_y + 1;
+                if let Some(encoded) = Self::encode_filled_region_rle(state, min_x, min_y, cbw, cbh)
+                {
+                    chunks.push(encoded);
+                }
+            }
+        }
+        chunks
+    }
+
+    fn finish_drag_fill_stroke(&mut self, mut state: ActiveDragFillState) {
+        self.smudge_dirty = false;
+        let touched = std::mem::take(&mut self.smudge_touched);
+        let mut fill_tiles = std::mem::take(&mut self.smudge_tiles);
+        if fill_tiles.is_empty() || state.filled_pixel_count == 0 {
+            self.live_dirty_tiles.clear();
+            return;
+        }
+        if self.router.store().head_commit_id("main").ok() != state.base_commit_id {
+            self.live_dirty_tiles.clear();
+            self.committed_dirty = true;
+            return;
+        }
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            self.live_dirty_tiles.clear();
+            return;
+        };
+        let existing = snap
+            .node(state.layer_id)
+            .and_then(|n| n.tiles())
+            .cloned()
+            .unwrap_or_default();
+        let mut deltas = Vec::new();
+        for coord in touched {
+            let Some(buf) = fill_tiles.remove(&coord) else {
+                continue;
+            };
+            let before = existing.get(&coord).copied();
+            let after = self.router.store_mut().pool_mut().insert(buf);
+            if before != after {
+                deltas.push(TileDelta {
+                    coord,
+                    before,
+                    after,
+                });
+            }
+        }
+        for (coord, buf) in fill_tiles {
+            let before = existing.get(&coord).copied();
+            let after = self.router.store_mut().pool_mut().insert(buf);
+            if before != after {
+                deltas.push(TileDelta {
+                    coord,
+                    before,
+                    after,
+                });
+            }
+        }
+        if deltas.is_empty() {
+            self.live_dirty_tiles.clear();
+            return;
+        }
+
+        let play_wave = !state.did_drag_multi
+            && !state.live_flushed
+            && state
+                .initial_spread
+                .as_ref()
+                .is_some_and(|s| s.max_dist >= 2)
+            && !self.replay_mode
+            && self.free_transform.is_none();
+
+        let record_timelapse = self.timelapse_enabled;
+        let (wave, mut recorded_chunks) = if play_wave {
+            self.live_dirty_tiles.clear();
+            let mut sp = state.initial_spread.take();
+            let chunks = if record_timelapse {
+                let mask = sp.as_ref().map(encode_fill_mask_rle);
+                let wave_seeds = if let Some(s) = sp.as_ref() {
+                    let bw = s.bounds.width as usize;
+                    let mut surviving: Vec<[u32; 2]> = state
+                        .seed_points
+                        .iter()
+                        .filter(|&&(sx, sy)| {
+                            sx >= s.bounds.x
+                                && sy >= s.bounds.y
+                                && sx < s.bounds.x + s.bounds.width
+                                && sy < s.bounds.y + s.bounds.height
+                        })
+                        .filter(|&&(sx, sy)| {
+                            let lx = (sx - s.bounds.x) as usize;
+                            let ly = (sy - s.bounds.y) as usize;
+                            s.distances[ly * bw + lx] != u16::MAX
+                        })
+                        .map(|&(sx, sy)| [sx, sy])
+                        .collect();
+                    if surviving.is_empty() {
+                        if let Some((idx, _)) =
+                            s.distances.iter().enumerate().find(|(_, &d)| d != u16::MAX)
+                        {
+                            surviving.push([
+                                s.bounds.x + (idx % bw) as u32,
+                                s.bounds.y + (idx / bw) as u32,
+                            ]);
+                        }
+                    }
+                    surviving
+                } else {
+                    state.seed_points.iter().map(|&(x, y)| [x, y]).collect()
+                };
+                match (mask, state.initial_effective_roi) {
+                    (Some(rle), roi) => {
+                        let eff =
+                            roi.unwrap_or(RectU32::new(rle.0[0], rle.0[1], rle.0[2], rle.0[3]));
+                        let alpha_rle = Self::build_selection_alpha_rle(&state, rle.0);
+                        vec![RecordedFillChunk {
+                            seeds: wave_seeds,
+                            effective_roi: eff,
+                            rle,
+                            alpha_rle,
+                        }]
+                    }
+                    _ => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            };
+            if let Some(s) = sp.as_mut() {
+                let fringe_margin = watercolor_fringe_margin(&snap, state.layer_id);
+                if fringe_margin > 0 {
+                    extend_fringe_wave(s, snap.canvas_size, fringe_margin);
+                }
+            }
+            (sp, chunks)
+        } else if record_timelapse {
+            (None, Self::build_recorded_fill_chunks(&state))
+        } else {
+            (None, Vec::new())
+        };
+
+        let before_rgba = wave
+            .as_ref()
+            .map(|spread| composite_roi(&snap, self.router.store().pool(), spread.bounds));
+
+        let label = if state.region_count > 1 {
+            "连续参考层封闭填色"
+        } else {
+            "参考层封闭填色"
+        };
+        let commit_res = self.router.store_mut().commit(
+            "main",
+            label,
+            AuthorKind::Human,
+            KernelCommand::PatchRasterTiles {
+                layer_id: state.layer_id,
+                deltas,
+                source_meta: None,
+            },
+        );
+        if let Ok(commit_id) = commit_res {
+            if record_timelapse {
+                if recorded_chunks.is_empty() {
+                    let seeds_u32: Vec<[u32; 2]> =
+                        state.seed_points.iter().map(|&(x, y)| [x, y]).collect();
+                    self.record_desktop_flood_fill(
+                        &snap,
+                        state.layer_id,
+                        commit_id.0,
+                        state.captured_color,
+                        &seeds_u32,
+                        &state.ref_layer_u64s,
+                        state.tolerance,
+                        state.close_gap_px,
+                        state.expand_px,
+                        state.initial_effective_roi,
+                        None,
+                        None,
+                    );
+                } else {
+                    for chunk in recorded_chunks.drain(..) {
+                        self.record_desktop_flood_fill(
+                            &snap,
+                            state.layer_id,
+                            commit_id.0,
+                            state.captured_color,
+                            &chunk.seeds,
+                            &state.ref_layer_u64s,
+                            state.tolerance,
+                            state.close_gap_px,
+                            state.expand_px,
+                            Some(chunk.effective_roi),
+                            Some(chunk.rle),
+                            chunk.alpha_rle,
+                        );
+                    }
+                }
+            } else {
+                self.pending_hover_points.clear();
+                self.last_hover_doc_pos = None;
+            }
+        }
+
+        self.thumbnails_dirty = true;
+        if let (Some(spread), Some(before_rgba)) = (wave, before_rgba) {
+            if let Ok(after_snap) = self.router.store().snapshot("main") {
+                let after_rgba =
+                    composite_roi(&after_snap, self.router.store().pool(), spread.bounds);
+                let duration_secs =
+                    (0.11 + (f32::from(spread.max_dist) / 1200.0)).clamp(0.11, 0.24);
+                self.active_fill_spread = Some(ActiveFillSpread {
+                    spread,
+                    before_rgba,
+                    after_rgba,
+                    elapsed_secs: 0.0,
+                    duration_secs,
+                });
+                self.tick_fill_spread(0.016);
+                self.status_message = format!(
+                    "{} ({} px)",
+                    self.locale.pick("封闭填色完成", "Flood fill complete"),
+                    state.filled_pixel_count
+                );
+                return;
+            }
+        }
+        self.live_dirty_tiles.clear();
+        self.committed_dirty = true;
+        self.status_message = if state.region_count > 1 {
+            format!(
+                "{} ({} / {} px)",
+                self.locale
+                    .pick("连续封闭填色完成", "Continuous flood fill complete"),
+                state.region_count,
+                state.filled_pixel_count
+            )
+        } else {
+            format!(
+                "{} ({} px)",
+                self.locale.pick("封闭填色完成", "Flood fill complete"),
+                state.filled_pixel_count
+            )
+        };
+    }
+
+    fn begin_vector_erase_at(&mut self, dx: f32, dy: f32) {
+        if !self.active_layer_is_visible() {
+            self.status_message = self
+                .locale
+                .pick("当前图层已隐藏，无法擦除", "Active layer is hidden")
+                .to_owned();
+            return;
+        }
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return;
+        };
+        let Some(node) = snap.node(self.active_layer) else {
+            return;
+        };
+        if node.locked {
+            self.status_message = self.locale.pick("图层已锁定", "Layer is locked").to_owned();
+            return;
+        }
+        let NodeContent::Vector {
+            strokes,
+            cached_tiles,
+        } = &node.content
+        else {
+            self.status_message = self
+                .locale
+                .pick(
+                    "请先选中矢量图层再使用矢量交点擦",
+                    "Select a Vector layer to use Vector Eraser",
+                )
+                .to_owned();
+            return;
+        };
+        let next_stroke_id = strokes.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+        let occupied_tile_coords: HashSet<TileCoord> = cached_tiles.keys().copied().collect();
+        let base_commit_id = self.router.store().head_commit_id("main").ok();
+        let original_strokes = (**strokes).clone();
+        self.smudge_tiles.clear();
+        self.smudge_touched.clear();
+        self.smudge_dirty = false;
+        let mut state = ActiveVectorEraseState {
+            base_commit_id,
+            layer_id: self.active_layer,
+            original_strokes: original_strokes.clone(),
+            current_strokes: original_strokes.clone(),
+            occupied_tile_coords,
+            next_stroke_id,
+            last_doc: [dx, dy],
+            modified: false,
+        };
+        let radius = self.brush_radius;
+        let mode = self.vector_erase_mode;
+        if Self::apply_vector_erase_geometry_step(&mut state, [dx, dy], radius, mode) {
+            self.refresh_vector_erase_preview(&mut state, &original_strokes);
+        }
+        self.active_vector_erase = Some(state);
+        self.drawing_active = true;
+        self.last_doc_pos = Some([dx, dy]);
+    }
+
+    fn apply_vector_erase_geometry_step(
+        state: &mut ActiveVectorEraseState,
+        pt: [f32; 2],
+        radius: f32,
+        mode: VectorEraseMode,
+    ) -> bool {
+        Self::apply_vector_erase_segment_step(state, pt, pt, radius, mode)
+    }
+
+    fn strokes_unchanged_by_arc(a: &[VectorStroke], b: &[VectorStroke]) -> bool {
+        a.len() == b.len()
+            && a.iter()
+                .zip(b.iter())
+                .all(|(x, y)| x.id == y.id && Arc::ptr_eq(&x.points, &y.points))
+    }
+
+    fn apply_vector_erase_segment_step(
+        state: &mut ActiveVectorEraseState,
+        seg_start: [f32; 2],
+        seg_end: [f32; 2],
+        radius: f32,
+        mode: VectorEraseMode,
+    ) -> bool {
+        let mut next_id = state.next_stroke_id;
+        let updated = erase_vector_strokes_along_segment(
+            &state.current_strokes,
+            seg_start,
+            seg_end,
+            radius,
+            mode,
+            &mut next_id,
+        );
+        if Self::strokes_unchanged_by_arc(&updated, &state.current_strokes) {
+            return false;
+        }
+        state.current_strokes = updated;
+        state.next_stroke_id = next_id;
+        state.modified = true;
+        true
+    }
+
+    fn vector_stroke_padded_bbox(stroke: &VectorStroke) -> Option<(f32, f32, f32, f32)> {
+        if stroke.points.is_empty() {
+            return None;
+        }
+        let preset = saier_brush::preset_for_vector_stroke(stroke);
+        let max_pressure_scale = if stroke
+            .style
+            .as_ref()
+            .and_then(|s| s.pressure_size.as_ref())
+            .is_some()
+        {
+            preset
+                .pressure_size
+                .max
+                .max(preset.pressure_size.min)
+                .clamp(0.1, 5.0)
+        } else {
+            stroke
+                .style
+                .as_ref()
+                .and_then(|s| s.pressure_size_max)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map_or(2.5, |v| v.clamp(0.1, 5.0))
+        };
+        let tip_pad = if stroke.style.as_ref().and_then(|s| s.tip.as_ref()).is_some() {
+            1.45
+        } else {
+            1.0
+        };
+        let has_tilt = stroke
+            .points
+            .iter()
+            .any(|p| p.tilt_x.abs() > 1e-4 || p.tilt_y.abs() > 1e-4);
+        let tilt_radius_mult = if !has_tilt {
+            1.0
+        } else if preset.legacy_tilt {
+            1.65
+        } else {
+            1.0 + preset.tilt_size.clamp(0.0, 2.0)
+        };
+        let max_r = preset.base_radius
+            * max_pressure_scale.max(preset.pressure_size.max).max(1.0)
+            * tilt_radius_mult;
+        let max_scatter = (preset.scatter.clamp(0.0, 4.0)
+            + if has_tilt && !preset.legacy_tilt {
+                preset.tilt_scatter.clamp(0.0, 2.0)
+            } else {
+                0.0
+            })
+        .clamp(0.0, 4.0);
+        let pad = max_r * (tip_pad + max_scatter) + 12.0;
+        let samples = saier_brush::evaluate_vector_stroke_samples(&stroke.points, 6);
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for pt in samples.iter().chain(stroke.points.iter()) {
+            if pt.x.is_finite() && pt.y.is_finite() {
+                min_x = min_x.min(pt.x);
+                min_y = min_y.min(pt.y);
+                max_x = max_x.max(pt.x);
+                max_y = max_y.max(pt.y);
+            }
+        }
+        if !min_x.is_finite() {
+            return None;
+        }
+        Some((min_x - pad, min_y - pad, max_x + pad, max_y + pad))
+    }
+
+    fn refresh_vector_erase_preview(
+        &mut self,
+        state: &mut ActiveVectorEraseState,
+        prev_strokes: &[VectorStroke],
+    ) {
+        let mut d_min_x = f32::INFINITY;
+        let mut d_min_y = f32::INFINITY;
+        let mut d_max_x = f32::NEG_INFINITY;
+        let mut d_max_y = f32::NEG_INFINITY;
+        let prev_by_id: HashMap<u64, &VectorStroke> =
+            prev_strokes.iter().map(|s| (s.id, s)).collect();
+        let curr_by_id: HashMap<u64, &VectorStroke> =
+            state.current_strokes.iter().map(|s| (s.id, s)).collect();
+        let changed = prev_strokes
+            .iter()
+            .filter(|s| {
+                curr_by_id
+                    .get(&s.id)
+                    .is_none_or(|curr| !Arc::ptr_eq(&curr.points, &s.points) && *curr != *s)
+            })
+            .chain(state.current_strokes.iter().filter(|s| {
+                prev_by_id
+                    .get(&s.id)
+                    .is_none_or(|prev| !Arc::ptr_eq(&prev.points, &s.points) && *prev != *s)
+            }));
+        for s in changed {
+            if let Some((x0, y0, x1, y1)) = Self::vector_stroke_padded_bbox(s) {
+                d_min_x = d_min_x.min(x0);
+                d_min_y = d_min_y.min(y0);
+                d_max_x = d_max_x.max(x1);
+                d_max_y = d_max_y.max(y1);
+            }
+        }
+        if !d_min_x.is_finite() {
+            return;
+        }
+
+        let max_tx_limit = (self.canvas_w.max(1).div_ceil(TILE_SIZE) as i32).saturating_add(1);
+        let max_ty_limit = (self.canvas_h.max(1).div_ceil(TILE_SIZE) as i32).saturating_add(1);
+        let min_tx = (d_min_x.floor() as i32)
+            .div_euclid(TILE_SIZE as i32)
+            .clamp(-2, max_tx_limit);
+        let min_ty = (d_min_y.floor() as i32)
+            .div_euclid(TILE_SIZE as i32)
+            .clamp(-2, max_ty_limit);
+        let max_tx = (d_max_x.ceil() as i32)
+            .div_euclid(TILE_SIZE as i32)
+            .clamp(min_tx, max_tx_limit);
+        let max_ty = (d_max_y.ceil() as i32)
+            .div_euclid(TILE_SIZE as i32)
+            .clamp(min_ty, max_ty_limit);
+
+        let tile_f = TILE_SIZE as f32;
+        let tile_bx0 = (min_tx as f32) * tile_f;
+        let tile_by0 = (min_ty as f32) * tile_f;
+        let tile_bx1 = ((max_tx + 1) as f32) * tile_f;
+        let tile_by1 = ((max_ty + 1) as f32) * tile_f;
+
+        let overlapping: Vec<VectorStroke> = state
+            .current_strokes
+            .iter()
+            .filter(|s| {
+                Self::vector_stroke_padded_bbox(s).is_some_and(|(x0, y0, x1, y1)| {
+                    x1 >= tile_bx0 && x0 <= tile_bx1 && y1 >= tile_by0 && y0 <= tile_by1
+                })
+            })
+            .cloned()
+            .collect();
+
+        let Ok(mut scratch) = rasterize_vector_strokes_to_tiles_bounded(
+            &overlapping,
+            false,
+            VectorRasterLimits {
+                max_tiles: 8192,
+                max_work_pixels: 256_000_000,
+                allowed_tile_bounds: Some((-2, -2, max_tx_limit, max_ty_limit)),
+                emit_tile_bounds: Some((min_tx, min_ty, max_tx, max_ty)),
+            },
+        ) else {
+            state.current_strokes = prev_strokes.to_vec();
+            state.modified = state.current_strokes != state.original_strokes;
+            self.status_message = self
+                .locale
+                .pick(
+                    "矢量光栅化超出预算，已取消本次编辑",
+                    "Vector rasterization exceeded budget; edit canceled",
+                )
+                .to_owned();
+            return;
+        };
+
+        let fringe_margin = self
+            .router
+            .store()
+            .snapshot("main")
+            .ok()
+            .map_or(0, |s| watercolor_fringe_margin(&s, state.layer_id));
+
+        for ty in min_ty..=max_ty {
+            for tx in min_tx..=max_tx {
+                let coord = TileCoord { x: tx, y: ty };
+                let changed_tile = if let Some(buf) = scratch.remove(&coord) {
+                    self.smudge_tiles.insert(coord, buf);
+                    state.occupied_tile_coords.insert(coord);
+                    true
+                } else if state.occupied_tile_coords.remove(&coord) {
+                    // Explicitly override vacated tiles with empty buffers so live compositing
+                    // does not fall back to stale committed tiles from the snapshot.
+                    self.smudge_tiles.insert(coord, TileBuffer::default());
+                    true
+                } else {
+                    false
+                };
+                if changed_tile {
+                    self.smudge_dirty = true;
+                    let (ox, oy) = coord.pixel_origin();
+                    let x0 = ox.max(0) as u32;
+                    let y0 = oy.max(0) as u32;
+                    let x1 = (ox + TILE_SIZE as i32).min(self.canvas_w as i32);
+                    let y1 = (oy + TILE_SIZE as i32).min(self.canvas_h as i32);
+                    if x1 > x0 as i32 && y1 > y0 as i32 {
+                        let rect =
+                            RectU32::new(x0, y0, (x1 - x0 as i32) as u32, (y1 - y0 as i32) as u32)
+                                .with_pixel_margin(fringe_margin, (self.canvas_w, self.canvas_h));
+                        self.accumulate_live_dirty(rect);
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish_vector_erase_stroke(&mut self, state: ActiveVectorEraseState) {
+        self.smudge_dirty = false;
+        self.smudge_tiles.clear();
+        self.smudge_touched.clear();
+        self.live_dirty_tiles.clear();
+        self.last_doc_pos = None;
+        self.last_stroke_end_doc = None;
+        if !state.modified {
+            return;
+        }
+        let restore_preview = |this: &mut Self| {
+            this.committed_dirty = true;
+            this.tiled_all_dirty = true;
+            this.navigator_needs_full_rebuild = true;
+            this.active_layer_cache.invalidate();
+        };
+        if self.router.store().head_commit_id("main").ok() != state.base_commit_id {
+            restore_preview(self);
+            return;
+        }
+        let surviving: HashSet<u64> = state.current_strokes.iter().map(|s| s.id).collect();
+        let next_selected_anchor = if self.selected_vector_layer == Some(state.layer_id) {
+            self.selected_vector_anchor.and_then(|(sid, pt_idx)| {
+                let curr = state.current_strokes.iter().find(|s| s.id == sid)?;
+                let orig = state.original_strokes.iter().find(|s| s.id == sid)?;
+                if Arc::ptr_eq(&orig.points, &curr.points) {
+                    (pt_idx < curr.points.len()).then_some((sid, pt_idx))
+                } else {
+                    let orig_pt = orig.points.get(pt_idx)?;
+                    let mut matched = curr.points.iter().enumerate().filter(|(_, pt)| {
+                        (pt.x - orig_pt.x).abs() <= 1e-3
+                            && (pt.y - orig_pt.y).abs() <= 1e-3
+                            && (pt.pressure - orig_pt.pressure).abs() <= 1e-3
+                            && pt.corner == orig_pt.corner
+                    });
+                    let (new_idx, _) = matched.next()?;
+                    matched.next().is_none().then_some((sid, new_idx))
+                }
+            })
+        } else {
+            self.selected_vector_anchor
+        };
+        let ops: Vec<VectorOp> = state
+            .original_strokes
+            .iter()
+            .map(|s| VectorOp::RemoveStroke { stroke_id: s.id })
+            .chain(
+                state
+                    .current_strokes
+                    .iter()
+                    .cloned()
+                    .map(VectorOp::AddStroke),
+            )
+            .collect();
+        let committed = self.active_layer == state.layer_id
+            && self.commit_vector_layer_mutation(
+                ops,
+                state.current_strokes,
+                self.locale.pick("矢量交点擦除", "Vector Eraser"),
+            );
+        if committed {
+            if self.selected_vector_layer == Some(state.layer_id) {
+                self.selected_vector_strokes
+                    .retain(|id| surviving.contains(id));
+                self.selected_vector_anchor = next_selected_anchor;
+                if self.selected_vector_strokes.is_empty() && self.selected_vector_anchor.is_none()
+                {
+                    self.selected_vector_layer = None;
+                }
+            }
+        } else {
+            restore_preview(self);
+        }
     }
 
     fn target_vector_stroke_ids(&self) -> Vec<u64> {
+        if self.selected_vector_layer != Some(self.active_layer) {
+            return Vec::new();
+        }
         let mut ids: Vec<u64> = self.selected_vector_strokes.iter().copied().collect();
         if ids.is_empty() {
             if let Some((sid, _)) = self.selected_vector_anchor {
@@ -24316,12 +27120,13 @@ impl StudioController {
             return;
         };
         let target_set: HashSet<u64> = target_ids.into_iter().collect();
+        let working_color = self.working_color_from_srgb(color);
         let mut updated = Vec::with_capacity(strokes.len());
         let mut ops = Vec::new();
         for st in strokes.iter() {
             if target_set.contains(&st.id) {
                 let mut next = st.clone();
-                next.color = color;
+                next.color = working_color;
                 ops.push(VectorOp::ReplaceStroke(next.clone()));
                 updated.push(next);
             } else {
@@ -24367,11 +27172,21 @@ impl StudioController {
             if target_set.contains(&st.id) {
                 let mut next = st.clone();
                 next.brush_preset_id.clone_from(&preset.id);
-                if let Some(style) = &mut next.style {
-                    if style.tip.is_some() || style.angle_follow.is_some() {
-                        style.tip.clone_from(&tip);
-                        style.angle_follow = Some(preset.angle_follow);
-                    }
+                let style = next.style.get_or_insert_with(Default::default);
+                style.stamp_v2 = true;
+                style.binary_mode = None;
+                style.pressure_size = None;
+                style.pressure_opacity = None;
+                if style.pressure_size_max.is_some() {
+                    style.pressure_size_max = Some(preset.pressure_size.max.clamp(0.1, 4.0));
+                }
+                if style.tip.is_some()
+                    || style.angle_follow.is_some()
+                    || style.custom_texture.is_some()
+                {
+                    style.tip.clone_from(&tip);
+                    style.custom_texture = None;
+                    style.angle_follow = Some(preset.angle_follow);
                 }
                 ops.push(VectorOp::ReplaceStroke(next.clone()));
                 updated.push(next);
@@ -24398,6 +27213,9 @@ impl StudioController {
     }
 
     fn toggle_selected_vector_anchor_corner(&mut self) {
+        if self.selected_vector_layer != Some(self.active_layer) {
+            return;
+        }
         let Some((sid, idx)) = self.selected_vector_anchor else {
             return;
         };
@@ -24418,6 +27236,8 @@ impl StudioController {
         }
         let mut pts = (*st.points).clone();
         pts[idx].corner = !pts[idx].corner;
+        pts[idx].in_ctrl_offset = None;
+        pts[idx].out_ctrl_offset = None;
         let now_corner = pts[idx].corner;
         let mut updated = st.clone();
         updated.points = Arc::new(pts);
@@ -24435,6 +27255,9 @@ impl StudioController {
     }
 
     fn split_selected_vector_stroke(&mut self) {
+        if self.selected_vector_layer != Some(self.active_layer) {
+            return;
+        }
         let Some((sid, idx)) = self.selected_vector_anchor else {
             return;
         };
@@ -24485,6 +27308,7 @@ impl StudioController {
             self.selected_vector_strokes.clear();
             self.selected_vector_strokes.insert(first.id);
             self.selected_vector_strokes.insert(second.id);
+            self.selected_vector_layer = Some(self.active_layer);
             self.status_message = self
                 .locale
                 .pick("已从锚点拆分路径", "Split vector stroke at anchor")
@@ -24493,7 +27317,9 @@ impl StudioController {
     }
 
     fn join_selected_vector_strokes(&mut self) {
-        if self.selected_vector_strokes.len() < 2 {
+        if self.selected_vector_layer != Some(self.active_layer)
+            || self.selected_vector_strokes.len() < 2
+        {
             return;
         }
         let Ok(snap) = self.router.store().snapshot("main") else {
@@ -24567,6 +27393,7 @@ impl StudioController {
             self.selected_vector_strokes.clear();
             self.selected_vector_strokes.insert(joined.id);
             self.selected_vector_anchor = None;
+            self.selected_vector_layer = Some(self.active_layer);
             self.status_message = self
                 .locale
                 .pick("已合并两条矢量路径", "Joined vector strokes")
@@ -24804,6 +27631,7 @@ impl StudioController {
                 max_tiles: 8192,
                 max_work_pixels: 256_000_000,
                 allowed_tile_bounds: Some((-2, -2, max_tx, max_ty)),
+                emit_tile_bounds: None,
             },
         )
     }
@@ -24825,11 +27653,12 @@ impl StudioController {
         if strokes.is_empty() {
             return;
         }
+        let working_color = self.working_color_from_srgb(color);
         let updated: Vec<VectorStroke> = strokes
             .iter()
             .map(|s| {
                 let mut cloned = s.clone();
-                cloned.color = color;
+                cloned.color = working_color;
                 cloned
             })
             .collect();
@@ -24898,6 +27727,7 @@ impl StudioController {
                     lock_alpha: Some(node.lock_alpha),
                     transform: Some(node.transform),
                     watercolor_fringe: Some(node.watercolor_fringe),
+                    watercolor_fringe_radius: Some(node.watercolor_fringe_radius),
                     locked: Some(node.locked),
                     selection_source: Some(node.selection_source),
                     paper_texture: Some(node.paper_texture.clone()),
@@ -24944,16 +27774,19 @@ impl StudioController {
         {
             let was_selected = self.selected_layers.remove(&id);
             if self.active_layer == id {
-                self.active_layer = new_id;
+                self.switch_active_layer(new_id);
                 self.selected_layers.clear();
                 self.selected_layers.insert(new_id);
-            } else if was_selected {
-                self.selected_layers.insert(new_id);
+            } else {
+                if was_selected {
+                    self.selected_layers.insert(new_id);
+                }
+                if self.selected_vector_layer == Some(id) {
+                    self.clear_vector_selection();
+                }
             }
             self.active_vector_curve.clear();
-            self.active_vector_edit_drag = None;
-            self.selected_vector_anchor = None;
-            self.selected_vector_strokes.clear();
+            self.clear_vector_selection();
             self.committed_dirty = true;
             self.refresh_layer_thumbnails();
             self.status_message = self
@@ -24997,6 +27830,7 @@ impl StudioController {
     fn select_layer_multi(&mut self, id: NodeId, additive: bool, range: bool) {
         self.clear_filter_preview();
         self.last_stroke_end_doc = None;
+        let prev_active = self.active_layer;
         if range {
             let ordered = self.layer_ids();
             if let (Some(a), Some(b)) = (
@@ -25007,7 +27841,7 @@ impl StudioController {
                 for &nid in &ordered[lo..=hi] {
                     self.selected_layers.insert(nid);
                 }
-                self.active_layer = id;
+                self.switch_active_layer(id);
                 return;
             }
         }
@@ -25030,6 +27864,10 @@ impl StudioController {
             self.selected_layers.clear();
             self.selected_layers.insert(id);
             self.active_layer = id;
+        }
+        if self.active_layer != prev_active {
+            self.clear_vector_selection();
+            self.active_vector_curve.clear();
         }
     }
 
@@ -25088,7 +27926,7 @@ impl StudioController {
             )
             .is_ok()
         {
-            self.active_layer = group_id;
+            self.switch_active_layer(group_id);
             self.selected_layers.clear();
             self.selected_layers.insert(group_id);
             self.committed_dirty = true;
@@ -25424,6 +28262,7 @@ impl StudioController {
         let sample_all = self.stroke_mix_sample_all;
 
         let (cached_custom_tip, cached_dual_tip) = self.resolve_live_stroke_tips();
+        let cached_custom_tex = self.resolve_live_stroke_texture();
         for dab in dabs {
             Self::ensure_smudge_tiles_for_dab_in(
                 &mut self.smudge_tiles,
@@ -25482,8 +28321,8 @@ impl StudioController {
                     dab.x,
                     dab.y,
                     dab.radius,
-                    self.brush_opacity.clamp(0.1, 1.0),
-                    self.brush_hardness,
+                    dab.opacity.clamp(0.0, 1.0),
+                    dab.hardness,
                     lock_alpha,
                     sel_ref,
                 );
@@ -25496,7 +28335,7 @@ impl StudioController {
                     dab,
                     lock_alpha,
                     sel_ref,
-                    None,
+                    cached_custom_tex.as_ref(),
                     cached_custom_tip.as_ref(),
                     cached_dual_tip.as_ref(),
                 );
@@ -25510,6 +28349,7 @@ impl StudioController {
                 false,
                 cached_custom_tip.as_ref(),
                 cached_dual_tip.as_ref(),
+                cached_custom_tex.as_ref(),
                 None,
             );
         }
@@ -25963,6 +28803,7 @@ impl StudioController {
                     lock_alpha: Some(node.lock_alpha),
                     transform: Some(node.transform),
                     watercolor_fringe: Some(node.watercolor_fringe),
+                    watercolor_fringe_radius: Some(node.watercolor_fringe_radius),
                     locked: Some(node.locked),
                     selection_source: Some(node.selection_source),
                     paper_texture: Some(node.paper_texture.clone()),
@@ -26907,6 +29748,7 @@ impl StudioController {
         self.stylus_backend = prefs.stylus_backend;
         self.stylus_runtime_info = StylusRuntimeInfo::for_current_platform(self.stylus_backend);
         crate::stylus_backend::apply_sdl_stylus_hints(self.stylus_backend);
+        self.sai2_compact_brush_panel = prefs.sai2_compact_brush_panel;
         self.workspace_layout = prefs.workspace_layout.sanitized();
         self.custom_workspaces = prefs
             .custom_workspaces
@@ -26936,8 +29778,11 @@ impl StudioController {
         }
 
         if std::env::var_os("SAIER_DISABLE_PREFS").is_none() {
-            self.autosave_available_path =
-                claim_orphaned_recovery_path(&self.autosave_session_path);
+            self.recovery_entries = claim_orphaned_recovery_entries_in_dir(
+                &self.effective_autosave_dir(),
+                Some(&autosave_project_path()),
+                &self.autosave_session_path,
+            );
             self.pending_crash_report = detect_unseen_crash_in_dir(&crashes_dir());
             if self.prefs_loaded {
                 self.hydrate_recent_thumbnails();
@@ -26972,6 +29817,7 @@ impl StudioController {
             pen_button_1: self.pen_button_1,
             pen_button_2: self.pen_button_2,
             stylus_backend: self.stylus_backend,
+            sai2_compact_brush_panel: self.sai2_compact_brush_panel,
             workspace_layout: self.workspace_layout.clone(),
             custom_workspaces: self.custom_workspaces.clone(),
             active_custom_workspace: self.active_custom_workspace.clone(),
@@ -27013,20 +29859,46 @@ impl StudioController {
             .as_deref()
             .and_then(|id| self.custom_tips.get(id))
             .cloned();
+        let texture_id = preset.texture_id.clone();
+        let texture = texture_id
+            .as_deref()
+            .and_then(|id| self.custom_textures.get(id))
+            .cloned();
         let icon_b64 = preset
             .icon
             .as_deref()
             .filter(|id| id.starts_with("custom:"))
             .and_then(|id| self.custom_brush_icons.get(id))
             .and_then(|asset| encode_icon_rgba_to_base64(asset.width, asset.height, &asset.rgba));
-        self.library_state.record_brush_upsert_with_tips(
+        self.library_state.record_brush_upsert_with_assets(
             stamp,
             preset.clone(),
             tip,
             dual_tip,
+            texture_id,
+            texture,
             preset.icon.clone(),
             icon_b64,
         );
+    }
+
+    fn record_custom_texture_in_library(&mut self, id: &str) -> bool {
+        let Some(tex) = self.custom_textures.get(id) else {
+            return false;
+        };
+        if self
+            .library_state
+            .textures
+            .get(id)
+            .is_some_and(|entry| !entry.deleted && entry.texture.as_ref() == Some(tex))
+        {
+            return false;
+        }
+        let tex = tex.clone();
+        let stamp = self.lww_clock.tick();
+        self.library_state
+            .record_texture_upsert(id.to_owned(), tex, stamp);
+        true
     }
 
     fn record_keymap_in_library(&mut self) {
@@ -27177,9 +30049,19 @@ impl StudioController {
                             }
                         }
                         tip.id = ns_id.clone();
-                        self.custom_tips.insert(ns_id, tip);
+                        Self::intern_custom_tip(
+                            &mut self.custom_tips,
+                            &mut self.custom_tip_alpha_arcs,
+                            ns_id,
+                            tip,
+                        );
                     } else {
-                        self.custom_tips.insert(tip.id.clone(), tip.clone());
+                        Self::intern_custom_tip(
+                            &mut self.custom_tips,
+                            &mut self.custom_tip_alpha_arcs,
+                            tip.id.clone(),
+                            tip.clone(),
+                        );
                     }
                 }
                 if let Some(ref dual_tip) = entry.dual_tip {
@@ -27197,10 +30079,52 @@ impl StudioController {
                             }
                         }
                         dual_tip.id = ns_id.clone();
-                        self.custom_tips.insert(ns_id, dual_tip);
+                        Self::intern_custom_tip(
+                            &mut self.custom_tips,
+                            &mut self.custom_tip_alpha_arcs,
+                            ns_id,
+                            dual_tip,
+                        );
                     } else {
-                        self.custom_tips
-                            .insert(dual_tip.id.clone(), dual_tip.clone());
+                        Self::intern_custom_tip(
+                            &mut self.custom_tips,
+                            &mut self.custom_tip_alpha_arcs,
+                            dual_tip.id.clone(),
+                            dual_tip.clone(),
+                        );
+                    }
+                }
+                let raw_tex_id = entry
+                    .texture_id
+                    .as_ref()
+                    .or_else(|| preset_opt.as_ref().and_then(|p| p.texture_id.as_ref()))
+                    .cloned();
+                if let (Some(tex_id), Some(ref tex)) = (raw_tex_id, &entry.texture) {
+                    let collides = self.custom_textures.get(&tex_id).is_some_and(|existing| {
+                        existing.width != tex.width
+                            || existing.height != tex.height
+                            || existing.alpha != tex.alpha
+                    });
+                    if collides {
+                        let ns_id = format!("{preset_ns}::{tex_id}");
+                        if let Some(ref mut preset) = preset_opt {
+                            if preset.texture_id.as_deref() == Some(tex_id.as_str()) {
+                                preset.texture_id = Some(ns_id.clone());
+                            }
+                        }
+                        Self::intern_custom_texture(
+                            &mut self.custom_textures,
+                            &mut self.custom_texture_alpha_arcs,
+                            ns_id,
+                            tex.clone(),
+                        );
+                    } else {
+                        Self::intern_custom_texture(
+                            &mut self.custom_textures,
+                            &mut self.custom_texture_alpha_arcs,
+                            tex_id,
+                            tex.clone(),
+                        );
                     }
                 }
                 if let Some(preset) = preset_opt {
@@ -27229,6 +30153,39 @@ impl StudioController {
                 if !self.custom_presets.iter().any(|p| p.id == *active_id) {
                     self.active_custom_preset_id = None;
                 }
+            }
+        }
+
+        let standalone_textures: Vec<(String, CustomBrushTexture)> = self
+            .library_state
+            .active_textures()
+            .into_iter()
+            .map(|(id, tex)| (id.to_owned(), tex.clone()))
+            .collect();
+        for (tex_id, tex) in standalone_textures {
+            let matches_same = self.custom_textures.get(&tex_id).is_some_and(|existing| {
+                existing.width == tex.width
+                    && existing.height == tex.height
+                    && existing.alpha == tex.alpha
+            });
+            if matches_same || !self.custom_textures.contains_key(&tex_id) {
+                self.register_custom_texture(tex_id, tex);
+            } else {
+                let digest = fnv1a_64_hex(&tex.alpha);
+                let base = format!("sync-{tex_id}-{}", &digest[..8]);
+                let mut cand = base.clone();
+                let mut suffix = 2usize;
+                while let Some(other) = self.custom_textures.get(&cand) {
+                    if other.width == tex.width
+                        && other.height == tex.height
+                        && other.alpha == tex.alpha
+                    {
+                        break;
+                    }
+                    cand = format!("{base}-{suffix}");
+                    suffix += 1;
+                }
+                self.register_custom_texture(cand, tex);
             }
         }
 
@@ -27577,7 +30534,10 @@ impl StudioController {
         if should_flush_sync {
             for d in SyncDomain::ALL {
                 let domain_has_data = match d {
-                    SyncDomain::Brushes => !self.library_state.brushes.is_empty(),
+                    SyncDomain::Brushes => {
+                        !self.library_state.brushes.is_empty()
+                            || !self.library_state.textures.is_empty()
+                    }
                     SyncDomain::Swatches => !self.library_state.swatches.is_empty(),
                     SyncDomain::Keymap => self.library_state.keymap.is_some(),
                     SyncDomain::Stylus => self.library_state.stylus.is_some(),
@@ -27826,7 +30786,42 @@ impl StudioController {
 
     #[doc(hidden)]
     pub fn set_autosave_available_path_for_test(&mut self, path: Option<PathBuf>) {
-        self.autosave_available_path = path;
+        self.release_recovery_entries();
+        self.recovery_entries = path.into_iter().map(RecoveryEntry::inspect).collect();
+    }
+
+    #[doc(hidden)]
+    pub fn discover_recovery_entries_in_dir_for_test(&mut self, dir: &Path) {
+        self.release_recovery_entries();
+        self.recovery_entries =
+            claim_orphaned_recovery_entries_in_dir(dir, None, &self.autosave_session_path);
+    }
+
+    fn release_recovery_entries(&mut self) {
+        for entry in self.recovery_entries.drain(..) {
+            release_claimed_recovery_path(&entry.path);
+        }
+    }
+
+    fn is_internal_autosave_path(&self, path: &Path) -> bool {
+        let canonical =
+            |p: &Path| resolve_canonical_project_path(p).unwrap_or_else(|_| p.to_owned());
+        let io = canonical(path);
+        let identity = canonical_file_identity(&io).ok();
+        let matches = |p: &PathBuf| {
+            io == canonical(p)
+                || (identity.is_some() && canonical_file_identity(p).ok() == identity)
+        };
+        io.starts_with(canonical(&self.effective_autosave_dir()))
+            || io.starts_with(canonical(&autosave_dir()))
+            || matches(&autosave_project_path())
+            || matches(&self.autosave_session_path)
+            || self.restored_recovery_path.as_ref().is_some_and(matches)
+            || self.tabs.iter().any(|tab| {
+                matches(&tab.autosave_session_path)
+                    || tab.restored_recovery_path.as_ref().is_some_and(matches)
+            })
+            || self.recovery_entries.iter().any(|e| matches(&e.path))
     }
 
     #[doc(hidden)]
@@ -27866,44 +30861,240 @@ impl StudioController {
         self.quit_approved
     }
 
-    /// Writes background recovery snapshots for all tabs (active + inactive) that have
-    /// uncommitted edits since their last autosave.
-    pub fn autosave_if_dirty(&mut self) {
-        if !self.drawing_active {
-            let head = self.router.store().head_commit_id("main").ok();
-            if head != self.last_saved_commit_id
-                && head != self.last_autosave_commit_id
-                && write_autosave_snapshot(
-                    &self.autosave_session_path,
+    /// Enqueue immutable snapshots without waiting for compression or disk I/O.
+    pub fn request_autosave_if_dirty(&mut self) -> bool {
+        self.poll_autosave_results();
+        let mut queued = false;
+        for (idx, tab) in self.tabs.iter_mut().enumerate() {
+            let active = idx == self.active_tab_index;
+            if active && self.drawing_active {
+                continue;
+            }
+            let (
+                store,
+                saved,
+                last,
+                scheduled,
+                target,
+                timelapse,
+                trajectory,
+                original,
+                fingerprint,
+                width,
+                height,
+            ) = if active {
+                (
                     self.router.store(),
+                    self.last_saved_commit_id,
+                    &mut self.last_autosave_commit_id,
+                    &mut self.scheduled_autosave_commit_id,
+                    &self.autosave_session_path,
                     &self.timelapse,
                     &self.trajectory,
+                    &self.current_project_path,
+                    &self.last_loaded_file_fingerprint,
+                    self.canvas_w,
+                    self.canvas_h,
                 )
+            } else {
+                (
+                    &tab.store,
+                    tab.last_saved_commit_id,
+                    &mut tab.last_autosave_commit_id,
+                    &mut tab.scheduled_autosave_commit_id,
+                    &tab.autosave_session_path,
+                    &tab.timelapse,
+                    &tab.trajectory,
+                    &tab.current_project_path,
+                    &tab.last_loaded_file_fingerprint,
+                    tab.canvas_w,
+                    tab.canvas_h,
+                )
+            };
+            let Ok(commit_id) = store.head_commit_id("main") else {
+                continue;
+            };
+            if Some(commit_id) == saved {
+                if scheduled.is_some() || *last != saved {
+                    if let Some(worker) = &self.autosave_worker {
+                        worker.targets.invalidate(target);
+                    }
+                    *scheduled = None;
+                    *last = saved;
+                    remove_autosave_bundle(target);
+                }
+                continue;
+            }
+            if scheduled.or(*last) == Some(commit_id) {
+                continue;
+            }
+            if self.autosave_worker.is_none() {
+                self.autosave_worker = AutosaveWorker::start().ok();
+            }
+            let Some(worker) = self.autosave_worker.as_mut() else {
+                break;
+            };
+            self.next_autosave_job_seq += 1;
+            let job = AutosaveJob {
+                seq: self.next_autosave_job_seq,
+                tab_id: tab.id,
+                target_path: target.clone(),
+                commit_id,
+                store: store.clone(),
+                timelapse: timelapse.capture_boundary(),
+                trajectory: trajectory.clone(),
+                metadata: AutosaveMetadata {
+                    title: tab.title.clone(),
+                    original_path: original.as_ref().map(|p| p.display().to_string()),
+                    original_canonical_path: fingerprint
+                        .as_ref()
+                        .and_then(|(path, _)| path.to_str().map(str::to_owned)),
+                    original_file_fingerprint: fingerprint.as_ref().and_then(|(_, fp)| *fp),
+                    canvas_width: width,
+                    canvas_height: height,
+                    saved_at_unix_secs: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs(),
+                    pid: std::process::id(),
+                    tab_id: tab.id,
+                },
+            };
+            worker
+                .targets
+                .schedule
+                .lock()
+                .unwrap()
+                .latest_enqueued_seq
+                .insert(target.clone(), job.seq);
+            if worker
+                .tx
+                .send(AutosaveCommand::Write(Box::new(job)))
+                .is_ok()
             {
-                self.last_autosave_commit_id = head;
+                worker.pending += 1;
+                *scheduled = Some(commit_id);
+                queued = true;
+            } else {
+                worker.targets.invalidate(target);
+                *scheduled = None;
+                *last = None;
             }
         }
-        let active_idx = self.active_tab_index;
-        for (idx, tab) in self.tabs.iter_mut().enumerate() {
-            if idx == active_idx {
+        queued
+    }
+
+    /// Wait for all previously submitted jobs, including invalidated writes.
+    pub fn flush_autosave_worker(&mut self) {
+        if let Some(worker) = &self.autosave_worker {
+            let (tx, rx) = mpsc::channel();
+            if worker.tx.send(AutosaveCommand::Flush(tx)).is_ok() {
+                let _ = rx.recv();
+            }
+        }
+        self.poll_autosave_results();
+    }
+
+    /// Synchronous sleep and shutdown checkpoint.
+    pub fn autosave_if_dirty(&mut self) {
+        self.request_autosave_if_dirty();
+        self.flush_autosave_worker();
+    }
+
+    #[must_use]
+    pub fn has_pending_autosave(&self) -> bool {
+        self.autosave_worker.as_ref().is_some_and(|w| w.pending > 0)
+            || self.scheduled_autosave_commit_id.is_some()
+            || self.tabs.iter().enumerate().any(|(i, t)| {
+                i != self.active_tab_index && t.scheduled_autosave_commit_id.is_some()
+            })
+    }
+
+    /// Apply completions to their owning tabs even after a tab switch.
+    pub fn poll_autosave_results(&mut self) -> bool {
+        let Some(worker) = &mut self.autosave_worker else {
+            return false;
+        };
+        let mut changed = false;
+        while let Ok(result) = worker.rx.try_recv() {
+            worker.pending -= 1;
+            changed = true;
+            let Some(idx) = self.tabs.iter().position(|t| t.id == result.tab_id) else {
+                continue;
+            };
+            let tab = &mut self.tabs[idx];
+            let (target, scheduled, last) = if idx == self.active_tab_index {
+                (
+                    &self.autosave_session_path,
+                    &mut self.scheduled_autosave_commit_id,
+                    &mut self.last_autosave_commit_id,
+                )
+            } else {
+                (
+                    &tab.autosave_session_path,
+                    &mut tab.scheduled_autosave_commit_id,
+                    &mut tab.last_autosave_commit_id,
+                )
+            };
+            let mut schedule = worker.targets.schedule.lock().unwrap();
+            if *target != result.target_path
+                || *scheduled != Some(result.commit_id)
+                || schedule.latest_enqueued_seq.get(target) != Some(&result.seq)
+            {
                 continue;
             }
-            let head = tab.store.head_commit_id("main").ok();
-            if head == tab.last_saved_commit_id || head == tab.last_autosave_commit_id {
-                continue;
+            schedule.latest_enqueued_seq.remove(target);
+            *scheduled = None;
+            // A superseded writer may have committed since the last acknowledged job.
+            *last = None;
+            if result.ok {
+                *last = Some(result.commit_id);
+                self.last_autosave_stats = Some(result.stats);
             }
-            if write_autosave_snapshot(
-                &tab.autosave_session_path,
-                &tab.store,
-                &tab.timelapse,
-                &tab.trajectory,
-            ) {
-                tab.last_autosave_commit_id = head;
+        }
+        changed
+    }
+
+    #[doc(hidden)]
+    pub fn last_autosave_stats_for_test(&self) -> Option<SaveStats> {
+        self.last_autosave_stats
+    }
+
+    fn invalidate_autosaves(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        let Some(worker) = &self.autosave_worker else {
+            return;
+        };
+        for path in paths {
+            worker.targets.invalidate(&path);
+            if path == self.autosave_session_path {
+                self.scheduled_autosave_commit_id = None;
+            } else if let Some(tab) = self
+                .tabs
+                .iter_mut()
+                .find(|t| t.autosave_session_path == path)
+            {
+                tab.scheduled_autosave_commit_id = None;
             }
         }
     }
 
+    fn session_paths(&self) -> Vec<PathBuf> {
+        self.tabs
+            .iter()
+            .enumerate()
+            .map(|(idx, tab)| {
+                if idx == self.active_tab_index {
+                    self.autosave_session_path.clone()
+                } else {
+                    tab.autosave_session_path.clone()
+                }
+            })
+            .collect()
+    }
+
     fn remove_owned_autosave_files(&mut self) {
+        self.invalidate_autosaves(self.session_paths());
+        self.last_autosave_commit_id = None;
         remove_tab_autosave_files(
             &self.autosave_session_path,
             &mut self.restored_recovery_path,
@@ -27911,6 +31102,7 @@ impl StudioController {
         let active_idx = self.active_tab_index;
         for (idx, tab) in self.tabs.iter_mut().enumerate() {
             if idx != active_idx {
+                tab.last_autosave_commit_id = None;
                 remove_tab_autosave_files(
                     &tab.autosave_session_path,
                     &mut tab.restored_recovery_path,
@@ -27919,18 +31111,13 @@ impl StudioController {
         }
         // Preserve offered un-restored recovery snapshots from other crashed sessions; only
         // release our claim unless the user explicitly clicked DiscardAutosave.
-        if let Some(p) = self.autosave_available_path.take() {
-            release_claimed_recovery_path(&p);
-        }
+        self.release_recovery_entries();
     }
 
-    fn restore_autosave_session(&mut self, viewport_w: f32, viewport_h: f32) {
+    fn restore_autosave_session(&mut self, entry: RecoveryEntry, viewport_w: f32, viewport_h: f32) {
         self.clear_filter_preview();
         let loc = self.locale;
-        let path = self
-            .autosave_available_path
-            .clone()
-            .unwrap_or_else(|| self.autosave_session_path.clone());
+        let path = entry.path;
         let recovery = SaierProjectDb::open_readonly(&path).and_then(|db| {
             let store = db.load_store()?;
             let snapshot = store
@@ -27953,10 +31140,7 @@ impl StudioController {
         if self.has_unsaved_changes() || self.current_project_path.is_some() {
             self.new_document_tab(self.canvas_w, self.canvas_h, viewport_w, viewport_h);
         }
-        let top_id = snap
-            .node(snap.root_id)
-            .and_then(|r| r.children.last().copied())
-            .unwrap_or(NodeId(1));
+        let top_id = default_active_layer_for_snapshot(&snap);
         self.clear_fill_spread();
         *self.router.store_mut() = loaded;
         self.router.store_mut().add_observer(self.timelapse.clone());
@@ -27981,7 +31165,34 @@ impl StudioController {
         self.committed_dirty = true;
         self.refresh_layer_thumbnails();
         self.refresh_navigator_thumbnail();
-        self.autosave_available_path = None;
+        let tab_idx = self.active_tab_index;
+        if let Some(orig) = entry
+            .original_path
+            .filter(|p| !p.as_os_str().is_empty() && !self.is_internal_autosave_path(p))
+        {
+            self.tabs[tab_idx].set_title_from_path(&orig);
+            if let (Some(fp), Some(expected), Ok(canonical)) = (
+                entry.original_file_fingerprint,
+                entry.original_canonical_path,
+                resolve_canonical_project_path(&orig),
+            ) {
+                if canonical == expected {
+                    self.last_loaded_file_fingerprint = Some((canonical, Some(fp)));
+                    self.current_project_path = Some(orig);
+                }
+            }
+        } else if !entry.title.is_empty() {
+            let generic = ["Untitled", "未命名"].iter().any(|prefix| {
+                entry
+                    .title
+                    .strip_prefix(prefix)
+                    .is_some_and(|s| s.is_empty() || s.trim().parse::<u64>().is_ok())
+            });
+            if !generic {
+                self.tabs[tab_idx].title = entry.title;
+            }
+        }
+        self.recovery_entries.retain(|e| e.path != path);
         if path != self.autosave_session_path {
             // Retain the recovered snapshot on disk until saved, closed, or explicitly discarded.
             self.restored_recovery_path = Some(path);
@@ -28235,39 +31446,1328 @@ impl StudioController {
         self.active_popover = ActivePopover::None;
     }
 
-    fn import_brush_package_from_path(&mut self, path: &Path) {
+    fn next_unique_custom_brush_id(&self, updated_at_ms: u64) -> String {
+        static NEXT_BRUSH_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+        let short_dev = self.short_device_id();
+        let uniq_seq = NEXT_BRUSH_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+        format!(
+            "brush-{short_dev}-{updated_at_ms}-{}-{uniq_seq}",
+            std::process::id()
+        )
+    }
+
+    fn next_custom_brush_sort_order(&self) -> i32 {
+        self.custom_presets
+            .iter()
+            .map(|p| p.sort_order)
+            .max()
+            .map_or(0, |m| m.saturating_add(1))
+    }
+
+    fn renumber_and_record_sort_orders(&mut self) {
+        let mut updated = Vec::new();
+        for (idx, preset) in self.custom_presets.iter_mut().enumerate() {
+            let expected = idx as i32;
+            if preset.sort_order != expected {
+                preset.sort_order = expected;
+                updated.push(preset.clone());
+            }
+        }
+        for preset in updated {
+            let stamp = self.lww_clock.tick();
+            self.record_brush_preset_in_library(&preset, stamp);
+        }
+    }
+
+    fn export_brush_package_to_path(&mut self, path: &Path) {
         let loc = self.locale;
-        match std::fs::read_to_string(path)
-            .map_err(|e| e.to_string())
-            .and_then(|json| parse_brush_package_json(&json).map_err(|e| e.to_string()))
+        let mut preset = self.authored_brush_preset();
+        if let Some(saved) = self
+            .active_custom_preset_id
+            .as_deref()
+            .and_then(|id| self.custom_presets.iter().find(|p| p.id == id))
         {
-            Ok(decoded) => {
-                for tip in decoded.tips {
-                    self.custom_tips.insert(tip.id.clone(), tip);
-                }
-                if let Some(first) = decoded.presets.first().cloned() {
-                    self.active_builtin_preset_id = None;
-                    self.apply_brush_preset(&first);
-                    self.active_custom_preset_id = Some(first.id.clone());
-                    self.custom_presets.retain(|p| p.id != first.id);
-                    self.custom_presets.push(first.clone());
-                    let stamp = self.lww_clock.tick();
-                    let brush_id = first.id.clone();
-                    self.record_brush_preset_in_library(&first, stamp);
-                    self.persist_sync_domain(SyncDomain::Brushes, Some(&brush_id));
-                    self.status_message = format!(
-                        "{}: {}",
-                        loc.pick("已导入笔刷包", "Imported brush package"),
-                        first.name
-                    );
-                }
+            preset.id.clone_from(&saved.id);
+            preset.name.clone_from(&saved.name);
+            preset.group.clone_from(&saved.group);
+            preset.sort_order = saved.sort_order;
+            if saved.icon.is_some() {
+                preset.icon.clone_from(&saved.icon);
+            }
+            if saved.author.is_some() {
+                preset.author.clone_from(&saved.author);
+            }
+            if saved.license.is_some() {
+                preset.license.clone_from(&saved.license);
+            }
+        }
+        let tip = self.custom_tips.get(&self.active_tip_id);
+        let dual_tip = self
+            .brush_dual_tip_id
+            .as_deref()
+            .and_then(|id| self.custom_tips.get(id));
+        let custom_tex = self
+            .active_custom_texture_id
+            .as_deref()
+            .and_then(|id| self.custom_textures.get(id).map(|tex| (id, tex)));
+        match export_single_preset_package_with_assets(&preset, tip, dual_tip, custom_tex)
+            .map_err(|e| e.to_string())
+            .and_then(|json| {
+                std::fs::write(path, &json)
+                    .map(|()| json.len())
+                    .map_err(|e| e.to_string())
+            }) {
+            Ok(bytes) => {
+                self.status_message = format!(
+                    "{}: {} ({:.1} KB)",
+                    loc.pick("已导出笔刷包", "Exported brush package"),
+                    path.display(),
+                    bytes as f64 / 1024.0
+                );
             }
             Err(e) => {
                 self.status_message = format!(
                     "{}: {e}",
-                    loc.pick("导入笔刷包失败", "Brush package import failed")
+                    loc.pick("导出笔刷包失败", "Brush package export failed")
                 );
             }
+        }
+    }
+
+    fn read_bounded_brush_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+        let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+        if !meta.is_file() {
+            return Err("path is not a regular file".to_owned());
+        }
+        if meta.len() > max_bytes {
+            return Err(format!(
+                "file exceeds size limit ({} > {max_bytes} bytes)",
+                meta.len()
+            ));
+        }
+        std::fs::read(path).map_err(|e| e.to_string())
+    }
+
+    fn decode_brush_bitmap_source_rgba8(
+        path: &Path,
+        ext: &str,
+        bytes: &[u8],
+    ) -> Result<(u32, u32, Vec<u8>), String> {
+        const MAX_BRUSH_IMPORT_SOURCE_DIM: u32 = 4096;
+        const MAX_BRUSH_IMPORT_SOURCE_PIXELS: u64 = 4096 * 4096;
+        if ext == "png" || bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            decode_png_bytes_to_rgba8_bounded(
+                bytes,
+                MAX_BRUSH_IMPORT_SOURCE_DIM,
+                MAX_BRUSH_IMPORT_SOURCE_PIXELS,
+            )
+            .map_err(|e| e.to_string())
+        } else {
+            decode_image_file_to_rgba8_bounded(
+                path,
+                MAX_BRUSH_IMPORT_SOURCE_DIM,
+                MAX_BRUSH_IMPORT_SOURCE_PIXELS,
+            )
+            .map_err(|e| e.to_string())
+        }
+    }
+
+    fn decode_grayscale_bitmap_from_path(
+        path: &Path,
+        max_dim: u32,
+    ) -> Result<(u32, u32, Vec<u8>), String> {
+        const MAX_BITMAP_BYTES: u64 = 16 * 1024 * 1024;
+        let bytes = Self::read_bounded_brush_file(path, MAX_BITMAP_BYTES)?;
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if ext == "bmp" || bytes.starts_with(b"BM") {
+            decode_bmp_grayscale(&bytes, max_dim).map_err(|e| e.to_string())
+        } else {
+            let (w, h, rgba) = Self::decode_brush_bitmap_source_rgba8(path, &ext, &bytes)?;
+            rgba8_to_grayscale_normalized(w, h, &rgba, max_dim).map_err(|e| e.to_string())
+        }
+    }
+
+    fn decode_tip_alpha_from_path(
+        path: &Path,
+        max_dim: u32,
+    ) -> Result<(u32, u32, Vec<u8>), String> {
+        const MAX_BITMAP_BYTES: u64 = 16 * 1024 * 1024;
+        let bytes = Self::read_bounded_brush_file(path, MAX_BITMAP_BYTES)?;
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if ext == "bmp" || bytes.starts_with(b"BM") {
+            let (w, h, gray) = decode_bmp_grayscale(&bytes, max_dim).map_err(|e| e.to_string())?;
+            Ok((w, h, normalize_sai2_tip_alpha(w, h, &gray)))
+        } else {
+            let (w, h, rgba) = Self::decode_brush_bitmap_source_rgba8(path, &ext, &bytes)?;
+            rgba8_to_tip_alpha_normalized(w, h, &rgba, max_dim).map_err(|e| e.to_string())
+        }
+    }
+
+    fn bitmap_content_digest_hex(width: u32, height: u32, alpha: &[u8]) -> String {
+        let mut buf = Vec::with_capacity(8 + alpha.len());
+        buf.extend_from_slice(&width.to_le_bytes());
+        buf.extend_from_slice(&height.to_le_bytes());
+        buf.extend_from_slice(alpha);
+        fnv1a_64_hex(&buf)
+    }
+
+    fn sai2_ini_base_dir(path: &Path) -> &Path {
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+    }
+
+    fn load_sai2_ini_assets(path: &Path) -> Result<LoadedSai2IniAssets, String> {
+        const MAX_INI_BYTES: u64 = 1024 * 1024;
+        let bytes = Self::read_bounded_brush_file(path, MAX_INI_BYTES)?;
+        let text = decode_sai2_text(&bytes);
+        let fallback_name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("SAI2 Brush");
+        let mut parsed =
+            parse_sai2_brush_ini(&text, fallback_name, None).map_err(|e| e.to_string())?;
+        let base_dir = Self::sai2_ini_base_dir(path);
+
+        let mut loaded_tip = None;
+        if let Some(ref tip_ref) = parsed.tip_asset_ref {
+            if let Some(tip_path) = resolve_sai2_asset_relative_path(
+                base_dir,
+                tip_ref,
+                &["elemap", "blotmap", "bristle", "brushf"],
+            ) {
+                match Self::decode_tip_alpha_from_path(&tip_path, 256) {
+                    Ok((w, h, alpha)) => {
+                        if !alpha.is_empty() {
+                            let digest = Self::bitmap_content_digest_hex(w, h, &alpha);
+                            let tip_id = format!("sai2-tip-{}", &digest[..12]);
+                            let tip_name = tip_path
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or(tip_ref)
+                                .to_owned();
+                            if let Some(tip) = CustomBrushTip::new(&tip_id, &tip_name, w, h, alpha)
+                            {
+                                parsed.preset.tip_id = tip.id.clone();
+                                loaded_tip = Some(tip);
+                            } else {
+                                parsed
+                                    .warnings
+                                    .push(format!("invalid tip bitmap dimensions: {tip_ref}"));
+                            }
+                        } else {
+                            parsed.warnings.push(format!("empty tip bitmap: {tip_ref}"));
+                        }
+                    }
+                    Err(err) => {
+                        parsed.warnings.push(format!("tip '{tip_ref}': {err}"));
+                    }
+                }
+            } else {
+                parsed
+                    .warnings
+                    .push(format!("tip bitmap not found: {tip_ref}"));
+            }
+        }
+
+        let mut loaded_texture = None;
+        if let Some(ref tex_ref) = parsed.texture_asset_ref {
+            if let Some(tex_path) = resolve_sai2_asset_relative_path(
+                base_dir,
+                tex_ref,
+                &["papertex", "texture", "textures"],
+            ) {
+                match Self::decode_grayscale_bitmap_from_path(&tex_path, 512) {
+                    Ok((w, h, gray)) => {
+                        let digest = Self::bitmap_content_digest_hex(w, h, &gray);
+                        let tex_id = format!("sai2-tex-{}", &digest[..12]);
+                        let tex_name = tex_path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(tex_ref)
+                            .to_owned();
+                        if let Some(tex) = CustomBrushTexture::new(tex_name, w, h, gray) {
+                            parsed.preset.texture_id = Some(tex_id.clone());
+                            parsed.preset.texture_kind = BrushTextureKind::None;
+                            loaded_texture = Some((tex_id, tex));
+                        } else {
+                            parsed.warnings.push(format!(
+                                "invalid paper texture bitmap dimensions: {tex_ref}"
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        parsed.warnings.push(format!("texture '{tex_ref}': {err}"));
+                    }
+                }
+            } else {
+                parsed
+                    .warnings
+                    .push(format!("paper texture not found: {tex_ref}"));
+            }
+        }
+
+        let tip_key = loaded_tip
+            .as_ref()
+            .map(|t| format!("{}x{}:{}", t.width, t.height, t.id));
+        let tex_key = loaded_texture
+            .as_ref()
+            .map(|(id, t)| format!("{}x{}:{id}", t.width, t.height));
+        parsed.preset.id = sai2_preset_id_with_assets(
+            &text,
+            &parsed.preset.name,
+            tip_key.as_deref(),
+            tex_key.as_deref(),
+        );
+
+        Ok(LoadedSai2IniAssets {
+            preset: parsed.preset,
+            tip: loaded_tip,
+            texture: loaded_texture,
+            warnings: parsed.warnings,
+        })
+    }
+
+    fn format_import_warnings_summary(warnings: &[String], loc: Locale) -> String {
+        const MAX_SHOWN: usize = 2;
+        let shown = warnings
+            .iter()
+            .take(MAX_SHOWN)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("; ");
+        let extra = warnings.len().saturating_sub(MAX_SHOWN);
+        if extra > 0 {
+            format!(
+                "{}: {shown} (+{extra} {})",
+                loc.pick("警告", "Warning"),
+                loc.pick("项更多", "more"),
+            )
+        } else {
+            format!("{}: {shown}", loc.pick("警告", "Warning"))
+        }
+    }
+
+    fn presets_have_same_brush_settings(existing: &BrushPreset, incoming: &BrushPreset) -> bool {
+        let mut normalized = incoming.clone();
+        normalized.id.clone_from(&existing.id);
+        normalized.sort_order = existing.sort_order;
+        if !existing.name.trim().is_empty() {
+            normalized.name.clone_from(&existing.name);
+        }
+        normalized.group.clone_from(&existing.group);
+        if existing.icon.is_some() {
+            normalized.icon.clone_from(&existing.icon);
+        }
+        *existing == normalized
+    }
+
+    fn sanitize_preset_scope_id(raw: &str) -> String {
+        let cleaned: String = raw
+            .trim()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let trimmed = cleaned.trim_matches('-');
+        if trimmed.is_empty() {
+            "pkg".to_owned()
+        } else {
+            trimmed.chars().take(32).collect()
+        }
+    }
+
+    fn preset_settings_digest_short(preset: &BrushPreset) -> String {
+        serde_json::to_vec(preset)
+            .map(|bytes| fnv1a_64_hex(&bytes).chars().take(8).collect())
+            .unwrap_or_else(|_| "dup".to_owned())
+    }
+
+    fn resolve_imported_preset_id(
+        &self,
+        incoming: &BrushPreset,
+        source_scope: Option<&str>,
+        batch_presets: &[BrushPreset],
+        local_presets: &[BrushPreset],
+    ) -> String {
+        let matches_existing = |id: &str| -> Option<bool> {
+            if let Some(existing) = self.custom_presets.iter().find(|p| p.id == id) {
+                return Some(Self::presets_have_same_brush_settings(existing, incoming));
+            }
+            if let Some(existing) = batch_presets
+                .iter()
+                .chain(local_presets.iter())
+                .find(|p| p.id == id)
+            {
+                return Some(
+                    existing.name == incoming.name
+                        && Self::presets_have_same_brush_settings(existing, incoming),
+                );
+            }
+            None
+        };
+
+        let raw_id = incoming.id.clone();
+        match matches_existing(&raw_id) {
+            None | Some(true) => return raw_id,
+            Some(false) => {}
+        }
+
+        let base = if let Some(scope) = source_scope.filter(|s| !s.is_empty()) {
+            format!("{scope}::{raw_id}")
+        } else {
+            format!("{raw_id}::{}", Self::preset_settings_digest_short(incoming))
+        };
+        let mut candidate = base.clone();
+        let mut suffix = 2usize;
+        loop {
+            match matches_existing(&candidate) {
+                None | Some(true) => return candidate,
+                Some(false) => {
+                    candidate = format!("{base}-{suffix}");
+                    suffix += 1;
+                }
+            }
+        }
+    }
+
+    fn upsert_imported_custom_presets(
+        &mut self,
+        presets: Vec<BrushPreset>,
+        activate_first: bool,
+        extra_library_changed: bool,
+    ) -> usize {
+        let mut seen = HashSet::new();
+        let mut resolved_in_call: Vec<BrushPreset> = Vec::with_capacity(presets.len());
+        let mut next_sort = self.next_custom_brush_sort_order();
+        let mut first_activated: Option<BrushPreset> = None;
+        let mut count = 0usize;
+        let mut library_changed = false;
+
+        for mut incoming in presets {
+            let collides_with_existing = self
+                .custom_presets
+                .iter()
+                .find(|p| p.id == incoming.id)
+                .is_some_and(|existing| {
+                    !Self::presets_have_same_brush_settings(existing, &incoming)
+                });
+            let collides_with_batch = resolved_in_call
+                .iter()
+                .find(|p| p.id == incoming.id)
+                .is_some_and(|prev| {
+                    prev.name != incoming.name
+                        || !Self::presets_have_same_brush_settings(prev, &incoming)
+                });
+            if collides_with_existing || collides_with_batch {
+                incoming.id =
+                    self.resolve_imported_preset_id(&incoming, None, &resolved_in_call, &[]);
+            }
+            if !seen.insert(incoming.id.clone()) {
+                continue;
+            }
+            if let Some(pos) = self.custom_presets.iter().position(|p| p.id == incoming.id) {
+                let existing = &self.custom_presets[pos];
+                incoming.sort_order = existing.sort_order;
+                if !existing.name.trim().is_empty() {
+                    incoming.name.clone_from(&existing.name);
+                }
+                incoming.group.clone_from(&existing.group);
+                if existing.icon.is_some() {
+                    incoming.icon.clone_from(&existing.icon);
+                }
+                if self.custom_presets[pos] == incoming {
+                    if first_activated.is_none() {
+                        first_activated = Some(incoming.clone());
+                    }
+                    resolved_in_call.push(incoming);
+                    count += 1;
+                    continue;
+                }
+                self.custom_presets[pos] = incoming.clone();
+                library_changed = true;
+            } else {
+                incoming.sort_order = next_sort;
+                next_sort = next_sort.saturating_add(1);
+                self.custom_presets.push(incoming.clone());
+                library_changed = true;
+            }
+            let stamp = self.lww_clock.tick();
+            self.record_brush_preset_in_library(&incoming, stamp);
+            if first_activated.is_none() {
+                first_activated = Some(incoming.clone());
+            }
+            resolved_in_call.push(incoming);
+            count += 1;
+        }
+
+        if library_changed || extra_library_changed {
+            self.persist_sync_domain(SyncDomain::Brushes, None);
+        }
+        if count > 0 && activate_first {
+            if let Some(first) = first_activated {
+                self.activate_custom_brush_preset(&first);
+            }
+        }
+        count
+    }
+
+    fn total_custom_asset_bytes(&self) -> usize {
+        self.custom_tips
+            .values()
+            .map(|t| t.alpha.len())
+            .chain(self.custom_textures.values().map(|t| t.alpha.len()))
+            .fold(0usize, usize::saturating_add)
+    }
+
+    #[doc(hidden)]
+    pub fn total_custom_asset_bytes_for_test(&self) -> usize {
+        self.total_custom_asset_bytes()
+    }
+
+    fn resolve_tip_insert_slot(&self, tip: &CustomBrushTip) -> (String, bool) {
+        let same_pixels = |a: &CustomBrushTip, b: &CustomBrushTip| {
+            a.width == b.width && a.height == b.height && a.alpha == b.alpha
+        };
+        if let Some(existing) = self.custom_tips.get(&tip.id) {
+            if same_pixels(existing, tip) {
+                return (tip.id.clone(), true);
+            }
+            let digest = Self::bitmap_content_digest_hex(tip.width, tip.height, &tip.alpha);
+            let base = format!("{}-{}", tip.id, &digest[..8]);
+            let mut candidate = base.clone();
+            let mut suffix = 2usize;
+            while let Some(other) = self.custom_tips.get(&candidate) {
+                if same_pixels(other, tip) {
+                    return (candidate, true);
+                }
+                candidate = format!("{base}-{suffix}");
+                suffix += 1;
+            }
+            (candidate, false)
+        } else {
+            (tip.id.clone(), false)
+        }
+    }
+
+    fn find_existing_tip_id(&self, tip: &CustomBrushTip) -> Option<String> {
+        let (id, exists) = self.resolve_tip_insert_slot(tip);
+        exists.then_some(id)
+    }
+
+    fn resolve_texture_insert_slot(
+        &self,
+        desired_id: &str,
+        tex: &CustomBrushTexture,
+    ) -> (String, bool) {
+        let same_pixels = |a: &CustomBrushTexture, b: &CustomBrushTexture| {
+            a.width == b.width && a.height == b.height && a.alpha == b.alpha
+        };
+        if let Some(existing) = self.custom_textures.get(desired_id) {
+            if same_pixels(existing, tex) {
+                return (desired_id.to_owned(), true);
+            }
+            let digest = Self::bitmap_content_digest_hex(tex.width, tex.height, &tex.alpha);
+            let base = format!("{desired_id}-{}", &digest[..8]);
+            let mut candidate = base.clone();
+            let mut suffix = 2usize;
+            while let Some(other) = self.custom_textures.get(&candidate) {
+                if same_pixels(other, tex) {
+                    return (candidate, true);
+                }
+                candidate = format!("{base}-{suffix}");
+                suffix += 1;
+            }
+            (candidate, false)
+        } else {
+            (desired_id.to_owned(), false)
+        }
+    }
+
+    fn find_existing_texture_id(
+        &self,
+        desired_id: &str,
+        tex: &CustomBrushTexture,
+    ) -> Option<String> {
+        let (id, exists) = self.resolve_texture_insert_slot(desired_id, tex);
+        exists.then_some(id)
+    }
+
+    fn projected_package_new_asset_bytes(
+        &self,
+        decoded: &saier_brush::DecodedBrushPackage,
+    ) -> usize {
+        let mut total = 0usize;
+        let mut seen_tips = HashSet::new();
+        for tip in &decoded.tips {
+            if self.find_existing_tip_id(tip).is_some() {
+                continue;
+            }
+            let digest = Self::bitmap_content_digest_hex(tip.width, tip.height, &tip.alpha);
+            if seen_tips.insert((tip.id.clone(), digest)) {
+                total = total.saturating_add(tip.alpha.len());
+            }
+        }
+        let mut seen_textures = HashSet::new();
+        for (tex_id, tex) in decoded.texture_ids.iter().zip(decoded.textures.iter()) {
+            if self.find_existing_texture_id(tex_id, tex).is_some() {
+                continue;
+            }
+            let digest = Self::bitmap_content_digest_hex(tex.width, tex.height, &tex.alpha);
+            if seen_textures.insert((tex_id.clone(), digest)) {
+                total = total.saturating_add(tex.alpha.len());
+            }
+        }
+        total
+    }
+
+    fn insert_imported_tip_dedup(&mut self, mut tip: CustomBrushTip) -> String {
+        let (id, exists) = self.resolve_tip_insert_slot(&tip);
+        if !exists {
+            tip.id = id.clone();
+            self.register_custom_tip(id.clone(), tip);
+        }
+        id
+    }
+
+    fn insert_imported_texture_dedup(
+        &mut self,
+        desired_id: String,
+        tex: CustomBrushTexture,
+    ) -> String {
+        let (id, exists) = self.resolve_texture_insert_slot(&desired_id, &tex);
+        if !exists {
+            self.register_custom_texture(id.clone(), tex);
+        }
+        id
+    }
+
+    fn install_decoded_brush_package(
+        &mut self,
+        mut decoded: saier_brush::DecodedBrushPackage,
+        batch_presets: &[BrushPreset],
+    ) -> (Vec<BrushPreset>, usize, usize, Option<String>, bool) {
+        let mut tip_remap: HashMap<String, String> = HashMap::new();
+        let mut tip_count = 0usize;
+        for tip in decoded.tips {
+            tip_count += 1;
+            let orig_id = tip.id.clone();
+            let final_id = self.insert_imported_tip_dedup(tip);
+            tip_remap.insert(orig_id, final_id);
+        }
+
+        let mut tex_remap: HashMap<String, String> = HashMap::new();
+        let mut tex_count = 0usize;
+        let mut first_tex_id = None;
+        let mut textures_changed = false;
+        for (orig_id, tex) in decoded.texture_ids.into_iter().zip(decoded.textures) {
+            tex_count += 1;
+            let final_id = self.insert_imported_texture_dedup(orig_id.clone(), tex);
+            textures_changed |= self.record_custom_texture_in_library(&final_id);
+            if first_tex_id.is_none() {
+                first_tex_id = Some(final_id.clone());
+            }
+            tex_remap.insert(orig_id, final_id);
+        }
+
+        for preset in &mut decoded.presets {
+            if let Some(mapped) = tip_remap.get(&preset.tip_id) {
+                preset.tip_id = mapped.clone();
+            }
+            if let Some(ref dual_id) = preset.dual_tip_id {
+                if let Some(mapped) = tip_remap.get(dual_id) {
+                    preset.dual_tip_id = Some(mapped.clone());
+                }
+            }
+            if let Some(ref tex_id) = preset.texture_id {
+                if let Some(mapped) = tex_remap.get(tex_id) {
+                    preset.texture_id = Some(mapped.clone());
+                }
+            }
+        }
+        decoded.presets.sort_by_key(|p| p.sort_order);
+        let scope = Self::sanitize_preset_scope_id(&decoded.package.package_id);
+        let mut resolved_presets = Vec::with_capacity(decoded.presets.len());
+        for mut preset in decoded.presets {
+            preset.id = self.resolve_imported_preset_id(
+                &preset,
+                Some(scope.as_str()),
+                batch_presets,
+                &resolved_presets,
+            );
+            resolved_presets.push(preset);
+        }
+        (
+            resolved_presets,
+            tip_count,
+            tex_count,
+            first_tex_id,
+            textures_changed,
+        )
+    }
+
+    fn activate_custom_brush_preset(&mut self, preset: &BrushPreset) {
+        self.spring_loaded_tool = None;
+        let target_tool = match preset.tool_hint.as_deref() {
+            Some("blur") => ActiveTool::Blur,
+            Some("smudge") => ActiveTool::Smudge,
+            Some("watercolor") => ActiveTool::Watercolor,
+            Some("pencil") => ActiveTool::Pencil,
+            Some("marker") => ActiveTool::Marker,
+            Some("airbrush") => ActiveTool::Airbrush,
+            Some("pen" | "calligraphy") => ActiveTool::Pen,
+            Some("binary_pen" | "binary" | "binary-pen") => {
+                if preset.binary_mode {
+                    ActiveTool::BinaryPen
+                } else {
+                    ActiveTool::Pen
+                }
+            }
+            _ => {
+                if !matches!(
+                    self.tool,
+                    ActiveTool::Pen
+                        | ActiveTool::Pencil
+                        | ActiveTool::Marker
+                        | ActiveTool::Watercolor
+                        | ActiveTool::Airbrush
+                ) {
+                    ActiveTool::Pen
+                } else {
+                    self.tool
+                }
+            }
+        };
+        self.switch_tool(target_tool);
+        if self.text_edit.is_some() {
+            self.commit_text_edit();
+        }
+        self.active_custom_preset_id = Some(preset.id.clone());
+        self.active_builtin_preset_id = None;
+        self.apply_brush_preset(preset);
+    }
+
+    fn import_brush_directory(&mut self, dir: &Path) {
+        const MAX_FOLDER_DECODED_ASSET_BYTES: usize = 32 * 1024 * 1024;
+        self.import_brush_directory_with_asset_budget(dir, MAX_FOLDER_DECODED_ASSET_BYTES);
+    }
+
+    #[doc(hidden)]
+    pub fn import_brush_directory_with_asset_budget_for_test(
+        &mut self,
+        dir: &Path,
+        max_decoded_asset_bytes: usize,
+    ) {
+        self.import_brush_directory_with_asset_budget(dir, max_decoded_asset_bytes);
+    }
+
+    fn import_brush_directory_with_asset_budget(
+        &mut self,
+        dir: &Path,
+        max_decoded_asset_bytes: usize,
+    ) {
+        const MAX_SCAN_FILES: usize = 256;
+        const MAX_DIR_ENTRIES_PER_DIR: usize = 4_096;
+        const MAX_SAIERBRUSH_BYTES: u64 = 32 * 1024 * 1024;
+        const MAX_ABR_BYTES: u64 = 64 * 1024 * 1024;
+        let loc = self.locale;
+        let initial_asset_bytes = self.total_custom_asset_bytes();
+        let mut imported_asset_bytes = 0usize;
+        let mut budget_exceeded_skipped = 0usize;
+
+        let mut scan_dirs: Vec<(PathBuf, Option<String>)> = vec![(dir.to_path_buf(), None)];
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            let mut subdirs: Vec<(String, PathBuf)> = entries
+                .flatten()
+                .filter_map(|entry| {
+                    let ft = entry.file_type().ok()?;
+                    if !ft.is_dir() {
+                        return None;
+                    }
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    let low = name.to_ascii_lowercase();
+                    matches!(
+                        low.as_str(),
+                        "brushf"
+                            | "blotmap"
+                            | "bristle"
+                            | "elemap"
+                            | "papertex"
+                            | "texture"
+                            | "textures"
+                            | "brushes"
+                    )
+                    .then_some((low, entry.path()))
+                })
+                .collect();
+            subdirs.sort_by(|a, b| a.1.cmp(&b.1));
+            for (low, p) in subdirs {
+                scan_dirs.push((p, Some(low)));
+            }
+        }
+
+        let mut package_files = Vec::new();
+        let mut abr_files = Vec::new();
+        let mut ini_files = Vec::new();
+        let mut tip_bitmaps = Vec::new();
+        let mut tex_bitmaps = Vec::new();
+        let mut scanned = 0usize;
+
+        for (subdir, kind) in scan_dirs {
+            let Ok(entries) = std::fs::read_dir(&subdir) else {
+                continue;
+            };
+            let mut files: Vec<PathBuf> = entries
+                .flatten()
+                .filter_map(|entry| {
+                    let ft = entry.file_type().ok()?;
+                    ft.is_file().then_some(entry.path())
+                })
+                .take(MAX_DIR_ENTRIES_PER_DIR)
+                .collect();
+            files.sort();
+            for file in files {
+                if scanned >= MAX_SCAN_FILES {
+                    break;
+                }
+                let ext = file
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                let recognized = match ext.as_str() {
+                    "saierbrush" | "saierbrushes" => {
+                        package_files.push(file);
+                        true
+                    }
+                    "abr" => {
+                        abr_files.push(file);
+                        true
+                    }
+                    "ini" => {
+                        ini_files.push(file);
+                        true
+                    }
+                    "bmp" | "png" => match kind.as_deref() {
+                        Some("papertex" | "texture" | "textures") => {
+                            tex_bitmaps.push(file);
+                            true
+                        }
+                        Some("blotmap" | "bristle" | "elemap") => {
+                            tip_bitmaps.push(file);
+                            true
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if recognized {
+                    scanned += 1;
+                }
+            }
+            if scanned >= MAX_SCAN_FILES {
+                break;
+            }
+        }
+
+        let mut imported_presets = Vec::new();
+        let mut import_warnings: Vec<String> = Vec::new();
+        let mut referenced_tips = HashSet::new();
+        let mut first_texture_id: Option<String> = None;
+        let mut imported_tip_count = 0usize;
+        let mut imported_tex_count = 0usize;
+        let mut textures_changed = false;
+
+        for pkg_path in package_files {
+            if let Ok(bytes) = Self::read_bounded_brush_file(&pkg_path, MAX_SAIERBRUSH_BYTES) {
+                if let Ok(json) = String::from_utf8(bytes) {
+                    if let Ok(decoded) = parse_brush_package_json(&json) {
+                        let needed = self.projected_package_new_asset_bytes(&decoded);
+                        if imported_asset_bytes.saturating_add(needed) > max_decoded_asset_bytes {
+                            budget_exceeded_skipped += 1;
+                            continue;
+                        }
+                        let (presets, tip_cnt, tex_cnt, pkg_first_tex, pkg_textures_changed) =
+                            self.install_decoded_brush_package(decoded, &imported_presets);
+                        textures_changed |= pkg_textures_changed;
+                        imported_asset_bytes = self
+                            .total_custom_asset_bytes()
+                            .saturating_sub(initial_asset_bytes);
+                        imported_tip_count += tip_cnt;
+                        imported_tex_count += tex_cnt;
+                        if first_texture_id.is_none() {
+                            first_texture_id = pkg_first_tex;
+                        }
+                        for p in presets {
+                            referenced_tips.insert(p.tip_id.clone());
+                            imported_presets.push(p);
+                        }
+                    }
+                }
+            }
+        }
+
+        for abr_path in abr_files {
+            if imported_asset_bytes >= max_decoded_asset_bytes {
+                budget_exceeded_skipped += 1;
+                continue;
+            }
+            if let Ok(bytes) = Self::read_bounded_brush_file(&abr_path, MAX_ABR_BYTES) {
+                let stem = abr_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("abr");
+                let opts = AbrExtractOptions {
+                    id_prefix: stem.to_owned(),
+                    ..AbrExtractOptions::default()
+                };
+                if let Ok(mut res) = parse_abr_bytes(&bytes, &opts) {
+                    let abr_tip_ids: HashSet<String> =
+                        res.tips.iter().map(|t| t.id.clone()).collect();
+                    let mut tip_remap = HashMap::new();
+                    for tip in res.tips {
+                        let cost = if self.find_existing_tip_id(&tip).is_some() {
+                            0
+                        } else {
+                            tip.alpha.len()
+                        };
+                        if imported_asset_bytes.saturating_add(cost) > max_decoded_asset_bytes {
+                            budget_exceeded_skipped += 1;
+                            continue;
+                        }
+                        imported_tip_count += 1;
+                        let orig = tip.id.clone();
+                        let final_id = self.insert_imported_tip_dedup(tip);
+                        imported_asset_bytes = self
+                            .total_custom_asset_bytes()
+                            .saturating_sub(initial_asset_bytes);
+                        tip_remap.insert(orig, final_id);
+                    }
+                    res.presets.retain(|p| {
+                        !abr_tip_ids.contains(&p.tip_id) || tip_remap.contains_key(&p.tip_id)
+                    });
+                    for p in &mut res.presets {
+                        if let Some(mapped) = tip_remap.get(&p.tip_id) {
+                            p.tip_id = mapped.clone();
+                        }
+                        referenced_tips.insert(p.tip_id.clone());
+                    }
+                    for w in res.warnings {
+                        import_warnings.push(format!("{stem}: {w}"));
+                    }
+                    imported_presets.extend(res.presets);
+                }
+            }
+        }
+
+        for ini_path in ini_files {
+            if let Ok(mut loaded) = Self::load_sai2_ini_assets(&ini_path) {
+                let tip_cost = loaded
+                    .tip
+                    .as_ref()
+                    .filter(|tip| self.find_existing_tip_id(tip).is_none())
+                    .map_or(0, |tip| tip.alpha.len());
+                let tex_cost = loaded
+                    .texture
+                    .as_ref()
+                    .filter(|(tex_id, tex)| self.find_existing_texture_id(tex_id, tex).is_none())
+                    .map_or(0, |(_, tex)| tex.alpha.len());
+                let needed = tip_cost.saturating_add(tex_cost);
+                if imported_asset_bytes.saturating_add(needed) > max_decoded_asset_bytes {
+                    budget_exceeded_skipped += 1;
+                    continue;
+                }
+                if let Some(tip) = loaded.tip {
+                    imported_tip_count += 1;
+                    loaded.preset.tip_id = self.insert_imported_tip_dedup(tip);
+                }
+                if let Some((tex_id, tex)) = loaded.texture {
+                    imported_tex_count += 1;
+                    let final_id = self.insert_imported_texture_dedup(tex_id, tex);
+                    textures_changed |= self.record_custom_texture_in_library(&final_id);
+                    loaded.preset.texture_id = Some(final_id.clone());
+                    if first_texture_id.is_none() {
+                        first_texture_id = Some(final_id);
+                    }
+                }
+                imported_asset_bytes = self
+                    .total_custom_asset_bytes()
+                    .saturating_sub(initial_asset_bytes);
+                for w in loaded.warnings {
+                    import_warnings.push(format!("{}: {w}", loaded.preset.name));
+                }
+                referenced_tips.insert(loaded.preset.tip_id.clone());
+                imported_presets.push(loaded.preset);
+            }
+        }
+
+        for tex_path in tex_bitmaps {
+            if imported_asset_bytes >= max_decoded_asset_bytes {
+                budget_exceeded_skipped += 1;
+                continue;
+            }
+            if let Ok((w, h, gray)) = Self::decode_grayscale_bitmap_from_path(&tex_path, 512) {
+                let digest = Self::bitmap_content_digest_hex(w, h, &gray);
+                let tex_id = format!("sai2-tex-{}", &digest[..12]);
+                let name = tex_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Texture")
+                    .to_owned();
+                if let Some(tex) = CustomBrushTexture::new(name, w, h, gray) {
+                    let cost = if self.find_existing_texture_id(&tex_id, &tex).is_some() {
+                        0
+                    } else {
+                        tex.alpha.len()
+                    };
+                    if imported_asset_bytes.saturating_add(cost) > max_decoded_asset_bytes {
+                        budget_exceeded_skipped += 1;
+                        continue;
+                    }
+                    imported_tex_count += 1;
+                    let final_id = self.insert_imported_texture_dedup(tex_id, tex);
+                    imported_asset_bytes = self
+                        .total_custom_asset_bytes()
+                        .saturating_sub(initial_asset_bytes);
+                    textures_changed |= self.record_custom_texture_in_library(&final_id);
+                    if first_texture_id.is_none() {
+                        first_texture_id = Some(final_id);
+                    }
+                }
+            }
+        }
+
+        for tip_path in tip_bitmaps {
+            if imported_asset_bytes >= max_decoded_asset_bytes {
+                budget_exceeded_skipped += 1;
+                continue;
+            }
+            if let Ok((w, h, alpha)) = Self::decode_tip_alpha_from_path(&tip_path, 256) {
+                if alpha.is_empty() {
+                    continue;
+                }
+                let digest = Self::bitmap_content_digest_hex(w, h, &alpha);
+                let tip_id = format!("sai2-tip-{}", &digest[..12]);
+                let name = tip_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Tip")
+                    .to_owned();
+                if let Some(tip) = CustomBrushTip::new(&tip_id, &name, w, h, alpha) {
+                    let cost = if self.find_existing_tip_id(&tip).is_some() {
+                        0
+                    } else {
+                        tip.alpha.len()
+                    };
+                    if imported_asset_bytes.saturating_add(cost) > max_decoded_asset_bytes {
+                        budget_exceeded_skipped += 1;
+                        continue;
+                    }
+                    imported_tip_count += 1;
+                    let final_tip_id = self.insert_imported_tip_dedup(tip);
+                    imported_asset_bytes = self
+                        .total_custom_asset_bytes()
+                        .saturating_sub(initial_asset_bytes);
+                    if !referenced_tips.contains(&final_tip_id) {
+                        let mut preset = BrushPreset::default_pen(12.0);
+                        preset.id = format!("sai2-tipbrush-{}", &digest[..12]);
+                        preset.name = name;
+                        preset.tool_hint = Some("pen".to_owned());
+                        preset.license = Some("custom".to_owned());
+                        preset.group = Some("Imported · SAI2".to_owned());
+                        preset.tip_id = final_tip_id;
+                        preset.opacity = 0.92;
+                        preset.spacing = 0.18;
+                        preset.hardness = 0.0;
+                        preset.angle_follow = true;
+                        imported_presets.push(preset);
+                    }
+                }
+            }
+        }
+
+        if budget_exceeded_skipped > 0 {
+            import_warnings.push(format!(
+                "{} ({budget_exceeded_skipped})",
+                loc.pick(
+                    "已达到目录位图资产内存上限，跳过剩余资产",
+                    "Folder bitmap asset memory limit reached; skipped remaining assets",
+                )
+            ));
+        }
+
+        let upserted =
+            self.upsert_imported_custom_presets(imported_presets, true, textures_changed);
+        if upserted == 0 {
+            if let Some(tex_id) = first_texture_id {
+                self.active_custom_texture_id = Some(tex_id);
+                self.brush_texture = BrushTextureKind::None;
+                if self.brush_texture_strength <= 0.05 {
+                    self.brush_texture_strength = 0.48;
+                }
+                self.save_active_tool_profile();
+            } else if imported_tip_count == 0 && import_warnings.is_empty() {
+                self.status_message = loc
+                    .pick(
+                        "目录中未找到可导入的笔刷或纸纹资产",
+                        "No importable brush or texture assets found in folder",
+                    )
+                    .to_owned();
+                return;
+            }
+        }
+
+        self.status_message = if import_warnings.is_empty() {
+            format!(
+                "{} ({upserted} {}, {imported_tip_count} {}, {imported_tex_count} {})",
+                loc.pick("已导入 SAI2/笔刷目录", "Imported brush folder"),
+                loc.pick("笔刷", "brushes"),
+                loc.pick("笔尖", "tips"),
+                loc.pick("纸纹", "textures"),
+            )
+        } else {
+            format!(
+                "{} ({upserted} {}, {imported_tip_count} {}, {imported_tex_count} {}) — {}",
+                loc.pick("已导入 SAI2/笔刷目录", "Imported brush folder"),
+                loc.pick("笔刷", "brushes"),
+                loc.pick("笔尖", "tips"),
+                loc.pick("纸纹", "textures"),
+                Self::format_import_warnings_summary(&import_warnings, loc),
+            )
+        };
+    }
+
+    fn import_brush_package_from_path(&mut self, path: &Path) {
+        const MAX_SAIERBRUSH_BYTES: u64 = 32 * 1024 * 1024;
+        const MAX_ABR_BYTES: u64 = 64 * 1024 * 1024;
+        let loc = self.locale;
+        if let Ok(meta) = std::fs::metadata(path) {
+            if meta.is_dir() {
+                self.import_brush_directory(path);
+                return;
+            }
+        }
+
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+
+        match ext.as_str() {
+            "abr" => {
+                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("abr");
+                let opts = AbrExtractOptions {
+                    id_prefix: stem.to_owned(),
+                    ..AbrExtractOptions::default()
+                };
+                match Self::read_bounded_brush_file(path, MAX_ABR_BYTES)
+                    .and_then(|bytes| parse_abr_bytes(&bytes, &opts).map_err(|e| e.to_string()))
+                {
+                    Ok(mut res) => {
+                        let mut tip_remap = HashMap::new();
+                        for tip in res.tips {
+                            let orig = tip.id.clone();
+                            let final_id = self.insert_imported_tip_dedup(tip);
+                            tip_remap.insert(orig, final_id);
+                        }
+                        for p in &mut res.presets {
+                            if let Some(mapped) = tip_remap.get(&p.tip_id) {
+                                p.tip_id = mapped.clone();
+                            }
+                        }
+                        let count = self.upsert_imported_custom_presets(res.presets, true, false);
+                        self.status_message = if res.warnings.is_empty() {
+                            format!(
+                                "{} ({count} {})",
+                                loc.pick("已导入 Photoshop ABR 笔刷包", "Imported ABR brush set"),
+                                loc.pick("个笔刷", "brushes")
+                            )
+                        } else {
+                            format!(
+                                "{} ({count} {}) — {}",
+                                loc.pick("已导入 Photoshop ABR 笔刷包", "Imported ABR brush set"),
+                                loc.pick("个笔刷", "brushes"),
+                                Self::format_import_warnings_summary(&res.warnings, loc)
+                            )
+                        };
+                    }
+                    Err(e) => {
+                        self.status_message = format!(
+                            "{}: {e}",
+                            loc.pick("导入 ABR 笔刷失败", "ABR brush import failed")
+                        );
+                    }
+                }
+            }
+            "ini" => match Self::load_sai2_ini_assets(path) {
+                Ok(mut loaded) => {
+                    if let Some(tip) = loaded.tip {
+                        loaded.preset.tip_id = self.insert_imported_tip_dedup(tip);
+                    }
+                    let mut textures_changed = false;
+                    if let Some((tex_id, tex)) = loaded.texture {
+                        let final_id = self.insert_imported_texture_dedup(tex_id, tex);
+                        textures_changed = self.record_custom_texture_in_library(&final_id);
+                        loaded.preset.texture_id = Some(final_id);
+                    }
+                    let name = loaded.preset.name.clone();
+                    let warnings = loaded.warnings;
+                    self.upsert_imported_custom_presets(
+                        vec![loaded.preset],
+                        true,
+                        textures_changed,
+                    );
+                    self.status_message = if warnings.is_empty() {
+                        format!(
+                            "{}: {}",
+                            loc.pick("已导入 SAI2 笔刷配置", "Imported SAI2 brush config"),
+                            name
+                        )
+                    } else {
+                        format!(
+                            "{}: {} — {}",
+                            loc.pick("已导入 SAI2 笔刷配置", "Imported SAI2 brush config"),
+                            name,
+                            Self::format_import_warnings_summary(&warnings, loc)
+                        )
+                    };
+                }
+                Err(e) => {
+                    self.status_message = format!(
+                        "{}: {e}",
+                        loc.pick("导入 SAI2 笔刷失败", "SAI2 brush import failed")
+                    );
+                }
+            },
+            "bmp" | "png" => {
+                let is_texture_dir = path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .is_some_and(|d| matches!(d.as_str(), "papertex" | "texture" | "textures"));
+                let name = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Bitmap")
+                    .to_owned();
+                if is_texture_dir {
+                    match Self::decode_grayscale_bitmap_from_path(path, 512) {
+                        Ok((w, h, gray)) => {
+                            let digest = Self::bitmap_content_digest_hex(w, h, &gray);
+                            let tex_id = format!("sai2-tex-{}", &digest[..12]);
+                            if let Some(tex) = CustomBrushTexture::new(&name, w, h, gray) {
+                                let final_id = self.insert_imported_texture_dedup(tex_id, tex);
+                                self.record_custom_texture_in_library(&final_id);
+                                self.active_custom_texture_id = Some(final_id.clone());
+                                self.brush_texture = BrushTextureKind::None;
+                                if self.brush_texture_strength <= 0.05 {
+                                    self.brush_texture_strength = 0.48;
+                                }
+                                self.save_active_tool_profile();
+                                self.persist_sync_domain(SyncDomain::Brushes, Some(&final_id));
+                                self.status_message = format!(
+                                    "{}: {}",
+                                    loc.pick("已导入自定义纸纹", "Imported custom paper texture"),
+                                    name
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            self.status_message = format!(
+                                "{}: {e}",
+                                loc.pick("导入纸纹失败", "Paper texture import failed")
+                            );
+                        }
+                    }
+                } else {
+                    match Self::decode_tip_alpha_from_path(path, 256) {
+                        Ok((w, h, alpha)) => {
+                            let digest = Self::bitmap_content_digest_hex(w, h, &alpha);
+                            let tip_id = format!("bmp-tip-{}", &digest[..12]);
+                            if let Some(tip) = CustomBrushTip::new(&tip_id, &name, w, h, alpha) {
+                                let final_tip_id = self.insert_imported_tip_dedup(tip);
+                                let mut preset = BrushPreset::default_pen(12.0);
+                                preset.id = format!("bmp-brush-{}", &digest[..12]);
+                                preset.name = name.clone();
+                                preset.tool_hint = Some("pen".to_owned());
+                                preset.license = Some("custom".to_owned());
+                                preset.group = Some("Imported · Bitmap".to_owned());
+                                preset.tip_id = final_tip_id;
+                                preset.opacity = 0.92;
+                                preset.spacing = 0.18;
+                                preset.hardness = 0.0;
+                                preset.angle_follow = true;
+                                self.upsert_imported_custom_presets(vec![preset], true, false);
+                                self.status_message = format!(
+                                    "{}: {}",
+                                    loc.pick("已导入位图笔刷", "Imported bitmap brush"),
+                                    name
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            self.status_message = format!(
+                                "{}: {e}",
+                                loc.pick("导入位图笔刷失败", "Bitmap brush import failed")
+                            );
+                        }
+                    }
+                }
+            }
+            _ => match Self::read_bounded_brush_file(path, MAX_SAIERBRUSH_BYTES)
+                .and_then(|bytes| String::from_utf8(bytes).map_err(|e| e.to_string()))
+                .and_then(|json| parse_brush_package_json(&json).map_err(|e| e.to_string()))
+            {
+                Ok(decoded) => {
+                    let (presets, _, tex_cnt, _, textures_changed) =
+                        self.install_decoded_brush_package(decoded, &[]);
+                    let first_name = presets.first().map(|p| p.name.clone()).unwrap_or_default();
+                    let count =
+                        self.upsert_imported_custom_presets(presets, true, textures_changed);
+                    if count > 0 {
+                        self.status_message = if count == 1 {
+                            format!(
+                                "{}: {}",
+                                loc.pick("已导入笔刷包", "Imported brush package"),
+                                first_name
+                            )
+                        } else {
+                            format!(
+                                "{} ({count} {})",
+                                loc.pick("已导入笔刷包", "Imported brush package"),
+                                loc.pick("个笔刷", "brushes")
+                            )
+                        };
+                    } else if tex_cnt > 0 {
+                        self.status_message = format!(
+                            "{} ({tex_cnt} {})",
+                            loc.pick("已导入笔刷包纹理", "Imported brush package textures"),
+                            loc.pick("张纸纹", "textures")
+                        );
+                    }
+                }
+                Err(e) => {
+                    self.status_message = format!(
+                        "{}: {e}",
+                        loc.pick("导入笔刷包失败", "Brush package import failed")
+                    );
+                }
+            },
         }
     }
 
@@ -28281,7 +32781,9 @@ impl StudioController {
             "saier" | "sqlite" | "db" | "psd" | "sai2" => {
                 self.open_recent_artwork_path(path, viewport_w, viewport_h);
             }
-            "saierbrush" => self.import_brush_package_from_path(path),
+            "saierbrush" | "saierbrushes" | "abr" | "ini" => {
+                self.import_brush_package_from_path(path)
+            }
             "png" | "jpg" | "jpeg" | "webp" | "bmp" => {
                 self.open_image_as_document(path, path, [viewport_w, viewport_h]);
             }
@@ -28297,6 +32799,10 @@ impl StudioController {
     }
 
     fn handle_drop_file(&mut self, path: &Path, viewport_w: f32, viewport_h: f32) {
+        if path.is_dir() {
+            self.import_brush_package_from_path(path);
+            return;
+        }
         let ext = path
             .extension()
             .and_then(|s| s.to_str())
@@ -28306,7 +32812,9 @@ impl StudioController {
             "saier" | "sqlite" | "db" | "psd" | "sai2" => {
                 self.open_recent_artwork_path(path, viewport_w, viewport_h);
             }
-            "saierbrush" => self.import_brush_package_from_path(path),
+            "saierbrush" | "saierbrushes" | "abr" | "ini" => {
+                self.import_brush_package_from_path(path)
+            }
             "png" | "jpg" | "jpeg" | "webp" | "bmp" => self.import_image_as_layer(path),
             _ => {
                 self.status_message = format!(
@@ -28799,6 +33307,7 @@ impl StudioController {
                     lock_alpha: Some(node.lock_alpha),
                     transform: Some(node.transform),
                     watercolor_fringe: Some(node.watercolor_fringe),
+                    watercolor_fringe_radius: Some(node.watercolor_fringe_radius),
                     paper_texture: Some(node.paper_texture.clone()),
                     ..Default::default()
                 },
@@ -29066,7 +33575,7 @@ impl StudioController {
     #[doc(hidden)]
     pub fn register_custom_tip_for_test(&mut self, tip: CustomBrushTip) {
         self.active_tip_id = tip.id.clone();
-        self.custom_tips.insert(tip.id.clone(), tip);
+        self.register_custom_tip(tip.id.clone(), tip);
         self.save_active_tool_profile();
     }
 
@@ -29106,6 +33615,14 @@ impl StudioController {
     #[must_use]
     pub fn trajectory_strokes_for_test(&self) -> &[saier_timelapse::RecordedStroke] {
         self.trajectory.strokes()
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn drag_fill_eval_count_for_test(&self) -> usize {
+        self.active_drag_fill
+            .as_ref()
+            .map_or(0, |s| s.eval_fill_calls)
     }
 
     fn reset_gpu_live_stroke(&mut self) {
@@ -30332,18 +34849,22 @@ impl StudioController {
                 let sample_all = self.stroke_mix_sample_all;
                 let tip = self.resolve_active_tip();
                 let dual_tip = self.resolve_dual_tip();
+                let custom_tex = self.resolve_active_texture();
                 let mut session = gpu.begin_wet_mix_session_with_dual_tip(
                     self.canvas_w,
                     self.canvas_h,
                     cfg,
                     lock_alpha,
                     sample_all,
-                    None,
+                    custom_tex.as_ref(),
                     tip.as_ref(),
                     dual_tip.as_ref(),
                 );
                 if let Some(node) = snap.node(self.active_layer) {
-                    session.set_watercolor_fringe(node.watercolor_fringe);
+                    session.set_watercolor_fringe_params(
+                        node.watercolor_fringe,
+                        node.watercolor_fringe_radius,
+                    );
                 }
                 self.gpu_wet_mix_layer = Some(self.active_layer);
                 self.gpu_wet_mix_seed_snapshot = Some(snap.clone());
@@ -30391,28 +34912,36 @@ impl StudioController {
         // Trailing dabs are committed without a preview blit. Only the brush
         // needs its normal working tiles and optional all-layer sample source.
         let fringe = preview && session.has_watercolor_fringe();
+        let fringe_margin = session.watercolor_fringe_margin();
         for dab in dabs {
-            // Dab bounds already include a pixel for the visible edge. Reading
-            // that edge needs one more pixel, which must never enter the patch.
-            let (x0, x1, y0, y1) = touched_tile_range_for_dab(dab);
-            let (min_tx, max_tx, min_ty, max_ty) = if fringe {
-                touched_tile_range_for_dab(&BrushDab {
-                    radius: dab.radius + 1.0,
-                    ..*dab
-                })
+            let (w_x0, w_x1, w_y0, w_y1) = touched_tile_range_for_dab(dab);
+            let (p_x0, p_x1, p_y0, p_y1) = if preview {
+                session.damage_tile_range_for_dab(dab)
             } else {
-                (x0, x1, y0, y1)
+                (w_x0, w_x1, w_y0, w_y1)
+            };
+            // Dab bounds include the fringe halo; reading that edge needs
+            // another `fringe_margin` ring of pixels, which must never enter writable damage.
+            let (min_tx, max_tx, min_ty, max_ty) = if fringe {
+                let eff_r = if dab.rotation.abs() > 1e-4 {
+                    dab.radius * 1.45
+                } else {
+                    dab.radius
+                };
+                touched_tile_range_for_disk(dab.x, dab.y, eff_r + (fringe_margin as f32) * 2.0)
+            } else {
+                (p_x0, p_x1, p_y0, p_y1)
             };
             for ty in min_ty.max(0)..=max_ty.min(grid_h - 1) {
                 for tx in min_tx.max(0)..=max_tx.min(grid_w - 1) {
                     let coord = TileCoord { x: tx, y: ty };
-                    if (x0..=x1).contains(&tx)
-                        && (y0..=y1).contains(&ty)
-                        && !session.track_dab_damage(coord, dab, self.committed_dirty)
-                    {
-                        continue;
+                    if (w_x0..=w_x1).contains(&tx) && (w_y0..=w_y1).contains(&ty) {
+                        session.track_dab_damage(coord, dab, self.committed_dirty);
                     }
-                    if !session.has_tile(coord) && (!fringe || seen.insert(coord)) {
+                    if preview && (p_x0..=p_x1).contains(&tx) && (p_y0..=p_y1).contains(&ty) {
+                        session.track_preview_damage(coord, dab, self.committed_dirty);
+                    }
+                    if !session.has_tile(coord) && seen.insert(coord) {
                         missing.push(coord);
                     }
                 }
@@ -30534,6 +35063,7 @@ impl StudioController {
         self.inking_replay = None;
         self.ai_proposal_meta = None;
         self.clear_fill_spread();
+        self.clear_live_cpu_stroke_buffers();
         let tab = &mut self.tabs[idx];
         std::mem::swap(&mut self.canvas_w, &mut tab.canvas_w);
         std::mem::swap(&mut self.canvas_h, &mut tab.canvas_h);
@@ -30580,6 +35110,10 @@ impl StudioController {
         std::mem::swap(
             &mut self.last_saved_commit_id,
             &mut tab.last_saved_commit_id,
+        );
+        std::mem::swap(
+            &mut self.scheduled_autosave_commit_id,
+            &mut tab.scheduled_autosave_commit_id,
         );
         std::mem::swap(
             &mut self.last_autosave_commit_id,
@@ -30633,8 +35167,7 @@ impl StudioController {
         self.clear_live_media_state();
         self.active_vector_freehand = None;
         self.active_vector_curve.clear();
-        self.selected_vector_anchor = None;
-        self.selected_vector_strokes.clear();
+        self.clear_vector_selection();
         self.active_proposal_id = None;
         self.ai_cleanup_job = None;
         self.ai_proposal_meta = None;
@@ -30643,6 +35176,7 @@ impl StudioController {
         self.proposal_split_mode = false;
         self.filter_preview = None;
         self.clear_fill_spread();
+        self.clear_live_cpu_stroke_buffers();
         self.active_layer_cache.invalidate();
         self.live_dirty_tiles.clear();
         self.tiled_dirty_coords.clear();
@@ -30715,6 +35249,11 @@ impl StudioController {
         if self.tabs.len() <= 1 || idx >= self.tabs.len() {
             return;
         }
+        self.invalidate_autosaves([if idx == self.active_tab_index {
+            self.autosave_session_path.clone()
+        } else {
+            self.tabs[idx].autosave_session_path.clone()
+        }]);
         if self.tabs.get(idx).map(|t| t.id) == self.pending_close_tab_id {
             self.pending_close_tab_id = None;
         }
@@ -31313,6 +35852,27 @@ fn encode_rgba_to_png_bytes(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<
 
 impl Drop for StudioController {
     fn drop(&mut self) {
+        if self.autosave_worker.is_some() {
+            let clean = self
+                .session_paths()
+                .into_iter()
+                .enumerate()
+                .filter_map(|(idx, path)| {
+                    let tab = &self.tabs[idx];
+                    let dirty = if idx == self.active_tab_index {
+                        self.has_unsaved_changes()
+                    } else {
+                        tab.store.head_commit_id("main").ok() != tab.last_saved_commit_id
+                    };
+                    (!dirty).then_some(path)
+                })
+                .collect::<Vec<_>>();
+            self.invalidate_autosaves(clean);
+            if let Some(worker) = self.autosave_worker.take() {
+                drop(worker.tx);
+                let _ = worker.thread.join();
+            }
+        }
         if !self.has_unsaved_changes() {
             remove_tab_autosave_files(
                 &self.autosave_session_path,
@@ -31342,9 +35902,7 @@ impl Drop for StudioController {
                 }
             }
         }
-        if let Some(p) = self.autosave_available_path.take() {
-            release_claimed_recovery_path(&p);
-        }
+        self.release_recovery_entries();
     }
 }
 
@@ -31362,18 +35920,7 @@ fn persist_tab_timelapse_and_trajectory(
     timelapse: &TimelapseRecorder,
     trajectory: &TrajectoryRecorder,
 ) -> Result<(usize, usize), String> {
-    let frames = timelapse.flush_and_collect();
-    let stored: Vec<StoredTimelapseFrame> = frames
-        .iter()
-        .map(|f| StoredTimelapseFrame {
-            seq: f.seq as i64,
-            commit_id: f.commit_id,
-            author: f.author_label.clone(),
-            width: f.width,
-            height: f.height,
-            png_bytes: f.png_bytes.clone(),
-        })
-        .collect();
+    let stored = collect_stored_frames(&timelapse.capture_boundary());
     db.replace_timelapse_frames(&stored)
         .map_err(|e| e.to_string())?;
     let blob = trajectory.encode_zstd().map_err(|e| e.to_string())?;
@@ -31382,33 +35929,178 @@ fn persist_tab_timelapse_and_trajectory(
     Ok((stored.len(), traj_bytes))
 }
 
-fn write_autosave_snapshot(
-    path: &Path,
-    store: &DocumentStore,
-    timelapse: &TimelapseRecorder,
-    trajectory: &TrajectoryRecorder,
-) -> bool {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() && std::fs::create_dir_all(parent).is_err() {
-            return false;
+fn collect_stored_frames(
+    timelapse: &saier_timelapse::recorder::TimelapseCapture,
+) -> Vec<StoredTimelapseFrame> {
+    timelapse
+        .collect()
+        .into_iter()
+        .map(|f| StoredTimelapseFrame {
+            seq: f.seq as i64,
+            commit_id: f.commit_id,
+            author: f.author_label,
+            width: f.width,
+            height: f.height,
+            png_bytes: f.png_bytes,
+        })
+        .collect()
+}
+
+struct AutosaveJob {
+    seq: u64,
+    tab_id: u64,
+    target_path: PathBuf,
+    commit_id: CommitId,
+    store: DocumentStore,
+    timelapse: saier_timelapse::recorder::TimelapseCapture,
+    trajectory: TrajectoryRecorder,
+    metadata: AutosaveMetadata,
+}
+
+struct AutosaveResult {
+    seq: u64,
+    tab_id: u64,
+    target_path: PathBuf,
+    commit_id: CommitId,
+    ok: bool,
+    stats: SaveStats,
+}
+
+enum AutosaveCommand {
+    #[cfg(test)]
+    Pause(mpsc::Receiver<()>),
+    Write(Box<AutosaveJob>),
+    Flush(mpsc::Sender<()>),
+}
+
+#[derive(Default)]
+struct AutosaveSchedule {
+    latest_enqueued_seq: HashMap<PathBuf, u64>,
+    active: Option<PathBuf>,
+}
+
+#[derive(Default)]
+struct AutosaveTargets {
+    schedule: Mutex<AutosaveSchedule>,
+    idle: Condvar,
+}
+
+impl AutosaveTargets {
+    fn invalidate(&self, path: &Path) {
+        let mut schedule = self.schedule.lock().unwrap();
+        // Removing the token cancels queued jobs immediately. Only a writer
+        // already past the same lock can still be touching this file.
+        schedule.latest_enqueued_seq.remove(path);
+        while schedule.active.as_deref() == Some(path) {
+            schedule = self.idle.wait(schedule).unwrap();
         }
     }
-    let staging = temp_staging_project_path(path);
-    remove_autosave_bundle(&staging);
-    let ok = (|| -> Result<(), String> {
-        let mut db = SaierProjectDb::open(&staging).map_err(|e| e.to_string())?;
-        db.save_store(store).map_err(|e| e.to_string())?;
-        persist_tab_timelapse_and_trajectory(&mut db, timelapse, trajectory)?;
-        db.checkpoint_and_close().map_err(|e| e.to_string())?;
-        remove_sqlite_sidecars_only(&staging);
-        std::fs::rename(&staging, path).map_err(|e| e.to_string())?;
-        Ok(())
-    })()
-    .is_ok();
-    if !ok {
-        remove_autosave_bundle(&staging);
+}
+
+struct AutosaveWorker {
+    tx: mpsc::Sender<AutosaveCommand>,
+    rx: mpsc::Receiver<AutosaveResult>,
+    thread: std::thread::JoinHandle<()>,
+    targets: Arc<AutosaveTargets>,
+    pending: usize,
+}
+
+impl AutosaveWorker {
+    fn start() -> std::io::Result<Self> {
+        let (tx, commands) = mpsc::channel();
+        let (results, rx) = mpsc::channel();
+        let targets = Arc::new(AutosaveTargets::default());
+        let shared = targets.clone();
+        let thread = std::thread::Builder::new()
+            .name("saier-autosave-worker".into())
+            .spawn(move || {
+                while let Ok(cmd) = commands.recv() {
+                    match cmd {
+                        #[cfg(test)]
+                        AutosaveCommand::Pause(resume) => {
+                            let _ = resume.recv();
+                        }
+                        AutosaveCommand::Flush(ack) => {
+                            let _ = ack.send(());
+                        }
+                        AutosaveCommand::Write(job) => {
+                            let current = {
+                                let mut schedule = shared.schedule.lock().unwrap();
+                                let latest = schedule.latest_enqueued_seq.get(&job.target_path)
+                                    == Some(&job.seq);
+                                if latest {
+                                    schedule.active = Some(job.target_path.clone());
+                                }
+                                latest
+                            };
+                            let mut stats = None;
+                            if current {
+                                stats =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        job.write()
+                                    }))
+                                    .ok()
+                                    .and_then(Result::ok);
+                                shared.schedule.lock().unwrap().active = None;
+                                shared.idle.notify_all();
+                            }
+                            let _ = results.send(AutosaveResult {
+                                seq: job.seq,
+                                tab_id: job.tab_id,
+                                target_path: job.target_path,
+                                commit_id: job.commit_id,
+                                ok: stats.is_some(),
+                                stats: stats.unwrap_or_default(),
+                            });
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            tx,
+            rx,
+            thread,
+            targets,
+            pending: 0,
+        })
     }
-    ok
+}
+
+impl AutosaveJob {
+    fn write(&self) -> Result<SaveStats, StorageError> {
+        let path = &self.target_path;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let frames = collect_stored_frames(&self.timelapse);
+        let blob = self
+            .trajectory
+            .encode_zstd()
+            .map_err(|e| StorageError::CorruptData(e.to_string()))?;
+        let persist = |db: &mut SaierProjectDb| {
+            db.save_autosave_bundle_incremental(&self.store, &frames, &blob, &self.metadata)
+        };
+        if path.exists() {
+            match SaierProjectDb::open(path).and_then(|mut db| persist(&mut db)) {
+                Err(err) if err.is_database_corruption() => {}
+                result => return result,
+            }
+        }
+        let staging = temp_staging_project_path(path);
+        let result = (|| {
+            let mut db = SaierProjectDb::open(&staging)?;
+            let stats = persist(&mut db)?;
+            db.checkpoint_and_close()?;
+            remove_sqlite_sidecars_only(&staging);
+            std::fs::rename(&staging, path)?;
+            remove_sqlite_sidecars_only(path);
+            Ok(stats)
+        })();
+        if result.is_err() {
+            remove_autosave_bundle(&staging);
+        }
+        result
+    }
 }
 
 fn try_reserve_new_project_file(
@@ -31490,20 +36182,55 @@ pub fn next_non_colliding_project_path_in_dir(
     reserve_non_colliding_project_path_in_dir(dir, tab_id, single_tab).map(|(p, _)| p)
 }
 
+fn process_session_token() -> &'static str {
+    static TOKEN: OnceLock<String> = OnceLock::new();
+    TOKEN.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        format!("{nanos:x}{:x}", std::ptr::addr_of!(TOKEN) as usize)
+    })
+}
+
 fn next_autosave_session_path_in_dir(dir: &Path) -> PathBuf {
     static NEXT_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
-    let seq = NEXT_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
-    dir.join(format!("session-{}-{seq}.saier", std::process::id()))
+    loop {
+        let seq = NEXT_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(
+            "session-{}-{}-{seq}.saier",
+            std::process::id(),
+            process_session_token()
+        ));
+        if candidate.symlink_metadata().is_err() {
+            return candidate;
+        }
+    }
 }
 
 fn next_autosave_session_path() -> PathBuf {
     next_autosave_session_path_in_dir(&autosave_dir())
 }
 
-fn parse_session_pid(file_name: &str) -> Option<u32> {
+fn parse_session_info(file_name: &str) -> Option<(u32, Option<&str>)> {
     let rest = file_name.strip_prefix("session-")?.strip_suffix(".saier")?;
-    let (pid_str, _seq) = rest.split_once('-')?;
-    pid_str.parse::<u32>().ok()
+    let (pid, tail) = rest.split_once('-')?;
+    let (token, seq) = match tail.rsplit_once('-') {
+        Some((token, seq)) if !token.is_empty() => (Some(token), seq),
+        _ => (None, tail),
+    };
+    seq.parse::<u64>().ok()?;
+    Some((pid.parse().ok()?, token))
+}
+
+fn orphaned_session((pid, token): (u32, Option<&str>)) -> bool {
+    if token == Some(process_session_token()) {
+        return false;
+    }
+    if pid == std::process::id() {
+        return token.is_some();
+    }
+    !is_process_alive(pid)
 }
 
 #[cfg(unix)]
@@ -31563,44 +36290,137 @@ fn claimed_recovery_paths() -> &'static Mutex<HashSet<PathBuf>> {
     CLAIMED.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-fn claim_orphaned_recovery_path(own_session_path: &Path) -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    let dir = autosave_dir();
-    let own_pid = std::process::id();
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p == own_session_path {
-                continue;
-            }
-            let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let Some(pid) = parse_session_pid(name) else {
-                continue;
-            };
-            if pid == own_pid || is_process_alive(pid) {
-                continue;
-            }
-            if let Some(metadata) = p.metadata().ok().filter(std::fs::Metadata::is_file) {
-                candidates.push((metadata.modified().ok(), p));
-            }
-        }
-    }
-    let legacy = autosave_project_path();
-    if let Some(metadata) = legacy.metadata().ok().filter(std::fs::Metadata::is_file) {
-        candidates.push((metadata.modified().ok(), legacy));
-    }
-    candidates.sort_unstable_by(|a, b| b.cmp(a));
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RecoveryEntry {
+    id: String,
+    path: PathBuf,
+    title: String,
+    original_path: Option<PathBuf>,
+    original_canonical_path: Option<PathBuf>,
+    original_file_fingerprint: Option<(u64, u64)>,
+    canvas_width: u32,
+    canvas_height: u32,
+    saved_at_unix_secs: u64,
+}
 
-    let mut guard = claimed_recovery_paths().lock().ok()?;
-    for (_, candidate) in candidates {
-        if !guard.contains(&candidate) {
-            guard.insert(candidate.clone());
-            return Some(candidate);
+/// A claimed draft offered by the startup recovery UI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveryItemView {
+    pub id: String,
+    pub title: String,
+    pub original_path: Option<String>,
+    pub canvas_width: u32,
+    pub canvas_height: u32,
+    pub saved_at_unix_secs: u64,
+}
+
+impl From<&RecoveryEntry> for RecoveryItemView {
+    fn from(e: &RecoveryEntry) -> Self {
+        Self {
+            id: e.id.clone(),
+            title: e.title.clone(),
+            original_path: e.original_path.as_ref().map(|p| p.display().to_string()),
+            canvas_width: e.canvas_width,
+            canvas_height: e.canvas_height,
+            saved_at_unix_secs: e.saved_at_unix_secs,
         }
     }
-    None
+}
+
+impl RecoveryEntry {
+    fn inspect(path: PathBuf) -> Self {
+        let meta = SaierProjectDb::open_readonly_for_preview(&path)
+            .and_then(|db| db.load_autosave_meta())
+            .ok()
+            .flatten();
+        let mut entry = Self {
+            id: path.display().to_string(),
+            title: path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            original_path: None,
+            original_canonical_path: None,
+            original_file_fingerprint: None,
+            canvas_width: 0,
+            canvas_height: 0,
+            saved_at_unix_secs: path
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .unwrap_or_default()
+                .as_secs(),
+            path,
+        };
+        if let Some(meta) = meta {
+            entry.title = meta.title;
+            entry.original_path = meta.original_path.map(PathBuf::from);
+            entry.original_canonical_path = meta.original_canonical_path.map(PathBuf::from);
+            entry.original_file_fingerprint = meta.original_file_fingerprint;
+            entry.canvas_width = meta.canvas_width;
+            entry.canvas_height = meta.canvas_height;
+            entry.saved_at_unix_secs = meta.saved_at_unix_secs;
+        }
+        entry
+    }
+}
+
+fn claim_orphaned_recovery_entries_in_dir(
+    dir: &Path,
+    legacy_path: Option<&Path>,
+    own_session_path: &Path,
+) -> Vec<RecoveryEntry> {
+    let mut candidates = Vec::new();
+    let dead = |pid| pid != std::process::id() && !is_process_alive(pid);
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path == own_session_path || !entry.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if parse_session_info(name).is_some_and(orphaned_session) {
+                candidates.push(path);
+            } else if let Some((prefix, suffix)) = name.rsplit_once(".staging-") {
+                let session = parse_session_info(prefix.trim_start_matches('.'));
+                let staging_pid = suffix
+                    .strip_suffix(".tmp")
+                    .and_then(|name| name.split('-').next()?.parse::<u32>().ok());
+                if suffix.ends_with(".tmp")
+                    && session.is_none_or(orphaned_session)
+                    && staging_pid
+                        .or(session.map(|(pid, _)| pid))
+                        .is_some_and(dead)
+                {
+                    remove_autosave_bundle(&path);
+                }
+            }
+        }
+    }
+    if let Some(path) = legacy_path {
+        candidates.push(path.to_owned());
+    }
+    let mut entries = Vec::new();
+    for path in candidates {
+        if path != own_session_path
+            && path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
+            && claimed_recovery_paths()
+                .lock()
+                .is_ok_and(|mut claimed| claimed.insert(path.clone()))
+        {
+            entries.push(RecoveryEntry::inspect(path));
+        }
+    }
+    entries.sort_by(|a, b| {
+        b.saved_at_unix_secs
+            .cmp(&a.saved_at_unix_secs)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    entries
 }
 
 fn release_claimed_recovery_path(path: &Path) {
@@ -32039,6 +36859,56 @@ mod conflict_and_lock_tests {
     use super::*;
 
     #[test]
+    fn undo_supersedes_blocked_autosave_and_clean_undo_removes_draft() {
+        let dir = StagedProjectDir::create().unwrap();
+        let mut ctrl = StudioController::new();
+        ctrl.set_autosave_dir_for_test(dir.path().join("drafts"));
+        let path = ctrl.autosave_session_path.clone();
+        ctrl.apply_action(StudioAction::AddRasterLayer, 800., 600.);
+        let a = ctrl.router.store().head_commit_id("main").unwrap();
+        ctrl.autosave_if_dirty();
+        let (resume, paused) = mpsc::channel();
+        ctrl.autosave_worker
+            .as_ref()
+            .unwrap()
+            .tx
+            .send(AutosaveCommand::Pause(paused))
+            .unwrap();
+        ctrl.apply_action(StudioAction::AddRasterLayer, 800., 600.);
+        assert!(ctrl.request_autosave_if_dirty());
+        ctrl.apply_action(StudioAction::Undo, 800., 600.);
+        assert_eq!(ctrl.scheduled_autosave_commit_id, Some(a));
+        resume.send(()).unwrap();
+        ctrl.flush_autosave_worker();
+        assert_eq!(
+            SaierProjectDb::open_readonly(&path)
+                .unwrap()
+                .load_store()
+                .unwrap()
+                .head_commit_id("main")
+                .unwrap(),
+            a
+        );
+        // A clean undo cancels queued writes even while another target is busy.
+        let (resume, paused) = mpsc::channel();
+        ctrl.autosave_worker
+            .as_ref()
+            .unwrap()
+            .tx
+            .send(AutosaveCommand::Pause(paused))
+            .unwrap();
+        ctrl.apply_action(StudioAction::AddRasterLayer, 800., 600.);
+        assert!(ctrl.request_autosave_if_dirty());
+        ctrl.apply_action(StudioAction::Undo, 800., 600.);
+        ctrl.apply_action(StudioAction::Undo, 800., 600.);
+        assert!(!path.exists());
+        resume.send(()).unwrap();
+        ctrl.autosave_if_dirty();
+        assert!(!path.exists());
+        assert!(!ctrl.has_pending_autosave());
+    }
+
+    #[test]
     fn read_lock_error_message_distinguishes_would_block_from_io_errors() {
         let p = Path::new("/tmp/art.saier");
         let busy = StorageError::Io(std::io::Error::from(std::io::ErrorKind::WouldBlock));
@@ -32121,6 +36991,26 @@ mod conflict_and_lock_tests {
         assert!(
             ctrl.can_use_gpu_layer_preview(&snap2),
             "disabling impasto lighting re-enables GPU layer preview"
+        );
+    }
+
+    #[test]
+    fn m12_05_codex_round25_sai2_ini_basename_uses_current_dir() {
+        assert_eq!(
+            StudioController::sai2_ini_base_dir(Path::new("brush.ini")),
+            Path::new(".")
+        );
+        assert_eq!(
+            StudioController::sai2_ini_base_dir(Path::new("")),
+            Path::new(".")
+        );
+        assert_eq!(
+            StudioController::sai2_ini_base_dir(Path::new("brushf/brush.ini")),
+            Path::new("brushf")
+        );
+        assert_eq!(
+            StudioController::sai2_ini_base_dir(Path::new("/tmp/pack/brushf/brush.ini")),
+            Path::new("/tmp/pack/brushf")
         );
     }
 }

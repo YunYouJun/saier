@@ -12,7 +12,7 @@ use saier_studio::controller::{ActivePopover, RecentArtworkView, StudioAction, S
 use saier_studio::i18n::{self, Locale};
 use saier_studio::keymap::{KeyCommand, KeymapPreset};
 use saier_studio::native_dialog::pick_open_file;
-use saier_studio::platform_ux::{clamp_modal_height, DialogButtonOrder};
+use saier_studio::platform_ux::clamp_modal_height;
 use saier_studio::prefs::{PenButtonAction, WorkspacePreset};
 use saier_studio::theme::ThemeSpec;
 
@@ -880,105 +880,56 @@ pub(crate) fn render_welcome_modal(
                     });
                 });
 
-                // Inline Autosave Recovery Strip
-                if vm.autosave_available {
-                    ui.add_space(6.0);
-                    Frame::new()
-                        .fill(p.accent_fill)
-                        .stroke(Stroke::new(1.0, p.accent))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(10, 6))
-                        .show(ui, |ui| {
-                            ui.set_min_width(modal_w - 20.0);
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(loc.pick(
-                                        "检测到上次未保存的自动恢复快照",
-                                        "Unsaved autosave recovery snapshot found",
-                                    ))
-                                    .strong()
-                                    .size(12.0)
-                                    .color(p.text_primary),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
+                // Keep the header and footer outside the scrollable content.
+                let content_h = (ui.available_height() - 52.0).max(0.0);
+                ScrollArea::vertical()
+                    .id_salt("welcome_content")
+                    .min_scrolled_height(0.0)
+                    .max_height(content_h)
+                    .show(ui, |ui| {
+                        let recovery_top = ui.cursor().top();
+                        if vm.autosave_available || !vm.recovery_items.is_empty() {
+                            ui.add_space(6.0);
+                            Frame::new()
+                                .fill(p.accent_fill)
+                                .stroke(Stroke::new(1.0, p.accent))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(modal_w - 20.0);
+                                    crate::ui_egui::render_recovery_items(ui, vm, actions);
+                                });
+                        }
+                        let recovery_height = ui.cursor().top() - recovery_top;
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+
+                        // Body (responsive 2-column vs stacked)
+                        let body_h = (content_h - recovery_height - 24.0).max(0.0);
+                        if modal_w >= 650.0 {
+                            let left_w = 216.0_f32;
+                            let right_w = (modal_w - left_w - 20.0).max(240.0);
+                            ui.horizontal_top(|ui| {
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(left_w, body_h),
+                                    egui::Layout::top_down(egui::Align::LEFT),
                                     |ui| {
-                                        if DialogButtonOrder::current().primary_on_right() {
-                                            if ui
-                                                .small_button(
-                                                    RichText::new(loc.pick("恢复工程", "Restore"))
-                                                        .strong()
-                                                        .color(p.accent),
-                                                )
-                                                .clicked()
-                                            {
-                                                actions.push(StudioAction::RestoreAutosave);
-                                                actions.push(StudioAction::ClosePopovers);
-                                            }
-                                            if ui
-                                                .small_button(loc.pick("丢弃", "Discard"))
-                                                .clicked()
-                                            {
-                                                actions.push(StudioAction::DiscardAutosave);
-                                            }
-                                        } else {
-                                            if ui
-                                                .small_button(loc.pick("丢弃", "Discard"))
-                                                .clicked()
-                                            {
-                                                actions.push(StudioAction::DiscardAutosave);
-                                            }
-                                            if ui
-                                                .small_button(
-                                                    RichText::new(loc.pick("恢复工程", "Restore"))
-                                                        .strong()
-                                                        .color(p.accent),
-                                                )
-                                                .clicked()
-                                            {
-                                                actions.push(StudioAction::RestoreAutosave);
-                                                actions.push(StudioAction::ClosePopovers);
-                                            }
-                                        }
+                                        render_welcome_quick_start(ui, p, vm, actions, left_w);
+                                    },
+                                );
+                                ui.separator();
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(right_w, body_h),
+                                    egui::Layout::top_down(egui::Align::LEFT),
+                                    |ui| {
+                                        render_welcome_recent_gallery(
+                                            ui, p, vm, state, actions, right_w, body_h,
+                                        );
                                     },
                                 );
                             });
-                        });
-                }
-
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(6.0);
-
-                // Body (responsive 2-column vs stacked)
-                let body_h = (modal_max_h - 145.0).max(200.0);
-                if modal_w >= 650.0 {
-                    let left_w = 216.0_f32;
-                    let right_w = (modal_w - left_w - 20.0).max(240.0);
-                    ui.horizontal_top(|ui| {
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(left_w, body_h),
-                            egui::Layout::top_down(egui::Align::LEFT),
-                            |ui| {
-                                render_welcome_quick_start(ui, p, vm, actions, left_w);
-                            },
-                        );
-                        ui.separator();
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(right_w, body_h),
-                            egui::Layout::top_down(egui::Align::LEFT),
-                            |ui| {
-                                render_welcome_recent_gallery(
-                                    ui, p, vm, state, actions, right_w, body_h,
-                                );
-                            },
-                        );
-                    });
-                } else {
-                    ScrollArea::vertical()
-                        .id_salt("welcome_stacked_scroll")
-                        .max_height(body_h)
-                        .show(ui, |ui| {
+                        } else {
                             render_welcome_quick_start(ui, p, vm, actions, modal_w - 16.0);
                             ui.add_space(8.0);
                             ui.separator();
@@ -992,8 +943,8 @@ pub(crate) fn render_welcome_modal(
                                 modal_w - 16.0,
                                 260.0,
                             );
-                        });
-                }
+                        }
+                    });
 
                 ui.add_space(6.0);
                 ui.separator();

@@ -96,6 +96,7 @@ void saier_studio_zoom_at(
     float sy,
     float factor);
 void saier_studio_rotate_by(SaierStudioHandle *handle, float delta_rad);
+void saier_studio_set_rotation(SaierStudioHandle *handle, float rad);
 void saier_studio_center_canvas(SaierStudioHandle *handle);
 
 bool saier_studio_sample_color_at(
@@ -148,6 +149,8 @@ void saier_studio_draw_straight_line_to(
     float sy,
     float pressure,
     double timestamp_ms);
+void saier_studio_install_panic_hook(void);
+bool saier_studio_request_autosave_if_dirty(SaierStudioHandle *handle);
 void saier_studio_autosave_if_dirty(SaierStudioHandle *handle);
 void saier_studio_set_eyedropper_loupe(
     SaierStudioHandle *handle,

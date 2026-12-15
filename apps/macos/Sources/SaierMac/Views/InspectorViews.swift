@@ -154,6 +154,10 @@ private struct BrushInspectorView: View {
     var model: StudioModel
     @State private var builtinPresetsExpanded = true
     @State private var wetMixPro = false
+    @State private var renamePresetText = ""
+    @State private var renamePresetTargetId: String? = nil
+    @State private var groupEditPresetId: String? = nil
+    @State private var groupEditText = ""
 
     private let columns = [
         GridItem(.flexible(), spacing: MacSpacing.xs),
@@ -289,13 +293,219 @@ private struct BrushInspectorView: View {
                 .toggleStyle(.checkbox)
                 .controlSize(.small)
                 .font(MacTypography.caption)
+            } else if snap.tool == "flood_fill" {
+                ScrubbableSliderRow(
+                    title: L10n.pick(isZh, "容差", "Tolerance"),
+                    value: Double(snap.fillTolerance * 100),
+                    range: 0...100,
+                    unit: "%",
+                    decimals: 0,
+                    isZh: isZh
+                ) { model.setFillTolerance(Float($0 / 100.0)) }
+
+                ScrubbableSliderRow(
+                    title: L10n.pick(isZh, "缺口封闭", "Close Gap"),
+                    value: Double(snap.fillCloseGapPx),
+                    range: 0...12,
+                    unit: " px",
+                    decimals: 0,
+                    isZh: isZh
+                ) { model.setFillCloseGap(UInt32($0.rounded())) }
+
+                ScrubbableSliderRow(
+                    title: L10n.pick(isZh, "区域扩张", "Expand"),
+                    value: Double(snap.fillExpandPx),
+                    range: -16...16,
+                    unit: " px",
+                    decimals: 0,
+                    isZh: isZh
+                ) { model.setFillExpand(Int32($0.rounded())) }
+
+                Picker(
+                    L10n.pick(isZh, "参考来源", "Reference"),
+                    selection: Binding(
+                        get: { snap.fillSampleMode },
+                        set: { model.setFillSampleMode($0) }
+                    )
+                ) {
+                    Text(L10n.pick(isZh, "线稿层", "Line Art")).tag("line_art")
+                    Text(L10n.pick(isZh, "全部可见层", "Visible")).tag("all_visible")
+                    Text(L10n.pick(isZh, "当前图层", "Current Layer")).tag("active_layer")
+                }
+                .font(MacTypography.caption)
+            } else if snap.tool == "magic_wand" {
+                ScrubbableSliderRow(
+                    title: L10n.pick(isZh, "容差", "Tolerance"),
+                    value: Double(snap.wandTolerance * 100),
+                    range: 0...100,
+                    unit: "%",
+                    decimals: 0,
+                    isZh: isZh
+                ) { model.setWandTolerance(Float($0 / 100.0)) }
+
+                ScrubbableSliderRow(
+                    title: L10n.pick(isZh, "缺口封闭", "Close Gap"),
+                    value: Double(snap.wandCloseGapPx),
+                    range: 0...12,
+                    unit: " px",
+                    decimals: 0,
+                    isZh: isZh
+                ) { model.setWandCloseGap(UInt32($0.rounded())) }
+
+                Toggle(
+                    L10n.pick(isZh, "仅连续区域", "Contiguous"),
+                    isOn: Binding(
+                        get: { snap.wandContiguous },
+                        set: { model.setWandContiguous($0) }
+                    )
+                )
+                .toggleStyle(.checkbox)
+                .controlSize(.small)
+                .font(MacTypography.caption)
+
+                Picker(
+                    L10n.pick(isZh, "参考来源", "Reference"),
+                    selection: Binding(
+                        get: { snap.wandSampleMode },
+                        set: { model.setWandSampleMode($0) }
+                    )
+                ) {
+                    Text(L10n.pick(isZh, "线稿层", "Line Art")).tag("line_art")
+                    Text(L10n.pick(isZh, "全部可见层", "Visible")).tag("all_visible")
+                    Text(L10n.pick(isZh, "当前图层", "Current Layer")).tag("active_layer")
+                }
+                .font(MacTypography.caption)
+            } else if snap.tool == "liquify" {
+                Picker(
+                    L10n.pick(isZh, "液化模式", "Mode"),
+                    selection: Binding(
+                        get: { snap.liquifyMode },
+                        set: { model.setLiquifyMode($0) }
+                    )
+                ) {
+                    Text(L10n.pick(isZh, "推移", "Push")).tag("push")
+                    Text(L10n.pick(isZh, "膨胀", "Bloat")).tag("bloat")
+                    Text(L10n.pick(isZh, "捏缩", "Pinch")).tag("pinch")
+                    Text(L10n.pick(isZh, "顺时针旋涡", "Twirl CW")).tag("twirl_cw")
+                    Text(L10n.pick(isZh, "逆时针旋涡", "Twirl CCW")).tag("twirl_ccw")
+                }
+                .font(MacTypography.caption)
+
+                ScrubbableSliderRow(
+                    title: L10n.pick(isZh, "液化强度", "Strength"),
+                    value: Double(snap.liquifyStrength * 100),
+                    range: 5...100,
+                    unit: "%",
+                    decimals: 0,
+                    isZh: isZh
+                ) { model.setLiquifyStrength(Float($0 / 100.0)) }
+
+                ScrubbableSliderRow(
+                    title: L10n.pick(isZh, "直径", "Size"),
+                    value: Double(snap.brushRadius * 2.0),
+                    range: 2...512,
+                    unit: " px",
+                    decimals: 0,
+                    isZh: isZh
+                ) { model.setBrushRadius(Float($0 * 0.5)) }
+            } else if snap.tool == "gradient" {
+                Toggle(
+                    L10n.pick(isZh, "径向渐变", "Radial Gradient"),
+                    isOn: Binding(
+                        get: { snap.gradientRadial },
+                        set: { model.setGradientRadial($0) }
+                    )
+                )
+                .toggleStyle(.checkbox)
+                .controlSize(.small)
+                .font(MacTypography.caption)
+
+                Toggle(
+                    L10n.pick(isZh, "前景色到透明", "Foreground to Transparent"),
+                    isOn: Binding(
+                        get: { snap.gradientToTransparent },
+                        set: { model.setGradientToTransparent($0) }
+                    )
+                )
+                .toggleStyle(.checkbox)
+                .controlSize(.small)
+                .font(MacTypography.caption)
+            } else if snap.tool == "vector_eraser" {
+                Picker(
+                    L10n.pick(isZh, "矢量擦除模式", "Erase Mode"),
+                    selection: Binding(
+                        get: { snap.vectorEraseMode },
+                        set: { model.setVectorEraseMode($0) }
+                    )
+                ) {
+                    Text(L10n.pick(isZh, "交点擦除", "Intersection")).tag("up_to_intersection")
+                    Text(L10n.pick(isZh, "单段擦除", "Segment")).tag("segment")
+                    Text(L10n.pick(isZh, "整条擦除", "Whole Stroke")).tag("whole_stroke")
+                }
+                .font(MacTypography.caption)
+
+                ScrubbableSliderRow(
+                    title: L10n.pick(isZh, "擦除直径", "Size"),
+                    value: Double(snap.brushRadius * 2.0),
+                    range: 1...512,
+                    unit: " px",
+                    decimals: 0,
+                    isZh: isZh
+                ) { model.setBrushRadius(Float($0 * 0.5)) }
             } else {
                 brushControls(snap, isZh: isZh)
             }
         }
     }
 
-    private func wetMixingControls(_ snap: MacStudioSnapshot, isZh: Bool) -> some View {
+    @ViewBuilder
+    private func paperTextureControls(_ snap: MacStudioSnapshot, isZh: Bool) -> some View {
+        let customTextures = snap.customTextures ?? []
+        let selectionBinding = Binding<String>(
+            get: {
+                if let customId = snap.activeCustomTextureId, !customId.isEmpty {
+                    return "custom:\(customId)"
+                }
+                return snap.brushTexture
+            },
+            set: { tag in
+                if tag.hasPrefix("custom:") {
+                    model.selectCustomBrushTexture(String(tag.dropFirst("custom:".count)))
+                } else {
+                    model.setBrushTexture(tag)
+                }
+            }
+        )
+        Picker(L10n.pick(isZh, "纸张纹理", "Texture"), selection: selectionBinding) {
+            Text(L10n.pick(isZh, "无纹理", "None")).tag("none")
+            Text(L10n.pick(isZh, "素描纸纹", "Paper Grain")).tag("paper_grain")
+            Text(L10n.pick(isZh, "冷压水彩纸", "Cold Press")).tag("watercolor_cold_press")
+            Text(L10n.pick(isZh, "油画布纹", "Canvas Weave")).tag("canvas_weave")
+            Text(L10n.pick(isZh, "木炭粗粒", "Charcoal")).tag("charcoal_grain")
+            ForEach(customTextures) { tex in
+                Text("\(L10n.pick(isZh, "导入", "Custom")): \(tex.name)").tag("custom:\(tex.id)")
+            }
+            if let activeTexId = snap.activeCustomTextureId,
+               !activeTexId.isEmpty,
+               !customTextures.contains(where: { $0.id == activeTexId })
+            {
+                Text(activeTexId).tag("custom:\(activeTexId)")
+            }
+        }
+        .controlSize(.small)
+
+        if snap.brushTexture != "none" || snap.activeCustomTextureId != nil {
+            ScrubbableSliderRow(
+                title: L10n.pick(isZh, "纹理强度", "Texture Depth"),
+                value: Double(snap.brushTextureStrength * 100.0),
+                range: 0...100,
+                unit: "%",
+                isZh: isZh
+            ) { model.setBrushTextureStrength(Float($0 / 100.0)) }
+        }
+    }
+
+    private func wetMixingControls(_ snap: MacStudioSnapshot, isZh: Bool, compactOnly: Bool = false) -> some View {
         func percent(_ zh: String, _ en: String, _ value: Float, _ change: @escaping (Float) -> Void) -> some View {
             ScrubbableSliderRow(
                 title: L10n.pick(isZh, zh, en),
@@ -312,14 +522,16 @@ private struct BrushInspectorView: View {
                     .font(MacTypography.sectionHeader)
                     .foregroundStyle(.secondary)
                 Spacer(minLength: MacSpacing.xxs)
-                Picker(L10n.pick(isZh, "混色设置", "Mixing controls"), selection: $wetMixPro) {
-                    Text(L10n.pick(isZh, "极简", "Simple")).tag(false)
-                    Text(L10n.pick(isZh, "专业", "Pro")).tag(true)
+                if !compactOnly {
+                    Picker(L10n.pick(isZh, "混色设置", "Mixing controls"), selection: $wetMixPro) {
+                        Text(L10n.pick(isZh, "极简", "Simple")).tag(false)
+                        Text(L10n.pick(isZh, "专业", "Pro")).tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .controlSize(.small)
+                    .labelsHidden()
+                    .fixedSize()
                 }
-                .pickerStyle(.segmented)
-                .controlSize(.small)
-                .labelsHidden()
-                .fixedSize()
             }
             if snap.tool != "smudge" {
                 percent("混色", "Blending", snap.brushBlending, model.setBrushBlending)
@@ -327,30 +539,7 @@ private struct BrushInspectorView: View {
             }
             percent("色延伸", "Persistence", snap.watercolorPersistence, model.setWatercolorPersistence)
 
-            if let mix = snap.brushPressureMix {
-                if wetMixPro {
-                    percent("压感 → 上色量", "Pressure → Paint", mix.colorLoad) {
-                        model.setBrushPressureMix(colorLoad: $0, blending: mix.blending, dilution: mix.dilution)
-                    }
-                    percent("压感 → 混色", "Pressure → Blending", mix.blending) {
-                        model.setBrushPressureMix(colorLoad: mix.colorLoad, blending: $0, dilution: mix.dilution)
-                    }
-                    percent("压感 → 水分", "Pressure → Dilution", mix.dilution) {
-                        model.setBrushPressureMix(colorLoad: mix.colorLoad, blending: mix.blending, dilution: $0)
-                    }
-                } else {
-                    percent(
-                        mix.custom ? "轻压混色 · 自定义" : "轻压混色",
-                        mix.custom ? "Pressure Mix · Custom" : "Pressure Mix",
-                        mix.strength, model.setBrushPressureMixSimple
-                    )
-                    .help(L10n.pick(isZh, "轻压时减少上色并增加混色和水分。调整此项会联动三项压感设置。", "Use less paint and pick up more color at light pressure. Editing links all three pressure settings."))
-                }
-            }
-            if wetMixPro {
-                if snap.tool == "watercolor" {
-                    percent("湿边沉淀", "Wet Edge", snap.watercolorWetEdge, model.setWatercolorWetEdge)
-                }
+            if compactOnly {
                 Toggle(
                     L10n.pick(isZh, "保持不透明度", "Keep Opacity"),
                     isOn: Binding(
@@ -358,25 +547,58 @@ private struct BrushInspectorView: View {
                         set: { model.setBrushKeepOpacity($0) }
                     )
                 )
-                Toggle(
-                    L10n.pick(isZh, "采样所有可见图层", "Sample visible layers"),
-                    isOn: Binding(
-                        get: { snap.smudgeSampleAllLayers },
-                        set: { model.setSmudgeSampleAllLayers($0) }
-                    )
-                )
-                percent("光学颜料混色 (KM)", "Pigment Mix (KM)", snap.brushPigmentMix, model.setBrushPigmentMix)
-                if snap.brushPigmentMix > 0.0001 {
-                    percent("光学亮度保持", "Pigment Luminance", snap.brushPigmentLuminancePreserve, model.setBrushPigmentLuminancePreserve)
-                }
-                DisclosureGroup(L10n.pick(isZh, "水彩物理 (纸面扩散)", "Watercolor Physics")) {
-                    VStack(alignment: .leading, spacing: MacSpacing.xs) {
-                        percent("含水量", "Water Amount", snap.brushWaterAmount, model.setBrushWaterAmount)
-                        percent("纸面扩散", "Water Diffusion", snap.brushWaterDiffusion, model.setBrushWaterDiffusion)
-                        percent("纸纹沉淀", "Paper Granulation", snap.brushGranulation, model.setBrushGranulation)
-                        percent("水痕回流", "Backrun", snap.brushBackrunStrength, model.setBrushBackrunStrength)
+            } else {
+                if let mix = snap.brushPressureMix {
+                    if wetMixPro {
+                        percent("压感 → 上色量", "Pressure → Paint", mix.colorLoad) {
+                            model.setBrushPressureMix(colorLoad: $0, blending: mix.blending, dilution: mix.dilution)
+                        }
+                        percent("压感 → 混色", "Pressure → Blending", mix.blending) {
+                            model.setBrushPressureMix(colorLoad: mix.colorLoad, blending: $0, dilution: mix.dilution)
+                        }
+                        percent("压感 → 水分", "Pressure → Dilution", mix.dilution) {
+                            model.setBrushPressureMix(colorLoad: mix.colorLoad, blending: mix.blending, dilution: $0)
+                        }
+                    } else {
+                        percent(
+                            mix.custom ? "轻压混色 · 自定义" : "轻压混色",
+                            mix.custom ? "Pressure Mix · Custom" : "Pressure Mix",
+                            mix.strength, model.setBrushPressureMixSimple
+                        )
+                        .help(L10n.pick(isZh, "轻压时减少上色并增加混色和水分。调整此项会联动三项压感设置。", "Use less paint and pick up more color at light pressure. Editing links all three pressure settings."))
                     }
-                    .padding(.top, MacSpacing.xxs)
+                }
+                if wetMixPro {
+                    if snap.tool == "watercolor" {
+                        percent("湿边沉淀", "Wet Edge", snap.watercolorWetEdge, model.setWatercolorWetEdge)
+                    }
+                    Toggle(
+                        L10n.pick(isZh, "保持不透明度", "Keep Opacity"),
+                        isOn: Binding(
+                            get: { snap.brushKeepOpacity },
+                            set: { model.setBrushKeepOpacity($0) }
+                        )
+                    )
+                    Toggle(
+                        L10n.pick(isZh, "采样所有可见图层", "Sample visible layers"),
+                        isOn: Binding(
+                            get: { snap.smudgeSampleAllLayers },
+                            set: { model.setSmudgeSampleAllLayers($0) }
+                        )
+                    )
+                    percent("光学颜料混色 (KM)", "Pigment Mix (KM)", snap.brushPigmentMix, model.setBrushPigmentMix)
+                    if snap.brushPigmentMix > 0.0001 {
+                        percent("光学亮度保持", "Pigment Luminance", snap.brushPigmentLuminancePreserve, model.setBrushPigmentLuminancePreserve)
+                    }
+                    DisclosureGroup(L10n.pick(isZh, "水彩物理 (纸面扩散)", "Watercolor Physics")) {
+                        VStack(alignment: .leading, spacing: MacSpacing.xs) {
+                            percent("含水量", "Water Amount", snap.brushWaterAmount, model.setBrushWaterAmount)
+                            percent("纸面扩散", "Water Diffusion", snap.brushWaterDiffusion, model.setBrushWaterDiffusion)
+                            percent("纸纹沉淀", "Paper Granulation", snap.brushGranulation, model.setBrushGranulation)
+                            percent("水痕回流", "Backrun", snap.brushBackrunStrength, model.setBrushBackrunStrength)
+                        }
+                        .padding(.top, MacSpacing.xxs)
+                    }
                 }
             }
         }
@@ -446,9 +668,34 @@ private struct BrushInspectorView: View {
             Divider()
 
             VStack(alignment: .leading, spacing: 10) {
-                Text(L10n.pick(isZh, "笔触参数", "Stroke Parameters"))
-                    .font(MacTypography.sectionHeader)
-                    .foregroundStyle(.secondary)
+                let isCompact = snap.sai2CompactBrushPanel ?? false
+                HStack(spacing: MacSpacing.xs) {
+                    Text(L10n.pick(isZh, "笔触参数", "Stroke Parameters"))
+                        .font(MacTypography.sectionHeader)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    Button {
+                        model.resetActiveBrushToDefault()
+                    } label: {
+                        Image(systemName: "arrow.counterclockwise")
+                            .font(.system(size: 11))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .help(L10n.pick(isZh, "重置笔刷默认参数", "Reset brush to defaults"))
+                    .accessibilityLabel(L10n.pick(isZh, "重置笔刷", "Reset Brush"))
+
+                    Button {
+                        model.setSai2CompactBrushPanel(!isCompact)
+                    } label: {
+                        Text(isCompact ? L10n.pick(isZh, "SAI2 精简", "SAI2 Compact") : L10n.pick(isZh, "完整", "Full"))
+                            .font(.system(size: 10, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(isCompact ? .accentColor : nil)
+                    .controlSize(.mini)
+                    .accessibilityLabel(L10n.pick(isZh, "切换 SAI2 精简笔刷面板", "Toggle SAI2 Compact Brush Panel"))
+                }
 
                 ScrubbableSliderRow(
                     title: L10n.pick(isZh, "尺寸", "Size"),
@@ -459,28 +706,6 @@ private struct BrushInspectorView: View {
                     isZh: isZh
                 ) { next in
                     model.setBrushRadius(Float(next * 0.5))
-                }
-
-                ScrubbableSliderRow(
-                    title: L10n.pick(isZh, "不透明度", "Opacity"),
-                    value: Double(snap.brushOpacity * 100.0),
-                    range: 1...100,
-                    unit: "%",
-                    decimals: 0,
-                    isZh: isZh
-                ) { next in
-                    model.setBrushOpacity(Float(next / 100.0))
-                }
-
-                ScrubbableSliderRow(
-                    title: L10n.pick(isZh, "边缘硬度", "Hardness"),
-                    value: Double(snap.brushHardness * 100.0),
-                    range: 0...100,
-                    unit: "%",
-                    decimals: 0,
-                    isZh: isZh
-                ) { next in
-                    model.setBrushHardness(Float(next / 100.0))
                 }
 
                 ScrubbableSliderRow(
@@ -495,6 +720,30 @@ private struct BrushInspectorView: View {
                 }
 
                 ScrubbableSliderRow(
+                    title: L10n.pick(isZh, "不透明度", "Opacity"),
+                    value: Double(snap.brushOpacity * 100.0),
+                    range: 1...100,
+                    unit: "%",
+                    decimals: 0,
+                    isZh: isZh
+                ) { next in
+                    model.setBrushOpacity(Float(next / 100.0))
+                }
+
+                if !isCompact {
+                    ScrubbableSliderRow(
+                        title: L10n.pick(isZh, "边缘硬度", "Hardness"),
+                        value: Double(snap.brushHardness * 100.0),
+                        range: 0...100,
+                        unit: "%",
+                        decimals: 0,
+                        isZh: isZh
+                    ) { next in
+                        model.setBrushHardness(Float(next / 100.0))
+                    }
+                }
+
+                ScrubbableSliderRow(
                     title: L10n.pick(isZh, "最小浓度", "Min Density"),
                     value: Double(snap.brushMinDensity * 100.0),
                     range: 0...100,
@@ -505,15 +754,49 @@ private struct BrushInspectorView: View {
                     model.setBrushMinDensity(Float(next / 100.0))
                 }
 
-                ScrubbableSliderRow(
-                    title: L10n.pick(isZh, "手抖修正", "Stabilizer"),
-                    value: Double(snap.stabilizerLevel),
-                    range: 0...22,
-                    unit: "",
-                    decimals: 0,
-                    isZh: isZh
-                ) { next in
-                    model.setStabilizerLevel(UInt8(next.rounded()))
+                if isCompact && ["pen", "pencil", "marker", "watercolor", "airbrush", "smudge"].contains(snap.tool) {
+                    Divider()
+                    wetMixingControls(snap, isZh: isZh, compactOnly: true)
+                    if snap.tool != "smudge" {
+                        paperTextureControls(snap, isZh: isZh)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: MacSpacing.xs) {
+                    HStack(spacing: MacSpacing.xs) {
+                        Text(StabilizerDisplay.modeLabel(for: snap.stabilizerLevel, isZh: isZh))
+                            .font(MacTypography.captionMedium)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(snap.stabilizerLabel)
+                            .font(MacTypography.monoValue)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                    }
+
+                    ScrubbableSliderRow(
+                        title: L10n.pick(isZh, "手抖修正", "Stabilizer"),
+                        value: Double(snap.stabilizerLevel),
+                        range: 0...22,
+                        unit: "",
+                        decimals: 0,
+                        isZh: isZh
+                    ) { next in
+                        model.setStabilizerLevel(UInt8(next.rounded()))
+                    }
+
+                    HStack(spacing: 4) {
+                        ForEach(StabilizerDisplay.quickLevels, id: \.self) { lvl in
+                            let selected = snap.stabilizerLevel == lvl
+                            Button(StabilizerDisplay.label(for: lvl)) {
+                                model.setStabilizerLevel(lvl)
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(selected ? .accentColor : nil)
+                            .controlSize(.mini)
+                        }
+                    }
                 }
             }
 
@@ -549,7 +832,7 @@ private struct BrushInspectorView: View {
 
             Divider()
 
-            if snap.tool == "watercolor" || snap.tool == "smudge" {
+            if !(snap.sai2CompactBrushPanel ?? false) && (snap.tool == "watercolor" || snap.tool == "smudge") {
                 wetMixingControls(snap, isZh: isZh)
                 Divider()
             }
@@ -619,30 +902,7 @@ private struct BrushInspectorView: View {
                     }
                     .controlSize(.small)
 
-                    Picker(
-                        L10n.pick(isZh, "纸张纹理", "Texture"),
-                        selection: Binding(
-                            get: { snap.brushTexture },
-                            set: { model.setBrushTexture($0) }
-                        )
-                    ) {
-                        Text(L10n.pick(isZh, "无纹理", "None")).tag("none")
-                        Text(L10n.pick(isZh, "素描纸纹", "Paper Grain")).tag("paper_grain")
-                        Text(L10n.pick(isZh, "冷压水彩纸", "Cold Press")).tag("watercolor_cold_press")
-                        Text(L10n.pick(isZh, "油画布纹", "Canvas Weave")).tag("canvas_weave")
-                        Text(L10n.pick(isZh, "木炭粗粒", "Charcoal")).tag("charcoal_grain")
-                    }
-                    .controlSize(.small)
-
-                    if snap.brushTexture != "none" {
-                        ScrubbableSliderRow(
-                            title: L10n.pick(isZh, "纹理强度", "Texture Depth"),
-                            value: Double(snap.brushTextureStrength * 100.0),
-                            range: 0...100,
-                            unit: "%",
-                            isZh: isZh
-                        ) { model.setBrushTextureStrength(Float($0 / 100.0)) }
-                    }
+                    paperTextureControls(snap, isZh: isZh)
 
                     ScrubbableSliderRow(
                         title: L10n.pick(isZh, "笔尖圆度", "Roundness"),
@@ -891,71 +1151,225 @@ private struct BrushInspectorView: View {
 
             DisclosureGroup(L10n.pick(isZh, "自定义笔刷预设", "Brush Presets")) {
                 VStack(alignment: .leading, spacing: MacSpacing.sm) {
-                    HStack(spacing: MacSpacing.xs) {
+                    LazyVGrid(columns: columns, spacing: MacSpacing.xs) {
                         Button {
                             model.saveCustomBrushPreset()
                         } label: {
                             Label(L10n.pick(isZh, "存为预设", "Save Preset"), systemImage: "plus")
                                 .font(MacTypography.caption)
+                                .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
 
-                        Button(L10n.pick(isZh, "导入", "Import")) {
-                            model.importBrushPackage()
+                        Button(L10n.pick(isZh, "导入笔刷…", "Import Brush…")) {
+                            model.presentImportBrushPanel()
                         }
+                        .font(MacTypography.caption)
                         .buttonStyle(.bordered)
                         .controlSize(.small)
 
-                        Button(L10n.pick(isZh, "导出", "Export")) {
-                            model.exportBrushPackage()
+                        Button(L10n.pick(isZh, "SAI2 目录…", "SAI2 Folder…")) {
+                            model.presentImportSai2FolderPanel()
                         }
+                        .font(MacTypography.caption)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button(L10n.pick(isZh, "导出…", "Export…")) {
+                            model.presentExportBrushPanel()
+                        }
+                        .font(MacTypography.caption)
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                     }
 
                     if snap.customPresets.isEmpty {
-                        Text(L10n.pick(isZh, "暂无自定义预设，调整好笔刷参数后可点击保存。", "No custom presets yet."))
+                        Text(L10n.pick(isZh, "暂无自定义预设，可点击存为预设，或导入 .saierbrush / .saierbrushes / .abr / SAI2 目录。", "No custom presets yet. Save current or import .saierbrush / .saierbrushes / .abr / SAI2."))
                             .font(MacTypography.caption)
                             .foregroundStyle(.secondary)
                     } else {
-                        ForEach(snap.customPresets) { preset in
-                            let isCurrent = snap.activeCustomPresetId == preset.id
-                            HStack(spacing: MacSpacing.xs) {
-                                Button {
-                                    model.selectCustomBrushPreset(preset.id)
-                                } label: {
-                                    HStack {
-                                        Text(preset.name)
-                                            .font(isCurrent ? MacTypography.captionMedium : MacTypography.caption)
-                                            .lineLimit(1)
-                                        Spacer()
-                                        Text("\(Int((preset.radius * 2).rounded()))px")
-                                            .font(MacTypography.monoValue)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    .padding(.horizontal, MacSpacing.sm)
-                                    .padding(.vertical, 5)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: MacRadius.sm, style: .continuous)
-                                            .fill(isCurrent ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.04))
-                                    )
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel(preset.name)
-                                .accessibilityValue("\(Int((preset.radius * 2).rounded()))px")
-                                .accessibilityAddTraits(isCurrent ? [.isSelected] : [])
+                        let indexed = Array(snap.customPresets.enumerated())
+                        let groupedOrder: [String?] = indexed.reduce(into: [String?]()) { order, pair in
+                            if !order.contains(pair.element.group) {
+                                order.append(pair.element.group)
+                            }
+                        }
+                        ForEach(groupedOrder, id: \.self) { groupKey in
+                            let groupItems = Array(snap.customPresets.filter { $0.group == groupKey }.enumerated())
+                            VStack(alignment: .leading, spacing: MacSpacing.xxs) {
+                                Text(groupKey ?? L10n.pick(isZh, "未分组", "Ungrouped"))
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.top, 2)
 
-                                Button(role: .destructive) {
-                                    model.deleteCustomBrushPreset(preset.id)
-                                } label: {
-                                    Image(systemName: "trash")
-                                        .font(.system(size: 10.5))
-                                        .foregroundStyle(.secondary)
+                                ForEach(groupItems, id: \.element.id) { groupPos, preset in
+                                    let isCurrent = snap.activeCustomPresetId == preset.id
+                                    HStack(spacing: 3) {
+                                        Button {
+                                            model.selectCustomBrushPreset(preset.id)
+                                            renamePresetTargetId = preset.id
+                                            renamePresetText = preset.name
+                                        } label: {
+                                            HStack(spacing: 4) {
+                                                Text(preset.name)
+                                                    .font(isCurrent ? MacTypography.captionMedium : MacTypography.caption)
+                                                    .lineLimit(1)
+                                                if preset.binaryMode {
+                                                    Text(L10n.pick(isZh, "二值", "AA-Off"))
+                                                        .font(.system(size: 8.5, weight: .medium))
+                                                        .padding(.horizontal, 4)
+                                                        .padding(.vertical, 1)
+                                                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                                }
+                                                Spacer(minLength: 2)
+                                                Text("\(Int((preset.radius * 2).rounded()))px")
+                                                    .font(MacTypography.monoValue)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            .padding(.horizontal, MacSpacing.sm)
+                                            .padding(.vertical, 5)
+                                            .background(
+                                                RoundedRectangle(cornerRadius: MacRadius.sm, style: .continuous)
+                                                    .fill(isCurrent ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.04))
+                                            )
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel(preset.name)
+                                        .accessibilityValue("\(Int((preset.radius * 2).rounded()))px")
+                                        .accessibilityAddTraits(isCurrent ? [.isSelected] : [])
+                                        .contextMenu {
+                                            Button(L10n.pick(isZh, "复制预设", "Duplicate")) {
+                                                model.duplicateCustomBrushPreset(preset.id)
+                                            }
+                                            Button(L10n.pick(isZh, "上移", "Move Up")) {
+                                                model.reorderCustomBrushPreset(preset.id, delta: -1)
+                                            }
+                                            .disabled(groupPos == 0)
+                                            Button(L10n.pick(isZh, "下移", "Move Down")) {
+                                                model.reorderCustomBrushPreset(preset.id, delta: 1)
+                                            }
+                                            .disabled(groupPos + 1 >= groupItems.count)
+                                            Button(L10n.pick(isZh, "设置分组…", "Set Group…")) {
+                                                groupEditPresetId = preset.id
+                                                groupEditText = preset.group ?? ""
+                                            }
+                                            Divider()
+                                            Button(role: .destructive) {
+                                                model.deleteCustomBrushPreset(preset.id)
+                                            } label: {
+                                                Text(L10n.pick(isZh, "删除", "Delete"))
+                                            }
+                                        }
+
+                                        Button {
+                                            model.reorderCustomBrushPreset(preset.id, delta: -1)
+                                        } label: {
+                                            Image(systemName: "chevron.up")
+                                                .font(.system(size: 9))
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .disabled(groupPos == 0)
+
+                                        Button {
+                                            model.reorderCustomBrushPreset(preset.id, delta: 1)
+                                        } label: {
+                                            Image(systemName: "chevron.down")
+                                                .font(.system(size: 9))
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .disabled(groupPos + 1 >= groupItems.count)
+
+                                        Button {
+                                            model.duplicateCustomBrushPreset(preset.id)
+                                        } label: {
+                                            Image(systemName: "doc.on.doc")
+                                                .font(.system(size: 9.5))
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .help(L10n.pick(isZh, "复制预设", "Duplicate"))
+
+                                        Button {
+                                            groupEditPresetId = preset.id
+                                            groupEditText = preset.group ?? ""
+                                        } label: {
+                                            Image(systemName: "folder")
+                                                .font(.system(size: 9.5))
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .help(L10n.pick(isZh, "编辑分组", "Edit Group"))
+
+                                        Button(role: .destructive) {
+                                            model.deleteCustomBrushPreset(preset.id)
+                                        } label: {
+                                            Image(systemName: "trash")
+                                                .font(.system(size: 10))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .accessibilityLabel(L10n.pick(isZh, "删除预设 \(preset.name)", "Delete preset \(preset.name)"))
+                                    }
+                                }
+                            }
+                        }
+
+                        if let activeId = snap.activeCustomPresetId,
+                           let activePreset = snap.customPresets.first(where: { $0.id == activeId })
+                        {
+                            HStack(spacing: MacSpacing.xs) {
+                                TextField(
+                                    L10n.pick(isZh, "重命名预设", "Rename preset"),
+                                    text: $renamePresetText
+                                )
+                                .textFieldStyle(.roundedBorder)
+                                .controlSize(.small)
+                                .onAppear {
+                                    if renamePresetTargetId != activeId {
+                                        renamePresetTargetId = activeId
+                                        renamePresetText = activePreset.name
+                                    }
+                                }
+                                .onChange(of: snap.activeCustomPresetId) { _, nextId in
+                                    if let nextId, let found = snap.customPresets.first(where: { $0.id == nextId }) {
+                                        renamePresetTargetId = nextId
+                                        renamePresetText = found.name
+                                    }
+                                }
+
+                                Button(L10n.pick(isZh, "改名", "Rename")) {
+                                    model.renameCustomBrushPreset(activeId, name: renamePresetText)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                            .padding(.top, 4)
+                        }
+
+                        if let editingGroupId = groupEditPresetId,
+                           snap.customPresets.contains(where: { $0.id == editingGroupId })
+                        {
+                            HStack(spacing: MacSpacing.xs) {
+                                TextField(
+                                    L10n.pick(isZh, "分组名称（留空移至未分组）", "Group name (blank = none)"),
+                                    text: $groupEditText
+                                )
+                                .textFieldStyle(.roundedBorder)
+                                .controlSize(.small)
+
+                                Button(L10n.pick(isZh, "设分组", "Group")) {
+                                    model.setCustomBrushPresetGroup(editingGroupId, group: groupEditText.isEmpty ? nil : groupEditText)
+                                    groupEditPresetId = nil
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+
+                                Button(L10n.pick(isZh, "取消", "Cancel")) {
+                                    groupEditPresetId = nil
                                 }
                                 .buttonStyle(.borderless)
-                                .accessibilityLabel(L10n.pick(isZh, "删除预设 \(preset.name)", "Delete preset \(preset.name)"))
+                                .controlSize(.small)
                             }
+                            .padding(.top, 2)
                         }
                     }
                 }
@@ -974,6 +1388,16 @@ private struct BuiltinBrushPresetGrid: View {
 
     private typealias Preset = (id: String, zh: String, en: String)
     private let groups: [(zh: String, en: String, presets: [Preset])] = [
+        ("SAI2 经典 8 笔", "SAI2 Classic Pack", [
+            ("sai_gpen", "赛璐璐 G 笔", "Cel G-Pen"),
+            ("sai2_pencil", "SAI2 铅笔", "SAI2 Pencil"),
+            ("sai2_watercolor", "压感水彩", "Pressure Watercolor"),
+            ("sai_watercolor_blend", "柔边水彩混色笔", "Soft Blend Watercolor"),
+            ("sai2_marker", "SAI2 马克笔", "SAI2 Marker"),
+            ("sai2_airbrush", "SAI2 喷枪", "SAI2 Airbrush"),
+            ("sai2_blur", "SAI2 模糊笔", "SAI2 Blur"),
+            ("binary_pen", "二值笔", "Binary Pen"),
+        ]),
         ("起稿与线稿", "Sketch & Line Art", [
             ("sai_gpen", "赛璐璐 G 笔", "Cel G-Pen"),
             ("sketch_pencil", "软铅起稿笔", "Soft Sketch Pencil"),
@@ -1049,7 +1473,7 @@ private struct BrushSizePresetDotsGrid: View {
     let isZh: Bool
     let onSelectDiameter: (Double) -> Void
 
-    private let presets: [Double] = [3, 6, 10, 16, 24, 40, 64, 100, 160]
+    private let presets: [Double] = [1, 2, 3, 6, 10, 16, 24, 40, 64, 120]
     private let columns = Array(repeating: GridItem(.flexible(), spacing: MacSpacing.xxs), count: 5)
 
     private var closestPreset: Double? {
@@ -1908,6 +2332,25 @@ private struct LayersInspectorControlsSection: View {
                             documentGeneration: activeTab.documentGeneration,
                             layerID: layer.id
                         ))
+
+                        if layer.watercolorFringe > 0.001 {
+                            ScrubbableSliderRow(
+                                title: L10n.pick(isZh, "边缘宽度", "Edge Width"),
+                                value: Double(layer.watercolorFringeRadius),
+                                range: 1...15,
+                                unit: "px",
+                                decimals: 1,
+                                isZh: isZh,
+                                commitOnRelease: true
+                            ) { next in
+                                model.setLayerWatercolorFringeRadius(layer.id, radius: Float(next))
+                            }
+                            .id(LayerEditorID(
+                                tabID: activeTab.id,
+                                documentGeneration: activeTab.documentGeneration,
+                                layerID: layer.id
+                            ))
+                        }
                     }
 
                     if let stops = layer.gradientMapStops, let activeTab {
@@ -2002,7 +2445,12 @@ private struct LayersInspectorControlsSection: View {
                                 get: { layer.paperTextureKind ?? "none" },
                                 set: {
                                     let next = $0 == "none" ? nil : $0
-                                    model.setLayerPaperTexture(layer.id, kind: next, strength: max(layer.paperTextureStrength, 0.3))
+                                    model.setLayerPaperTexture(
+                                        layer.id,
+                                        kind: next,
+                                        strength: max(layer.paperTextureStrength, 0.3),
+                                        scale: layer.paperTextureScale
+                                    )
                                 }
                             )
                         ) {
@@ -2014,6 +2462,50 @@ private struct LayersInspectorControlsSection: View {
                         }
                         .labelsHidden()
                         .controlSize(.small)
+                    }
+
+                    if let paperKind = layer.paperTextureKind, !paperKind.isEmpty, paperKind != "none", let activeTab {
+                        ScrubbableSliderRow(
+                            title: L10n.pick(isZh, "纸纹强度", "Paper Str"),
+                            value: Double(layer.paperTextureStrength) * 100,
+                            range: 0...100,
+                            unit: "%",
+                            isZh: isZh,
+                            commitOnRelease: true
+                        ) { next in
+                            model.setLayerPaperTexture(
+                                layer.id,
+                                kind: paperKind,
+                                strength: Float(next / 100),
+                                scale: layer.paperTextureScale
+                            )
+                        }
+                        .id(LayerEditorID(
+                            tabID: activeTab.id,
+                            documentGeneration: activeTab.documentGeneration,
+                            layerID: layer.id
+                        ))
+
+                        ScrubbableSliderRow(
+                            title: L10n.pick(isZh, "纸纹缩放", "Paper Scale"),
+                            value: Double(layer.paperTextureScale) * 100,
+                            range: 10...1000,
+                            unit: "%",
+                            isZh: isZh,
+                            commitOnRelease: true
+                        ) { next in
+                            model.setLayerPaperTexture(
+                                layer.id,
+                                kind: paperKind,
+                                strength: layer.paperTextureStrength,
+                                scale: Float(next / 100)
+                            )
+                        }
+                        .id(LayerEditorID(
+                            tabID: activeTab.id,
+                            documentGeneration: activeTab.documentGeneration,
+                            layerID: layer.id
+                        ))
                     }
 
                     HStack(spacing: MacSpacing.xs) {
@@ -2278,7 +2770,7 @@ private struct LayersInspectorControlsSection: View {
                             .buttonStyle(.bordered)
                             .controlSize(.small)
 
-                            if !snap.vectorCurvePreviewScreen.isEmpty {
+                            if snap.isVectorCurveActive {
                                 Button(L10n.pick(isZh, "确认路径", "Commit")) {
                                     model.commitActiveVectorCurve()
                                 }
@@ -2288,39 +2780,88 @@ private struct LayersInspectorControlsSection: View {
                         }
 
                         if !snap.selectedVectorStrokeIds.isEmpty || snap.selectedVectorAnchor != nil {
-                            HStack(spacing: MacSpacing.xs) {
-                                Button(L10n.pick(isZh, "改选色", "Color Sel")) {
-                                    model.setSelectedVectorStrokesColor(snap.color)
+                            VStack(alignment: .leading, spacing: MacSpacing.xs) {
+                                if let strokeW = snap.selectedVectorStrokeWidth {
+                                    Text(
+                                        L10n.pick(
+                                            isZh,
+                                            String(format: "选中线宽: %.1f px", strokeW),
+                                            String(format: "Selected Width: %.1f px", strokeW)
+                                        )
+                                    )
+                                    .font(MacTypography.caption)
+                                    .foregroundStyle(.secondary)
                                 }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
 
-                                Button(L10n.pick(isZh, "应用笔宽", "Set Width")) {
-                                    model.setSelectedVectorStrokesWidth(snap.brushRadius * 2.0)
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-
-                                if snap.selectedVectorAnchor != nil {
-                                    Button(snap.selectedVectorAnchorCorner == true ? L10n.pick(isZh, "平滑", "Smooth") : L10n.pick(isZh, "尖角", "Corner")) {
-                                        model.toggleSelectedVectorAnchorCorner()
+                                HStack(spacing: MacSpacing.xs) {
+                                    Button(L10n.pick(isZh, "改选色", "Color Sel")) {
+                                        model.setSelectedVectorStrokesColor(snap.color)
                                     }
                                     .buttonStyle(.bordered)
                                     .controlSize(.small)
 
-                                    Button(L10n.pick(isZh, "拆分", "Split")) {
-                                        model.splitSelectedVectorStroke()
+                                    Button(L10n.pick(isZh, "应用笔宽", "Set Width")) {
+                                        model.setSelectedVectorStrokesWidth(snap.brushRadius * 2.0)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+
+                                    Button(L10n.pick(isZh, "删除路径", "Delete")) {
+                                        model.deleteSelectedVectorStrokes()
                                     }
                                     .buttonStyle(.bordered)
                                     .controlSize(.small)
                                 }
 
-                                if snap.selectedVectorStrokeIds.count >= 2 {
-                                    Button(L10n.pick(isZh, "合并", "Join")) {
-                                        model.joinSelectedVectorStrokes()
+                                HStack(spacing: MacSpacing.xs) {
+                                    Menu {
+                                        ForEach([
+                                            ("pen", L10n.pick(isZh, "钢笔", "Pen")),
+                                            ("pencil", L10n.pick(isZh, "铅笔", "Pencil")),
+                                            ("marker", L10n.pick(isZh, "马克笔", "Marker")),
+                                            ("airbrush", L10n.pick(isZh, "喷枪", "Airbrush")),
+                                            ("binary_pen", L10n.pick(isZh, "二值笔", "Binary Pen")),
+                                        ], id: \.0) { presetId, title in
+                                            Button {
+                                                model.setSelectedVectorStrokesBrushPreset(presetId)
+                                            } label: {
+                                                if snap.selectedVectorStrokePreset == presetId {
+                                                    Label(title, systemImage: "checkmark")
+                                                } else {
+                                                    Text(title)
+                                                }
+                                            }
+                                        }
+                                    } label: {
+                                        Text(
+                                            snap.selectedVectorStrokePreset.map {
+                                                L10n.pick(isZh, "笔刷: \($0)", "Brush: \($0)")
+                                            } ?? L10n.pick(isZh, "路径笔刷", "Stroke Brush")
+                                        )
                                     }
-                                    .buttonStyle(.bordered)
                                     .controlSize(.small)
+
+                                    if snap.selectedVectorAnchor != nil {
+                                        Button(snap.selectedVectorAnchorCorner == true ? L10n.pick(isZh, "平滑", "Smooth") : L10n.pick(isZh, "尖角", "Corner")) {
+                                            model.toggleSelectedVectorAnchorCorner()
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+
+                                        Button(L10n.pick(isZh, "拆分", "Split")) {
+                                            model.splitSelectedVectorStroke()
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                    }
+
+                                    if snap.selectedVectorStrokeIds.count >= 2 {
+                                        Button(L10n.pick(isZh, "合并", "Join")) {
+                                            model.joinSelectedVectorStrokes()
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                    }
                                 }
                             }
                         }

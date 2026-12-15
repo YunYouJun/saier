@@ -1,7 +1,6 @@
 import type { BrushDab, BrushInputPoint, RGBA } from '../types'
 import type { BrushEngineFromPresetOptions, BrushEngineRegistry, BrushPreset } from './BrushPreset'
-import { fromCircle } from '../math'
-import { rasterizeDab, TiledSurface } from '../surface'
+import { dabSampleRect, rasterizeDab, TiledSurface } from '../surface'
 import { isTickableBrushEngine } from './AirbrushEngine'
 import { createBrushEngineFromPreset, createDefaultBrushEngineRegistry } from './BrushPreset'
 import { isSmudgeBrushEngine } from './SmudgeEngine'
@@ -74,7 +73,7 @@ export function renderBrushPreview(
     for (const dab of dabs) {
       if (smudgeEngine) {
         const sample = surface.sampleRegion(
-          fromCircle(dab.x, dab.y, dab.radius),
+          dabSampleRect(dab),
           { dab },
         )
         rasterizeDab(surface, smudgeEngine.prepareDab(dab, sample), 'normal')

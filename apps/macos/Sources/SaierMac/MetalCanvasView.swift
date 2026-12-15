@@ -51,6 +51,10 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
 
     private var spacePressed = false
     private var isPanning = false
+    private var isScrubZooming = false
+    private var isRotatingCanvas = false
+    private var gestureAnchorPoint: CGPoint = .zero
+    private var gestureStartRotationRad: Float = 0.0
     private var isEyedropperSampling = false
     private var isResizingBrush = false
     private var resizeStartPoint: CGPoint = .zero
@@ -404,6 +408,20 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
         usesSelectionGeometry(tool) || tool == "selection_pen" || tool == "selection_eraser"
     }
 
+    private static let brushFamilyToolIDs: Set<String> = Set(ToolDescriptor.brushFamilyTools.map(\.id))
+
+    private func snapRotationRad(_ rad: Float, shift: Bool) -> Float {
+        let twoPi = Float.pi * 2.0
+        var wrapped = (rad + Float.pi).truncatingRemainder(dividingBy: twoPi)
+        if wrapped < 0 {
+            wrapped += twoPi
+        }
+        let norm = wrapped - Float.pi
+        guard shift else { return norm }
+        let step = Float.pi / 12.0
+        return (norm / step).rounded() * step
+    }
+
     private func syncModifiers(_ flags: NSEvent.ModifierFlags) {
         guard let handle = model.activeHandle else { return }
         saier_studio_set_modifiers(
@@ -461,6 +479,8 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
         if spacePressed {
             spacePressed = false
             isPanning = false
+            isScrubZooming = false
+            isRotatingCanvas = false
             syncModifiers(NSEvent.modifierFlags)
         }
         guard !pressedShortcutCodes.isEmpty else { return }
@@ -486,6 +506,23 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
         syncModifiers(event.modifierFlags)
 
         if spacePressed {
+            if event.modifierFlags.contains(.command) || event.modifierFlags.contains(.control) {
+                isScrubZooming = true
+                gestureAnchorPoint = pt
+                lastPanPoint = pt
+                NSCursor.closedHand.set()
+                return
+            }
+            if event.modifierFlags.contains(.option) {
+                isRotatingCanvas = true
+                gestureAnchorPoint = pt
+                lastPanPoint = pt
+                var vp = SaierViewportState()
+                let startDeg = saier_studio_get_viewport_state(handle, &vp) ? vp.rotation_deg : model.snapshot.rotationDeg
+                gestureStartRotationRad = startDeg * Float.pi / 180.0
+                NSCursor.closedHand.set()
+                return
+            }
             isPanning = true
             lastPanPoint = pt
             NSCursor.closedHand.set()
@@ -501,15 +538,17 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
 
         let isSelectionGesture = usesSelectionGeometry(model.snapshot.tool)
 
-        if !isSelectionGesture && event.modifierFlags.contains(.option) && model.snapshot.tool != "eyedropper" {
+        if !isSelectionGesture
+            && event.modifierFlags.contains(.option)
+            && model.snapshot.tool != "eyedropper"
+            && model.snapshot.tool != "vector_edit" {
             isEyedropperSampling = true
             sampleEyedropper(at: pt)
             return
         }
 
         if event.modifierFlags.contains(.shift)
-            && !isSelectionGesture
-            && model.snapshot.tool != "eyedropper"
+            && Self.brushFamilyToolIDs.contains(model.snapshot.tool)
             && !model.snapshot.freeTransformActive
             && model.snapshot.textEditOverlay == nil
             && !saier_studio_hit_test_ruler_handle(handle, Float(pt.x), Float(pt.y)) {
@@ -540,7 +579,9 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
                 model.syncFromEngine(force: false, refreshImages: false)
             }
         } else {
-            if !model.snapshot.rulerLayers.isEmpty || model.snapshot.tool == "eyedropper" {
+            if !model.snapshot.rulerLayers.isEmpty
+                || Self.shouldSyncSnapshotOnMouseDown(tool: model.snapshot.tool)
+            {
                 model.syncFromEngine(force: false)
             }
             requestRender()
@@ -551,6 +592,22 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
     override func mouseDragged(with event: NSEvent) {
         guard let handle = model.activeHandle else { return }
         let pt = localPoint(from: event)
+        if isScrubZooming {
+            let dx = Float(pt.x - lastPanPoint.x)
+            lastPanPoint = pt
+            let factor = min(1.18, max(0.85, 1.0 + dx * 0.008))
+            saier_studio_zoom_at(handle, Float(gestureAnchorPoint.x), Float(gestureAnchorPoint.y), factor)
+            requestRender()
+            return
+        }
+        if isRotatingCanvas {
+            lastPanPoint = pt
+            let raw = gestureStartRotationRad + Float(pt.x - gestureAnchorPoint.x) * 0.006
+            let snapped = snapRotationRad(raw, shift: event.modifierFlags.contains(.shift))
+            saier_studio_set_rotation(handle, snapped)
+            requestRender()
+            return
+        }
         if isPanning {
             let dx = Float(pt.x - lastPanPoint.x)
             let dy = Float(pt.y - lastPanPoint.y)
@@ -577,24 +634,57 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
         syncModifiers(event.modifierFlags)
         let ts = event.timestamp * 1000.0
         saier_studio_pointer_move(handle, Float(pt.x), Float(pt.y), effectivePressure(from: event), ts)
-        if model.snapshot.freeTransformActive {
+        let tool = model.snapshot.tool
+        if model.snapshot.freeTransformActive || model.snapshot.rulerDragActive {
             model.syncFromEngine(force: true)
             requestRender()
-        } else if model.selectionOverlay.selectionDragActive || isInteractiveSelectionTool(model.snapshot.tool) {
+        } else if model.selectionOverlay.selectionDragActive || usesSelectionGeometry(tool) {
             // Ultra-fast 120Hz selection drag path: only updates SelectionOverlayCanvas with
             // zero MacStudioSnapshot decode, zero NSMenu rebuild, and zero Metal re-render!
             model.syncSelectionOverlayFromEngine(force: false)
+            if tool == "lasso_fill" {
+                requestRender()
+            }
         } else {
-            if model.snapshot.tool == "eyedropper" {
+            if tool == "selection_pen"
+                || tool == "selection_eraser"
+                || model.snapshot.stabilizerLevel >= 16
+                || model.selectionOverlay.stabilizerGuideScreen != nil
+            {
+                model.syncSelectionOverlayFromEngine(force: false)
+            }
+            if tool == "eyedropper" {
                 model.syncFromEngine(force: true, refreshImages: false)
-            } else if model.snapshot.rulerDragActive {
-                model.syncFromEngine(force: false)
+            } else if Self.shouldSyncSnapshotOnDrag(tool: tool) {
+                model.syncFromEngine(force: false, refreshImages: false)
             }
             requestRender()
         }
     }
 
+    static func shouldSyncSnapshotOnMouseDown(tool: String) -> Bool {
+        ["eyedropper", "gradient", "vector_edit", "vector_pressure", "vector_curve", "vector_line"]
+            .contains(tool)
+    }
+
+    static func shouldSyncSnapshotOnDrag(tool: String) -> Bool {
+        ["vector_edit", "vector_pressure", "vector_curve", "vector_line", "gradient"]
+            .contains(tool)
+    }
+
     override func mouseUp(with event: NSEvent) {
+        if isScrubZooming {
+            isScrubZooming = false
+            finishViewportSettle()
+            updateCanvasCursor(at: localPoint(from: event))
+            return
+        }
+        if isRotatingCanvas {
+            isRotatingCanvas = false
+            finishViewportSettle()
+            updateCanvasCursor(at: localPoint(from: event))
+            return
+        }
         if isPanning {
             isPanning = false
             updateCanvasCursor(at: localPoint(from: event))
@@ -614,6 +704,7 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
             return
         }
         saier_studio_pointer_end(handle)
+        model.syncSelectionOverlayFromEngine(force: true)
         model.syncFromEngine(force: true)
         updateCanvasCursor(at: localPoint(from: event))
         requestRender()
@@ -796,12 +887,49 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
 
     override func flagsChanged(with event: NSEvent) {
         syncModifiers(event.modifierFlags)
-        if model.selectionOverlay.selectionDragActive {
+        if isRotatingCanvas, let handle = model.activeHandle {
+            let raw = gestureStartRotationRad + Float(lastPanPoint.x - gestureAnchorPoint.x) * 0.006
+            let snapped = snapRotationRad(raw, shift: event.modifierFlags.contains(.shift))
+            saier_studio_set_rotation(handle, snapped)
+            requestRender()
+        } else if model.selectionOverlay.selectionDragActive {
             model.syncSelectionOverlayFromEngine(force: false)
         } else if event.modifierFlags.contains(.shift) || model.snapshot.straightLinePreviewScreen != nil {
             model.syncFromEngine(force: true)
         }
         updateCanvasCursor(at: .zero)
+    }
+
+    func handleConfiguredExportPsdShortcutEvent(_ event: NSEvent) -> Bool {
+        guard !event.isARepeat, !hasMarkedText(), model.snapshot.textEditOverlay == nil else {
+            return false
+        }
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let cmdOrCtrl = flags.contains(.command) || flags.contains(.control)
+        let shift = flags.contains(.shift)
+        let alt = flags.contains(.option)
+        guard let code = Self.keyCodeName(from: event) else {
+            return false
+        }
+        guard model.matchesExportPsdShortcut(code: code, cmdOrCtrl: cmdOrCtrl, shift: shift, alt: alt) else {
+            return false
+        }
+        return model.triggerKeyChord(code: code, cmd: cmdOrCtrl, shift: shift, alt: alt, timestampMs: nil)
+    }
+
+    func handleModifiedExportPsdShortcutEvent(_ event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        guard flags.contains(.command) || flags.contains(.control) else {
+            return false
+        }
+        return handleConfiguredExportPsdShortcutEvent(event)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if window?.firstResponder === self, handleModifiedExportPsdShortcutEvent(event) {
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
     }
 
     override func keyDown(with event: NSEvent) {
@@ -895,12 +1023,19 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
             return
         }
 
+        if handleConfiguredExportPsdShortcutEvent(event) {
+            return
+        }
+
         if event.keyCode == 53 { // Escape
             if model.selectionOverlay.selectionDragActive {
                 model.cancelSelectionDrag()
                 model.syncSelectionOverlayFromEngine(force: true)
             } else if model.snapshot.freeTransformActive {
                 model.cancelFreeTransform()
+            } else if model.snapshot.isVectorCurveActive {
+                model.cancelActiveVectorCurve()
+                requestRender()
             } else if model.snapshot.hasSelection || model.selectionOverlay.hasSelection {
                 model.deselect()
             }
@@ -909,6 +1044,11 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
         if event.keyCode == 36 || event.keyCode == 76 { // Return / Enter
             if model.snapshot.freeTransformActive {
                 model.commitFreeTransform()
+                return
+            }
+            if model.snapshot.isVectorCurveActive {
+                model.commitActiveVectorCurve()
+                requestRender()
                 return
             }
         }
@@ -926,7 +1066,7 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
             }
             return
         }
-        guard !cmd, !ctrl else {
+        if cmd || ctrl {
             super.keyDown(with: event)
             return
         }
@@ -1048,8 +1188,29 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
         case 27: return "minus"
         case 51: return "backspace"
         case 117: return "delete"
+        case 48: return "tab"
+        case 36, 76: return "enter"
+        case 53: return "escape"
+        case 49: return "space"
+        case 122: return "f1"
+        case 120: return "f2"
+        case 99: return "f3"
+        case 118: return "f4"
+        case 96: return "f5"
+        case 97: return "f6"
+        case 98: return "f7"
+        case 100: return "f8"
+        case 101: return "f9"
+        case 109: return "f10"
+        case 103: return "f11"
+        case 111: return "f12"
         default:
             break
+        }
+        if let scalar = event.charactersIgnoringModifiers?.unicodeScalars.first,
+           event.charactersIgnoringModifiers?.unicodeScalars.count == 1,
+           (UInt32(NSF1FunctionKey)...UInt32(NSF12FunctionKey)).contains(scalar.value) {
+            return "f\(scalar.value - UInt32(NSF1FunctionKey) + 1)"
         }
         guard let chars = event.charactersIgnoringModifiers?.lowercased(), chars.count == 1 else {
             return nil
@@ -1085,9 +1246,10 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
     }
 
     private func updateCanvasCursor(at _: CGPoint) {
-        guard isPointerInsideCanvas || isPanning else { return }
+        let isNavDragging = isPanning || isScrubZooming || isRotatingCanvas
+        guard isPointerInsideCanvas || isNavDragging else { return }
         if spacePressed {
-            (isPanning ? NSCursor.closedHand : NSCursor.openHand).set()
+            (isNavDragging ? NSCursor.closedHand : NSCursor.openHand).set()
             return
         }
         if model.snapshot.rulerDragActive {
@@ -1103,7 +1265,7 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
             NSCursor.crosshair.set()
             return
         }
-        if tool == "eyedropper" || NSEvent.modifierFlags.contains(.option) {
+        if tool == "eyedropper" || (NSEvent.modifierFlags.contains(.option) && tool != "vector_edit") {
             NSCursor.crosshair.set()
             return
         }

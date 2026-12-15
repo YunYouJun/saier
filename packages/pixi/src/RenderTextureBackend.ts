@@ -12,6 +12,10 @@ import type { DisplayMaskCapableBackend, DisplayMaskMode } from './DisplayMaskBa
 import {
   clampToSize,
   compositeLockAlphaRegion,
+  compositeSourceOverRegion,
+  compositeTiledSurfaceInPlace,
+  dabDirtyBounds,
+  effectiveCoverageAlpha,
   empty,
   fromCircle,
   isEmpty,
@@ -142,6 +146,23 @@ export class RenderTextureBackend implements SurfaceBackend, DisplayMaskCapableB
    * (industry "wet layer" / Krita indirect-painting model).
    */
   private cpuSurface: TiledSurface | undefined
+  /**
+   * Separate stroke-local scratch buffer for `max-alpha` CPU dabs so prior
+   * GPU/source-over dabs on `cpuSurface` never mask out overlapping lower-opacity
+   * `max-alpha` dabs later in the same stroke.
+   */
+  private cpuMaxAlphaSurface: TiledSurface | undefined
+  /**
+   * Lazy per-tile direct layer CPU buffer used on unlocked layers when at least
+   * one visible dab uses `keepOpacity`, so each dab composites independently
+   * (lock-alpha vs source-over) against existing pixels in stroke order.
+   */
+  private directCpuSurface: TiledSurface | undefined
+  private directMaxAlphaSurface: TiledSurface | undefined
+  private directMaxAlphaLockAlpha = false
+  private readonly seededDirectTiles = new Set<string>()
+  /** Whether any GPU dabs have already been drawn into `strokeRT` during the current stroke. */
+  private strokeHasGpuDabs = false
   /** Region painted into `cpuSurface` since the last preview flush. */
   private pendingPreview: DirtyRect = empty()
   private previewRafId: number | undefined
@@ -233,7 +254,7 @@ export class RenderTextureBackend implements SurfaceBackend, DisplayMaskCapableB
     layer.displayMaskLayerId = maskLayerId
     layer.displayMaskMode = maskLayerId ? mode : undefined
     if (!maskLayerId) {
-      layer.sprite.texture = layer.committedRT
+      layer.sprite.texture = this.previewOrCommittedTexture(layer)
       if (layer.derivedRT) {
         layer.derivedRT.destroy(true)
         layer.derivedRT = undefined
@@ -269,10 +290,17 @@ export class RenderTextureBackend implements SurfaceBackend, DisplayMaskCapableB
     }
   }
 
+  private previewOrCommittedTexture(layer: LayerRecord): RenderTexture {
+    return this.activeLayerId === layer.id && this.directCpuSurface !== undefined
+      ? this.strokeRT
+      : layer.committedRT
+  }
+
   private computeMaskedDisplay(layer: LayerRecord): void {
     const maskLayer = layer.displayMaskLayerId ? this.layers.get(layer.displayMaskLayerId) : undefined
+    const sourceRT = this.previewOrCommittedTexture(layer)
     if (!maskLayer) {
-      layer.sprite.texture = layer.committedRT
+      layer.sprite.texture = sourceRT
       return
     }
     const derived = layer.derivedRT ?? (layer.derivedRT = this.createRenderTexture())
@@ -281,8 +309,9 @@ export class RenderTextureBackend implements SurfaceBackend, DisplayMaskCapableB
       // Layer mask: derived = content × luminance(mask), one GPU pass via the
       // full-screen quad shader. Swapping the source uniforms re-binds the bind
       // group (Shader.resources setter → BindGroup.setResource); the source
-      // objects are the layers' stable committedRT, only their pixels change.
-      this.luminanceShader.resources.uContent = layer.committedRT.source
+      // objects are the layers' stable committedRT (or preview strokeRT), only
+      // their pixels change.
+      this.luminanceShader.resources.uContent = sourceRT.source
       this.luminanceShader.resources.uMask = maskLayer.committedRT.source
       this.renderer.render({ container: this.luminanceMesh, target: derived, clear: true, clearColor: [0, 0, 0, 0] })
       layer.sprite.texture = derived
@@ -295,7 +324,7 @@ export class RenderTextureBackend implements SurfaceBackend, DisplayMaskCapableB
     this.drawMaskSprite(maskLayer.committedRT, 'erase', this.maskScratchRT, false)
 
     // pass 2: derived = content, erased by scratch → content × maskAlpha
-    this.drawMaskSprite(layer.committedRT, 'normal', derived, true)
+    this.drawMaskSprite(sourceRT, 'normal', derived, true)
     this.drawMaskSprite(this.maskScratchRT, 'erase', derived, false)
 
     layer.sprite.texture = derived
@@ -352,13 +381,8 @@ export class RenderTextureBackend implements SurfaceBackend, DisplayMaskCapableB
 
   beginStroke(layerId: string): void {
     const layer = this.getLayer(layerId)
-    this.clearTexture(this.strokeRT)
-    this.dirty = empty()
-    this.cancelPreviewFlush()
-    this.cpuSurface = undefined
-    this.pendingPreview = empty()
+    this.endPreview()
     this.activeLayerId = layerId
-    this.strokeMode = undefined
     this.syncStrokePreviewTransform(layer.sprite)
 
     if (!this.strokeSprite.parent)
@@ -372,20 +396,88 @@ export class RenderTextureBackend implements SurfaceBackend, DisplayMaskCapableB
       throw new Error('Cannot mix composite modes within one stroke')
     this.strokeMode = mode
 
+    const layer = this.getLayer(layerId)
+    if (mode === 'normal' && (this.directCpuSurface !== undefined || (!layer.lockAlpha && Boolean(dab.keepOpacity)))) {
+      const preDirty = dabDirtyBounds(dab, this.width, this.height)
+      if (isEmpty(preDirty) || effectiveCoverageAlpha(dab) <= 0)
+        return empty()
+
+      this.promoteStrokeToDirectCpu(layer)
+      this.ensureDirectTileSeeded(layer, preDirty)
+      const effectiveLockAlpha = layer.lockAlpha || Boolean(dab.keepOpacity)
+      let actualDirty: DirtyRect
+      if (dab.blendMode === 'max-alpha') {
+        if (this.directMaxAlphaSurface && this.directMaxAlphaLockAlpha !== effectiveLockAlpha)
+          this.flushDirectMaxAlpha()
+        if (!this.directMaxAlphaSurface) {
+          this.directMaxAlphaLockAlpha = effectiveLockAlpha
+          this.directMaxAlphaSurface = new TiledSurface({
+            width: this.width,
+            height: this.height,
+            tileSize: 256,
+          })
+        }
+        actualDirty = rasterizeDab(this.directMaxAlphaSurface, dab, 'normal', {
+          lockAlpha: false,
+          ignoreDabKeepOpacity: true,
+        })
+      }
+      else {
+        this.flushDirectMaxAlpha()
+        actualDirty = rasterizeDab(this.directCpuSurface!, dab, 'normal', {
+          lockAlpha: effectiveLockAlpha,
+        })
+      }
+      if (isEmpty(actualDirty))
+        return actualDirty
+      this.dirty = union(this.dirty, actualDirty)
+      this.pendingPreview = union(this.pendingPreview, actualDirty)
+      this.schedulePreviewFlush()
+      return actualDirty
+    }
+
+    const useCpuSurface = this.cpuSurface !== undefined
+      || this.cpuMaxAlphaSurface !== undefined
+      || (mode === 'normal' && (shouldRasterizeDabOnCpu(dab) || layer.lockAlpha))
+      || (mode === 'erase' && Boolean(dab.binaryMode))
+
+    if (useCpuSurface) {
+      const isBinarySinglePixel = Boolean(dab.binaryMode) && dab.radius > 0 && dab.radius < 0.75
+      const preDirty = isBinarySinglePixel
+        ? { x: Math.floor(dab.x), y: Math.floor(dab.y), width: 1, height: 1 }
+        : clampToSize(fromCircle(dab.x, dab.y, dab.radius), this.width, this.height)
+      if (isEmpty(clampToSize(preDirty, this.width, this.height)))
+        return empty()
+
+      this.promoteGpuStrokeToCpu()
+      let actualDirty: DirtyRect
+      if (mode === 'normal' && dab.blendMode === 'max-alpha') {
+        const maxAlphaSurface = this.ensureCpuMaxAlphaSurface()
+        actualDirty = rasterizeDab(maxAlphaSurface, dab, 'normal', {
+          lockAlpha: false,
+          ignoreDabKeepOpacity: true,
+        })
+      }
+      else {
+        this.flushCpuMaxAlpha()
+        const surface = this.ensureCpuSurface()
+        actualDirty = rasterizeDab(surface, dab, 'normal', {
+          lockAlpha: false,
+          ignoreDabKeepOpacity: true,
+          ignoreDabBlendMode: mode === 'erase',
+        })
+      }
+      if (isEmpty(actualDirty))
+        return actualDirty
+      this.dirty = union(this.dirty, actualDirty)
+      this.pendingPreview = union(this.pendingPreview, actualDirty)
+      this.schedulePreviewFlush()
+      return actualDirty
+    }
+
     const dirty = clampToSize(fromCircle(dab.x, dab.y, dab.radius), this.width, this.height)
     if (isEmpty(dirty))
       return dirty
-
-    // Locked layers commit on the CPU (lock-alpha blend), so route their dabs
-    // through the CPU surface regardless of brush tip.
-    if (mode === 'normal' && (shouldRasterizeDabOnCpu(dab) || this.getLayer(layerId).lockAlpha)) {
-      const surface = this.ensureCpuSurface()
-      rasterizeDab(surface, dab, 'normal')
-      this.dirty = union(this.dirty, dirty)
-      this.pendingPreview = union(this.pendingPreview, dirty)
-      this.schedulePreviewFlush()
-      return dirty
-    }
 
     const scale = (dab.radius * 2) / DEFAULT_DAB_TEXTURE_SIZE
     this.dabSprite.texture = this.getDabTexture(dab)
@@ -402,6 +494,7 @@ export class RenderTextureBackend implements SurfaceBackend, DisplayMaskCapableB
       clear: false,
     })
 
+    this.strokeHasGpuDabs = true
     this.dirty = union(this.dirty, dirty)
     return dirty
   }
@@ -420,10 +513,18 @@ export class RenderTextureBackend implements SurfaceBackend, DisplayMaskCapableB
       }
     }
 
+    this.flushDirectMaxAlpha()
+    this.flushCpuMaxAlpha()
     this.flushPreviewNow()
     const before = this.extractLayerPixels(layer, rect)
 
-    if (layer.lockAlpha && this.strokeMode !== 'erase' && this.cpuSurface) {
+    if (this.directCpuSurface && this.strokeMode !== 'erase') {
+      this.ensureDirectTileSeeded(layer, rect)
+      const composited = new Uint8Array(this.directCpuSurface.readRegion(rect))
+      this.eraseRect(layer.committedRT, rect)
+      this.renderPixels(layer.committedRT, rect, composited)
+    }
+    else if (layer.lockAlpha && this.strokeMode !== 'erase' && this.cpuSurface) {
       // lock-alpha: blend the (CPU-accumulated) stroke onto existing pixels,
       // preserving the layer's alpha so transparent areas never gain paint.
       const stroke = new Uint8Array(this.cpuSurface.readRegion(rect))
@@ -475,17 +576,7 @@ export class RenderTextureBackend implements SurfaceBackend, DisplayMaskCapableB
     if (isEmpty(normalized))
       return new Uint8Array()
 
-    const readback = new Sprite(layer.committedRT)
-    try {
-      const { pixels } = this.renderer.extract.pixels({
-        target: readback,
-        frame: new Rectangle(normalized.x, normalized.y, normalized.width, normalized.height),
-      })
-      return clonePixels(pixels)
-    }
-    finally {
-      readback.destroy()
-    }
+    return this.extractTexturePixels(layer.committedRT, normalized)
   }
 
   writeRegion(layerId: string, rect: DirtyRect, pixels: Uint8Array): void {
@@ -578,6 +669,7 @@ export class RenderTextureBackend implements SurfaceBackend, DisplayMaskCapableB
     const rt = RenderTexture.create({
       width: this.width,
       height: this.height,
+      resolution: 1,
     })
     this.clearTexture(rt)
     return rt
@@ -629,20 +721,26 @@ export class RenderTextureBackend implements SurfaceBackend, DisplayMaskCapableB
     texture.destroy(true)
   }
 
-  private extractLayerPixels(layer: LayerRecord, rect: DirtyRect): Uint8Array {
-    // NOTE: extracts via `layer.sprite` to keep the alpha format that
-    // `renderPixels` round-trips through (extracting `committedRT` directly
-    // returns a different premultiplication and breaks undo/redo). For a layer
-    // with a non-identity display transform (P6-05) this snapshot is warped —
-    // a known limitation until transform layers are fully integrated (P6-06+);
-    // such layers aren't user-transformable yet, so undo stays correct in
-    // practice.
-    const { pixels } = this.renderer.extract.pixels({
-      target: layer.sprite,
-      frame: new Rectangle(rect.x, rect.y, rect.width, rect.height),
-    })
+  private extractTexturePixels(texture: RenderTexture, rect: DirtyRect): Uint8Array {
+    const readback = new Sprite(texture)
+    try {
+      const { pixels } = this.renderer.extract.pixels({
+        target: readback,
+        frame: new Rectangle(rect.x, rect.y, rect.width, rect.height),
+        resolution: 1,
+      })
+      return clonePixels(pixels)
+    }
+    finally {
+      readback.destroy()
+    }
+  }
 
-    return clonePixels(pixels)
+  private extractLayerPixels(layer: LayerRecord, rect: DirtyRect): Uint8Array {
+    // Extract via a temporary Sprite wrapping `committedRT` (never `layer.sprite`,
+    // which holds masked `derivedRT` pixels when display masks are active),
+    // matching `readRegion` and keeping the premultiplied round-trip `renderPixels` expects.
+    return this.extractTexturePixels(layer.committedRT, rect)
   }
 
   private getDabTexture(dab: Pick<BrushDab, 'tipId' | 'hardness'>): Texture {
@@ -660,14 +758,127 @@ export class RenderTextureBackend implements SurfaceBackend, DisplayMaskCapableB
 
   private endPreview(): void {
     this.cancelPreviewFlush()
+    const previewLayer = this.directCpuSurface !== undefined && this.activeLayerId
+      ? this.layers.get(this.activeLayerId)
+      : undefined
     if (this.strokeSprite.parent)
       this.stage.removeChild(this.strokeSprite)
-    this.clearTexture(this.strokeRT)
     this.activeLayerId = undefined
     this.strokeMode = undefined
     this.dirty = empty()
     this.cpuSurface = undefined
+    this.cpuMaxAlphaSurface = undefined
+    this.directCpuSurface = undefined
+    this.directMaxAlphaSurface = undefined
+    this.directMaxAlphaLockAlpha = false
+    this.seededDirectTiles.clear()
+    this.strokeHasGpuDabs = false
     this.pendingPreview = empty()
+    if (previewLayer) {
+      if (previewLayer.displayMaskLayerId)
+        this.computeMaskedDisplay(previewLayer)
+      else
+        previewLayer.sprite.texture = previewLayer.committedRT
+    }
+    this.clearTexture(this.strokeRT)
+  }
+
+  private ensureDirectCpuSurface(): TiledSurface {
+    this.directCpuSurface ??= new TiledSurface({
+      width: this.width,
+      height: this.height,
+      tileSize: 256,
+    })
+    return this.directCpuSurface
+  }
+
+  private ensureDirectTileSeeded(layer: LayerRecord, rect: DirtyRect): void {
+    const surface = this.ensureDirectCpuSurface()
+    for (const coord of surface.tilesForRect(rect)) {
+      const key = `${coord.tileX},${coord.tileY}`
+      if (this.seededDirectTiles.has(key))
+        continue
+      this.seededDirectTiles.add(key)
+      const tileRect = clampToSize(surface.tileRect(coord.tileX, coord.tileY), this.width, this.height)
+      if (isEmpty(tileRect))
+        continue
+      const committed = this.extractLayerPixels(layer, tileRect)
+      surface.writeRegion(tileRect, new Uint8ClampedArray(committed))
+    }
+  }
+
+  private flushDirectMaxAlpha(): void {
+    if (!this.directCpuSurface || !this.directMaxAlphaSurface)
+      return
+
+    compositeTiledSurfaceInPlace(
+      this.directCpuSurface,
+      this.directMaxAlphaSurface,
+      this.directMaxAlphaLockAlpha,
+    )
+    this.directMaxAlphaSurface = undefined
+    this.directMaxAlphaLockAlpha = false
+  }
+
+  private flushCpuMaxAlpha(): void {
+    if (!this.cpuMaxAlphaSurface)
+      return
+
+    compositeTiledSurfaceInPlace(this.ensureCpuSurface(), this.cpuMaxAlphaSurface, false)
+    this.cpuMaxAlphaSurface = undefined
+  }
+
+  private promoteStrokeToDirectCpu(layer: LayerRecord): void {
+    if (this.directCpuSurface !== undefined)
+      return
+
+    if (this.strokeHasGpuDabs)
+      this.promoteGpuStrokeToCpu()
+    this.flushCpuMaxAlpha()
+
+    const surface = this.ensureDirectCpuSurface()
+    const existing = clampToSize(this.dirty, this.width, this.height)
+    if (this.cpuSurface) {
+      for (const srcTile of this.cpuSurface.allocatedTiles) {
+        if (!srcTile.hasVisiblePixels())
+          continue
+        this.ensureDirectTileSeeded(layer, surface.tileRect(srcTile.tileX, srcTile.tileY))
+      }
+      compositeTiledSurfaceInPlace(surface, this.cpuSurface, false)
+      this.cpuSurface = undefined
+      if (!isEmpty(existing))
+        this.pendingPreview = union(this.pendingPreview, existing)
+    }
+
+    // Seed scratch `strokeRT` with committed pixels and show it directly on
+    // `layer.sprite` (or via `computeMaskedDisplay`), so direct replacement
+    // preview never source-over double-blends translucent committed pixels under
+    // `strokeSprite` or exposes unmasked pixels through a masked layer.
+    this.clearTexture(this.strokeRT)
+    this.drawMaskSprite(layer.committedRT, 'normal', this.strokeRT, false)
+    if (this.strokeSprite.parent)
+      this.stage.removeChild(this.strokeSprite)
+    if (layer.displayMaskLayerId)
+      this.computeMaskedDisplay(layer)
+    else
+      layer.sprite.texture = this.strokeRT
+  }
+
+  /**
+   * When a stroke switches from GPU dabs (`strokeRT`) to CPU rasterization,
+   * seed `cpuSurface` with any existing `strokeRT` pixels inside `this.dirty`
+   * so `flushPreviewNow()`'s `eraseRect` never wipes earlier GPU dabs.
+   */
+  private promoteGpuStrokeToCpu(): void {
+    if (!this.strokeHasGpuDabs)
+      return
+
+    const existingRect = clampToSize(this.dirty, this.width, this.height)
+    if (!isEmpty(existingRect)) {
+      const pixels = this.extractTexturePixels(this.strokeRT, existingRect)
+      this.ensureCpuSurface().writeRegion(existingRect, new Uint8ClampedArray(pixels))
+    }
+    this.strokeHasGpuDabs = false
   }
 
   private syncStrokePreviewTransform(layerSprite: Sprite): void {
@@ -693,6 +904,15 @@ export class RenderTextureBackend implements SurfaceBackend, DisplayMaskCapableB
     return this.cpuSurface
   }
 
+  private ensureCpuMaxAlphaSurface(): TiledSurface {
+    this.cpuMaxAlphaSurface ??= new TiledSurface({
+      width: this.width,
+      height: this.height,
+      tileSize: 256,
+    })
+    return this.cpuMaxAlphaSurface
+  }
+
   /**
    * Upload the region painted into `cpuSurface` since the last flush into the
    * scratch RT. Erase-then-render gives replace semantics, so re-uploading an
@@ -700,7 +920,8 @@ export class RenderTextureBackend implements SurfaceBackend, DisplayMaskCapableB
    */
   private flushPreviewNow(): void {
     this.cancelPreviewFlush()
-    if (!this.cpuSurface || isEmpty(this.pendingPreview))
+    const activeSurface = this.directCpuSurface ?? this.cpuSurface ?? this.cpuMaxAlphaSurface
+    if (!activeSurface || isEmpty(this.pendingPreview))
       return
 
     const rect = clampToSize(this.pendingPreview, this.width, this.height)
@@ -709,7 +930,31 @@ export class RenderTextureBackend implements SurfaceBackend, DisplayMaskCapableB
       return
 
     this.eraseRect(this.strokeRT, rect)
-    this.renderPixels(this.strokeRT, rect, new Uint8Array(this.cpuSurface.readRegion(rect)))
+    if (this.directCpuSurface) {
+      const layer = this.activeLayerId ? this.layers.get(this.activeLayerId) : undefined
+      if (layer)
+        this.ensureDirectTileSeeded(layer, rect)
+      let previewPixels: Uint8Array = new Uint8Array(this.directCpuSurface.readRegion(rect))
+      if (this.directMaxAlphaSurface) {
+        const strokePixels = new Uint8Array(this.directMaxAlphaSurface.readRegion(rect))
+        previewPixels = this.directMaxAlphaLockAlpha
+          ? compositeLockAlphaRegion(previewPixels, strokePixels)
+          : compositeSourceOverRegion(previewPixels, strokePixels)
+      }
+      this.renderPixels(this.strokeRT, rect, previewPixels)
+      if (layer?.displayMaskLayerId)
+        this.computeMaskedDisplay(layer)
+      return
+    }
+
+    if (this.cpuSurface && this.cpuMaxAlphaSurface) {
+      const base = new Uint8Array(this.cpuSurface.readRegion(rect))
+      const top = new Uint8Array(this.cpuMaxAlphaSurface.readRegion(rect))
+      this.renderPixels(this.strokeRT, rect, compositeSourceOverRegion(base, top))
+      return
+    }
+
+    this.renderPixels(this.strokeRT, rect, new Uint8Array(activeSurface.readRegion(rect)))
   }
 
   private schedulePreviewFlush(): void {
@@ -741,6 +986,7 @@ export class RenderTextureBackend implements SurfaceBackend, DisplayMaskCapableB
 
 function shouldRasterizeDabOnCpu(dab: BrushDab): boolean {
   return dab.blendMode === 'max-alpha'
+    || Boolean(dab.binaryMode)
     || (dab.tipId !== undefined && dab.tipId !== 'round-hard')
     || (dab.hardness ?? 0) > 0
 }
@@ -758,7 +1004,10 @@ function createTextureFromPremultipliedPixels(
     if (context) {
       const straightPixels = toStraightAlphaPixels(pixels)
       context.putImageData(new ImageData(straightPixels, width, height), 0, 0)
-      return Texture.from(canvas)
+      return Texture.from({
+        resource: canvas,
+        resolution: 1,
+      }, true)
     }
   }
 
@@ -767,6 +1016,7 @@ function createTextureFromPremultipliedPixels(
       resource: pixels,
       width,
       height,
+      resolution: 1,
       format: 'rgba8unorm',
       alphaMode: 'premultiplied-alpha',
     }),

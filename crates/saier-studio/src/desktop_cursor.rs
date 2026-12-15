@@ -5,7 +5,7 @@ use sdl3::pixels::PixelFormat;
 use sdl3::surface::Surface;
 
 use saier_studio::cursor::{
-    render_brush_ring_cursor_rgba, render_custom_cursor_rgba, BrushCursorSpec, StudioCursor,
+    render_brush_ring_cursor_rgba, render_scaled_cursor_rgba, BrushCursorSpec, StudioCursor,
 };
 
 const MAX_BRUSH_CURSOR_CACHE: usize = 64;
@@ -13,27 +13,29 @@ const MAX_BRUSH_CURSOR_CACHE: usize = 64;
 /// Lazily creates, caches, and applies SDL3 OS cursors (system, custom RGBA, and brush rings).
 #[derive(Default)]
 pub struct DesktopCursorManager {
-    cache: HashMap<StudioCursor, Cursor>,
-    active: Option<StudioCursor>,
+    cache: HashMap<(StudioCursor, u32), Cursor>,
+    active: Option<(StudioCursor, u32)>,
     brush_cache: HashMap<BrushCursorSpec, Cursor>,
     brush_order: VecDeque<BrushCursorSpec>,
     active_brush: Option<BrushCursorSpec>,
 }
 
 impl DesktopCursorManager {
-    pub fn set(&mut self, desired: StudioCursor) {
+    pub fn set(&mut self, desired: StudioCursor, scale: f32) {
+        let size = (32. * scale).round().clamp(32., 128.) as u32;
+        let key = (desired, size);
         self.active_brush = None;
-        if self.active == Some(desired) {
+        if self.active == Some(key) {
             return;
         }
-        if let std::collections::hash_map::Entry::Vacant(e) = self.cache.entry(desired) {
-            if let Some(created) = build_sdl_cursor(desired) {
+        if let std::collections::hash_map::Entry::Vacant(e) = self.cache.entry(key) {
+            if let Some(created) = build_sdl_cursor(desired, size) {
                 e.insert(created);
             }
         }
-        if let Some(cursor) = self.cache.get(&desired) {
+        if let Some(cursor) = self.cache.get(&key) {
             cursor.set();
-            self.active = Some(desired);
+            self.active = Some(key);
         }
     }
 
@@ -68,8 +70,8 @@ impl DesktopCursorManager {
     }
 }
 
-fn build_sdl_cursor(desired: StudioCursor) -> Option<Cursor> {
-    if let Some((w, h, hot_x, hot_y, mut rgba)) = render_custom_cursor_rgba(desired) {
+fn build_sdl_cursor(desired: StudioCursor, size: u32) -> Option<Cursor> {
+    if let Some((w, h, hot_x, hot_y, mut rgba)) = render_scaled_cursor_rgba(desired, size) {
         if let Ok(surf) = Surface::from_data(&mut rgba, w, h, w * 4, PixelFormat::RGBA32) {
             if let Ok(cursor) = Cursor::from_surface(&surf, hot_x, hot_y) {
                 return Some(cursor);

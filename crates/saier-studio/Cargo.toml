@@ -32,3 +32,6 @@ wgpu.workspace = true
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 png.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Registry", "Win32_System_Environment"] }

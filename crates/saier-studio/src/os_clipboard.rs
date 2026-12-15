@@ -1,4 +1,4 @@
-//! Cross-platform OS image clipboard codecs and zero-dependency Win32 `"PNG"` + `CF_DIBV5` I/O.
+//! Cross-platform OS clipboard codecs and zero-dependency Win32 `"PNG"` + `CF_DIBV5` I/O.
 //!
 //! Preserves full 8-bit straight sRGB alpha across Windows clipboard transfers with browsers,
 //! QQ/WeChat, PureRef, Photoshop, Clip Studio Paint, and SAI2.
@@ -6,6 +6,12 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use saier_scene::{f32_to_u16, linear_to_srgb_u8, srgb_u8_to_linear, u16_to_f32};
+
+/// Normalize text from platform clipboards before character/byte offset calculations.
+#[must_use]
+pub fn normalize_clipboard_text(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
 
 const MAX_CLIPBOARD_DIM: u32 = 16_384;
 const MAX_CLIPBOARD_PIXELS: usize = 64_000_000;

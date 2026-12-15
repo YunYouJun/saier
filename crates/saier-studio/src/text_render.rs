@@ -11,8 +11,113 @@ use skrifa::{FontRef, MetadataProvider, Tag};
 
 struct CachedFontBytes {
     family: String,
-    bytes: Vec<u8>,
-    ttc_faces: u32,
+    aliases: Vec<String>,
+    weight: u16,
+    italic: bool,
+    face: u32,
+    file: std::sync::Arc<FontFile>,
+}
+
+struct FontFile {
+    path: PathBuf,
+    bytes: OnceLock<Vec<u8>>,
+}
+
+impl CachedFontBytes {
+    fn font(&self) -> Option<FontRef<'_>> {
+        let bytes = self
+            .file
+            .bytes
+            .get_or_init(|| std::fs::read(&self.file.path).unwrap_or_default());
+        FontRef::from_index(bytes, self.face).ok()
+    }
+}
+
+#[cfg(windows)]
+fn windows_fonts(paths: &mut Vec<PathBuf>) {
+    use std::{
+        os::windows::ffi::OsStringExt,
+        ptr::{null, null_mut},
+    };
+    use windows_sys::Win32::System::{Environment::ExpandEnvironmentStringsW, Registry::*};
+    let system = PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into()))
+        .join("Fonts");
+    paths.extend([system.join("msyh.ttc"), system.join("arial.ttf")]);
+    let user =
+        std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join(r"Microsoft\Windows\Fonts"));
+    let key: Vec<u16> = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts"
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    for (root, dir) in [
+        (HKEY_LOCAL_MACHINE, Some(system)),
+        (HKEY_CURRENT_USER, user),
+    ] {
+        if let Some(dir) = &dir {
+            scan_font_dir(dir, 2, paths);
+        }
+        let mut handle = null_mut();
+        // SAFETY: key is NUL terminated, handle is closed after enumeration.
+        if unsafe { RegOpenKeyExW(root, key.as_ptr(), 0, KEY_QUERY_VALUE, &mut handle) } != 0 {
+            continue;
+        }
+        let mut name = vec![0u16; 16384];
+        let mut data = vec![0u16; 32768];
+        for index in 0.. {
+            let mut n = name.len() as u32;
+            let mut bytes = (data.len() * 2) as u32;
+            let mut kind = 0;
+            // SAFETY: lengths are reset in UTF-16 units (name) and bytes (data).
+            let result = unsafe {
+                RegEnumValueW(
+                    handle,
+                    index,
+                    name.as_mut_ptr(),
+                    &mut n,
+                    null(),
+                    &mut kind,
+                    data.as_mut_ptr().cast(),
+                    &mut bytes,
+                )
+            };
+            if result == windows_sys::Win32::Foundation::ERROR_MORE_DATA {
+                continue;
+            }
+            if result != 0 {
+                break;
+            }
+            if !matches!(kind, REG_SZ | REG_EXPAND_SZ) || bytes < 2 {
+                continue;
+            }
+            let mut value = data[..bytes as usize / 2].to_vec();
+            value.push(0);
+            if kind == REG_EXPAND_SZ {
+                let mut expanded = vec![0u16; 32768];
+                // SAFETY: value has a terminator and output has the indicated capacity.
+                let count = unsafe {
+                    ExpandEnvironmentStringsW(
+                        value.as_ptr(),
+                        expanded.as_mut_ptr(),
+                        expanded.len() as u32,
+                    )
+                };
+                if count == 0 || count as usize > expanded.len() {
+                    continue;
+                }
+                value = expanded;
+            }
+            let end = value.iter().position(|v| *v == 0).unwrap_or(value.len());
+            let path = PathBuf::from(std::ffi::OsString::from_wide(&value[..end]));
+            if path.is_absolute() {
+                paths.push(path);
+            } else if let Some(dir) = &dir {
+                paths.push(dir.join(path));
+            }
+        }
+        unsafe {
+            RegCloseKey(handle);
+        }
+    }
 }
 
 static SYSTEM_FONT_CACHE: OnceLock<Vec<CachedFontBytes>> = OnceLock::new();
@@ -31,7 +136,7 @@ fn scan_font_dir(dir: &std::path::Path, depth: u8, out: &mut Vec<PathBuf>) {
             scan_font_dir(&p, depth - 1, out);
         } else if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
             let ext_lo = ext.to_ascii_lowercase();
-            if matches!(ext_lo.as_str(), "ttf" | "otf" | "ttc") {
+            if matches!(ext_lo.as_str(), "ttf" | "otf" | "ttc" | "otc") {
                 out.push(p);
             }
         }
@@ -49,8 +154,6 @@ fn load_system_fonts() -> &'static [CachedFontBytes] {
             "/System/Library/Fonts/Supplemental/Arial.ttf",
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "C:\\Windows\\Fonts\\msyh.ttc",
-            "C:\\Windows\\Fonts\\arial.ttf",
         ]
         .into_iter()
         .map(PathBuf::from)
@@ -61,37 +164,75 @@ fn load_system_fonts() -> &'static [CachedFontBytes] {
             std::path::Path::new("/System/Library/Fonts"),
             std::path::Path::new("/Library/Fonts"),
             std::path::Path::new("/usr/share/fonts"),
-            std::path::Path::new("C:\\Windows\\Fonts"),
         ] {
             scan_font_dir(dir, 2, &mut scanned);
         }
+        #[cfg(windows)]
+        windows_fonts(&mut candidate_paths);
         scanned.sort();
+        #[cfg(not(windows))]
         scanned.truncate(24);
-        for p in scanned {
-            if !candidate_paths.contains(&p) {
-                candidate_paths.push(p);
-            }
-        }
-
+        candidate_paths.extend(scanned);
+        let mut seen = std::collections::HashSet::new();
         let mut loaded = Vec::new();
         for path in candidate_paths {
-            let family = path
+            if !path.is_file() || !seen.insert(path.to_string_lossy().to_lowercase()) {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let Ok(collection) = skrifa::raw::FileRef::new(&bytes) else {
+                continue;
+            };
+            let stem = path
                 .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("System")
-                .to_owned();
-            if let Ok(bytes) = std::fs::read(&path) {
-                let mut ttc_faces = 0u32;
-                while ttc_faces < 8 && FontRef::from_index(&bytes, ttc_faces).is_ok() {
-                    ttc_faces += 1;
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let file = std::sync::Arc::new(FontFile {
+                path,
+                bytes: OnceLock::new(),
+            });
+            for (face, font) in collection.fonts().enumerate() {
+                use skrifa::string::StringId;
+                let Ok(font) = font else { continue };
+                let mut names = Vec::new();
+                for id in [StringId::TYPOGRAPHIC_FAMILY_NAME, StringId::FAMILY_NAME] {
+                    let mut localized: Vec<_> = font
+                        .localized_strings(id)
+                        .map(|name| {
+                            let lang = name.language().unwrap_or_default();
+                            let rank = if lang.starts_with("zh") {
+                                0
+                            } else if lang.starts_with("ja") {
+                                1
+                            } else if lang.starts_with("en") {
+                                2
+                            } else {
+                                3
+                            };
+                            (rank, name.to_string())
+                        })
+                        .filter(|(_, name)| !name.trim().is_empty())
+                        .collect();
+                    localized.sort_by_key(|(rank, _)| *rank);
+                    names.extend(localized.into_iter().map(|(_, name)| name));
                 }
-                if ttc_faces > 0 {
-                    loaded.push(CachedFontBytes {
-                        family,
-                        bytes,
-                        ttc_faces,
-                    });
-                }
+                names.push(stem.clone());
+                let attributes = font.attributes();
+                loaded.push(CachedFontBytes {
+                    family: if cfg!(windows) {
+                        names[0].clone()
+                    } else {
+                        stem.clone()
+                    },
+                    aliases: names,
+                    weight: attributes.weight.value() as u16,
+                    italic: attributes.style != skrifa::attribute::Style::Normal,
+                    face: face as u32,
+                    file: file.clone(),
+                });
             }
         }
         loaded
@@ -102,12 +243,15 @@ fn load_system_fonts() -> &'static [CachedFontBytes] {
 #[must_use]
 pub fn list_system_fonts() -> &'static [String] {
     SYSTEM_FONT_NAMES.get_or_init(|| {
-        let mut names = BTreeMap::<String, ()>::new();
+        let mut names = BTreeMap::<String, String>::new();
         for f in load_system_fonts() {
-            names.insert(f.family.clone(), ());
+            names
+                .entry(f.family.to_lowercase())
+                .or_insert_with(|| f.family.clone());
         }
         let mut out = vec!["Default".to_owned()];
-        out.extend(names.into_keys());
+        names.remove("default");
+        out.extend(names.into_values());
         out
     })
 }
@@ -259,36 +403,25 @@ type EdgeList = Vec<([f32; 2], [f32; 2])>;
 fn find_glyph_font_match<'a>(
     font_family: &str,
     ch: char,
+    weight: u16,
     fonts: &'a [CachedFontBytes],
-) -> Option<(&'a CachedFontBytes, u32, skrifa::GlyphId)> {
-    let try_font =
-        |font_data: &'a CachedFontBytes| -> Option<(&'a CachedFontBytes, u32, skrifa::GlyphId)> {
-            for face in 0..font_data.ttc_faces {
-                let Ok(font) = FontRef::from_index(&font_data.bytes, face) else {
-                    continue;
-                };
-                if let Some(gid) = font.charmap().map(ch) {
-                    return Some((font_data, face, gid));
-                }
-            }
-            None
-        };
-
+) -> Option<(&'a CachedFontBytes, skrifa::GlyphId)> {
+    let lookup = |f: &'a CachedFontBytes| Some((f, f.font()?.charmap().map(ch)?));
     if !font_family.is_empty() && font_family != "Default" {
-        for font_data in fonts {
-            if font_data.family.eq_ignore_ascii_case(font_family) {
-                if let Some(hit) = try_font(font_data) {
-                    return Some(hit);
-                }
-            }
-        }
-    }
-    for font_data in fonts {
-        if let Some(hit) = try_font(font_data) {
+        let mut matches: Vec<_> = fonts
+            .iter()
+            .filter(|f| {
+                f.aliases
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(font_family))
+            })
+            .collect();
+        matches.sort_by_key(|f| (f.italic, f.weight.abs_diff(weight)));
+        if let Some(hit) = matches.into_iter().find_map(lookup) {
             return Some(hit);
         }
     }
-    None
+    fonts.iter().find_map(lookup)
 }
 
 fn measure_glyph_advance(
@@ -299,8 +432,8 @@ fn measure_glyph_advance(
 ) -> Option<f32> {
     let size = Size::new(size_px);
     let fonts = load_system_fonts();
-    let (font_data, face, gid) = find_glyph_font_match(font_family, ch, fonts)?;
-    let font = FontRef::from_index(&font_data.bytes, face).ok()?;
+    let (font_data, gid) = find_glyph_font_match(font_family, ch, font_weight, fonts)?;
+    let font = font_data.font()?;
     let wght_tag = Tag::new(b"wght");
     let var_loc = font.axes().get_by_tag(wght_tag).is_some().then(|| {
         font.axes()
@@ -327,8 +460,8 @@ fn find_glyph_edges(
 ) -> Option<(EdgeList, f32, bool)> {
     let size = Size::new(size_px);
     let fonts = load_system_fonts();
-    let (font_data, face, gid) = find_glyph_font_match(font_family, ch, fonts)?;
-    let font = FontRef::from_index(&font_data.bytes, face).ok()?;
+    let (font_data, gid) = find_glyph_font_match(font_family, ch, font_weight, fonts)?;
+    let font = font_data.font()?;
     let outline = font.outline_glyphs().get(gid)?;
     let wght_tag = Tag::new(b"wght");
     let has_var_wght = font.axes().get_by_tag(wght_tag).is_some();
@@ -353,7 +486,11 @@ fn find_glyph_edges(
         .draw(DrawSettings::unhinted(size, loc), &mut collector)
         .is_ok()
     {
-        return Some((collector.edges, adv, has_var_wght));
+        return Some((
+            collector.edges,
+            adv,
+            has_var_wght || font_data.weight >= 550,
+        ));
     }
     None
 }
@@ -1452,6 +1589,31 @@ pub fn rasterize_text_layer_to_tiles(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_font_index_matches_family_aliases_and_weights() {
+        let names = list_system_fonts();
+        assert_eq!(names[0], "Default");
+        assert_eq!(
+            names.len(),
+            names
+                .iter()
+                .map(|n| n.to_lowercase())
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+        );
+        let fonts = load_system_fonts();
+        assert!(!fonts.is_empty());
+        for f in fonts
+            .iter()
+            .filter(|f| f.aliases.iter().any(|a| a == "Arial") && !f.italic)
+        {
+            let (selected, _) = find_glyph_font_match("Arial", 'A', f.weight, fonts).unwrap();
+            assert_eq!(selected.weight, f.weight);
+        }
+        eprintln!("{} faces, {} families", fonts.len(), names.len() - 1);
+    }
 
     fn sum_non_empty_pixels(tiles: &HashMap<TileCoord, TileBuffer>) -> usize {
         let mut n = 0usize;

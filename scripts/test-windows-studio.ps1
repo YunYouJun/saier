@@ -109,12 +109,16 @@ try {
         'test', '-p', 'saier-studio', '--features', 'desktop', '--lib', '--bins'
     )
 
-    Invoke-CargoStep -Label 'Stylus, studio & controller integration tests (saier-studio)' -CargoArgs @(
-        'test', '-p', 'saier-studio', '--features', 'desktop',
-        '--test', 'stylus_backend_tests',
-        '--test', 'studio_tests',
-        '--test', 'controller_tests'
-    )
+    # Discover new integration suites automatically. GPU benchmarks require a real adapter.
+    $integrationArgs = @('test', '-p', 'saier-studio', '--features', 'desktop')
+    Get-ChildItem -Path 'crates/saier-studio/tests' -File -Filter '*.rs' |
+        Where-Object { $_.BaseName -ne 'perf_tests' } |
+        Sort-Object Name |
+        ForEach-Object { $integrationArgs += @('--test', $_.BaseName) }
+    # Several suites construct hardware devices. Avoid concurrent driver initialization
+    # on high-core-count Windows hosts while respecting explicit test runner settings.
+    if (-not $env:RUST_TEST_THREADS) { $integrationArgs += @('--', '--test-threads=2') }
+    Invoke-CargoStep -Label 'Desktop integration tests (saier-studio)' -CargoArgs $integrationArgs
 
     if ($IncludeGpu) {
         Invoke-CargoStep -Label 'GPU parity tests (saier-gpu)' -CargoArgs @(

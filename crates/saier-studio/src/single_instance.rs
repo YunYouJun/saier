@@ -243,7 +243,7 @@ mod windows_impl {
             b_initial_owner: i32,
             lp_name: *const u16,
         ) -> *mut c_void;
-        fn CloseHandle(object: isize) -> i32;
+        fn CloseHandle(object: *mut core::ffi::c_void) -> i32;
         fn GetLastError() -> u32;
         fn GetCurrentProcessId() -> u32;
         fn ProcessIdToSessionId(dw_process_id: u32, p_session_id: *mut u32) -> i32;
@@ -330,7 +330,7 @@ mod windows_impl {
         fn drop(&mut self) {
             if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
                 unsafe {
-                    let _ = CloseHandle(self.0 as isize);
+                    let _ = CloseHandle(self.0);
                 }
             }
         }

@@ -7734,8 +7734,13 @@ impl StudioController {
 
     #[must_use]
     pub fn brush_cursor_spec(&self) -> BrushCursorSpec {
-        let radius_px = (self.brush_radius * self.zoom)
-            .max(3.0)
+        self.brush_cursor_spec_at_scale(1.)
+    }
+
+    /// Quantize once after converting the logical software ring to hardware pixels.
+    #[must_use]
+    pub fn brush_cursor_spec_at_scale(&self, scale: f32) -> BrushCursorSpec {
+        let radius_px = ((self.brush_radius * self.zoom).max(3.0) * scale)
             .round()
             .clamp(3.0, f32::from(u16::MAX)) as u16;
         let roundness_pct = (self.brush_roundness.clamp(0.05, 1.0) * 100.0).round() as u8;
@@ -8865,7 +8870,14 @@ impl StudioController {
             pen_button_2: self.pen_button_2,
             stylus_backend: self.stylus_backend,
             stylus_runtime: self.stylus_runtime_info.clone(),
-            system_fonts: crate::text_render::list_system_fonts().to_vec(),
+            system_fonts: if !cfg!(windows)
+                || self.is_text_editing()
+                || layers.iter().any(|l| l.is_active && l.text_spec.is_some())
+            {
+                crate::text_render::list_system_fonts().to_vec()
+            } else {
+                Vec::new()
+            },
             fill_tolerance: self.fill_tolerance,
             fill_close_gap_px: self.fill_close_gap_px,
             fill_expand_px: self.fill_expand_px,
@@ -28982,26 +28994,8 @@ impl StudioController {
             .map(|r| project_quads(text_selection_quads_doc(&spec, &layout, r)))
             .unwrap_or_default();
 
-        let ime_rect_screen = if !preedit_quads_screen.is_empty() {
-            let mut min_x = f32::INFINITY;
-            let mut min_y = f32::INFINITY;
-            let mut max_x = f32::NEG_INFINITY;
-            let mut max_y = f32::NEG_INFINITY;
-            for q in &preedit_quads_screen {
-                for p in q {
-                    min_x = min_x.min(p[0]);
-                    min_y = min_y.min(p[1]);
-                    max_x = max_x.max(p[0]);
-                    max_y = max_y.max(p[1]);
-                }
-            }
-            [
-                min_x,
-                min_y,
-                (max_x - min_x).max(8.0),
-                (max_y - min_y).max(16.0),
-            ]
-        } else {
+        // Follow the effective caret, including inside wrapped compositions.
+        let ime_rect_screen = {
             let min_x = c0[0].min(c1[0]);
             let min_y = c0[1].min(c1[1]);
             let max_x = c0[0].max(c1[0]);
@@ -36264,7 +36258,7 @@ fn is_process_alive(pid: u32) -> bool {
     extern "system" {
         fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> isize;
         fn GetExitCodeProcess(process: isize, exit_code: *mut u32) -> i32;
-        fn CloseHandle(object: isize) -> i32;
+        fn CloseHandle(object: *mut core::ffi::c_void) -> i32;
         fn GetLastError() -> u32;
     }
     // SAFETY: Win32 query handle opened and closed deterministically when non-null.
@@ -36275,7 +36269,7 @@ fn is_process_alive(pid: u32) -> bool {
         }
         let mut exit_code: u32 = 0;
         let ok = GetExitCodeProcess(handle, &mut exit_code);
-        CloseHandle(handle);
+        CloseHandle(handle as *mut _);
         ok != 0 && exit_code == STILL_ACTIVE
     }
 }

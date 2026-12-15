@@ -202,7 +202,7 @@ impl TextEditSession {
         self.preedit = None;
         let _ = self.delete_selection();
         let insert_at = clamp_char_boundary(&self.working_spec.text, self.caret);
-        let clean: String = text.chars().filter(|&c| c != '\r').collect();
+        let clean = crate::os_clipboard::normalize_clipboard_text(text);
         self.working_spec.text.insert_str(insert_at, &clean);
         let next = insert_at + clean.len();
         self.caret = next;
@@ -456,6 +456,25 @@ fn move_caret_vertical(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_preedit_preserves_selection_and_commit_replaces_it_once() {
+        let spec = TextLayerSpec {
+            text: "A旧字B".into(),
+            ..Default::default()
+        };
+        let mut s = TextEditSession::new(NodeId(1), spec, false, HashMap::new());
+        s.anchor = 1;
+        s.caret = "A旧字".len();
+        s.set_preedit("あ🙂".into(), 1, 1);
+        let (display, _, caret) = s.display_spec_and_preedit();
+        assert_eq!((display.text.as_str(), caret), ("Aあ🙂B", "Aあ".len()));
+        s.set_preedit(String::new(), 0, 0);
+        assert_eq!(s.selected_text(), Some("旧字"));
+        s.insert_text("新\r\n字");
+        assert_eq!(s.working_spec.text, "A新\n字B");
+        assert_eq!(s.caret, "A新\n字".len());
+    }
 
     #[test]
     fn text_edit_session_handles_ime_preedit_selection_and_multibyte_keys() {

@@ -3825,3 +3825,65 @@ fn m12_07_discard_remaining_preserves_restored_and_unverified_paths_stay_unbound
     ctrl.apply_action(StudioAction::DiscardOwnedAutosaves, 800., 600.);
     assert!(!changed.exists() && !reused.exists());
 }
+
+/// Opt-in so CI correctness tests do not depend on large-canvas timing.
+#[test]
+#[ignore = "3000 x 4000, 40 painted layers"]
+fn m12_08_large_canvas_incremental_draft() {
+    let root = DraftTestDir::new("large");
+    let mut ctrl = StudioController::new();
+    ctrl.set_autosave_dir_for_test(root.0.join("drafts"));
+    ctrl.apply_action(
+        StudioAction::NewDocumentTab {
+            width: 3000,
+            height: 4000,
+        },
+        1440.,
+        900.,
+    );
+    let started = std::time::Instant::now();
+    for layer in 0..40 {
+        ctrl.apply_action(StudioAction::AddRasterLayer, 1440., 900.);
+        let tool = [
+            ActiveTool::Pen,
+            ActiveTool::BinaryPen,
+            ActiveTool::Watercolor,
+        ][layer % 3];
+        ctrl.apply_action(StudioAction::SelectTool(tool), 1440., 900.);
+        ctrl.apply_action(
+            StudioAction::SetRadius(if tool == ActiveTool::Pen { 0.5 } else { 12. }),
+            1440.,
+            900.,
+        );
+        let [x, y] = ctrl.doc_to_screen(800., 500. + layer as f32 * 72.);
+        ctrl.begin_pointer(x, y, 0.05, 0.);
+        for step in 1..=16 {
+            let t = step as f32 / 16.;
+            ctrl.move_pointer(
+                x + t * 100.,
+                y + t * 10.,
+                (std::f32::consts::PI * t).sin().max(0.05),
+                step as f64 * 8.,
+            );
+        }
+        ctrl.end_pointer();
+        if layer == 19 {
+            assert!(ctrl.request_autosave_if_dirty());
+        }
+    }
+    ctrl.flush_autosave_worker();
+    ctrl.autosave_if_dirty();
+    let stats = ctrl.last_autosave_stats_for_test().unwrap();
+    assert!(stats.skipped_existing_tiles > 0);
+    let path = ctrl.autosave_session_path_for_test();
+    let db = saier_storage::SaierProjectDb::open_readonly(path).unwrap();
+    let store = db.load_store().unwrap();
+    let snap = store.snapshot("main").unwrap();
+    assert_eq!(snap.canvas_size, (3000, 4000));
+    assert!(ctrl.view_model().layers.len() >= 40);
+    eprintln!(
+        "40 layers + two autosaves in {:?}, {} tiles reused",
+        started.elapsed(),
+        stats.skipped_existing_tiles
+    );
+}

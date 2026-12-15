@@ -339,6 +339,10 @@ jobs:
             choco install nsis -y --no-progress
           }
 
+      - name: Check Windows desktop before packaging
+        shell: pwsh
+        run: ./scripts/test-windows-studio.ps1
+
       - name: Build Windows Studio and export the NSIS uninstaller
         shell: pwsh
         env:
@@ -379,6 +383,7 @@ jobs:
           import os
           import subprocess
           import tempfile
+          import winreg
           import zipfile
           from pathlib import Path
 
@@ -392,6 +397,20 @@ jobs:
                   archive.extractall(portable)
               subprocess.run([setup, "/S", f"/D={installed}"], check=True, timeout=90)
               try:
+                  def registered(key, name=""):
+                      with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Software\\Classes\\" + key) as handle:
+                          return winreg.QueryValueEx(handle, name)[0]
+
+                  expected = f'"{installed / "saier-studio.exe"}" "%1"'
+                  for extension, kind in ((".saier", "Project"), (".saierbrush", "BrushPackage"),
+                                          (".saierbrushes", "BrushPackage"), (".psd", "Psd"), (".sai2", "Sai2")):
+                      prog_id = "SaierStudio." + kind
+                      if extension in (".psd", ".sai2"):
+                          registered(extension + r"\OpenWithProgids", prog_id)
+                      elif registered(extension) != prog_id:
+                          raise RuntimeError(f"Incorrect file association for {extension}")
+                      if registered(prog_id + r"\shell\open\command") != expected:
+                          raise RuntimeError(f"Incorrect open command for {extension}")
                   for name in ("saier-studio.exe", "SDL3.dll", "AppIcon.ico", "README.txt"):
                       if not (portable / name).stat().st_size or not filecmp.cmp(
                           portable / name, installed / name, shallow=False

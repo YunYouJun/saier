@@ -166,6 +166,7 @@ struct DesktopInputState {
     pending_psd_export_confirm: bool,
     dismiss_psd_export_confirm: bool,
     running: bool,
+    composing: bool,
     raw_egui_events: Vec<egui::Event>,
 }
 
@@ -213,6 +214,7 @@ impl Default for DesktopInputState {
             pending_psd_export_confirm: false,
             dismiss_psd_export_confirm: false,
             running: true,
+            composing: false,
             raw_egui_events: Vec::new(),
         }
     }
@@ -1108,6 +1110,78 @@ fn commit_pending_wintab_mouse_down(
     }
 }
 
+// TextEdit writes preedit directly into its buffer. Keep the displaced selection
+// until commit so cancelling a composition cannot delete the user's original text.
+#[derive(Default)]
+struct ImeSelection {
+    owner: Option<egui::Id>,
+    selected: Option<String>,
+    composing: bool,
+}
+
+impl ImeSelection {
+    fn prepare(&mut self, ctx: &egui::Context, events: &mut [egui::Event]) {
+        if self.owner != ctx.memory(|m| m.focused()) {
+            *self = Self::default();
+        }
+        for event in events {
+            match event {
+                egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) if text.is_empty() => {
+                    if self.composing {
+                        if let Some(original) = self.selected.take() {
+                            *event = egui::Event::Ime(egui::ImeEvent::Commit(original));
+                        }
+                    }
+                    self.composing = false;
+                }
+                egui::Event::Ime(egui::ImeEvent::Preedit { .. }) => self.composing = true,
+                egui::Event::Ime(egui::ImeEvent::Commit(_)) => *self = Self::default(),
+                _ => {}
+            }
+        }
+    }
+
+    fn observe(&mut self, ctx: &egui::Context, out: &egui::PlatformOutput) {
+        let Some(id) = ctx.memory(|m| m.focused()) else {
+            *self = Self::default();
+            return;
+        };
+        if self.owner != Some(id) {
+            *self = Self {
+                owner: Some(id),
+                ..Default::default()
+            };
+        }
+        if self.composing {
+            return;
+        }
+        let selection = egui::TextEdit::load_state(ctx, id)
+            .and_then(|state| state.cursor.char_range())
+            .filter(|range| !range.is_empty());
+        if selection.is_none() || out.ime.is_none() {
+            self.selected = None;
+        } else if let Some(text) = out.commands.iter().rev().find_map(|cmd| match cmd {
+            egui::OutputCommand::TextSelectionSettled(text) => Some(text),
+            _ => None,
+        }) {
+            self.selected = Some(text.clone());
+        }
+    }
+}
+
+fn push_egui_text(events: &mut Vec<egui::Event>, composing: bool, text: String) {
+    // SDL Win32 sends an empty preedit immediately before GCS_RESULTSTR.
+    let cleared = matches!(events.last(),Some(egui::Event::Ime(egui::ImeEvent::Preedit{text,..})) if text.is_empty());
+    if cleared {
+        events.pop();
+    }
+    events.push(if composing || cleared {
+        egui::Event::Ime(egui::ImeEvent::Commit(text))
+    } else {
+        egui::Event::Text(text)
+    });
+}
+
 fn query_window_metrics(window: &sdl3::video::Window) -> DisplayMetrics {
     DisplayMetrics::from_sdl(
         window.size(),
@@ -1209,6 +1283,26 @@ fn handle_sdl_event(
             win_event: WindowEvent::FocusLost,
             ..
         } => {
+            if std::mem::take(&mut input.composing) {
+                if egui_ctx.egui_wants_keyboard_input() {
+                    input
+                        .raw_egui_events
+                        .push(egui::Event::Ime(egui::ImeEvent::Preedit {
+                            text: String::new(),
+                            active_range_chars: None,
+                        }));
+                } else if ctrl.is_text_editing() {
+                    ctrl.apply_action(
+                        StudioAction::TextEditPreedit {
+                            text: String::new(),
+                            start: 0,
+                            length: 0,
+                        },
+                        vw,
+                        vh,
+                    );
+                }
+            }
             input.space_held = false;
             input.alt_held = false;
             input.shift_held = false;
@@ -1341,6 +1435,31 @@ fn handle_sdl_event(
             let shift = keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD);
             let alt = keymod.intersects(Mod::LALTMOD | Mod::RALTMOD);
 
+            if input.composing && (wants_kb || ctrl.is_text_editing()) {
+                return;
+            }
+            if wants_kb && cmd_or_ctrl && !alt && matches!(kc, Keycode::C | Keycode::X | Keycode::V)
+            {
+                if !repeat {
+                    let event = match kc {
+                        Keycode::C => Some(egui::Event::Copy),
+                        Keycode::X => Some(egui::Event::Cut),
+                        _ => sdl
+                            .video()
+                            .ok()
+                            .and_then(|v| v.clipboard().clipboard_text().ok())
+                            .filter(|t| !t.is_empty())
+                            .map(|t| {
+                                egui::Event::Paste(
+                                    saier_studio::os_clipboard::normalize_clipboard_text(&t),
+                                )
+                            }),
+                    };
+                    input.raw_egui_events.extend(event);
+                    pacer.request_redraw();
+                }
+                return;
+            }
             if let Some(target_cmd) = *capturing_shortcut {
                 let is_pure_modifier = matches!(
                     kc,
@@ -1509,9 +1628,12 @@ fn handle_sdl_event(
                             handled = true;
                         }
                         Keycode::X => {
-                            if let Some(sel) = ctrl.text_edit_cut_selected_text() {
-                                if let Ok(video) = sdl.video() {
-                                    let _ = video.clipboard().set_clipboard_text(&sel);
+                            if let Some(sel) = ctrl.text_edit_selected_text() {
+                                if sdl
+                                    .video()
+                                    .is_ok_and(|v| v.clipboard().set_clipboard_text(&sel).is_ok())
+                                {
+                                    let _ = ctrl.text_edit_cut_selected_text();
                                 }
                             }
                             handled = true;
@@ -1732,7 +1854,20 @@ fn handle_sdl_event(
             length,
             ..
         } => {
-            if ctrl.is_text_editing() && !egui_ctx.egui_wants_keyboard_input() {
+            input.composing = !text.is_empty();
+            if egui_ctx.egui_wants_keyboard_input() {
+                let n = text.chars().count();
+                let active_range_chars = (start >= 0).then(|| {
+                    let a = (start as usize).min(n);
+                    a..(a + length.max(0) as usize).min(n)
+                });
+                input
+                    .raw_egui_events
+                    .push(egui::Event::Ime(egui::ImeEvent::Preedit {
+                        text,
+                        active_range_chars,
+                    }));
+            } else if ctrl.is_text_editing() {
                 ctrl.apply_action(
                     StudioAction::TextEditPreedit {
                         text,
@@ -1742,17 +1877,18 @@ fn handle_sdl_event(
                     vw,
                     vh,
                 );
-                pacer.request_redraw();
             }
+            pacer.request_redraw();
         }
         Event::TextInput { text, .. } => {
+            let composing = std::mem::take(&mut input.composing);
             if !text.is_empty() {
                 if ctrl.is_text_editing() && !egui_ctx.egui_wants_keyboard_input() {
                     ctrl.apply_action(StudioAction::TextEditInsert(text), vw, vh);
-                    pacer.request_redraw();
                 } else {
-                    input.raw_egui_events.push(egui::Event::Text(text));
+                    push_egui_text(&mut input.raw_egui_events, composing, text);
                 }
+                pacer.request_redraw();
             }
         }
         Event::PenAxis { .. }
@@ -2681,6 +2817,12 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
     );
     let startup_prefs = StudioPreferences::load();
     saier_studio::stylus_backend::apply_sdl_stylus_hints(startup_prefs.stylus_backend);
+    #[cfg(windows)]
+    {
+        // SDL owns IMM/TSF candidate UI. We render only inline composition.
+        sdl3::hint::set("SDL_IME_IMPLEMENTED_UI", "composition");
+        sdl3::hint::set("SDL_MOUSE_DPI_SCALE_CURSORS", "0");
+    }
     let sdl = sdl3::init()?;
     let video = sdl.video()?;
     let all_usable_bounds: Vec<(i32, i32, u32, u32)> = video
@@ -2877,6 +3019,7 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
     let mut last_replay_playing = false;
     let mut last_anim_playing = false;
     let mut sdl_text_input_active = false;
+    let mut ime_selection = ImeSelection::default();
     let mut last_ime_rect: Option<[i32; 4]> = None;
     let mut prev_frame_was_continuous = false;
     let start_instant = Instant::now();
@@ -2937,33 +3080,10 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
                 }
             }
             if !want_text_input {
+                input.composing = false;
                 last_ime_rect = None;
             }
         }
-        if ctrl.is_text_editing() && !egui_ctx.egui_wants_keyboard_input() {
-            if let Some([ix, iy, iw, ih]) = ctrl.text_edit_ime_rect_screen() {
-                let rect_arr = [
-                    ix.round() as i32,
-                    iy.round() as i32,
-                    iw.round().max(4.0) as i32,
-                    ih.round().max(16.0) as i32,
-                ];
-                if last_ime_rect != Some(rect_arr) {
-                    last_ime_rect = Some(rect_arr);
-                    let sdl_rect = sdl3::sys::rect::SDL_Rect {
-                        x: rect_arr[0],
-                        y: rect_arr[1],
-                        w: rect_arr[2],
-                        h: rect_arr[3],
-                    };
-                    unsafe {
-                        let _ =
-                            sdl3::sys::keyboard::SDL_SetTextInputArea(window.raw(), &sdl_rect, 0);
-                    }
-                }
-            }
-        }
-
         let mut had_events = false;
         let mut waited_for_idle = false;
         let first_event =
@@ -3525,16 +3645,12 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
         let want_hw_ring = resolved_cursor == Some(StudioCursor::BrushPrecision)
             && should_draw_brush_ring(&cursor_input)
             && !input.resizing_brush;
+        let cursor_scale = if cfg!(windows) { scale_factor } else { 1. };
         if want_hw_ring {
-            let mut spec = ctrl.brush_cursor_spec();
-            if cfg!(target_os = "windows") && scale_factor > 1.01 {
-                spec.radius_px = (f32::from(spec.radius_px) * scale_factor)
-                    .round()
-                    .clamp(3.0, f32::from(u16::MAX)) as u16;
-            }
+            let spec = ctrl.brush_cursor_spec_at_scale(cursor_scale);
             ui_state.hw_brush_ring_active = cursor_mgr.set_brush_ring(spec);
             if !ui_state.hw_brush_ring_active {
-                cursor_mgr.set(StudioCursor::BrushPrecision);
+                cursor_mgr.set(StudioCursor::BrushPrecision, cursor_scale);
             }
         } else {
             ui_state.hw_brush_ring_active = false;
@@ -3614,6 +3730,7 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
                 last_locale = vm.locale;
                 let _ = window.set_title(vm.locale.app_name());
             }
+            ime_selection.prepare(&egui_ctx, &mut input.raw_egui_events);
             let mut raw_input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(vw, vh))),
                 time: Some(start_instant.elapsed().as_secs_f64()),
@@ -3648,7 +3765,7 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
                 let desired_cursor = resolved_cursor.unwrap_or_else(|| {
                     egui_cursor_to_studio(full_output.platform_output.cursor_icon)
                 });
-                cursor_mgr.set(desired_cursor);
+                cursor_mgr.set(desired_cursor, cursor_scale);
             }
 
             let had_pending = !pending_actions.is_empty();
@@ -3665,7 +3782,40 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
                 input.running = false;
             }
 
+            ime_selection.observe(&egui_ctx, &full_output.platform_output);
+            for command in &full_output.platform_output.commands {
+                if let egui::OutputCommand::CopyText(text) = command {
+                    let _ = video.clipboard().set_clipboard_text(text);
+                }
+            }
             let ppp = full_output.pixels_per_point;
+            let area = if let Some(ime) = &full_output.platform_output.ime {
+                if ime.should_interrupt_composition && input.composing {
+                    unsafe {
+                        sdl3::sys::keyboard::SDL_ClearComposition(window.raw());
+                    }
+                    input.composing = false;
+                    ime_selection = ImeSelection::default();
+                }
+                let r = ime.cursor_rect;
+                Some([r.min.x, r.min.y, r.width(), r.height()].map(|v| v * ppp / scale_factor))
+            } else if !egui_ctx.egui_wants_keyboard_input() {
+                ctrl.text_edit_ime_rect_screen()
+            } else {
+                None
+            };
+            if let Some(rect) = area.map(|r| metrics.ime_area(r)) {
+                if last_ime_rect != Some(rect) {
+                    let [x, y, w, h] = rect;
+                    let r = sdl3::sys::rect::SDL_Rect { x, y, w, h };
+                    if unsafe { sdl3::sys::keyboard::SDL_SetTextInputArea(window.raw(), &r, 0) } {
+                        last_ime_rect = Some(rect);
+                    }
+                }
+            } else {
+                last_ime_rect = None;
+            }
+
             let jobs = egui_ctx.tessellate(full_output.shapes, ppp);
             let can_cache_ui = (ui_state.hw_brush_ring_active || !pointer_over_canvas)
                 && !ctrl.is_drawing()
@@ -4759,6 +4909,60 @@ fn handle_windows_tablet_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_ime_commit_and_clipboard_roundtrip_in_text_edit() {
+        let ctx = egui::Context::default();
+        let mut text = String::new();
+        let mut selection = ImeSelection::default();
+        let mut frame = |mut events: Vec<egui::Event>| {
+            selection.prepare(&ctx, &mut events);
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.text_edit_singleline(&mut text).request_focus();
+                },
+            );
+            out.textures_delta.clear();
+            selection.observe(&ctx, &out.platform_output);
+            (text.clone(), out.platform_output)
+        };
+        frame(vec![]);
+        frame(vec![]);
+        let pre = |s: &str| {
+            egui::Event::Ime(egui::ImeEvent::Preedit {
+                text: s.into(),
+                active_range_chars: None,
+            })
+        };
+        let (shown, out) = frame(vec![pre("ni")]);
+        assert!(out.ime.is_some());
+        assert_eq!(shown, "ni");
+        let mut events = vec![pre("")];
+        push_egui_text(&mut events, false, "你".into());
+        assert_eq!(frame(events).0, "你");
+        assert_eq!(frame(vec![pre("hao"), pre("")]).0, "你");
+        let select = egui::Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        frame(vec![select.clone()]);
+        assert_eq!(frame(vec![pre("kana")]).0, "kana");
+        assert_eq!(frame(vec![pre("")]).0, "你");
+        let (cut, out) = frame(vec![select, egui::Event::Cut]);
+        assert!(cut.is_empty());
+        assert!(out
+            .commands
+            .iter()
+            .any(|cmd| matches!(cmd,egui::OutputCommand::CopyText(t) if t=="你")));
+        assert_eq!(frame(vec![egui::Event::Paste("日本語".into())]).0, "日本語");
+    }
 
     #[test]
     fn cancel_pen_ui_press_releases_widget_without_triggering_click() {

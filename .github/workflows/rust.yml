@@ -116,8 +116,12 @@ jobs:
           test -x target/bundle/SaierNative.app/Contents/MacOS/SaierMac
 
   windows-desktop-check:
-    runs-on: windows-latest
-    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
 
     steps:
       - name: Checkout

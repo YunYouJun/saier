@@ -21,6 +21,19 @@ pub struct DisplayMetrics {
 }
 
 impl DisplayMetrics {
+    /// Inverse of pointer mapping. SDL expects client coordinates even for IMM32.
+    #[must_use]
+    pub fn ime_area(&self, [x, y, w, h]: [f32; 4]) -> [i32; 4] {
+        let sx = self.event_to_logical_x;
+        let sy = self.event_to_logical_y;
+        [
+            (x / sx).round() as i32,
+            (y / sy).round() as i32,
+            (w / sx).round().max(1.) as i32,
+            (h / sy).round().max(1.) as i32,
+        ]
+    }
+
     /// Derives consistent logical viewport metrics and pointer coordinate conversion factors
     /// from SDL3's `size()`, `size_in_pixels()`, `display_scale()`, and `pixel_density()`.
     #[must_use]
@@ -230,4 +243,16 @@ pub fn validate_restored_window_rect(
     let clamped_y = sy0.clamp(min_y, max_y) as i32;
 
     Some((clamped_x, clamped_y, clamped_w, clamped_h))
+}
+
+#[test]
+fn ime_area_tracks_window_units_across_displays() {
+    for scale in [1., 1.25, 1.5, 2., 1.] {
+        let m = DisplayMetrics::from_sdl((1920, 1080), (1920, 1080), scale, 1.);
+        let [x, y, _, h] = m.ime_area([100., 200., 1., 20.]);
+        assert_eq!(m.window_to_logical(x as f32, y as f32), (100., 200.));
+        assert_eq!(h, (20. * scale) as i32);
+    }
+    let retina = DisplayMetrics::from_sdl((960, 540), (1920, 1080), 2., 2.);
+    assert_eq!(retina.ime_area([100., 200., 1., 20.]), [100, 200, 1, 20]);
 }

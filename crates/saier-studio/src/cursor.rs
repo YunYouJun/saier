@@ -252,15 +252,19 @@ pub const fn should_draw_brush_ring(input: &CanvasCursorInput) -> bool {
 const CURSOR_SIZE: usize = 32;
 
 struct CursorCanvas {
-    fill: [f32; CURSOR_SIZE * CURSOR_SIZE],
-    stroke: [f32; CURSOR_SIZE * CURSOR_SIZE],
+    size: usize,
+    scale: f32,
+    fill: Vec<f32>,
+    stroke: Vec<f32>,
 }
 
 impl CursorCanvas {
-    fn new() -> Self {
+    fn new(size: usize) -> Self {
         Self {
-            fill: [0.0; CURSOR_SIZE * CURSOR_SIZE],
-            stroke: [0.0; CURSOR_SIZE * CURSOR_SIZE],
+            size,
+            scale: size as f32 / CURSOR_SIZE as f32,
+            fill: vec![0.0; size * size],
+            stroke: vec![0.0; size * size],
         }
     }
 
@@ -268,14 +272,14 @@ impl CursorCanvas {
     where
         F: Fn(f32, f32) -> f32,
     {
-        for y in 0..CURSOR_SIZE {
-            let py = y as f32 + 0.5;
-            for x in 0..CURSOR_SIZE {
-                let px = x as f32 + 0.5;
+        for y in 0..self.size {
+            let py = (y as f32 + 0.5) / self.scale;
+            for x in 0..self.size {
+                let px = (x as f32 + 0.5) / self.scale;
                 let d = sdf(px, py) - half_width;
-                let idx = y * CURSOR_SIZE + x;
-                let f_cov = (0.6 - d).clamp(0.0, 1.0);
-                let s_cov = (0.6 - (d - outline_pad)).clamp(0.0, 1.0);
+                let idx = y * self.size + x;
+                let f_cov = (0.6 - d * self.scale).clamp(0.0, 1.0);
+                let s_cov = (0.6 - (d - outline_pad) * self.scale).clamp(0.0, 1.0);
                 if f_cov > self.fill[idx] {
                     self.fill[idx] = f_cov;
                 }
@@ -341,8 +345,8 @@ impl CursorCanvas {
     }
 
     fn to_rgba(&self) -> Vec<u8> {
-        let mut out = vec![0u8; CURSOR_SIZE * CURSOR_SIZE * 4];
-        for i in 0..(CURSOR_SIZE * CURSOR_SIZE) {
+        let mut out = vec![0u8; self.size * self.size * 4];
+        for i in 0..(self.size * self.size) {
             let s = self.stroke[i].clamp(0.0, 1.0);
             let f = self.fill[i].clamp(0.0, 1.0);
             let alpha = s.max(f);
@@ -392,7 +396,17 @@ fn sd_rounded_box(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) 
 /// standard OS cursors that should use `SystemCursor`.
 #[must_use]
 pub fn render_custom_cursor_rgba(cursor: StudioCursor) -> Option<(u32, u32, i32, i32, Vec<u8>)> {
-    let mut c = CursorCanvas::new();
+    render_scaled_cursor_rgba(cursor, CURSOR_SIZE as u32)
+}
+
+/// Rasterize the tool SDF at the requested device resolution.
+#[must_use]
+pub fn render_scaled_cursor_rgba(
+    cursor: StudioCursor,
+    size: u32,
+) -> Option<(u32, u32, i32, i32, Vec<u8>)> {
+    let size = size.clamp(1, MAX_HW_BRUSH_CURSOR_PX);
+    let mut c = CursorCanvas::new(size as usize);
     let (hot_x, hot_y) = match cursor {
         StudioCursor::Grab => {
             // Open palm hand: palm + thumb + 4 extended fingers.
@@ -489,10 +503,10 @@ pub fn render_custom_cursor_rgba(cursor: StudioCursor) -> Option<(u32, u32, i32,
         _ => return None,
     };
     Some((
-        CURSOR_SIZE as u32,
-        CURSOR_SIZE as u32,
-        hot_x,
-        hot_y,
+        size,
+        size,
+        ((hot_x as f32 + 0.5) * c.scale).floor() as i32,
+        ((hot_y as f32 + 0.5) * c.scale).floor() as i32,
         c.to_rgba(),
     ))
 }
@@ -528,13 +542,13 @@ pub fn render_brush_ring_cursor_rgba(
     spec: BrushCursorSpec,
 ) -> Option<(u32, u32, i32, i32, Vec<u8>)> {
     let r = f32::from(spec.radius_px.max(3));
-    if u32::from(spec.radius_px) * 2 + 6 > MAX_HW_BRUSH_CURSOR_PX {
+    if u32::from(spec.radius_px) * 2 + 8 > MAX_HW_BRUSH_CURSOR_PX {
         return None;
     }
     let raw_dim = (u32::from(spec.radius_px) * 2 + 8).clamp(24, MAX_HW_BRUSH_CURSOR_PX);
     let dim = (raw_dim + 1) & !1;
     let half = (dim / 2) as f32;
-    let center = half;
+    let center = half + 0.5;
     let roundness = (f32::from(spec.roundness_pct.clamp(5, 100)) / 100.0).clamp(0.05, 1.0);
     let rot_rad = f32::from(spec.rotation_deg).to_radians();
     let (sin_r, cos_r) = (-rot_rad).sin_cos();
@@ -637,6 +651,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn scaled_tool_hotspot_tracks_pixel_center() {
+        for size in [32, 40, 48, 64, 32] {
+            let (w, h, x, y, rgba) =
+                render_scaled_cursor_rgba(StudioCursor::BrushPrecision, size).unwrap();
+            assert_eq!((w, h), (size, size));
+            assert_eq!((x, y), ((size / 2 - 1) as i32, (size / 2 - 1) as i32));
+            assert_eq!(rgba.len(), (size * size * 4) as usize);
+        }
+    }
     #[test]
     fn space_and_nav_modifiers_resolve_expected_cursors_and_hide_brush_ring() {
         let mut inp = base_input();
